@@ -371,6 +371,7 @@ impl Engine {
     /// The row type a relation's name denotes. Casts and literals use it;
     /// columns can't be declared with one.
     pub(super) fn relation_type(&self,name: &str) -> Option<u32> {
+        let name = name.strip_suffix("[]").unwrap_or(name);
         let table = self.lookup(&crate::builtin::object(name)?).ok()?;
         Some(system::relations::row_type(table.oid)).filter(|&oid| oid != 0)
     }

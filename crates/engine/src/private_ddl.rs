@@ -133,7 +133,7 @@ fn alters(action: &Alter, names: &Names<'_>, depth: usize) -> bool {
         Alter::Multiple(all) => depth < 4 && all.iter().all(|a| alters(a, names, deeper)),
         Alter::Only(a) => depth < 4 && alters(a, names, deeper),
         Alter::Attach(p, _) | Alter::Detach(p, false) | Alter::Inherit(p) | Alter::NoInherit(p) => (names.own)(p),
-        Alter::Detach(_, true) | Alter::AttachIndex(_) | Alter::Persistence(_) => false,
+        Alter::Detach(_, true) | Alter::AttachIndex(_) | Alter::Persistence(_) | Alter::AccessMethod(_) => false,
         _ => true,
     }
 }

@@ -105,6 +105,7 @@ impl Engine {
         let what = match action {
             Alter::Persistence(false) => "SET LOGGED",
             Alter::Persistence(true) => "SET UNLOGGED",
+            Alter::AccessMethod(_) => "SET ACCESS METHOD",
             Alter::Cluster(Some(_)) => "CLUSTER ON",
             Alter::Cluster(None) => "SET WITHOUT CLUSTER",
             Alter::UsingIndex { .. } => "ADD CONSTRAINT",
@@ -119,7 +120,7 @@ impl Engine {
             None => return Ok(()),
         };
         // A materialized view can be clustered.
-        if kind == "table" || kind == "materialized view" && what.contains("CLUSTER") { return Ok(()); }
+        if kind == "table" || kind == "materialized view" && (what.contains("CLUSTER") || what.contains("METHOD")) { return Ok(()); }
         let plural = if kind == "index" { "indexes".to_string() } else { format!("{}s",kind) };
         Err(SqlError::new("42809",format!("ALTER action {} cannot be performed on relation \"{}\"",what,name.name))
             .with_detail(format!("This operation is not supported for {}.",plural)))
@@ -293,6 +294,7 @@ impl Engine {
             Alter::Constraint(rule,invalid) => self.add_rule(&mut table,rule,*invalid)?,
             Alter::Validate(id) => self.validate_rule(&mut table,&id.name)?,
             Alter::Persistence(unlogged) => self.set_persistence(&mut table,*unlogged)?,
+            Alter::AccessMethod(method) => self.set_access_method(table.oid,method.as_deref())?,
             Alter::Set(_) | Alter::Reset(_) | Alter::Storage(..) | Alter::Compression(..) | Alter::ColumnSet(..) | Alter::ColumnReset(..) |
                 Alter::Replica(_) => self.alter_parameters(&mut table,action)?,
             Alter::Cluster(index) => self.cluster_on(&mut table,index.as_ref().map(|i| i.name.as_str()))?,

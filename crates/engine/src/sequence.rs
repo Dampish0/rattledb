@@ -419,6 +419,7 @@ impl Engine {
             Alter::PrimaryKey { .. } | Alter::Unique { .. } | Alter::Constraint(..) | Alter::UsingIndex { .. } => "ADD CONSTRAINT",
             Alter::DropConstraint(..) => "DROP CONSTRAINT",
             Alter::Cluster(Some(_)) => "CLUSTER ON",
+            Alter::AccessMethod(_) => "SET ACCESS METHOD",
             Alter::Cluster(None) => "SET WITHOUT CLUSTER",
             Alter::Replica(_) => "REPLICA IDENTITY",
             Alter::Attach(..) => "ATTACH PARTITION",

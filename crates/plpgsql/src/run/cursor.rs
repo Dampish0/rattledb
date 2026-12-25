@@ -9,9 +9,7 @@ impl<S: Spi> Frame<'_, S> {
     fn cursor_index(&mut self, name: &str) -> Result<usize> {
         let ty = Self::var(&mut self.vars, name)?.ty;
         if ty != Type::Text { return Err(err("42804", &format!("variable \"{}\" must be of type cursor or refcursor", name))); }
-        let index = name.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1))
-            .or_else(|| self.vars.iter().rposition(|v| v.name == name));
-        index.ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", name)))
+        Self::place_of(&self.vars, name).ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", name)))
     }
 
     pub(super) fn bound_cursor(&self, index: usize) -> Option<Arc<Bound>> {

@@ -22,6 +22,8 @@ pub(super) struct Frame<'a, S: Spi> {
     bound: Vec<(usize, Arc<parser::Bound>)>,
     /// The line of the statement in progress.
     line: usize,
+    /// Whether a variable was given another name.
+    aliased: bool,
 }
 
 pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routine: &Routine,
@@ -29,7 +31,7 @@ pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routi
     vars.push(Var::new("found", Type::Bool, Value::Bool(false)));
     let mut f = Frame { spi, vars, output: &routine.outputs, rows: Vec::new(), count: 0,
         stacked: None, signature, set: routine.set, trigger: routine.trigger, columns: &routine.columns,
-        bound: Vec::new(), line: 0 };
+        bound: Vec::new(), line: 0, aliased: false };
     if !matches!(f.step(&program.0)?, Flow::Return) && !routine.set {
         if routine.trigger || routine.outputs.iter().any(|o| o.0.is_empty()) {
             return Err(err("2F005", "control reached end of function without RETURN"));
@@ -65,10 +67,32 @@ fn writes(text: &str) -> bool {
 
 impl<S: Spi> Frame<'_, S> {
     pub fn expr(&mut self, sql: &str) -> Result<Var> {
+        self.renew();
         let q = self.spi.query(&format!("SELECT {}", sql), &self.vars, false)?;
         let ty = q.columns.first().map_or(Type::Unknown, |c| c.1);
         let value = q.rows.first().and_then(|r| r.first()).cloned().unwrap_or(Value::Null);
         Ok(Var::new("", ty, value))
+    }
+
+    /// Bring the copies that stand for `ALIAS FOR` names up to date.
+    fn renew(&mut self) {
+        if !self.aliased { return; }
+        for i in 0..self.vars.len() {
+            let of = self.vars.get(i).map_or(0, |v| v.alias);
+            let Some(original) = of.checked_sub(1).and_then(|n| self.vars.get(n)) else { continue; };
+            let (value, fields) = (original.value.clone(), original.fields.clone());
+            if let Some(v) = self.vars.get_mut(i) {
+                v.value = value;
+                v.fields = fields;
+            }
+        }
+    }
+
+    /// Where the variable `name`, or the one that it's another name for, is.
+    fn place_of(vars: &[Var], name: &str) -> Option<usize> {
+        let numbered = name.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1));
+        let i = match numbered { Some(i) => i, None => vars.iter().rposition(|v| v.name == name)? };
+        Some(vars.get(i)?.alias.checked_sub(1).unwrap_or(i))
     }
 
     fn test(&mut self, sql: &str) -> Result<bool> {
@@ -143,6 +167,7 @@ impl<S: Spi> Frame<'_, S> {
         for name in rest { full.push_str(&format!(".\"{}\"", name.replace('"', "\"\""))); }
         full.push_str(path);
         Self::var(&mut self.vars, &base)?;
+        self.renew();
         let found = self.spi.place(&base, &full, text, &self.vars)?;
         let ty = found.columns.first().map_or(Type::Unknown, |c| c.1);
         let value = found.rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
@@ -154,10 +179,8 @@ impl<S: Spi> Frame<'_, S> {
     fn var<'b>(vars: &'b mut [Var], name: &str) -> Result<&'b mut Var> {
         let mut path = name.splitn(2, '.');
         let base = path.next().unwrap_or("");
-        let v = if let Some(i) = base.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1)) {
-            vars.get_mut(i)
-        } else { vars.iter_mut().rev().find(|v| v.name == base) };
-        let v = v.ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", base)))?;
+        let place = Self::place_of(vars, base);
+        let v = place.and_then(|i| vars.get_mut(i)).ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", base)))?;
         if let Some(field) = path.next() {
             if v.ty.oid() == 2249 && v.fields.as_ref().map_or(false, Vec::is_empty) {
                 return Err(err("55000", &format!("record \"{}\" is not assigned yet", base)));
@@ -380,6 +403,18 @@ impl<S: Spi> Frame<'_, S> {
 
     fn block(&mut self, decls: &[Decl], body: &Body, handlers: &[(Vec<String>, Body)]) -> Result<Flow> {
         for decl in decls {
+            if !decl.alias.is_empty() {
+                let of = Self::place_of(&self.vars, &decl.alias);
+                let Some((i, original)) = of.and_then(|i| Some((i, self.vars.get(i)?))) else {
+                    return Err(err("42704", &format!("variable \"{}\" does not exist", decl.alias)));
+                };
+                let mut v = original.clone();
+                v.name = decl.name.clone();
+                v.alias = i.saturating_add(1);
+                self.vars.push(v);
+                self.aliased = true;
+                continue;
+            }
             let mut v = self.declare(&decl.name, &decl.spec)?;
             v.required = decl.required;
             if !decl.init.is_empty() {
@@ -417,6 +452,7 @@ impl<S: Spi> Frame<'_, S> {
 
     /// The rows of `q`, and whether it's a command that writes.
     fn query_kind(&mut self, q: &Query) -> Result<(Rows, bool)> {
+        self.renew();
         if !q.dynamic { return Ok((self.spi.query(&q.text, &self.vars, false)?, writes(&q.text))); }
         let text = types::format_text(&self.expr(&q.text)?.value)
             .ok_or_else(|| err("22004", "query string argument of EXECUTE is null"))?;
@@ -603,6 +639,7 @@ impl<S: Spi> Frame<'_, S> {
     }
 
     fn step(&mut self, s: &Stmt) -> Result<Flow> {
+        self.renew();
         let n = self.vars.len();
         self.line = s.0;
         let kept = self.rows.len();

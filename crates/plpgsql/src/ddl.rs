@@ -168,6 +168,9 @@ pub struct Routine {
     /// The bytes of the name, and where the option clauses start.
     pub name_span: (usize, usize),
     pub options_at: usize,
+    /// Where the body starts in the statement that was parsed: its string, or
+    /// its first token without one.
+    pub body_at: usize,
     /// The column definition list of the call that runs, for a function
     /// that returns `record`. It is never stored.
     pub columns: Vec<Expected>,
@@ -381,12 +384,13 @@ impl Cursor<'_> {
         while self.word(0) != "" {
             if self.option(&mut options, false)? { continue; }
             match self.word(0) {
-                "as" => { self.bump(); f.body = self.string()?; }
+                "as" => { self.bump(); f.body_at = self.at(self.i); f.body = self.string()?; }
                 "language" => { self.bump(); f.language = self.name_or_string()?; }
                 "return" => {
                     f.sql_body = true;
                     if f.language.is_empty() { f.language = "sql".to_string(); }
                     self.bump();
+                    f.body_at = self.at(self.i);
                     f.body = format!("SELECT {}", self.expr(&[])?);
                 }
                 "begin" => {
@@ -398,6 +402,7 @@ impl Cursor<'_> {
                     let end = self.i.saturating_sub(1);
                     self.i = end;
                     self.need("end")?;
+                    f.body_at = self.at(start);
                     f.body = self.part(start, end);
                 }
                 _ => return Err(self.bad()),

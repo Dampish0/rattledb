@@ -16,12 +16,13 @@ pub use casts::{CastDef, CastMethod};
 mod events;
 pub use events::{EventTriggerChange, EventTriggerDef};
 mod errors;
+mod conditions;
 pub use options::{Options, Config, Setting};
 pub use objects::{LanguageDef, ObjectCommand, Target};
 pub use operators::{OperatorChange, OperatorDef, OperatorRef};
 pub use aggregates::{AggregateDef, AggregateRef, SUPPORT};
 pub use ddl::{Alteration, polymorphic_name, parse_utility, Utility, Routine, Argument, Declared, TypePin, TYPE_PIN, type_end, Trigger, Expected};
-pub use parser::{Cursor, parse, Program};
+pub use parser::{Cursor, parse, parse_checked, Program, Returns, Subject, Typed};
 pub use run::execute;
 
 use types::{SqlError, Type, Value};
@@ -43,11 +44,13 @@ pub struct Var {
     pub fields: Option<Vec<Var>>,
     pub constant: bool,
     pub required: bool,
+    /// The variable that this is another name for, counted from 1, or 0.
+    pub alias: usize,
 }
 
 impl Var {
     pub fn new(name: &str, ty: Type, value: Value) -> Var {
-        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false }
+        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false, alias: 0 }
     }
 
     pub fn modified(mut self, modifier: Option<usize>) -> Self {

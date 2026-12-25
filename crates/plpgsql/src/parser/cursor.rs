@@ -21,27 +21,34 @@ impl Cursor<'_> {
         if self.eat("(") {
             loop {
                 let name = self.id()?;
-                args.push((name, self.expr(&[",", ")"])?));
+                let at = self.i;
+                let spec = self.expr(&[",", ")"])?;
+                self.typed(&spec, at);
+                args.push((name, spec));
                 if !self.eat(",") { break; }
             }
             self.need(")")?;
         }
         if !self.eat("is") { self.need("for")?; }
+        let start = self.i;
         let query = self.expr(&[";"])?;
+        self.check_sql(start, &[";"], false, None)?;
         Ok(Some(Box::new(Bound { args, scroll, query })))
     }
 
     pub(super) fn open_statement(&mut self) -> Result<Op> {
         self.bump();
-        let name = self.qualified()?;
+        let name = self.target()?;
         let scroll = if self.word(0) == "no" {
             self.bump();
             self.need("scroll")?;
             Some(false)
         } else if self.eat("scroll") { Some(true) } else { None };
         if self.eat("for") {
+            let start = self.i;
             let query = if self.word(0) == "execute" { self.dynamic(";")? }
                 else { Query { text: self.expr(&[";"])?, ..Query::default() } };
+            if !query.dynamic { self.check_sql(start, &[";"], false, None)?; }
             return Ok(Op::Open(name, Open::Query(scroll, query)));
         }
         if scroll.is_some() { return Err(self.bad()); }
@@ -68,7 +75,7 @@ impl Cursor<'_> {
                 self.bump();
                 Some(n)
             } else { None };
-            args.push((named, self.expr(&[",", ")"])?));
+            args.push((named, self.sql_expr(&[",", ")"])?));
             if !self.eat(",") { break; }
         }
         self.need(")")?;
@@ -88,15 +95,15 @@ impl Cursor<'_> {
             "prior" => { self.bump(); Backward(one()) }
             "first" => { self.bump(); Absolute("1".to_string()) }
             "last" => { self.bump(); Absolute("-1".to_string()) }
-            "absolute" => { self.bump(); Absolute(self.expr(&["from", "in", ";"])?) }
-            "relative" => { self.bump(); Relative(self.expr(&["from", "in", ";"])?) }
+            "absolute" => { self.bump(); Absolute(self.sql_expr(&["from", "in", ";"])?) }
+            "relative" => { self.bump(); Relative(self.sql_expr(&["from", "in", ";"])?) }
             "all" => { self.bump(); many = true; Forward(None) }
             w @ ("forward" | "backward") => {
                 let forward = w == "forward";
                 self.bump();
                 let count = if matches!(self.word(0), "from" | "in") { one() }
                     else if self.eat("all") { many = true; None }
-                    else { many = true; Some(self.expr(&["from", "in", ";"])?) };
+                    else { many = true; Some(self.sql_expr(&["from", "in", ";"])?) };
                 if forward { Forward(count) } else { Backward(count) }
             }
             _ => {

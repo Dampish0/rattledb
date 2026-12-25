@@ -561,7 +561,7 @@ impl Engine {
         let kind = if materialized { "materialized view" } else { "view" };
         if self.ddl_table(n)?.kind() != kind { return Err(SqlError::new("42809",format!("\"{}\" is not a {}",n.name,kind))); }
         let common = matches!(a,sql::Alter::RenameRelation(_) | sql::Alter::Rename(..) | sql::Alter::SetSchema(_) | sql::Alter::Set(_) | sql::Alter::Reset(_));
-        let own = if materialized { matches!(a,sql::Alter::Cluster(_) | sql::Alter::Storage(..) | sql::Alter::Compression(..) | sql::Alter::Statistics(..) | sql::Alter::ColumnSet(..) | sql::Alter::ColumnReset(..)) }
+        let own = if materialized { matches!(a,sql::Alter::Cluster(_) | sql::Alter::AccessMethod(_) | sql::Alter::Storage(..) | sql::Alter::Compression(..) | sql::Alter::Statistics(..) | sql::Alter::ColumnSet(..) | sql::Alter::ColumnReset(..)) }
             else { matches!(a,sql::Alter::Default(..)) };
         if !common && !own {
             return Err(SqlError::new("42809","operation not supported on views".to_string()));

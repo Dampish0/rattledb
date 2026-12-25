@@ -143,9 +143,6 @@ Known differences, kept out of those files:
 | `regoperator` | reads names too | print only |
 | `regoper` | a type | 42704 |
 | A built-in function over a type with an implicit cast (`abs(money2)`) | takes it | 42883 |
-| Errors in SQL inside a PL/pgSQL body | at CREATE | at the call |
-| Columns and result types of a quoted SQL body | checked at CREATE | at the call |
-| `(SELECT ... FROM (SELECT ... WHERE a = outer.b) s)` | correlates | 42P01 |
 | `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION | temporary object | refused |
 | `pg_get_viewdef` of a view with SQL/JSON aggregates, `row(t.*)`, a SEARCH or CYCLE clause or a VARIADIC argument | prints the parsed query | prints the source text |
 | `AT TIME ZONE`, `TRIM` and `SUBSTRING ... FROM` in a stored CHECK, default or index expression, printed back | SQL syntax | the plain function call |
@@ -194,19 +191,17 @@ Known differences, kept out of those files:
 | `client_encoding` other than UTF8, LATIN1 and SQL_ASCII | converts | 22023 |
 | `CREATE INDEX ... USING` an index access method made with `CREATE ACCESS METHOD` | builds the index | 42704 |
 | `default_table_access_method` naming such a method, as `pg_dump` writes for its tables | accepted | refused; only `heap` |
-| `ALTER TABLE ... SET ACCESS METHOD` | rewrites | not supported |
+| `ALTER TABLE ... SET ACCESS METHOD` | rewrites the table | records the method: every table method stores rows the same way |
 | Column default of an interval type, printed back | `'...'::interval day to second` | the text as written, `::interval` |
 | `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a composite field of these types; a domain over them; `RAISE` of a `reg*` variable | `42883`; own type; own type and input rules; prints the name | accepted; `bigint` or `text`; `bigint` or `text`; prints the number |
 | Row type of a relation as an array column (`orm_mv[]`) | accepted | 42704; the array type is only listed in `pg_type` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |
 | `char(n) ~ 'x$'` | matches against the padded value | strips the padding first (`LIKE` keeps it) |
-| Type of `current_user`, `current_catalog` and the like | `name` | `text`, also from `SELECT * FROM current_user` |
 | The notice of `DROP EXTENSION ... CASCADE` | every object dropped | those that use the extension itself |
 | `TABLESAMPLE` | its own row choice | another; the same seed still repeats |
 | Extended statistics | dependencies and MCV lists, used by the planner | `n_distinct` only, not used by the planner |
 | `pg_depend` for a user operator in a view | the operator | its function |
 | Counters of `pg_stat_io` | counted | 0 where PostgreSQL has a number; `stats_reset` is NULL |
-| Built-in rows of `pg_operator` | 799 | 753: not those of types that rattleDB lacks |
 | Built-in rows of `pg_conversion` | 128 | the two between UTF8 and LATIN1, with `conproc` 0 |
 | Descriptions of built-in operators and casts' functions, as `\do+` shows | present | NULL |
 | A view or `CREATE TABLE AS` column computed in a subquery or CTE and passed through, and the `pg_depend` row of a column collation | the collation of the expression | the default |

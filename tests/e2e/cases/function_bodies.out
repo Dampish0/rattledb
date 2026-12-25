@@ -1,0 +1,1259 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema fc; set search_path = fc;
+--
+tag: CREATE SCHEMA
+tag: SET
+
+=== #2 (line 3)
+create table t1(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+create table s1(a int primary key, b text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+create function b1() returns int language sql as 'select nocol from s1';
+--
+ERROR 42703 column "nocol" does not exist [position 58]
+
+=== #5 (line 7)
+create function b2() returns int language sql as 'select b from s1';
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #6 (line 8)
+create function b3(x int) returns text language sql as 'select x';
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 9)
+create function b4(x int) returns setof int language sql as 'select 1, 2';
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #8 (line 10)
+create function b5() returns int language sql as 'create table zz(a int); select a from zz';
+--
+ERROR 42P01 relation "zz" does not exist [position 89]
+
+=== #9 (line 11)
+create function b6() returns int language sql as 'insert into nota values (1); select 1';
+--
+ERROR 42P01 relation "nota" does not exist [position 63]
+
+=== #10 (line 12)
+create function b7() returns int language sql as 'delete from pg_class';
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #11 (line 13)
+create function b8() returns int language sql as '';
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #12 (line 14)
+create function b9(x int) returns int language sql as 'select $2';
+--
+ERROR 42P02 there is no parameter $2 [position 63]
+
+=== #13 (line 15)
+create function b10(x int) returns int language sql as 'select y';
+--
+ERROR 42703 column "y" does not exist [position 64]
+
+=== #14 (line 16)
+create function b11() returns int language sql as 'select nofunc(1)';
+--
+ERROR 42883 function nofunc(integer) does not exist [position 59]
+
+=== #15 (line 17)
+create function b12() returns table(a int, b text) language sql as 'select 1, 2';
+--
+tag: CREATE FUNCTION
+
+=== #16 (line 18)
+create function b13() returns void language sql as 'update nota set a = 1';
+--
+ERROR 42P01 relation "nota" does not exist [position 60]
+
+=== #17 (line 19)
+create function b14() returns int language sql as 'selec 1';
+--
+ERROR 42601 syntax error at or near "selec" [position 52]
+
+=== #18 (line 20)
+create function b15() returns bigint language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #19 (line 21)
+create function b16() returns int language sql as 'select 1::bigint';
+--
+tag: CREATE FUNCTION
+
+=== #20 (line 22)
+create function n1() returns int language sql as 'select null';
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #21 (line 23)
+create function n2() returns int language sql as $$select '5'$$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #22 (line 24)
+create function n3(out a int, out b text) language sql as 'select 1';
+--
+ERROR 42P13 return type mismatch in function declared to return record
+
+=== #23 (line 25)
+create function n4(out a int, out b text) language sql as 'select 1, 2, 3';
+--
+ERROR 42P13 return type mismatch in function declared to return record
+
+=== #24 (line 26)
+create function n5(out a int, out b date) language sql as 'select 1, 2';
+--
+ERROR 42P13 return type mismatch in function declared to return record
+
+=== #25 (line 27)
+create function n6() returns record language sql as 'select 1, 2';
+--
+tag: CREATE FUNCTION
+
+=== #26 (line 28)
+create function n7() returns pg_class language sql as 'select 1';
+--
+ERROR 42P13 return type mismatch in function declared to return pg_class
+
+=== #27 (line 29)
+create function n8() returns date language sql as $$select current_timestamp$$;
+--
+tag: CREATE FUNCTION
+
+=== #28 (line 30)
+create function n9() returns int[] language sql as $$select array['a']$$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer[]
+
+=== #29 (line 31)
+create function n10() returns varchar language sql as $$select 1$$;
+--
+tag: CREATE FUNCTION
+
+=== #30 (line 32)
+create function n11() returns int language sql as $$select true$$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #31 (line 33)
+create function n12(n int) returns int language sql as $$select case when n < 1 then 1 else n * n12(n - 1) end$$;
+--
+tag: CREATE FUNCTION
+
+=== #32 (line 34)
+create function n13(x anyelement) returns anyelement language sql as $$select nocol from nota$$;
+--
+tag: CREATE FUNCTION
+
+=== #33 (line 35)
+create procedure p1(inout a int) language sql as $$select 'x'::text$$;
+--
+ERROR 42P13 return type mismatch in function declared to return record
+
+=== #34 (line 36)
+create procedure p2() language sql as $$select 1, 2$$;
+--
+tag: CREATE PROCEDURE
+
+=== #35 (line 37)
+create function n14() returns setof pg_class language sql as $$select * from pg_class$$;
+--
+tag: CREATE FUNCTION
+
+=== #36 (line 38)
+create function n15() returns setof pg_class language sql as $$select c from pg_class c$$;
+--
+tag: CREATE FUNCTION
+
+=== #37 (line 39)
+create function n16() returns int language sql as $$select 1; notify x$$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #38 (line 40)
+create function n17() returns int language sql set search_path = nowhere as $$select count(*)::int from pr_t$$;
+--
+ERROR 42P01 relation "pr_t" does not exist [position 105]
+
+=== #39 (line 41)
+create function n18() returns trigger language sql as $$select 1$$;
+--
+ERROR 42P13 SQL functions cannot return type trigger
+
+=== #40 (line 42)
+create function n19(x int) returns void language sql as $$select x + 'a'::date$$;
+--
+ERROR 22007 invalid input syntax for type date: "a" [position 70]
+
+=== #41 (line 43)
+create function n20(x int) returns int language sql as $$select 1.5$$;
+--
+tag: CREATE FUNCTION
+
+=== #42 (line 44)
+create function q1() returns int language plpgsql as 'begin retrun 1; end';
+--
+ERROR 42601 syntax error at or near "retrun" [position 61]
+
+=== #43 (line 45)
+create function q2() returns int language plpgsql as 'begin return 1 +; end';
+--
+ERROR 42601 syntax error at end of input [position 71]
+
+=== #44 (line 46)
+create function q3() returns int language plpgsql as 'begin selec 1; return 1; end';
+--
+ERROR 42601 syntax error at or near "selec" [position 61]
+
+=== #45 (line 47)
+create function q4() returns int language plpgsql as 'begin perform from from; return 1; end';
+--
+ERROR 42601 syntax error at or near "from" [position 74]
+
+=== #46 (line 48)
+create function q5() returns int language plpgsql as 'declare x int; begin x := 1 1; return 1; end';
+--
+ERROR 42601 syntax error at or near "1" [position 83]
+
+=== #47 (line 49)
+create function q6() returns int language plpgsql as 'declare x int; begin if x = = 1 then return 2; end if; return 1; end';
+--
+ERROR 42601 syntax error at or near "=" [position 83]
+
+=== #48 (line 50)
+create function q7() returns int language plpgsql as 'declare x int; begin select 1 into x from from; return 1; end';
+--
+ERROR 42601 syntax error at or near "from" [position 97]
+
+=== #49 (line 51)
+create function q8() returns int language plpgsql as 'declare x int; begin for x in selec 1 loop null; end loop; return 1; end';
+--
+ERROR 42601 syntax error at or near "selec" [position 85]
+
+=== #50 (line 52)
+create function q9() returns int language plpgsql as 'declare x int := 1 +; begin return 1; end';
+--
+ERROR 42601 syntax error at end of input [position 75]
+
+=== #51 (line 53)
+create function q10() returns int language plpgsql as 'begin insert into nota valus (1); return 1; end';
+--
+ERROR 42601 syntax error at or near "valus" [position 79]
+
+=== #52 (line 54)
+create function q11() returns int language plpgsql as 'begin return nocol; end';
+--
+tag: CREATE FUNCTION
+
+=== #53 (line 55)
+create function q12() returns int language plpgsql as 'begin return (select 1; end';
+--
+ERROR 42601 mismatched parentheses at or near ";" [position 78]
+
+=== #54 (line 56)
+do 'begin if false then selec 1; end if; end';
+--
+ERROR 42601 syntax error at or near "selec" [position 25]
+
+=== #55 (line 57)
+do 'begin if false then raise notice ''%'', 1 +; end if; end';
+--
+ERROR 42601 syntax error at end of input [position 48]
+
+=== #56 (line 58)
+create function q13() returns int language plpgsql as 'begin execute ''x'' using 1 +; return 1; end';
+--
+ERROR 42601 syntax error at end of input [position 85]
+
+=== #57 (line 59)
+create function q14() returns int language plpgsql as 'begin return query selec 1; end';
+--
+ERROR 42804 cannot use RETURN QUERY in a non-SETOF function [position 62]
+
+=== #58 (line 60)
+create function q15() returns int language plpgsql as 'declare c cursor for selec 1; begin return 1; end';
+--
+ERROR 42601 syntax error at or near "selec" [position 77]
+
+=== #59 (line 62)
+do $$ begin raise notice 'x %'; end $$;
+--
+ERROR 42601 too few parameters specified for RAISE
+
+=== #60 (line 63)
+do $$ begin raise notice 'x', 1; end $$;
+--
+ERROR 42601 too many parameters specified for RAISE
+
+=== #61 (line 64)
+do $$ begin raise nosuch; end $$;
+--
+ERROR 42704 unrecognized exception condition "nosuch"
+
+=== #62 (line 65)
+do $$ begin raise notice 'x' using nosuch = 1; end $$;
+--
+ERROR 42601 unrecognized RAISE statement option at or near "nosuch" [position 36]
+
+=== #63 (line 66)
+do $$ begin raise notice 'x' using hint = 1 +; end $$;
+--
+ERROR 42601 syntax error at end of input [position 46]
+
+=== #64 (line 67)
+do $$ declare x nosuchtype; begin end $$;
+--
+ERROR 42704 type "nosuchtype" does not exist [position 17]
+
+=== #65 (line 68)
+do $$ declare x t1.zz%type; begin end $$;
+--
+ERROR 42703 column "zz" of relation "t1" does not exist
+
+=== #66 (line 69)
+do $$ declare x nosuch%rowtype; begin end $$;
+--
+ERROR 42P01 relation "nosuch" does not exist
+
+=== #67 (line 70)
+do $$ begin y := 1; end $$;
+--
+ERROR 42601 "y" is not a known variable [position 13]
+
+=== #68 (line 71)
+do $$ begin select 1 into y; end $$;
+--
+ERROR 42601 "y" is not a known variable [position 27]
+
+=== #69 (line 72)
+do $$ begin for y in select 1 loop end loop; end $$;
+--
+ERROR 42601 loop variable of loop over rows must be a record variable or list of scalar variables [position 17]
+
+=== #70 (line 73)
+do $$ begin exit; end $$;
+--
+ERROR 42601 EXIT cannot be used outside a loop, unless it has a label [position 13]
+
+=== #71 (line 74)
+do $$ begin continue lbl; end $$;
+--
+ERROR 42601 there is no label "lbl" attached to any block or loop enclosing this statement [position 22]
+
+=== #72 (line 75)
+do $$ begin return 1; end $$;
+--
+ERROR 42804 RETURN cannot have a parameter in function returning void [position 20]
+
+=== #73 (line 76)
+do $$ begin return next 1; end $$;
+--
+ERROR 42804 cannot use RETURN NEXT in a non-SETOF function [position 13]
+
+=== #74 (line 77)
+do $$ begin return query select 1; end $$;
+--
+ERROR 42804 cannot use RETURN QUERY in a non-SETOF function [position 13]
+
+=== #75 (line 78)
+do $$ declare x int; x int; begin end $$;
+--
+ERROR 42601 duplicate declaration at or near "x" [position 22]
+
+=== #76 (line 79)
+do $$ declare x constant int := 1; begin x := 2; end $$;
+--
+ERROR 22005 variable "x" is declared CONSTANT [position 42]
+
+=== #77 (line 80)
+do $$ begin if 1=1 ; end if; end $$;
+--
+ERROR 42601 missing "THEN" at end of SQL expression [position 20]
+
+=== #78 (line 81)
+do $$ begin perform 1 +; end $$;
+--
+ERROR 42601 syntax error at end of input [position 24]
+
+=== #79 (line 82)
+do $$ begin perform (1; end $$;
+--
+ERROR 42601 mismatched parentheses at or near ";" [position 23]
+
+=== #80 (line 83)
+do $$ begin perform 1); end $$;
+--
+ERROR 42601 mismatched parentheses at or near ")" [position 22]
+
+=== #81 (line 84)
+do $$ begin insert into nosuch valuesx (1); end $$;
+--
+ERROR 42601 syntax error at or near "valuesx" [position 32]
+
+=== #82 (line 85)
+do $$ begin while loop end loop; end $$;
+--
+ERROR 42601 missing expression at or near "loop" [position 19]
+
+=== #83 (line 86)
+do $$ begin if then end if; end $$;
+--
+ERROR 42601 missing expression at or near "then" [position 16]
+
+=== #84 (line 87)
+do $$ declare x int; begin x := ; end $$;
+--
+ERROR 42601 assignment source returned 0 columns
+
+=== #85 (line 88)
+do $$ declare x int; begin select 1 2 into x; end $$;
+--
+ERROR 42601 syntax error at or near "2" [position 37]
+
+=== #86 (line 89)
+do $$ declare x int; begin select 1 into x from from; end $$;
+--
+ERROR 42601 syntax error at or near "from" [position 49]
+
+=== #87 (line 90)
+do $$ begin execute ; end $$;
+--
+ERROR 42601 missing expression at or near ";" [position 21]
+
+=== #88 (line 91)
+do $$ begin assert 1 +; end $$;
+--
+ERROR 42601 syntax error at end of input [position 23]
+
+=== #89 (line 92)
+do $$ begin for i in 1 .. 2 + loop end loop; end $$;
+--
+ERROR 42601 syntax error at end of input [position 30]
+
+=== #90 (line 93)
+do $$ begin begin null; exception when nosuch then null; end; end $$;
+--
+ERROR 42704 unrecognized exception condition "nosuch"
+
+=== #91 (line 94)
+do $$ begin null end $$;
+--
+ERROR 42601 syntax error at or near "end" [position 18]
+
+=== #92 (line 95)
+create function f1() returns int language plpgsql as $$ begin return; end $$;
+--
+ERROR 42601 missing expression at or near ";" [position 69]
+
+=== #93 (line 96)
+create function f2() returns void language plpgsql as $$ begin return 1; end $$;
+--
+ERROR 42804 RETURN cannot have a parameter in function returning void [position 71]
+
+=== #94 (line 97)
+create function f3(out x int) language plpgsql as $$ begin return 1; end $$;
+--
+ERROR 42804 RETURN cannot have a parameter in function with OUT parameters [position 67]
+
+=== #95 (line 98)
+create function f4() returns int language plpgsql as $$ begin return next 1; end $$;
+--
+ERROR 42804 cannot use RETURN NEXT in a non-SETOF function [position 63]
+
+=== #96 (line 99)
+create function f5() returns setof int language plpgsql as $$ begin return 1; end $$;
+--
+ERROR 42804 RETURN cannot have a parameter in function returning set [position 76]
+
+=== #97 (line 100)
+create function f6() returns setof int language plpgsql as $$ begin return next; end $$;
+--
+ERROR 42601 missing expression at or near ";" [position 80]
+
+=== #98 (line 101)
+create function f7(out x int) returns setof int language plpgsql as $$ begin return next 1; end $$;
+--
+ERROR 42804 RETURN NEXT cannot have a parameter in function with OUT parameters [position 90]
+
+=== #99 (line 102)
+create procedure p1() language plpgsql as $$ begin return 1; end $$;
+--
+ERROR 42601 RETURN cannot have a parameter in a procedure [position 59]
+
+=== #100 (line 103)
+create function f8() returns int language plpgsql as $$ begin return query execute 'select 1'; end $$;
+--
+ERROR 42804 cannot use RETURN QUERY in a non-SETOF function [position 63]
+
+=== #101 (line 104)
+create function f9() returns int language plpgsql as $$ declare x nosuch; begin return 1; end $$;
+--
+ERROR 42704 type "nosuch" does not exist [position 67]
+
+=== #102 (line 105)
+create function f10() returns int language plpgsql as $$ begin y := 1; return 1; end $$;
+--
+ERROR 42601 "y" is not a known variable [position 64]
+
+=== #103 (line 106)
+create function f11() returns trigger language plpgsql as $$ begin return 1 +; end $$;
+--
+ERROR 42601 syntax error at end of input [position 78]
+
+=== #104 (line 107)
+create function f12() returns trigger language sql as $$ select 1 $$;
+--
+ERROR 42P13 SQL functions cannot return type trigger
+
+=== #105 (line 108)
+create function f13() returns event_trigger language sql as $$ select 1 $$;
+--
+ERROR 42P13 SQL functions cannot return type event_trigger
+
+=== #106 (line 109)
+create function f1() returns int language sql as $$ selec 1 $$;
+--
+ERROR 42601 syntax error at or near "selec" [position 53]
+
+=== #107 (line 110)
+create function f14() returns int language sql as ' select ''a'' ''b'' + ';
+--
+ERROR 42601 syntax error at or near "'b'" [position 66]
+
+=== #108 (line 111)
+create function f15() returns int language sql as $$ call nosuch() $$;
+--
+ERROR 42883 procedure nosuch() does not exist [position 59]
+
+=== #109 (line 112)
+create function f16() returns int language sql as $$ show nosuch; select 1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #110 (line 113)
+create function f17() returns int language sql as $$ explain select nosuch; select 1 $$;
+--
+ERROR 42703 column "nosuch" does not exist [position 69]
+
+=== #111 (line 114)
+create function f18() returns int language sql as $$ create table q as select nosuch; select 1 $$;
+--
+ERROR 42703 column "nosuch" does not exist [position 79]
+
+=== #112 (line 115)
+create function f19() returns int language sql as $$ explain select 1 $$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #113 (line 116)
+create function f20() returns int language sql as $$ show work_mem $$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #114 (line 117)
+create function f21() returns int language sql as $$ select 1 union select 'a' $$;
+--
+ERROR 22P02 invalid input syntax for type integer: "a" [position 76]
+
+=== #115 (line 118)
+create function f22() returns name language sql as $$ select 'a' $$;
+--
+tag: CREATE FUNCTION
+
+=== #116 (line 119)
+create function f23() returns oid language sql as $$ select 1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #117 (line 120)
+create function f24() returns int language sql as $$ select oid from pg_class $$;
+--
+tag: CREATE FUNCTION
+
+=== #118 (line 121)
+create function f25() returns bigint language sql as $$ select oid from pg_class $$;
+--
+tag: CREATE FUNCTION
+
+=== #119 (line 122)
+create function f26() returns text language sql as $$ select relname from pg_class $$;
+--
+tag: CREATE FUNCTION
+
+=== #120 (line 123)
+create function f27() returns int language sql as $$ select relname from pg_class $$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #121 (line 124)
+create function f28() returns int language sql as $$ values (1),(2) $$;
+--
+tag: CREATE FUNCTION
+
+=== #122 (line 125)
+create function f29() returns int language sql as $$ insert into t1 values (1) $$;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #123 (line 126)
+create function f30() returns int language sql as $$ insert into t1 values (1) returning a $$;
+--
+tag: CREATE FUNCTION
+
+=== #124 (line 127)
+create function f31() returns int language sql as $$ with q as (select 1 as x) select x from q $$;
+--
+tag: CREATE FUNCTION
+
+=== #125 (line 128)
+create function f32() returns int language sql as $$ select 1; -- done
+$$;
+--
+tag: CREATE FUNCTION
+
+=== #126 (line 130)
+create function f33() returns t1 language sql as $$ select 1, 'x' $$;
+--
+tag: CREATE FUNCTION
+
+=== #127 (line 131)
+create function f34() returns t1 language sql as $$ select t1 from t1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #128 (line 132)
+create function f35() returns t1 language sql as $$ select row(1,'x') $$;
+--
+tag: CREATE FUNCTION
+
+=== #129 (line 133)
+create function f36() returns t1 language sql as $$ select row(1,'x')::t1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #130 (line 134)
+create function f37() returns t1 language sql as $$ select 1 $$;
+--
+ERROR 42P13 return type mismatch in function declared to return t1
+
+=== #131 (line 135)
+create function f38() returns setof record language sql as $$ select 1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #132 (line 136)
+create function f39() returns setof record language sql as $$ delete from t1 $$;
+--
+ERROR 42P13 return type mismatch in function declared to return record
+
+=== #133 (line 137)
+create domain d1 as int check (value > 0);
+--
+tag: CREATE DOMAIN
+
+=== #134 (line 138)
+create function f40() returns d1 language sql as $$ select 1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #135 (line 139)
+create function f41() returns d1 language sql as $$ select 'a'::text $$;
+--
+ERROR 42P13 return type mismatch in function declared to return d1
+
+=== #136 (line 140)
+create function f42() returns int language sql as $$ select $1 $$;
+--
+ERROR 42P02 there is no parameter $1 [position 61]
+
+=== #137 (line 141)
+create function f43(int) returns int language sql as $$ select $2 $$;
+--
+ERROR 42P02 there is no parameter $2 [position 64]
+
+=== #138 (line 142)
+create function f44(a int) returns int language sql as $$ select f44.a from t1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #139 (line 143)
+create function f45(a int) returns int language sql as $$ select a from t1 where nosuch = a $$;
+--
+ERROR 42703 column "nosuch" does not exist [position 82]
+
+=== #140 (line 144)
+create function f46(anyelement) returns anyelement language sql as $$ select nosuch $$;
+--
+tag: CREATE FUNCTION
+
+=== #141 (line 145)
+create function f47() returns int language sql set search_path = pg_catalog as $$ select 1 from t1 $$;
+--
+ERROR 42P01 relation "t1" does not exist [position 97]
+
+=== #142 (line 146)
+set check_function_bodies = off;
+--
+tag: SET
+
+=== #143 (line 147)
+create function f49() returns int language sql as $$ selec $$;
+--
+tag: CREATE FUNCTION
+
+=== #144 (line 148)
+create function f50() returns int language plpgsql as $$ begn $$;
+--
+tag: CREATE FUNCTION
+
+=== #145 (line 149)
+reset check_function_bodies;
+--
+tag: RESET
+
+=== #146 (line 150)
+select f49();
+--
+ERROR 42601 syntax error at or near "selec"
+
+=== #147 (line 152)
+create function g1(a int, out b int, inout c int) language plpgsql as $$ begin $1 := 1; b := a + $1; c := b; found := true; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #148 (line 153)
+select * from g1(5, 6);
+--
+columns: b (int4 23) | c (int4 23)
+row: 2 | 2
+tag: SELECT 1
+
+=== #149 (line 154)
+create function g2() returns trigger language plpgsql as $$ begin new.a := 1; tg_op := 'x'; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #150 (line 155)
+create function g3() returns event_trigger language plpgsql as $$ begin raise notice '% %', tg_event, tg_tag; return; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #151 (line 156)
+create function g4() returns event_trigger language plpgsql as $$ begin return null; end $$;
+--
+ERROR 42804 RETURN cannot have a parameter in function returning void [position 80]
+
+=== #152 (line 157)
+create function g5(v int) returns int language plpgsql as $$ declare r record; begin g5.v := 2; for r in select 1 as x loop r.x := 3; v := v + r.x; end loop; return v; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #153 (line 158)
+select g5(1);
+--
+columns: g5 (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #154 (line 159)
+create function g6() returns int language plpgsql as $$ <<o>> declare n int := 0; begin <<l>> for i in 1..5 loop o.n := n + i; i := i; continue l when i < 3; exit o; end loop; return n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #155 (line 160)
+create function g7() returns int language plpgsql as $$ <<o>> declare n int := 0; begin <<l>> for i in 1..5 loop o.n := n + i; continue o when i < 3; end loop; return n; end $$;
+--
+ERROR 42601 block label "o" cannot be used in CONTINUE [position 137]
+
+=== #156 (line 161)
+create function g8() returns int language plpgsql as $$ begin for i in 1..2 loop null; end loop; i := 1; return 1; end $$;
+--
+ERROR 42601 "i" is not a known variable [position 98]
+
+=== #157 (line 162)
+create function g9() returns int language plpgsql as $$ begin begin null; exception when others then raise notice '%', sqlerrm; sqlerrm := 'x'; end; return 1; end $$;
+--
+ERROR 22005 variable "sqlerrm" is declared CONSTANT [position 129]
+
+=== #158 (line 163)
+create function g11() returns int language plpgsql as $$ declare n int; begin get diagnostics nn = row_count; return n; end $$;
+--
+ERROR 42601 "nn" is not a known variable [position 95]
+
+=== #159 (line 164)
+create function g12() returns int language plpgsql as $$ declare c refcursor; begin open d for select 1; return 1; end $$;
+--
+ERROR 42601 "d" is not a known variable [position 90]
+
+=== #160 (line 165)
+create function g13() returns int language plpgsql as $$ declare c cursor for select 1; n int; begin open c; fetch c into m; return 1; end $$;
+--
+ERROR 42601 "m" is not a known variable [position 123]
+
+=== #161 (line 166)
+create function g14() returns int language plpgsql as $$ declare c cursor (k int) for select k; n int := 0; begin for r in c(4) loop n := n + r.k; end loop; return n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #162 (line 167)
+select g14();
+--
+columns: g14 (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #163 (line 168)
+create function g15() returns int language plpgsql as $$ declare "My Var" int := 3; "Other" "My Var"%type; begin "Other" := "My Var" + 1; return "Other"; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #164 (line 169)
+select g15();
+--
+columns: g15 (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #165 (line 170)
+create function g16() returns int language plpgsql as $$ begin foreach x in array array[1] loop null; end loop; return 1; end $$;
+--
+ERROR 42601 loop variable of FOREACH must be a known variable or list of variables [position 72]
+
+=== #166 (line 172)
+do $$ begin raise unique_violation; exception when sqlstate '23505' then raise notice 'caught'; end $$;
+--
+notice: NOTICE 00000 caught
+tag: DO
+
+=== #167 (line 173)
+do $$ begin raise sqlstate '2350'; end $$;
+--
+ERROR 42601 invalid SQLSTATE code at or near "'2350'" [position 28]
+
+=== #168 (line 174)
+do $$ begin begin null; exception when sqlstate 'abc' then null; end; end $$;
+--
+ERROR 42601 invalid SQLSTATE code at or near "'abc'" [position 49]
+
+=== #169 (line 175)
+do $$ begin raise invalid_argument_for_logarithm; exception when invalid_argument_for_logarithm then raise notice '%', sqlstate; end $$;
+--
+notice: NOTICE 00000 2201E
+tag: DO
+
+=== #170 (line 176)
+do $$ begin raise idle_session_timeout; exception when others then raise notice '%', sqlstate; end $$;
+--
+notice: NOTICE 00000 57P05
+tag: DO
+
+=== #171 (line 177)
+do $$ begin raise exception using errcode = '39004'; exception when null_value_not_allowed then raise notice '%', sqlstate; end $$;
+--
+notice: NOTICE 00000 39004
+tag: DO
+
+=== #172 (line 178)
+do $$ begin raise notice 'x' using hint; end $$;
+--
+ERROR 42601 syntax error, expected "=" at or near ";" [position 40]
+
+=== #173 (line 179)
+do $$ begin raise notice '100%% of %', 1, 2; end $$;
+--
+ERROR 42601 too many parameters specified for RAISE
+
+=== #174 (line 180)
+do $$ begin raise notice '100%% of %', 1; end $$;
+--
+notice: NOTICE 00000 100% of 1
+tag: DO
+
+=== #175 (line 182)
+create function h1(int, text) returns text language plpgsql as $$ declare n alias for $1; t alias for $2; begin n := n + 1; return t || n || $1; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #176 (line 183)
+select h1(1, 'a');
+--
+columns: h1 (text 25)
+row: a22
+tag: SELECT 1
+
+=== #177 (line 184)
+create function h2(x int) returns int language plpgsql as $$ declare y alias for x; z alias for y; begin z := z * 2; x := x + 1; return y + z; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #178 (line 185)
+select h2(5);
+--
+columns: h2 (int4 23)
+row: 22
+tag: SELECT 1
+
+=== #179 (line 186)
+create function h3() returns int language plpgsql as $$ declare y alias for nosuch; begin return y; end $$;
+--
+ERROR 42704 variable "nosuch" does not exist [position 77]
+
+=== #180 (line 187)
+create function h4(int) returns int language plpgsql as $$ declare y alias for $2; begin return y; end $$;
+--
+ERROR 42704 variable "$2" does not exist [position 80]
+
+=== #181 (line 188)
+create function h5(t1) returns text language plpgsql as $$ declare r alias for $1; begin r.a := r.a + 1; return r.a || r.b; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #182 (line 189)
+select h5(row(1, 'q'));
+--
+columns: h5 (text 25)
+row: 2q
+tag: SELECT 1
+
+=== #183 (line 190)
+create function h6(int) returns int language plpgsql as $$ declare n alias for $1; begin if n <= 1 then return 1; end if; select n * 2 into n; for i in 1..n loop n := n + i; end loop; return n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #184 (line 191)
+select h6(3);
+--
+columns: h6 (int4 23)
+row: 27
+tag: SELECT 1
+
+=== #185 (line 193)
+create function i1() returns int language plpgsql as $$ begin return nosuch from nota; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #186 (line 194)
+create function i2() returns int language plpgsql as $$ begin create temp table tt(a int); insert into tt values (1); return (select a from tt); end $$;
+--
+tag: CREATE FUNCTION
+
+=== #187 (line 195)
+select i2();
+--
+columns: i2 (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #188 (line 196)
+create function i3() returns int language plpgsql as $$ begin select 1; return 1; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #189 (line 197)
+create function i4() returns int language plpgsql as $$
+declare
+  a int; --
+begin
+  a := 1; --
+  if a = 1 then
+    raise nosuch; --
+  end if; --
+  return 1; --
+end $$;
+--
+ERROR 42704 unrecognized exception condition "nosuch"
+
+=== #190 (line 207)
+create function i5() returns int language plpgsql as $$
+declare
+  a int; --
+  b t1.nosuch%type; --
+begin
+  return 1; --
+end $$;
+--
+ERROR 42703 column "nosuch" of relation "t1" does not exist
+
+=== #191 (line 214)
+create function i6() returns int language plpgsql as $$ begin case when 1 = 1 then return 1; else return 2; end case; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #192 (line 215)
+create function i7() returns int language plpgsql as $$ begin case 1 when 1, 2 then return 1 end case; end $$;
+--
+ERROR 42601 syntax error at or near "case" [position 98]
+
+=== #193 (line 216)
+create function i8() returns int language plpgsql as $$ begin case 1 + when 1 then return 1; end case; end $$;
+--
+ERROR 42601 syntax error at end of input [position 71]
+
+=== #194 (line 217)
+create function i9(n int) returns int language plpgsql as $$ declare a int[]; begin a[1] := n; a[n + 1] := 2 +; return 1; end $$;
+--
+ERROR 42601 syntax error at end of input [position 111]
+
+=== #195 (line 218)
+create function i10() returns int language plpgsql as $$ declare a int; begin a = 1; return a; end; $$;
+--
+tag: CREATE FUNCTION
+
+=== #196 (line 219)
+select i10();
+--
+columns: i10 (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #197 (line 220)
+create function i11() returns table(x int, y text) language plpgsql as $$ begin x := 1; y := 'a'; return next; return query select 2, 'b'::text; return; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #198 (line 221)
+select * from i11();
+--
+columns: x (int4 23) | y (text 25)
+row: 1 | a
+row: 2 | b
+tag: SELECT 2
+
+=== #199 (line 222)
+create function i12() returns table(x int, y text) language plpgsql as $$ begin return query select 2, 'b' 'c' from from; end $$;
+--
+ERROR 42601 syntax error at or near "'c'" [position 108]
+
+=== #200 (line 224)
+create function j1(n int) returns int language sql as $$ select case when n < 1 then 0 else 1 + j1(n - 1) end $$;
+--
+tag: CREATE FUNCTION
+
+=== #201 (line 225)
+select j1(3);
+--
+columns: j1 (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #202 (line 226)
+create function j2() returns int language sql return 'a'::text;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #203 (line 227)
+create function j3() returns int language sql begin atomic select 1, 2; end;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #204 (line 228)
+create function j4() returns int language sql begin atomic select 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #205 (line 229)
+create function j5() returns int language sql begin atomic delete from t1; end;
+--
+ERROR 42P13 return type mismatch in function declared to return integer
+
+=== #206 (line 230)
+create function j6() returns bigint language sql return 1;
+--
+tag: CREATE FUNCTION
+
+=== #207 (line 231)
+create table j7(a int); alter table j7 set access method heap;
+--
+tag: CREATE TABLE
+tag: ALTER TABLE
+
+=== #208 (line 232)
+alter table j7 set access method nosuch;
+--
+ERROR 42704 access method "nosuch" does not exist
+
+=== #209 (line 233)
+alter table j7 set access method btree;
+--
+ERROR 55000 access method "btree" is not of type TABLE
+
+=== #210 (line 234)
+create access method heap2 type table handler heap_tableam_handler;
+--
+tag: CREATE ACCESS METHOD
+
+=== #211 (line 235)
+alter table j7 set access method heap2, add column b int;
+--
+tag: ALTER TABLE
+
+=== #212 (line 236)
+select amname from pg_class c join pg_am a on a.oid = relam where relname = 'j7';
+--
+columns: amname (name 19)
+row: heap2
+tag: SELECT 1
+
+=== #213 (line 237)
+alter table j7 set access method default;
+--
+tag: ALTER TABLE
+
+=== #214 (line 238)
+select amname from pg_class c join pg_am a on a.oid = relam where relname = 'j7';
+--
+columns: amname (name 19)
+row: heap
+tag: SELECT 1
+
+=== #215 (line 239)
+drop access method heap2;
+--
+tag: DROP ACCESS METHOD
+
+=== #216 (line 240)
+create view j7v as select * from j7; alter table j7v set access method heap;
+--
+tag: CREATE VIEW
+ERROR 42809 ALTER action SET ACCESS METHOD cannot be performed on relation "j7v"
+
+=== #217 (line 241)
+create temp table j8(z int);
+--
+tag: CREATE TABLE
+
+=== #218 (line 242)
+create function j9() returns int language sql as $$ select z from j8 $$;
+--
+tag: CREATE FUNCTION
+
+=== #219 (line 243)
+select (('{"(1,x)","(2,y)"}'::t1[])[2]).b, ('{"(1,x)","(2,y)"}'::fc.t1[])::text;
+--
+columns: b (text 25) | text (text 25)
+row: y | "{\"(1,x)\",\"(2,y)\"}"
+tag: SELECT 1
+
+=== #220 (line 244)
+create function u1() returns int language sql return 1 +;
+--
+ERROR 42601 syntax error at or near ";" [position 57]
+
+=== #221 (line 245)
+create function u2() returns int language sql return nosuch;
+--
+ERROR 42703 column "nosuch" does not exist [position 54]
+
+=== #222 (line 246)
+create function u3() returns int language sql begin atomic select 1; select nosuch; end;
+--
+ERROR 42703 column "nosuch" does not exist [position 77]
+
+=== #223 (line 247)
+create function u4() returns int language sql begin atomic select 1; selec 2; end;
+--
+ERROR 42601 syntax error at or near "selec" [position 70]
+
+=== #224 (line 248)
+create function u5() returns int language sql return 'a'::text || nosuch(1);
+--
+ERROR 42883 function nosuch(integer) does not exist [position 67]
+
+=== #225 (line 249)
+create schema s0; create type s0.t as (a int); create table s0.tab(x int);
+--
+tag: CREATE SCHEMA
+tag: CREATE TYPE
+tag: CREATE TABLE
+
+=== #226 (line 250)
+create function u6() returns int language plpgsql as $$ declare v t; begin return 1; end $$;
+--
+ERROR 42704 type "t" does not exist [position 67]
+
+=== #227 (line 251)
+create function u7() returns int language plpgsql set search_path = s0 as $$ declare v t; w tab.x%type; begin return 1; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #228 (line 252)
+create function u8() returns int language sql set search_path = s0 as $$ select x from tab $$;
+--
+tag: CREATE FUNCTION
+
+=== #229 (line 253)
+create function u9() returns int language sql as $$ select x from tab $$;
+--
+ERROR 42P01 relation "tab" does not exist [position 67]
+
+=== #230 (line 254)
+select u7(), u8();
+--
+columns: u7 (int4 23) | u8 (int4 23)
+row: 1 | NULL
+tag: SELECT 1
+
+=== #231 (line 255)
+drop function u7(), u8(); drop schema s0 cascade;
+--
+tag: DROP FUNCTION
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA
+
+=== #232 (line 256)
+create function u10() returns int language sql as 'select ''a'' || nosuch';
+--
+ERROR 42703 column "nosuch" does not exist [position 68]
+
+=== #233 (line 257)
+create function u11() returns int language sql as e'select \'a\' || nosuch';
+--
+ERROR 42703 column "nosuch" does not exist [position 69]
+
+=== #234 (line 258)
+create function u12() returns int language plpgsql as 'declare a text := ''x''''y''; begin b := 1; return 1; end';
+--
+ERROR 42601 "b" is not a known variable [position 92]
+
+=== #235 (line 259)
+do 'declare a text := ''x''''y''; begin b := 1; end';
+--
+ERROR 42601 "b" is not a known variable [position 41]
+
+=== #236 (line 260)
+create function nosuch2(nosuch2 int) returns int language sql as 'select nosuch3';
+--
+ERROR 42703 column "nosuch3" does not exist [position 74]
+
+=== #237 (line 261)
+create function u13() returns text begin atomic select 1; select 'a' || 'b' || nosuch; end;
+--
+ERROR 42703 column "nosuch" does not exist [position 80]
+
+=== #238 (line 262)
+create function u14() returns int set search_path = nowhere language plpgsql as $$ declare v n1; begin return 1; end $$;
+--
+ERROR 42704 type "n1" does not exist [position 94]
+
+=== #239 (line 263)
+drop schema fc cascade;
+--
+notice: NOTICE 00000 drop cascades to 59 other objects
+tag: DROP SCHEMA

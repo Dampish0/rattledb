@@ -92,14 +92,6 @@ struct Kept {
     plans: Plans,
 }
 
-/// The program of a `DO` in the statement `src`, where an error has its position.
-pub(super) fn program(body: &str, src: &str) -> Result<plpgsql::Program, SqlError> {
-    plpgsql::parse(body).map_err(|mut e| {
-        e.position = e.position.and_then(|p| src.find(body).and_then(|at| at.checked_add(p)));
-        e
-    })
-}
-
 /// Run the body of a `DO`.
 pub(super) fn block(db: &mut Engine, program: &plpgsql::Program, turn: Option<&mut dyn Turn>, guard: Guard) -> Result<(), SqlError> {
     let mut session = Session::new(db, turn, guard);
@@ -149,7 +141,7 @@ impl Engine {
         let Utility::Do(body) = plpgsql::parse_utility(src)? else {
             return Err(SqlError::new("42601", "expected a DO block".to_string()));
         };
-        let program = program(&body, src)?;
+        let program = self.block_program(&body, src)?;
         let marker = 0u8;
         let saved = self.stack;
         self.stack = saved.enter(&marker)?;

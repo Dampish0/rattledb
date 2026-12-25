@@ -150,6 +150,10 @@ impl<'a> Parser<'a> {
             if self.is(&TokenKind::LParen) { Alter::Set(self.parameters()?) }
             else if self.eat_kw("logged") { Alter::Persistence(false) }
             else if self.eat_kw("unlogged") { Alter::Persistence(true) }
+            else if self.eat_kw("access") {
+                self.expect_kw("method")?;
+                Alter::AccessMethod(if self.eat_kw("default") { None } else { Some(self.col_id()?.name) })
+            }
             else if self.eat_kw("without") {
                 if self.eat_kw("oids") { Alter::Set(Vec::new()) } else {
                     self.expect_kw("cluster")?;

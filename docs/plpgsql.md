@@ -53,8 +53,23 @@ CURRENT` are checked at CREATE (22023, 42704) and apply for the length of each
 call. A value set by the clause, by `set_config` or by `SET LOCAL` ends with
 the call. A plain `SET` of the same name inside the body outlives it, as in
 PostgreSQL. `pg_proc.proconfig` and `pg_get_functiondef` show the clauses.
-With `check_function_bodies = off`, CREATE doesn't parse the body and each
-call reports its errors.
+
+### What CREATE checks in a body
+
+`CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` refuse the mistakes that
+PostgreSQL refuses there, with its SQLSTATE, message and position:
+
+* SQL bodies: every statement is planned, so unknown tables, columns and
+  functions are found, and the last one has to give the declared result (42P13).
+  A body with polymorphic arguments is only parsed.
+* PL/pgSQL bodies: the syntax of every statement and expression, unknown
+  variables, labels, conditions and types, assignments to constants, what
+  `RETURN` may give, and the parameters of `RAISE`. As in PostgreSQL, tables,
+  columns and functions inside are looked up when a statement runs.
+
+With `check_function_bodies = off`, CREATE doesn't read the body and each call
+reports its errors. SQL that rattleDB doesn't support (0A000) is reported by
+the call too, unless it's the syntax of an SQL body.
 
 `ALTER FUNCTION | PROCEDURE | ROUTINE` renames, moves to a schema, changes the
 owner, and takes `SET`, `RESET [ALL]`, volatility, strictness, `SECURITY`,
@@ -136,7 +151,7 @@ EXISTS`. None can be dropped. `COMMENT ON LANGUAGE` is kept.
 
 * DECLARE with defaults, CONSTANT, NOT NULL, table.column%TYPE,
   table%ROWTYPE, var%TYPE (also with `[]`), RECORD and every user type.
-  Use := or = for assignment.
+  Use := or = for assignment. `name ALIAS FOR $1` gives a variable another name.
 * A variable of a composite or row type, NEW, OLD and a record work both
   field by field and as a whole value: `to_jsonb(NEW)`, `f(r)`,
   `INSERT INTO log SELECT NEW.*`, `NEW IS DISTINCT FROM OLD`, `SELECT INTO r`,
@@ -172,9 +187,9 @@ transaction ends, and a name not given is `<unnamed portal n>`.
 
 `refcursor` is stored and reported as `text` (OID 25, not 1790), so any text
 variable can name a cursor. A bound cursor's query sees the variables declared
-up to the cursor. Mistakes that PostgreSQL finds when it compiles a body (wrong
-cursor arguments, `FETCH ALL ... INTO`, an unknown cursor variable) are raised
-when the statement runs, without a position.
+up to the cursor. Wrong cursor arguments and `FETCH ALL ... INTO`, which
+PostgreSQL finds at CREATE, are raised when the statement runs, without a
+position.
 
 `UPDATE` and `DELETE ... WHERE CURRENT OF` take a cursor's name or a
 `refcursor` variable; see [queries](query.md#where-current-of). A null
@@ -194,7 +209,7 @@ to typed parameters. Expressions run as SELECTs. Dynamic statements
 receive only USING values. A per-session cache holds up to 512 static
 plans keyed by catalog generation, effective search path, SQL text and variable names and types.
 Record shapes participate in the key. DDL and undo invalidate plans.
-SQL-language bodies and dynamic EXECUTE are planned at invocation.
+SQL-language bodies and dynamic EXECUTE are planned at each invocation.
 
 Declarations use the SQL type grammar. An assignment to a local, a
 column%TYPE variable, a %ROWTYPE field or a trigger's NEW field enforces

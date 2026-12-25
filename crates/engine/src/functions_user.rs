@@ -108,25 +108,11 @@ pub(super) struct Catalog {
 
 pub(super) fn invalid() -> SqlError { SqlError::new("XX001", "invalid routine catalog entry".to_string()) }
 
-/// What `RETURNS event_trigger` asks of a function. `body_at` is where its
-/// body is in the statement, to point at what is wrong.
-fn check_event_function(f: &Routine, body_at: Option<usize>) -> Result<(), SqlError> {
-    use sql::lexer::TokenKind;
+/// What `RETURNS event_trigger` asks of a function.
+fn check_event_function(f: &Routine) -> Result<(), SqlError> {
     let definition = |message: &str| Err(SqlError::new("42P13", message.to_string()));
     if f.language == "sql" { return definition("SQL functions cannot return type event_trigger"); }
     if !inputs(&f.args).is_empty() { return definition("event trigger functions cannot have declared arguments"); }
-    // It returns nothing, so no `RETURN` in it may name a value.
-    let tokens = sql::lexer::tokenize(&f.body).unwrap_or_default();
-    let mut rest = tokens.iter();
-    while let Some(token) = rest.next() {
-        if !matches!(&token.kind, TokenKind::Word { text, quoted: false } if text == "return") { continue; }
-        let Some(value) = rest.clone().next() else { continue; };
-        if matches!(&value.kind, TokenKind::Semicolon | TokenKind::Eof)
-            || matches!(&value.kind, TokenKind::Word { text, .. } if matches!(text.as_str(), "next" | "query")) { continue; }
-        let mut error = SqlError::new("42804", "RETURN cannot have a parameter in function returning void".to_string());
-        error.position = body_at.and_then(|at| at.checked_add(value.start));
-        return Err(error);
-    }
     Ok(())
 }
 
@@ -378,14 +364,6 @@ impl Engine {
         f.schema = self.creation_schema(&n)?;
         if f.schema == temporary::TEMP { return Err(SqlError::new("0A000","temporary routines are not supported".to_string())); }
         self.check_options(&f,&f.options)?;
-        if self.settings.current("check_function_bodies")?.as_deref() != Some("off") {
-            let checked = if f.language == "plpgsql" { plpgsql::parse(&f.body).map(drop) } else { sql::parse_in(&f.body,Some(&self.settings.database)).map(drop) };
-            // The position is in the statement, where the body is written as it is.
-            checked.map_err(|mut e| {
-                e.position = e.position.and_then(|p| src.find(&f.body).and_then(|at| at.checked_add(p)));
-                e
-            })?;
-        }
         let written = f.options.clone();
         self.settle_config(&mut f.options)?;
         // `FROM CURRENT` is stored as the value it stood for.
@@ -397,6 +375,7 @@ impl Engine {
                 }
             }
         }
+        let original = src;
         let src = signature::splice(src,edits)?;
         let Utility::Create(mut spelled) = parse_utility(&src)? else { return Err(invalid()); };
         let stored = self.resolve_routine(&mut spelled,&src)?;
@@ -435,7 +414,9 @@ impl Engine {
             id = Some(oid);
         }
         if f.trigger && !args.is_empty() { return Err(SqlError::new("42P13", "trigger functions cannot have declared arguments".to_string())); }
-        if f.event { check_event_function(&f,src.find(&f.body))?; }
+        if f.event { check_event_function(&f)?; }
+        if f.trigger && f.language == "sql" { return Err(SqlError::new("42P13","SQL functions cannot return type trigger".to_string())); }
+        let mut last = None;
         for arg in &mut f.args {
             if !arg.default.is_empty() { arg.bindings=self.argument_default(&arg.default,None)?.1; }
         }
@@ -448,17 +429,19 @@ impl Engine {
             db.sql_arguments=true;
             let vars=f.args.iter().filter(|a|a.mode!="out").map(|a|self.typed_var(&a.name,a.ty,a.declared.domain,Value::Null)).collect::<Vec<_>>();
             db.parameters(&vars);
-            for mut stmt in sql::parse_stored(&f.body)? {
+            let mut bindings=Vec::new();
+            for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
                 let saved=db.begin_bindings(None,true)?;
-                db.routine_inputs(&mut stmt)?;
-                db.analyze(&stmt)?;
+                db.routine_inputs(&mut stmt).map_err(|e| routine_check::in_body(e,&f,original))?;
+                last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(|e| routine_check::in_body(e,&f,original))?));
                 // modify() binds the joined sources for its physical scan.
                 let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
-                if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None)?; }
-                if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None)?; }
+                if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
+                if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
                 let ids=db.end_bindings(saved,Ok(()))?.1;
-                f.body_bindings.push(ids);
+                bindings.push(ids);
             }
+            f.body_bindings=bindings;
         }
         let tag = if f.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" };
         let schema = f.schema;
@@ -468,8 +451,10 @@ impl Engine {
         f.options_at = kept.options_at;
         f.name_span = kept.name_span;
         f.source = stored;
+        let new = f.clone();
         let oid = self.store_routine(id, f)?;
         if id.is_none() { self.initial_acl(oid,"function",schema,self.uid())?; }
+        self.check_body(&new,original,last)?;
         Ok(QueryResult::command(tag.to_string()))
     }
 
@@ -673,7 +658,7 @@ impl Engine {
             Utility::Create(f) => self.create_routine(f, src),
             Utility::Drop(proc_, missing, targets, cascade) => self.drop_routine(proc_, missing, targets, cascade),
             Utility::Do(body) => {
-                let program = procedures::program(&body, src)?;
+                let program = self.block_program(&body, src)?;
                 let marker = 0u8;
                 let saved = self.stack;
                 self.stack = saved.enter(&marker)?;

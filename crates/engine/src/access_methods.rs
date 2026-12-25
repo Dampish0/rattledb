@@ -133,13 +133,26 @@ impl Engine {
         let result = create(self)?;
         let made = self.tables.values().find(|t| t.name == name.name && !before.contains(&t.oid)).map(|t| t.oid);
         let Some(relation) = made else { return Ok(result); };
+        self.use_method(relation, method)?;
+        Ok(result)
+    }
+
+    fn use_method(&mut self, relation: u32, method: u32) -> Result<(), SqlError> {
         let mut body = vec![TAG, VERSION, USING];
         body.extend_from_slice(&relation.to_le_bytes());
         body.extend_from_slice(&method.to_le_bytes());
         let id = self.put_access_record(body)?;
         self.objects.access_methods.using.insert(relation, (id, method));
         self.invalidate();
-        Ok(result)
+        Ok(())
+    }
+
+    /// `ALTER TABLE .. SET ACCESS METHOD`. Every table method stores rows the
+    /// same way, so only the record of it changes.
+    pub(super) fn set_access_method(&mut self, relation: u32, name: Option<&str>) -> Result<(), SqlError> {
+        let method = match name { Some(name) => self.table_clause(name)?, None => None };
+        self.forget_access_method(relation)?;
+        match method { Some(method) => self.use_method(relation, method), None => { self.invalidate(); Ok(()) } }
     }
 
     pub(super) fn create_access_method(&mut self, name: String, index: bool, handler: &str)

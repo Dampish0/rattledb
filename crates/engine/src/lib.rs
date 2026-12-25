@@ -158,6 +158,7 @@ mod settings;
 mod call_names;
 mod polymorphic;
 mod routine_alter;
+mod routine_check;
 mod routine_options;
 mod signature;
 mod srf;

@@ -202,6 +202,8 @@ pub enum Alter {
     UsingIndex { name: Option<String>, index: Ident, primary: bool, mode: Option<bool>, position: usize },
     /// `SET UNLOGGED` (true) or `SET LOGGED`.
     Persistence(bool),
+    /// `SET ACCESS METHOD m`, or `DEFAULT` as `None`.
+    AccessMethod(Option<String>),
     /// `CLUSTER ON i`, or `SET WITHOUT CLUSTER` as `None`.
     Cluster(Option<Ident>),
     PrimaryKey { name: Option<String>, columns: Vec<Ident>, include: Vec<Ident>, mode: Option<bool>, position: usize },
