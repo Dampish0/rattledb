@@ -252,6 +252,10 @@ def kill_at(root, proc, c, statement, tag):
         return tail(wal, start)[1]
 
 
+# READ COMMITTED builds an index when it commits, REPEATABLE READ at once.
+LEVEL = ["", " isolation level repeatable read"]
+
+
 def crash(root, n):
     # A fresh cluster per kill keeps all WAL within one segment, so the
     # observer can distinguish interrupted splits from already finished ones.
@@ -265,9 +269,12 @@ def crash(root, n):
                 query(c, "create table t(i int primary key, v text); insert into t values " + values)
                 query(c, "create unique index tv on t(v,i)")
                 query(c, "create unique index tv_expr on t(lower(v),i) include(v) where i>0")
-                query(c, "begin; delete from t where i=12; update t set i=-1 where i=8", "T")
+                query(c, "begin" + LEVEL[i % 6 == 3] + "; delete from t where i=12; update t set i=-1 where i=8", "T")
                 if i % 3 == 0:
-                    kill_at(work, proc, c, "create index building on t(v desc,i)", 33)
+                    building = "create index building on t(v desc,i)"
+                    if i % 6 == 0:
+                        query(c, building, "T")
+                    kill_at(work, proc, c, "commit" if i % 6 == 0 else building, 33)
                 else:
                     # Private edits reach the WAL only during installation.
                     query(c, "insert into t values " + more, "T")
@@ -309,9 +316,12 @@ def amcrash(root, n):
                              f"insert into {t} values " + am_rows(0, 400, "x"))
                 query(c, AM_INDEXES)
                 query(c, "alter table t add constraint tx exclude using gist (r with &&) where (i >= 5000)")
-                query(c, "begin; delete from t where i=12; update t set r='[1,2)' where i=8", "T")
+                query(c, "begin" + LEVEL[i % 6 == 3] + "; delete from t where i=12; update t set r='[1,2)' where i=8", "T")
                 if i % 3 == 0:
-                    kill_at(work, proc, c, "create index building on t using gin (j, arr)", 33)
+                    building = "create index building on t using gin (j, arr)"
+                    if i % 6 == 0:
+                        query(c, building, "T")
+                    kill_at(work, proc, c, "commit" if i % 6 == 0 else building, 33)
                 else:
                     query(c, "insert into t values " + am_rows(400, 3000, "y"), "T")
                     splits += kill_at(work, proc, c, "commit", 38 if i % 3 == 1 else 35)

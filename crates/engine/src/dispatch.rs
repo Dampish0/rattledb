@@ -123,7 +123,9 @@ impl Engine {
         self.keep_private(statement)?;
         if matches!(statement, Statement::ViewOwner(..) | Statement::Owner(..) | Statement::TypeDdl(..) | Statement::DropType(..) | Statement::View(_) | Statement::Refresh(..) | Statement::AlterView(..) | Statement::DropView(..) | Statement::Temporary(..) | Statement::TableAs(..) | Statement::CreateSchema(..) | Statement::DropSchema(..) | Statement::RenameSchema(..) | Statement::Comment(..) | Statement::Routine(_) | Statement::CreateTable(_) | Statement::DropTable(_)
             | Statement::Alter(..) | Statement::Sequence { .. } | Statement::AlterSequence(..) | Statement::DropSequence(_) | Statement::CreateIndex(_) | Statement::DropIndex(..)
-            | Statement::Reindex(_) | Statement::Cluster(_) | Statement::Statistics(_)) {
+            | Statement::Reindex(_) | Statement::Cluster(_) | Statement::Statistics(_) | Statement::Extension { .. })
+            // Only what a DO block runs may change definitions.
+            && !Self::turns(statement) {
             self.invalidate();
         }
         let standby = self.replication.as_ref().map_or(false, |node| node.standby());

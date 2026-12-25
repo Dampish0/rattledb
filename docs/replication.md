@@ -169,7 +169,9 @@ History rows expose a filename and bytea text with parent, fork LSN and
 branch ID per line. A prefix request streams continuously through forks.
 There is no cascading replication or PostgreSQL WAL interoperability.
 
-The primary publishes durable ends only between transactions. XLogData
+The primary publishes durable ends only between transactions. A sender
+that has been idle for 250 ms also publishes what no commit followed, such
+as a sequence change. XLogData
 uses CopyBoth and standard big-endian w headers with start, sampled end
 and send time. Each chunk carries up to 64 KiB of [rattleDB WAL](wal.md).
 The sampled end stays fixed for a range. Send an r status per chunk and

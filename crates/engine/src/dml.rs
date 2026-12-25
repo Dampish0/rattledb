@@ -13,7 +13,19 @@ impl Engine {
         self.tables.values().chain(self.virtuals.values()).find(|t|t.oid==id).ok_or_else(no_transaction)
     }
 
+    /// Find a table that the statement reads, writes or refers to. While it
+    /// defines something with it, nobody else changes the table.
     pub(crate) fn lookup(&self, name: &QualifiedName) -> Result<&Table, SqlError> {
+        let t = self.find_table(name)?;
+        if t.oid >= 16384 {
+            if let Ok(tx) = self.tx() { tx.refer(t.oid,&t.name)?; }
+        }
+        Ok(t)
+    }
+
+    /// Find a table that the statement changes. It has yet to lock it: with a
+    /// weaker lock first, two such statements would wait for each other.
+    pub(crate) fn find_table(&self, name: &QualifiedName) -> Result<&Table, SqlError> {
         if let Some(s)=&name.schema {
             // Stored view inputs were resolved to OIDs at definition time.
             if let Some(id)=self.space_id(s).filter(|_|self.view_role.get().is_none()) { self.require(id,"schema",s,"usage").map_err(|e|e.or_at(name.position))?; }

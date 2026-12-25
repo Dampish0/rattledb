@@ -23,6 +23,8 @@ impl Engine {
         if self.batch.borrow().as_ref().map_or(false, |tx| tx.temp.touched()) {
             return Err(refused("operated on temporary objects"));
         }
+        // TRUNCATE locks a table as a change does, but only deletes rows.
+        if self.tx().map_or(false, |tx| tx.defined()) && !self.altered_tables().is_empty() { return Err(refused("changed the definition of a table")); }
         Ok(())
     }
 

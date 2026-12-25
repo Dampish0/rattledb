@@ -178,8 +178,8 @@ def ddl_waits_apart(connect):
     with connect() as a, connect() as b:
         ok(a, "create table apart(i int)")
         for first in ["insert into apart values (1)", "create table apart_new(i int)"]:
-            for alone, tag in [("truncate apart_old", "TRUNCATE TABLE"),
-                               ("drop table apart_old", "DROP TABLE")]:
+            for alone, tag in [("truncate apart_old restart identity", "TRUNCATE TABLE"),
+                               ("alter table apart_old set unlogged", "ALTER TABLE")]:
                 ok(a, "create table if not exists apart_old(i int)")
                 ok(a, "begin; " + first)
                 send(b, alone)
@@ -187,6 +187,22 @@ def ddl_waits_apart(connect):
                 ok(a, "create or replace function apart_g() returns int language sql as 'select 2'; commit")
                 assert drain(b) == [tag]
                 ok(a, "drop table if exists apart_new")
+            # One that a lock on its table is enough for doesn't wait at all.
+            ok(a, "begin; " + first)
+            ok(b, "truncate apart_old; drop table apart_old")
+            ok(a, "commit; drop table if exists apart_new")
+        # Two indexes of one table are made one after the other; PostgreSQL makes them side by side.
+        ok(a, "begin; create index apart_1 on apart(i)")
+        send(b, "create index apart_2 on apart(i)")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["CREATE INDEX"]
+        # A change on a kept snapshot holds up everybody.
+        ok(a, "begin isolation level repeatable read; alter table apart add column j int")
+        send(b, "select 1 from apart_g()")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["SELECT 1"]
         ok(a, "drop table if exists apart, apart_old; drop function apart_g()")
 
 

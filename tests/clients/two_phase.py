@@ -194,7 +194,7 @@ def foreign_keys(s):
 
 
 def serialized(s):
-    """A transaction that ran MERGE wrote physically."""
+    """A transaction that ran DO wrote physically."""
     with s.connect() as c:
         run(c, "create table s (id int primary key, v int); create table audit (n serial, id int)")
         run(c, "create function note() returns trigger language plpgsql as "
@@ -202,9 +202,14 @@ def serialized(s):
         run(c, "create trigger note after insert or update on s for each row execute function note()")
         run(c, "insert into s values (1, 0), (2, 0)")
     with s.connect() as a:
+        # A block that changes definitions still can't be prepared.
+        for text in ("create table made (i int)", "alter table s add column w int", "grant select on s to public"):
+            run(a, "begin")
+            run(a, f"do $$ begin {text}; end $$")
+            fails(a, "prepare transaction 'bad'", "0A000")
+        assert prepared(a) == []
         run(a, "begin")
-        run(a, "merge into s using (values (3, 0)) as w (id, v) on s.id = w.id "
-               "when not matched then insert values (w.id, w.v)")
+        run(a, "do $$ begin insert into s values (3, 0); truncate audit; insert into audit (id) values (1), (2), (3); end $$")
         run(a, "update s set v = 1 where id = 3")
         run(a, "update s set v = 1 where id = 1")
         run(a, "update s set v = 2 where id = 1")
@@ -227,8 +232,19 @@ def serialized(s):
     s.start()
     with s.connect() as c:
         blocked(c, "select v from tr")  # ACCESS EXCLUSIVE, as in PostgreSQL
-        run(c, "commit prepared 'truncate'")
+        with s.connect() as b:
+            # Who waits for the table then sees it truncated.
+            done = []
+            waiter = threading.Thread(target=lambda: done.append(rows(b, "select n, v from tr")))
+            waiter.start()
+            time.sleep(.3)
+            assert not done
+            run(c, "commit prepared 'truncate'")
+            waiter.join(10)
+            assert done == [[["3", "3"]]], done
         assert rows(c, "select n, v from tr") == [["3", "3"]]
+        run(c, "begin; alter table tr add column w int")
+        fails(c, "prepare transaction 'altered'", "0A000")
         run(c, "begin; truncate tr restart identity")
         fails(c, "prepare transaction 'restart'", "0A000")  # the new sequence is a definition
 

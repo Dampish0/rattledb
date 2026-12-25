@@ -38,10 +38,9 @@ changes to indexes and definitions.
   defaults, locking SELECT and LOCK TABLE use private write sets.
   Disjoint writers can execute statements and remain open together.
   So do the triggers and referential actions of those statements.
-  So does DDL that makes [new objects](locks.md#new-objects). COPY, MERGE,
-  effectful routines called by a query and other DDL take the installer
-  for the rest of the transaction.
-  See
+  So does DDL that makes [new objects](locks.md#new-objects) or [changes a
+  table](locks.md#changing-a-table). Effectful routines called by a query
+  and other DDL take the installer for the rest of the transaction. See
   [locking](locks.md#what-runs-privately) for the exact list,
   the write-set allowance, waits and SQL support.
 * The protocol uses SQL lexer tokens for BEGIN and START options because
@@ -125,7 +124,7 @@ holds their row locks. The records are read and their locks taken before
 the server accepts connections, and again when a standby is promoted.
 
 A transaction on the private path keeps its log as it is. One that went
-to the serialized path (`TRUNCATE`, `DO`, a very large write) has its
+to the serialized path (`DO`, a very large write) has its
 physical changes undone at PREPARE and keeps the same logical log, built
 from its command journal. It holds exclusive writer admission until it
 is finished, so every other writer of the database waits. It also gets a

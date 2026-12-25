@@ -30,6 +30,14 @@ pub struct Gate(Mutex<Line>);
 pub struct Lease<'a>(&'a Gate);
 
 impl Gate {
+    /// Enter only if nobody is in or waits.
+    pub fn try_enter(&self) -> Option<Lease<'_>> {
+        let mut line = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if line.busy || !line.queue.is_empty() { return None; }
+        line.busy = true;
+        Some(Lease(self))
+    }
+
     pub fn enter(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> {
         let mut line = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if line.busy || !line.queue.is_empty() {
@@ -70,6 +78,17 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn try_enter_leaves_the_queue_alone() {
+        let gate = Gate::default();
+        let held = gate.try_enter();
+        assert!(held.is_some());
+        assert!(gate.try_enter().is_none());
+        drop(held);
+        assert!(gate.enter(|| Ok(())).is_ok());
+        assert!(gate.try_enter().is_some());
+    }
+
     #[test]
     fn remove_only_our_ticket() {
         let mut line = Line::default();

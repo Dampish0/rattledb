@@ -404,6 +404,14 @@ impl repl::Host for Shared {
         self.node.snapshot(&self.store, pid)
     }
 
+    fn offer(&self) -> Result<(), SqlError> {
+        if self.store.position()? <= self.node.offered()? { return Ok(()); }
+        let Some(_lease) = self.gate.try_enter() else { return Ok(()) };
+        let published = self.node.publish(&self.store);
+        if published.is_err() { for s in self.all() { s.lock().offline = true; } }
+        published.map(|_| ())
+    }
+
     fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError> {
         let _lease = self.gate.enter(|| Ok(()))?;
         let stop = self.node.publish(&self.store)?;

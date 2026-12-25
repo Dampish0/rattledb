@@ -426,9 +426,11 @@ impl<'a> Batch<'a> {
     fn defines(&self, stmt: &Statement, first: bool) -> bool {
         // A serializable transaction's DDL is not tracked for conflicts.
         if self.force || self.lease.is_some() || self.settings.isolation() == "serializable" { return false; }
+        // What another session changes, a kept snapshot can't follow.
+        let older = self.settings.isolation() != "repeatable read";
         let known = match &self.db {
-            Some(db) if !first => db.defines_privately(stmt),
-            _ => engine::may_define(stmt),
+            Some(db) if !first => db.defines_privately(stmt,older),
+            _ => engine::may_define(stmt,older),
         };
         known && self.space.lock().image.is_some()
     }
@@ -542,7 +544,9 @@ impl<'a> Batch<'a> {
             || matches!(stmt, Statement::Maintenance { vacuum: true, spec, .. }
                 if spec.full || spec.options.iter().any(|o| o.name.eq_ignore_ascii_case("full")));
         let define = self.begin(stream,stmt,text,mode,ddl)?;
-        self.ddl |= ddl;
+        // Code that changes definitions says so itself. But a serializable
+        // transaction isn't tracked while it runs code.
+        self.ddl |= ddl && (!Engine::turns(stmt) || self.settings.isolation() == "serializable");
         // COPY needs the only handle of the stream for its transfer, so its
         // lock waits watch a second one.
         let mut client = self.client(stream);
@@ -578,6 +582,9 @@ impl<'a> Batch<'a> {
         let db = self.db.as_mut().ok_or_else(missing)?;
         // Then the definitions that changed are all the transaction's own.
         let own_only = self.lease.is_none() && !db.deferred_events();
+        // The install starts a new writer, which doesn't know the former.
+        let revises = own_only && db.revises_definitions();
+        let altered = db.altered_tables();
         if commit && self.lease.is_none() && db.pending() {
             if self.ssi_poisoned.load(Ordering::Relaxed) {
                 db.end_batch(false)?;
@@ -663,8 +670,6 @@ impl<'a> Batch<'a> {
         let cluster_only = wrote_shared && !db.wrote_local();
         shared.divide(&space);
         let limit = space.budget.limit();
-        // Then what it changed privately is news to a kept snapshot.
-        let revises = own_only && db.revises_definitions();
         let changed = self.ddl || db.catalog_changed();
         let decided = commit && (changed || self.vacuum || self.was_standby || db.wrote());
         let prepared = (|| {
@@ -736,6 +741,7 @@ impl<'a> Batch<'a> {
             if attempt { root.attempted(&image,csn,fresh,limit); }
             root.image = image;
             space.locks.publish(root.image.clone());
+            if !altered.is_empty() { space.locks.alter(&altered,csn); }
             // Under the same lock as the new CSN: a transaction that begins
             // now either sees this commit or finds it still tracked.
             if let Some(id) = staged { space.locks.ssi.finalize_commit(id, csn); }
@@ -745,6 +751,7 @@ impl<'a> Batch<'a> {
                 self.version = version;
                 root.version = version;
                 if !own_only && !self.statistics { root.breaks = version; }
+                // A snapshot that is kept wouldn't notice this.
                 if revises { root.revised = version; }
                 root.schema = schema;
                 root.effects = effects;

@@ -1,56 +1,77 @@
 //! Definition changes that stay private until COMMIT, as rows do. They make
 //! new objects, change ones that the same transaction made, or change what no
 //! running statement has to know of before COMMIT: comments, privileges and
-//! the replacement of functions and views. Other sessions go on reading,
-//! writing and defining meanwhile. Everything else takes the installer lease.
+//! the replacement of functions and views. A READ COMMITTED transaction also
+//! changes a table that others may be using, once it has the table's lock as
+//! PostgreSQL has. Other sessions go on reading, writing and defining
+//! meanwhile. Everything else takes the installer lease.
 use super::*;
 use plpgsql::{Alteration, Cursor, ObjectCommand, Target, Utility, parse_utility};
 use sql::{Alter, ColumnDef, Constraint, CreateTable, RuleCommand, TypeAction};
 
-/// Whether a statement only makes objects, changes what `own` accepts, or
-/// changes what can wait for COMMIT.
-fn makes(statement: &Statement, own: &dyn Fn(&QualifiedName) -> bool, permanent: &dyn Fn(&QualifiedName) -> bool) -> bool {
+type Named<'a> = &'a dyn Fn(&QualifiedName) -> bool;
+
+/// What a name in a statement may stand for.
+struct Names<'a> {
+    /// A table that the same transaction made.
+    own: Named<'a>,
+    /// One of those, or a table that a lock is enough for.
+    table: Named<'a>,
+    /// The same for what is dropped, or nothing.
+    dropped: Named<'a>,
+    /// The same for the table of an index that is dropped.
+    index: Named<'a>,
+    /// A new name that isn't temporary.
+    permanent: Named<'a>,
+}
+
+/// Whether a statement only makes objects, changes tables that `names`
+/// accepts, or changes what can wait for COMMIT.
+fn makes(statement: &Statement, names: &Names<'_>) -> bool {
+    let (own, table, permanent) = (names.own, names.table, names.permanent);
     match statement {
         Statement::Existing(inner) => match &**inner {
-            Statement::Alter(name, action) => own(name) && alters(action, own, 0),
+            Statement::Alter(name, action) => table(name) && alters(action, names, 0),
             _ => false,
         },
-        Statement::CreateTable(s) => permanent(&s.name) && refers(s, own),
+        Statement::CreateTable(s) => permanent(&s.name) && refers(s, names),
         Statement::TableAs(s, None, ..) => permanent(&s.name),
-        Statement::CreateIndex(s) => !s.concurrently && own(&s.table),
+        Statement::CreateIndex(s) => !s.concurrently && table(&s.table),
+        Statement::DropIndex(s, false) => s.names.iter().all(names.index),
         Statement::CreateSchema(..) => true,
         Statement::View(v) => !v.temporary && permanent(&v.name),
-        Statement::Routine(src) | Statement::Comment(src) => kept(src, own, permanent),
+        Statement::Routine(src) | Statement::Comment(src) => kept(src, names),
         Statement::Owner(name, false, _) | Statement::ViewOwner(name, ..) => own(name),
         Statement::Sequence { name, alter: false, options, .. } => !options.temporary && permanent(name)
             && options.owner.iter().flatten().all(|(t, _)| own(t)),
         Statement::TypeDdl(name, action, _) => permanent(name) && matches!(action,
             TypeAction::Enum(_) | TypeAction::Composite(_) | TypeAction::Range(_) | TypeAction::Domain(..)),
-        Statement::Alter(name, action) => own(name) && alters(action, own, 0),
-        Statement::DropTable(s) => s.names.iter().all(own),
-        // What refers to a new table is new too, so CASCADE stays among them.
-        Statement::Truncate(names, ..) => names.iter().all(own),
+        Statement::Alter(name, action) => table(name) && alters(action, names, 0),
+        Statement::DropTable(s) => s.names.iter().all(names.dropped),
+        // RESTART changes sequences, which a lock on the table doesn't cover.
+        Statement::Truncate(all, restart, ..) => all.iter().all(if *restart { own } else { table }),
         _ => false,
     }
 }
 
 /// `makes` for a statement that is kept as its text.
-fn kept(src: &str, own: &dyn Fn(&QualifiedName) -> bool, permanent: &dyn Fn(&QualifiedName) -> bool) -> bool {
+fn kept(src: &str, names: &Names<'_>) -> bool {
+    let (table, permanent) = (names.table, names.permanent);
     match sql::rule_command(src) {
         Ok(Some(rule)) => return match &rule {
-            RuleCommand::Create(d) => own(&d.table),
-            RuleCommand::Drop { table, .. } | RuleCommand::Rename { table, .. } | RuleCommand::Enable { table, .. } => own(table),
+            RuleCommand::Create(d) => table(&d.table),
+            RuleCommand::Drop { table: t, .. } | RuleCommand::Rename { table: t, .. } | RuleCommand::Enable { table: t, .. } => table(t),
             RuleCommand::Comment { .. } => true,
         },
         Ok(None) => {}
         Err(_) => return false,
     }
-    if let Some(known) = security(src, own) { return known; }
+    if let Some(known) = security(src, table) { return known; }
     let named = |name: &str| functions_user::qualified(name);
     match parse_utility(src) {
         Ok(Utility::Create(f)) => permanent(&named(&f.name)),
-        Ok(Utility::Trigger(t)) => own(&named(&t.table)) && (t.from.is_empty() || own(&named(&t.from))),
-        Ok(Utility::DropTrigger(_, _, table) | Utility::Enable(table, ..) | Utility::RenameTrigger(_, table, _)) => own(&named(&table)),
+        Ok(Utility::Trigger(t)) => table(&named(&t.table)) && (t.from.is_empty() || (names.own)(&named(&t.from))),
+        Ok(Utility::DropTrigger(_, _, t) | Utility::Enable(t, ..) | Utility::RenameTrigger(_, t, _)) => table(&named(&t)),
         Ok(Utility::Object(ObjectCommand::CreateAggregate(d))) => permanent(&named(&d.name)),
         // Comments on what the whole cluster shares, and on large objects,
         // are not kept among this database's definitions.
@@ -61,7 +82,7 @@ fn kept(src: &str, own: &dyn Fn(&QualifiedName) -> bool, permanent: &dyn Fn(&Qua
 }
 
 /// The same for GRANT, REVOKE and row level security. `None` for others.
-fn security(src: &str, own: &dyn Fn(&QualifiedName) -> bool) -> Option<bool> {
+fn security(src: &str, table: Named<'_>) -> Option<bool> {
     let mut c = Cursor::new(src).ok()?;
     let verb = c.word(0).to_string();
     if matches!(verb.as_str(), "grant" | "revoke") {
@@ -76,62 +97,75 @@ fn security(src: &str, own: &dyn Fn(&QualifiedName) -> bool) -> Option<bool> {
         c.bump();
         if verb == "drop" && c.eat("if") { c.eat("exists"); }
         let named = c.id().is_ok() && c.eat("on");
-        return Some(named && roles::qualified(&mut c).map_or(false, |t| own(&t)));
+        return Some(named && roles::qualified(&mut c).map_or(false, |t| table(&t)));
     }
     if verb == "alter" && c.word(1) == "table" && (2..9).any(|i| c.word(i) == "row" && c.word(i + 1) == "level") {
         c.bump();
         c.bump();
         if c.eat("if") { c.eat("exists"); }
         c.eat("only");
-        return Some(roles::qualified(&mut c).map_or(false, |t| own(&t)));
+        return Some(roles::qualified(&mut c).map_or(false, |t| table(&t)));
     }
     None
 }
 
-/// A foreign key or a parent also changes what writers of the other table
-/// have to do, so that has to be one that nobody else writes.
-fn refers(s: &CreateTable, own: &dyn Fn(&QualifiedName) -> bool) -> bool {
-    s.parent.iter().all(|p| own(&p.0)) && s.inherits.iter().all(own)
+/// A foreign key also changes what writers of the other table have to do, so
+/// that one is locked. A parent has to be one that nobody else writes.
+fn refers(s: &CreateTable, names: &Names<'_>) -> bool {
+    s.parent.iter().all(|p| (names.own)(&p.0)) && s.inherits.iter().all(names.own)
         && s.constraints.iter().chain(s.columns.iter().flat_map(|c| c.constraints.iter()))
-            .all(|c| references(c, own, Some(&s.name)))
+            .all(|c| references(c, names.table, Some(&s.name)))
 }
 
-fn references(constraint: &Constraint, own: &dyn Fn(&QualifiedName) -> bool, new: Option<&QualifiedName>) -> bool {
+fn references(constraint: &Constraint, table: Named<'_>, new: Option<&QualifiedName>) -> bool {
     match constraint {
         Constraint::Check(..) => true,
-        Constraint::Foreign { parent, .. } => new == Some(parent) || own(parent),
+        Constraint::Foreign { parent, .. } => new == Some(parent) || table(parent),
     }
 }
 
-fn alters(action: &Alter, own: &dyn Fn(&QualifiedName) -> bool, depth: usize) -> bool {
-    let column = |c: &ColumnDef| c.constraints.iter().all(|c| references(c, own, None));
+fn alters(action: &Alter, names: &Names<'_>, depth: usize) -> bool {
+    let column = |c: &ColumnDef| c.constraints.iter().all(|c| references(c, names.table, None));
     let deeper = depth.saturating_add(1);
     match action {
-        Alter::Constraint(c, _) => references(c, own, None),
+        Alter::Constraint(c, _) => references(c, names.table, None),
         Alter::Add(c) | Alter::AddMissing(c) => column(c),
-        Alter::Multiple(all) => depth < 4 && all.iter().all(|a| alters(a, own, deeper)),
-        Alter::Only(a) => depth < 4 && alters(a, own, deeper),
-        Alter::Attach(p, _) | Alter::Detach(p, false) | Alter::Inherit(p) | Alter::NoInherit(p) => own(p),
+        Alter::Multiple(all) => depth < 4 && all.iter().all(|a| alters(a, names, deeper)),
+        Alter::Only(a) => depth < 4 && alters(a, names, deeper),
+        Alter::Attach(p, _) | Alter::Detach(p, false) | Alter::Inherit(p) | Alter::NoInherit(p) => (names.own)(p),
         Alter::Detach(_, true) | Alter::AttachIndex(_) | Alter::Persistence(_) => false,
         _ => true,
     }
 }
 
+/// Whether a lock on the table covers a change of it. Partitions and heirs
+/// are written through other tables too, and views are read through them.
+fn lockable(t: &Table) -> bool {
+    t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.plain()
+}
+
+fn not_private(tx: &Txn) -> SqlError {
+    tx.deny();
+    SqlError::new("25006", "cannot execute the statement on private definitions".to_string())
+}
+
 /// Whether the first statement of a transaction may define privately, as far
-/// as its text tells.
-pub fn may_define(statement: &Statement) -> bool {
-    makes(statement, &|_| false, &|n| n.schema.as_deref().map_or(true, |s| !s.starts_with("pg_temp")))
+/// as its text tells. `older` says whether it may change older tables.
+pub fn may_define(statement: &Statement, older: bool) -> bool {
+    let any = |_: &QualifiedName| older;
+    makes(statement, &Names { own: &|_| false, table: &any, dropped: &any, index: &any,
+        permanent: &|n| n.schema.as_deref().map_or(true, |s| !s.starts_with("pg_temp")) })
 }
 
 impl Engine {
     /// Whether the statement can run on a private transaction. It is asked
     /// before the statement runs. A denial in the middle remains possible,
-    /// and only costs the time until then.
-    pub fn defines_privately(&self, statement: &Statement) -> bool {
+    /// and only costs the time until then. `older` says whether it may
+    /// change tables that others may be using.
+    pub fn defines_privately(&self, statement: &Statement, older: bool) -> bool {
         // What an event trigger would do is unknown.
         if !self.objects.events.is_empty() { return false; }
         match statement {
-            Statement::DropIndex(s, false) => return s.names.iter().all(|n| self.owns_index(n)),
             Statement::Owner(n, true, _) => return self.spaces.iter().any(|(&oid, s)| s.name == n.name && self.made_here(oid)),
             Statement::Owner(n, false, _) => {
                 let key = namespace::key(self.resolve_schema(n), &n.name);
@@ -142,7 +176,40 @@ impl Engine {
             },
             _ => {}
         }
-        makes(statement, &|n| self.owns_table(n), &|n| self.permanent(n))
+        makes(statement, &Names {
+            own: &|n| self.owns_table(n),
+            table: &|n| self.changeable(n, older) == Some(true),
+            dropped: &|n| self.changeable(n, older).unwrap_or(older),
+            index: &|n| self.owns_index(n, older),
+            permanent: &|n| self.permanent(n),
+        })
+    }
+
+    /// Whether a private statement can change the table of this name, if
+    /// there is one.
+    fn changeable(&self, name: &QualifiedName, older: bool) -> Option<bool> {
+        let key = namespace::key(self.resolve_schema(name), &name.name);
+        self.tables.get(&key).map(|t| self.made(t) || older && lockable(t))
+    }
+
+    /// Lock a table that others may be using before changing it. One that a
+    /// lock doesn't cover, or a change of too many rows (`rewrites`), sends
+    /// the statement to the installer lease.
+    pub(super) fn change_table(&self, t: &Table, mode: u8, rewrites: bool) -> Result<(), SqlError> {
+        let tx = self.tx()?;
+        if !tx.defining() || t.schema == temporary::TEMP || tx.owns_definition(t.oid) { return Ok(()); }
+        let mut parts = Vec::new();
+        if mode > locks::MAINTAIN {
+            if !lockable(t) || rewrites && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
+            parts.extend(t.indexes.iter().map(|x| x.oid));
+            for s in self.owned_sequences(&t.key(), None) { parts.extend([s.id, s.heap]); }
+        }
+        tx.alter_lock(t.oid, &parts, mode, &t.name)
+    }
+
+    /// `change_table` for a table by its OID, without a change of its rows.
+    pub(super) fn change_relation(&self, oid: u32, mode: u8) -> Result<(), SqlError> {
+        self.tables.of(oid).map_or(Ok(()), |t| self.change_table(t, mode, false))
     }
 
     /// Deny what a private definition statement may not do, itself or in the
@@ -150,11 +217,10 @@ impl Engine {
     pub(super) fn keep_private(&self, statement: &Statement) -> Result<(), SqlError> {
         if !self.tx()?.defining() || matches!(statement, Statement::Select(_) | Statement::Explain(_) | Statement::Insert(_)
             | Statement::Update(_) | Statement::Delete(_) | Statement::With(..) | Statement::Setting { .. }
-            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) || self.defines_privately(statement) {
+            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) || self.defines_privately(statement, true) {
             return Ok(());
         }
-        self.tx()?.deny();
-        Err(SqlError::new("25006", "cannot execute the statement on private definitions".to_string()))
+        Err(not_private(&self.tx()?))
     }
 
     /// Whether what is created under this name is not temporary.
@@ -167,9 +233,10 @@ impl Engine {
         self.tables.get(&namespace::key(self.resolve_schema(name), &name.name)).map_or(false, |t| self.made(t))
     }
 
-    fn owns_index(&self, name: &QualifiedName) -> bool {
+    fn owns_index(&self, name: &QualifiedName, older: bool) -> bool {
         let schema = self.resolve_schema(name);
-        self.tables.values().any(|t| t.schema == schema && self.made(t) && t.indexes.iter().any(|x| x.spec.name == name.name))
+        self.tables.values().find(|t| t.schema == schema && t.indexes.iter().any(|x| x.spec.name == name.name))
+            .map_or(older, |t| self.made(t) || older && lockable(t))
     }
 
     /// Whether the open transaction itself made this permanent table.
@@ -189,7 +256,9 @@ impl Engine {
         changed: &dyn Fn(u32, &functions_user::Catalog) -> bool) -> Result<(), SqlError> {
         let tx = self.tx()?;
         if tx.owns_definition(oid) { return Ok(()); }
-        tx.revise(oid);
+        if let Some(t) = self.tables.of(oid) { tx.refer(oid, &t.name)?; }
+        // No statement depends on a comment.
+        if !what.starts_with('c') { tx.revise(oid); }
         let takes = |key: u32, bytes: &[u8]| {
             let mut one = functions_user::Catalog::default();
             // One that can't be read might.
@@ -232,6 +301,9 @@ impl Engine {
 
     /// Whether it changed, privately, definitions that other sessions had.
     pub fn revises_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.revises()) }
+
+    /// The tables of others that it changed, with their indexes.
+    pub fn altered_tables(&self) -> BTreeSet<u32> { self.tx().map_or_else(|_| BTreeSet::new(), |tx| tx.altered()) }
 
     /// Whether the statement was denied only because someone else has
     /// committed definitions since it began.

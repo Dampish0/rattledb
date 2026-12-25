@@ -201,6 +201,7 @@ impl Engine {
         let result = QueryResult::command("ALTER TRIGGER".to_string());
         let table = self.ddl_table(&functions_user::qualified(table))?.clone();
         self.require_owner(table.oid, "table", &table.name)?;
+        self.change_table(&table, locks::EXCLUSIVE, false)?;
         if let Some(root) = self.trigger_above(table.oid, name) {
             return Err(SqlError::new("XX000", format!("cannot rename trigger \"{}\" on table \"{}\"", name, table.name))
                 .with_hint(format!("Rename the trigger on the partitioned table \"{}\" instead.", self.trigger_table(root)?.name)));

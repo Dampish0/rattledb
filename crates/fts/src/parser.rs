@@ -97,8 +97,14 @@ impl Text {
         end
     }
 
+    /// The characters from `from` to `to`. A slice, since an iterator that skips
+    /// to `from` would walk the whole document again for each token.
+    fn part(&self, from: usize, to: usize) -> &[char] {
+        self.chars.get(from..to.min(self.chars.len())).unwrap_or(&[])
+    }
+
     fn slice(&self, from: usize, to: usize) -> String {
-        self.chars.iter().take(to).skip(from).collect()
+        self.part(from, to).iter().collect()
     }
 
     fn token(&self, out: &mut Vec<Token>, kind: u8, from: usize, to: usize) -> usize {
@@ -264,7 +270,7 @@ impl Text {
         let mut parts = Vec::new();
         let mut end = self.run(at, word_char);
         parts.push((at, end));
-        let has_letter = |from: usize, to: usize| self.chars.iter().take(to).skip(from).any(|&c| letter(c));
+        let has_letter = |from: usize, to: usize| self.part(from, to).iter().any(|&c| letter(c));
         if has_letter(at, end) {
             while self.has(end, '-') {
                 let start = end.saturating_add(1);
@@ -277,7 +283,7 @@ impl Text {
             }
         }
         let kind = |from: usize, to: usize, kinds: [u8; 3]| {
-            let text = || self.chars.iter().take(to).skip(from);
+            let text = || self.part(from, to).iter();
             if text().any(|c| c.is_ascii_digit()) {
                 kinds[0]
             } else if text().all(|&c| c.is_ascii_alphabetic() || c == '-') {

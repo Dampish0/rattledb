@@ -42,11 +42,11 @@ deletes raise `23503`.
 LOCK TABLE supports PostgreSQL's eight table modes and NOWAIT in
 explicit transactions. The default is ACCESS EXCLUSIVE. Ordinary
 scans request ACCESS SHARE, locking scans ROW SHARE and modifications
-ROW EXCLUSIVE. Making new objects needs no barrier (see
-[below](#new-objects)). Other schema changes take a coarse database-wide
-one: a transaction that altered or dropped something keeps out every other
-session's queries until it ends. One that only created functions or
-extensions, indexed an older table, set comments or used CALL lets
+ROW EXCLUSIVE. Making [new objects](#new-objects) and [changing a
+table](#changing-a-table) keep out only those who need the same name or
+table. Other schema changes take a coarse database-wide lock: a transaction
+that made one keeps out every other session's queries until it ends. One
+that only created functions or extensions, set comments or used CALL lets
 READ COMMITTED and read-only queries go on, on the committed
 definitions, but no writers and no other schema changes, even of
 unrelated objects, where PostgreSQL lets them go on.
@@ -89,19 +89,11 @@ A second change of the same object waits for the first transaction:
 Two transactions that make two views refer to each other this way both commit,
 as in PostgreSQL. Queries of them raise `54001`, not `42P17`.
 
-They need the serialized path after all when they refer to an older table
-with a foreign key, as a partition's parent, by INHERITS or by OWNED BY,
-when the database has event triggers, in SERIALIZABLE, and for temporary or
-replaced objects other than functions and views.
-
-The serialized path is still needed for foreign keys to older tables,
-triggers, policies and rules on older tables, ALTER and DROP of older
-objects, ALTER ... OWNER of older objects, default privileges, grants on
-databases and large objects, grants of roles, comments on roles, databases,
-extensions, large objects and event triggers, and CREATE OPERATOR, CAST and
-COLLATION. Two transactions that have each made objects and then get to such
-a statement cannot both go on, even in different schemas: one gets `40P01`,
-where PostgreSQL runs both. Run it again, or start with that statement.
+They need the serialized path after all when they refer to an older table as
+a partition's parent, by INHERITS or by OWNED BY, when the database has event
+triggers, in SERIALIZABLE, and for temporary or replaced objects other than
+functions and views. In REPEATABLE READ so does a foreign key to an older
+table.
 
 A name that another open transaction is defining makes the second one wait,
 in the usual ways (`lock_timeout`, deadlock detection). A function's name
@@ -111,6 +103,48 @@ the first commits, the statement runs again and reports the name as taken:
 PostgreSQL raises `23505` on a catalog index. REPEATABLE READ raises `40001`.
 Definitions with other names that are committed meanwhile don't matter to
 either.
+
+## Changing a table
+
+A READ COMMITTED transaction also changes a table that others use. It takes
+the lock that PostgreSQL takes, on that table only, and keeps it until it
+ends or rolls back to a savepoint before it:
+
+| Statement | Lock |
+|---|---|
+| ALTER TABLE, DROP TABLE, TRUNCATE, DROP INDEX, policies, rules, DROP and RENAME TRIGGER | ACCESS EXCLUSIVE |
+| CREATE TRIGGER, ENABLE and DISABLE TRIGGER, the table that a new foreign key refers to | SHARE ROW EXCLUSIVE |
+| CREATE INDEX | SHARE |
+
+Everybody else reads, writes and migrates other tables meanwhile. A statement
+that waited for the table runs again on the new definition, a COPY too.
+Differences from PostgreSQL:
+
+- some forms of ALTER TABLE take a weaker lock there (SET STATISTICS,
+  VALIDATE CONSTRAINT, ADD FOREIGN KEY), and there two sessions can create
+  indexes on one table at once, which happens one after the other here;
+- GRANT and COMMENT ON a table wait for an open change of it;
+- a REPEATABLE READ transaction that writes to a table which was changed since
+  its snapshot gets `40001`. It can go on reading the table as it was, and
+  writing others.
+
+These changes still need the serialized path: in REPEATABLE READ and
+SERIALIZABLE; of partitioned tables, partitions, parents and children of
+INHERITS, views and temporary tables; ALTER TABLE ... OWNER, SET LOGGED and
+SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; CREATE INDEX CONCURRENTLY and
+REINDEX; a rewrite or an index of a table too big for the private write set
+(see below); DROP ... CASCADE and other changes that reach further objects;
+and any change in a database with event triggers. Triggers, policies and rules
+on such tables, ALTER and DROP of other objects, ALTER ... OWNER of older
+objects, default privileges, grants on databases and large objects, grants of
+roles, comments on roles, databases, extensions, large objects and event
+triggers, and CREATE OPERATOR, CAST and COLLATION need it too. Two
+transactions that have each made or changed something and then get to such a
+statement cannot both go on, even in different schemas: one gets `40P01`,
+where PostgreSQL runs both. Run it again, or start with that statement.
+
+PREPARE TRANSACTION refuses these changes (`0A000`), as other DDL, but not
+TRUNCATE.
 
 ## What runs privately
 
@@ -125,10 +159,9 @@ the table below, when they fire triggers, and for the referential actions
 serialized path, holding exclusive writer admission through transaction end.
 It also holds the installer, which all databases of the cluster share: a
 serialized statement or a commit in another database waits for that
-transaction. That includes TRUNCATE (except of tables that the transaction
-made), DO, CALL, effectful functions in a statement of their own, row
+transaction. That includes DO, CALL, effectful functions in a statement of their own, row
 security policies that call them and DDL other than what [New
-objects](#new-objects) lists. The classifier errs toward serializing.
+objects](#new-objects) and [Changing a table](#changing-a-table) list. The classifier errs toward serializing.
 
 ### COPY FROM
 
@@ -289,6 +322,8 @@ effectful definitions. The lock table is process-local and unsharded.
 
 Run `tests/isolation/run.py` against a disposable cluster, followed by
 `tests/isolation/admission.py` on rattleDB. The latter also drains 1,000
-jobs with eight clients. `tests/isolation/serializable.py PORT` looks for
-anomalies among random SERIALIZABLE transactions. The crash harness's `writers` mode kills a
+jobs with eight clients. `tests/isolation/alterations.py PORT` migrates
+tables that others write and read, and checks that nothing gets lost.
+`tests/isolation/serializable.py PORT` looks for anomalies among random
+SERIALIZABLE transactions. The crash harness's `writers` mode kills a
 server with queued updates and checks the recovered state twice.

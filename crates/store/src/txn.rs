@@ -61,6 +61,8 @@ pub struct Txn {
     denied: std::cell::Cell<bool>,
     /// Definitions have moved on: the statement runs again on new ones.
     pub(crate) outdated: std::cell::Cell<bool>,
+    /// The commit whose definitions the running statement uses.
+    pub(crate) known: crate::Csn,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -80,15 +82,16 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false) }
+            outdated: std::cell::Cell::new(false), known: 0 }
     }
 
     /// Readers deliberately have no capability to access the live store.
     pub fn reader(root: crate::SnapshotGuard) -> Txn {
+        let known = root.changes().csn;
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false) }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known }
     }
 
     pub fn attach_ssi(&mut self, session: Option<crate::ssi::Session>) {
@@ -146,7 +149,11 @@ impl Txn {
 
     pub fn repin(&mut self, root: crate::SnapshotGuard) -> Result<(),SqlError> {
         if self.snapshot.is_none() { return Err(invalid()); }
-        self.rebase(root)
+        let known = root.changes().csn;
+        self.rebase(root)?;
+        self.known = known;
+        self.refreshed();
+        Ok(())
     }
 
     pub(crate) fn shared(&self) -> Result<Arc<Shared>, SqlError> {
@@ -356,7 +363,7 @@ impl Txn {
     pub fn index_heap<F>(&mut self, heap: u32, spec: btree::Spec, rows: &[(Vec<Value>, Tid)], mut check: F)
         -> Result<u32, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
-        if !self.private.definitions || !self.created(heap) { return self.build_index_checked(spec, rows, check); }
+        if !self.private.definitions || !self.created(heap) && !self.alters(heap) { return self.build_index_checked(spec, rows, check); }
         check()?;
         let rel = self.create_private(Some(spec))?;
         for (key, tid) in rows {
@@ -558,9 +565,10 @@ impl Txn {
     pub fn rollback_to(&mut self, mark: Mark) -> Result<(), SqlError> {
         if self.snapshot.is_some() {
             if let Some(l) = &self.locks {
-                if self.outdated.get() { l.manager.rewind_to_names(l.pid,mark.locks); }
+                if self.outdated.get() && !self.yielded() { l.manager.rewind_to_names(l.pid,mark.locks); }
                 else { l.manager.rewind(l.pid,mark.locks); }
             }
+            self.unlocked();
             self.rewind_private(mark.intents)?;
             return self.temp.rollback(mark.temporary);
         }

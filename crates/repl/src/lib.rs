@@ -30,6 +30,9 @@ use types::Value;
 /// rattled holds its normal reservation only for these operations, never
 /// across a network read or write.
 pub trait Host {
+    /// Offer standbys what was logged since the last commit, such as
+    /// sequence changes, unless a transaction is being installed.
+    fn offer(&self) -> Result<(), SqlError>;
     /// The stop position and the last commit timestamp through it.
     fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError>;
     fn snapshot(&self, pid: u32) -> Result<Snapshot, SqlError>;
@@ -199,6 +202,9 @@ impl Node {
             sent: lsn(p.sent), write: lsn(p.write), flush: lsn(p.flush), apply: lsn(p.apply), reply: p.reply,
         }).collect())
     }
+
+    /// How far standbys may read the log.
+    pub fn offered(&self) -> Result<u64, SqlError> { Ok(self.lock()?.end) }
 
     /// Whether commits wait for synchronous standbys.
     pub fn synchronous(&self) -> bool { self.required > 0 }

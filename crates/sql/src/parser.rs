@@ -609,7 +609,7 @@ impl<'a> Parser<'a> {
     fn names_system_columns(&self) -> u8 {
         let mut found = 0;
         let mut open = 0usize;
-        for token in self.tokens.iter().skip(self.pos) {
+        for token in self.tokens.get(self.pos..).unwrap_or(&[]) {
             match &token.kind {
                 TokenKind::LParen => open = open.saturating_add(1),
                 TokenKind::RParen => open = open.saturating_sub(1),

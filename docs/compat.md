@@ -22,9 +22,9 @@ pg_dump.
 
 ## Rules
 
-[Rules](rules.md) behave as in PostgreSQL, except that rule DDL doesn't stop
-readers, an action's own result set isn't sent, and functions in actions are
-found by name in the creator's `search_path`; the page lists the rest.
+[Rules](rules.md) behave as in PostgreSQL, except that an action's own
+result set isn't sent, and functions in actions are found by name in the
+creator's `search_path`; the page lists the rest.
 `tests/e2e/cases/rules.sql` records it.
 
 ## Index access methods
@@ -228,7 +228,7 @@ operation has no `Subquery Scan` nodes.
 | Case | PostgreSQL 17 | rattleDB |
 |---|---|---|
 | `PREPARE TRANSACTION` after DDL | accepted | 0A000, and rolls back |
-| A prepared transaction that ran `DO`, `CALL`, `TRUNCATE` or a `COPY FROM` or `MERGE` on the serialized path | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
+| A prepared transaction that ran `DO`, `CALL` or a `COPY FROM` or `MERGE` on the serialized path | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
 | A prepared transaction that wrote rows, then DDL, VACUUM FULL or a serialized write of the database | waits only on the tables it uses | waits for any table |
 | SSI conflicts of a prepared serializable transaction after a restart | still checked | forgotten; its row locks remain |
@@ -244,14 +244,15 @@ SKIP LOCKED. Plain INSERT, UPDATE and DELETE, ON CONFLICT upserts,
 sequence calls and serial or identity defaults, locking SELECT and
 LOCK TABLE run privately, with the triggers and referential actions
 they cause, and so does DDL that makes
-[new objects](locks.md#new-objects), comments, grants, revokes and replaces
+[new objects](locks.md#new-objects), [changes a
+table](locks.md#changing-a-table), comments, grants, revokes and replaces
 functions and views, as do MERGE and COPY FROM; effectful routines and other
 DDL serialize writers (the
 [full list](locks.md#what-runs-privately)), also those of other databases,
 until their transaction ends. Two transactions that have both
 written or defined something and then both need that serialized path can't
 both go on: one gets `40P01`, also where PostgreSQL has no conflict, as
-between two migrations that each alter or drop older tables. A REPEATABLE
+between two migrations that each alter partitioned tables or drop functions. A REPEATABLE
 READ transaction that writes after another committed a private GRANT,
 COMMENT or replacement gets `40001`, where PostgreSQL goes on. Two transactions that create the
 same name get `42P07` or `42710` where PostgreSQL raises `23505`. Upserts wait for
@@ -270,8 +271,8 @@ Such a failure inside a savepoint ends the whole transaction: after
 ROLLBACK TO SAVEPOINT every statement gets `40001` again, where PostgreSQL
 sometimes lets the transaction go on.
 
-The [isolation runner](../tests/isolation/run.py) matched all 7,280
-steps in 781 schedules recorded on PostgreSQL 17.11, including
+The [isolation runner](../tests/isolation/run.py) matched all 8,996
+steps in 920 schedules recorded on PostgreSQL 17.11, including
 sequences, MERGE against concurrent writers, upserts in both orders under RC and RR, 13 SERIALIZABLE/SSI
 schedules, transaction IDs and wait events. The admission test also
 drained 1,000 jobs exactly once across eight workers. The

@@ -302,6 +302,7 @@ def schedules():
     yield from notifications()
     yield from definitions()
     yield from open_definitions()
+    yield from open_alterations()
     yield from serializable()
 
 
@@ -457,6 +458,122 @@ def open_definitions():
         ("r", f.format(1)), ("r", "rollback to x"), ("s", f.format(2)), ("r", "select iso_new_f(1)"),
         ("r", "commit"), ("s", "select has_table_privilege('iso_reader','iso_a','select')"),
         ("s", "drop function iso_new_f(int)")]
+
+
+def open_alterations():
+    """Changes of a table that others use too: only those who need that table wait."""
+    row = "select k,v from iso_a order by k"
+    write_b = "update iso_b set v=v+1 where k=1"
+    fix_b = "update iso_b set v=v-1 where k=1"
+    bump = "create trigger iso_new_t before update on iso_a for each row execute function iso_bump()"
+    fresh = "drop table if exists iso_new; create table iso_new(k int primary key, v int); insert into iso_new values(1,10),(2,20)"
+    gone = "drop table if exists iso_new, iso_new2"
+    quiet = "set client_min_messages=error"
+    # What changes, whether readers wait too, and what a reader and a writer then get.
+    changes = {
+        "add": "alter table iso_new add column w int default 7",
+        "add_volatile": "alter table iso_new add column w float default random() * 0 + 7",
+        "drop_column": "alter table iso_new drop column v",
+        "rename_column": "alter table iso_new rename column v to w",
+        "type": "alter table iso_new alter column v type text using v || '!'",
+        "default": "alter table iso_new alter column v set default 5",
+        "not_null": "alter table iso_new alter column v set not null",
+        "check": "alter table iso_new add constraint big check (v > 5)",
+        "unique": "alter table iso_new add constraint one unique (v)",
+        "drop_key": "alter table iso_new drop constraint iso_new_pkey",
+        "rename": "alter table iso_new rename to iso_new2",
+        "drop": "drop table iso_new",
+        "truncate": "truncate iso_new",
+        "index": "create index iso_new_i on iso_new(v)",
+        "unique_index": "create unique index iso_new_i on iso_new(v)",
+        "trigger": "create trigger iso_new_t before update on iso_new for each row execute function iso_bump()",
+        "security": "alter table iso_new enable row level security",
+        "rule": "create rule iso_new_r as on insert to iso_new do instead nothing",
+    }
+    read = "select * from iso_new order by 1"
+    writes = {"insert": "insert into iso_new values(3,30)", "update": "update iso_new set k=k+10 where k=1 returning *"}
+    for name, change in changes.items():
+        for decision in ("commit", "rollback"):
+            weak = name in ("index", "unique_index", "trigger")
+            for kind, write in writes.items():
+                waits = [("s", read if weak else "@wait " + read)]
+                yield f"alter/{name}/{decision}/{kind}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", change),
+                    ("r", write_b), ("r", row)] + waits + [("r", "@wait " + write), ("w", decision)] + (
+                    [] if weak else [("s", "@drain")]) + [("r", "@drain"), ("s", read), ("r", fix_b), ("s", gone)]
+    # The change itself waits for those who use the table.
+    for name in ("add", "drop", "truncate", "index", "trigger"):
+        yield f"alter/after_writer/{name}", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", writes["update"]),
+            ("w", "@wait " + changes[name]), ("s", write_b), ("s", fix_b), ("r", "commit"), ("w", "@drain"), ("s", read), ("s", gone)]
+        yield f"alter/after_reader/{name}", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", read)] + (
+            [("w", changes[name])] if name in ("index", "trigger") else [("w", "@wait " + changes[name]), ("s", write_b), ("s", fix_b)]) + [
+            ("r", "commit")] + ([] if name in ("index", "trigger") else [("w", "@drain")]) + [("s", read), ("s", gone)]
+    # The writer's rows are part of what is rewritten, checked and indexed.
+    yield "alter/new_rows/unique", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", "insert into iso_new values(3,20)"),
+        ("w", "@wait " + changes["unique"]), ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    yield "alter/new_rows/check", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", "insert into iso_new values(3,1)"),
+        ("w", "@wait " + changes["check"]), ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    yield "alter/new_rows/type", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", "insert into iso_new values(3,1)"),
+        ("w", "@wait " + changes["type"]), ("r", "commit"), ("w", "@drain"), ("s", read), ("s", gone)]
+    # Two migrations.
+    for decision in ("commit", "rollback"):
+        yield "alter/other_tables/" + decision, [("s", quiet), ("s", fresh), ("s", "create table iso_new2(k int)"),
+            ("w", "begin"), ("r", "begin"), ("w", changes["add"]), ("r", "alter table iso_new2 add column w int"),
+            ("w", "insert into iso_new values(3,30,300)"), ("r", "insert into iso_new2 values(1,2)"), ("s", write_b), ("s", fix_b),
+            ("r", decision), ("w", decision), ("s", read), ("s", "select * from iso_new2"), ("s", gone)]
+        for first, second in (("add", "add"), ("add", "rename_column"), ("drop", "add"), ("drop", "drop"), ("truncate", "drop"),
+                              ("index", "index"), ("rename", "add"), ("index", "add"), ("trigger", "drop")):
+            yield f"alter/same_table/{first}_{second}/{decision}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", changes[first]),
+                ("r", "@wait " + changes[second]), ("s", write_b), ("s", fix_b), ("w", decision), ("r", "@drain"), ("s", read), ("s", gone)]
+    # What refers to a table keeps it as it is.
+    view = "create view iso_new_v as select k,v from iso_new"
+    for name in ("drop", "drop_column", "rename_column", "rename", "type"):
+        yield f"alter/view_before/{name}", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", view), ("w", "@wait " + changes[name]),
+            ("r", "commit"), ("w", "@drain"), ("s", "drop view iso_new_v"), ("s", gone)]
+        yield f"alter/view_after/{name}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", changes[name]), ("r", "@wait " + view),
+            ("w", "commit"), ("r", "@drain"), ("s", "drop view if exists iso_new_v"), ("s", gone)]
+    child = "create table iso_new2(k int references iso_new)"
+    yield "alter/foreign_key/before_drop", [("s", quiet), ("s", fresh), ("r", "begin"), ("r", child), ("s", read),
+        ("w", "@wait " + changes["drop"]), ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    yield "alter/foreign_key/after_drop", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", changes["drop"]), ("r", "@wait " + child),
+        ("w", "commit"), ("r", "@drain"), ("s", gone)]
+    yield "alter/foreign_key/parent_writer", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", child), ("w", "insert into iso_new2 values(1)"),
+        ("s", read), ("r", "@wait delete from iso_new where k=1"), ("w", "commit"), ("r", "@drain"), ("s", gone)]
+    yield "alter/foreign_key/add", [("s", quiet), ("s", fresh), ("s", "create table iso_new2(k int); insert into iso_new2 values(1)"),
+        ("r", "begin"), ("r", "delete from iso_new where k=1"), ("w", "@wait alter table iso_new2 add foreign key (k) references iso_new"),
+        ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    # A savepoint gives up its lock.
+    for name in ("add", "drop", "truncate", "index"):
+        yield f"alter/savepoint/{name}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", "savepoint x"), ("w", changes[name]),
+            ("w", "rollback to x"), ("s", writes["update"]), ("r", writes["insert"]), ("w", read), ("w", changes[name]),
+            ("w", "commit"), ("s", read), ("s", gone)]
+    # A kept snapshot.
+    for name in ("add", "drop_column", "drop", "truncate", "index", "trigger"):
+        yield f"alter/repeatable/elsewhere/{name}", [("s", quiet), ("s", fresh), ("r", RR), ("r", row), ("w", changes[name]),
+            ("r", write_b), ("r", row), ("r", "commit"), ("r", fix_b), ("s", gone)]
+    # Prepared statements and procedures follow the change.
+    yield "alter/prepared", [("s", quiet), ("s", fresh), ("r", "prepare iso_p as select v from iso_new where k=1"), ("r", "execute iso_p"),
+        ("w", "begin"), ("w", "alter table iso_new drop column k, add column k int default 1"), ("r", "@wait execute iso_p"),
+        ("w", "commit"), ("r", "@drain"), ("r", "deallocate iso_p"), ("s", gone)]
+    yield "alter/procedure", [("s", quiet), ("s", fresh),
+        ("s", "create function iso_new_f() returns int language plpgsql as $$ begin update iso_new set v=v+1; return (select sum(v) from iso_new); end $$"),
+        ("w", "begin"), ("w", "alter table iso_new alter column v type numeric"), ("r", "@wait select iso_new_f()"), ("s", row),
+        ("w", "commit"), ("r", "@drain"), ("s", "drop function iso_new_f()"), ("s", gone)]
+    # COPY starts over on the new definition.
+    for name in ("add", "drop_column", "type", "default", "truncate"):
+        yield f"alter/copy/{name}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", changes[name]),
+            ("r", "@wait @copy copy iso_new(k) from stdin\n7\n8\n"), ("s", write_b), ("s", fix_b), ("w", "commit"),
+            ("r", "@drain"), ("s", read), ("s", gone)]
+    # Who may not change a table doesn't stop others either.
+    yield "alter/not_owner", [("s", quiet), ("s", fresh), ("w", "set role iso_reader"), ("w", "begin"), ("w", changes["drop"]),
+        ("s", writes["update"]), ("w", "rollback"), ("w", "begin"), ("w", changes["add"]), ("s", read), ("w", "rollback"),
+        ("w", "reset role"), ("s", gone)]
+    yield "alter/lock_timeout", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", changes["add"]), ("r", "set lock_timeout='50ms'"),
+        ("r", read), ("r", changes["drop"]), ("r", "begin"), ("r", "lock table iso_new in access share mode nowait"), ("r", "rollback"), ("r", write_b), ("r", fix_b),
+        ("r", "reset lock_timeout"), ("w", "commit"), ("r", read), ("s", gone)]
+    yield "alter/deadlock", [("s", quiet), ("s", fresh), ("s", "create table iso_new2(k int)"), ("r", "set deadlock_timeout='10s'"),
+        ("w", "set deadlock_timeout='100ms'"), ("w", "begin"), ("r", "begin"), ("w", changes["add"]),
+        ("r", "alter table iso_new2 add column w int"), ("r", "@wait select * from iso_new"), ("w", "select * from iso_new2"),
+        ("w", "rollback"), ("r", "@drain"), ("r", "commit"), ("s", gone), ("r", "reset deadlock_timeout"), ("w", "reset deadlock_timeout")]
 
 
 def serializable():
@@ -1017,7 +1134,8 @@ def run(conn, sql):
         elif r.error:
             assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23503", "40P01",
                                     "21000", "55000", "25006", "25P02", "23P01", "57014",
-                                    "42501", "XX000"), (sql, r.error)
+                                    "42501", "XX000", "42601", "42703", "42P01", "42701", "42P07", "23514",
+                                    "2BP01", "0A000"), (sql, r.error)
             rows.append(r.error["C"])
         else:
             rows.append(r.rows if r.columns else r.tag)
@@ -1050,6 +1168,38 @@ def sender(conn, pid):
     return "self" if pid == conn.backend_pid else "another"
 
 
+LEFTOVERS = ("drop view if exists iso_new_v, iso_new", "drop table if exists iso_new, iso_new2 cascade",
+             "drop function if exists iso_new_f() cascade", "drop function if exists iso_new_f(int)")
+
+
+def play(connect, admin, steps, expected):
+    """Run one schedule and return its results, which have to be `expected`."""
+    run(admin, RESET)
+    results = []
+    with ExitStack() as stack:
+        sessions = {n: stack.enter_context(connect()) for n in sorted(set("rsw") | {n for n, _ in steps})}
+        pool = stack.enter_context(ThreadPoolExecutor(3))
+        waits = {}
+        for i, (n, sql) in enumerate(steps):
+            try:
+                if sql.startswith("@wait "):
+                    with connect() as watch:
+                        waits[n] = pool.submit(run, sessions[n], sql[6:])
+                        wait_until_blocked(watch, sessions[n], waits[n])
+                    assert not waits[n].done(), waits[n].result()
+                    result = "blocked"
+                elif sql == "@drain":
+                    result = waits.pop(n).result(timeout=2)
+                else:
+                    result = run(sessions[n], sql)
+                if expected is not None:
+                    assert result == expected[i], (expected[i], result)
+            except Exception as exc:
+                raise AssertionError(i, n, sql, repr(exc)) from exc
+            results.append(result)
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
@@ -1058,7 +1208,7 @@ def main():
     args = parser.parse_args()
     path = HERE / "expected.jsonl"
     expected = {} if args.record and not args.only else dict(json.loads(line) for line in path.read_text().splitlines())
-    actual = {}
+    actual, failed = {}, []
     connect = lambda: pgclient.connect("127.0.0.1", args.port, timeout=3)
     with connect() as admin:
         version = admin.parameters["server_version"]
@@ -1069,33 +1219,20 @@ def main():
             for name, steps in schedules():
                 if not name.startswith(args.only):
                     continue
-                run(admin, RESET)
-                with ExitStack() as stack:
-                    names = sorted(set("rsw") | {n for n, _ in steps})
-                    sessions = {n: stack.enter_context(connect()) for n in names}
-                    pool = stack.enter_context(ThreadPoolExecutor(3))
-                    waits = {}
-                    results = []
-                    for i, (n, sql) in enumerate(steps):
-                        try:
-                            if sql.startswith("@wait "):
-                                with connect() as watch:
-                                    waits[n] = pool.submit(run, sessions[n], sql[6:])
-                                    wait_until_blocked(watch, sessions[n], waits[n])
-                                assert not waits[n].done(), waits[n].result()
-                                result = "blocked"
-                            elif sql == "@drain":
-                                result = waits.pop(n).result(timeout=2)
-                            else:
-                                result = run(sessions[n], sql)
-                            if not args.record:
-                                assert result == expected[name][i], (expected[name][i], result)
-                        except Exception as exc:
-                            raise AssertionError((name, i, n, sql, str(exc))) from exc
-                        results.append(result)
-                    actual[name] = results
+                try:
+                    actual[name] = play(connect, admin, steps, None if args.record else expected.get(name))
+                except AssertionError as exc:
+                    # All of them in one round; what a schedule left behind goes.
+                    failed.append((name, *exc.args))
+                    print("FAIL", *failed[-1], flush=True)
+                    if len(failed) == 40:
+                        break
+                    for left in LEFTOVERS:
+                        admin.query(left)
         finally:
             run(admin, CLEAN)
+    if failed:
+        sys.exit(f"{len(failed)} schedules failed, {len(actual)} passed")
     if args.record:
         if args.only:
             expected.update(actual)

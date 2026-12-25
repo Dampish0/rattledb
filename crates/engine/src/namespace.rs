@@ -170,7 +170,7 @@ impl Engine {
         if n.schema.is_none() && self.transitions.contains(&n.name) {
             return Err(SqlError::new("0A000",format!("relation \"{}\" cannot be the target of a modifying statement",n.name)));
         }
-        let table = self.lookup(n)?;
+        let table = self.find_table(n)?;
         if table.oid < 16384 {
             let kind = if system::layout(table.oid).map(|p| p.0) == Some("v") { "view" } else { "table" };
             return Err(SqlError::new("42501",format!("permission denied for {} {}",kind,table.name)));

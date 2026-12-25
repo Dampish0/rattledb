@@ -362,11 +362,11 @@ def converge():
                 query(p, "create unique index ext_i on ext(i); insert into after_backup values(42)")
                 query(p, "create schema archive; create sequence archive.tickets start 10; "
                          "create table archive.items(i int primary key, n int check(n>0) references fk_parent); "
-                         "select nextval('archive.tickets'); "
                          "create function archive.inc() returns trigger language plpgsql as $$"
                          "begin new.i:=new.i+1; return new; end $$; "
                          "create trigger inc before insert on archive.items for each row execute function archive.inc(); "
                          "insert into archive.items values(86,3); alter schema archive rename to history")
+                query(p, "select nextval('history.tickets')")
                 caught_up(p, r)
                 # A standby sees the row the primary logged ahead (10 + 32),
                 # as PostgreSQL's SEQ_LOG_VALS does.

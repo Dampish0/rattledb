@@ -288,7 +288,7 @@ impl Txn {
     /// Hide the relation now. Unlink only after a durable commit.
     pub fn drop_relation(&mut self, rel: u32) -> Result<(), SqlError> {
         if self.temp.contains(rel) { return self.temp.remove(rel); }
-        if self.private.definitions && self.created(rel) {
+        if self.private.definitions && (self.created(rel) || self.alters(rel)) {
             return self.append_private(Edit::Drop(rel), Change::Drop(rel));
         }
         let db = self.shared()?;
@@ -391,6 +391,11 @@ impl Txn {
         let before = self.view()?.definitions().get(&key).cloned();
         let after = value.map(|v| Arc::new(v.to_vec()));
         if before.is_none() && after.is_none() { return Ok(()); }
+        // The record of a table that others may be using, without its lock.
+        if self.has_relation(key) && !self.created(key) && !self.alters(key) {
+            self.deny();
+            return Err(SqlError::new("25006","cannot change the table without a lock on it".to_string()));
+        }
         self.local_write = true;
         self.append_private(Edit::Define(key, before.clone(), after.clone()), Change::Define(key, before, after))
     }

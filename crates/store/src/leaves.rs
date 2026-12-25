@@ -373,7 +373,8 @@ impl<T: Entry> Pages<T> {
     pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
     where F: FnMut(&T) -> Result<bool,SqlError> {
         let start = from.map_or(0, |k| self.page(k));
-        let mut leaves = self.list.iter().skip(start);
+        // Not `skip`, which walks to `start`.
+        let mut leaves = self.list.get(start..).unwrap_or(&[]).iter();
         while let Some(leaf) = if backward { leaves.next_back() } else { leaves.next() } {
             let items = Leaf::load(leaf,false)?;
             let mut rows = items.iter();

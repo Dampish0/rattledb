@@ -683,11 +683,13 @@ impl<'a> Session<'a> {
     }
 
     /// Read the client's rows, then write them as one statement: on the
-    /// newest snapshot, and again under the installer lease if that is refused.
+    /// newest snapshot, again if it waited for a table that then changed, and
+    /// under the installer lease if a private write is refused.
     fn copy_from(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                  mode: Option<&str>, spec: &sql::CopyStatement, context: &mut Option<String>) -> Result<usize, Failure> {
         let mut rows = copy::receive(socket(stream)?, out, &mut self.batch, spec, context)?;
         let mut retried = false;
+        let mut reruns = 0u32;
         loop {
             if !retried { self.batch.rerun(); }
             self.batch.note_statement(stmt, stream, text, mode)?;
@@ -697,8 +699,13 @@ impl<'a> Session<'a> {
             db.clear_probe();
             if result.is_err() && !retried && db.snapshot_denied() {
                 drop(db.error_notices());
-                retried = true;
-                self.batch.force_lease();
+                if db.outdated() && reruns < 64 {
+                    reruns = reruns.saturating_add(1);
+                    db.again();
+                } else {
+                    retried = true;
+                    self.batch.force_lease();
+                }
                 continue;
             }
             error_notices(out,db,&self.text);
@@ -761,7 +768,7 @@ impl<'a> Session<'a> {
         self.border.seal(out, latin1)?;
         let max = if limit <= 0 { usize::MAX } else { limit as usize };
         let mut count = 0usize;
-        for values in result.rows.iter().skip(*next).take(max) {
+        for values in result.rows.get(*next..).unwrap_or(&[]).iter().take(max) {
             self.batch.check_cancel()?;
             row(out, result, next.saturating_add(count), values, formats, latin1)?;
             self.border.done(out);

@@ -84,7 +84,8 @@ on a cluster with a synchronous standby, until the standby has the WAL
 through the covering record; a standby promoted after acknowledging the
 commit never reissues those values. A standby reads the counter heap
 directly, so it shows the logged-ahead value with log_cnt 0 as
-PostgreSQL does, and refuses nextval and setval with `25006`; read-only
+PostgreSQL does (the exact value until the first nextval after the
+transaction that made the sequence), and refuses nextval and setval with `25006`; read-only
 transactions also raise `25006`. setval logs the requested state with
 log_cnt 0 and drops the session's cached range. Session-local currval
 and lastval are shared with nested routines and survive rollback.

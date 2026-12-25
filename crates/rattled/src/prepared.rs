@@ -212,6 +212,14 @@ impl<'a> Batch<'a> {
         if commit {
             let done = self.commit_record(&claim, stream);
             if std::mem::take(&mut self.two_phase.resolved) {
+                // Who waits for a table that it truncated has to start over.
+                let mut tables = std::collections::BTreeSet::new();
+                for (lock, mode) in &claim.record.locks {
+                    if let (PreparedLock::Table(rel), locks::EXCLUSIVE) = (lock, *mode) { tables.insert(*rel); }
+                }
+                if let (false, Ok(Some(image))) = (tables.is_empty(), self.space.locks.latest()) {
+                    self.space.locks.alter(&tables, image.changes().csn);
+                }
                 self.release_prepared(&mut claim);
             }
             done

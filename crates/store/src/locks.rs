@@ -27,6 +27,8 @@ pub const MAX_ADVISORY: usize = 100_000;
 pub const ACCESS: u8 = 0;
 pub const ROW_SHARE: u8 = 1;
 pub const ROW_EXCLUSIVE: u8 = 2;
+/// Keeps out another change of the table, but no reader or writer.
+pub const MAINTAIN: u8 = 3;
 /// Definition changes that readers can run beside.
 pub const DEFINE: u8 = 5;
 pub const EXCLUSIVE: u8 = 7;
@@ -266,10 +268,23 @@ impl State {
     }
 }
 
+/// How many altered tables are remembered one by one.
+const ALTERED: usize = 10_000;
+
+/// The commits that changed a table others could be using. A statement reads
+/// definitions before it locks its tables, so it has to look here after that.
+#[derive(Default)]
+struct Altered {
+    tables: BTreeMap<u32,Csn>,
+    /// Every table counts as altered at this commit.
+    floor: Csn,
+}
+
 #[derive(Default)]
 pub struct Manager {
     state: Mutex<State>,
     image: Mutex<Option<SnapshotGuard>>,
+    altered: Mutex<Altered>,
     pub ssi: Arc<crate::ssi::Manager>,
 }
 
@@ -285,6 +300,23 @@ impl Manager {
             if !state.pinned.is_empty() { state.repin(image); }
         }
         *self.image.lock().unwrap_or_else(|e|e.into_inner()) = image;
+    }
+
+    /// Commit `csn` changed these tables. Call this before their locks go.
+    pub fn alter(&self,tables:&BTreeSet<u32>,csn:Csn) {
+        let mut all = self.altered.lock().unwrap_or_else(|e|e.into_inner());
+        if all.tables.len().saturating_add(tables.len()) > ALTERED {
+            all.tables.clear();
+            all.floor = csn;
+            return;
+        }
+        for oid in tables { all.tables.insert(*oid,csn); }
+    }
+
+    /// Whether a commit after `csn` changed the table.
+    pub fn altered_since(&self,oid:u32,csn:Csn) -> bool {
+        let all = self.altered.lock().unwrap_or_else(|e|e.into_inner());
+        all.floor > csn || all.tables.get(&oid).map_or(false,|at| *at > csn)
     }
 
     /// The newest published image, or None while images are disabled.
@@ -391,15 +423,15 @@ impl Manager {
         }
     }
 
-    /// Undo the grants after `mark` except those on names. The statement runs
-    /// again, and has waited for its names.
+    /// Undo the grants after `mark` except those on names and on tables that
+    /// the statement changes. It runs again, and has waited for them.
     pub fn rewind_to_names(&self,pid:u32,mark:usize) {
         let mut state = self.lock();
         let Some(mut log) = state.history.remove(&pid) else { return };
         let mut names = Vec::new();
         while log.len() > mark {
             match log.pop() {
-                Some((r,m)) if matches!(r,Resource::Name(..)) => names.push((r,m)),
+                Some((r,m)) if matches!(r,Resource::Name(..)) || m >= MAINTAIN && matches!(r,Resource::Table(1..)) => names.push((r,m)),
                 Some((r,m)) => state.release(&r,pid,m),
                 None => break,
             }

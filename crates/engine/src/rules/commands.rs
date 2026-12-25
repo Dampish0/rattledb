@@ -1,5 +1,6 @@
 //! CREATE, DROP, ALTER and COMMENT ON RULE, and ENABLE and DISABLE RULE.
 
+use store::locks;
 use sql::{Expr, ExprKind, RuleCommand, RuleDef, RuleEvent, SelectItem, Statement};
 use std::sync::Arc;
 use types::SqlError;
@@ -51,7 +52,7 @@ impl Engine {
         match command {
             RuleCommand::Create(def) => self.create_rule(*def, src),
             RuleCommand::Drop { missing, name, table, cascade: _ } => {
-                let t = match self.lookup(&table) {
+                let t = match self.find_table(&table) {
                     Ok(t) => t,
                     Err(e) if missing && e.code == "42P01" =>
                         return Ok(notice(tag, format!("relation \"{}\" does not exist, skipping", table.name))),
@@ -67,13 +68,15 @@ impl Engine {
                     return Err(error("42704", no_rule(&name.name, &relation)));
                 };
                 self.require_owner(rel, "relation", &relation)?;
+                self.change_relation(rel, locks::EXCLUSIVE)?;
                 self.remove_rule(id)?;
                 Ok(QueryResult::command(tag.to_string()))
             }
             RuleCommand::Rename { name, table, new } => {
-                let t = self.lookup(&table)?;
+                let t = self.find_table(&table)?;
                 let (rel, relation, kind, view) = (t.oid, t.name.clone(), t.kind(), t.view.is_some());
                 self.require_owner(rel, kind, &relation)?;
+                self.change_relation(rel, locks::EXCLUSIVE)?;
                 if view && name.name == "_RETURN" { return Err(error("42P17", "renaming an ON SELECT rule is not allowed".to_string())); }
                 let id = self.rule_named(rel, &name.name).ok_or_else(|| error("42704", no_rule(&name.name, &relation)))?;
                 if self.rule_named(rel, &new.name).is_some() || view && new.name == "_RETURN" {
@@ -86,7 +89,7 @@ impl Engine {
                 Ok(QueryResult::command(tag.to_string()))
             }
             RuleCommand::Enable { table, name, mode, missing } => {
-                let t = match self.lookup(&table) {
+                let t = match self.find_table(&table) {
                     Ok(t) => t,
                     Err(e) if missing && e.code == "42P01" =>
                         return Ok(notice(tag, format!("relation \"{}\" does not exist, skipping", table.name))),
@@ -99,6 +102,7 @@ impl Engine {
                         .with_detail("This operation is not supported for views.".to_string()));
                 }
                 self.require_owner(rel, kind, &relation)?;
+                self.change_relation(rel, locks::EXCLUSIVE)?;
                 let id = self.rule_named(rel, &name.name).ok_or_else(|| error("42704", no_rule(&name.name, &relation)))?;
                 let mut rule: Rule = (**self.objects.rules.list.get(&id).ok_or_else(super::invalid)?).clone();
                 rule.enabled = u8::try_from(mode).map_err(|_| super::invalid())?;
@@ -120,12 +124,13 @@ impl Engine {
         if let Some(schema) = &def.table.schema {
             if self.space_id(schema).is_none() { return Err(error("3F000", format!("schema \"{}\" does not exist", schema))); }
         }
-        let t = self.lookup(&def.table)?;
+        let t = self.find_table(&def.table)?;
         let (rel, relation, kind, view) = (t.oid, t.name.clone(), t.kind(), t.view.is_some());
         let columns: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
         if kind == "materialized view" { return Err(error("0A000", "rules on materialized views are not supported".to_string())); }
         if rel < 16384 { return Err(error("42501", format!("permission denied: \"{}\" is a system catalog", relation))); }
         self.require_owner(rel, kind, &relation)?;
+        self.change_relation(rel, locks::EXCLUSIVE)?;
         let name = def.name.name.clone();
         if def.event == RuleEvent::Select {
             if !view {

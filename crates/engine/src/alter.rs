@@ -69,6 +69,7 @@ impl Engine {
             }
             self.guard_events(t,"TRUNCATE")?;
             if !covered.contains(&t.oid) { self.require(t.oid,"table",&t.name,"truncate")?; }
+            self.change_table(t,locks::EXCLUSIVE,true)?;
         }
         // BEFORE triggers can have nontransactional effects (e.g. nextval).
         // Validate the entire cascade before starting any trigger queue.
@@ -142,6 +143,8 @@ impl Engine {
         self.alter_kind(name,action)?;
         let mut table = self.ddl_table(name)?.clone();
         if owner { self.require_owner(table.oid,"table",&table.name)?; }
+        let rewrites = matches!(action,Alter::Add(_) | Alter::Drop(..) | Alter::ColumnType(..) | Alter::PrimaryKey { .. } | Alter::Unique { .. });
+        self.change_table(&table,locks::EXCLUSIVE,rewrites)?;
         self.guard_alter(&table,action)?;
         if let Alter::RenameConstraint(old,new) = action {
             if self.rename_trigger_constraint(&table,&old.name,&new.name)? { return Ok(QueryResult::command("ALTER TABLE".to_string())); }
@@ -165,7 +168,8 @@ impl Engine {
             return self.alter(name,&Alter::Drop(c.clone(),*cascade));
         }
         if let Alter::Rename(old,_) | Alter::Drop(old,_) = action {
-            if let Some(mut a)=self.sec().acls.get(&table.oid).cloned() {
+            // Without a grant on the column there is nothing to tell others.
+            if let Some(mut a)=self.sec().acls.get(&table.oid).filter(|a|a.items.iter().any(|g|g.column==old.name)).cloned() {
                 if let Alter::Rename(_,new)=action {
                     for g in &mut a.items { if g.column==old.name { g.column=new.name.clone(); } }
                 } else { a.items.retain(|g|g.column!=old.name); }

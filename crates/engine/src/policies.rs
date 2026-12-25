@@ -333,6 +333,7 @@ impl Engine {
         if table.view.is_some() || table.schema==temporary::TEMP {
             return Err(SqlError::new("42809","policies require a permanent table".to_string()));
         }
+        self.change_table(table,locks::EXCLUSIVE,false)?;
         if row {
             let mut a=self.acl(table.oid,"table");
             if c.eat("enable") { a.enabled=true; }

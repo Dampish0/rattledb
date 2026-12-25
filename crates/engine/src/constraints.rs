@@ -130,7 +130,10 @@ impl Engine {
                     self.creation_schema(parent)?
                 } else { self.resolve_schema(parent) };
                 let p = if parent.name == t.name && schema == t.schema { &*t } else { self.ddl_table(parent)? };
-                if p.oid != t.oid { persistence::reference_allowed(t,p)?; }
+                if p.oid != t.oid {
+                    persistence::reference_allowed(t,p)?;
+                    self.change_table(p,locks::DEFINE,false)?;
+                }
                 let cols: Vec<_> = columns.iter().map(|c| c.name.clone()).collect();
                 let mut labels: Vec<_> = keys.iter().map(|c| c.name.clone()).collect();
                 if labels.is_empty() {

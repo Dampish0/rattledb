@@ -118,6 +118,7 @@ impl Engine {
 
     /// Store the comment of a table, column or index in the table record.
     fn comment_table(&mut self, mut table: Table, oid: u32, column: usize, value: &str) -> Result<(), SqlError> {
+        self.change_table(&table, locks::MAINTAIN, false)?;
         if value.is_empty() { table.comments.remove(&(oid, column)); }
         else { table.comments.insert((oid, column), value.to_string()); }
         table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;

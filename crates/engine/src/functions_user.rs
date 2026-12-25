@@ -689,6 +689,7 @@ impl Engine {
                         .with_detail("This operation is not supported for materialized views.".to_string()));
                 }
                 self.require(table.oid,"table",&table.name,"trigger")?;
+                self.change_table(table,locks::DEFINE,false)?;
                 if table.schema == temporary::TEMP { return Err(SqlError::new("0A000","temporary triggers are not supported".to_string())); }
                 if t.instead && table.kind() != "view" {
                     return Err(SqlError::new("42809",format!("\"{}\" is a table",table.name))
@@ -740,6 +741,7 @@ impl Engine {
                 let result = QueryResult::command("DROP TRIGGER".to_string());
                 let oid = self.ddl_table(&qualified(&table))?.oid;
                 self.require_owner(oid,"table",&table)?;
+                self.change_relation(oid,locks::EXCLUSIVE)?;
                 if let Some(root) = self.trigger_above(oid,&name) {
                     let label = |oid| self.reg_name(2205,oid);
                     return Err(SqlError::new("2BP01",format!("cannot drop trigger {} on table {} because trigger {} on table {} requires it",
@@ -765,6 +767,7 @@ impl Engine {
                     return Err(SqlError::new("42809",format!("ALTER action {} TRIGGER{} cannot be performed on relation \"{}\"",action,which,qualified(&table).name))
                         .with_detail("This operation is not supported for views.".to_string()));
                 }
+                self.change_relation(relation,locks::DEFINE)?;
                 self.guard_events(self.trigger_table(relation)?,"ALTER TABLE")?;
                 let all = matches!(name.as_str(), "all" | "user");
                 let handed = self.objects.triggers.values().find(|(t,_)| (all || t.name == name) && self.trigger_above(relation,&t.name) == Some(t.table_oid));

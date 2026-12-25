@@ -749,12 +749,17 @@ fn catalog_index_follows_undo() {
 fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     let mut tx = Txn::reader(root.clone());
     tx.attach_sequencer(Some(db.sequencer()));
-    tx.participate(locks::Client { manager: Arc::default(), pid: 1, timeout: 0, deadlock: 0,
+    let manager: Arc<locks::Manager> = Arc::default();
+    manager.publish(Some(root.clone()));
+    tx.participate(locks::Client { manager, pid: 1, timeout: 0, deadlock: 0,
         repeatable: false, check: None }, true);
     tx.statement(1, 1 << 20);
     tx.define_privately(true);
     tx
 }
+
+/// Lock an older table as a statement does before it changes it.
+fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 
 fn image(db: &Store, csn: Csn) -> SnapshotGuard {
     let mut tx = ok(db.begin());
@@ -790,6 +795,7 @@ fn private_definitions() {
     let lost = ok(tx.create_relation());
     ok(tx.catalog_put(lost, b"lost"));
     ok(tx.catalog_put(rel, b"changed"));
+    ok(alter(&tx, old));
     ok(tx.catalog_put(old, b"changed"));
     let second = ok(tx.insert(rel, &row(2)));
     assert!(ok(tx.membership(rel, index, &[Value::Int4(2)], second, true)));
@@ -899,6 +905,60 @@ fn private_names() {
     assert!(!two.outdated() && !two.denied());
 }
 
+/// An older table is changed under its lock. Who comes later waits, and then
+/// starts over; a savepoint that is rolled back gives the lock up.
+#[test]
+fn private_alterations() {
+    let db = open(&scratch("private_alter"));
+    let (rel, tid) = setup(&db);
+    let root = image(&db, 1);
+    let manager: Arc<locks::Manager> = Arc::default();
+    manager.publish(Some(root.clone()));
+    let start = |pid: u32, repeatable: bool| {
+        let mut tx = definer(&db, &root);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None }, true);
+        tx
+    };
+    // Without the lock the change is refused, and goes to the other path.
+    let mut one = start(1, false);
+    assert!(matches!(one.catalog_put(rel, b"one"), Err(e) if e.code == "25006") && one.denied());
+    one.again();
+    let mark = one.mark();
+    ok(alter(&one, rel));
+    assert!(one.alters(rel) && one.altered().contains(&rel));
+    ok(one.rollback_to(mark));
+    assert!(!one.alters(rel) && one.altered().is_empty());
+    ok(start(2, false).relation(rel, locks::ROW_EXCLUSIVE, locks::WAIT, "table"));
+    assert!(matches!(alter(&one, rel), Err(e) if e.code == "55P03"));
+    manager.end(2);
+    one.again();
+    // A comment keeps nobody out and is no news.
+    let quiet = start(3, true);
+    ok(quiet.alter_lock(rel, &[], locks::MAINTAIN, "table"));
+    assert!(quiet.alters(rel) && quiet.altered().is_empty());
+    assert!(matches!(alter(&quiet, rel), Err(e) if e.code == "25006") && quiet.denied());
+    manager.end(3);
+    ok(alter(&one, rel));
+    ok(one.delete(rel, tid));
+    ok(one.drop_relation(rel));
+    ok(one.catalog_delete(rel));
+    let two = start(2, false);
+    assert!(matches!(two.relation(rel, locks::ACCESS, locks::WAIT, "table"), Err(e) if e.code == "55P03"));
+    assert!(!two.outdated());
+    ok(install(&db, &one, &mut []));
+    manager.publish(Some(image(&db, 2)));
+    manager.alter(&one.altered(), 2);
+    manager.end(1);
+    // Whoever read the table's definition before that commit runs again.
+    assert!(two.relation(rel, locks::ACCESS, locks::WAIT, "table").is_err() && two.outdated());
+    // A kept snapshot still has the table, but can't write to it.
+    let kept = start(4, true);
+    ok(kept.relation(rel, locks::ACCESS, locks::WAIT, "table"));
+    assert!(matches!(kept.relation(rel, locks::ROW_EXCLUSIVE, locks::WAIT, "table"), Err(e) if e.code == "40001"));
+    assert!(ok(kept.scan(rel)).len() == 1);
+    assert!(!ok(db.begin()).has_relation(rel));
+}
+
 /// Two transactions that change one definition: the second one to commit
 /// fails, whether or not it saw the first one's commit.
 #[test]
@@ -907,12 +967,15 @@ fn private_definitions_conflict() {
     let (rel, _) = setup(&db);
     let root = image(&db, 1);
     let mut one = definer(&db, &root);
+    ok(alter(&one, rel));
     ok(one.catalog_put(rel, b"one"));
     let mut two = definer(&db, &root);
+    ok(alter(&two, rel));
     ok(two.catalog_put(rel, b"two"));
     ok(install(&db, &one, &mut []));
     assert!(matches!(two.repin(image(&db, 2)), Err(e) if e.code == "XX000"));
     let mut two = definer(&db, &root);
+    ok(alter(&two, rel));
     ok(two.catalog_delete(rel));
     assert!(matches!(install(&db, &two, &mut []), Err(e) if e.code == "XX000"));
     let tx = ok(db.begin());

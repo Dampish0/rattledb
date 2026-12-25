@@ -37,6 +37,13 @@ pub(crate) struct Writes {
     pub redefined: bool,
     /// Whether it changes a definition that other sessions already have.
     revised: std::cell::Cell<bool>,
+    /// Relations that others may be using and that this changes, each with
+    /// the lock mode and the table that was locked for it.
+    altered: std::cell::RefCell<BTreeMap<u32,(u8,u32)>>,
+    /// Tables locked after commits that the running statement doesn't see.
+    late: std::cell::RefCell<BTreeSet<u32>>,
+    /// The statement gave up its place among all others to wait.
+    yielded: std::cell::Cell<bool>,
     /// The last OID that was reserved, to log at the install.
     reserved: std::cell::Cell<u32>,
     /// Live counters of sequences created here. As everywhere, rolling back
@@ -172,6 +179,7 @@ impl Txn {
     /// Forget why the last run of the statement was denied.
     pub fn again(&self) {
         self.outdated.set(false);
+        self.private.yielded.set(false);
         self.allow();
     }
 
@@ -360,20 +368,121 @@ impl Txn {
         Ok(true)
     }
 
+    /// Lock a table for the running statement. Its definition may have
+    /// changed since this statement read it: then the statement runs again.
     pub fn relation(&self,oid:u32,mode:u8,how:u8,name:&str) -> Result<(),SqlError> {
-        if let Some(l) = &self.locks {
-            if !self.temp.contains(oid) {
-                l.acquire(Resource::Table(oid),mode,how,name)?;
-            } else {
-                self.temp.touch();
-            }
+        let Some(l) = &self.locks else { return Ok(()); };
+        if self.temp.contains(oid) { self.temp.touch(); return Ok(()); }
+        // Nobody defines privately beside a writer on the serialized path.
+        if self.snapshot.is_none() { l.acquire(Resource::Table(oid),mode,how,name)?; return Ok(()); }
+        let had = l.manager.holds(l.pid,&Resource::Table(oid),mode);
+        self.table_lock(l,oid,mode,how,name)?;
+        if !had && mode >= locks::MAINTAIN { self.note_late(l,oid)?; }
+        if !l.manager.altered_since(oid,self.known) { return Ok(()); }
+        if !l.repeatable { return Err(self.run_again()); }
+        // An old snapshot goes with the old definition, but not a new row.
+        if mode == locks::ACCESS { Ok(()) } else { Err(locks::stale()) }
+    }
+
+    /// Whoever has the table may next need a statement that waits for all
+    /// others. So a READ COMMITTED statement waits without its place among
+    /// them, and then starts over.
+    fn table_lock(&self,l:&Client,oid:u32,mode:u8,how:u8,name:&str) -> Result<(),SqlError> {
+        let r = Resource::Table(oid);
+        if how != locks::WAIT || l.repeatable { l.acquire(r,mode,how,name)?; return Ok(()); }
+        if l.acquire(r.clone(),mode,locks::SKIP,name)? { return Ok(()); }
+        l.manager.forget(l.pid,&Resource::Schema);
+        // Pending private writes keep theirs until COMMIT.
+        if !self.pending() { l.manager.forget(l.pid,&Resource::Writers); }
+        self.private.yielded.set(true);
+        l.acquire(r,mode,locks::WAIT,name)?;
+        Err(self.run_again())
+    }
+
+    /// Remember a lock that came after commits this statement doesn't see.
+    fn note_late(&self,l:&Client,oid:u32) -> Result<(),SqlError> {
+        if self.latest(l)?.changes().csn != self.known {
+            self.private.late.try_borrow_mut().map_err(|_|corrupt())?.insert(oid);
         }
         Ok(())
     }
 
+    /// Lock a table that others may be using, to change it or its `parts`
+    /// (indexes and the like) in the private set. The statement has to see
+    /// all that was committed before it got the lock, or it runs again with
+    /// the lock. A transaction that keeps its snapshot can't do that, and
+    /// may only take a mode that keeps out no writer.
+    pub fn alter_lock(&self,oid:u32,parts:&[u32],mode:u8,name:&str) -> Result<(),SqlError> {
+        if !self.private.definitions || self.temp.contains(oid) { return Ok(()); }
+        let l = self.locks.as_ref().ok_or_else(corrupt)?;
+        if l.repeatable && mode > locks::MAINTAIN {
+            self.deny();
+            return Err(SqlError::new("25006","cannot change a table from an older snapshot".to_string()));
+        }
+        self.relation(oid,mode,locks::WAIT,name)?;
+        if !l.repeatable && self.private.late.try_borrow().map_err(|_|corrupt())?.contains(&oid) { return Err(self.run_again()); }
+        let mut all = self.private.altered.try_borrow_mut().map_err(|_|corrupt())?;
+        for part in std::iter::once(&oid).chain(parts) {
+            let entry = all.entry(*part).or_insert((mode,oid));
+            if entry.0 < mode { *entry = (mode,oid); }
+        }
+        Ok(())
+    }
+
+    /// Before the running statement makes something that refers to a table
+    /// that others may have: the table stays as it is until COMMIT.
+    pub fn refer(&self,oid:u32,name:&str) -> Result<(),SqlError> {
+        if !self.private.definitions || self.temp.contains(oid) || self.created(oid) { return Ok(()); }
+        self.relation(oid,locks::ACCESS,locks::WAIT,name)?;
+        match &self.locks {
+            Some(l) if l.manager.altered_since(oid,self.known) => Err(locks::stale()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a change of all rows of the table fits into the private set.
+    pub fn roomy(&self,oid:u32) -> Result<bool,SqlError> {
+        let size = usize::try_from(self.relation_bytes(oid)?).unwrap_or(usize::MAX);
+        Ok(size.saturating_mul(4) <= self.allowance())
+    }
+
+    /// Whether `alter_lock` covers the relation.
+    pub fn alters(&self,rel:u32) -> bool {
+        self.private.altered.try_borrow().map_or(false,|all| all.contains_key(&rel))
+    }
+
+    /// Whether nobody else can use the relation until this transaction ends.
+    fn alone(&self,rel:u32) -> bool {
+        self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 == locks::EXCLUSIVE))
+    }
+
+    /// The relations of others that this transaction may have changed in a
+    /// way that a statement on them has to know of. A comment isn't one.
+    pub fn altered(&self) -> BTreeSet<u32> {
+        self.private.altered.try_borrow().map_or_else(|_| BTreeSet::new(),
+            |all| all.iter().filter(|(_,a)| a.0 > locks::MAINTAIN).map(|(oid,_)| *oid).collect())
+    }
+
+    /// A rolled back savepoint gave up locks: what they covered goes too.
+    pub(crate) fn unlocked(&mut self) {
+        let Some(l) = &self.locks else { return };
+        self.private.altered.get_mut().retain(|_,(mode,table)| l.manager.holds(l.pid,&Resource::Table(*table),*mode));
+    }
+
+    /// Take over what `old` altered, which this transaction installs.
+    pub fn inherit_altered(&mut self,old:&mut Txn) {
+        *self.private.altered.get_mut() = std::mem::take(old.private.altered.get_mut());
+        self.private.revised.set(old.revises());
+    }
+
+    pub(crate) fn yielded(&self) -> bool { self.private.yielded.get() }
+
+    /// A new statement sees everything up to now.
+    pub(crate) fn refreshed(&mut self) { self.private.late.get_mut().clear(); }
+
     pub fn reserve(&self,index:u32,key:Vec<u8>) -> Result<(),SqlError> {
         if let Some(l) = &self.locks {
-            if self.private.enabled && !self.temp.contains(index) {
+            if self.private.enabled && !self.temp.contains(index) && !self.alone(index) {
                 // An inserter has its ID before it can wait, as in PostgreSQL.
                 self.assign_xid()?;
                 l.acquire(Resource::Key(index,key),locks::UPDATE,locks::WAIT,"unique index")?;
@@ -453,7 +562,7 @@ impl Txn {
         -> Result<Option<(Tid,Option<Vec<Value>>)>,SqlError> {
         let same = Some((tid,None));
         let Some(l) = &self.locks else { return Ok(same); };
-        if self.temp.contains(rel) || synthetic(tid) { return Ok(same); }
+        if self.temp.contains(rel) || synthetic(tid) || self.alone(rel) { return Ok(same); }
         let Some(view) = &self.snapshot else { return Ok(same); };
         let id = view.row_id(rel,tid)?.ok_or_else(corrupt)?;
         if let Some(s) = &self.ssi { s.read_tuple(rel, id)?; }
