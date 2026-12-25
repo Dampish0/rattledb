@@ -1,5 +1,6 @@
 //! `x IN (a, b, …)` over constants, and `x = ANY (array)` and
-//! `x <> ALL (array)` over a constant array.
+//! `x <> ALL (array)` over a constant array or one that a sub-query makes
+//! once for the statement.
 //!
 //! A long list is looked up rather than compared item by item: its values
 //! are kept for the statement, as those of an `IN (SELECT …)` are. An index
@@ -77,12 +78,22 @@ fn fixed(b: &Bound) -> bool {
     }
 }
 
-/// `x = ANY (array)` and `x <> ALL (array)` as lists, if the array is
-/// constant. Anything else stays as it is.
+/// Whether `b` is an array that is the same for every row: a constant, or
+/// what a sub-query that reads nothing around it returns.
+fn settled(b: &Bound) -> bool {
+    match &b.kind {
+        Kind::Cast { operand, .. } => settled(operand),
+        Kind::ArrayQuery(plan) | Kind::Scalar(plan) => plan.alone(),
+        _ => fixed(b),
+    }
+}
+
+/// `x = ANY (array)` and `x <> ALL (array)` as lists, if the array is the
+/// same for every row. Anything else stays as it is.
 pub(crate) fn quantified(b: Bound) -> Bound {
     let negated = match &b.kind {
         Kind::Call(name, args) if name == ANY || name == ALL => match args.as_slice() {
-            [_, array] if fixed(array) => Some(name == ALL),
+            [_, array] if settled(array) => Some(name == ALL),
             _ => None,
         },
         _ => None,
@@ -137,6 +148,8 @@ fn members(engine: &Execution, tests: &[Bound]) -> Result<Option<Members>, SqlEr
             Ok(Value::Array(_, items)) => for v in items.unnest() {
                 found.add(engine, v.as_ref().unwrap_or(&Value::Null))?;
             },
+            // A sub-query isn't run again only to fail again.
+            Err(e) if items.queries() => return Err(e),
             _ => return Ok(None),
         }
         return Ok(Some(found));

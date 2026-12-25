@@ -130,7 +130,10 @@ whose rows need more than 128 MB is still read for every outer row.
 are the same thing here (`in_list.rs`). An index on `x` serves both, and they
 prune partitions. With nine items or more, and a type whose values compare byte
 by byte once normalized, the items become a set the first time a row needs them,
-so a scan costs one lookup per row and not one comparison per item.
+so a scan costs one lookup per row and not one comparison per item. The same
+holds for an array from a sub-query that reads nothing around it, as in
+`x = ANY (ARRAY(SELECT …))`: it runs once, when a row first needs it, and
+always as a scan of `x`'s table, since planning never runs a query.
 
 Tables in a FROM list are joined in the written order, with one exception: with
 three or more and no LATERAL among them, `join.rs` `linked` takes the next table
