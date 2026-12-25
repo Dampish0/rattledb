@@ -163,7 +163,6 @@ Known differences, kept out of those files:
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
 | pg_attribute system columns (ctid, xmin, ...) | listed | absent (the columns themselves are readable) |
-| pg_attribute rows of a sequence's own columns (last_value, log_cnt, is_called) | listed | absent (the columns themselves are readable) |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |

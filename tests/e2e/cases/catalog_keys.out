@@ -112,16 +112,17 @@ tag: SELECT 0
 select c.relname, (select count(*) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0) as columns,
   (select string_agg(x.conname, ',' order by x.conname) from pg_constraint x where x.conrelid = c.oid and x.contype in ('p', 'f', 'c')) as rules,
   exists (select 1 from pg_index i where i.indrelid = c.oid) as indexed
-  from pg_class c where c.relnamespace = 'ck'::regnamespace and c.relkind <> 'S' order by 1;
+  from pg_class c where c.relnamespace = 'ck'::regnamespace order by 1;
 --
 columns: relname (name 19) | columns (int8 20) | rules (text 25) | indexed (bool 16)
 row: owner | 3 | owner_pkey | t
+row: owner_id_seq | 3 | NULL | f
 row: owner_pkey | 1 | NULL | f
 row: seen | 2 | NULL | f
 row: thing | 3 | positive,thing_owner_fkey,thing_pkey | t
 row: thing_owner | 2 | NULL | f
 row: thing_pkey | 1 | NULL | f
-tag: SELECT 6
+tag: SELECT 7
 
 === #19 (line 29)
 select x.conname, t2.relname from pg_constraint x, pg_class t1, pg_class t2
@@ -252,11 +253,21 @@ row: 0 | 0 | {0,1} | 0
 tag: SELECT 1
 
 === #36 (line 50)
+select attname, atttypid, attnum, attlen, atttypmod, attbyval, attalign, attstorage, attnotnull, atthasdef, attisdropped, attislocal, attinhcount, attcollation
+  from pg_attribute where attrelid = 'ck.owner_id_seq'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | atttypid (oid 26) | attnum (int2 21) | attlen (int2 21) | atttypmod (int4 23) | attbyval (bool 16) | attalign (char 18) | attstorage (char 18) | attnotnull (bool 16) | atthasdef (bool 16) | attisdropped (bool 16) | attislocal (bool 16) | attinhcount (int2 21) | attcollation (oid 26)
+row: last_value | 20 | 1 | 8 | -1 | t | d | p | t | f | f | t | 0 | 0
+row: log_cnt | 20 | 2 | 8 | -1 | t | d | p | t | f | f | t | 0 | 0
+row: is_called | 16 | 3 | 1 | -1 | t | c | p | t | f | f | t | 0 | 0
+tag: SELECT 3
+
+=== #37 (line 52)
 set client_min_messages = warning;
 --
 tag: SET
 
-=== #37 (line 51)
+=== #38 (line 53)
 drop schema ck cascade;
 --
 tag: DROP SCHEMA

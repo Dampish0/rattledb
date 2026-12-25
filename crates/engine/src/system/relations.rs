@@ -345,6 +345,12 @@ pub(crate) fn sequence_rows(db:&Engine, rows:&mut Rows, s:&sequence::Sequence) -
             ("relfilenode",id(s.heap)),("reltablespace",id(0)),("relpages",I(1)),("reltuples",Value::Float8(1.0)),
             ("relallvisible",I(0)),("reltoastrelid",id(0)),("relpersistence",text(if s.schema==temporary::TEMP {"t"} else if owner.map_or(false,|(t,..)| t.unlogged) {"u"} else {"p"})),("relnatts",I(3)),
             ("relchecks",I(0)),("relispopulated",B(true)),("relreplident",text("n")),("relrewrite",id(0))]),
+        "pg_attribute" if rows.takes_id("attrelid",s.id) => for (n,name,ty,len,align) in [(1,"last_value",20,8,"d"),(2,"log_cnt",20,8,"d"),(3,"is_called",16,1,"c")] {
+            rows.push(&[("attrelid",id(s.id)),("attname",text(name)),("atttypid",id(ty)),("attnum",I(n)),("attlen",I(len)),
+                ("attcacheoff",I(-1)),("atttypmod",I(-1)),("attndims",I(0)),("attbyval",B(true)),("attalign",text(align)),
+                ("attstorage",text("p")),("attcompression",text("")),("attnotnull",B(true)),("attidentity",text("")),
+                ("attgenerated",text("")),("attislocal",B(true)),("attinhcount",I(0)),("attcollation",id(0))]);
+        },
         "pg_sequence" => rows.push(&[("seqrelid",id(s.id)),("seqtypid",id(ty.oid())),("seqstart",L(s.start)),
             ("seqincrement",L(s.step)),("seqmax",L(s.max)),("seqmin",L(s.min)),("seqcache",L(s.cache)),("seqcycle",B(s.cycle))]),
         "pg_sequences" => {

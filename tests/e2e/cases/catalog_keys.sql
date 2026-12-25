@@ -25,7 +25,7 @@ select c.relname from pg_class c where c.relname = null;
 select c.relname, (select count(*) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0) as columns,
   (select string_agg(x.conname, ',' order by x.conname) from pg_constraint x where x.conrelid = c.oid and x.contype in ('p', 'f', 'c')) as rules,
   exists (select 1 from pg_index i where i.indrelid = c.oid) as indexed
-  from pg_class c where c.relnamespace = 'ck'::regnamespace and c.relkind <> 'S' order by 1;
+  from pg_class c where c.relnamespace = 'ck'::regnamespace order by 1;
 select x.conname, t2.relname from pg_constraint x, pg_class t1, pg_class t2
   where x.conrelid = t1.oid and x.confrelid = t2.oid and t1.relname = 'thing' and x.contype = 'f';
 select t.typname, t.typtype, t.typinput, b.typname as base, e.enumlabel from pg_type t left join pg_type b on b.oid = t.typbasetype
@@ -47,5 +47,7 @@ select table_name, column_name from information_schema.columns where table_schem
 select 0::oid::text, 0::regclass::text, 0::regtype::text, 0::regproc::text, 0::regprocedure::text, 0::regrole::text,
   0::regnamespace::text, 0::regcollation::text, 0::regoperator::text, 0::regconfig::text, 0::regclass::oid::text;
 select reloftype::text, reltype::oid::text, array[0, 1]::oid[]::text, format('%s', 0::oid) from pg_class where relname = 'thing_pkey';
+select attname, atttypid, attnum, attlen, atttypmod, attbyval, attalign, attstorage, attnotnull, atthasdef, attisdropped, attislocal, attinhcount, attcollation
+  from pg_attribute where attrelid = 'ck.owner_id_seq'::regclass and attnum > 0 order by attnum;
 set client_min_messages = warning;
 drop schema ck cascade;
