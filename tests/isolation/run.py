@@ -496,7 +496,9 @@ def open_alterations():
         for decision in ("commit", "rollback"):
             weak = name in ("index", "unique_index", "trigger")
             for kind, write in writes.items():
-                waits = [("s", read if weak else "@wait " + read)]
+                # Both waiters go on at the same moment, so the reader looks at the row
+                # that the writer leaves alone.
+                waits = [("s", read if weak else "@wait select * from iso_new where k=2")]
                 yield f"alter/{name}/{decision}/{kind}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", change),
                     ("r", write_b), ("r", row)] + waits + [("r", "@wait " + write), ("w", decision)] + (
                     [] if weak else [("s", "@drain")]) + [("r", "@drain"), ("s", read), ("r", fix_b), ("s", gone)]
@@ -1205,9 +1207,17 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--only", default="", help="schedules whose name starts with this")
+    parser.add_argument("--part", default="1/1", help="I/N: every Nth schedule from the Ith on, to run N parts side by side")
     args = parser.parse_args()
+    part, parts = map(int, args.part.split("/"))
+    if not 1 <= part <= parts or args.record and parts > 1:
+        parser.error("--part is I/N with I from 1 to N, and only for checking")
     path = HERE / "expected.jsonl"
     expected = {} if args.record and not args.only else dict(json.loads(line) for line in path.read_text().splitlines())
+    chosen = [s for s in schedules() if s[0].startswith(args.only)]
+    # What was recorded is what there is, whichever part this is.
+    assert args.record or sorted(name for name, _ in chosen) == sorted(n for n in expected if n.startswith(args.only))
+    chosen = chosen[part - 1::parts]
     actual, failed = {}, []
     connect = lambda: pgclient.connect("127.0.0.1", args.port, timeout=3)
     with connect() as admin:
@@ -1216,9 +1226,7 @@ def main():
             parser.error("record only on PostgreSQL 17")
         run(admin, SETUP)
         try:
-            for name, steps in schedules():
-                if not name.startswith(args.only):
-                    continue
+            for name, steps in chosen:
                 try:
                     actual[name] = play(connect, admin, steps, None if args.record else expected.get(name))
                 except AssertionError as exc:
@@ -1240,7 +1248,7 @@ def main():
         path.write_text("".join(json.dumps(item, separators=(",", ":")) + "\n" for item in actual.items()),
                         encoding="utf8", newline="\n")
     else:
-        assert actual == {name: v for name, v in expected.items() if name.startswith(args.only)}
+        assert actual == {name: expected[name] for name, _ in chosen}
     print(len(actual), "schedules", sum(map(len, actual.values())), "steps",
           "recorded" if args.record else "passed", version)
 
