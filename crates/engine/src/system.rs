@@ -9,6 +9,8 @@ mod resolve;
 pub(crate) use resolve::has_operator;
 mod routines;
 mod search;
+mod sought;
+pub(crate) use sought::Sought;
 pub(crate) mod type_io;
 
 /// The comments on the built-in text search objects, as object, class, sub-object and text.
@@ -94,11 +96,14 @@ pub(super) fn wire(oid: u32, n: i16) -> Option<(u32,i16)> {
 pub(super) struct Rows<'a> {
     pub(super) table: &'a Table,
     rows: Vec<Row>,
+    /// Rows that can't be among these are left out.
+    sought: &'a Sought,
 }
 
 impl Rows<'_> {
     /// Unknown optional metadata is NULL. Catalog flags default to false.
     pub(super) fn push(&mut self,fields: &[(&str,Value)]) {
+        if !self.wants(fields) { return; }
         self.rows.push(self.table.columns.iter().map(|c| {
             if let Some((_,v)) = fields.iter().find(|(k,_)| *k == c.name) {
                 return match (c.ty,v) {
@@ -115,6 +120,7 @@ impl Rows<'_> {
 
 fn type_rows(rows: &mut Rows) {
     for line in metadata::COMPOSITES.lines() {
+        if !rows.takes_line("oid","typname",line) { continue; }
         let f: Vec<_> = line.split('|').collect();
         if let [oid,name,relation,array] = f.as_slice() {
             rows.push(&[("oid",id(int(oid))),("typname",text(name)),("typnamespace",id(11)),("typowner",id(10)),
@@ -125,6 +131,7 @@ fn type_rows(rows: &mut Rows) {
         }
     }
     for line in metadata::TYPES.lines() {
+        if !rows.takes_line("oid","typname",line) { continue; }
         let f: Vec<_> = line.split('|').collect();
         if let [oid,name,_,kind,cat,elem,array,len,byval,align,storage,coll,delim,..] = f.as_slice() {
             rows.push(&[("oid",id(int(oid))),("typname",text(name)),("typnamespace",id(11)),("typowner",id(10)),
@@ -169,6 +176,7 @@ fn list(values: impl Iterator<Item = Value>) -> Value {
 
 fn procs(rows: &mut Rows) {
     for line in proc_lines() {
+        if !rows.takes_line("oid","proname",line) { continue; }
         let f: Vec<_> = line.splitn(9, '|').collect();
         if let [oid,name,args,ret,kind,vol,strict,set,src] = f.as_slice() {
             let (mut names,mut modes,mut all,mut count) = (Value::Null,Value::Null,Value::Null,0);
@@ -189,8 +197,12 @@ fn procs(rows: &mut Rows) {
 }
 
 impl Engine {
-    pub(super) fn system_rows(&self,table: &Table) -> Result<Vec<Row>,SqlError> {
-        let mut rows = Rows { table,rows: Vec::new() };
+    pub(super) fn system_rows(&self,table: &Table) -> Result<Vec<Row>,SqlError> { self.catalog_rows(table,&Sought::default()) }
+
+    /// The rows of a catalog table, without some of those that can't be among
+    /// the ones `sought`.
+    pub(super) fn catalog_rows(&self,table: &Table,sought: &Sought) -> Result<Vec<Row>,SqlError> {
+        let mut rows = Rows { table,rows: Vec::new(),sought };
         let name = table.name.as_str();
         let db = &self.settings.database;
         match name {
@@ -456,6 +468,7 @@ impl Engine {
         } else if name == "pg_attribute" {
             for t in self.virtuals.values().filter(|t| !self.extension_hidden(&t.name)) {
                 self.check_cancel()?;
+                if !rows.takes_id("attrelid",t.oid) { continue; }
                 for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
             }
         }
@@ -483,7 +496,9 @@ impl Engine {
                 "pg_partitioned_table" => if let Some(key) = &t.part.key {
                     partitions::describe(self,&mut rows,t,key);
                 }
+                "pg_attribute" if !rows.takes_id("attrelid",t.oid) => {}
                 "pg_attribute" => for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
+                "pg_attrdef" if !rows.takes_id("adrelid",t.oid) => {}
                 "pg_attrdef" => for (n,c) in t.columns.iter().enumerate() {
                     if let Some(expr) = generated(self,t,c).or_else(||default_sql(self,t,n,c,false)) {
                         let oid = default_oid(t.oid,n);
@@ -518,7 +533,13 @@ impl Engine {
             }
         }
         if name == "pg_constraint" { self.trigger_rows(&mut rows)?; }
-        if name == "pg_type" { return Ok(self.type_functions(table,rows.rows)); }
+        if name == "pg_type" {
+            // The functions of a domain come from the row of its base type.
+            let kind = table.column_index("typtype");
+            let domain = |row: &Row| kind.and_then(|at| row.get(at)).map_or(false,|v| matches!(v,Value::Text(s) if s == "d"));
+            if !sought.nothing() && rows.rows.iter().any(domain) { return self.system_rows(table); }
+            return Ok(self.type_functions(table,rows.rows));
+        }
         Ok(rows.rows)
     }
 }
@@ -535,6 +556,7 @@ pub(super) fn row_array(table: u32) -> u32 { table | 0x4000_0000 }
 /// A relation's row type and its array type.
 fn relation_types(db: &Engine,rows: &mut Rows,t: &Table) {
     let array = row_array(t.oid);
+    if !rows.takes_id("oid",t.oid) && !rows.takes_id("oid",array) { return; }
     let owner = id(db.owner_id(t.oid));
     rows.push(&[("oid",id(t.oid)),("typname",text(&t.name)),("typnamespace",id(t.schema)),
         ("typowner",owner.clone()),("typlen",I(-1)),("typtype",text("c")),("typcategory",text("C")),

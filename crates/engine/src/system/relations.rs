@@ -37,6 +37,7 @@ pub(crate) fn class(db: &Engine,rows: &mut Rows,t: &Table,index: Option<&Index>)
             (t.oid,t.name.as_str(),kind,t.columns.len(),method)
         }
     };
+    if !rows.takes_id("oid",oid) || !rows.takes_name("relname",name) { return; }
     // ANALYZE and VACUUM leave the row count; an index shares its table's count.
     let (pages,tuples) = match db.objects.statistics.relations.get(&t.oid).or_else(|| db.temporary.stats.relations.get(&t.oid)) {
         Some(s) if matches!(kind,"r"|"i"|"m") => (if kind=="i" { s.relpages.min(1) } else { s.relpages },f64::from(s.reltuples)),
@@ -119,6 +120,8 @@ pub(crate) fn indexes(db: &Engine,rows: &mut Rows,t: &Table,x: &Index) {
     let opts = &x.extra.options;
     match rows.table.name.as_str() {
         "pg_class" => class(db,rows,t,Some(x)),
+        "pg_attribute" if !rows.takes_id("attrelid",x.oid) => {}
+        "pg_index" if !rows.takes_id("indexrelid",x.oid) || !rows.takes_id("indrelid",t.oid) => {}
         "pg_attribute" => for ((n,&k),name) in x.keys.iter().chain(&x.extra.include).enumerate()
                 .zip(db.key_names(t,&x.keys,&x.extra)) {
             let mut column = match (t.columns.get(k),x.extra.expressions.get(&n)) {
@@ -377,6 +380,7 @@ pub(crate) fn ordinals(keys:&[usize]) -> Value {
 /// pg_constraint and the information schema use the same ordinal mapping.
 pub(crate) fn rule_rows(db:&Engine, rows:&mut Rows, t:&Table) -> Result<(),SqlError> {
     let view = rows.table.name.as_str();
+    if view=="pg_constraint" && !rows.takes_id("conrelid",t.oid) { return Ok(()); }
     let schema = db.space_name(t.schema);
     let database = &db.settings.database;
     let base = [("constraint_catalog",text(database)),("constraint_schema",text(schema)),

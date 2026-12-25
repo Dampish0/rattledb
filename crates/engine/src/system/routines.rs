@@ -78,6 +78,7 @@ impl Engine {
             self.check_cancel()?;
             // information_schema lists no aggregates.
             if f.language=="aggregate" && rows.table.name!="pg_proc" { continue; }
+            if rows.table.name=="pg_proc" && !(rows.takes_id("oid",oid) && rows.takes_name("proname",&f.name)) { continue; }
             let schema = self.space_name(f.schema);
             let specific = format!("{}_{}",f.name,oid);
             let mut params: Vec<_> = f.args.iter().map(|a| (a.name.as_str(),a.ty,a.mode.as_str(),a.default.as_str(),&a.declared)).collect();

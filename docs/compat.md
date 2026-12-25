@@ -141,6 +141,7 @@ Known differences, kept out of those files:
 | `DROP OPERATOR` of one that only a SQL-standard function body or an argument default uses | refused (2BP01) | accepted |
 | `ALTER OPERATOR ... SET SCHEMA` of one that a view uses | the view follows | accepted: the view looks the written name up again |
 | `regoperator` | reads names too | print only |
+| `regoper` | a type | 42704 |
 | A built-in function over a type with an implicit cast (`abs(money2)`) | takes it | 42883 |
 | Errors in SQL inside a PL/pgSQL body | at CREATE | at the call |
 | Columns and result types of a quoted SQL body | checked at CREATE | at the call |
@@ -162,6 +163,7 @@ Known differences, kept out of those files:
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
 | pg_attribute system columns (ctid, xmin, ...) | listed | absent (the columns themselves are readable) |
+| pg_attribute rows of a sequence's own columns (last_value, log_cnt, is_called) | listed | absent (the columns themselves are readable) |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |

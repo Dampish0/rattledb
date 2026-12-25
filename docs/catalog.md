@@ -20,6 +20,13 @@ JOIN pg_attribute a ON a.attrelid=c.oid
 WHERE c.oid='inventory.part'::regclass ORDER BY a.attnum;
 ```
 
+Catalog tables aren't stored: a query builds their rows from the definitions
+its transaction sees. It builds only rows that can match when a number or name
+column is compared for equality with a constant, a parameter, an `IN` or
+`= ANY` list, a value of an outer query, or a column of up to 1,000 rows
+already joined. So a driver that asks for one table's columns doesn't pay for
+those of all others. A query that reads `ctid` builds them all.
+
 `CREATE SCHEMA` takes the objects to make in it: tables, sequences, views,
 indexes, triggers and grants, in any order. They belong to the schema's owner,
 are found there first, and are made in PostgreSQL's order (sequences, tables,

@@ -3,6 +3,7 @@
 
 use super::*;
 use sql::{JoinCondition, JoinKind, TableRef};
+use system::Sought;
 
 /// The name of a column that a stored definition doesn't know. Only the
 /// whole row of its table has it.
@@ -685,11 +686,25 @@ impl Source {
 }
 
 impl Source {
+    /// The catalog table that it is, if nothing asks for the places of its rows.
+    fn catalog<'a>(&self,engine:&'a Engine) -> Result<Option<&'a Table>,SqlError> {
+        let Source::Table(id,_,0,_) = self else { return Ok(None); };
+        Ok(Some(engine.input_table(*id)?).filter(|t| t.oid < FIRST_USER))
+    }
+
+    /// Its rows, of which a catalog table can leave out what isn't `sought`.
+    fn rows_for(&self,engine:&Execution,outer:&[Value],sought:&Sought) -> Result<Vec<Row>,SqlError> {
+        match self.catalog(engine.engine)? {
+            Some(table) => engine.engine.catalog_rows(table,sought),
+            None => self.rows(engine,outer),
+        }
+    }
+
     /// The rows for which every one of `terms` is true, which are `quiet` and
     /// read them as if they followed `skip` other columns. An index can find
     /// the rows of a table.
-    fn narrowed(&self,engine:&Execution,outer:&[Value],terms:&[&Bound],width:usize,skip:usize) -> Result<Vec<Row>,SqlError> {
-        if terms.is_empty() { return self.rows(engine,outer); }
+    fn narrowed(&self,engine:&Execution,outer:&[Value],terms:&[&Bound],width:usize,skip:usize,mut sought:Sought) -> Result<Vec<Row>,SqlError> {
+        if terms.is_empty() { return self.rows_for(engine,outer,&sought); }
         let mut places = vec![0; skip];
         places.extend(0..width);
         let own: Vec<Bound> = terms.iter().filter_map(|t| {
@@ -701,7 +716,10 @@ impl Source {
         let Source::Table(id,who,system,only) = self else { return passing(engine,self.rows(engine,outer)?,0,&tests); };
         let db = engine.engine;
         let table = db.input_table(*id)?;
-        if table.oid < FIRST_USER { return passing(engine,self.rows(engine,outer)?,0,&tests); }
+        if table.oid < FIRST_USER {
+            sought.join(Sought::of_terms(engine,table,&tests,&[]));
+            return passing(engine,self.rows_for(engine,outer,&sought)?,0,&tests);
+        }
         let all = own.iter().cloned().reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
         let policy = db.row_filter_as(table,"select",false,*who)?;
         let mut rows = Vec::new();
@@ -728,12 +746,13 @@ fn within<'a>(terms: &mut Vec<(&'a Bound,usize,usize)>, end: usize) -> Vec<&'a B
 impl Input {
     /// The rows for which `terms` are true, whose columns follow `skip`
     /// others. Each term is applied as soon as no later join could still turn
-    /// its columns to NULL.
-    fn narrowed(&self,engine:&Execution,outer:&[Value],mut terms:Vec<(&Bound,usize,usize)>,skip:usize) -> Result<Vec<Row>,SqlError> {
+    /// its columns to NULL. Of the first source, only rows that are `sought`
+    /// matter.
+    fn narrowed(&self,engine:&Execution,outer:&[Value],mut terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought) -> Result<Vec<Row>,SqlError> {
         let kept = |n: usize| self.steps.iter().skip(n).all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let width = self.steps.first().map_or(self.width,|s| s.left_width);
         let first = if kept(0) { within(&mut terms,skip.saturating_add(width)) } else { Vec::new() };
-        let mut rows = self.first.narrowed(engine,outer,&first,width,skip)?;
+        let mut rows = self.first.narrowed(engine,outer,&first,width,skip,sought)?;
         for (n,step) in self.steps.iter().enumerate() {
             if kept(n) { rows = passing(engine,rows,skip,&within(&mut terms,skip.saturating_add(step.left_width)))?; }
             rows = step.join(engine,outer,&rows)?;
@@ -937,7 +956,10 @@ impl Step {
         }
         let probe = match self.probe(engine.engine)? {
             Some(p) => p,
-            None => return self.execute(engine, outer, left, &self.right.rows(engine,outer)?),
+            None => {
+                let sought = if matches!(self.kind,JoinKind::Left | JoinKind::Inner) { self.sought(engine,left,&self.right)? } else { Sought::default() };
+                return self.execute(engine, outer, left, &self.right.rows_for(engine,outer,&sought)?);
+            }
         };
         let tx = engine.engine.tx()?;
         let mut output = Vec::new();
@@ -957,6 +979,23 @@ impl Step {
             }
         }
         Ok(output)
+    }
+
+    /// What the rows `left` ask of `source`, a catalog table whose columns
+    /// follow theirs. Rows without a match among `left` must not matter.
+    fn sought(&self, engine: &Execution, left: &[Row], source: &Source) -> Result<Sought,SqlError> {
+        let mut sought = Sought::default();
+        let Some(table) = source.catalog(engine.engine)? else { return Ok(sought); };
+        // With many rows most of the table is wanted anyway.
+        if left.len() > MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(sought); }
+        for (a,b) in Lookup::equal(self.on.as_ref(),&self.pairs,self.left_width,self.left_width.saturating_add(self.right_width)) {
+            let Some(at) = access::column(b).and_then(|n| n.checked_sub(self.left_width)) else { continue; };
+            if !table.columns.get(at).map_or(false,|c| c.ty == b.ty) { continue; }
+            let mut values = Vec::with_capacity(left.len());
+            for row in left { values.push(eval(engine,a,row,&[])?); }
+            sought.add(table,at,values);
+        }
+        Ok(sought)
     }
 
     /// A padded row has already failed the match test and only needs the merged
@@ -1151,6 +1190,9 @@ pub(super) type Keep<'a> = &'a dyn Fn(usize,&Row) -> Result<bool,SqlError>;
 
 /// Tables below are the system catalogs, which have no stored rows.
 const FIRST_USER: u32 = 16384;
+
+/// Up to how many rows of a join's left side choose the rows of a catalog.
+const MANY: usize = 1000;
 
 /// The name of a locking clause.
 pub(super) fn strength(c: &sql::RowLock) -> &'static str {
@@ -1876,11 +1918,13 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
             }
         }
         let own: Vec<_> = ready.iter().filter(|t| t.1 >= left).copied().collect();
-        let part = input.narrowed(engine,outer,own,left)?;
+        if left > 0 { step.on = conjunction(false); }
+        let chosen = left > 0 && input.steps.iter().all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
+        let sought = if chosen { step.sought(engine,&rows,&input.first)? } else { Sought::default() };
+        let part = input.narrowed(engine,outer,own,left,sought)?;
         if left == 0 {
             rows = part;
         } else {
-            step.on = conjunction(false);
             rows = step.execute(engine,outer,&rows,&part)?;
         }
         left = width;

@@ -340,7 +340,8 @@ impl Engine {
     }
 
     pub(super) fn reg_name(&self,kind: u32,oid: u32) -> String {
-        if oid == 0 { return "-".to_string(); }
+        // Nothing at all. An `oid`, `regoper` or `regoperator` shows its number.
+        if oid == 0 && matches!(kind,24 | 2202 | 2205 | 2206 | 3734 | 3769 | 4089 | 4096 | 4191) { return "-".to_string(); }
         let name = match kind {
             2205 => self.relation(oid).map(|(schema,name)| if self.visible(oid) { quote(name) }
                 else { format!("{}.{}",quote(self.space_name(schema)),quote(name)) }),

@@ -1024,7 +1024,10 @@ impl Plan {
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
             if table.oid < 16384 {
-                let mut rows = engine.engine.system_rows(table)?;
+                // The places of rows count all of them.
+                let sought = if system != 0 { system::Sought::default() }
+                    else { system::Sought::of_terms(engine,table,&access::terms(self.filter.as_ref()),outer) };
+                let mut rows = engine.engine.catalog_rows(table,&sought)?;
                 if system != 0 { system_columns::computed(table,&mut rows); }
                 for row in rows { if !consume(row)? { break; } }
             } else {
