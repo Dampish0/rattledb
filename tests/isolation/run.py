@@ -1217,7 +1217,8 @@ def main():
     chosen = [s for s in schedules() if s[0].startswith(args.only)]
     # What was recorded is what there is, whichever part this is.
     assert args.record or sorted(name for name, _ in chosen) == sorted(n for n in expected if n.startswith(args.only))
-    chosen = chosen[part - 1::parts]
+    # Those of sequences go on from each other's values, so one part has them all.
+    chosen = [s for i, s in enumerate(chosen) if (0 if s[0].startswith("seq/") else i) % parts == part - 1]
     actual, failed = {}, []
     connect = lambda: pgclient.connect("127.0.0.1", args.port, timeout=3)
     with connect() as admin:
