@@ -1028,6 +1028,11 @@ impl Plan {
             && self.windows.is_empty() && self.srfs.is_empty()).then(|| sorting::Top::new(offset.saturating_add(limit)));
         // Nothing is lost where these are never evaluated for a row.
         let bare = late || self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Column(_) | Kind::WireColumn(..) | Kind::Const(_)));
+        // Rows that wait for a window are kept up to the last column that matters.
+        let ends = if self.windows.is_empty() || !outer.is_empty() { usize::MAX } else {
+            let read = self.columns_read(self.width);
+            if read.is_empty() { usize::MAX } else { read.iter().rposition(|r| *r).map_or(0,|n| n.saturating_add(1)) }
+        };
         // It leaves the row in any state.
         let mut consume = |input: &mut Row| -> Result<bool, SqlError> {
             engine.engine.check_cancel()?;
@@ -1077,8 +1082,9 @@ impl Plan {
                     }
                 }
             } else if !self.windows.is_empty() {
-                engine.charge(row)?;
-                pending.push(window::Input { row:std::mem::take(input),finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
+                let row: Row = input.drain(..input.len().min(ends)).collect();
+                engine.charge(&row)?;
+                pending.push(window::Input { row,finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
             } else if self.srfs.is_empty() {
                 let (item,keys) = if bare {
                     let keys = self.sort_keys(engine,row,&[])?;
