@@ -31,6 +31,7 @@ struct Saved {
     user: String,
     session: String,
     is_superuser: bool,
+    reads_settings: bool,
     touched: Arc<BTreeSet<String>>,
 }
 
@@ -69,6 +70,7 @@ impl Saved {
             self.user = mine.user;
             self.session = mine.session;
             self.is_superuser = mine.is_superuser;
+            self.reads_settings = mine.reads_settings;
         }
     }
 }
@@ -88,6 +90,8 @@ pub struct Settings {
     /// What restricts it is maintenance of a table, not a function.
     pub(crate) maintaining: bool,
     pub(crate) is_superuser: bool,
+    /// Whether the role may see the parameters that only `pg_read_all_settings` shows.
+    pub(crate) reads_settings: bool,
     /// What this routine call has set for longer than itself, by a `SET` or
     /// `RESET` without `LOCAL`.
     touched: Arc<BTreeSet<String>>,
@@ -98,6 +102,12 @@ pub struct Settings {
     pub client_addr: String,
     pub client_port: u16,
     pub port: i32,
+    /// The server's address in this connection.
+    pub server_addr: String,
+    /// `method:user` of a login that proved who it is; empty for one that is trusted.
+    pub system_user: String,
+    /// The text of the running statement if the list of sessions has only its start.
+    pub query: Option<Arc<str>>,
     /// Values the session changed, as SHOW prints them. Built-in parameters
     /// use their listed spelling, custom ones lower case.
     values: Arc<BTreeMap<String,String>>,
@@ -161,7 +171,7 @@ impl Settings {
         let mut resets = BTreeMap::new();
         if !application.is_empty() { resets.insert("application_name".to_string(),application.to_string()); }
         let resets = Arc::new(resets);
-        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, counters: Arc::new(std::sync::Mutex::new(sequence::Session::default())), is_superuser:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: resets.clone(), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false }
+        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, server_addr:String::new(), system_user:String::new(), query:None, counters: Arc::new(std::sync::Mutex::new(sequence::Session::default())), is_superuser:true, reads_settings:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: resets.clone(), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false }
     }
 
     /// Report a server parameter, such as `data_directory`, with this value.
@@ -229,7 +239,7 @@ impl Settings {
     fn saved(&self) -> Saved {
         Saved { values: self.values.clone(), zone: self.zone, timeout: self.timeout, lock_timeout: self.lock_timeout,
             deadlock_timeout: self.deadlock_timeout, identities: self.identities, user: self.user.clone(),
-            session: self.session.clone(), is_superuser: self.is_superuser,
+            session: self.session.clone(), is_superuser: self.is_superuser, reads_settings: self.reads_settings,
             touched: self.touched.clone() }
     }
 
@@ -243,6 +253,7 @@ impl Settings {
         self.user = from.user;
         self.session = from.session;
         self.is_superuser = from.is_superuser;
+        self.reads_settings = from.reads_settings;
         self.touched = from.touched;
     }
 
@@ -375,7 +386,7 @@ impl Settings {
 
     /// Where the server keeps its files is not for every role.
     fn examine(&self, s: &Setting) -> Result<(),SqlError> {
-        if s.name != "data_directory" || self.is_superuser { return Ok(()); }
+        if s.name != "data_directory" || self.is_superuser || self.reads_settings { return Ok(()); }
         Err(SqlError::new("42501","permission denied to examine \"data_directory\"".to_string())
             .with_detail("Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter.".to_string()))
     }

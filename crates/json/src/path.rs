@@ -392,6 +392,9 @@ impl Parser {
 impl JsonPath {
     /// Compile once during binding. Evaluate repeatedly against different rows.
     pub fn parse(text: &str) -> Res<Self> {
+        if text.trim().is_empty() {
+            return Err(SqlError::new("22P02",format!("invalid input syntax for type jsonpath: \"{}\"",text)));
+        }
         let mut p = Parser { tokens: scan(text)?, pos: 0, filters: 0, subscripts: 0, remaining: LIMIT };
         let strict = p.eat("strict");
         if !strict { p.eat("lax"); }

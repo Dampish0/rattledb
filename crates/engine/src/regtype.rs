@@ -1,6 +1,8 @@
 //! The names that `regtype` and the other `reg*` types read. A type is written
 //! as in a declaration, with a modifier that is checked and then dropped.
 use super::*;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use crate::builtin::{fields, object, type_oid};
 
 /// A type expression that names no type, as text input says it.
@@ -11,6 +13,19 @@ fn array_of(id: u32) -> Option<u32> {
     let internal = fields(syscat::metadata::TYPES,id).or_else(|| fields(syscat::metadata::COMPOSITES,id))?.split('|').nth(1)?;
     if internal.starts_with('_') { return Some(id); }
     type_oid(&format!("_{}",internal))
+}
+
+/// Whether several built-in functions have this name.
+fn repeated(name: &str) -> bool {
+    static NAMES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut seen = BTreeSet::new();
+        let mut twice = BTreeSet::new();
+        for name in system::proc_lines().filter_map(|l| l.split('|').nth(1)) {
+            if !seen.insert(name) { twice.insert(name); }
+        }
+        twice
+    }).contains(name)
 }
 
 impl Engine {
@@ -66,6 +81,26 @@ impl Engine {
         Ok(Some((id,modifier.unwrap_or(-1))))
     }
 
+    /// A `reg*` value as it prints. A `regproc` whose name several built-in
+    /// functions have gets its schema, though that doesn't tell them apart.
+    pub(super) fn reg_shown(&self,kind: u32,oid: u32) -> String {
+        let name = self.reg_name(kind,oid);
+        if kind != 24 || oid >= 16384 { return name; }
+        let Some(plain) = system::proc_line(oid).and_then(|l| l.split('|').nth(1)) else { return name; };
+        if repeated(plain) { format!("pg_catalog.{}",name) } else { name }
+    }
+
+    /// Whether `s` names several functions, which a `regproc` can't.
+    fn several(&self,s: &str) -> bool {
+        let Some(n) = object(s) else { return false; };
+        let raw = n.schema.as_ref().map_or_else(|| n.name.clone(),|s| format!("{}\0{}",s,n.name));
+        match self.candidates(&raw) {
+            Ok(ids) if !ids.is_empty() => ids.len() > 1,
+            _ => self.extension_named(n.schema.as_deref(),&n.name).len() > 1
+                || n.schema.as_deref().unwrap_or("pg_catalog") == "pg_catalog" && repeated(&n.name),
+        }
+    }
+
     /// Why `s` isn't a value of the `reg*` type `id`.
     pub(super) fn unfound(&self,id: u32,s: &str) -> SqlError {
         if id == 2206 {
@@ -92,6 +127,9 @@ impl Engine {
         if id == 4191 {
             if object(s).is_none() { return SqlError::new("42602","invalid name syntax".to_string()); }
             return SqlError::new("42704",format!("collation \"{}\" for encoding \"UTF8\" does not exist",meant()));
+        }
+        if id == 24 && self.several(s) {
+            return SqlError::new("42725",format!("more than one function named \"{}\"",s));
         }
         let (code,what,name) = match id {
             4096 => ("42704","role",meant()), 2205 => ("42P01","relation",meant()),

@@ -766,7 +766,7 @@ impl Engine {
             if versions {
                 rows.push(&[("name", text(name)), ("version", text(version)), ("installed", B(installed)),
                     ("superuser", B(true)), ("trusted", B(trusted)), ("relocatable", B(name != "plpgsql")),
-                    ("schema", N), ("requires", N), ("comment", text(comment))]);
+                    ("schema", if name == "plpgsql" { text("pg_catalog") } else { N }), ("requires", N), ("comment", text(comment))]);
             } else {
                 rows.push(&[("name", text(name)), ("default_version", text(version)),
                     ("installed_version", if installed { text(version) } else { N }), ("comment", text(comment))]);

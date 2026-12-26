@@ -1449,6 +1449,11 @@ impl Input {
         self.steps.is_empty() && matches!(self.first,Source::Table(..) | Source::Cte(_))
     }
 
+    /// `generate_series` if this is nothing else.
+    pub fn series(&self) -> Option<&srf::Function> {
+        match &self.first { Source::Function(f) if self.steps.is_empty() => f.only_series(), _ => None }
+    }
+
     pub fn simple_cte(&self) -> Option<usize> {
         if self.steps.is_empty() {
             if let Source::Cte(id) = self.first { return Some(id); }

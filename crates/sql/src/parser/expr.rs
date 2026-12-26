@@ -66,6 +66,41 @@ impl<'a> Parser<'a> {
         self.is_expr()
     }
 
+    /// `NFC NORMALIZED` or `NORMALIZED` alone, where `last` is that last word: the form if it is written.
+    fn normal_form(&mut self, last: &str) -> Option<Option<String>> {
+        if self.eat_kw(last) { return Some(None); }
+        let form = self.keyword().filter(|w| matches!(*w, "nfc" | "nfd" | "nfkc" | "nfkd"))?.to_ascii_uppercase();
+        // The caller reports what follows instead.
+        self.bump();
+        if self.eat_kw(last) { Some(Some(form)) } else { None }
+    }
+
+    /// Whether the call whose parenthesis was just read names a schema. Then
+    /// the keyword functions are ordinary ones, their arguments between commas.
+    fn qualified_call(&self) -> bool {
+        self.pos.checked_sub(3).and_then(|at| self.tokens.get(at)).is_some_and(|t| t.kind == TokenKind::Dot)
+    }
+
+    /// `normalize(x)` and `normalize(x, NFD)`, whose form is a word of the grammar.
+    fn normalize_call(&mut self, position: usize) -> Result<Expr, SqlError> {
+        let ordinary = self.qualified_call();
+        let mut args = vec![self.expr()?];
+        if self.eat(&TokenKind::Comma) {
+            let at = self.start();
+            let form = self.keyword().filter(|w| matches!(*w, "nfc" | "nfd" | "nfkc" | "nfkd")).map(|w| w.to_ascii_uppercase());
+            if let Some(form) = form {
+                self.bump();
+                args.push(self.node(ExprKind::String(form), at)?);
+            } else if ordinary {
+                args.push(self.expr()?);
+            } else {
+                return Err(self.unexpected());
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.node(ExprKind::Function { name: "normalize".to_string(), args, star: false, distinct: false, builtin: true }, position)
+    }
+
     pub(super) fn is_expr(&mut self) -> Result<Expr, SqlError> {
         let mut left = self.comparison()?;
         loop {
@@ -95,6 +130,13 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("document") {
                     let test = self.node(ExprKind::Function { name: "#xmlisdocument".to_string(), args: vec![*operand],
                         star: false, distinct: false, builtin: false }, position)?;
+                    left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
+                    continue;
+                } else if let Some(form) = self.normal_form("normalized") {
+                    let mut args = vec![*operand];
+                    if let Some(form) = form { args.push(self.node(ExprKind::String(form), position)?); }
+                    let test = self.node(ExprKind::Function { name: "is_normalized".to_string(), args,
+                        star: false, distinct: false, builtin: true }, position)?;
                     left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
                     continue;
                 } else {
@@ -470,7 +512,12 @@ impl<'a> Parser<'a> {
     pub(super) fn special_call(&mut self, name: &str, position: usize) -> Result<Expr, SqlError> {
         let mut args = Vec::new();
         let mut function = name;
-        if name == "extract" {
+        let ordinary = self.qualified_call();
+        if ordinary && name == "extract" && !matches!(&self.peek_n(1).kind, TokenKind::Word { text, quoted: false } if text == "from") {
+            args.push(self.expr()?);
+            self.expect(&TokenKind::Comma)?;
+            args.push(self.expr()?);
+        } else if name == "extract" {
             let at = self.start();
             let field = self.copy_value()?;
             args.push(self.node(ExprKind::String(field), at)?);
@@ -491,9 +538,15 @@ impl<'a> Parser<'a> {
             }
         } else if name == "position" {
             let needle = self.other_expr()?;
-            self.expect_kw("in")?;
-            args.push(self.expr()?);
-            args.push(needle);
+            if ordinary && self.eat(&TokenKind::Comma) {
+                // The function takes the text first.
+                args.push(needle);
+                args.push(self.expr()?);
+            } else {
+                self.expect_kw("in")?;
+                args.push(self.expr()?);
+                args.push(needle);
+            }
         } else if name == "trim" {
             function = if self.eat_kw("leading") { "ltrim" }
                 else if self.eat_kw("trailing") { "rtrim" }
@@ -534,6 +587,7 @@ impl<'a> Parser<'a> {
         if matches!(name.as_str(), "extract" | "substring" | "trim" | "position" | "overlay") {
             return self.special_call(&name, position);
         }
+        if name == "normalize" { return self.normalize_call(position); }
         if name.starts_with("xml") {
             if let Some(e) = self.xml_call(&name, position)? { return Ok(e); }
         }
@@ -816,7 +870,7 @@ impl<'a> Parser<'a> {
                     return self.node(ExprKind::Function { name: text, args,
                         star: false, distinct: false,builtin:false }, position);
                 }
-                "current_user" | "session_user" | "user" | "current_role" | "current_catalog" => {
+                "current_user" | "session_user" | "system_user" | "user" | "current_role" | "current_catalog" => {
                     self.bump();
                     return self.node(ExprKind::Function { name: text, args: Vec::new(), star: false, distinct: false,builtin:false }, position);
                 }

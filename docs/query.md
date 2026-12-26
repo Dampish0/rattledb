@@ -285,7 +285,10 @@ counts what that holds only while it runs.
 Not counted: the rows that a transaction has written and not yet committed,
 PL/pgSQL variables, the state of a user-defined aggregate, the rows of a table
 while a join reads it from storage, and a result while it is sent to a slow
-client. `work_mem` does not apply. `WITH RECURSIVE` also has its own limit of
+client. `work_mem` does not apply. The rows of a `generate_series` that stands
+alone in FROM, and of set-returning functions in a select list, are made one by
+one as the query reads them, so a long series needs no memory; any other
+function in FROM holds its rows. `WITH RECURSIVE` also has its own limit of
 128 MB, with the error "recursive query exceeded working memory limit".
 
 ## TABLESAMPLE

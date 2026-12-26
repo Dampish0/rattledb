@@ -654,6 +654,18 @@ def serializable():
     yield "ser/abort_clears", [
         ("r", SER), ("s", SER), ("r", ra), ("s", rb),
         ("r", "rollback"), ("s", ua), ("s", "commit"), ("w", abc)]
+    # A lost update inside a savepoint. Rails runs the first of these.
+    # Without the read before it PostgreSQL goes on; here 40001 comes then too (docs/mvcc.md).
+    lost = [("r", "savepoint x"), ("s", "commit"), ("r", "update iso_a set v=v+4"),
+        ("r", "select 1"), ("r", "rollback to x"), ("r", "insert into iso_b values(6,10)"), ("r", "commit"),
+        ("w", abc), ("w", "select count(*) from iso_a"), ("w", "select count(*) from iso_b")]
+    first = [("s", SER), ("s", "update iso_a set v=v+1"), ("r", SER), ("r", "select v from iso_a limit 1")]
+    add = ("r", "insert into iso_a values(5,3)")
+    yield "ser/savepoint_insert", first + lost[:1] + [add] + lost[1:]
+    yield "ser/savepoint_update", first + lost
+    yield "ser/savepoint_outer_insert", first + [add] + lost
+    yield "ser/savepoint_undone_insert", first + lost[:1] + [add, ("r", "rollback to x")] + lost[1:]
+    yield "ser/savepoint_repeatable", first[:2] + [("r", RR), first[3]] + lost[:1] + [add] + lost[1:]
     # 3-transaction pure rw-cycle on separate tables.
     yield "ser/three_cycle", [
         ("r", SER), ("s", SER), ("w", SER),

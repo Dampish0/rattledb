@@ -1931,6 +1931,29 @@ const NAMED: &str = "438|num_nulls|2276|23|f|i|f|f|pg_num_nulls
 2025|timestamp|1082 1083|1114|f|i|t|f|datetime_timestamp
 1346|pow|701 701|701|f|i|t|f|dpow
 1738|pow|1700 1700|1700|f|i|t|f|numeric_power
+2622|pg_rotate_logfile||16|f|v|t|f|pg_rotate_logfile
+2623|pg_stat_file|25|2249|f|v|t|f|pg_stat_file_1arg
+2624|pg_read_file|25 20 20|25|f|v|t|f|pg_read_file_off_len
+2625|pg_ls_dir|25|25|f|v|t|t|pg_ls_dir_1arg
+3293|pg_read_file|25 20 20 16|25|f|v|t|f|pg_read_file_off_len_missing
+3295|pg_read_binary_file|25 20 20 16|17|f|v|t|f|pg_read_binary_file_off_len_missing
+3297|pg_ls_dir|25 16 16|25|f|v|t|t|pg_ls_dir
+3307|pg_stat_file|25 16|2249|f|v|t|f|pg_stat_file
+3353|pg_ls_logdir||2249|f|v|t|t|pg_ls_logdir
+3354|pg_ls_waldir||2249|f|v|t|t|pg_ls_waldir
+3800|pg_current_logfile||25|f|v|f|f|pg_current_logfile
+3801|pg_current_logfile|25|25|f|v|f|f|pg_current_logfile_1arg
+3826|pg_read_file|25|25|f|v|t|f|pg_read_file_all
+3827|pg_read_binary_file|25 20 20|17|f|v|t|f|pg_read_binary_file_off_len
+3828|pg_read_binary_file|25|17|f|v|t|f|pg_read_binary_file_all
+5029|pg_ls_tmpdir||2249|f|v|t|t|pg_ls_tmpdir_noargs
+5030|pg_ls_tmpdir|26|2249|f|v|t|t|pg_ls_tmpdir_1arg
+5031|pg_ls_archive_statusdir||2249|f|v|t|t|pg_ls_archive_statusdir
+6208|pg_read_file|25 16|25|f|v|t|f|pg_read_file_all_missing
+6209|pg_read_binary_file|25 16|17|f|v|t|f|pg_read_binary_file_all_missing
+6270|pg_ls_logicalsnapdir||2249|f|v|t|t|pg_ls_logicalsnapdir
+6271|pg_ls_logicalmapdir||2249|f|v|t|t|pg_ls_logicalmapdir
+6272|pg_ls_replslotdir|25|2249|f|v|t|t|pg_ls_replslotdir
 6210|pg_input_is_valid|25 25|16|f|s|t|f|pg_input_is_valid
 6211|pg_input_error_info|25 25|2249|f|s|t|f|pg_input_error_info
 6221|date_add|1184 1186|1184|f|s|t|f|timestamptz_pl_interval
@@ -1971,5 +1994,6 @@ const XML: &str = "2614|xmlexists|25 142|16|f|i|t|f|xmlexists
 /// its layout; the source, last, may hold `|`.
 pub fn procs() -> impl Iterator<Item = &'static str> {
     PROCS_1.lines().chain(PROCS_2.lines()).chain(PROCS_3.lines()).chain(NAMED.lines())
-        .chain(XML.lines()).chain(crate::type_functions::procs())
+        .chain(XML.lines()).chain(crate::type_functions::procs()).chain(crate::callable::procs())
+        .chain(crate::aggregates::procs())
 }

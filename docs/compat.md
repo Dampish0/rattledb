@@ -121,7 +121,6 @@ Known differences, kept out of those files:
 | `t.f` for a built-in function `f` other than `count`, `to_json`, `to_jsonb` and `row_to_json` | accepted | 42703 |
 | `DROP TYPE` of a type that a `CHECK` or an index names only after `RETURNING` | not always recorded: it can drop the type and then fail with `cache lookup failed` | 2BP01 |
 | A SQL function returning `record` whose columns don't match the call | 42P13 or 22001 with a `during startup` context, before its statements run | the same error without the context, after they ran (and are rolled back) |
-| `lo_import`, `lo_export` of server files ([large objects](large_objects.md)) | accepted for a superuser | 0A000 |
 | Collations that don't compare bytes (`en_US`, ICU, nondeterministic) | accepted | 42704, or 0A000 for `CREATE COLLATION` ([settings](settings.md#collations)) |
 | Conflicting implicit collations, and explicit ones across `CASE`, `UNION` or function arguments | 42P22, 42P21 | accepted |
 | `gist_hstore_ops` | GiST index | 0A000 |
@@ -148,7 +147,8 @@ Known differences, kept out of those files:
 | `AT TIME ZONE`, `TRIM` and `SUBSTRING ... FROM` in a stored CHECK, default or index expression, printed back | SQL syntax | the plain function call |
 | `COPY ... (ENCODING ...)` and `convert*` with an encoding of several bytes, such as EUC_JP or GBK | converts | 0A000 |
 | A system column in COPY's WHERE | accepted | 42703 |
-| A server file or program in COPY | superusers | 0A000 |
+| `COPY ... PROGRAM` | superusers | 0A000 |
+| COPY with a server file inside a function | runs | 0A000 |
 | `XMLTABLE`, `XMLSERIALIZE ... INDENT`, the `table_to_xml` family, XPath's `namespace` axis and `id()` ([XML](xml.md#xpath)) | supported | 0A000, or 42883 for the family |
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
@@ -176,7 +176,6 @@ Known differences, kept out of those files:
 | The path name `AS name` in JSON_TABLE | appears in plans and view text | only checked for duplicates |
 | `JSON_SERIALIZE` of a `jsonb` value | returns the value's binary form as text | returns its JSON text |
 | SQL/JSON nested about 200 calls or `NESTED PATH`s deep, or `IS JSON` on a document about 100 levels deep | accepted | 54001 from the parser; `IS JSON` says false |
-| `json_agg_strict`, `json_object_agg_strict`, `_unique` and `_unique_strict` | listed in `pg_proc` | work, but aren't listed |
 | `PREPARE` of a statement that the role may not run | accepted; `EXECUTE` fails | 42501 already at `PREPARE` |
 | `PREPARE TRANSACTION` when a deferred trigger's function changes the schema | accepted | 0A000 |
 | `'jan-5 2026'::date`, `'10:20 2026-01-01 abc3'::timestamptz` (a made-up zone name after a date that follows the time) | 22007 | accepted |
@@ -217,6 +216,10 @@ Known differences, kept out of those files:
 | Extended statistics | dependencies and MCV lists, used by the planner | `n_distinct` only, not used by the planner |
 | `pg_depend` for a user operator in a view | the operator | its function |
 | Counters of `pg_stat_io`, `pg_stat_slru`, `pg_statio_*` and of the views about WAL receivers, recovery conflicts and progress | counted | 0 or no rows; `stats_reset` is NULL |
+| `pg_jit_available()`; `icu_unicode_version()`; `pg_collation_actual_version` and `pg_database_collation_actual_version` | depend on the build | false; NULL; NULL |
+| `pg_split_walfile_name` | segments of 16 MB by default | segments of 1 MB, as its WAL file names have |
+| `pg_tablespace_size('pg_global')` | the shared catalogs | 0 |
+| The domains `information_schema.cardinal_number`, `character_data`, `sql_identifier`, `time_stamp` and `yes_or_no` | types | 42704 |
 | `information_schema.sql_features`, `sql_implementation_info`, `sql_parts` and `sql_sizing`; `pg_shmem_allocations`, `pg_backend_memory_contexts` | present | 42P01 |
 | Built-in rows of `pg_conversion` | 128 | the 68 between UTF8, encodings with one byte for a character and each other, with `conproc` 0 |
 | Descriptions of built-in operators and casts' functions, as `\do+` shows | present | NULL |
@@ -349,8 +352,7 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
 - A built-in type that a user type hides, with `pg_catalog` last on the path,
   is still shown without its schema.
 - CONCURRENTLY takes the ordinary locks. CLUSTER moves no rows and, with
-  VERBOSE, sends no INFO. REINDEX SYSTEM does nothing, and REINDEX DATABASE
-  skips tables the role does not own.
+  VERBOSE, sends no INFO. REINDEX SYSTEM does nothing.
 - `VACUUM` finds the free room of a table's pages and shrinks no file: empty
   pages at the end of a heap stay (PostgreSQL cuts them off). Index pages
   that became empty are used again, apart from inner pages and the first leaf
@@ -431,9 +433,8 @@ The `advisory_locks` and `notify` cases, isolation schedules under
 See [roles](roles.md) for SQL grants, role authentication, ownership, row
 policies and remaining differences. These additions use tags 140 through 144
 independently of the table definition format. The PostgreSQL 17 recordings
-in `roles`, `role_matrix` and `role_security` exercise 690 statements. The managed durable regression run matched 3,372
-of 3,919 statements. Comparing by file and statement number found no
-changed passes relative to w9-trunk.
+in `roles`, `role_matrix`, `role_security`, `predefined_roles`,
+`role_membership_options` and `grant_options` exercise 1,095 statements.
 
 ## Full-text search
 

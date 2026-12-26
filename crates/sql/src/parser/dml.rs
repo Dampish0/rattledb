@@ -70,6 +70,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// STDIN and STDOUT mean the client in both directions, as in PostgreSQL.
+    fn copy_end(&mut self) -> Result<CopyEnd, SqlError> {
+        if self.eat_kw("program") {
+            if self.is_kw("stdin") || self.is_kw("stdout") {
+                return Err(SqlError::new("42601", String::from("STDIN/STDOUT not allowed with PROGRAM")));
+            }
+            if !matches!(self.peek().kind, TokenKind::String(_)) { return Err(self.unexpected()); }
+            return self.copy_text().map(CopyEnd::Program);
+        }
+        if matches!(self.peek().kind, TokenKind::String(_)) { return self.copy_text().map(CopyEnd::File); }
+        if self.eat_kw("stdin") || self.eat_kw("stdout") { return Ok(CopyEnd::Client); }
+        Err(self.unexpected())
+    }
+
     pub(super) fn copy_statement(&mut self) -> Result<Statement, SqlError> {
         self.bump();
         let binary = self.eat_kw("binary");
@@ -86,10 +100,7 @@ impl<'a> Parser<'a> {
         let input = self.eat_kw("from");
         if !input { self.expect_kw("to")?; }
         if input && matches!(source, CopySource::Query(_)) { return Err(self.unexpected()); }
-        if matches!(self.peek().kind, TokenKind::String(_)) || self.is_kw("program") {
-            return Err(unsupported("server-side COPY", self.start()));
-        }
-        self.expect_kw(if input { "stdin" } else { "stdout" })?;
+        let end = self.copy_end()?;
         let mut options = CopyOptions::default();
         if binary { options.format = Some(String::from("binary")); }
         let using = self.eat_kw("using");
@@ -124,7 +135,7 @@ impl<'a> Parser<'a> {
             self.bump();
             filter = Some(self.expr()?);
         }
-        options.statement(source, input, filter).map(Statement::Copy)
+        options.statement(source, input, end, filter).map(Statement::Copy)
     }
 
     pub(super) fn name_list(&mut self) -> Result<Vec<Ident>, SqlError> {
@@ -677,7 +688,7 @@ impl CopyOptions {
 
     /// The statement, once the options fit each other. The checks are in
     /// PostgreSQL's order.
-    fn statement(self, source: CopySource, input: bool, filter: Option<Expr>) -> Result<CopyStatement, SqlError> {
+    fn statement(self, source: CopySource, input: bool, end: CopyEnd, filter: Option<Expr>) -> Result<CopyStatement, SqlError> {
         let csv = self.format.as_deref() == Some("csv");
         let binary = self.format.as_deref() == Some("binary");
         if binary {
@@ -735,7 +746,7 @@ impl CopyOptions {
         let ignore = self.ignore == Some(true);
         if binary && ignore { return Err(refused("42601", "only ON_ERROR STOP is allowed in BINARY mode")); }
         Ok(CopyStatement {
-            source, input, binary, csv, header, delimiter, quote, escape, null, filter, ignore,
+            source, input, end, binary, csv, header, delimiter, quote, escape, null, filter, ignore,
             force_quote: self.force_quote, force_null: self.force_null, force_not_null: self.force_not_null,
             default: self.default, encoding: self.encoding, verbose: self.verbose == Some(true),
         })

@@ -1,0 +1,1000 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema pdr;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+create table pdr.t(a int primary key, b text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into pdr.t values (1,'a'),(2,'b');
+--
+tag: INSERT 0 2
+
+=== #4 (line 5)
+create sequence pdr.s;
+--
+tag: CREATE SEQUENCE
+
+=== #5 (line 6)
+create view pdr.v as select * from pdr.t;
+--
+tag: CREATE VIEW
+
+=== #6 (line 7)
+create materialized view pdr.m as select 1 as x;
+--
+tag: SELECT 1
+
+=== #7 (line 8)
+create function pdr.f() returns int language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+revoke all on function pdr.f() from public;
+--
+tag: REVOKE
+
+=== #9 (line 10)
+create table pdr.secret(a int);
+--
+tag: CREATE TABLE
+
+=== #10 (line 11)
+alter table pdr.secret enable row level security;
+--
+tag: ALTER TABLE
+
+=== #11 (line 12)
+insert into pdr.secret values (1);
+--
+tag: INSERT 0 1
+
+=== #12 (line 13)
+select oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolconnlimit, rolbypassrls from pg_roles where rolname like 'pg\_%' order by oid;
+--
+columns: oid (oid 26) | rolname (name 19) | rolsuper (bool 16) | rolinherit (bool 16) | rolcreaterole (bool 16) | rolcreatedb (bool 16) | rolcanlogin (bool 16) | rolreplication (bool 16) | rolconnlimit (int4 23) | rolbypassrls (bool 16)
+row: 3373 | pg_monitor | f | t | f | f | f | f | -1 | f
+row: 3374 | pg_read_all_settings | f | t | f | f | f | f | -1 | f
+row: 3375 | pg_read_all_stats | f | t | f | f | f | f | -1 | f
+row: 3377 | pg_stat_scan_tables | f | t | f | f | f | f | -1 | f
+row: 4200 | pg_signal_backend | f | t | f | f | f | f | -1 | f
+row: 4544 | pg_checkpoint | f | t | f | f | f | f | -1 | f
+row: 4550 | pg_use_reserved_connections | f | t | f | f | f | f | -1 | f
+row: 4569 | pg_read_server_files | f | t | f | f | f | f | -1 | f
+row: 4570 | pg_write_server_files | f | t | f | f | f | f | -1 | f
+row: 4571 | pg_execute_server_program | f | t | f | f | f | f | -1 | f
+row: 6171 | pg_database_owner | f | t | f | f | f | f | -1 | f
+row: 6181 | pg_read_all_data | f | t | f | f | f | f | -1 | f
+row: 6182 | pg_write_all_data | f | t | f | f | f | f | -1 | f
+row: 6304 | pg_create_subscription | f | t | f | f | f | f | -1 | f
+row: 6337 | pg_maintain | f | t | f | f | f | f | -1 | f
+tag: SELECT 15
+
+=== #13 (line 14)
+select roleid::regrole::text, member::regrole::text, grantor = 10 as bootstrap, admin_option, inherit_option, set_option from pg_auth_members where member < 16384 order by roleid;
+--
+columns: roleid (text 25) | member (text 25) | bootstrap (bool 16) | admin_option (bool 16) | inherit_option (bool 16) | set_option (bool 16)
+row: pg_read_all_settings | pg_monitor | t | f | t | t
+row: pg_read_all_stats | pg_monitor | t | f | t | t
+row: pg_stat_scan_tables | pg_monitor | t | f | t | t
+tag: SELECT 3
+
+=== #14 (line 15)
+create role pdr_read;
+--
+tag: CREATE ROLE
+
+=== #15 (line 16)
+create role pdr_write;
+--
+tag: CREATE ROLE
+
+=== #16 (line 17)
+create role pdr_keep;
+--
+tag: CREATE ROLE
+
+=== #17 (line 18)
+create role pdr_watch;
+--
+tag: CREATE ROLE
+
+=== #18 (line 19)
+create role pdr_plain;
+--
+tag: CREATE ROLE
+
+=== #19 (line 20)
+grant pg_read_all_data to pdr_read;
+--
+tag: GRANT ROLE
+
+=== #20 (line 21)
+grant pg_write_all_data to pdr_write;
+--
+tag: GRANT ROLE
+
+=== #21 (line 22)
+grant pg_maintain to pdr_keep;
+--
+tag: GRANT ROLE
+
+=== #22 (line 23)
+grant pg_monitor to pdr_watch;
+--
+tag: GRANT ROLE
+
+=== #23 (line 25)
+set role pdr_read;
+--
+tag: SET
+
+=== #24 (line 26)
+select * from pdr.t order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 1 | a
+row: 2 | b
+tag: SELECT 2
+
+=== #25 (line 27)
+select * from pdr.v order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 1 | a
+row: 2 | b
+tag: SELECT 2
+
+=== #26 (line 28)
+select * from pdr.m;
+--
+columns: x (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #27 (line 29)
+select count(*) from pdr.secret;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #28 (line 30)
+select last_value from pdr.s;
+--
+columns: last_value (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #29 (line 31)
+select nextval('pdr.s');
+--
+ERROR 42501 permission denied for sequence s
+
+=== #30 (line 32)
+insert into pdr.t values (3);
+--
+ERROR 42501 permission denied for table t
+
+=== #31 (line 33)
+update pdr.t set b = 'x';
+--
+ERROR 42501 permission denied for table t
+
+=== #32 (line 34)
+select pdr.f();
+--
+ERROR 42501 permission denied for function f
+
+=== #33 (line 35)
+create table pdr.x();
+--
+ERROR 42501 permission denied for schema pdr [position 14]
+
+=== #34 (line 36)
+select * from pdr.t for update;
+--
+ERROR 42501 permission denied for table t
+
+=== #35 (line 37)
+select count(*) > 0 from pg_authid;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #36 (line 38)
+select count(*) > 0 from pg_shadow;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #37 (line 39)
+select has_table_privilege('pdr.t','select'), has_table_privilege('pdr.t','insert'), has_schema_privilege('pdr','usage'), has_schema_privilege('pdr','create');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_schema_privilege (bool 16) | has_schema_privilege (bool 16)
+row: t | f | t | f
+tag: SELECT 1
+
+=== #38 (line 40)
+select has_sequence_privilege('pdr.s','select'), has_sequence_privilege('pdr.s','usage'), has_column_privilege('pdr.t','a','select'), has_any_column_privilege('pdr.t','insert');
+--
+columns: has_sequence_privilege (bool 16) | has_sequence_privilege (bool 16) | has_column_privilege (bool 16) | has_any_column_privilege (bool 16)
+row: t | f | t | f
+tag: SELECT 1
+
+=== #39 (line 41)
+select has_table_privilege('pg_authid','select'), has_table_privilege('pdr.t','select with grant option'), has_table_privilege('pdr.t','references'), has_table_privilege('pdr.t','maintain');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_table_privilege (bool 16)
+row: t | f | f | f
+tag: SELECT 1
+
+=== #40 (line 42)
+grant select on pdr.t to pdr_plain;
+--
+notice: WARNING 01007 no privileges were granted for "t"
+tag: GRANT
+
+=== #41 (line 43)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #42 (line 44)
+lock table pdr.t in access share mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #43 (line 45)
+rollback;
+--
+tag: ROLLBACK
+
+=== #44 (line 46)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #45 (line 47)
+lock table pdr.t in row exclusive mode;
+--
+ERROR 42501 permission denied for table t
+transaction status: E
+
+=== #46 (line 48)
+rollback;
+--
+tag: ROLLBACK
+
+=== #47 (line 49)
+reset role;
+--
+tag: RESET
+
+=== #48 (line 51)
+set role pdr_write;
+--
+tag: SET
+
+=== #49 (line 52)
+select * from pdr.t;
+--
+ERROR 42501 permission denied for table t
+
+=== #50 (line 53)
+insert into pdr.t values (3);
+--
+tag: INSERT 0 1
+
+=== #51 (line 54)
+insert into pdr.t values (3) on conflict do nothing;
+--
+tag: INSERT 0 0
+
+=== #52 (line 55)
+update pdr.t set b = 'x';
+--
+tag: UPDATE 3
+
+=== #53 (line 56)
+update pdr.t set b = 'x' where a = 1;
+--
+ERROR 42501 permission denied for table t
+
+=== #54 (line 57)
+delete from pdr.t where true;
+--
+tag: DELETE 3
+
+=== #55 (line 58)
+truncate pdr.t;
+--
+ERROR 42501 permission denied for table t
+
+=== #56 (line 59)
+insert into pdr.v values (9);
+--
+tag: INSERT 0 1
+
+=== #57 (line 60)
+select nextval('pdr.s');
+--
+columns: nextval (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #58 (line 61)
+select setval('pdr.s', 3);
+--
+columns: setval (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #59 (line 62)
+select last_value from pdr.s;
+--
+ERROR 42501 permission denied for sequence s
+
+=== #60 (line 63)
+select has_table_privilege('pdr.t','select'), has_table_privilege('pdr.t','insert'), has_table_privilege('pdr.t','delete'), has_table_privilege('pdr.t','truncate'), has_schema_privilege('pdr','usage');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_schema_privilege (bool 16)
+row: f | t | t | f | t
+tag: SELECT 1
+
+=== #61 (line 64)
+select has_sequence_privilege('pdr.s','select'), has_sequence_privilege('pdr.s','usage'), has_sequence_privilege('pdr.s','update'), has_column_privilege('pdr.t','a','update');
+--
+columns: has_sequence_privilege (bool 16) | has_sequence_privilege (bool 16) | has_sequence_privilege (bool 16) | has_column_privilege (bool 16)
+row: f | f | t | t
+tag: SELECT 1
+
+=== #62 (line 65)
+select has_table_privilege('pg_authid','insert'), has_table_privilege('pg_class','update'), has_table_privilege('pg_authid','select');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_table_privilege (bool 16)
+row: f | f | f
+tag: SELECT 1
+
+=== #63 (line 66)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #64 (line 67)
+lock table pdr.t in row exclusive mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #65 (line 68)
+rollback;
+--
+tag: ROLLBACK
+
+=== #66 (line 69)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #67 (line 70)
+lock table pdr.t in access exclusive mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #68 (line 71)
+rollback;
+--
+tag: ROLLBACK
+
+=== #69 (line 72)
+reset role;
+--
+tag: RESET
+
+=== #70 (line 74)
+set role pdr_keep;
+--
+tag: SET
+
+=== #71 (line 75)
+analyze pdr.t;
+--
+ERROR 42501 permission denied for schema pdr
+
+=== #72 (line 76)
+reset role;
+--
+tag: RESET
+
+=== #73 (line 77)
+grant usage on schema pdr to pdr_keep, pdr_plain;
+--
+tag: GRANT
+
+=== #74 (line 78)
+set role pdr_keep;
+--
+tag: SET
+
+=== #75 (line 79)
+select has_table_privilege('pdr.t','maintain'), has_table_privilege('pdr.t','select'), has_schema_privilege('pdr','usage');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_schema_privilege (bool 16)
+row: t | f | t
+tag: SELECT 1
+
+=== #76 (line 80)
+analyze pdr.t;
+--
+tag: ANALYZE
+
+=== #77 (line 81)
+vacuum pdr.t;
+--
+tag: VACUUM
+
+=== #78 (line 82)
+refresh materialized view pdr.m;
+--
+tag: REFRESH MATERIALIZED VIEW
+
+=== #79 (line 83)
+reindex table pdr.t;
+--
+tag: REINDEX
+
+=== #80 (line 84)
+reindex index pdr.t_pkey;
+--
+tag: REINDEX
+
+=== #81 (line 85)
+reindex schema pdr;
+--
+tag: REINDEX
+
+=== #82 (line 86)
+cluster pdr.t using t_pkey;
+--
+tag: CLUSTER
+
+=== #83 (line 87)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #84 (line 88)
+lock table pdr.t in access exclusive mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #85 (line 89)
+rollback;
+--
+tag: ROLLBACK
+
+=== #86 (line 90)
+select * from pdr.t;
+--
+ERROR 42501 permission denied for table t
+
+=== #87 (line 91)
+create index on pdr.t(b);
+--
+ERROR 42501 must be owner of table t
+
+=== #88 (line 92)
+drop index pdr.t_pkey;
+--
+ERROR 42501 must be owner of index t_pkey
+
+=== #89 (line 93)
+reset role;
+--
+tag: RESET
+
+=== #90 (line 95)
+set role pdr_plain;
+--
+tag: SET
+
+=== #91 (line 96)
+refresh materialized view pdr.m;
+--
+ERROR 42501 permission denied for materialized view m
+
+=== #92 (line 97)
+refresh materialized view pdr.t;
+--
+ERROR 42501 permission denied for table t
+
+=== #93 (line 98)
+reindex table pdr.t;
+--
+ERROR 42501 permission denied for table t
+
+=== #94 (line 99)
+reindex index pdr.t_pkey;
+--
+ERROR 42501 permission denied for index t_pkey
+
+=== #95 (line 100)
+reindex schema pdr;
+--
+ERROR 42501 must be owner of schema pdr
+
+=== #96 (line 101)
+cluster pdr.t using t_pkey;
+--
+ERROR 42501 permission denied for table t
+
+=== #97 (line 102)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #98 (line 103)
+lock table pdr.t in access share mode;
+--
+ERROR 42501 permission denied for table t
+transaction status: E
+
+=== #99 (line 104)
+rollback;
+--
+tag: ROLLBACK
+
+=== #100 (line 105)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #101 (line 106)
+lock table pdr.t in share mode;
+--
+ERROR 42501 permission denied for table t
+transaction status: E
+
+=== #102 (line 107)
+rollback;
+--
+tag: ROLLBACK
+
+=== #103 (line 108)
+reset role;
+--
+tag: RESET
+
+=== #104 (line 109)
+grant maintain on pdr.t, pdr.m to pdr_plain;
+--
+tag: GRANT
+
+=== #105 (line 110)
+set role pdr_plain;
+--
+tag: SET
+
+=== #106 (line 111)
+refresh materialized view pdr.m;
+--
+tag: REFRESH MATERIALIZED VIEW
+
+=== #107 (line 112)
+reindex table pdr.t;
+--
+tag: REINDEX
+
+=== #108 (line 113)
+reindex index pdr.t_pkey;
+--
+tag: REINDEX
+
+=== #109 (line 114)
+cluster pdr.t using t_pkey;
+--
+tag: CLUSTER
+
+=== #110 (line 115)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #111 (line 116)
+lock table pdr.t in access share mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #112 (line 117)
+lock table pdr.t in access exclusive mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #113 (line 118)
+rollback;
+--
+tag: ROLLBACK
+
+=== #114 (line 119)
+reset role;
+--
+tag: RESET
+
+=== #115 (line 120)
+revoke maintain on pdr.t from pdr_plain;
+--
+tag: REVOKE
+
+=== #116 (line 121)
+grant insert on pdr.t to pdr_plain;
+--
+tag: GRANT
+
+=== #117 (line 122)
+set role pdr_plain;
+--
+tag: SET
+
+=== #118 (line 123)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #119 (line 124)
+lock table pdr.t in row share mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #120 (line 125)
+lock table pdr.t in row exclusive mode;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #121 (line 126)
+lock table pdr.t in share mode;
+--
+ERROR 42501 permission denied for table t
+transaction status: E
+
+=== #122 (line 127)
+rollback;
+--
+tag: ROLLBACK
+
+=== #123 (line 128)
+reset role;
+--
+tag: RESET
+
+=== #124 (line 130)
+set role pdr_watch;
+--
+tag: SET
+
+=== #125 (line 131)
+select current_setting('data_directory') <> '';
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #126 (line 132)
+select count(*) from pg_settings where name = 'data_directory';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #127 (line 133)
+select pg_has_role('pdr_watch','pg_read_all_settings','usage'), pg_has_role('pdr_watch','pg_read_all_stats','usage'), pg_has_role('pdr_watch','pg_stat_scan_tables','member'), pg_has_role('pdr_watch','pg_checkpoint','member');
+--
+columns: pg_has_role (bool 16) | pg_has_role (bool 16) | pg_has_role (bool 16) | pg_has_role (bool 16)
+row: t | t | t | f
+tag: SELECT 1
+
+=== #128 (line 134)
+reset role;
+--
+tag: RESET
+
+=== #129 (line 135)
+set role pdr_plain;
+--
+tag: SET
+
+=== #130 (line 136)
+select current_setting('data_directory');
+--
+ERROR 42501 permission denied to examine "data_directory"
+
+=== #131 (line 137)
+select count(*) from pg_settings where name = 'data_directory';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #132 (line 138)
+reset role;
+--
+tag: RESET
+
+=== #133 (line 140)
+drop role pg_monitor;
+--
+ERROR 2BP01 cannot drop role pg_monitor because it is required by the database system
+
+=== #134 (line 141)
+drop role if exists pg_monitor, pdr_none;
+--
+notice: NOTICE 00000 role "pdr_none" does not exist, skipping
+ERROR 2BP01 cannot drop role pg_monitor because it is required by the database system
+
+=== #135 (line 142)
+alter role pg_monitor login;
+--
+ERROR 42939 role name "pg_monitor" is reserved
+
+=== #136 (line 143)
+alter role pg_monitor rename to pdr_x;
+--
+ERROR 42939 role name "pg_monitor" is reserved
+
+=== #137 (line 144)
+alter role pg_monitor set work_mem = '1MB';
+--
+ERROR 42939 role name "pg_monitor" is reserved
+
+=== #138 (line 145)
+alter role pg_monitor reset all;
+--
+ERROR 42939 role name "pg_monitor" is reserved
+
+=== #139 (line 146)
+alter user pg_read_all_data password 'x';
+--
+ERROR 42939 role name "pg_read_all_data" is reserved
+
+=== #140 (line 147)
+alter role pdr_plain rename to pg_plain;
+--
+ERROR 42939 role name "pg_plain" is reserved
+
+=== #141 (line 148)
+create role pg_foo;
+--
+ERROR 42939 role name "pg_foo" is reserved
+
+=== #142 (line 149)
+create role pdr_new role pg_monitor;
+--
+tag: CREATE ROLE
+
+=== #143 (line 150)
+drop role if exists pdr_new;
+--
+tag: DROP ROLE
+
+=== #144 (line 151)
+grant pg_monitor to pg_read_all_data;
+--
+tag: GRANT ROLE
+
+=== #145 (line 152)
+grant pg_read_all_data to pg_read_all_data;
+--
+ERROR 0LP01 role "pg_read_all_data" is a member of role "pg_read_all_data"
+
+=== #146 (line 153)
+grant pg_database_owner to pdr_plain;
+--
+ERROR XX000 role "pg_database_owner" cannot have explicit members
+
+=== #147 (line 155)
+grant pdr_plain to pg_monitor;
+--
+tag: GRANT ROLE
+
+=== #148 (line 156)
+revoke pg_read_all_stats from pg_monitor;
+--
+tag: REVOKE ROLE
+
+=== #149 (line 157)
+select roleid::regrole::text from pg_auth_members where member = 3373 order by 1;
+--
+columns: roleid (text 25)
+row: pdr_plain
+row: pg_read_all_settings
+row: pg_stat_scan_tables
+tag: SELECT 3
+
+=== #150 (line 158)
+select pg_has_role('pdr_watch','pg_read_all_stats','usage');
+--
+columns: pg_has_role (bool 16)
+row: f
+tag: SELECT 1
+
+=== #151 (line 159)
+grant pg_read_all_stats to pg_monitor;
+--
+tag: GRANT ROLE
+
+=== #152 (line 160)
+select roleid::regrole::text, inherit_option, set_option from pg_auth_members where member = 3373 order by 1;
+--
+columns: roleid (text 25) | inherit_option (bool 16) | set_option (bool 16)
+row: pdr_plain | t | t
+row: pg_read_all_settings | t | t
+row: pg_read_all_stats | t | t
+row: pg_stat_scan_tables | t | t
+tag: SELECT 4
+
+=== #153 (line 161)
+revoke inherit option for pg_read_all_stats from pg_monitor;
+--
+tag: REVOKE ROLE
+
+=== #154 (line 162)
+select pg_has_role('pdr_watch','pg_read_all_stats','usage'), pg_has_role('pdr_watch','pg_read_all_stats','member');
+--
+columns: pg_has_role (bool 16) | pg_has_role (bool 16)
+row: f | t
+tag: SELECT 1
+
+=== #155 (line 163)
+grant pg_read_all_stats to pg_monitor with inherit true;
+--
+tag: GRANT ROLE
+
+=== #156 (line 164)
+revoke pdr_plain from pg_monitor;
+--
+tag: REVOKE ROLE
+
+=== #157 (line 165)
+revoke pg_checkpoint from pg_monitor;
+--
+notice: WARNING 01000 role "pg_monitor" has not been granted membership in role "pg_checkpoint" by role "rattledb"
+tag: REVOKE ROLE
+
+=== #158 (line 166)
+set role pg_monitor;
+--
+tag: SET
+
+=== #159 (line 167)
+select current_user;
+--
+columns: current_user (name 19)
+row: pg_monitor
+tag: SELECT 1
+
+=== #160 (line 168)
+reset role;
+--
+tag: RESET
+
+=== #161 (line 169)
+comment on role pg_monitor is 'watches';
+--
+tag: COMMENT
+
+=== #162 (line 170)
+select shobj_description(3373, 'pg_authid');
+--
+columns: shobj_description (text 25)
+row: watches
+tag: SELECT 1
+
+=== #163 (line 171)
+comment on role pg_monitor is null;
+--
+tag: COMMENT
+
+=== #164 (line 173)
+create role pdr_boss createrole;
+--
+tag: CREATE ROLE
+
+=== #165 (line 174)
+set role pdr_boss;
+--
+tag: SET
+
+=== #166 (line 175)
+grant pg_monitor to pdr_plain;
+--
+ERROR 42501 permission denied to grant role "pg_monitor"
+
+=== #167 (line 176)
+grant pg_read_all_data to pdr_plain;
+--
+ERROR 42501 permission denied to grant role "pg_read_all_data"
+
+=== #168 (line 177)
+revoke pg_monitor from pdr_watch;
+--
+ERROR 42501 permission denied to revoke role "pg_monitor"
+
+=== #169 (line 178)
+alter role pg_monitor nologin;
+--
+ERROR 42939 role name "pg_monitor" is reserved
+
+=== #170 (line 179)
+drop role pg_monitor;
+--
+ERROR 42501 permission denied to drop role
+
+=== #171 (line 180)
+reset role;
+--
+tag: RESET
+
+=== #172 (line 181)
+grant pg_monitor to pdr_boss with admin option;
+--
+tag: GRANT ROLE
+
+=== #173 (line 182)
+set role pdr_boss;
+--
+tag: SET
+
+=== #174 (line 183)
+grant pg_monitor to pdr_plain;
+--
+tag: GRANT ROLE
+
+=== #175 (line 184)
+revoke pg_monitor from pdr_plain;
+--
+tag: REVOKE ROLE
+
+=== #176 (line 185)
+reset role;
+--
+tag: RESET
+
+=== #177 (line 186)
+set client_min_messages = error;
+--
+tag: SET
+
+=== #178 (line 187)
+drop schema pdr cascade;
+--
+tag: DROP SCHEMA
+
+=== #179 (line 188)
+drop role pdr_read, pdr_write, pdr_keep, pdr_watch, pdr_plain, pdr_boss;
+--
+tag: DROP ROLE

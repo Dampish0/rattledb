@@ -5,7 +5,7 @@
 //! VACUUM FULL has the store write the table and its indexes again.
 use super::*;
 use statistics::analyze::{self, Params};
-use statistics::{ColumnStat, RelationStat, Slot};
+use statistics::{ColumnStat, Slot};
 use statistics_objects::StatisticsObject;
 use sql::Maintain;
 use std::sync::Arc;

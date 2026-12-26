@@ -23,11 +23,22 @@ impl Engine {
         if name.is_empty() { ty } else { format!("{} {}",quote(name),ty) }
     }
 
+    /// An argument's default as PostgreSQL prints it, else as it was written.
+    pub(crate) fn default_text(&self, a: &plpgsql::Argument) -> String {
+        let printed = || {
+            let statement = sql::parse_stored(&format!("SELECT ({})",a.default)).ok()?.pop();
+            let Some(Statement::Select(s)) = statement else { return None; };
+            let [SelectItem::Expr { expr,.. }] = s.items.as_slice() else { return None; };
+            Some(stored(self,Place::Value(signature::declared_oid(a.ty,&a.declared)),expr,false)?.0)
+        };
+        printed().unwrap_or_else(|| a.default.clone())
+    }
+
     fn argument_text(&self, f: &plpgsql::Routine, defaults: bool) -> String {
         f.args.iter().map(|a| {
             let mut s = if a.mode=="in" && !f.procedure { String::new() } else { format!("{} ",a.mode.to_ascii_uppercase()) };
             s.push_str(&self.parameter_text(&a.name,a.ty,&a.declared));
-            if defaults && !a.default.is_empty() { s.push_str(" DEFAULT "); s.push_str(&a.default); }
+            if defaults && !a.default.is_empty() { s.push_str(" DEFAULT "); s.push_str(&self.default_text(a)); }
             s
         }).collect::<Vec<_>>().join(", ")
     }

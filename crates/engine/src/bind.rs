@@ -2448,12 +2448,12 @@ impl<'a> Binder<'a> {
             if name == "pg_partition_root" { bound = crate::builtin::relation_args(self.engine,bound)?; }
             if name.starts_with("brin_") {
                 // The index is a `regclass`; the block number beside it isn't.
-                let rest = bound.split_off(1.min(bound.len()));
-                bound = crate::builtin::relation_args(self.engine,bound)?;
-                bound.extend(rest);
+                bound = crate::builtin::first_named(self.engine,"regclass",bound)?;
             }
             return Ok(Bound::new(Kind::Call(name.to_string(),bound),ty,pos));
         }
+        if crate::utility::takes_relation(name) { bound = crate::builtin::first_named(self.engine,"regclass",bound)?; }
+        if name == "pg_basetype" { bound = crate::builtin::first_named(self.engine,"regtype",bound)?; }
         match (name, bound.len()) {
             ("lower", 1) | ("upper", 1) | ("length", 1) => {
                 let arg = bound.pop();

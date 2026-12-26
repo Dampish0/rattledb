@@ -168,10 +168,19 @@ def automatic(root):
 
         # Nor does it stand in the way of a change of definitions.
         rows(c, "insert into t select g, 'x' from generate_series(1, 100000) g")
+        # A busy machine is slow to change that many rows by itself: the same
+        # change of a table that is never analyzed says how slow.
+        rows(c, "create table still (k int, v text) with (autovacuum_enabled = off)")
+        rows(c, "insert into still select k, v from t")
         time.sleep(1)
         began = time.monotonic()
         rows(c, "alter table t add column w int")
-        assert time.monotonic() - began < 10
+        beside = time.monotonic() - began
+        began = time.monotonic()
+        rows(c, "alter table still add column w int")
+        alone = time.monotonic() - began
+        assert beside < max(10, 3 * alone), (beside, alone)
+        rows(c, "drop table still")
         rows(c, "drop table few")
 
         result = subprocess.run([BIN, "basebackup", "--from", f"127.0.0.1:{PORT}", "--data", root / "standby"],

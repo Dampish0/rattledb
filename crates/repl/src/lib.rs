@@ -3,6 +3,7 @@
 mod control;
 mod transport;
 mod sender;
+mod ranges;
 mod receiver;
 mod backup;
 mod standard;

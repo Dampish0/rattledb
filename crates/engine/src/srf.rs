@@ -21,12 +21,13 @@ pub fn supported(name: &str) -> bool {
         "jsonb_object_keys" | "json_array_elements" | "json_array_elements_text" |
         "jsonb_array_elements" | "jsonb_array_elements_text" | "pg_listening_channels" | "pg_partition_tree"
         | "pg_event_trigger_ddl_commands" | "pg_event_trigger_dropped_objects" | "pg_prepared_xact" | "pg_prepared_statement" | "pg_input_error_info")
-        || crate::search::supported(name) || crate::hstore_ext::SETS.contains(&name)
+        || crate::file_functions::is_listing(name) || crate::utility::is_listing(name) || crate::search::supported(name) || crate::hstore_ext::SETS.contains(&name)
 }
 
 /// The built-ins with several OUT parameters that a select list can call.
 pub fn has_outputs(name: &str) -> bool {
-    matches!(name, "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" | "pg_options_to_table" | "aclexplode" | "pg_input_error_info")
+    matches!(name, "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" | "pg_options_to_table" | "aclexplode" | "pg_input_error_info" | "pg_stat_file")
+        || crate::file_functions::is_folder(name) || crate::utility::is_listing(name)
 }
 
 /// The value a FROM item of functions has where its name stands for it.
@@ -182,6 +183,10 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
         ("pg_partition_ancestors",1) => (vec![Int8],vec![("relid",Int8)]),
         ("pg_partition_tree",1) => (vec![Int8],vec![("relid",Int8),("parentrelid",Int8),("isleaf",Bool),("level",Int4)]),
         ("pg_input_error_info",2) => (vec![Text,Text],crate::input_check::FIELDS.iter().map(|f| (*f,Text)).collect()),
+        _ if crate::file_functions::is_listing(name) =>
+            crate::file_functions::listing(name,n,alias).ok_or_else(|| bind::not_exist_function(name,&values,pos))?,
+        _ if crate::utility::is_listing(name) =>
+            crate::utility::listing(name,n).ok_or_else(|| bind::not_exist_function(name,&values,pos))?,
         ("aclexplode",1) => (vec![Array(25)],vec![("grantor",Int8),("grantee",Int8),("privilege_type",Text),("is_grantable",Bool)]),
         ("pg_options_to_table",1) => (vec![Array(25)],vec![("option_name",Text),("option_value",Text)]),
         ("regexp_matches" | "regexp_split_to_table",2..=3) =>
@@ -212,7 +217,8 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
     let values = if relations { crate::builtin::relation_args(b.engine,values)? } else { values };
     let mut args = Vec::new();
     for (a,t) in values.into_iter().zip(params) { args.push(b.coerce_implicit(a,t)?); }
-    let slot = |name: &str,ty| join::Slot { wire: if relations && ty == Int8 { Some(2205) } else { None },
+    let called = name;
+    let slot = |name: &str,ty| join::Slot { wire: if relations && ty == Int8 { Some(2205) } else { crate::utility::column_wire(called,name) },
         name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: None, domain: 0,
     };
     let columns: Vec<_> = fields.into_iter().map(|(s,t)| slot(s,t)).collect();
@@ -298,6 +304,11 @@ impl Function {
             let v = eval(engine,b,outer,finished)?;
             // It returns no set, so that NULL gives its one row.
             if v.is_null() && self.name == "pg_input_error_info" { return Ok(vec![vec![Null; crate::input_check::FIELDS.len()]]); }
+            if v.is_null() && crate::utility::is_row(&self.name) {
+                let width = crate::utility::listing(&self.name,self.args.len()).map_or(0,|l| l.1.len());
+                return Ok(vec![vec![Null; width]]);
+            }
+            if v.is_null() && self.name == "pg_stat_file" { return Ok(vec![vec![Null;6]]); }
             if v.is_null() && !matches!(self.name.as_str(),"unnest" | "string_to_table") { return Ok(Vec::new()); }
             args.push(v);
         }
@@ -308,6 +319,8 @@ impl Function {
             // These give records themselves where one is wanted.
             (_,_) if crate::tablefunc::is_call(name) => return crate::tablefunc::rows(db,self,&args),
             ("pg_input_error_info",[Text(s),Text(ty)]) => vec![db.input_error_row(s,ty)?],
+            (_,_) if crate::file_functions::is_listing(name) => db.file_rows(name,&args)?,
+            (_,_) if crate::utility::is_listing(name) => db.utility_rows(name,&args)?,
             ("aclexplode",[Array(_,a)]) => grants::explode(db,a)?,
             // Both give no rows for a table that has nothing to do with partitions.
             ("pg_partition_ancestors",[Int8(n)]) => db.lineage(u32::try_from(*n).unwrap_or(0)).into_iter().map(|o| vec![Int8(i64::from(o))]).collect(),
@@ -322,7 +335,7 @@ impl Function {
             ("generate_series",_) => {
                 // The caller counts the rows that it keeps.
                 let mark = db.memory.mark();
-                let rows = series(db,&args)?;
+                let rows = crate::series::all(db,&args)?;
                 db.memory.release(mark);
                 rows
             }
@@ -376,41 +389,6 @@ impl Function {
         let names: types::FieldNames = Some(self.record.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into());
         Ok(rows.into_iter().map(|row| vec![Value::Record(2249,self.record.iter().map(|f| f.ty).zip(row).collect(),names.clone())]).collect())
     }
-}
-
-fn series(db: &Engine,args: &[Value]) -> Result<Vec<Row>,SqlError> {
-    use Value::*;
-    let mut x = args.first().ok_or_else(bad)?.clone();
-    let end = args.get(1).ok_or_else(bad)?;
-    let step = match args.get(2) {
-        Some(v) => v.clone(),
-        None => match x { Int4(_) => Int4(1), Int8(_) => Int8(1), _ => Number(types::Numeric::from_i64(1)) },
-    };
-    let zero = if matches!(step,Temporal(_)) { types::parse_text(Type::Interval,"0 seconds")? } else { Int4(0) };
-    let direction = types::compare(&step,&zero)?.ok_or_else(bad)?;
-    if direction == Ordering::Equal {
-        return Err(SqlError::new("22023","step size cannot equal zero".to_string()));
-    }
-    let mut out = Vec::new();
-    while types::compare(&x,end)? != Some(direction) {
-        db.check_cancel()?;
-        if out.len() >= 1_000_000 {
-            return Err(SqlError::new("54000","too many rows in generate_series".to_string()));
-        }
-        let row = vec![x.clone()];
-        db.memory.add(crate::memory::row_bytes(&row))?;
-        out.push(row);
-        if &x == end { break; }
-        let next = match (&x,&step) {
-            (Temporal(t),Temporal(d)) => Temporal(t.add(*d,db.settings.zone)?),
-            (Int4(t),Int4(d)) => match t.checked_add(*d) { Some(v) => Int4(v), None => break },
-            (Int8(t),Int8(d)) => match t.checked_add(*d) { Some(v) => Int8(v), None => break },
-            _ => types::arithmetic(types::ArithmeticOp::Add,&x,&step)?,
-        };
-        if types::compare(&next,&x)? != Some(direction) { return Err(bad()); }
-        x = next;
-    }
-    Ok(out)
 }
 
 /// ROWS FROM zips independent result sets and numbers the padded rows.

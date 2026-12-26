@@ -101,7 +101,7 @@ def test(c, other):
         ("except", "select count(*) from (select a, s from t except select a, s from t) x"),
         ("subquery kept", "select count(*) from u where (k, repeat('x', 100)) in (select a, s from t)"),
         ("cte", "with x as materialized (select * from t) select count(*) from x"),
-        ("generate_series", "select count(*) from generate_series(1, 1000000) g"),
+        ("generate_series", "select count(*) from (select g from generate_series(1, 1000000) g order by -g) x"),
         ("product", "select count(*) from generate_series(1, 2000) a, generate_series(1, 2000) b"),
         ("insert select", "insert into made select * from t"),
         ("update", "update t set s = s"),
@@ -112,6 +112,8 @@ def test(c, other):
     ]:
         refused(c, other, name, sql)
 
+    # The rows of a lone series are made one by one, so they take no memory.
+    passes(c, "streamed series", "select count(*) from generate_series(1, 3000000) g", [["3000000"]])
     passes(c, "return next function", """create function many() returns setof text language plpgsql as
         $$ begin for i in 1..1000000 loop return next repeat('y', 100); end loop; end $$""")
     refused(c, other, "return next", "select count(*) from many()")

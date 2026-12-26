@@ -1,0 +1,274 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select lo_import('/tmp/rattledb_cpf.none');
+--
+ERROR 58P01 could not open server file "/tmp/rattledb_cpf.none": No such file or directory
+
+=== #2 (line 3)
+select lo_import('/tmp');
+--
+ERROR 42809 could not read server file "/tmp": Is a directory
+
+=== #3 (line 4)
+select lo_import('/tmp', 5);
+--
+ERROR 42809 could not read server file "/tmp": Is a directory
+
+=== #4 (line 5)
+select lo_import('');
+--
+ERROR 58P01 could not open server file "": No such file or directory
+
+=== #5 (line 6)
+create role lof_r;
+--
+tag: CREATE ROLE
+
+=== #6 (line 7)
+set role lof_r;
+--
+tag: SET
+
+=== #7 (line 8)
+select lo_import('/etc/hostname');
+--
+ERROR 42501 permission denied for function lo_import
+
+=== #8 (line 9)
+select lo_import('/etc/hostname', 777009);
+--
+ERROR 42501 permission denied for function lo_import
+
+=== #9 (line 10)
+select lo_export(1, '/tmp/rattledb_cpf.lo');
+--
+ERROR 42501 permission denied for function lo_export
+
+=== #10 (line 11)
+reset role;
+--
+tag: RESET
+
+=== #11 (line 12)
+grant pg_read_server_files, pg_write_server_files to lof_r;
+--
+tag: GRANT ROLE
+
+=== #12 (line 13)
+set role lof_r;
+--
+tag: SET
+
+=== #13 (line 14)
+select lo_import('/etc/hostname');
+--
+ERROR 42501 permission denied for function lo_import
+
+=== #14 (line 15)
+select lo_export(1, '/tmp/rattledb_cpf.lo');
+--
+ERROR 42501 permission denied for function lo_export
+
+=== #15 (line 16)
+reset role;
+--
+tag: RESET
+
+=== #16 (line 17)
+drop role lof_r;
+--
+tag: DROP ROLE
+
+=== #17 (line 18)
+select lo_from_bytea(777001, '\x68656c6c6f0a776f726c64');
+--
+columns: lo_from_bytea (oid 26)
+row: 777001
+tag: SELECT 1
+
+=== #18 (line 19)
+select lo_export(777001, '/tmp/rattledb_cpf.lo');
+--
+columns: lo_export (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #19 (line 20)
+select lo_import('/tmp/rattledb_cpf.lo', 777002);
+--
+columns: lo_import (oid 26)
+row: 777002
+tag: SELECT 1
+
+=== #20 (line 21)
+select convert_from(lo_get(777002), 'UTF8');
+--
+columns: convert_from (text 25)
+row: "hello\nworld"
+tag: SELECT 1
+
+=== #21 (line 22)
+select lo_import('/tmp/rattledb_cpf.lo', 777002);
+--
+ERROR 23505 duplicate key value violates unique constraint "pg_largeobject_metadata_oid_index" [DETAIL: Key (oid)=(777002) already exists.]
+
+=== #22 (line 23)
+select lo_import('/tmp/rattledb_cpf.lo') > 16383;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #23 (line 25)
+select lo_from_bytea(777003, convert_to(repeat('0123456789abcdef', 20000), 'UTF8'));
+--
+columns: lo_from_bytea (oid 26)
+row: 777003
+tag: SELECT 1
+
+=== #24 (line 26)
+select lo_export(777003, '/tmp/rattledb_cpf.lo');
+--
+columns: lo_export (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #25 (line 27)
+select lo_import('/tmp/rattledb_cpf.lo', 777004);
+--
+columns: lo_import (oid 26)
+row: 777004
+tag: SELECT 1
+
+=== #26 (line 28)
+select length(lo_get(777004)), md5(lo_get(777004)) = md5(lo_get(777003));
+--
+columns: length (int4 23) | ?column? (bool 16)
+row: 320000 | t
+tag: SELECT 1
+
+=== #27 (line 29)
+select lo_export(777001, '/tmp/rattledb_cpf.lo');
+--
+columns: lo_export (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #28 (line 30)
+select lo_import('/tmp/rattledb_cpf.lo', 777005);
+--
+columns: lo_import (oid 26)
+row: 777005
+tag: SELECT 1
+
+=== #29 (line 31)
+select length(lo_get(777005));
+--
+columns: length (int4 23)
+row: 11
+tag: SELECT 1
+
+=== #30 (line 32)
+select lo_export(777001, '/nodir/x');
+--
+ERROR 58P01 could not create server file "/nodir/x": No such file or directory
+
+=== #31 (line 33)
+select lo_export(777001, '/tmp');
+--
+ERROR 42809 could not create server file "/tmp": Is a directory
+
+=== #32 (line 34)
+select lo_export(777009, '/tmp/rattledb_cpf.lo');
+--
+ERROR 42704 large object 777009 does not exist
+
+=== #33 (line 35)
+select lo_import(null);
+--
+columns: lo_import (oid 26)
+row: NULL
+tag: SELECT 1
+
+=== #34 (line 36)
+select lo_export(777001, null);
+--
+columns: lo_export (int4 23)
+row: NULL
+tag: SELECT 1
+
+=== #35 (line 37)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #36 (line 38)
+select lo_export(777001, '/tmp/rattledb_cpf.lo');
+--
+columns: lo_export (int4 23)
+row: 1
+tag: SELECT 1
+transaction status: T
+
+=== #37 (line 39)
+rollback;
+--
+tag: ROLLBACK
+
+=== #38 (line 40)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #39 (line 41)
+select lo_import('/tmp/rattledb_cpf.lo');
+--
+ERROR 25006 cannot execute lo_import() in a read-only transaction
+transaction status: E
+
+=== #40 (line 42)
+rollback;
+--
+tag: ROLLBACK
+
+=== #41 (line 43)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #42 (line 44)
+select lo_import('/tmp/rattledb_cpf.lo', 777006);
+--
+columns: lo_import (oid 26)
+row: 777006
+tag: SELECT 1
+transaction status: T
+
+=== #43 (line 45)
+rollback;
+--
+tag: ROLLBACK
+
+=== #44 (line 46)
+select lo_get(777006);
+--
+ERROR 42704 large object 777006 does not exist
+
+=== #45 (line 47)
+select count(lo_unlink(oid)) from pg_largeobject_metadata;
+--
+columns: count (int8 20)
+row: 6
+tag: SELECT 1
+
+=== #46 (line 48)
+select count(*) from pg_largeobject_metadata;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1

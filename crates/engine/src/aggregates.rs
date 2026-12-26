@@ -199,6 +199,26 @@ fn past_builtin(name: &str, args: &[Bound]) -> bool {
     }
 }
 
+/// The row of `pg_aggregate` that a line of `syscat::aggregates` describes.
+fn builtin_row(line: &str, rows: &mut system::Rows) {
+    const NAMES: [&str; 22] = ["aggfnoid", "aggkind", "aggnumdirectargs", "aggtransfn", "aggfinalfn", "aggcombinefn",
+        "aggserialfn", "aggdeserialfn", "aggmtransfn", "aggminvtransfn", "aggmfinalfn", "aggfinalextra", "aggmfinalextra",
+        "aggfinalmodify", "aggmfinalmodify", "aggsortop", "aggtranstype", "aggtransspace", "aggmtranstype",
+        "aggmtransspace", "agginitval", "aggminitval"];
+    let mut row = Vec::new();
+    for (name, field) in NAMES.iter().zip(line.split('|')) {
+        let number = || field.parse::<u32>().unwrap_or(0);
+        row.push((*name, match *name {
+            "aggkind" | "aggfinalmodify" | "aggmfinalmodify" => system::text(field),
+            "aggfinalextra" | "aggmfinalextra" => Value::Bool(field == "t"),
+            "agginitval" | "aggminitval" => if field == "~" { Value::Null } else { system::text(field) },
+            "aggnumdirectargs" | "aggtransspace" | "aggmtransspace" => system::num(number() as usize),
+            _ => system::id(number()),
+        }));
+    }
+    rows.push(&row);
+}
+
 impl Engine {
     /// Whether a call of `name`, which some user aggregate has, means a user
     /// routine rather than a built-in one.
@@ -586,6 +606,7 @@ impl Engine {
     }
 
     pub(super) fn aggregate_rows(&self, rows: &mut system::Rows) -> Result<(), SqlError> {
+        for line in syscat::aggregates::AGGREGATES.lines() { builtin_row(line, rows); }
         for (&oid, a) in &self.objects.aggregates {
             self.check_cancel()?;
             let support = |slot: usize| system::id(a.support.get(slot).copied().unwrap_or(0));

@@ -748,7 +748,7 @@ impl Engine {
         let (mut t,n) = self.tables.values().filter(|t|t.schema==schema).find_map(|t|
             t.indexes.iter().position(|x|x.spec.name==name.name).map(|n|(t.clone(),n)))
             .ok_or_else(||SqlError::new("42P01",format!("relation \"{}\" does not exist",name.name)))?;
-        self.require_owner(t.oid,"index",&name.name)?;
+        if rename.is_some() { self.require_owner(t.oid,"index",&name.name)?; } else { self.require_maintain(t.oid,"index",&name.name)?; }
         let tag = if let Some(id) = rename {
             if self.relation_exists(schema,&id.name) { return Err(SqlError::new("42P07",format!("relation \"{}\" already exists",id.name))); }
             let x = t.indexes.get_mut(n).ok_or_else(invalid)?;

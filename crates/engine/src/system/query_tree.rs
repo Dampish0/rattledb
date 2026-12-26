@@ -17,7 +17,7 @@ pub(crate) enum Link { Scalar, Exists, Array, Any(String), All(String) }
 
 /// The calls that PostgreSQL prints in SQL's own syntax.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Shape { CollationFor, Zone, Extract, Trim(&'static str), Position, Substring, Similar, Overlay, Overlaps }
+pub(crate) enum Shape { CollationFor, Zone, Extract, Trim(&'static str), Position, Substring, Similar, Overlay, Overlaps, Normalize(&'static str), Normalized(&'static str) }
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Form {
@@ -699,6 +699,7 @@ impl<'a> Reader<'a> {
                 if not { make(Form::Not(Box::new(found)),16) } else { found }
             }
             // Without its source, a call of the built-in function is taken for the operator.
+            ExprKind::Function { name,args,builtin: true,.. } if name == "is_normalized" => self.normal(true,args)?,
             ExprKind::Function { name,args,builtin: true,.. } if name == "overlaps" && self.tokens.is_empty() => self.shaped(Shape::Overlaps,name,args)?,
             ExprKind::Function { name,args,star,distinct,.. } => match self.function(name,args,*star,*distinct,at,None) {
                 Some(node) => node,
@@ -750,6 +751,19 @@ impl<'a> Reader<'a> {
         let args = self.every(args,&found.args)?;
         Some(make(Form::Call(Box::new(Call { name: quote(name),args,names: Vec::new(),variadic: false,aggregate: false,distinct: false,
             star: false,within: false,order: Vec::new(),filter: None,over: None })),found.result))
+    }
+
+    /// `x IS NFC NORMALIZED`, or `NORMALIZE(x, NFC)`.
+    fn normal(&mut self, test: bool, args: &[sql::Expr]) -> Option<Node> {
+        let form = match args.get(1).map(|a| &a.kind) {
+            None => "",
+            Some(ExprKind::String(s)) => match s.as_str() { "NFC" => "NFC", "NFD" => "NFD", "NFKC" => "NFKC", "NFKD" => "NFKD", _ => return None },
+            Some(_) => return None,
+        };
+        let arg = self.expr(args.first()?)?;
+        let arg = self.coerce(arg,TEXT,false)?;
+        let (shape,ty) = if test { (Shape::Normalized(form),16) } else { (Shape::Normalize(form),TEXT) };
+        Some(make(Form::Shaped(shape,vec![arg]),ty))
     }
 
     fn shaped(&mut self, shape: Shape, name: &str, args: &[sql::Expr]) -> Option<Node> {
@@ -899,11 +913,12 @@ impl<'a> Reader<'a> {
                 return Some(Node { kind: Form::Keyword(format!("{}({})",name.to_ascii_uppercase(),n)),ty: resolve::oid(ty),typmod: i32::try_from(n).ok()? });
             }
             "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_user" | "current_role"
-                | "user" | "session_user" | "current_catalog" | "current_schema" if args.is_empty() && next != "(" => {
-                let ty = match name { "current_date" => 1082, "current_time" => 1266, "current_timestamp" => 1184, "localtime" => 1083, "localtimestamp" => 1114, _ => 19 };
+                | "user" | "session_user" | "system_user" | "current_catalog" | "current_schema" if args.is_empty() && next != "(" => {
+                let ty = match name { "current_date" => 1082, "current_time" => 1266, "current_timestamp" => 1184, "localtime" => 1083, "localtimestamp" => 1114, "system_user" => TEXT, _ => 19 };
                 return Some(make(Form::Keyword(name.to_ascii_uppercase()),ty));
             }
-            "merge_action" | "make_interval" | "normalize" | "is_normalized" => return None,
+            "normalize" => return self.normal(false,args),
+            "merge_action" | "make_interval" | "is_normalized" => return None,
             "similar" | "!similar" => {
                 let mut args = self.list(args)?.into_iter();
                 let left = args.next()?;

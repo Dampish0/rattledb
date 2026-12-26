@@ -732,6 +732,19 @@ impl<'a> Printer<'a> {
                 self.part(a,false,Around::Other)?;
                 self.put(")");
             }
+            Shape::Normalized(form) => {
+                self.put("(");
+                self.part(a,false,Around::Other)?;
+                self.put(" IS ");
+                if !form.is_empty() { self.put(form); self.put(" "); }
+                self.put("NORMALIZED)");
+            }
+            Shape::Normalize(form) => {
+                self.put("NORMALIZE(");
+                self.expr(a,false)?;
+                if !form.is_empty() { self.put(", "); self.put(form); }
+                self.put(")");
+            }
             Shape::Overlaps => {
                 for (e,word) in args.iter().zip(["((",", ",") OVERLAPS (",", "]) { self.put(word); self.expr(e,false)?; }
                 self.put("))");

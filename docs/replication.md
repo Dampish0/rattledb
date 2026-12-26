@@ -185,7 +185,9 @@ and send time. Each chunk carries up to 64 KiB of [rattleDB WAL](wal.md).
 The sampled end stays fixed for a range. Send an r status per chunk and
 on requested k keepalives. The sender accepts h feedback but has no MVCC
 horizon to adjust. An incomplete range lives in `krait.receive` and is
-replaced on reconnect. Budget scratch space for a full catch-up range.
+replaced on reconnect. A backlog goes out in ranges of about 16 MB, or one
+transaction if that is longer, and the standby answers queries between them.
+Budget scratch space for the longest transaction's log.
 
 A complete range takes the same exclusive reservation as a SQL batch.
 The receiver validates and appends records, forces WAL, then persists the

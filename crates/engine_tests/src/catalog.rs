@@ -51,8 +51,17 @@ fn rows(db: &mut Engine, text: &str, wrong: &mut Vec<String>) -> Vec<Vec<Option<
 }
 
 #[test]
-fn looking_up_catalog_rows_finds_what_reading_all_finds() {
-    let dir = format!("{}/catalog_keys", std::env::var("TEST_TMPDIR").unwrap());
+fn looking_up_catalog_rows_finds_what_reading_all_finds() { lookups(0); }
+
+#[test]
+fn looking_up_catalog_rows_finds_what_reading_all_finds_2() { lookups(1); }
+
+#[test]
+fn looking_up_catalog_rows_finds_what_reading_all_finds_3() { lookups(2); }
+
+/// Checks every third column from `part` on, so that no test runs for long.
+fn lookups(part: usize) {
+    let dir = format!("{}/catalog_keys_{}", std::env::var("TEST_TMPDIR").unwrap(), part);
     let mut db = Engine::open(&dir, store::Options::default()).unwrap();
     let mut wrong = Vec::new();
     rows(&mut db, OBJECTS, &mut wrong);
@@ -65,7 +74,7 @@ fn looking_up_catalog_rows_finds_what_reading_all_finds() {
             and a.attname not in ('amhandler', 'amproc')
         order by c.relname, a.attnum", &mut wrong);
     let mut checked = 0;
-    for column in &columns {
+    for column in columns.iter().skip(part).step_by(3) {
         let [Some(table), Some(name), Some(number)] = column.as_slice() else { continue; };
         // A view that is an SQL query looks up its tables, each tested here.
         let (schema, view) = table.split_once('.').unwrap();
@@ -94,6 +103,6 @@ fn looking_up_catalog_rows_finds_what_reading_all_finds() {
     }
     for line in &wrong { eprintln!("{}", line); }
     assert!(wrong.is_empty());
-    assert!(columns.len() > 300 && checked > 1000);
+    assert!(columns.len() > 300 && checked > 300);
     db.close().unwrap();
 }

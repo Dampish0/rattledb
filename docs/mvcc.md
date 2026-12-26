@@ -369,8 +369,9 @@ they read the same CSN snapshot as `REPEATABLE READ`.
   new CSN: a transaction that begins then either sees the commit or
   finds it tracked.
 * **After an error** the transaction fails at every later step, so
-  `ROLLBACK TO SAVEPOINT` cannot go on without protection. A transaction
-  that is no longer tracked fails too.
+  `ROLLBACK TO SAVEPOINT` cannot go on without protection. PostgreSQL
+  sometimes lets it, when only the statement that failed had read the
+  table. A transaction that is no longer tracked fails too.
 * **Differences.** Row locks are per tuple, not per heap page, so
   disjoint rows never conflict. A database tracks at most 10,000
   transactions; beyond that the one with the oldest snapshot fails with

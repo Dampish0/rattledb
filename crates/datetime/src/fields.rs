@@ -103,6 +103,11 @@ impl Temporal {
 
     /// SQL date_part, with the same NULL behavior as extract.
     pub fn date_part(self, field: &str, zone: Zone) -> Res<Option<f64>> {
+        // A date is a timestamp here, and an infinite one has no zone either.
+        if let D(_) = self.0 {
+            let lower = field.to_ascii_lowercase();
+            if !self.isfinite() && matches!(unit(&lower),"timezone" | "timezone_hour" | "timezone_minute") { return Ok(None); }
+        }
         Ok(self.part(field,zone)?.map(|p| p.float))
     }
 
@@ -152,6 +157,7 @@ impl Temporal {
         let f = unit(&lower);
         match supported(k,f) {
             Some(true) => {}
+            Some(false) if k == Timestamp && !self.isfinite() => return Ok(None),
             other => return Err(field_error(k,&lower,other.is_some())),
         }
         if !self.isfinite() {

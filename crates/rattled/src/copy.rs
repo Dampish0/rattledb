@@ -3,6 +3,7 @@
 use crate::encoding;
 use super::*;
 use batch::Batch;
+use copy_file::Sink;
 use protocol::{Failure, Response};
 use sql::{CopySource, CopyStatement};
 use engine::encoding::{Charset, Encoding};
@@ -19,8 +20,14 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
     let (table, list) = source(spec)?;
     let set = converts(batch,spec)?;
     let columns = batch.acquire()?.copy_names(table,list,spec)?;
-    wire::put_copy_response(out, true, columns.len(), spec.binary);
-    stream.flush_batch(out,false)?;
+    let file = match &spec.end {
+        sql::CopyEnd::File(name) => Some(engine::server_files::copy_source(batch.settings.value("data_directory").unwrap_or("."), name)?),
+        _ => None,
+    };
+    if file.is_none() {
+        wire::put_copy_response(out, true, columns.len(), spec.binary);
+        stream.flush_batch(out,false)?;
+    }
     let path = format!("{}/copy_spool.{}", batch.settings.value("data_directory").unwrap_or("."), batch.settings.pid);
     let mut input = Input {
         spec, batch, context, name: &table.name, raw: Vec::new(),
@@ -30,7 +37,10 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
         quoted: false, escaped: false, cr: false, ended: false,
         columns, started: false, skip: 0,
     };
-    input.read(stream)?;
+    match file {
+        Some(file) => input.read_file(file)?,
+        None => input.read(stream)?,
+    }
     Ok(input.spool)
 }
 
@@ -184,6 +194,44 @@ fn field(raw: &[u8]) -> Result<Option<Bytes<'_>>, SqlError> {
 }
 
 impl Input<'_, '_> {
+    /// Reads a file of the server.
+    fn read_file(&mut self, mut file: File) -> Response {
+        let mut data = vec![0u8; 1 << 16];
+        loop {
+            self.batch.check_cancel()?;
+            let n = file.read(&mut data).map_err(|e| engine::server_files::failed("could not read from COPY file", &e))?;
+            if n == 0 { return self.end(); }
+            self.data(data.get(..n).unwrap_or(&[]).to_vec())?;
+        }
+    }
+
+    /// The next part of the data, cut anywhere.
+    fn data(&mut self, mut body: Vec<u8>) -> Response {
+        if self.spec.binary {
+            self.raw.extend_from_slice(&body);
+            return self.tuples();
+        }
+        let Some(set) = self.set else {
+            for byte in body { self.byte(byte)?; }
+            return Ok(());
+        };
+        // The rows before a byte that has no character come first.
+        let rest = body.split_off(set.known(&body).min(body.len()));
+        for byte in set.to_utf8(&body)? { self.byte(byte)?; }
+        if !rest.is_empty() {
+            *self.context = Some(format!("COPY {}, line {}", self.name, self.spool.records.saturating_add(1)));
+            set.to_utf8(&rest)?;
+        }
+        Ok(())
+    }
+
+    /// The end of the data.
+    fn end(&mut self) -> Response {
+        if self.spec.binary { return self.finished(); }
+        if !self.raw.is_empty() { self.record()?; }
+        Ok(())
+    }
+
     fn read(&mut self, stream: &mut TcpStream) -> Response {
         loop {
             let (tag, mut body) = protocol::frame(stream)?;
@@ -192,28 +240,8 @@ impl Input<'_, '_> {
                 if let Some(set) = encoding::charset(&self.batch.settings) { body = encoding::request(set, tag, body)?; }
             }
             match tag {
-                b'd' if self.spec.binary => {
-                    self.raw.extend_from_slice(&body);
-                    self.tuples()?;
-                }
-                b'c' if self.spec.binary && body.is_empty() => return self.finished(),
-                b'd' => {
-                    let Some(set) = self.set else {
-                        for byte in body { self.byte(byte)?; }
-                        continue;
-                    };
-                    // The rows before a byte that has no character come first.
-                    let rest = body.split_off(set.known(&body).min(body.len()));
-                    for byte in set.to_utf8(&body)? { self.byte(byte)?; }
-                    if !rest.is_empty() {
-                        *self.context = Some(format!("COPY {}, line {}", self.name, self.spool.records.saturating_add(1)));
-                        set.to_utf8(&rest)?;
-                    }
-                }
-                b'c' if body.is_empty() => {
-                    if !self.raw.is_empty() { self.record()?; }
-                    return Ok(());
-                }
+                b'd' => self.data(body)?,
+                b'c' if body.is_empty() => return self.end(),
                 b'f' => {
                     if let wire::Frontend::CopyFail(message) = wire::decode(tag, &body)? {
                         *self.context = Some(format!("COPY {}, line {}", self.name, self.spool.records.saturating_add(1)));
@@ -675,7 +703,7 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
     let result = batch.acquire()?.copy_source(&s.source, s.binary)?;
     let columns = result.columns.as_deref().unwrap_or_default();
     let force = batch.acquire()?.copy_quoted(s, columns)?;
-    wire::put_copy_response(out, false, columns.len(), s.binary);
+    let mut sink = Sink::open(stream, out, s, columns.len())?;
     let mut line = Vec::new();
     if s.binary {
         line.extend_from_slice(SIGNATURE);
@@ -693,13 +721,12 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
                 line.extend_from_slice(&i32::try_from(bytes.len()).unwrap_or(i32::MAX).to_be_bytes());
                 line.extend_from_slice(&bytes);
             }
-            wire::put_copy_data(out, &line);
+            sink.put(&line)?;
             line.clear();
-            flush_large(stream, out)?;
         }
         line.extend_from_slice(&(-1i16).to_be_bytes());
-        wire::put_copy_data(out, &line);
-        wire::put_empty(out, b'c');
+        sink.put(&line)?;
+        sink.close()?;
         return Ok(result.rows.len());
     }
     if s.header != CopyHeader::No {
@@ -709,7 +736,7 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
         }
         line.push(b'\n');
         if let Some(set) = set { line = encoding::encode(set, &line)?; }
-        wire::put_copy_data(out, &line);
+        sink.put(&line)?;
     }
     for row in &result.rows {
         batch.check_cancel()?;
@@ -723,13 +750,12 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
         }
         line.push(b'\n');
         if let Some(set) = set {
-            wire::put_copy_data(out, &encoding::encode(set, &line)?);
+            sink.put(&encoding::encode(set, &line)?)?;
         } else {
-            wire::put_copy_data(out, &line);
+            sink.put(&line)?;
         }
-        flush_large(stream, out)?;
     }
-    wire::put_empty(out, b'c');
+    sink.close()?;
     Ok(result.rows.len())
 }
 

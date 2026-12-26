@@ -1230,7 +1230,7 @@ impl Security {
         if matches!(tag,DATABASE|DB_SETTING) { return self.load_database(id,tag,r).map(|_| true); }
         if !(140..=144).contains(&tag) { return Ok(false); }
         let version=r.byte()?;
-        if version!=1 && !(matches!(tag,140|143) && version==2 || tag==143 && version==3) || id<16384 && !(tag==140 && id==10) { return Err(invalid()); }
+        if version!=1 && !(matches!(tag,140|143) && version==2 || tag==143 && version==3) || id<16384 && !(tag==140 && id==10 || tag==141 && super::roles::starting(id)) { return Err(invalid()); }
         match tag {
             140 => {
                 let mut role=Role { external:version==2,name:r.text()?,login:r.flag()?,admin:r.flag()?,createdb:r.flag()?,
@@ -1245,7 +1245,8 @@ impl Security {
             }
             141 => {
                 let m=Member { role:r.word()?,member:r.word()?,grantor:r.word()?,admin:r.flag()?,inherit:r.flag()?,set:r.flag()? };
-                self.members.insert(id,m);
+                // No role: a membership that every cluster starts with was taken away.
+                if m.role==0 { self.members.remove(&id); } else { self.members.insert(id,m); }
             }
             142|144 => {
                 let mut a=Acl { id,object:r.word()?,owner:r.word()?,kind:r.text()?,schema:r.word()?,
@@ -1348,6 +1349,14 @@ impl Engine {
         w.text(&r.password)?;
         w.short(r.config.len())?;
         for (k,v) in &r.config { w.text(k)?; w.text(v)?; }
+        self.security_record(id,w)
+    }
+
+    /// Records that a membership every cluster starts with is gone.
+    pub(super) fn save_ended_member(&mut self,id:u32) -> Result<(),SqlError> {
+        let mut w=Writer(vec![141,1]);
+        for _ in 0..3 { w.oid(0); }
+        for _ in 0..3 { w.flag(false); }
         self.security_record(id,w)
     }
 

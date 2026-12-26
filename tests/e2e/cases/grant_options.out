@@ -1,0 +1,885 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create role gp_o;
+--
+tag: CREATE ROLE
+
+=== #2 (line 3)
+create role gp_a;
+--
+tag: CREATE ROLE
+
+=== #3 (line 4)
+create role gp_b;
+--
+tag: CREATE ROLE
+
+=== #4 (line 5)
+create schema gp;
+--
+tag: CREATE SCHEMA
+
+=== #5 (line 6)
+grant usage on schema gp to public;
+--
+tag: GRANT
+
+=== #6 (line 7)
+create table gp.t(a int, b int);
+--
+tag: CREATE TABLE
+
+=== #7 (line 8)
+alter table gp.t owner to gp_o;
+--
+tag: ALTER TABLE
+
+=== #8 (line 9)
+grant select on gp.t to gp_a;
+--
+tag: GRANT
+
+=== #9 (line 10)
+grant insert(a) on gp.t to gp_a;
+--
+tag: GRANT
+
+=== #10 (line 11)
+create view gp.v as select 1 x;
+--
+tag: CREATE VIEW
+
+=== #11 (line 12)
+create sequence gp.s;
+--
+tag: CREATE SEQUENCE
+
+=== #12 (line 13)
+create function gp.f() returns int language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #13 (line 14)
+set role gp_a;
+--
+tag: SET
+
+=== #14 (line 15)
+grant select on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "t"
+tag: GRANT
+
+=== #15 (line 16)
+grant update on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "t"
+tag: GRANT
+
+=== #16 (line 17)
+grant all on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "t"
+tag: GRANT
+
+=== #17 (line 18)
+grant select, insert on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "t"
+tag: GRANT
+
+=== #18 (line 19)
+revoke select on gp.t from gp_b;
+--
+notice: WARNING 01006 no privileges could be revoked for "t"
+notice: WARNING 01006 no privileges could be revoked for column "tableoid" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "cmax" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "xmax" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "cmin" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "xmin" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "ctid" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "a" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "b" of relation "t"
+tag: REVOKE
+
+=== #19 (line 20)
+grant select(a) on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for column "a" of relation "t"
+tag: GRANT
+
+=== #20 (line 21)
+grant select on gp.v to gp_b;
+--
+ERROR 42501 permission denied for table v
+
+=== #21 (line 22)
+grant usage on sequence gp.s to gp_b;
+--
+ERROR 42501 permission denied for sequence s
+
+=== #22 (line 23)
+grant execute on function gp.f() to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "f"
+tag: GRANT
+
+=== #23 (line 24)
+grant usage on schema gp to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "gp"
+tag: GRANT
+
+=== #24 (line 25)
+grant create on schema gp to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "gp"
+tag: GRANT
+
+=== #25 (line 26)
+set role gp_b;
+--
+tag: SET
+
+=== #26 (line 27)
+grant select on gp.t to gp_a;
+--
+ERROR 42501 permission denied for table t
+
+=== #27 (line 28)
+grant select(a) on gp.t to gp_a;
+--
+ERROR 42501 permission denied for column "a" of relation "t"
+
+=== #28 (line 29)
+reset role;
+--
+tag: RESET
+
+=== #29 (line 30)
+grant select on gp.t to gp_a with grant option;
+--
+tag: GRANT
+
+=== #30 (line 31)
+set role gp_a;
+--
+tag: SET
+
+=== #31 (line 32)
+grant select, update on gp.t to gp_b;
+--
+notice: WARNING 01007 not all privileges were granted for "t"
+tag: GRANT
+
+=== #32 (line 33)
+grant all on gp.t to gp_b;
+--
+tag: GRANT
+
+=== #33 (line 34)
+grant select on gp.t to gp_b;
+--
+tag: GRANT
+
+=== #34 (line 35)
+revoke select, update on gp.t from gp_b;
+--
+notice: WARNING 01006 not all privileges could be revoked for "t"
+notice: WARNING 01006 not all privileges could be revoked for column "tableoid" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "cmax" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "xmax" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "cmin" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "xmin" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "ctid" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "a" of relation "t"
+notice: WARNING 01006 not all privileges could be revoked for column "b" of relation "t"
+tag: REVOKE
+
+=== #35 (line 36)
+revoke update on gp.t from gp_b;
+--
+notice: WARNING 01006 no privileges could be revoked for "t"
+notice: WARNING 01006 no privileges could be revoked for column "tableoid" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "cmax" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "xmax" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "cmin" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "xmin" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "ctid" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "a" of relation "t"
+notice: WARNING 01006 no privileges could be revoked for column "b" of relation "t"
+tag: REVOKE
+
+=== #36 (line 37)
+reset role;
+--
+tag: RESET
+
+=== #37 (line 38)
+select has_any_column_privilege('gp_a','gp.t','insert'), has_any_column_privilege('gp_a','gp.t','update, insert'), has_any_column_privilege('gp_b','gp.t','insert'), has_any_column_privilege('gp_b',999999::oid,'insert'), has_any_column_privilege('gp_a','gp.t','insert with grant option');
+--
+columns: has_any_column_privilege (bool 16) | has_any_column_privilege (bool 16) | has_any_column_privilege (bool 16) | has_any_column_privilege (bool 16) | has_any_column_privilege (bool 16)
+row: t | t | f | NULL | f
+tag: SELECT 1
+
+=== #38 (line 39)
+select has_any_column_privilege('gp_a','gp.t','delete');
+--
+ERROR 22023 unrecognized privilege type: "delete"
+
+=== #39 (line 40)
+select has_any_column_privilege('gp.nope','select');
+--
+ERROR 42P01 relation "gp.nope" does not exist
+
+=== #40 (line 41)
+select has_any_column_privilege('gp.s','select');
+--
+columns: has_any_column_privilege (bool 16)
+row: t
+tag: SELECT 1
+
+=== #41 (line 42)
+select has_table_privilege('gp_a','gp.t','insert');
+--
+columns: has_table_privilege (bool 16)
+row: f
+tag: SELECT 1
+
+=== #42 (line 43)
+select has_parameter_privilege('gp_a','work_mem','set'), has_parameter_privilege('log_statement','set, alter system'), has_parameter_privilege('gp_a','log_statement','set');
+--
+columns: has_parameter_privilege (bool 16) | has_parameter_privilege (bool 16) | has_parameter_privilege (bool 16)
+row: f | t | f
+tag: SELECT 1
+
+=== #43 (line 44)
+select has_parameter_privilege('nope','set');
+--
+columns: has_parameter_privilege (bool 16)
+row: t
+tag: SELECT 1
+
+=== #44 (line 45)
+select has_language_privilege('gp_a','sql','usage'), has_tablespace_privilege('gp_a','pg_default','create'), has_type_privilege('gp_a','int4','usage'), has_foreign_data_wrapper_privilege('gp_a','nope','usage');
+--
+ERROR 42704 foreign-data wrapper "nope" does not exist
+
+=== #45 (line 46)
+select has_tablespace_privilege('gp_a','nope','create');
+--
+ERROR 42704 tablespace "nope" does not exist
+
+=== #46 (line 47)
+select has_language_privilege('gp_a','nope','usage');
+--
+ERROR 42704 language "nope" does not exist
+
+=== #47 (line 48)
+select has_server_privilege('gp_a','nope','usage');
+--
+ERROR 42704 server "nope" does not exist
+
+=== #48 (line 49)
+select row_security_active('gp.t');
+--
+columns: row_security_active (bool 16)
+row: f
+tag: SELECT 1
+
+=== #49 (line 50)
+select has_any_column_privilege('gp_x','gp.t','select');
+--
+ERROR 42704 role "gp_x" does not exist
+
+=== #50 (line 51)
+select has_any_column_privilege(1260,'select'), has_server_privilege(1,'usage'), has_language_privilege(14,'usage'), has_language_privilege(99,'usage'), has_tablespace_privilege(1663,'create'), has_tablespace_privilege(5,'create');
+--
+columns: has_any_column_privilege (bool 16) | has_server_privilege (bool 16) | has_language_privilege (bool 16) | has_language_privilege (bool 16) | has_tablespace_privilege (bool 16) | has_tablespace_privilege (bool 16)
+row: t | t | t | t | t | t
+tag: SELECT 1
+
+=== #51 (line 52)
+select has_language_privilege('sql','create');
+--
+ERROR 22023 unrecognized privilege type: "create"
+
+=== #52 (line 53)
+select has_parameter_privilege('work_mem','usage');
+--
+ERROR 22023 unrecognized privilege type: "usage"
+
+=== #53 (line 54)
+select has_tablespace_privilege('pg_default','usage');
+--
+ERROR 22023 unrecognized privilege type: "usage"
+
+=== #54 (line 55)
+select row_security_active('gp.nope');
+--
+ERROR 42P01 relation "gp.nope" does not exist
+
+=== #55 (line 56)
+select row_security_active(1);
+--
+columns: row_security_active (bool 16)
+row: f
+tag: SELECT 1
+
+=== #56 (line 57)
+grant select(nope) on gp.t to gp_a;
+--
+ERROR 42703 column "nope" of relation "t" does not exist
+
+=== #57 (line 58)
+grant usage on gp.t to gp_a;
+--
+ERROR 0LP01 invalid privilege type USAGE for table
+
+=== #58 (line 59)
+grant delete(a) on gp.t to gp_a;
+--
+ERROR 0LP01 invalid privilege type DELETE for column
+
+=== #59 (line 60)
+alter table gp.t enable row level security;
+--
+tag: ALTER TABLE
+
+=== #60 (line 61)
+select row_security_active('gp.t');
+--
+columns: row_security_active (bool 16)
+row: f
+tag: SELECT 1
+
+=== #61 (line 62)
+set role gp_a;
+--
+tag: SET
+
+=== #62 (line 63)
+select row_security_active('gp.t'), row_security_active('gp.t'::regclass);
+--
+columns: row_security_active (bool 16) | row_security_active (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #63 (line 64)
+reset role;
+--
+tag: RESET
+
+=== #64 (line 65)
+drop schema gp cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA
+
+=== #65 (line 66)
+drop role gp_o, gp_a, gp_b;
+--
+tag: DROP ROLE
+
+=== #66 (line 68)
+create role gp_a;
+--
+tag: CREATE ROLE
+
+=== #67 (line 69)
+create role gp_b;
+--
+tag: CREATE ROLE
+
+=== #68 (line 70)
+create schema gp;
+--
+tag: CREATE SCHEMA
+
+=== #69 (line 71)
+grant usage on schema gp to gp_a;
+--
+tag: GRANT
+
+=== #70 (line 72)
+create type gp.ty as enum('a');
+--
+tag: CREATE TYPE
+
+=== #71 (line 73)
+create type gp.co as (a int);
+--
+tag: CREATE TYPE
+
+=== #72 (line 74)
+create procedure gp.p() language sql as 'select 1';
+--
+tag: CREATE PROCEDURE
+
+=== #73 (line 75)
+create sequence gp.s;
+--
+tag: CREATE SEQUENCE
+
+=== #74 (line 76)
+grant select on sequence gp.s to gp_a;
+--
+tag: GRANT
+
+=== #75 (line 77)
+create table gp.t(a int, b int);
+--
+tag: CREATE TABLE
+
+=== #76 (line 78)
+grant select(a) on gp.t to gp_a;
+--
+tag: GRANT
+
+=== #77 (line 79)
+create view gp.v as select 1 x;
+--
+tag: CREATE VIEW
+
+=== #78 (line 80)
+grant select on gp.v to gp_a;
+--
+tag: GRANT
+
+=== #79 (line 81)
+create materialized view gp.m as select 1 x;
+--
+tag: SELECT 1
+
+=== #80 (line 82)
+grant select on gp.m to gp_a;
+--
+tag: GRANT
+
+=== #81 (line 83)
+set role gp_a;
+--
+tag: SET
+
+=== #82 (line 84)
+grant usage on type gp.ty to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "ty"
+tag: GRANT
+
+=== #83 (line 85)
+grant usage on type gp.co to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "co"
+tag: GRANT
+
+=== #84 (line 86)
+grant execute on procedure gp.p() to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "p"
+tag: GRANT
+
+=== #85 (line 87)
+grant usage on sequence gp.s to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "s"
+tag: GRANT
+
+=== #86 (line 88)
+grant select on gp.s to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "s"
+tag: GRANT
+
+=== #87 (line 89)
+grant select on gp.t to gp_b;
+--
+ERROR 42501 permission denied for table t
+
+=== #88 (line 90)
+grant select(a) on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for column "a" of relation "t"
+tag: GRANT
+
+=== #89 (line 91)
+grant select(b) on gp.t to gp_b;
+--
+ERROR 42501 permission denied for column "b" of relation "t"
+
+=== #90 (line 92)
+grant select(a,b) on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for column "a" of relation "t"
+ERROR 42501 permission denied for column "b" of relation "t"
+
+=== #91 (line 93)
+grant select(a), update(b) on gp.t to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for column "a" of relation "t"
+ERROR 42501 permission denied for column "b" of relation "t"
+
+=== #92 (line 94)
+revoke select(a) on gp.t from gp_b;
+--
+notice: WARNING 01006 no privileges could be revoked for column "a" of relation "t"
+tag: REVOKE
+
+=== #93 (line 95)
+grant select on gp.v to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "v"
+tag: GRANT
+
+=== #94 (line 96)
+grant select on gp.m to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "m"
+tag: GRANT
+
+=== #95 (line 97)
+grant execute on function pg_catalog.abs(int) to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "abs"
+tag: GRANT
+
+=== #96 (line 98)
+grant usage on type int4 to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "int4"
+tag: GRANT
+
+=== #97 (line 99)
+grant usage on schema pg_catalog to gp_b;
+--
+notice: WARNING 01007 no privileges were granted for "pg_catalog"
+tag: GRANT
+
+=== #98 (line 100)
+revoke usage on schema gp from gp_b;
+--
+notice: WARNING 01006 no privileges could be revoked for "gp"
+tag: REVOKE
+
+=== #99 (line 101)
+revoke execute on function abs(int) from gp_b;
+--
+notice: WARNING 01006 no privileges could be revoked for "abs"
+tag: REVOKE
+
+=== #100 (line 102)
+reset role;
+--
+tag: RESET
+
+=== #101 (line 103)
+revoke usage on schema gp from gp_a;
+--
+tag: REVOKE
+
+=== #102 (line 104)
+revoke usage on type gp.ty from public;
+--
+tag: REVOKE
+
+=== #103 (line 105)
+revoke execute on procedure gp.p() from public;
+--
+tag: REVOKE
+
+=== #104 (line 106)
+grant usage on schema gp to gp_b;
+--
+tag: GRANT
+
+=== #105 (line 107)
+create schema gq;
+--
+tag: CREATE SCHEMA
+
+=== #106 (line 108)
+set role gp_b;
+--
+tag: SET
+
+=== #107 (line 109)
+grant usage on type gp.ty to gp_a;
+--
+ERROR 42501 permission denied for type ty
+
+=== #108 (line 110)
+grant execute on procedure gp.p() to gp_a;
+--
+ERROR 42501 permission denied for function p
+
+=== #109 (line 111)
+grant usage on schema gq to gp_a;
+--
+ERROR 42501 permission denied for schema gq
+
+=== #110 (line 112)
+grant select on gp.t to gp_a;
+--
+ERROR 42501 permission denied for table t
+
+=== #111 (line 113)
+grant select on gp.v to gp_a;
+--
+ERROR 42501 permission denied for table v
+
+=== #112 (line 114)
+grant select on gp.m to gp_a;
+--
+ERROR 42501 permission denied for table m
+
+=== #113 (line 115)
+revoke select on gp.t from gp_a;
+--
+ERROR 42501 permission denied for table t
+
+=== #114 (line 116)
+reset role;
+--
+tag: RESET
+
+=== #115 (line 117)
+grant select on gp.t to gp_b with grant option;
+--
+tag: GRANT
+
+=== #116 (line 118)
+grant usage on schema gp to gp_b with grant option;
+--
+tag: GRANT
+
+=== #117 (line 119)
+grant execute on procedure gp.p() to gp_b with grant option;
+--
+tag: GRANT
+
+=== #118 (line 120)
+set role gp_b;
+--
+tag: SET
+
+=== #119 (line 121)
+grant all on gp.t to gp_a;
+--
+tag: GRANT
+
+=== #120 (line 122)
+grant select, insert on gp.t to gp_a;
+--
+notice: WARNING 01007 not all privileges were granted for "t"
+tag: GRANT
+
+=== #121 (line 123)
+grant select, insert(a) on gp.t to gp_a;
+--
+notice: WARNING 01007 no privileges were granted for column "a" of relation "t"
+tag: GRANT
+
+=== #122 (line 124)
+grant select(a), insert(a) on gp.t to gp_a;
+--
+notice: WARNING 01007 not all privileges were granted for column "a" of relation "t"
+tag: GRANT
+
+=== #123 (line 125)
+grant select(a), insert(b) on gp.t to gp_a;
+--
+notice: WARNING 01007 no privileges were granted for column "b" of relation "t"
+tag: GRANT
+
+=== #124 (line 126)
+grant usage, create on schema gp to gp_a;
+--
+notice: WARNING 01007 not all privileges were granted for "gp"
+tag: GRANT
+
+=== #125 (line 127)
+grant all on schema gp to gp_a;
+--
+tag: GRANT
+
+=== #126 (line 128)
+revoke all on gp.t from gp_a;
+--
+tag: REVOKE
+
+=== #127 (line 129)
+revoke all on schema gp from gp_a;
+--
+tag: REVOKE
+
+=== #128 (line 130)
+revoke usage, create on schema gp from gp_a;
+--
+notice: WARNING 01006 not all privileges could be revoked for "gp"
+tag: REVOKE
+
+=== #129 (line 131)
+reset role;
+--
+tag: RESET
+
+=== #130 (line 132)
+select relacl from pg_class where oid='gp.t'::regclass;
+--
+columns: relacl (? 1034)
+row: {rattledb=arwdDxtm/rattledb,gp_b=r*/rattledb}
+tag: SELECT 1
+
+=== #131 (line 133)
+drop schema gp cascade;
+--
+notice: NOTICE 00000 drop cascades to 7 other objects
+tag: DROP SCHEMA
+
+=== #132 (line 134)
+drop schema gq;
+--
+tag: DROP SCHEMA
+
+=== #133 (line 135)
+drop owned by gp_a, gp_b;
+--
+tag: DROP OWNED
+
+=== #134 (line 136)
+drop role gp_a, gp_b;
+--
+tag: DROP ROLE
+
+=== #135 (line 139)
+create role gp_z;
+--
+tag: CREATE ROLE
+
+=== #136 (line 140)
+select has_database_privilege(99999,'connect'), has_schema_privilege(99999,'usage'), has_type_privilege(99999,'usage'), has_function_privilege(99999,'execute'), has_table_privilege(99999,'select'), has_sequence_privilege(99999,'usage'), has_foreign_data_wrapper_privilege(99999,'usage'), has_any_column_privilege(99999,'select');
+--
+columns: has_database_privilege (bool 16) | has_schema_privilege (bool 16) | has_type_privilege (bool 16) | has_function_privilege (bool 16) | has_table_privilege (bool 16) | has_sequence_privilege (bool 16) | has_foreign_data_wrapper_privilege (bool 16) | has_any_column_privilege (bool 16)
+row: t | t | t | t | NULL | NULL | t | NULL
+tag: SELECT 1
+
+=== #137 (line 141)
+select has_database_privilege('gp_z',99999,'connect'), has_schema_privilege('gp_z',99999,'usage'), has_type_privilege('gp_z',99999,'usage'), has_function_privilege('gp_z',99999,'execute'), has_language_privilege('gp_z',99,'usage'), has_server_privilege('gp_z',99,'usage');
+--
+columns: has_database_privilege (bool 16) | has_schema_privilege (bool 16) | has_type_privilege (bool 16) | has_function_privilege (bool 16) | has_language_privilege (bool 16) | has_server_privilege (bool 16)
+row: NULL | NULL | NULL | NULL | NULL | NULL
+tag: SELECT 1
+
+=== #138 (line 142)
+select has_database_privilege(99999,'nope');
+--
+ERROR 22023 unrecognized privilege type: "nope"
+
+=== #139 (line 143)
+select has_function_privilege('abs(int)','execute'), has_function_privilege('gp_z','pg_catalog.lo_import(text)','execute'), has_function_privilege('gp_z','pg_reload_conf()','execute'), has_type_privilege('gp_z','int4','usage'), has_function_privilege('gp_z','pg_catalog.lower(text)','execute with grant option');
+--
+columns: has_function_privilege (bool 16) | has_function_privilege (bool 16) | has_function_privilege (bool 16) | has_type_privilege (bool 16) | has_function_privilege (bool 16)
+row: t | f | f | t | f
+tag: SELECT 1
+
+=== #140 (line 144)
+select has_function_privilege('pg_monitor',2621,'execute'), has_function_privilege('gp_z',2848,'execute'), has_function_privilege('rattledb',2621,'execute');
+--
+columns: has_function_privilege (bool 16) | has_function_privilege (bool 16) | has_function_privilege (bool 16)
+row: f | f | t
+tag: SELECT 1
+
+=== #141 (line 145)
+select has_function_privilege('abs','execute');
+--
+ERROR 22P02 expected a left parenthesis
+
+=== #142 (line 146)
+select has_function_privilege('nope(int)','execute');
+--
+ERROR 42883 function "nope(int)" does not exist
+
+=== #143 (line 147)
+select has_function_privilege('lower(int)','execute');
+--
+ERROR 42883 function "lower(int)" does not exist
+
+=== #144 (line 148)
+select has_function_privilege('lower(nosuch)','execute');
+--
+ERROR 42704 type "nosuch" does not exist
+
+=== #145 (line 149)
+select has_function_privilege('lower(','execute');
+--
+ERROR 22P02 expected a right parenthesis
+
+=== #146 (line 150)
+select has_function_privilege(' lower ( text ) ','execute');
+--
+columns: has_function_privilege (bool 16)
+row: t
+tag: SELECT 1
+
+=== #147 (line 151)
+set role gp_z;
+--
+tag: SET
+
+=== #148 (line 152)
+grant execute on procedure lower(text) to gp_z;
+--
+ERROR 42809 lower(text) is not a procedure
+
+=== #149 (line 153)
+grant execute on routine lower(text) to gp_z;
+--
+notice: WARNING 01007 no privileges were granted for "lower"
+tag: GRANT
+
+=== #150 (line 154)
+grant execute on function sum(int4) to gp_z;
+--
+notice: WARNING 01007 no privileges were granted for "sum"
+tag: GRANT
+
+=== #151 (line 155)
+grant usage on type text, int4 to gp_z;
+--
+notice: WARNING 01007 no privileges were granted for "text"
+notice: WARNING 01007 no privileges were granted for "int4"
+tag: GRANT
+
+=== #152 (line 156)
+grant usage on type _text to gp_z;
+--
+ERROR 0LP01 cannot set privileges of array types
+
+=== #153 (line 157)
+grant usage on type integer to gp_z;
+--
+ERROR 42704 type "integer" does not exist
+
+=== #154 (line 158)
+grant usage on type "char", pg_catalog.numeric to gp_z;
+--
+notice: WARNING 01007 no privileges were granted for "char"
+notice: WARNING 01007 no privileges were granted for "numeric"
+tag: GRANT
+
+=== #155 (line 159)
+grant usage on type nosuch to gp_z;
+--
+ERROR 42704 type "nosuch" does not exist
+
+=== #156 (line 160)
+reset role;
+--
+tag: RESET
+
+=== #157 (line 161)
+drop role gp_z;
+--
+tag: DROP ROLE

@@ -1,0 +1,1611 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #2 (line 3)
+select 'J2451187 10:00'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #3 (line 4)
+select 'J2451187 T10:00'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #4 (line 5)
+select 'J2451187T10:00'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #5 (line 6)
+select 'J2451187.5 10:00'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187.5 10:00" [position 8]
+
+=== #6 (line 7)
+select 'J2451187.5'::time;
+--
+columns: time (time 1083)
+row: 12:00:00
+tag: SELECT 1
+
+=== #7 (line 8)
+select 'J2451187.25T10:00'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187.25T10:00" [position 8]
+
+=== #8 (line 9)
+select '10:00 J2451187'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #9 (line 10)
+select 'T10:00 J2451187'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #10 (line 11)
+select 'J2451187 1020-05'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #11 (line 12)
+select 'J2451187 1020'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #12 (line 13)
+select 'J2451187 10'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187 10" [position 8]
+
+=== #13 (line 14)
+select 'J2451187 10:00 pm'::time;
+--
+columns: time (time 1083)
+row: 22:00:00
+tag: SELECT 1
+
+=== #14 (line 15)
+select 'J2451187 10:00+02'::time;
+--
+columns: time (time 1083)
+row: 10:00:00
+tag: SELECT 1
+
+=== #15 (line 16)
+select '13:14 2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 2026-02-28" [position 8]
+
+=== #16 (line 17)
+select '13:14 20260228'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 20260228" [position 8]
+
+=== #17 (line 18)
+select '13:14 Feb 28 2026'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 Feb 28 2026" [position 8]
+
+=== #18 (line 19)
+select 'Feb 28 2026 13:14'::time;
+--
+ERROR 22007 invalid input syntax for type time: "Feb 28 2026 13:14" [position 8]
+
+=== #19 (line 20)
+select '13:14 28-Feb-2026'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 28-Feb-2026" [position 8]
+
+=== #20 (line 21)
+select '13:14 2026/02/28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 2026/02/28" [position 8]
+
+=== #21 (line 22)
+select '13:14 2026.02.28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 2026.02.28" [position 8]
+
+=== #22 (line 23)
+select '13:14:15 2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14:15 2026-02-28" [position 8]
+
+=== #23 (line 24)
+select '13:14:15+02 2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14:15+02 2026-02-28" [position 8]
+
+=== #24 (line 25)
+select '13:14 UTC 2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "13:14 UTC 2026-02-28" [position 8]
+
+=== #25 (line 26)
+select 'Feb-28-2026T13:14:15'::time;
+--
+ERROR 22023 time zone "feb-28-2026t13:14:15" not recognized [position 8]
+
+=== #26 (line 27)
+select 'Feb-28-2026 13:14:15'::time;
+--
+columns: time (time 1083)
+row: 13:14:15
+tag: SELECT 1
+
+=== #27 (line 28)
+select '28-Feb-2026 13:14:15'::time;
+--
+columns: time (time 1083)
+row: 13:14:15
+tag: SELECT 1
+
+=== #28 (line 29)
+select '2026.02.28 13:14:15'::time;
+--
+columns: time (time 1083)
+row: 13:14:15
+tag: SELECT 1
+
+=== #29 (line 30)
+select '2026.02.28 1314'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026.02.28 1314" [position 8]
+
+=== #30 (line 31)
+select '2026.02.28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026.02.28" [position 8]
+
+=== #31 (line 32)
+select '2026.059 13:14'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026.059 13:14" [position 8]
+
+=== #32 (line 33)
+select '02.28.2026 13:14'::time;
+--
+columns: time (time 1083)
+row: 13:14:00
+tag: SELECT 1
+
+=== #33 (line 34)
+select '28.02.2026 13:14'::time;
+--
+ERROR 22008 date/time field value out of range: "28.02.2026 13:14" [position 8]
+
+=== #34 (line 35)
+select '2026/02/28 13:14'::time;
+--
+columns: time (time 1083)
+row: 13:14:00
+tag: SELECT 1
+
+=== #35 (line 36)
+select '2/28/2026 13:14'::time;
+--
+columns: time (time 1083)
+row: 13:14:00
+tag: SELECT 1
+
+=== #36 (line 37)
+select '2/28 13:14'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2/28 13:14" [position 8]
+
+=== #37 (line 38)
+select '20260228 1314'::time;
+--
+ERROR 22007 invalid input syntax for type time: "20260228 1314" [position 8]
+
+=== #38 (line 39)
+select '20260228'::time;
+--
+ERROR 22007 invalid input syntax for type time: "20260228" [position 8]
+
+=== #39 (line 40)
+select 'J2451187'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187" [position 8]
+
+=== #40 (line 41)
+select 'J2451187 10:00'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #41 (line 42)
+select 'J2451187 T10:00'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #42 (line 43)
+select 'J2451187T10:00'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #43 (line 44)
+select 'J2451187.5 10:00'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "J2451187.5 10:00" [position 8]
+
+=== #44 (line 45)
+select 'J2451187.5'::timetz;
+--
+columns: timetz (? 1266)
+row: 12:00:00+00
+tag: SELECT 1
+
+=== #45 (line 46)
+select 'J2451187.25T10:00'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "J2451187.25T10:00" [position 8]
+
+=== #46 (line 47)
+select '10:00 J2451187'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #47 (line 48)
+select 'T10:00 J2451187'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #48 (line 49)
+select 'J2451187 1020-05'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #49 (line 50)
+select 'J2451187 1020'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00+00
+tag: SELECT 1
+
+=== #50 (line 51)
+select 'J2451187 10'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "J2451187 10" [position 8]
+
+=== #51 (line 52)
+select 'J2451187 10:00 pm'::timetz;
+--
+columns: timetz (? 1266)
+row: 22:00:00+00
+tag: SELECT 1
+
+=== #52 (line 53)
+select 'J2451187 10:00+02'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:00:00+02
+tag: SELECT 1
+
+=== #53 (line 54)
+select '13:14 2026-02-28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 2026-02-28" [position 8]
+
+=== #54 (line 55)
+select '13:14 20260228'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 20260228" [position 8]
+
+=== #55 (line 56)
+select '13:14 Feb 28 2026'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 Feb 28 2026" [position 8]
+
+=== #56 (line 57)
+select 'Feb 28 2026 13:14'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "Feb 28 2026 13:14" [position 8]
+
+=== #57 (line 58)
+select '13:14 28-Feb-2026'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 28-Feb-2026" [position 8]
+
+=== #58 (line 59)
+select '13:14 2026/02/28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 2026/02/28" [position 8]
+
+=== #59 (line 60)
+select '13:14 2026.02.28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 2026.02.28" [position 8]
+
+=== #60 (line 61)
+select '13:14:15 2026-02-28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14:15 2026-02-28" [position 8]
+
+=== #61 (line 62)
+select '13:14:15+02 2026-02-28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14:15+02 2026-02-28" [position 8]
+
+=== #62 (line 63)
+select '13:14 UTC 2026-02-28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 UTC 2026-02-28" [position 8]
+
+=== #63 (line 64)
+select 'Feb-28-2026T13:14:15'::timetz;
+--
+ERROR 22023 time zone "feb-28-2026t13:14:15" not recognized [position 8]
+
+=== #64 (line 65)
+select 'Feb-28-2026 13:14:15'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #65 (line 66)
+select '28-Feb-2026 13:14:15'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #66 (line 67)
+select '2026.02.28 13:14:15'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #67 (line 68)
+select '2026.02.28 1314'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026.02.28 1314" [position 8]
+
+=== #68 (line 69)
+select '2026.02.28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026.02.28" [position 8]
+
+=== #69 (line 70)
+select '2026.059 13:14'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026.059 13:14" [position 8]
+
+=== #70 (line 71)
+select '02.28.2026 13:14'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:00+00
+tag: SELECT 1
+
+=== #71 (line 72)
+select '28.02.2026 13:14'::timetz;
+--
+ERROR 22008 date/time field value out of range: "28.02.2026 13:14" [position 8]
+
+=== #72 (line 73)
+select '2026/02/28 13:14'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:00+00
+tag: SELECT 1
+
+=== #73 (line 74)
+select '2/28/2026 13:14'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:00+00
+tag: SELECT 1
+
+=== #74 (line 75)
+select '2/28 13:14'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2/28 13:14" [position 8]
+
+=== #75 (line 76)
+select '20260228 1314'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228 1314" [position 8]
+
+=== #76 (line 77)
+select '20260228'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228" [position 8]
+
+=== #77 (line 78)
+select 'J2451187'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "J2451187" [position 8]
+
+=== #78 (line 79)
+select 'J2451187 10:00'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:00:00
+tag: SELECT 1
+
+=== #79 (line 80)
+select 'J2451187 T10:00'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:00:00
+tag: SELECT 1
+
+=== #80 (line 81)
+select 'J2451187T10:00'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:00:00
+tag: SELECT 1
+
+=== #81 (line 82)
+select 'J2451187.5 10:00'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187.5 10:00" [position 8]
+
+=== #82 (line 83)
+select 'J2451187.5'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 12:00:00
+tag: SELECT 1
+
+=== #83 (line 84)
+select 'J2451187.25T10:00'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187.25T10:00" [position 8]
+
+=== #84 (line 85)
+select '10:00 J2451187'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:00:00
+tag: SELECT 1
+
+=== #85 (line 86)
+select 'T10:00 J2451187'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "T10:00 J2451187" [position 8]
+
+=== #86 (line 87)
+select 'J2451187 1020-05'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:20:00
+tag: SELECT 1
+
+=== #87 (line 88)
+select 'J2451187 1020'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:20:00
+tag: SELECT 1
+
+=== #88 (line 89)
+select 'J2451187 10'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187 10" [position 8]
+
+=== #89 (line 90)
+select 'J2451187 10:00 pm'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 22:00:00
+tag: SELECT 1
+
+=== #90 (line 91)
+select 'J2451187 10:00+02'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 10:00:00
+tag: SELECT 1
+
+=== #91 (line 92)
+select '13:14 2026-02-28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 2026-02-28" [position 8]
+
+=== #92 (line 93)
+select '13:14 20260228'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #93 (line 94)
+select '13:14 Feb 28 2026'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #94 (line 95)
+select 'Feb 28 2026 13:14'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #95 (line 96)
+select '13:14 28-Feb-2026'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 28-Feb-2026" [position 8]
+
+=== #96 (line 97)
+select '13:14 2026/02/28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 2026/02/28" [position 8]
+
+=== #97 (line 98)
+select '13:14 2026.02.28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 2026.02.28" [position 8]
+
+=== #98 (line 99)
+select '13:14:15 2026-02-28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14:15 2026-02-28" [position 8]
+
+=== #99 (line 100)
+select '13:14:15+02 2026-02-28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14:15+02 2026-02-28" [position 8]
+
+=== #100 (line 101)
+select '13:14 UTC 2026-02-28'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 UTC 2026-02-28" [position 8]
+
+=== #101 (line 102)
+select 'Feb-28-2026T13:14:15'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "Feb-28-2026T13:14:15" [position 8]
+
+=== #102 (line 103)
+select 'Feb-28-2026 13:14:15'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:15
+tag: SELECT 1
+
+=== #103 (line 104)
+select '28-Feb-2026 13:14:15'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:15
+tag: SELECT 1
+
+=== #104 (line 105)
+select '2026.02.28 13:14:15'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:15
+tag: SELECT 1
+
+=== #105 (line 106)
+select '2026.02.28 1314'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #106 (line 107)
+select '2026.02.28'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 00:00:00
+tag: SELECT 1
+
+=== #107 (line 108)
+select '2026.059 13:14'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #108 (line 109)
+select '02.28.2026 13:14'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #109 (line 110)
+select '28.02.2026 13:14'::timestamp;
+--
+ERROR 22008 date/time field value out of range: "28.02.2026 13:14" [position 8]
+
+=== #110 (line 111)
+select '2026/02/28 13:14'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #111 (line 112)
+select '2/28/2026 13:14'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #112 (line 113)
+select '2/28 13:14'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "2/28 13:14" [position 8]
+
+=== #113 (line 114)
+select '20260228 1314'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00
+tag: SELECT 1
+
+=== #114 (line 115)
+select '20260228'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 00:00:00
+tag: SELECT 1
+
+=== #115 (line 116)
+select 'J2451187'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 1999-01-08 00:00:00
+tag: SELECT 1
+
+=== #116 (line 117)
+select 'J2451187 10:00'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 10:00:00+00
+tag: SELECT 1
+
+=== #117 (line 118)
+select 'J2451187 T10:00'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 10:00:00+00
+tag: SELECT 1
+
+=== #118 (line 119)
+select 'J2451187T10:00'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 10:00:00+00
+tag: SELECT 1
+
+=== #119 (line 120)
+select 'J2451187.5 10:00'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "J2451187.5 10:00" [position 8]
+
+=== #120 (line 121)
+select 'J2451187.5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 12:00:00+00
+tag: SELECT 1
+
+=== #121 (line 122)
+select 'J2451187.25T10:00'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "J2451187.25T10:00" [position 8]
+
+=== #122 (line 123)
+select '10:00 J2451187'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 10:00:00+00
+tag: SELECT 1
+
+=== #123 (line 124)
+select 'T10:00 J2451187'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "T10:00 J2451187" [position 8]
+
+=== #124 (line 125)
+select 'J2451187 1020-05'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 15:20:00+00
+tag: SELECT 1
+
+=== #125 (line 126)
+select 'J2451187 1020'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 10:20:00+00
+tag: SELECT 1
+
+=== #126 (line 127)
+select 'J2451187 10'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "J2451187 10" [position 8]
+
+=== #127 (line 128)
+select 'J2451187 10:00 pm'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 22:00:00+00
+tag: SELECT 1
+
+=== #128 (line 129)
+select 'J2451187 10:00+02'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 08:00:00+00
+tag: SELECT 1
+
+=== #129 (line 130)
+select '13:14 2026-02-28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14 2026-02-28" [position 8]
+
+=== #130 (line 131)
+select '13:14 20260228'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #131 (line 132)
+select '13:14 Feb 28 2026'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #132 (line 133)
+select 'Feb 28 2026 13:14'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #133 (line 134)
+select '13:14 28-Feb-2026'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14 28-Feb-2026" [position 8]
+
+=== #134 (line 135)
+select '13:14 2026/02/28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14 2026/02/28" [position 8]
+
+=== #135 (line 136)
+select '13:14 2026.02.28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14 2026.02.28" [position 8]
+
+=== #136 (line 137)
+select '13:14:15 2026-02-28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14:15 2026-02-28" [position 8]
+
+=== #137 (line 138)
+select '13:14:15+02 2026-02-28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14:15+02 2026-02-28" [position 8]
+
+=== #138 (line 139)
+select '13:14 UTC 2026-02-28'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "13:14 UTC 2026-02-28" [position 8]
+
+=== #139 (line 140)
+select 'Feb-28-2026T13:14:15'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "Feb-28-2026T13:14:15" [position 8]
+
+=== #140 (line 141)
+select 'Feb-28-2026 13:14:15'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:15+00
+tag: SELECT 1
+
+=== #141 (line 142)
+select '28-Feb-2026 13:14:15'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:15+00
+tag: SELECT 1
+
+=== #142 (line 143)
+select '2026.02.28 13:14:15'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:15+00
+tag: SELECT 1
+
+=== #143 (line 144)
+select '2026.02.28 1314'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #144 (line 145)
+select '2026.02.28'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 00:00:00+00
+tag: SELECT 1
+
+=== #145 (line 146)
+select '2026.059 13:14'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #146 (line 147)
+select '02.28.2026 13:14'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #147 (line 148)
+select '28.02.2026 13:14'::timestamptz;
+--
+ERROR 22008 date/time field value out of range: "28.02.2026 13:14" [position 8]
+
+=== #148 (line 149)
+select '2026/02/28 13:14'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #149 (line 150)
+select '2/28/2026 13:14'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #150 (line 151)
+select '2/28 13:14'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2/28 13:14" [position 8]
+
+=== #151 (line 152)
+select '20260228 1314'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 13:14:00+00
+tag: SELECT 1
+
+=== #152 (line 153)
+select '20260228'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 00:00:00+00
+tag: SELECT 1
+
+=== #153 (line 154)
+select 'J2451187'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 1999-01-08 00:00:00+00
+tag: SELECT 1
+
+=== #154 (line 155)
+select 'J2451187 10:00'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #155 (line 156)
+select 'J2451187 T10:00'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #156 (line 157)
+select 'J2451187T10:00'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #157 (line 158)
+select 'J2451187.5 10:00'::date;
+--
+ERROR 22007 invalid input syntax for type date: "J2451187.5 10:00" [position 8]
+
+=== #158 (line 159)
+select 'J2451187.5'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #159 (line 160)
+select 'J2451187.25T10:00'::date;
+--
+ERROR 22007 invalid input syntax for type date: "J2451187.25T10:00" [position 8]
+
+=== #160 (line 161)
+select '10:00 J2451187'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #161 (line 162)
+select 'T10:00 J2451187'::date;
+--
+ERROR 22007 invalid input syntax for type date: "T10:00 J2451187" [position 8]
+
+=== #162 (line 163)
+select 'J2451187 1020-05'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #163 (line 164)
+select 'J2451187 1020'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #164 (line 165)
+select 'J2451187 10'::date;
+--
+ERROR 22007 invalid input syntax for type date: "J2451187 10" [position 8]
+
+=== #165 (line 166)
+select 'J2451187 10:00 pm'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #166 (line 167)
+select 'J2451187 10:00+02'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #167 (line 168)
+select '13:14 2026-02-28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14 2026-02-28" [position 8]
+
+=== #168 (line 169)
+select '13:14 20260228'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #169 (line 170)
+select '13:14 Feb 28 2026'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #170 (line 171)
+select 'Feb 28 2026 13:14'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #171 (line 172)
+select '13:14 28-Feb-2026'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14 28-Feb-2026" [position 8]
+
+=== #172 (line 173)
+select '13:14 2026/02/28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14 2026/02/28" [position 8]
+
+=== #173 (line 174)
+select '13:14 2026.02.28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14 2026.02.28" [position 8]
+
+=== #174 (line 175)
+select '13:14:15 2026-02-28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14:15 2026-02-28" [position 8]
+
+=== #175 (line 176)
+select '13:14:15+02 2026-02-28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14:15+02 2026-02-28" [position 8]
+
+=== #176 (line 177)
+select '13:14 UTC 2026-02-28'::date;
+--
+ERROR 22007 invalid input syntax for type date: "13:14 UTC 2026-02-28" [position 8]
+
+=== #177 (line 178)
+select 'Feb-28-2026T13:14:15'::date;
+--
+ERROR 22007 invalid input syntax for type date: "Feb-28-2026T13:14:15" [position 8]
+
+=== #178 (line 179)
+select 'Feb-28-2026 13:14:15'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #179 (line 180)
+select '28-Feb-2026 13:14:15'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #180 (line 181)
+select '2026.02.28 13:14:15'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #181 (line 182)
+select '2026.02.28 1314'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #182 (line 183)
+select '2026.02.28'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #183 (line 184)
+select '2026.059 13:14'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #184 (line 185)
+select '02.28.2026 13:14'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #185 (line 186)
+select '28.02.2026 13:14'::date;
+--
+ERROR 22008 date/time field value out of range: "28.02.2026 13:14" [position 8]
+
+=== #186 (line 187)
+select '2026/02/28 13:14'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #187 (line 188)
+select '2/28/2026 13:14'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #188 (line 189)
+select '2/28 13:14'::date;
+--
+ERROR 22007 invalid input syntax for type date: "2/28 13:14" [position 8]
+
+=== #189 (line 190)
+select '20260228 1314'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #190 (line 191)
+select '20260228'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #191 (line 192)
+select 'J2451187'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #192 (line 193)
+select '2562047788 hours 1 hour'::interval;
+--
+ERROR 22015 interval field value out of range: "2562047788 hours 1 hour" [position 8]
+
+=== #193 (line 194)
+select '2562047788:00:00 1 hour'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "2562047788:00:00 1 hour" [position 8]
+
+=== #194 (line 195)
+select '2562047788:59:59 1 hour'::interval;
+--
+ERROR 22015 interval field value out of range: "2562047788:59:59 1 hour" [position 8]
+
+=== #195 (line 196)
+select '2562047788 hours 60 minutes'::interval;
+--
+ERROR 22015 interval field value out of range: "2562047788 hours 60 minutes" [position 8]
+
+=== #196 (line 197)
+select '2562047789 hours'::interval;
+--
+ERROR 22015 interval field value out of range: "2562047789 hours" [position 8]
+
+=== #197 (line 198)
+select '153722867281 minutes'::interval;
+--
+ERROR 22015 interval field value out of range: "153722867281 minutes" [position 8]
+
+=== #198 (line 199)
+select '9223372036855 seconds'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036855 seconds" [position 8]
+
+=== #199 (line 200)
+select '9223372036854 seconds 1 second'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036854 seconds 1 second" [position 8]
+
+=== #200 (line 201)
+select '9223372036854775807 microseconds'::interval;
+--
+columns: interval (? 1186)
+row: 2562047788:00:54.775807
+tag: SELECT 1
+
+=== #201 (line 202)
+select '9223372036854775807 microseconds 1 microsecond'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036854775807 microseconds 1 microsecond" [position 8]
+
+=== #202 (line 203)
+select '9223372036854775 milliseconds'::interval;
+--
+columns: interval (? 1186)
+row: 2562047788:00:54.775
+tag: SELECT 1
+
+=== #203 (line 204)
+select '9223372036854775 milliseconds 1 millisecond'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036854775 milliseconds 1 millisecond" [position 8]
+
+=== #204 (line 205)
+select '9223372036854 seconds 1 millisecond'::interval;
+--
+columns: interval (? 1186)
+row: 2562047788:00:54.001
+tag: SELECT 1
+
+=== #205 (line 206)
+select '9223372036854 seconds 775808 microseconds'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036854 seconds 775808 microseconds" [position 8]
+
+=== #206 (line 207)
+select '9223372036854 seconds 1000 milliseconds'::interval;
+--
+ERROR 22015 interval field value out of range: "9223372036854 seconds 1000 milliseconds" [position 8]
+
+=== #207 (line 208)
+select '-2562047788 hours -1 hour'::interval;
+--
+ERROR 22015 interval field value out of range: "-2562047788 hours -1 hour" [position 8]
+
+=== #208 (line 209)
+select '-2562047788 hours -1 hour ago'::interval;
+--
+ERROR 22015 interval field value out of range: "-2562047788 hours -1 hour ago" [position 8]
+
+=== #209 (line 210)
+select '2147483647 days 1 day'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483647 days 1 day" [position 8]
+
+=== #210 (line 211)
+select '2147483647 days 1 week'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483647 days 1 week" [position 8]
+
+=== #211 (line 212)
+select '1 week 2147483647 days'::interval;
+--
+ERROR 22015 interval field value out of range: "1 week 2147483647 days" [position 8]
+
+=== #212 (line 213)
+select '2147483647 months 1 month'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483647 months 1 month" [position 8]
+
+=== #213 (line 214)
+select '2147483647 months 1 year'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #214 (line 215)
+select 'PT2562047788H60M'::interval;
+--
+ERROR 22015 interval field value out of range: "PT2562047788H60M" [position 8]
+
+=== #215 (line 216)
+select 'PT2562047789H'::interval;
+--
+ERROR 22015 interval field value out of range: "PT2562047789H" [position 8]
+
+=== #216 (line 217)
+select 'PT153722867281M'::interval;
+--
+ERROR 22015 interval field value out of range: "PT153722867281M" [position 8]
+
+=== #217 (line 218)
+select 'PT9223372036855S'::interval;
+--
+ERROR 22015 interval field value out of range: "PT9223372036855S" [position 8]
+
+=== #218 (line 219)
+select 'P2147483647D'::interval;
+--
+columns: interval (? 1186)
+row: 2147483647 days
+tag: SELECT 1
+
+=== #219 (line 220)
+select 'P2147483648D'::interval;
+--
+ERROR 22015 interval field value out of range: "P2147483648D" [position 8]
+
+=== #220 (line 221)
+select 'P2147483647DT24H'::interval;
+--
+columns: interval (? 1186)
+row: 2147483647 days 24:00:00
+tag: SELECT 1
+
+=== #221 (line 222)
+select 'P306783379W'::interval;
+--
+ERROR 22015 interval field value out of range: "P306783379W" [position 8]
+
+=== #222 (line 223)
+select 'P306783378W1D'::interval;
+--
+columns: interval (? 1186)
+row: 2147483647 days
+tag: SELECT 1
+
+=== #223 (line 224)
+select 'P306783378W2D'::interval;
+--
+ERROR 22015 interval field value out of range: "P306783378W2D" [position 8]
+
+=== #224 (line 225)
+select '2147483647 years 1 year'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483647 years 1 year" [position 8]
+
+=== #225 (line 226)
+select '178956970 years 12 months'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #226 (line 227)
+select '0.5 days 2147483647 days'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "0.5 days 2147483647 days" [position 8]
+
+=== #227 (line 228)
+select '1.5 months 2147483647 days'::interval;
+--
+ERROR 22015 interval field value out of range: "1.5 months 2147483647 days" [position 8]
+
+=== #228 (line 229)
+select '2562047788 hours 0.5 days'::interval;
+--
+ERROR 22015 interval field value out of range: "2562047788 hours 0.5 days" [position 8]
+
+=== #229 (line 230)
+select '2026-02-28 1020-05'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 10:20:00
+tag: SELECT 1
+
+=== #230 (line 231)
+select '2026-02-28 1020-05'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 15:20:00+00
+tag: SELECT 1
+
+=== #231 (line 232)
+select '2026-02-28 1020-05'::date;
+--
+columns: date (date 1082)
+row: 2026-02-28
+tag: SELECT 1
+
+=== #232 (line 233)
+select '20260228 1020-05'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 15:20:00+00
+tag: SELECT 1
+
+=== #233 (line 234)
+select '2026-02-28 1020.5-05'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-02-28 15:20:00.5+00
+tag: SELECT 1
+
+=== #234 (line 235)
+select 'Feb-28-2026'::time;
+--
+ERROR 22023 time zone "feb-28-2026" not recognized [position 8]
+
+=== #235 (line 236)
+select 'Feb-28-2026'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 00:00:00
+tag: SELECT 1
+
+=== #236 (line 237)
+select 'Feb-28-2026 1020-05'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #237 (line 238)
+select '13:14 Feb-28-2026'::time;
+--
+ERROR 22023 time zone "feb-28-2026" not recognized [position 8]
+
+=== #238 (line 239)
+select '13:14 Feb-28-2026'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "13:14 Feb-28-2026" [position 8]
+
+=== #239 (line 240)
+select '10.20.30'::time;
+--
+ERROR 22007 invalid input syntax for type time: "10.20.30" [position 8]
+
+=== #240 (line 241)
+select '10:20 2026-059'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "10:20 2026-059" [position 8]
+
+=== #241 (line 242)
+select '10:20 2026.059'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "10:20 2026.059" [position 8]
+
+=== #242 (line 243)
+select '2026-02-28 pm 10:20'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 22:20:00
+tag: SELECT 1
+
+=== #243 (line 244)
+select '10:20 pm 20260228'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 22:20:00
+tag: SELECT 1
+
+=== #244 (line 245)
+select '1020-05 J2451187'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "1020-05 J2451187" [position 8]
+
+=== #245 (line 246)
+select 'J2451187 today'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187 today" [position 8]
+
+=== #246 (line 247)
+select 'Feb/28/2026 10:20'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #247 (line 248)
+select 'Feb.28.2026 10:20'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-02-28 10:20:00
+tag: SELECT 1
+
+=== #248 (line 249)
+select '2147483650 days -1 week'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483650 days -1 week" [position 8]
+
+=== #249 (line 250)
+select '-1 week 2147483650 days'::interval;
+--
+ERROR 22015 interval field value out of range: "-1 week 2147483650 days" [position 8]
+
+=== #250 (line 251)
+select '1 day 2 days'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "1 day 2 days" [position 8]
+
+=== #251 (line 252)
+select '1 hour 10:20'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "1 hour 10:20" [position 8]
+
+=== #252 (line 253)
+select 'J2451187.25 +02'::timetz;
+--
+columns: timetz (? 1266)
+row: 06:00:00+02
+tag: SELECT 1
+
+=== #253 (line 254)
+select 'J2451187.0'::time;
+--
+columns: time (time 1083)
+row: 00:00:00
+tag: SELECT 1
+
+=== #254 (line 255)
+select 'J2451187.'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187." [position 8]
+
+=== #255 (line 256)
+select 'J2451187.5 10:00'::time;
+--
+ERROR 22007 invalid input syntax for type time: "J2451187.5 10:00" [position 8]
+
+=== #256 (line 257)
+select 'J2451187.0 10:00'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187.0 10:00" [position 8]
+
+=== #257 (line 258)
+select 'J2451187.0 1020'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "J2451187.0 1020" [position 8]
+
+=== #258 (line 259)
+select '20260228 131415'::timestamp, '20260228 131415.5'::timestamp, '20260228 1314.5'::timestamp, '260228 1314'::timestamp, '260228 131415'::timestamp;
+--
+columns: timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114)
+row: 2026-02-28 13:14:15 | 2026-02-28 13:14:15.5 | 2026-02-28 13:14:00.5 | 2026-02-28 13:14:00 | 2026-02-28 13:14:15
+tag: SELECT 1
+
+=== #259 (line 260)
+select '20260228 1314'::time;
+--
+ERROR 22007 invalid input syntax for type time: "20260228 1314" [position 8]
+
+=== #260 (line 261)
+select '2026 02 28 1314'::timestamp, '2026-02-28 1314'::timestamp, '2026-02-28 131415'::timestamp, 'Feb 28 2026 1314'::timestamp, '28 Feb 1314'::timestamp;
+--
+columns: timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114)
+row: 2026-02-28 13:14:00 | 2026-02-28 13:14:00 | 2026-02-28 13:14:15 | 2026-02-28 13:14:00 | 1314-02-28 00:00:00
+tag: SELECT 1
+
+=== #261 (line 262)
+select '20260228 102030-05'::timestamptz, '20260228 1020 -05'::timestamptz, '20260228 1020+05'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184)
+row: 2026-02-28 15:20:30+00 | 2026-02-28 15:20:00+00 | 2026-02-28 05:20:00+00
+tag: SELECT 1
+
+=== #262 (line 263)
+select '20260228 13'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "20260228 13" [position 8]
+
+=== #263 (line 264)
+select '20260228 131'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "20260228 131" [position 8]
+
+=== #264 (line 265)
+select '20260228 13145'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "20260228 13145" [position 8]
+
+=== #265 (line 266)
+select '1314 20260228'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "1314 20260228" [position 8]
+
+=== #266 (line 267)
+select '20260228 1 1314'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "20260228 1 1314" [position 8]
+
+=== #267 (line 268)
+select '2562047787:00:00 5 hour'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "2562047787:00:00 5 hour" [position 8]
+
+=== #268 (line 269)
+select '2562047788:00:00 1 day'::interval, '2562047788:00:00'::interval;
+--
+columns: interval (? 1186) | interval (? 1186)
+row: 1 day 2562047788:00:00 | 2562047788:00:00
+tag: SELECT 1
+
+=== #269 (line 270)
+select '2562047788:00:00 1 minute'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "2562047788:00:00 1 minute" [position 8]
+
+=== #270 (line 271)
+select '1 hour 2562047788:00:00'::interval;
+--
+ERROR 22015 interval field value out of range: "1 hour 2562047788:00:00" [position 8]
+
+=== #271 (line 272)
+select '2562047788:00:00 1'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "2562047788:00:00 1" [position 8]

@@ -1,5 +1,6 @@
 //! WAL senders pin a restart position from registration through disconnect.
-//! They sample the published end once per range, even if writes continue.
+//! They sample the published end once per range, even if writes continue,
+//! and send a long backlog in several ranges.
 use super::*;
 use transport::*;
 
@@ -108,6 +109,7 @@ fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &st
             keepalive(sock, end, true)?;
             if !status(node, pid, sock)? { break; }
         }
+        let end = ranges::cut(&node.dir, at, end)?;
         while at < end {
             at = data(sock, &node.dir, at, end)?;
             node.lock()?.peers.get_mut(&pid).ok_or_else(bad)?.sent = at;

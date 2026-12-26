@@ -184,10 +184,11 @@ fn procs(rows: &mut Rows) {
         if !rows.takes_line("oid","proname",line) { continue; }
         let f: Vec<_> = line.splitn(9, '|').collect();
         if let [oid,name,args,ret,kind,vol,strict,set,src] = f.as_slice() {
-            let (mut names,mut modes,mut all,mut count) = (Value::Null,Value::Null,Value::Null,0);
+            let (mut names,mut modes,mut all,mut count,mut any) = (Value::Null,Value::Null,Value::Null,0,0);
             if let Some((n,m,defaults,types)) = crate::builtin_names::listed(oid) {
                 count = defaults;
                 if !n.is_empty() { names = list(n.split(',').map(|n| text(n))); }
+                any = crate::builtin_names::variadic(m,types);
                 if !m.is_empty() {
                     modes = list(m.chars().map(|c| text(&c.to_string())));
                     all = types::arrays::vector(Type::Int8,types.split_whitespace().map(|t| id(int(t))).collect()).unwrap_or(Value::Null);
@@ -196,7 +197,7 @@ fn procs(rows: &mut Rows) {
             rows.push(&[("proargnames",names),("proargmodes",modes),("proallargtypes",all),("oid",id(int(oid))),("proname",text(name)),("pronamespace",id(11)),("proowner",id(10)),
                 ("proargtypes",vector(Type::Int8,args)),("pronargs",num(args.split_whitespace().count())),("prorettype",id(int(ret))),
                 ("prokind",text(kind)),("provolatile",text(vol)),("proisstrict",B(*strict=="t")),("proretset",B(*set=="t")),
-                ("prosrc",text(src)),("prolang",id(if src.is_empty() || src.starts_with("select ") { 14 } else { 12 })),("provariadic",id(0)),("pronargdefaults",num(count))]);
+                ("prosrc",text(src)),("prolang",id(if src.is_empty() || src.starts_with("select ") || src.starts_with("see ") { 14 } else { 12 })),("provariadic",id(any)),("pronargdefaults",num(count))]);
         }
     }
 }
@@ -252,7 +253,7 @@ impl Engine {
             "pg_collation" => self.collation_rows(&mut rows),
             "pg_roles"|"pg_authid"|"pg_shadow"|"pg_user"|"pg_db_role_setting" => {
                 let secret=matches!(name,"pg_authid"|"pg_shadow");
-                if secret && !self.superuser() { return Err(roles::denied(format!("permission denied for table {}",name))); }
+                if secret && !self.superuser() && !self.sec().has(self.uid(),roles::READ_DATA,"usage") { return Err(roles::denied(format!("permission denied for table {}",name))); }
                 for (&oid,r) in &self.sec().roles {
                     if matches!(name,"pg_shadow"|"pg_user") && !r.login { continue; }
                     if name=="pg_db_role_setting" && r.config.is_empty() { continue; }

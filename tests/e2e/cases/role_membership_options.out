@@ -1,0 +1,498 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create role rmo_a;
+--
+tag: CREATE ROLE
+
+=== #2 (line 3)
+create role rmo_b;
+--
+tag: CREATE ROLE
+
+=== #3 (line 4)
+create role rmo_c;
+--
+tag: CREATE ROLE
+
+=== #4 (line 5)
+create role rmo_d in role rmo_a, rmo_b role rmo_c;
+--
+tag: CREATE ROLE
+
+=== #5 (line 6)
+select r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where r.rolname like 'rmo%' order by 1, 2;
+--
+columns: rolname (name 19) | rolname (name 19) | admin_option (bool 16) | inherit_option (bool 16) | set_option (bool 16)
+row: rmo_a | rmo_d | f | t | t
+row: rmo_b | rmo_d | f | t | t
+row: rmo_d | rmo_c | f | t | t
+tag: SELECT 3
+
+=== #6 (line 7)
+create user rmo_e with login password 'x' in group rmo_a admin rmo_b user rmo_c;
+--
+tag: CREATE ROLE
+
+=== #7 (line 8)
+select r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where r.rolname like 'rmo%' order by 1, 2;
+--
+columns: rolname (name 19) | rolname (name 19) | admin_option (bool 16) | inherit_option (bool 16) | set_option (bool 16)
+row: rmo_a | rmo_d | f | t | t
+row: rmo_a | rmo_e | f | t | t
+row: rmo_b | rmo_d | f | t | t
+row: rmo_d | rmo_c | f | t | t
+row: rmo_e | rmo_b | t | t | t
+row: rmo_e | rmo_c | f | t | t
+tag: SELECT 6
+
+=== #8 (line 9)
+select rolcanlogin from pg_roles where rolname = 'rmo_e';
+--
+columns: rolcanlogin (bool 16)
+row: t
+tag: SELECT 1
+
+=== #9 (line 10)
+create role rmo_x in role rmo_none;
+--
+ERROR 42704 role "rmo_none" does not exist
+
+=== #10 (line 11)
+create role rmo_x role rmo_none;
+--
+ERROR 42704 role "rmo_none" does not exist
+
+=== #11 (line 12)
+create role rmo_x role rmo_x;
+--
+ERROR 0LP01 role "rmo_x" is a member of role "rmo_x"
+
+=== #12 (line 13)
+create role rmo_x in role rmo_x;
+--
+ERROR 0LP01 role "rmo_x" is a member of role "rmo_x"
+
+=== #13 (line 14)
+create role rmo_x login nologin;
+--
+ERROR 42601 conflicting or redundant options [position 25]
+
+=== #14 (line 15)
+create role rmo_x createdb createdb;
+--
+ERROR 42601 conflicting or redundant options [position 28]
+
+=== #15 (line 16)
+create role rmo_x role rmo_a user rmo_b;
+--
+ERROR 42601 conflicting or redundant options [position 30]
+
+=== #16 (line 17)
+create role rmo_x in role rmo_a in group rmo_b;
+--
+ERROR 42601 conflicting or redundant options [position 33]
+
+=== #17 (line 18)
+create role rmo_x sysid 5 connection limit 3 connection limit 4;
+--
+notice: NOTICE 00000 SYSID can no longer be specified
+ERROR 42601 conflicting or redundant options [position 46]
+
+=== #18 (line 19)
+create role rmo_x in role pg_database_owner;
+--
+ERROR XX000 role "pg_database_owner" cannot have explicit members
+
+=== #19 (line 20)
+create role rmo_x sysid 5;
+--
+notice: NOTICE 00000 SYSID can no longer be specified
+tag: CREATE ROLE
+
+=== #20 (line 21)
+create role rmo_x sysid x;
+--
+ERROR 42601 syntax error at or near "x" [position 25]
+
+=== #21 (line 22)
+create role rmo_y in database;
+--
+ERROR 42601 syntax error at or near "database" [position 22]
+
+=== #22 (line 23)
+alter role rmo_x in role rmo_a;
+--
+ERROR 42601 syntax error at or near "role" [position 21]
+
+=== #23 (line 24)
+alter role rmo_x role rmo_a;
+--
+ERROR 42601 syntax error at or near "role" [position 18]
+
+=== #24 (line 25)
+alter role rmo_x admin rmo_a;
+--
+ERROR 42601 syntax error at or near "admin" [position 18]
+
+=== #25 (line 26)
+alter role rmo_x user rmo_a;
+--
+tag: ALTER ROLE
+
+=== #26 (line 27)
+alter role rmo_x sysid 5;
+--
+ERROR 42601 syntax error at or near "sysid" [position 18]
+
+=== #27 (line 28)
+alter role rmo_x login login;
+--
+ERROR 42601 conflicting or redundant options [position 24]
+
+=== #28 (line 29)
+alter group rmo_x add user rmo_a, rmo_b;
+--
+notice: NOTICE 00000 role "rmo_a" has already been granted membership in role "rmo_x" by role "rattledb"
+tag: ALTER ROLE
+
+=== #29 (line 30)
+alter group rmo_x add user rmo_a;
+--
+notice: NOTICE 00000 role "rmo_a" has already been granted membership in role "rmo_x" by role "rattledb"
+tag: ALTER ROLE
+
+=== #30 (line 31)
+select m.rolname from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where r.rolname = 'rmo_x' order by 1;
+--
+columns: rolname (name 19)
+row: rmo_a
+row: rmo_b
+tag: SELECT 2
+
+=== #31 (line 32)
+alter group rmo_x drop user rmo_a;
+--
+tag: ALTER ROLE
+
+=== #32 (line 33)
+alter group rmo_x drop user rmo_a;
+--
+notice: WARNING 01000 role "rmo_a" has not been granted membership in role "rmo_x" by role "rattledb"
+tag: ALTER ROLE
+
+=== #33 (line 34)
+alter group rmo_x drop user rmo_none;
+--
+ERROR 42704 role "rmo_none" does not exist
+
+=== #34 (line 35)
+alter group rmo_none add user rmo_a;
+--
+ERROR 42704 role "rmo_none" does not exist
+
+=== #35 (line 36)
+alter group rmo_a add user rmo_x;
+--
+tag: ALTER ROLE
+
+=== #36 (line 37)
+alter group rmo_x add user rmo_x;
+--
+ERROR 0LP01 role "rmo_x" is a member of role "rmo_x"
+
+=== #37 (line 38)
+alter group rmo_b add user rmo_x;
+--
+ERROR 0LP01 role "rmo_b" is a member of role "rmo_x"
+
+=== #38 (line 39)
+alter role rmo_x add user rmo_a;
+--
+ERROR 42601 syntax error at or near "add" [position 18]
+
+=== #39 (line 40)
+alter user rmo_x drop user rmo_a;
+--
+ERROR 42601 syntax error at or near "drop" [position 18]
+
+=== #40 (line 41)
+select m.rolname from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where r.rolname = 'rmo_x' order by 1;
+--
+columns: rolname (name 19)
+row: rmo_b
+tag: SELECT 1
+
+=== #41 (line 43)
+create role rmo_boss createrole;
+--
+tag: CREATE ROLE
+
+=== #42 (line 44)
+set role rmo_boss;
+--
+tag: SET
+
+=== #43 (line 45)
+create role rmo_k1;
+--
+tag: CREATE ROLE
+
+=== #44 (line 46)
+create role rmo_k2 superuser;
+--
+ERROR 42501 permission denied to create role
+
+=== #45 (line 47)
+create role rmo_k2 createdb;
+--
+ERROR 42501 permission denied to create role
+
+=== #46 (line 48)
+create role rmo_k2 replication;
+--
+ERROR 42501 permission denied to create role
+
+=== #47 (line 49)
+create role rmo_k2 bypassrls;
+--
+ERROR 42501 permission denied to create role
+
+=== #48 (line 50)
+create role rmo_k2 nosuperuser nocreatedb noreplication nobypassrls;
+--
+tag: CREATE ROLE
+
+=== #49 (line 51)
+create role rmo_k3 in role rmo_k1;
+--
+tag: CREATE ROLE
+
+=== #50 (line 52)
+create role rmo_k4 in role rmo_a;
+--
+ERROR 42501 permission denied to grant role "rmo_a"
+
+=== #51 (line 53)
+create role rmo_k4 role rmo_k1 admin rmo_k2;
+--
+tag: CREATE ROLE
+
+=== #52 (line 54)
+create role rmo_k5 role rmo_a;
+--
+tag: CREATE ROLE
+
+=== #53 (line 55)
+select r.rolname, m.rolname, a.admin_option, a.inherit_option, a.set_option from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where r.rolname like 'rmo_k%' order by 1, 2;
+--
+columns: rolname (name 19) | rolname (name 19) | admin_option (bool 16) | inherit_option (bool 16) | set_option (bool 16)
+row: rmo_k1 | rmo_boss | t | f | f
+row: rmo_k1 | rmo_k3 | f | t | t
+row: rmo_k2 | rmo_boss | t | f | f
+row: rmo_k3 | rmo_boss | t | f | f
+row: rmo_k4 | rmo_boss | t | f | f
+row: rmo_k4 | rmo_k1 | f | t | t
+row: rmo_k4 | rmo_k2 | t | t | t
+row: rmo_k5 | rmo_a | f | t | t
+row: rmo_k5 | rmo_boss | t | f | f
+tag: SELECT 9
+
+=== #54 (line 56)
+alter role rmo_k1 createdb;
+--
+ERROR 42501 permission denied to alter role
+
+=== #55 (line 57)
+alter role rmo_k1 superuser;
+--
+ERROR 42501 permission denied to alter role
+
+=== #56 (line 58)
+alter role rmo_k1 bypassrls;
+--
+ERROR 42501 permission denied to alter role
+
+=== #57 (line 59)
+alter role rmo_k1 login;
+--
+tag: ALTER ROLE
+
+=== #58 (line 60)
+alter role rmo_a login;
+--
+ERROR 42501 permission denied to alter role
+
+=== #59 (line 61)
+alter group rmo_k1 add user rmo_a;
+--
+tag: ALTER ROLE
+
+=== #60 (line 62)
+alter group rmo_a add user rmo_k1;
+--
+ERROR 42501 permission denied to alter role
+
+=== #61 (line 63)
+alter group rmo_k1 drop user rmo_a;
+--
+tag: ALTER ROLE
+
+=== #62 (line 64)
+grant rmo_a to rmo_k1;
+--
+ERROR 42501 permission denied to grant role "rmo_a"
+
+=== #63 (line 65)
+revoke rmo_a from rmo_k1;
+--
+ERROR 42501 permission denied to revoke role "rmo_a"
+
+=== #64 (line 66)
+drop role rmo_a;
+--
+ERROR 42501 permission denied to drop role
+
+=== #65 (line 67)
+drop role rmo_boss;
+--
+ERROR 55006 current user cannot be dropped
+
+=== #66 (line 68)
+drop role rmo_k3, rmo_k4;
+--
+tag: DROP ROLE
+
+=== #67 (line 69)
+reset role;
+--
+tag: RESET
+
+=== #68 (line 70)
+create role rmo_plain;
+--
+tag: CREATE ROLE
+
+=== #69 (line 71)
+create role rmo_super superuser;
+--
+tag: CREATE ROLE
+
+=== #70 (line 72)
+set role rmo_plain;
+--
+tag: SET
+
+=== #71 (line 73)
+create role rmo_z;
+--
+ERROR 42501 permission denied to create role
+
+=== #72 (line 74)
+drop role rmo_a;
+--
+ERROR 42501 permission denied to drop role
+
+=== #73 (line 75)
+alter role rmo_a login;
+--
+ERROR 42501 permission denied to alter role
+
+=== #74 (line 76)
+grant rmo_a to rmo_b;
+--
+ERROR 42501 permission denied to grant role "rmo_a"
+
+=== #75 (line 77)
+grant rmo_super to rmo_b;
+--
+ERROR 42501 permission denied to grant role "rmo_super"
+
+=== #76 (line 78)
+alter role rmo_super login;
+--
+ERROR 42501 permission denied to alter role
+
+=== #77 (line 79)
+drop role rmo_none;
+--
+ERROR 42501 permission denied to drop role
+
+=== #78 (line 80)
+drop role if exists rmo_none;
+--
+ERROR 42501 permission denied to drop role
+
+=== #79 (line 81)
+reset role;
+--
+tag: RESET
+
+=== #80 (line 82)
+set role rmo_boss;
+--
+tag: SET
+
+=== #81 (line 83)
+alter role rmo_super login;
+--
+ERROR 42501 permission denied to alter role
+
+=== #82 (line 84)
+drop role rmo_super;
+--
+ERROR 42501 permission denied to drop role
+
+=== #83 (line 85)
+grant rmo_super to rmo_b;
+--
+ERROR 42501 permission denied to grant role "rmo_super"
+
+=== #84 (line 86)
+reset role;
+--
+tag: RESET
+
+=== #85 (line 87)
+set session authorization rmo_super;
+--
+tag: SET
+
+=== #86 (line 88)
+drop role rmo_super;
+--
+ERROR 55006 current user cannot be dropped
+
+=== #87 (line 89)
+reset session authorization;
+--
+tag: RESET
+
+=== #88 (line 90)
+drop role rmo_a, rmo_none;
+--
+ERROR 42704 role "rmo_none" does not exist
+
+=== #89 (line 91)
+drop role if exists rmo_none, rmo_none2;
+--
+notice: NOTICE 00000 role "rmo_none" does not exist, skipping
+notice: NOTICE 00000 role "rmo_none2" does not exist, skipping
+tag: DROP ROLE
+
+=== #90 (line 92)
+drop role rmo_k1, rmo_k2, rmo_k5, rmo_plain, rmo_super, rmo_boss;
+--
+tag: DROP ROLE
+
+=== #91 (line 93)
+drop role rmo_a, rmo_b, rmo_c, rmo_d, rmo_e, rmo_x;
+--
+tag: DROP ROLE
+
+=== #92 (line 94)
+select rolname from pg_roles where rolname like 'rmo%';
+--
+columns: rolname (name 19)
+tag: SELECT 0

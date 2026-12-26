@@ -219,7 +219,7 @@ impl Engine {
             let [login,session,_] = self.settings.identities;
             self.settings.identities = [login,session,owner];
             self.settings.user = self.sec().name(owner).to_string();
-            self.settings.is_superuser = self.sec().admin(owner);
+            self.objects.security.mark(&mut self.settings,owner);
             self.settings.restricted = true;
             self.settings.maintaining = false;
         }

@@ -86,12 +86,15 @@ impl CopyTarget {
     }
 }
 
+/// COPY names no position for a table that it can't find.
+fn unplaced(mut e: SqlError) -> SqlError { e.position = None; e }
+
 impl Engine {
     /// The table and the columns that COPY FROM writes, or the error that it
     /// owes before it asks for data.
     fn copy_slots(&self, name: &QualifiedName, list: &Option<Vec<sql::Ident>>) -> Result<(&Table,Vec<usize>), SqlError> {
         self.known_schema(name)?;
-        let table = self.writable(name)?;
+        let table = self.writable(name).map_err(unplaced)?;
         let mut slots = Vec::new();
         if let Some(list) = list {
             for id in list {
@@ -104,6 +107,9 @@ impl Engine {
             slots.extend(table.columns.iter().enumerate().filter(|(_,c)|c.generated.is_none()).map(|(i,_)|i));
         }
         self.table_right(table,"insert",&slots)?;
+        if self.settings.read_only() && table.schema != temporary::TEMP {
+            return Err(SqlError::new("25006","cannot execute COPY FROM in a read-only transaction".to_string()));
+        }
         if self.protected(table) { return Err(SqlError::new("0A000","COPY FROM not supported with row-level security".to_string())); }
         Ok((table,slots))
     }
@@ -283,7 +289,7 @@ impl Engine {
             sql::CopySource::Query(q) => self.select_as(q,binary),
             sql::CopySource::Table(name, list) => {
                 self.known_schema(name)?;
-                let only = self.lookup(name)?.part.heirs;
+                let only = self.lookup(name).map_err(unplaced)?.part.heirs;
                 let mut query = Select::default();
                 let first = sql::TableRef { sample: None, column_types:Vec::new(), item_columns: Vec::new(), lateral: false, rows_from: Vec::new(), function: None, name: name.clone(), alias: None, columns: Vec::new(), derived: None, system_columns:0, known: Vec::new(), only, nested: None };
                 query.from.push(sql::FromItem { first, joins: Vec::new() });

@@ -376,7 +376,7 @@ impl Engine {
         let [login,session,_]=saved.identities;
         self.settings.identities=[login,session,owner];
         self.settings.user=self.sec().name(owner).to_string();
-        self.settings.is_superuser=self.sec().admin(owner);
+        self.objects.security.mark(&mut self.settings,owner);
         self.settings.restricted=true;
         // PostgreSQL's action is itself a trigger function.
         self.settings.trigger_depth=self.settings.trigger_depth.saturating_add(1);

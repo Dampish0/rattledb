@@ -161,9 +161,10 @@ impl Channel<'_> {
         }
     }
 
-    fn check(&mut self, policy: &Policy, user: &str, database: &str, replication: bool, role: &engine::Admission) -> Result<bool, Failure> {
+    /// The method that the client passed, empty for trust; none if its password is wrong.
+    fn check(&mut self, policy: &Policy, user: &str, database: &str, replication: bool, role: &engine::Admission) -> Result<Option<&'static str>, Failure> {
         let hba = match &policy.hba {
-            None => return Ok(true),
+            None => return Ok(Some("")),
             Some(hba) => hba,
         };
         let peer = self.stream.peer_addr()?.ip();
@@ -174,7 +175,7 @@ impl Channel<'_> {
             return Err(Failure::Fatal("28000","inconsistent HBA methods for bootstrap alias".to_string()));
         }
         let method = match selected {
-            Some(Method::Trust) => return Ok(true),
+            Some(Method::Trust) => return Ok(Some("")),
             denied @ (None | Some(Method::Reject)) => {
                 let reason = if denied.is_none() { "no pg_hba.conf entry" } else { "pg_hba.conf rejects connection" };
                 return Err(Failure::Fatal("28000", format!(
@@ -190,28 +191,30 @@ impl Channel<'_> {
         let login = Login::from_verifier(verifier,user,seed,method==Method::Scram);
         if method == Method::Password {
             let body = self.ask(Request::Cleartext)?;
-            return Ok(login.check_password(user, packet::password(&body)?));
+            return Ok(login.check_password(user, packet::password(&body)?).then_some("password"));
         }
         // PostgreSQL upgrades an md5 rule to SCRAM when the role has a SCRAM secret.
         if method == Method::Md5 && login.uses_md5() {
             let salt = auth::md5_salt().map_err(|_| random_error())?;
             let body = self.ask(Request::Md5(salt))?;
-            return Ok(login.check_md5(&salt, packet::password(&body)?));
+            return Ok(login.check_md5(&salt, packet::password(&body)?).then_some("md5"));
         }
-        self.scram(login)
+        let name = if method == Method::Md5 { "md5" } else { "scram-sha-256" };
+        Ok(self.scram(login)?.then_some(name))
     }
 }
 
-/// A sent FATAL is still a failed login. Only an explicit success reaches welcome().
+/// A sent FATAL is still a failed login, which gives none. Only an explicit success, which gives
+/// the name of its method or an empty one for trust, reaches welcome().
 pub fn authenticate(stream: &mut TcpStream, deadline: &Deadline, policy: &Policy, user: &str, database: &str, replication: bool, role: &engine::Admission)
-    -> io::Result<bool>
+    -> io::Result<Option<&'static str>>
 {
     let mut channel = Channel { stream, deadline };
     match channel.check(policy, user, database, replication,role) {
-        Ok(true) => return Ok(true),
-        Ok(false) => super::fatal(stream, "28P01", &format!("password authentication failed for user \"{}\"", user))?,
+        Ok(Some(method)) => return Ok(Some(method)),
+        Ok(None) => super::fatal(stream, "28P01", &format!("password authentication failed for user \"{}\"", user))?,
         Err(Failure::Fatal(code, text)) => super::fatal(stream, code, &text)?,
         Err(Failure::Connection(error)) => return Err(error),
     }
-    Ok(false)
+    Ok(None)
 }

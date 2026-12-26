@@ -144,7 +144,7 @@ parameters use wider values internally and retain their OIDs and binary
 widths for direct projection. Operations on them use the engine types.
 Numeric parameter binary input is outside the results-only numeric scope.
 
-COPY accepts table columns for STDIN and STDOUT, or a SELECT for STDOUT. All
+COPY accepts table columns in both directions, or a query for COPY TO. All
 options of PostgreSQL 17 work, in parentheses and in the older syntax:
 HEADER (also MATCH), DELIMITER, NULL, DEFAULT, ENCODING, ON_ERROR,
 LOG_VERBOSITY, and QUOTE, ESCAPE and the three FORCE options for CSV. FREEZE
@@ -154,7 +154,32 @@ assembles one logical record at a time across CopyData boundaries and
 inserts into the session's heap transaction under one statement mark.
 CopyFail, bad fields, constraints and disconnect roll back the load. COPY TO
 reads through the same transaction, materializes the query and emits one
-CopyData per record. Server files and programs are unsupported.
+CopyData per record.
+
+### Server files
+
+`COPY t FROM '/path'` and `COPY t TO '/path'` read and write files on the
+server's machine, with the rights of the operating system user that runs
+`rattled`. They need superuser rights or membership in
+`pg_read_server_files` or `pg_write_server_files`. The name for COPY TO must
+be absolute; for COPY FROM, a relative name starts at the data directory.
+COPY TO replaces an existing file once the query has run, and an error while
+it writes leaves the file incomplete. Errors carry PostgreSQL's SQLSTATEs
+(58P01 for a missing file, 42501 without the right). `COPY ... PROGRAM` is
+refused with 0A000: rattled never starts other programs. COPY isn't
+available inside functions.
+
+`pg_read_file`, `pg_read_binary_file`, `pg_ls_dir` and `pg_stat_file` read and
+list files the same way, with PostgreSQL's arguments, results and errors. Only
+superusers may call them. Members of `pg_monitor` may also call
+`pg_ls_waldir()`, `pg_ls_logdir()`, `pg_ls_tmpdir()`,
+`pg_ls_archive_statusdir()`, `pg_ls_logicalsnapdir()`,
+`pg_ls_logicalmapdir()`, `pg_ls_replslotdir(slot)` and
+`pg_current_logfile()`. The log goes to standard error and never to a file of
+the server's, so `pg_current_logfile()` is NULL and `pg_rotate_logfile()`
+gives false with a warning. The data directory has rattled's own layout: it
+has no `PG_VERSION`, the write-ahead log is in `wal`, and
+the folders of the archiver and of logical decoding are always empty.
 
 ON_ERROR ignore skips a row when a type refuses one of its values or a
 domain's constraint does, and ends with a notice of how many. Any other

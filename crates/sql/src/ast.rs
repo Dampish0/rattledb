@@ -1082,6 +1082,8 @@ impl ExprKind {
 pub struct CopyStatement {
     pub source: CopySource,
     pub input: bool,
+    /// Where the data comes from or goes to.
+    pub end: CopyEnd,
     pub binary: bool,
     pub csv: bool,
     pub header: CopyHeader,
@@ -1100,6 +1102,17 @@ pub struct CopyStatement {
     pub ignore: bool,
     pub verbose: bool,
     pub filter: Option<Expr>,
+}
+
+/// The other side of a COPY.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyEnd {
+    /// The client's connection: STDIN or STDOUT.
+    Client,
+    /// A file of the server.
+    File(String),
+    /// A program that the server would run.
+    Program(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

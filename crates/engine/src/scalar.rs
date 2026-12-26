@@ -114,7 +114,9 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("random_normal",0..=2) => (vec![Float8;n],Float8),
         ("setseed",1) => (vec![Float8],Text),
         _ if crate::signals::volatile(name) => return crate::signals::signature(name,n),
+        _ if crate::file_functions::is_function(name) => return crate::file_functions::signature(name,n),
         _ if crate::lo_functions::is_function(name) => return crate::lo_functions::signature(name,n),
+        _ if crate::utility::is_function(name) => return crate::utility::signature(name,&args.iter().map(|a| a.ty).collect::<Vec<_>>()),
         ("now" | "current_timestamp" | "clock_timestamp" | "transaction_timestamp" | "statement_timestamp",0) => (vec![],Timestamptz),
         ("localtimestamp",0) => (vec![],Timestamp),
         ("current_date",0) => (vec![],Date),
@@ -218,21 +220,15 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     }
     if name == "overlaps" { return crate::overlaps::apply(db,a); }
     if crate::signals::volatile(name) { return db.signal_function(name,a); }
+    if name == "pg_current_logfile" { return db.file_function(name,a); }
+    if name == "similar_escape" { return db.utility_function(name,a); }
     if a.iter().enumerate().any(|(i,v)| v.is_null() && !(name == "jsonb_set_lax" && i == 2)) { return Ok(Null); }
+    if crate::file_functions::is_function(name) { return db.file_function(name,a); }
     if crate::lo_functions::is_function(name) { return db.large_object_function(name,a); }
+    if crate::utility::is_function(name) { return db.utility_function(name,a); }
     match (name,a) {
         ("random" | "random_normal" | "setseed",_) => db.random_function(name,a),
-        ("pg_sleep",[Float8(seconds)]) => {
-            if !seconds.is_finite() { return Err(SqlError::new("22003","sleep duration out of range".to_string())); }
-            let mut left = (*seconds * 1000000.0) as u64;
-            while left != 0 {
-                db.check_cancel()?;
-                let part = left.min(10000);
-                std::thread::sleep(std::time::Duration::from_micros(part));
-                left = left.saturating_sub(part);
-            }
-            Ok(Text(String::new()))
-        }
+        ("pg_sleep",[Float8(seconds)]) => db.sleep(*seconds),
         ("factorial",[Int8(x)]) => Ok(Number(types::Numeric::factorial(*x)?)),
         ("width_bucket",[Float8(x),Float8(lo),Float8(hi),Int4(n)]) => Ok(Int4(numeric::Numeric::float8_bucket(*x,*lo,*hi,*n)?)),
         ("width_bucket",[Number(x),Number(lo),Number(hi),Int4(n)]) => Ok(Int4(x.width_bucket(lo,hi,*n)?)),

@@ -543,6 +543,8 @@ impl<'a> Batch<'a> {
             // It moves the rows that others have read.
             || matches!(stmt, Statement::Maintenance { vacuum: true, spec, .. }
                 if spec.full || spec.options.iter().any(|o| o.name.eq_ignore_ascii_case("full")));
+        // The list of sessions keeps only the start of a long statement.
+        self.settings.query = if text.len() > 1023 { Some(Arc::from(text)) } else { None };
         let define = self.begin(stream,stmt,text,mode,ddl)?;
         // Code that changes definitions says so itself. But a serializable
         // transaction isn't tracked while it runs code.

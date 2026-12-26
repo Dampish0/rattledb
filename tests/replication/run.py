@@ -838,6 +838,10 @@ def slots():
             assert end > 90 * 1048576
             b.start(0, "--slot", "keep")
             with connect(1) as r:
+                # The backlog arrives in parts, with queries answered in between.
+                seen = set()
+                wait(lambda: seen.add(position(scalar(r, "pg_last_wal_replay_lsn()"))) or max(seen) >= end, 120)
+                assert len(seen) > 2, seen
                 caught_up(p, r)
                 assert query(r, "select * from t order by i").rows == query(p, "select * from t order by i").rows
             b.stop()

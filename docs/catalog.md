@@ -63,7 +63,7 @@ nothing of it is stored.
 | 125 | Domain definition and changes |
 | 126 | Composite definition |
 | 140 | Role attributes, optional SCRAM verifier, expiry and settings |
-| 141 | Membership edge, grantor and ADMIN, INHERIT and SET bits |
+| 141 | Membership edge, grantor and ADMIN, INHERIT and SET bits. With the OID 10226, 10227 or 10228 and role 0: that built-in membership of `pg_monitor` was revoked. A server up to 0.3.0 refuses a directory with such a record |
 | 142 | Object ACL, owner OID and row security flags |
 | 143 | Policy target, command, roles and expressions |
 | 144 | Default ACL for a creator, schema and object kind |
@@ -536,7 +536,11 @@ functions behind them
 reference server). A call that no other function takes is looked up here: `date(t)`
 runs as `t::date` and `int4pl(1, 2)` as `1 + 2`
 ([`catalog_names.rs`](../crates/engine/src/catalog_names.rs)). A listed function
-that is behind neither a cast nor an operator still may not be callable.
+that is behind neither a cast nor an operator still may not be callable, such as
+the functions that `pg_aggregate` names for the built-in aggregates
+([`aggregates.rs`](../crates/syscat/src/aggregates.rs)); the functions that are,
+but have no operator or cast, are in
+[`callable.rs`](../crates/syscat/src/callable.rs).
 
 `pg_type` names each type's functions (`typinput`, `typreceive`, `typsend`,
 `typmodin`, `typanalyze`, `typsubscript` and the rest) as PostgreSQL does, also

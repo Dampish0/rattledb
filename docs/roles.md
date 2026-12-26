@@ -12,6 +12,7 @@ database alias. Use a protected transport such as [native TLS](tls.md).
 CREATE ROLE reporting;
 CREATE USER analyst CONNECTION LIMIT 3;
 GRANT reporting TO analyst;
+CREATE USER trainee IN ROLE reporting;
 CREATE SCHEMA inventory;
 GRANT USAGE ON SCHEMA inventory TO reporting;
 GRANT SELECT ON ALL TABLES IN SCHEMA inventory TO reporting;
@@ -34,15 +35,36 @@ per catalog OID and exempts superusers. Role defaults apply at login.
 The users file overrides the verifier and can bootstrap file-only users.
 See [authentication](auth.md) for precedence and mock exchanges.
 
-## Operations roles
+## Predefined roles
 
-Grant pg_read_all_stats (3375) only to monitoring accounts that may see
-other sessions' SQL, which can include credentials. pg_signal_backend
-(4200) permits cancellation and termination of other non-superuser
-backends. These permissions follow INHERIT. See [operations](backup.md)
-for visibility, timeouts and SQLSTATEs.
+Every cluster has PostgreSQL's 15 predefined roles, with its OIDs. They
+can't be altered or dropped. What they allow follows INHERIT.
+
+| Role | Allows |
+|---|---|
+| `pg_read_all_data` | SELECT on every table, view and sequence, USAGE of every schema |
+| `pg_write_all_data` | INSERT, UPDATE and DELETE on every table, UPDATE of sequences, USAGE of schemas; not on system catalogs |
+| `pg_maintain` | VACUUM, ANALYZE, CLUSTER, REINDEX, REFRESH MATERIALIZED VIEW and LOCK TABLE on every table |
+| `pg_read_server_files` | [`COPY ... FROM 'file'`](protocol.md#server-files) |
+| `pg_write_server_files` | `COPY ... TO 'file'` |
+| `pg_read_all_settings` | parameters that only a superuser sees, such as `data_directory` |
+| `pg_read_all_stats` | other sessions' SQL, which can include credentials |
+| `pg_monitor` | what `pg_read_all_settings`, `pg_read_all_stats` and `pg_stat_scan_tables` allow, as a member of them |
+| `pg_signal_backend` | canceling and ending the sessions of other roles, but not a superuser's |
+| `pg_checkpoint` | CHECKPOINT |
+| `pg_database_owner` | what is granted to it, for the owner of the current database. It takes no members |
+| `pg_execute_server_program`, `pg_create_subscription`, `pg_stat_scan_tables`, `pg_use_reserved_connections` | nothing yet: the features don't exist here |
+
+A role with `pg_read_server_files` or `pg_write_server_files` can read or
+overwrite the database's own files, so treat it as a superuser. Row-level
+security also applies to `pg_read_all_data` and `pg_write_all_data`. See
+[operations](backup.md) for visibility, timeouts and SQLSTATEs.
 
 ## Membership and ownership
+
+`CREATE ROLE ... IN ROLE a ROLE b ADMIN c` makes the new role a member of
+`a`, and `b` and `c` members of it, `c` with ADMIN. `ALTER GROUP g ADD USER`
+and `DROP USER` change the members of `g`.
 
 Membership edges carry independent INHERIT, SET and ADMIN options.
 A new edge inherits the member's INHERIT setting unless overridden.
@@ -60,11 +82,19 @@ reports remaining dependencies. Event triggers count among the objects of all
 three, and only a superuser can take one over. Catalog OIDs survive role renames.
 
 Grants on tables cover SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES,
-TRIGGER and MAINTAIN. Column grants cover the first three and REFERENCES.
+TRIGGER and MAINTAIN. MAINTAIN permits the commands listed for `pg_maintain`
+above on that table. Column grants cover the first three and REFERENCES.
 Schema ACLs cover CREATE and USAGE. The database supports CREATE, CONNECT
 and TEMP. Functions and procedures default to PUBLIC EXECUTE. Revoke it
 before granting to a restricted group. WITH GRANT OPTION permits delegation.
 REVOKE can remove only the grant option and can cascade to dependent grants.
+A role that may pass on none or only some of the named rights gets a
+warning (01007, or 01006 for REVOKE). Without any right to the object it
+gets 42501.
+
+`has_*_privilege` functions exist for every kind of object above, and for
+languages, tablespaces, parameters, servers and foreign-data wrappers.
+`row_security_active` tells whether policies apply to the current role.
 
 The binder checks resolved relation OIDs and column origins, including
 wildcards, joins, predicates, subqueries and RETURNING. Table COPY TO uses
@@ -91,15 +121,6 @@ policies filter old rows and check replacements. CHECK OPTION sees the
 result of BEFORE triggers. INSTEAD OF functions run with normal routine
 security. Materialized reads use only the snapshot ACL. REFRESH requires
 ownership and runs as the owner with a restricted search path.
-
-The PostgreSQL 17 recording in `objects_roles.sql` exercises both nesting
-orders, indexed reads, joins, UPDATE, DELETE, INSERT, RETURNING, trigger
-identities, grants revoked after creation, role reuse and a shadowing
-temporary table inside a subquery. It checks SQLSTATEs and constraint
-details, including suppressed keys and failing rows under RLS. The
-object crash test checks private ACLs across connections and rechecks
-owner and invoker reads after recovery. These checks cover known paths
-and do not prove absence of authorization bugs.
 
 ## Named types and temporary tables
 
@@ -224,9 +245,7 @@ written columns. A duplicate key requires read access to every key column.
   itself reports 42501 instead of 42P17.
   Combined SELECT and write-policy checks cover common predicates and
   RETURNING. Complex write expressions can differ from PostgreSQL.
-- Physical database creation and temporary sequences remain unsupported.
-  Row policies require permanent base tables. The current refresh check
-  requires ownership even when a role has MAINTAIN on a materialized view.
+- Row policies require permanent base tables.
   Cross-session changes to detached temporary ACLs are unsupported.
   DROP ROLE sees only the current session's temporary objects. A temporary
   object that another session created for a dropped role keeps a dangling
@@ -235,24 +254,24 @@ written columns. A duplicate key requires read access to every key column.
 - CREATE VIEW does not check USAGE on domains of computed columns
   (`SELECT 1::d`), because the binder resolves a domain cast to its base
   type. This only lets a user pin the domain; it exposes no data.
-- Partial-grant warnings, intricate grant cycles, default privilege lists
+- Privileges of built-in functions, types and system catalogs can't be
+  changed: 0A000 for a function or type, 42501 for a catalog. A function that
+  PostgreSQL keeps from PUBLIC, such as `pg_reload_conf`, stays restricted.
+- Intricate grant cycles, default privilege lists
   and some ownership dependency diagnostics differ. Catalog records must
   fit the store's row limit. Large ACLs can reach it.
-- Only a subset of predefined PostgreSQL roles and catalog rows exists.
-  The information schema does not yet filter all unrelated metadata views
+- The information schema does not yet filter all unrelated metadata views
   by visibility. pg_roles and pg_user redact credentials. pg_authid and
-  pg_shadow require a superuser.
+  pg_shadow require a superuser or `pg_read_all_data`.
 - The proofs check the Rattle program. Authorization and timing properties
   still need independent security review before deployment.
 
 ## Tests
 
-Use disposable clusters. The recorded SQL files include `objects_roles.sql`,
-`roles.sql`, `role_security.sql` and `role_matrix.sql`. The latter changes database ACLs,
-so use a fresh database for the stock client comparison. Set RATTLEDB_REF_NAME
-to the reference container, RATTLEDB_PORT to the source and RATTLEDB_RESTORE_PORT
-to the empty restore server. Run `tests/clients/roles.py` with Python and
-the local PostgreSQL 17 image. The test uses TCP inside the reference
-container and host.docker.internal for rattleDB. Both servers need a trust
-rule for rattledb followed by SCRAM for other users. Restrict these rules
-to the isolated test network. Restore the reference HBA after testing.
+The recorded SQL files are `roles.sql`, `objects_roles.sql`, `role_security.sql`,
+`role_matrix.sql`, `predefined_roles.sql`, `role_membership_options.sql` and
+`grant_options.sql`. `tests/clients/roles.py` compares a dump and restore of
+roles with stock clients: it needs disposable clusters, `RATTLEDB_REF_NAME`
+(the reference container), `RATTLEDB_PORT` (the source) and
+`RATTLEDB_RESTORE_PORT` (the empty target). These tests cover known paths and
+do not prove the absence of authorization bugs.

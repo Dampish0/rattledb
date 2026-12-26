@@ -9,6 +9,7 @@ mod session;
 mod encoding;
 mod protocol;
 mod copy;
+mod copy_file;
 mod login;
 mod config;
 mod slots;
@@ -394,6 +395,8 @@ struct Login {
     role: engine::Admission,
     /// Whether the server offers TLS.
     tls: bool,
+    /// `method:user`, or nothing if the client was trusted.
+    system_user: String,
 }
 
 fn fatal(stream: &mut TcpStream, code: &str, message: &str) -> io::Result<()> {
@@ -492,12 +495,13 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
                 let role=match engine.admission(user,database) {
                     Ok(r)=>r,Err(e)=>return fatal(stream,e.code,&e.message).map(|_| None),
                 };
-                if !login::authenticate(stream, &deadline, policy, user, database, replicate,&role)? {
+                let Some(method) = login::authenticate(stream, &deadline, policy, user, database, replicate,&role)? else {
                     return Ok(None);
-                }
+                };
+                let identity_text = if method.is_empty() { String::new() } else { format!("{}:{}",method,user) };
                 stream.deadline(None)?;
                 deadline.clear(stream)?;
-                return Ok(Some(Login { params, role, tls: identity.is_some() }));
+                return Ok(Some(Login { params, role, tls: identity.is_some(), system_user: identity_text }));
             }
         }
     }
@@ -506,7 +510,7 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
 /// A logged-in client's session.
 fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream, pid: u32, engine: &Shared, policy: &login::Policy,
     sessions: &Registry, slots: &Arc<Slots>, security: &Security, server: &[(&str, String)]) -> io::Result<()> {
-    let Login { params, role, tls } = login;
+    let Login { params, role, tls, system_user } = login;
     let stream = Arc::get_mut(socket).ok_or_else(||io::Error::from(io::ErrorKind::Other))?;
     let (mut user, mut application, mut database, mut replication) = ("", "", None, "false");
     for (name, value) in &params {
@@ -575,6 +579,7 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
     let peer = stream.peer_addr()?;
     settings.connection(tls,&security.ciphers,stream.encrypted,tls::cipher(stream.suite),
         peer.ip().to_string(),peer.port());
+    settings.system_user = system_user;
     for (name, value) in server { settings.describe_server(name,value); }
     let mut warnings = match role.configure(&mut settings,user) {
         Ok(warnings) => warnings,

@@ -654,8 +654,10 @@ impl<'a> Session<'a> {
             Statement::Copy(spec) => {
                 let mode = isolation(stmt,source)?;
                 self.batch.note_statement(stmt, stream, source, mode)?;
-                if spec.input && self.batch.acquire()?.settings.read_only() {
-                    return Err(SqlError::new("25006", "cannot execute COPY FROM in a read-only transaction".to_string()).into());
+                self.batch.acquire()?.copy_allowed(spec)?;
+                if matches!(spec.end, sql::CopyEnd::Program(_)) {
+                    return Err(SqlError::new("0A000", "COPY with an external program is not supported".to_string())
+                        .with_detail("rattleDB never starts other programs.".to_string()).into());
                 }
                 let mut context = None;
                 let result = if spec.input {
@@ -1108,7 +1110,9 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();
     session.batch.settings.pid = pid;
-    session.batch.settings.port = stream.local_addr()?.port() as i32;
+    let own = stream.local_addr()?;
+    session.batch.settings.port = own.port() as i32;
+    session.batch.settings.server_addr = own.ip().to_string();
     // Batch::drop aborts on Terminate, EOF and short writes, even in COPY.
     let ended = session.exchange(stream);
     session.leave(stream);

@@ -308,12 +308,12 @@ impl Engine {
     /// The names that a `reg*` value or array of them prints as.
     pub(crate) fn builtin_names(&self,oid: u32,v: &Value) -> Result<Value,SqlError> {
         let Some((id,_)) = of_wire(oid) else {
-            return Ok(match v { Value::Int8(n) => Value::Text(self.reg_name(oid,*n as u32)), other => other.clone() });
+            return Ok(match v { Value::Int8(n) => Value::Text(self.reg_shown(oid,*n as u32)), other => other.clone() });
         };
         Ok(match v {
-            Value::Int8(n) => Value::Text(self.reg_name(id,*n as u32)),
+            Value::Int8(n) => Value::Text(self.reg_shown(id,*n as u32)),
             Value::Array(_,a) => types::arrays::map(a,Type::Text,|x| Ok::<Value,SqlError>(match x {
-                Value::Int8(n) => Value::Text(self.reg_name(id,*n as u32)),
+                Value::Int8(n) => Value::Text(self.reg_shown(id,*n as u32)),
                 other => other.clone(),
             }))?,
             other => other.clone(),

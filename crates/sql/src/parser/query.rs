@@ -70,7 +70,7 @@ impl<'a> Parser<'a> {
         let derived = if !dml && self.eat(&TokenKind::LParen) { Some(self.subquery()?) } else { None };
         // The functions written without parentheses, as PostgreSQL takes in FROM.
         let bare = !dml && derived.is_none() && matches!(self.keyword(), Some("current_date" | "current_time" | "current_timestamp"
-            | "localtime" | "localtimestamp" | "current_user" | "session_user" | "user" | "current_role" | "current_catalog"
+            | "localtime" | "localtimestamp" | "current_user" | "session_user" | "system_user" | "user" | "current_role" | "current_catalog"
             | "current_schema"));
         let only = derived.is_none() && self.eat_kw("only");
         let enclosed = only && self.eat(&TokenKind::LParen);

@@ -540,8 +540,13 @@ impl Plan {
         Ok((values, keys))
     }
 
-    /// Expand target SRFs together. The longest determines cardinality.
-    fn emit(&self, db: &Execution, row: &[Value], finished: &mut Row, output: &mut Vec<(Row,Row)>) -> Result<(),SqlError> {
+    /// `generate_series` if this query reads nothing else.
+    fn series(&self) -> Option<&srf::Function> {
+        match (self.inputs.as_slice(),&self.set) { ([input],None) => input.series(), _ => None }
+    }
+
+    /// Adds what `row` gives to `output`, which needs no more than `enough` rows.
+    fn emit(&self, db: &Execution, row: &[Value], finished: &mut Row, output: &mut Vec<(Row,Row)>, enough: usize) -> Result<(),SqlError> {
         if self.srfs.is_empty() {
             let item = self.project(db,row,finished)?;
             db.charge(&item.0)?;
@@ -549,18 +554,16 @@ impl Plan {
             return Ok(());
         }
         let mut sets = Vec::new();
-        let mut n = 0usize;
-        for (slot,f) in &self.srfs {
-            let rows = f.rows(db,row,finished)?;
-            n = n.max(rows.len());
-            sets.push((*slot,rows));
-        }
-        for i in 0..n {
+        for (slot,f) in &self.srfs { sets.push((*slot,f.lazy(db,row,finished)?)); }
+        while output.len() < enough {
             db.engine.check_cancel()?;
-            for (slot,rows) in &sets {
-                let v = rows.get(i).and_then(|r| r.first()).cloned().unwrap_or(Value::Null);
-                window::put(finished,*slot,v)?;
+            let mut more = false;
+            for (slot,rows) in sets.iter_mut() {
+                let v = rows.next(db.engine)?;
+                more |= v.is_some();
+                window::put(finished,*slot,v.unwrap_or(Value::Null))?;
             }
+            if !more { break; }
             let item = self.project(db,row,finished)?;
             db.charge(&item.0)?;
             output.push(item);
@@ -953,6 +956,7 @@ impl Plan {
             && self.windows.is_empty() && self.srfs.is_empty()
             && self.targets.iter().any(|t| !repeatable(&t.bound))
             && self.sort.iter().all(|k| repeatable(&k.bound));
+        let enough = if early { offset.saturating_add(limit) } else { usize::MAX };
         let mut consume = |mut input: Row| -> Result<bool, SqlError> {
             engine.engine.check_cancel()?;
             input.extend_from_slice(outer);
@@ -1019,9 +1023,9 @@ impl Plan {
                 if !item.1.is_empty() { engine.hold(memory::row_bytes(&item.1))?; }
                 output.push(item);
             } else {
-                self.emit(engine,row,&mut vec![Value::Null;self.extra],&mut output)?;
+                self.emit(engine,row,&mut vec![Value::Null;self.extra],&mut output,enough)?;
             }
-            Ok(!early || output.len() < offset.saturating_add(limit))
+            Ok(output.len() < enough)
         };
         if let Some(rows) = kept {
             for row in rows.iter() { if !consume(row.clone())? { break; } }
@@ -1053,6 +1057,10 @@ impl Plan {
                     consume(row)
                 })?;
             }
+        } else if let Some(f) = self.series() {
+            if let Some(mut series) = f.series(engine,outer,&[])? {
+                while let Some(v) = series.next(engine.engine)? { if !consume(vec![v])? { break; } }
+            }
         } else {
             let demand = if early && self.filter.is_none() && self.srfs.is_empty() && self.inputs.len() == 1 {
                 self.inputs.first().and_then(join::Input::simple_cte)
@@ -1082,7 +1090,7 @@ impl Plan {
                 if !is_true(&eval(context,h,&g.row,&finished)?) { continue; }
             }
             if self.windows.is_empty() {
-                self.emit(context,&g.row,&mut finished,&mut output)?;
+                self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;
             } else {
                 engine.hold(memory::row_bytes(&g.row).saturating_add(memory::row_bytes(&finished)))?;
                 pending.push(window::Input { row:g.row,finished,set:id,keys:Vec::new() });
@@ -1093,7 +1101,7 @@ impl Plan {
             for call in &self.windows { call.run(&contexts,&mut pending)?; }
         }
         for mut r in pending {
-            self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output)?;
+            self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output,usize::MAX)?;
         }
         if sort {
             output = sorting::sort(output, &self.sort);
@@ -1571,7 +1579,7 @@ impl Engine {
                 if matches!(col.type_oid,22|30) { *formatted = system::vector_text(v); }
                 if let Value::Int8(n) = v {
                     if matches!(col.type_oid,24|2202|2203|2204|2205|2206|4089|4096|4191) {
-                        *formatted = Some(self.reg_name(col.type_oid,*n as u32));
+                        *formatted = Some(self.reg_shown(col.type_oid,*n as u32));
                     }
                 }
                 // An array of `reg*` prints each element's name.
@@ -1906,7 +1914,7 @@ pub(crate) fn steady(b: &Bound) -> bool {
     match &b.kind {
         Kind::User(..) | Kind::Func(bind::Func::Replication(_),_) | Kind::Scalar(_) | Kind::ArrayQuery(_) |
         Kind::Quantified { .. } | Kind::Exists(_) | Kind::Rows { plan: Some(_), .. } => false,
-        Kind::Call(name,_) if crate::signals::volatile(name) || crate::lo_functions::is_function(name) || crate::extensions::volatile(name)
+        Kind::Call(name,_) if crate::signals::volatile(name) || crate::file_functions::outside(name) || crate::extensions::volatile(name)
             || crate::search::volatile(name) => false,
         Kind::Call(name,_) if matches!(name.as_str(),"pg_sleep"|"clock_timestamp"|"random"|"random_normal"|"setseed"|"#extgen_random_uuid"|"set_config"|"nextval"|"setval"|"currval"|"lastval"|"txid_current"|"pg_current_xact_id"|"txid_current_if_assigned"|"pg_current_xact_id_if_assigned"|"pg_stat_reset"|"pg_stat_reset_single_table_counters"|"pg_stat_reset_shared"|"pg_stat_force_next_flush"|"pg_stat_statements_reset") => false,
         _ => true,

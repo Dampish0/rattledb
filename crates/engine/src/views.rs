@@ -546,9 +546,7 @@ impl Engine {
 
     pub(super) fn refresh_view(&mut self, name: &QualifiedName, concurrent: bool, data: bool) -> Result<QueryResult,SqlError> {
         let table = self.ddl_table(name)?.clone();
-        if !self.sec().has(self.uid(),self.owner_id(table.oid),"usage") {
-            return Err(roles::denied(format!("permission denied for materialized view {}",table.name)));
-        }
+        self.require_maintain(table.oid,table.kind(),&table.name)?;
         let owner=self.owner_id(table.oid);
         if owner==0 { return Err(roles::denied("materialized view owner is unavailable".to_string())); }
         let saved=self.settings.clone();

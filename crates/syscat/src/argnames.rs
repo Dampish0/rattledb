@@ -176,4 +176,22 @@ pub const ARGUMENTS: &str = "1065|pg_prepared_xact||transaction,gid,prepared,own
 6323|pg_get_wal_summarizer_state||summarized_tli,summarized_lsn,pending_lsn,summarizer_pid|oooo|0|20 3220 3220 23
 6339|random|23 23|min,max||0|
 6340|random|20 20|min,max||0|
-6341|random|1700 1700|min,max||0|";
+6341|random|1700 1700|min,max||0|
+440|num_nonnulls|2276||v|0|2276
+3058|concat|2276||v|0|2276
+3059|concat_ws|25 2276||iv|0|25 2276
+3198|json_build_array|2276||v|0|2276
+3200|json_build_object|2276||v|0|2276
+3271|jsonb_build_array|2276||v|0|2276
+3273|jsonb_build_object|2276||v|0|2276
+438|num_nulls|2276||v|0|2276
+3539|format|25 2276||iv|0|25 2276
+3986|rank|2276||v|0|2276
+3988|percent_rank|2276||v|0|2276
+3990|cume_dist|2276||v|0|2276
+3992|dense_rank|2276||v|0|2276
+3971|ordered_set_transition_multi|2281 2276||iv|0|2281 2276
+3987|rank_final|2281 2276||iv|0|2281 2276
+3989|percent_rank_final|2281 2276||iv|0|2281 2276
+3991|cume_dist_final|2281 2276||iv|0|2281 2276
+3993|dense_rank_final|2281 2276||iv|0|2281 2276";

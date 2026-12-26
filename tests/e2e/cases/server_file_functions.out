@@ -1,0 +1,520 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+copy (select 'line one' union all select 'zwei äöü') to '/tmp/rattledb_ff.txt';
+--
+tag: COPY 2
+
+=== #2 (line 3)
+select pg_read_file('/tmp/rattledb_ff.txt');
+--
+columns: pg_read_file (text 25)
+row: "line one\nzwei äöü\n"
+tag: SELECT 1
+
+=== #3 (line 4)
+select pg_read_file('/tmp/rattledb_ff.txt',0,4), pg_read_file('/tmp/rattledb_ff.txt',5,3), pg_read_file('/tmp/rattledb_ff.txt',-7,7), pg_read_file('/tmp/rattledb_ff.txt',1000,1), pg_read_file('/tmp/rattledb_ff.txt',5,0);
+--
+columns: pg_read_file (text 25) | pg_read_file (text 25) | pg_read_file (text 25) | pg_read_file (text 25) | pg_read_file (text 25)
+row: line | one | "äöü\n" | "" | ""
+tag: SELECT 1
+
+=== #4 (line 5)
+select pg_read_file('/tmp/rattledb_ff.txt',0,15);
+--
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0xc3
+
+=== #5 (line 6)
+select pg_read_binary_file('/tmp/rattledb_ff.txt',9,6), length(pg_read_binary_file('/tmp/rattledb_ff.txt'));
+--
+columns: pg_read_binary_file (bytea 17) | length (int4 23)
+row: "\\x7a77656920c3" | 21
+tag: SELECT 1
+
+=== #6 (line 7)
+select pg_read_file('/tmp/rattledb_none');
+--
+ERROR 58P01 could not open file "/tmp/rattledb_none" for reading: No such file or directory
+
+=== #7 (line 8)
+select pg_read_file('/tmp/rattledb_none',true) is null, pg_read_file('/tmp/rattledb_none',0,1,true) is null, pg_read_binary_file('/tmp/rattledb_none',true) is null;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t
+tag: SELECT 1
+
+=== #8 (line 9)
+select pg_read_binary_file('/tmp/rattledb_none',false);
+--
+ERROR 58P01 could not open file "/tmp/rattledb_none" for reading: No such file or directory
+
+=== #9 (line 10)
+select pg_read_file('/tmp/rattledb_ff.txt',0,-1);
+--
+ERROR 22023 requested length cannot be negative
+
+=== #10 (line 11)
+select pg_read_file('/tmp/rattledb_ff.txt',-100,1);
+--
+ERROR XX000 could not seek in file "/tmp/rattledb_ff.txt": Invalid argument
+
+=== #11 (line 12)
+select pg_read_file('/tmp/rattledb_ff.txt',0,2000000000);
+--
+ERROR 22023 requested length too large
+
+=== #12 (line 13)
+select pg_read_file('/tmp/rattledb_ff.txt',5);
+--
+ERROR 42883 function pg_read_file(unknown, integer) does not exist [position 8]
+
+=== #13 (line 14)
+select pg_read_file('/tmp');
+--
+ERROR 42809 could not read file "/tmp": Is a directory
+
+=== #14 (line 15)
+select pg_read_file('base',0,1);
+--
+ERROR 42809 could not read file "base": Is a directory
+
+=== #15 (line 16)
+select pg_read_file('/tmp/rattledb_ff.txt/x');
+--
+ERROR 42809 could not open file "/tmp/rattledb_ff.txt/x" for reading: Not a directory
+
+=== #16 (line 17)
+select pg_read_file('../rattledb_none');
+--
+ERROR 58P01 could not open file "../rattledb_none" for reading: No such file or directory
+
+=== #17 (line 18)
+select pg_read_file('');
+--
+ERROR 58P01 could not open file "" for reading: No such file or directory
+
+=== #18 (line 19)
+select pg_read_file(null), pg_read_file('/tmp/rattledb_ff.txt',null,1), pg_read_file('/tmp/rattledb_ff.txt',null);
+--
+columns: pg_read_file (text 25) | pg_read_file (text 25) | pg_read_file (text 25)
+row: NULL | NULL | NULL
+tag: SELECT 1
+
+=== #19 (line 20)
+select pg_read_file(x,0,4) from (values ('/tmp/rattledb_ff.txt'),(null)) v(x);
+--
+columns: pg_read_file (text 25)
+row: line
+row: NULL
+tag: SELECT 2
+
+=== #20 (line 21)
+select d from pg_ls_dir('/tmp') d where d like 'rattledb_ff%';
+--
+columns: d (text 25)
+row: rattledb_ff.txt
+tag: SELECT 1
+
+=== #21 (line 22)
+select pg_ls_dir from pg_ls_dir('/tmp') where pg_ls_dir like 'rattledb_ff%';
+--
+columns: pg_ls_dir (text 25)
+row: rattledb_ff.txt
+tag: SELECT 1
+
+=== #22 (line 23)
+select count(*) from (select pg_ls_dir('/tmp') as f) s where f like 'rattledb_ff%';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #23 (line 24)
+select 'base' in (select pg_ls_dir('.'));
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #24 (line 25)
+select count(*) from pg_ls_dir('.',false,true) d where d in ('.','..');
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #25 (line 26)
+select count(*) from pg_ls_dir('.') d where d in ('.','..');
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #26 (line 27)
+select * from pg_ls_dir('none');
+--
+ERROR 58P01 could not open directory "none": No such file or directory
+
+=== #27 (line 28)
+select * from pg_ls_dir('none',true,true);
+--
+columns: pg_ls_dir (text 25)
+tag: SELECT 0
+
+=== #28 (line 29)
+select * from pg_ls_dir('/tmp/rattledb_ff.txt');
+--
+ERROR 42809 could not open directory "/tmp/rattledb_ff.txt": Not a directory
+
+=== #29 (line 30)
+select * from pg_ls_dir('');
+--
+ERROR 58P01 could not open directory "": No such file or directory
+
+=== #30 (line 31)
+select * from pg_ls_dir(null);
+--
+columns: pg_ls_dir (text 25)
+tag: SELECT 0
+
+=== #31 (line 32)
+select pg_ls_dir('none',true,null);
+--
+columns: pg_ls_dir (text 25)
+tag: SELECT 0
+
+=== #32 (line 33)
+select pg_ls_dir('base',false);
+--
+ERROR 42883 function pg_ls_dir(unknown, boolean) does not exist [position 8]
+
+=== #33 (line 34)
+select size, isdir, modification <= now() + interval '1 second', modification = date_trunc('second',modification), creation is null from pg_stat_file('/tmp/rattledb_ff.txt');
+--
+columns: size (int8 20) | isdir (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 21 | f | t | t | t
+tag: SELECT 1
+
+=== #34 (line 35)
+select isdir, pg_typeof(access), pg_typeof(size) from pg_stat_file('base');
+--
+columns: isdir (bool 16) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: t | timestamp with time zone | bigint
+tag: SELECT 1
+
+=== #35 (line 36)
+select (pg_stat_file('/tmp/rattledb_ff.txt')).size;
+--
+columns: size (int8 20)
+row: 21
+tag: SELECT 1
+
+=== #36 (line 37)
+select (pg_stat_file('/tmp/rattledb_ff.txt',true)).isdir;
+--
+columns: isdir (bool 16)
+row: f
+tag: SELECT 1
+
+=== #37 (line 38)
+select * from pg_stat_file('none');
+--
+ERROR 58P01 could not stat file "none": No such file or directory
+
+=== #38 (line 39)
+select * from pg_stat_file('none',true);
+--
+columns: size (int8 20) | access (timestamptz 1184) | modification (timestamptz 1184) | change (timestamptz 1184) | creation (timestamptz 1184) | isdir (bool 16)
+row: NULL | NULL | NULL | NULL | NULL | NULL
+tag: SELECT 1
+
+=== #39 (line 40)
+select * from pg_stat_file(null);
+--
+columns: size (int8 20) | access (timestamptz 1184) | modification (timestamptz 1184) | change (timestamptz 1184) | creation (timestamptz 1184) | isdir (bool 16)
+row: NULL | NULL | NULL | NULL | NULL | NULL
+tag: SELECT 1
+
+=== #40 (line 41)
+select pg_typeof(pg_stat_file('/tmp/rattledb_ff.txt'));
+--
+columns: pg_typeof (? 2206)
+row: record
+tag: SELECT 1
+
+=== #41 (line 42)
+select count(*) > 0, bool_and(size > 0), bool_and(modification is not null) from pg_ls_waldir();
+--
+columns: ?column? (bool 16) | bool_and (bool 16) | bool_and (bool 16)
+row: t | t | t
+tag: SELECT 1
+
+=== #42 (line 43)
+select count(*) from pg_ls_logdir();
+--
+ERROR 58P01 could not open directory "log": No such file or directory
+
+=== #43 (line 44)
+select count(*) from pg_ls_tmpdir();
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #44 (line 45)
+select count(*) from pg_ls_tmpdir(1663);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #45 (line 46)
+select * from pg_ls_tmpdir(99999);
+--
+ERROR 42704 tablespace with OID 99999 does not exist
+
+=== #46 (line 47)
+select * from pg_ls_archive_statusdir();
+--
+columns: name (text 25) | size (int8 20) | modification (timestamptz 1184)
+tag: SELECT 0
+
+=== #47 (line 48)
+select * from pg_ls_logicalsnapdir();
+--
+columns: name (text 25) | size (int8 20) | modification (timestamptz 1184)
+tag: SELECT 0
+
+=== #48 (line 49)
+select * from pg_ls_logicalmapdir();
+--
+columns: name (text 25) | size (int8 20) | modification (timestamptz 1184)
+tag: SELECT 0
+
+=== #49 (line 50)
+select * from pg_ls_replslotdir('none');
+--
+ERROR 42704 replication slot "none" does not exist
+
+=== #50 (line 51)
+select pg_current_logfile(), pg_current_logfile('stderr'), pg_current_logfile(null);
+--
+columns: pg_current_logfile (text 25) | pg_current_logfile (text 25) | pg_current_logfile (text 25)
+row: NULL | NULL | NULL
+tag: SELECT 1
+
+=== #51 (line 52)
+select pg_current_logfile('nope');
+--
+ERROR 22023 log format "nope" is not supported
+
+=== #52 (line 53)
+select pg_rotate_logfile();
+--
+notice: WARNING 01000 rotation not possible because log collection not active
+columns: pg_rotate_logfile (bool 16)
+row: f
+tag: SELECT 1
+
+=== #53 (line 54)
+create view ffv as select pg_read_file('/tmp/rattledb_ff.txt',0,4) as a, d from pg_ls_dir('/tmp') d where d like 'rattledb_ff%';
+--
+tag: CREATE VIEW
+
+=== #54 (line 55)
+select * from ffv;
+--
+columns: a (text 25) | d (text 25)
+row: line | rattledb_ff.txt
+tag: SELECT 1
+
+=== #55 (line 56)
+select pg_get_viewdef('ffv');
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT pg_read_file('/tmp/rattledb_ff.txt'::text, (0)::bigint, (4)::bigint) AS a,\n    d\n   FROM pg_ls_dir('/tmp'::text) d(d)\n  WHERE (d ~~ 'rattledb_ff%'::text);"
+tag: SELECT 1
+
+=== #56 (line 57)
+drop view ffv;
+--
+tag: DROP VIEW
+
+=== #57 (line 58)
+create table ffg(a text, b text generated always as (pg_read_file(a)) stored);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #58 (line 59)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #59 (line 60)
+select pg_read_file('/tmp/rattledb_ff.txt',0,4);
+--
+columns: pg_read_file (text 25)
+row: line
+tag: SELECT 1
+transaction status: T
+
+=== #60 (line 61)
+rollback;
+--
+tag: ROLLBACK
+
+=== #61 (line 62)
+create role ff_a;
+--
+tag: CREATE ROLE
+
+=== #62 (line 63)
+create role ff_b in role pg_read_server_files;
+--
+tag: CREATE ROLE
+
+=== #63 (line 64)
+create role ff_c in role pg_monitor;
+--
+tag: CREATE ROLE
+
+=== #64 (line 65)
+set role ff_a;
+--
+tag: SET
+
+=== #65 (line 66)
+select pg_read_file('/tmp/rattledb_ff.txt');
+--
+ERROR 42501 permission denied for function pg_read_file
+
+=== #66 (line 67)
+select pg_ls_dir('.');
+--
+ERROR 42501 permission denied for function pg_ls_dir
+
+=== #67 (line 68)
+select * from pg_stat_file('base');
+--
+ERROR 42501 permission denied for function pg_stat_file
+
+=== #68 (line 69)
+select count(*) from pg_ls_waldir();
+--
+ERROR 42501 permission denied for function pg_ls_waldir
+
+=== #69 (line 70)
+select pg_current_logfile();
+--
+ERROR 42501 permission denied for function pg_current_logfile
+
+=== #70 (line 71)
+select pg_rotate_logfile();
+--
+ERROR 42501 permission denied for function pg_rotate_logfile
+
+=== #71 (line 72)
+set role ff_b;
+--
+tag: SET
+
+=== #72 (line 73)
+select pg_read_file('/tmp/rattledb_ff.txt');
+--
+ERROR 42501 permission denied for function pg_read_file
+
+=== #73 (line 74)
+select pg_read_binary_file('/tmp/rattledb_ff.txt');
+--
+ERROR 42501 permission denied for function pg_read_binary_file
+
+=== #74 (line 75)
+set role ff_c;
+--
+tag: SET
+
+=== #75 (line 76)
+select count(*) >= 0 from pg_ls_waldir();
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #76 (line 77)
+select count(*) >= 0 from pg_ls_tmpdir();
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #77 (line 78)
+select pg_current_logfile();
+--
+columns: pg_current_logfile (text 25)
+row: NULL
+tag: SELECT 1
+
+=== #78 (line 79)
+select pg_read_file('/tmp/rattledb_ff.txt');
+--
+ERROR 42501 permission denied for function pg_read_file
+
+=== #79 (line 80)
+reset role;
+--
+tag: RESET
+
+=== #80 (line 81)
+drop role ff_a, ff_b, ff_c;
+--
+tag: DROP ROLE
+
+=== #81 (line 82)
+select oid, proname, pg_get_function_arguments(oid), pg_get_function_result(oid), provolatile::text, proisstrict, proretset, prosrc from pg_proc where proname ~ '^pg_(read_file|read_binary_file|ls_.*dir|stat_file|current_logfile|rotate_logfile)$' order by oid;
+--
+columns: oid (oid 26) | proname (name 19) | pg_get_function_arguments (text 25) | pg_get_function_result (text 25) | provolatile (text 25) | proisstrict (bool 16) | proretset (bool 16) | prosrc (text 25)
+row: 2622 | pg_rotate_logfile | "" | boolean | v | t | f | pg_rotate_logfile
+row: 2623 | pg_stat_file | filename text, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | record | v | t | f | pg_stat_file_1arg
+row: 2624 | pg_read_file | text, bigint, bigint | text | v | t | f | pg_read_file_off_len
+row: 2625 | pg_ls_dir | text | SETOF text | v | t | t | pg_ls_dir_1arg
+row: 3293 | pg_read_file | text, bigint, bigint, boolean | text | v | t | f | pg_read_file_off_len_missing
+row: 3295 | pg_read_binary_file | text, bigint, bigint, boolean | bytea | v | t | f | pg_read_binary_file_off_len_missing
+row: 3297 | pg_ls_dir | text, boolean, boolean | SETOF text | v | t | t | pg_ls_dir
+row: 3307 | pg_stat_file | filename text, missing_ok boolean, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | record | v | t | f | pg_stat_file
+row: 3353 | pg_ls_logdir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_logdir
+row: 3354 | pg_ls_waldir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_waldir
+row: 3800 | pg_current_logfile | "" | text | v | f | f | pg_current_logfile
+row: 3801 | pg_current_logfile | text | text | v | f | f | pg_current_logfile_1arg
+row: 3826 | pg_read_file | text | text | v | t | f | pg_read_file_all
+row: 3827 | pg_read_binary_file | text, bigint, bigint | bytea | v | t | f | pg_read_binary_file_off_len
+row: 3828 | pg_read_binary_file | text | bytea | v | t | f | pg_read_binary_file_all
+row: 5029 | pg_ls_tmpdir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_tmpdir_noargs
+row: 5030 | pg_ls_tmpdir | tablespace oid, OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_tmpdir_1arg
+row: 5031 | pg_ls_archive_statusdir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_archive_statusdir
+row: 6208 | pg_read_file | text, boolean | text | v | t | f | pg_read_file_all_missing
+row: 6209 | pg_read_binary_file | text, boolean | bytea | v | t | f | pg_read_binary_file_all_missing
+row: 6270 | pg_ls_logicalsnapdir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_logicalsnapdir
+row: 6271 | pg_ls_logicalmapdir | OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_logicalmapdir
+row: 6272 | pg_ls_replslotdir | slot_name text, OUT name text, OUT size bigint, OUT modification timestamp with time zone | SETOF record | v | t | t | pg_ls_replslotdir
+tag: SELECT 23
+
+=== #82 (line 83)
+select has_function_privilege('public',2624,'execute'), has_function_privilege('pg_monitor','pg_ls_waldir()','execute'), has_function_privilege('pg_monitor','pg_read_file(text)','execute');
+--
+columns: has_function_privilege (bool 16) | has_function_privilege (bool 16) | has_function_privilege (bool 16)
+row: f | t | f
+tag: SELECT 1
+
+=== #83 (line 84)
+copy (select 1 where false) to '/tmp/rattledb_ff.txt';
+--
+tag: COPY 0
+
+=== #84 (line 85)
+select pg_read_file('/tmp/rattledb_ff.txt') = '', length(pg_read_binary_file('/tmp/rattledb_ff.txt'));
+--
+columns: ?column? (bool 16) | length (int4 23)
+row: t | 0
+tag: SELECT 1
