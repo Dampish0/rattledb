@@ -2709,6 +2709,7 @@ impl<'a> Binder<'a> {
                     Int2 | Float4 | Money | Array(_) | Inet | Int4 | Int8 | Float8 | Numeric | Text | Bpchar | Citext | Date | Timestamp | Timestamptz | Interval | Time | Timetz | Tid | Lsn | Xid8 => arg,
                     Cidr => self.coerce_implicit(arg,Inet)?,
                     Varchar | Unknown => self.coerce_implicit(arg, Text)?,
+                    Named(_) if self.engine.map_or(false,|db| db.is_enum(arg.ty)) => arg,
                     _ => return Err(not_exist_function(name, &[arg], at)),
                 };
                 let ty = arg.ty;

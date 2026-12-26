@@ -414,6 +414,28 @@ impl<T: Entry> Pages<T> {
         Ok(())
     }
 
+    /// The same for the entries in part `part` of `of`, numbered from 0. The
+    /// parts together have every entry once, those of the first come first.
+    pub(crate) fn scan_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
+        let mut all = 0usize;
+        for twig in self.twigs.iter() { all = all.saturating_add(twig.leaves.len()); }
+        let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
+        let (from,to) = (edge(part),edge(part.saturating_add(1)));
+        let mut at = 0usize;
+        for twig in self.twigs.iter() {
+            let next = at.saturating_add(twig.leaves.len());
+            if next > from {
+                let mine = twig.leaves.get(from.saturating_sub(at)..to.saturating_sub(at).min(twig.leaves.len())).unwrap_or(&[]);
+                for leaf in mine {
+                    for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(()); } }
+                }
+            }
+            if next >= to { break; }
+            at = next;
+        }
+        Ok(())
+    }
+
     /// Visit the entries of the leaves that may hold one later than
     /// `version` while `each` returns true.
     pub(crate) fn since<F>(&self, version: u64, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {

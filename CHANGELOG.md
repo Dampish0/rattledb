@@ -4,6 +4,27 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## Unreleased
+
+### Added
+
+- Several threads read a large table for one query, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
+
+### Changed
+
+- Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
+- Scans decode only the columns that a query reads, and test the filter before the rest of a row.
+- `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.
+- Joins of many rows hash the keys instead of looking up each one in the index, and pass their rows on without collecting them.
+- Sorting for window functions, `LIKE`, `count(DISTINCT ...)`, `GROUP BY` and sums of `numeric` are faster and need less memory.
+- `ALTER TABLE ... ADD COLUMN` with a constant or stable default no longer writes the table's rows again.
+- An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
+- `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together.
+
+### Fixed
+
+- `min` and `max` of an enum.
+
 ## [0.4.0-alpha] - unreleased
 
 ### Added

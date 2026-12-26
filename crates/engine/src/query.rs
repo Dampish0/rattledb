@@ -3,7 +3,9 @@
 use super::*;
 use bind::AggSpec;
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
+
+mod parallel;
+mod sink;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -370,24 +372,6 @@ fn bind_distinct(
         }
     }
     Ok(Some(indices))
-}
-
-struct Group {
-    extras:Row,
-    row: Row,
-    states: Vec<AggState>,
-}
-
-impl Group {
-    fn new(row: &[Value], specs: &[AggSpec]) -> Group {
-        Group { extras:Vec::new(),row: row.to_vec(), states: specs.iter().map(AggState::new).collect() }
-    }
-
-    fn step(&mut self, engine: &Execution, specs: &[AggSpec], row: &[Value], extras: &[Value]) -> Result<(),SqlError> {
-        if !extras.is_empty() { self.extras = extras.to_vec(); }
-        for (spec, state) in specs.iter().zip(self.states.iter_mut()) { state.step(engine, spec, row,extras)?; }
-        Ok(())
-    }
 }
 
 /// The bytes of a key's place in a tree, besides the key.
@@ -992,25 +976,12 @@ impl Plan {
         if limit == 0 { return Ok(Vec::new()); }
         if !self.marks.is_empty() { return self.locking(engine,outer,offset,limit); }
         let grouped = !self.sets.is_empty();
-        // Those of each grouping set by their keys.
-        let mut groups: Vec<HashMap<Vec<u8>,Group>> = Vec::new();
-        let mut values = Vec::new();
-        let mut key = Vec::new();
-        let mut pending = Vec::new();
         let mut contexts = Vec::new();
         for set in &self.sets {
-            let mut found = HashMap::new();
-            if set.is_empty() {
-                let mut empty = vec![Value::Null; self.width];
-                empty.extend_from_slice(outer);
-                found.insert(Vec::new(),Group::new(&empty,&self.aggregates));
-            }
-            groups.push(found);
             let mut context = engine.clone();
             context.missing = self.group.iter().enumerate().filter(|(_,key)| !set.iter().any(|&i| self.group.get(i) == Some(*key))).map(|(_,b)| b.clone()).collect();
             contexts.push(context);
         }
-        let mut output = Vec::new();
         let kept = self.matching(engine,outer)?;
         let base = if kept.is_some() { None } else { self.base(engine.engine)? };
         let mut path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
@@ -1024,94 +995,12 @@ impl Plan {
             && self.targets.iter().any(|t| !repeatable(&t.bound))
             && self.sort.iter().all(|k| repeatable(&k.bound));
         let enough = if early { offset.saturating_add(limit) } else { usize::MAX };
-        let mut top = (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
-            && self.windows.is_empty() && self.srfs.is_empty()).then(|| sorting::Top::new(offset.saturating_add(limit)));
-        // Nothing is lost where these are never evaluated for a row.
-        let bare = late || self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Column(_) | Kind::WireColumn(..) | Kind::Const(_)));
-        // Rows that wait for a window are kept up to the last column that matters.
-        let ends = if self.windows.is_empty() || !outer.is_empty() { usize::MAX } else {
-            let read = self.columns_read(self.width);
-            if read.is_empty() { usize::MAX } else { read.iter().rposition(|r| *r).map_or(0,|n| n.saturating_add(1)) }
-        };
-        // It leaves the row in any state.
-        let mut consume = |input: &mut Row| -> Result<bool, SqlError> {
-            engine.engine.check_cancel()?;
-            input.extend_from_slice(outer);
-            let row: &Row = input;
-            if let Some(f) = &self.filter {
-                if !is_true(&eval(engine, f, row, &[])?) { return Ok(true); }
-            }
-            if grouped {
-                let mut expand = |extras:&[Value]| -> Result<(),SqlError> {
-                values.clear();
-                for b in &self.group { values.push(eval(engine,b,row,extras)?); }
-                for (set,found) in self.sets.iter().zip(groups.iter_mut()) {
-                    key.clear();
-                    for i in set {
-                        catalog::encode_key_part(values.get(*i).ok_or_else(scalar::bad)?,&mut key);
-                    }
-                    if let Some(g) = found.get_mut(&key) {
-                        g.step(engine,&self.aggregates,row,extras)?;
-                        continue;
-                    }
-                    let states = self.aggregates.len().saturating_mul(std::mem::size_of::<AggState>());
-                    engine.hold(memory::row_bytes(row).saturating_add(key.len()).saturating_add(states).saturating_add(KEY))?;
-                    let mut g = Group::new(row, &self.aggregates);
-                    g.step(engine,&self.aggregates,row,extras)?;
-                    found.insert(key.clone(),g);
-                }
-                Ok(())
-                };
-                if self.group_srfs.is_empty() { expand(&[])?; }
-                else {
-                    let mut sets = Vec::new();
-                    let mut count = 0usize;
-                    for (slot,f) in &self.group_srfs {
-                        let rows = f.rows(engine,row,&[])?;
-                        count = count.max(rows.len());
-                        sets.push((*slot,rows));
-                    }
-                    let mut extra = vec![Value::Null;self.extra];
-                    for n in 0..count {
-                        engine.engine.check_cancel()?;
-                        for (slot,rows) in &sets {
-                            let v = rows.get(n).and_then(|r|r.first()).cloned().unwrap_or(Value::Null);
-                            window::put(&mut extra,*slot,v)?;
-                        }
-                        expand(&extra)?;
-                    }
-                }
-            } else if !self.windows.is_empty() {
-                let row: Row = input.drain(..input.len().min(ends)).collect();
-                engine.charge(&row)?;
-                pending.push(window::Input { row,finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
-            } else if self.srfs.is_empty() {
-                let (item,keys) = if bare {
-                    let keys = self.sort_keys(engine,row,&[])?;
-                    if top.as_ref().map_or(false,|t| t.misses(&keys,&self.sort)) { return Ok(true); }
-                    (if late { std::mem::take(input) } else { self.projected(engine,row)? },keys)
-                } else {
-                    let item = self.project(engine,row,&[])?;
-                    if top.as_ref().map_or(false,|t| t.misses(&item.1,&self.sort)) { return Ok(true); }
-                    item
-                };
-                engine.charge(&item)?;
-                if !keys.is_empty() { engine.hold(memory::row_bytes(&keys))?; }
-                output.push((item,keys));
-                if let Some(top) = top.as_mut().filter(|t| t.full(output.len())) {
-                    let mut dropped = 0usize;
-                    for (row,keys) in top.cut(&mut output,&self.sort) {
-                        dropped = dropped.saturating_add(memory::row_bytes(&row)).saturating_add(memory::row_bytes(&keys));
-                    }
-                    engine.engine.memory.sub(dropped);
-                }
-            } else {
-                self.emit(engine,row,&mut vec![Value::Null;self.extra],&mut output,enough)?;
-            }
-            Ok(output.len() < enough)
-        };
+        let shape = sink::Shape { late,enough,sort,
+            top: (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
+                && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit)) };
+        let mut sink = sink::Sink::new(self,shape,outer);
         if let Some(rows) = kept {
-            for row in rows.iter() { if !consume(&mut row.clone())? { break; } }
+            for row in rows.iter() { if !sink.take(engine,outer,&mut row.clone())? { break; } }
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
             if table.oid < 16384 {
@@ -1120,7 +1009,7 @@ impl Plan {
                     else { system::Sought::of_terms(engine,table,&access::terms(self.filter.as_ref()),outer) };
                 let mut rows = engine.engine.catalog_rows(table,&sought)?;
                 if system != 0 { system_columns::computed(table,&mut rows); }
-                for mut row in rows { if !consume(&mut row)? { break; } }
+                for mut row in rows { if !sink.take(engine,outer,&mut row)? { break; } }
             } else {
                 let calls = self.may_write(engine.engine);
                 let who=self.inputs.first().and_then(|i|i.principal()).ok_or_else(no_transaction)?;
@@ -1131,21 +1020,19 @@ impl Plan {
                 let mut reads = vec![false; table.columns.len()];
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
                     && mark_columns(f,&mut reads));
-                let passes = |row: &mut Row| -> Result<bool,SqlError> {
-                    let Some(f) = test else { return Ok(true); };
-                    row.extend_from_slice(outer);
-                    Ok(is_true(&eval(engine,f,row,&[])?))
-                };
-                let sieve = access::Sieve { reads,passes: &passes };
-                path.sifted(engine.engine, table, calls, test.map(|_| &sieve), |part, tid, row| {
-                    if let Some(f)=&policy { if !f.passes(engine.engine,row)? { return Ok(true); } }
-                    if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,row)?; }
-                    consume(row)
-                })?;
+                let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
+                let extra = if calls || policy.is_some() || system != 0 { 0 } else { scan.helpers(engine) };
+                if !scan.shared(engine,extra,&mut sink)? {
+                    scan.read(engine,calls,|part,tid,row| {
+                        if let Some(f)=&policy { if !f.passes(engine.engine,row)? { return Ok(true); } }
+                        if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,row)?; }
+                        sink.take(engine,outer,row)
+                    })?;
+                }
             }
         } else if let Some(f) = self.series() {
             if let Some(mut series) = f.series(engine,outer,&[])? {
-                while let Some(v) = series.next(engine.engine)? { if !consume(&mut vec![v])? { break; } }
+                while let Some(v) = series.next(engine.engine)? { if !sink.take(engine,outer,&mut vec![v])? { break; } }
             }
         } else {
             let demand = if early && self.filter.is_none() && self.srfs.is_empty() && self.inputs.len() == 1 {
@@ -1154,7 +1041,8 @@ impl Plan {
             let source = match &self.set {
                 Some(set) => set.execute(engine, outer)?,
                 None if demand.is_none() && !self.may_write(engine.engine) => {
-                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),&mut consume)?;
+                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),
+                        &mut |row| sink.take(engine,outer,row))?;
                     Vec::new()
                 }
                 None => match demand.and_then(|id| engine.ctes.get(&id)) {
@@ -1165,8 +1053,9 @@ impl Plan {
                     _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0, self.columns_read(self.width))?,
                 },
             };
-            for mut row in source { if !consume(&mut row)? { break; } }
+            for mut row in source { if !sink.take(engine,outer,&mut row)? { break; } }
         }
+        let sink::Sink { groups,mut pending,mut output,.. } = sink;
         // Their order is the one that people see who don't ask for another.
         let mut ordered = Vec::new();
         for (id,found) in groups.into_iter().enumerate() {

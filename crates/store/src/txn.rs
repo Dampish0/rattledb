@@ -78,6 +78,8 @@ pub struct Txn {
     pub(crate) outdated: std::cell::Cell<bool>,
     /// The commit whose definitions the running statement uses.
     pub(crate) known: crate::Csn,
+    /// It reads only this part of each relation, of so many.
+    part: Option<(usize,usize)>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -120,7 +122,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0 }
+            outdated: std::cell::Cell::new(false), known: 0, part: None }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -129,7 +131,19 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None }
+    }
+
+    /// What this transaction reads from, its own changes included, for
+    /// readers that finish before it goes on. `None` if that is the store.
+    pub fn seen_from(&self) -> Option<crate::SnapshotGuard> { self.snapshot.clone() }
+
+    /// A reader of part `part` of `of` of the rows of any relation. Numbered
+    /// from 0, the parts one after the other are all rows in their order.
+    pub fn part_reader(root: crate::SnapshotGuard, part: usize, of: usize) -> Txn {
+        let mut tx = Self::reader(root);
+        tx.part = Some((part,of));
+        tx
     }
 
     pub fn attach_ssi(&mut self, session: Option<crate::ssi::Session>) {
@@ -416,7 +430,8 @@ impl Txn {
         }
         if let Some(view) = &self.snapshot {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
-            return view.visit(rel,|tid,bytes| visit(tid,Stored::Bytes(bytes)));
+            let each = |tid: Tid, bytes: &[u8]| visit(tid,Stored::Bytes(bytes));
+            return match self.part { Some((part,of)) => view.visit_part(rel,part,of,each), None => view.visit(rel,each) };
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }

@@ -402,6 +402,16 @@ flush returns, as in PostgreSQL; with one branch row that bounds
 throughput near 1 / 5.4 ms. [Group commit](#group-commit) can't lift that
 bound. It helps where the clients write different rows (`pgbench -N`).
 
+There it does (`pgbench -N`, scale 5, on the disk of an 8-core cloud machine,
+2026-12-26, a test build without proofs, TPS):
+
+| Clients | 0.4.0 | Group commit | PostgreSQL 17.12 |
+|---|---|---|---|
+| 1 | 162 | 205 | 240 |
+| 4 | 531 | 716 | 805 |
+| 16 | 1,232 | 2,190 | 3,127 |
+| 32 | 1,307 | 2,987 | 5,742 |
+
 ## Serializable snapshot isolation
 
 `crates/store/src/ssi.rs` implements PostgreSQL's SSI per database

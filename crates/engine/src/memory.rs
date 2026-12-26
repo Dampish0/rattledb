@@ -59,6 +59,8 @@ pub struct Meter {
     kept: AtomicUsize,
     /// This meter's share of the pool: at least `held + kept`.
     granted: AtomicUsize,
+    /// What all threads of the statement were granted, if several run it.
+    statement: Option<Arc<AtomicUsize>>,
 }
 
 impl Default for Meter {
@@ -89,7 +91,20 @@ pub fn scope(meter: &Arc<Meter>) -> Scope {
 
 impl Meter {
     pub fn of(pool: &'static Pool) -> Meter {
-        Meter { pool, held: AtomicUsize::new(0), kept: AtomicUsize::new(0), granted: AtomicUsize::new(0) }
+        Meter { pool, held: AtomicUsize::new(0), kept: AtomicUsize::new(0), granted: AtomicUsize::new(0), statement: None }
+    }
+
+    /// A meter for each of `n` threads that run a part of this meter's
+    /// statement. Its limit holds for them and this one together.
+    pub fn divide(&self, n: usize) -> Vec<Meter> {
+        let all = Arc::new(AtomicUsize::new(self.total()));
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            let mut part = Meter::of(self.pool);
+            part.statement = Some(all.clone());
+            parts.push(part);
+        }
+        parts
     }
 
     pub fn total(&self) -> usize {
@@ -148,6 +163,7 @@ impl Meter {
         let granted = self.granted.load(Ordering::Relaxed);
         if granted > down_to {
             self.pool.used.fetch_sub(granted.saturating_sub(down_to), Ordering::Relaxed);
+            if let Some(all) = &self.statement { all.fetch_sub(granted.saturating_sub(down_to), Ordering::Relaxed); }
             self.granted.store(down_to, Ordering::Relaxed);
         }
     }
@@ -156,12 +172,13 @@ impl Meter {
     fn grow(&self, total: usize) -> Result<(), SqlError> {
         let limit = self.pool.limit();
         let most = limit.saturating_sub(limit / 4);
-        if total > most {
+        let granted = self.granted.load(Ordering::Relaxed);
+        let others = self.statement.as_ref().map_or(0, |all| all.load(Ordering::Relaxed).saturating_sub(granted));
+        if total.saturating_add(others) > most {
             return Err(refused(format!(
                 "The statement needs more than {} bytes of memory, the most for one statement: three quarters of RATTLEDB_QUERY_MEMORY.",
                 most)));
         }
-        let granted = self.granted.load(Ordering::Relaxed);
         let mut want = total.saturating_add(STEP - 1) / STEP * STEP;
         want = want.min(most).max(total);
         let more = want.saturating_sub(granted);
@@ -172,6 +189,7 @@ impl Meter {
                 "The statements of all sessions together need more than {} bytes of memory, the limit set by RATTLEDB_QUERY_MEMORY.",
                 limit)));
         }
+        if let Some(all) = &self.statement { all.fetch_add(more, Ordering::Relaxed); }
         self.granted.store(want, Ordering::Relaxed);
         Ok(())
     }

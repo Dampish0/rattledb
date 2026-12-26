@@ -564,6 +564,12 @@ impl SnapshotGuard {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes))
     }
 
+    /// `visit` for one part of the rows. See [`crate::leaves::Pages::scan_part`].
+    pub(crate) fn visit_part<F>(&self, rel: u32, part: usize, of: usize, mut visit: F) -> Result<(),SqlError>
+    where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes))
+    }
+
     /// About how many rows the relation has, from what they weigh.
     pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
 

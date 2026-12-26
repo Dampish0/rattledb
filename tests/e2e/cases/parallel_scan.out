@@ -1,0 +1,650 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table big (id int primary key, a int, b int, n numeric(12,2), t text, d date, ok bool, f float8);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into big select g, g % 1000, g % 7, (g % 9973) / 4.0, 'name ' || (g % 5000), date '2026-01-01' + g % 365, g % 3 = 0, g % 64 from generate_series(1, 70000) g;
+--
+tag: INSERT 0 70000
+
+=== #3 (line 4)
+select count(*) from big;
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #4 (line 5)
+select count(*), count(a), sum(a), avg(a), min(a), max(a), sum(n), avg(n), min(t), max(t), min(d), max(d) from big;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20) | avg (numeric 1700) | min (int4 23) | max (int4 23) | sum (numeric 1700) | avg (numeric 1700) | min (text 25) | max (text 25) | min (date 1082) | max (date 1082)
+row: 70000 | 70000 | 34965000 | 499.5000000000000000 | 0 | 999 | 87023900.25 | 1243.1985750000000000 | name 0 | name 999 | 2026-01-01 | 2026-12-31
+tag: SELECT 1
+
+=== #5 (line 6)
+select bool_and(ok), bool_or(ok), every(id > 0), bit_and(a), bit_or(a), bit_xor(a) from big;
+--
+columns: bool_and (bool 16) | bool_or (bool 16) | every (bool 16) | bit_and (int4 23) | bit_or (int4 23) | bit_xor (int4 23)
+row: f | t | t | 0 | 1023 | 0
+tag: SELECT 1
+
+=== #6 (line 7)
+select sum(f), avg(f), round(stddev(a), 6), round(variance(n), 6), stddev_pop(f)::numeric(20,6), corr(a, b)::numeric(20,6) from big;
+--
+columns: sum (float8 701) | avg (float8 701) | round (numeric 1700) | round (numeric 1700) | stddev_pop (numeric 1700) | corr (numeric 1700)
+row: 2204664 | 31.4952 | 288.677052 | 520659.816834 | 18.471090 | 0.000000
+tag: SELECT 1
+
+=== #7 (line 8)
+select b, count(*), sum(n), min(t), count(*) filter (where ok) from big group by b order by b;
+--
+columns: b (int4 23) | count (int8 20) | sum (numeric 1700) | min (text 25) | count (int8 20)
+row: 0 | 10000 | 12432006.00 | name 0 | 3333
+row: 1 | 10000 | 12431965.50 | name 0 | 3333
+row: 2 | 10000 | 12431972.25 | name 0 | 3333
+row: 3 | 10000 | 12431979.00 | name 0 | 3334
+row: 4 | 10000 | 12431985.75 | name 0 | 3333
+row: 5 | 10000 | 12431992.50 | name 0 | 3333
+row: 6 | 10000 | 12431999.25 | name 0 | 3334
+tag: SELECT 7
+
+=== #8 (line 9)
+select b, ok, count(*) from big group by grouping sets ((b), (ok), (), (b, ok)) order by b, ok, 3;
+--
+columns: b (int4 23) | ok (bool 16) | count (int8 20)
+row: 0 | f | 6667
+row: 0 | t | 3333
+row: 0 | NULL | 10000
+row: 1 | f | 6667
+row: 1 | t | 3333
+row: 1 | NULL | 10000
+row: 2 | f | 6667
+row: 2 | t | 3333
+row: 2 | NULL | 10000
+row: 3 | f | 6666
+row: 3 | t | 3334
+row: 3 | NULL | 10000
+row: 4 | f | 6667
+row: 4 | t | 3333
+row: 4 | NULL | 10000
+row: 5 | f | 6667
+row: 5 | t | 3333
+row: 5 | NULL | 10000
+row: 6 | f | 6666
+row: 6 | t | 3334
+row: 6 | NULL | 10000
+row: NULL | f | 46667
+row: NULL | t | 23333
+row: NULL | NULL | 70000
+tag: SELECT 24
+
+=== #9 (line 10)
+select b, sum(a) from big where a < 500 group by b having sum(a) > 1246000 order by b;
+--
+columns: b (int4 23) | sum (int8 20)
+row: 0 | 1247500
+row: 1 | 1247500
+row: 2 | 1247500
+row: 3 | 1247500
+row: 4 | 1247500
+row: 5 | 1247500
+row: 6 | 1247500
+tag: SELECT 7
+
+=== #10 (line 11)
+select count(*) from (select id from big group by id) x;
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #11 (line 12)
+select count(distinct a), count(distinct t) from big;
+--
+columns: count (int8 20) | count (int8 20)
+row: 1000 | 5000
+tag: SELECT 1
+
+=== #12 (line 13)
+select string_agg(t, ',' order by id) from big where a = 77 and b = 3;
+--
+columns: string_agg (text 25)
+row: name 4077,name 1077,name 3077,name 77,name 2077,name 4077,name 1077,name 3077,name 77,name 2077
+tag: SELECT 1
+
+=== #13 (line 14)
+select array_agg(id order by id) from big where a = 77 and b = 3;
+--
+columns: array_agg (? 1007)
+row: {4077,11077,18077,25077,32077,39077,46077,53077,60077,67077}
+tag: SELECT 1
+
+=== #14 (line 15)
+select id, a, t from big where a = 77 and b = 3 order by id;
+--
+columns: id (int4 23) | a (int4 23) | t (text 25)
+row: 4077 | 77 | name 4077
+row: 11077 | 77 | name 1077
+row: 18077 | 77 | name 3077
+row: 25077 | 77 | name 77
+row: 32077 | 77 | name 2077
+row: 39077 | 77 | name 4077
+row: 46077 | 77 | name 1077
+row: 53077 | 77 | name 3077
+row: 60077 | 77 | name 77
+row: 67077 | 77 | name 2077
+tag: SELECT 10
+
+=== #15 (line 16)
+select id, n from big order by n desc, id limit 5;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 9972 | 2493.00
+row: 19945 | 2493.00
+row: 29918 | 2493.00
+row: 39891 | 2493.00
+row: 49864 | 2493.00
+tag: SELECT 5
+
+=== #16 (line 17)
+select id, n from big order by n desc, id offset 69995;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 29919 | 0.00
+row: 39892 | 0.00
+row: 49865 | 0.00
+row: 59838 | 0.00
+row: 69811 | 0.00
+tag: SELECT 5
+
+=== #17 (line 18)
+select distinct b, ok from big order by b, ok;
+--
+columns: b (int4 23) | ok (bool 16)
+row: 0 | f
+row: 0 | t
+row: 1 | f
+row: 1 | t
+row: 2 | f
+row: 2 | t
+row: 3 | f
+row: 3 | t
+row: 4 | f
+row: 4 | t
+row: 5 | f
+row: 5 | t
+row: 6 | f
+row: 6 | t
+tag: SELECT 14
+
+=== #18 (line 19)
+select id, upper(t), a + b, case when ok then 'yes' else 'no' end from big where t like '%99%' and b in (1, 2) and a < 300 order by id limit 6;
+--
+columns: id (int4 23) | upper (text 25) | ?column? (int4 23) | case (text 25)
+row: 99 | NAME 99 | 100 | yes
+row: 1199 | NAME 1199 | 201 | no
+row: 2199 | NAME 2199 | 200 | yes
+row: 3299 | NAME 3299 | 301 | no
+row: 4299 | NAME 4299 | 300 | yes
+row: 6099 | NAME 1099 | 101 | yes
+tag: SELECT 6
+
+=== #19 (line 20)
+select id, r from (select id, row_number() over (partition by b order by n, id) r from big) x where r = 9999 order by id;
+--
+columns: id (int4 23) | r (int8 20)
+row: 9971 | 9999
+row: 19944 | 9999
+row: 29917 | 9999
+row: 39890 | 9999
+row: 49863 | 9999
+row: 59836 | 9999
+row: 69809 | 9999
+tag: SELECT 7
+
+=== #20 (line 21)
+select b, sum(n) over (partition by b order by id rows 2 preceding) from big where id > 69995 or id < 3 order by id;
+--
+columns: b (int4 23) | sum (numeric 1700)
+row: 1 | 0.25
+row: 2 | 0.50
+row: 3 | 46.25
+row: 4 | 46.50
+row: 5 | 46.75
+row: 6 | 47.00
+row: 0 | 47.25
+tag: SELECT 7
+
+=== #21 (line 22)
+select a, count(*) from big group by a order by 2 desc, 1 limit 3;
+--
+columns: a (int4 23) | count (int8 20)
+row: 0 | 70
+row: 1 | 70
+row: 2 | 70
+tag: SELECT 3
+
+=== #22 (line 23)
+select count(*) from big where false;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #23 (line 24)
+select sum(a), count(*) from big where a < 0;
+--
+columns: sum (int8 20) | count (int8 20)
+row: NULL | 0
+tag: SELECT 1
+
+=== #24 (line 25)
+select max(id) from big where d = '2026-03-04' and not ok;
+--
+columns: max (int4 23)
+row: 69412
+tag: SELECT 1
+
+=== #25 (line 26)
+select interval '1 day' * count(*), sum(interval '1 minute'), avg(interval '1 second' * a) from big;
+--
+columns: ?column? (? 1186) | sum (? 1186) | avg (? 1186)
+row: 70000 days | 1166:40:00 | 00:08:19.5
+tag: SELECT 1
+
+=== #26 (line 28)
+select count(10 / (id - 1)) from big;
+--
+ERROR 22012 division by zero
+
+=== #27 (line 29)
+select count(10 / (id - 35000)) from big;
+--
+ERROR 22012 division by zero
+
+=== #28 (line 30)
+select sum(10 / (id - 70000)) from big;
+--
+ERROR 22012 division by zero
+
+=== #29 (line 31)
+select id from big where 10 / (id - 69999) = 3;
+--
+ERROR 22012 division by zero
+
+=== #30 (line 33)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #31 (line 34)
+update big set a = 5000 where id % 1000 = 0;
+--
+tag: UPDATE 70
+transaction status: T
+
+=== #32 (line 35)
+delete from big where id > 69990;
+--
+tag: DELETE 10
+transaction status: T
+
+=== #33 (line 36)
+insert into big values (100000, 9999, 1, 1, 'new', '2030-01-01', true, 1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #34 (line 37)
+select count(*), sum(a), max(a), max(t), max(d) from big;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23) | max (text 25) | max (date 1082)
+row: 69991 | 35311044 | 9999 | new | 2030-01-01
+tag: SELECT 1
+transaction status: T
+
+=== #35 (line 38)
+select id, a, t from big where a > 4999 order by id desc limit 3;
+--
+columns: id (int4 23) | a (int4 23) | t (text 25)
+row: 100000 | 9999 | new
+row: 69000 | 5000 | name 4000
+row: 68000 | 5000 | name 3000
+tag: SELECT 3
+transaction status: T
+
+=== #36 (line 39)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #37 (line 40)
+delete from big where b = 1;
+--
+tag: DELETE 10000
+transaction status: T
+
+=== #38 (line 41)
+select b, count(*) from big group by b order by b;
+--
+columns: b (int4 23) | count (int8 20)
+row: 0 | 9998
+row: 2 | 9999
+row: 3 | 9999
+row: 4 | 9999
+row: 5 | 9998
+row: 6 | 9998
+tag: SELECT 6
+transaction status: T
+
+=== #39 (line 42)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #40 (line 43)
+select b, count(*) from big group by b order by b;
+--
+columns: b (int4 23) | count (int8 20)
+row: 0 | 9998
+row: 1 | 10000
+row: 2 | 9999
+row: 3 | 9999
+row: 4 | 9999
+row: 5 | 9998
+row: 6 | 9998
+tag: SELECT 7
+transaction status: T
+
+=== #41 (line 44)
+rollback;
+--
+tag: ROLLBACK
+
+=== #42 (line 45)
+select count(*), sum(a), max(a), max(t), max(d) from big;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23) | max (text 25) | max (date 1082)
+row: 70000 | 34965000 | 999 | name 999 | 2026-12-31
+tag: SELECT 1
+
+=== #43 (line 47)
+select count(*) from big where a = (select max(b) from big);
+--
+columns: count (int8 20)
+row: 70
+tag: SELECT 1
+
+=== #44 (line 48)
+select count(*) from big where a in (select b from big where id < 10);
+--
+columns: count (int8 20)
+row: 490
+tag: SELECT 1
+
+=== #45 (line 49)
+select x, (select count(*) from big where b = x) from generate_series(5, 8) x order by x;
+--
+columns: x (int4 23) | count (int8 20)
+row: 5 | 10000
+row: 6 | 10000
+row: 7 | 0
+row: 8 | 0
+tag: SELECT 4
+
+=== #46 (line 50)
+create function twice(int) returns int language sql immutable as 'select $1 * 2';
+--
+tag: CREATE FUNCTION
+
+=== #47 (line 51)
+select sum(twice(a)) from big;
+--
+columns: sum (int8 20)
+row: 69930000
+tag: SELECT 1
+
+=== #48 (line 52)
+create function total(int) returns bigint language plpgsql as $$ begin return (select sum(a) from big where b = $1); end $$;
+--
+tag: CREATE FUNCTION
+
+=== #49 (line 53)
+select total(3), total(4);
+--
+columns: total (int8 20) | total (int8 20)
+row: 4995000 | 4995000
+tag: SELECT 1
+
+=== #50 (line 54)
+prepare q(int, text) as select count(*), min(id) from big where b = $1 and t like $2;
+--
+tag: PREPARE
+
+=== #51 (line 55)
+execute q(3, '%9');
+--
+columns: count (int8 20) | min (int4 23)
+row: 1000 | 59
+tag: SELECT 1
+
+=== #52 (line 56)
+execute q(4, '%77');
+--
+columns: count (int8 20) | min (int4 23)
+row: 100 | 277
+tag: SELECT 1
+
+=== #53 (line 57)
+create table copied as select b, count(*) c from big group by b;
+--
+tag: SELECT 7
+
+=== #54 (line 58)
+select * from copied order by b;
+--
+columns: b (int4 23) | c (int8 20)
+row: 0 | 10000
+row: 1 | 10000
+row: 2 | 10000
+row: 3 | 10000
+row: 4 | 10000
+row: 5 | 10000
+row: 6 | 10000
+tag: SELECT 7
+
+=== #55 (line 59)
+insert into copied select b + 100, sum(a) from big where ok group by b;
+--
+tag: INSERT 0 7
+
+=== #56 (line 60)
+select * from copied order by b, c;
+--
+columns: b (int4 23) | c (int8 20)
+row: 0 | 10000
+row: 1 | 10000
+row: 2 | 10000
+row: 3 | 10000
+row: 4 | 10000
+row: 5 | 10000
+row: 6 | 10000
+row: 100 | 1665331
+row: 101 | 1664333
+row: 102 | 1665335
+row: 103 | 1665333
+row: 104 | 1664332
+row: 105 | 1665334
+row: 106 | 1665335
+tag: SELECT 14
+
+=== #57 (line 61)
+select count(*) from big x join big y on x.id = y.a where x.b = 3;
+--
+columns: count (int8 20)
+row: 10010
+tag: SELECT 1
+
+=== #58 (line 62)
+select sum(c) from (select count(*) c from big union all select count(*) from big where ok) x;
+--
+columns: sum (numeric 1700)
+row: 93333
+tag: SELECT 1
+
+=== #59 (line 63)
+with w as (select b, count(*) c from big group by b) select sum(c) from w;
+--
+columns: sum (numeric 1700)
+row: 70000
+tag: SELECT 1
+
+=== #60 (line 65)
+alter table big add column late int default 7;
+--
+tag: ALTER TABLE
+
+=== #61 (line 66)
+create type mood as enum ('low', 'high');
+--
+tag: CREATE TYPE
+
+=== #62 (line 67)
+alter table big add column m mood default 'high';
+--
+tag: ALTER TABLE
+
+=== #63 (line 68)
+select sum(late), count(m) from big;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 490000 | 70000
+tag: SELECT 1
+
+=== #64 (line 69)
+select m::text, count(*) from big group by m;
+--
+columns: m (text 25) | count (int8 20)
+row: high | 70000
+tag: SELECT 1
+
+=== #65 (line 70)
+select count(*) from big where m = 'high';
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #66 (line 71)
+select max(m)::text from big;
+--
+columns: max (text 25)
+row: high
+tag: SELECT 1
+
+=== #67 (line 73)
+set max_parallel_workers_per_gather = 0;
+--
+tag: SET
+
+=== #68 (line 74)
+select count(*), sum(a), sum(n), min(t) from big;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | min (text 25)
+row: 70000 | 34965000 | 87023900.25 | name 0
+tag: SELECT 1
+
+=== #69 (line 75)
+select id, n from big order by n desc, id limit 5;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 9972 | 2493.00
+row: 19945 | 2493.00
+row: 29918 | 2493.00
+row: 39891 | 2493.00
+row: 49864 | 2493.00
+tag: SELECT 5
+
+=== #70 (line 76)
+set max_parallel_workers_per_gather = 7;
+--
+tag: SET
+
+=== #71 (line 77)
+select count(*), sum(a), sum(n), min(t) from big;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | min (text 25)
+row: 70000 | 34965000 | 87023900.25 | name 0
+tag: SELECT 1
+
+=== #72 (line 78)
+alter table big set (parallel_workers = 5);
+--
+tag: ALTER TABLE
+
+=== #73 (line 79)
+select b, count(*), sum(n), min(t) from big group by b order by b;
+--
+columns: b (int4 23) | count (int8 20) | sum (numeric 1700) | min (text 25)
+row: 0 | 10000 | 12432006.00 | name 0
+row: 1 | 10000 | 12431965.50 | name 0
+row: 2 | 10000 | 12431972.25 | name 0
+row: 3 | 10000 | 12431979.00 | name 0
+row: 4 | 10000 | 12431985.75 | name 0
+row: 5 | 10000 | 12431992.50 | name 0
+row: 6 | 10000 | 12431999.25 | name 0
+tag: SELECT 7
+
+=== #74 (line 80)
+alter table big set (parallel_workers = 0);
+--
+tag: ALTER TABLE
+
+=== #75 (line 81)
+select count(*), sum(a), sum(n), min(t) from big;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | min (text 25)
+row: 70000 | 34965000 | 87023900.25 | name 0
+tag: SELECT 1
+
+=== #76 (line 82)
+reset max_parallel_workers_per_gather;
+--
+tag: RESET
+
+=== #77 (line 83)
+set statement_timeout = 1;
+--
+tag: SET
+
+=== #78 (line 84)
+select count(*) from big x, big y where x.a = y.a and x.n * y.n > 5;
+--
+ERROR 57014 canceling statement due to statement timeout
+
+=== #79 (line 85)
+reset statement_timeout;
+--
+tag: RESET
+
+=== #80 (line 86)
+drop table big, copied;
+--
+tag: DROP TABLE
+
+=== #81 (line 87)
+drop type mood;
+--
+tag: DROP TYPE
+
+=== #82 (line 88)
+drop function twice, total;
+--
+tag: DROP FUNCTION

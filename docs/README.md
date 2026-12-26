@@ -26,6 +26,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 |---|---|
 | [Compatibility report](compat.md) | Measured results and every known difference from PostgreSQL 17 |
 | [Queries](query.md) | Joins, CTEs, window functions, grouping sets |
+| [Parallel scans](parallel.md) | Which queries read a table with several threads, and the settings for it |
 | [Data changes](dml.md) | Sequences, identity and generated columns, constraints, upserts |
 | [Views, temporary objects and types](objects.md) | Views, session tables, enums, domains, composites |
 | [Schemas and catalog](catalog.md) | Namespaces, `pg_catalog` and stored formats |

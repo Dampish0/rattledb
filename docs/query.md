@@ -48,6 +48,7 @@ The scan first decodes the columns of the WHERE clause alone and tests it, and
 the rest only for rows that pass (`Txn::sift`). It stops doing so when more
 than a quarter of the first 64 rows pass. A clause with a volatile or
 user-defined function is tested on the whole row, once.
+[Several threads](parallel.md) read a large table.
 
 ORDER BY with a LIMIT keeps at most twice the rows asked for, plus a few
 (`sorting.rs` `Top`): a row whose keys come after those of the last row kept is

@@ -68,6 +68,12 @@ impl Parameters {
         Parameters { oids: Mutex::new(oids), values, count: None }
     }
 
+    /// The same for another engine.
+    pub(super) fn copy(&self) -> Parameters {
+        let oids = self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count }
+    }
+
     /// Only the first `n` are for `$n`.
     pub(super) fn counted(mut self, n: usize) -> Parameters {
         self.count = Some(n);
@@ -227,6 +233,12 @@ impl Engine {
         let value = p.values.get(i).ok_or_else(|| missing(n,pos))?;
         let oid = p.oids.lock().unwrap_or_else(|e| e.into_inner()).get(i).copied().unwrap_or(0);
         self.client_value(oid,value)
+    }
+
+    /// Whether no definition of this database matters for the value of `$n`.
+    pub(super) fn built_in_parameter(&self, n: usize) -> bool {
+        self.params.as_ref().and_then(|p| p.oid(n.saturating_sub(1)))
+            .map_or(false,|oid| self.user_parameter(oid).is_none() && crate::builtin_domains::of_wire(oid).is_none())
     }
 
     /// A value of the type `oid` as the engine keeps it. One from a client is

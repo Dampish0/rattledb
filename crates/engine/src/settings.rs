@@ -343,6 +343,11 @@ impl Settings {
         self.values.get(name).or_else(|| self.server.get(name)).map(|v| v.as_str()).or_else(|| find(name).map(|s| s.default))
     }
 
+    /// The value of a built-in parameter that counts something.
+    pub(crate) fn whole(&self, name: &str) -> usize {
+        self.value(name).and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
     /// What SHOW prints for a built-in parameter.
     fn shown(&self, s: &Setting) -> String {
         self.values.get(s.name).or_else(|| self.server.get(s.name)).cloned().unwrap_or_else(|| Self::initial(s))

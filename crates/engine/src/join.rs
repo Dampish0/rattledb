@@ -2050,11 +2050,11 @@ impl<'a> Lookup<'a> {
 fn computes(name: &str) -> bool {
     !name.starts_with('#') && !name.chars().any(|c| c.is_alphanumeric() || c == '_')
         || matches!(name,"abs" | "btrim" | "ceil" | "date_part" | "date_trunc" | "extract" | "floor" | "left" | "ltrim" | "md5" | "mod"
-            | "replace" | "right" | "round" | "rtrim" | "split_part" | "substr" | "substring" | "trunc")
+            | "replace" | "right" | "round" | "rtrim" | "split_part" | "substr" | "substring" | "to_char" | "trunc")
 }
 
 /// Whether `b` always gives the same value for the same row. Computing it can fail.
-fn repeatable(b: &Bound) -> bool {
+pub(super) fn repeatable(b: &Bound) -> bool {
     let fits = match &b.kind {
         Kind::NumericLiteral(_) | Kind::Arith(..) | Kind::Neg(_) | Kind::Concat(..) | Kind::Case { .. } | Kind::Coalesce(_)
         | Kind::NullIf { .. } | Kind::Extreme { .. } | Kind::Like { .. } | Kind::Cmp(..) | Kind::Distinct { .. } | Kind::And(..) | Kind::Or(..)

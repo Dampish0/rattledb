@@ -1,0 +1,58 @@
+# Parallel scans
+
+A query over one large table reads it with several threads
+(`crates/engine/src/query/parallel.rs`). Each thread takes a part of the
+table and does all that the query does with a row: it tests it, adds it to a
+group, or makes a row of the result. The results are then put together
+(`query/sink.rs`).
+
+## Results
+
+They are the same as with one thread, down to the order of rows without an
+ORDER BY and to the row whose error is reported: the parts are put together in
+the table's order, and if several fail, the first part's error counts. Only
+sums, averages and statistics of `real` and `double precision` columns can
+differ in their last digits, as with PostgreSQL's parallel plans.
+
+## When
+
+| Rows, by estimate | Threads besides the session's own |
+|---|---|
+| under 20,000 | 0 |
+| from 20,000 | 1 |
+| from 60,000 | 2 |
+| three times as many | one more |
+
+`max_parallel_workers_per_gather` (2 by default) limits the threads of one
+query, and `max_parallel_workers` (8) those of the whole server; 0 turns them
+off. A table's `parallel_workers` storage parameter replaces the numbers above,
+but not the limits. There are never more threads than cores. If no thread is
+free, the session reads the table alone.
+
+A query is read in parts if
+
+- it reads one stored table, sequentially: no join, partitioned, inherited,
+  temporary or system table, and no index;
+- it can't stop early: a LIMIT needs an ORDER BY or a group;
+- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
+  `every`, `any_value`, the variances, standard deviations and regression
+  functions, or `bit_and`, `bit_or` and `bit_xor`, without DISTINCT or ORDER BY;
+- the expressions evaluated per row use operators and common functions on
+  numbers, texts, dates, times, UUIDs, JSON and arrays of them. A sub-query, a
+  user-defined function or type, and a volatile function keep it on one thread.
+
+Window functions, HAVING, DISTINCT and the final sort run on the session's
+thread after the scan. Each part sorts its own rows, so little is left to do.
+
+## Isolation
+
+All threads read the committed image that the session's statement reads, with
+the transaction's own changes in it. No thread but the session's writes
+anything or takes a lock. In SERIALIZABLE the whole table counts as read, as
+with a sequential scan. Cancelling the query or a timeout stops all of them.
+
+The [memory limit](query.md#memory) of a statement is for all its threads
+together.
+
+`EXPLAIN` doesn't show the threads. The scan counts once in
+`pg_stat_user_tables`.
