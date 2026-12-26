@@ -499,17 +499,169 @@ columns: count (int8 20)
 row: 3
 tag: SELECT 1
 
-=== #87 (line 97)
+=== #87 (line 98)
+create table it_vals(a int primary key, b text unique, c int default 7 check (c < 5000), n serial);
+--
+tag: CREATE TABLE
+
+=== #88 (line 99)
+insert into it_vals values (1, 'a', 1), (2, 'b', default), (3, null, 3);
+--
+tag: INSERT 0 3
+
+=== #89 (line 100)
+insert into it_vals values (4, 'c'), (5, 'b'), (6, 'd');
+--
+ERROR 23505 duplicate key value violates unique constraint "it_vals_b_key" [DETAIL: Key (b)=(b) already exists.]
+
+=== #90 (line 101)
+insert into it_vals values (4, 'c', 1), (4, 'e', 2), (6, 'd', 9999);
+--
+ERROR 23505 duplicate key value violates unique constraint "it_vals_pkey" [DETAIL: Key (a)=(4) already exists.]
+
+=== #91 (line 102)
+insert into it_vals values (4, 'c', 1), (5, 'e', 9999), (1, 'd', 2);
+--
+ERROR 23514 new row for relation "it_vals" violates check constraint "it_vals_c_check"
+
+=== #92 (line 103)
+insert into it_vals values (4, 'c'), (1, 'e'), (1 / (select 0), 'd');
+--
+ERROR 23505 duplicate key value violates unique constraint "it_vals_pkey" [DETAIL: Key (a)=(1) already exists.]
+
+=== #93 (line 104)
+insert into it_vals values (4, 'c'), ((select count(*) + 10 from it_vals), 'v'), ((select max(a) + 20 from it_vals), 'w') returning a, b, n > 0;
+--
+columns: a (int4 23) | b (text 25) | ?column? (bool 16)
+row: 4 | c | t
+row: 13 | v | t
+row: 23 | w | t
+tag: INSERT 0 3
+
+=== #94 (line 105)
+insert into it_vals(b, a) values ('x', 31), ('y', 32), ('z', 31) on conflict (a) do update set b = excluded.b || 'u';
+--
+ERROR 21000 ON CONFLICT DO UPDATE command cannot affect row a second time
+
+=== #95 (line 106)
+insert into it_vals(b, a) values ('x', 31), ('y', 32), ('z', 31) on conflict (a) do nothing;
+--
+tag: INSERT 0 2
+
+=== #96 (line 107)
+select a, b, c from it_vals order by a;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 1 | a | 1
+row: 2 | b | 7
+row: 3 | NULL | 3
+row: 4 | c | 7
+row: 13 | v | 7
+row: 23 | w | 7
+row: 31 | x | 7
+row: 32 | y | 7
+tag: SELECT 8
+
+=== #97 (line 108)
+create table it_w(id serial primary key, a int unique);
+--
+tag: CREATE TABLE
+
+=== #98 (line 109)
+insert into it_w(a) values (1), (2), (2), (3);
+--
+ERROR 23505 duplicate key value violates unique constraint "it_w_a_key" [DETAIL: Key (a)=(2) already exists.]
+
+=== #99 (line 110)
+insert into it_w(id, a) values (default, 4), (2, 5), (default, 6), (2, 7), (default, 8);
+--
+ERROR 23505 duplicate key value violates unique constraint "it_w_pkey" [DETAIL: Key (id)=(2) already exists.]
+
+=== #100 (line 111)
+insert into it_w(a) values (5), (6), (7);
+--
+tag: INSERT 0 3
+
+=== #101 (line 112)
+select * from it_w order by id;
+--
+columns: id (int4 23) | a (int4 23)
+row: 6 | 5
+row: 7 | 6
+row: 8 | 7
+tag: SELECT 3
+
+=== #102 (line 113)
+insert into it_c values (20, 1), (21, 1), (22, 77777);
+--
+ERROR 23503 insert or update on table "it_c" violates foreign key constraint "it_c_p_fkey"
+
+=== #103 (line 114)
+insert into it_c values (20, 1), (21, 1), (23, 3);
+--
+tag: INSERT 0 3
+
+=== #104 (line 115)
+select t from it_log where n > 14 order by n;
+--
+columns: t (text 25)
+tag: SELECT 0
+
+=== #105 (line 116)
+insert into it_f values (11), (12), (13);
+--
+tag: INSERT 0 3
+
+=== #106 (line 117)
+select * from it_f where a > 10 order by a;
+--
+columns: a (int4 23) | b (int8 20)
+row: 11 | 4
+row: 12 | 5
+row: 13 | 6
+tag: SELECT 3
+
+=== #107 (line 118)
+create table it_base(a int);
+--
+tag: CREATE TABLE
+
+=== #108 (line 119)
+insert into it_base values (1), ('x');
+--
+ERROR 22P02 invalid input syntax for type integer: "x" [position 34]
+
+=== #109 (line 120)
+insert into it_base values (1), ('2'), (3.7), (null);
+--
+tag: INSERT 0 4
+
+=== #110 (line 121)
+select * from it_base order by a;
+--
+columns: a (int4 23)
+row: 1
+row: 2
+row: 4
+row: NULL
+tag: SELECT 4
+
+=== #111 (line 122)
+drop table it_vals, it_w, it_base;
+--
+tag: DROP TABLE
+
+=== #112 (line 123)
 drop view it_v;
 --
 tag: DROP VIEW
 
-=== #88 (line 98)
+=== #113 (line 124)
 drop table it_t, it_s, it_i, it_x, it_n, it_log, it_c, it_f, it_e, it_temp cascade;
 --
 tag: DROP TABLE
 
-=== #89 (line 99)
+=== #114 (line 125)
 drop function it_note(), it_all(), it_seen();
 --
 tag: DROP FUNCTION

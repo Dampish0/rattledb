@@ -277,11 +277,19 @@ impl Engine {
                 e
             })?)
         } else { None };
-        if let (InsertPlan::Select(plan,bound),None) = (plan,&conflict) {
-            if events.gathers_selected(self,bound)? {
-                self.insert_together(&mut events,plan,bound)?;
-                return events.finish_insert(self,update);
+        let together = conflict.is_none() && match plan {
+            InsertPlan::Values(rows) => rows.len() > 1 && events.gathers_selected(self,rows)?,
+            InsertPlan::Select(_,bound) => events.gathers_selected(self,std::slice::from_ref(bound))?,
+        };
+        if together {
+            match plan {
+                InsertPlan::Values(rows) => for row in rows { self.insert_waiting(&mut events,row,&[])?; },
+                InsertPlan::Select(plan,bound) => {
+                    for input in plan.execute(&Execution::new(self),&[])? { self.insert_waiting(&mut events,bound,&input)?; }
+                }
             }
+            events.flush(self)?;
+            return events.finish_insert(self,update);
         }
         let mut affected = BTreeSet::new();
         // SELECT freezes its input before the first write. Evaluate defaults
@@ -301,22 +309,25 @@ impl Engine {
         events.finish_insert(self,update)
     }
 
-    /// Write the rows of a query many at a time.
-    fn insert_together(&mut self, events: &mut trigger::Events, plan: &query::Plan, bound: &[Bound]) -> Result<(),SqlError> {
-        for input in plan.execute(&Execution::new(self),&[])? {
-            self.check_cancel()?;
-            let row = bound.iter().map(|b| eval(&Execution::new(self),b,&input,&[])).collect::<Result<Row,_>>();
-            let done = match row {
-                Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = done {
+    /// Make a row that waits to be written together with others.
+    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
+        self.check_cancel()?;
+        let row = {
+            let execution = Execution::new(self);
+            bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()
+        };
+        let done = match row {
+            Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => {
                 // An error in a row before this one comes first.
                 events.flush(self)?;
-                return Err(e);
+                Err(e)
             }
         }
-        events.flush(self)
     }
 
     pub(crate) fn bind_update(&self, s: &Update) -> Result<(Option<Bound>, Vec<(usize, Bound)>), SqlError> {

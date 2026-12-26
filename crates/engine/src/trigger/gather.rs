@@ -1,5 +1,5 @@
-//! New rows that wait to be written together, as COPY FROM and INSERT …
-//! SELECT of many rows make them. Each has passed its checks; what is left
+//! New rows that wait to be written together, as COPY FROM and INSERT of
+//! many rows make them. Each has passed its checks; what is left
 //! are the keys, the rows themselves and what follows from them.
 use super::*;
 use std::collections::BTreeSet;
@@ -38,10 +38,10 @@ impl Events {
     /// Whether rows go to partitions, where PostgreSQL gathers them too.
     pub fn scatters(&self) -> bool { self.partitioned() }
 
-    /// `gathers` for INSERT … SELECT, whose rows see those before them. The
-    /// columns come from `values`.
-    pub fn gathers_selected(&self, db: &Engine, values: &[Bound]) -> Result<bool,SqlError> {
-        if !self.gathers(db)? || !self.checks.is_empty() || values.iter().any(|b| b.can_call()) { return Ok(false); }
+    /// `gathers` for INSERT, whose rows see those before them. `rows` has the
+    /// columns of each row of VALUES, or once those that SELECT fills.
+    pub fn gathers_selected(&self, db: &Engine, rows: &[Vec<Bound>]) -> Result<bool,SqlError> {
+        if !self.gathers(db)? || !self.checks.is_empty() || rows.iter().any(|r| r.iter().any(|b| b.can_call())) { return Ok(false); }
         let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
         if table.columns.iter().any(|c| c.domain != 0) || table.generated.iter().any(|(_,b)| b.can_call())
             || table.indexes.iter().any(|x| x.routines()) { return Ok(false); }
@@ -50,10 +50,14 @@ impl Events {
         }
         // A duplicate key must not use up numbers of a sequence for the rows
         // after it, unless the numbers are the key.
-        let mut numbered = BTreeSet::new();
-        for (i,b) in values.iter().enumerate() { if numbers(b) { numbered.insert(i); } }
-        Ok(numbered.is_empty() || table.indexes.iter().filter(|x| x.unique())
-            .all(|x| x.extra.expressions.is_empty() && x.keys.iter().any(|i| numbered.contains(i))))
+        if !rows.iter().any(|r| r.iter().any(|b| numbers(b))) { return Ok(true); }
+        for index in table.indexes.iter().filter(|x| x.unique()) {
+            if !index.extra.expressions.is_empty() { return Ok(false); }
+            for row in rows {
+                if !index.keys.iter().any(|&i| row.get(i).map_or(false,|b| numbers(b))) { return Ok(false); }
+            }
+        }
+        Ok(true)
     }
 
     /// Check a new row and keep it until `limit` bytes wait, or enough rows.
