@@ -164,6 +164,12 @@ reconstructs the surviving overlay. A new index is one edit with all its
 sorted keys, and commit writes it in bulk. Commit translates every temporary
 TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.
+An UPDATE that keeps the key of an index leaves its entry alone; the edit
+names the key, and commit moves the entry only if the row has to go to
+another place. Two keys are the same only if their stored bytes are, so not
+`1.0` and `1.00`. General exclusion constraints always check the new row.
+PREPARE TRANSACTION writes such an edit as the entry's removal and addition,
+as before, so its record keeps its format.
 Uncommitted private changes have no WAL or recovery state.
 At least 32 new rows of one statement and table in a row (COPY, INSERT with
 many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows

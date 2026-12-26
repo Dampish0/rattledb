@@ -230,11 +230,12 @@ impl Table {
         Ok(Keyed { row,keys:self.indexes.iter().map(|x|x.key(db,row)).collect::<Result<_,_>>()? })
     }
 
-    /// The keys of a row as its indexes hold them, each with the index.
-    pub(crate) fn physical_keys(&self,row:&Keyed) -> Result<Vec<(u32,Row)>,SqlError> {
+    /// The keys of a row as its indexes hold them, each with the index, for
+    /// the indexes at the places that `wanted` picks.
+    pub(crate) fn physical_keys(&self,row:&Keyed,wanted:impl Fn(usize) -> bool) -> Result<Vec<(u32,Row)>,SqlError> {
         let mut all = Vec::new();
-        for (index,key) in self.indexes.iter().zip(&row.keys) {
-            let Some(key) = key else { continue; };
+        for (n,(index,key)) in self.indexes.iter().zip(&row.keys).enumerate() {
+            let Some(key) = key.as_ref().filter(|_|wanted(n)) else { continue; };
             if index.extra.access.is_none() { all.push((index.oid,key.clone())); continue; }
             for physical in index.physical(self,key)? { all.push((index.oid,physical)); }
         }
@@ -265,9 +266,39 @@ impl Table {
         Ok(())
     }
 
+    /// For each index, whether an update from `old` to `new` changes what it
+    /// holds for the row. Equal keys can still look different, such as 1.0
+    /// and 1.00, so this compares the bytes that are stored.
+    pub(crate) fn keys_changed(&self,old:&Keyed,new:&Keyed) -> Result<Vec<bool>,SqlError> {
+        let mut out = Vec::with_capacity(self.indexes.len());
+        for (index,(a,b)) in self.indexes.iter().zip(old.keys.iter().zip(&new.keys)) {
+            out.push(match (a,b) {
+                (None,None) => false,
+                (Some(a),Some(b)) if index.extra.access.is_none() => index.spec.key(a)? != index.spec.key(b)?,
+                // An exclusion constraint has to look at the value itself, of
+                // which the entries hold only a part.
+                (Some(a),Some(b)) if !index.extra.options.exclude => {
+                    let (a,b) = (index.physical(self,a)?,index.physical(self,b)?);
+                    let mut same = a.len() == b.len();
+                    for (a,b) in a.iter().zip(&b) { same = same && index.spec.key(a)? == index.spec.key(b)?; }
+                    !same
+                }
+                _ => true,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn edit_indexes(&self, tx: &mut Txn, tid: Tid, row: &Keyed, insert: bool, db: &Engine,visible:&Visibility) -> Result<(), SqlError> {
-        for (index,key) in self.indexes.iter().zip(&row.keys) {
+        self.edit_changed(tx,tid,row,insert,db,visible,&[])
+    }
+
+    /// `edit_indexes` without the indexes that `changed` says no to.
+    pub(crate) fn edit_changed(&self, tx: &mut Txn, tid: Tid, row: &Keyed, insert: bool, db: &Engine,visible:&Visibility,changed:&[bool])
+        -> Result<(), SqlError> {
+        for (n,(index,key)) in self.indexes.iter().zip(&row.keys).enumerate() {
             let Some(key) = key else { continue; };
+            if changed.get(n) == Some(&false) { continue; }
             if let Some(access) = &index.extra.access {
                 if insert && index.extra.options.exclude { exclusion::insert(db,tx,self,index,access,key,visible)?; }
                 for physical in index.physical(self,key)? {

@@ -1,0 +1,349 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE TABLE uk (id int PRIMARY KEY, code numeric UNIQUE, tags int[], t text, n int, v text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+CREATE INDEX uk_lower ON uk (lower(t));
+--
+tag: CREATE INDEX
+
+=== #3 (line 5)
+CREATE INDEX uk_part ON uk (n) WHERE v IS NOT NULL;
+--
+tag: CREATE INDEX
+
+=== #4 (line 6)
+CREATE INDEX uk_tags ON uk USING gin (tags);
+--
+tag: CREATE INDEX
+
+=== #5 (line 7)
+INSERT INTO uk SELECT i, i, ARRAY[i, i % 5], 'T' || i, i % 10, NULL FROM generate_series(1, 300) i;
+--
+tag: INSERT 0 300
+
+=== #6 (line 8)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #7 (line 9)
+UPDATE uk SET n = n + 1 WHERE id = 7;
+--
+tag: UPDATE 1
+
+=== #8 (line 10)
+SELECT id, n FROM uk WHERE id = 7;
+--
+columns: id (int4 23) | n (int4 23)
+row: 7 | 8
+tag: SELECT 1
+
+=== #9 (line 11)
+SELECT id FROM uk WHERE lower(t) = 't7';
+--
+columns: id (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #10 (line 13)
+UPDATE uk SET v = repeat('x', 400) || id;
+--
+tag: UPDATE 300
+
+=== #11 (line 14)
+SELECT id, length(v) FROM uk WHERE id IN (1, 150, 300) ORDER BY id;
+--
+columns: id (int4 23) | length (int4 23)
+row: 1 | 401
+row: 150 | 403
+row: 300 | 403
+tag: SELECT 3
+
+=== #12 (line 15)
+SELECT id FROM uk WHERE code = 150;
+--
+columns: id (int4 23)
+row: 150
+tag: SELECT 1
+
+=== #13 (line 16)
+SELECT id FROM uk WHERE lower(t) = 't299';
+--
+columns: id (int4 23)
+row: 299
+tag: SELECT 1
+
+=== #14 (line 17)
+SELECT count(*) FROM uk WHERE n = 3 AND v IS NOT NULL;
+--
+columns: count (int8 20)
+row: 30
+tag: SELECT 1
+
+=== #15 (line 18)
+SELECT count(*) FROM uk WHERE tags @> ARRAY[3];
+--
+columns: count (int8 20)
+row: 60
+tag: SELECT 1
+
+=== #16 (line 19)
+SELECT id FROM uk WHERE tags @> ARRAY[299];
+--
+columns: id (int4 23)
+row: 299
+tag: SELECT 1
+
+=== #17 (line 21)
+UPDATE uk SET code = 5.00 WHERE id = 5;
+--
+tag: UPDATE 1
+
+=== #18 (line 22)
+SELECT code FROM uk WHERE code = 5;
+--
+columns: code (numeric 1700)
+row: 5.00
+tag: SELECT 1
+
+=== #19 (line 23)
+SELECT code FROM uk WHERE code BETWEEN 4 AND 6 ORDER BY code;
+--
+columns: code (numeric 1700)
+row: 4
+row: 5.00
+row: 6
+tag: SELECT 3
+
+=== #20 (line 25)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #21 (line 26)
+INSERT INTO uk VALUES (301, 301, ARRAY[301], 'T301', 1, 'a');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #22 (line 27)
+UPDATE uk SET v = repeat('y', 3000) WHERE id = 301;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #23 (line 28)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #24 (line 29)
+UPDATE uk SET v = 'short' WHERE id IN (301, 2);
+--
+tag: UPDATE 2
+transaction status: T
+
+=== #25 (line 30)
+UPDATE uk SET id = 1000 WHERE id = 2;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #26 (line 31)
+SELECT id, v FROM uk WHERE id IN (2, 301, 1000) ORDER BY id;
+--
+columns: id (int4 23) | v (text 25)
+row: 301 | short
+row: 1000 | short
+tag: SELECT 2
+transaction status: T
+
+=== #27 (line 32)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #28 (line 33)
+SELECT id, length(v) FROM uk WHERE id IN (2, 301, 1000) ORDER BY id;
+--
+columns: id (int4 23) | length (int4 23)
+row: 2 | 401
+row: 301 | 3000
+tag: SELECT 2
+transaction status: T
+
+=== #29 (line 34)
+UPDATE uk SET id = 1000 WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #30 (line 35)
+UPDATE uk SET id = 3, v = repeat('z', 2500) WHERE id = 1000;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #31 (line 36)
+UPDATE uk SET v = v || '!' WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #32 (line 37)
+DELETE FROM uk WHERE id = 4;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #33 (line 38)
+INSERT INTO uk VALUES (4, 4, ARRAY[4], 'again', 4, NULL);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #34 (line 39)
+UPDATE uk SET v = repeat('w', 2000) WHERE id = 4;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #35 (line 40)
+COMMIT;
+--
+tag: COMMIT
+
+=== #36 (line 41)
+SELECT id, length(v), t FROM uk WHERE id IN (2, 3, 4, 301, 1000) ORDER BY id;
+--
+columns: id (int4 23) | length (int4 23) | t (text 25)
+row: 2 | 401 | T2
+row: 3 | 2501 | T3
+row: 4 | 2000 | again
+row: 301 | 3000 | T301
+tag: SELECT 4
+
+=== #37 (line 42)
+SELECT id FROM uk WHERE lower(t) = 'again';
+--
+columns: id (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #38 (line 43)
+SELECT id FROM uk WHERE tags @> ARRAY[301];
+--
+columns: id (int4 23)
+row: 301
+tag: SELECT 1
+
+=== #39 (line 45)
+UPDATE uk SET v = NULL WHERE id = 10;
+--
+tag: UPDATE 1
+
+=== #40 (line 46)
+SELECT count(*) FROM uk WHERE n = 0 AND v IS NOT NULL;
+--
+columns: count (int8 20)
+row: 29
+tag: SELECT 1
+
+=== #41 (line 47)
+UPDATE uk SET v = 'back' WHERE id = 10;
+--
+tag: UPDATE 1
+
+=== #42 (line 48)
+SELECT count(*) FROM uk WHERE n = 0 AND v IS NOT NULL;
+--
+columns: count (int8 20)
+row: 30
+tag: SELECT 1
+
+=== #43 (line 50)
+UPDATE uk SET id = 11 WHERE id = 12;
+--
+ERROR 23505 duplicate key value violates unique constraint "uk_pkey" [DETAIL: Key (id)=(11) already exists.]
+
+=== #44 (line 51)
+INSERT INTO uk VALUES (7, 7000);
+--
+ERROR 23505 duplicate key value violates unique constraint "uk_pkey" [DETAIL: Key (id)=(7) already exists.]
+
+=== #45 (line 52)
+INSERT INTO uk (id, code, v) VALUES (7, 7000, 'new') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, code, v;
+--
+columns: id (int4 23) | code (numeric 1700) | v (text 25)
+row: 7 | 7 | new
+tag: INSERT 0 1
+
+=== #46 (line 53)
+UPDATE uk SET id = id;
+--
+tag: UPDATE 301
+
+=== #47 (line 54)
+SELECT count(*) FROM uk WHERE id > 0;
+--
+columns: count (int8 20)
+row: 301
+tag: SELECT 1
+
+=== #48 (line 55)
+SET enable_seqscan = on;
+--
+tag: SET
+
+=== #49 (line 56)
+SELECT count(*), sum(id) FROM uk;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 301 | 45451
+tag: SELECT 1
+
+=== #50 (line 58)
+CREATE TABLE ukx (id int, r int4range, note text, EXCLUDE USING gist (r WITH &&));
+--
+tag: CREATE TABLE
+
+=== #51 (line 59)
+INSERT INTO ukx VALUES (1, '[1,5)', 'a'), (2, '[5,9)', 'b');
+--
+tag: INSERT 0 2
+
+=== #52 (line 60)
+UPDATE ukx SET note = repeat('n', 3000);
+--
+tag: UPDATE 2
+
+=== #53 (line 61)
+UPDATE ukx SET r = '[4,6)' WHERE id = 1;
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "ukx_r_excl"
+
+=== #54 (line 62)
+INSERT INTO ukx VALUES (3, '[2,3)', 'c');
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "ukx_r_excl"
+
+=== #55 (line 63)
+SELECT id, r, length(note) FROM ukx WHERE r && '[4,6)'::int4range ORDER BY id;
+--
+columns: id (int4 23) | r (? 3904) | length (int4 23)
+row: 1 | [1,5) | 3000
+row: 2 | [5,9) | 3000
+tag: SELECT 2
+
+=== #56 (line 64)
+DROP TABLE uk, ukx;
+--
+tag: DROP TABLE

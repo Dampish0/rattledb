@@ -110,9 +110,15 @@ impl Table {
     }
 
     pub fn update(&self, tx: &mut Txn, db: &Engine, tid: Tid, old: &index::Keyed, row: &index::Keyed, visible:&super::Visibility) -> Result<Tid, SqlError> {
-        self.edit_indexes(tx, tid, old, false, db,visible)?;
-        let new_tid = tx.update(self.oid, tid, row.row)?;
-        self.edit_indexes(tx, new_tid, row, true, db,visible)?;
+        // An index keeps the entry of a row whose key stays. Only a private
+        // set can do that: it moves the entry if the row has to move.
+        let changed = if tx.private_writer() && !tx.temp.contains(self.oid) { self.keys_changed(old,row)? } else { Vec::new() };
+        self.edit_changed(tx, tid, old, false, db,visible,&changed)?;
+        let new_tid = if changed.contains(&false) {
+            let keys = self.physical_keys(row,|n| changed.get(n) == Some(&false))?;
+            tx.rewrite(self.oid, tid, row.row, keys)?
+        } else { tx.update(self.oid, tid, row.row)? };
+        self.edit_changed(tx, new_tid, row, true, db,visible,&changed)?;
         let same_page = tid.0 == new_tid.0;
         let keys_kept = self.indexes.iter().all(|x| x.keys.iter().chain(&x.extra.include)
             .all(|&k| k != crate::index::EXPR && old.row.get(k) == row.row.get(k)));
@@ -122,7 +128,7 @@ impl Table {
 
     /// Adding or dropping a column preserves surviving keys but may move a tuple.
     pub fn rewrite(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
-        let keys = if tx.private_writer() { self.physical_keys(row)? } else { Vec::new() };
+        let keys = if tx.private_writer() { self.physical_keys(row,|_| true)? } else { Vec::new() };
         let new_tid = tx.rewrite(self.oid, tid, row.row, keys)?;
         if new_tid != tid {
             self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;

@@ -39,6 +39,17 @@ fn get_bytes<'a>(input: &mut Input<'a>) -> Result<&'a [u8], SqlError> {
 
 fn get_tid(input: &mut Input<'_>) -> Result<Tid, SqlError> { Ok((input.word()?, input.short()?)) }
 
+/// The record has no form of its own for an update that keeps keys. It takes
+/// the entries out and puts them back in, wherever the row is by then.
+fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) {
+    let Change::Rewrite(rel, tid, row, keys) = change else { log.push((command, change.clone())); return; };
+    let mut pairs = Vec::with_capacity(keys.len());
+    for (index, key) in keys { pairs.push((*index, Arc::new(key.clone()))); }
+    for (index, key) in &pairs { log.push((command, Change::Pair(*rel, *index, *tid, key.clone(), false))); }
+    log.push((command, Change::Row(*rel, *tid, false, Some(row.clone()))));
+    for (index, key) in pairs { log.push((command, Change::Pair(*rel, index, *tid, key, true))); }
+}
+
 fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
     match change {
         Change::Row(rel, tid, insert, row) => {
@@ -133,8 +144,10 @@ pub(super) fn encode(r: &Record) -> Result<Vec<u8>, SqlError> {
     put_long(&mut out, r.at as u64);
     put_long(&mut out, r.xid);
     out.push(u8::from(r.serialized));
-    put_count(&mut out, r.log.len())?;
-    for (command, change) in &r.log {
+    let mut log = Vec::with_capacity(r.log.len());
+    for (command, change) in &r.log { spell_out(*command, change, &mut log); }
+    put_count(&mut out, log.len())?;
+    for (command, change) in &log {
         put_long(&mut out, *command);
         put_change(&mut out, change)?;
     }
@@ -173,7 +186,8 @@ mod tests {
             serialized: true,
             log: vec![(1, Change::Row(16400, (1, u16::MAX), true, Some(Arc::new(encode_row(&row).unwrap_or_default())))),
                 (2, Change::Pair(16400, 16401, (1, u16::MAX), Arc::new(vec![Value::Int4(7)]), true)),
-                (3, Change::Row(16400, (0, 4), false, None))],
+                (3, Change::Row(16400, (0, 4), false, None)),
+                (4, Change::Rewrite(16400, (0, 5), Arc::new(encode_row(&row).unwrap_or_default()), vec![(16401, vec![Value::Int4(7)])]))],
             locks: vec![(Lock::Schema, 0), (Lock::Writers, 0), (Lock::Table(16400), 2),
                 (Lock::Row { rel: 16400, tid: (0, 4), key: Some((16401, vec![1, 2])) }, 1),
                 (Lock::Row { rel: 16400, tid: (0, 5), key: None }, 6),
@@ -181,7 +195,7 @@ mod tests {
         let bytes = encode(&record).unwrap_or_default();
         let back = decode(&bytes);
         assert!(back.as_ref().map_or(false, |r| r.gid == "it's" && r.at == -3 && r.xid == 1 << 40
-            && r.log.len() == 3 && r.locks.len() == 7 && encode(r).map_or(false, |b| b == bytes)));
+            && r.log.len() == 6 && r.locks.len() == 7 && encode(r).map_or(false, |b| b == bytes)));
         assert!(back.map_or(false, |r| matches!(r.log.first(),
             Some((1, Change::Row(16400, (1, u16::MAX), true, Some(bytes)))) if decode_row(bytes).as_ref() == Ok(&row))));
         for end in 0..bytes.len().min(64) {
