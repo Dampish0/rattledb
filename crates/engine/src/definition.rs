@@ -94,6 +94,9 @@ const REPLICA: u8 = 16;
 const DETAILS: u8 = 32;
 /// Foreign keys whose triggers are off. In the second byte.
 const SILENT_KEYS: u8 = 1;
+/// Rows may end before the last columns, whose values there follow as a row.
+/// In the second byte.
+const FILLED: u8 = 2;
 /// Columns or index keys have a `COLLATE`: (column, collation) pairs, then
 /// (index OID, key, collation) triples.
 const COLLATED: u8 = 64;
@@ -388,7 +391,8 @@ impl Table {
             .chain(self.indexes.iter().flat_map(|x| x.extra.deduplicate.iter().map(move |d| (x.oid,DEDUPLICATE_KEY,d.code()))))
             .collect();
         let flags = flags | if classes.is_empty() && broken.is_empty() { 0 } else { INDEX_DETAILS };
-        let more = if self.settings.silent.is_empty() { 0 } else { SILENT_KEYS };
+        let more = if self.settings.silent.is_empty() { 0 } else { SILENT_KEYS } |
+            if self.settings.filled.is_empty() { 0 } else { FILLED };
         if flags != 0 || more != 0 {
             if more == 0 { w.0.extend_from_slice(&[TRAILER_VERSION, flags]); }
             else { w.0.extend_from_slice(&[LONG_TRAILER, flags, more]); }
@@ -422,6 +426,7 @@ impl Table {
                 w.short(self.settings.silent.len())?;
                 for &(key,referenced) in &self.settings.silent { w.oid(key); w.flag(referenced); }
             }
+            if more & FILLED != 0 { w.row(&self.settings.filled)?; }
         }
         tx.catalog_put(self.oid, &w.0)
     }
@@ -963,7 +968,7 @@ impl<'a> Reader<'a> {
             if !matches!(trailer,TRAILER_VERSION | LONG_TRAILER) { return Err(invalid()); }
             let flags = self.byte()?;
             let more = if trailer == LONG_TRAILER { self.byte()? } else { 0 };
-            if more & !SILENT_KEYS != 0 { return Err(invalid()); }
+            if more & !(SILENT_KEYS | FILLED) != 0 { return Err(invalid()); }
             if flags & !(UNLOGGED | CLUSTERED | PARTITIONED | OPTIONS | REPLICA | DETAILS | COLLATED | INDEX_DETAILS) != 0 { return Err(invalid()); }
             unlogged = flags & UNLOGGED != 0;
             if flags & CLUSTERED != 0 {
@@ -1020,6 +1025,10 @@ impl<'a> Reader<'a> {
                     let side = (self.word()?,self.flag()?);
                     base.settings.silent.insert(side);
                 }
+            }
+            if more & FILLED != 0 {
+                base.settings.filled = self.row()?;
+                if base.settings.filled.len() > base.columns.len() { return Err(invalid()); }
             }
         }
         if !self.0.is_empty() || (base.primary_key.is_empty() && base.key_name.is_some()) { return Err(invalid()); }

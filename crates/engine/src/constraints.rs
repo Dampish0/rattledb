@@ -282,13 +282,13 @@ impl Engine {
                 if parent {
                     let Some((id,replacement)) = tx.lock_row(t.oid,tid,locks::KEY_SHARE,locks::WAIT,&t.name)?
                         else { return Ok(true); };
-                    if let Some(row) = replacement {
+                    if let Some(row) = replacement.map(|r| t.completed(r)) {
                         if !same(&project(t,columns,&row)?,values)? { return Ok(true); }
                         rows.push(((t.oid,id),row));
                         return Ok(false);
                     }
                 }
-                rows.push(((t.oid,tid),tx.get(t.oid,tid)?.ok_or_else(no_transaction)?));
+                rows.push(((t.oid,tid),tx.get(t.oid,tid)?.map(|r| t.completed(r)).ok_or_else(no_transaction)?));
                 Ok(!parent)
             });
             // A probe on the latest view that had to leave private
@@ -299,6 +299,7 @@ impl Engine {
             if parent { return Err(SqlError::new("42830","missing referenced index".to_string())); }
             tx.visit(t.oid,|tid,row| {
                 self.check_cancel()?;
+                let row = t.completed(row);
                 if same(&project(t,columns,&row)?,values)? { rows.push(((t.oid,tid),row)); }
                 Ok(true)
             })?;
@@ -451,7 +452,10 @@ impl Engine {
         }
         for (oid,tid,old) in edits {
             let (t,incoming) = known.get(oid).ok_or_else(no_transaction)?;
-            let new = match tid { Some((oid,id)) => self.tx()?.get(*oid,*id)?, None => None };
+            let new = match tid {
+                Some((oid,id)) => { let part = self.trigger_table(*oid)?; self.tx()?.get(*oid,*id)?.map(|r| part.completed(r)) }
+                None => None,
+            };
             if let Some(prev) = old {
                 for Referring { parent,child,rule,key:f,.. } in incoming {
                     let key = project(t,&f.keys,prev)?;

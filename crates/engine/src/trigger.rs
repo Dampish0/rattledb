@@ -558,7 +558,10 @@ impl Events {
         mut view:Option<(&views::Projection,&mut Row)>) -> Result<bool,SqlError> {
         let mut leaf = self.leaf(db,oid,self.op)?;
         if !leaf.free(db,(oid,tid),true)? { self.collect(oid,leaf); return Ok(false); }
-        let full = db.tx()?.get(oid,tid)?.ok_or_else(no_transaction)?;
+        let full = {
+            let part = db.trigger_table(oid)?;
+            db.tx()?.get(oid,tid)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?
+        };
         let mut new = new.map(|row| inherit::laid(&leaf.lens,&full,row));
         let fate = leaf.store(db,Some(tid),&mut Some(full),&mut new,source,&mut view)?;
         self.collect(oid,leaf);
@@ -679,7 +682,8 @@ impl Events {
                 _ => continue,
             };
             {
-                let old = db.tx()?.get(oid,id)?.ok_or_else(no_transaction)?;
+                let part = db.trigger_table(oid)?;
+                let old = db.tx()?.get(oid,id)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?;
                 let mut input = Vec::new();
                 for row in [&old,excluded] {
                     if let Some((projection,_))=view { input.extend(projection.image(db,row)?); } else { input.extend(row.iter().cloned()); }

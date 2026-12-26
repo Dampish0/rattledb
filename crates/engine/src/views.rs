@@ -1037,7 +1037,8 @@ impl Route {
 
     pub fn apply(&mut self, db: &mut Engine, tid: Option<partitions::Spot>, new: Option<&mut Row>) -> Result<bool,SqlError> {
         let old = match tid { Some((oid,id)) => {
-                let row = db.tx()?.get(oid,id)?;
+                let part = db.trigger_table(oid)?;
+                let row = db.tx()?.get(oid,id)?.map(|r| part.completed(r));
                 match row { Some(row) => Some(db.seen(self.oid,oid,row)?), None => None }
             }, None => None };
         let mut replacement = None;

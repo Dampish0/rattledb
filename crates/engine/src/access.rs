@@ -446,7 +446,8 @@ impl<'a> Path<'a> {
     where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
         let configurations: Vec<usize> = table.columns.iter().enumerate()
             .filter(|(_, c)| c.ty.element().unwrap_or(c.ty) == types::Type::Regconfig).map(|(n, _)| n).collect();
-        let mut visit = |tid: Tid, mut row: Row| {
+        let mut visit = |tid: Tid, row: Row| {
+            let mut row = table.completed(row);
             engine.name_configurations(&configurations, &mut row);
             visit(tid, row)
         };
@@ -484,5 +485,5 @@ impl<'a> Path<'a> {
 }
 
 pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> {
-    tx.get(table.oid, tid)?.ok_or_else(|| SqlError::new("XX001", "dangling index entry".to_string()))
+    tx.get(table.oid, tid)?.map(|row| table.completed(row)).ok_or_else(|| SqlError::new("XX001", "dangling index entry".to_string()))
 }

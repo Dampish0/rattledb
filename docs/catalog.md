@@ -235,6 +235,7 @@ data comes after that of the first byte:
 | Flag | Data |
 |---:|---|
 | 1 | Foreign keys that `DISABLE TRIGGER ALL` turned off on this table: a u16 count of (u32 constraint OID, u8 1 on the referenced table, 0 on the referencing one). `ENABLE TRIGGER ALL` removes them |
+| 2 | Columns that older rows lack: a u32 length and an encoded row with the values of the last columns. A stored row that ends before them has these values there. The next change that writes all rows again removes it |
 
 Older servers refuse such a record with `XX001`.
 

@@ -78,7 +78,28 @@ impl Table {
 
     /// Snapshot the original TIDs before any update can move a tuple.
     pub fn scan(&self, tx: &Txn, cancel: Option<&AtomicBool>) -> Result<Vec<(Tid, Row)>, SqlError> {
-        tx.scan_checked(self.oid, || crate::params::check_cancel(cancel))
+        let rows = tx.scan_checked(self.oid, || crate::params::check_cancel(cancel))?;
+        if self.settings.filled.is_empty() { return Ok(rows); }
+        Ok(rows.into_iter().map(|(tid, row)| (tid, self.completed(row))).collect())
+    }
+
+    /// The first column that a stored row may lack.
+    fn grown(&self) -> usize { self.columns.len().saturating_sub(self.settings.filled.len()) }
+
+    /// A stored row with the columns that `ADD COLUMN` gave the table after
+    /// it was written. Everything that reads rows from the store needs it.
+    pub fn completed(&self, mut row: Row) -> Row {
+        if row.len() < self.columns.len() {
+            if let Some(rest) = row.len().checked_sub(self.grown()).and_then(|from| self.settings.filled.get(from..)) {
+                row.extend(rest.iter().cloned());
+            }
+        }
+        row
+    }
+
+    /// `pg_attribute.attmissingval` of the column at `n`.
+    pub fn missing_value(&self, n: usize) -> Option<&Value> {
+        self.settings.filled.get(n.checked_sub(self.grown())?).filter(|v| !v.is_null())
     }
 
     pub fn insert(&self, tx: &mut Txn, db: &Engine, row: &index::Keyed, visible:&super::Visibility) -> Result<Tid, SqlError> {

@@ -221,7 +221,7 @@ pub(super) fn validate(db: &Engine, table: &Table, index: &Index, building: bool
     let mut failure = None;
     tx.visit(table.oid,|tid,row| {
         db.check_cancel()?;
-        let Some(key) = index.key(db,&row)? else { return Ok(true); };
+        let Some(key) = index.key(db,&table.completed(row))? else { return Ok(true); };
         if let Some(other) = first_conflict(db,tx,table,index,access,&key,Some(tid))? {
             failure = Some(violation(db,table,index,&key,&other,&visible,building));
             return Ok(false);

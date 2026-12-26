@@ -48,6 +48,7 @@ impl Engine {
             let mut total = 0u64;
             let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(table);
             self.tx()?.visit(table, |_, row| {
+                let row = t.completed(row);
                 total = total.saturating_add(1);
                 if total % 256 == 0 {
                     self.check_cancel()?;

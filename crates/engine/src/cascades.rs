@@ -27,7 +27,7 @@ impl Engine {
             let part = self.trigger_table(oid)?;
             let mode = match written { Some(names) if !unique(part,names)? => locks::NO_KEY,_ => locks::UPDATE };
             let Some((id,newer)) = self.tx()?.lock_row(oid,tid,mode,locks::WAIT,&part.name)? else { continue; };
-            match newer {
+            match newer.map(|r| part.completed(r)) {
                 Some(now) => if constraints::same(&constraints::project(part,columns,&now)?,key)? { rows.push(((oid,id),now)); },
                 None => rows.push(((oid,id),row)),
             }

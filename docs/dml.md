@@ -136,6 +136,13 @@ The engine accepts fillfactor as metadata and uses its normal page layout.
 ALTER TABLE supports compound actions, ADD COLUMN IF NOT EXISTS, DROP
 COLUMN IF EXISTS, ALTER COLUMN TYPE with USING, and RENAME CONSTRAINT.
 A type change evaluates USING against each old tuple and rebuilds indexes.
+ADD COLUMN leaves the rows as they are if all get the same value: no default,
+or one without volatile functions, whose value is computed once and kept with
+the column ([stored form](catalog.md#persistence-and-visibility)). The rows
+are written again for a generated or identity column, a default that calls a
+volatile function or any user-defined one, a column of a user-defined type
+with a default or of a domain, and a value of more than 2,000 bytes. DROP
+COLUMN always writes them again, and `atthasmissing` is false afterwards.
 REINDEX and type changes allocate replacement tree OIDs.
 
 ### Assigning to a part of a column

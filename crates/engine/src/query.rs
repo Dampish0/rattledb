@@ -860,7 +860,7 @@ impl Plan {
                 let Some((id,replacement)) = db.tx()?.lock_row(part.oid,*tid,mark.mode,mark.how,&part.name)?
                     else { continue 'candidate; };
                 if let Some(new) = replacement {
-                    let mut new = db.seen(t.oid,part.oid,new)?;
+                    let mut new = db.seen(t.oid,part.oid,part.completed(new))?;
                     for op in ["select","update"] {
                         if let Some(f) = db.row_filter_as(t,op,false,mark.who)? {
                             if !f.passes(db,&new)? { continue 'candidate; }

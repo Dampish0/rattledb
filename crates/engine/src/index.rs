@@ -99,7 +99,7 @@ impl Index {
         }
         db.tx()?.visit(table.oid,|tid,row| {
             params::check_cancel(db.cancel.as_deref())?;
-            if let Some(key) = self.key(db,&row)? { each(tid,key)?; }
+            if let Some(key) = self.key(db,&table.completed(row))? { each(tid,key)?; }
             Ok(true)
         })
     }
@@ -190,8 +190,8 @@ impl Index {
             let current = db.tx()?;
             let latest = current.constraint_view(t.oid)?;
             let tx = latest.as_ref().unwrap_or(&current);
-            if !self.routines() { return tx.visit(t.oid,|_,row|check(&row)); }
-            tx.visit(t.oid,|_,row| { rows.push(row); Ok(true) })?;
+            if !self.routines() { return tx.visit(t.oid,|_,row|check(&t.completed(row))); }
+            tx.visit(t.oid,|_,row| { rows.push(t.completed(row)); Ok(true) })?;
         }
         for row in rows { check(&row)?; }
         Ok(())

@@ -351,7 +351,7 @@ impl Engine {
                     held = Some(mode);
                     tid = Some((oid,id));
                     if let Some(newer) = replacement {
-                        let Some(newer) = events.shown(self,oid,newer)? else { return Ok(false); };
+                        let Some(newer) = events.shown(self,oid,part.completed(newer))? else { return Ok(false); };
                         old = newer;
                         if let Some(f) = &state.select {
                             if !f.passes(self,&old)? { return Ok(false); }
@@ -495,7 +495,8 @@ impl Engine {
                     for tid in ids {
                         if let Some(&i) = found.get(&tid) { list.push(i); continue; }
                         if self.unseen(Some(tid))? { continue; }
-                        let row = self.tx()?.get(tid.0,tid.1)?.ok_or_else(no_transaction)?;
+                        let part = self.trigger_table(tid.0)?;
+                        let row = self.tx()?.get(tid.0,tid.1)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?;
                         if let Some(f) = &state.select { if !f.passes(self,&row)? { continue; } }
                         found.insert(tid,state.targets.len());
                         list.push(state.targets.len());

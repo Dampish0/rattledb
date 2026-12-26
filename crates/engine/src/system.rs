@@ -483,7 +483,7 @@ impl Engine {
             for t in self.virtuals.values().filter(|t| !self.extension_hidden(&t.name)) {
                 self.check_cancel()?;
                 if !rows.takes_id("attrelid",t.oid) { continue; }
-                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
+                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
                 if layout(t.oid).map_or(false,|(kind,_)| kind == "r") { physical::system_columns(&mut rows,t.oid); }
             }
         }
@@ -514,7 +514,7 @@ impl Engine {
                 }
                 "pg_attribute" if !rows.takes_id("attrelid",t.oid) => {}
                 "pg_attribute" => {
-                    for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
+                    for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
                     if t.kind() != "view" { physical::system_columns(&mut rows,t.oid); }
                 }
                 "pg_attrdef" if !rows.takes_id("adrelid",t.oid) => {}
@@ -602,7 +602,7 @@ impl Engine {
                     if name == "pg_attribute" {
                         for (i,(field,ty)) in fields.iter().enumerate() {
                             attribute(self,rows,oid,i,&ColumnDef { collation:0,physical:Default::default(),generated:None, identity:None,small:false,domain:t.domains.get(i).copied().unwrap_or(0),name:field.clone(),ty:*ty,max_length:t.modifiers.get(i).copied().flatten(),
-                                dimensions:u16::from(ty.element().is_some()),not_null:false,default:None },false,(0,true));
+                                dimensions:u16::from(ty.element().is_some()),not_null:false,default:None },false,(0,true),None);
                         }
                     }
                     ("c","C",0,false,N)

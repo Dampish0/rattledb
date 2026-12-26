@@ -325,6 +325,7 @@ impl Engine {
         {
             let tx = self.tx()?;
             tx.visit(relid, |_, row| {
+                let row = table.completed(row);
                 let n = total;
                 total += 1;
                 // Cancellation and statement_timeout, as in PostgreSQL's vacuum_delay_point.

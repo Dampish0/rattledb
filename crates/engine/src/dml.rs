@@ -522,7 +522,7 @@ impl Engine {
                         else { return Ok(true); };
                     tid = Some(id);
                     if let Some(row) = replacement {
-                        let Some(row) = events.shown(self,home,row)? else { return Ok(true); };
+                        let Some(row) = events.shown(self,home,held.completed(row))? else { return Ok(true); };
                         old = row;
                         for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
                         input = read_row(&old,part,tid)?;

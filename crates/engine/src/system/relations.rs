@@ -80,7 +80,7 @@ pub(crate) fn declared(db: &Engine,ty: Type,domain: u32) -> u32 {
     domain.saturating_add(u32::from(array))
 }
 
-pub(crate) fn attribute(db: &Engine,rows: &mut Rows,oid: u32,n: usize,c: &ColumnDef,index: bool,lineage: (usize,bool)) {
+pub(crate) fn attribute(db: &Engine,rows: &mut Rows,oid: u32,n: usize,c: &ColumnDef,index: bool,lineage: (usize,bool),missing: Option<&Value>) {
     let at = n.saturating_add(1);
     let ty = wire(oid,column_number(n)).map_or_else(|| declared_type(db,c),|w| w.0);
     let shape = physical::of(db,ty);
@@ -92,7 +92,8 @@ pub(crate) fn attribute(db: &Engine,rows: &mut Rows,oid: u32,n: usize,c: &Column
         ("attlen",I(i32::from(shape.len))),("attcacheoff",I(-1)),("atttypmod",I(c.typmod())),("attndims",I(i32::from(c.dimensions))),
         ("attbyval",B(shape.by_value)),("attalign",text(shape.align)),("attstorage",text(storage)),
         ("attcompression",text(match c.physical.compression { b'p' => "p", b'l' => "l", _ => "" })),("attoptions",parameters::shown(&c.physical.options)),("attnotnull",B(!index && c.not_null)),("atthasdef",B(!index && (c.default.is_some() || c.generated.is_some()) && c.identity.is_none())),
-        ("attidentity",text(match (index,c.identity) { (false,Some(true))=>"a",(false,Some(false))=>"d",_=>"" })),("attgenerated",text(if !index && c.generated.is_some() {"s"} else {""})),("attislocal",B(lineage.1)),("attinhcount",num(lineage.0)),
+        ("attidentity",text(match (index,c.identity) { (false,Some(true))=>"a",(false,Some(false))=>"d",_=>"" })),("atthasmissing",B(missing.is_some())),("attmissingval",missing.map_or(N,|v| activity::slot_text(std::slice::from_ref(v)))),
+        ("attgenerated",text(if !index && c.generated.is_some() {"s"} else {""})),("attislocal",B(lineage.1)),("attinhcount",num(lineage.0)),
         ("attcollation",id(if ty == 18 { 0 } else if c.collation != 0 { c.collation } else if c.ty.is_text() { 100 } else { 0 }))]);
 }
 
@@ -136,7 +137,7 @@ pub(crate) fn indexes(db: &Engine,rows: &mut Rows,t: &Table,x: &Index) {
                 _ => continue,
             };
             column.name = name;
-            attribute(db,rows,x.oid,n,&column,true,(0,true));
+            attribute(db,rows,x.oid,n,&column,true,(0,true),None);
         }
         "pg_indexes" => rows.push(&[("schemaname",text(db.space_name(t.schema))),("tablename",text(&t.name)),
             ("indexname",name),("indexdef",text(&indexdef(db,t,x,false)))]),

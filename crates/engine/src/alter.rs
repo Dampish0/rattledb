@@ -135,7 +135,12 @@ impl Engine {
         self.alter_kind(name,action)?;
         let mut table = self.ddl_table(name)?.clone();
         if owner { self.require_owner(table.oid,"table",&table.name)?; }
-        let rewrites = matches!(action,Alter::Add(_) | Alter::Drop(..) | Alter::ColumnType(..) | Alter::SetExpression(..) | Alter::PrimaryKey { .. } | Alter::Unique { .. });
+        let rewrites = match action {
+            // `append_column` finds out whether the rows change.
+            Alter::Add(c) => c.primary_key || c.unique,
+            Alter::Drop(..) | Alter::ColumnType(..) | Alter::SetExpression(..) | Alter::PrimaryKey { .. } | Alter::Unique { .. } => true,
+            _ => false,
+        };
         self.change_table(&table,locks::EXCLUSIVE,rewrites)?;
         self.guard_alter(&table,action)?;
         if let Alter::RenameConstraint(old,new) = action {
@@ -481,12 +486,14 @@ impl Engine {
                     if oid != table.oid || num <= index { table.comments.insert((oid,num),v); }
                     else if num > index.saturating_add(1) { table.comments.insert((oid,num.saturating_sub(1)),v); }
                 }
+                // Read with the columns that the rows were written for.
+                let rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
+                table.settings.filled.clear();
                 if index < table.columns.len() { table.columns.remove(index); }
                 for p in table.part.key.iter_mut().flat_map(|k| &mut k.parts) {
                     if p.slot != index::EXPR && p.slot > index { p.slot = p.slot.saturating_sub(1); }
                 }
                 table.rebind()?;
-                let rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
                 for (tid, mut row) in rows {
                     self.check_cancel()?;
                     if index < row.len() { row.remove(index); }
@@ -507,17 +514,52 @@ impl Engine {
     }
 }
 
+/// The most bytes of a new column's value that a definition keeps.
+const LASTING: usize = 2000;
+
 impl Engine {
-    /// Add a column and give the rows that are there its default.
+    /// The value that a new column has in all rows that are there, if it is
+    /// the same one and can stay in the table's definition. As PostgreSQL
+    /// does, find it for an empty table too.
+    fn lasting(&self, column: &ColumnDef, default: &Bound) -> Result<Option<Value>, SqlError> {
+        if column.generated.is_some() || column.identity.is_some() || column.domain != 0 || !query::repeatable(default) { return Ok(None); }
+        let mut value = eval(&Execution::new(self), default, &[], &[])?;
+        // The rows are read to refuse it, if there are any.
+        if value.is_null() { return Ok(if column.not_null { None } else { Some(value) }); }
+        // A definition is read before the types that users made.
+        if matches!(column.ty.element().unwrap_or(column.ty), Type::Named(_)) { return Ok(None); }
+        apply_modifier(&mut value, column.max_length)?;
+        if column.small && matches!(value, Value::Int4(n) if i16::try_from(n).is_err()) {
+            return Err(SqlError::new("22003", "smallint out of range".to_string()));
+        }
+        let size = store::encode_row(std::slice::from_ref(&value))?.len();
+        Ok(if size <= LASTING { Some(value) } else { None })
+    }
+
+    /// Add a column and give the rows that are there its default. They are
+    /// written again only if the default differs between them.
     pub(super) fn append_column(&self, table: &mut Table, column: ColumnDef, required: bool) -> Result<(), SqlError> {
         let name = column.name.clone();
         let plain = column.generated.is_none();
         if !plain || column.default.is_some() || column.identity.is_some() { self.row_fixed(table)?; }
         let default = self.column_default(&column)?;
+        let value = self.lasting(&column, &default)?.filter(|v| !required || !v.is_null());
+        let rows = match &value {
+            Some(_) => Vec::new(),
+            None => {
+                self.change_table(table, locks::EXCLUSIVE, true)?;
+                table.scan(&self.tx()?, self.cancel.as_deref())?
+            }
+        };
         table.columns.push(column);
         let last = table.columns.len().saturating_sub(1);
         self.settle_generated(table,|n| n == last).and_then(|_| table.bind_generated()).map_err(|mut e| { e.position = None; e })?;
-        let rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
+        if let Some(value) = value {
+            // A partitioned table has no rows of its own.
+            if table.part.key.is_none() { table.settings.filled.push(value); }
+            return Ok(());
+        }
+        table.settings.filled.clear();
         for (tid, mut row) in rows {
             self.check_cancel()?;
             let value = eval(&Execution::new(self), &default, &[], &[])?;
@@ -745,6 +787,7 @@ impl Engine {
             let row = check_row(t,row,&self.visibility(t,&[]))?;
             self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,tid,&row)?;
         }
+        t.settings.filled.clear();
         for n in 0..t.indexes.len() { self.rebuild(t,n)?; }
         let col = t.columns.get(i).ok_or_else(no_transaction)?.name.clone();
         self.recheck_column(t,&col,rules)
