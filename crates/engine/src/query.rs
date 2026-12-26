@@ -91,7 +91,10 @@ const MAX_PLANS: usize = 600;
 #[derive(Clone)]
 pub(crate) struct Execution<'a> {
     pub engine: &'a Engine,
+    /// The grouping expressions that the current grouping set doesn't have.
     pub missing: Vec<Bound>,
+    /// If there are any, those that it has and that aren't just a column.
+    pub present: Vec<Bound>,
     pub outer: Row,
     /// EXPLAIN only shows the plan: no sub-query runs for it.
     pub planning: bool,
@@ -112,7 +115,7 @@ impl<'a> Execution<'a> {
 
     /// An execution that shares the subquery results of others.
     pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> {
-        Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), ctes: BTreeMap::new() }
+        Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), present: Vec::new(), ctes: BTreeMap::new() }
     }
 
     /// The same, with an allowance of its own for the rows it makes.
@@ -951,12 +954,22 @@ impl Plan {
 
     fn produce(&self, engine: &Execution, outer: &[Value]) -> Result<Vec<Row>, SqlError> {
         engine.engine.stack.check()?;
+        // A subquery sees NULL in the columns that the grouping set around it lacks.
+        let masked: Row;
+        let outer = if engine.missing.is_empty() { outer } else {
+            masked = outer.iter().enumerate().map(|(n,v)| {
+                let lacks = engine.missing.iter().any(|b| matches!(&b.kind,Kind::Column(i) | Kind::WireColumn(i,_) if *i == n));
+                if lacks { Value::Null } else { v.clone() }
+            }).collect();
+            &masked
+        };
         let mut nested;
         let engine = if self.ctes.is_empty() && engine.missing.is_empty() {
             engine
         } else {
             nested = engine.clone();
             nested.missing.clear();
+            nested.present.clear();
             for (id, plan) in &self.ctes {
                 let lifted = plan.lifted.then(|| Arc::new(engine.outer.clone()));
                 nested.ctes.insert(*id, (plan, outer, Arc::new(Mutex::new(None)), lifted));
@@ -981,6 +994,10 @@ impl Plan {
         for set in &self.sets {
             let mut context = engine.clone();
             context.missing = self.group.iter().enumerate().filter(|(_,key)| !set.iter().any(|&i| self.group.get(i) == Some(*key))).map(|(_,b)| b.clone()).collect();
+            if !context.missing.is_empty() {
+                context.present = set.iter().filter_map(|&i| self.group.get(i))
+                    .filter(|b| !matches!(b.kind,Kind::Column(_) | Kind::WireColumn(..))).cloned().collect();
+            }
             contexts.push(context);
         }
         let kept = self.matching(engine,outer)?;
@@ -1062,7 +1079,7 @@ impl Plan {
         // Their order is the one that people see who don't ask for another.
         let mut ordered = Vec::new();
         for (id,found) in groups.into_iter().enumerate() {
-            let mut found: Vec<_> = found.into_iter().collect();
+            let mut found = found.list;
             found.sort_by(|a,b| a.0.cmp(&b.0));
             for (_,g) in found { ordered.push((id,g)); }
         }

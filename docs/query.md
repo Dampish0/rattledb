@@ -72,7 +72,9 @@ GROUPING SETS, ROLLUP and CUBE expand to a bounded list of alternatives.
 Keys are bound after target expansion to resolve aliases and ordinals.
 GROUP BY DISTINCT removes repeated sets after resolution. The map key
 includes the grouping set number so real NULL values, omitted columns and
-duplicate grouping sets stay separate. An empty set starts with one group,
+duplicate grouping sets stay separate. An expression that is a key of a set keeps
+its value there even if a column in it is no key of that set; the column by
+itself is NULL, also inside a correlated subquery. An empty set starts with one group,
 even on empty input. GROUPING reads the omitted keys, with its last
 argument in the low bit.
 

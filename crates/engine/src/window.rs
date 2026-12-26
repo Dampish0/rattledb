@@ -213,21 +213,27 @@ impl Call {
         Ok(())
     }
 
+    /// Whether it doesn't matter which rows are peers.
+    fn peerless(&self) -> bool { matches!(self.name.as_str(),"row_number"|"ntile"|"lead"|"lag") }
+
     /// `arranged` says that the rows are those of parts that went through
     /// [`Self::arrange`], which leaves little to do for the sort.
     /// Peer starts include a partition-end sentinel, so every group is a half-open interval.
+    /// Where peers don't matter, the partition is one group.
     pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>,arranged: bool) -> Result<(),SqlError> {
         if arranged { sorting::sort_window(rows,&self.keys); } else { self.arrange(contexts,rows)?; }
         let part = self.keys.get(..self.split).ok_or_else(scalar::bad)?;
+        let rest: &[SortKey] = if self.peerless() { &[] } else { self.keys.get(self.split..).ok_or_else(scalar::bad)? };
         let mut start = 0usize;
-        while let Some(first) = rows.get(start) {
+        while start < rows.len() {
             let mut end = start.saturating_add(1);
             let mut peers = vec![0usize];
             while let Some(r) = rows.get(end) {
                 let prev = rows.get(end.saturating_sub(1)).ok_or_else(scalar::bad)?;
-                if compare_keys(&prev.keys,&r.keys,&self.keys) != Ordering::Equal {
-                    if compare_keys(&first.keys,&r.keys,part) != Ordering::Equal { break; }
-                    peers.push(end.saturating_sub(start));
+                if compare_keys(&prev.keys,&r.keys,part) != Ordering::Equal { break; }
+                if !rest.is_empty() {
+                    let (a,b) = (prev.keys.get(self.split..).unwrap_or_default(),r.keys.get(self.split..).unwrap_or_default());
+                    if compare_keys(a,b,rest) != Ordering::Equal { peers.push(end.saturating_sub(start)); }
                 }
                 end = end.saturating_add(1);
             }
@@ -290,7 +296,6 @@ impl Call {
                     let edge = |b: &Boundary,end| self.boundary(db,rows,peers,i,group,b,end);
                     let a = edge(&self.frame.start,false)?;
                     let b = edge(&self.frame.end,true)?;
-                    let ranges = spans(a,b,lo,hi,i,&self.frame.exclude);
                     if let Some(spec) = &self.agg {
                         if previous != Some((a,b)) || !self.frame.exclude.is_empty() {
                             let mut answer = None;
@@ -307,7 +312,7 @@ impl Call {
                             else {
                                 running = None;
                                 let mut state = AggState::new(spec);
-                                for (x,y) in ranges {
+                                for (x,y) in spans(a,b,lo,hi,i,&self.frame.exclude) {
                                     if y.saturating_sub(x) > BLOCK * 2 && state.current()?.is_some() {
                                         if tree.is_empty() { tree = blocks(contexts,rows,spec)?; }
                                         interval(&tree,contexts,rows,spec,&mut state,x,y)?;
@@ -321,6 +326,7 @@ impl Call {
                         }
                         result.clone()
                     } else {
+                        let ranges = spans(a,b,lo,hi,i,&self.frame.exclude);
                         let mut nth = match self.name.as_str() {
                             "first_value" => Some(1usize),
                             "last_value" => Some(ranges.iter().fold(0usize,|n,(x,y)| n.saturating_add(y.saturating_sub(*x)))),

@@ -32,12 +32,22 @@ const PLACES: i32 = 4;
 /// 10000^PLACES.
 const UNIT: i128 = 10_000_000_000_000_000;
 
+/// 10000^0 and so on.
+const POWERS: [i64; 5] = [1, 10_000, 100_000_000, 1_000_000_000_000, 10_000_000_000_000_000];
+
 /// `value` in units of 10000^-PLACES, if it's a whole number of them below
 /// 10000^5.
 fn units(value: &Numeric) -> Option<i128> {
     if !value.is_finite() || value.weight > 4 { return None; }
     if value.is_zero() { return Some(0); }
     let zeros = value.low().checked_add(PLACES).filter(|n| *n >= 0)?;
+    // Most numbers have four groups at most, which a machine word holds.
+    if let (true, Some(power)) = (value.digits().len() <= 4, POWERS.get(zeros as usize)) {
+        let mut few = 0i64;
+        for d in value.digits().iter() { few = few.saturating_mul(10000).saturating_add(i64::from(*d)); }
+        let n = i128::from(few).checked_mul(i128::from(*power))?;
+        return if value.negative() { n.checked_neg() } else { Some(n) };
+    }
     let mut n = 0i128;
     for d in value.digits().iter() { n = n.checked_mul(10000)?.checked_add(i128::from(*d))?; }
     for _ in 0..zeros { n = n.checked_mul(10000)?; }

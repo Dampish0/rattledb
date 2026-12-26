@@ -6,6 +6,11 @@ table and does all that the query does with a row: it tests it, adds it to a
 group, or makes a row of the result. The results are then put together
 (`query/sink.rs`).
 
+An aggregate reads its argument where the row has it, and copies it only to
+keep it, as `max` does with a new greatest value. The groups are in a hash
+table of their own (`Groups`), whose hash function starts from random numbers
+that no client can know.
+
 A hash join is divided by its left table: the right one becomes a hash table
 that all threads share, itself read by several threads if it is large, and
 each thread finds the matches of its part of the left one. With

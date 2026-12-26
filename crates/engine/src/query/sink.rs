@@ -5,7 +5,8 @@
 //! go into one sink each. Merged in the order of the parts, they are what a
 //! single one would be after all of the rows.
 use super::*;
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 
 pub(super) struct Group {
     pub extras: Row,
@@ -22,6 +23,99 @@ impl Group {
         if !extras.is_empty() { self.extras = extras.to_vec(); }
         for (spec, state) in specs.iter().zip(self.states.iter_mut()) { state.step(engine, spec, row,extras)?; }
         Ok(())
+    }
+}
+
+/// The place that a free slot names.
+const NONE: usize = usize::MAX;
+
+/// The groups of one grouping set, found by their keys. Every row looks for
+/// its group, so this does less for it than a `HashMap`: a short key is
+/// hashed with two or three multiplications.
+pub(super) struct Groups {
+    /// In the order in which they came.
+    pub list: Vec<(Vec<u8>,Group)>,
+    /// The hashes of the keys, each with its group's place in `list`, at the
+    /// first free slot from where the hash's last bits point. At least half of
+    /// the slots are free, and their number is a power of two.
+    slots: Vec<(u64,usize)>,
+    /// Clients can't choose keys with equal hashes without knowing these.
+    seed: (u64,u64),
+}
+
+/// A number that nobody can foresee.
+fn drawn(from: &RandomState, n: u8) -> u64 {
+    let mut hasher = from.build_hasher();
+    hasher.write(&[n]);
+    hasher.finish()
+}
+
+/// Every bit of both numbers has a part in every bit of the result.
+#[inline]
+fn mixed(a: u64, b: u64) -> u64 {
+    let product = u128::from(a).wrapping_mul(u128::from(b));
+    product as u64 ^ (product >> 64) as u64
+}
+
+impl Groups {
+    fn new() -> Groups {
+        let random = RandomState::new();
+        Groups { list: Vec::new(),slots: Vec::new(),seed: (drawn(&random,1),drawn(&random,2) | 1) }
+    }
+
+    fn hash(&self, key: &[u8]) -> u64 {
+        let (first,factor) = self.seed;
+        let mut hash = first ^ key.len() as u64;
+        let words = key.chunks_exact(8);
+        let rest = words.remainder();
+        for word in words {
+            if let Ok(w) = word.try_into() { hash = mixed(hash ^ u64::from_le_bytes(w),factor); }
+        }
+        let mut last = 0u64;
+        for &b in rest { last = last << 8 | u64::from(b); }
+        mixed(hash ^ last,factor)
+    }
+
+    /// The group with this key, whose hash is `hash`.
+    fn held(&mut self, hash: u64, key: &[u8]) -> Option<&mut Group> {
+        let n = self.find(hash,key)?;
+        let (_,group) = self.list.get_mut(n)?;
+        Some(group)
+    }
+
+    fn find(&self, hash: u64, key: &[u8]) -> Option<usize> {
+        let mask = self.slots.len().saturating_sub(1);
+        let mut at = hash as usize & mask;
+        for _ in 0..self.slots.len() {
+            let &(h,n) = self.slots.get(at)?;
+            if n == NONE { return None; }
+            if h == hash && self.list.get(n)?.0.as_slice() == key { return Some(n); }
+            at = at.saturating_add(1) & mask;
+        }
+        None
+    }
+
+    /// Adds a group that isn't there yet.
+    fn add(&mut self, hash: u64, key: Vec<u8>, group: Group) {
+        let place = self.list.len();
+        self.list.push((key,group));
+        if self.list.len().saturating_mul(2) > self.slots.len() {
+            let size = self.slots.len().saturating_mul(2).max(16);
+            let before = std::mem::replace(&mut self.slots,vec![(0u64,NONE); size]);
+            for (h,n) in before { if n != NONE { self.put(h,n); } }
+        }
+        self.put(hash,place);
+    }
+
+    fn put(&mut self, hash: u64, place: usize) {
+        let mask = self.slots.len().saturating_sub(1);
+        let mut at = hash as usize & mask;
+        for _ in 0..self.slots.len() {
+            if let Some(slot) = self.slots.get_mut(at) {
+                if slot.1 == NONE { *slot = (hash,place); return; }
+            }
+            at = at.saturating_add(1) & mask;
+        }
     }
 }
 
@@ -50,12 +144,12 @@ pub(super) struct Sink<'p> {
     /// Rows that wait for a window are kept up to the last column that matters.
     ends: usize,
     top: Option<sorting::Top>,
-    /// The groups of each grouping set by their keys.
-    pub groups: Vec<HashMap<Vec<u8>,Group>>,
+    /// The groups of each grouping set.
+    pub groups: Vec<Groups>,
     pub pending: Vec<window::Input>,
     /// The rows with their sort keys.
     pub output: Vec<(Row,Row)>,
-    /// The values and the key of the last row's group, to use their memory again.
+    /// What was computed for the last row's group, and its key, to use their memory again.
     values: Row,
     key: Vec<u8>,
 }
@@ -64,11 +158,12 @@ impl<'p> Sink<'p> {
     pub fn new(plan: &'p Plan, shape: Shape, outer: &[Value]) -> Sink<'p> {
         let mut groups = Vec::new();
         for set in &plan.sets {
-            let mut found = HashMap::new();
+            let mut found = Groups::new();
             if set.is_empty() {
                 let mut empty = vec![Value::Null; plan.width];
                 empty.extend_from_slice(outer);
-                found.insert(Vec::new(),Group::new(&empty,&plan.aggregates));
+                let hash = found.hash(&[]);
+                found.add(hash,Vec::new(),Group::new(&empty,&plan.aggregates));
             }
             groups.push(found);
         }
@@ -152,20 +247,37 @@ impl<'p> Sink<'p> {
     fn step(&mut self, engine: &Execution, row: &[Value], extras: &[Value]) -> Result<(),SqlError> {
         let plan = self.plan;
         self.values.clear();
-        for b in &plan.group { self.values.push(eval(engine,b,row,extras)?); }
+        for b in &plan.group {
+            // A column is read where it is.
+            let made = if eval::there(engine,b,row).is_some() { Value::Null } else { eval(engine,b,row,extras)? };
+            self.values.push(made);
+        }
         for (set,found) in plan.sets.iter().zip(self.groups.iter_mut()) {
+            if set.is_empty() {
+                // The one group that there is from the start.
+                if let Some(g) = found.list.get_mut(0) {
+                    g.1.step(engine,&plan.aggregates,row,extras)?;
+                    continue;
+                }
+            }
             self.key.clear();
             for i in set {
-                catalog::encode_key_part(self.values.get(*i).ok_or_else(scalar::bad)?,&mut self.key);
+                let b = plan.group.get(*i).ok_or_else(scalar::bad)?;
+                let v = match eval::there(engine,b,row) {
+                    Some(v) => v,
+                    None => self.values.get(*i).ok_or_else(scalar::bad)?,
+                };
+                catalog::encode_key_part(v,&mut self.key);
             }
-            if let Some(g) = found.get_mut(&self.key) {
+            let hash = found.hash(&self.key);
+            if let Some(g) = found.held(hash,&self.key) {
                 g.step(engine,&plan.aggregates,row,extras)?;
                 continue;
             }
             engine.hold(weight(&self.key,row,plan.aggregates.len()))?;
             let mut g = Group::new(row, &plan.aggregates);
             g.step(engine,&plan.aggregates,row,extras)?;
-            found.insert(self.key.clone(),g);
+            found.add(hash,self.key.clone(),g);
         }
         Ok(())
     }
@@ -187,10 +299,11 @@ impl<'p> Sink<'p> {
     /// counts the memory of both.
     pub fn merge(&mut self, engine: &Execution, other: Sink) -> Result<(),SqlError> {
         for (mine,found) in self.groups.iter_mut().zip(other.groups) {
-            if mine.is_empty() { *mine = found; continue; }
-            for (key,mut g) in found {
+            if mine.list.is_empty() { *mine = found; continue; }
+            for (key,mut g) in found.list {
                 engine.engine.check_cancel()?;
-                let Some(held) = mine.get_mut(&key) else { mine.insert(key,g); continue; };
+                let hash = mine.hash(&key);
+                let Some(held) = mine.held(hash,&key) else { mine.add(hash,key,g); continue; };
                 for ((spec,a),b) in self.plan.aggregates.iter().zip(held.states.iter_mut()).zip(g.states.iter_mut()) {
                     engine.engine.memory.sub(a.unite(spec,b)?);
                 }
@@ -200,5 +313,47 @@ impl<'p> Sink<'p> {
         if self.pending.is_empty() { self.pending = other.pending; } else { self.pending.extend(other.pending); }
         if self.output.is_empty() { self.output = other.output; } else { self.output.extend(other.output); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every key finds its own group, also after the slots were spread anew,
+    /// and the groups stay in the order in which they came.
+    #[test]
+    fn each_key_has_a_group() {
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        for n in 0..3000i64 {
+            let mut key = Vec::new();
+            catalog::encode_key_part(&Value::Int8(n * 256),&mut key);
+            if n % 3 == 0 { catalog::encode_key_part(&Value::Text("x".repeat((n % 40) as usize)),&mut key); }
+            keys.push(key);
+        }
+        // Keys that only their length tells apart.
+        for n in 1..20 { keys.push(vec![0u8; n]); }
+        let mut groups = Groups::new();
+        for (n,key) in keys.iter().enumerate() {
+            let hash = groups.hash(key);
+            assert!(groups.find(hash,key).is_none());
+            groups.add(hash,key.clone(),Group { extras: Vec::new(),row: vec![Value::Int8(n as i64)],states: Vec::new() });
+        }
+        for (n,key) in keys.iter().enumerate() {
+            let hash = groups.hash(key);
+            assert!(groups.find(hash,key) == Some(n));
+            assert!(groups.held(hash,key).map(|g| g.row.clone()) == Some(vec![Value::Int8(n as i64)]));
+        }
+        assert!(groups.find(groups.hash(b"none"),b"none").is_none());
+        assert!(groups.slots.len() >= groups.list.len() * 2);
+    }
+
+    /// Groups whose hashes are equal are told apart by their keys.
+    #[test]
+    fn equal_hashes_are_no_match() {
+        let mut groups = Groups::new();
+        for n in 0..50u8 { groups.add(u64::MAX,vec![n],Group { extras: Vec::new(),row: Vec::new(),states: Vec::new() }); }
+        for n in 0..50u8 { assert!(groups.find(u64::MAX,&[n]) == Some(usize::from(n))); }
+        assert!(groups.find(u64::MAX,&[50]).is_none());
     }
 }

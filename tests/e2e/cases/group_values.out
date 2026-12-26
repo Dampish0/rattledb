@@ -1,0 +1,476 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+drop schema if exists group_values cascade;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+create schema group_values;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 5)
+set search_path = group_values;
+--
+tag: SET
+
+=== #4 (line 6)
+create type mood as enum ('low', 'mid', 'high');
+--
+tag: CREATE TYPE
+
+=== #5 (line 7)
+create table few (id int primary key, k int, t text, b bytea, f float8, n numeric, i interval, m mood, c char(6), a int[], j jsonb);
+--
+tag: CREATE TABLE
+
+=== #6 (line 8)
+insert into few values
+ (1, 1, 'b', '\x01', 1.5, 1.50, '1 day', 'high', 'ab', '{1,2}', '{"a": 1}'),
+ (2, 1, null, null, 'NaN', 'NaN', null, null, null, null, null),
+ (3, 1, 'abc', '\x0203', -1, 100000000000000000000.5, '2 hours', 'low', 'aa', '{3,4}', '[1]'),
+ (4, 2, 'zz', '\xff', '-Infinity', -0.00001, '-1 month', 'mid', 'zz', '{0,9}', '"s"'),
+ (5, 2, 'zzz', '\x', 3, 12345678.9012, '3 days', 'low', 'b', '{5,6}', '2'),
+ (6, null, null, null, null, null, null, null, null, null, null),
+ (7, 3, '', '\x00', 0, 0, '0', 'mid', '', '{}', 'null');
+--
+tag: INSERT 0 7
+
+=== #7 (line 16)
+select k, min(t collate "C"), max(t collate "C"), min(f), max(f), min(n), max(n), min(i), max(i), min(m)::text, max(m)::text from few group by k order by k;
+--
+columns: k (int4 23) | min (text 25) | max (text 25) | min (float8 701) | max (float8 701) | min (numeric 1700) | max (numeric 1700) | min (? 1186) | max (? 1186) | min (text 25) | max (text 25)
+row: 1 | abc | b | -1 | NaN | 1.50 | NaN | 02:00:00 | 1 day | low | high
+row: 2 | zz | zzz | -Infinity | 3 | -0.00001 | 12345678.9012 | -1 mons | 3 days | low | mid
+row: 3 | "" | "" | 0 | 0 | 0 | 0 | 00:00:00 | 00:00:00 | mid | mid
+row: NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL
+tag: SELECT 4
+
+=== #8 (line 17)
+select min(c), max(c), min(a), max(a), max(t collate "C") filter (where k = 1), max(distinct t collate "C"), count(distinct t), count(distinct n) from few;
+--
+columns: min (bpchar 1042) | max (bpchar 1042) | min (? 1007) | max (? 1007) | max (text 25) | max (text 25) | count (int8 20) | count (int8 20)
+row: "      " | "zz    " | {} | {5,6} | b | zzz | 5 | 6
+tag: SELECT 1
+
+=== #9 (line 18)
+select k, sum(n), avg(n), sum(f), avg(f), sum(i), avg(i), sum(id), avg(id) from few where id not in (2) group by k order by k;
+--
+columns: k (int4 23) | sum (numeric 1700) | avg (numeric 1700) | sum (float8 701) | avg (float8 701) | sum (? 1186) | avg (? 1186) | sum (int8 20) | avg (numeric 1700)
+row: 1 | 100000000000000000002.00 | 50000000000000000001.00 | 0.5 | 0.25 | 1 day 02:00:00 | 13:00:00 | 4 | 2.0000000000000000
+row: 2 | 12345678.90119 | 6172839.450595000000 | -Infinity | -Infinity | -1 mons +3 days | -14 days +12:00:00 | 9 | 4.5000000000000000
+row: 3 | 0 | 0.00000000000000000000 | 0 | 0 | 00:00:00 | 00:00:00 | 7 | 7.0000000000000000
+row: NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6 | 6.0000000000000000
+tag: SELECT 4
+
+=== #10 (line 19)
+select string_agg(t, ',' order by id), string_agg(t, t order by id desc), string_agg(b, '\x2c'::bytea order by id) from few;
+--
+columns: string_agg (text 25) | string_agg (text 25) | string_agg (bytea 17)
+row: b,abc,zz,zzz, | zzzzzzzzzzabcabcbb | "\\x012c02032cff2c2c00"
+tag: SELECT 1
+
+=== #11 (line 20)
+select string_agg(t, ','), string_agg(b, b), array_agg(t), json_agg(t), jsonb_agg(j), jsonb_object_agg(id, t), json_object_agg(id, a) from (select * from few order by id) x;
+--
+columns: string_agg (text 25) | string_agg (bytea 17) | array_agg (? 1009) | json_agg (? 114) | jsonb_agg (? 3802) | jsonb_object_agg (? 3802) | json_object_agg (? 114)
+row: b,abc,zz,zzz, | "\\x0102030203ffff0000" | "{b,NULL,abc,zz,zzz,NULL,\"\"}" | "[\"b\", null, \"abc\", \"zz\", \"zzz\", null, \"\"]" | "[{\"a\": 1}, null, [1], \"s\", 2, null, null]" | "{\"1\": \"b\", \"2\": null, \"3\": \"abc\", \"4\": \"zz\", \"5\": \"zzz\", \"6\": null, \"7\": \"\"}" | "{ \"1\" : [1,2], \"2\" : null, \"3\" : [3,4], \"4\" : [0,9], \"5\" : [5,6], \"6\" : null, \"7\" : [] }"
+tag: SELECT 1
+
+=== #12 (line 21)
+select array_agg(a order by id) from few where id in (1, 3, 4);
+--
+columns: array_agg (? 1007)
+row: {{1,2},{3,4},{0,9}}
+tag: SELECT 1
+
+=== #13 (line 22)
+select bit_and(id), bit_or(id), bit_xor(id), bool_and(id > 1), bool_or(id > 6), any_value(t) filter (where id = 3) from few;
+--
+columns: bit_and (int4 23) | bit_or (int4 23) | bit_xor (int4 23) | bool_and (bool 16) | bool_or (bool 16) | any_value (text 25)
+row: 0 | 7 | 0 | f | t | abc
+tag: SELECT 1
+
+=== #14 (line 23)
+select max(upper(t) collate "C"), min(t || 'x' collate "C"), max(id + 1), sum(id + k), string_agg(t || '!', '-' order by id) from few;
+--
+columns: max (text 25) | min (text 25) | max (int4 23) | sum (int8 20) | string_agg (text 25)
+row: ZZZ | abcx | 8 | 32 | b!-abc!-zz!-zzz!-!
+tag: SELECT 1
+
+=== #15 (line 24)
+select max('same'), min(null::text), count('x'), count(null), count(*) from few;
+--
+columns: max (text 25) | min (text 25) | count (int8 20) | count (int8 20) | count (int8 20)
+row: same | NULL | 7 | 0 | 7
+tag: SELECT 1
+
+=== #16 (line 26)
+create function longer(text, text) returns text language sql immutable as 'select case when length($2) > length($1) then $2 else $1 end';
+--
+tag: CREATE FUNCTION
+
+=== #17 (line 27)
+create aggregate longest(text) (sfunc = longer, stype = text, initcond = '');
+--
+tag: CREATE AGGREGATE
+
+=== #18 (line 28)
+select k, longest(t), max(t collate "C") from few group by k order by k;
+--
+columns: k (int4 23) | longest (text 25) | max (text 25)
+row: 1 | abc | b
+row: 2 | zzz | zzz
+row: 3 | "" | ""
+row: NULL | "" | NULL
+tag: SELECT 4
+
+=== #19 (line 30)
+select n, count(*) from few group by n order by n;
+--
+columns: n (numeric 1700) | count (int8 20)
+row: -0.00001 | 1
+row: 0 | 1
+row: 1.50 | 1
+row: 12345678.9012 | 1
+row: 100000000000000000000.5 | 1
+row: NaN | 1
+row: NULL | 1
+tag: SELECT 7
+
+=== #20 (line 31)
+select f, i, count(*) from few group by f, i order by f, i;
+--
+columns: f (float8 701) | i (? 1186) | count (int8 20)
+row: -Infinity | -1 mons | 1
+row: -1 | 02:00:00 | 1
+row: 0 | 00:00:00 | 1
+row: 1.5 | 1 day | 1
+row: 3 | 3 days | 1
+row: NaN | NULL | 1
+row: NULL | NULL | 1
+tag: SELECT 7
+
+=== #21 (line 32)
+select k, k % 2 as odd, m::text as mood, count(*), max(t collate "C"), grouping(k, k % 2, m) from few group by grouping sets ((k), (k % 2), (m, k), ()) order by 6, 1, 2, 3;
+--
+columns: k (int4 23) | odd (int4 23) | mood (text 25) | count (int8 20) | max (text 25) | grouping (int4 23)
+row: 1 | NULL | high | 1 | b | 2
+row: 1 | NULL | low | 1 | abc | 2
+row: 1 | NULL | NULL | 1 | NULL | 2
+row: 2 | NULL | low | 1 | zzz | 2
+row: 2 | NULL | mid | 1 | zz | 2
+row: 3 | NULL | mid | 1 | "" | 2
+row: NULL | NULL | NULL | 1 | NULL | 2
+row: 1 | NULL | NULL | 3 | b | 3
+row: 2 | NULL | NULL | 2 | zzz | 3
+row: 3 | NULL | NULL | 1 | "" | 3
+row: NULL | NULL | NULL | 1 | NULL | 3
+row: NULL | 0 | NULL | 2 | zzz | 5
+row: NULL | 1 | NULL | 4 | b | 5
+row: NULL | NULL | NULL | 1 | NULL | 5
+row: NULL | NULL | NULL | 7 | zzz | 7
+tag: SELECT 15
+
+=== #22 (line 33)
+select k + 1 as next, t, count(*) from few group by rollup (k + 1, t) order by 1, t collate "C", 3;
+--
+columns: next (int4 23) | t (text 25) | count (int8 20)
+row: 2 | abc | 1
+row: 2 | b | 1
+row: 2 | NULL | 1
+row: 2 | NULL | 3
+row: 3 | zz | 1
+row: 3 | zzz | 1
+row: 3 | NULL | 2
+row: 4 | "" | 1
+row: 4 | NULL | 1
+row: NULL | NULL | 1
+row: NULL | NULL | 1
+row: NULL | NULL | 7
+tag: SELECT 12
+
+=== #23 (line 34)
+select 'a' || k as x, b, sum(id) from few group by cube ('a' || k, b) order by 1, b, 3;
+--
+columns: x (text 25) | b (bytea 17) | sum (int8 20)
+row: a1 | "\\x01" | 1
+row: a1 | "\\x0203" | 3
+row: a1 | NULL | 2
+row: a1 | NULL | 6
+row: a2 | "\\x" | 5
+row: a2 | "\\xff" | 4
+row: a2 | NULL | 9
+row: a3 | "\\x00" | 7
+row: a3 | NULL | 7
+row: NULL | "\\x" | 5
+row: NULL | "\\x00" | 7
+row: NULL | "\\x01" | 1
+row: NULL | "\\x0203" | 3
+row: NULL | "\\xff" | 4
+row: NULL | NULL | 6
+row: NULL | NULL | 6
+row: NULL | NULL | 8
+row: NULL | NULL | 28
+tag: SELECT 18
+
+=== #24 (line 35)
+select x, count(*) from (values (0::float8), ('-0'), ('NaN'), ('NaN'), (null), (null)) v(x) group by x order by x;
+--
+columns: x (float8 701) | count (int8 20)
+row: 0 | 2
+row: NaN | 2
+row: NULL | 2
+tag: SELECT 3
+
+=== #25 (line 36)
+select x, y, count(*) from (values ('a', 'bc'), ('ab', 'c'), ('', 'abc'), ('abc', ''), ('a', 'bc')) v(x, y) group by x, y order by x collate "C", y collate "C";
+--
+columns: x (text 25) | y (text 25) | count (int8 20)
+row: "" | abc | 1
+row: a | bc | 2
+row: ab | c | 1
+row: abc | "" | 1
+tag: SELECT 4
+
+=== #26 (line 37)
+select k, unnest(a) as u, count(*), max(t collate "C") from few group by k, u order by k, u;
+--
+columns: k (int4 23) | u (int4 23) | count (int8 20) | max (text 25)
+row: 1 | 1 | 1 | b
+row: 1 | 2 | 1 | b
+row: 1 | 3 | 1 | abc
+row: 1 | 4 | 1 | abc
+row: 2 | 0 | 1 | zz
+row: 2 | 5 | 1 | zzz
+row: 2 | 6 | 1 | zzz
+row: 2 | 9 | 1 | zz
+tag: SELECT 8
+
+=== #27 (line 39)
+create table many (id int primary key, t text, r text, n numeric(12,2), b bigint, d date);
+--
+tag: CREATE TABLE
+
+=== #28 (line 40)
+insert into many select g, 'row ' || lpad(g::text, 6, '0'), 'row ' || lpad((40001 - g)::text, 6, '0'), g / 4.0, g::bigint * 4294967296, date '2026-01-01' + g % 9 from generate_series(1, 40000) g;
+--
+tag: INSERT 0 40000
+
+=== #29 (line 41)
+analyze many;
+--
+tag: ANALYZE
+
+=== #30 (line 42)
+select max(t), min(t), max(r), min(r), max(n), min(n), sum(n), avg(n), max(b), sum(b), max(d) from many;
+--
+columns: max (text 25) | min (text 25) | max (text 25) | min (text 25) | max (numeric 1700) | min (numeric 1700) | sum (numeric 1700) | avg (numeric 1700) | max (int8 20) | sum (numeric 1700) | max (date 1082)
+row: row 040000 | row 000001 | row 040000 | row 000001 | 10000.00 | 0.25 | 200005000.00 | 5000.1250000000000000 | 171798691840000 | 3436059736145920000 | 2026-01-09
+tag: SELECT 1
+
+=== #31 (line 43)
+select count(*), sum(c), min(m), max(m) from (select t, count(*) c, max(r) m from many group by t) x;
+--
+columns: count (int8 20) | sum (numeric 1700) | min (text 25) | max (text 25)
+row: 40000 | 40000 | row 000001 | row 040000
+tag: SELECT 1
+
+=== #32 (line 44)
+select count(*), sum(c) from (select b, count(*) c from many group by b) x;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 40000 | 40000
+tag: SELECT 1
+
+=== #33 (line 45)
+select d, count(*), sum(n), avg(n), max(t), max(r) filter (where id % 2 = 0) from many group by d order by d;
+--
+columns: d (date 1082) | count (int8 20) | sum (numeric 1700) | avg (numeric 1700) | max (text 25) | max (text 25)
+row: 2026-01-01 | 4444 | 22222777.50 | 5000.6250000000000000 | row 039996 | row 039983
+row: 2026-01-02 | 4445 | 22223888.75 | 4999.7500000000000000 | row 039997 | row 039991
+row: 2026-01-03 | 4445 | 22225000.00 | 5000.0000000000000000 | row 039998 | row 039999
+row: 2026-01-04 | 4445 | 22226111.25 | 5000.2500000000000000 | row 039999 | row 039989
+row: 2026-01-05 | 4445 | 22227222.50 | 5000.5000000000000000 | row 040000 | row 039997
+row: 2026-01-06 | 4444 | 22218333.50 | 4999.6250000000000000 | row 039992 | row 039987
+row: 2026-01-07 | 4444 | 22219444.50 | 4999.8750000000000000 | row 039993 | row 039995
+row: 2026-01-08 | 4444 | 22220555.50 | 5000.1250000000000000 | row 039994 | row 039985
+row: 2026-01-09 | 4444 | 22221666.50 | 5000.3750000000000000 | row 039995 | row 039993
+tag: SELECT 9
+
+=== #34 (line 46)
+select d, id % 2 as odd, count(*), max(t) from many group by grouping sets ((d), (id % 2), ()) order by d, odd;
+--
+columns: d (date 1082) | odd (int4 23) | count (int8 20) | max (text 25)
+row: 2026-01-01 | NULL | 4444 | row 039996
+row: 2026-01-02 | NULL | 4445 | row 039997
+row: 2026-01-03 | NULL | 4445 | row 039998
+row: 2026-01-04 | NULL | 4445 | row 039999
+row: 2026-01-05 | NULL | 4445 | row 040000
+row: 2026-01-06 | NULL | 4444 | row 039992
+row: 2026-01-07 | NULL | 4444 | row 039993
+row: 2026-01-08 | NULL | 4444 | row 039994
+row: 2026-01-09 | NULL | 4444 | row 039995
+row: NULL | 0 | 20000 | row 040000
+row: NULL | 1 | 20000 | row 039999
+row: NULL | NULL | 40000 | row 040000
+tag: SELECT 12
+
+=== #35 (line 47)
+set max_parallel_workers_per_gather = 0;
+--
+tag: SET
+
+=== #36 (line 48)
+select max(t), min(t), max(r), min(r), max(n), min(n), sum(n), avg(n), max(b), sum(b), max(d) from many;
+--
+columns: max (text 25) | min (text 25) | max (text 25) | min (text 25) | max (numeric 1700) | min (numeric 1700) | sum (numeric 1700) | avg (numeric 1700) | max (int8 20) | sum (numeric 1700) | max (date 1082)
+row: row 040000 | row 000001 | row 040000 | row 000001 | 10000.00 | 0.25 | 200005000.00 | 5000.1250000000000000 | 171798691840000 | 3436059736145920000 | 2026-01-09
+tag: SELECT 1
+
+=== #37 (line 49)
+select count(*), sum(c), min(m), max(m) from (select t, count(*) c, max(r) m from many group by t) x;
+--
+columns: count (int8 20) | sum (numeric 1700) | min (text 25) | max (text 25)
+row: 40000 | 40000 | row 000001 | row 040000
+tag: SELECT 1
+
+=== #38 (line 50)
+select d, id % 2 as odd, count(*), max(t) from many group by grouping sets ((d), (id % 2), ()) order by d, odd;
+--
+columns: d (date 1082) | odd (int4 23) | count (int8 20) | max (text 25)
+row: 2026-01-01 | NULL | 4444 | row 039996
+row: 2026-01-02 | NULL | 4445 | row 039997
+row: 2026-01-03 | NULL | 4445 | row 039998
+row: 2026-01-04 | NULL | 4445 | row 039999
+row: 2026-01-05 | NULL | 4445 | row 040000
+row: 2026-01-06 | NULL | 4444 | row 039992
+row: 2026-01-07 | NULL | 4444 | row 039993
+row: 2026-01-08 | NULL | 4444 | row 039994
+row: 2026-01-09 | NULL | 4444 | row 039995
+row: NULL | 0 | 20000 | row 040000
+row: NULL | 1 | 20000 | row 039999
+row: NULL | NULL | 40000 | row 040000
+tag: SELECT 12
+
+=== #39 (line 52)
+select sum(b * 1000000) from many;
+--
+ERROR 22003 bigint out of range
+
+=== #40 (line 53)
+select sum(9223372036854775807 - id) filter (where id < 3) from many;
+--
+columns: sum (numeric 1700)
+row: 18446744073709551611
+tag: SELECT 1
+
+=== #41 (line 54)
+select d, sum(id::int8 * 4611686018427387904) from many group by d;
+--
+ERROR 22003 bigint out of range
+
+=== #42 (line 55)
+select id % 3, max(10 / (id - 20000)) from many group by 1;
+--
+ERROR 22012 division by zero
+
+=== #43 (line 56)
+select sum(x) from (values (1.7e308::float8), (1.7e308)) v(x);
+--
+ERROR 22003 value out of range: overflow
+
+=== #44 (line 57)
+select sum(x) from (values (interval '1 day'), (interval '2 days')) v(x);
+--
+columns: sum (? 1186)
+row: 3 days
+tag: SELECT 1
+
+=== #45 (line 58)
+reset max_parallel_workers_per_gather;
+--
+tag: RESET
+
+=== #46 (line 60)
+select id, rank() over w, dense_rank() over w, percent_rank() over w, cume_dist() over w, count(*) over w, max(id) over w
+ from few window w as (partition by k % 2 order by m) order by id;
+--
+columns: id (int4 23) | rank (int8 20) | dense_rank (int8 20) | percent_rank (float8 701) | cume_dist (float8 701) | count (int8 20) | max (int4 23)
+row: 1 | 3 | 3 | 0.6666666666666666 | 0.75 | 3 | 7
+row: 2 | 4 | 4 | 1 | 1 | 4 | 7
+row: 3 | 1 | 1 | 0 | 0.25 | 1 | 3
+row: 4 | 2 | 2 | 1 | 1 | 2 | 5
+row: 5 | 1 | 1 | 0 | 0.5 | 1 | 5
+row: 6 | 1 | 1 | 0 | 1 | 1 | 6
+row: 7 | 2 | 2 | 0.3333333333333333 | 0.5 | 2 | 7
+tag: SELECT 7
+
+=== #47 (line 62)
+select id, k, row_number() over (partition by k order by id), lag(id) over (order by id), ntile(3) over (order by id), lead(t, 2, 'none') over (order by id) from few order by id;
+--
+columns: id (int4 23) | k (int4 23) | row_number (int8 20) | lag (int4 23) | ntile (int4 23) | lead (text 25)
+row: 1 | 1 | 1 | NULL | 1 | abc
+row: 2 | 1 | 2 | 1 | 1 | zz
+row: 3 | 1 | 3 | 2 | 1 | zzz
+row: 4 | 2 | 1 | 3 | 2 | NULL
+row: 5 | 2 | 2 | 4 | 2 | ""
+row: 6 | NULL | 1 | 5 | 3 | none
+row: 7 | 3 | 1 | 6 | 3 | none
+tag: SELECT 7
+
+=== #48 (line 63)
+select id, max(t collate "C") over (order by id), min(t collate "C") over (partition by k order by id), sum(n) over (partition by k order by id), string_agg(t, ',') over (order by id) from few where id <> 2 order by id;
+--
+columns: id (int4 23) | max (text 25) | min (text 25) | sum (numeric 1700) | string_agg (text 25)
+row: 1 | b | b | 1.50 | b
+row: 3 | b | abc | 100000000000000000002.00 | b,abc
+row: 4 | zz | zz | -0.00001 | b,abc,zz
+row: 5 | zzz | zz | 12345678.90119 | b,abc,zz,zzz
+row: 6 | zzz | NULL | NULL | b,abc,zz,zzz
+row: 7 | zzz | "" | 0 | b,abc,zz,zzz,
+tag: SELECT 6
+
+=== #49 (line 64)
+select id, max(id) over (order by id rows between 1 preceding and 1 following), sum(id) over (order by id rows between 1 preceding and 1 following exclude current row), first_value(t) over (order by id rows 1 preceding), last_value(k) over (order by k), nth_value(id, 2) over (order by id) from few order by id;
+--
+columns: id (int4 23) | max (int4 23) | sum (int8 20) | first_value (text 25) | last_value (int4 23) | nth_value (int4 23)
+row: 1 | 2 | 2 | b | 1 | NULL
+row: 2 | 3 | 4 | b | 1 | 2
+row: 3 | 4 | 6 | NULL | 1 | 2
+row: 4 | 5 | 8 | abc | 2 | 2
+row: 5 | 6 | 10 | zz | 2 | 2
+row: 6 | 7 | 12 | zzz | NULL | 2
+row: 7 | 7 | 6 | NULL | 3 | 2
+tag: SELECT 7
+
+=== #50 (line 65)
+select sum(r), max(r), sum(p) from (select row_number() over (partition by d order by n) r, rank() over (partition by d order by id % 50) p from many) x;
+--
+columns: sum (numeric 1700) | max (int8 20) | sum (numeric 1700)
+row: 88908890 | 4445 | 87151090
+tag: SELECT 1
+
+=== #51 (line 66)
+select k, sum(sum(id)) over (order by k), max(max(t collate "C")) over (order by k) from few group by k order by k;
+--
+columns: k (int4 23) | sum (numeric 1700) | max (text 25)
+row: 1 | 6 | b
+row: 2 | 15 | zzz
+row: 3 | 22 | zzz
+row: NULL | 28 | zzz
+tag: SELECT 4
+
+=== #52 (line 67)
+reset search_path;
+--
+tag: RESET
+
+=== #53 (line 68)
+drop schema group_values cascade;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA

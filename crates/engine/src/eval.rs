@@ -48,18 +48,29 @@ impl Seen<'_> {
     fn get(&self) -> &Value {
         match self { Seen::There(v) => v, Seen::Made(v) => v }
     }
+
+    /// The value to hold on to, which copies it only if it stays elsewhere.
+    fn take(self) -> Value {
+        match self { Seen::There(v) => v.clone(), Seen::Made(v) => v }
+    }
+}
+
+/// Where the value of `b` is, if nothing has to be computed for it.
+#[inline]
+pub(crate) fn there<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value]) -> Option<&'a Value> {
+    if !engine.missing.is_empty() { return None; }
+    match &b.kind {
+        Kind::Stable(_,v) | Kind::Const(v) => Some(v),
+        Kind::WireColumn(i,_) | Kind::Column(i) => row.get(*i),
+        _ => None,
+    }
 }
 
 /// `eval` for a value that is only looked at, without a copy of one that is
 /// there already.
+#[inline]
 fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregates: &[Value]) -> Result<Seen<'a>, SqlError> {
-    let there = match &b.kind {
-        _ if !engine.missing.is_empty() => None,
-        Kind::Stable(_,v) | Kind::Const(v) => Some(v),
-        Kind::WireColumn(i,_) | Kind::Column(i) => row.get(*i),
-        _ => None,
-    };
-    match there {
+    match there(engine, b, row) {
         Some(v) => Ok(Seen::There(v)),
         None => eval(engine, b, row, aggregates).map(Seen::Made),
     }
@@ -67,7 +78,16 @@ fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregate
 
 /// Evaluates `b` for one row. `aggregates` holds the finished aggregate values of the query.
 pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregates: &[Value]) -> Result<Value, SqlError> {
-    if engine.missing.contains(b) { return Ok(Value::Null); }
+    if !engine.missing.is_empty() {
+        if engine.missing.contains(b) { return Ok(Value::Null); }
+        if engine.present.contains(b) {
+            // `a + 1` has its value in the set `(a + 1)`, though `a` has none.
+            let mut whole = engine.clone();
+            whole.missing.clear();
+            whole.present.clear();
+            return eval(&whole,b,row,aggregates);
+        }
+    }
     match &b.kind {
         Kind::Extra(i) => Ok(aggregates.iter().rev().nth(*i).cloned().unwrap_or(Value::Null)),
         Kind::Grouping(args) => {
@@ -567,21 +587,27 @@ impl AggState {
 
     pub fn step(&mut self, engine: &crate::Execution, spec: &AggSpec, row: &[Value], finished: &[Value]) -> Result<(), SqlError> {
         if let Some(f) = &spec.filter {
-            if !crate::is_true(&eval(engine,f,row,finished)?) { return Ok(()); }
+            if !crate::is_true(seen(engine,f,row,finished)?.get()) { return Ok(()); }
         }
+        if let (AggFunc::CountStar,Accumulator::Count(n)) = (spec.func,&mut self.value) {
+            *n = n.saturating_add(1);
+            return Ok(());
+        }
+        // Most aggregates only look at the value, so it stays in the row
+        // until one has to keep it.
         let value = match &spec.arg {
-            Some(arg) => eval(engine, arg, row, finished)?,
-            None => Value::Null,
+            Some(arg) => seen(engine, arg, row, finished)?,
+            None => Seen::Made(Value::Null),
         };
-        if spec.arg.is_some() && value.is_null() && !matches!(spec.func,AggFunc::Collect | AggFunc::User | AggFunc::JsonArray(..) | AggFunc::JsonObject(..) | AggFunc::Ordered("rank"|"dense_rank"|"percent_rank"|"cume_dist")) {
+        if spec.arg.is_some() && value.get().is_null() && !matches!(spec.func,AggFunc::Collect | AggFunc::User | AggFunc::JsonArray(..) | AggFunc::JsonObject(..) | AggFunc::Ordered("rank"|"dense_rank"|"percent_rank"|"cume_dist")) {
             return Ok(());
         }
         let sep = match &spec.separator {
-            Some(arg) => eval(engine, arg, row, finished)?,
-            None => Value::Null,
+            Some(arg) => seen(engine, arg, row, finished)?,
+            None => Seen::Made(Value::Null),
         };
         if unique(spec) {
-            match self.seen.get_or_insert_with(Default::default).add(&value,&sep) {
+            match self.seen.get_or_insert_with(Default::default).add(value.get(),sep.get()) {
                 Some(bytes) => engine.hold(bytes)?,
                 None => return Ok(()),
             }
@@ -589,11 +615,11 @@ impl AggState {
         if !spec.order.is_empty() {
             let mut keys = Vec::new();
             for k in &spec.order {
-                keys.push(if spec.arg.as_ref() == Some(&k.bound) { value.clone() } else { eval(engine,&k.bound,row,finished)? });
+                keys.push(if spec.arg.as_ref() == Some(&k.bound) { value.get().clone() } else { eval(engine,&k.bound,row,finished)? });
             }
             engine.hold(memory::row_bytes(&keys).saturating_add(std::mem::size_of::<crate::stats::Item>())
-                .saturating_add(memory::value_bytes(&value,0)).saturating_add(memory::value_bytes(&sep,0)))?;
-            self.ordered.push((keys,value,sep));
+                .saturating_add(memory::value_bytes(value.get(),0)).saturating_add(memory::value_bytes(sep.get(),0)))?;
+            self.ordered.push((keys,value.take(),sep.take()));
             return Ok(());
         }
         // The other states have a size that the input doesn't change.
@@ -601,37 +627,36 @@ impl AggState {
             | Accumulator::Bytes(_) | Accumulator::Ranges(..) | Accumulator::Xml(_) = &self.value {
             let item = if matches!(self.value,Accumulator::Strings(_) | Accumulator::Bytes(_)) { 0 }
                 else { std::mem::size_of::<Value>() };
-            engine.hold(item.saturating_add(memory::value_bytes(&value,0)).saturating_add(memory::value_bytes(&sep,0)))?;
+            engine.hold(item.saturating_add(memory::value_bytes(value.get(),0)).saturating_add(memory::value_bytes(sep.get(),0)))?;
         }
         self.add(engine,spec,value,sep)
     }
 
-    fn add(&mut self, engine: &crate::Execution, spec: &AggSpec, value: Value, sep: Value) -> Result<(),SqlError> {
-        let zone = engine.engine.settings.zone;
+    fn add(&mut self, engine: &crate::Execution, spec: &AggSpec, value: Seen, sep: Seen) -> Result<(),SqlError> {
         match &mut self.value {
             Accumulator::User(state) => {
                 let (Some(state),Some(call)) = (state.as_mut(),spec.user.as_ref()) else { return Err(crate::scalar::bad()); };
-                return state.step(engine,call,value);
+                return state.step(engine,call,value.take());
             }
             Accumulator::Collect(_,a,nested) => {
                 if *nested {
-                    return a.push_array(match &value { Value::Array(_,v) => Some(v.as_ref()), _ => None });
+                    return a.push_array(match value.get() { Value::Array(_,v) => Some(v.as_ref()), _ => None });
                 }
-                return a.push(types::arrays::item(value));
+                return a.push(types::arrays::item(value.take()));
             }
             Accumulator::Array(a,_,strict) => {
                 if let Some(seen) = strict {
                     *seen = true;
-                    if value.is_null() { return Ok(()); }
+                    if value.get().is_null() { return Ok(()); }
                 }
-                let datum = engine.engine.datum(&value)?;
-                return a.add(datum.input(&value),crate::rows::composite_value(&value));
+                let datum = engine.engine.datum(value.get())?;
+                return a.add(datum.input(value.get()),crate::rows::composite_value(value.get()));
             }
             Accumulator::Object(a,b,strict,seen) => {
-                let k = engine.engine.datum(&value)?;
-                let v = engine.engine.datum(&sep)?;
-                let key = k.input(&value);
-                let item = v.input(&sep);
+                let k = engine.engine.datum(value.get())?;
+                let v = engine.engine.datum(sep.get())?;
+                let key = k.input(value.get());
+                let item = v.input(sep.get());
                 if let Some(seen) = seen.as_mut().filter(|_| !matches!(key,json::Input::Null)) {
                     let written = json::Json::build_object(&[key,json::Input::Null])?.as_str().to_string();
                     let quoted = written.strip_prefix('{').and_then(|s| s.strip_suffix(" : null}")).unwrap_or("").to_string();
@@ -641,7 +666,7 @@ impl AggState {
                         return Err(SqlError::new("22030",message));
                     }
                 }
-                if *strict && sep.is_null() && !matches!(key,json::Input::Null) { return Ok(()); }
+                if *strict && sep.get().is_null() && !matches!(key,json::Input::Null) { return Ok(()); }
                 return Ok(if *b { a.add_jsonb(key,item)? } else { a.add(key,item)? });
             }
             _ => {}
@@ -661,9 +686,9 @@ impl AggState {
             (Count(a),Count(b)) => *a = a.checked_add(*b).ok_or_else(overflow)?,
             (Numbers(a),Numbers(b)) => a.merge(b)?,
             (FloatStats(_,a),FloatStats(_,b)) => a.merge(b)?,
-            (_,SumInt(Some(v))) => self.value.add(spec.func,Value::Int8(*v),Value::Null)?,
-            (_,SumFloat(Some(v))) => self.value.add(spec.func,Value::Float8(*v),Value::Null)?,
-            (_,Extreme(v) | Fold(_,v)) => self.value.add(spec.func,v.clone(),Value::Null)?,
+            (_,SumInt(Some(v))) => self.value.add(spec.func,Seen::Made(Value::Int8(*v)),Seen::Made(Value::Null))?,
+            (_,SumFloat(Some(v))) => self.value.add(spec.func,Seen::Made(Value::Float8(*v)),Seen::Made(Value::Null))?,
+            (_,Extreme(v) | Fold(_,v)) => self.value.add(spec.func,Seen::There(v),Seen::Made(Value::Null))?,
             (_,SumInt(None) | SumFloat(None)) => {}
             _ => return Err(crate::scalar::bad()),
         }
@@ -712,7 +737,7 @@ impl AggState {
                 let v = match &spec.direct { Some(b) => eval(engine,b,row,&[])?, None => Value::Null };
                 return crate::stats::ordered(op,&items,v,&spec.order);
             }
-            for (_,v,sep) in items { self.add(engine,spec,v,sep)?; }
+            for (_,v,sep) in items { self.add(engine,spec,Seen::Made(v),Seen::Made(sep))?; }
         }
         if let (Accumulator::User(Some(state)),Some(call)) = (&self.value,&spec.user) {
             return state.result(engine,call);
@@ -730,6 +755,17 @@ fn divided(value: Value, count: i64) -> Result<Value,SqlError> {
         Value::Temporal(x) if count != 0 => Value::Temporal(x.div(count as f64)?),
         v => v,
     })
+}
+
+/// Makes `best` the value, in the memory that it has where both are texts:
+/// in a table in ascending order, each row has a new greatest one.
+fn replace(best: &mut Value, value: Seen) {
+    if let (Value::Text(old),Seen::There(Value::Text(new))) = (&mut *best,&value) {
+        old.clear();
+        old.push_str(new);
+        return;
+    }
+    *best = value.take();
 }
 
 enum Accumulator {
@@ -783,23 +819,23 @@ impl Accumulator {
     }
 
     /// Adds one row's value of the aggregate's argument (`Null` for `count(*)`).
-    pub fn add(&mut self, func: AggFunc, value: Value, sep: Value) -> Result<(), SqlError> {
+    pub fn add(&mut self, func: AggFunc, value: Seen, sep: Seen) -> Result<(), SqlError> {
         if func == AggFunc::CountStar {
             if let Accumulator::Count(n) = self {
                 *n = n.saturating_add(1);
             }
             return Ok(());
         }
-        if value.is_null() {
+        if value.get().is_null() {
             return Ok(());
         }
         match self {
             Accumulator::Count(n) => *n = n.saturating_add(1),
             Accumulator::SumInt(sum) => {
-                let x = match value {
-                    Value::Int2(x) => x as i64,
-                    Value::Int4(x) => x as i64,
-                    Value::Int8(x) => x,
+                let x = match value.get() {
+                    Value::Int2(x) => i64::from(*x),
+                    Value::Int4(x) => i64::from(*x),
+                    Value::Int8(x) => *x,
                     _ => return Ok(()),
                 };
                 let next = match sum {
@@ -816,19 +852,19 @@ impl Accumulator {
                 };
                 *sum = next;
             }
-            Accumulator::FloatStats(op,a) => a.add(op,value,sep)?,
-            Accumulator::Numbers(a) => match value {
-                Value::Int2(x) => a.add_i64(x as i64)?,
-                Value::Int4(x) => a.add_i64(x as i64)?,
-                Value::Int8(x) => a.add_i64(x)?,
-                Value::Number(x) => a.add(&x)?,
+            Accumulator::FloatStats(op,a) => a.add(op,value.take(),sep.take())?,
+            Accumulator::Numbers(a) => match value.get() {
+                Value::Int2(x) => a.add_i64(i64::from(*x))?,
+                Value::Int4(x) => a.add_i64(i64::from(*x))?,
+                Value::Int8(x) => a.add_i64(*x)?,
+                Value::Number(x) => a.add(x)?,
                 _ => {}
             }
             Accumulator::Array(..) | Accumulator::Object(..) => {}
             Accumulator::SumFloat(sum) => {
-                let x = match value {
-                    Value::Float4(x) => x as f64,
-                    Value::Float8(x) => x,
+                let x = match value.get() {
+                    Value::Float4(x) => f64::from(*x),
+                    Value::Float8(x) => *x,
                     _ => return Ok(()),
                 };
                 let next = match sum {
@@ -844,54 +880,49 @@ impl Accumulator {
                 *sum = Some(next);
             }
             Accumulator::Collect(..) => {}
-            Accumulator::Ranges(_,_,items) => items.push(value),
+            Accumulator::Ranges(_,_,items) => items.push(value.take()),
             Accumulator::Fold(op,v) => {
-                *v = if v.is_null() { value } else if let (Value::Temporal(a),Value::Temporal(b),"+") = (&*v,&value,*op) {
+                *v = if v.is_null() { value.take() } else if let (Value::Temporal(a),Value::Temporal(b),"+") = (&*v,value.get(),*op) {
                     Value::Temporal(a.clone().add(b.clone(),datetime::Zone::UTC)?)
                 } else if *op == "+" {
-                    arithmetic(types::ArithmeticOp::Add,v,&value)?
-                } else { crate::extras::bits(op,v,&value)? };
+                    arithmetic(types::ArithmeticOp::Add,v,value.get())?
+                } else { crate::extras::bits(op,v,value.get())? };
             }
             Accumulator::Bytes(buf) => {
-                if let Value::Bytea(bytes) = value {
-                    if let Some(out) = buf {
-                        let delim = if let Value::Bytea(delim) = sep { delim } else { Vec::new() };
+                if let Some(out) = buf {
+                    if let Value::Bytea(bytes) = value.get() {
+                        let delim = if let Value::Bytea(delim) = sep.get() { delim.as_slice() } else { Default::default() };
                         types::within(out.len().saturating_add(delim.len()).saturating_add(bytes.len()))?;
-                        out.extend_from_slice(&delim);
-                        out.extend_from_slice(&bytes);
-                    } else { *buf = Some(bytes); }
-                }
-            }
-            Accumulator::Xml(values) => if let Value::Xml(s) = value { values.push(s); }
-            Accumulator::Strings(buf) => {
-                if let Value::Text(s) = value {
-                    match buf {
-                        None => *buf = Some(s),
-                        Some(out) => {
-                            if let Value::Text(delim) = sep {
-                                types::within(out.len().saturating_add(delim.len()))?;
-                                out.push_str(&delim);
-                            }
-                            types::within(out.len().saturating_add(s.len()))?;
-                            out.push_str(&s);
-                        }
+                        out.extend_from_slice(delim);
+                        out.extend_from_slice(bytes);
                     }
-                }
+                } else if let Value::Bytea(bytes) = value.take() { *buf = Some(bytes); }
+            }
+            Accumulator::Xml(values) => if let Value::Xml(s) = value.take() { values.push(s); }
+            Accumulator::Strings(buf) => {
+                if let Some(out) = buf {
+                    if let Value::Text(s) = value.get() {
+                        if let Value::Text(delim) = sep.get() {
+                            types::within(out.len().saturating_add(delim.len()))?;
+                            out.push_str(delim);
+                        }
+                        types::within(out.len().saturating_add(s.len()))?;
+                        out.push_str(s);
+                    }
+                } else if let Value::Text(s) = value.take() { *buf = Some(s); }
             }
             // `AggState` runs these, with the engine.
             Accumulator::User(_) => return Err(crate::scalar::bad()),
             Accumulator::Extreme(best) if func == AggFunc::Any => {
-                if best.is_null() { *best = value; }
+                if best.is_null() { *best = value.take(); }
             }
             Accumulator::Extreme(best) => {
                 let greatest = func == AggFunc::Max || func == AggFunc::BoolOr;
-                let better = match compare(&value, best)? {
+                let better = match compare(value.get(), best)? {
                     None => true,
                     Some(o) => o != Ordering::Equal && (o == Ordering::Greater) == greatest,
                 };
-                if better {
-                    *best = value;
-                }
+                if better { replace(best,value); }
             }
         }
         Ok(())
