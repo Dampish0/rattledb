@@ -197,6 +197,9 @@ the WAL redo loop and the store Restart handler, including compensation,
 allocation, heap and B+tree records. Primary restart finishes deferred
 index inverses and logs their physical changes before publishing. The
 standby never generates its own checkpoint or compensation WAL.
+A checkpoint that the primary took while a transaction was open, such as
+one from the `CHECKPOINT` command, is no restart point for the standby. It
+keeps the one before, and the log since then.
 
 Replay discards cached frames, refreshes the system registry and reloads
 definitions and tree handles before releasing readers. A streamed

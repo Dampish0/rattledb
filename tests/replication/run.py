@@ -863,6 +863,79 @@ def slots():
         print("slot restart and catch-up, missing WAL, cap passed at", end, "bytes")
 
 
+def checkpoints():
+    """A standby follows checkpoints that the primary takes while transactions
+    are open, by command and by itself under load, and restarts after them."""
+    def same(p, r):
+        caught_up(p, r)
+        rows = query(p, "select * from t order by i").rows
+        assert rows == query(r, "select * from t order by i").rows
+        return len(rows)
+
+    with cluster() as (a, b, _):
+        a.start()
+        with connect(0) as p:
+            query(p, "create table t(i int primary key, v text)")
+            query(p, "insert into t select g, 'first' from generate_series(1,2000) g")
+            b.backup()
+            b.start(0)
+            b.logged("streaming from")
+            with connect(1) as r:
+                query(p, "checkpoint")
+                query(p, "insert into t values(-1,'after')")
+                same(p, r)
+                # CREATE ROLE makes the whole block hold the writer's place.
+                for i, end in enumerate(("commit", "rollback", "commit")):
+                    query(p, "begin", "T")
+                    query(p, f"create role ckpt{i}", "T")
+                    query(p, f"update t set v=v||'{i}' where i%3={i}", "T")
+                    query(p, "checkpoint", "T")
+                    query(p, f"insert into t values({-10-i},'{end}')", "T")
+                    query(p, "checkpoint", "T")
+                    query(p, end)
+                    same(p, r)
+                assert query(r, "select rolname from pg_roles where rolname like 'ckpt%' order by 1").rows == [["ckpt0"], ["ckpt2"]]
+
+            def writer(n):
+                with connect(0) as w:
+                    for i in range(60):
+                        query(w, f"insert into t select {n*1000000+i*1000}+g, repeat('{n}',900) from generate_series(1,100) g")
+                        if i % 7 == n:
+                            query(w, "checkpoint")
+                        if i % 10 == n:
+                            query(w, f"begin; create role w{n}_{i}; update t set v='{n}' where i<100; commit")
+
+            with ThreadPoolExecutor(4) as pool:
+                writers = [pool.submit(writer, n) for n in range(1, 5)]
+                for _ in range(6):
+                    time.sleep(.3)
+                    b.stop(True)
+                    b.start(0)
+                    b.logged("streaming from")
+                for w in writers:
+                    w.result()
+            for kill in (False, True):
+                with connect(1) as r:
+                    count = same(p, r)
+                b.stop(kill)
+                b.start(0)
+            with connect(1) as r:
+                assert same(p, r) == count
+            assert "invalid store data" not in b.log.read_text(), b.log.read_text()
+        a.stop()
+        with connect(1) as r:
+            assert scalar(r, "pg_promote()") == "t"
+        with connect(1) as r:
+            query(r, "insert into t values(-100,'promoted')")
+            query(r, "checkpoint")
+        b.stop(True)
+        b.start()
+        with connect(1) as r:
+            assert scalar(r, "count(*) from t") == str(count + 1)
+        b.stop()
+    print("standby followed checkpoints inside transactions and under load,", count, "rows, 9 restarts, promotion")
+
+
 def stats(name, values):
     values = sorted(values)
     print(name, len(values), "p50 %.3f p99 %.3f" %
@@ -1023,7 +1096,7 @@ def databases():
 
 
 if __name__ == "__main__":
-    cases = (baseline, wire, converge, restarts, longrows, reuse, failover, slots, databases, measure)
+    cases = (baseline, wire, converge, restarts, longrows, reuse, failover, slots, checkpoints, databases, measure)
     chosen = sys.argv[1:] or [f.__name__ for f in cases]
     for name in chosen:
         next(f for f in cases if f.__name__ == name)()

@@ -126,8 +126,9 @@ impl Store {
             match &rec.kind {
                 Kind::Commit | Kind::CommitAt(_) | Kind::Abort => { active = None; decision = true; }
                 Kind::Checkpoint { redo_lsn, next_xid, next_rel, active_xids, .. } => {
-                    if !active_xids.is_empty() || *redo_lsn != at { return Err(corrupt()); }
-                    checkpoint = Some(at);
+                    // One taken while a transaction was open needs the log from
+                    // before it. The replica goes on from its last one then.
+                    if active_xids.is_empty() && *redo_lsn == at { checkpoint = Some(at); }
                     s.next_xid = s.next_xid.max(*next_xid);
                     s.next_rel = s.next_rel.max(*next_rel);
                 }

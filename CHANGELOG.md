@@ -55,6 +55,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- A standby follows checkpoints that the primary takes while a transaction is open. One `CHECKPOINT` on the primary, or an automatic one at such a moment, stopped a streaming standby with `invalid store data`, and it didn't recover.
 - A PL/pgSQL function that compares a column with `now()`, `current_setting(...)` or a similar function in `WHERE` uses the present value in every call. Within a session it kept the one from its first call.
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
 - `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
