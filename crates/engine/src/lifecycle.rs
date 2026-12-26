@@ -3,6 +3,11 @@
 use super::*;
 
 impl Engine {
+    /// The session's settings. Other crates can't use the field: `exports` holds
+    /// definitions, which hold an engine, and the prover stops at such a type.
+    pub fn settings(&self) -> &Settings { &self.settings }
+    pub fn settings_mut(&mut self) -> &mut Settings { &mut self.settings }
+
     /// Store::open completes recovery before we inspect any definitions or keys.
     pub fn open(dir: &str, options: Options) -> Result<Engine, SqlError> {
         Engine::from_store(Store::open(dir, options)?, None)

@@ -32,8 +32,8 @@ impl Turning<'_, '_> {
 impl engine::Turn for Turning<'_, '_> {
     fn turn(&mut self, db: &mut Engine, commit: bool, chain: bool) -> Result<(), SqlError> {
         if commit { db.finish_turn()?; }
-        let chained = if chain { Some(db.settings.characteristics()) } else { None };
-        self.batch.settings = db.settings.clone();
+        let chained = if chain { Some(db.settings().characteristics()) } else { None };
+        self.batch.settings = db.settings().clone();
         let hollow = db.hollow();
         self.batch.give_back(std::mem::replace(db, hollow));
         self.batch.finish(commit, Some(self.stream))?;
@@ -69,7 +69,7 @@ impl Session<'_> {
         if result.is_err() { error_notices(out, &db, &self.text); }
         // A transaction that could not end or begin has left the engine there.
         if !self.batch.lent() { return Ok(result?); }
-        if result.is_ok() { self.batch.settings = db.settings.clone(); }
+        if result.is_ok() { self.batch.settings = db.settings().clone(); }
         self.batch.give_back(db);
         Ok(result?)
     }

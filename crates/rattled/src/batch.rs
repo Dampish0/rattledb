@@ -200,7 +200,7 @@ impl<'a> Batch<'a> {
         }
         drop(root);
         let db = self.db.as_mut().ok_or_else(missing)?;
-        db.settings = self.settings.clone();
+        *db.settings_mut() = self.settings.clone();
         db.refresh_identity()?;
         db.attach(&mut self.local);
         let result = f(db);
@@ -518,7 +518,7 @@ impl<'a> Batch<'a> {
     pub fn acquire(&mut self) -> Result<&mut Engine, SqlError> {
         self.check_cancel()?;
         let db = self.db.as_mut().ok_or_else(missing)?;
-        if std::mem::take(&mut self.refresh) { db.settings = self.settings.clone(); }
+        if std::mem::take(&mut self.refresh) { *db.settings_mut() = self.settings.clone(); }
         db.refresh_identity()?;
         db.set_implicit_block(self.implicit_block);
         Ok(db)
@@ -557,7 +557,7 @@ impl<'a> Batch<'a> {
             root.schema.session(self.space.store.clone(), self.shared.node.clone())
         };
         db.ground();
-        db.settings = self.settings.clone();
+        *db.settings_mut() = self.settings.clone();
         db.refresh_identity()?;
         db.set_admin(self.admin);
         db.prepare_database(text)

@@ -204,7 +204,7 @@ use catalog::{display, ColumnDef, Row, Table};
 use eval::{eval, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
-pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.3.0-alpha)";
+pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.4.0-alpha)";
 
 /// PostgreSQL's limit on the columns of a table.
 const MAX_COLUMNS: usize = 1600;
@@ -256,7 +256,7 @@ impl QueryResult {
 }
 
 pub struct Engine {
-    pub settings: Settings,
+    pub(crate) settings: Settings,
     patterns: std::sync::Mutex<regex::Cache>,
     /// The last zone named in timezone() or date_trunc() this statement.
     zone_memo: std::sync::Mutex<Option<(String,types::Zone)>>,
