@@ -2,7 +2,7 @@
 
 New here? Start with the [quick start](../README.md#quick-start), then [Running a server](operations.md).
 
-These guides describe `main`. For a release, open the same folder at its tag, for example [v0.3.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.3.0-alpha/docs).
+These guides describe `main`. For a release, open the same folder at its tag, for example [v0.4.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.4.0-alpha/docs).
 
 ## Operate
 

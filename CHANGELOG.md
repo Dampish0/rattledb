@@ -4,6 +4,30 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [0.4.0-alpha] - unreleased
+
+### Added
+
+- In READ COMMITTED, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE` and `CREATE INDEX` on ordinary tables, temporary tables, and `DO`, `CALL` and functions that only change rows no longer hold up every other writer until the transaction ends, only those who use the same tables.
+- `pg_dump` works while other sessions write, and `pg_dump -j` works.
+- All 15 predefined roles of PostgreSQL 17, and `COPY` and the file functions on the server's files.
+- The types `pg_lsn`, `xid8`, `pg_snapshot` and `"char"`, and row types as column types.
+- Client encodings with one byte per character, among them `WIN1252`, which `psql` on Windows asks for.
+- Every number template in `to_char` and `to_number`, the date methods of SQL/JSON paths, and functions behind casts and operators by name, such as `date(created_at)`.
+
+### Changed
+
+- Queries on the system catalogs read only the rows they need.
+- Joins on computed values look up equal values instead of comparing every pair of rows.
+- Indexes and partition pruning work with expressions that have one value for the whole query, such as `$1 + 1` or `now() - interval '1 day'`.
+- Text search reads long documents in linear time: 17,000 words took over 10 s, now 0.1 s.
+
+### Fixed
+
+- Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
+- A domain whose `CHECK` or `DEFAULT` uses a user-defined operator works after a restart.
+- Columns of a domain type keep it in views and `CREATE TABLE AS`.
+
 ## [0.3.0-alpha] - 2026-12-26
 
 ### Added
@@ -48,6 +72,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.4.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.4.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.1.0-alpha
