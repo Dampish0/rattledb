@@ -284,7 +284,10 @@ impl Engine {
             events.insert(db,row,conflict.as_ref(),update.as_mut(),&mut affected)
         };
         match plan {
-            InsertPlan::Values(rows) => for row in rows { insert(self,row,&[])?; },
+            InsertPlan::Values(rows) => {
+                let listed = given::listed(&Execution::new(self),rows)?;
+                for row in listed.as_ref().unwrap_or(rows) { insert(self,row,&[])?; }
+            }
             InsertPlan::Select(plan,bound) => {
                 for input in plan.execute(&Execution::new(self),&[])? { insert(self,bound,&input)?; }
             }

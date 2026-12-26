@@ -629,6 +629,14 @@ impl Plan {
     /// Whether its rows come from its own FROM list and nowhere else.
     pub(super) fn joins_only(&self) -> bool { self.set.is_none() && self.recursive.is_none() && self.ctes.is_empty() }
 
+    /// The expressions of a query over no table, such as `SELECT nextval('s')`.
+    pub(super) fn without_table(&self) -> Option<Vec<&Bound>> {
+        if !self.joins_only() || !self.inputs.is_empty() || !self.windows.is_empty() || !self.srfs.is_empty()
+            || !self.group_srfs.is_empty() || !self.aggregates.is_empty() { return None; }
+        Some(self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
+            .chain(&self.limit).chain(&self.offset).collect())
+    }
+
     /// Whether it reads nothing of the queries around it.
     pub fn alone(&self) -> bool { self.fixed.0.is_some() }
 
