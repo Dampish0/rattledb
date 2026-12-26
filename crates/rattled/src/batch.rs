@@ -13,6 +13,8 @@ use store::{SnapshotGuard, Csn, Budget, locks::{self,Client,Resource}};
 
 #[path = "prepared.rs"]
 mod prepared;
+#[path = "importing.rs"]
+mod importing;
 
 struct Probe(Watch,engine::Settings,Arc<AtomicBool>);
 
@@ -260,8 +262,10 @@ impl<'a> Batch<'a> {
         let repeatable = client.repeatable;
         if ddl { self.lock_schema(&client,stmt)?; }
         let dml = matches!(stmt,Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) |
-            Statement::LockTable(..) | Statement::With(..)) || matches!(stmt,Statement::Copy(c) if c.input);
-        let data = dml || define || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
+            Statement::LockTable(..) | Statement::With(..)) || matches!(stmt,Statement::Copy(c) if c.input || matches!(c.source,sql::CopySource::Change(_)));
+        // It reads like a query. If a function in it writes, it has the store to itself.
+        let copying = !dml && matches!(stmt,Statement::Copy(_));
+        let data = dml || define || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
         let control = matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
             Statement::BeginReadWrite | Statement::Setting { .. } | Statement::Savepoint(_) |
             Statement::Release(_) | Statement::RollbackTo(_) | Statement::SetConstraints(..) |
@@ -306,7 +310,7 @@ impl<'a> Batch<'a> {
             drop(root);
             private = dml || define || !effects.read_safe(text);
             if private {
-                read = define || effects.private_safe(text);
+                read = define || !copying && effects.private_safe(text);
                 if read {
                     admit(&client,locks::ACCESS,reads.then_some(locks::ACCESS))?;
                     // An earlier statement of the transaction took it.
@@ -546,6 +550,7 @@ impl<'a> Batch<'a> {
         // The list of sessions keeps only the start of a long statement.
         self.settings.query = if text.len() > 1023 { Some(Arc::from(text)) } else { None };
         let define = self.begin(stream,stmt,text,mode,ddl)?;
+        if let Some(id) = importing::named(stmt) { self.import(id)?; }
         // Code that changes definitions says so itself. But a serializable
         // transaction isn't tracked while it runs code.
         self.ddl |= ddl && (!Engine::turns(stmt) || self.settings.isolation() == "serializable");
@@ -562,6 +567,7 @@ impl<'a> Batch<'a> {
         db.participate(client,false)?;
         db.define_privately(define)?;
         db.command(self.command,self.space.budget.limit())?;
+        db.exports_to(self.shared.exports.clone(),(self.version,self.cluster));
         self.refresh = true;
         self.vacuum |= matches!(stmt, Statement::Maintenance { vacuum: true, .. });
         Ok(())
@@ -774,6 +780,7 @@ impl<'a> Batch<'a> {
 
     pub fn finish(&mut self, commit: bool, stream:Option<&Arc<TcpStream>>) -> Result<(), SqlError> {
         let Some(saved) = self.saved.take() else { return Ok(()); };
+        self.two_phase.exported = self.shared.exports.end(self.settings.pid);
         self.unregister();
         self.pinned = None;
         self.pinned_effects = None;

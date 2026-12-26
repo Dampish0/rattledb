@@ -519,6 +519,7 @@ const CALLED_2: &str = "3016|has_column_privilege|26 25 25 25|16|f|s|t|f|has_col
 3537|pg_describe_object|26 26 23|25|f|s|t|f|pg_describe_object
 3808|pg_get_function_arg_default|26 23|25|f|s|t|f|pg_get_function_arg_default
 3839|pg_identify_object|26 26 23|2249|f|s|t|f|pg_identify_object
+3809|pg_export_snapshot||25|f|v|t|f|
 3935|pg_sleep_for|1186|2278|f|v|t|f|
 3936|pg_sleep_until|1184|2278|f|v|t|f|
 3939|mxid_age|28|23|f|s|t|f|mxid_age

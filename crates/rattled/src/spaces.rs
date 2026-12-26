@@ -99,6 +99,8 @@ pub struct Shared {
     pub(super) store: store::Store,
     pub(super) gate: Gate,
     pub(super) budget: Budget,
+    /// The snapshots of open transactions that others may start on.
+    pub(super) exports: Arc<engine::Exports>,
     /// `postgres`, which answers login admission (cluster-wide rows are
     /// the same in every database). Kept even if that database is dropped.
     pub(super) root: Arc<Space>,
@@ -143,7 +145,7 @@ impl Shared {
         let root = Space::new(&engine, store.clone(), budget.space(), None, 1, 1, false);
         registry.track_locks(root.oid, &root.locks);
         let running = store.running();
-        let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, root: root.clone(),
+        let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
             spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();

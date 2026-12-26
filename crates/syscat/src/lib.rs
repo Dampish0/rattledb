@@ -13,6 +13,7 @@ pub mod metadata;
 pub mod methods;
 pub mod opclasses;
 pub mod physical;
+pub mod running;
 pub mod setting_flags;
 pub mod settings;
 pub mod signatures;

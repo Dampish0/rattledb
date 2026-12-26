@@ -673,6 +673,13 @@ impl Engine {
         let command = if local { "set" } else { command };
         if command == "show" { return s.run(command,name,None); }
         if matches!(name,"transaction"|"characteristics") {
+            // The session has taken over the snapshot of a statement by itself.
+            if input.is_some_and(|v| v.starts_with("snapshot=")) {
+                if self.stack.nested() {
+                    return Err(SqlError::new("25001","SET TRANSACTION SNAPSHOT must be called before any query".to_string()));
+                }
+                return Ok(QueryResult::command("SET".to_string()));
+            }
             for mode in input.unwrap_or("").split(';') {
                 if let Some((k,v)) = mode.split_once('=') { s.scoped(local,|s| s.run("set",k,Some(v)))?; }
             }

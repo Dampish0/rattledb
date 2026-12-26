@@ -147,7 +147,7 @@ impl Engine {
         if names.is_empty() { quoted.fill(true); }
         let table = match &spec.source {
             sql::CopySource::Table(name,_) => Some(self.lookup(name)?),
-            sql::CopySource::Query(_) => None,
+            sql::CopySource::Query(_) | sql::CopySource::Change(_) => None,
         };
         for id in names {
             if let Some(table) = table {
@@ -282,11 +282,27 @@ impl Engine {
         Ok(())
     }
 
+    /// Run the statement of a COPY (INSERT … RETURNING …) TO.
+    pub(super) fn copy_change(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
+        let body = match statement { Statement::With(_, body) => body, other => other };
+        let returns = match body {
+            Statement::Insert(s) => !s.returning.is_empty(),
+            Statement::Update(s) => !s.returning.is_empty(),
+            Statement::Delete(s) => !s.returning.is_empty(),
+            Statement::Merge(s) => !s.returning.is_empty(),
+            _ => true,
+        };
+        self.check_rules_in_copy(body, returns)?;
+        if !returns { return Err(SqlError::new("0A000", String::from("COPY query must have a RETURNING clause"))); }
+        self.run(statement)
+    }
+
     /// Convert table COPY TO to a projection, preserving order and column names.
     /// The binary format needs the values too.
     pub fn copy_source(&self, source: &sql::CopySource, binary: bool) -> Result<QueryResult, SqlError> {
         match source {
             sql::CopySource::Query(q) => self.select_as(q,binary),
+            sql::CopySource::Change(_) => Err(SqlError::new("0A000", String::from("statement needs a session"))),
             sql::CopySource::Table(name, list) => {
                 self.known_schema(name)?;
                 let only = self.lookup(name).map_err(unplaced)?.part.heirs;

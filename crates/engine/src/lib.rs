@@ -8,6 +8,8 @@ mod dispatch;
 mod event_changes;
 mod event_objects;
 mod event_triggers;
+mod exports;
+pub use exports::{Export, Exports};
 mod json_deparse;
 mod json_eval;
 mod json_sql;
@@ -279,6 +281,8 @@ pub struct Engine {
     defining_view: std::cell::Cell<bool>,
     /// The error of a concurrent index build, raised once its invalid index is committed.
     failed_build: Option<SqlError>,
+    /// The cluster's exported snapshots, and the generation of this session's definitions.
+    exports: Option<(std::sync::Arc<Exports>,(u64,u64))>,
     bindings: RefCell<Option<views::Bindings>>,
     literals: RefCell<Option<literals::Literals>>,
     reach: RefCell<query::Reach>,

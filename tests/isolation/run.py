@@ -1013,8 +1013,52 @@ def xids():
         ("w", "commit"), ("r", box), ("r", listed), ("r", "commit"), ("r", box)]
     yield "snapshot/ddl", [("w", "begin"), ("w", put.format(1)), ("w", "create table iso_x(a int)"), ("s", put.format(2)),
         ("r", box), ("w", box), ("w", "commit"), ("r", box), ("s", "drop table iso_x")]
+    yield from dumps()
+    yield from exports()
     yield "snapshot/failed", [("w", "begin"), ("w", put.format(1)), ("s", note), ("w", "select 1/0"), ("r", box),
         ("w", "commit"), ("r", box)]
+
+
+def dumps():
+    """COPY ... TO reads its snapshot beside writers, as pg_dump needs."""
+    change, other = ("update iso_pair set v=v+1 where k=%d" % k for k in (1, 2))
+    table, query = "@copy-to copy iso_pair(k,v) to stdout", "@copy-to copy (select sum(v) from iso_pair) to stdout"
+    yield "dump/repeatable", [("r", RR + " read only"), ("r", table), ("w", change), ("r", table), ("w", "begin"), ("w", other),
+        ("r", query), ("s", table), ("w", "commit"), ("r", table), ("r", "commit"), ("r", table)]
+    yield "dump/committed", [("w", "begin"), ("w", change), ("r", "begin"), ("r", table), ("s", other), ("r", table), ("w", table),
+        ("w", "commit"), ("r", query), ("r", "commit")]
+    yield "dump/writer", [("r", RR), ("r", change), ("w", other), ("r", table), ("r", "commit"), ("r", table)]
+    yield "dump/writes", [("w", "begin"), ("w", change), ("s", "begin"), ("s", table), ("w", "commit"),
+        ("r", "@copy-to copy (update iso_pair set v=v+1 where k=2 returning k, v) to stdout"), ("s", table), ("s", "commit")]
+    yield "dump/serializable", [("r", "begin isolation level serializable"), ("s", "begin isolation level serializable"), ("r", table),
+        ("s", table), ("r", change), ("s", other), ("r", "commit"), ("s", "commit")]
+
+
+def exports():
+    """pg_export_snapshot() and SET TRANSACTION SNAPSHOT."""
+    change, other = ("update iso_pair set v=v+1 where k=%d" % k for k in (1, 2))
+    take, ser = "set transaction snapshot '@exported'", "begin isolation level serializable"
+    yield "export/repeatable", [("r", RR), ("r", PAIR), ("w", change), ("r", "@export"), ("w", other), ("s", RR), ("s", take),
+        ("s", PAIR), ("r", "commit"), ("w", change), ("s", PAIR), ("s", change), ("s", "rollback"), ("s", PAIR)]
+    yield "export/committed", [("r", "begin"), ("r", "@export"), ("w", change), ("r", PAIR), ("s", RR + " read only"), ("s", take),
+        ("s", PAIR), ("r", "commit"), ("s", PAIR), ("s", change), ("s", "rollback")]
+    yield "export/writer", [("r", RR), ("r", change), ("r", "@export"), ("s", RR), ("s", take), ("s", PAIR), ("r", "commit"),
+        ("s", PAIR), ("s", other), ("s", "commit"), ("r", PAIR)]
+    yield "export/ended", [("r", "begin"), ("r", "@export"), ("s", RR), ("s", take), ("r", "commit"), ("w", change), ("w", RR),
+        ("w", take), ("w", "rollback"), ("s", PAIR), ("s", "commit")]
+    yield "export/several", [("r", "begin"), ("r", "@export"), ("s", RR), ("s", take), ("w", change), ("r", "@export"), ("w", RR),
+        ("w", take), ("s", PAIR), ("w", PAIR), ("s", "@export"), ("s", "commit"), ("r", "rollback"), ("w", PAIR), ("w", "commit")]
+    yield "export/definitions", [("r", RR), ("r", PAIR), ("r", "@export"), ("w", "create table iso_new(a int)"), ("s", RR), ("s", take),
+        ("s", PAIR), ("r", "commit"), ("s", BALANCE), ("w", "drop table iso_new"), ("s", PAIR), ("s", other), ("s", "rollback")]
+    yield "export/late", [("r", "begin"), ("r", "@export"), ("s", RR), ("s", PAIR), ("s", "savepoint a"), ("w", RR), ("w", "savepoint a"),
+        ("r", "commit"), ("s", "rollback"), ("w", "rollback")]
+    yield "export/serializable", [("r", ser), ("r", PAIR), ("r", "@export"), ("s", ser), ("s", take), ("s", PAIR), ("r", change),
+        ("s", other), ("r", "commit"), ("s", "commit"), ("w", PAIR)]
+    yield "export/levels", [("r", RR), ("r", "@export"), ("s", ser), ("s", take), ("s", "rollback"), ("r", "commit"),
+        ("r", ser + " read only"), ("r", "@export"), ("s", ser), ("s", take), ("s", "rollback"),
+        ("s", ser + " read only"), ("s", take), ("w", change), ("s", PAIR), ("r", "commit"), ("s", "commit")]
+    yield "export/both", [("r", RR), ("r", "@export"), ("w", change), ("s", RR), ("s", take), ("r", change), ("s", change),
+        ("r", "rollback"), ("s", "rollback"), ("w", PAIR)]
 
 
 def waits():
@@ -1135,10 +1179,33 @@ def copy_out(conn, data):
             rows.append(code)
 
 
+def copied(conn, sql):
+    """Run COPY ... TO STDOUT and return its lines in order, or the code of the error."""
+    conn._send(b"Q", sql.encode() + b"\0")
+    rows = []
+    while True:
+        kind, r = conn._read_message()
+        if kind == "Z":
+            conn.status = r.byte().decode()
+            return [conn.status, sorted(rows)]
+        if kind == "d":
+            rows.append(bytes(r.body).decode().rstrip("\n"))
+        elif kind == "C":
+            rows.append(r.cstring())
+        elif kind == "E":
+            rows.append(pgclient._fields(r)["C"])
+
+
+# The snapshot that a session exported last.
+exported = {"id": "00000001-00000001-1"}
+
+
 def run(conn, sql):
     if sql.startswith("@copy-begin "):
         copy_in(conn, sql[12:])
         return "copying"
+    if sql.startswith("@copy-to "):
+        return copied(conn, sql[9:])
     if sql.startswith("@copy-end "):
         return copy_out(conn, sql[10:])
     if sql.startswith("@copy "):
@@ -1153,6 +1220,10 @@ def run(conn, sql):
         result = list(transcript(conn, frames + [sync]))
         assert not any(line.startswith("E ") for line in result), result
         return result
+    if sql == "@export":
+        exported["id"] = conn.query("select pg_catalog.pg_export_snapshot()")[0].rows[0][0]
+        return "exported"
+    sql = sql.replace("@exported", exported["id"])
     if sql == "@notification":
         kind, r = conn._read_message()
         assert kind == "A", kind
@@ -1168,7 +1239,7 @@ def run(conn, sql):
             assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23503", "40P01",
                                     "21000", "55000", "25006", "25P02", "23P01", "57014",
                                     "42501", "XX000", "42601", "42703", "42P01", "42701", "42P07", "23514",
-                                    "2BP01", "0A000"), (sql, r.error)
+                                    "2BP01", "0A000", "42704"), (sql, r.error)
             rows.append(r.error["C"])
         else:
             rows.append(r.rows if r.columns else r.tag)

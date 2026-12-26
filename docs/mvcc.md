@@ -215,6 +215,21 @@ rollbacks. Neither is stored: after a start or a promotion the outcome of
 older transactions is NULL. A standby refuses pg_current_snapshot() (0A000),
 as the primary doesn't send its set.
 
+`COPY ... TO` reads its snapshot like a query, so `pg_dump` works beside
+writers and doesn't hold them up. Only if its own query writes, or calls code
+that may, does it run alone under the installer lease.
+
+`pg_export_snapshot()` puts the image that the statement reads, and the
+definitions that go with it, on a list for the whole cluster
+(`engine/src/exports.rs`) until the transaction ends. `SET TRANSACTION
+SNAPSHOT` takes both over (`rattled/src/importing.rs`), so parallel `pg_dump
+-j` works. The importer counts as a reader of its own and shares the
+exporter's lock on the definitions without queueing, so a waiting `ALTER
+TABLE` can't get in between and stop both. Unlike PostgreSQL, it also sees the
+definitions as they were at the export, and a transaction that has changed
+definitions can't export (0A000). The lists of exported snapshots are in
+memory only.
+
 A reader registers and takes an Arc guard under that same mutex. All
 row accesses then borrow its session-local transaction, including index
 fetches, subqueries, joins, nested SQL and policy evaluation. Reader

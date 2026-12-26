@@ -64,7 +64,8 @@ fn effects_follow_routines_views_and_domains() {
     let effects = db.schema().effects();
     for safe in ["select i from t", "select pure(i) from t", "select * from w", "select 1::int",
         "select i as comment from t", "select \"call\", t.cluster from t", "with copy as (select 1) select * from copy",
-        "explain (costs off) select i as comment from t", "explain verbose select i as comment from t"] {
+        "explain (costs off) select i as comment from t", "explain verbose select i as comment from t",
+        "copy t to stdout", "COPY t(i) TO STDOUT (format csv)", "copy (select i from t) to stdout", "copy \"from\" to stdout"] {
         assert!(effects.read_safe(safe));
     }
     for private in ["insert into t(comment) values (1)", "update t set call = 1", "select comment from t for update",
@@ -78,7 +79,9 @@ fn effects_follow_routines_views_and_domains() {
     }
     for unsafe_text in ["", " ", "select g(1)", "select outer_call()", "select 1::d", "select * from v",
         "lock t", "select i from t for share", "refresh materialized view w", "comment on table t is 'x'",
-        "vacuum", "analyze t", "select 'unterminated"] {
+        "vacuum", "analyze t", "select 'unterminated", "copy (select g(1)) to stdout",
+        "copy (insert into t select 1 returning i) to stdout", "copy (delete from t returning i) to stdout", "copy v to stdout",
+        "copy t from stdin", "copy \"to\" from stdin", "copy t(\"to\") from stdin"] {
         assert!(!effects.read_safe(unsafe_text));
     }
 }

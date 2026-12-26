@@ -288,6 +288,8 @@ def kill_at(root, proc, c, statement, tag):
         proc.kill()
         assert proc.wait(30) == -signal.SIGKILL
         if not hit and answered:
+            reply = c.sock.recv(65536)
+            assert reply[:1] != b"E", reply
             return None
         assert hit, ("missing WAL operation", tag)
         return COMMITTED if committed(wal, start) else tail(wal, start)[1]

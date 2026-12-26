@@ -29,7 +29,7 @@ fn immutable(name: &str) -> bool {
 /// Whether a call may give something else for each row.
 pub(super) fn volatile(name: &str) -> bool {
     matches!(name,"timeofday" | "current_query" | "pg_tablespace_size" | "pg_collation_actual_version" | "pg_database_collation_actual_version" | "pg_sleep_for"
-        | "pg_sleep_until" | "pg_sequence_last_value" | "array_shuffle" | "array_sample")
+        | "pg_sleep_until" | "pg_sequence_last_value" | "array_shuffle" | "array_sample" | "pg_export_snapshot")
 }
 
 /// Whether a stored expression, such as an index's, can't use it.
@@ -60,7 +60,7 @@ pub(super) fn signature(name: &str, types: &[Type]) -> Option<(Vec<Type>, Type)>
     let whole = matches!(first,Int2 | Int4 | Int8);
     Some(match (name,types.len()) {
         ("timeofday" | "current_query" | "getpgusername" | "getdatabaseencoding" | "unicode_version" | "icu_unicode_version"
-            | "system_user",0) => (vec![],Text),
+            | "system_user" | "pg_export_snapshot",0) => (vec![],Text),
         ("pg_jit_available",0) => (vec![],Bool),
         ("inet_client_addr" | "inet_server_addr",0) => (vec![],Inet),
         ("inet_client_port",0) => (vec![],Int4),
@@ -406,6 +406,7 @@ impl Engine {
                 let node = self.replication.as_ref()?;
                 node.sessions.list().into_iter().find(|r| r.pid == settings.pid).map(|r| r.query)
             })),
+            ("pg_export_snapshot",_) => self.export_snapshot()?,
             ("getpgusername",_) => Text(settings.identity().0),
             ("getdatabaseencoding",_) => Text("UTF8".to_string()),
             ("unicode_version",_) => Text(normalize::VERSION.to_string()),

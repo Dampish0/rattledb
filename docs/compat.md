@@ -160,6 +160,8 @@ Known differences, kept out of those files:
 | A `"char"` value of 128 to 255 in `ORDER BY`, `<` and `>` | sorts after ASCII | sorts as its text, `\377` |
 | `"char" \|\| 'text'` | 42725, ambiguous | joins them |
 | `pg_current_snapshot()` and `txid_current_snapshot()` on a standby | the transactions the primary runs | 0A000; the primary doesn't send them |
+| `pg_export_snapshot()` in a transaction that has created or changed tables, functions or other definitions | exports the state without them | 0A000 |
+| `pg_export_snapshot()` inside a PL/pgSQL block with `EXCEPTION` | 25001 | exports |
 | `pg_xact_status()` and `txid_status()` of a transaction from before the server started or was promoted | its outcome while the commit log keeps it | NULL, as for one that is too old |
 | `information_schema.tables` and `columns` | list the system catalogs too | list the user's relations only |
 | `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |

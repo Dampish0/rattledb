@@ -47,3 +47,8 @@ from `RATTLEDB_BIN` or the tree's build.
 
 `limits.py` (the connection limit) and `autovacuum.py` (ANALYZE beside writers
 and automatic ANALYZE) start their own servers from `RATTLEDB_BIN`.
+
+`python3 -B tests/clients/dump_busy.py PORT` dumps the server with pg_dump 17,
+also with several workers, while other sessions move units between tables and
+change definitions. It restores each dump into a new database and checks that
+nothing is missing or counted twice. Run it on a disposable cluster.

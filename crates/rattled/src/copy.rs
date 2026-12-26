@@ -46,7 +46,7 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
 
 /// The encoding that the data has to be converted from or to. The fields of the binary format have the
 /// session's encoding, whatever the option says.
-fn converts(batch: &Batch, spec: &CopyStatement) -> Result<Option<Charset>, SqlError> {
+pub(super) fn converts(batch: &Batch, spec: &CopyStatement) -> Result<Option<Charset>, SqlError> {
     let Some((name, at)) = &spec.encoding else { return Ok(encoding::charset(&batch.settings)) };
     let named = Encoding::parse(name).ok_or_else(|| engine::encoding::unsupported(name).map(|e| e.or_at(*at)).unwrap_or_else(||
         SqlError::at("22023", String::from("argument to option \"encoding\" must be a valid encoding name"), *at)))?;
@@ -698,9 +698,8 @@ fn encode(s: &CopyStatement, out: &mut Vec<u8>, value: &str, force: bool, single
     }
 }
 
-pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batch, s: &CopyStatement) -> Result<usize, Failure> {
-    let set = converts(batch, s)?;
-    let result = batch.acquire()?.copy_source(&s.source, s.binary)?;
+pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batch, s: &CopyStatement, set: Option<Charset>, result: &engine::QueryResult)
+    -> Result<usize, Failure> {
     let columns = result.columns.as_deref().unwrap_or_default();
     let force = batch.acquire()?.copy_quoted(s, columns)?;
     let mut sink = Sink::open(stream, out, s, columns.len())?;
@@ -716,7 +715,7 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
                     line.extend_from_slice(&(-1i32).to_be_bytes());
                     continue;
                 };
-                let mut bytes = protocol::binary_field(&result, index, i, c.type_oid, text)?;
+                let mut bytes = protocol::binary_field(result, index, i, c.type_oid, text)?;
                 if let Some(set) = set { bytes = encoding::value(set, c.type_oid, c.type_size, 1, &bytes)?; }
                 line.extend_from_slice(&i32::try_from(bytes.len()).unwrap_or(i32::MAX).to_be_bytes());
                 line.extend_from_slice(&bytes);

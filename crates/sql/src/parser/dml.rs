@@ -84,11 +84,25 @@ impl<'a> Parser<'a> {
         Err(self.unexpected())
     }
 
+    /// Whether the parenthesis here holds a statement that may write.
+    fn copies_change(&self) -> bool {
+        ["insert","update","delete","merge","with"].iter().any(|w| self.is_kw_n(1,w))
+    }
+
     pub(super) fn copy_statement(&mut self) -> Result<Statement, SqlError> {
         self.bump();
         let binary = self.eat_kw("binary");
         if binary && self.is(&TokenKind::LParen) { return Err(self.unexpected()); }
-        let source = if self.eat(&TokenKind::LParen) {
+        let source = if self.is(&TokenKind::LParen) && self.copies_change() {
+            self.bump();
+            let inner = self.statement()?;
+            self.expect(&TokenKind::RParen)?;
+            match inner {
+                Statement::Select(q) => CopySource::Query(Box::new(q)),
+                other => CopySource::Change(Box::new(other)),
+            }
+        } else if self.eat(&TokenKind::LParen) {
+            if !self.query_start() && !self.is(&TokenKind::LParen) { return Err(self.unexpected()); }
             CopySource::Query(self.subquery().map_err(|e| if e.message == "SELECT ... INTO is not allowed here" {
                 SqlError::new("0A000", String::from("COPY (SELECT INTO) is not supported"))
             } else { e })?)
@@ -97,9 +111,8 @@ impl<'a> Parser<'a> {
             let columns = if self.is(&TokenKind::LParen) { Some(self.name_list()?) } else { None };
             CopySource::Table(table, columns)
         };
-        let input = self.eat_kw("from");
+        let input = matches!(source, CopySource::Table(..)) && self.eat_kw("from");
         if !input { self.expect_kw("to")?; }
-        if input && matches!(source, CopySource::Query(_)) { return Err(self.unexpected()); }
         let end = self.copy_end()?;
         let mut options = CopyOptions::default();
         if binary { options.format = Some(String::from("binary")); }
@@ -129,7 +142,7 @@ impl<'a> Parser<'a> {
         let mut filter = None;
         if self.is_kw("where") {
             if !input {
-                return Err(if matches!(source, CopySource::Query(_)) { self.unexpected() }
+                return Err(if !matches!(source, CopySource::Table(..)) { self.unexpected() }
                     else { SqlError::at("42601", String::from("WHERE clause not allowed with COPY TO"), self.start()) });
             }
             self.bump();

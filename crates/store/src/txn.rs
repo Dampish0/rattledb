@@ -150,6 +150,13 @@ impl Txn {
         self.last != 0 || !self.steps.is_empty() || !self.journal.edits.is_empty() || self.journal.overflowed()
     }
 
+    /// The committed image that it reads: its own, or the newest one for the
+    /// writer that has the store to itself.
+    pub fn image(&self) -> Result<Option<crate::SnapshotGuard>,SqlError> {
+        if let Some(root) = &self.snapshot { return Ok(Some(root.clone())); }
+        match &self.locks { Some(l) => l.manager.latest(), None => Ok(None) }
+    }
+
     pub fn repin(&mut self, root: crate::SnapshotGuard) -> Result<(),SqlError> {
         if self.snapshot.is_none() { return Err(invalid()); }
         let known = root.changes().csn;

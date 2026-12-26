@@ -663,7 +663,7 @@ impl<'a> Session<'a> {
                 let result = if spec.input {
                     self.copy_from(stream, out, stmt, source, mode, spec, &mut context)
                 } else {
-                    copy::output(socket(stream)?, out, &mut self.batch, spec)
+                    self.copy_to(stream, out, stmt, source, mode, spec)
                 };
                 // COPY converts what it frames, and flushes on the way.
                 self.border.done(out);
@@ -692,6 +692,35 @@ impl<'a> Session<'a> {
         self.batch.settings.set_deferrable();
         self.batch.acquire()?.settings.set_deferrable();
         Ok(())
+    }
+
+    /// Read everything first, on a snapshot or, if that reached a write, under
+    /// the installer lease. Then send it.
+    fn copy_to(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
+               mode: Option<&str>, spec: &sql::CopyStatement) -> Result<usize, Failure> {
+        let set = copy::converts(&self.batch, spec)?;
+        if matches!(spec.source, sql::CopySource::Change(_)) {
+            self.batch.rerun();
+            let (result, _) = self.execute(stream, out, stmt, text, mode, None, None)?;
+            for notice in result.notices.iter().filter(|n| self.batch.settings.hears(n.severity)) {
+                wire::put_notice(out, &diagnostic(notice.severity, &notice.error, &self.text));
+            }
+            return copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result);
+        }
+        let mut retried = false;
+        loop {
+            let db = self.batch.acquire()?;
+            let result = db.copy_source(&spec.source, spec.binary);
+            db.clear_probe();
+            if result.is_err() && !retried && db.snapshot_denied() {
+                drop(db.error_notices());
+                retried = true;
+                self.batch.force_lease();
+                self.batch.note_statement(stmt, stream, text, mode)?;
+                continue;
+            }
+            return copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result?);
+        }
     }
 
     /// Read the client's rows, then write them as one statement: on the

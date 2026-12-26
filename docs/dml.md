@@ -195,6 +195,11 @@ source using the SELECT join executor. Each target row uses the first
 match in execution order. Make the match unique for deterministic results.
 A bare star includes joined inputs. Use target_alias.* for only the target.
 
+`COPY (INSERT ... RETURNING ...) TO` sends the rows that the statement
+returns, also for UPDATE, DELETE, MERGE and a WITH that contains one. The
+statement runs like it does alone. Without RETURNING, or with rules that
+make several queries of it or none, it fails with 0A000.
+
 ## Persistence
 
 `CREATE UNLOGGED TABLE` and `ALTER TABLE ... SET LOGGED | UNLOGGED` record the

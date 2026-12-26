@@ -668,6 +668,32 @@ impl Engine {
         Ok(())
     }
 
+    /// COPY takes the rows of one query, so rules may not make more of it, or none.
+    pub(crate) fn check_rules_in_copy(&self, statement: &Statement, asked: bool) -> Result<(), SqlError> {
+        let (name, event) = match statement {
+            Statement::Insert(s) => (&s.table, INSERT),
+            Statement::Update(s) => (&s.table.name, UPDATE),
+            Statement::Delete(s) => (&s.table.name, DELETE),
+            _ => return Ok(()),
+        };
+        let Some(rel) = self.ruled(name, event)? else { return Ok(()); };
+        let mut rules = Vec::new();
+        for (_, rule) in self.rules_on(rel, event) { rules.push((super::definition(&rule.source)?, rule)); }
+        let unconditional = rules.iter().any(|(d, r)| r.instead && d.qual.is_none());
+        let queries = rules.iter().map(|(d, _)| d.actions.len()).sum::<usize>().saturating_add(usize::from(!unconditional));
+        let refuse = |what: &str| Err(SqlError::new("0A000", what.to_string()));
+        // The rewrite itself refuses a RETURNING that no rule provides.
+        let provided = rules.iter().any(|(d, r)| r.instead && d.qual.is_none() && d.actions.iter().any(|a| !returned(a).is_empty()));
+        if asked && !provided && rules.iter().any(|(_, r)| r.instead) { return Ok(()); }
+        if queries == 0 { return refuse("DO INSTEAD NOTHING rules are not supported for COPY"); }
+        if queries == 1 { return Ok(()); }
+        for (d, r) in &rules {
+            if r.instead && d.qual.is_some() { return refuse("conditional DO INSTEAD rules are not supported for COPY"); }
+            if !r.instead { return refuse("DO ALSO rules are not supported for COPY"); }
+        }
+        refuse("multi-statement DO INSTEAD rules are not supported for COPY")
+    }
+
     /// Carry out a write to the relation `rel` through its rules.
     pub(crate) fn rewrite(&mut self, rel: u32, original: Original<'_>) -> Result<QueryResult, SqlError> {
         // The writes are not the ones that the statement's text shows.

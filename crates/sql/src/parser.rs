@@ -537,7 +537,15 @@ impl<'a> Parser<'a> {
             else if !dotted && !self.is_kw_n(1,"authorization") { self.eat_kw("session"); }
             if self.is_kw("transaction") && !dotted {
                 self.bump();
-                if self.is_kw("snapshot") { return Err(unsupported("SET TRANSACTION SNAPSHOT",self.start())); }
+                if self.is_kw("snapshot") {
+                    self.bump();
+                    let TokenKind::String(id) = self.peek().kind.clone() else { return Err(self.unexpected()); };
+                    self.bump();
+                    if command == "set local" {
+                        return Err(SqlError::new(codes::FEATURE_NOT_SUPPORTED,"SET LOCAL TRANSACTION SNAPSHOT is not implemented".to_string()));
+                    }
+                    return Ok(Statement::Setting { command, name: "transaction".to_string(), value: Some(format!("snapshot={}",id)) });
+                }
                 let modes = self.transaction_modes("")?;
                 return Ok(Statement::Setting { command, name: "transaction".to_string(), value: Some(modes) });
             }

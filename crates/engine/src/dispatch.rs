@@ -251,6 +251,7 @@ impl Engine {
             Statement::DeclareCursor(d) => self.declare_cursor(d),
             Statement::Fetch { name, direction, is_move } => self.temporary.cursors.fetch(name, *direction, *is_move),
             Statement::CloseCursor(name) => self.close_cursor(name.as_deref()),
+            Statement::Copy(sql::CopyStatement { source: sql::CopySource::Change(s), input: false, .. }) => self.copy_change(s),
             Statement::Prepare(..) | Statement::Execute(..) | Statement::Deallocate(_) | Statement::Copy(_) =>
                 Err(SqlError::new("0A000", String::from("statement needs a session"))),
             Statement::Explain(e) => self.explain(e),

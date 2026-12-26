@@ -1127,6 +1127,8 @@ pub enum CopyHeader {
 pub enum CopySource {
     Table(QualifiedName, Option<Vec<Ident>>),
     Query(Box<Select>),
+    /// A statement that writes, for the rows of its RETURNING.
+    Change(Box<Statement>),
 }
 
 /// The statements on extended statistics objects.

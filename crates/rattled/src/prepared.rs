@@ -18,6 +18,8 @@ pub struct State {
     pub resolving: Option<Option<u64>>,
     /// That commit is durable.
     pub resolved: bool,
+    /// The transaction that is ending had exported snapshots.
+    pub exported: bool,
 }
 
 impl Shared {
@@ -81,6 +83,9 @@ impl<'a> Batch<'a> {
         let pid = self.settings.pid;
         let db = self.db.as_mut().ok_or_else(missing)?;
         db.check_preparable()?;
+        if self.two_phase.exported {
+            return Err(SqlError::new("0A000", "cannot PREPARE a transaction that has exported snapshots".to_string()));
+        }
         if max == 0 {
             return Err(SqlError::new("55000", "prepared transactions are disabled".to_string())
                 .with_hint("Set \"max_prepared_transactions\" to a nonzero value.".to_string()));

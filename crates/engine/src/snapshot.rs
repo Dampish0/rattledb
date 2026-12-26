@@ -147,7 +147,7 @@ const STATEMENTS: &[&str] = &["truncate","create","drop","alter","grant","revoke
 
 /// The first words of statements that contain no other statement than the
 /// data-modifying ones in a WITH list.
-const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","lock","declare"];
+const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","copy to","lock","declare"];
 
 fn words(text: &str) -> Option<BTreeSet<String>> { scan(text).map(|(words,_)| words) }
 
@@ -166,10 +166,27 @@ fn scan(text: &str) -> Option<(BTreeSet<String>,String)> {
         TokenKind::Word { text, .. } if !matches!(text.as_str(),"explain" | "analyze" | "analyse" | "verbose") => Some(text.clone()),
         _ => None,
     }).unwrap_or_default();
+    let first = if first == "copy" && copies_out(&tokens) { String::from("copy to") } else { first };
     Some((tokens.into_iter().enumerate().filter_map(|(n,t)| match t.kind {
         TokenKind::Word { text, .. } if n >= options || !matches!(text.as_str(),"analyze" | "analyse") => Some(text),
         _ => None,
     }).collect(),first))
+}
+
+/// Whether a COPY sends rows: its own TO, not one in a query or a column list.
+fn copies_out(tokens: &[sql::lexer::Token]) -> bool {
+    use sql::lexer::TokenKind;
+    let mut depth = 0usize;
+    for t in tokens {
+        match &t.kind {
+            TokenKind::LParen => depth = depth.saturating_add(1),
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            TokenKind::Word { text, quoted: false } if depth == 0 && text == "from" => return false,
+            TokenKind::Word { text, quoted: false } if depth == 0 && text == "to" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn effect_word(w: &str) -> bool { EFFECTS.contains(&w) }
@@ -302,7 +319,8 @@ impl Effects {
             }
         }
         let safe = match scan(source) {
-            // COPY and LOCK contain no other statement, but act themselves.
+            // COPY and LOCK contain no other statement, but act themselves,
+            // except a COPY that sends rows.
             Some((w,first)) => !w.is_empty() && !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x|
                 (if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) || self.names.contains(x)),
             None => false,

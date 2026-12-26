@@ -382,6 +382,15 @@ impl Manager {
         xact.iter().any(|(r,_)|session.keys().any(|(s,_)|s == r))
     }
 
+    /// Let `pid` read the definitions beside `holder`, if that one does. The
+    /// grant doesn't queue behind a change that waits for `holder`.
+    pub fn share_schema(&self,holder:u32,pid:u32) {
+        let mut state = self.lock();
+        if state.queues.get(&Resource::Schema).map_or(false,|q| q.held.iter().any(|h| h.0 == holder)) {
+            state.grant(pid,&Resource::Schema,ACCESS);
+        }
+    }
+
     /// Give the transaction locks of `pid` to the stand-in `owner`. Its
     /// session locks stay.
     pub fn hand_over(&self,pid:u32,owner:u32) {

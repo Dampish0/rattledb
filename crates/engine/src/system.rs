@@ -194,7 +194,10 @@ fn procs(rows: &mut Rows) {
                     all = types::arrays::vector(Type::Int8,types.split_whitespace().map(|t| id(int(t))).collect()).unwrap_or(Value::Null);
                 }
             }
-            rows.push(&[("proargnames",names),("proargmodes",modes),("proallargtypes",all),("oid",id(int(oid))),("proname",text(name)),("pronamespace",id(11)),("proowner",id(10)),
+            let number: u32 = oid.parse().unwrap_or(0);
+            let (cost,estimate) = syscat::running::cost(number,*set == "t");
+            rows.push(&[("proparallel",text(syscat::running::parallel(number))),("proleakproof",B(syscat::running::leakproof(number))),
+                ("procost",Value::Float4(cost.into())),("prorows",Value::Float4(estimate.into())),("proargnames",names),("proargmodes",modes),("proallargtypes",all),("oid",id(int(oid))),("proname",text(name)),("pronamespace",id(11)),("proowner",id(10)),
                 ("proargtypes",vector(Type::Int8,args)),("pronargs",num(args.split_whitespace().count())),("prorettype",id(int(ret))),
                 ("prokind",text(kind)),("provolatile",text(vol)),("proisstrict",B(*strict=="t")),("proretset",B(*set=="t")),
                 ("prosrc",text(src)),("prolang",id(if src.is_empty() || src.starts_with("select ") || src.starts_with("see ") { 14 } else { 12 })),("provariadic",id(any)),("pronargdefaults",num(count))]);
