@@ -2,6 +2,7 @@
 //! throughout disk I/O. The mutex protects both election and the wait predicate.
 use crate::{advance, corrupt, invalid, no_memory, Control, Kind, Lsn, Reader, Record, MAX_RECORD};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
+use std::fs::File;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use types::SqlError;
@@ -18,6 +19,8 @@ struct State {
     last_commit: Option<u64>,
     // pending holds exactly one transaction decision and nothing else.
     lone: bool,
+    // Whoever writes takes it along and brings it back.
+    open: Option<(Lsn, File)>,
 }
 
 /// A commit decision of either version, recognised by kind, not size.
@@ -82,7 +85,7 @@ impl Wal {
             segments,
             state: Mutex::new(State {
                 pending: Vec::new(), end, flushed: end, writing: false, failed: None, calls: 0,
-                last_commit, lone: false,
+                last_commit, lone: false, open: None,
             }),
             changed: Condvar::new(),
         })
@@ -194,12 +197,14 @@ impl Wal {
             let target = state.end;
             let batch = std::mem::take(&mut state.pending);
             state.lone = false;
+            let mut open = state.open.take();
             drop(state);
             let mut calls = 0;
-            let result = self.segments.write(start, &batch, &mut calls);
+            let result = self.segments.write(&mut open, start, &batch, &mut calls);
             state = self.state.lock().map_err(|_| lock_error())?;
             state.calls = state.calls.saturating_add(calls);
             state.writing = false;
+            state.open = open;
             match result {
                 Ok(()) => state.flushed = target,
                 Err(e) => state.failed = Some(e),

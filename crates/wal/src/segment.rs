@@ -122,15 +122,18 @@ impl Segments {
 
     /// Seal each touched file in order. Even a multi-segment batch has only one
     /// sync_data call per file. Publish the end only after directory sync succeeds.
-    pub(crate) fn write(&self, mut pos: Lsn, mut data: &[u8], calls: &mut u64) -> Result<(), SqlError> {
+    /// `open` is the segment that the last write ended in, with its start.
+    pub(crate) fn write(&self, open: &mut Option<(Lsn, File)>, mut pos: Lsn, mut data: &[u8], calls: &mut u64) -> Result<(), SqlError> {
         let mut created = false;
         while !data.is_empty() {
             let offset = pos % self.size;
             let base = pos.checked_sub(offset).ok_or_else(|| corrupt("invalid WAL offset"))?;
             let room = self.size.checked_sub(offset).ok_or_else(|| corrupt("invalid WAL size"))?;
             let n = data.len().min(room as usize);
-            let name = path(&self.dir, base);
-            let mut file = OpenOptions::new().write(true).create_new(offset == 0).open(name).map_err(io_error)?;
+            let mut file = match open.take() {
+                Some((start, file)) if start == base && offset != 0 => file,
+                _ => OpenOptions::new().write(true).create_new(offset == 0).open(path(&self.dir, base)).map_err(io_error)?,
+            };
             if offset == 0 {
                 file.set_len(self.size).map_err(io_error)?;
                 created = true;
@@ -143,6 +146,7 @@ impl Segments {
             }
             *calls = calls.saturating_add(1);
             file.sync_data().map_err(io_error)?;
+            *open = Some((base, file));
             data = data.get(n..).ok_or_else(|| corrupt("short WAL buffer"))?;
             pos = advance(pos, n)?;
         }
