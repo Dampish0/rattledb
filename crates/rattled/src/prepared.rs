@@ -203,7 +203,7 @@ impl<'a> Batch<'a> {
         }
         drop(root);
         let db = self.db.as_mut().ok_or_else(missing)?;
-        db.settings = self.settings.clone();
+        *db.settings_mut() = self.settings.clone();
         db.refresh_identity()
     }
 

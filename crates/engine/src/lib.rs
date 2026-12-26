@@ -256,7 +256,7 @@ impl QueryResult {
 }
 
 pub struct Engine {
-    pub settings: Settings,
+    pub(crate) settings: Settings,
     patterns: std::sync::Mutex<regex::Cache>,
     /// The last zone named in timezone() or date_trunc() this statement.
     zone_memo: std::sync::Mutex<Option<(String,types::Zone)>>,

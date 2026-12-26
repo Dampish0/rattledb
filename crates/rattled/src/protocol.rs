@@ -58,7 +58,7 @@ pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
 
 fn error_notices(out:&mut Vec<u8>,db:&engine::Engine,text:&str) {
     for n in db.error_notices() {
-        if db.settings.hears(n.severity) { wire::diagnostic(out,b'N',&diagnostic(n.severity,&n.error,text),n.error.context.as_deref()); }
+        if db.settings().hears(n.severity) { wire::diagnostic(out,b'N',&diagnostic(n.severity,&n.error,text),n.error.context.as_deref()); }
     }
 }
 
@@ -690,7 +690,7 @@ impl<'a> Session<'a> {
     /// Make the transaction that has just begun deferrable.
     fn defer(&mut self) -> Result<(), SqlError> {
         self.batch.settings.set_deferrable();
-        self.batch.acquire()?.settings.set_deferrable();
+        self.batch.acquire()?.settings_mut().set_deferrable();
         Ok(())
     }
 
@@ -750,7 +750,7 @@ impl<'a> Session<'a> {
                 continue;
             }
             error_notices(out,db,&self.text);
-            if result.is_ok() { self.batch.settings = db.settings.clone(); }
+            if result.is_ok() { self.batch.settings = db.settings().clone(); }
             return result;
         }
     }
@@ -791,7 +791,7 @@ impl<'a> Session<'a> {
             if result.is_err() { error_notices(out,db,&self.text); }
             let result = result?;
             let block = db.in_block();
-            self.batch.settings = db.settings.clone();
+            self.batch.settings = db.settings().clone();
             return Ok((result, block));
         }
     }
