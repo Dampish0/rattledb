@@ -1,0 +1,346 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+drop schema if exists column_all_null cascade;
+--
+notice: NOTICE 00000 schema "column_all_null" does not exist, skipping
+tag: DROP SCHEMA
+
+=== #2 (line 3)
+create schema column_all_null;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 4)
+set search_path = column_all_null;
+--
+tag: SET
+
+=== #4 (line 5)
+create table t (id int primary key, v varchar(8), w text, n int, x numeric, d date, ok bool);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into t select g, case when g % 2000 < 1000 then null else 'v' || g % 7 end, case when g <= 3000 then null else 'w' || g % 5 end, case when g % 2000 < 1000 then null else g % 9 end, case when g > 3000 then null else g / 4.0 end, case when g <= 3000 then null else date '2026-01-01' + g % 30 end, case when g % 2000 >= 1000 then null else g % 3 = 0 end from generate_series(1, 6000) g;
+--
+tag: INSERT 0 6000
+
+=== #6 (line 7)
+select count(*), sum(id) from t where v is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #7 (line 8)
+select count(*), sum(id) from t where not (v is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #8 (line 9)
+select count(*), sum(id) from t where not (v is null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 10498500
+tag: SELECT 1
+
+=== #9 (line 10)
+select count(*), sum(id) from t where v || '' is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #10 (line 11)
+select count(*), sum(id) from t where coalesce(v, 'none') = 'none';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #11 (line 12)
+select count(*), sum(id) from t where coalesce(v, 'none') <> 'none';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 10498500
+tag: SELECT 1
+
+=== #12 (line 13)
+select count(*), sum(id) from t where v is distinct from 'v1';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5572 | 16507071
+tag: SELECT 1
+
+=== #13 (line 14)
+select count(*), sum(id) from t where v is not distinct from null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #14 (line 15)
+select count(*), sum(id) from t where (v = 'v1') is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #15 (line 16)
+select count(*), sum(id) from t where (v = 'v1') is not true;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5572 | 16507071
+tag: SELECT 1
+
+=== #16 (line 17)
+select count(*), sum(id) from t where (v like 'v%') is not false;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 6000 | 18003000
+tag: SELECT 1
+
+=== #17 (line 18)
+select count(*), sum(id) from t where case when v is null then true else v = 'v2' end;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3429 | 9005857
+tag: SELECT 1
+
+=== #18 (line 19)
+select count(*), sum(id) from t where nullif(v, 'v3') is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3428 | 9002286
+tag: SELECT 1
+
+=== #19 (line 20)
+select count(*), sum(id) from t where length(v) is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #20 (line 21)
+select count(*), sum(id) from t where not (v is not null) or w = 'w1';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3400 | 9303900
+tag: SELECT 1
+
+=== #21 (line 22)
+select count(*), sum(id) from t where not (v is not null) and coalesce(w, '') = '';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1999 | 2999000
+tag: SELECT 1
+
+=== #22 (line 23)
+select count(*), sum(id) from t where v = 'v1' or w like '%2';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 972 | 3943517
+tag: SELECT 1
+
+=== #23 (line 24)
+select count(*), sum(id) from t where not (v = 'v1');
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2572 | 9002571
+tag: SELECT 1
+
+=== #24 (line 25)
+select count(*), sum(id) from t where not (v = 'v1' or w = 'w1');
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1372 | 6175941
+tag: SELECT 1
+
+=== #25 (line 26)
+select count(*), sum(id) from t where not (n is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 7504500
+tag: SELECT 1
+
+=== #26 (line 27)
+select count(*), sum(id) from t where (n > 3) is not true;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4334 | 12171832
+tag: SELECT 1
+
+=== #27 (line 28)
+select count(*), sum(id) from t where coalesce(n, 0) = 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3333 | 8670333
+tag: SELECT 1
+
+=== #28 (line 29)
+select count(*), sum(id) from t where not (n > 3);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1334 | 4667332
+tag: SELECT 1
+
+=== #29 (line 30)
+select count(*), sum(id) from t where n not in (1, 2);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2333 | 8165834
+tag: SELECT 1
+
+=== #30 (line 31)
+select count(*), sum(id) from t where (x < 100) is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 13501500
+tag: SELECT 1
+
+=== #31 (line 32)
+select count(*), sum(id) from t where not (d is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 4501500
+tag: SELECT 1
+
+=== #32 (line 33)
+select count(*), sum(id) from t where ok is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 10498500
+tag: SELECT 1
+
+=== #33 (line 34)
+select count(*), sum(id) from t where ok is not true;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5000 | 15499500
+tag: SELECT 1
+
+=== #34 (line 35)
+select count(*), sum(id) from t where not ok;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2000 | 5001000
+tag: SELECT 1
+
+=== #35 (line 36)
+select count(*), sum(id) from t where (not ok) is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 10498500
+tag: SELECT 1
+
+=== #36 (line 37)
+select w, count(*), count(v), count(n), sum(x), min(d) from t where not (v is not null) group by w order by w;
+--
+columns: w (text 25) | count (int8 20) | count (int8 20) | count (int8 20) | sum (numeric 1700) | min (date 1082)
+row: w0 | 201 | 0 | 0 | NULL | 2026-01-01
+row: w1 | 200 | 0 | 0 | NULL | 2026-01-02
+row: w2 | 200 | 0 | 0 | NULL | 2026-01-03
+row: w3 | 200 | 0 | 0 | NULL | 2026-01-04
+row: w4 | 200 | 0 | 0 | NULL | 2026-01-05
+row: NULL | 1999 | 0 | 0 | 749750.00000000000000000000 | NULL
+tag: SELECT 6
+
+=== #37 (line 38)
+select v, n, count(*), sum(id) from t where coalesce(v, 'v1') = 'v1' group by v, n order by v, n;
+--
+columns: v (varchar 1043) | n (int4 23) | count (int8 20) | sum (int8 20)
+row: v1 | 0 | 47 | 164547
+row: v1 | 1 | 48 | 167880
+row: v1 | 2 | 48 | 168216
+row: v1 | 3 | 48 | 167544
+row: v1 | 4 | 47 | 162881
+row: v1 | 5 | 47 | 166213
+row: v1 | 6 | 47 | 162552
+row: v1 | 7 | 48 | 167880
+row: v1 | 8 | 48 | 168216
+row: NULL | NULL | 3000 | 7504500
+tag: SELECT 10
+
+=== #38 (line 39)
+select count(v), count(w), count(n), count(x), count(d), count(ok), sum(n), avg(x), max(v), min(w) from t where w || '' is null;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20) | sum (int8 20) | avg (numeric 1700) | max (text 25) | min (text 25)
+row: 1001 | 0 | 1001 | 3000 | 0 | 1999 | 4000 | 375.12500000000000000000 | v6 | NULL
+tag: SELECT 1
+
+=== #39 (line 40)
+select id, v from t where not (v is not null) order by n, id limit 5;
+--
+columns: id (int4 23) | v (varchar 1043)
+row: 1 | NULL
+row: 2 | NULL
+row: 3 | NULL
+row: 4 | NULL
+row: 5 | NULL
+tag: SELECT 5
+
+=== #40 (line 41)
+select id, v from t where not (v is not null) order by id desc limit 5;
+--
+columns: id (int4 23) | v (varchar 1043)
+row: 6000 | NULL
+row: 4999 | NULL
+row: 4998 | NULL
+row: 4997 | NULL
+row: 4996 | NULL
+tag: SELECT 5
+
+=== #41 (line 42)
+select count(*), sum(a.id) from t a join t b on b.id = a.id + 1 where not (a.v is not null) and not (b.w is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1999 | 2999000
+tag: SELECT 1
+
+=== #42 (line 43)
+alter table t add column z text;
+--
+tag: ALTER TABLE
+
+=== #43 (line 44)
+select count(*), sum(id) from t where not (z is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 6000 | 18003000
+tag: SELECT 1
+
+=== #44 (line 45)
+select count(*), sum(id) from t where coalesce(z, 'q') = 'q';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 6000 | 18003000
+tag: SELECT 1
+
+=== #45 (line 46)
+alter table t add column y text default 'q';
+--
+tag: ALTER TABLE
+
+=== #46 (line 47)
+select count(*), sum(id) from t where not (y is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 0 | NULL
+tag: SELECT 1
+
+=== #47 (line 48)
+select count(*), sum(id) from t where coalesce(y, 'r') = 'q';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 6000 | 18003000
+tag: SELECT 1
+
+=== #48 (line 49)
+drop schema column_all_null cascade;
+--
+notice: NOTICE 00000 drop cascades to table t
+tag: DROP SCHEMA

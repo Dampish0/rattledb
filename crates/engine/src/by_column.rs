@@ -221,8 +221,14 @@ impl<'b> Test<'b> {
         };
         let Some(column) = from.get(n) else { return false; };
         if let Test::There(_,without) = self { column.keep_there(keep,*without); return true; }
-        // There is no value in any row.
-        if column.ty == Type::Unknown { column.keep_there(keep,false); return true; }
+        // There is no value in any row. No comparison is true then, but what
+        // else is asked about a text can be.
+        if column.ty == Type::Unknown {
+            let Test::Each(_,b,width) = self else { column.keep_there(keep,false); return true; };
+            let Ok(passed) = holds(engine,b,&vec![Value::Null; *width],&[]) else { return false; };
+            if !passed { column.keep_there(keep,false); }
+            return true;
+        }
         match self {
             Test::Number(_,op,ty,scale,n) => {
                 if column.whole().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
