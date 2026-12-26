@@ -1,0 +1,23 @@
+-- What monitoring asks about transaction IDs and WAL positions.
+CREATE TABLE ages (i int);
+INSERT INTO ages VALUES (1);
+SELECT age(xmin) BETWEEN 0 AND 1000 FROM ages;
+SELECT pg_typeof(age(xmin)), age('1'::xid), age('2'::xid), age('0'::xid), age(NULL::xid) FROM ages;
+BEGIN;
+SELECT age(pg_current_xact_id()::xid), age(xmin) > 0 FROM ages;
+ROLLBACK;
+SELECT age((pg_snapshot_xmax(pg_current_snapshot()))::xid) BETWEEN 0 AND 1000;
+SELECT age(1);
+SELECT age(timestamp '2024-03-01', timestamp '2024-01-31'), age(date '2024-03-01', date '2024-03-01');
+SELECT c.relname FROM pg_class c WHERE c.relname = 'ages' AND age(c.relfrozenxid) > 2000000000;
+SELECT oid::regprocedure, prorettype::regtype FROM pg_proc WHERE proname = 'age' ORDER BY oid;
+SELECT pg_lsn('0/0'), pg_lsn('16/B374D848'), pg_lsn(5), pg_lsn(5.0);
+SELECT pg_wal_lsn_diff('0/10', pg_lsn('0/0'))::float, pg_wal_lsn_diff(pg_current_wal_lsn(), pg_lsn('0/0')) > 0;
+SELECT pg_lsn('zero');
+SELECT pg_lsn('5'::text);
+PREPARE at AS SELECT pg_lsn($1);
+EXECUTE at('1/2');
+SELECT parameter_types FROM pg_prepared_statements WHERE name = 'at';
+DEALLOCATE at;
+SELECT 13668::regproc, 13669::regprocedure, 13670::regprocedure;
+DROP TABLE ages;

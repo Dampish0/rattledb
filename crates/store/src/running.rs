@@ -80,6 +80,12 @@ impl Txn {
             .ok_or_else(|| SqlError::new("25006", "transaction IDs are not available here".to_string()))
     }
 
+    /// What `age(xid)` counts from: this transaction's ID, or else the next one.
+    pub fn newest_xid(&self) -> Result<u64, SqlError> {
+        if let Some(own) = self.xid_if_assigned() { return Ok(own); }
+        Ok(self.cluster()?.lock()?.next_xid)
+    }
+
     /// The transactions that this one's snapshot counts as finished. Within a
     /// statement, or a transaction that keeps its snapshot, it stays the same.
     pub fn finished(&self) -> Result<Snapshot, SqlError> {
