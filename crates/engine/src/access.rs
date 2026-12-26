@@ -24,6 +24,9 @@ pub(super) struct Path<'a> {
     pub lens: inherit::Lens,
     /// A constant in the filter lets no row pass.
     pub nothing: bool,
+    /// Which columns a scan of the whole table has to give. The others may
+    /// be NULL. Empty for all.
+    pub wanted: Vec<bool>,
 }
 
 /// For every table that holds rows of `table`, an index led by column `slot`.
@@ -453,7 +456,7 @@ impl<'a> Path<'a> {
         };
         let tx = engine.tx()?;
         let index = match self.index {
-            None => return tx.visit(table.oid, &mut visit),
+            None => return tx.visit_wanted(table.oid, &self.wanted, &mut visit),
             Some(index) => index,
         };
         if let Some(probe) = &self.probe {

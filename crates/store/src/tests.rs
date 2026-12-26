@@ -148,10 +148,32 @@ fn codec() {
         }
         if let Ok(values) = decode_row(&bytes) {
             assert!(ok(encode_row(&values)) == bytes);
+            assert!(ok(codec::decode_wanted(&bytes, &[false])).len() == values.len());
         }
         if let Some(tail) = bytes.get(5..) {
             let _ = decode_row(tail);
         }
+    }
+}
+
+#[test]
+fn wanted_values() {
+    let list = types::receive(types::Type::Array(23), &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 7]);
+    let values = vec![Value::Null, Value::Bool(true), Value::Int4(-5), Value::Int8(6), Value::Text("seven".to_string()),
+        Value::Bpchar("x ".to_string()), Value::Float8(1.5), Value::Numeric(Decimal { mantissa: -1234, scale: 2 }),
+        Value::Enum(20000, 3, "ok".to_string()), Value::Record(0, vec![(types::Type::Int4, Value::Int4(1))], None), Value::Money(9),
+        Value::Xid(4), Value::Xid8(5), Value::Lsn(6), Value::Tid(1, 2), Value::Citext("C".to_string()), Value::Xml("<a/>".to_string()), ok(list)];
+    let bytes = ok(encode_row(&values));
+    for i in 0..values.len() {
+        let mut keep = vec![false; values.len()];
+        if let Some(k) = keep.get_mut(i) { *k = true; }
+        let some = ok(codec::decode_wanted(&bytes, &keep));
+        assert!(some.len() == values.len());
+        for (j, value) in some.iter().enumerate() {
+            assert!(if j == i { Some(value) == values.get(j) } else { value.is_null() });
+        }
+        // What isn't named is there.
+        assert!(ok(codec::decode_wanted(&bytes, &[false; 3])).get(3..) == values.get(3..));
     }
 }
 

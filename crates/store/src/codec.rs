@@ -272,14 +272,39 @@ impl<'a> Input<'a> {
 
 /// Decode exactly one row. Never allocate from an unchecked length.
 pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SqlError> {
-    decode(bytes,MAX_NESTING)
+    decode(bytes,MAX_NESTING,&[])
+}
+
+/// Decode a row for a reader that wants some of its values: those that `keep`
+/// says no to are NULL. What it doesn't name is wanted.
+pub(crate) fn decode_wanted(bytes: &[u8], keep: &[bool]) -> Result<Vec<Value>, SqlError> {
+    decode(bytes,MAX_NESTING,keep)
+}
+
+/// Step over a value that starts with `tag`. False for one that has to be
+/// decoded to find its end.
+fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
+    let size = match tag {
+        0..=2 => 0,
+        3 | 33 => 4,
+        4 | 5 | 34 | 42 | 57 | 58 => 8,
+        7 => 20,
+        30..=32 => {
+            input.take(if tag == 30 { 8 } else { 4 })?;
+            input.word()? as usize
+        }
+        6 | 8..=29 | 35 | 37..=41 | 43..=49 | 53..=56 | 59 | 60 => input.word()? as usize,
+        _ => return Ok(false),
+    };
+    input.take(size)?;
+    Ok(true)
 }
 
 /// How deep composite values and arrays of them may hold one another. The
 /// engine allows types 32 levels deep, and each level can also be an array.
 const MAX_NESTING: usize = 100;
 
-fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
+fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError> {
     let mut input = Input(bytes);
     let (count, to_end) = match input.byte()? {
         1 => (input.word()? as usize, false),
@@ -293,12 +318,17 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
     if count > input.0.len() {
         return Err(corrupt());
     }
-    let mut row = Vec::new();
-    for _ in 0..count {
+    let mut row = Vec::with_capacity(keep.len());
+    for n in 0..count {
         if to_end && input.0.is_empty() {
             break;
         }
-        let value = match input.byte()? {
+        let tag = input.byte()?;
+        if keep.get(n) == Some(&false) && skip(&mut input,tag)? {
+            row.push(Value::Null);
+            continue;
+        }
+        let value = match tag {
             0 => Value::Null,
             1 => Value::Bool(false),
             2 => Value::Bool(true),
@@ -376,7 +406,7 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                         0 => None, 1 => Some("[)"), 2 => Some("(]"), 3 => Some("[]"), 4 => Some("()"), _ => return Err(corrupt()),
                     };
                     let n = input.word()? as usize;
-                    let mut row = decode(input.take(n)?,depth-1)?;
+                    let mut row = decode(input.take(n)?,depth-1,&[])?;
                     let (Some(hi),Some(lo),true) = (row.pop(),row.pop(),row.is_empty()) else { return Err(corrupt()); };
                     parts.push(((!lo.is_null()).then_some(lo),(!hi.is_null()).then_some(hi),flags));
                 }
@@ -413,7 +443,7 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                 let id = input.word()?;
                 let n = input.word()? as usize;
                 let array = types::Array::recv_with(input.take(n)?,id,|bytes| {
-                    let mut row = decode(bytes,depth-1)?;
+                    let mut row = decode(bytes,depth-1,&[])?;
                     match row.pop() {
                         Some(v @ (Value::Enum(oid,..) | Value::Record(oid,..))) if oid == id && row.is_empty() => Ok(v),
                         Some(v @ Value::Range(types::Type::Named(oid),_)) if oid == id && row.is_empty() => Ok(v),
@@ -436,7 +466,7 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                     shape.push(if array { ty.array() } else { ty });
                 }
                 let n = input.word()? as usize;
-                let values = decode(input.take(n)?,depth-1)?;
+                let values = decode(input.take(n)?,depth-1,&[])?;
                 if values.len() != shape.len() {
                     return Err(corrupt());
                 }

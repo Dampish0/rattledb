@@ -15,7 +15,7 @@ pub struct Call {
     name: String,
     slot: usize,
     args: Vec<Bound>,
-    agg: Option<AggSpec>,
+    pub(super) agg: Option<AggSpec>,
     keys: Vec<SortKey>,
     split: usize,
     frame: Frame,

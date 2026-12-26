@@ -429,6 +429,16 @@ pub(crate) struct Plan {
     pub(super) handed: Vec<Plan>,
 }
 
+/// Mark the columns that `b` reads in `read`. False if that isn't plain to
+/// see, as with a sub-query, which can read them too.
+pub(super) fn mark_columns(b: &Bound, read: &mut [bool]) -> bool {
+    if b.plan().is_some() || matches!(b.kind, Kind::Rows { .. }) { return false; }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_columns(x, read))
+}
+
 impl Plan {
     /// The slots of its row that its list reads.
     pub(crate) fn listed(&self) -> BTreeSet<usize> {
@@ -907,6 +917,21 @@ impl Plan {
         Ok(rows)
     }
 
+    /// Which of the first `width` columns of its input it reads. Empty for
+    /// all of them, and where that isn't plain to see.
+    fn columns_read(&self, width: usize) -> Vec<bool> {
+        if self.pulled || !self.marks.is_empty() || !self.srfs.is_empty() || !self.group_srfs.is_empty() { return Vec::new(); }
+        let mut pending: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
+            .chain(self.sort.iter().map(|k| &k.bound)).collect();
+        for w in &self.windows { pending.extend(w.expressions()); }
+        for a in self.aggregates.iter().chain(self.windows.iter().filter_map(|w| w.agg.as_ref())) {
+            if a.user.is_some() { return Vec::new(); }
+            pending.extend(a.arg.iter().chain(&a.direct).chain(&a.separator).chain(&a.filter).chain(a.order.iter().map(|k| &k.bound)));
+        }
+        let mut out = vec![false; width];
+        if pending.into_iter().all(|b| mark_columns(b, &mut out)) { out } else { Vec::new() }
+    }
+
     /// Whether it only filters and projects the rows of one table.
     fn plain(&self) -> bool {
         self.inputs.len() == 1 && self.inputs.first().map_or(false,join::Input::stored) && self.ctes.is_empty()
@@ -959,7 +984,7 @@ impl Plan {
         let mut output = Vec::new();
         let kept = self.matching(engine,outer)?;
         let base = if kept.is_some() { None } else { self.base(engine.engine)? };
-        let path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
+        let mut path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
         let sort = !self.sort.is_empty() && !path.ordered;
         let early = !self.with_ties && !grouped && self.windows.is_empty() && !sort && self.distinct.is_none();
         // Volatile targets such as nextval must see the final order and
@@ -1064,6 +1089,7 @@ impl Plan {
                 let who=self.inputs.first().and_then(|i|i.principal()).ok_or_else(no_transaction)?;
                 let policy=engine.engine.row_filter_as(table,"select",false,who)?;
                 let calls = calls || policy.as_ref().map_or(false,|f| f.can_call());
+                if policy.is_none() && path.parts.is_empty() { path.wanted = self.columns_read(table.columns.len()); }
                 path.scan(engine.engine, table, calls, |part, tid, mut row| {
                     if let Some(f)=&policy { if !f.passes(engine.engine,&row)? { return Ok(true); } }
                     if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,&mut row)?; }
@@ -1085,7 +1111,7 @@ impl Plan {
                         let rec = plan.recursive.as_ref().ok_or_else(scalar::bad)?;
                         rec.execute(plan.set.as_ref().ok_or_else(scalar::bad)?,engine,base,offset.saturating_add(limit))?
                     }
-                    _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0)?,
+                    _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0, self.columns_read(self.width))?,
                 },
             };
             for row in source { if !consume(row)? { break; } }

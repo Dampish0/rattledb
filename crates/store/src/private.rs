@@ -213,7 +213,7 @@ impl Txn {
         if !self.created(rel) { return Ok(None); }
         if let Some(c) = self.private.counters.try_borrow().map_err(|_|corrupt())?.get(&rel) { return Ok(Some(*c)); }
         let mut found = None;
-        self.view()?.visit(rel,|_,row| {
+        self.view()?.visit(rel,&[],|_,row| {
             if let [Value::Int8(value),Value::Bool(called)] = row.as_slice() {
                 found = Some(Counter { value:*value,called:*called,log:0 });
             }

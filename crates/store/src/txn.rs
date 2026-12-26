@@ -334,7 +334,14 @@ impl Txn {
 
     /// No state lock or heap pin survives a callback. Subqueries can scan
     /// the same table. Heap::scan propagates our private stop signal.
-    pub fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
+    pub fn visit<F>(&self, rel: u32, visit: F) -> Result<(), SqlError>
+    where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
+        self.visit_wanted(rel, &[], visit)
+    }
+
+    /// `visit` for a reader that uses some columns only. Those that `keep`
+    /// says no to may be NULL, which saves decoding them.
+    pub fn visit_wanted<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
         if let Some(rows) = self.temp.rows(rel) {
             for (&tid,row) in rows { if !visit(tid,row.clone())? { break; } }
@@ -342,7 +349,7 @@ impl Txn {
         }
         if let Some(view) = &self.snapshot {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
-            return view.visit(rel,visit);
+            return view.visit(rel,keep,visit);
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
@@ -353,7 +360,7 @@ impl Txn {
         drop(s);
         let mut stopped = false;
         let result = crate::spill::scan(&h, |tid, bytes| {
-            if visit(tid, decode_row(bytes)?)? { return Ok(()); }
+            if visit(tid, codec::decode_wanted(bytes, keep)?)? { return Ok(()); }
             stopped = true;
             Err(invalid())
         });
@@ -513,7 +520,7 @@ impl Txn {
             if !self.temp.contains(rel) {
                 if let Some(s) = &self.ssi { s.read_relation(rel)?; }
                 let mut out = Vec::new();
-                view.visit(rel, |tid,row| { check()?; out.push((tid,row)); Ok(true) })?;
+                view.visit(rel, &[], |tid,row| { check()?; out.push((tid,row)); Ok(true) })?;
                 return Ok(out);
             }
         }

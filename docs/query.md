@@ -35,6 +35,13 @@ are excluded from folding.
 Expression keys match the bound expression tree without source positions.
 For a partial index the planner requires every predicate conjunct in the
 query. A weaker filter falls back to another index or a sequential scan.
+
+A sequential scan decodes only the columns that the query reads anywhere:
+output, filter, joins, grouping, sorting, aggregates and windows
+(`Plan::columns_read`). The others are stepped over and stay NULL in memory.
+It decodes all of them for a query with a sub-query in an expression, a
+set-returning or user-defined aggregate function, a lateral item or a row
+lock, for tables with row-level security, and for partitioned tables.
 [EXPLAIN](explain.md) uses the same path selection as execution.
 FETCH FIRST or NEXT WITH TIES requires ORDER BY and extends the requested
 page through the last peer group using all sort keys and NULL ordering.

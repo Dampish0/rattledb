@@ -559,10 +559,10 @@ impl SnapshotGuard {
     }
 
     /// Sequence heaps are read through crate::sequence, never the image.
-    pub(crate) fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(),SqlError>
+    pub(crate) fn visit<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(),SqlError>
     where F: FnMut(Tid,Vec<Value>) -> Result<bool,SqlError> {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?
-            .scan(|(tid,(_,_,bytes))| visit(*tid,decode_row(bytes)?))
+            .scan(|(tid,(_,_,bytes))| visit(*tid,crate::codec::decode_wanted(bytes,keep)?))
     }
 
     pub(crate) fn range_pred(&self, rel: u32, lo: Bound, hi: Bound) -> Result<crate::ssi::RangePred,SqlError> {

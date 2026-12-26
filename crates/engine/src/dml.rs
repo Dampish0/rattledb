@@ -486,7 +486,7 @@ impl Engine {
         let mut blank = vec![Value::Null; table.columns.len()];
         if system != 0 { system_columns::absent(&mut blank); }
         let ahead = blank.len();
-        let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead)?;
+        let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new())?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
         let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;

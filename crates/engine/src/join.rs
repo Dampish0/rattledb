@@ -685,7 +685,7 @@ impl Source {
             Source::Sample(sample,_) => engine.engine.sample_rows(engine,sample,outer),
             // Without LATERAL it still sees the queries around this one.
             Source::Derived(plan) => plan.execute(engine, if plan.alone() { &[] } else { outer }),
-            Source::Nested(input) => scan(engine,std::slice::from_ref(&**input),outer,None,0),
+            Source::Nested(input) => scan(engine,std::slice::from_ref(&**input),outer,None,0,Vec::new()),
         }
     }
 }
@@ -698,18 +698,31 @@ impl Source {
     }
 
     /// Its rows, of which a catalog table can leave out what isn't `sought`.
-    fn rows_for(&self,engine:&Execution,outer:&[Value],sought:&Sought) -> Result<Vec<Row>,SqlError> {
-        match self.catalog(engine.engine)? {
-            Some(table) => engine.engine.catalog_rows(table,sought),
-            None => self.rows(engine,outer),
-        }
+    fn rows_for(&self,engine:&Execution,outer:&[Value],sought:&Sought,wanted:&[bool]) -> Result<Vec<Row>,SqlError> {
+        if let Some(table) = self.catalog(engine.engine)? { return engine.engine.catalog_rows(table,sought); }
+        if !wanted.contains(&false) { return self.rows(engine,outer); }
+        let Source::Table(id,who,system,only) = self else { return self.rows(engine,outer); };
+        let db = engine.engine;
+        let table = db.input_table(*id)?;
+        if table.oid < FIRST_USER || db.protected_as(table,*who) { return self.rows(engine,outer); }
+        let mut path = access::Path::over(engine,table,None,&[],*only)?;
+        path.wanted = wanted.to_vec();
+        let mut rows = Vec::new();
+        path.scan(db,table,false,|part,tid,mut row| {
+            db.check_cancel()?;
+            system_columns::extend(&db.tx()?,part,*system,tid,&mut row)?;
+            engine.charge(&row)?;
+            rows.push(row);
+            Ok(true)
+        })?;
+        Ok(rows)
     }
 
     /// The rows for which every one of `terms` can be true, which are
     /// `repeatable` and read them as if they followed `skip` other columns. An index can find
-    /// the rows of a table.
-    fn narrowed(&self,engine:&Execution,outer:&[Value],terms:&[&Bound],width:usize,skip:usize,mut sought:Sought) -> Result<Vec<Row>,SqlError> {
-        if terms.is_empty() { return self.rows_for(engine,outer,&sought); }
+    /// the rows of a table. See [`Input::reads`] for `wanted`.
+    fn narrowed(&self,engine:&Execution,outer:&[Value],terms:&[&Bound],width:usize,skip:usize,mut sought:Sought,wanted:&[bool]) -> Result<Vec<Row>,SqlError> {
+        if terms.is_empty() { return self.rows_for(engine,outer,&sought,wanted); }
         let mut places = vec![0; skip];
         places.extend(0..width);
         let own: Vec<Bound> = terms.iter().filter_map(|t| {
@@ -723,12 +736,14 @@ impl Source {
         let table = db.input_table(*id)?;
         if table.oid < FIRST_USER {
             sought.join(Sought::of_terms(engine,table,&tests,&[]));
-            return passing(engine,self.rows_for(engine,outer,&sought)?,0,&tests);
+            return passing(engine,self.rows_for(engine,outer,&sought,&[])?,0,&tests);
         }
         let all = own.iter().cloned().reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
         let policy = db.row_filter_as(table,"select",false,*who)?;
         let mut rows = Vec::new();
-        access::Path::over(engine,table,all.as_ref(),&[],*only)?.scan(db,table,!db.objects.functions.is_empty(),|part,tid,mut row| {
+        let mut path = access::Path::over(engine,table,all.as_ref(),&[],*only)?;
+        if policy.is_none() { path.wanted = wanted.to_vec(); }
+        path.scan(db,table,!db.objects.functions.is_empty(),|part,tid,mut row| {
             db.check_cancel()?;
             if let Some(f) = &policy { if !f.passes(db,&row)? { return Ok(true); } }
             system_columns::extend(&db.tx()?,part,*system,tid,&mut row)?;
@@ -749,18 +764,31 @@ fn within<'a>(terms: &mut Vec<(&'a Bound,usize,usize)>, end: usize) -> Vec<&'a B
 }
 
 impl Input {
+    /// Mark the columns that its joins read in `wanted`, which says of each of
+    /// its columns whether the query around it needs the value. False if that
+    /// can't be told.
+    fn reads(&self,wanted:&mut [bool]) -> bool {
+        if self.first.lateral() || self.steps.iter().any(|s| s.right.lateral()) { return false; }
+        self.steps.iter().all(|s| {
+            // What follows are columns of the queries around.
+            let width = s.left_width.saturating_add(s.right_width);
+            let own = wanted.get_mut(..width).unwrap_or_default();
+            s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints).all(|b| query::mark_columns(b,own))
+        })
+    }
+
     /// The rows for which `terms` are true, whose columns follow `skip`
     /// others. Each term is applied as soon as no later join could still turn
     /// its columns to NULL. Of the first source, only rows that are `sought`
     /// matter.
-    fn narrowed(&self,engine:&Execution,outer:&[Value],mut terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought) -> Result<Vec<Row>,SqlError> {
+    fn narrowed(&self,engine:&Execution,outer:&[Value],mut terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought,wanted:&[bool]) -> Result<Vec<Row>,SqlError> {
         let kept = |n: usize| self.steps.iter().skip(n).all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let width = self.steps.first().map_or(self.width,|s| s.left_width);
         let first = if kept(0) { within(&mut terms,skip.saturating_add(width)) } else { Vec::new() };
-        let mut rows = self.first.narrowed(engine,outer,&first,width,skip,sought)?;
+        let mut rows = self.first.narrowed(engine,outer,&first,width,skip,sought,wanted.get(..width).unwrap_or_default())?;
         for (n,step) in self.steps.iter().enumerate() {
             if kept(n) { rows = passing(engine,rows,skip,&within(&mut terms,skip.saturating_add(step.left_width)))?; }
-            rows = step.join(engine,outer,&rows)?;
+            rows = step.join(engine,outer,&rows,wanted)?;
         }
         let rest: Vec<&Bound> = terms.iter().map(|t| t.0).collect();
         passing(engine,rows,skip,&rest)
@@ -949,7 +977,8 @@ impl Step {
         Ok(None)
     }
 
-    fn join(&self, engine: &Execution, outer: &[Value], left: &[Row]) -> Result<Vec<Row>, SqlError> {
+    /// `wanted` says which columns of the joined rows matter.
+    fn join(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool]) -> Result<Vec<Row>, SqlError> {
         // A lateral function sees each left row before the join filter runs.
         if self.right.lateral() {
             let mut joined = Vec::new();
@@ -968,7 +997,9 @@ impl Step {
             Some(p) => p,
             None => {
                 let sought = if matches!(self.kind,JoinKind::Left | JoinKind::Inner) { self.sought(engine,left,&self.right)? } else { Sought::default() };
-                return self.execute(engine, outer, left, &self.right.rows_for(engine,outer,&sought)?);
+                let end = self.left_width.saturating_add(self.right_width);
+                let wanted = wanted.get(self.left_width..end).unwrap_or_default();
+                return self.execute(engine, outer, left, &self.right.rows_for(engine,outer,&sought,wanted)?);
             }
         };
         let tx = engine.engine.tx()?;
@@ -1838,15 +1869,21 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 /// The rows of `inputs` side by side, after `ahead` columns that the caller
 /// has not filled in yet. Parts of `filter` leave rows out as soon as their
 /// columns are there; the caller still has to apply all of it.
-pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize) -> Result<Vec<Row>, SqlError> {
+pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, mut wanted: Vec<bool>) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
     let tests = given::tests(engine,None,filter,total,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let terms: Vec<&Bound> = tests.all().into_iter()
         .filter(|t| (if alone { quiet(t) } else { repeatable(t) }) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
+    let mut start = ahead;
+    for input in inputs {
+        let end = start.saturating_add(input.width);
+        if !wanted.get_mut(start..end).map_or(false,|own| input.reads(own)) { wanted = Vec::new(); }
+        start = end;
+    }
     let written: Vec<&Input> = inputs.iter().collect();
-    let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead); };
+    let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead,&wanted); };
     // Where each column is meanwhile.
     let mut places: Vec<usize> = (0..total).collect();
     let mut taken = Vec::new();
@@ -1864,7 +1901,11 @@ pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter
         let mut t = (*t).clone();
         relocate(&mut t,&places).then_some(t)
     }).collect();
-    let mut rows = joined(engine,&taken,outer,&elsewhere.iter().collect::<Vec<_>>(),ahead)?;
+    let mut moved = vec![true; wanted.len()];
+    for (&place,&read) in places.iter().zip(&wanted) {
+        if let Some(m) = moved.get_mut(place) { *m = read; }
+    }
+    let mut rows = joined(engine,&taken,outer,&elsewhere.iter().collect::<Vec<_>>(),ahead,&moved)?;
     for row in &mut rows {
         engine.engine.check_cancel()?;
         let mut back = Vec::with_capacity(total);
@@ -1937,7 +1978,7 @@ fn relocate(b: &mut Bound, places: &[usize]) -> bool {
 
 /// `scan` in the order given, with the `terms` that are `repeatable` and read
 /// only columns of `inputs`.
-fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize) -> Result<Vec<Row>, SqlError> {
+fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize, wanted: &[bool]) -> Result<Vec<Row>, SqlError> {
     let mut hints: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
     let mut terms: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| !hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
     let mut rows = vec![vec![Value::Null; ahead]];
@@ -1960,7 +2001,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
                 let mark = engine.engine.memory.mark();
                 let mut part = input.first.rows(engine,&context)?;
                 for step in &input.steps {
-                    part = step.join(engine, outer, &part)?;
+                    part = step.join(engine, outer, &part, &[])?;
                 }
                 engine.engine.memory.release(mark);
                 for b in part {
@@ -1985,7 +2026,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
                 step.on = conjunction(true);
                 if step.probe(engine.engine)?.is_some() {
                     let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
-                    rows = passing(engine,step.join(engine,outer,&rows)?,0,&unsure)?;
+                    rows = passing(engine,step.join(engine,outer,&rows,&[])?,0,&unsure)?;
                     left = width;
                     continue;
                 }
@@ -1996,7 +2037,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         step.hints = guides;
         let chosen = left > 0 && input.steps.iter().all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let sought = if chosen { step.sought(engine,&rows,&input.first)? } else { Sought::default() };
-        let part = input.narrowed(engine,outer,own,left,sought)?;
+        let part = input.narrowed(engine,outer,own,left,sought,wanted.get(left..width).unwrap_or_default())?;
         if left == 0 {
             rows = part;
         } else {

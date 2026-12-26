@@ -452,7 +452,7 @@ impl Engine {
                 }
             }
         }
-        let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0)?;
+        let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0,Vec::new())?;
         let probe = self.merge_probe(&plan,s.table.only);
         if probe.is_none() {
             let rows = if let Some(view) = &table.view {
