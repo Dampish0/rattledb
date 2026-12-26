@@ -13,8 +13,8 @@ struct Reader<'a> {
 impl Json {
     /// Validate syntax without forcing escapes into text or numbers into numeric.
     pub fn parse(s: &str) -> Res<Self> {
-        let v = read(s, Mode::Validate)?;
-        Ok(Self { text: s.to_string(), kind: v.kind() })
+        read(s, Mode::Validate)?;
+        Ok(Self { text: s.to_string() })
     }
 
     pub(super) fn tree(&self) -> Res<Jsonb> {

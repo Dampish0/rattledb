@@ -245,16 +245,20 @@ pub(crate) fn value_bytes(value: &Value, depth: usize) -> usize {
     let inner = depth.saturating_add(1);
     match value {
         Null | Bool(_) | Int2(_) | Int4(_) | Int8(_) | Float4(_) | Float8(_) | Money(_) | Xid(_) | Lsn(_) | Xid8(_) | Tid(..)
-        | Temporal(_) | Timetz(..) | Uuid(_) | Inet(_) | Cidr(_) | Macaddr(_) | Macaddr8(_) => 0,
-        Text(s) | Bpchar(s) | Citext(s) | Xml(s) | Enum(_, _, s) => heap(s.len()),
+        | Temporal(_) | Uuid(_) | Inet(_) | Cidr(_) | Macaddr(_) | Macaddr8(_) => 0,
+        Text(s) | Bpchar(s) | Citext(s) | Xml(s) => heap(s.len()),
+        Enum(_, _, s) => heap(s.len()),
+        Timetz(t) => heap(std::mem::size_of_val(t.as_ref())),
         Ltree(p) => heap(p.as_str().len()),
         Bytea(b) => heap(b.len()),
         Snapshot(_, s) => 64usize.saturating_add(heap(s.xip.len().saturating_mul(8))),
         Bit(b) | Varbit(b) => heap(b.len() / 8 + 1),
-        // The shared digits have a header of their own.
+        // Most numbers hold their digits themselves. The shared digits of a
+        // long one have a header of their own.
+        Number(n) if n.digit_count() <= 6 => 0,
         Number(n) => 48usize.saturating_add(heap(n.digit_count().saturating_mul(2))),
         Json(j) => heap(j.as_str().len()),
-        Jsonb(j) => j.heap_bytes(),
+        Jsonb(j) => heap(std::mem::size_of_val(j.as_ref())).saturating_add(j.heap_bytes()),
         Hstore(h) => h.pairs().iter().fold(0, |n, (k, v)| n.saturating_add(64)
             .saturating_add(heap(k.len())).saturating_add(heap(v.as_ref().map_or(0, String::len)))),
         Array(_, a) => a.unnest().fold(64, |n, item| n.saturating_add(std::mem::size_of::<Option<Value>>())

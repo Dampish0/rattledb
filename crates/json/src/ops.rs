@@ -176,7 +176,7 @@ impl Json {
     pub fn without_nulls(&self) -> Res<Self> {
         let mut text = String::new();
         self.write_kept(&self.tree()?, &mut text);
-        Ok(Self { text, kind: self.kind })
+        Ok(Self { text })
     }
 
     fn write_kept(&self, v: &Jsonb, out: &mut String) {
@@ -209,18 +209,18 @@ impl Json {
 
     fn original(&self, v: &Jsonb) -> Self {
         let text = self.text.get(v.span.0..v.span.1).unwrap_or_default().to_string();
-        Self { text, kind: v.kind() }
+        Self { text }
     }
 
     /// -> text. Duplicate fields resolve to the last occurrence.
     pub fn field(&self, name: &str) -> Res<Option<Self>> {
-        if self.kind != "object" { return Ok(None); }
+        if self.kind() != "object" { return Ok(None); }
         self.path(&[name])
     }
 
     /// -> int, including negative subscripts.
     pub fn element(&self, i: i32) -> Res<Option<Self>> {
-        if self.kind != "array" { return Ok(None); }
+        if self.kind() != "array" { return Ok(None); }
         Ok(self.tree()?.element(i).map(|v| self.original(v)))
     }
 
@@ -231,7 +231,7 @@ impl Json {
 
     /// Unquote strings, return SQL NULL for JSON null.
     pub fn text(&self) -> Res<Option<String>> {
-        match self.kind {
+        match self.kind() {
             "null" => Ok(None),
             "string" => Ok(self.tree()?.text()),
             _ => Ok(Some(self.text.clone())),
@@ -267,7 +267,7 @@ impl Json {
     fn array(&self, name: &str) -> Res<Vec<Json>> {
         let tree = self.tree()?;
         if let Arr(a) = &tree.v { return Ok(a.iter().map(|v| self.original(v)).collect()); }
-        let kind = if self.kind == "object" { "non-array" } else { "scalar" };
+        let kind = if self.kind() == "object" { "non-array" } else { "scalar" };
         Err(invalid(&format!("cannot call {} on a {}", name, kind)))
     }
 

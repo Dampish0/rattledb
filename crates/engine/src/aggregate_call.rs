@@ -89,7 +89,7 @@ impl State {
         match (call.arguments, value) {
             (0, _) => {}
             (1, v) => row.push(v),
-            (_, Value::Record(_, fields, _)) => row.extend(fields.into_iter().map(|(_, v)| v)),
+            (_, Value::Record(_, fields, _)) => row.extend((*fields).into_iter().map(|(_, v)| v)),
             _ => return Err(crate::scalar::bad()),
         }
         if call.strict {

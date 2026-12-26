@@ -79,7 +79,7 @@ impl Var {
         if self.value.is_null() { return Value::Null; }
         let oid = self.ty.oid();
         let names = if oid == 2249 { Some(fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into()) } else { None };
-        Value::Record(oid, fields.iter().map(|f| (f.ty, f.value.clone())).collect(), names)
+        Value::record(oid, fields.iter().map(|f| (f.ty, f.value.clone())).collect(), names)
     }
 
     pub fn text(name: &str, value: &str) -> Var {

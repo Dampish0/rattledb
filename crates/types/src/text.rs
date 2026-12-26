@@ -63,14 +63,15 @@ fn extent(value: &Value) -> (usize, usize, bool) {
         s.is_empty() || s.eq_ignore_ascii_case("null")
             || s.bytes().any(|b| matches!(b, b'"' | b'\\' | b'(' | b')' | b'{' | b'}' | b',' | b' ' | 9..=13)));
     match value {
-        Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) | Value::Enum(_,_,s) => return plain(s),
+        Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) => return plain(s),
+        Value::Enum(_,_,s) => return plain(s),
         Value::Json(j) => return plain(j.as_str()),
         Value::Bytea(b) => return (b.len().saturating_mul(2), 1, true),
         Value::Jsonb(_) | Value::Hstore(_) | Value::Ltree(_) | Value::Lquery(_) | Value::Ltxtquery(_) | Value::TsVector(_) | Value::TsQuery(_)
             | Value::JsonPath(_) | Value::Range(..) | Value::Xml(_) =>
             return format_text(value).map_or((0, 0, false), |s| plain(&s)),
         Value::Temporal(_) | Value::Timetz(..) | Value::Geo(_) | Value::Tid(..) => return (0, 0, true),
-        Value::Record(_,fields,_) => { for (_,v) in fields { add(v); } }
+        Value::Record(_,fields,_) => { for (_,v) in fields.iter() { add(v); } }
         Value::SearchRecord(fields) => { for v in fields.iter() { add(v); } }
         Value::Array(_,a) => { for v in a.unnest().flatten() { add(v); } }
         _ => return (0, 0, false),
@@ -81,7 +82,7 @@ fn extent(value: &Value) -> (usize, usize, bool) {
 /// A value's text form for a session with this zone and its output styles.
 pub fn format_in(value: &Value, zone: Zone) -> Option<String> {
     match value {
-        Value::Timetz(t,z) => Some(format!("{}{}",t.format(*z),z.text())),
+        Value::Timetz(t) => Some(format!("{}{}",t.0.format(t.1),t.1.text())),
         Value::Temporal(t) => Some(t.format(zone)),
         Value::Json(j) => Some(j.as_str().to_string()),
         Value::Xml(s) => Some(xml::output(s)),
@@ -89,10 +90,10 @@ pub fn format_in(value: &Value, zone: Zone) -> Option<String> {
         Value::TsVector(v) => Some(v.format()),
         Value::TsQuery(v) => Some(v.format()),
         Value::JsonPath(p) => Some(p.to_string()),
-        Value::Enum(_,_,s) => Some(s.clone()),
+        Value::Enum(_,_,s) => Some(s.to_string()),
         Value::Record(_,fields,_) => {
             let mut parts = Vec::new();
-            for (_,v) in fields {
+            for (_,v) in fields.iter() {
                 let mut s = String::new();
                 if let Some(value) = format_in(v,zone) {
                     if value.is_empty() || value.chars().any(|c| c.is_ascii_whitespace() || matches!(c,','|'('|')'|'"'|'\\')) {
@@ -358,10 +359,10 @@ pub fn parse_in(ty: Type, input: &str, clock: Clock) -> Result<Value, SqlError> 
         Type::Timetz => {
             let (t, z) = clock.parse_timetz(input)?;
             let z = match z { Some(z) => z, None => t.timetz_zone(clock) };
-            Ok(Value::Timetz(t,z))
+            Ok(Value::timetz(t,z))
         }
         Type::Json => json::Json::parse(input).map(Value::Json),
-        Type::Jsonb => json::Jsonb::parse(input).map(Value::Jsonb),
+        Type::Jsonb => json::Jsonb::parse(input).map(Value::jsonb),
         Type::JsonPath => json::JsonPath::parse(input).map(Value::JsonPath),
         Type::Array(_) => crate::arrays::parse(ty,input,clock),
         Type::Xid => parse_xid(input),
@@ -412,7 +413,7 @@ mod tests {
 
     #[test]
     fn rows_in_rows_have_a_longest_text() {
-        let row = |v| Value::Record(2249, vec![(Type::Text, v)], None);
+        let row = |v| Value::record(2249, vec![(Type::Text, v)], None);
         for text in ["a b", "ab", "", "a\"b", "a,b", "null"] {
             let mut v = row(Value::Text(text.to_string()));
             for _ in 0..12 { v = row(v); }

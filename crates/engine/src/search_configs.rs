@@ -219,7 +219,7 @@ impl Engine {
 
     /// A `regconfig` of this database: the objects of each database are numbered by itself.
     pub(super) fn regconfig(&self, oid: u32) -> Value {
-        Value::Enum(Type::Regconfig.oid(), oid, self.configuration_label(oid))
+        Value::Enum(Type::Regconfig.oid(), oid, self.configuration_label(oid).into())
     }
 
     /// Name the configurations in a row that was just read, whose columns at `at` hold them.
@@ -227,7 +227,7 @@ impl Engine {
     pub(super) fn name_configurations(&self, at: &[usize], row: &mut [Value]) {
         for &n in at {
             match row.get_mut(n) {
-                Some(Value::Enum(_, oid, label)) => *label = self.configuration_label(*oid),
+                Some(Value::Enum(_, oid, label)) => *label = self.configuration_label(*oid).into(),
                 Some(Value::Array(element, array)) => {
                     let named = types::arrays::map(array, *element, |v| Ok(match v {
                         Value::Enum(_, oid, _) => self.regconfig(*oid),
@@ -322,7 +322,7 @@ impl Engine {
     /// session's path does not reach that.
     pub(super) fn regdictionary(&self, oid: u32) -> Value {
         if oid == fts::config::UNACCENT_OID && self.extension_installed("unaccent") {
-            return Value::Enum(Type::Regdictionary.oid(), oid, self.extension_shown("unaccent", "unaccent"));
+            return Value::Enum(Type::Regdictionary.oid(), oid, self.extension_shown("unaccent", "unaccent").into());
         }
         reg_value(Type::Regdictionary, oid)
     }

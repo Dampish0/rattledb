@@ -261,12 +261,12 @@ pub(super) fn json_apply(set: bool, args: &[Value]) -> Res<Value> {
             _ => return Ok(Value::Null),
         });
     }
-    let base = match args.first() { Some(Value::Jsonb(v)) => Some(v), _ => None };
+    let base = match args.first() { Some(Value::Jsonb(v)) => Some(v.as_ref()), _ => None };
     let refs: Vec<&str> = path.iter().map(String::as_str).collect();
     if !set {
-        return Ok(base.and_then(|v| v.path(&refs)).map_or(Value::Null, |v| Value::Jsonb(v.clone())));
+        return Ok(base.and_then(|v| v.path(&refs)).map_or(Value::Null, |v| Value::jsonb(v.clone())));
     }
-    let value = match args.last() { Some(Value::Jsonb(v)) => Some(v), _ => None };
+    let value = match args.last() { Some(Value::Jsonb(v)) => Some(v.as_ref()), _ => None };
     let array = matches!(args.get(1), Some(Value::Int4(_)));
-    Ok(Value::Jsonb(json::Jsonb::assign(base, &refs, array, value)?))
+    Ok(Value::jsonb(json::Jsonb::assign(base, &refs, array, value)?))
 }

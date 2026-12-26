@@ -213,7 +213,7 @@ pub(crate) fn rows(db: &Engine, call: &srf::Function, args: &[Value]) -> Result<
     let names: types::FieldNames = Some(call.record.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into());
     let id = routines().into_iter().find(|f| f.name == name)
         .and_then(|f| match f.gives { Gives::Row(n) => Some(row_type(n)), _ => None }).ok_or_else(scalar::bad)?;
-    Ok(out.into_iter().map(|row| vec![Value::Record(id, call.record.iter().map(|f| f.ty).zip(row).collect(), names.clone())]).collect())
+    Ok(out.into_iter().map(|row| vec![Value::record(id, call.record.iter().map(|f| f.ty).zip(row).collect(), names.clone())]).collect())
 }
 
 fn keep(db: &Engine, out: &mut Vec<Row>, row: Row) -> Result<(), SqlError> {

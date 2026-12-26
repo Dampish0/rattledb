@@ -6,7 +6,8 @@ use super::pattern::Pattern;
 #[derive(Clone, Debug)]
 pub struct JsonPath {
     strict: bool,
-    expr: Expr,
+    /// Boxed so that a path doesn't grow every SQL value.
+    expr: Box<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -400,7 +401,7 @@ impl JsonPath {
         if !strict { p.eat("lax"); }
         let expr = p.expression(1, 0)?;
         if p.kind() != Kind::End { return Err(syntax(p.peek())); }
-        Ok(Self { strict, expr })
+        Ok(Self { strict, expr: Box::new(expr) })
     }
 }
 

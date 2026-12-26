@@ -39,21 +39,20 @@ fn units(value: &Numeric) -> Option<i128> {
     if value.is_zero() { return Some(0); }
     let zeros = value.low().checked_add(PLACES).filter(|n| *n >= 0)?;
     let mut n = 0i128;
-    for d in value.digits.iter() { n = n.checked_mul(10000)?.checked_add(i128::from(*d))?; }
+    for d in value.digits().iter() { n = n.checked_mul(10000)?.checked_add(i128::from(*d))?; }
     for _ in 0..zeros { n = n.checked_mul(10000)?; }
     if value.negative() { n.checked_neg() } else { Some(n) }
 }
 
 fn from_units(n: i128, scale: i32) -> Numeric {
     let mut rest = n.unsigned_abs();
-    let mut digits = Vec::new();
-    while rest > 0 {
-        digits.push((rest % 10000) as u16);
+    // Ten groups hold any i128. Zeros in front are dropped.
+    let mut digits = [0u16; 10];
+    for d in digits.iter_mut().rev() {
+        *d = (rest % 10000) as u16;
         rest /= 10000;
     }
-    digits.reverse();
-    let weight = (digits.len() as i32).saturating_sub(1).saturating_sub(PLACES);
-    Numeric::finite(n < 0, weight, scale, digits)
+    Numeric::finite(n < 0, 9 - PLACES, scale, &digits)
 }
 
 impl Accumulator {

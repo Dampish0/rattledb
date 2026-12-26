@@ -131,7 +131,7 @@ impl Engine {
     pub(crate) fn record_results(&self,f: &plpgsql::Routine,last: plpgsql::Rows) -> Result<Vec<Row>,SqlError> {
         let columns = &f.columns;
         let single = matches!(last.columns.as_slice(), [(_,t)] if t.oid() == 2249 || self.has_fields(*t));
-        let names: Arc<[String]> = if columns.is_empty() { last.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>() }
+        let names: Arc<Vec<String>> = if columns.is_empty() { last.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>() }
             else { columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>() }.into();
         if !single && !columns.is_empty() {
             if last.columns.len() != columns.len() {
@@ -178,7 +178,7 @@ impl Engine {
                     parts.push((want.ty,value));
                 }
             }
-            out.push(vec![Value::Record(2249,parts,Some(names.clone()))]);
+            out.push(vec![Value::record(2249,parts,Some(names.clone()))]);
         }
         Ok(out)
     }

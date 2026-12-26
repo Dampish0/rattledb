@@ -21,7 +21,7 @@ pub fn typmod(t: Type,a: &Array<Value>,n: usize,explicit: bool) -> Res<Value> {
             }
             Value::Text(v.chars().take(n).collect())
         }
-        Value::Timetz(v,z) => Value::Timetz(types::temporal_modify(v, i32::try_from(n).unwrap_or(-1))?,*z),
+        Value::Timetz(v) => Value::timetz(types::temporal_modify(&v.0, i32::try_from(n).unwrap_or(-1))?,v.1),
         Value::Temporal(v) => Value::Temporal(types::temporal_modify(v, i32::try_from(n).unwrap_or(-1))?),
         _ => x.clone(),
     }))

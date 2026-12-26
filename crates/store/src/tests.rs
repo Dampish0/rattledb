@@ -86,7 +86,7 @@ fn undo_keys_of_user_types() {
         name: "idx".to_string(), unique: true,
         columns: vec![column(types::Type::Named(16999)), column(types::Type::Int4.array())],
     };
-    let key = |rank: u32| vec![Value::Enum(16999, rank, "a".to_string()), Value::Null];
+    let key = |rank: u32| vec![Value::Enum(16999, rank, "a".into()), Value::Null];
     let mut tx = ok(db.begin());
     let index = ok(tx.build_index(spec.clone(), &[(key(1), tid)]));
     ok(tx.commit());
@@ -161,7 +161,7 @@ fn wanted_values() {
     let list = types::receive(types::Type::Array(23), &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 7]);
     let values = vec![Value::Null, Value::Bool(true), Value::Int4(-5), Value::Int8(6), Value::Text("seven".to_string()),
         Value::Bpchar("x ".to_string()), Value::Float8(1.5), Value::Numeric(Decimal { mantissa: -1234, scale: 2 }),
-        Value::Enum(20000, 3, "ok".to_string()), Value::Record(0, vec![(types::Type::Int4, Value::Int4(1))], None), Value::Money(9),
+        Value::Enum(20000, 3, "ok".into()), Value::record(0, vec![(types::Type::Int4, Value::Int4(1))], None), Value::Money(9),
         Value::Xid(4), Value::Xid8(5), Value::Lsn(6), Value::Tid(1, 2), Value::Citext("C".to_string()), Value::Xml("<a/>".to_string()), ok(list)];
     let bytes = ok(encode_row(&values));
     for i in 0..values.len() {

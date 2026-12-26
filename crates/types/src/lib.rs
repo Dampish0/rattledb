@@ -497,9 +497,10 @@ pub fn lookup_type(name: &str) -> Result<Option<Type>, SqlError> {
 }
 
 /// The field names of an anonymous record; `None` shows as `f1`, `f2`, ...
-pub type FieldNames = Option<std::sync::Arc<[String]>>;
+pub type FieldNames = Option<std::sync::Arc<Vec<String>>>;
 
-/// A SQL value.
+/// A SQL value. Queries hold millions of them, so each takes 32 bytes: a
+/// variant that needs more than 24 is boxed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -517,9 +518,9 @@ pub enum Value {
     TsQuery(Box<fts::Query>),
     Number(Numeric),
     Temporal(Temporal),
-    Timetz(Temporal, Zone),
+    Timetz(Box<(Temporal, Zone)>),
     Json(Json),
-    Jsonb(Jsonb),
+    Jsonb(Box<Jsonb>),
     JsonPath(JsonPath),
     Int2(i16),
     Float4(f32),
@@ -553,15 +554,24 @@ pub enum Value {
     /// Keep the typed fields until output so sorting respects field types.
     SearchRecord(Vec<Value>),
     /// Declaration order is independent of the label's lexical order.
-    Enum(u32,u32,String),
+    Enum(u32,u32,std::sync::Arc<str>),
     /// A composite value: its type oid, its fields and, only for an anonymous
     /// record that has them, the field names JSON shows.
-    Record(u32,Vec<(Type,Value)>,FieldNames),
+    Record(u32,Box<Vec<(Type,Value)>>,FieldNames),
 }
 
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    pub fn jsonb(doc: Jsonb) -> Value { Value::Jsonb(Box::new(doc)) }
+
+    pub fn timetz(time: Temporal, zone: Zone) -> Value { Value::Timetz(Box::new((time, zone))) }
+
+    /// A record of the type `oid`; see `Record`.
+    pub fn record(oid: u32, fields: Vec<(Type,Value)>, names: FieldNames) -> Value {
+        Value::Record(oid, Box::new(fields), names)
     }
 }
 

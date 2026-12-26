@@ -486,7 +486,7 @@ fn fit_modifier(value: &mut Value, modifier: Option<usize>, explicit: bool) -> R
         Value::Bpchar(s) => *value = types::bpchar(s, n, explicit)?,
         Value::Bit(s) => *s = types::fit_bits(s, n, false, explicit)?,
         Value::Varbit(s) => *s = types::fit_bits(s, n, true, explicit)?,
-        Value::Timetz(t,_) => *t = types::temporal_modify(t, i32::try_from(n).unwrap_or(-1))?,
+        Value::Timetz(t) => t.0 = types::temporal_modify(&t.0, i32::try_from(n).unwrap_or(-1))?,
         Value::Temporal(t) => *t = types::temporal_modify(t, i32::try_from(n).unwrap_or(-1))?,
         Value::Text(s) if s.chars().count() > n => {
             if !explicit && !s.chars().skip(n).all(|c| c == ' ') {

@@ -104,7 +104,7 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                 out.push(36);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&u32::try_from(fields.len()).map_err(|_| large())?.to_le_bytes());
-                for (t,_) in fields {
+                for (t,_) in fields.iter() {
                     out.push(u8::from(t.element().is_some()));
                     out.extend_from_slice(&t.element().unwrap_or(*t).oid().to_le_bytes());
                 }
@@ -417,7 +417,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 let n = input.word()? as usize;
                 let b = input.take(n)?;
                 if ty == Jsonb {
-                    Value::Jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
+                    Value::jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
                 } else {
                     types::receive(ty, b).map_err(|_| corrupt())?
                 }
@@ -480,7 +480,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 let id = input.word()?;
                 let rank = input.word()?;
                 let n = input.word()? as usize;
-                Value::Enum(id,rank,String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?)
+                Value::Enum(id,rank,std::str::from_utf8(input.take(n)?).map_err(|_| corrupt())?.into())
             }
             31 => {
                 let id = input.word()?;
@@ -518,7 +518,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 if values.len() != shape.len() {
                     return Err(corrupt());
                 }
-                Value::Record(id,shape.into_iter().zip(values).collect(),None)
+                Value::record(id,shape.into_iter().zip(values).collect(),None)
             }
             tag @ (28 | 29) => {
                 let n = input.word()? as usize;

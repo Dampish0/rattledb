@@ -1361,7 +1361,7 @@ impl<'a> Binder<'a> {
                     (Value::Text(s), Some(n)) => Value::Text(s.chars().take(n).collect()),
                     (Value::Bit(s), Some(n)) => Value::Bit(types::fit_bits(&s, n, false, true)?),
                     (Value::Varbit(s), Some(n)) => Value::Varbit(types::fit_bits(&s, n, true, true)?),
-                    (Value::Timetz(t,z), Some(_)) => Value::Timetz(types::temporal_modify(&t, typmod)?, z),
+                    (Value::Timetz(t), Some(_)) => Value::timetz(types::temporal_modify(&t.0, typmod)?, t.1),
                     (Value::Temporal(t), Some(_)) => Value::Temporal(types::temporal_modify(&t, typmod)?),
                     (v, _) => v,
                 };

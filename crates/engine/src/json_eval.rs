@@ -50,7 +50,7 @@ impl Engine {
     fn json_output(&self, doc: json::Json, out: Output) -> Result<Value, SqlError> {
         let mut value = match out.ty {
             Type::Json => Value::Json(doc),
-            Type::Jsonb => Value::Jsonb(json::Jsonb::parse(doc.as_str())?),
+            Type::Jsonb => Value::jsonb(json::Jsonb::parse(doc.as_str())?),
             Type::Bytea => Value::Bytea(doc.as_str().as_bytes().to_vec()),
             Type::Bpchar => Value::Bpchar(doc.as_str().to_string()),
             _ => Value::Text(doc.as_str().to_string()),
@@ -225,7 +225,7 @@ impl Engine {
         let value = match q.out.ty {
             Type::Bool => Value::Bool(found),
             Type::Int4 => Value::Int4(i32::from(found)),
-            Type::Jsonb => Value::Jsonb(json::Jsonb::parse(if found { "true" } else { "false" })?),
+            Type::Jsonb => Value::jsonb(json::Jsonb::parse(if found { "true" } else { "false" })?),
             ty => types::parse_in(ty, if found { "true" } else { "false" }, self.clock()?)?,
         };
         self.check_domain(q.out.domain, &value)?;
@@ -241,7 +241,7 @@ impl Engine {
         let mut value = if item.kind() == "null" && (q.form == Form::Value || !matches!(ty, Type::Json | Type::Jsonb)) {
             Value::Null
         } else if ty == Type::Jsonb && !omit {
-            Value::Jsonb(item.clone().plain())
+            Value::jsonb(item.clone().plain())
         } else if ty == Type::Json && !omit {
             Value::Json(json::Json::parse(&item.to_string())?)
         } else if container && !omit && !string {
@@ -274,7 +274,7 @@ impl Engine {
     fn json_moment(&self, item: &json::Jsonb) -> Option<String> {
         let moment = item.as_moment()?;
         let value = match moment.zone {
-            Some(zone) if moment.value.kind() == types::TimeKind::Time => Value::Timetz(moment.value, zone),
+            Some(zone) if moment.value.kind() == types::TimeKind::Time => Value::timetz(moment.value, zone),
             _ => Value::Temporal(moment.value),
         };
         self.settings.format(&value)
@@ -327,7 +327,7 @@ impl Engine {
     /// A context item as jsonb.
     pub(crate) fn json_context_item(&self, v: &Value) -> Result<json::Jsonb, SqlError> {
         match v {
-            Value::Jsonb(j) => Ok(j.clone()),
+            Value::Jsonb(j) => Ok(j.as_ref().clone()),
             _ => Ok(json::Jsonb::parse(&source(v)?)?),
         }
     }
@@ -344,7 +344,7 @@ impl Engine {
             let (Some(Value::Text(name)), Some(value)) = (pair.first(), pair.get(1)) else { continue; };
             let item = match value {
                 Value::Temporal(t) if t.kind() != types::TimeKind::Interval => json::Jsonb::moment(*t, None),
-                Value::Timetz(t, zone) => json::Jsonb::moment(*t, Some(*zone)),
+                Value::Timetz(t) => json::Jsonb::moment(t.0, Some(t.1)),
                 _ => continue,
             };
             vars.pass(name, item);

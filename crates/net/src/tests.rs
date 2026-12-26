@@ -126,7 +126,7 @@ fn round_trips_and_keys() -> Res<()> {
         let width = if i % 4 < 2 { 32 } else { 128 };
         let addr = ((next(&mut seed) as u128) << 64) | next(&mut seed) as u128;
         let bits = next(&mut seed) as u8 % (width + 1);
-        let x = super::Inet { width, bits, addr: if width == 32 { addr as u32 as u128 } else { addr } };
+        let x = super::Inet::new(if width == 32 { addr as u32 as u128 } else { addr }, bits, width);
         for kind in [Inet, Cidr] {
             let v = if kind == Cidr { x.network() } else { x };
             assert!(super::Inet::parse(kind, &v.format(kind))? == v);

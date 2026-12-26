@@ -17,7 +17,7 @@ fn invalid(field: &str) -> SqlError {
 impl Numeric {
     /// PostgreSQL numeric_send payload, without the message's length prefix.
     pub fn send(&self) -> Vec<u8> {
-        let sign: u16 = match self.kind {
+        let sign: u16 = match self.kind() {
             Nan => 0xc000,
             PlusInf => 0xd000,
             MinusInf => 0xf000,
@@ -25,13 +25,13 @@ impl Numeric {
             _ => 0,
         };
         // PostgreSQL transmits bit 5 of dscale for either infinity.
-        let scale = if matches!(self.kind, PlusInf | MinusInf) { 32 } else { self.dscale as u16 };
-        let mut bytes = Vec::with_capacity(self.digits.len().saturating_add(4).saturating_mul(2));
-        bytes.extend_from_slice(&(self.digits.len() as u16).to_be_bytes());
+        let scale = if matches!(self.kind(), PlusInf | MinusInf) { 32 } else { self.dscale as u16 };
+        let mut bytes = Vec::with_capacity(self.digits().len().saturating_add(4).saturating_mul(2));
+        bytes.extend_from_slice(&(self.digits().len() as u16).to_be_bytes());
         bytes.extend_from_slice(&(self.weight as i16).to_be_bytes());
         bytes.extend_from_slice(&sign.to_be_bytes());
         bytes.extend_from_slice(&scale.to_be_bytes());
-        for d in self.digits.iter() {
+        for d in self.digits().iter() {
             bytes.extend_from_slice(&d.to_be_bytes());
         }
         bytes
@@ -54,13 +54,18 @@ impl Numeric {
         if scale > MAX_SCALE {
             return Err(invalid("scale"));
         }
-        let mut digits = Vec::with_capacity(n.min(bytes.len() / 2));
+        // Nearly every number fits into the first of the two.
+        let mut few = [0u16; FEW];
+        let mut many = Vec::with_capacity(if n > FEW { n.min(bytes.len() / 2) } else { 0 });
         for i in 0..n {
             let d = word(bytes, 8 + 2 * i)?;
             if d >= 10000 {
                 return Err(invalid("digit"));
             }
-            digits.push(d);
+            match few.get_mut(i) {
+                Some(place) if n <= FEW => *place = d,
+                _ => many.push(d),
+            }
         }
         if bytes.len() != 8 + 2 * n {
             return Err(error("22P03", "incorrect binary data format"));
@@ -68,18 +73,18 @@ impl Numeric {
         if !matches!(kind, Positive | Negative) {
             return Ok(Self::empty(kind));
         }
-        let value = Self::finite(kind == Negative, weight, scale, digits);
+        let value = Self::finite(kind == Negative, weight, scale, if n > FEW { &many } else { &few });
         // Usually there is nothing beyond dscale.
-        if (value.weight + 1) * 4 + scale >= value.digits.len() as i32 * 4 { return value.checked(); }
+        if (value.weight + 1) * 4 + scale >= value.digits().len() as i32 * 4 { return value.checked(); }
         value.quantize(scale, false).checked()
     }
 
     /// A number that is ordered like the values, though different values may
     /// share one: the first bytes of `key`.
     pub fn start(&self) -> u64 {
-        let class = (self.kind as u64) << 56;
-        if !matches!(self.kind, Negative | Positive) { return class; }
-        let digit = |i: usize| self.digits.get(i).map_or(0, |d| u64::from(*d) + 1);
+        let class = (self.kind() as u64) << 56;
+        if !matches!(self.kind(), Negative | Positive) { return class; }
+        let digit = |i: usize| self.digits().get(i).map_or(0, |d| u64::from(*d) + 1);
         let rest = (((self.weight + 32768) as u16 as u64) << 40) | (digit(0) << 24) | (digit(1) << 8) | (digit(2) >> 8);
         class | if self.negative() { rest ^ 0x00ff_ffff_ffff_ffff } else { rest }
     }
@@ -87,11 +92,11 @@ impl Numeric {
     /// Prefix-free ascending B+tree key. Compare as unsigned bytes. For a
     /// descending column complement the whole key, including its type byte.
     pub fn key(&self) -> Vec<u8> {
-        let mut bytes = vec![self.kind as u8];
-        if matches!(self.kind, Negative | Positive) {
+        let mut bytes = vec![self.kind() as u8];
+        if matches!(self.kind(), Negative | Positive) {
             let mask = if self.negative() { u16::MAX } else { 0 };
             bytes.extend_from_slice(&(((self.weight + 32768) as u16) ^ mask).to_be_bytes());
-            for d in self.digits.iter() {
+            for d in self.digits().iter() {
                 bytes.extend_from_slice(&((*d + 1) ^ mask).to_be_bytes());
             }
             bytes.extend_from_slice(&mask.to_be_bytes());

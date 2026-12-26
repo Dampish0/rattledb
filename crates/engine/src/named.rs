@@ -325,7 +325,7 @@ impl Named {
             Data::Enum(labels) => {
                 let i = labels.iter().position(|v| v == text).ok_or_else(||
                     SqlError::new("22P02",format!("invalid input value for enum {}: \"{}\"",system::quote(&self.name),text)))?;
-                Ok(Value::Enum(oid,u32::try_from(i).map_err(|_| invalid())?,text.to_string()))
+                Ok(Value::Enum(oid,u32::try_from(i).map_err(|_| invalid())?,text.into()))
             }
             _ => Err(invalid()),
         }
@@ -991,7 +991,7 @@ impl Engine {
                 let kept: Vec<_> = fields.iter().filter_map(|f| parts.get(own.iter().position(|o| o.name == f.name)?).cloned()).collect();
                 self.record_as(id,&fields,&kept,explicit,depth)
             }
-            Value::Record(_,parts,_) => self.record_as(id,&fields,parts,explicit,depth),
+            Value::Record(_,parts,_) => self.record_as(id,&fields,parts.as_slice(),explicit,depth),
             _ => {
                 let text = display(v);
                 let parts = parse_record(&text)?;
@@ -1010,7 +1010,7 @@ impl Engine {
                     self.check_typed(f.domain,f.ty,&value)?;
                     values.push((f.ty,value));
                 }
-                Ok(Value::Record(id,values,None))
+                Ok(Value::record(id,values,None))
             }
         }
     }
@@ -1030,7 +1030,7 @@ impl Engine {
             self.check_typed(f.domain,f.ty,&value)?;
             out.push((f.ty,value));
         }
-        Ok(Value::Record(id,out,None))
+        Ok(Value::record(id,out,None))
     }
 
     /// Rebuild ranks, labels and index keys in one transaction on enum ALTER,
@@ -1079,7 +1079,7 @@ impl Engine {
                         if let (Some(shape),Value::Record(oid,parts,_)) = (&shape,x) {
                             let out = shape.iter().zip(&after).map(|(from,(_,ty))| (*ty,
                                 from.and_then(|i| parts.get(i)).map_or(Value::Null,|p| p.1.clone()))).collect();
-                            return Ok(Value::Record(*oid,out,None));
+                            return Ok(Value::record(*oid,out,None));
                         }
                         let mut text = display(x);
                         if let Some(TypeAction::RenameValue(before,after)) = a { if text == *before { text = after.clone(); } }
@@ -1135,8 +1135,8 @@ fn rewrite(v: &Value,id: u32,adjust: &dyn Fn(&Value) -> Result<Value,SqlError>,d
         Value::Array(t,a) => types::arrays::map(a,*t,|x| rewrite(x,id,adjust,depth.saturating_add(1)))?,
         Value::Record(oid,parts,names) => {
             let mut out = Vec::new();
-            for (ty,x) in parts { out.push((*ty,rewrite(x,id,adjust,depth.saturating_add(1))?)); }
-            Value::Record(*oid,out,names.clone())
+            for (ty,x) in parts.iter() { out.push((*ty,rewrite(x,id,adjust,depth.saturating_add(1))?)); }
+            Value::record(*oid,out,names.clone())
         }
         _ => v.clone(),
     })

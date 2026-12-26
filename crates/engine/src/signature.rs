@@ -204,7 +204,7 @@ impl Engine {
             Some(mut fields) => {
                 let present = !value.is_null();
                 if let Value::Record(_, parts, _) = value {
-                    for (field, (_, value)) in fields.iter_mut().zip(parts) { field.value = value; }
+                    for (field, (_, value)) in fields.iter_mut().zip(*parts) { field.value = value; }
                 }
                 let mut v = Var::record(name, ty, fields);
                 v.present(present);
@@ -246,7 +246,7 @@ impl Engine {
             };
             let Value::Record(_, parts, _) = self.named_value(v.ty, value)? else { return Err(other()); };
             if let Some(fields) = &mut v.fields {
-                for (f, (_, value)) in fields.iter_mut().zip(parts) { f.value = value; }
+                for (f, (_, value)) in fields.iter_mut().zip(*parts) { f.value = value; }
             }
             v.present(true);
         }

@@ -270,7 +270,7 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
 fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
     let ordering = match (a, b) {
         (Value::Null, _) | (_, Value::Null) => return Ok(None),
-        (Value::Timetz(x,z),Value::Timetz(y,w)) => timetz_key(x,z).cmp(&timetz_key(y,w)),
+        (Value::Timetz(x),Value::Timetz(y)) => timetz_key(&x.0,&x.1).cmp(&timetz_key(&y.0,&y.1)),
         (Value::Temporal(x), Value::Temporal(y)) => x.cmp(y),
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
         (Value::TsVector(x), Value::TsVector(y)) => x.compare(y),
@@ -278,7 +278,7 @@ fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         (Value::Enum(a,x,_),Value::Enum(b,y,_)) if a == b => x.cmp(y),
         // An anonymous row compares with a row of any type.
         (Value::Record(a,x,_),Value::Record(b,y,_)) if a == b || *a == 2249 || *b == 2249 => {
-            for ((_,l),(_,r)) in x.iter().zip(y) {
+            for ((_,l),(_,r)) in x.iter().zip(y.iter()) {
                 let ord = compare(l,r)?.unwrap_or_else(|| l.is_null().cmp(&r.is_null()));
                 if ord != Ordering::Equal { return Ok(Some(ord)); }
             }
@@ -428,7 +428,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         },
         (Value::Macaddr(x),Type::Macaddr8) => Ok(Value::Macaddr8(x.expand())),
         (Value::Hstore(h),Type::Json) => json::Json::parse(&h.json(false)).map(Value::Json),
-        (Value::Hstore(h),Type::Jsonb) => json::Jsonb::parse(&h.json(false)).map(Value::Jsonb),
+        (Value::Hstore(h),Type::Jsonb) => json::Jsonb::parse(&h.json(false)).map(Value::jsonb),
         (Value::Array(Type::Text,a),Type::Hstore) => crate::hstore_from_array(a).map(Value::Hstore),
         (Value::Bit(x),Type::Varbit) => Ok(Value::Varbit(x.clone())),
         (Value::Varbit(x),Type::Bit) => Ok(Value::Bit(x.clone())),
@@ -471,9 +471,9 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         (Value::Number(d), Type::Int4) => d.to_i32().map(Value::Int4),
         (Value::Number(d), Type::Int8) => d.to_i64().map(Value::Int8),
         (Value::Number(d), Type::Float8) => d.to_f64().map(Value::Float8),
-        (Value::Timetz(t,_), Type::Time) => Ok(Value::Temporal(*t)),
+        (Value::Timetz(t), Type::Time) => Ok(Value::Temporal(t.0)),
         (Value::Temporal(t), Type::Timetz) => Ok(t.cast(crate::TimeKind::Time,clock.zone)?
-            .map(|v| Value::Timetz(v,t.timetz_zone(clock))).unwrap_or(Value::Null)),
+            .map(|v| Value::timetz(v,t.timetz_zone(clock))).unwrap_or(Value::Null)),
         (Value::Temporal(t), _) => Ok(t.cast(to.temporal().ok_or_else(|| cannot_cast(from, to))?, clock.zone)?
             .map(Value::Temporal).unwrap_or(Value::Null)),
         // An OID names a configuration or dictionary whether or not one has it.
@@ -483,7 +483,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         }
         (Value::Enum(_, oid, _), Type::Int4) => Ok(Value::Int4(*oid as i32)),
         (Value::Enum(_, oid, _), Type::Int8) => Ok(Value::Int8(i64::from(*oid))),
-        (Value::Json(j), Type::Jsonb) => json::Jsonb::parse(j.as_str()).map(Value::Jsonb),
+        (Value::Json(j), Type::Jsonb) => json::Jsonb::parse(j.as_str()).map(Value::jsonb),
         (Value::Jsonb(j), Type::Json) => json::Json::parse(&j.to_string()).map(Value::Json),
         (Value::Jsonb(j), _) => match j.kind() {
             "null" => Ok(Value::Null),
@@ -529,9 +529,9 @@ mod tests {
 
     #[test]
     fn value_stays_small() {
-        // A timetz carries its Zone inline; POSIX rules held by value must not grow every Value.
+        // Scans, sorts and joins hold millions of values.
         let size = std::mem::size_of::<Value>();
-        assert!(size <= 80, "size_of::<Value>() = {}", size);
+        assert!(size <= 32, "size_of::<Value>() = {}", size);
     }
 
     #[test]

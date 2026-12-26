@@ -280,7 +280,7 @@ impl Function {
             let width = self.record.len();
             return Ok(rows.into_iter().map(|row| {
                 let mut row: Row = match row.into_iter().next() {
-                    Some(Value::Record(_,parts,_)) => parts.into_iter().map(|p| p.1).collect(),
+                    Some(Value::Record(_,parts,_)) => (*parts).into_iter().map(|p| p.1).collect(),
                     _ => Vec::new(),
                 };
                 row.resize(width,Value::Null);
@@ -352,20 +352,20 @@ impl Function {
             }).collect(),
             (_,[Hstore(h)]) => crate::hstore_ext::rows(name,h),
             ("json_each",[Json(j)]) => j.each()?.into_iter().map(|(k,v)| vec![Text(k),Json(v)]).collect(),
-            ("jsonb_each",[Jsonb(j)]) => j.each()?.iter().map(|(k,v)| vec![Text(k.clone()),Jsonb(v.clone())]).collect(),
+            ("jsonb_each",[Jsonb(j)]) => j.each()?.iter().map(|(k,v)| vec![Text(k.clone()),Value::jsonb(v.clone())]).collect(),
             ("json_each_text",[Json(j)]) => j.each_text()?.into_iter().map(|(k,v)| vec![Text(k),text(v)]).collect(),
             ("jsonb_each_text",[Jsonb(j)]) => j.each_text()?.into_iter().map(|(k,v)| vec![Text(k),text(v)]).collect(),
             ("json_object_keys",[Json(j)]) => j.object_keys()?.into_iter().map(|s| vec![Text(s)]).collect(),
             ("jsonb_object_keys",[Jsonb(j)]) => j.object_keys()?.into_iter().map(|s| vec![Text(s)]).collect(),
             ("json_array_elements",[Json(j)]) => j.elements()?.into_iter().map(|v| vec![Json(v)]).collect(),
-            ("jsonb_array_elements",[Jsonb(j)]) => j.elements()?.iter().map(|v| vec![Jsonb(v.clone())]).collect(),
+            ("jsonb_array_elements",[Jsonb(j)]) => j.elements()?.iter().map(|v| vec![Value::jsonb(v.clone())]).collect(),
             ("json_array_elements_text",[Json(j)]) => j.elements_text()?.into_iter().map(|v| vec![text(v)]).collect(),
             ("jsonb_array_elements_text",[Jsonb(j)]) => j.elements_text()?.into_iter().map(|v| vec![text(v)]).collect(),
             ("jsonb_path_query" | "jsonb_path_query_tz",[Jsonb(j),JsonPath(p),..]) => {
-                let vars = match args.get(2) { Some(Jsonb(v)) => Some(v), _ => None };
+                let vars = match args.get(2) { Some(Jsonb(v)) => Some(v.as_ref()), _ => None };
                 let silent = args.get(3) == Some(&Bool(true));
                 let zones = if name == "jsonb_path_query_tz" { Some(db.clock()?) } else { None };
-                p.query(j,vars,silent,zones)?.into_iter().map(|v| vec![Jsonb(v)]).collect()
+                p.query(j,vars,silent,zones)?.into_iter().map(|v| vec![Value::jsonb(v)]).collect()
             }
             (_,[Text(s),Text(p),..]) => {
                 let flags = match args.get(2) { Some(Text(v)) => v.as_str(), _ => "" };
@@ -387,7 +387,7 @@ impl Function {
         // In a select list each row is one record; in FROM `record` is empty.
         if self.record.is_empty() { return Ok(rows); }
         let names: types::FieldNames = Some(self.record.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into());
-        Ok(rows.into_iter().map(|row| vec![Value::Record(2249,self.record.iter().map(|f| f.ty).zip(row).collect(),names.clone())]).collect())
+        Ok(rows.into_iter().map(|row| vec![Value::record(2249,self.record.iter().map(|f| f.ty).zip(row).collect(),names.clone())]).collect())
     }
 }
 

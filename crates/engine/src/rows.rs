@@ -38,7 +38,7 @@ pub(crate) fn whole_value(call: &str, ty: Type, values: Vec<Value>, types: impl 
         Some((_, names)) if oid == 2249 => Some(names.map(String::from).collect::<Vec<_>>().into()),
         _ => None,
     };
-    Value::Record(oid, types.zip(values).skip(1).collect(), names)
+    Value::record(oid, types.zip(values).skip(1).collect(), names)
 }
 
 fn too_deep() -> SqlError { SqlError::new("54001", "stack depth limit exceeded".to_string()) }
@@ -233,7 +233,7 @@ impl Engine {
         } else if ty == Type::Json {
             Value::Json(doc.clone())
         } else if ty == Type::Jsonb {
-            Value::Jsonb(json::Jsonb::parse(doc.as_str())?)
+            Value::jsonb(json::Jsonb::parse(doc.as_str())?)
         } else if let Some(element) = ty.element() {
             match doc.kind() {
                 "array" => self.array_from_json(doc, element, field, depth)?,
@@ -248,7 +248,7 @@ impl Engine {
             match (self.row_columns(ty.oid()), doc.kind()) {
                 (Some(columns), "object") if matches!(ty, Type::Named(_)) => {
                     let values = self.populate_at(doc, &columns, None, depth.saturating_add(1))?;
-                    Value::Record(ty.oid(), columns.iter().map(|c| c.ty).zip(values).collect(), None)
+                    Value::record(ty.oid(), columns.iter().map(|c| c.ty).zip(values).collect(), None)
                 }
                 _ => self.from_text(doc, field)?,
             }

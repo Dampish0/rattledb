@@ -61,7 +61,7 @@ fn radix(input: &str, neg: bool, s: &str, base: u32) -> Result<Numeric, SqlError
     }
     append_chunk(&mut groups, factor, value);
     groups.reverse();
-    Numeric::finite(neg, groups.len() as i32 - 1, 0, groups).checked()
+    Numeric::finite(neg, groups.len() as i32 - 1, 0, &groups).checked()
 }
 
 /// An ordinary number of at most 18 digits, such as `-12.50`. Anything else
@@ -86,20 +86,20 @@ fn plain(input: &str) -> Option<Numeric> {
     let pad = match scale % 4 { 1 => 1000u64, 2 => 100, 3 => 10, _ => 1 };
     let whole = if scale == 0 { value } else { value / 10u64.checked_pow(u32::try_from(scale).ok()?)? };
     let part = if scale == 0 { 0 } else { value % 10u64.checked_pow(u32::try_from(scale).ok()?)? }.checked_mul(pad)?;
-    let mut groups = Vec::with_capacity(8);
-    let mut weight = -1i32;
-    for unit in [10_000_000_000_000_000u64, 1_000_000_000_000, 100_000_000, 10_000, 1] {
-        let group = whole / unit % 10_000;
-        if group == 0 && groups.is_empty() { continue; }
-        groups.push(group as u16);
-        weight = weight.saturating_add(1);
+    // Five groups before the point and, since `scale` is below 20, at most
+    // five after it.
+    let mut groups = [0u16; 10];
+    let mut rest = whole;
+    for group in groups.iter_mut().take(5).rev() {
+        *group = (rest % 10_000) as u16;
+        rest /= 10_000;
     }
-    let after = scale.saturating_add(3) / 4;
-    for n in 1..=after {
-        let unit = 10_000u64.checked_pow(u32::try_from(after.saturating_sub(n)).ok()?)?;
-        groups.push((part / unit % 10_000) as u16);
+    let mut rest = part;
+    for group in groups.iter_mut().skip(5).take(scale.saturating_add(3) / 4).rev() {
+        *group = (rest % 10_000) as u16;
+        rest /= 10_000;
     }
-    Some(Numeric::finite(neg, weight, i32::try_from(scale).ok()?, groups))
+    Some(Numeric::finite(neg, 4, i32::try_from(scale).ok()?, &groups))
 }
 
 impl Numeric {
@@ -192,12 +192,12 @@ impl Numeric {
             n += 1;
         }
         groups.push(g);
-        Ok(Self::finite(neg, weight, scale as i32, groups))
+        Ok(Self::finite(neg, weight, scale as i32, &groups))
     }
 
     /// Plain decimal output with exactly dscale fractional digits.
     pub fn to_string(&self) -> String {
-        match self.kind {
+        match self.kind() {
             Nan => return String::from("NaN"),
             PlusInf => return String::from("Infinity"),
             MinusInf => return String::from("-Infinity"),

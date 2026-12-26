@@ -259,7 +259,7 @@ impl<S: Spi> Frame<'_, S> {
             Value::Record(_, parts, _) => {
                 let message = if self.set && named { "wrong record type supplied in RETURN NEXT" }
                     else { "returned record type does not match expected record type" };
-                let parts: Vec<(Type, Value)> = parts.into_iter().collect();
+                let parts: Vec<(Type, Value)> = *parts;
                 match self.shaped(parts) {
                     Ok(row) => row,
                     Err(detail) => {
@@ -285,11 +285,11 @@ impl<S: Spi> Frame<'_, S> {
             let types: Vec<(Type, Value)> = result.columns.iter().map(|c| (c.1, Value::Null)).collect();
             self.shaped(types).map_err(mismatch)?;
         }
-        let names: std::sync::Arc<[String]> = result.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().into();
+        let names = std::sync::Arc::new(result.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>());
         for values in result.rows {
             let parts: Vec<(Type, Value)> = result.columns.iter().map(|c| c.1).zip(values).collect();
             let row = if self.columns.is_empty() {
-                Value::Record(2249, parts.into_iter().collect(), Some(names.clone()))
+                Value::record(2249, parts, Some(names.clone()))
             } else {
                 self.shaped(parts).map_err(mismatch)?
             };
@@ -319,7 +319,7 @@ impl<S: Spi> Frame<'_, S> {
             out.push((want.ty, value));
         }
         let names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
-        Ok(Value::Record(2249, out.into_iter().collect(), Some(names.into())))
+        Ok(Value::record(2249, out, Some(names.into())))
     }
 
     fn emit(&mut self, text: &str) -> Result<()> {
@@ -350,7 +350,7 @@ impl<S: Spi> Frame<'_, S> {
             }
             if name == "null" { return Ok(()); }
             match self.expr(text)?.value {
-                Value::Record(_, parts, _) => self.rows.push(parts.into_iter().map(|p| p.1).collect()),
+                Value::Record(_, parts, _) => self.rows.push((*parts).into_iter().map(|p| p.1).collect()),
                 Value::Null => {}
                 _ => return Err(err("42804", "cannot return non-composite value from function returning composite type")),
             }
@@ -394,7 +394,7 @@ impl<S: Spi> Frame<'_, S> {
         }
         match row {
             Some((ty, fields)) => self.rows.extend(result.rows.into_iter().map(|values|
-                vec![Value::Record(ty.oid(), fields.iter().map(|f| f.ty).zip(values).collect(), None)])),
+                vec![Value::record(ty.oid(), fields.iter().map(|f| f.ty).zip(values).collect(), None)])),
             None => self.rows.extend(result.rows),
         }
         Ok(())

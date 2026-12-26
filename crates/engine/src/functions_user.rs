@@ -1208,7 +1208,7 @@ impl Engine {
         if let Some(fields) = self.output_fields(b) {
             let Some(row) = rows.into_iter().next() else { return Ok(Value::Null); };
             let (names, types): (Vec<String>, Vec<Type>) = fields.into_iter().map(|f| (f.name,f.ty)).unzip();
-            return Ok(Value::Record(2249, types.into_iter().zip(row).collect(), Some(names.into())));
+            return Ok(Value::record(2249, types.into_iter().zip(row).collect(), Some(names.into())));
         }
         Ok(rows.first().and_then(|r| r.first()).cloned().unwrap_or(Value::Null))
     }
@@ -1530,7 +1530,7 @@ impl Engine {
                     ([v],[(_,from)]) if self.has_fields(*from) || matches!(v,Value::Record(..)) => Some((v.clone(),*from)),
                     _ => None,
                 };
-                let (source,from) = whole.unwrap_or_else(|| (Value::Record(2249,
+                let (source,from) = whole.unwrap_or_else(|| (Value::record(2249,
                     last.columns.iter().zip(row.iter()).map(|((_,ty),v)| (*ty,v.clone())).collect(),None),Type::Named(2249)));
                 *row = vec![self.converted(&source,from,*to)?];
                 continue;

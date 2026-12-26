@@ -37,7 +37,6 @@ fn depth(n: usize) -> Res<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Json {
     text: String,
-    kind: &'static str,
 }
 
 /// Normalized JSON. The private tree bounds recursion and keeps object keys unique.
@@ -69,7 +68,7 @@ fn held(j: &Jsonb, depth: usize) -> usize {
     let below = depth.saturating_add(1);
     match &j.v {
         Null | Bool(_) | When(_) => 0,
-        Num(n) => n.digit_count().saturating_mul(2).saturating_add(80),
+        Num(n) => if n.digit_count() > 6 { n.digit_count().saturating_mul(2).saturating_add(80) } else { 0 },
         Str(s) => s.len().saturating_add(32),
         Arr(items) => items.iter().fold(32,|n,v| n.saturating_add(std::mem::size_of::<Jsonb>())
             .saturating_add(held(v,below))),
@@ -126,8 +125,17 @@ impl Json {
     /// Original text, including any leading and trailing whitespace.
     pub fn as_str(&self) -> &str { &self.text }
 
-    /// json_typeof.
-    pub fn kind(&self) -> &'static str { self.kind }
+    /// json_typeof. The text is valid, so its first character tells it.
+    pub fn kind(&self) -> &'static str {
+        match self.text.trim_start_matches([' ', '\t', '\r', '\n']).as_bytes().first() {
+            Some(b'{') => "object",
+            Some(b'[') => "array",
+            Some(b'"') => "string",
+            Some(b't' | b'f') => "boolean",
+            Some(b'n') => "null",
+            _ => "number",
+        }
+    }
 }
 
 impl Jsonb {

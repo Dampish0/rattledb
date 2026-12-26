@@ -115,7 +115,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             if matches!(name.as_str(), "pg_xact_status"|"txid_status") { return engine.engine.xact_status(values.first()); }
             if name == "#row" {
                 let fields = args.iter().zip(values).map(|(a,v)| (if a.ty == Type::Unknown { Type::Text } else { a.ty },v)).collect();
-                let row = Value::Record(2249,fields,None);
+                let row = Value::record(2249,fields,None);
                 // Rows in rows can be short here and endless when printed.
                 if args.iter().any(|a| matches!(a.ty, Type::Named(_)) || a.ty.element().is_some()) { types::printable(&row)?; }
                 return Ok(row);
@@ -189,7 +189,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
                 (Value::Text(s), Some(n)) => Value::Text(s.chars().take(*n).collect()),
                 (Value::Bit(s), Some(n)) => Value::Bit(types::fit_bits(&s, *n, false, true)?),
                 (Value::Varbit(s), Some(n)) => Value::Varbit(types::fit_bits(&s, *n, true, true)?),
-                (Value::Timetz(t,z), Some(n)) => Value::Timetz(types::temporal_modify(&t, i32::try_from(*n).unwrap_or(-1))?,z),
+                (Value::Timetz(t), Some(n)) => Value::timetz(types::temporal_modify(&t.0, i32::try_from(*n).unwrap_or(-1))?,t.1),
                 (Value::Temporal(t), Some(n)) => Value::Temporal(types::temporal_modify(&t, i32::try_from(*n).unwrap_or(-1))?),
                 (v, _) => v,
             })
@@ -225,7 +225,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
                 return Err(SqlError::new("21000", String::from("more than one row returned by a subquery used as an expression")));
             }
             if plan.targets.len() > 1 {
-                return Ok(result.first().map_or(Value::Null,|r| Value::Record(2249,plan.targets.iter().map(|t| match t.bound.ty {
+                return Ok(result.first().map_or(Value::Null,|r| Value::record(2249,plan.targets.iter().map(|t| match t.bound.ty {
                     Type::Unknown => Type::Text,
                     ty => ty,
                 }).zip(r.iter().cloned()).collect(),None)));
@@ -911,8 +911,8 @@ impl Accumulator {
             Accumulator::FloatStats(op,a) => a.finish(op),
             Accumulator::Numbers(s) => s.finish()?.map(Value::Number).unwrap_or(Value::Null),
             Accumulator::Array(a,true,seen) => match a.finish_jsonb()? {
-                Some(j) => Value::Jsonb(j),
-                None if seen == Some(true) => Value::Jsonb(json::Jsonb::parse("[]")?),
+                Some(j) => Value::jsonb(j),
+                None if seen == Some(true) => Value::jsonb(json::Jsonb::parse("[]")?),
                 None => Value::Null,
             },
             Accumulator::Array(a,false,seen) => match a.finish()? {
@@ -920,7 +920,7 @@ impl Accumulator {
                 None if seen == Some(true) => Value::Json(json::Json::parse("[]")?),
                 None => Value::Null,
             },
-            Accumulator::Object(a,true,..) => a.finish_jsonb()?.map(Value::Jsonb).unwrap_or(Value::Null),
+            Accumulator::Object(a,true,..) => a.finish_jsonb()?.map(Value::jsonb).unwrap_or(Value::Null),
             Accumulator::Object(a,false,..) => a.finish()?.map(Value::Json).unwrap_or(Value::Null),
             Accumulator::SumFloat(s) => s.map(Value::Float8).unwrap_or(Value::Null),
             Accumulator::Strings(s) => s.map(Value::Text).unwrap_or(Value::Null),
