@@ -20,7 +20,9 @@ impl Engine {
     /// A snapshot transaction has never mutated either temporary or
     /// persistent storage. Its marks all denote the same empty undo stack.
     /// The image argument is kept for callers; counters no longer follow it.
-    pub fn install(&mut self, _root: Option<SnapshotGuard>) -> Result<(),SqlError> {
+    /// Returns the private transaction that is no longer needed: freeing its
+    /// copies takes time, which the caller has once others may install again.
+    pub fn install(&mut self, _root: Option<SnapshotGuard>) -> Result<Option<Txn>,SqlError> {
         if self.batch.get_mut().is_none() {
             self.begin_batch()?;
         } else {
@@ -37,9 +39,14 @@ impl Engine {
             writer.attach_ssi(old.ssi_session());
             writer.inherit_altered(old);
             for ((_,mark,_,_,_),physical) in self.savepoints.iter_mut().zip(marks) { *mark = physical; }
-            *old = writer;
+            return Ok(Some(std::mem::replace(old,writer)));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Bring what COMMIT will change to memory, before others wait for it.
+    pub fn warm(&self) {
+        if let (Ok(store),Ok(tx)) = (self.store(),self.tx()) { store.warm(&tx); }
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }

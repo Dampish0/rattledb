@@ -8,6 +8,9 @@ pub(super) fn timestamp() -> Result<u64, SqlError> {
     u64::try_from(elapsed.as_micros()).ok().and_then(|n| n.checked_sub(946684800000000)).ok_or_else(offline)
 }
 
+/// How many pages a standby has in memory for replay, beside the pool: 8 MiB.
+const REPLAYED: usize = 1024;
+
 impl Store {
     pub fn writer_xid(&self) -> Option<u64> {
         self.inner.lock().ok()?.active.and_then(|(xid, last)| if last == 0 { None } else { Some(xid) })
@@ -83,9 +86,14 @@ impl Store {
     }
 
     pub fn prune(&self, keep: u64) -> Result<u64, SqlError> {
-        let c = Control::read(&self.inner.dir)?.ok_or_else(corrupt)?;
-        let before = c.redo_lsn.min(keep);
-        self.inner.wal.prune(before)?;
+        let db = &self.inner;
+        let before = db.redo.load(Ordering::Acquire).min(keep);
+        let size = db.options.segment_size.max(1);
+        // While a checkpoint is due, every commit asks.
+        if before / size > db.pruned.load(Ordering::Acquire) / size {
+            db.wal.prune(before)?;
+            db.pruned.store(before, Ordering::Release);
+        }
         Ok(before)
     }
 
@@ -151,7 +159,7 @@ impl Store {
         s.trees.clear();
         let mut present: BTreeSet<u32> = s.heaps.keys().copied().collect();
         for &rel in &present { db.pool.discard_relation(rel)?; }
-        let mut handler = recovery::Restart::new(db.pool.files(), &mut present);
+        let mut handler = recovery::Restart::new(db.pool.files(), &mut present, REPLAYED);
         handler.replica = true;
         wal::replay_range(&db.dir, db.options.segment_size, from, from, &mut handler, end)?;
         handler.flush()?;
@@ -174,6 +182,7 @@ impl Store {
             // recovery always rescans from this checkpoint.
             let commit_time = db.wal.last_commit()?;
             Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: false, commit_time }.write(&db.dir)?;
+            db.redo.store(at, Ordering::Release);
             s.base = at;
             s.checkpoint = at;
             db.wal.prune(at.min(keep))?;

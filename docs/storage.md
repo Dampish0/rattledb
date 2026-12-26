@@ -16,6 +16,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `BufferPool::new(Arc<DataFiles>, frames: usize, Arc<dyn WalFlush>)` | BufferPool |
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
+| `pool.warm(rel, n)` | () |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
 `rel` and `n` are u32. Opening creates missing directories and takes the
@@ -79,6 +80,15 @@ let (tid, records) = heap.insert(bytes, &mut |rel, block, op| {
 takes, page by page: vacant slots first, then new ones. It calls `append`
 once per page with the page, its former slot count, the vacant slots it took
 and one FullImage, so a page of rows costs one record.
+
+## Pages before the gate
+
+One commit at a time changes pages, and all others wait behind it. So a
+transaction first calls `Store::warm`, which loads the pages of the rows it
+changed (`pool.warm`), and waits for the disk before it asks for its turn, not
+during it. At most an eighth of the frames load pages at a time, and one
+commit loads at most a sixteenth of them, so the installer always finds a
+frame. A failure is ignored: the installer meets it again.
 
 ## Free space
 

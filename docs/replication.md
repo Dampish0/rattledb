@@ -139,7 +139,10 @@ logs the slot. The next connection fails. After removing the cause, drop
 and recreate the slot and rebuild the standby. An unslotted replica whose
 next segment has been pruned also needs a fresh backup. Pruning removes
 whole 64 MiB segments only below both the checkpoint redo horizon and
-every remaining pin. Active connections and backups can still retain WAL.
+every remaining pin. A commit looks for such segments only once one of the two
+has moved past the end of a segment. The server makes a checkpoint for each
+256 MiB of WAL, so expect up to that much and more in `wal/` even without
+standbys. Active connections and backups can still retain WAL.
 Slots are local to the primary. Recreate them after promotion.
 
 ## Promotion and fencing

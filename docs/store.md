@@ -193,7 +193,7 @@ those old WAL references.
 ## Checkpoints and restart
 
 `Options::default()` selects 256 frames, 64 MiB WAL segments, synchronous
-commit and a 16 MiB checkpoint trigger. Set `frames` to at least two for
+commit and a 256 MiB checkpoint trigger. Set `frames` to at least two for
 moving updates. Keep `segment_size` fixed across opens. Set
 `checkpoint_bytes` to zero for explicit checkpoints only. The byte trigger
 runs at begin. With `synchronous_commit = false` a crash may lose recent

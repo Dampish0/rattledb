@@ -45,7 +45,7 @@ use codec::Input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use storage::{BufferPool, DataFiles, Heap, WalFlush};
@@ -71,6 +71,12 @@ fn io(e: std::io::Error) -> SqlError {
     SqlError::new("58030", format!("store I/O error: {}", e))
 }
 
+/// How much log comes together before a checkpoint. The first change of a page
+/// after one logs the whole page, so with little log between them nearly every
+/// small commit to a large table logs several. With more, recovery takes
+/// longer: about a second for each 64 MiB of small commits.
+const DISTANCE: u64 = 256 * 1024 * 1024;
+
 /// Segment size must remain fixed for the life of a cluster. A zero
 /// checkpoint threshold selects explicit checkpoints only.
 #[derive(Clone, Copy)]
@@ -84,7 +90,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options { frames: 256, segment_size: wal::DEFAULT_SEGMENT_SIZE,
-            synchronous_commit: true, checkpoint_bytes: 16 * 1024 * 1024 }
+            synchronous_commit: true, checkpoint_bytes: DISTANCE }
     }
 }
 
@@ -131,6 +137,11 @@ struct Shared {
     state: Mutex<State>,
     available: Condvar,
     checkpointer: Mutex<()>,
+    /// Where recovery would start: the redo position in the control file. It
+    /// moves only once that file is on disk.
+    redo: AtomicU64,
+    /// No log before this position is left to delete.
+    pruned: AtomicU64,
     /// Someone calls `Store::tend`, so writers needn't stop for checkpoints.
     attended: AtomicBool,
     /// The directory was initialized by this open.
@@ -231,7 +242,7 @@ impl Store {
             files.create(SYSTEM)?;
             present.insert(SYSTEM);
         }
-        let mut handler = recovery::Restart::new(&files, &mut present);
+        let mut handler = recovery::Restart::new(&files, &mut present, options.frames);
         handler.replica = received.is_some();
         let report = wal::recover_with_segment_size(dir, options.segment_size, &mut handler)?;
         handler.flush()?;
@@ -248,7 +259,7 @@ impl Store {
             replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
-            available: Condvar::new(), checkpointer: Mutex::new(()), attended: AtomicBool::new(false), created: control.is_none(),
+            available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
         }), space: DEFAULT_SPACE };

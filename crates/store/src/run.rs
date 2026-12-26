@@ -98,9 +98,9 @@ impl Txn {
             let mut logged = false;
             let result = table.insert_run(&bytes, &mut |block, slots, used, op| {
                 let before = recovery::Before::run(phys, block, slots, used);
-                let start = db.wal.end_lsn()?;
                 let prev = self.last;
-                self.last = db.wal.append(&Record::new(self.xid, prev, before.logical()))?;
+                let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, before.logical()))?;
+                self.last = end;
                 self.steps.push(Step::page(start, prev, before));
                 logged = true;
                 let end = db.wal.append(&Record::new(0, 0, recovery::page_record(phys, block, op)))?;
@@ -142,9 +142,9 @@ impl Txn {
             let undo = crate::index::run(phys, spec, pairs.iter().map(|p| p.bytes()))?;
             let db = self.shared()?;
             let mut s = db.lock()?;
-            let start = db.wal.end_lsn()?;
             let prev = self.last;
-            self.last = db.wal.append(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
+            let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
+            self.last = end;
             self.steps.push(Step::pairs(start, prev, undo, from));
             s.active = Some((self.xid, self.last));
             if !tree.insert_run(&pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }

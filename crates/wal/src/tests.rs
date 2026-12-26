@@ -197,6 +197,43 @@ fn shared_commits() {
     assert!(calls > 0 && calls < 2000);
 }
 
+/// Threads that need a sync and threads that only need room hand the writing
+/// to each other. Nobody is forgotten, and nobody hears `Done` too early.
+#[test]
+fn commits_among_large_records() {
+    let dir = scratch("mixed");
+    let size = 64 * 1024 * 1024;
+    let wal = Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let mut threads = Vec::new();
+    for i in 0..8u64 {
+        let shared = Arc::clone(&wal);
+        threads.push(ok(std::thread::Builder::new().spawn(move || {
+            for j in 0..40 {
+                if i < 3 {
+                    ok(shared.append(&logical(i * 1000 + j + 1, 0, 700_000)));
+                } else {
+                    let end = ok(shared.commit(i * 1000 + j + 1, 0, true));
+                    assert!(ok(shared.flushed_lsn()) >= end);
+                }
+            }
+        })));
+    }
+    for handle in threads {
+        assert!(handle.join().is_ok());
+    }
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    assert!(ok(wal.flushed_lsn()) == end);
+    drop(wal);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    let mut count = 0;
+    while let Some((at, _)) = ok(reader.next_record()) {
+        count += 1;
+        assert!(at <= end);
+    }
+    assert!(count == 8 * 40);
+}
+
 #[test]
 fn lone_decisions_and_commit_time() {
     let dir = scratch("lone");

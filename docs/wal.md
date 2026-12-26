@@ -61,9 +61,14 @@ The flush leader takes the pending bytes under a mutex and releases it
 before I/O. A batch holding only one commit or abort decision (either commit tag,
 recognised by kind) gets a 75 microsecond batching window. Other
 threads can append while the leader writes. Each batch syncs each touched
-segment once, syncs the directory for new names, advances flushed_lsn and
-broadcasts on a condition variable. Waiters recheck their own end. Pending
-bytes and the current batch are each bounded by the record cap.
+segment once, syncs the directory for new names and advances flushed_lsn.
+Then the leader tells each waiter what became of its records: they are on
+disk, the write failed, or it is the one that writes the next batch, for
+itself and for all who still wait. That one is told first, and before the
+leader does anything else, so the disk isn't idle in between. Nobody else is
+woken: a broadcast would have all of them queue for the mutex, only for most
+to go back to sleep. Pending bytes and the current batch are each bounded by
+the record cap.
 
 An append that finds no room among the pending bytes writes them to the file,
 but doesn't wait for a sync: `flushed_lsn` stays where it was, and whoever needs
@@ -105,11 +110,18 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    `Control::write` after quiescing and syncing everything. Clear before
    accepting writes. Recovery always checks WAL regardless of the flag.
 
-The server has a thread for checkpoints, one for each 16 MiB of WAL
+The server has a thread for checkpoints, one for each 256 MiB of WAL
 (`Store::tend`). It writes back and syncs the dirty pages twice beside the
 writers, then waits until no writer is active and keeps the next one out only
 for the pages changed since. A writer makes a checkpoint itself only when
-64 MiB have come together.
+1 GiB has come together.
+
+That distance decides how much a small commit logs. The first change of a page
+after a checkpoint carries the whole page, so with 16 MiB between checkpoints
+a commit that updates one random row of a large table logged about 8 kB, and
+500 bytes with 256 MiB. In return recovery has more to read: about 4 seconds
+for 256 MiB of such commits. (PostgreSQL makes a checkpoint for each 1 GB, or
+every 5 minutes.)
 
 ### Control file versions
 
@@ -148,7 +160,11 @@ Analysis seeds the transaction and dirty tables from control's checkpoint,
 then scans to the valid end. Redo repeats history, including losers. It
 scans from redo_lsn for logical actions and CLRs and delivers page changes
 starting at the minimum rec_lsn. Check the page LSN and skip changes already
-applied. Make logical changes repeatable. Account for opaque catalog ID
+applied. The store keeps the pages that redo changes in memory, as many as its
+pool has frames, and writes them back when it needs the room and at the end:
+small commits change the same pages again and again, in no order. A crash
+meanwhile does no harm, since the next recovery starts at the same checkpoint.
+Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
 Only if losers remain, index their record boundaries for backwards lookup,

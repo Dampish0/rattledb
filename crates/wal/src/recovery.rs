@@ -66,7 +66,7 @@ pub fn begin_checkpoint(wal: &Wal, at: Lsn, snapshot: Kind, prune: bool) -> Resu
     let redo = validate(&snapshot, at)?;
     let mut record = Record::new(0, 0, snapshot);
     record.flags = prune as u8;
-    let (end, commit_time) = wal.append_noting(&record, Some(at))?;
+    let (_, end, commit_time) = wal.append_noting(&record, Some(at))?;
     Ok(Begun { at, redo, end, commit_time, prune })
 }
 

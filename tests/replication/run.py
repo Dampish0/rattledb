@@ -848,6 +848,13 @@ def slots():
             wait(lambda: not scalar(p, "rattledb_replication_status()"))
             query(p, "select pg_drop_replication_slot('keep')")
             query(p, "select pg_create_physical_replication_slot('dead')")
+        # Only log from before a checkpoint can go, and the next commit removes
+        # it. This was less log than the server makes one for by itself, but it
+        # also makes one when it stops.
+        a.stop()
+        a.start()
+        with connect(0) as p:
+            query(p, "insert into t values(1000,'after the checkpoint')")
             c.start(0)
             c.logged("has already been removed")
             c.stop()

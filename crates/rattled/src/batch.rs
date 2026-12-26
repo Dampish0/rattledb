@@ -439,7 +439,7 @@ impl<'a> Batch<'a> {
         } else {
             // The new writer doesn't know what the former one defined.
             self.ddl |= db.shares_definitions();
-            db.install(view)
+            db.install(view).map(|_| ())
         };
         let began = if merge { began.and_then(|_| db.merge_definitions()) } else { began };
         if began.is_ok() {
@@ -682,6 +682,8 @@ impl<'a> Batch<'a> {
         // others may install theirs while it waits for its sync.
         let plain = own_only && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
             && altered.is_empty() && !db.signals().pending_actions();
+        // The private transaction, once it is installed.
+        let mut spent = None;
         if commit && self.lease.is_none() && db.pending() {
             if self.ssi_poisoned.load(Ordering::Relaxed) {
                 db.end_batch(false)?;
@@ -711,6 +713,7 @@ impl<'a> Batch<'a> {
                     else { Some(db.ssi_write_set(None)) };
                 // Nothing is installed yet, so a cancel or disconnect
                 // while queued for the installer simply rolls back.
+                db.warm();
                 let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
                 self.lease = Some(if plain { self.shared.gate.enter(check)? } else { self.shared.enter(check)? });
                 let root = self.space.lock();
@@ -729,7 +732,7 @@ impl<'a> Batch<'a> {
                     ssi_staged = Some(id);
                 }
                 self.begin_lsn = self.space.store.position()?;
-                db.install(view)?;
+                spent = db.install(view)?;
                 if !moved { return Ok(()); }
                 if own { return db.merge_definitions(); }
                 db.rebind(&self.space.lock().schema);
@@ -843,6 +846,7 @@ impl<'a> Batch<'a> {
                     if let Some(image) = image { root.tail.push_back(Installed { lsn: end, csn, xid, image, ssi }); }
                     drop(root);
                     self.lease = None;
+                    drop(spent.take());
                     shared.settle(&space,end)?;
                     return Ok((end,covered));
                 }

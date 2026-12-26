@@ -117,6 +117,30 @@ fn identity(root:Option<&SnapshotGuard>,rel:u32,tid:Tid) -> Option<crate::RowId>
     root?.row_id(rel,tid).ok().flatten()
 }
 
+/// One of so many frames of the pool is for the pages of one commit.
+const SHARE: usize = 16;
+
+impl Store {
+    /// Load the pages of the rows that `tx` changed in its private set, so
+    /// that its installation finds them in memory. It holds the locks on
+    /// their tables, so none of them goes away meanwhile.
+    pub fn warm(&self,tx:&Txn) {
+        let db = &self.inner;
+        let most = db.pool.frames() / SHARE;
+        let mut pages = BTreeSet::new();
+        {
+            let Ok(s) = db.lock() else { return };
+            for (_,edit) in &tx.private.edits {
+                let Edit::Row(rel,Some(tid),_) = edit else { continue };
+                if synthetic(*tid) { continue; }
+                if let Some(phys) = s.names.phys(self.space,*rel) { pages.insert((phys,tid.0)); }
+                if pages.len() >= most { break; }
+            }
+        }
+        for (rel,n) in pages { db.pool.warm(rel,n); }
+    }
+}
+
 impl Txn {
     pub fn participate(&mut self,client:Client,write:bool) {
         self.locks = Some(client);

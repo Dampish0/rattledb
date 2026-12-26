@@ -8,7 +8,7 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     }
 }
 
-fn scratch(name: &str) -> String {
+pub(crate) fn scratch(name: &str) -> String {
     format!("{}/{}", ok(std::env::var("TEST_TMPDIR")), name)
 }
 
@@ -311,16 +311,88 @@ fn replay_compensations_before_data_sync() {
     ok(db.checkpoint());
     drop(tx);
     drop(db);
-    // Simulate another crash with forced CLR groups but the last page
+    // Simulate another crash with forced CLR groups but all pages
     // still in the restart cache, before publishing any new checkpoint.
     {
         let files = ok(DataFiles::open(&dir));
         let mut present = ok(inventory(&dir, &files));
-        let mut handler = recovery::Restart::new(&files, &mut present);
+        let mut handler = recovery::Restart::new(&files, &mut present, 128);
         let report = ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
         assert!(report.undone == 301);
     }
     check(&open(&dir), rel, tid);
+}
+
+/// Restart itself is killed, with some of its pages written back and others
+/// only in its memory. The next one has to end in the same state.
+#[test]
+fn restart_dies_between_two_pages() {
+    for most in [1, 2, 5, 1000] {
+        let dir = scratch(&format!("half_{}", most));
+        let db = open(&dir);
+        let (rel, tid) = setup(&db);
+        ok(db.checkpoint());
+        // Longer rows, for many pages that are all changed several times.
+        let long = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(700))];
+        let mut tx = ok(db.begin());
+        let mut rows: Vec<(Tid, Vec<Value>)> = (0..100).map(|n| (ok(tx.insert(rel, &long(n))), long(n))).collect();
+        ok(tx.commit());
+        for turn in 1..4 {
+            let mut tx = ok(db.begin());
+            for (at, held) in rows.iter_mut().step_by(7) {
+                *held = long(turn);
+                *at = ok(tx.update(rel, *at, held));
+            }
+            ok(tx.commit());
+        }
+        rows.push((tid, row(1)));
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        // One more that never commits.
+        let mut tx = ok(db.begin());
+        for (at, _) in &rows { ok(tx.delete(rel, *at)); }
+        ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+        drop(tx);
+        drop(db);
+        for _ in 0..2 {
+            let files = ok(DataFiles::open(&dir));
+            let mut present = ok(inventory(&dir, &files));
+            let mut handler = recovery::Restart::new(&files, &mut present, most);
+            ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
+        }
+        let db = open(&dir);
+        let tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)) == rows);
+    }
+}
+
+/// The server decides how much log to keep, and asks at every commit. Nothing
+/// goes that recovery needs, whatever is asked for.
+#[test]
+fn prune_waits_for_the_checkpoint() {
+    let dir = scratch("prune");
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, tid) = setup(&db);
+    let fill = || { let mut tx = ok(db.begin()); for n in 0..200 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
+    let first = || ok(fs::read_dir(format!("{}/wal", dir))).map(|e| ok(ok(e).file_name().into_string())).min();
+    let start = first();
+    fill();
+    assert!(ok(db.prune(u64::MAX)) == ok(ok(Control::read(&dir)).ok_or(())).redo_lsn);
+    let kept = first();
+    fill();
+    ok(db.prune(u64::MAX));
+    assert!(first() == kept);
+    ok(db.checkpoint());
+    // A standby still needs the old ones.
+    ok(db.prune(0));
+    assert!(first() == kept);
+    let redo = ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    assert!(ok(db.prune(u64::MAX)) == redo);
+    assert!(first() > kept && first() >= start && first() <= Some(format!("{:016X}", redo)));
+    drop(db);
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 401);
 }
 
 #[test]

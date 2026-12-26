@@ -35,6 +35,11 @@ struct Table {
     redo: u64,
     /// Frames that `flush_ahead` writes out right now.
     flushing: BTreeSet<usize>,
+    /// How many threads wait for a page. Nobody is woken without need: that
+    /// is a system call, and nearly every page is given back unwanted.
+    waiting: usize,
+    /// How many threads load a page for later (`warm`).
+    warming: usize,
 }
 
 impl Table {
@@ -90,7 +95,9 @@ impl Drop for ReadGuard<'_> {
                 None
             };
         }
-        self.pool.available.notify_all();
+        let wanted = table.waiting > 0;
+        drop(table);
+        if wanted { self.pool.available.notify_all(); }
     }
 }
 
@@ -114,7 +121,8 @@ impl BufferPool {
         if frames == 0 {
             return Err(SqlError::new("22023", "empty buffer pool".to_string()));
         }
-        let mut table = Table { frames: Vec::new(), index: BTreeMap::new(), hand: 0, redo: 0, flushing: BTreeSet::new() };
+        let mut table = Table { frames: Vec::new(), index: BTreeMap::new(), hand: 0, redo: 0,
+            flushing: BTreeSet::new(), waiting: 0, warming: 0 };
         table.frames.try_reserve_exact(frames)
             .map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
         for _ in 0..frames {
@@ -137,6 +145,14 @@ impl BufferPool {
     // Rattle aborts on panic, so the dialect's poison branch is unreachable.
     fn lock(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until a page is given back or loaded.
+    fn wait<'a>(&self, mut table: MutexGuard<'a, Table>) -> Result<MutexGuard<'a, Table>, SqlError> {
+        table.waiting = table.waiting.saturating_add(1);
+        let mut table = self.available.wait(table).map_err(|_| internal())?;
+        table.waiting = table.waiting.saturating_sub(1);
+        Ok(table)
     }
 
     /// Set the checkpoint horizon under the engine's writer lock.
@@ -178,7 +194,7 @@ impl BufferPool {
                 f.recent = true;
                 return self.take(&mut table, i);
             }
-            table = self.available.wait(table).map_err(|_| internal())?;
+            table = self.wait(table)?;
         }
         let i = table.victim()?;
         let old = table.frames.get(i).ok_or_else(internal)?.key;
@@ -202,13 +218,36 @@ impl BufferPool {
                 f.key = Some(key);
                 f.recent = true;
                 f.dirty = None;
+                let wanted = table.waiting > 0;
                 drop(table);
                 guard.data = Some(image);
-                self.available.notify_all();
+                if wanted { self.available.notify_all(); }
                 Ok(guard)
             }
         }
     }
+
+    /// Bring a page to memory that somebody is about to change, so that this
+    /// thread waits for the disk and not the one that has all writers behind
+    /// it. Whatever goes wrong is found again when the page is needed. Most
+    /// of the frames stay free for others.
+    pub fn warm(&self, rel: u32, n: u32) {
+        let mut table = self.lock();
+        if let Some(&i) = table.index.get(&(rel, n)) {
+            if let Some(f) = table.frames.get_mut(i) { f.recent = true; }
+            return;
+        }
+        if table.warming >= table.frames.len() / 8 { return; }
+        table.warming = table.warming.saturating_add(1);
+        drop(table);
+        if self.files.num_pages(rel).map_or(false, |end| n < end) {
+            let _ = self.pin_read(rel, n);
+        }
+        let mut table = self.lock();
+        table.warming = table.warming.saturating_sub(1);
+    }
+
+    pub fn frames(&self) -> usize { self.lock().frames.len() }
 
     pub fn pin_write(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {
         Ok(WriteGuard(self.pin_read(rel, n)?))
@@ -233,7 +272,7 @@ impl BufferPool {
         for i in 0..count {
             let mut table = self.lock();
             while table.frames.get(i).ok_or_else(internal)?.pinned {
-                table = self.available.wait(table).map_err(|_| internal())?;
+                table = self.wait(table)?;
             }
             let key = table.frames.get(i).ok_or_else(internal)?.key;
             let mut guard = self.take(&mut table, i)?;
@@ -281,7 +320,7 @@ impl BufferPool {
         // Only `flush_ahead` may still have a page of it, and not for long.
         while table.flushing.iter().any(|&i| table.frames.get(i)
             .map_or(false, |f| f.pinned && f.key.map_or(false, |k| k.0 == rel))) {
-            table = self.available.wait(table).map_err(|_| internal())?;
+            table = self.wait(table)?;
         }
         let mut gone = Vec::new();
         for (&key, &i) in &table.index {
@@ -372,6 +411,52 @@ mod tests {
         for (i, &lsn) in calls.iter().enumerate() {
             assert!(lsn == i as u64 + 1);
         }
+    }
+
+    #[test]
+    fn warm_leaves_most_frames_alone() {
+        let files = Arc::new(DataFiles::open(&crate::scratch("warm")).unwrap());
+        files.create(1).unwrap();
+        let mut image = [0; page::PAGE_SIZE];
+        heap_page::init(&mut image);
+        for n in 0..20 {
+            assert!(files.extend(1) == Ok(n));
+            files.write_page(1, n, &image).unwrap();
+        }
+        let held = |pool: &BufferPool| pool.lock().frames.iter().filter(|f| f.key.is_some()).count();
+        // Too small to spare one.
+        let pool = BufferPool::new(files.clone(), 7, Arc::new(Durable)).unwrap();
+        pool.warm(1, 0);
+        assert!(held(&pool) == 0);
+        let pool = BufferPool::new(files.clone(), 8, Arc::new(Durable)).unwrap();
+        for n in [3, 4, 3, 20, 4] { pool.warm(1, n); }
+        // No such relation, which is nobody's business here.
+        pool.warm(2, 0);
+        let table = pool.lock();
+        assert!(table.index.keys().copied().collect::<Vec<_>>() == vec![(1, 3), (1, 4)]);
+        assert!(table.warming == 0 && table.waiting == 0 && table.frames.iter().all(|f| !f.pinned));
+    }
+
+    #[test]
+    fn whoever_waits_for_a_page_gets_it() {
+        let files = Arc::new(DataFiles::open(&crate::scratch("handed_over")).unwrap());
+        files.create(1).unwrap();
+        assert!(files.extend(1) == Ok(0));
+        let pool = Arc::new(BufferPool::new(files, 2, Arc::new(Durable)).unwrap());
+        heap_page::init(pool.pin_write(1, 0).unwrap().page_mut().unwrap());
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            threads.push(std::thread::spawn(move || for _ in 0..2000 {
+                let mut g = pool.pin_write(1, 0).unwrap();
+                let p = g.page_mut().unwrap();
+                let lsn = page::lsn(p);
+                page::set_lsn(p, lsn + 1);
+            }));
+        }
+        for t in threads { assert!(t.join().is_ok()); }
+        assert!(page::lsn(pool.pin_read(1, 0).unwrap().page().unwrap()) == 16000);
+        assert!(pool.lock().waiting == 0);
     }
 
     struct Durable;

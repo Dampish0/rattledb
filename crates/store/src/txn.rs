@@ -310,9 +310,9 @@ impl Txn {
         let result = heap(s, rel)?.edit(target, tuple, &mut |tid, page, op| {
             if previous != Some(tid) {
                 let before = recovery::Before::capture(rel, tid, page)?;
-                let start = db.wal.end_lsn()?;
                 let prev = self.last;
-                self.last = db.wal.append(&Record::new(self.xid, prev, before.logical()))?;
+                let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, before.logical()))?;
+                self.last = end;
                 self.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
                 previous = Some(tid);
             }
@@ -648,9 +648,9 @@ impl Txn {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let payload = crate::index::pair(phys, tree.specification(), key, tid, !insert)?;
-        let start = db.wal.end_lsn()?;
         let prev = self.last;
-        self.last = db.wal.append(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
+        let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
+        self.last = end;
         self.steps.push(Step { start, prev, before: Undo::Pair(payload), ddl: None });
         s.active = Some((self.xid, self.last));
         let mut log = |r, n, op: &btree::BtreeOp| crate::index::append(&db, &mut s, r, n, op);

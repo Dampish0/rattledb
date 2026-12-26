@@ -2,7 +2,7 @@
 //! A system PageRedo can survive without its following CLR, so restoring
 //! a slot also has to work when the slot already has its original value.
 use crate::{codec::Input, corrupt, FIRST_REL};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use storage::{apply, heap_page, page, DataFiles, Page, PageOp, Tid, PAGE_SIZE};
 use types::SqlError;
 use wal::{Kind, Record, RecoveryHandler};
@@ -105,32 +105,70 @@ impl Before {
     }
 }
 
-/// Keep the last redo page hot for runs of inserts. WAL through redo is
-/// durable on entry, and the recovery writer forces each CLR group first.
+/// A page that restart has in memory.
+struct Held {
+    page: Box<Page>,
+    /// The page's LSN in its file. One with another is written back.
+    stored: u64,
+    /// When it was last asked for, in the order of all requests.
+    used: u64,
+}
+
+/// Applies the log to the data files, with the pages of late in memory: a
+/// long log changes the same pages again and again, in no order. They may
+/// reach the files late and in any order, because WAL through redo is durable
+/// on entry, the recovery writer forces each CLR group first, and until the
+/// next checkpoint another restart starts from the same place.
 pub(crate) struct Restart<'a> {
     files: &'a DataFiles,
     present: &'a mut BTreeSet<u32>,
     pub replica: bool,
-    last: Option<(u32, u32, Box<Page>)>,
+    held: BTreeMap<(u32, u32), Held>,
+    /// How many pages may be in memory.
+    most: usize,
+    clock: u64,
     pub inverses: Vec<Vec<u8>>,
     pub next_rel: u32,
 }
 
 impl<'a> Restart<'a> {
-    pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>) -> Restart<'a> {
-        Restart { files, present, replica: false, last: None, inverses: Vec::new(), next_rel: FIRST_REL }
+    pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
+        Restart { files, present, replica: false, held: BTreeMap::new(), most, clock: 0,
+            inverses: Vec::new(), next_rel: FIRST_REL }
     }
 
-    pub fn flush(&mut self) -> Result<(), SqlError> {
-        if let Some((rel, n, p)) = self.last.take() {
-            self.files.write_page(rel, n, &p)?;
+    /// Bring every page to its file, and forget them all.
+    pub fn flush(&mut self) -> Result<(), SqlError> { self.retire(u64::MAX) }
+
+    /// Do that with the pages that nobody asked for since `until`, in the
+    /// order of the files.
+    fn retire(&mut self, until: u64) -> Result<(), SqlError> {
+        for (key, held) in std::mem::take(&mut self.held) {
+            if held.used > until {
+                self.held.insert(key, held);
+            } else if page::lsn(&held.page) != held.stored {
+                self.files.write_page(key.0, key.1, &held.page)?;
+            }
         }
         Ok(())
     }
 
+    /// Make room by giving up the half that was used least recently. Doing
+    /// that seldom and for many pages keeps the cost of each one small.
+    fn make_room(&mut self) -> Result<(), SqlError> {
+        if self.held.len() < self.most { return Ok(()); }
+        let mut used: Vec<u64> = self.held.values().map(|h| h.used).collect();
+        used.sort();
+        match used.get(used.len() / 2) {
+            Some(until) => self.retire(*until),
+            None => Ok(()),
+        }
+    }
+
     fn page(&mut self, rel: u32, n: u32, image: bool) -> Result<&mut Page, SqlError> {
-        if self.last.as_ref().map(|(r, b, _)| (*r, *b)) != Some((rel, n)) {
-            self.flush()?;
+        self.clock = self.clock.saturating_add(1);
+        if !self.held.contains_key(&(rel, n)) {
+            self.make_room()?;
             let pages = self.files.num_pages(rel)?;
             if n >= pages {
                 if !image { return Err(corrupt()); }
@@ -138,15 +176,17 @@ impl<'a> Restart<'a> {
                 // also leave unreachable, unwritten allocations behind.
                 for _ in pages..=n { self.files.extend(rel)?; }
             }
-            let p = match self.files.read_page(rel, n) {
+            let page = match self.files.read_page(rel, n) {
                 Err(e) if image && e.code == "XX001" => Box::new([0; PAGE_SIZE]),
                 other => other?,
             };
-            self.last = Some((rel, n, p));
+            let stored = page::lsn(&page);
+            self.held.insert((rel, n), Held { page, stored, used: 0 });
         }
-        Ok(self.last.as_mut().ok_or_else(corrupt)?.2.as_mut())
+        let held = self.held.get_mut(&(rel, n)).ok_or_else(corrupt)?;
+        held.used = self.clock;
+        Ok(held.page.as_mut())
     }
-
 }
 
 impl RecoveryHandler for Restart<'_> {
@@ -225,5 +265,48 @@ impl RecoveryHandler for Restart<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redo(r: &mut Restart<'_>, lsn: u64, n: u32, op: &PageOp) {
+        r.redo(lsn, &Record::new(0, 0, page_record(20000, n, op))).unwrap();
+    }
+
+    /// More pages than fit, changed in turns: each gets all of its changes,
+    /// whether they came from memory or from the file.
+    #[test]
+    fn pages_come_and_go() {
+        let dir = crate::tests::scratch("restart_pages");
+        let files = DataFiles::open(&dir).unwrap();
+        files.create(20000).unwrap();
+        let mut present = BTreeSet::from([20000]);
+        for most in [1, 2, 3, 7, 100] {
+            let mut r = Restart::new(&files, &mut present, most);
+            let mut lsn = 1000 * most as u64;
+            for n in (0..10u32).rev() {
+                lsn += 1;
+                redo(&mut r, lsn, n, &PageOp::FullImage(heap_page::single(0, &[&[1]]).unwrap()));
+            }
+            for turn in 1..=5u16 {
+                for n in [0, 5, 0, 9, 3, 0, 8] {
+                    lsn += 1;
+                    let tuple = vec![turn as u8, n as u8, lsn as u8];
+                    redo(&mut r, lsn, n, &PageOp::Update { slot: 0, tuple });
+                    assert!(r.held.len() <= most);
+                }
+            }
+            r.flush().unwrap();
+            assert!(r.held.is_empty());
+            for (n, back) in [(8, 0), (0, 1), (3, 2), (9, 3), (5, 5)] {
+                let p = files.read_page(20000, n).unwrap();
+                assert!(page::lsn(&p) == lsn - back);
+                assert!(heap_page::get(&p, 0).unwrap() == Some(&[5, n as u8, (lsn - back) as u8][..]));
+            }
+            assert!(heap_page::get(&files.read_page(20000, 7).unwrap(), 0).unwrap() == Some(&[1][..]));
+        }
     }
 }

@@ -74,6 +74,7 @@ impl Shared {
             // The WAL append compares the observed end. Something that logs
             // without the state lock can win here. Edits continue once the
             // record is in the WAL, before it is on disk.
+            let redo = s.base;
             let begun = wal::begin_checkpoint(&self.wal, at, snapshot, !self.managed);
             drop(s);
             match begun {
@@ -84,12 +85,14 @@ impl Shared {
                 Err(e) => return Err(e),
                 Ok(begun) => {
                     let end = wal::finish_checkpoint(&self.wal, begun)?;
+                    self.redo.store(redo, Ordering::Release);
                     self.lock()?.checkpoint = end;
                 }
             }
             if close {
                 let commit_time = self.wal.last_commit()?;
                 Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: true, commit_time }.write(&self.dir)?;
+                self.redo.store(at, Ordering::Release);
             }
             return Ok(());
         }
