@@ -414,6 +414,45 @@ def standby(s, t):
     t.stop()
 
 
+def runs(s):
+    """Many new rows at once: installed as runs, under another transaction ID."""
+    check = "select count(*), sum(id), count(distinct pad) from many"
+    run_ = "insert into many select n, n % 11, repeat('x', n % 200) || n from generate_series({}, {}) n"
+    with s.connect() as c:
+        run(c, "create table many (id int primary key, v int, pad text)")
+        run(c, "create index on many (v)")
+        run(c, run_.format(1, 1000))
+        run(c, "delete from many where id % 3 = 0")
+        run(c, "vacuum many")
+        before = rows(c, check)
+    for name, first in (("commit", 1001), ("rollback", 9001)):
+        for restart in (False, True):
+            with s.connect() as a:
+                run(a, "begin")
+                run(a, run_.format(first, first + 2999))
+                run(a, "savepoint s")
+                run(a, run_.format(first + 5000, first + 5500))
+                run(a, "rollback to s")
+                run(a, f"delete from many where id = {first + 7}")
+                run(a, "prepare transaction 'many'", "I")
+            if restart:
+                s.stop(signal.SIGKILL)
+                s.start()
+            with s.connect() as b:
+                assert rows(b, check) == before
+                run(b, f"{name} prepared 'many'")
+                if name == "commit":
+                    assert rows(b, f"select count(*) from many where id between {first} and {first + 9999}") == [["2999"]]
+                    run(b, run_.format(first + 7, first + 7))
+                    run(b, f"delete from many where id >= {first} and id < {first + 3000}")
+                assert rows(b, check) == before
+                for v in range(11):
+                    run(b, "set enable_seqscan = on")
+                    whole = rows(b, f"select count(*) from many where v + 0 = {v}")
+                    run(b, "set enable_seqscan = off")
+                    assert rows(b, f"select count(*) from many where v = {v}") == whole
+
+
 def kills(s, count):
     """SIGKILL at any point leaves each transaction absent, prepared or committed."""
     with s.connect() as c:
@@ -463,7 +502,7 @@ def main():
         s, t = Server(Path(tmp), "a", PORT), Server(Path(tmp), "b", PORT + 1)
         try:
             s.start()
-            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, serializable):
+            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, serializable):
                 test(s)
                 print("ok", test.__name__, flush=True)
             kills(s, count)

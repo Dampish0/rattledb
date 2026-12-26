@@ -182,7 +182,20 @@ fn is_space(c: char) -> bool {
 /// Parses an integer the way PostgreSQL's `int4in` and `int8in` do: optional surrounding
 /// whitespace, an optional sign, and digits: decimal, or hexadecimal, octal or binary after a
 /// `0x`, `0o` or `0b` prefix. Single underscores may separate digits, as in `1_000`.
+/// The number of up to 18 decimal digits with nothing else but a sign.
+fn plain_integer(input: &str) -> Option<i64> {
+    let (negative, digits) = match input.strip_prefix('-') { Some(rest) => (true, rest), None => (false, input) };
+    if digits.is_empty() || digits.len() > 18 { return None; }
+    let mut value = 0i64;
+    for b in digits.bytes() {
+        if !b.is_ascii_digit() { return None; }
+        value = value.checked_mul(10)?.checked_add(i64::from(b.saturating_sub(b'0')))?;
+    }
+    Some(if negative { value.saturating_neg() } else { value })
+}
+
 fn parse_integer(input: &str, ty: Type) -> Result<i64, SqlError> {
+    if let Some(n) = plain_integer(input) { return Ok(n); }
     let trimmed = input.trim_matches(is_space);
     let (negative, unsigned) = match trimmed.strip_prefix('-') {
         Some(rest) => (true, rest),

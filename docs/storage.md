@@ -75,6 +75,11 @@ let (tid, records) = heap.insert(bytes, &mut |rel, block, op| {
    `flush_to(&self, lsn: u64) -> Result<(), SqlError>`. Eviction and checkpoint
    call it before each dirty write. Commit durability is the engine's job.
 
+`heap.insert_run(rows, append)` stores many rows, none longer than a page
+takes, page by page: vacant slots first, then new ones. It calls `append`
+once per page with the page, its former slot count, the vacant slots it took
+and one FullImage, so a page of rows costs one record.
+
 ## Free space
 
 Each `Heap` keeps the room of its pages in memory, as a tree of maxima: an
@@ -120,6 +125,10 @@ Compaction preserves live slots and packs in slot order.
 PageOp tags 1 through 6 denote Init, Insert, Delete, Update, Compact and
 FullImage. Init carries a type byte. Row edits carry a little-endian u16
 slot and, except for Delete, a u16 length and bytes. Images are 8192 bytes.
+Two more undo row edits and may be applied twice: 7 is Restore (slot u16,
+former slot count u16, tuple or 65535 for none), 8 is Vacate (former slot
+count u16, count u16, that many slots u16): it empties the slots that a run
+of inserts took and removes the pointers it added.
 
 rattleDB's 24-byte header and first pointer leave 8160 bytes. PostgreSQL 17
 without TOAST has the same maximum for an entire tuple on 8 KiB pages.

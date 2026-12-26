@@ -246,6 +246,38 @@ pub fn restore(p: &mut Page, slot: u16, prior: u16, row: Option<&[u8]>) -> Resul
     Ok(())
 }
 
+/// Take back a run of inserts, which filled the vacant slots `used` and
+/// appended all from `slots` on. Repeating it is harmless.
+pub fn vacate(p: &mut Page, slots: u16, used: &[u16]) -> Result<(), SqlError> {
+    if page::header(p)?.page_type == page::FREE && slots == 0 && used.is_empty() {
+        return Ok(());
+    }
+    validate(p)?;
+    let mut h = layout(p)?;
+    if count(h) < slots || used.iter().any(|slot| *slot >= slots) {
+        return Err(corrupt());
+    }
+    for slot in used { set_line(p, *slot, 0, 0, DEAD); }
+    h.lower = u16::try_from(pointer(slots)).map_err(|_| corrupt())?;
+    page::set_header(p, h);
+    Ok(())
+}
+
+/// Put in tuples from the first on while they fit, each in the lowest vacant
+/// slot. The slots taken, in rising order. The page must be packed.
+pub(crate) fn fill(p: &mut Page, rows: &[&[u8]]) -> Result<Vec<u16>, SqlError> {
+    validate(p)?;
+    let mut taken = Vec::new();
+    let mut slot = 0u16;
+    for bytes in rows {
+        let end = count(layout(p)?);
+        while slot < end && state(p, slot) == NORMAL { slot = slot.saturating_add(1); }
+        if insert_at(p, slot, bytes)?.is_none() { break; }
+        taken.push(slot);
+    }
+    Ok(taken)
+}
+
 /// Preserve the TID, packing on growth only. False means a page move is needed.
 pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     check_size(bytes.len())?;
@@ -285,6 +317,27 @@ mod tests {
         assert!(get(&p, 0) == Ok(Some(b"new".as_slice())));
         page::put(&mut p, pointer(0), &[0, 0]);
         assert!(validate(&p).is_err());
+    }
+
+    #[test]
+    fn filled_and_taken_back() {
+        let mut p = [0; PAGE_SIZE];
+        assert!(vacate(&mut p, 0, &[]).is_ok());
+        init(&mut p);
+        for i in 0..3 { assert!(insert(&mut p, b"first") == Ok(Some(i))); }
+        assert!(delete(&mut p, 1).is_ok() && compact(&mut p).is_ok());
+        let rows: Vec<&[u8]> = vec![&[7; 2000]; 6];
+        assert!(fill(&mut p, &rows) == Ok(vec![1, 3, 4, 5]));
+        assert!(validate(&p).is_ok() && slots(&p) == Ok(6));
+        for _ in 0..2 {
+            assert!(vacate(&mut p, 3, &[1]).is_ok());
+            assert!(validate(&p).is_ok() && slots(&p) == Ok(3));
+            assert!(get(&p, 0) == Ok(Some(b"first".as_slice())) && get(&p, 1) == Ok(None));
+            assert!(get(&p, 2) == Ok(Some(b"first".as_slice())));
+        }
+        assert!(vacate(&mut p, 4, &[]).is_err() && vacate(&mut p, 3, &[3]).is_err());
+        assert!(compact(&mut p).is_ok());
+        assert!(fill(&mut p, &rows) == Ok(vec![1, 3, 4, 5]));
     }
 
     #[test]

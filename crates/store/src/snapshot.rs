@@ -33,7 +33,7 @@ struct Index {
 /// A move is one edit even if the heap logged two before-images.
 #[derive(Clone)]
 pub enum Edit {
-    Row(u32, Option<Tid>, Option<(Tid,Vec<u8>)>),
+    Row(u32, Option<Tid>, Option<(Tid,Arc<Vec<u8>>)>),
     Pair(u32, Vec<u8>, Tid, bool),
     /// A new empty heap, or a new empty index. Only private sets hold this
     /// and the two below: the installer's image reads the store instead.
@@ -44,6 +44,17 @@ pub enum Edit {
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
 }
+
+impl Edit {
+    fn relation(&self) -> u32 {
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Define(r,..) => *r }
+    }
+}
+
+/// Fewer edits than this go into an image one by one.
+const FEW: usize = 32;
+/// The most that wait to go in together, since they are all in memory twice.
+const TOGETHER: usize = 16_384;
 
 /// Catalog entries by key.
 pub(crate) type Definitions = BTreeMap<u32,Arc<Vec<u8>>>;
@@ -61,7 +72,8 @@ impl Journal {
     pub fn push(&mut self, edit: Edit) {
         if self.limit == 0 || self.overflow { return; }
         let bytes = match &edit {
-            Edit::Row(_,_,Some((_,v))) | Edit::Pair(_,v,..) => v.len(),
+            Edit::Row(_,_,Some((_,v))) => v.len(),
+            Edit::Pair(_,v,..) => v.len(),
             _ => 0,
         };
         self.bytes = self.bytes.saturating_add(96).saturating_add(bytes);
@@ -192,7 +204,7 @@ impl Image {
                     RowId { incarnation: *rel, generation: self.generation, slot: self.number()? }
                 };
                 if let Some((tid,bytes)) = new {
-                    let row = (*tid,(id,self.number()?,Arc::new(bytes.clone())));
+                    let row = (*tid,(id,self.number()?,bytes.clone()));
                     let weight = row.weight();
                     let old = self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
                     if old.is_some() { return Err(corrupt()); }
@@ -232,6 +244,54 @@ impl Image {
                 };
                 if found != *before { return Err(locks::changed()); }
             }
+        }
+        Ok(())
+    }
+
+    /// Apply edits, additions together: a leaf that gets many of them is
+    /// copied once. Those of what the image doesn't have are left out.
+    fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize) -> Result<(),SqlError> {
+        if edits.len() < FEW {
+            for (_,edit) in edits {
+                if self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+            }
+            return Ok(());
+        }
+        let mut rows: BTreeMap<u32,Vec<Row>> = BTreeMap::new();
+        let mut pairs: BTreeMap<u32,Vec<Pair>> = BTreeMap::new();
+        for part in edits.chunks(TOGETHER) {
+            for (_,edit) in part {
+                let rel = edit.relation();
+                if !self.sizes.contains_key(&rel) { continue; }
+                match edit {
+                    Edit::Row(_,None,Some((tid,bytes))) => {
+                        let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                        rows.entry(rel).or_default().push((*tid,(id,self.number()?,bytes.clone())));
+                    }
+                    Edit::Pair(_,key,tid,true) => pairs.entry(rel).or_default().push(((key.clone(),*tid),())),
+                    _ => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        self.apply(edit,limit)?;
+                    }
+                }
+            }
+            self.add(&mut rows,&mut pairs,limit)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, rows: &mut BTreeMap<u32,Vec<Row>>, pairs: &mut BTreeMap<u32,Vec<Pair>>, limit: usize) -> Result<(),SqlError> {
+        for (rel,mut new) in std::mem::take(rows) {
+            new.sort_by(|a,b| a.0.cmp(&b.0));
+            let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.rows.get_mut(&rel).ok_or_else(corrupt)?.merge(new,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        for (rel,mut new) in std::mem::take(pairs) {
+            new.sort_by(|a,b| a.0.cmp(&b.0));
+            let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.merge(new,&self.home)?;
+            self.charge(weight,limit)?;
         }
         Ok(())
     }
@@ -292,6 +352,10 @@ impl Budget {
         let cache = Arc::new(Cache::new(meter.clone(),share.clone(),scratch));
         Self { total, share, meter, private, cache, shadow }
     }
+
+    /// Compare every image with the store.
+    #[cfg(test)]
+    pub(crate) fn shadowed(mut self) -> Self { self.shadow = true; self }
 
     /// Let images outgrow the budget: what isn't in use goes to a file at
     /// `path`, which takes at most `cap` bytes.
@@ -596,10 +660,7 @@ impl Txn {
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
-        for (_,edit) in &self.journal.edits {
-            let rel = match edit { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Define(r,..) => r };
-            if image.sizes.contains_key(rel) { image.apply(edit,limit)?; }
-        }
+        image.apply_all(&self.journal.edits,limit)?;
         for (rel,phys) in s.names.space(space) {
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;

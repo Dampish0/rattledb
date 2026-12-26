@@ -17,16 +17,17 @@ use crate::Counter;
 /// The entries of an index, each with the address of its row.
 pub type Keys = Vec<(Vec<u8>,Tid)>;
 
-/// One logical edit: `Row(relation, address, is an insert, new values)` and
-/// `Pair(relation, index, address, key, is an addition)`.
+/// One logical edit: `Row(relation, address, is an insert, new row)` and
+/// `Pair(relation, index, address, key, is an addition)`. Rows are encoded,
+/// and an edit of the image shares the bytes.
 #[derive(Clone)]
 pub enum Change {
-    Row(u32,Tid,bool,Option<Vec<Value>>),
-    Pair(u32,u32,Tid,Vec<Value>,bool),
-    /// New values for a row whose keys stay the same: relation, address,
-    /// values, and the key in each index. They're needed because the row may
+    Row(u32,Tid,bool,Option<Arc<Vec<u8>>>),
+    Pair(u32,u32,Tid,Arc<Vec<Value>>,bool),
+    /// A new version of a row whose keys stay the same: relation, address,
+    /// row, and the key in each index. They're needed because the row may
     /// not fit where it is, which only the install finds out.
-    Rewrite(u32,Tid,Vec<Value>,Vec<(u32,Vec<Value>)>),
+    Rewrite(u32,Tid,Arc<Vec<u8>>,Vec<(u32,Vec<Value>)>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -79,10 +80,12 @@ impl Drop for Writes {
     }
 }
 
-/// One edit plus its logical copy: encoded payload twice and overhead.
+/// One edit plus its logical copy, and overhead. They share a row's bytes;
+/// a key is there encoded and as values.
 fn weight(e:&Edit) -> usize {
     let payload = match e {
-        Edit::Row(_,_,Some((_,v))) | Edit::Pair(_,v,..) => v.len(),
+        Edit::Row(_,_,Some((_,v))) => v.len() / 2,
+        Edit::Pair(_,v,..) => v.len(),
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both copies share the keys.
         Edit::Fill(_,_,keys) => keys.iter().fold(0usize,|n,(k,_)| n.saturating_add(k.len()).saturating_add(48)) / 2,
@@ -402,10 +405,10 @@ impl Txn {
             }
         };
         let new = match row {
-            Some(row) => Some((tid,crate::codec::encode_stamped(row,self.row_xid()?)?)),
+            Some(row) => Some(Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?)),
             None => None,
         };
-        self.append_private(Edit::Row(rel,old,new),Change::Row(rel,tid,old.is_none(),row.map(|v|v.to_vec())))?;
+        self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
         self.private.touched.insert((rel,tid));
         Ok(tid)
     }
@@ -415,8 +418,8 @@ impl Txn {
     /// caller moves them when the address isn't the same any more.
     pub fn rewrite(&mut self,rel:u32,tid:Tid,row:&[Value],keys:Vec<(u32,Vec<Value>)>) -> Result<Tid,SqlError> {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
-        let new = Some((tid,crate::codec::encode_stamped(row,self.row_xid()?)?));
-        self.append_private(Edit::Row(rel,Some(tid),new),Change::Rewrite(rel,tid,row.to_vec(),keys))?;
+        let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
+        self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
         self.private.touched.insert((rel,tid));
         Ok(tid)
     }
@@ -434,7 +437,7 @@ impl Txn {
     pub fn membership(&mut self,heap:u32,index:u32,key:&[Value],tid:Tid,add:bool) -> Result<bool,SqlError> {
         if !self.private.enabled || self.temp.contains(index) { return self.index_edit(index,key,tid,add); }
         let bytes = self.view()?.encoded_key(index,key)?;
-        self.append_private(Edit::Pair(index,bytes,tid,add),Change::Pair(heap,index,tid,key.to_vec(),add))?;
+        self.append_private(Edit::Pair(index,bytes,tid,add),Change::Pair(heap,index,tid,Arc::new(key.to_vec()),add))?;
         Ok(true)
     }
 
@@ -744,7 +747,11 @@ impl Txn {
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
         let mut moved = BTreeMap::new();
         let mut marks = marks.iter_mut().peekable();
-        for n in 0..=self.private.log.len() {
+        let (log,edits) = (&self.private.log,&self.private.edits);
+        let mut n = 0usize;
+        // Up to here, changes go in one by one.
+        let mut single = 0usize;
+        loop {
             while marks.peek().map_or(false,|m|m.intents==n) {
                 let m = marks.next().ok_or_else(corrupt)?;
                 let mut physical = writer.mark();
@@ -752,9 +759,21 @@ impl Txn {
                 physical.temporary = m.temporary;
                 *m = physical;
             }
-            let Some(change) = self.private.log.get(n) else { break; };
-            writer.journal.command = self.private.edits.get(n).ok_or_else(corrupt)?.0;
+            let Some(change) = log.get(n) else { break; };
+            writer.journal.command = edits.get(n).ok_or_else(corrupt)?.0;
+            if n >= single {
+                let until = marks.peek().map_or(usize::MAX,|m|m.intents);
+                let (rows,end) = crate::run::run_at(log,edits,n,until);
+                if rows >= crate::run::RUN {
+                    let part = (log.get(n..end).ok_or_else(corrupt)?,edits.get(n..end).ok_or_else(corrupt)?);
+                    writer.apply_run(&mut moved,part.0,part.1)?;
+                    n = end;
+                    continue;
+                }
+                single = end;
+            }
             writer.apply_change(&mut moved,change)?;
+            n = n.saturating_add(1);
         }
         if marks.next().is_some() { return Err(corrupt()); }
         // A counter's heap has one row, the first.
@@ -770,15 +789,14 @@ impl Txn {
         match change {
             Change::Row(rel,t,insert,row) => {
                 let tid = moved.get(&(*rel,*t)).copied().unwrap_or(*t);
-                if let Some(values) = row {
-                    let physical = if *insert { self.insert(*rel,values)? }
-                        else { self.update(*rel,tid,values)? };
+                if let Some(bytes) = row {
+                    let physical = self.put_bytes(*rel,if *insert { None } else { Some(tid) },bytes)?;
                     moved.insert((*rel,*t),physical);
                 } else { self.delete(*rel,tid)?; }
             }
-            Change::Rewrite(rel,t,values,keys) => {
+            Change::Rewrite(rel,t,bytes,keys) => {
                 let tid = moved.get(&(*rel,*t)).copied().unwrap_or(*t);
-                let physical = self.update(*rel,tid,values)?;
+                let physical = self.put_bytes(*rel,Some(tid),bytes)?;
                 moved.insert((*rel,*t),physical);
                 if physical == tid { return Ok(()); }
                 for (index,key) in keys {

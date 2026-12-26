@@ -315,7 +315,7 @@ impl Txn {
             Ok(())
         })?;
         if found.len() != wanted.len() { return Err(corrupt()); }
-        for tid in found { self.edit(&db, &mut s, SYSTEM, SYSTEM, Some(tid), None)?; }
+        for tid in found { self.edit(&db, &mut s, SYSTEM, Some(tid), None)?; }
         Ok(())
     }
 
@@ -349,7 +349,7 @@ impl Txn {
                     let row = match new {
                         Some((tid, bytes)) => {
                             names.insert((*rel, *tid), name);
-                            Some(decode_row(bytes)?)
+                            Some(bytes.clone())
                         }
                         None => None,
                     };
@@ -367,7 +367,7 @@ impl Txn {
                         if p == phys && t == *tid && a == *add && spec.key(&key)? == *bytes { break key; }
                     };
                     let name = names.get(&(heap, *tid)).copied().unwrap_or(*tid);
-                    Change::Pair(heap, *index, name, key, *add)
+                    Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) => return Err(corrupt()),

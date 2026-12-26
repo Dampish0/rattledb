@@ -533,6 +533,68 @@ impl<T: Entry> Pages<T> {
         Ok(old)
     }
 
+    /// Add entries in rising order, none of which is there yet. Each leaf is
+    /// copied once however many of them it gets.
+    pub(crate) fn merge(&mut self, items: Vec<T>, home: &Home) -> Result<(),SqlError> {
+        let mut new = items.into_iter().peekable();
+        while let Some(first) = new.peek() {
+            let at = self.twig(first.key()).min(self.twigs.len().saturating_sub(1));
+            let (mut leaves,i) = match self.twigs.get(at) {
+                Some(twig) => (twig.leaves.clone(),twig.leaf(first.key()).min(twig.leaves.len().saturating_sub(1))),
+                None => (Vec::new(),0),
+            };
+            let old = leaves.get(i).cloned();
+            // What lies behind the last leaf belongs to it.
+            let end = if at.saturating_add(1) >= self.twigs.len() && i.saturating_add(1) >= leaves.len() { None }
+                else { old.as_ref().map(|l| l.last.clone()) };
+            let mut part = Vec::new();
+            while let Some(e) = new.peek() {
+                if end.as_ref().map_or(false, |k| e.key() > k) { break; }
+                part.extend(new.next());
+            }
+            if part.len() < 4 && old.is_some() {
+                for e in part {
+                    let key = e.key().clone();
+                    if self.change(&key,Some(e),home)?.is_some() { return Err(corrupt()); }
+                }
+                continue;
+            }
+            let (items,mut newest) = match &old {
+                Some(leaf) => (Leaf::load(leaf,false)?,leaf.newest),
+                None => (Arc::new(Vec::new()),0),
+            };
+            // A leaf that is full enough stays as it is if all go behind it.
+            let behind = items.len() >= ENTRIES / 2 && items.last().map(|e| e.key()) < part.first().map(|e| e.key());
+            let mut before = if behind { [].iter() } else { items.iter() }.peekable();
+            let mut all: Vec<T> = Vec::with_capacity(part.len().saturating_add(ENTRIES));
+            for e in part {
+                while let Some(o) = before.peek() {
+                    if o.key() >= e.key() { break; }
+                    all.extend(before.next().cloned());
+                }
+                if before.peek().map_or(false, |o| o.key() == e.key()) || all.last().map_or(false, |o| o.key() >= e.key()) {
+                    return Err(corrupt());
+                }
+                newest = newest.max(e.version());
+                all.push(e);
+            }
+            all.extend(before.cloned());
+            let made = divide(all,newest,home)?;
+            for leaf in &made { self.made.push(leaf.last.clone()); }
+            let mut rest = leaves.split_off(if behind { leaves.len() } else { i });
+            if !behind && !rest.is_empty() { rest.remove(0); }
+            leaves.extend(made);
+            leaves.append(&mut rest);
+            // Like leaves, those that are divided get some room.
+            let most = if leaves.len() > LEAVES { LEAVES / 4 * 3 } else { LEAVES };
+            let twigs = Arc::make_mut(&mut self.twigs);
+            let rest = twigs.split_off(at.min(twigs.len()));
+            for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::new(some.to_vec(),&home.meter)?)); }
+            twigs.extend(rest.into_iter().skip(1));
+        }
+        Ok(())
+    }
+
     /// Add a leaf behind all others.
     fn append(&mut self, leaf: Leaf<T>) -> Result<(),SqlError> {
         self.made.push(leaf.last.clone());
@@ -559,6 +621,25 @@ impl<T: Entry> Pages<T> {
             if !leaf.entered.swap(true,Ordering::Relaxed) { cache.enter(T::hold(leaf)); }
         }
     }
+}
+
+/// Leaves for these entries, with some room in each if one doesn't do.
+fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<Leaf<T>>>,SqlError> {
+    let most = if items.len() > ENTRIES { ENTRIES / 4 * 3 } else { ENTRIES };
+    let mut leaves = Vec::new();
+    let mut part = Vec::new();
+    let mut bytes = 0usize;
+    for e in items {
+        let weight = e.weight();
+        if !part.is_empty() && (part.len() >= most || bytes.saturating_add(weight) > BYTES) {
+            leaves.push(Arc::new(Leaf::new(std::mem::take(&mut part),newest,home)?));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(weight);
+        part.push(e);
+    }
+    if !part.is_empty() { leaves.push(Arc::new(Leaf::new(part,newest,home)?)); }
+    Ok(leaves)
 }
 
 /// The two halves of a leaf that has become too large.
@@ -636,5 +717,51 @@ impl<T: Entry> Builder<T> {
     pub(crate) fn finish(mut self, home: &Home) -> Result<Pages<T>,SqlError> {
         self.flush(home)?;
         Ok(self.pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(pages: &Pages<Pair>) -> Vec<Pair> {
+        let mut all = Vec::new();
+        assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
+        all
+    }
+
+    /// Entries added together leave what adding them one by one leaves.
+    #[test]
+    fn merged_like_single_changes() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let entry = |n: u32| ((n.to_be_bytes().to_vec(), (n, 1)), ());
+        let mut merged: Pages<Pair> = Pages::default();
+        let mut single: Pages<Pair> = Pages::default();
+        // From, step, count: the first ones, behind all, between them, a few
+        // here and there, before all, and more than one twig takes.
+        for (from, step, count) in [(100_000u32, 4u32, 500u32), (102_000, 4, 3000), (100_001, 4, 2000),
+            (100_002, 1000, 12), (10, 3, 700), (200_000, 1, 20_000), (100_003, 4, 3300)] {
+            let old = merged.clone();
+            let before = pairs(&old);
+            let items: Vec<Pair> = (0..count).map(|i| entry(from + i * step)).collect();
+            for e in &items { assert!(matches!(single.change(&e.0, Some(e.clone()), &home), Ok(None))); }
+            assert!(merged.merge(items.clone(), &home).is_ok());
+            assert!(pairs(&merged) == pairs(&single));
+            // Whoever holds the former pages sees nothing of it.
+            assert!(pairs(&old) == before);
+            for e in items.iter().step_by(37) { assert!(matches!(merged.get(&e.0), Ok(Some(_)))); }
+            for twig in merged.twigs.iter() {
+                assert!(!twig.leaves.is_empty() && twig.leaves.len() <= LEAVES);
+                for leaf in &twig.leaves {
+                    assert!(matches!(Leaf::load(leaf, false), Ok(items) if !items.is_empty() && items.len() <= ENTRIES));
+                }
+            }
+        }
+        // One that is there already is a mistake.
+        assert!(merged.clone().merge(vec![entry(100_000)], &home).is_err());
+        assert!(merged.clone().merge((0..9).map(|i| entry(100_000 + i)).collect(), &home).is_err());
+        drop((merged, single));
+        assert!(meter.live() == 0);
     }
 }

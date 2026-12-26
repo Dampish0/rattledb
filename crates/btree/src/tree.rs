@@ -137,7 +137,7 @@ impl Btree {
     }
 
     /// Stage privately, append, then publish the stamped image before unpin.
-    fn publish(&self, n: u32, g: &mut WriteGuard<'_>, op: BtreeOp, mut data: Box<Page>,
+    pub(crate) fn publish(&self, n: u32, g: &mut WriteGuard<'_>, op: BtreeOp, mut data: Box<Page>,
         horizon: u64, append: &mut Append<'_>) -> Result<u64, SqlError> {
         let old = page::lsn(g.page()?);
         let record = if old <= horizon && !op.is_image() {
@@ -242,9 +242,9 @@ impl Btree {
 
     /// Split existing entries only. Before BeginSplit all newly written pages
     /// are unreachable. Afterwards the plan suffices to reconstruct every edit.
-    fn split(&self, meta: &mut Meta, n: u32, node: &Node, parent: (u32, u16),
+    fn split(&self, meta: &mut Meta, n: u32, node: &Node, rising: bool, parent: (u32, u16),
         horizon: u64, append: &mut Append<'_>) -> Result<(), SqlError> {
-        let (keep, separator, other) = node.split(n)?;
+        let (keep, separator, other) = node.split(n, rising)?;
         if parent.0 == 0 && meta.height >= MAX_HEIGHT {
             return Err(SqlError::new("54000", "btree height limit exceeded".to_string()));
         }
@@ -289,7 +289,7 @@ impl Btree {
     /// With exclusive structural access, split unsafe nodes on the way down.
     /// Each parent has room for even a maximum-size separator. No ancestor
     /// needs to remain pinned, even when the path is deeper than the pool.
-    fn make_room(&self, meta: &mut Meta, key: &[u8], horizon: u64, append: &mut Append<'_>)
+    pub(crate) fn make_room(&self, meta: &mut Meta, key: &[u8], horizon: u64, append: &mut Append<'_>)
         -> Result<(), SqlError> {
         let mut n = meta.root;
         let mut parent = (0, 0);
@@ -300,7 +300,9 @@ impl Btree {
             }
             let need = if level == 0 { key.len() + 2 } else { MAX_KEY + 6 };
             if node.used() + need > CAPACITY {
-                self.split(meta, n, &node, parent, horizon, append)?;
+                let rising = level == 0 && node.right == 0
+                    && node.items.last().map_or(false, |i| i.key.as_slice() < key);
+                self.split(meta, n, &node, rising, parent, horizon, append)?;
                 if level == 0 {
                     return Ok(());
                 }

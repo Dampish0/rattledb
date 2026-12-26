@@ -263,7 +263,7 @@ impl Txn {
         db.wal.append(&Record::new(0, 0, recovery::allocation(phys)))?;
         db.pool.files().create(phys)?;
         let row = relation_row(phys, space, logical);
-        if let Err(e) = self.edit(db, s, SYSTEM, SYSTEM, None, Some(&row)) {
+        if let Err(e) = self.edit(db, s, SYSTEM, None, Some(&row)) {
             db.unlink(phys)?;
             return Err(e);
         }
@@ -300,7 +300,7 @@ impl Txn {
     pub(crate) fn unregister(&mut self, db: &Shared, s: &mut State, phys: u32) -> Result<(), SqlError> {
         let tid = entries::find(s, Name::Relation(phys))?.ok_or_else(missing)?;
         let (space, logical) = s.names.of(phys).ok_or_else(missing)?;
-        self.edit(db, s, SYSTEM, SYSTEM, Some(tid), None)?;
+        self.edit(db, s, SYSTEM, Some(tid), None)?;
         self.steps.last_mut().ok_or_else(corrupt)?.ddl = Some(Ddl::Dropped(phys, space, logical));
         self.touched(space);
         s.heaps.remove(&phys);
@@ -334,8 +334,8 @@ impl Txn {
             Some(tid) => std::iter::once(tid).chain(rest(s, partition, key)?).collect(),
             None => Vec::new(),
         }.into_iter();
-        for row in &rows { self.edit(db, s, SYSTEM, SYSTEM, old.next(), Some(row))?; }
-        for tid in old { self.edit(db, s, SYSTEM, SYSTEM, Some(tid), None)?; }
+        for row in &rows { self.edit(db, s, SYSTEM, old.next(), Some(row))?; }
+        for tid in old { self.edit(db, s, SYSTEM, Some(tid), None)?; }
         Ok(())
     }
 
@@ -363,7 +363,7 @@ impl Txn {
             if let Some(tid) = entries::find(&mut s, Name::Catalog(partition, key))? {
                 self.touched(partition);
                 let rest = rest(&mut s, partition, key)?;
-                for tid in std::iter::once(tid).chain(rest) { self.edit(&db, &mut s, SYSTEM, SYSTEM, Some(tid), None)?; }
+                for tid in std::iter::once(tid).chain(rest) { self.edit(&db, &mut s, SYSTEM, Some(tid), None)?; }
                 break;
             }
         }
@@ -479,7 +479,7 @@ impl Txn {
         let mut rows = Vec::new();
         entries_of(&s, &|space| space == template, &mut |key, bytes| { rows.push((key, bytes)); Ok(()) })?;
         for (key, bytes) in rows {
-            for row in catalog_rows(target, key, &bytes)? { self.edit(&db, &mut s, SYSTEM, SYSTEM, None, Some(&row))?; }
+            for row in catalog_rows(target, key, &bytes)? { self.edit(&db, &mut s, SYSTEM, None, Some(&row))?; }
         }
         Ok(())
     }
@@ -500,7 +500,7 @@ impl Txn {
             if matches!(entry(row)?, Entry::Catalog { space: p, .. } | Entry::Part { space: p, .. } if p == space) { tids.push(tid); }
             Ok(())
         })?;
-        for tid in tids { self.edit(&db, &mut s, SYSTEM, SYSTEM, Some(tid), None)?; }
+        for tid in tids { self.edit(&db, &mut s, SYSTEM, Some(tid), None)?; }
         Ok(())
     }
 
@@ -528,7 +528,7 @@ impl Txn {
             Ok(())
         })?;
         for (tid, row, relation) in rows {
-            self.edit(&db, &mut s, SYSTEM, SYSTEM, Some(tid), Some(&row))?;
+            self.edit(&db, &mut s, SYSTEM, Some(tid), Some(&row))?;
             if let Some((phys, logical)) = relation {
                 self.steps.last_mut().ok_or_else(corrupt)?.ddl = Some(Ddl::Moved(phys, logical, from));
                 s.names.remove(phys);

@@ -121,6 +121,11 @@ length"), instead of opening a directory whose catalog, archive, backup or
 WAL state they cannot honour. Restore an earlier build only from a backup
 taken by that build.
 
+The records of runs of rows and pairs ([row store](store.md)) are new after
+0.4.0. They travel inside Logical and PageRedo records, whose format stays the
+same. A standby or a restored copy of an older build stops at the first one
+instead of guessing, so upgrade the standbys before the primary.
+
 ## Recovery
 
 Analysis seeds the transaction and dirty tables from control's checkpoint,

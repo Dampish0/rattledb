@@ -107,6 +107,12 @@ a slot number physically. Arrange logical pair undo or MVCC cleanup in
 the engine, including when a full image replaces a delta. A failed append
 must not publish the failing edit. Prior successful structural edits stand.
 
+`insert_run(pairs, append)` adds sorted pairs and descends once per leaf
+instead of once per pair. Each leaf is logged as Insert records, or as one
+image when that is shorter. When keys arrive in rising order, the leaf at the
+right edge splits at 90 %, not in the middle, so such an index stays dense.
+`delete_run` is its inverse; a pair that isn't there is no error.
+
 ## Incomplete splits
 
 Splits redistribute existing entries before logging any user insertion.

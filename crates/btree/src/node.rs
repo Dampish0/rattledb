@@ -317,7 +317,9 @@ impl Node {
 
     /// Balance bytes, keeping at least one key on either side. An inner
     /// pivot moves up and its downlink becomes the new leftmost downlink.
-    pub fn split(&self, block: u32) -> Result<(usize, Vec<u8>, Node), SqlError> {
+    /// Where keys arrive in rising order, the left side stays nine tenths
+    /// full instead, since it won't get any more.
+    pub fn split(&self, block: u32, rising: bool) -> Result<(usize, Vec<u8>, Node), SqlError> {
         let total = self.used();
         let mut best = total;
         let mut used = 0;
@@ -326,7 +328,8 @@ impl Node {
             if i > 0 && (self.level == 0 || i + 1 < self.items.len()) {
                 let right = total - used - if self.level == 0 { 0 } else { item.size() };
                 let cost = used.max(right);
-                if cost < best {
+                let better = if rising { used <= CAPACITY / 10 * 9 } else { cost < best };
+                if better {
                     cut = i;
                     best = cost;
                 }

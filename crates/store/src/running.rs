@@ -152,3 +152,32 @@ impl Txn {
         Ok(Some(if ids.aborted.contains(&xid) { "aborted" } else { "committed" }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A commit that waits for its sync is in progress to all but the images
+    /// of its own database.
+    #[test]
+    fn deferred_commits_are_in_progress() {
+        let ids = Running::default();
+        let seen = |space| { let mut all = ids.ids(space); all.sort_unstable(); all };
+        ids.open(5);
+        ids.open(6);
+        ids.install(5);
+        ids.defer(5, 1);
+        assert!(ids.lock().writer == 0);
+        assert!(seen(None) == vec![5, 6]);
+        assert!(seen(Some(2)) == vec![5, 6]);
+        assert!(seen(Some(1)) == vec![6]);
+        // The next one takes the lease in the meantime.
+        ids.install(7);
+        ids.reveal(5);
+        assert!(seen(None) == vec![6, 7]);
+        ids.close(6, false);
+        ids.installed();
+        assert!(seen(None).is_empty());
+        assert!(ids.lock().aborted.contains(&6) && !ids.lock().aborted.contains(&5));
+    }
+}

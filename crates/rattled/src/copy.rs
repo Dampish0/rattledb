@@ -471,12 +471,27 @@ fn names(spec: &CopyStatement, raw: &[u8], target: &engine::CopyTarget) -> Respo
     Ok(())
 }
 
-/// Parse and write one record. `place` says whether it is the first, and its line.
+/// Parse and write one record. `place` says whether it is the first, and its
+/// line. An error without a context of its own gets the line's text.
 fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine::CopyTarget,
        place: (bool, usize), raw: &[u8], context: &mut Option<String>) -> Result<Row, Failure> {
+    *context = None;
+    if spec.binary { return record(batch, spec, name, target, place, raw, context); }
+    wire::valid(raw)?;
+    let result = record(batch, spec, name, target, place, raw, context);
+    if result.is_err() && context.is_none() {
+        let text = String::from_utf8_lossy(raw);
+        *context = Some(format!("COPY {}, line {}: \"{}\"", name, place.1, shown(&text)));
+    }
+    result
+}
+
+fn record(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine::CopyTarget,
+       place: (bool, usize), raw: &[u8], context: &mut Option<String>) -> Result<Row, Failure> {
     let (first, number) = place;
-    let prefix = format!("COPY {}, line {}", name, number);
+    let prefix = || format!("COPY {}, line {}", name, number);
     if spec.binary {
+        let prefix = prefix();
         let row = received(batch, target, raw, &prefix, context)?;
         return match batch.acquire()?.copy_row(target, row) {
             Err(e) => {
@@ -488,9 +503,6 @@ fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine:
             Ok(written) => Ok(Row::of(written)),
         };
     }
-    let text = wire::binary::text(raw)?;
-    let line = format!("{}: \"{}\"", prefix, shown(&text));
-    *context = Some(line);
     // An unfinished quoted field runs to the end of the data.
     if spec.csv && unterminated(spec, raw) { return Err(bad("unterminated CSV quoted field").into()); }
     if first && spec.header != CopyHeader::No {
@@ -501,8 +513,9 @@ fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine:
     let values = fields(spec, raw, columns.len())?;
     // The fields before a missing one are read first.
     let missing = columns.get(values.len()).map(|(column, _)| bad(&format!("missing data for column \"{}\"", column)));
-    let mut row = Vec::new();
-    let mut texts = Vec::new();
+    let clock = batch.settings.clock()?;
+    let mut row = Vec::with_capacity(values.len());
+    let mut texts = Vec::with_capacity(values.len());
     for (i, ((column, ty), field)) in columns.iter().zip(values).enumerate() {
         let text = match field {
             Field::Default if !target.defaulted(i) => return Err(bad("unexpected default marker in COPY data")
@@ -520,14 +533,13 @@ fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine:
         row.push(Some(match &text {
             None => Value::Null,
             Some(value) if target.unparsed(i) => Value::Text(value.to_string()),
-            Some(value) => match types::parse_in(*ty, value, batch.settings.clock()?).and_then(|v| target.fit(i, v)) {
+            Some(value) => match types::parse_in(*ty, value, clock).and_then(|v| target.fit(i, v)) {
                 Ok(v) => v,
                 Err(e) if spec.ignore && soft(&e, false) => {
-                    *context = None;
                     return skip(batch, spec, name, number, column, Some(value));
                 }
                 Err(error) => {
-                    *context = Some(format!("{}, column {}: \"{}\"", prefix, column, shown(value)));
+                    *context = Some(format!("{}, column {}: \"{}\"", prefix(), column, shown(value)));
                     return Err(error.into());
                 }
             },
@@ -542,21 +554,19 @@ fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine:
                 if let Some((column,_)) = target.columns.get(i) {
                     let value = texts.get(i).and_then(|v| v.as_deref());
                     if spec.ignore && soft(&e, !target.unparsed(i)) {
-                        *context = None;
                         let skipped = skip(batch, spec, name, number, column, value);
                         target.invalid_field = None;
                         return skipped;
                     }
                     let value = value.map_or_else(|| "null input".to_string(), |s| format!("\"{}\"",shown(s)));
-                    *context = Some(format!("{}, column {}: {}",prefix,column,value));
+                    *context = Some(format!("{}, column {}: {}",prefix(),column,value));
                 }
             }
-            if e.code == "23505" { *context = Some(prefix); }
+            if e.code == "23505" { *context = Some(prefix()); }
             return Err(e.into());
         }
         Ok(written) => written,
     };
-    *context = None;
     Ok(Row::of(written))
 }
 
@@ -609,10 +619,28 @@ enum Field {
 fn fields(s: &CopyStatement, raw: &[u8], width: usize) -> Result<Vec<Field>, Failure> {
     let mut result = Vec::new();
     if width == 0 && raw.is_empty() { return Ok(result); }
+    let special = if s.csv { s.quote } else { b'\\' };
     let mut pos = 0usize;
     loop {
         if result.len() >= width { return Err(bad("extra data after last expected column").into()); }
         let start = pos;
+        // Most fields have nothing to unescape.
+        let plain = raw.get(start..).unwrap_or_default();
+        let length = plain.iter().position(|&b| b == s.delimiter || b == special).unwrap_or(plain.len());
+        if plain.get(length) != Some(&special) {
+            let field = plain.get(..length).unwrap_or_default();
+            result.push(if field == s.null.as_bytes() {
+                Field::Null
+            } else if s.default.as_ref().is_some_and(|d| field == d.as_bytes()) {
+                Field::Default
+            } else {
+                Field::Value(wire::binary::text(field)?)
+            });
+            pos = start.saturating_add(length);
+            if pos >= raw.len() { break; }
+            pos = pos.saturating_add(1);
+            continue;
+        }
         let mut bytes = Vec::new();
         let mut quoted = false;
         let mut literal = false;

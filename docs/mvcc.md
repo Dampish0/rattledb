@@ -165,6 +165,11 @@ sorted keys, and commit writes it in bulk. Commit translates every temporary
 TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.
 Uncommitted private changes have no WAL or recovery state.
+At least 32 new rows of one statement and table in a row (COPY, INSERT with
+many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
+page by page, then the pairs of each index in key order, up to 16,384 under
+one hold of the state lock. Each page is logged once. The new image takes
+their additions together too, so it copies a leaf once, not once per row.
 
 A relation's entries are in sorted copy-on-write leaves of up to 128
 entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).

@@ -5,7 +5,7 @@ use crate::{corrupt, encode, internal, key, Bound, Btree, Direction, Tid};
 use crate::node::Meta;
 
 /// Strictly after every extension of prefix. None denotes positive infinity.
-fn after(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn after(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
     while let Some(last) = prefix.pop() {
         if last < 255 {
             prefix.push(last + 1);
@@ -30,6 +30,16 @@ impl Btree {
             Ok(true)
         })?;
         Ok(result)
+    }
+
+    /// Whether any pair has this encoded logical key.
+    pub(crate) fn holds(&self, meta: &Meta, key: &[u8]) -> Result<bool, SqlError> {
+        let mut found = false;
+        self.scan(meta, key, after(key.to_vec()).as_deref(), Direction::Forward, |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
     }
 
     /// Visit encoded logical keys and TIDs in index order. Return false to stop.

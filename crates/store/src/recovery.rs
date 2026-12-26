@@ -14,7 +14,8 @@ pub(crate) fn page_record(rel: u32, page_no: u32, op: &PageOp) -> Kind {
 }
 
 /// Tag zero is a nontransactional reservation. Tags one and two describe
-/// a formerly vacant and a formerly occupied slot respectively.
+/// a formerly vacant and a formerly occupied slot respectively. Tag five
+/// describes a page before a run of inserts (3, 4 and 6 are crate::index's).
 pub(crate) fn allocation(rel: u32) -> Kind {
     let mut payload = vec![0];
     payload.extend_from_slice(&rel.to_le_bytes());
@@ -26,16 +27,31 @@ pub(crate) struct Before {
     pub tid: Tid,
     slots: u16,
     row: Option<Vec<u8>>,
+    /// Of a run, which `tid` gives the page of: the vacant slots it took.
+    run: Option<Vec<u16>>,
 }
 
 impl Before {
+    /// A page with `slots` slots before a run took `used` of them and more.
+    pub fn run(rel: u32, block: u32, slots: u16, used: &[u16]) -> Before {
+        Before { rel, tid: (block, 0), slots, row: None, run: Some(used.to_vec()) }
+    }
+
     pub fn capture(rel: u32, tid: Tid, p: &Page) -> Result<Before, SqlError> {
         let slots = heap_page::slots(p)?;
         let row = if tid.1 < slots { heap_page::get(p, tid.1)?.map(|r| r.to_vec()) } else { None };
-        Ok(Before { rel, tid, slots, row })
+        Ok(Before { rel, tid, slots, row, run: None })
     }
 
     pub fn logical(&self) -> Kind {
+        if let Some(used) = &self.run {
+            let mut payload = vec![5];
+            payload.extend_from_slice(&self.rel.to_le_bytes());
+            payload.extend_from_slice(&self.tid.0.to_le_bytes());
+            payload.extend_from_slice(&self.slots.to_le_bytes());
+            for slot in used { payload.extend_from_slice(&slot.to_le_bytes()); }
+            return Kind::Logical { payload };
+        }
         let mut payload = vec![if self.row.is_some() { 2 } else { 1 }];
         payload.extend_from_slice(&self.rel.to_le_bytes());
         payload.extend_from_slice(&self.tid.0.to_le_bytes());
@@ -52,22 +68,40 @@ impl Before {
             let mut input = Input(payload);
             let tag = input.byte()?;
             let rel = input.word()?;
-            let tid = (input.word()?, input.short()?);
+            let block = input.word()?;
+            if tag == 5 {
+                let slots = input.short()?;
+                let mut used = Vec::new();
+                while !input.0.is_empty() { used.push(input.short()?); }
+                return Ok(Before::run(rel, block, slots, &used));
+            }
+            let tid = (block, input.short()?);
             let slots = input.short()?;
             let row = match tag {
                 1 if input.0.is_empty() => None,
                 2 if input.0.len() <= heap_page::MAX_TUPLE_SIZE => Some(input.0.to_vec()),
                 _ => return Err(corrupt()),
             };
-            return Ok(Before { rel, tid, slots, row });
+            return Ok(Before { rel, tid, slots, row, run: None });
         }
         Err(corrupt())
     }
 
     pub fn inverse(&self, p: &Page) -> Result<PageOp, SqlError> {
         let mut copy = Box::new(*p);
-        heap_page::restore(&mut copy, self.tid.1, self.slots, self.row.as_deref())?;
+        match &self.run {
+            Some(used) => heap_page::vacate(&mut copy, self.slots, used)?,
+            None => heap_page::restore(&mut copy, self.tid.1, self.slots, self.row.as_deref())?,
+        }
         Ok(PageOp::FullImage(copy))
+    }
+
+    /// The same without the page at hand.
+    fn blind(self) -> PageOp {
+        match self.run {
+            Some(used) => PageOp::Vacate { slots: self.slots, used },
+            None => PageOp::Restore { slot: self.tid.1, slots: self.slots, tuple: self.row },
+        }
     }
 }
 
@@ -154,7 +188,7 @@ impl RecoveryHandler for Restart<'_> {
 
     fn compensation_redo(&mut self, record: &Record) -> Result<Option<Kind>, SqlError> {
         if let Kind::Logical { payload } = &record.kind {
-            if matches!(payload.first(), Some(3 | 4)) {
+            if matches!(payload.first(), Some(3 | 4 | 6)) {
                 let rel = crate::index::relation(payload)?;
                 self.inverses.push(payload.clone());
                 let mut redo = vec![43];
@@ -171,8 +205,8 @@ impl RecoveryHandler for Restart<'_> {
             }
             return Ok(None);
         }
-        let op = PageOp::Restore { slot: b.tid.1, slots: b.slots, tuple: b.row };
-        Ok(Some(page_record(b.rel, b.tid.0, &op)))
+        let (rel, block) = (b.rel, b.tid.0);
+        Ok(Some(page_record(rel, block, &b.blind())))
     }
 
     fn undo(&mut self, _: u64, _: &Record) -> Result<(), SqlError> {
@@ -181,14 +215,13 @@ impl RecoveryHandler for Restart<'_> {
 
     fn compensate(&mut self, clr: u64, _: u64, record: &Record) -> Result<(), SqlError> {
         if let Kind::Logical { payload } = &record.kind {
-            if matches!(payload.first(), Some(3 | 4)) { return Ok(()); }
+            if matches!(payload.first(), Some(3 | 4 | 6)) { return Ok(()); }
         }
         let b = Before::decode(record)?;
         if self.present.contains(&b.rel) && b.tid.0 < self.files.num_pages(b.rel)? {
             let p = self.page(b.rel, b.tid.0, false)?;
             if page::lsn(p) < clr {
-                let op = PageOp::Restore { slot: b.tid.1, slots: b.slots, tuple: b.row };
-                apply(p, &op, clr)?;
+                apply(p, &b.blind(), clr)?;
             }
         }
         Ok(())

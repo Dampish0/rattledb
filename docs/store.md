@@ -149,7 +149,9 @@ System heap 1 stores a tag and u32 key followed by bytes. Tag 0 registers
 a live relation with an empty value. Tag 1 holds opaque engine metadata.
 Both use the same heap, redo and undo as user tables.
 
-Logical WAL payloads have three tag values.
+Logical WAL payloads have seven tag values. Tags 5 and 6 are new after
+0.4.0, as is PageOp tag 8: a build that doesn't know them refuses to recover
+a log that holds them.
 
 * 0 followed by u32 OID reserves an id, starting at 16384. Append this
   xid-zero record before creating the file. An aborted create consumes an
@@ -159,6 +161,11 @@ Logical WAL payloads have three tag values.
 * 1 followed by relation u32, block u32, slot u16 and old slot count u16
   records a vacant slot.
 * 2 has the same header followed by the former tuple bytes.
+* 3 and 4 undo one added or removed index pair ([B+tree](btree.md)).
+* 5 followed by relation u32, block u32, old slot count u16 and the vacant
+  slots taken, u16 each, records a page before a run of new rows.
+* 6 followed by relation u32, the index specification as in 3 and stored
+  keys with a u16 length each records a run of added pairs.
 
 The transaction links each row change to the preceding logical record or
 CLR. A page move has two changes. Heap callbacks append logical undo once
@@ -170,7 +177,7 @@ undone. Both a missing forward change and a repeated inverse are safe.
 Runtime rollback appends a redo image then a CLR carrying the original
 record start and previous end. Restart uses PageOp tag 7 for compact
 inverse redo (slot, old count, length as u16 each, then bytes, with length
-65535 denoting vacancy). The retained log covers the original page image.
+65535 denoting vacancy), and tag 8 for a run. The retained log covers the original page image.
 Recovery forces groups of at most 128 inverse/CLR pairs before applying
 them. Page LSN checks make repeated recovery safe. Abort ends a completed
 undo chain. A partial rollback leaves the CLR chain for subsequent undo.

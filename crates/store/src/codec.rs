@@ -2,6 +2,7 @@
 //! after the version byte; version one rows still decode. Preserve float bits and decimal
 //! scale exactly, including values that compare equal as SQL keys.
 use crate::corrupt;
+use std::sync::Arc;
 use types::{Numeric, SqlError, Value};
 
 fn large() -> SqlError {
@@ -22,6 +23,20 @@ pub(crate) fn encode_stamped(row: &[Value], xmin: u32) -> Result<Vec<u8>, SqlErr
     let mut out = vec![2];
     out.extend_from_slice(&xmin.to_le_bytes());
     encode(out,row)
+}
+
+/// A row of a private set for the transaction that puts it into the store.
+pub(crate) fn restamp(bytes: &Arc<Vec<u8>>, xmin: u32) -> Result<Arc<Vec<u8>>, SqlError> {
+    let mut input = Input(bytes);
+    match input.byte()? {
+        2 if input.word()? == xmin => return Ok(bytes.clone()),
+        1 | 2 => {}
+        _ => return Err(corrupt()),
+    }
+    let mut out = vec![2];
+    out.extend_from_slice(&xmin.to_le_bytes());
+    out.extend_from_slice(input.0);
+    Ok(Arc::new(out))
 }
 
 /// A row written before version two counts as frozen, PostgreSQL's id 2.

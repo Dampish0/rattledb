@@ -7,6 +7,7 @@ mod ops;
 mod tree;
 mod scan;
 mod bulk;
+mod run;
 mod unlink;
 mod verify;
 
@@ -15,6 +16,7 @@ mod tests;
 
 pub use key::{Column, Spec, encode};
 pub use ops::{BtreeOp, apply};
+pub use run::NewPair;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};
 pub use unlink::Swept;
 pub use storage::Tid;

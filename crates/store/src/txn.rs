@@ -16,6 +16,17 @@ pub(crate) struct Step {
 enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
+    /// A run of new pairs, with the addresses and values it came from.
+    Pairs(Vec<u8>, Vec<(Tid, Arc<Vec<Value>>)>),
+}
+
+impl Step {
+    pub(crate) fn page(start: u64, prev: u64, before: recovery::Before) -> Step {
+        Step { start, prev, before: Undo::Heap(before), ddl: None }
+    }
+    pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
+        Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
+    }
 }
 
 /// Statement boundary. The anchor rejects a stale mark from a discarded branch.
@@ -59,7 +70,7 @@ pub struct Txn {
     later: bool,
     pub(crate) last: u64,
     pub(crate) steps: Vec<Step>,
-    failed: bool,
+    pub(crate) failed: bool,
     /// Sticky: a snapshot reader reached a write path. Its statement
     /// result is void even if a procedural handler caught the error.
     denied: std::cell::Cell<bool>,
@@ -175,7 +186,7 @@ impl Txn {
         self.owner.clone().ok_or_else(invalid)
     }
 
-    pub(crate) fn edit(&mut self, db: &Shared, s: &mut State, rel: u32, logical: u32, target: Option<Tid>, row: Option<&[u8]>)
+    pub(crate) fn edit(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, row: Option<&[u8]>)
         -> Result<Tid, SqlError> {
         // A failed edit leaves these forgotten.
         let entries = if rel == SYSTEM { s.entries.take() } else { None };
@@ -202,10 +213,25 @@ impl Txn {
             entries.follow(target, tid, row)?;
             s.entries = Some(entries);
         }
-        if rel != SYSTEM && self.journal.limit != 0 {
-            self.journal.push(crate::Edit::Row(logical,target,row.map(|v| (tid,v.to_vec()))));
+        Ok(tid)
+    }
+
+    /// The same for a row of a table, with a note for the next image.
+    fn edit_row(&mut self, rel: u32, target: Option<Tid>, row: Option<Arc<Vec<u8>>>) -> Result<Tid, SqlError> {
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let tid = self.edit(&db, &mut s, phys, target, row.as_ref().map(|r| r.as_slice()))?;
+        if phys != SYSTEM && self.journal.limit != 0 {
+            self.journal.push(crate::Edit::Row(rel,target,row.map(|v| (tid,v))));
         }
         Ok(tid)
+    }
+
+    /// An encoded row of a private set.
+    pub(crate) fn put_bytes(&mut self, rel: u32, target: Option<Tid>, row: &Arc<Vec<u8>>) -> Result<Tid, SqlError> {
+        let row = codec::restamp(row, self.row_xid()?)?;
+        self.edit_row(rel, target, Some(row))
     }
 
     /// Change one tuple, logging how to undo it first.
@@ -265,10 +291,7 @@ impl Txn {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,None,Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,None,Some(row)); }
         let bytes = self.row_bytes(rel,row)?;
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, None, Some(&bytes))
+        self.edit_row(rel, None, Some(Arc::new(bytes)))
     }
 
     /// Always keep the returned TID. A growing tuple may move.
@@ -276,20 +299,14 @@ impl Txn {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,Some(tid),Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,Some(tid),Some(row)); }
         let bytes = self.row_bytes(rel,row)?;
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, Some(tid), Some(&bytes))
+        self.edit_row(rel, Some(tid), Some(Arc::new(bytes)))
     }
 
     /// A missing tuple gives 02000.
     pub fn delete(&mut self, rel: u32, tid: Tid) -> Result<(), SqlError> {
         if self.temp.contains(rel) { return self.temp.edit(rel,Some(tid),None,0).map(|_| ()); }
         if self.private.enabled { return self.stage(rel,Some(tid),None).map(|_|()); }
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, Some(tid), None)?;
+        self.edit_row(rel, Some(tid), None)?;
         Ok(())
     }
 
@@ -412,7 +429,7 @@ impl Txn {
     }
 
     /// The physical relation and its open tree.
-    fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
+    pub(crate) fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
         let db = self.shared()?;
         let s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
@@ -521,9 +538,13 @@ impl Txn {
 
     /// The index edits of the undo stack, oldest first.
     pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<crate::index::PairEdit,SqlError>> + '_ {
-        self.steps.iter().filter_map(|step| match &step.before {
-            Undo::Pair(payload) => Some(crate::index::parse_pair(payload)),
-            Undo::Heap(_) => None,
+        self.steps.iter().flat_map(|step| match &step.before {
+            Undo::Pair(payload) => vec![crate::index::parse_pair(payload)],
+            Undo::Pairs(payload, from) => match crate::index::relation(payload) {
+                Ok(rel) => from.iter().map(|(tid, key)| Ok((rel, *tid, true, (**key).clone()))).collect(),
+                Err(e) => vec![Err(e)],
+            },
+            Undo::Heap(_) => Vec::new(),
         })
     }
 
@@ -568,7 +589,7 @@ impl Txn {
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }
-                Undo::Pair(bytes) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pair(bytes) | Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
             }
             let clr = Kind::Compensation { original_start: step.start, undo_next_lsn: step.prev };
             self.last = db.wal.append(&Record::new(self.xid, self.last, clr))?;

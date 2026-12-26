@@ -45,7 +45,7 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             out.push(u8::from(*insert) | if row.is_some() { 2 } else { 0 });
             put_word(out, *rel);
             put_tid(out, *tid);
-            if let Some(row) = row { put_bytes(out, &encode_row(row)?)?; }
+            if let Some(row) = row { put_bytes(out, row)?; }
         }
         Change::Pair(heap, index, tid, key, add) => {
             out.push(4 | u8::from(*add));
@@ -66,13 +66,17 @@ fn get_change(input: &mut Input<'_>) -> Result<Change, SqlError> {
     match kind {
         0..=3 => {
             let tid = get_tid(input)?;
-            let row: Option<Vec<Value>> = if kind & 2 != 0 { Some(decode_row(get_bytes(input)?)?) } else { None };
+            let row = if kind & 2 != 0 {
+                let bytes = get_bytes(input)?;
+                decode_row(bytes)?;
+                Some(Arc::new(bytes.to_vec()))
+            } else { None };
             Ok(Change::Row(rel, tid, kind & 1 != 0, row))
         }
         4 | 5 => {
             let index = input.word()?;
             let tid = get_tid(input)?;
-            Ok(Change::Pair(rel, index, tid, decode_row(get_bytes(input)?)?, kind == 5))
+            Ok(Change::Pair(rel, index, tid, Arc::new(decode_row(get_bytes(input)?)?), kind == 5))
         }
         _ => Err(corrupt()),
     }
@@ -167,8 +171,8 @@ mod tests {
         let row = vec![Value::Int4(7), Value::Text("a".repeat(9000)), Value::Null];
         let record = Record { gid: "it's".to_string(), owner: 10, database: 5, at: -3, xid: 1 << 40,
             serialized: true,
-            log: vec![(1, Change::Row(16400, (1, u16::MAX), true, Some(row.clone()))),
-                (2, Change::Pair(16400, 16401, (1, u16::MAX), vec![Value::Int4(7)], true)),
+            log: vec![(1, Change::Row(16400, (1, u16::MAX), true, Some(Arc::new(encode_row(&row).unwrap_or_default())))),
+                (2, Change::Pair(16400, 16401, (1, u16::MAX), Arc::new(vec![Value::Int4(7)]), true)),
                 (3, Change::Row(16400, (0, 4), false, None))],
             locks: vec![(Lock::Schema, 0), (Lock::Writers, 0), (Lock::Table(16400), 2),
                 (Lock::Row { rel: 16400, tid: (0, 4), key: Some((16401, vec![1, 2])) }, 1),
@@ -179,7 +183,7 @@ mod tests {
         assert!(back.as_ref().map_or(false, |r| r.gid == "it's" && r.at == -3 && r.xid == 1 << 40
             && r.log.len() == 3 && r.locks.len() == 7 && encode(r).map_or(false, |b| b == bytes)));
         assert!(back.map_or(false, |r| matches!(r.log.first(),
-            Some((1, Change::Row(16400, (1, u16::MAX), true, Some(values)))) if *values == row)));
+            Some((1, Change::Row(16400, (1, u16::MAX), true, Some(bytes)))) if decode_row(bytes).as_ref() == Ok(&row))));
         for end in 0..bytes.len().min(64) {
             assert!(decode(bytes.get(..end).unwrap_or_default()).is_err());
         }
