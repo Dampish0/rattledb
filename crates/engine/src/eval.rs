@@ -495,13 +495,13 @@ fn function(func: Func, mut values: Vec<Value>, settings: &crate::Settings) -> R
 pub(crate) struct AggState {
     value: Accumulator,
     count: i64,
-    seen: std::collections::BTreeSet<Vec<u8>>,
+    seen: std::collections::HashSet<Vec<u8>>,
     ordered: Vec<crate::stats::Item>,
 }
 
 impl AggState {
     pub fn new(spec: &AggSpec) -> AggState {
-        AggState { value: Accumulator::new(spec), count: 0, ordered: Vec::new(), seen: std::collections::BTreeSet::new() }
+        AggState { value: Accumulator::new(spec), count: 0, ordered: Vec::new(), seen: std::collections::HashSet::new() }
     }
 
     pub fn step(&mut self, engine: &crate::Execution, spec: &AggSpec, row: &[Value], finished: &[Value]) -> Result<(), SqlError> {

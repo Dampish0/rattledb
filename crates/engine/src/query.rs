@@ -3,7 +3,7 @@
 use super::*;
 use bind::AggSpec;
 use std::sync::{Arc, Mutex};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -381,6 +381,12 @@ struct Group {
 impl Group {
     fn new(row: &[Value], specs: &[AggSpec]) -> Group {
         Group { extras:Vec::new(),row: row.to_vec(), states: specs.iter().map(AggState::new).collect() }
+    }
+
+    fn step(&mut self, engine: &Execution, specs: &[AggSpec], row: &[Value], extras: &[Value]) -> Result<(),SqlError> {
+        if !extras.is_empty() { self.extras = extras.to_vec(); }
+        for (spec, state) in specs.iter().zip(self.states.iter_mut()) { state.step(engine, spec, row,extras)?; }
+        Ok(())
     }
 }
 
@@ -986,15 +992,20 @@ impl Plan {
         if limit == 0 { return Ok(Vec::new()); }
         if !self.marks.is_empty() { return self.locking(engine,outer,offset,limit); }
         let grouped = !self.sets.is_empty();
-        let mut groups = HashMap::new();
+        // Those of each grouping set by their keys.
+        let mut groups: Vec<HashMap<Vec<u8>,Group>> = Vec::new();
+        let mut values = Vec::new();
+        let mut key = Vec::new();
         let mut pending = Vec::new();
         let mut contexts = Vec::new();
-        for (id,set) in self.sets.iter().enumerate() {
+        for set in &self.sets {
+            let mut found = HashMap::new();
             if set.is_empty() {
                 let mut empty = vec![Value::Null; self.width];
                 empty.extend_from_slice(outer);
-                groups.insert((id,Vec::new()),Group::new(&empty,&self.aggregates));
+                found.insert(Vec::new(),Group::new(&empty,&self.aggregates));
             }
+            groups.push(found);
             let mut context = engine.clone();
             context.missing = self.group.iter().enumerate().filter(|(_,key)| !set.iter().any(|&i| self.group.get(i) == Some(*key))).map(|(_,b)| b.clone()).collect();
             contexts.push(context);
@@ -1027,26 +1038,22 @@ impl Plan {
             }
             if grouped {
                 let mut expand = |extras:&[Value]| -> Result<(),SqlError> {
-                let mut values = Vec::new();
+                values.clear();
                 for b in &self.group { values.push(eval(engine,b,row,extras)?); }
-                for (id,set) in self.sets.iter().enumerate() {
-                    let mut key = Vec::new();
+                for (set,found) in self.sets.iter().zip(groups.iter_mut()) {
+                    key.clear();
                     for i in set {
                         catalog::encode_key_part(values.get(*i).ok_or_else(scalar::bad)?,&mut key);
                     }
-                    let g = match groups.entry((id,key)) {
-                        Entry::Occupied(found) => found.into_mut(),
-                        Entry::Vacant(free) => {
-                            let states = self.aggregates.len().saturating_mul(std::mem::size_of::<AggState>());
-                            engine.hold(memory::row_bytes(row).saturating_add(free.key().1.len())
-                                .saturating_add(states).saturating_add(KEY))?;
-                            free.insert(Group::new(row, &self.aggregates))
-                        }
-                    };
-                    if !extras.is_empty() { g.extras = extras.to_vec(); }
-                    for (spec, state) in self.aggregates.iter().zip(g.states.iter_mut()) {
-                        state.step(engine, spec, row,extras)?;
+                    if let Some(g) = found.get_mut(&key) {
+                        g.step(engine,&self.aggregates,row,extras)?;
+                        continue;
                     }
+                    let states = self.aggregates.len().saturating_mul(std::mem::size_of::<AggState>());
+                    engine.hold(memory::row_bytes(row).saturating_add(key.len()).saturating_add(states).saturating_add(KEY))?;
+                    let mut g = Group::new(row, &self.aggregates);
+                    g.step(engine,&self.aggregates,row,extras)?;
+                    found.insert(key.clone(),g);
                 }
                 Ok(())
                 };
@@ -1155,9 +1162,13 @@ impl Plan {
             for mut row in source { if !consume(&mut row)? { break; } }
         }
         // Their order is the one that people see who don't ask for another.
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_by(|a,b| a.0.cmp(&b.0));
-        for ((id,_), g) in groups {
+        let mut ordered = Vec::new();
+        for (id,found) in groups.into_iter().enumerate() {
+            let mut found: Vec<_> = found.into_iter().collect();
+            found.sort_by(|a,b| a.0.cmp(&b.0));
+            for (_,g) in found { ordered.push((id,g)); }
+        }
+        for (id,g) in ordered {
             engine.engine.check_cancel()?;
             let context = contexts.get(id).ok_or_else(scalar::bad)?;
             let mut finished = Vec::new();
@@ -1188,7 +1199,7 @@ impl Plan {
             engine.engine.check_cancel()?;
         }
         if let Some(indices) = &self.distinct {
-            let mut seen = BTreeSet::new();
+            let mut seen = std::collections::HashSet::new();
             let mut kept = 0usize;
             output.retain(|(row, keys)| {
                 let mut key = Vec::new();

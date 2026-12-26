@@ -181,6 +181,8 @@ the rest is joined as it is read (`Flow`). A query that calls a user-defined
 function or writes large objects collects the joined rows first, because such
 a function may write while the tables are still being read. Joins before the
 last one collect their rows, and so do UPDATE … FROM, DELETE … USING and MERGE.
+Terms of ON that read one side only leave out its rows before any are paired
+(`Step::one_sided`), on the right side only for inner and LEFT joins.
 
 Conditions in WHERE that always give the same value are applied as soon as their
 columns are there (`join.rs` `narrowed`). A row for which one fails is kept: a

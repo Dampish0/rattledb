@@ -134,12 +134,32 @@ fn seek<F: FnMut() -> bool>(text: &[char], at: usize, part: &[Option<char>], wor
     Ok(None)
 }
 
+/// A pattern whose only special character is %. The pieces between them have
+/// to be in the text one after the other, and the text's own search finds them.
+fn pieces(text: &str, pattern: &str) -> bool {
+    let Some((start, others)) = pattern.split_once('%') else { return text == pattern; };
+    let Some(mut rest) = text.strip_prefix(start) else { return false; };
+    let mut others = others;
+    while let Some((piece, more)) = others.split_once('%') {
+        match rest.split_once(piece) {
+            Some((_, behind)) => rest = behind,
+            None => return false,
+        }
+        others = more;
+    }
+    rest.ends_with(others)
+}
+
 /// LIKE (false) or ILIKE (true). None selects backslash and Some("") disables escaping.
 pub fn like<F: FnMut() -> bool>(text: &str, pattern: &str, escape: Option<&str>,
     insensitive: bool, cancel: F) -> Result<bool> {
     let esc = escape_char(escape)?;
     let mut work = Work { cancel, until_check: 0, budget: 0 };
     work.tick()?;
+    if !pattern.chars().any(|c| c == '_' || Some(c) == esc) {
+        return Ok(if insensitive { pieces(&text.to_ascii_lowercase(), &pattern.to_ascii_lowercase()) }
+            else { pieces(text, pattern) });
+    }
     let mut subject = Vec::new();
     for c in text.chars() { work.tick()?; subject.push(fold(c, insensitive)); }
     let mut chars = pattern.chars();

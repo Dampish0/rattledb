@@ -1159,15 +1159,31 @@ impl Step {
         Ok(!self.right.lateral() && self.right.catalog(db)?.is_none() && !self.on.as_ref().map_or(false,Bound::writes_large))
     }
 
+    /// The terms of the condition that read one side only: those of the left
+    /// side, then those of the right one. They leave rows out before any are paired.
+    fn one_sided(&self) -> (Vec<&Bound>,Vec<&Bound>) {
+        let (mut left,mut right) = (Vec::new(),Vec::new());
+        let end = self.left_width.saturating_add(self.right_width);
+        for term in access::terms(self.on.as_ref()) {
+            let Some((first,last)) = span(term).filter(|_| repeatable(term)) else { continue; };
+            if last < self.left_width { left.push(term); }
+            else if first >= self.left_width && last < end { right.push(term); }
+        }
+        (left,right)
+    }
+
     /// Join each row of `left` to those that `probe` finds.
     fn look_up(&self, engine: &Execution, outer: &[Value], probe: &Probe, left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
         let tx = engine.engine.tx()?;
         let (mut found,mut joined) = (Vec::new(),Vec::new());
+        let own = self.one_sided().0;
         for row in left {
             engine.engine.check_cancel()?;
             // What happens to a joined row can take a while and read more:
             // not while the index is being read.
-            probe.find(engine.engine, &tx, row, wanted, |_, right| { found.push(right); Ok(()) })?;
+            if admits(engine,&own,0,row)? {
+                probe.find(engine.engine, &tx, row, wanted, |_, right| { found.push(right); Ok(()) })?;
+            }
             let mut any = false;
             for right in found.drain(..) {
                 joined.clear();
@@ -1361,6 +1377,8 @@ pub(super) type Emit<'a> = &'a mut dyn FnMut(&mut Row) -> Result<bool,SqlError>;
 /// The right side of a join, waiting for rows of the left.
 struct Pairing<'a> {
     step: &'a Step,
+    /// What a row of the left side needs to match anything.
+    own: Vec<&'a Bound>,
     rows: Vec<Row>,
     lookup: Lookup<'a>,
     /// Which of `rows` have been joined to something.
@@ -1370,15 +1388,19 @@ struct Pairing<'a> {
 
 impl<'a> Pairing<'a> {
     fn new(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
+        let (own,others) = step.one_sided();
+        // The other joins give back the rows of the right side without a match.
+        let rows = if matches!(step.kind,JoinKind::Left | JoinKind::Inner) { passing(engine,rows,step.left_width,&others)? } else { rows };
         let lookup = Lookup::new(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,&rows)?;
-        Ok(Pairing { step,matched:vec![false; rows.len()],rows,lookup,joined:Vec::new() })
+        Ok(Pairing { step,own,matched:vec![false; rows.len()],rows,lookup,joined:Vec::new() })
     }
 
     /// Join one row of the left side.
     fn pair(&mut self, engine: &Execution, outer: &[Value], left: &[Value], emit: Emit) -> Result<bool,SqlError> {
         engine.engine.check_cancel()?;
         let mut found = false;
-        for &n in self.lookup.of(engine,left)? {
+        let places = if admits(engine,&self.own,0,left)? { self.lookup.of(engine,left)? } else { &[] };
+        for &n in places {
             let (Some(b),Some(hit)) = (self.rows.get(n),self.matched.get_mut(n)) else { continue; };
             engine.engine.check_cancel()?;
             self.joined.clear();

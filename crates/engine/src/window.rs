@@ -195,7 +195,7 @@ impl Call {
 
     /// Sort once per specification. Peer starts include a partition-end
     /// sentinel, so every group is a half-open interval.
-    pub fn run(&self,contexts: &[Execution],rows: &mut [Input]) -> Result<(),SqlError> {
+    pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>) -> Result<(),SqlError> {
         let db = contexts.first().ok_or_else(scalar::bad)?;
         for r in rows.iter_mut() {
             db.engine.check_cancel()?;
@@ -204,7 +204,7 @@ impl Call {
             if !r.keys.is_empty() { db.hold(crate::memory::row_bytes(&r.keys))?; }
         }
         if !self.keys.is_empty() {
-            rows.sort_by(|a,b| compare_keys(&a.keys,&b.keys,&self.keys));
+            sorting::sort_window(rows,&self.keys);
         }
         let part = self.keys.get(..self.split).ok_or_else(scalar::bad)?;
         let mut start = 0usize;

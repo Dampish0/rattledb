@@ -40,6 +40,7 @@ Binary methods take the left operand as receiver. Use `add`, `sub`, `mul`,
 `add_i64(i64)`. For `VarPop`, `VarSamp`, `StddevPop` and `StddevSamp`, state
 includes the exact sum of squares. Skip NULLs. `merge(&other)` requires the
 same operation. `finish()` returns a Result containing None for SQL NULL.
+Values with up to 16 decimals are added in one `i128` until it could overflow.
 
 ## Wire and index contracts
 

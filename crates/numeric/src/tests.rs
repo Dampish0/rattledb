@@ -289,3 +289,36 @@ fn short_numbers() {
         assert!(short == long, "{}", s);
     }
 }
+
+/// A sum is the same as that of the numbers added one by one, its scale included.
+#[test]
+fn sums_of_all_sizes() {
+    let texts = ["0", "0.000", "1", "-1", "1.50", "-0.0001", "12345.6789", "0.00000001", "-99999999999999999999.9999999999999999",
+        "99999999999999999999", "100000000000000000000", "0.0000000000000001", "0.00000000000000001", "-123456789012345678901234567890.5",
+        "9999.99", "10000", "-10000.0000000000000000000", "NaN", "Infinity", "-Infinity"];
+    let mut seed = 99u64;
+    for round in 0..400usize {
+        // Special values hide all others, so most rounds have none.
+        let choice = if round % 8 == 0 { texts.len() } else if round % 8 == 1 { 11 } else { texts.len() - 3 };
+        let mut state = Accumulator::new(Aggregate::Sum);
+        let mut other = Accumulator::new(Aggregate::Sum);
+        let mut plain = Numeric::zero(0);
+        for i in 0..60 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let pick = (seed >> 33) as usize;
+            let part = if i < 40 { &mut state } else { &mut other };
+            if pick % 5 == 0 {
+                let n = if pick % 2 == 0 { i64::MIN } else { (seed >> 1) as i64 };
+                part.add_i64(n).unwrap();
+                plain = plain.sum(&Numeric::from_i64(n));
+            } else {
+                let text = if round % 8 == 2 { "-99999999999999999999.9999999999999999" } else { texts[pick % choice] };
+                let n = Numeric::parse(text).unwrap();
+                part.add(&n).unwrap();
+                plain = plain.sum(&n);
+            }
+        }
+        state.merge(&other).unwrap();
+        assert!(state.finish().unwrap().unwrap().to_string() == plain.to_string());
+    }
+}
