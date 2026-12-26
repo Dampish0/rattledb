@@ -11,7 +11,13 @@ that all threads share, itself read by several threads if it is large, and
 each thread finds the matches of its part of the left one. With
 more tables, a thread takes each row of the first one through all the joins.
 That needs hash tables for all of them, so it isn't done where looking the
-rows up in an index is less work.
+rows up in an index is less work. An inner join of a small left table, or of a
+few rows of one, with a large right one is divided by the right one instead.
+
+A long range of an index is read by the session's thread, which only collects
+the places of the rows; the threads then read a part of the rows each. If the
+range has more than a quarter of the table's rows, the whole table is read
+instead, and the rows come in the table's order (`access.rs` `Path::settle`).
 
 ## Results
 
@@ -38,8 +44,11 @@ free, the session reads the table alone.
 
 A query is read in parts if
 
-- the table that is divided is a stored one that is read sequentially: not a
-  partitioned, inherited, temporary or system table, and not through an index;
+- the table that is divided is a stored one: not a partitioned, inherited,
+  temporary or system table;
+- it is read sequentially or by a range of a B-tree index, whose rows count
+  twice in the table above, and not in the index's order. SERIALIZABLE reads
+  such a range with one thread;
 - it can't stop early: a LIMIT needs an ORDER BY or a group;
 - its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
   `every`, `any_value`, the variances, standard deviations and regression

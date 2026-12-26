@@ -15,7 +15,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
 - Scans decode only the columns that a query reads, and test the filter before the rest of a row.
 - `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.
-- Joins of many rows hash the keys instead of looking up each one in the index, and pass their rows on without collecting them.
+- Joins of many rows hash the keys instead of looking up each one in the index, and pass their rows on without collecting them. The smaller side of an inner join is the one that is held.
+- Long ranges of an index are read faster and by several threads, or the whole table is read where that takes less time.
 - Sorting for window functions, `LIKE`, `count(DISTINCT ...)`, `GROUP BY` and sums of `numeric` are faster and need less memory.
 - `ALTER TABLE ... ADD COLUMN` with a constant or stable default no longer writes the table's rows again.
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.

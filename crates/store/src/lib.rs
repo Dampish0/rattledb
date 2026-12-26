@@ -37,7 +37,7 @@ mod tests;
 
 pub use codec::{decode_row, encode_row};
 pub use storage::Tid;
-pub use txn::{Mark, Txn};
+pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
 use codec::Input;
 

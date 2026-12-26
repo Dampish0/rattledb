@@ -480,6 +480,8 @@ impl<T: Entry> Pages<T> {
         }
     }
 
+    pub(crate) fn finder(&self) -> Finder<'_,T> { Finder { pages: self, items: None, next: 0 } }
+
     /// The entries one by one, to compare with another order of them.
     pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { twigs: self.twigs.iter(), leaves: [].iter(), items: None, next: 0 } }
 
@@ -678,6 +680,36 @@ fn halves<T: Entry>(leaf: &mut Leaf<T>) -> Result<(Leaf<T>,Leaf<T>),SqlError> {
     Ok((Leaf::new(head.to_vec(),newest,&home)?,Leaf::new(tail.to_vec(),newest,&home)?))
 }
 
+/// Reads entries by their keys, one after the other. Keys that come close to
+/// each other are often in the leaf that it has at hand.
+pub(crate) struct Finder<'a,T: Entry> {
+    pages: &'a Pages<T>,
+    items: Option<Arc<Vec<T>>>,
+    /// The place after the last entry found.
+    next: usize,
+}
+
+impl<T: Entry> Finder<'_,T> {
+    /// Whether the leaf at hand is the one where `key` belongs.
+    fn near(&self, key: &T::Key) -> bool {
+        self.items.as_ref().is_some_and(|v| v.first().is_some_and(|e| e.key() <= key) && v.last().is_some_and(|e| e.key() >= key))
+    }
+
+    pub(crate) fn seek(&mut self, key: &T::Key) -> Result<Option<&T>,SqlError> {
+        if !self.near(key) {
+            let Some(leaf) = self.pages.page(key) else { return Ok(None); };
+            self.items = Some(Leaf::load(leaf,false)?);
+            self.next = 0;
+        }
+        let Some(items) = &self.items else { return Ok(None); };
+        let n = if items.get(self.next).is_some_and(|e| e.key() == key) { self.next } else {
+            match items.binary_search_by(|e| e.key().cmp(key)) { Ok(n) => n, Err(_) => return Ok(None) }
+        };
+        self.next = n.saturating_add(1);
+        Ok(items.get(n))
+    }
+}
+
 pub(crate) struct Cursor<'a,T: Entry> {
     twigs: std::slice::Iter<'a,Arc<Twig<T>>>,
     leaves: std::slice::Iter<'a,Arc<Leaf<T>>>,
@@ -778,6 +810,16 @@ mod tests {
             // Whoever holds the former pages sees nothing of it.
             assert!(pairs(&old) == before);
             for e in items.iter().step_by(37) { assert!(matches!(merged.get(&e.0), Ok(Some(_)))); }
+            // In order, back and forth, and what isn't there.
+            let mut finder = merged.finder();
+            for (n, e) in items.iter().enumerate() {
+                let other = items.get(n * 7919 % items.len());
+                for e in [Some(e), other].into_iter().flatten() {
+                    assert!(matches!(finder.seek(&e.0), Ok(Some(f)) if f.0 == e.0));
+                    assert!(matches!(finder.seek(&(e.0.0.clone(), (e.0.1.0, 2))), Ok(None)));
+                }
+            }
+            assert!(matches!(finder.seek(&(vec![255; 9], (0, 0))), Ok(None)));
             for twig in merged.twigs.iter() {
                 assert!(!twig.leaves.is_empty() && twig.leaves.len() <= LEAVES);
                 for leaf in &twig.leaves {

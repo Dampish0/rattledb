@@ -587,7 +587,8 @@ impl Plan {
             depth += 6;
         }
         let base = self.base(engine)?;
-        let path = match base { Some((t,only)) => self.path(&Execution::planning(engine),t,only,&[])?, None => access::Path::default() };
+        let mut path = match base { Some((t,only)) => self.path(&Execution::planning(engine),t,only,&[])?, None => access::Path::default() };
+        if let Some((t,_)) = base.filter(|(t,_)| t.oid >= 16384 && self.limit.is_none()) { path.settle(&Execution::planning(engine),t)?; }
         if !self.sort.is_empty() && !path.ordered {
             if let Some((table,_)) = base { explain::sort(engine, lines, depth, table, &self.sort); }
             else { explain::node(lines, depth, "Sort"); }
@@ -1017,6 +1018,7 @@ impl Plan {
                 let policy=engine.engine.row_filter_as(table,"select",false,who)?;
                 let calls = calls || policy.as_ref().map_or(false,|f| f.can_call());
                 if policy.is_none() && path.parts.is_empty() { path.wanted = self.columns_read(table.columns.len()); }
+                if shape.enough == usize::MAX && !calls { path.settle(engine,table)?; }
                 // The filter alone is tested on rows that aren't decoded any further.
                 let mut reads = vec![false; table.columns.len()];
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
@@ -1041,7 +1043,7 @@ impl Plan {
             let source = match &self.set {
                 Some(set) => set.execute(engine, outer)?,
                 None if demand.is_none() && !self.may_write(engine.engine) => {
-                    let share = |table: &Table,job: &join::Job| parallel::spread(engine,self,shape,outer,table,job,&sink);
+                    let share = |table: &Table,path: &access::Path,job: &join::Job| parallel::spread(engine,self,shape,outer,table,path,job,&sink);
                     let share: Option<join::Share> = if parallel::divides(self,shape,engine.engine) { Some(&share) } else { None };
                     join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,&mut take)?;
                     Vec::new()

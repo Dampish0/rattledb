@@ -551,6 +551,10 @@ impl SnapshotGuard {
             .map(|(_,(_,_,v))| crate::codec::decode_wanted(&v,keep)).transpose()
     }
 
+    pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,Row>,SqlError> {
+        Ok(self.0.image.rows.get(&rel).ok_or_else(corrupt)?.finder())
+    }
+
     pub(crate) fn stamp(&self, rel: u32, tid: Tid) -> Result<u32,SqlError> {
         match self.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)? {
             Some((_,(_,_,bytes))) => crate::codec::stamp(&bytes),

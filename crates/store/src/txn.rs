@@ -117,6 +117,31 @@ impl Stored<'_> {
     }
 }
 
+/// Reads many rows of one relation by their addresses.
+pub struct Getter<'a> {
+    tx: &'a Txn,
+    rel: u32,
+    finder: Option<crate::leaves::Finder<'a,crate::leaves::Row>>,
+}
+
+impl Getter<'_> {
+    /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
+    /// no such row.
+    pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
+        let Some(finder) = &mut self.finder else {
+            let Some(found) = self.tx.get_wanted(self.rel, tid, keep)? else { return Ok(false); };
+            *row = found;
+            return Ok(true);
+        };
+        let Some((_, (id, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
+        if tid.1 != u16::MAX {
+            if let Some(s) = &self.tx.ssi { s.read_tuple(self.rel, *id)?; }
+        }
+        codec::decode_into(bytes, keep, row)?;
+        Ok(true)
+    }
+}
+
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
@@ -144,6 +169,13 @@ impl Txn {
         let mut tx = Self::reader(root);
         tx.part = Some((part,of));
         tx
+    }
+
+    /// Which of `n` things in a list a `part_reader` has to deal with.
+    pub fn share(&self, n: usize) -> std::ops::Range<usize> {
+        let Some((part,of)) = self.part else { return 0..n; };
+        let edge = |part: usize| if part >= of { n } else { n.saturating_mul(part) / of.max(1) };
+        edge(part)..edge(part.saturating_add(1))
     }
 
     pub fn attach_ssi(&mut self, session: Option<crate::ssi::Session>) {
@@ -370,6 +402,14 @@ impl Txn {
             Some(bytes) => Ok(Some(codec::decode_wanted(&bytes, keep)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
+        let finder = match &self.snapshot {
+            Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
+            _ => None,
+        };
+        Ok(Getter { tx: self, rel, finder })
     }
 
     /// No state lock or heap pin survives a callback. Subqueries can scan

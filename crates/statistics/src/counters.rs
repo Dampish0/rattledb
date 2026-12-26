@@ -181,10 +181,10 @@ impl Counters {
         });
     }
 
-    /// How many tuples sequential scans of `table` have returned that this
-    /// session hasn't passed on to the totals.
-    pub fn read_by_scans(&self, table: u32) -> i64 {
-        self.pend(|p| p.tables.get(&table).map_or(0, |t| t.seq_tup_read)).unwrap_or(0)
+    /// How many tuples of `table` have been read that this session hasn't
+    /// passed on to the totals.
+    pub fn read_of(&self, table: u32) -> i64 {
+        self.pend(|p| p.tables.get(&table).map_or(0, |t| t.seq_tup_read.saturating_add(t.idx_tup_fetch))).unwrap_or(0)
     }
 
     pub fn inserted(&self, table: u32) { self.inserted_many(table, 1); }

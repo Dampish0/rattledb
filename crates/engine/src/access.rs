@@ -27,6 +27,8 @@ pub(super) struct Path<'a> {
     /// Which columns the rows of the table itself, not of `parts`, have to
     /// give. The others may be NULL. Empty for all.
     pub wanted: Vec<bool>,
+    /// The places of the rows, if the index has been read already.
+    known: Option<Vec<Tid>>,
 }
 
 /// Tells which rows are of no use before the rest of their columns is decoded.
@@ -388,9 +390,43 @@ impl<'a> Path<'a> {
         self.sifted(engine, table, calls, None, |t, tid, row| visit(t, tid, std::mem::take(row)))
     }
 
-    /// Whether it reads all of one stored table, and its rows as they are, so
-    /// that several threads can read a part each.
-    pub fn whole(&self) -> bool { self.index.is_none() && self.parts.is_empty() && !self.nothing && self.lens.is_none() }
+    /// Whether it reads all of one stored table, or rows of it whose places
+    /// it knows, and gives them as they are: several threads can read a part each.
+    pub fn whole(&self) -> bool {
+        (self.index.is_none() || self.known.is_some()) && self.parts.is_empty() && !self.nothing && self.lens.is_none()
+    }
+
+    /// The index that it uses, and how many rows it reads if it knows that.
+    pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
+
+    /// Makes up its mind about a long range of an index, for a query that
+    /// needs all the rows whatever their order and tests the whole condition
+    /// itself. Reading a good part of a table by an index takes longer than
+    /// reading it all. For less, `whole` is true afterwards.
+    pub fn settle(&mut self, engine: &Execution, table: &Table) -> Result<(), SqlError> {
+        if self.ordered || self.probe.is_some() || !self.gathers() || self.lens.is_some() || !self.parts.is_empty() { return Ok(()); }
+        let Some(index) = self.index else { return Ok(()); };
+        let tx = engine.engine.tx()?;
+        let rows = tx.about(table.oid).unwrap_or(0);
+        // The rows that a serializable transaction reads this way count one by one.
+        if rows < query::parallel::LARGE || tx.ssi_session().is_some() { return Ok(()); }
+        let mut tids = Vec::new();
+        for (lo, hi) in &self.spans {
+            tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
+                tids.push(tid);
+                Ok(tids.len() <= rows / 4)
+            })?;
+            engine.engine.check_cancel()?;
+        }
+        if tids.len() > rows / 4 {
+            self.index = None;
+            self.spans.clear();
+        } else if tids.len() > SHORT_READ {
+            engine.hold(tids.len().saturating_mul(std::mem::size_of::<Tid>()))?;
+            self.known = Some(tids);
+        }
+        Ok(())
+    }
 
     /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
     /// It may get them all the same. The next row goes where the last one was,
@@ -502,18 +538,29 @@ impl<'a> Path<'a> {
             },
             Some(index) => index,
         };
-        if let Some(probe) = &self.probe {
-            tx.read_relation(table.oid)?;
-            for tid in probe.tids(engine,&tx,index.oid)? {
-                if !visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)? { break; }
+        if self.probe.is_some() { tx.read_relation(table.oid)?; }
+        let mut getter = tx.getter(table.oid)?;
+        let mut row = Vec::new();
+        let mut visit = |tid: Tid| {
+            if !getter.read(tid, wanted, &mut row)? { return Err(dangling()); }
+            visit(tid, &mut row)
+        };
+        if let Some(tids) = &self.known {
+            for &tid in tids.get(tx.share(tids.len())).unwrap_or_default() {
+                engine.check_cancel()?;
+                if !visit(tid)? { break; }
             }
+            return Ok(());
+        }
+        if let Some(probe) = &self.probe {
+            for tid in probe.tids(engine,&tx,index.oid)? { if !visit(tid)? { break; } }
             return Ok(());
         }
         let direction = if self.backward { Direction::Backward } else { Direction::Forward };
         if let Some(tids) = self.stored_order(&tx, index.oid)? {
             for tid in tids {
                 engine.check_cancel()?;
-                if !visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)? { break; }
+                if !visit(tid)? { break; }
             }
             return Ok(());
         }
@@ -521,7 +568,7 @@ impl<'a> Path<'a> {
             engine.check_cancel()?;
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
-                more = visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)?;
+                more = visit(tid)?;
                 Ok(more)
             })?;
             if !more { break; }
@@ -530,10 +577,16 @@ impl<'a> Path<'a> {
     }
 }
 
-pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> { fetch_wanted(tx, table, tid, &[]) }
-
-/// `fetch` where only some columns matter: `wanted` is empty or says it of
-/// each, and may go on for others that follow them.
-pub fn fetch_wanted(tx: &Txn, table: &Table, tid: Tid, wanted: &[bool]) -> Result<Row, SqlError> {
-    tx.get_wanted(table.oid, tid, named(table, wanted))?.map(|row| table.completed(row)).ok_or_else(|| SqlError::new("XX001", "dangling index entry".to_string()))
+pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> {
+    tx.get_wanted(table.oid, tid, &[])?.map(|row| table.completed(row)).ok_or_else(dangling)
 }
+
+/// `fetch` for many rows of the table where only some columns matter: `wanted`
+/// is empty or says it of each, and may go on for others that follow them.
+pub fn fetch_with(getter: &mut store::Getter, table: &Table, tid: Tid, wanted: &[bool]) -> Result<Row, SqlError> {
+    let mut row = Vec::new();
+    if !getter.read(tid, named(table, wanted), &mut row)? { return Err(dangling()); }
+    Ok(table.completed(row))
+}
+
+fn dangling() -> SqlError { SqlError::new("XX001", "dangling index entry".to_string()) }

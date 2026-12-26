@@ -174,6 +174,11 @@ least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows the index either way.
 
+For an inner join whose right table has 20,000 rows or more, at least four
+times as many as come from the left, the left rows are held instead and the
+right table is read past them (`Flow::turned`), unless few enough are left to
+look each up in the index. The rows then come in the right table's order.
+
 Rows of the last join go straight on to grouping, sorting or the output, and a
 LIMIT without ORDER BY ends it early (`join.rs` `Pairing`, `Emit`). When the
 first table is a stored one, its rows aren't collected either: the right side

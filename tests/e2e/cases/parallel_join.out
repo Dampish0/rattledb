@@ -473,44 +473,401 @@ row: NULL | 96 | 56 | 997
 tag: SELECT 5
 
 === #55 (line 58)
-select count(*) from fact f join dim d on d.k = f.a and 10 / (f.id - 35100) >= 0;
+select count(*), sum(f.n), min(d.name) from dim d join fact f on f.a = d.k;
 --
-ERROR 22012 division by zero
+columns: count (int8 20) | sum (numeric 1700) | min (text 25)
+row: 58400 | 7269102.75 | dim 0
+tag: SELECT 1
 
 === #56 (line 59)
-select sum(10 / (f.id - 70000)) from fact f join plain p on p.k = f.g;
+select d.grp, count(*), sum(f.n), max(f.t) from dim d join fact f on f.a = d.k where d.grp < 4 and f.g > 10 group by d.grp order by d.grp;
 --
-ERROR 22012 division by zero
+columns: grp (int4 23) | count (int8 20) | sum (numeric 1700) | max (text 25)
+row: 0 | 3504 | 436479.50 | fact 90
+row: 1 | 4672 | 581621.00 | fact 91
+row: 2 | 4672 | 582041.25 | fact 92
+row: 3 | 4672 | 581713.75 | fact 93
+tag: SELECT 4
 
 === #57 (line 60)
-select count(*) from fact f join dim d on d.k = f.a where 10 / (d.k - 77) > 1000;
+select count(*), sum(f.n), min(d.name) from dim d, fact f where f.a = d.k and d.name like '%3';
 --
-ERROR 22012 division by zero
+columns: count (int8 20) | sum (numeric 1700) | min (text 25)
+row: 5840 | 726883.50 | dim 103
+tag: SELECT 1
 
 === #58 (line 61)
-select count(*) from fact f join dim d on d.k = f.a join plain p on p.k = f.g and 10 / (f.id - 40000) >= 0;
+select count(*), sum(f.n) from dim d, fact f where f.a = d.k and f.g = 7 and f.n + d.k > 300;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 940 | 123018.75
+tag: SELECT 1
+
+=== #59 (line 62)
+select count(*), sum(f.id) from dim d join fact f on f.id = d.k * 60;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 999 | 29970000
+tag: SELECT 1
+
+=== #60 (line 63)
+select count(*), sum(f.id) from dim d join fact f on f.id = d.k * 60 where d.grp = 4;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 100 | 2994000
+tag: SELECT 1
+
+=== #61 (line 64)
+select count(*), sum(f.id) from dim d join fact f on f.id = d.k where d.k > 100;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 901 | 504451
+tag: SELECT 1
+
+=== #62 (line 65)
+select count(*), sum(f.id) from dim d join fact f on f.id = d.k and f.g < 5 and d.grp in (1, 2);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 41 | 24060
+tag: SELECT 1
+
+=== #63 (line 66)
+select count(*), sum(p.k), count(distinct p.note) from plain p join fact f on f.g = p.k;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 84000 | 1386000 | 60
+tag: SELECT 1
+
+=== #64 (line 67)
+select count(*), sum(p.k), count(distinct p.note) from plain p left join fact f on f.g = p.k and f.id < 100;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 121 | 2079 | 62
+tag: SELECT 1
+
+=== #65 (line 68)
+select p.note, f.id from plain p join fact f on f.g = p.k and f.id < 45 order by f.id desc, p.note limit 5;
+--
+columns: note (text 25) | id (int4 23)
+row: note 39 | 39
+row: note 38 | 38
+row: note 37 | 37
+row: note 36 | 36
+row: note 35 | 35
+tag: SELECT 5
+
+=== #66 (line 69)
+select count(*) from plain p, fact f where f.g = p.k and length(p.note) = length(f.t) - 1;
+--
+columns: count (int8 20)
+row: 62100
+tag: SELECT 1
+
+=== #67 (line 70)
+select count(*), sum(e.k) from dim d join fact f on f.a = d.k join dim e on e.k = f.g where d.grp = 1 and e.grp < 3;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5840 | 122640
+tag: SELECT 1
+
+=== #68 (line 71)
+select count(*), sum(e.k), sum(p.k) from plain p, fact f, dim e where f.g = p.k and e.k = f.a and p.note > 'note 4' and e.grp <> p.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 12848 | 6269120 | 192720
+tag: SELECT 1
+
+=== #69 (line 72)
+select count(*), sum(t.v), sum(f.n) from (select * from fact) f, twin t where t.id = f.id and f.g = 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 700 | 4192 | 86772.75
+tag: SELECT 1
+
+=== #70 (line 73)
+select count(*), sum(t.v), sum(f.n) from fact f join twin t on t.id = f.id where f.g = 3 and t.v < 9;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 486 | 1944 | 60009.25
+tag: SELECT 1
+
+=== #71 (line 74)
+select count(*), sum(t.v), sum(f.n) from fact f join twin t on t.id = f.id where f.t = 'nothing';
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 0 | NULL | NULL
+tag: SELECT 1
+
+=== #72 (line 75)
+select count(*), sum(x.k) from fact f join twin t on t.v = f.a join plain x on x.k = t.v where f.id < 30;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 129232 | 840040
+tag: SELECT 1
+
+=== #73 (line 76)
+select count(*), count(distinct id) from dim d join fact f using (k) where false;
+--
+ERROR 42703 column "k" specified in USING clause does not exist in right table
+
+=== #74 (line 77)
+select count(*), sum(id) from (select k as a, grp from dim) d join fact f using (a) where grp = 2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5840 | 204034480
+tag: SELECT 1
+
+=== #75 (line 78)
+select k, count(*), sum(id) from (select k, k as a from dim) d natural join fact f where k < 4 group by k order by k;
+--
+columns: k (int4 23) | count (int8 20) | sum (int8 20)
+row: 0 | 58 | 2053200
+row: 1 | 59 | 2053259
+row: 2 | 59 | 2053318
+row: 3 | 59 | 2053377
+tag: SELECT 4
+
+=== #76 (line 79)
+select count(*) from dim d join fact f on f.a = d.k and 10 / (d.k - 77) > 1;
 --
 ERROR 22012 division by zero
 
-=== #59 (line 63)
+=== #77 (line 80)
+select count(*), sum(10 / (d.k - 5000)) from dim d join fact f on f.a = d.k;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 58400 | 0
+tag: SELECT 1
+
+=== #78 (line 82)
+select count(*), sum(id), min(t), max(n) from fact where id between 300 and 9000;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (numeric 1700)
+row: 8701 | 40459650 | fact 0 | 249.00
+tag: SELECT 1
+
+=== #79 (line 83)
+select count(*), sum(id), min(t), max(n) from fact where id > 100;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (numeric 1700)
+row: 69900 | 2450029950 | fact 0 | 249.00
+tag: SELECT 1
+
+=== #80 (line 84)
+select count(*), sum(id), min(t), max(n) from fact where id between 300 and 9000 and g = 7 and n > 100;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (numeric 1700)
+row: 108 | 505656 | fact 107 | 245.25
+tag: SELECT 1
+
+=== #81 (line 85)
+select g, count(*), sum(n) from fact where id < 8000 and g > 44 group by g order by g;
+--
+columns: g (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 45 | 160 | 19475.25
+row: 46 | 160 | 19515.25
+row: 47 | 160 | 19306.00
+row: 48 | 160 | 19346.00
+row: 49 | 160 | 19386.00
+tag: SELECT 5
+
+=== #82 (line 86)
+select id, t from fact where id between 5000 and 15000 order by n desc, id limit 4;
+--
+columns: id (int4 23) | t (text 25)
+row: 5981 | fact 381
+row: 6978 | fact 678
+row: 7975 | fact 275
+row: 8972 | fact 572
+tag: SELECT 4
+
+=== #83 (line 87)
+select id, t from fact where id between 5000 and 15000 order by id desc limit 3;
+--
+columns: id (int4 23) | t (text 25)
+row: 15000 | fact 300
+row: 14999 | fact 299
+row: 14998 | fact 298
+tag: SELECT 3
+
+=== #84 (line 88)
+select id, t from fact where id >= 5000 order by id limit 3;
+--
+columns: id (int4 23) | t (text 25)
+row: 5000 | fact 100
+row: 5001 | fact 101
+row: 5002 | fact 102
+tag: SELECT 3
+
+=== #85 (line 89)
+select count(*), sum(id) from fact where id in (5, 6, 7, 69999, 80000) or id between 100 and 90 or id = 9;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5 | 70026
+tag: SELECT 1
+
+=== #86 (line 90)
+select count(*), sum(f.n), min(d.name) from fact f join dim d on d.k = f.a where f.id between 300 and 9000;
+--
+columns: count (int8 20) | sum (numeric 1700) | min (text 25)
+row: 7301 | 961182.00 | dim 0
+tag: SELECT 1
+
+=== #87 (line 91)
+select count(*), sum(f.n), sum(t.v) from fact f join twin t on t.id = f.id where t.id < 40000 and f.id > 100;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (int8 20)
+row: 4999 | 621026.25 | 30008
+tag: SELECT 1
+
+=== #88 (line 92)
+select count(*), sum(f.n), sum(t.v) from twin t, fact f where t.id = f.id and t.id between 36000 and 42000 and f.id < 41000;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (int8 20)
+row: 5000 | 621063.75 | 30004
+tag: SELECT 1
+
+=== #89 (line 93)
+select count(*) from fact where id between 300 and 9000 and 10 / (id - 8000) >= 0;
+--
+ERROR 22012 division by zero
+
+=== #90 (line 94)
+select count(*), sum(r) from (select row_number() over (order by a, id) r from fact where id between 30001 and 36000) x where r % 2 = 0;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 3000 | 9003000
+tag: SELECT 1
+
+=== #91 (line 95)
 begin;
 --
 tag: BEGIN
 transaction status: T
 
-=== #60 (line 64)
+=== #92 (line 96)
+update fact set n = -1 where id between 400 and 500;
+--
+tag: UPDATE 101
+transaction status: T
+
+=== #93 (line 97)
+select count(*), sum(n) from fact where id between 300 and 9000;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 8701 | 1094557.00
+tag: SELECT 1
+transaction status: T
+
+=== #94 (line 98)
+delete from fact where id between 300 and 8000;
+--
+tag: DELETE 7701
+transaction status: T
+
+=== #95 (line 99)
+select count(*), sum(n) from fact where id between 300 and 9000;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 1000 | 124146.00
+tag: SELECT 1
+transaction status: T
+
+=== #96 (line 100)
+rollback;
+--
+tag: ROLLBACK
+
+=== #97 (line 101)
+begin isolation level serializable;
+--
+tag: BEGIN
+transaction status: T
+
+=== #98 (line 102)
+select count(*), sum(n) from fact where id between 300 and 9000;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 8701 | 1106020.50
+tag: SELECT 1
+transaction status: T
+
+=== #99 (line 103)
+select count(*), sum(n) from fact where id > 100;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 69900 | 8693131.25
+tag: SELECT 1
+transaction status: T
+
+=== #100 (line 104)
+commit;
+--
+tag: COMMIT
+
+=== #101 (line 105)
+alter table fact add column late int default 6;
+--
+tag: ALTER TABLE
+
+=== #102 (line 106)
+select count(*), sum(late), sum(late) filter (where id = 700) from fact where id between 300 and 9000;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 8701 | 52206 | 6
+tag: SELECT 1
+
+=== #103 (line 107)
+select count(*), sum(late) from fact f join dim d on d.k = f.a where f.id between 300 and 9000 and f.late = 6;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 7301 | 43806
+tag: SELECT 1
+
+=== #104 (line 108)
+alter table fact drop column late;
+--
+tag: ALTER TABLE
+
+=== #105 (line 110)
+select count(*) from fact f join dim d on d.k = f.a and 10 / (f.id - 35100) >= 0;
+--
+ERROR 22012 division by zero
+
+=== #106 (line 111)
+select sum(10 / (f.id - 70000)) from fact f join plain p on p.k = f.g;
+--
+ERROR 22012 division by zero
+
+=== #107 (line 112)
+select count(*) from fact f join dim d on d.k = f.a where 10 / (d.k - 77) > 1000;
+--
+ERROR 22012 division by zero
+
+=== #108 (line 113)
+select count(*) from fact f join dim d on d.k = f.a join plain p on p.k = f.g and 10 / (f.id - 40000) >= 0;
+--
+ERROR 22012 division by zero
+
+=== #109 (line 115)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #110 (line 116)
 delete from fact where id > 60000;
 --
 tag: DELETE 10000
 transaction status: T
 
-=== #61 (line 65)
+=== #111 (line 117)
 update dim set grp = 77 where k = 5;
 --
 tag: UPDATE 1
 transaction status: T
 
-=== #62 (line 66)
+=== #112 (line 118)
 select count(*), count(*) filter (where grp = 77) from fact f join dim d on d.k = f.a;
 --
 columns: count (int8 20) | count (int8 20)
@@ -518,36 +875,36 @@ row: 50000 | 50
 tag: SELECT 1
 transaction status: T
 
-=== #63 (line 67)
+=== #113 (line 119)
 rollback;
 --
 tag: ROLLBACK
 
-=== #64 (line 69)
+=== #114 (line 121)
 set max_parallel_workers_per_gather = 0;
 --
 tag: SET
 
-=== #65 (line 70)
+=== #115 (line 122)
 select count(*), sum(n), min(name), max(name) from fact f join dim d on d.k = f.a;
 --
 columns: count (int8 20) | sum (numeric 1700) | min (text 25) | max (text 25)
 row: 58400 | 7269102.75 | dim 0 | dim 999
 tag: SELECT 1
 
-=== #66 (line 71)
+=== #116 (line 123)
 select count(*), count(f.id), count(d.k) from fact f full join dim d on d.k = f.a;
 --
 columns: count (int8 20) | count (int8 20) | count (int8 20)
 row: 70002 | 70000 | 58402
 tag: SELECT 1
 
-=== #67 (line 72)
+=== #117 (line 124)
 reset max_parallel_workers_per_gather;
 --
 tag: RESET
 
-=== #68 (line 73)
+=== #118 (line 125)
 drop table fact, dim, plain, twin;
 --
 tag: DROP TABLE

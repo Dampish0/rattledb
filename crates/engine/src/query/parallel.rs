@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as Memory};
 
 /// A table with fewer rows isn't worth a thread. Three times as many are
 /// worth another one, and so on.
-const LARGE: usize = 20_000;
+pub(crate) const LARGE: usize = 20_000;
 
 /// The threads that help all queries of the server now.
 static HELPING: AtomicUsize = AtomicUsize::new(0);
@@ -121,17 +121,18 @@ impl Turn<'_> {
     fn take<T>(&self, db: Engine, table: u32, work: &Work<T>) -> Done<T> {
         let (result,made) = work(&Execution::new(&db),self);
         if result.is_err() { self.failed.fetch_min(self.part,Memory::Relaxed); }
-        Done { result,made,seen: db.counters.read_by_scans(table),memory: db.memory.clone() }
+        Done { result,made,seen: db.counters.read_of(table),memory: db.memory.clone() }
     }
 }
 
 /// What a thread does with the part of the table that its engine reads.
 pub(crate) type Work<'a,T> = dyn Fn(&Execution,&Turn) -> (Result<(),SqlError>,T) + Sync + 'a;
 
-/// How many threads may help to read a stored table.
-pub(crate) fn helpers(engine: &Execution, table: &Table) -> usize {
+/// How many threads may help to read a stored table, or `rows` rows of it.
+/// Finding one takes about as long as reading two in a row.
+pub(crate) fn helpers(engine: &Execution, table: &Table, rows: Option<usize>) -> usize {
     let db = engine.engine;
-    let Some(rows) = db.tx().ok().and_then(|tx| tx.about(table.oid)) else { return 0; };
+    let Some(rows) = rows.map(|n| n.saturating_mul(2)).or_else(|| db.tx().ok().and_then(|tx| tx.about(table.oid))) else { return 0; };
     if rows < LARGE || engine.work_budget.is_some() || counters::is_local(table.oid)
         || table.columns.iter().any(|c| c.ty.element().unwrap_or(c.ty) == Type::Regconfig) { return 0; }
     db.settings.whole("max_parallel_workers_per_gather").min(match table.settings.options.iter().find(|o| o.0 == "parallel_workers") {
@@ -140,10 +141,10 @@ pub(crate) fn helpers(engine: &Execution, table: &Table) -> usize {
     })
 }
 
-/// Has up to `extra` threads help to do `work` for all of the table. `merge`
-/// gets what they made in the order of the parts. False if there are no
-/// threads for it, and then nothing has happened.
-pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>)
+/// Has up to `extra` threads help to do `work` for all of the table, or for
+/// what `index` has found of it. `merge` gets what they made in the order of
+/// the parts. False if there are no threads for it, and then nothing has happened.
+pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<u32>, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>)
     -> Result<bool,SqlError> {
     if extra == 0 { return Ok(false); }
     let db = engine.engine;
@@ -156,7 +157,7 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, extra: usize, 
         tx.seen_from()
     };
     let Some(view) = view else { return Ok(false); };
-    db.counters.scan(table.oid,None,crate::settings::micros().unwrap_or(0));
+    db.counters.scan(table.oid,index,crate::settings::micros().unwrap_or(0));
     let (mut seen,mut error) = (0i64,None);
     for part in each(db,table.oid,&view,crew.0.saturating_add(1),work) {
         seen = seen.saturating_add(part.seen);
@@ -165,7 +166,7 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, extra: usize, 
         drop(part.memory);
         if let Err(e) = part.result.and_then(|_| engine.hold(held)).and_then(|_| merge(part.made)) { error = Some(e); }
     }
-    db.counters.tuples(table.oid,None,seen,seen);
+    db.counters.tuples(table.oid,index,seen,0);
     match error { Some(e) => Err(e), None => Ok(true) }
 }
 
@@ -210,9 +211,10 @@ pub(super) fn divides(p: &Plan, shape: Shape, db: &Engine) -> bool {
 
 /// Has several threads do `job` for the table, with a sink for each whose
 /// rows `sink` gets in the end.
-pub(super) fn spread<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], table: &Table, job: &join::Job, sink: &RefCell<Sink<'p>>)
-    -> Result<bool,SqlError> {
-    divided(engine,table,helpers(engine,table),&|e: &Execution,turn: &Turn| {
+pub(super) fn spread<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], table: &Table, path: &access::Path, job: &join::Job,
+    sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
+    let (index,rows) = path.reads();
+    divided(engine,table,index,helpers(engine,table,rows),&|e: &Execution,turn: &Turn| {
         let mut own = Sink::new(plan,shape,outer);
         let result = job(e,turn,&mut |row| own.take(e,outer,row));
         if result.is_ok() { own.arrange(e); }
@@ -236,7 +238,7 @@ impl<'p> Scan<'_,'p> {
     /// do because there are none.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
         if !self.path.whole() || !divides(self.plan,self.shape,engine.engine) { return Ok(false); }
-        spread(engine,self.plan,self.shape,self.outer,self.table,&|e: &Execution,turn: &Turn,emit: join::Emit| self.read(e,false,|_,_,row| {
+        spread(engine,self.plan,self.shape,self.outer,self.table,self.path,&|e: &Execution,turn: &Turn,emit: join::Emit| self.read(e,false,|_,_,row| {
             if turn.over() { return Ok(false); }
             emit(row)
         }),sink)
