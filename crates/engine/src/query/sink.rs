@@ -172,11 +172,15 @@ impl<'p> Sink<'p> {
 
     /// Brings the rows that it has into the sort's order, so that sorting
     /// them together with others' has little left to do.
-    pub fn arrange(&mut self, engine: &Execution) {
-        if self.top.is_some() { return self.cut(engine); }
+    pub fn arrange(&mut self, engine: &Execution) -> Result<(),SqlError> {
+        if self.top.is_some() { self.cut(engine); return Ok(()); }
+        if let Some(call) = self.plan.windows.first().filter(|w| self.plan.sets.is_empty() && w.divides(engine.engine)) {
+            return call.arrange(std::slice::from_ref(engine),&mut self.pending);
+        }
         if self.shape.sort && self.plan.windows.is_empty() && self.plan.sets.is_empty() {
             self.output = sorting::sort(std::mem::take(&mut self.output),&self.plan.sort);
         }
+        Ok(())
     }
 
     /// Adds what `other` got from the rows that come next. `engine` already

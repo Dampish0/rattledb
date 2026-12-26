@@ -2175,7 +2175,7 @@ pub(super) fn repeatable(b: &Bound) -> bool {
 
 /// Whether `b` can be evaluated early, on rows the statement would otherwise
 /// have dropped: it always gives the same value, and it cannot fail.
-fn quiet(b: &Bound) -> bool {
+pub(super) fn quiet(b: &Bound) -> bool {
     let fits = match &b.kind {
         Kind::Const(_) | Kind::Param(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Cmp(..) | Kind::Distinct { .. }
         | Kind::And(..) | Kind::Or(..) | Kind::Not(_) | Kind::IsNull { .. } | Kind::IsBool { .. } | Kind::InList { .. } => true,

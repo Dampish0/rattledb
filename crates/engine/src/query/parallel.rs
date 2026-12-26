@@ -216,8 +216,7 @@ pub(super) fn spread<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer
     let (index,rows) = path.reads();
     divided(engine,table,index,helpers(engine,table,rows),&|e: &Execution,turn: &Turn| {
         let mut own = Sink::new(plan,shape,outer);
-        let result = job(e,turn,&mut |row| own.take(e,outer,row));
-        if result.is_ok() { own.arrange(e); }
+        let result = job(e,turn,&mut |row| own.take(e,outer,row)).and_then(|()| own.arrange(e));
         (result,own)
     },|own| sink.try_borrow_mut().map_err(|_| no_transaction())?.merge(engine,own))
 }

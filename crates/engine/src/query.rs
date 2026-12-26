@@ -1087,7 +1087,12 @@ impl Plan {
         }
         if !self.windows.is_empty() {
             if contexts.is_empty() { contexts.push(engine.clone()); }
-            for call in &self.windows { call.run(&contexts,&mut pending)?; }
+            // Only the threads that read the rows have worked out keys.
+            let mut arranged = pending.iter().all(|r| !r.keys.is_empty());
+            for call in &self.windows {
+                call.run(&contexts,&mut pending,arranged)?;
+                arranged = false;
+            }
         }
         for mut r in pending {
             self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output,usize::MAX)?;

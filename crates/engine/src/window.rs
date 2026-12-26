@@ -193,9 +193,13 @@ impl Call {
         v
     }
 
-    /// Sort once per specification. Peer starts include a partition-end
-    /// sentinel, so every group is a half-open interval.
-    pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>) -> Result<(),SqlError> {
+    /// Whether several threads can `arrange` a part of the rows each.
+    pub fn divides(&self,db: &Engine) -> bool {
+        !self.keys.is_empty() && self.keys.iter().all(|k| db.portable(&k.bound) && join::quiet(&k.bound))
+    }
+
+    /// Works out the keys of the rows and sorts them.
+    pub fn arrange(&self,contexts: &[Execution],rows: &mut Vec<Input>) -> Result<(),SqlError> {
         let db = contexts.first().ok_or_else(scalar::bad)?;
         for r in rows.iter_mut() {
             db.engine.check_cancel()?;
@@ -206,15 +210,25 @@ impl Call {
         if !self.keys.is_empty() {
             sorting::sort_window(rows,&self.keys);
         }
+        Ok(())
+    }
+
+    /// `arranged` says that the rows are those of parts that went through
+    /// [`Self::arrange`], which leaves little to do for the sort.
+    /// Peer starts include a partition-end sentinel, so every group is a half-open interval.
+    pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>,arranged: bool) -> Result<(),SqlError> {
+        if arranged { sorting::sort_window(rows,&self.keys); } else { self.arrange(contexts,rows)?; }
         let part = self.keys.get(..self.split).ok_or_else(scalar::bad)?;
         let mut start = 0usize;
         while let Some(first) = rows.get(start) {
             let mut end = start.saturating_add(1);
             let mut peers = vec![0usize];
             while let Some(r) = rows.get(end) {
-                if compare_keys(&first.keys,&r.keys,part) != Ordering::Equal { break; }
                 let prev = rows.get(end.saturating_sub(1)).ok_or_else(scalar::bad)?;
-                if compare_keys(&prev.keys,&r.keys,&self.keys) != Ordering::Equal { peers.push(end.saturating_sub(start)); }
+                if compare_keys(&prev.keys,&r.keys,&self.keys) != Ordering::Equal {
+                    if compare_keys(&first.keys,&r.keys,part) != Ordering::Equal { break; }
+                    peers.push(end.saturating_sub(start));
+                }
                 end = end.saturating_add(1);
             }
             peers.push(end.saturating_sub(start));
