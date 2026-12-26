@@ -153,7 +153,7 @@ impl Engine {
     /// Run the procedure that `b` calls. It may end transactions if there is
     /// a `turn`, unless it changes settings or the role for its duration.
     fn perform(&mut self, b: &Bound, turn: Option<&mut dyn Turn>, guard: Guard) -> Result<Vec<Row>, SqlError> {
-        let (id, values, types) = self.beside_rows(b.queries(), || self.call_arguments(&Execution::new(self), b, &[], &[]))?;
+        let (id, values, types, _) = self.beside_rows(b.queries(), || self.call_arguments(&Execution::new(self), b, &[], &[]))?;
         let plain = self.objects.functions.get(&id).map_or(false, |f| f.config.is_empty() && !f.definer && f.language == "plpgsql");
         let Some(turn) = turn.filter(|_| plain) else { return self.invoke_with(id, values, types, Vec::new(), Default::default()); };
         let marker = 0u8;
@@ -225,6 +225,7 @@ impl Engine {
     pub fn execute_turning(&mut self, statement: &Statement, params: Option<(&[u32], Vec<Value>)>, turn: &mut dyn Turn)
         -> Result<QueryResult, SqlError> {
         self.runtime.take_notices();
+        self.frames.clear();
         self.stmt_start = micros()?;
         self.patterns = std::sync::Mutex::new(regex::Cache::new(32));
         self.zone_memo = std::sync::Mutex::new(None);
@@ -239,6 +240,7 @@ impl Engine {
             Ok(result)
         });
         self.params = None;
+        self.frames.clear();
         self.memory.clear();
         if result.is_ok() { self.settings.settle(); } else {
             self.settings.discard_live();
@@ -322,6 +324,7 @@ impl Spi for Session<'_> {
     fn portal(&mut self) { Spi::portal(self.db); }
 
     fn query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> { Spi::query(self.db, text, vars, dynamic) }
+    fn value(&mut self, text: &str, vars: &[Var]) -> Result<(Type, Value), SqlError> { Spi::value(self.db, text, vars) }
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows, SqlError> {
         Spi::place(self.db, base, path, value, vars)
     }

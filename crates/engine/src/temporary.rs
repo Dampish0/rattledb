@@ -55,6 +55,17 @@ fn local_name(name: &QualifiedName) -> Option<String> {
     if name.schema.as_ref().map_or(true, |s| s == "pg_temp") { Some(namespace::key(TEMP,&name.name)) } else { None }
 }
 
+impl Temporary {
+    /// Make this what a new call starts with when the session has no temporary
+    /// objects. `from` is the caller's. A call that made any isn't kept, so all
+    /// that's about them is still as it was, which is empty.
+    pub(super) fn refit(&mut self, from: &Temporary) {
+        if self.large.mark() != 0 { self.large = large_objects::Descriptors::default(); }
+        self.cursors.follow(&from.cursors);
+        self.signals.follow(&from.signals);
+    }
+}
+
 /// What a routine did to the temporary objects outside of the transaction.
 /// The caller takes it over once it may change its own state.
 pub(super) struct Returned {
@@ -106,6 +117,7 @@ impl Engine {
     }
 
     pub(super) fn absorb(&mut self) {
+        if self.returned.get_mut().is_none() { return; }
         let Some(r) = self.returned.get_mut().take() else { return; };
         self.temporary.counters = r.counters;
         self.temporary.actions = r.actions;

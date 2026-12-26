@@ -116,6 +116,21 @@ impl Counters {
         Counters { hub: self.hub.clone(), database: Cell::new(self.database.get()), local: RefCell::new(Book::default()), statements: self.statements.clone(), pending: RefCell::new(Pending::default()) }
     }
 
+    /// Make this what `from.share()` gives.
+    pub fn follow(&mut self, from: &Counters) {
+        if !Arc::ptr_eq(&self.hub,&from.hub) { self.hub = from.hub.clone(); }
+        if !Arc::ptr_eq(&self.statements,&from.statements) { self.statements = from.statements.clone(); }
+        self.database.set(from.database.get());
+        let local = self.local.get_mut();
+        if !local.tables.is_empty() { local.tables.clear(); }
+        if !local.indexes.is_empty() { local.indexes.clear(); }
+        let pending = self.pending.get_mut();
+        if !pending.tables.is_empty() { pending.tables.clear(); }
+        if !pending.indexes.is_empty() { pending.indexes.clear(); }
+        if !pending.changes.is_empty() { pending.changes.clear(); }
+        if !pending.after.is_empty() { pending.after.clear(); }
+    }
+
     /// Binds this session to a database's book.
     pub fn set_database(&self, database: u32) { self.database.set(database); }
 

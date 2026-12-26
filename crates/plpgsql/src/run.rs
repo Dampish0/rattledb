@@ -66,17 +66,27 @@ fn assign(spi: &impl Spi, v: &mut Var, from: Type, value: &Value) -> Result<()> 
 
 /// Whether the rows of a query come from a command that writes.
 fn writes(text: &str) -> bool {
+    // Almost all start with one of these, and need no look at the rest.
+    let start = text.trim_start();
+    let end = start.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(start.len());
+    let apart = !start.as_bytes().get(end).map_or(false, |b| b.is_ascii_digit() || matches!(*b, b'_' | b'$') || !b.is_ascii());
+    if apart && ["select", "values", "table", "with"].iter().any(|w| start.get(..end).map_or(false, |s| s.eq_ignore_ascii_case(w))) {
+        return false;
+    }
     let word = parser::Cursor::new(text).map(|p| p.word(0).to_string()).unwrap_or_default();
     !matches!(word.as_str(), "select" | "values" | "table" | "with" | "(")
 }
 
 impl<S: Spi> Frame<'_, S> {
     pub fn expr(&mut self, sql: &str) -> Result<Var> {
-        self.renew();
-        let q = self.spi.query(&format!("SELECT {}", sql), &self.vars, false)?;
-        let ty = q.columns.first().map_or(Type::Unknown, |c| c.1);
-        let value = q.rows.first().and_then(|r| r.first()).cloned().unwrap_or(Value::Null);
+        let (ty, value) = self.work_out(sql)?;
         Ok(Var::new("", ty, value))
+    }
+
+    /// The type and value of an expression.
+    fn work_out(&mut self, sql: &str) -> Result<(Type, Value)> {
+        self.renew();
+        self.spi.value(sql, &self.vars)
     }
 
     /// Bring the copies that stand for `ALIAS FOR` names up to date.
@@ -116,8 +126,9 @@ impl<S: Spi> Frame<'_, S> {
 
     fn test(&mut self, sql: &str) -> Result<bool> {
         if sql.is_empty() || sql == "true" { return Ok(true); }
-        let v = self.expr(sql)?;
-        Ok(types::cast(&v.value, v.ty, Type::Bool)? == Value::Bool(true))
+        let (ty, value) = self.work_out(sql)?;
+        if let Value::Bool(b) = value { return Ok(b); }
+        Ok(types::cast(&value, ty, Type::Bool)? == Value::Bool(true))
     }
 
     fn integer(&mut self, sql: &str, part: &str) -> Result<i32> {
@@ -337,9 +348,9 @@ impl<S: Spi> Frame<'_, S> {
             self.rows.push(row);
             return Ok(());
         }
-        let name = text.to_ascii_lowercase();
-        if self.record_output() { return self.emit_record(&name, text); }
-        let record = self.vars.iter().rev().find(|v| v.name == name).filter(|v| v.fields.is_some());
+        if self.record_output() { return self.emit_record(&text.to_ascii_lowercase(), text); }
+        let named = |v: &Var| v.name.len() == text.len() && v.name.bytes().zip(text.bytes()).all(|(a, b)| a == b.to_ascii_lowercase());
+        let record = self.vars.iter().rev().find(|v| named(v)).filter(|v| v.fields.is_some());
         if self.trigger {
             // The row that the trigger passes on, field by field.
             if let Some(v) = record {
@@ -348,7 +359,7 @@ impl<S: Spi> Frame<'_, S> {
                 }
                 return Ok(());
             }
-            if name == "null" { return Ok(()); }
+            if text.eq_ignore_ascii_case("null") { return Ok(()); }
             match self.expr(text)?.value {
                 Value::Record(_, parts, _) => self.rows.push((*parts).into_iter().map(|p| p.1).collect()),
                 Value::Null => {}
@@ -358,7 +369,7 @@ impl<S: Spi> Frame<'_, S> {
         }
         let (value, from) = match record {
             Some(v) => (v.whole(), v.ty),
-            None => { let v = self.expr(text)?; (v.value, v.ty) }
+            None => { let (ty, value) = self.work_out(text)?; (value, ty) }
         };
         let to = self.output.first().map_or(from, |o| o.1);
         if !value.is_null() && !matches!(value, Value::Record(..)) && self.row_result().is_some() && from != Type::Unknown {

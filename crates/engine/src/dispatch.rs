@@ -7,6 +7,7 @@ impl Engine {
     /// the next statement sees the restored table and index definitions.
     pub fn execute(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
         self.runtime.take_notices();
+        self.frames.clear();
         self.stmt_start = micros()?;
         self.patterns = std::sync::Mutex::new(regex::Cache::new(32));
         self.zone_memo = std::sync::Mutex::new(None);
@@ -52,6 +53,7 @@ impl Engine {
         if self.snapshot_denied() {
             result = Err(SqlError::new("25006", "cannot execute a write in a snapshot reader".to_string()));
         }
+        self.frames.clear();
         self.absorb();
         self.memory.clear();
         if self.runtime.changed() {

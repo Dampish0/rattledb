@@ -9,6 +9,15 @@ use std::sync::Arc;
 
 pub(super) struct Shared<T>(Arc<T>);
 
+/// Make `to` the value that `from` is, if it isn't yet.
+pub(super) fn follow<T>(to: &mut Arc<T>, from: &Arc<T>) {
+    if !Arc::ptr_eq(to,from) { *to = from.clone(); }
+}
+
+impl<T> Shared<T> {
+    pub(super) fn follow(&mut self, from: &Shared<T>) { follow(&mut self.0,&from.0); }
+}
+
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self { Shared(self.0.clone()) }
 }

@@ -796,6 +796,12 @@ pub struct Moment {
 impl Timing {
     fn state(&self) -> std::sync::MutexGuard<'_,Pending> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// Make this what `from.share()` gives.
+    pub fn follow(&mut self, from: &Timing) {
+        shared::follow(&mut self.state,&from.state);
+        self.exclusion.set(None);
+    }
+
     /// For the engine of a called routine.
     pub fn share(&self) -> Timing { Timing { state:self.state.clone(),exclusion:Default::default() } }
 

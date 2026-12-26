@@ -126,6 +126,9 @@ pub trait Spi {
     fn hold(&mut self, _rows: &[Vec<Value>]) -> Result<usize> { Ok(0) }
     fn release(&mut self, _bytes: usize) {}
     fn query(&mut self, sql: &str, vars: &[Var], dynamic: bool) -> Result<Rows>;
+    /// The value of the expression `sql` and its type: the first column of the
+    /// first row of `SELECT sql`, or else NULL.
+    fn value(&mut self, sql: &str, vars: &[Var]) -> Result<(Type, Value)>;
     /// The value of the variable `base` once `path`, the text of its fields and
     /// subscripts, is assigned the expression `value`.
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows>;

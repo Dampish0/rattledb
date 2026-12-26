@@ -90,6 +90,8 @@ impl Log {
 pub(super) struct Journal(Arc<Mutex<Log>>);
 
 impl Journal {
+    pub(super) fn follow(&mut self, from: &Journal) { shared::follow(&mut self.0,&from.0); }
+
     fn log(&self) -> MutexGuard<'_,Log> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Start a statement: one of the command `shared`, or of a new one.

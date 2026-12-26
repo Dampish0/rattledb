@@ -144,6 +144,7 @@ mod attach;
 mod inherit;
 mod inline;
 mod shared;
+mod frames;
 mod inherit_ddl;
 mod maintain;
 pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget};
@@ -313,6 +314,8 @@ pub struct Engine {
     locals: functions_user::Locals,
     sql_arguments: bool,
     plans: Plans,
+    /// What earlier calls of routines left for the next ones.
+    frames: frames::Frames,
     explicit: bool,
     /// The statement is one of several in a simple Query message.
     implicit_block: bool,

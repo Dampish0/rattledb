@@ -29,6 +29,18 @@ pub(crate) struct Reach {
     weight: usize,
 }
 
+impl Reach {
+    /// Make this a new one. What is outside of all queries adds up otherwise.
+    pub fn renew(&mut self) {
+        let Reach { near, ctes, fixed, lifts, weight } = self;
+        *near = None;
+        if !ctes.is_empty() { ctes.clear(); }
+        if !fixed.is_empty() { fixed.clear(); }
+        if !lifts.is_empty() { lifts.clear(); }
+        *weight = 0;
+    }
+}
+
 fn nearest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     match (a, b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
 }
@@ -85,6 +97,26 @@ pub(crate) struct Memo {
 }
 pub(crate) type SharedMemo = Arc<Mutex<Memo>>;
 
+/// What an execution shares with its copies, made when it's first needed: an
+/// expression such as `x + 1` needs none of it.
+pub(crate) struct Later<T>(std::sync::OnceLock<T>);
+
+impl<T: Default> Later<T> {
+    pub fn get(&self) -> &T { self.0.get_or_init(T::default) }
+}
+
+impl<T: Default> Default for Later<T> {
+    fn default() -> Self { Later(std::sync::OnceLock::new()) }
+}
+
+impl<T> From<T> for Later<T> {
+    fn from(value: T) -> Self { Later(std::sync::OnceLock::from(value)) }
+}
+
+impl<T: Clone + Default> Clone for Later<T> {
+    fn clone(&self) -> Self { Later::from(self.get().clone()) }
+}
+
 /// How deeply queries, set operations and views nest in one plan. The
 /// session's stack is checked as well, since the cost of a level varies.
 const MAX_PLANS: usize = 600;
@@ -103,19 +135,21 @@ pub(crate) struct Execution<'a> {
     work_budget: Option<Arc<Mutex<usize>>>,
     /// With the outer aggregates where it was defined, if it reads any.
     ctes: BTreeMap<usize, (&'a Plan, &'a [Value], CachedRows, Option<Arc<Row>>)>,
-    memo: SharedMemo,
+    memo: Later<SharedMemo>,
     /// See [`crate::held`]. Every evaluation takes off what it puts on.
-    pub(crate) held: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    pub(crate) held: Later<std::rc::Rc<std::cell::RefCell<Vec<Value>>>>,
 }
 
 impl<'a> Execution<'a> {
-    pub fn new(engine: &'a Engine) -> Execution<'a> { Self::sharing(engine, SharedMemo::default()) }
+    pub fn new(engine: &'a Engine) -> Execution<'a> { Self::with(engine, Later::default()) }
 
     /// For a plan that is only shown.
     pub fn planning(engine: &'a Engine) -> Execution<'a> { Execution { planning:true, ..Self::new(engine) } }
 
     /// An execution that shares the subquery results of others.
-    pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> {
+    pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> { Self::with(engine, Later::from(memo)) }
+
+    fn with(engine: &'a Engine, memo: Later<SharedMemo>) -> Execution<'a> {
         Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), present: Vec::new(), ctes: BTreeMap::new() }
     }
 
@@ -132,7 +166,7 @@ impl<'a> Execution<'a> {
     }
 
     pub(super) fn memo(&self) -> Result<std::sync::MutexGuard<'_, Memo>, SqlError> {
-        self.memo.lock().map_err(|_| no_transaction())
+        self.memo.get().lock().map_err(|_| no_transaction())
     }
 
     /// Count a row that the statement keeps. A branching recursive join can
@@ -445,6 +479,17 @@ impl Plan {
 
     /// How many queries it holds, itself included.
     pub(crate) fn weight(&self) -> usize { self.fixed.1 }
+
+    /// The expression that this works out, if it does nothing else.
+    pub(super) fn expression(&self) -> Option<&Bound> {
+        let [t] = self.targets.as_slice() else { return None; };
+        let more = self.filter.is_some() || self.limit.is_some() || self.offset.is_some() || self.distinct.is_some() || self.with_ties
+            || !self.marks.is_empty() || !self.sets.is_empty() || !self.group_srfs.is_empty() || !self.handed.is_empty() || self.extra != 0;
+        (!more && self.tableless()).then_some(&t.bound)
+    }
+
+    /// The first thing that it selects.
+    pub(super) fn leading(&self) -> Option<&Bound> { self.targets.first().map(|t| &t.bound) }
 
     /// Whether this is a list of expressions that reads no table, as in
     /// `SELECT f(1), 2`, so that nothing is being read when it calls `f`.

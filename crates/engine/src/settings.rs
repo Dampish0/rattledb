@@ -1,5 +1,6 @@
 //! Session settings travel with the connection across writer reservations.
 use super::*;
+use shared::follow;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -71,11 +72,6 @@ struct Begun {
     application: String,
     conforms: bool,
     replica: bool,
-}
-
-/// Make `to` share what `from` does. Counting owners costs more than a look.
-fn follow<T>(to: &mut Arc<T>, from: &Arc<T>) {
-    if !Arc::ptr_eq(to,from) { *to = from.clone(); }
 }
 
 /// The same for a text, in the memory that `to` has.
@@ -329,12 +325,20 @@ impl Settings {
         limits
     }
 
-    /// Become a copy of `from`. Most of it is the same from one statement to
-    /// the next, so this looks for differences instead of copying it all.
+    /// Become a copy of `from`.
     pub fn take_over(&mut self, from: &Settings) {
+        self.repeat(from);
+        follow(&mut self.touched,&from.touched);
+        follow(&mut self.live,&from.live);
+    }
+
+    /// Take over all of `from` but `touched` and `live`. Most of it is the same
+    /// from one statement or call to the next, so this looks for differences
+    /// instead of copying it all.
+    fn repeat(&mut self, from: &Settings) {
         let Settings { user, session, login, identities, restricted, trigger_depth, maintaining, is_superuser, reads_settings,
-            touched, database, pid, encrypted, cipher, client_addr, client_port, port, server_addr, system_user, query, values,
-            counters, resets, server, known, outer, live, prng, zone, timeout, lock_timeout, deadlock_timeout, deadline, ends,
+            touched: _, database, pid, encrypted, cipher, client_addr, client_port, port, server_addr, system_user, query, values,
+            counters, resets, server, known, outer, live: _, prng, zone, timeout, lock_timeout, deadlock_timeout, deadline, ends,
             standby, queried, begun } = from;
         retell(&mut self.user,user);
         retell(&mut self.session,session);
@@ -345,7 +349,6 @@ impl Settings {
         self.maintaining = *maintaining;
         self.is_superuser = *is_superuser;
         self.reads_settings = *reads_settings;
-        follow(&mut self.touched,touched);
         retell(&mut self.database,database);
         self.pid = *pid;
         self.encrypted = *encrypted;
@@ -362,7 +365,6 @@ impl Settings {
         follow(&mut self.server,server);
         follow(&mut self.known,known);
         if self.outer.is_some() || outer.is_some() { self.outer = outer.clone(); }
-        follow(&mut self.live,live);
         follow(&mut self.prng,prng);
         self.zone = *zone;
         self.timeout = *timeout;
@@ -458,6 +460,36 @@ impl Settings {
         next
     }
 
+    /// Make this what `from.frame()` gives for a new call, which has nothing
+    /// set yet.
+    pub(crate) fn refit(&mut self, from: &Settings) {
+        self.repeat(from);
+        // A copy of the settings, as an exception block makes one, has the
+        // same cell for them. That one is left alone.
+        match Arc::get_mut(&mut self.live) {
+            Some(own) => *own.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
+            None => self.live = Arc::default(),
+        }
+        let now = from.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((now,outer)) = now {
+            self.restore(now);
+            self.outer = outer;
+        }
+        self.forget_touched();
+    }
+
+    /// Whether a routine that ended with the settings `after` left those of
+    /// its caller as they were.
+    pub(crate) fn unchanged(&self, after: &Settings) -> bool {
+        let same = match (&self.outer,&after.outer) {
+            (None,None) => true,
+            (Some(a),Some(b)) => Arc::ptr_eq(a,b),
+            _ => false,
+        };
+        same && Arc::ptr_eq(&self.values,&after.values) && after.touched.is_empty() && self.identities == after.identities
+            && self.live.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
     /// Make this the state after the running statement.
     pub(crate) fn set_live(&self, next: &Settings) {
         *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some((next.saved(),next.outer.clone()));
@@ -489,7 +521,7 @@ impl Settings {
     }
 
     /// A new call starts with nothing set.
-    pub(crate) fn forget_touched(&mut self) { self.touched = Arc::default(); }
+    pub(crate) fn forget_touched(&mut self) { if !self.touched.is_empty() { self.touched = Arc::default(); } }
 
     /// For the parameters looked at for every row or name.
     fn set_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str { self.values.get(name).map_or(default,|v| v.as_str()) }

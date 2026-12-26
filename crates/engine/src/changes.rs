@@ -21,6 +21,17 @@ pub(super) struct Changes {
 }
 
 impl Changes {
+    /// Make this a new one. Most routines leave nothing here.
+    pub fn renew(&mut self) {
+        let Changes { results, prior, read, used, begun, waiting } = self;
+        if !results.is_empty() { results.clear(); }
+        if !prior.is_empty() { prior.clear(); }
+        if !read.get_mut().is_empty() { read.get_mut().clear(); }
+        if !used.get_mut().is_empty() { used.get_mut().clear(); }
+        if !begun.is_empty() { begun.clear(); }
+        if waiting.is_some() { *waiting = None; }
+    }
+
     /// Note that a query reads a table. Says whether it reads the copy.
     pub fn reads(&self,of:(u32,bool)) -> Result<bool,SqlError> {
         self.read.try_borrow_mut().map_err(|_|no_transaction())?.insert(of.0);
@@ -78,6 +89,20 @@ pub(super) struct Images {
     pub merge:bool,
     /// The number of the WITH whose statements run now.
     shared:Option<u64>,
+}
+
+impl Images {
+    /// Make this a new one. Most routines leave nothing here.
+    pub fn renew(&mut self) {
+        let Images { between, single, written, made, command, merge, shared } = self;
+        if !written.is_empty() { written.clear(); }
+        if !made.is_empty() { made.clear(); }
+        *between = false;
+        *single = false;
+        *command = 0;
+        *merge = false;
+        *shared = None;
+    }
 }
 
 impl Engine {

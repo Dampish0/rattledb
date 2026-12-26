@@ -12,6 +12,8 @@ pub(super) struct Parameters {
     /// Where the statement's plan is, or goes. The statement that takes it is
     /// the one that these are for, not one inside of it.
     kept: Option<Arc<Kept>>,
+    /// The values are the engine's own already, of types that nobody defined.
+    ready: bool,
 }
 
 /// The plan of a prepared statement, from one execution to the next. Its owner
@@ -86,19 +88,27 @@ pub(super) fn check_cancel(flag: Option<&AtomicBool>) -> Result<(), SqlError> {
 
 impl Parameters {
     pub(super) fn new(oids: Vec<u32>, values: Vec<Value>) -> Parameters {
-        Parameters { oids: Mutex::new(oids), values, count: None, kept: None }
+        Parameters { oids: Mutex::new(oids), values, count: None, kept: None, ready: false }
     }
 
     /// The same for another engine.
     pub(super) fn copy(&self) -> Parameters {
         let oids = self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count, kept: None }
+        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count, kept: None, ready: self.ready }
     }
 
     /// Only the first `n` are for `$n`.
     pub(super) fn counted(mut self, n: usize) -> Parameters {
         self.count = Some(n);
         self
+    }
+
+    /// Say that every value that will be read can be taken as it is.
+    pub(super) fn readied(&mut self) { self.ready = true; }
+
+    /// Give the parameter `$i+1`, if there is one, another value.
+    pub(super) fn set(&mut self, i: usize, value: Value) {
+        if let Some(v) = self.values.get_mut(i) { *v = value; }
     }
 
     fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
@@ -146,7 +156,7 @@ impl Schema {
 impl Engine {
     /// Publish at DDL commit. No row or index contents enter this snapshot.
     pub fn schema(&self) -> Schema {
-        Schema(Engine { temporary: Temporary::default(),returned: RefCell::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
+        Schema(Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals:RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
             settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: Mutex::new(regex::Cache::new(32)), zone_memo: Mutex::new(None),
@@ -254,6 +264,7 @@ impl Engine {
         let p = self.params.as_ref().ok_or_else(|| missing(n,pos))?;
         let i = n.saturating_sub(1);
         let value = p.values.get(i).ok_or_else(|| missing(n,pos))?;
+        if p.ready { return Ok(value.clone()); }
         let oid = p.oids.lock().unwrap_or_else(|e| e.into_inner()).get(i).copied().unwrap_or(0);
         self.client_value(oid,value)
     }
@@ -419,7 +430,7 @@ impl Engine {
             functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
             functions_user::Prepared::Update(s,filter,values) => self.update_bound(s,filter,values)?,
             functions_user::Prepared::Delete(s,filter) => self.delete_bound(s,filter)?,
-            functions_user::Prepared::Command(_) => {
+            functions_user::Prepared::Command(_) | functions_user::Prepared::Body(_) => {
                 *kept.slot() = Holds::Unfit;
                 return Ok(None);
             }

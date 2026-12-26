@@ -119,6 +119,16 @@ impl Meter {
         self.shrink();
     }
 
+    /// Fail if a value that a step makes and hands on at once takes too much.
+    pub(crate) fn admit(&self, value: &Value) -> Result<(), SqlError> {
+        // The value itself is too small to matter.
+        if value_bytes(value, 0) == 0 { return Ok(()); }
+        let mark = self.mark();
+        self.add(row_bytes(std::slice::from_ref(value)))?;
+        self.release(mark);
+        Ok(())
+    }
+
     /// Give back `bytes` that a step added and has dropped.
     pub fn sub(&self, bytes: usize) {
         self.held.store(self.mark().saturating_sub(bytes), Ordering::Relaxed);

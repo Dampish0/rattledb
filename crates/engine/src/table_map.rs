@@ -50,6 +50,9 @@ impl DerefMut for Tables {
 }
 
 impl Tables {
+    /// See [`Shared::follow`].
+    pub fn follow(&mut self, from: &Tables) { self.0.follow(&from.0); }
+
     fn places(&self) -> &Places {
         self.0.places.get_or_init(|| {
             let mut p = Places::default();

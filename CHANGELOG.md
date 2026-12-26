@@ -25,6 +25,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
 - A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
+- Calls of PL/pgSQL functions, row triggers and longer functions in SQL cost several times less, and so do loops, assignments and conditions in PL/pgSQL. Functions in SQL with several statements keep their plans too.
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
 
 ### Fixed

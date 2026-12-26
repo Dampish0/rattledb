@@ -230,8 +230,19 @@ plans keyed by catalog generation, effective search path, SQL text and variable 
 Record shapes participate in the key. DDL and undo invalidate plans.
 A plan in which binding computed a value for one statement only, such as `now()` or
 `current_setting(...)` in a comparison, isn't kept: the next call binds anew.
-A SQL-language function whose body is one query keeps its plan in the same way. Longer
-SQL-language bodies and dynamic EXECUTE are planned at each invocation.
+A SQL-language function keeps its parsed body and the plan of each statement in the same
+way. A statement is planned again if one before it changed a definition, a setting or the
+role. Commands other than SELECT, INSERT, UPDATE and DELETE, statements that write in a
+SQL-standard body, and dynamic EXECUTE are planned at each invocation.
+
+Each call runs in an engine of its own (`Engine::callee`), which shares the catalog, the
+settings and the store with its caller. When a call ends well, `frames.rs` keeps its engine,
+and `Engine::refit` brings it to the state of a new one for the next call of the same
+statement. A call that failed or changed definitions leaves nothing, and a session with
+temporary objects makes a new engine for each call. An engine also remembers the
+expressions that ran in it: one with the same text, variables, definitions and settings is
+evaluated without looking up its plan or starting a query, and one that only computes with
+built-in types skips what a call of a routine would need.
 
 Declarations use the SQL type grammar. An assignment to a local, a
 column%TYPE variable, a %ROWTYPE field or a trigger's NEW field enforces

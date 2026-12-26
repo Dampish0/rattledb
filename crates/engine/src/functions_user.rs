@@ -1206,7 +1206,12 @@ impl Engine {
     }
 
     pub(super) fn scalar_function(&self, exec: &Execution, b: &Bound, row: &[Value], aggs: &[Value]) -> Result<Value, SqlError> {
-        let rows = self.function_rows(exec,b,row,aggs)?;
+        let (id, vals, types, outputs) = self.call_arguments(exec,b,row,aggs)?;
+        let rows = self.enter_routine(id,vals,types,Vec::new(),Default::default(),!self.reading.alone.get(),Vec::new(),false)?;
+        // One value, as for most functions, needs no names or types.
+        if outputs == 1 {
+            return Ok(rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null));
+        }
         if self.called(b)?.outputs.is_empty() {
             return Ok(if rows.is_empty() { Value::Null } else { Value::Text(String::new()) });
         }
@@ -1226,20 +1231,21 @@ impl Engine {
     /// function asks for.
     pub(super) fn function_rows_of(&self, exec: &Execution, b: &Bound, row: &[Value], aggs: &[Value],
         columns: Vec<plpgsql::Expected>) -> Result<Vec<Row>, SqlError> {
-        let (id, vals, types) = self.call_arguments(exec,b,row,aggs)?;
+        let (id, vals, types, _) = self.call_arguments(exec,b,row,aggs)?;
         self.enter_routine(id, vals, types, Vec::new(), Default::default(), !self.reading.alone.get(), columns, false)
     }
 
-    /// The routine that `b` calls, once its use is allowed, and the values
-    /// and types of its arguments.
-    pub(super) fn call_arguments(&self, exec: &Execution, b: &Bound, row: &[Value], aggs: &[Value]) -> Result<(u32,Row,Vec<Type>), SqlError> {
+    /// The routine that `b` calls, once its use is allowed, the values of its
+    /// arguments, their types if it's polymorphic, and the number of its outputs.
+    pub(super) fn call_arguments(&self, exec: &Execution, b: &Bound, row: &[Value], aggs: &[Value]) -> Result<(u32,Row,Vec<Type>,usize), SqlError> {
         let (id, args) = match &b.kind { Kind::User(id,args) => (*id,args), _ => return Err(invalid()) };
         let f = self.objects.functions.get(&id).ok_or_else(invalid)?;
         self.require(id,if f.procedure {"procedure"} else {"function"},&f.name,"execute")?;
         if f.trigger || f.event { return Err(SqlError::new("0A000","trigger functions can only be called as triggers".to_string())); }
         let mut vals = Vec::new();
         for arg in args { vals.push(eval(exec,arg,row,aggs)?); }
-        Ok((id, vals, args.iter().map(|a| a.ty).collect()))
+        let types = if polymorphic::is(f) { args.iter().map(|a| a.ty).collect() } else { Vec::new() };
+        Ok((id, vals, types, f.outputs.len()))
     }
 
     /// Call a routine that isn't part of an expression: a trigger's function,
@@ -1267,7 +1273,7 @@ impl Engine {
         let marker = 0u8;
         let stack = self.stack.enter(&marker)?;
         self.check_cancel()?;
-        let mut child = self.callee(stack);
+        let mut child = self.frame(id,stack);
         child.transitions = transitions;
         child.reading.nested |= within;
         if trigger { child.settings.trigger_depth = child.settings.trigger_depth.saturating_add(1); }
@@ -1277,6 +1283,12 @@ impl Engine {
         *slot = child.batch.get_mut().take();
         if result.is_ok() {
             child.settings.settle();
+            self.take_back(&child);
+            if self.settings.unchanged(&child.settings) {
+                drop(slot);
+                self.keep_frame(child);
+                return result;
+            }
             let (kept,identity) = self.objects.functions.get(&id).map_or((Vec::new(),false),|f| {
                 let mut kept: Vec<&str> = f.config.iter().map(|c| c.0.as_str()).collect();
                 if f.definer { kept.push("search_path"); }
@@ -1284,7 +1296,7 @@ impl Engine {
                 (kept,identity)
             });
             self.settings.adopt(&child.settings,&kept,identity);
-            self.take_back(&child);
+            self.keep_frame(child);
         }
         result
     }
@@ -1506,44 +1518,86 @@ impl Engine {
         types::cast_in(value,from,to,self.clock()?)
     }
 
-    /// Run the body of an SQL function. The plan of a single query is kept for
-    /// the next call, like those of PL/pgSQL.
+    /// Run the body of an SQL function. It's kept for the next call with the
+    /// plans of its statements, like those of PL/pgSQL.
     fn invoke_sql(&mut self,id:u32,f:&Routine,args:Vec<Var>) -> Result<Vec<Row>,SqlError> {
         self.sql_arguments = true;
-        // A place in the body is none in the client's statement.
-        let inner = |mut e: SqlError| { e.position = None; e };
         let shape = self.parameters(&args);
-        let key = self.plan_key(&format!("\0{}",id),shape);
-        if let Some(p) = self.kept_plan(&key) {
-            let last = self.prepared(&p).map_err(inner)?;
-            return self.sql_results(f,last);
-        }
-        let mut last = Rows::default();
-        let statements = if f.sql_body { sql::parse_stored(&f.body)? } else {
-            sql::parse_in(&f.body,Some(&self.settings.database)).map_err(|mut e| { e.position=None; e })?
-        };
-        let alone = statements.len() == 1;
-        for (i,mut stmt) in statements.into_iter().enumerate() {
-            self.parameters(&args);
-            if alone && matches!(stmt,Statement::Select(_)) {
-                self.momentary.set(false);
-                let plan = if let Some(ids)=f.body_bindings.get(i) {
-                    let saved=self.begin_bindings(Some(ids),true)?;
-                    let result=self.routine_inputs(&mut stmt,&f.known).and_then(|_|self.prepare_spi(stmt));
-                    self.end_bindings(saved,result).map_err(inner)?.0
-                } else { self.prepare_spi(stmt).map_err(inner)? };
-                // The next call has another time, and maybe other settings.
-                if !self.momentary.get() { self.keep_plan(key,plan.clone()); }
-                last=self.prepared(&plan).map_err(inner)?;
-                break;
+        let steady = self.frames.runs(id,f);
+        let known = if steady { self.known_query(&f.body,&args) } else { None };
+        let body = match known {
+            Some(body) => body,
+            None => {
+                let key = self.plan_key(&format!("\0{}",id),shape);
+                let body = match self.kept_plan(&key) {
+                    Some(body) => body,
+                    None => {
+                        let statements = if f.sql_body { sql::parse_stored(&f.body)? } else {
+                            sql::parse_in(&f.body,Some(&self.settings.database)).map_err(|mut e| { e.position=None; e })?
+                        };
+                        let steps = statements.into_iter().map(|stmt| Step { stmt,plan: std::sync::OnceLock::new() }).collect();
+                        let body = Arc::new(Prepared::Body(steps));
+                        self.keep_plan(key,body.clone());
+                        body
+                    }
+                };
+                if steady { self.keep_query(&f.body,&args,&body); }
+                body
             }
-            if let Some(ids)=f.body_bindings.get(i) {
-                let saved=self.begin_bindings(Some(ids),true)?;
-                let result=self.routine_inputs(&mut stmt,&f.known).and_then(|_|self.spi_statement(&stmt));
-                last=self.end_bindings(saved,result).map_err(inner)?.0;
-            } else { last=self.spi_statement(&stmt).map_err(inner)?; }
-        }
+        };
+        let Prepared::Body(steps) = &*body else { return Err(invalid()); };
+        let last = self.run_steps(f,&args,steps)?;
         self.sql_results(f,last)
+    }
+
+    /// Run the statements of an SQL function, whose last one gives the result.
+    fn run_steps(&mut self,f:&Routine,args:&[Var],steps:&[Step]) -> Result<Rows,SqlError> {
+        let mut last = Rows::default();
+        let (generation,temporary) = (self.plan_generation(),self.has_temporary());
+        let basis = (steps.len() > 1).then(|| self.settings.basis());
+        for (i,step) in steps.iter().enumerate() {
+            let mut same = true;
+            if i > 0 {
+                self.parameters(args);
+                // The statements before it may have changed what names mean.
+                same = self.plan_generation() == generation && self.has_temporary() == temporary && self.path.get_mut().is_none()
+                    && basis.as_ref().map_or(false,|b| self.settings.rests_on(b));
+            }
+            // A place in the body is none in the client's statement.
+            last = self.run_step(f,i,step,same).map_err(|mut e| { e.position = None; e })?;
+        }
+        Ok(last)
+    }
+
+    /// Run statement `i` of an SQL function. Its plan is kept if names mean the
+    /// `same` as at the start of the call.
+    fn run_step(&mut self,f:&Routine,i:usize,step:&Step,same:bool) -> Result<Rows,SqlError> {
+        if same {
+            if let Some(plan) = step.plan.get() { return self.prepared(plan); }
+        }
+        let ids = f.body_bindings.get(i);
+        let planned = match &step.stmt {
+            Statement::Select(_) => true,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => ids.is_none(),
+            _ => false,
+        };
+        if !planned {
+            let Some(ids) = ids else { return self.spi_statement(&step.stmt); };
+            let mut stmt = step.stmt.clone();
+            let saved = self.begin_bindings(Some(ids),true)?;
+            let result = self.routine_inputs(&mut stmt,&f.known).and_then(|_| self.spi_statement(&stmt));
+            return Ok(self.end_bindings(saved,result)?.0);
+        }
+        let mut stmt = step.stmt.clone();
+        self.momentary.set(false);
+        let plan = if let Some(ids) = ids {
+            let saved = self.begin_bindings(Some(ids),true)?;
+            let result = self.routine_inputs(&mut stmt,&f.known).and_then(|_| self.prepare_spi(stmt));
+            self.end_bindings(saved,result)?.0
+        } else { self.prepare_spi(stmt)? };
+        // The next call has another time, and maybe other settings.
+        if same && !self.momentary.get() { let _ = step.plan.set(plan.clone()); }
+        self.prepared(&plan)
     }
 
     /// What an SQL function returns, from the rows of its last statement.
@@ -1587,11 +1641,14 @@ impl Engine {
         turn: Option<&mut dyn procedures::Turn>, guard: procedures::Guard, columns: Vec<plpgsql::Expected>)
         -> Result<Vec<Row>, SqlError> {
         let mut f = self.objects.functions.get(&id).cloned().ok_or_else(invalid)?;
-        if polymorphic::is(&f) { f = Arc::new(self.instance(&f,&types)?); }
+        // The types of a polymorphic one differ from call to call.
+        let steady = (!polymorphic::is(&f)).then(|| f.clone());
+        if steady.is_none() { f = Arc::new(self.instance(&f,&types)?); }
         if !columns.is_empty() { Arc::make_mut(&mut f).columns = columns; }
         self.reading.steady = f.volatility != "volatile";
-        let mut args = Vec::new();
-        let label = Arc::new(f.name.clone());
+        // There will be FOUND too, and mostly a result.
+        let mut args = Vec::with_capacity(f.args.len().saturating_add(2));
+        let label = self.call_label(id,&f);
         let mut vals = values.into_iter();
         for a in &f.args {
             if a.mode == "out" {
@@ -1625,6 +1682,10 @@ impl Engine {
             self.settings.run("set","search_path",Some("pg_catalog"))?;
         }
         self.enter_config(&f.config)?;
+        let signature = match &steady {
+            Some(f) => self.call_signature(id,f,&label),
+            None => Arc::new(self.signature(&f.name,&f.args)),
+        };
         if f.language == "sql" {
             let rows = self.invoke_sql(id,&f,args)?;
             self.check_results(&f,&rows)?;
@@ -1637,11 +1698,12 @@ impl Engine {
             args.push(v);
         }
         args.append(&mut extra);
-        let program = match self.objects.programs.get(&id) {
-            Some(program) => program.clone(),
+        let known = if steady.is_some() { self.frames.program(id,&f) } else { None };
+        let program = match known.or_else(|| self.objects.programs.get(&id).cloned()) {
+            Some(program) => program,
             None => Arc::new(plpgsql::parse(&f.body)?),
         };
-        let signature = self.signature(&f.name,&f.args);
+        if steady.is_some() { self.frames.keep_program(&program); }
         let rows = plpgsql::execute(&mut procedures::Session::new(self,turn,guard),&program,args,&f,&signature)?;
         self.check_results(&f,&rows).map_err(|mut e| {
             e.context = Some(format!("PL/pgSQL function {} while casting return value to function's return type",signature));
@@ -1664,6 +1726,30 @@ pub(super) enum Prepared {
     Update(Update, Option<Bound>, Vec<(usize,Bound)>),
     Delete(Delete, Option<Bound>),
     Command(Statement),
+    /// The statements of an SQL function.
+    Body(Vec<Step>),
+}
+
+/// A statement of an SQL function, and its plan once it has run.
+pub(super) struct Step {
+    stmt: Statement,
+    plan: std::sync::OnceLock<Arc<Prepared>>,
+}
+
+impl Plans {
+    pub(super) fn follow(&mut self, from: &Plans) { shared::follow(&mut self.0,&from.0); }
+}
+
+impl Prepared {
+    /// The expression that this works out, if it does nothing else.
+    pub(super) fn expression(&self) -> Option<&Bound> {
+        match self { Prepared::Select(plan) => plan.expression(), _ => None }
+    }
+
+    /// The same if it's known that it does nothing else.
+    pub(super) fn leading(&self) -> Option<&Bound> {
+        match self { Prepared::Select(plan) => plan.leading(), _ => None }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1676,6 +1762,13 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn follow(&mut self, from: &Runtime) {
+        shared::follow(&mut self.generation,&from.generation);
+        shared::follow(&mut self.edits,&from.edits);
+        shared::follow(&mut self.changed,&from.changed);
+        shared::follow(&mut self.notices,&from.notices);
+    }
+
     pub fn changed(&self) -> bool { self.changed.swap(false, Order::Relaxed) }
     pub fn take_notices(&self) -> Vec<Notice> {
         std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1743,7 +1836,10 @@ impl Engine {
         self.reload_transaction()
     }
 
+    pub(super) fn plan_generation(&self) -> usize { self.runtime.generation.load(Order::Relaxed) }
+
     fn forget_plans(&mut self) {
+        self.frames.clear();
         self.changed_catalog=true;
         self.runtime.generation.fetch_add(1,Order::Relaxed);
         if self.stack.base.is_some() { self.runtime.changed.store(true, Order::Relaxed); }
@@ -1756,8 +1852,7 @@ impl Engine {
         // One parameter for each variable, so that `$n` counts them, and
         // then one for each field of those that have fields.
         for v in vars {
-            let oid = if builtin_domains::is(v.domain) { builtin_domains::wire_oid(v.domain,v.ty.element().is_some()) } else { v.ty.oid() };
-            shape.push((v.name.clone(),oid));
+            shape.push((v.name.clone(),frames::wire(v)));
             values.push(v.whole());
         }
         for v in vars {
@@ -1857,6 +1952,13 @@ impl Engine {
         (self.runtime.generation.load(Order::Relaxed),format!("{}:{:?}:{}{}",self.uid(),self.path_ids(true),self.transitions.shape(),text),shape)
     }
 
+    /// The same for the text of a statement in PL/pgSQL code.
+    fn text_key(&self, text: &str, shape: Vec<(String,u32)>) -> PlanKey {
+        // Only a name with a dot may use the labels.
+        let labels = if text.contains('.') { format!("{:?}",self.locals.labels) } else { String::new() };
+        self.plan_key(&format!("{}\0{}",labels,text),shape)
+    }
+
     fn kept_plan(&self, key: &PlanKey) -> Option<Arc<Prepared>> {
         self.plans.0.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
     }
@@ -1870,11 +1972,12 @@ impl Engine {
     fn spi_query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> {
         let _memory = crate::memory::scope(&self.memory);
         let shape = self.parameters(vars);
-        // Only a name with a dot may use the labels.
-        let labels = if text.contains('.') { format!("{:?}",self.locals.labels) } else { String::new() };
-        let key = self.plan_key(&format!("{}\0{}",labels,text),shape);
+        if !dynamic {
+            if let Some(plan) = self.known_query(text,vars) { return self.prepared(&plan); }
+        }
+        let key = self.text_key(text,shape);
         let cached = if dynamic { None } else { self.kept_plan(&key) };
-        let plan = if let Some(p) = cached { p } else {
+        let plan = if let Some(p) = cached { self.keep_query(text,vars,&p); p } else {
             let mut last = Rows::default();
             let mut statements = sql::parse_in(text,Some(&self.settings.database))?.into_iter().peekable();
             while let Some(stmt) = statements.next() {
@@ -1897,6 +2000,28 @@ impl Engine {
         self.prepared(&plan)
     }
 
+    /// The value of an expression that isn't among those known here. From the
+    /// second time on there's a plan, which `frames` keeps ready to use.
+    fn first_value(&mut self, text: &str, vars: &[Var]) -> Result<(Type,Value), SqlError> {
+        let full = format!("SELECT {}",text);
+        if self.path.get_mut().is_none() {
+            let shape = self.parameters(vars);
+            let key = self.text_key(&full,shape);
+            if let Some(plan) = self.kept_plan(&key).filter(|p| p.expression().is_some()) {
+                let (generation,basis) = (self.plan_generation(),self.settings.basis());
+                let site = self.params.take().and_then(|p| self.site(text,vars,generation,basis,plan,p));
+                if let Some(mut site) = site {
+                    let value = self.site_value(&mut site,vars);
+                    self.frames.keep_site(site);
+                    return value;
+                }
+            }
+        }
+        let q = self.spi_query(&full,vars,false)?;
+        let ty = q.columns.first().map_or(Type::Unknown,|c| c.1);
+        Ok((ty,q.rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null)))
+    }
+
     fn prepared(&mut self, p: &Prepared) -> Result<Rows, SqlError> {
         self.check_write(match p {
             Prepared::Insert(..) => "INSERT",
@@ -1910,7 +2035,7 @@ impl Engine {
             _ => self.advance()?,
         }
         let result = match p {
-            Prepared::Select(_) | Prepared::Command(_) => return Err(invalid()),
+            Prepared::Select(_) | Prepared::Command(_) | Prepared::Body(_) => return Err(invalid()),
             // A rule may have been made since the statement was bound.
             Prepared::Insert(s,plan) => match self.ruled(&s.table,crate::rules::INSERT)? {
                 Some(_) => self.insert(s)?,
@@ -1947,6 +2072,26 @@ impl Spi for Engine {
         if result.is_ok() { self.settings.settle(); } else { self.settings.discard_live(); }
         self.params = saved;
         self.locals = names;
+        result
+    }
+
+    fn value(&mut self, text: &str, vars: &[Var]) -> Result<(Type, Value), SqlError> {
+        let known = self.known_value(text,vars);
+        let result = match known {
+            // It called nothing that could leave something to take over.
+            Some((result,true)) => return result,
+            Some((result,false)) => result,
+            None => {
+                let saved = self.params.take();
+                let names = std::mem::take(&mut self.locals);
+                let result = self.first_value(text,vars);
+                self.params = saved;
+                self.locals = names;
+                result
+            }
+        };
+        let result = result.and_then(|v| self.refresh().map(|_| v));
+        if result.is_ok() { self.settings.settle(); } else { self.settings.discard_live(); }
         result
     }
 
@@ -1998,6 +2143,9 @@ impl Spi for Engine {
     }
 
     fn coerce(&self, value: &Value, from: Type, to: Type, modifier: Option<usize>) -> Result<Value, SqlError> {
+        // These have one form only.
+        if from == to && modifier.is_none() && matches!((value,to),(Value::Null,_) | (Value::Int4(_),Type::Int4) | (Value::Int8(_),Type::Int8)
+            | (Value::Bool(_),Type::Bool) | (Value::Float8(_),Type::Float8)) && !matches!(to,Type::Named(_)) { return Ok(value.clone()); }
         let clock = self.clock()?;
         if matches!(to,Type::Named(_)) { return self.named_value(to,value); }
         let mut v = match types::cast_in(value,from,to,clock) {
