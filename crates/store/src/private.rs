@@ -23,6 +23,10 @@ pub type Keys = Vec<(Vec<u8>,Tid)>;
 pub enum Change {
     Row(u32,Tid,bool,Option<Vec<Value>>),
     Pair(u32,u32,Tid,Vec<Value>,bool),
+    /// New values for a row whose keys stay the same: relation, address,
+    /// values, and the key in each index. They're needed because the row may
+    /// not fit where it is, which only the install finds out.
+    Rewrite(u32,Tid,Vec<Value>,Vec<(u32,Vec<Value>)>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -85,6 +89,15 @@ fn weight(e:&Edit) -> usize {
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => 0,
     };
     payload.saturating_mul(2).saturating_add(160)
+}
+
+/// What a change holds that its edit doesn't.
+fn extra(c:&Change) -> usize {
+    let Change::Rewrite(_,_,_,keys) = c else { return 0; };
+    keys.iter().flat_map(|(_,key)| key).fold(keys.len().saturating_mul(48),|n,v| {
+        let text = if let Value::Text(s) = v { s.len() } else { 0 };
+        n.saturating_add(text).saturating_add(80)
+    })
 }
 
 /// Private inserts carry a synthetic slot that no physical page has.
@@ -323,7 +336,7 @@ impl Txn {
         self.private.log.truncate(n);
         self.private.touched.clear();
         for change in &self.private.log {
-            if let Change::Row(rel,tid,..) = change { self.private.touched.insert((*rel,*tid)); }
+            if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change { self.private.touched.insert((*rel,*tid)); }
         }
         let root = self.private.base.clone().ok_or_else(corrupt)?;
         self.snapshot = Some(self.overlay(root)?);
@@ -362,7 +375,7 @@ impl Txn {
             self.snapshot = Some(root.fork(&meter)?);
             self.private.base = Some(root);
         }
-        let size = weight(&e);
+        let size = weight(&e).saturating_add(extra(&change));
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(size);
         self.private.bytes = self.private.bytes.saturating_add(size);
         self.private.sizes.push(size);
@@ -388,6 +401,17 @@ impl Txn {
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new),Change::Row(rel,tid,old.is_none(),row.map(|v|v.to_vec())))?;
+        self.private.touched.insert((rel,tid));
+        Ok(tid)
+    }
+
+    /// Update a row without a change of its keys, which are `keys` by index.
+    /// Entries follow the row by themselves in a private set; otherwise the
+    /// caller moves them when the address isn't the same any more.
+    pub fn rewrite(&mut self,rel:u32,tid:Tid,row:&[Value],keys:Vec<(u32,Vec<Value>)>) -> Result<Tid,SqlError> {
+        if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
+        let new = Some((tid,crate::codec::encode_stamped(row,self.row_xid()?)?));
+        self.append_private(Edit::Row(rel,Some(tid),new),Change::Rewrite(rel,tid,row.to_vec(),keys))?;
         self.private.touched.insert((rel,tid));
         Ok(tid)
     }
@@ -746,6 +770,15 @@ impl Txn {
                         else { self.update(*rel,tid,values)? };
                     moved.insert((*rel,*t),physical);
                 } else { self.delete(*rel,tid)?; }
+            }
+            Change::Rewrite(rel,t,values,keys) => {
+                let tid = moved.get(&(*rel,*t)).copied().unwrap_or(*t);
+                let physical = self.update(*rel,tid,values)?;
+                moved.insert((*rel,*t),physical);
+                if physical == tid { return Ok(()); }
+                for (index,key) in keys {
+                    if !self.index_edit(*index,key,tid,false)? || !self.index_edit(*index,key,physical,true)? { return Err(corrupt()); }
+                }
             }
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.get(&(*heap,*t)).copied().unwrap_or(*t);

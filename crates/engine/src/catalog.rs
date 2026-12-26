@@ -101,7 +101,8 @@ impl Table {
 
     /// Adding or dropping a column preserves surviving keys but may move a tuple.
     pub fn rewrite(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
-        let new_tid = tx.update(self.oid, tid, row.row)?;
+        let keys = if tx.private_writer() { self.physical_keys(row)? } else { Vec::new() };
+        let new_tid = tx.rewrite(self.oid, tid, row.row, keys)?;
         if new_tid != tid {
             self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
             self.edit_indexes(tx, new_tid, row, true, db,&super::Visibility::default())?;

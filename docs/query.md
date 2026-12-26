@@ -22,6 +22,13 @@ expression can supply an index endpoint. Binding folds immutable operands
 such as `md5('5')::uuid`. A stable operand such as `now() - interval '1 day'`
 keeps the original expression for EXPLAIN. The value comes from the current
 execution's plan. The complete predicate remains a scan recheck.
+Operands that need more are computed when the read starts (`given.rs`):
+`$1 + 1`, stable and immutable user functions, `CASE`, a subquery that reads
+nothing around it, and in a correlated subquery the outer row's columns. They
+serve indexes and partition pruning alike; one that fails is left to the row
+that needs it. A `date`, `timestamp` or `timestamptz` key also serves a
+comparison with another of these types. A constant false or NULL conjunct
+reads nothing.
 Clock reads that change per call, UUID generation and replication functions
 are excluded from folding.
 

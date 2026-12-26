@@ -1201,7 +1201,7 @@ pub(super) type Load<'a> = &'a dyn Fn(usize,Option<&Bound>) -> Result<Vec<(parti
 pub(super) type Keep<'a> = &'a dyn Fn(usize,&Row) -> Result<bool,SqlError>;
 
 /// Tables below are the system catalogs, which have no stored rows.
-const FIRST_USER: u32 = 16384;
+pub(super) const FIRST_USER: u32 = 16384;
 
 /// Up to how many rows of a join's left side choose the rows of a catalog.
 const MANY: usize = 1000;
@@ -1829,7 +1829,8 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 /// columns are there; the caller still has to apply all of it.
 pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
-    let terms: Vec<&Bound> = access::terms(filter).into_iter()
+    let tests = given::tests(engine,None,filter,total,outer)?;
+    let terms: Vec<&Bound> = tests.all().into_iter()
         .filter(|t| (quiet(t) || hint(t)) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
     let written: Vec<&Input> = inputs.iter().collect();
     let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead); };

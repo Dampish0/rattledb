@@ -222,6 +222,17 @@ impl Table {
         Ok(Keyed { row,keys:self.indexes.iter().map(|x|x.key(db,row)).collect::<Result<_,_>>()? })
     }
 
+    /// The keys of a row as its indexes hold them, each with the index.
+    pub(crate) fn physical_keys(&self,row:&Keyed) -> Result<Vec<(u32,Row)>,SqlError> {
+        let mut all = Vec::new();
+        for (index,key) in self.indexes.iter().zip(&row.keys) {
+            let Some(key) = key else { continue; };
+            if index.extra.access.is_none() { all.push((index.oid,key.clone())); continue; }
+            for physical in index.physical(self,key)? { all.push((index.oid,physical)); }
+        }
+        Ok(all)
+    }
+
     /// Serialize contenders on comparable encoded keys. Reserve deleted
     /// keys as well, so an inserter waits for commit or abort of a delete.
     pub fn reserve_keys(&self,tx:&Txn,db:&Engine,old:Option<&Keyed>,new:Option<&Keyed>) -> Result<(),SqlError> {

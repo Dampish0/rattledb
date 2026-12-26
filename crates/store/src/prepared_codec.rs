@@ -54,7 +54,7 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             put_tid(out, *tid);
             put_bytes(out, &encode_row(key)?)?;
         }
-        Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Define(..) => return Err(SqlError::new("0A000",
+        Change::Rewrite(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Define(..) => return Err(SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions".to_string())),
     }
     Ok(())

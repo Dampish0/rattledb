@@ -268,11 +268,11 @@ pub(super) fn types(table: &Table, index: &Index) -> Vec<Type> {
 
 /// The non-btree index serving the most WHERE terms; of two that serve as
 /// many, one that is not BRIN.
-pub(super) fn probe<'a>(engine: &Execution, table: &'a Table, tests: &[&Bound]) -> Option<(&'a Index,Probe,Vec<usize>)> {
+pub(super) fn probe<'a>(engine: &Execution, table: &'a Table, written: &[&Bound], tests: &[&Bound]) -> Option<(&'a Index,Probe,Vec<usize>)> {
     let mut best: Option<(&Index,Probe,Vec<usize>)> = None;
     for index in &table.indexes {
         let Some(access) = &index.extra.access else { continue; };
-        if !index.implied(tests) { continue; }
+        if !index.implied(written) { continue; }
         let types = types(table,index);
         let found = if access.entry_layout() { gin_probe(engine,index,access,&types,tests) } else {
             match access.method {

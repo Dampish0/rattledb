@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "e2e"))
 import pgclient
 
 TABLES, ROWS, UNITS = 4, 12, 100
+# Rows with keys below 0 and no units: on one page, no row ever has to move.
+IDLE = 400
 TOTAL = TABLES * ROWS * UNITS
 SUM = "select " + " + ".join(f"(select sum(v) from m{n})" for n in range(TABLES))
 RETRY = ("40P01", "40001")
@@ -152,7 +154,8 @@ def check(c, states):
             assert ask(c, f"select count(*) from m{t} where {name} is distinct from {name[1:]}") == [["0"]], (t, name)
         plain = ask(c, f"set enable_indexscan=off; set enable_bitmapscan=off; select k,v from m{t} order by k,v")
         ask(c, "reset enable_indexscan; reset enable_bitmapscan; set enable_seqscan=off")
-        assert plain == ask(c, f"select k,v from m{t} where k>=0 order by k,v"), t
+        assert plain == ask(c, f"select k,v from m{t} where k>{-1 - IDLE} order by k,v"), t
+        assert len({r[0] for r in plain if int(r[0]) < 0}) == IDLE, t
         for v in {r[1] for r in plain}:
             assert ask(c, f"select count(*) from m{t} where v={v}") == [[str(sum(r[1] == v for r in plain))]], (t, v)
         ask(c, "reset enable_seqscan")
@@ -168,7 +171,8 @@ def main():
         ask(c, "create function m_keep() returns trigger language plpgsql as $$ begin return new; end $$")
         for t in range(TABLES):
             ask(c, f"create table m{t}(k int primary key, v int not null); "
-                   f"insert into m{t} select g, {UNITS} from generate_series(0,{ROWS - 1}) g")
+                   f"insert into m{t} select g, {UNITS} from generate_series(0,{ROWS - 1}) g; "
+                   f"insert into m{t} select -g, 0 from generate_series(1,{IDLE}) g")
         roles = [move] * 4 + [insert] * 2 + [read] * 2 + [migrate] * 3
         step = len(roles)
         states = [{"rows": [], "new": [], "keys": iter(range(ROWS + n, 1 << 30, step))} for n in range(step)]

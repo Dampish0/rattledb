@@ -467,3 +467,34 @@ fn stored_names_are_refused() {
     assert!(code(&mut db,"select open.b()")=="42939");
     assert!(db.close().is_ok());
 }
+
+/// A key that is computed once for the statement is looked up like a constant.
+#[test]
+fn computed_keys_use_indexes() {
+    let mut e = database("computed_keys");
+    assert!(run(&mut e, "CREATE TABLE k(i int PRIMARY KEY, t text UNIQUE, d date, z timestamptz, n int);
+        INSERT INTO k SELECT i,'row '||i,date '2020-01-01'+i,timestamptz '2020-01-01 00:00+00'+i*interval '1 day',i FROM generate_series(1,500) i;
+        CREATE INDEX k_d ON k(d); CREATE INDEX k_z ON k(z); CREATE INDEX k_part ON k(n) WHERE n > 10;
+        CREATE FUNCTION im(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select $1+1';
+        CREATE FUNCTION st(int) RETURNS int LANGUAGE plpgsql STABLE AS 'begin return $1+1; end';
+        CREATE FUNCTION vo(int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'begin return $1+1; end'").is_ok());
+    let uses = |e: &mut Engine, text: &str| rows(e, &format!("EXPLAIN (COSTS off) {}", text)).iter()
+        .any(|r| matches!(r.first(), Some(Some(line)) if line.contains("Index Scan") || line.contains("Index Only Scan")));
+    for text in ["i = st(4)", "i = im(st(4))", "i = (SELECT max(i) FROM k)", "i = (SELECT max(i) FROM k)-1", "i < (SELECT 10)",
+        "i = coalesce(st(1),4)", "i = nullif(st(4),3)", "i = CASE WHEN st(1)>1 THEN 7 ELSE 8 END", "i = greatest(st(1),3)",
+        "i IN (st(1),st(2))", "i = ANY(ARRAY(SELECT 5))", "t = 'row '||st(4)", "d > now()-interval '3 days'",
+        "z >= timestamp '2021-01-01'", "z < date '2020-02-01'", "n = 20 AND n > 10"] {
+        assert!(uses(&mut e, &format!("SELECT * FROM k WHERE {}", text)), "{}", text);
+    }
+    for text in ["i = vo(4)", "i = n+1", "i <> st(4)", "n = st(20)", "i = (SELECT x.i FROM k x WHERE x.n = k.n)"] {
+        assert!(!uses(&mut e, &format!("SELECT * FROM k WHERE {}", text)), "{}", text);
+    }
+    assert!(uses(&mut e, "UPDATE k SET n=1 WHERE i = (SELECT max(i) FROM k)"));
+    assert!(uses(&mut e, "DELETE FROM k WHERE i = st(3)"));
+    // An empty list has no key, and a constant false reads nothing.
+    assert!(uses(&mut e, "SELECT * FROM k WHERE i = ANY('{}')"));
+    assert!(rows(&mut e, "SELECT i FROM k WHERE i = ANY('{}') OR i = ANY(ARRAY(SELECT 7)) OR i = 8 AND false") == vec![vec![s("7")]]);
+    assert!(rows(&mut e, "EXPLAIN (COSTS off) SELECT * FROM k WHERE i > 3 AND false") == vec![vec![s("Result")], vec![s("  One-Time Filter: false")]]);
+    // A sub-query that only EXPLAIN sees isn't run.
+    assert!(uses(&mut e, "SELECT * FROM k WHERE i = (SELECT 1/(count(*)-500) FROM k)::int"));
+}

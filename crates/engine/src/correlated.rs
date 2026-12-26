@@ -2,7 +2,8 @@
 //! around them, as in `EXISTS (SELECT 1 FROM b WHERE b.aid = a.id)`.
 //!
 //! Read once for each outer row, their tables would be scanned as often.
-//! From the second row on, the rows that pass the subquery's own conditions
+//! If an index finds what one outer row asks for, that is how the first
+//! thousand are answered. Otherwise from the second row on, the rows that pass the subquery's own conditions
 //! are kept for the statement, by the values that have to be equal. The
 //! subquery then runs over the few that match, and applies its whole WHERE
 //! to them again. PostgreSQL gets there with semi-joins, hashed subplans
@@ -20,6 +21,10 @@ use std::sync::Arc;
 /// How much the kept rows of one subquery may take.
 const KEPT_BYTES: usize = 128 * 1024 * 1024;
 
+/// How often an index finds the rows before they are kept: a few lookups cost
+/// less than a big table.
+const LOOKUPS: usize = 1000;
+
 /// The rows of a subquery by the values that outer rows are compared with.
 pub(crate) struct Matches {
     /// Conditions that read outer columns only.
@@ -33,8 +38,8 @@ pub(crate) struct Matches {
 /// What a statement knows about one of its subqueries.
 #[derive(Clone)]
 pub(crate) enum Seen {
-    /// It ran once, the plain way.
-    Once,
+    /// It ran this often, the plain way.
+    Ran(usize),
     Plain,
     Kept(Arc<Matches>),
 }
@@ -72,7 +77,7 @@ fn key(e: &Execution, parts: &[Bound], row: &[Value]) -> Result<Option<Vec<u8>>,
 }
 
 /// An error that the statement has to end with, whoever meets it.
-fn final_error(e: &SqlError) -> bool { matches!(e.code, "57014" | "57P01" | "54001") }
+pub(super) fn final_error(e: &SqlError) -> bool { matches!(e.code, "57014" | "57P01" | "54001") }
 
 impl Matches {
     /// `None` if the condition has no part that equates the two sides.
@@ -146,8 +151,9 @@ impl Plan {
                 Err(error) if !final_error(&error) => Ok(None),
                 found => found.map(Some),
             },
-            None => if self.steady(e) { Seen::Once } else { Seen::Plain },
-            Some(Seen::Once) => {
+            None => if self.steady(e) { Seen::Ran(1) } else { Seen::Plain },
+            Some(Seen::Ran(n)) if n < LOOKUPS && self.looks_up(e, outer)? => Seen::Ran(n.saturating_add(1)),
+            Some(Seen::Ran(_)) => {
                 let meter = &e.engine.memory;
                 let mark = meter.mark();
                 let found = Matches::collect(self, e, outer.len());
@@ -163,6 +169,17 @@ impl Plan {
         let kept = matches!(next, Seen::Kept(_));
         e.memo()?.matches.insert(id, next);
         if kept { self.matching(e, outer) } else { Ok(None) }
+    }
+
+    /// Whether an index finds the rows for one outer row by what they are
+    /// compared with.
+    fn looks_up(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
+        let Some((table, only)) = self.base(e.engine)? else { return Ok(false); };
+        if table.oid < join::FIRST_USER { return Ok(false); }
+        let terms = access::terms(self.filter.as_ref());
+        let asked: BTreeSet<usize> = terms.iter().enumerate()
+            .filter(|(_, t)| matches!(reads(t, self.width), Some((true, true)))).map(|(n, _)| n).collect();
+        Ok(self.path(e, table, only, outer)?.looks_up(&asked))
     }
 
     /// Whether another scan of its sources gives the same rows.

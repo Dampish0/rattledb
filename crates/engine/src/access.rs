@@ -22,6 +22,8 @@ pub(super) struct Path<'a> {
     pub parts: Vec<(&'a Table, Path<'a>)>,
     /// How the rows it reads become rows of the table that was named.
     pub lens: inherit::Lens,
+    /// A constant in the filter lets no row pass.
+    pub nothing: bool,
 }
 
 /// For every table that holds rows of `table`, an index led by column `slot`.
@@ -167,6 +169,25 @@ pub(super) fn comparison(engine: &Execution, b: &Bound, index:&Index, i: usize, 
     None
 }
 
+/// A comparison of a date or timestamp key with a value of another such type:
+/// the operator and the first and last key for which it can hold.
+fn nearby(engine: &Execution, b: &Bound, index: &Index, i: usize, ty: Type) -> Option<(CmpOp, Value, Value)> {
+    use CmpOp::*;
+    let Kind::Cmp(op, x, y) = &b.kind else { return None; };
+    let key = |b: &Bound| match &b.kind {
+        Kind::Cast { operand, truncate: None } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
+        _ => None,
+    };
+    let (op, other, value) = match (key(x), key(y)) {
+        (Some(other), _) => (*op, other, y),
+        (_, Some(other)) => (match op { Lt => Gt, Gt => Lt, LtEq => GtEq, GtEq => LtEq, other => *other }, other, x),
+        _ => return None,
+    };
+    if op == NotEq { return None; }
+    let (first, last) = given::instants(engine.engine, &literal(engine, value, other)?, other, ty)?;
+    Some((op, first, last))
+}
+
 fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
     if sort.is_empty() || sort.len() > index.keys.len().saturating_sub(skip) { return None; }
     for reverse in [false, true] {
@@ -186,30 +207,50 @@ impl<'a> Path<'a> {
     /// How to read `table`, with its partitions unless `only`. The rows of
     /// several partitions come in no order.
     pub fn over(engine: &Execution<'a>, table: &'a Table, filter: Option<&Bound>, sort: &[SortKey], only: bool) -> Result<Path<'a>, SqlError> {
+        Self::beside(engine,table,filter,sort,only,usize::MAX,&[])
+    }
+
+    /// The same where the filter's columns from `width` on are those of the
+    /// queries around, whose values are `outer`.
+    pub fn beside(engine: &Execution<'a>, table: &'a Table, filter: Option<&Bound>, sort: &[SortKey], only: bool, width: usize, outer: &[Value]) -> Result<Path<'a>, SqlError> {
+        if terms(filter).iter().any(|b| matches!(b.kind, Kind::Const(Value::Bool(false) | Value::Null))) {
+            return Ok(Path { nothing: true, ..Path::default() });
+        }
+        let tests = given::tests(engine,Some(table),filter,width,outer)?;
+        let known = tests.all();
         if !only && table.part.heirs {
             let members = engine.engine.members(table,false);
             if members.len() > 1 {
                 let mut parts = Vec::new();
                 for m in members {
-                    let filter = filter.map(|f| inherit::mapped(&m.lens,f));
-                    parts.push((m.table,Path { lens:m.lens,..Path::choose(engine,m.table,filter.as_ref(),&[]) }));
+                    let written: Vec<Bound> = tests.written.iter().map(|b| inherit::mapped(&m.lens,b)).collect();
+                    let known: Vec<Bound> = known.iter().map(|b| inherit::mapped(&m.lens,b)).collect();
+                    let path = Path::choose(engine,m.table,&written.iter().collect::<Vec<_>>(),&known.iter().collect::<Vec<_>>(),&[]);
+                    parts.push((m.table,Path { lens:m.lens,..path }));
                 }
                 return Ok(Path { parts, ..Path::default() });
             }
         }
-        if only || table.part.key.is_none() { return Ok(Path::choose(engine,table,filter,sort)); }
+        if only || table.part.key.is_none() { return Ok(Path::choose(engine,table,&tests.written,&known,sort)); }
         let mut parts = Vec::new();
-        for t in engine.engine.matching(engine,table,filter)? { parts.push((t,Path::choose(engine,t,filter,&[]))); }
+        for t in engine.engine.matching(engine,table,&tests.certain())? { parts.push((t,Path::choose(engine,t,&tests.written,&known,&[]))); }
         Ok(Path { parts, ..Path::default() })
     }
 
-    pub fn choose(engine: &Execution, table: &'a Table, filter: Option<&Bound>, sort: &[SortKey]) -> Path<'a> {
+    /// Whether it looks up one key that one of the terms `asked` gives.
+    pub fn looks_up(&self, asked: &BTreeSet<usize>) -> bool {
+        if !self.parts.is_empty() { return self.parts.iter().all(|(_,p)| p.looks_up(asked)); }
+        self.index.is_some() && self.probe.is_none() && !self.gathers() && self.used.iter().any(|n| asked.contains(n))
+    }
+
+    /// `written` are the terms as the statement has them, `tests` the same
+    /// with the values that are known.
+    fn choose(engine: &Execution, table: &'a Table, written: &[&Bound], tests: &[&Bound], sort: &[SortKey]) -> Path<'a> {
         let mut best = Path::default();
         // Whether the best btree path has an equality or IN prefix.
         let mut best_eq = false;
-        let tests = terms(filter);
         for index in &table.indexes {
-            if index.extra.invalid || index.extra.access.is_some() || !index.implied(&tests) { continue; }
+            if index.extra.invalid || index.extra.access.is_some() || !index.implied(written) { continue; }
             let mut path = Path { index: Some(index), ..Path::default() };
             let mut prefix = Vec::new();
             for (i,c) in index.spec.columns.iter().enumerate() {
@@ -226,7 +267,13 @@ impl<'a> Path<'a> {
                         }
                         Kind::InList { tests, negated: false, .. } => {
                             let mut values = BTreeMap::new();
-                            for test in crate::in_list::tests(engine, tests).iter().flat_map(|t| t.iter()) {
+                            let found = crate::in_list::tests(engine, tests);
+                            // An array without a value that can be equal.
+                            if found.as_ref().is_some_and(|t| t.is_empty()) && crate::in_list::array(tests).is_some_and(|(x, _)| index.matches(i, x)) {
+                                list = Some((n, values));
+                                continue;
+                            }
+                            for test in found.iter().flat_map(|t| t.iter()) {
                                 if let Some((Eq, value)) = comparison(engine, test, index,i, c.ty) {
                                     if let Ok(k) = btree::encode(&[*c], &[value.clone()]) {
                                         values.insert(k, value);
@@ -259,6 +306,12 @@ impl<'a> Path<'a> {
                                         if matches!(op, Gt | GtEq) != c.desc { low = end; } else { high = end; }
                                     }
                                 }
+                            } else if let Some((op, first, last)) = nearby(engine, b, index, i, c.ty) {
+                                let first = matches!(op, Eq | Gt | GtEq).then_some((n, (first, true)));
+                                let last = matches!(op, Eq | Lt | LtEq).then_some((n, (last, true)));
+                                let (start, end) = if c.desc { (last, first) } else { (first, last) };
+                                low = low.or(start);
+                                high = high.or(end);
                             }
                         }
                     }
@@ -271,6 +324,10 @@ impl<'a> Path<'a> {
                 }
                 if let Some((n, values)) = list {
                     path.used.push(n);
+                    if values.is_empty() {
+                        let none = || Endpoint::new(&prefix, Some((Value::Null, false)));
+                        path.spans.push((none(), none()));
+                    }
                     for (_, v) in values {
                         path.spans.push((Endpoint::new(&prefix, Some((v.clone(), true))),
                             Endpoint::new(&prefix, Some((v, true)))));
@@ -302,7 +359,7 @@ impl<'a> Path<'a> {
         // btree path that only bounds a range and provides no order.
         if !best_eq && !best.ordered {
             // BRIN, as PostgreSQL plans it, gives way to any btree path.
-            if let Some((index,probe,used)) = methods::probe(engine,table,&tests).filter(|p| best.index.is_none() || !methods::brin(p.0)) {
+            if let Some((index,probe,used)) = methods::probe(engine,table,written,tests).filter(|p| best.index.is_none() || !methods::brin(p.0)) {
                 return Path { index: Some(index), used, probe: Some(probe), ..Path::default() };
             }
         }
@@ -313,6 +370,7 @@ impl<'a> Path<'a> {
     /// that it may write through the transaction.
     pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> {
+        if self.nothing { return Ok(()); }
         let own = [(table,self)];
         let parts: Vec<(&Table,&Path)> = if self.parts.is_empty() { own.to_vec() } else { self.parts.iter().map(|(t,p)| (*t,p)).collect() };
         // An invoked function can write through this transaction. Release

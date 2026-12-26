@@ -594,14 +594,13 @@ impl Engine {
         Node::new(t,t.part.key.as_ref().ok_or_else(no_transaction)?,&self.partitions(t))
     }
 
-    /// The tables under a partitioned table that can hold rows passing `filter`.
-    pub(super) fn matching<'a>(&'a self, engine: &Execution, t: &'a Table, filter: Option<&Bound>) -> Result<Vec<&'a Table>,SqlError> {
-        let tests = access::terms(filter);
+    /// The tables under a partitioned table that can hold rows passing all of `tests`.
+    pub(super) fn matching<'a>(&'a self, engine: &Execution, t: &'a Table, tests: &[&Bound]) -> Result<Vec<&'a Table>,SqlError> {
         let mut all = Vec::new();
         let mut work = vec![t];
         while let Some(t) = work.pop() {
             if t.part.key.is_none() { all.push(t); continue; }
-            let kept = self.node(t)?.prune(engine,&tests)?;
+            let kept = self.node(t)?.prune(engine,tests)?;
             let mut next: Vec<_> = self.partitions(t).into_iter().filter(|c| kept.contains(&c.oid)).collect();
             next.reverse();
             work.extend(next);

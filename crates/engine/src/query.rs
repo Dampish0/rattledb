@@ -91,6 +91,8 @@ pub(crate) struct Execution<'a> {
     pub engine: &'a Engine,
     pub missing: Vec<Bound>,
     pub outer: Row,
+    /// EXPLAIN only shows the plan: no sub-query runs for it.
+    pub planning: bool,
     working: BTreeMap<usize,Arc<Vec<Row>>>,
     work_budget: Option<Arc<Mutex<usize>>>,
     /// With the outer aggregates where it was defined, if it reads any.
@@ -103,9 +105,12 @@ pub(crate) struct Execution<'a> {
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine) -> Execution<'a> { Self::sharing(engine, SharedMemo::default()) }
 
+    /// For a plan that is only shown.
+    pub fn planning(engine: &'a Engine) -> Execution<'a> { Execution { planning:true, ..Self::new(engine) } }
+
     /// An execution that shares the subquery results of others.
     pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> {
-        Execution { held: Default::default(), memo, engine, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), ctes: BTreeMap::new() }
+        Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), ctes: BTreeMap::new() }
     }
 
     /// The same, with an allowance of its own for the rows it makes.
@@ -578,7 +583,7 @@ impl Plan {
             depth += 6;
         }
         let base = self.base(engine)?;
-        let path = match base { Some((t,only)) => self.path(&Execution::new(engine),t,only)?, None => access::Path::default() };
+        let path = match base { Some((t,only)) => self.path(&Execution::planning(engine),t,only,&[])?, None => access::Path::default() };
         if !self.sort.is_empty() && !path.ordered {
             if let Some((table,_)) = base { explain::sort(engine, lines, depth, table, &self.sort); }
             else { explain::node(lines, depth, "Sort"); }
@@ -609,16 +614,16 @@ impl Plan {
     }
 
     /// Only a plain base relation can pass its ordering through projection.
-    fn base<'a>(&self, engine: &'a Engine) -> Result<Option<(&'a Table,bool)>, SqlError> {
+    pub(super) fn base<'a>(&self, engine: &'a Engine) -> Result<Option<(&'a Table,bool)>, SqlError> {
         match self.inputs.as_slice() {
             [input] => input.base(engine),
             _ => Ok(None),
         }
     }
 
-    fn path<'a>(&self, engine: &Execution<'a>, table: &'a Table, only: bool) -> Result<access::Path<'a>, SqlError> {
+    pub(super) fn path<'a>(&self, engine: &Execution<'a>, table: &'a Table, only: bool, outer: &[Value]) -> Result<access::Path<'a>, SqlError> {
         let ordered = self.limit.is_some() && self.sets.is_empty() && self.windows.is_empty() && self.srfs.is_empty();
-        access::Path::over(engine, table, self.filter.as_ref(), if ordered { &self.sort } else { &[] }, only)
+        access::Path::beside(engine, table, self.filter.as_ref(), if ordered { &self.sort } else { &[] }, only, self.width, outer)
     }
 
     /// Whether its rows come from its own FROM list and nowhere else.
@@ -811,7 +816,7 @@ impl Plan {
         let load = |n:usize,filter:Option<&Bound>| -> Result<Vec<(partitions::Spot,Row)>,SqlError> {
             let Some(Some((t,_,_))) = filters.get(n) else { return Err(scalar::bad()); };
             let only = self.marks.get(n).map_or(false,|m| m.only);
-            let path = if ordered { self.path(e,t,only)? } else { access::Path::over(e,t,filter,&[],only)? };
+            let path = if ordered { self.path(e,t,only,outer)? } else { access::Path::over(e,t,filter,&[],only)? };
             let mut rows = Vec::new();
             let system = self.marks.get(n).map_or(0,|m| m.system);
             path.scan(db,t,!db.objects.functions.is_empty(),|part,tid,mut row| {
@@ -946,7 +951,7 @@ impl Plan {
         let mut output = Vec::new();
         let kept = self.matching(engine,outer)?;
         let base = if kept.is_some() { None } else { self.base(engine.engine)? };
-        let path = match base { Some((t,only)) => self.path(engine,t,only)?, None => access::Path::default() };
+        let path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
         let sort = !self.sort.is_empty() && !path.ordered;
         let early = !self.with_ties && !grouped && self.windows.is_empty() && !sort && self.distinct.is_none();
         // Volatile targets such as nextval must see the final order and

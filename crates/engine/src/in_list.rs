@@ -124,7 +124,11 @@ pub(crate) fn tests<'b>(engine: &Execution, tests: &'b [Bound]) -> Option<Cow<'b
     let Some((x, items)) = array(tests) else { return Some(Cow::Borrowed(tests)); };
     let ty = items.ty.element()?;
     let found = if matches!(items.kind, Kind::Call(..)) { eval::eval(engine, items, &[], &[]).ok()? } else { access::literal(engine, items, items.ty)? };
-    let Value::Array(_, found) = found else { return None; };
+    let found = match found {
+        Value::Array(_, found) => found,
+        Value::Null => return Some(Cow::Owned(Vec::new())),
+        _ => return None,
+    };
     // An index on a narrower integer still finds the values.
     let x = match &x.kind {
         Kind::Cast { operand, truncate: None } if keyed(Type::Int8, operand.ty) && keyed(Type::Int8, x.ty) => &**operand,

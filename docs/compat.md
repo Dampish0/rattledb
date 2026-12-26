@@ -206,6 +206,7 @@ Known differences, kept out of those files:
 | `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
 | `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |
 | `SET EXPRESSION` and `DROP EXPRESSION` on one column in the same statement | 55000 in either order | runs them as written |
+| A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
 | An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
 | `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
 | Foreign keys that reference a partitioned table, in `pg_constraint` | one more row for each partition | one row |

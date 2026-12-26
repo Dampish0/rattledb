@@ -1,0 +1,533 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create table amr (id int primary key, v int, t text, d date);
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+insert into amr select i, i % 7, 'row ' || i, date '2026-01-01' + i % 50 from generate_series(1, 1200) i;
+--
+tag: INSERT 0 1200
+
+=== #3 (line 5)
+create index amr_v on amr (v, id);
+--
+tag: CREATE INDEX
+
+=== #4 (line 6)
+create index amr_low on amr (lower(t));
+--
+tag: CREATE INDEX
+
+=== #5 (line 7)
+create index amr_part on amr (d) where v = 3;
+--
+tag: CREATE INDEX
+
+=== #6 (line 8)
+create unique index amr_t on amr (t) include (v);
+--
+tag: CREATE INDEX
+
+=== #7 (line 9)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #8 (line 10)
+create function amr_found(out by_key bigint, out by_text bigint, out by_expression bigint, out by_v bigint, out in_part bigint)
+language plpgsql as $$
+declare n int; --
+begin
+  by_key := 0; by_text := 0; by_expression := 0; --
+  for k in 1..1210 loop
+    select count(*) into n from amr where id = k; by_key := by_key + n; --
+    select count(*) into n from amr where t = 'row ' || k; by_text := by_text + n; --
+    select count(*) into n from amr where lower(t) = 'row ' || k; by_expression := by_expression + n; --
+  end loop; --
+  by_v := 0; --
+  for k in 0..7 loop select count(*) into n from amr where v = k; by_v := by_v + n; end loop; --
+  select count(*) into in_part from amr where v = 3 and d >= '2026-01-01'; --
+end $$;
+--
+tag: CREATE FUNCTION
+
+=== #9 (line 24)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #10 (line 25)
+alter table amr add column a1 int;
+--
+tag: ALTER TABLE
+
+=== #11 (line 26)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #12 (line 27)
+alter table amr add column a2 int not null default 5;
+--
+tag: ALTER TABLE
+
+=== #13 (line 28)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #14 (line 29)
+alter table amr add column a3 text default 'some longer text that moves many rows';
+--
+tag: ALTER TABLE
+
+=== #15 (line 30)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #16 (line 31)
+alter table amr drop column a2;
+--
+tag: ALTER TABLE
+
+=== #17 (line 32)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #18 (line 33)
+alter table amr add column a4 int generated always as (id * 2) stored;
+--
+tag: ALTER TABLE
+
+=== #19 (line 34)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1200 | 1200 | 1200 | 1200 | 172
+tag: SELECT 1
+
+=== #20 (line 35)
+select count(*), sum(a4), min(a3), count(a1) from amr;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | count (int8 20)
+row: 1200 | 1441200 | some longer text that moves many rows | 0
+tag: SELECT 1
+
+=== #21 (line 38)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #22 (line 39)
+update amr set v = v + 1 where id % 100 = 0;
+--
+tag: UPDATE 12
+transaction status: T
+
+=== #23 (line 40)
+delete from amr where id between 41 and 45;
+--
+tag: DELETE 5
+transaction status: T
+
+=== #24 (line 41)
+insert into amr (id, v, t, d) select i, 1, 'row ' || i, '2026-02-02' from generate_series(41, 43) i;
+--
+tag: INSERT 0 3
+transaction status: T
+
+=== #25 (line 42)
+alter table amr add column b1 text default repeat('x', 40);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #26 (line 43)
+update amr set t = 'row ' || (id + 2) where id = 43;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #27 (line 44)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #28 (line 45)
+alter table amr add column b2 text default repeat('y', 60);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #29 (line 46)
+delete from amr where id < 500;
+--
+tag: DELETE 497
+transaction status: T
+
+=== #30 (line 47)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #31 (line 48)
+alter table amr add column b3 bigint default 7;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #32 (line 49)
+insert into amr (id, v, t, d) values (1201, 2, 'row 1201', '2026-03-03');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #33 (line 50)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1199 | 1199 | 1199 | 1199 | 171
+tag: SELECT 1
+transaction status: T
+
+=== #34 (line 51)
+commit;
+--
+tag: COMMIT
+
+=== #35 (line 52)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1199 | 1199 | 1199 | 1199 | 171
+tag: SELECT 1
+
+=== #36 (line 53)
+select count(*), sum(v), sum(length(b1)), sum(b3), min(length(a3)) from amr;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (numeric 1700) | min (int4 23)
+row: 1199 | 3602 | 47960 | 8393 | 37
+tag: SELECT 1
+
+=== #37 (line 54)
+update amr set v = v where id % 3 = 0;
+--
+tag: UPDATE 399
+
+=== #38 (line 55)
+delete from amr where id % 10 = 1;
+--
+tag: DELETE 121
+
+=== #39 (line 56)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1078 | 1078 | 1078 | 1078 | 154
+tag: SELECT 1
+
+=== #40 (line 57)
+insert into amr (id, v, t) values (2, 1, 'again');
+--
+ERROR 23505 duplicate key value violates unique constraint "amr_pkey" [DETAIL: Key (id)=(2) already exists.]
+
+=== #41 (line 58)
+insert into amr (id, v, t) values (5000, 1, 'row 2');
+--
+ERROR 23505 duplicate key value violates unique constraint "amr_t" [DETAIL: Key (t)=(row 2) already exists.]
+
+=== #42 (line 59)
+insert into amr (id, v, t) values (11, 1, 'row 11');
+--
+tag: INSERT 0 1
+
+=== #43 (line 62)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #44 (line 63)
+create index amr_one on amr (b3, id);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #45 (line 64)
+alter table amr add column c1 text default repeat('z', 50);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #46 (line 65)
+create index amr_two on amr (c1, id);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #47 (line 66)
+commit;
+--
+tag: COMMIT
+
+=== #48 (line 67)
+select count(*) from amr where b3 = 7 and id between 1 and 4000;
+--
+columns: count (int8 20)
+row: 1079
+tag: SELECT 1
+
+=== #49 (line 68)
+select count(*) from amr where c1 = repeat('z', 50) and id between 1 and 4000;
+--
+columns: count (int8 20)
+row: 1079
+tag: SELECT 1
+
+=== #50 (line 69)
+alter table amr drop column b1, drop column b3, add column e1 int default 1;
+--
+tag: ALTER TABLE
+
+=== #51 (line 70)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1079 | 1079 | 1079 | 1079 | 154
+tag: SELECT 1
+
+=== #52 (line 71)
+alter table amr alter column v type bigint, add column e2 text default repeat('w', 30);
+--
+tag: ALTER TABLE
+
+=== #53 (line 72)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1079 | 1079 | 1079 | 1079 | 154
+tag: SELECT 1
+
+=== #54 (line 73)
+vacuum full amr;
+--
+tag: VACUUM
+
+=== #55 (line 74)
+select * from amr_found();
+--
+columns: by_key (int8 20) | by_text (int8 20) | by_expression (int8 20) | by_v (int8 20) | in_part (int8 20)
+row: 1079 | 1079 | 1079 | 1079 | 154
+tag: SELECT 1
+
+=== #56 (line 75)
+drop table amr;
+--
+tag: DROP TABLE
+
+=== #57 (line 78)
+create table amr_words (id int primary key, tags int[], doc tsvector, body jsonb);
+--
+tag: CREATE TABLE
+
+=== #58 (line 79)
+insert into amr_words select i, array[i % 10, i % 13], to_tsvector('simple', 'word' || i % 20 || ' all'), jsonb_build_object('k', i % 9)
+  from generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #59 (line 81)
+create index amr_words_tags on amr_words using gin (tags);
+--
+tag: CREATE INDEX
+
+=== #60 (line 82)
+create index amr_words_doc on amr_words using gin (doc);
+--
+tag: CREATE INDEX
+
+=== #61 (line 83)
+create index amr_words_body on amr_words using gin (body);
+--
+tag: CREATE INDEX
+
+=== #62 (line 84)
+alter table amr_words add column more text default repeat('m', 70);
+--
+tag: ALTER TABLE
+
+=== #63 (line 85)
+select count(*) from amr_words where tags @> array[3];
+--
+columns: count (int8 20)
+row: 338
+tag: SELECT 1
+
+=== #64 (line 86)
+select count(*) from amr_words where doc @@ 'word7 & all';
+--
+columns: count (int8 20)
+row: 100
+tag: SELECT 1
+
+=== #65 (line 87)
+select count(*) from amr_words where body @> '{"k": 4}';
+--
+columns: count (int8 20)
+row: 222
+tag: SELECT 1
+
+=== #66 (line 88)
+alter table amr_words drop column more, add column n int default 3;
+--
+tag: ALTER TABLE
+
+=== #67 (line 89)
+delete from amr_words where id % 2 = 0;
+--
+tag: DELETE 1000
+
+=== #68 (line 90)
+select count(*) from amr_words where tags @> array[3];
+--
+columns: count (int8 20)
+row: 261
+tag: SELECT 1
+
+=== #69 (line 91)
+select count(*) from amr_words where doc @@ 'word7 & all';
+--
+columns: count (int8 20)
+row: 100
+tag: SELECT 1
+
+=== #70 (line 92)
+select count(*) from amr_words where body @> '{"k": 4}';
+--
+columns: count (int8 20)
+row: 111
+tag: SELECT 1
+
+=== #71 (line 93)
+vacuum full amr_words;
+--
+tag: VACUUM
+
+=== #72 (line 94)
+select count(*), sum(n) from amr_words where id > 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1000 | 3000
+tag: SELECT 1
+
+=== #73 (line 95)
+drop table amr_words;
+--
+tag: DROP TABLE
+
+=== #74 (line 98)
+create table amr_all (id int, v int, primary key (id)) partition by range (id);
+--
+tag: CREATE TABLE
+
+=== #75 (line 99)
+create table amr_1 partition of amr_all for values from (0) to (1500);
+--
+tag: CREATE TABLE
+
+=== #76 (line 100)
+create table amr_2 partition of amr_all for values from (1500) to (4000);
+--
+tag: CREATE TABLE
+
+=== #77 (line 101)
+insert into amr_all select i, i from generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #78 (line 102)
+alter table amr_all add column t text default repeat('p', 45);
+--
+tag: ALTER TABLE
+
+=== #79 (line 103)
+select count(*), sum(x.v) from generate_series(1, 3000) i join lateral (select v from amr_all a where a.id = i) x on true;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 4501500
+tag: SELECT 1
+
+=== #80 (line 104)
+drop table amr_all;
+--
+tag: DROP TABLE
+
+=== #81 (line 105)
+create table amr_span (id int primary key, r int4range, exclude using gist (r with &&));
+--
+tag: CREATE TABLE
+
+=== #82 (line 106)
+insert into amr_span select i, int4range(i * 10, i * 10 + 5) from generate_series(1, 1500) i;
+--
+tag: INSERT 0 1500
+
+=== #83 (line 107)
+alter table amr_span add column t text default repeat('q', 45);
+--
+tag: ALTER TABLE
+
+=== #84 (line 108)
+insert into amr_span values (2000, '[100,102)');
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "amr_span_r_excl"
+
+=== #85 (line 109)
+insert into amr_span values (2000, '[106,108)');
+--
+tag: INSERT 0 1
+
+=== #86 (line 110)
+select count(*) from amr_span where r && int4range(100, 200);
+--
+columns: count (int8 20)
+row: 11
+tag: SELECT 1
+
+=== #87 (line 111)
+vacuum full amr_span;
+--
+tag: VACUUM
+
+=== #88 (line 112)
+drop table amr_span;
+--
+tag: DROP TABLE
+
+=== #89 (line 113)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #90 (line 114)
+drop function amr_found();
+--
+tag: DROP FUNCTION
