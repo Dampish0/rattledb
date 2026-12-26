@@ -1,0 +1,377 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE iq (a int PRIMARY KEY, b text DEFAULT 'x', c int DEFAULT 5);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+CREATE SEQUENCE iq_s;
+--
+tag: CREATE SEQUENCE
+
+=== #3 (line 4)
+CREATE FUNCTION iq_seen() RETURNS bigint LANGUAGE sql STABLE AS 'SELECT count(*) FROM iq';
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 5)
+CREATE FUNCTION iq_seen_now() RETURNS bigint LANGUAGE sql VOLATILE AS 'SELECT count(*) FROM iq';
+--
+tag: CREATE FUNCTION
+
+=== #5 (line 6)
+INSERT INTO iq VALUES (1), (2), (3);
+--
+tag: INSERT 0 3
+
+=== #6 (line 7)
+INSERT INTO iq VALUES (4), ((SELECT count(*) + 10 FROM iq)), ((SELECT max(a) + 20 FROM iq)) RETURNING a;
+--
+columns: a (int4 23)
+row: 4
+row: 13
+row: 23
+tag: INSERT 0 3
+
+=== #7 (line 8)
+INSERT INTO iq VALUES (50), (60 + iq_seen()), (90 + iq_seen_now()), ((SELECT 80 + iq_seen())) RETURNING a;
+--
+columns: a (int4 23)
+row: 50
+row: 66
+row: 98
+row: 86
+tag: INSERT 0 4
+
+=== #8 (line 9)
+INSERT INTO iq (a, c) VALUES (301, (SELECT count(*) FROM iq)), (302, (SELECT count(*) FROM iq WHERE a > 300)) RETURNING a, c;
+--
+columns: a (int4 23) | c (int4 23)
+row: 301 | 10
+row: 302 | 0
+tag: INSERT 0 2
+
+=== #9 (line 10)
+INSERT INTO iq (a, b) VALUES (401, 'one'), (402, EXISTS (SELECT 1 FROM iq WHERE a = 401)), (403, 401 IN (SELECT a FROM iq)), (404, 401 <> ALL (SELECT a FROM iq)), (405, (401, 'one') IN (SELECT a, b FROM iq)), (406, ARRAY(SELECT a FROM iq WHERE a > 400 ORDER BY a)::text) RETURNING a, b;
+--
+columns: a (int4 23) | b (text 25)
+row: 401 | one
+row: 402 | false
+row: 403 | false
+row: 404 | true
+row: 405 | false
+row: 406 | {}
+tag: INSERT 0 6
+
+=== #10 (line 11)
+INSERT INTO iq (a, b) VALUES (501, 'x'), (502, CASE WHEN EXISTS (SELECT 1 FROM iq WHERE a = 501) THEN 'seen' ELSE 'unseen' END), (503, coalesce((SELECT b FROM iq WHERE a = 501), 'none')) RETURNING a, b;
+--
+columns: a (int4 23) | b (text 25)
+row: 501 | x
+row: 502 | unseen
+row: 503 | none
+tag: INSERT 0 3
+
+=== #11 (line 12)
+INSERT INTO iq (a, c) VALUES (601, nextval('iq_s')), (602, (SELECT nextval('iq_s'))), (603, nextval('iq_s') + (SELECT count(*) FROM iq WHERE a > 600)) RETURNING a, c;
+--
+columns: a (int4 23) | c (int4 23)
+row: 601 | 1
+row: 602 | 2
+row: 603 | 3
+tag: INSERT 0 3
+
+=== #12 (line 14)
+INSERT INTO iq (a, c) VALUES (701, 1), (701, (SELECT 1 / (count(*) - count(*)) FROM iq));
+--
+ERROR 22012 division by zero
+
+=== #13 (line 15)
+INSERT INTO iq (a, c) VALUES (701, 1), (1, 2), (702, (SELECT 1 / (count(*) - count(*)) FROM iq));
+--
+ERROR 23505 duplicate key value violates unique constraint "iq_pkey" [DETAIL: Key (a)=(1) already exists.]
+
+=== #14 (line 16)
+INSERT INTO iq (a, c) VALUES (701, 1), (702, CASE WHEN true THEN 3 ELSE (SELECT 1 / (count(*) - count(*)) FROM iq) END) RETURNING a, c;
+--
+columns: a (int4 23) | c (int4 23)
+row: 701 | 1
+row: 702 | 3
+tag: INSERT 0 2
+
+=== #15 (line 17)
+INSERT INTO iq (a, c) VALUES (1, 1), (801, (SELECT count(*) FROM iq WHERE c = -1)), (2, (SELECT count(*) FROM iq WHERE a = 801)) ON CONFLICT (a) DO UPDATE SET c = excluded.c - 1 RETURNING a, c;
+--
+columns: a (int4 23) | c (int4 23)
+row: 1 | 0
+row: 801 | 0
+row: 2 | -1
+tag: INSERT 0 3
+
+=== #16 (line 18)
+PREPARE iq_p(int) AS INSERT INTO iq (a, c) VALUES ($1, 0), ($1 + 1, (SELECT count(*) FROM iq WHERE a >= $1)) RETURNING a, c;
+--
+tag: PREPARE
+
+=== #17 (line 19)
+EXECUTE iq_p(900);
+--
+columns: a (int4 23) | c (int4 23)
+row: 900 | 0
+row: 901 | 0
+tag: INSERT 0 2
+
+=== #18 (line 20)
+EXECUTE iq_p(800);
+--
+ERROR 23505 duplicate key value violates unique constraint "iq_pkey" [DETAIL: Key (a)=(801) already exists.]
+
+=== #19 (line 21)
+CREATE FUNCTION iq_twice() RETURNS text LANGUAGE plpgsql AS $$ DECLARE out text := ''; n int; BEGIN FOR i IN 1..3 LOOP INSERT INTO iq (a, c) VALUES (1000 + 2 * i, 0), (1001 + 2 * i, (SELECT count(*) FROM iq WHERE a > 1000)); SELECT c INTO n FROM iq WHERE a = 1001 + 2 * i; out := out || n || ' '; END LOOP; RETURN out; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #20 (line 22)
+SELECT iq_twice();
+--
+columns: iq_twice (text 25)
+row: "0 2 4 "
+tag: SELECT 1
+
+=== #21 (line 24)
+CREATE ROLE iq_role;
+--
+tag: CREATE ROLE
+
+=== #22 (line 25)
+CREATE TABLE iq_own (a int);
+--
+tag: CREATE TABLE
+
+=== #23 (line 26)
+GRANT ALL ON iq_own TO iq_role;
+--
+tag: GRANT
+
+=== #24 (line 27)
+INSERT INTO iq_own VALUES (1);
+--
+tag: INSERT 0 1
+
+=== #25 (line 28)
+ALTER TABLE iq_own ENABLE ROW LEVEL SECURITY;
+--
+tag: ALTER TABLE
+
+=== #26 (line 29)
+CREATE POLICY few ON iq_own WITH CHECK ((SELECT count(*) FROM iq_own) < 2);
+--
+tag: CREATE POLICY
+
+=== #27 (line 30)
+SET ROLE iq_role;
+--
+tag: SET
+
+=== #28 (line 31)
+SELECT * FROM iq_own;
+--
+columns: a (int4 23)
+tag: SELECT 0
+
+=== #29 (line 32)
+INSERT INTO iq_own VALUES (2);
+--
+tag: INSERT 0 1
+
+=== #30 (line 33)
+RESET ROLE;
+--
+tag: RESET
+
+=== #31 (line 34)
+CREATE POLICY shown ON iq_own FOR SELECT USING (true);
+--
+tag: CREATE POLICY
+
+=== #32 (line 35)
+SET ROLE iq_role;
+--
+tag: SET
+
+=== #33 (line 36)
+INSERT INTO iq_own VALUES (3);
+--
+ERROR 42501 new row violates row-level security policy for table "iq_own"
+
+=== #34 (line 37)
+UPDATE iq_own SET a = 4;
+--
+tag: UPDATE 0
+
+=== #35 (line 38)
+RESET ROLE;
+--
+tag: RESET
+
+=== #36 (line 39)
+DROP POLICY few ON iq_own;
+--
+tag: DROP POLICY
+
+=== #37 (line 40)
+CREATE POLICY once ON iq_own FOR INSERT WITH CHECK (NOT EXISTS (SELECT 1 FROM iq_own o WHERE o.a = iq_own.a));
+--
+tag: CREATE POLICY
+
+=== #38 (line 41)
+CREATE POLICY changed ON iq_own FOR UPDATE USING (EXISTS (SELECT 1 FROM iq_own)) WITH CHECK (true);
+--
+tag: CREATE POLICY
+
+=== #39 (line 42)
+SET ROLE iq_role;
+--
+tag: SET
+
+=== #40 (line 43)
+INSERT INTO iq_own VALUES (5), (6);
+--
+tag: INSERT 0 2
+
+=== #41 (line 44)
+INSERT INTO iq_own VALUES (5);
+--
+ERROR 42501 new row violates row-level security policy for table "iq_own"
+
+=== #42 (line 45)
+UPDATE iq_own SET a = a + 10;
+--
+tag: UPDATE 4
+
+=== #43 (line 46)
+SELECT * FROM iq_own ORDER BY a;
+--
+columns: a (int4 23)
+row: 11
+row: 12
+row: 15
+row: 16
+tag: SELECT 4
+
+=== #44 (line 47)
+RESET ROLE;
+--
+tag: RESET
+
+=== #45 (line 48)
+CREATE POLICY round ON iq_own USING (true) WITH CHECK (EXISTS (SELECT 1 FROM iq_own));
+--
+tag: CREATE POLICY
+
+=== #46 (line 49)
+SET ROLE iq_role;
+--
+tag: SET
+
+=== #47 (line 50)
+SELECT * FROM iq_own ORDER BY a;
+--
+columns: a (int4 23)
+row: 11
+row: 12
+row: 15
+row: 16
+tag: SELECT 4
+
+=== #48 (line 51)
+INSERT INTO iq_own VALUES (7);
+--
+ERROR 42P17 infinite recursion detected in policy for relation "iq_own"
+
+=== #49 (line 52)
+UPDATE iq_own SET a = a + 1;
+--
+ERROR 42P17 infinite recursion detected in policy for relation "iq_own"
+
+=== #50 (line 53)
+DELETE FROM iq_own WHERE a = 0;
+--
+tag: DELETE 0
+
+=== #51 (line 54)
+RESET ROLE;
+--
+tag: RESET
+
+=== #52 (line 55)
+DROP POLICY round ON iq_own;
+--
+tag: DROP POLICY
+
+=== #53 (line 56)
+CREATE POLICY round ON iq_own FOR SELECT USING (EXISTS (SELECT 1 FROM iq_own));
+--
+tag: CREATE POLICY
+
+=== #54 (line 57)
+SET ROLE iq_role;
+--
+tag: SET
+
+=== #55 (line 58)
+SELECT * FROM iq_own ORDER BY a;
+--
+ERROR 42P17 infinite recursion detected in policy for relation "iq_own"
+
+=== #56 (line 59)
+DELETE FROM iq_own WHERE a = 0;
+--
+ERROR 42P17 infinite recursion detected in policy for relation "iq_own"
+
+=== #57 (line 60)
+RESET ROLE;
+--
+tag: RESET
+
+=== #58 (line 61)
+DROP TABLE iq_own;
+--
+tag: DROP TABLE
+
+=== #59 (line 62)
+DROP ROLE iq_role;
+--
+tag: DROP ROLE
+
+=== #60 (line 63)
+DROP TABLE iq CASCADE;
+--
+tag: DROP TABLE
+
+=== #61 (line 64)
+DROP FUNCTION iq_twice();
+--
+tag: DROP FUNCTION
+
+=== #62 (line 65)
+DROP FUNCTION iq_seen();
+--
+tag: DROP FUNCTION
+
+=== #63 (line 66)
+DROP FUNCTION iq_seen_now();
+--
+tag: DROP FUNCTION
+
+=== #64 (line 67)
+DROP SEQUENCE iq_s;
+--
+tag: DROP SEQUENCE
+
+=== #65 (line 68)
+DEALLOCATE iq_p;
+--
+tag: DEALLOCATE
