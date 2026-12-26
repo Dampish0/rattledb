@@ -380,6 +380,10 @@ impl<T: Entry> Pages<T> {
     /// The length of the list of twigs; the twigs count their own leaves.
     pub(crate) fn len(&self) -> usize { self.twigs.len() }
 
+    /// Whether these are the very pages of `other`, which takes no look at
+    /// the entries. Equal copies aren't.
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.twigs,&other.twigs) }
+
     /// What the entries weigh, in memory or not.
     pub(crate) fn bytes(&self) -> usize {
         let mut n = 0usize;

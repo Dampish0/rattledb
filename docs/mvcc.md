@@ -160,7 +160,10 @@ Its COW pages hold the transaction's own changes. Inserts take local
 TIDs with a slot outside the physical page range. Updates keep their
 local TID. An RC refresh applies the transaction's ordered edits to
 the new root. A rollback to a savepoint truncates the edits and
-reconstructs the surviving overlay. A new index is one edit with all its
+reconstructs the surviving overlay. When a refresh finds at least 32 edits,
+the changes that others made since are added to the overlay instead, unless
+they touch a relation that the transaction changed too. The same holds for
+the view that unique keys are checked against. A new index is one edit with all its
 sorted keys, and commit writes it in bulk. Commit translates every temporary
 TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.

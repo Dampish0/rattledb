@@ -14,6 +14,9 @@ use locks::{Client,Resource};
 use types::Value;
 use crate::Counter;
 
+/// Fewer edits than this are staged again on a new root one by one.
+const LARGE: usize = 32;
+
 /// The entries of an index, each with the address of its row.
 pub type Keys = Vec<(Vec<u8>,Tid)>;
 
@@ -68,7 +71,7 @@ pub(crate) struct Writes {
     bytes: usize,
     meter: Option<Arc<Meter>>,
     /// The rows of others that this changed.
-    touched: BTreeSet<(u32,Tid)>,
+    touched: Arc<BTreeSet<(u32,Tid)>>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
@@ -326,11 +329,23 @@ impl Txn {
         Ok(image)
     }
 
+    /// The overlay of a newer root. A large set isn't staged once more for
+    /// each commit of others that has nothing to do with its relations.
+    fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
+        if self.private.edits.len() >= LARGE {
+            if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
+                let mut image = root.fork(meter)?;
+                if image.follow_up(base,own)? { return Ok(image); }
+            }
+        }
+        self.overlay(root)
+    }
+
     pub(crate) fn rebase(&mut self,root:SnapshotGuard) -> Result<(),SqlError> {
         if self.view()?.changes().csn == root.changes().csn { return Ok(()); }
         // The constraint overlay of an older root would only pin it.
         *self.private.checked.get_mut() = None;
-        self.snapshot = Some(self.overlay(root.clone())?);
+        self.snapshot = Some(self.carried(root.clone())?);
         self.private.base = if self.pending() { Some(root) } else { None };
         Ok(())
     }
@@ -344,10 +359,10 @@ impl Txn {
         *self.private.checked.get_mut() = None;
         self.private.edits.truncate(n);
         self.private.log.truncate(n);
-        self.private.touched.clear();
+        self.private.touched = Arc::default();
         for change in &self.private.log {
             if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change {
-                if !synthetic(*tid) { self.private.touched.insert((*rel,*tid)); }
+                if !synthetic(*tid) { Arc::make_mut(&mut self.private.touched).insert((*rel,*tid)); }
             }
         }
         let root = self.private.base.clone().ok_or_else(corrupt)?;
@@ -446,7 +461,7 @@ impl Txn {
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
-        if !synthetic(tid) { self.private.touched.insert((rel,tid)); }
+        if !synthetic(tid) { Arc::make_mut(&mut self.private.touched).insert((rel,tid)); }
         Ok(tid)
     }
 
@@ -457,7 +472,7 @@ impl Txn {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
         let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
         self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
-        if !synthetic(tid) { self.private.touched.insert((rel,tid)); }
+        if !synthetic(tid) { Arc::make_mut(&mut self.private.touched).insert((rel,tid)); }
         Ok(tid)
     }
 
@@ -651,7 +666,7 @@ impl Txn {
                 image.stage_all(self.private.edits.get(n..).ok_or_else(corrupt)?,usize::MAX)?;
                 image
             }
-            None => self.overlay(latest)?,
+            None => self.carried(latest)?,
         };
         self.private.checked.set(Some(Box::new((csn,total,image.clone()))));
         Ok(image)

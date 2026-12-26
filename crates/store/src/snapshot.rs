@@ -297,6 +297,48 @@ impl Image {
         Ok(())
     }
 
+    /// Whether `rel` is here exactly what it is in `other`.
+    fn holds(&self, other: &Image, rel: u32) -> bool {
+        self.sizes.get(&rel) == other.sizes.get(&rel) && self.files.get(&rel) == other.files.get(&rel)
+            && match (self.rows.get(&rel),other.rows.get(&rel)) {
+                (Some(a),Some(b)) => a.same(b),
+                (None,None) => true,
+                _ => false,
+            }
+            && match (self.indexes.get(&rel),other.indexes.get(&rel)) {
+                (Some(a),Some(b)) => a.pairs.same(&b.pairs),
+                (None,None) => true,
+                _ => false,
+            }
+    }
+
+    /// Take from `own` what it changed since it was `base`. That takes no
+    /// work for each edit, but is right only if nobody else has changed the
+    /// same relations: if someone has, nothing happens and the answer is no.
+    fn adopt(&mut self, base: &Image, own: &Image) -> bool {
+        if self.generation != base.generation { return false; }
+        let defined = !Arc::ptr_eq(&own.catalog,&base.catalog);
+        if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return false; }
+        let gone = base.sizes.keys().filter(|r| !own.sizes.contains_key(*r));
+        let mut edited = Vec::new();
+        for rel in own.sizes.keys().chain(gone) {
+            if own.holds(base,*rel) { continue; }
+            if !self.holds(base,*rel) { return false; }
+            edited.push(*rel);
+        }
+        for rel in edited {
+            carry(&mut self.rows,&own.rows,rel);
+            carry(&mut self.indexes,&own.indexes,rel);
+            carry(&mut self.sizes,&own.sizes,rel);
+            carry(&mut self.files,&own.files,rel);
+        }
+        if defined { self.catalog = own.catalog.clone(); }
+        self.bytes = self.bytes.saturating_add(own.bytes).saturating_sub(base.bytes);
+        // The next row or version gets a number that none of these has.
+        self.next = self.next.max(own.next);
+        true
+    }
+
     fn remove(&mut self, rel: u32) {
         self.sizes.remove(&rel);
         self.files.remove(&rel);
@@ -316,6 +358,14 @@ impl Image {
             .chain(self.indexes.values().map(|i| i.pairs.len()))
             .fold(0usize, |n,p| n.saturating_add(p));
         pages.saturating_mul(16).saturating_add(self.sizes.len().saturating_mul(512))
+    }
+}
+
+/// Make the entry of `rel` in `to` the one in `from`.
+fn carry<T: Clone>(to: &mut BTreeMap<u32,T>, from: &BTreeMap<u32,T>, rel: u32) {
+    match from.get(&rel) {
+        Some(v) => { to.insert(rel,v.clone()); }
+        None => { to.remove(&rel); }
     }
 }
 
@@ -499,6 +549,11 @@ impl SnapshotGuard {
 
     pub(crate) fn stage_all(&mut self,edits:&[(CommandId,Edit)],limit:usize) -> Result<(),SqlError> {
         Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.apply_all(edits,limit,false)
+    }
+
+    /// Take over what `own`, a fork of `base` with edits, changed. See `Image::adopt`.
+    pub(crate) fn follow_up(&mut self,base:&Self,own:&Self) -> Result<bool,SqlError> {
+        Ok(Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.adopt(&base.0.image,&own.0.image))
     }
 
     pub(crate) fn encoded_key(&self,rel:u32,key:&[Value]) -> Result<Vec<u8>,SqlError> {

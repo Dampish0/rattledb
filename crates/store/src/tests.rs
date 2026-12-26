@@ -922,6 +922,71 @@ fn private_definitions() {
     assert!(rows.len() == 1 && rows.first().map(|r| r.1.clone()) == Some(row(1)));
 }
 
+/// A large private set goes on to a newer root without its edits being
+/// staged again, unless someone else changed the same relation.
+#[test]
+fn large_sets_move_on() {
+    let db = open(&scratch("move_on"));
+    let (rel, first) = setup(&db);
+    let (other, theirs) = setup(&db);
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    // The next root, after someone changed the row at `tid` of `to`.
+    let next = |prior: &SnapshotGuard, to: u32, tid: Tid, csn: Csn| {
+        let mut tx = ok(db.begin());
+        tx.statement(1,budget.limit());
+        let tid = ok(tx.update(to,tid,&row(-9)));
+        let Some(root) = ok(tx.prepare_image(Some(prior),&budget,csn,1)) else { panic!("no root"); };
+        ok(tx.commit());
+        (root,tid)
+    };
+    let mut tx = definer(&db, &base);
+    let made = ok(tx.create_relation());
+    ok(tx.catalog_put(made, b"made"));
+    let mut mine = Vec::new();
+    for n in 0..200 {
+        mine.push((ok(tx.insert(rel, &row(n))),row(n)));
+        ok(tx.insert(made, &row(n)));
+    }
+    let mine_too = ok(tx.scan(made));
+    // What the transaction sees after `add` more rows of its own.
+    let same = |tx: &Txn, mine: &Vec<(Tid,Vec<Value>)>, old: Vec<(Tid,Vec<Value>)>| {
+        let mut all = old;
+        all.extend(mine.iter().cloned());
+        assert!(ok(tx.scan(rel)) == all);
+        assert!(ok(tx.scan(made)) == mine_too);
+        assert!(ok(tx.catalog_scan()).len() == 3);
+    };
+    let (second,theirs) = next(&base,other,theirs,2);
+    ok(tx.repin(second.clone()));
+    same(&tx,&mine,vec![(first,row(1))]);
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    // The older root still has none of it.
+    assert!(ok(Txn::reader(second.clone()).scan(rel)) == vec![(first,row(1))]);
+    for n in 200..300 { mine.push((ok(tx.insert(rel, &row(n))),row(n))); }
+    let Some((gone,_)) = mine.pop() else { panic!("no row"); };
+    ok(tx.delete(rel,gone));
+    same(&tx,&mine,vec![(first,row(1))]);
+    // Now the same relation has a new version of its first row.
+    let (third,first) = next(&second,rel,first,3);
+    ok(tx.repin(third.clone()));
+    same(&tx,&mine,vec![(first,row(-9))]);
+    let mark = tx.mark();
+    let (fourth,theirs) = next(&third,other,theirs,4);
+    ok(tx.delete(rel,first));
+    ok(tx.repin(fourth));
+    same(&tx,&mine,Vec::new());
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    ok(tx.rollback_to(mark));
+    same(&tx,&mine,vec![(first,row(-9))]);
+    ok(install(&db, &tx, &mut []));
+    let tx = ok(db.begin());
+    assert!(ok(tx.scan(rel)).len() == mine.len() + 1);
+    assert!(ok(tx.scan(made)).len() == 200);
+}
+
 /// A private index holds every row at once. Equal keys follow the rows to
 /// the addresses that they get at the install, and later rows join them.
 #[test]
