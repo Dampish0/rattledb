@@ -2173,7 +2173,11 @@ fn computes(name: &str) -> bool {
 }
 
 /// Whether `b` always gives the same value for the same row. Computing it can fail.
-pub(super) fn repeatable(b: &Bound) -> bool {
+pub(super) fn repeatable(b: &Bound) -> bool { repeatable_with(b,&|_| false) }
+
+/// The same if the parts that `given` names are.
+pub(super) fn repeatable_with(b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool {
+    if given(b) { return true; }
     let fits = match &b.kind {
         Kind::NumericLiteral(_) | Kind::Arith(..) | Kind::Neg(_) | Kind::Concat(..) | Kind::Case { .. } | Kind::Coalesce(_)
         | Kind::NullIf { .. } | Kind::Extreme { .. } | Kind::Like { .. } | Kind::Cmp(..) | Kind::Distinct { .. } | Kind::And(..) | Kind::Or(..)
@@ -2181,9 +2185,10 @@ pub(super) fn repeatable(b: &Bound) -> bool {
         | Kind::Func(bind::Func::Lower | bind::Func::Upper | bind::Func::Length | bind::Func::Abs | bind::Func::Builtin(_),_) => true,
         Kind::Cast { operand, .. } => !matches!(operand.ty,Type::Named(_)) && !matches!(b.ty,Type::Named(_)),
         Kind::Call(name,_) if computes(name) || name == crate::in_list::ANY => true,
-        _ => return quiet(b),
+        Kind::Const(_) | Kind::Param(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Stable(..) => return true,
+        _ => false,
     };
-    fits && b.children().into_iter().all(repeatable)
+    fits && b.children().into_iter().all(|c| repeatable_with(c,given))
 }
 
 /// Whether `b` can be evaluated early, on rows the statement would otherwise

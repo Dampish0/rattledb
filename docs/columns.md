@@ -37,12 +37,21 @@ fit into 64 bits without the point.
 `crates/engine/src/by_column.rs` tests these on arrays, for scans and for the
 tables of a join:
 
-- a column compared with a constant or a parameter by `=`, `<>`, `<`, `<=`, `>`, `>=` or `BETWEEN`
+- a column compared with a constant, a parameter or a sub-query that gives one value and doesn't depend on the row, by `=`, `<>`, `<`, `<=`, `>`, `>=` or `BETWEEN`
 - `IN`, `= ANY(array)` and `NOT IN` with constants
 - `IS NULL`, `IS NOT NULL`, a boolean column and its negation
 - any condition on one text column alone that isn't volatile and calls no
   function that a user wrote, such as `LIKE`: it is evaluated once for each different text
 - two of these with `OR`
+- all of these on an expression instead of a column, and two columns or expressions compared with each other
+
+The expressions (`crates/engine/src/by_column/input.rs`) are
+
+- sums, differences and products of integers and `numeric` numbers, a `date` plus or minus an `integer`, and the difference of two dates
+- `CASE` and `COALESCE` of columns and expressions
+- anything else on one column alone that isn't volatile and calls no function that a user wrote, such as
+  `date_trunc('month', d)` or `length(x)`: it is evaluated once for each different value, and the results of up to
+  4096 values are remembered for the rest of the query
 
 Only the rows that pass are decoded. A condition that isn't in the list, or
 that fails with an error for some text, is tested on the rows that the others leave.
@@ -53,9 +62,9 @@ that fails with an error for some text, is tested on the rows that the others le
 
 - it reads one stored table that has no policy for the user and at least about 500 rows,
 - all of its conditions are in the list above,
-- it groups by columns that have arrays (not `double precision`), without `ROLLUP`, `CUBE` or several grouping sets, or not at all,
-- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and` and `bool_or`, without `DISTINCT`, `FILTER` or `ORDER BY`, and
-- their arguments are columns or, for numbers, sums, differences and products of columns and constants.
+- it groups by columns or expressions that have arrays (not `double precision`), without `ROLLUP`, `CUBE` or several grouping sets, or not at all,
+- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, and `stddev` and `variance` of `double precision` with their variants, without `DISTINCT` or `ORDER BY`, and
+- their arguments are columns or expressions, and the conditions of a `FILTER` are in the list, too.
 
 `HAVING`, window functions, sorting and the output work on the groups as usual.
 

@@ -306,6 +306,57 @@ impl Column {
         Column { ty,scale,data: Data::Whole(vec![value; rows]),gaps: Vec::new(),absent: false }
     }
 
+    /// No value in any of `rows` rows.
+    pub fn nothing(rows: usize) -> Column {
+        Column { ty: Type::Unknown,scale: 0,data: Data::Whole(vec![0; rows]),gaps: vec![NULL; rows],absent: false }
+    }
+
+    /// The column with values only in the rows of `keep`.
+    pub fn only(&self, keep: &[bool]) -> Column {
+        let mut out = self.clone();
+        if out.gaps.is_empty() { out.gaps.resize(self.len(),0); }
+        for (g,k) in out.gaps.iter_mut().zip(keep) { if !*k { *g = NULL; } }
+        // `sum` relies on it.
+        if let Data::Whole(v) = &mut out.data { for (x,k) in v.iter_mut().zip(keep) { if !*k { *x = 0; } } }
+        out
+    }
+
+    /// The values that each part has in its own rows, which no other part
+    /// has. The rest of the `rows` rows has none. None if no array holds them
+    /// together.
+    pub fn chosen<C: AsRef<Column>>(parts: &[(C,Vec<bool>)], rows: usize) -> Option<Column> {
+        let mut out = Column::nothing(rows);
+        for (part,own) in parts {
+            let part = part.as_ref();
+            if part.ty == Type::Unknown { continue; }
+            if out.ty == Type::Unknown {
+                out.ty = part.ty;
+                out.scale = part.scale;
+                match &part.data {
+                    Data::Whole(_) => {}
+                    Data::Float(_) => out.data = Data::Float(vec![0.0; rows]),
+                    Data::Words(_) => out.data = Data::Words(Words { places: vec![0; rows],..Words::default() }),
+                }
+            }
+            if out.ty != part.ty || out.scale != part.scale { return None; }
+            let mut taken = own.clone();
+            part.keep_there(&mut taken,false);
+            match (&mut out.data,&part.data) {
+                (Data::Whole(to),Data::Whole(v)) => for ((x,y),k) in to.iter_mut().zip(v).zip(&taken) { if *k { *x = *y; } },
+                (Data::Float(to),Data::Float(v)) => for ((x,y),k) in to.iter_mut().zip(v).zip(&taken) { if *k { *x = *y; } },
+                (Data::Words(to),Data::Words(v)) => {
+                    let first = u32::try_from(to.len()).ok()?;
+                    for n in 0..v.len() { to.push(v.word(n)); }
+                    for ((x,y),k) in to.places.iter_mut().zip(&v.places).zip(&taken) { if *k { *x = y.checked_add(first)?; } }
+                }
+                _ => return None,
+            }
+            for (g,k) in out.gaps.iter_mut().zip(&taken) { if *k { *g = 0; } }
+        }
+        if out.gaps.iter().all(|g| *g == 0) { out.gaps = Vec::new(); }
+        Some(out)
+    }
+
     /// The numbers, if that is what it has.
     pub fn whole(&self) -> Option<&[i64]> { if let Data::Whole(v) = &self.data { Some(v) } else { None } }
 
@@ -458,6 +509,30 @@ mod tests {
         let mut maker = Maker::new();
         for v in values { match v { Some(n) => maker.whole(Type::Int8,0,*n), None => maker.gap(false) } }
         maker.done().unwrap_or_else(|| Column::repeated(Type::Unknown,0,0,0))
+    }
+
+    #[test]
+    fn parts_of_columns() {
+        let a = numbers(&[Some(1),Some(2),None,Some(4)]);
+        let b = Column::repeated(Type::Int8,0,9,4);
+        let only = a.only(&[false,true,true,true]);
+        assert!(only == numbers(&[None,Some(2),None,Some(4)]) && only.sum(&[true; 4]) == 6);
+        let parts = [(Box::new(a.clone()),vec![true,false,true,false]),(Box::new(b),vec![false,true,false,false])];
+        assert!(Column::chosen(&parts,4) == Some(numbers(&[Some(1),Some(9),None,None])));
+        let finer = [(Box::new(a),vec![true,false,false,false]),(Box::new(Column::repeated(Type::Int8,2,9,4)),vec![false,true,true,true])];
+        assert!(Column::chosen(&finer,4) == None);
+        assert!(Column::nothing(4).count(&[true; 4]) == 0);
+        let words = |list: [&str; 3]| {
+            let mut maker = Maker::new();
+            for w in list { maker.word(Type::Text,w.as_bytes()); }
+            Box::new(maker.done().unwrap_or_else(|| Column::nothing(3)))
+        };
+        let both = Column::chosen(&[(words(["a","b","a"]),vec![false,true,false]),(words(["x","y","z"]),vec![true,false,true])],3);
+        assert!(both.is_some());
+        if let Some(Column { data: Data::Words(w), gaps, .. }) = both {
+            assert!(gaps.is_empty());
+            assert!(w.places().iter().map(|p| w.word(*p as usize)).collect::<Vec<_>>() == [b"x",b"b",b"z"]);
+        }
     }
 
     #[test]

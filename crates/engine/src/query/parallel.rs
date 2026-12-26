@@ -57,6 +57,9 @@ impl Engine {
     /// Whether a helper can evaluate `b`.
     pub(crate) fn portable(&self, b: &Bound) -> bool { join::repeatable(b) && self.self_contained(b) }
 
+    /// The same if helpers get the values of the parts that `given` names.
+    fn portable_with(&self, b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool { join::repeatable_with(b,given) && self.self_contained(b) }
+
     fn self_contained(&self, b: &Bound) -> bool {
         plain(b.ty) && match &b.kind {
             Kind::Stable(..) => true,
@@ -249,7 +252,7 @@ impl<'p> Scan<'_,'p> {
     /// the answers of the sub-query, which this thread gets for them.
     fn testable(&self, engine: &Execution) -> Result<bool,SqlError> {
         let db = engine.engine;
-        let others: Vec<&Bound> = access::terms(self.plan.filter.as_ref()).into_iter().filter(|t| !db.portable(t)).collect();
+        let others: Vec<&Bound> = access::terms(self.plan.filter.as_ref()).into_iter().filter(|t| !db.portable_with(t,&|b| correlated::given(engine,b).is_some())).collect();
         if others.is_empty() { return Ok(true); }
         if helpers(engine,self.table,self.path.reads().1) == 0 || !others.iter().all(|t| correlated::answerable(db,t)) { return Ok(false); }
         let rows = db.tx()?.about(self.table.oid).unwrap_or(0);
@@ -261,7 +264,7 @@ impl<'p> Scan<'_,'p> {
     /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
         if let Some(v) = super::vector::Vector::of(engine,self) {
-            if divides(self.plan,self.shape,engine.engine) && divided(engine,self.table,None,helpers(engine,self.table,None),&|e: &Execution,turn: &Turn| {
+            if divides_passing(self.plan,self.shape,engine.engine) && self.testable(engine)? && divided(engine,self.table,None,helpers(engine,self.table,None),&|e: &Execution,turn: &Turn| {
                 let mut own = Sink::new(self.plan,self.shape,self.outer);
                 let result = v.run(e,&mut own,&|| turn.over()).and_then(|read| if read { Ok(()) } else { Err(no_transaction()) });
                 (result,own)

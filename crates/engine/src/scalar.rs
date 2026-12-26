@@ -276,6 +276,14 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     }
 }
 
+/// What `extract` gives for a field.
+pub(super) fn field(field: datetime::Field) -> Res<Value> {
+    Ok(Value::Number(match field {
+        datetime::Field::Units(n,scale) => types::Numeric::of_units(n,scale),
+        datetime::Field::Infinite(negative) => types::Numeric::parse(if negative { "-Infinity" } else { "Infinity" })?,
+    }))
+}
+
 fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
     use Value::*;
     let z = db.settings.zone;
@@ -336,9 +344,7 @@ fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
             let (text,float) = t.zoned_part(field,*zone)?;
             return Ok(if name == "extract" { Number(types::Numeric::parse(&text)?) } else { Float8(float) });
         }
-        ("extract",[Text(field),Temporal(x)]) => return Ok(match x.extract(field,z)? {
-            Some((v,_)) => Number(types::Numeric::parse(&v)?), None => Null,
-        }),
+        ("extract",[Text(name),Temporal(x)]) => return x.field(name,z)?.map_or(Ok(Null),field),
         ("to_char",[Temporal(x),Text(fmt)]) => return Ok(x.to_char(fmt,z)?.map(Text).unwrap_or(Null)),
         ("to_timestamp",[Text(s),Text(fmt)]) => db.clock()?.to_timestamp(s,fmt)?,
         ("to_timestamp",[Float8(n)]) => datetime::to_timestamp(*n)?,

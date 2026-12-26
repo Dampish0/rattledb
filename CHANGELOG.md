@@ -14,6 +14,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 - Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
 - Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
+- That includes expressions: arithmetic, `CASE`, `COALESCE`, `date_trunc`, `extract`, functions of one column with few different values, `FILTER`, and the variance and deviation of `double precision`. A sub-query that doesn't depend on the row counts as a constant.
 - Small commits write much less to the log: checkpoints come after 256 MiB of it instead of 16 MiB, so the whole-page copies that follow each one are rare. Recovery after a crash reads more log, but handles each record several times faster.
 - Scans decode only the columns that a query reads, and test the filter before the rest of a row.
 - `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.

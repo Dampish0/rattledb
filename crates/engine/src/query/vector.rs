@@ -11,8 +11,8 @@
 use super::*;
 use super::sink::{weight, Group, Sink};
 use bind::AggFunc;
-use by_column::{Arrays, Loaded, Test};
-use columns::{Column, Data, Math, Seed, Slots, Words};
+use by_column::{Arrays, Input, Learned, Loaded, Test};
+use columns::{Column, Data, Seed, Slots, Words};
 use eval::totals::{plain, plus, Total};
 use std::collections::BTreeSet;
 
@@ -23,77 +23,22 @@ const KEYS: usize = 16;
 const DENSE: usize = 1 << 16;
 const BEFORE: i64 = 1024;
 
+/// How deeply an expression may nest.
+const DEEP: usize = 8;
+
 /// So many failures are no reason to stop trying.
 const MISSES: usize = 8;
 
-/// An aggregate's argument.
-enum Input {
-    Slot(usize),
-    /// A number that is the same for all rows.
-    Same(Type,u32,i64),
-    Math(Math,Type,Box<Input>,Box<Input>),
-}
-
-impl Input {
-    fn of(engine: &Execution, b: &Bound, outer: &[Value], width: usize, depth: usize) -> Option<Input> {
-        if let Some(n) = by_column::slot(b,width) { return Some(Input::Slot(n)); }
-        if !by_column::number(b.ty) || depth == 0 { return None; }
-        match &b.kind {
-            Kind::Cast { operand, truncate: None } if by_column::widens(operand.ty,b.ty) => Input::of(engine,operand,outer,width,depth.saturating_sub(1)),
-            Kind::Arith(op,x,y) if by_column::number(x.ty) && by_column::number(y.ty) => {
-                let op = match op {
-                    types::ArithmeticOp::Add => Math::Add,
-                    types::ArithmeticOp::Sub => Math::Sub,
-                    types::ArithmeticOp::Mul => Math::Mul,
-                    _ => return None,
-                };
-                let x = Input::of(engine,x,outer,width,depth.saturating_sub(1))?;
-                let y = Input::of(engine,y,outer,width,depth.saturating_sub(1))?;
-                Some(Input::Math(op,b.ty,Box::new(x),Box::new(y)))
-            }
-            _ => {
-                let (ty,scale,n) = by_column::whole(&by_column::constant(engine,b,outer,width)?)?;
-                by_column::number(ty).then_some(Input::Same(ty,scale,n))
-            }
-        }
-    }
-
-    fn slots(&self, out: &mut BTreeSet<usize>) {
-        match self {
-            Input::Slot(n) => { out.insert(*n); }
-            Input::Same(..) => {}
-            Input::Math(_,_,x,y) => { x.slots(out); y.slots(out); }
-        }
-    }
-
-    /// None if no array can hold it. Whether that is an error, only the rows
-    /// themselves can tell.
-    fn values(&self, from: &Loaded) -> Option<Arc<Column>> {
-        match self {
-            Input::Slot(n) => from.get(*n).cloned(),
-            Input::Same(ty,scale,n) => Some(Arc::new(Column::repeated(*ty,*scale,*n,from.rows))),
-            Input::Math(op,ty,x,y) => {
-                let (least,most) = match ty {
-                    Type::Int2 => (i64::from(i16::MIN),i64::from(i16::MAX)),
-                    Type::Int4 => (i64::from(i32::MIN),i64::from(i32::MAX)),
-                    _ => (i64::MIN,i64::MAX),
-                };
-                let (x,y) = (x.values(from)?,y.values(from)?);
-                let mut made = Column::math(*op,&x,&y,least,most)?;
-                made.ty = *ty;
-                Some(Arc::new(made))
-            }
-        }
-    }
-}
-
 /// What is done with an argument's values.
 #[derive(Clone,Copy,PartialEq)]
-enum Work { Rows, Count, Sum, Float, Least, Most }
+enum Work { Rows, Count, Sum, Float, Moments, Least, Most }
 
-struct Aggregate {
+/// An aggregate, or what one branch of its `CASE` adds to it.
+struct Aggregate<'s> {
+    /// Which one of the query's it is.
+    of: usize,
     work: Work,
-    input: Option<Input>,
+    input: Option<Input<'s>>,
     /// The type of the argument.
     ty: Type,
 }
@@ -106,9 +51,9 @@ pub(super) struct Vector<'s> {
     /// The columns of a row that later steps read.
     wanted: &'s [bool],
     tests: Vec<Test<'s>>,
-    /// The columns to group by.
-    keys: Vec<usize>,
-    aggregates: Vec<Aggregate>,
+    /// What to group by.
+    keys: Vec<Input<'s>>,
+    aggregates: Vec<Aggregate<'s>>,
     arrays: Arrays,
 }
 
@@ -118,6 +63,7 @@ enum Totals {
     Count(Vec<i64>),
     Sum(Vec<(i128,i64)>),
     Float(Vec<(f64,i64)>),
+    Moments(Vec<crate::stats::Moments>),
     Whole(Vec<Option<i64>>),
     Real(Vec<Option<f64>>),
     Word(Vec<Option<Vec<u8>>>),
@@ -129,6 +75,7 @@ impl Totals {
             Work::Rows | Work::Count => Totals::Count(vec![0]),
             Work::Sum => Totals::Sum(vec![(0,0)]),
             Work::Float => Totals::Float(vec![(0.0,0)]),
+            Work::Moments => Totals::Moments(vec![Default::default()]),
             Work::Least | Work::Most => match a.ty {
                 Type::Float8 => Totals::Real(vec![None]),
                 Type::Text | Type::Varchar => Totals::Word(vec![None]),
@@ -142,6 +89,7 @@ impl Totals {
             Totals::Count(v) => v.push(0),
             Totals::Sum(v) => v.push((0,0)),
             Totals::Float(v) => v.push((0.0,0)),
+            Totals::Moments(v) => v.push(Default::default()),
             Totals::Whole(v) => v.push(None),
             Totals::Real(v) => v.push(None),
             Totals::Word(v) => v.push(None),
@@ -154,7 +102,7 @@ impl Totals {
         match self {
             Totals::Count(_) => true,
             Totals::Sum(_) | Totals::Whole(_) => matches!(c.data,Data::Whole(_)),
-            Totals::Float(_) | Totals::Real(_) => matches!(c.data,Data::Float(_)),
+            Totals::Float(_) | Totals::Real(_) | Totals::Moments(_) => matches!(c.data,Data::Float(_)),
             Totals::Word(_) => matches!(c.data,Data::Words(_)),
         }
     }
@@ -184,6 +132,12 @@ impl Totals {
                     if let Some(t) = totals.get_mut(*g as usize) {
                         *t = (if t.1 == 0 { *x } else { plus(t.0,*x)? },t.1.wrapping_add(1));
                     }
+                }
+            }
+            (Totals::Moments(totals),Data::Float(v)) => {
+                for (n,(g,x)) in ids.iter().zip(v).enumerate() {
+                    if *g == 0 || gaps && !c.there(n) { continue; }
+                    if let Some(t) = totals.get_mut(*g as usize) { t.add_two(*x,*x)?; }
                 }
             }
             (Totals::Whole(totals),Data::Whole(v)) => {
@@ -248,6 +202,7 @@ impl Totals {
             Totals::Count(v) => Total::Count(v.get(g).copied().unwrap_or(0)),
             Totals::Sum(v) => { let (sum,count) = v.get(g).copied().unwrap_or((0,0)); Total::Sum(sum,scale,count) }
             Totals::Float(v) => { let (sum,count) = v.get(g).copied().unwrap_or((0.0,0)); Total::Float(sum,count) }
+            Totals::Moments(v) => Total::Moments(v.get_mut(g).map(std::mem::take).unwrap_or_default()),
             Totals::Whole(v) => Total::Best(match v.get(g).copied().flatten() {
                 Some(n) => columns::value(ty,scale,n).ok_or_else(scalar::bad)?,
                 None => Value::Null,
@@ -317,11 +272,13 @@ impl<'s> Vector<'s> {
         let mut keys = Vec::new();
         for i in set {
             let b = plan.group.get(*i)?;
-            keys.push(by_column::slot(b,width).filter(|_| b.ty != Type::Float8)?);
+            if b.ty == Type::Float8 { return None; }
+            keys.push(Input::of(engine,b,outer,width,DEEP)?);
         }
-        if !plan.group.iter().all(|b| by_column::slot(b,width).is_some()) { return None; }
+        // It sees only one row of the group.
+        if set.len() != plan.group.len() { return None; }
         let mut aggregates = Vec::new();
-        for spec in &plan.aggregates {
+        for (of,spec) in plan.aggregates.iter().enumerate() {
             if !plain(spec) { return None; }
             let ty = spec.arg.as_ref().map_or(Type::Unknown,|b| b.ty);
             let work = match spec.func {
@@ -329,21 +286,30 @@ impl<'s> Vector<'s> {
                 AggFunc::Count => Work::Count,
                 AggFunc::Sum | AggFunc::Avg if by_column::number(ty) => Work::Sum,
                 AggFunc::Sum | AggFunc::Avg if ty == Type::Float8 => Work::Float,
+                AggFunc::FloatStats(op) if crate::stats::pair(op).is_none() => Work::Moments,
                 AggFunc::Min if ty != Type::Bpchar => Work::Least,
                 AggFunc::Max if ty != Type::Bpchar => Work::Most,
                 AggFunc::BoolAnd if ty == Type::Bool => Work::Least,
                 AggFunc::BoolOr if ty == Type::Bool => Work::Most,
                 _ => return None,
             };
-            let input = match &spec.arg {
-                Some(b) if work != Work::Rows => Some(Input::of(engine,b,outer,width,8)?),
-                None if work != Work::Rows => return None,
-                _ => None,
+            let Some(b) = spec.arg.as_ref().filter(|_| work != Work::Rows) else {
+                if work != Work::Rows { return None; }
+                let input = match &spec.filter { Some(f) => Some(Input::Same(Type::Bool,0,1).filtered(engine,f,outer,width)?), None => None };
+                aggregates.push(Aggregate { of,work,input,ty });
+                continue;
             };
-            aggregates.push(Aggregate { work,input,ty });
+            // The branches of a CASE can have different scales. The sum has
+            // the greatest of those that it has numbers of.
+            let list = if work == Work::Sum && ty == Type::Numeric && spec.filter.is_none() { Input::apart(engine,b,outer,width,DEEP) } else { None };
+            for input in match list.filter(|l| !l.is_empty()) { Some(list) => list, None => vec![Input::of(engine,b,outer,width,DEEP)?] } {
+                let input = match &spec.filter { Some(f) => input.filtered(engine,f,outer,width)?, None => input };
+                aggregates.push(Aggregate { of,work,input: Some(input),ty });
+            }
         }
         let tests = match &plan.filter { Some(f) => Test::all(engine,f,outer,width)?, None => Vec::new() };
-        let mut slots: BTreeSet<usize> = keys.iter().copied().collect();
+        let mut slots = BTreeSet::new();
+        for k in &keys { k.slots(&mut slots); }
         for t in &tests { t.slots(&mut slots); }
         for a in &aggregates { if let Some(input) = &a.input { input.slots(&mut slots); } }
         Some(Vector { plan,table,outer,wanted: scan.path.named(table),tests,keys,aggregates,arrays: Arrays::new(table,slots) })
@@ -354,11 +320,12 @@ impl<'s> Vector<'s> {
     pub fn run(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool) -> Result<bool,SqlError> {
         let db = engine.engine;
         let mut reader = Reader { found: self.fresh(),tried: 0,missed: 0,ids: Vec::new(),key: Vec::new(),row: Vec::new() };
+        let learned = RefCell::default();
         let mut seen = 0i64;
         let read = db.tx()?.batches(self.table.oid,|batch| {
             db.check_cancel()?;
             if over() { return Ok(false); }
-            let rows = self.batch(engine,batch,&mut reader,sink)?;
+            let rows = self.batch(engine,batch,&learned,&mut reader,sink)?;
             seen = seen.saturating_add(i64::try_from(rows).unwrap_or(i64::MAX));
             Ok(true)
         });
@@ -383,11 +350,11 @@ impl<'s> Vector<'s> {
     }
 
     /// Returns how many rows the batch has.
-    fn batch(&self, engine: &Execution, batch: &mut store::Batch, reader: &mut Reader, sink: &mut Sink) -> Result<usize,SqlError> {
+    fn batch(&self, engine: &Execution, batch: &mut store::Batch, learned: &RefCell<Learned>, reader: &mut Reader, sink: &mut Sink) -> Result<usize,SqlError> {
         let mut keep = Vec::new();
         if reader.missed < MISSES || reader.missed.saturating_mul(2) < reader.tried {
             reader.tried = reader.tried.saturating_add(1);
-            let from = self.arrays.load(batch)?;
+            let from = self.arrays.load(batch,learned)?;
             keep.resize(from.rows,true);
             let sure = by_column::every(&self.tests,engine,&from,&mut keep);
             if !keep.iter().any(|k| *k) || sure && self.add(engine,batch,&from,&keep,reader,sink)? { return Ok(keep.len()); }
@@ -409,13 +376,13 @@ impl<'s> Vector<'s> {
     /// nothing has happened to them.
     fn add(&self, engine: &Execution, batch: &mut store::Batch, from: &Loaded, keep: &[bool], reader: &mut Reader, sink: &mut Sink) -> Result<bool,SqlError> {
         let mut keys = Vec::with_capacity(self.keys.len());
-        for n in &self.keys {
-            match from.get(*n) { Some(c) if !matches!(c.data,Data::Float(_)) => keys.push(c.clone()), _ => return Ok(false) }
+        for k in &self.keys {
+            match k.values(engine,from,keep) { Some(c) if !matches!(c.data,Data::Float(_)) => keys.push(c), _ => return Ok(false) }
         }
         let mut inputs = Vec::with_capacity(self.aggregates.len());
         for (a,totals) in self.aggregates.iter().zip(&reader.found.totals) {
             let Some(input) = &a.input else { inputs.push(None); continue; };
-            match input.values(from) { Some(c) if totals.takes(&c) => inputs.push(Some(c)), _ => return Ok(false) }
+            match input.values(engine,from,keep) { Some(c) if totals.takes(&c) => inputs.push(Some(c)), _ => return Ok(false) }
         }
         let scales: Vec<Option<u32>> = keys.iter().map(Some).chain(inputs.iter().map(|c| c.as_ref()))
             .map(|c| c.filter(|c| c.ty != Type::Unknown).map(|c| c.scale)).collect();
@@ -516,10 +483,12 @@ impl<'s> Vector<'s> {
         let mut old = std::mem::replace(found,self.fresh());
         for (n,(key,row)) in std::mem::take(&mut old.firsts).into_iter().enumerate() {
             engine.engine.check_cancel()?;
-            let mut states = Vec::with_capacity(self.aggregates.len());
-            for (at,((spec,a),totals)) in self.plan.aggregates.iter().zip(&self.aggregates).zip(old.totals.iter_mut()).enumerate() {
+            let mut states: Vec<AggState> = Vec::with_capacity(self.plan.aggregates.len());
+            for (at,(a,totals)) in self.aggregates.iter().zip(old.totals.iter_mut()).enumerate() {
+                let spec = self.plan.aggregates.get(a.of).ok_or_else(scalar::bad)?;
                 let scale = old.scales.get(self.keys.len().saturating_add(at)).copied().flatten().unwrap_or(0);
-                states.push(AggState::of_total(spec,totals.total(n.saturating_add(1),a.ty,scale)?)?);
+                let state = AggState::of_total(spec,totals.total(n.saturating_add(1),a.ty,scale)?)?;
+                match states.get_mut(a.of) { Some(all) => all.merge(spec,&state)?, None => states.push(state) }
             }
             sink.adopt(engine,key,Group { extras: Vec::new(),row,states })?;
         }

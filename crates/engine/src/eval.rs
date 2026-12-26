@@ -44,15 +44,15 @@ fn three_valued(value: Option<bool>) -> Value {
 }
 
 /// A value, or where it is.
-enum Seen<'a> { There(&'a Value), Made(Value) }
+pub(crate) enum Seen<'a> { There(&'a Value), Made(Value) }
 
 impl Seen<'_> {
-    fn get(&self) -> &Value {
+    pub fn get(&self) -> &Value {
         match self { Seen::There(v) => v, Seen::Made(v) => v }
     }
 
     /// The value to hold on to, which copies it only if it stays elsewhere.
-    fn take(self) -> Value {
+    pub fn take(self) -> Value {
         match self { Seen::There(v) => v.clone(), Seen::Made(v) => v }
     }
 }
@@ -71,7 +71,7 @@ pub(crate) fn there<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value
 /// `eval` for a value that is only looked at, without a copy of one that is
 /// there already.
 #[inline]
-fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregates: &[Value]) -> Result<Seen<'a>, SqlError> {
+pub(crate) fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregates: &[Value]) -> Result<Seen<'a>, SqlError> {
     match there(engine, b, row) {
         Some(v) => Ok(Seen::There(v)),
         None => eval(engine, b, row, aggregates).map(Seen::Made),
@@ -148,7 +148,8 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::Call(name,args) if name.starts_with("#json") =>
             crate::json_eval::eval_call(engine,name,args,b.ty,row,aggregates),
         Kind::Call(name,args) => {
-            let mut values = Vec::new();
+            if let Some(value) = crate::quick::call(engine,name,args,b.ty,row,aggregates)? { return Ok(value); }
+            let mut values = Vec::with_capacity(args.len());
             for a in args { values.push(eval(engine,a,row,aggregates)?); }
             if matches!(name.as_str(), "#identity" | "nextval" | "setval" | "currval" | "lastval" | "pg_get_serial_sequence") {
                 return engine.engine.counter(name,&values,args.first().map_or(b.pos, |a| a.pos));

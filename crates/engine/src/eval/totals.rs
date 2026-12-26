@@ -9,11 +9,13 @@ pub(crate) enum Total {
     Sum(i128,u32,i64),
     Float(f64,i64),
     Best(Value),
+    Moments(crate::stats::Moments),
 }
 
-/// Whether the aggregate is nothing more than its function of its argument.
+/// Whether the aggregate is nothing more than its function of its argument,
+/// where its filter lets a row pass.
 pub(crate) fn plain(spec: &AggSpec) -> bool {
-    merges(spec) && !unique(spec) && spec.filter.is_none() && spec.separator.is_none()
+    merges(spec) && !unique(spec) && spec.separator.is_none()
 }
 
 /// The sum as the row by row addition has it, or its error.
@@ -42,6 +44,7 @@ impl AggState {
                 *sum = Some(total);
                 if spec.func == AggFunc::Avg { state.count = count; }
             }
+            (Accumulator::FloatStats(_,all),Total::Moments(moments)) => *all = moments,
             (Accumulator::Extreme(best),Total::Best(value)) => *best = value,
             _ => return Err(crate::scalar::bad()),
         }

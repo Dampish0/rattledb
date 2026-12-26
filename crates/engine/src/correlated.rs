@@ -218,6 +218,36 @@ fn asked(b: &Bound) -> Option<&Plan> {
     }
 }
 
+/// The value of a subquery that the statement knows already.
+pub(crate) fn given(e: &Execution, b: &Bound) -> Option<Value> {
+    let Kind::Scalar(plan) = &b.kind else { return None; };
+    if plan.targets.len() != 1 { return None; }
+    let rows = e.memo().ok()?.rows.get(&plan.fixed.0?)?.clone();
+    match rows.as_slice() {
+        [] => Some(Value::Null),
+        [row] => row.first().cloned(),
+        _ => None,
+    }
+}
+
+/// Finds out the values of all subqueries in `b`. False if one of them has
+/// to wait until a row needs it, because it depends on the row, fails, or
+/// does more than to read a table.
+pub(super) fn settled(e: &Execution, b: &Bound) -> Result<bool,SqlError> {
+    if let Kind::Scalar(plan) = &b.kind {
+        if given(e,b).is_some() { return Ok(true); }
+        if e.planning || !plan.alone() || plan.targets.len() != 1 || !plan.only_reads() { return Ok(false); }
+        return match plan.subquery(e,&[],&[]) {
+            Ok(rows) => Ok(rows.len() <= 1),
+            Err(error) if final_error(&error) => Err(error),
+            Err(_) => Ok(false),
+        };
+    }
+    if b.plan().is_some() { return Ok(false); }
+    for c in b.children() { if !settled(e,c)? { return Ok(false); } }
+    Ok(true)
+}
+
 /// Whether other threads might test this part of a WHERE, with the answers
 /// that [`answered`] gets.
 pub(super) fn answerable(db: &Engine, term: &Bound) -> bool {

@@ -23,6 +23,11 @@ impl Moments {
     pub fn add(&mut self, op: &str, y: Value, x: Value) -> Result<(), SqlError> {
         let y = match y { Value::Float8(v) => v, _ => return Ok(()) };
         let x = match x { Value::Float8(v) => v, _ if pair(op).is_none() => y, _ => return Ok(()) };
+        self.add_two(y,x)
+    }
+
+    #[inline]
+    pub fn add_two(&mut self, y: f64, x: f64) -> Result<(), SqlError> {
         let old = self.n as f64;
         self.n = self.n.saturating_add(1);
         let n = self.n as f64;

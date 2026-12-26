@@ -155,6 +155,7 @@ pub use cursors::Cursors;
 mod signals;
 pub use signals::Signals;
 mod prepared_list;
+mod quick;
 mod functions;
 mod scalar;
 mod search;

@@ -87,7 +87,7 @@ pub(crate) type Mine<T> = Arc<Arc<T>>;
 /// computes in its InitPlans and hashed SubPlans.
 #[derive(Default)]
 pub(crate) struct Memo {
-    rows: BTreeMap<u64, Arc<Vec<Row>>>,
+    pub(super) rows: BTreeMap<u64, Arc<Vec<Row>>>,
     members: BTreeMap<u64, Mine<Members>>,
     /// Of the lists in [`crate::in_list`]; `None` for one to compare with.
     pub(super) lists: BTreeMap<u64, Arc<Option<Members>>>,
@@ -118,12 +118,16 @@ impl<T: Clone + Default> Clone for Later<T> {
 }
 
 impl Memo {
-    /// What another thread needs to answer `IN` and `EXISTS` as this one does.
+    /// What another thread needs to answer `IN`, `EXISTS` and subqueries with
+    /// one row as this one does.
     pub(super) fn answers(&self) -> Memo {
         let mut memo = Memo::default();
         for (id, m) in &self.members { memo.members.insert(*id, Arc::new(Arc::clone(m))); }
         for (id, seen) in &self.matches {
             if let correlated::Seen::Known(k) = seen { memo.matches.insert(*id, correlated::Seen::Known(Arc::new(Arc::clone(k)))); }
+        }
+        for (id, rows) in &self.rows {
+            if rows.len() <= 1 { memo.rows.insert(*id, Arc::new(rows.to_vec())); }
         }
         memo
     }
@@ -441,7 +445,7 @@ pub(crate) struct Plan {
     ctes: Vec<(usize, Plan)>,
     recursive: Option<Recursive>,
     inline: bool,
-    fixed: Fixed,
+    pub(super) fixed: Fixed,
     /// Tells the queries of a statement apart.
     pub(super) id: Fixed,
     set: Option<Box<SetPlan>>,
@@ -481,6 +485,17 @@ pub(super) fn mark_columns(b: &Bound, read: &mut [bool]) -> bool {
     b.children().into_iter().all(|x| mark_columns(x, read))
 }
 
+/// Like [`mark_columns`] for a condition whose subqueries are
+/// [`correlated::settled`], if the rest of it is repeatable and calls nothing.
+fn mark_known(b: &Bound, read: &mut [bool]) -> bool {
+    if matches!(b.kind, Kind::Scalar(_)) { return true; }
+    if !steady(b) || b.writes_large() || matches!(b.kind, Kind::Rows { .. }) { return false; }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_known(x, read))
+}
+
 /// Like [`mark_columns`], also for what `EXISTS` and `IN` read of the row.
 fn mark_all(b: &Bound, read: &mut [bool]) -> bool {
     match &b.kind {
@@ -514,6 +529,16 @@ impl Plan {
         self.joins_only() && self.marks.is_empty() && !self.pulled && !self.lifted && !self.with_ties && self.outer_slots.is_empty()
             && self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && self.group.is_empty() && self.sets.is_empty()
             && self.aggregates.is_empty() && self.having.is_none() && self.distinct.is_none() && self.offset.is_none()
+    }
+
+    /// Whether it does nothing but read one table: nobody can tell if it runs
+    /// although no row needs its answer.
+    pub(super) fn only_reads(&self) -> bool {
+        self.joins_only() && self.base_input().is_some() && self.srfs.is_empty() && self.group_srfs.is_empty() && self.windows.is_empty()
+            && self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having).chain(&self.limit).chain(&self.offset)
+                .chain(self.sort.iter().map(|k| &k.bound)).all(tidy)
+            && self.aggregates.iter().all(|a| a.user.is_none() && a.arg.iter().chain(&a.direct).chain(&a.separator).chain(&a.filter)
+                .chain(a.order.iter().map(|k| &k.bound)).all(tidy))
     }
 
     pub(super) fn unlimited(&self) -> bool { self.limit.is_none() }
@@ -1154,8 +1179,11 @@ impl Plan {
                 if shape.enough == usize::MAX && !calls { path.settle(engine,table)?; }
                 // The filter alone is tested on rows that aren't decoded any further.
                 let mut reads = vec![false; table.columns.len()];
-                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
-                    && mark_columns(f,&mut reads));
+                let queries = self.filter.as_ref().map_or(false,|f| f.queries());
+                let known = queries && !calls && policy.is_none() && system == 0 && by_column::worth(engine,table)
+                    && self.filter.as_ref().map_or(Ok(false),|f| correlated::settled(engine,f))?;
+                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if known { mark_known(f,&mut reads) }
+                    else { repeatable(f) && !f.can_call() && mark_columns(f,&mut reads) });
                 let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
                 if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
                     scan.read(engine,calls,|part,tid,row| {
@@ -2037,6 +2065,9 @@ fn tuple_key<'a>(engine: &Execution, parts: impl Iterator<Item = &'a Bound>, inp
     }
     Ok(Some(key))
 }
+
+/// Whether nothing happens when it's evaluated, except that it can fail.
+fn tidy(b: &Bound) -> bool { repeatable(b) && !b.can_call() }
 
 pub(crate) fn repeatable(b: &Bound) -> bool {
     steady(b) && b.children().iter().all(|c| repeatable(c))

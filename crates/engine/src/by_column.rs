@@ -11,6 +11,8 @@ use bind::CmpOp;
 use columns::{Column, Data, Maker};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+mod input;
+pub(crate) use input::{Input, Learned};
 
 /// A smaller table isn't worth the preparations.
 const WORTH: usize = 512;
@@ -28,6 +30,8 @@ pub(crate) struct Loaded<'a> {
     pub rows: usize,
     slots: &'a [usize],
     columns: Vec<Option<Arc<Column>>>,
+    /// What expressions over single columns gave so far.
+    learned: &'a RefCell<Learned>,
 }
 
 impl Arrays {
@@ -42,7 +46,7 @@ impl Arrays {
         Arrays { slots: slots.into_iter().collect(),defaults }
     }
 
-    pub fn load(&self, batch: &mut store::Batch) -> Result<Loaded<'_>,SqlError> {
+    pub fn load<'a>(&'a self, batch: &mut store::Batch, learned: &'a RefCell<Learned>) -> Result<Loaded<'a>,SqlError> {
         let mut columns = batch.columns(&self.slots)?;
         for (slot,default) in &self.defaults {
             let Ok(at) = self.slots.binary_search(slot) else { continue; };
@@ -54,7 +58,7 @@ impl Arrays {
             Some(c) => c.len(),
             None => batch.count()?,
         };
-        Ok(Loaded { rows,slots: &self.slots,columns })
+        Ok(Loaded { rows,slots: &self.slots,columns,learned })
     }
 }
 
@@ -91,6 +95,7 @@ pub(crate) fn slot(b: &Bound, width: usize) -> Option<usize> {
 pub(crate) fn constant(engine: &Execution, b: &Bound, outer: &[Value], width: usize) -> Option<Value> {
     match b.kind.column_slot() {
         Some(n) => outer.get(n.checked_sub(width)?).cloned(),
+        None if matches!(b.kind,Kind::Scalar(_)) => correlated::given(engine,b),
         None => access::literal(engine,b,b.ty),
     }
 }
@@ -103,12 +108,31 @@ pub(crate) fn whole(value: &Value) -> Option<(Type,u32,i64)> {
     Some((column.ty,column.scale,*column.whole()?.first()?))
 }
 
+/// A number with more places than a machine word holds: how many of them it
+/// does hold, and the units of the last one that lie below the number.
+fn below(value: &Value) -> Option<(u32,i64)> {
+    let Value::Number(n) = value else { return None; };
+    let text = n.to_string();
+    let (digits,negative) = match text.strip_prefix('-') { Some(d) => (d,true), None => (text.as_str(),false) };
+    let (whole,part) = digits.split_once('.')?;
+    for scale in (0..part.len().min(17)).rev() {
+        if let Ok(n) = format!("{}{}",whole,part.get(..scale)?).parse::<i64>() {
+            // The places after these aren't all zeros, or an array would hold the number.
+            if part.get(scale..)?.bytes().all(|b| b == b'0') { return None; }
+            return Some((u32::try_from(scale).ok()?,if negative { n.checked_neg()?.checked_sub(1)? } else { n }));
+        }
+    }
+    None
+}
+
 /// One condition. The number after a scale counts units of the last place.
 pub(crate) enum Test<'b> {
     Never,
     /// There is a value, or, if true, there is none.
     There(usize,bool),
     Number(usize,CmpOp,Type,u32,i64),
+    /// The same for numbers that have no more places than this scale.
+    Coarse(usize,CmpOp,u32,i64),
     /// One of the numbers, in order, or, if true, none of them.
     Among(usize,Type,u32,Vec<i64>,bool),
     Float(usize,CmpOp,f64),
@@ -116,6 +140,10 @@ pub(crate) enum Test<'b> {
     /// Something about a text, evaluated in a row of so many columns.
     Each(usize,&'b Bound,usize),
     Either(Vec<Test<'b>>,Vec<Test<'b>>),
+    /// What the test says of a column is so of this.
+    Made(Box<Input<'b>>,Box<Test<'b>>),
+    /// A comparison of two things that are no constants.
+    Pair(CmpOp,Box<Input<'b>>,Box<Input<'b>>),
 }
 
 fn reversed(op: CmpOp) -> CmpOp {
@@ -138,7 +166,23 @@ impl<'b> Test<'b> {
             Kind::Or(x,y) => Test::all(engine,x,outer,width).zip(Test::all(engine,y,outer,width)).map(|(x,y)| Test::Either(x,y)),
             _ => None,
         };
-        found.or_else(|| Test::each(b,outer,width))
+        found.or_else(|| Test::each(b,outer,width)).or_else(|| Test::made(engine,b,outer,width))
+    }
+
+    fn made(engine: &Execution, b: &'b Bound, outer: &[Value], width: usize) -> Option<Test<'b>> {
+        if let Kind::Cmp(op,x,y) = &b.kind {
+            let against = |x: &'b Bound,op,y| match Test::compared(engine,0,x.ty,op,y,outer,width)? {
+                Test::Never => Some(Test::Never),
+                test => Some(Test::Made(Box::new(Input::of(engine,x,outer,width,8)?),Box::new(test))),
+            };
+            let found = against(x,*op,y).or_else(|| against(y,reversed(*op),x)).or_else(|| {
+                if x.ty != y.ty && !(number(x.ty) && number(y.ty)) || matches!(x.ty,Type::Float8 | Type::Text | Type::Varchar | Type::Bpchar) { return None; }
+                Some(Test::Pair(*op,Box::new(Input::of(engine,x,outer,width,8)?),Box::new(Input::of(engine,y,outer,width,8)?)))
+            });
+            if found.is_some() { return found; }
+        }
+        if b.ty != Type::Bool { return None; }
+        Some(Test::Made(Box::new(Input::each(b,outer,width)?),Box::new(Test::Number(0,CmpOp::Eq,Type::Bool,0,1))))
     }
 
     /// Tests that together say what `b` does.
@@ -153,7 +197,16 @@ impl<'b> Test<'b> {
             Value::Text(s) if matches!(ty,Type::Text | Type::Varchar) => Test::Word(n,op,Type::Text,s.into_bytes()),
             Value::Bpchar(s) if ty == Type::Bpchar => Test::Word(n,op,ty,columns::trimmed(s.as_bytes()).to_vec()),
             v => {
-                let (kind,scale,number_) = whole(&v)?;
+                let Some((kind,scale,number_)) = whole(&v) else {
+                    let (scale,n_) = below(&v).filter(|_| number(ty))?;
+                    // The constant lies between this unit and the next.
+                    return Some(match op {
+                        CmpOp::Eq => Test::Never,
+                        CmpOp::NotEq => Test::Coarse(n,CmpOp::GtEq,scale,i64::MIN),
+                        CmpOp::Lt | CmpOp::LtEq => Test::Coarse(n,CmpOp::LtEq,scale,n_),
+                        CmpOp::Gt | CmpOp::GtEq => Test::Coarse(n,CmpOp::Gt,scale,n_),
+                    });
+                };
                 if kind != ty && !(number(kind) && number(ty)) { return None; }
                 Test::Number(n,op,kind,scale,number_)
             }
@@ -189,19 +242,17 @@ impl<'b> Test<'b> {
     }
 
     fn each(b: &'b Bound, outer: &[Value], width: usize) -> Option<Test<'b>> {
-        let all = width.saturating_add(outer.len());
-        let mut reads = vec![false; all];
-        if !query::mark_columns(b,&mut reads) || b.can_call() || !join::repeatable(b) { return None; }
-        let mut read = reads.iter().enumerate().filter(|r| *r.1).map(|r| r.0);
-        let n = read.next().filter(|n| *n < width)?;
-        (read.next().is_none() && textual(b,n)).then_some(Test::Each(n,b,all))
+        let (n,all) = input::single(b,outer,width)?;
+        textual(b,n).then_some(Test::Each(n,b,all))
     }
 
     pub fn slots(&self, out: &mut BTreeSet<usize>) {
         match self {
             Test::Never => {}
-            Test::There(n,_) | Test::Number(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => { out.insert(*n); }
+            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => { out.insert(*n); }
             Test::Either(x,y) => for t in x.iter().chain(y) { t.slots(out); },
+            Test::Made(x,_) => x.slots(out),
+            Test::Pair(_,x,y) => { x.slots(out); y.slots(out); }
         }
     }
 
@@ -217,9 +268,18 @@ impl<'b> Test<'b> {
                 for (k,o) in keep.iter_mut().zip(other) { *k |= o; }
                 return sure;
             }
-            Test::There(n,_) | Test::Number(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => *n,
+            Test::Made(x,test) => return match x.values(engine,from,keep) { Some(c) => test.sift(engine,&c,keep), None => false },
+            Test::Pair(op,x,y) => {
+                let (Some(x),Some(y)) = (x.values(engine,from,keep),y.values(engine,from,keep)) else { return false; };
+                return paired(&x,&y,keep,*op);
+            }
+            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => *n,
         };
-        let Some(column) = from.get(n) else { return false; };
+        match from.get(n) { Some(column) => self.sift(engine,column,keep), None => false }
+    }
+
+    /// The same for the column that a test is about.
+    fn sift(&self, engine: &Execution, column: &Column, keep: &mut [bool]) -> bool {
         if let Test::There(_,without) = self { column.keep_there(keep,*without); return true; }
         // There is no value in any row. No comparison is true then, but what
         // else is asked about a text can be.
@@ -232,6 +292,10 @@ impl<'b> Test<'b> {
         match self {
             Test::Number(_,op,ty,scale,n) => {
                 if column.whole().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
+                limited(column,keep,*op,*scale,*n);
+            }
+            Test::Coarse(_,op,scale,n) => {
+                if column.whole().is_none() || !number(column.ty) || column.scale > *scale { return false; }
                 limited(column,keep,*op,*scale,*n);
             }
             Test::Among(_,ty,scale,values,not) => {
@@ -297,6 +361,25 @@ pub(crate) fn every(tests: &[Test], engine: &Execution, from: &Loaded, keep: &mu
     let mut sure = true;
     for t in tests { sure = t.keep(engine,from,keep) && sure; }
     sure
+}
+
+/// Keeps the rows for which the numbers of two columns compare like that.
+/// False if they aren't of one type, or too long with the places of both.
+fn paired(a: &Column, b: &Column, keep: &mut [bool], op: CmpOp) -> bool {
+    a.keep_there(keep,false);
+    b.keep_there(keep,false);
+    if a.ty == Type::Unknown || b.ty == Type::Unknown { return true; }
+    let (Some(x),Some(y)) = (a.whole(),b.whole()) else { return false; };
+    let scale = a.scale.max(b.scale);
+    let (Some(p),Some(q)) = (columns::power(scale.saturating_sub(a.scale)),columns::power(scale.saturating_sub(b.scale))) else { return false; };
+    if a.ty != b.ty && !(number(a.ty) && number(b.ty)) { return false; }
+    let (less,equal,more) = sides(op);
+    for (k,(x,y)) in keep.iter_mut().zip(x.iter().zip(y)) {
+        // No product of two machine words is longer than two of them.
+        let (x,y) = (i128::from(*x).wrapping_mul(i128::from(p)),i128::from(*y).wrapping_mul(i128::from(q)));
+        *k &= if x < y { less } else if x > y { more } else { equal };
+    }
+    true
 }
 
 /// For which outcomes of a comparison the operator holds.
@@ -367,7 +450,8 @@ impl<'b> Tests<'b> {
     /// Which rows pass, and whether that is certain. If it isn't, those that
     /// are left out don't pass all the same.
     pub fn kept(&self, engine: &Execution, batch: &mut store::Batch) -> Result<(Vec<bool>,bool),SqlError> {
-        let found = self.arrays.load(batch)?;
+        let learned = RefCell::default();
+        let found = self.arrays.load(batch,&learned)?;
         let mut keep = vec![true; found.rows];
         let sure = every(&self.list,engine,&found,&mut keep) && self.whole;
         Ok((keep,sure))
