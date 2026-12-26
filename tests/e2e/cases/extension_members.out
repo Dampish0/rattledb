@@ -1,0 +1,219 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+CREATE SCHEMA ext_m;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 2)
+SET search_path = ext_m;
+--
+tag: SET
+
+=== #3 (line 3)
+CREATE EXTENSION citext SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #4 (line 4)
+CREATE EXTENSION unaccent SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #5 (line 5)
+CREATE EXTENSION bloom SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #6 (line 6)
+CREATE EXTENSION tablefunc SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #7 (line 7)
+CREATE EXTENSION fuzzystrmatch SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #8 (line 8)
+CREATE EXTENSION btree_gin SCHEMA ext_m;
+--
+tag: CREATE EXTENSION
+
+=== #9 (line 9)
+CREATE EXTENSION pg_stat_statements SCHEMA public;
+--
+tag: CREATE EXTENSION
+
+=== #10 (line 11)
+SELECT e.extname, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_type t ON t.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.classid = 'pg_type'::regclass AND d.deptype = 'e' AND e.extname IN ('citext', 'tablefunc') GROUP BY 1 ORDER BY 1;
+--
+columns: extname (name 19) | count (int8 20)
+row: citext | 2
+row: tablefunc | 6
+tag: SELECT 2
+
+=== #11 (line 12)
+SELECT e.extname, t.typname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_type t ON t.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.classid = 'pg_type'::regclass AND d.deptype = 'e' AND e.extname IN ('citext', 'tablefunc') ORDER BY 1, 2;
+--
+columns: extname (name 19) | typname (name 19)
+row: citext | _citext
+row: citext | citext
+row: tablefunc | _tablefunc_crosstab_2
+row: tablefunc | _tablefunc_crosstab_3
+row: tablefunc | _tablefunc_crosstab_4
+row: tablefunc | tablefunc_crosstab_2
+row: tablefunc | tablefunc_crosstab_3
+row: tablefunc | tablefunc_crosstab_4
+tag: SELECT 8
+
+=== #12 (line 13)
+SELECT e.extname, c.relname, c.relkind FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_class c ON c.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.classid = 'pg_class'::regclass AND d.deptype = 'e' ORDER BY 2;
+--
+columns: extname (name 19) | relname (name 19) | relkind (char 18)
+row: pg_stat_statements | pg_stat_statements | v
+row: pg_stat_statements | pg_stat_statements_info | v
+tag: SELECT 2
+
+=== #13 (line 14)
+SELECT e.extname, a.amname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_am a ON a.oid = d.objid WHERE d.classid = 'pg_am'::regclass AND d.deptype = 'e';
+--
+columns: extname (name 19) | amname (name 19)
+row: bloom | bloom
+tag: SELECT 1
+
+=== #14 (line 15)
+SELECT e.extname, a.dictname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_ts_dict a ON a.oid = d.objid WHERE d.classid = 'pg_ts_dict'::regclass AND d.deptype = 'e';
+--
+columns: extname (name 19) | dictname (name 19)
+row: unaccent | unaccent
+tag: SELECT 1
+
+=== #15 (line 16)
+SELECT e.extname, a.tmplname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_ts_template a ON a.oid = d.objid WHERE d.classid = 'pg_ts_template'::regclass AND d.deptype = 'e';
+--
+columns: extname (name 19) | tmplname (name 19)
+row: unaccent | unaccent
+tag: SELECT 1
+
+=== #16 (line 17)
+SELECT e.extname, m.amname, c.opcname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_opclass c ON c.oid = d.objid JOIN pg_am m ON m.oid = c.opcmethod WHERE d.classid = 'pg_opclass'::regclass AND d.deptype = 'e' AND e.extname IN ('citext', 'bloom') AND c.opcname <> 'citext_pattern_ops' ORDER BY 1, 2, 3;
+--
+columns: extname (name 19) | amname (name 19) | opcname (name 19)
+row: bloom | bloom | int4_ops
+row: bloom | bloom | text_ops
+row: citext | btree | citext_ops
+row: citext | hash | citext_ops
+tag: SELECT 4
+
+=== #17 (line 18)
+SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid WHERE d.classid IN ('pg_opclass'::regclass, 'pg_opfamily'::regclass) AND d.deptype = 'e' AND e.extname = 'btree_gin';
+--
+columns: count (int8 20)
+row: 58
+tag: SELECT 1
+
+=== #18 (line 19)
+SELECT e.extname, p.proname, count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid JOIN pg_proc p ON p.oid = d.objid WHERE d.classid = 'pg_proc'::regclass AND d.deptype = 'e' AND e.extname IN ('fuzzystrmatch', 'tablefunc') AND p.proname <> 'daitch_mokotoff' GROUP BY 1, 2 ORDER BY 1, 2;
+--
+columns: extname (name 19) | proname (name 19) | count (int8 20)
+row: fuzzystrmatch | difference | 1
+row: fuzzystrmatch | dmetaphone | 1
+row: fuzzystrmatch | dmetaphone_alt | 1
+row: fuzzystrmatch | levenshtein | 2
+row: fuzzystrmatch | levenshtein_less_equal | 2
+row: fuzzystrmatch | metaphone | 1
+row: fuzzystrmatch | soundex | 1
+row: fuzzystrmatch | text_soundex | 1
+row: tablefunc | connectby | 4
+row: tablefunc | crosstab | 3
+row: tablefunc | crosstab2 | 1
+row: tablefunc | crosstab3 | 1
+row: tablefunc | crosstab4 | 1
+row: tablefunc | normal_rand | 1
+tag: SELECT 14
+
+=== #19 (line 20)
+SELECT pg_describe_object(classid, objid, objsubid) FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'plpgsql') ORDER BY 1;
+--
+columns: pg_describe_object (text 25)
+row: function plpgsql_call_handler()
+row: function plpgsql_inline_handler(internal)
+row: function plpgsql_validator(oid)
+row: language plpgsql
+tag: SELECT 4
+
+=== #20 (line 22)
+SELECT proname FROM pg_proc p WHERE pronamespace = 'ext_m'::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e');
+--
+columns: proname (name 19)
+tag: SELECT 0
+
+=== #21 (line 23)
+SELECT typname FROM pg_type p WHERE typnamespace = 'ext_m'::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = p.oid AND d.deptype = 'e');
+--
+columns: typname (name 19)
+tag: SELECT 0
+
+=== #22 (line 25)
+SELECT e.extname, n.nspname, d.deptype FROM pg_depend d JOIN pg_extension e ON e.oid = d.objid JOIN pg_namespace n ON n.oid = d.refobjid WHERE d.classid = 'pg_extension'::regclass AND d.refclassid = 'pg_namespace'::regclass AND e.extname <> 'btree_gist' ORDER BY 1;
+--
+columns: extname (name 19) | nspname (name 19) | deptype (char 18)
+row: bloom | ext_m | n
+row: btree_gin | ext_m | n
+row: citext | ext_m | n
+row: fuzzystrmatch | ext_m | n
+row: pg_stat_statements | public | n
+row: tablefunc | ext_m | n
+row: unaccent | ext_m | n
+tag: SELECT 7
+
+=== #23 (line 27)
+CREATE FUNCTION mine() RETURNS int LANGUAGE sql AS 'SELECT 1';
+--
+tag: CREATE FUNCTION
+
+=== #24 (line 28)
+SELECT count(*) FROM pg_depend WHERE objid = 'mine'::regproc AND deptype = 'e';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #25 (line 29)
+DROP EXTENSION bloom, unaccent;
+--
+tag: DROP EXTENSION
+
+=== #26 (line 30)
+SELECT count(*) FROM pg_depend d WHERE d.classid IN ('pg_am'::regclass, 'pg_ts_dict'::regclass, 'pg_ts_template'::regclass) AND deptype = 'e';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #27 (line 31)
+DROP EXTENSION pg_stat_statements;
+--
+tag: DROP EXTENSION
+
+=== #28 (line 32)
+SELECT count(*) FROM pg_depend WHERE classid = 'pg_class'::regclass AND deptype = 'e';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #29 (line 33)
+DROP SCHEMA ext_m CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA
+
+=== #30 (line 34)
+SELECT count(*) FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid WHERE d.deptype = 'e' AND e.extname NOT IN ('plpgsql', 'btree_gist');
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1

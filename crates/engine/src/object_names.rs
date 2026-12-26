@@ -185,6 +185,9 @@ impl Engine {
             2606 => "pg_constraint", 2613 => "pg_largeobject_metadata",
             _ => return Err(unsupported(class)),
         };
+        if class == 1255 && u32::try_from(oid).is_ok_and(|id| extension_members::plpgsql_function(id).is_some()) {
+            return Ok(Some(format!("function {}",self.reg_name(2202,u32::try_from(oid).unwrap_or(0)))));
+        }
         let Some(row) = self.catalog_row(catalog,"oid",oid)? else { return Ok(None); };
         let id = row.id("oid");
         Ok(Some(match class {

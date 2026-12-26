@@ -5,7 +5,6 @@
 
 use super::*;
 use fts::{Config, Query, Vector};
-use types::search::reg_value;
 use types::Type::{self, Bool, Float4, Int2, Int4, Json, Jsonb, Regconfig, Regdictionary, Text, TsQuery, TsVector};
 
 /// How the binder spells a call: the prefix, `pg_proc`'s volatility and the name.
@@ -448,6 +447,8 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
         ("tsquery_or", [Q(x), Q(y)]) => query(x.combine(y, fts::Item::Or)),
         ("tsquery_not", [Q(x)]) => query(x.not()),
         ("regconfig_in", [T(text)]) => db.search_object(Regconfig, text)?,
+        ("regdictionary_in", [T(text)]) => db.search_object(Regdictionary, text)?,
+        ("regdictionary_kept", [T(text)]) => db.kept_dictionary(text)?,
         ("tsquery_contains", [Q(x), Q(y)]) => B(x.contains(y)),
         ("tsquery_contained", [Q(x), Q(y)]) => B(y.contains(x)),
         ("ts_match_vq", [V(v), Q(q)]) | ("ts_match_qv", [Q(q), V(v)]) => B(q.matches(v)),
@@ -591,7 +592,7 @@ pub(crate) fn rows(db: &Engine, name: &str, a: &[Value]) -> Result<Vec<Row>, Sql
                 let Some((_, alias, about)) = fts::parser::TOKEN_TYPES.iter().find(|t| t.0 == entry.token.kind)
                 else { continue };
                 let chain = config.chain(entry.token.kind);
-                let list = chain.dictionaries().map(|d| reg_value(Regdictionary, d.oid())).collect();
+                let list = chain.dictionaries().map(|d| db.regdictionary(d.oid())).collect();
                 let list = types::arrays::vector(Regdictionary, list)?;
                 // As PostgreSQL shows it: the first of them that knows the token, so a
                 // filter that changes a word is the one named.
@@ -600,7 +601,7 @@ pub(crate) fn rows(db: &Engine, name: &str, a: &[Value]) -> Result<Vec<Row>, Sql
                     _ => Some((d, d.lexize(&entry.token.text).into_iter().collect())),
                 });
                 let (dictionary, lexemes) = match known {
-                    Some((d, lexemes)) => (Some(reg_value(Regdictionary, d.oid())), strings(lexemes)?),
+                    Some((d, lexemes)) => (Some(db.regdictionary(d.oid())), strings(lexemes)?),
                     None => (None, Null),
                 };
                 out.push(vec![

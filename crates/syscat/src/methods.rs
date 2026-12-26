@@ -147,6 +147,23 @@ pub fn btree_gist_class(access: &Access) -> Option<&'static str> {
     access.classes.iter().find_map(|oid| ours.iter().find(|c| c.oid == *oid).map(|c| c.name))
 }
 
+/// The extension that adds the operator class `oid`.
+pub fn class_owner(oid: u32) -> Option<&'static str> {
+    if register_btree_gist().iter().any(|c| c.oid == oid) { return Some("btree_gist"); }
+    if btree_gin::classes().any(|c| c.oid == oid) { return Some("btree_gin"); }
+    if listed(&CITEXT_CLASSES).any(|c| c.oid == oid) { return Some("citext"); }
+    if listed(&TRGM_CLASSES).any(|c| c.oid == oid) { return Some("pg_trgm"); }
+    if listed(&HSTORE_CLASSES).any(|c| c.oid == oid) { return Some("hstore"); }
+    if listed(&LTREE_CLASSES).any(|c| c.oid == oid) { return Some("ltree"); }
+    if listed(&BLOOM_CLASSES).any(|c| c.oid == oid) { return Some("bloom"); }
+    None
+}
+
+/// The extension that adds the operator family `oid`.
+pub fn family_owner(oid: u32) -> Option<&'static str> {
+    classes().iter().filter(|c| c.family == oid).find_map(|c| class_owner(c.oid))
+}
+
 pub fn class(oid: u32) -> Option<Class> { classes().into_iter().find(|c| c.oid == oid) }
 
 pub fn class_name(oid: u32) -> String { class(oid).map_or_else(String::new,|c| c.name.to_string()) }

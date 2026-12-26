@@ -61,6 +61,23 @@ CREATE VIEW pride AS WITH RECURSIVE up(n) AS (SELECT 1 UNION ALL SELECT n + 1 FR
   SELECT u.n, sum(b.legs) FILTER (WHERE b.id > u.n) AS legs, array_agg(b.name ORDER BY b.id DESC) AS names
   FROM up u CROSS JOIN beast b GROUP BY u.n HAVING count(*) > 1;
 """
+# A dump has the extensions alone, not what they brought with them.
+EXTENSIONS = ["citext", "hstore", "ltree", "pg_trgm", "pgcrypto", "uuid-ossp", "tablefunc", "unaccent", "fuzzystrmatch",
+              "bloom", "btree_gin", "pg_stat_statements"]
+EXTENDED = b"""
+CREATE TABLE plants (id uuid DEFAULT uuid_generate_v4() PRIMARY KEY, name citext NOT NULL UNIQUE, facts hstore, place ltree);
+CREATE INDEX plants_facts ON plants USING gin (facts);
+CREATE INDEX plants_like ON plants USING gin ((name::text) gin_trgm_ops);
+CREATE VIEW plants_seen AS SELECT unaccent(name::text) AS name, facts -> 'height' AS height, nlevel(place) AS depth FROM plants;
+CREATE FUNCTION plant(citext) RETURNS SETOF plants LANGUAGE sql AS 'SELECT * FROM plants WHERE name = $1';
+CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple);
+ALTER TEXT SEARCH CONFIGURATION plain ALTER MAPPING FOR word WITH unaccent, simple;
+INSERT INTO plants VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'Oak', 'height=>30', 'trees.leaf');
+"""
+EXTENDED_SEEN = b"""SELECT p.name, s.height, s.depth, to_tsvector('plain', 'a') FROM plant('OAK') p, plants_seen s;
+SELECT extname FROM pg_extension WHERE extname NOT IN ('plpgsql', 'btree_gist') ORDER BY extname COLLATE "C";"""
+EXTENDED_CLEAN = ("DROP TEXT SEARCH CONFIGURATION plain; DROP FUNCTION plant(citext); DROP VIEW plants_seen; DROP TABLE plants; DROP EXTENSION "
+                  + ", ".join(f'"{e}"' for e in EXTENSIONS) + ";").encode()
 # pg_dump reads the data through lo_open and loread, and the script writes it with lowrite.
 LARGE = b"""
 SELECT lo_from_bytea(900200, decode(repeat('00ff41', 3000), 'hex'));
@@ -91,7 +108,26 @@ def checksums(client, empty=False):
     return hashes
 
 
+def extensions():
+    sql(SOURCE, "".join(f'CREATE EXTENSION "{e}";' for e in EXTENSIONS).encode() + EXTENDED)
+    seen = sql(SOURCE, EXTENDED_SEEN)
+    data = subprocess.run(SOURCE + ["pg_dump"], stdout=subprocess.PIPE, check=True, timeout=120).stdout
+    made = sorted(line.split(b"(")[0].strip() for line in data.splitlines() if line.startswith(b"CREATE ") and b" EXTENSION " not in line)
+    assert made == [b"CREATE FUNCTION public.plant", b"CREATE INDEX plants_facts ON public.plants USING gin",
+                    b"CREATE INDEX plants_like ON public.plants USING gin", b"CREATE TABLE public.plants",
+                    b"CREATE TEXT SEARCH CONFIGURATION public.plain",
+                    b"CREATE VIEW public.plants_seen AS"], made
+    assert data.count(b"CREATE EXTENSION ") == len(EXTENSIONS), data.count(b"CREATE EXTENSION ")
+    for client in (REF, DEST):
+        sql(client, data)
+        assert sql(client, EXTENDED_SEEN) == seen, (seen, sql(client, EXTENDED_SEEN))
+        sql(client, EXTENDED_CLEAN)
+    sql(SOURCE, EXTENDED_CLEAN)
+    print("a dump with", len(EXTENSIONS), "extensions restored on both servers")
+
+
 def main():
+    extensions()
     sql(SOURCE, b"CREATE ROLE dump_owner; CREATE ROLE dump_reader;")
     sql(SOURCE, (Path(__file__).parent / "psql" / "setup.sql").read_bytes())
     sql(SOURCE, PARTITIONS)

@@ -42,7 +42,7 @@ pub(crate) fn index_columns(db: &Engine,t: &Table,x: &Index,order: bool,pretty: 
             if c != inherited && ty.is_text() { name.push_str(" COLLATE "); name.push_str(&db.collation_label(c)); }
         }
         if order {
-            if let Some(c) = methods::shown_class(t,x,n) { name.push(' '); name.push_str(&c); }
+            if let Some(c) = methods::shown_class(db,t,x,n) { name.push(' '); name.push_str(&c); }
             if col.desc { name.push_str(" DESC"); }
             if col.nulls_first != col.desc { name.push_str(if col.nulls_first { " NULLS FIRST" } else { " NULLS LAST" }); }
         }

@@ -310,6 +310,12 @@ pub(crate) fn named(b: Bound) -> Bound {
     }
 }
 
+/// The function that finds a search configuration or dictionary by its name.
+fn named_input(ty: Type) -> String {
+    let name = if ty == Type::Regdictionary { "#ts:i:regdictionary_in" } else { "#ts:i:regconfig_in" };
+    name.to_string()
+}
+
 pub(crate) fn cast_allowed(from: Type, to: Type, coercion: Coercion) -> bool {
     if let (Some(a),Some(b)) = (from.element(),to.element()) { return cast_allowed(a,b,coercion); }
     if coercion == Coercion::Explicit && from.family().map(|f| f.1) == Some(to) { return true; }
@@ -1329,7 +1335,11 @@ impl<'a> Binder<'a> {
                         Some(db) => db.search_object(to, s).map_err(|e| e.or_at(b.pos))?,
                         None => match parse_text(to, s) {
                             Ok(value) => value,
-                            Err(_) => return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![Bound { ty: Type::Text, ..b }]), to, pos))),
+                            Err(_) => {
+                                // A stored text, which keeps what it named.
+                                let call = if to == Type::Regdictionary { "#ts:i:regdictionary_kept".to_string() } else { named_input(to) };
+                                return Ok(Some(Bound::new(Kind::Call(call, vec![Bound { ty: Type::Text, ..b }]), to, pos)));
+                            }
                         },
                     },
                     Value::Text(s) => {
@@ -1364,13 +1374,13 @@ impl<'a> Binder<'a> {
                 return Ok(Some(Bound { kind: Kind::Const(value), ty: to, typmod, pos }));
             }
         }
-        if to == Type::Regconfig && b.ty.is_text() {
-            return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![b]), to, pos)));
+        if matches!(to, Type::Regconfig | Type::Regdictionary) && b.ty.is_text() {
+            return Ok(Some(Bound::new(Kind::Call(named_input(to), vec![b]), to, pos)));
         }
         // A number is named by the database that runs the cast.
-        if to == Type::Regconfig && matches!(b.ty, Type::Int2 | Type::Int4 | Type::Int8) && cast_allowed(b.ty, to, coercion) {
+        if matches!(to, Type::Regconfig | Type::Regdictionary) && matches!(b.ty, Type::Int2 | Type::Int4 | Type::Int8) && cast_allowed(b.ty, to, coercion) {
             let text = Bound::new(Kind::Cast { operand: Box::new(b), truncate: None }, Type::Text, pos);
-            return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![text]), to, pos)));
+            return Ok(Some(Bound::new(Kind::Call(named_input(to), vec![text]), to, pos)));
         }
         if b.ty == to && truncate.is_none() {
             return Ok(Some(Bound { typmod: if max_length.is_some() { typmod } else { b.typmod }, pos, ..b }));
