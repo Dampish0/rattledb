@@ -57,7 +57,7 @@ pub struct Mark {
 
 impl Signals {
     /// Whether the transaction has LISTEN, UNLISTEN or NOTIFY to carry out.
-    pub(super) fn pending_actions(&self) -> bool {
+    pub fn pending_actions(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).actions.is_empty()
     }
 }

@@ -248,7 +248,8 @@ impl Image {
         self.bytes = self.bytes.saturating_sub(512);
     }
 
-    /// Directory memory is never shared between roots.
+    /// What each root has for itself. Leaves and twigs are charged once
+    /// however many roots share them.
     fn directory(&self) -> usize {
         let pages = self.rows.values().map(|p| p.len())
             .chain(self.indexes.values().map(|i| i.pairs.len()))
@@ -258,7 +259,7 @@ impl Image {
 }
 
 /// A root is retained exactly while it is published or borrowed. The
-/// meter charges each leaf once, plus every root's own directory and
+/// meter charges each leaf and twig once, plus every root's own maps and
 /// change list, so retention stays bounded even when every connected
 /// client pins a different cut.
 #[derive(Clone)]
@@ -633,7 +634,7 @@ impl Txn {
         let charge = image.directory().checked_add(self.journal.bytes).ok_or_else(full)?;
         let logical = image.bytes.checked_add(self.journal.bytes).ok_or_else(full)?;
         let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
-        let moment = crate::running::Moment::of(db,&s,self.xid);
+        let moment = crate::running::Moment::of(db,&s,self.xid,space);
         // From here the root's drop returns its own charge.
         budget.meter.add(charge);
         let mut root = Root { image, charge, logical, changes, moment };

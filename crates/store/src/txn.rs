@@ -55,6 +55,8 @@ pub struct Txn {
     pub(crate) local_write: bool,
     /// Commit synchronously even for an asynchronous writer.
     pub(crate) force_sync: bool,
+    /// The caller syncs the log and shows the commit after that.
+    later: bool,
     pub(crate) last: u64,
     pub(crate) steps: Vec<Step>,
     failed: bool,
@@ -83,7 +85,7 @@ impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
-            local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
+            local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
             outdated: std::cell::Cell::new(false), known: 0 }
     }
 
@@ -92,7 +94,7 @@ impl Txn {
         let known = root.changes().csn;
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
-            shared_write: false, local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false,
+            shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
             denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known }
     }
 
@@ -620,7 +622,7 @@ impl Txn {
         if self.snapshot.take().is_some() { return Ok(()); }
         let db = self.shared()?;
         let mut s = db.lock()?;
-        let sync = db.options.synchronous_commit || self.force_sync
+        let sync = !self.later && (db.options.synchronous_commit || self.force_sync)
             || self.steps.iter().any(|st| st.ddl.as_ref().map_or(false, |d| d.dropped().is_some()));
         if self.steps.iter().any(|st| st.ddl.as_ref().map_or(false, |d| d.created())) {
             // A committed relation must have its file after a power loss.
@@ -653,8 +655,15 @@ impl Txn {
                 }
             }
         }
+        if self.later { db.running.defer(self.xid, self.space); }
         self.finish(&db, &mut s);
         Ok(())
+    }
+
+    /// Have `commit` only log its decision. `Store::settle` brings it to disk.
+    pub fn commit_later(&mut self) -> u64 {
+        self.later = true;
+        self.xid
     }
 
     /// Restore the original TIDs, logging all inverses before Abort.

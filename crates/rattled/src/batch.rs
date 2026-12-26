@@ -2,6 +2,7 @@
 //! installer lease spans frames, but no mutex spans execution or socket I/O.
 use crate::admission::{Gate, Lease};
 use crate::spaces::{advance, image_or_none, Published, Shared, Space};
+use crate::settle::Installed;
 use crate::TcpStream;
 use engine::{Description, Effects, Engine, Schema};
 use sql::Statement;
@@ -345,7 +346,7 @@ impl<'a> Batch<'a> {
             admit(&client,locks::EXCLUSIVE,held)?;
             self.unregister();
             self.invalid = true;
-            self.lease = Some(self.shared.gate.enter(|| self.wait_check(stream))?);
+            self.lease = Some(self.shared.enter(|| self.wait_check(stream))?);
             root = self.space.lock();
             if self.pinned.as_ref().map_or(false, |s| s.changes().csn != root.csn) {
                 return Err(locks::stale());
@@ -636,6 +637,10 @@ impl<'a> Batch<'a> {
             self.ddl |= db.shares_definitions();
         }
         let altered = db.altered_tables();
+        // It only wrote rows, and nobody but the readers has to hear of it:
+        // others may install theirs while it waits for its sync.
+        let plain = own_only && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
+            && altered.is_empty() && !db.signals().pending_actions();
         if commit && self.lease.is_none() && db.pending() {
             if self.ssi_poisoned.load(Ordering::Relaxed) {
                 db.end_batch(false)?;
@@ -665,20 +670,21 @@ impl<'a> Batch<'a> {
                     else { Some(db.ssi_write_set(None)) };
                 // Nothing is installed yet, so a cancel or disconnect
                 // while queued for the installer simply rolls back.
-                self.lease = Some(self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()),|c|c.check()))?);
+                let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
+                self.lease = Some(if plain { self.shared.gate.enter(check)? } else { self.shared.enter(check)? });
                 let root = self.space.lock();
                 if root.offline { return Err(offline()); }
                 // A disabled image no longer matters here: replay applies
                 // the private changes to the physical store under the lease.
                 if self.version < root.breaks { return Err(locks::stale()); }
-                let view = root.image.clone();
+                let (newest,view) = root.newest();
                 let moved = self.version != root.version || self.cluster != root.cluster;
                 (self.version,self.cluster) = (root.version,root.cluster);
                 drop(root);
                 let own = db.own_definitions();
                 if let Some(writes) = writes {
                     let id = self.sxid.ok_or_else(missing)?;
-                    self.space.locks.ssi.stage_commit(id, writes).map_err(|e| { self.sxid = None; e })?;
+                    self.space.locks.ssi.stage_commit_at(id, writes, Some(advance(newest)?)).map_err(|e| { self.sxid = None; e })?;
                     ssi_staged = Some(id);
                 }
                 self.begin_lsn = self.space.store.position()?;
@@ -723,16 +729,21 @@ impl<'a> Batch<'a> {
         let limit = space.budget.limit();
         let changed = self.ddl || db.catalog_changed();
         let decided = commit && (changed || self.vacuum || self.was_standby || db.wrote());
+        let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
+        // Any other commit follows only what is published.
+        if !later {
+            if let Err(e) = shared.drain() { db.end_batch(false)?; return Err(e); }
+        }
         let prepared = (|| {
             let version = if commit && changed && !cluster_only { advance(self.version)? } else { self.version };
             let root = space.lock();
-            let csn = if decided { advance(root.csn)? } else { root.csn };
-            let prior = root.image.clone();
+            let (base_csn,mut prior) = root.newest();
+            let csn = if decided { advance(base_csn)? } else { base_csn };
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
             let full = prior.is_none() && (changed || self.was_standby || self.vacuum ||
                 (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
-            let base_csn = root.csn;
+            let waiting = !root.tail.is_empty();
             drop(root);
             if commit && serializable && ssi_staged.is_none() && resolving.is_none() {
                 if self.ssi_poisoned.load(Ordering::Relaxed) {
@@ -756,7 +767,17 @@ impl<'a> Batch<'a> {
                 }
             }
             let attempt = decided && limit != 0 && !shared.node.standby() && (prior.is_some() || full);
-            let image = if attempt {
+            let first = if later && waiting && attempt {
+                // Those before it may hold the memory that it lacks.
+                let built = db.candidate(prior.as_ref(),&space.budget,csn,version).ok().flatten();
+                if built.is_none() {
+                    prior = None;
+                    shared.drain()?;
+                    prior = space.lock().image.clone();
+                }
+                built
+            } else { None };
+            let image = if first.is_some() { first } else if attempt {
                 image_or_none(db.candidate(prior.as_ref(),&space.budget,csn,version))
             } else { None };
             Ok((version,csn,image,attempt,prior.is_none()))
@@ -765,10 +786,33 @@ impl<'a> Batch<'a> {
             Ok(p) => p,
             Err(e) => { db.end_batch(false)?; return Err(e); }
         };
+        later &= image.is_some();
+        let xid = if later { db.commit_later() } else { 0 };
         db.end_batch(commit)?;
         self.two_phase.resolved = commit && resolving.is_some();
         self.local = db.detach();
         self.attached = false;
+        if later {
+            match space.store.position().and_then(|end| { image.as_mut().ok_or_else(missing)?.seal(end)?; Ok(end) }) {
+                Ok(end) => {
+                    let ssi = ssi_staged.take();
+                    if ssi.is_some() { self.sxid = None; }
+                    let mut root = space.lock();
+                    if attempt { root.attempted(&image,csn,fresh,limit); }
+                    if let Some(image) = image { root.tail.push_back(Installed { lsn: end, csn, xid, image, ssi }); }
+                    drop(root);
+                    self.lease = None;
+                    shared.settle(&space,end)?;
+                    return Ok((end,covered));
+                }
+                Err(e) => {
+                    eprintln!("rattled: snapshot image disabled: {} {}", e.code, e.message);
+                    image = None;
+                    shared.drain()?;
+                    space.store.running().reveal(xid);
+                }
+            }
+        }
         let end = match shared.node.publish(&shared.store) {
             Ok(end) => end,
             Err(e) => { for s in shared.all() { s.lock().offline = true; } return Err(e); }
@@ -888,7 +932,7 @@ impl<'a> Batch<'a> {
                 // The record lies beyond the last decision boundary.
                 // Publish one; the queue for the installer ends on a cancel
                 // or timeout like the standby wait, with the same warning.
-                let entered = self.shared.gate.enter(|| if canceled()? { Err(wait_canceled()) } else { Ok(()) });
+                let entered = self.shared.enter(|| if canceled()? { Err(wait_canceled()) } else { Ok(()) });
                 let lease = match entered {
                     Ok(lease) => lease,
                     Err(e) if e.code == WAIT_CANCELED => {

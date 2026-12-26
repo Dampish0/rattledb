@@ -313,38 +313,92 @@ fn decode<T: Entry>(bytes: &[u8]) -> Result<Vec<T>,SqlError> {
     Ok(items)
 }
 
-/// Two binary searches for a point. Only the directory and touched
-/// leaves are copied. Sequential inserts split the last leaf in half.
+/// Neighbouring leaves. Like them, a twig that somebody else may read is
+/// copied before a change, so that a commit doesn't touch the directory of
+/// the whole relation.
+struct Twig<T: Entry> {
+    last: T::Key,
+    /// No leaf has a later version.
+    newest: u64,
+    leaves: Vec<Arc<Leaf<T>>>,
+    meter: Arc<Meter>,
+    charged: usize,
+}
+
+/// A twig is divided beyond this many leaves.
+const LEAVES: usize = 128;
+
+impl<T: Entry> Drop for Twig<T> {
+    fn drop(&mut self) { self.meter.sub(self.charged); }
+}
+
+impl<T: Entry> Twig<T> {
+    fn new(leaves: Vec<Arc<Leaf<T>>>, meter: &Arc<Meter>) -> Result<Twig<T>,SqlError> {
+        let last = leaves.last().ok_or_else(corrupt)?.last.clone();
+        let mut newest = 0u64;
+        for leaf in &leaves { newest = newest.max(leaf.newest); }
+        let charged = leaves.len().saturating_mul(16).saturating_add(64);
+        meter.add(charged);
+        Ok(Twig { last, newest, leaves, meter: meter.clone(), charged })
+    }
+
+    /// Take over what became of its leaves, of which there is at least one.
+    fn settle(&mut self, newest: u64) {
+        if let Some(leaf) = self.leaves.last() {
+            if leaf.last != self.last { self.last = leaf.last.clone(); }
+        }
+        self.newest = self.newest.max(newest);
+        let now = self.leaves.len().saturating_mul(16).saturating_add(64);
+        self.meter.add(now);
+        self.meter.sub(self.charged);
+        self.charged = now;
+    }
+
+    fn leaf(&self, key: &T::Key) -> usize {
+        match self.leaves.binary_search_by(|l| l.last.cmp(key)) { Ok(i) | Err(i) => i }
+    }
+}
+
+/// Three binary searches for a point. Only the touched leaves are copied,
+/// with their twigs and the list of the twigs. Sequential inserts split the
+/// last leaf in half.
 pub(crate) struct Pages<T: Entry> {
-    list: Vec<Arc<Leaf<T>>>,
+    twigs: Arc<Vec<Arc<Twig<T>>>>,
     /// Keys in the leaves made here that `publish` hasn't handed out yet.
     made: Vec<T::Key>,
 }
 
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { list: self.list.clone(), made: self.made.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone() } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { list: Vec::new(), made: Vec::new() } }
+    fn default() -> Self { Pages { twigs: Arc::new(Vec::new()), made: Vec::new() } }
 }
 
 impl<T: Entry> Pages<T> {
-    pub(crate) fn len(&self) -> usize { self.list.len() }
+    /// The length of the list of twigs; the twigs count their own leaves.
+    pub(crate) fn len(&self) -> usize { self.twigs.len() }
 
     /// What the entries weigh, in memory or not.
     pub(crate) fn bytes(&self) -> usize {
         let mut n = 0usize;
-        for leaf in &self.list { n = n.saturating_add(leaf.bytes); }
+        for twig in self.twigs.iter() { for leaf in &twig.leaves { n = n.saturating_add(leaf.bytes); } }
         n
     }
 
-    fn page(&self, key: &T::Key) -> usize {
-        match self.list.binary_search_by(|l| l.last.cmp(key)) { Ok(i) | Err(i) => i }
+    fn twig(&self, key: &T::Key) -> usize {
+        match self.twigs.binary_search_by(|t| t.last.cmp(key)) { Ok(i) | Err(i) => i }
+    }
+
+    /// The leaf where `key` belongs.
+    fn page(&self, key: &T::Key) -> Option<&Arc<Leaf<T>>> {
+        let twig = self.twigs.get(self.twig(key))?;
+        twig.leaves.get(twig.leaf(key))
     }
 
     pub(crate) fn get(&self, key: &T::Key) -> Result<Option<T>,SqlError> {
-        let Some(leaf) = self.list.get(self.page(key)) else { return Ok(None); };
+        let Some(leaf) = self.page(key) else { return Ok(None); };
         let items = Leaf::load(leaf,false)?;
         let Ok(n) = items.binary_search_by(|e| e.key().cmp(key)) else { return Ok(None); };
         Ok(items.get(n).cloned())
@@ -352,8 +406,10 @@ impl<T: Entry> Pages<T> {
 
     /// Visit the entries in order while `each` returns true.
     pub(crate) fn scan<F>(&self, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
-        for leaf in &self.list {
-            for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(()); } }
+        for twig in self.twigs.iter() {
+            for leaf in &twig.leaves {
+                for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(()); } }
+            }
         }
         Ok(())
     }
@@ -361,9 +417,12 @@ impl<T: Entry> Pages<T> {
     /// Visit the entries of the leaves that may hold one later than
     /// `version` while `each` returns true.
     pub(crate) fn since<F>(&self, version: u64, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
-        for leaf in &self.list {
-            if leaf.newest <= version { continue; }
-            for e in Leaf::load(leaf,false)?.iter() { if !each(e)? { return Ok(()); } }
+        for twig in self.twigs.iter() {
+            if twig.newest <= version { continue; }
+            for leaf in &twig.leaves {
+                if leaf.newest <= version { continue; }
+                for e in Leaf::load(leaf,false)?.iter() { if !each(e)? { return Ok(()); } }
+            }
         }
         Ok(())
     }
@@ -372,32 +431,49 @@ impl<T: Entry> Pages<T> {
     /// returns true; backwards, from the end down to that leaf.
     pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
     where F: FnMut(&T) -> Result<bool,SqlError> {
-        let start = from.map_or(0, |k| self.page(k));
-        // Not `skip`, which walks to `start`.
-        let mut leaves = self.list.get(start..).unwrap_or(&[]).iter();
-        while let Some(leaf) = if backward { leaves.next_back() } else { leaves.next() } {
-            let items = Leaf::load(leaf,false)?;
-            let mut rows = items.iter();
-            while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
-                if !each(e)? { return Ok(()); }
+        let first = from.map_or(0, |k| self.twig(k));
+        let mut at = if backward { self.twigs.len() } else { first };
+        loop {
+            if backward {
+                if at <= first { return Ok(()); }
+                at = at.saturating_sub(1);
             }
+            let Some(twig) = self.twigs.get(at) else { return Ok(()); };
+            let start = match from { Some(k) if at == first => twig.leaf(k), _ => 0 };
+            // Not `skip`, which walks to `start`.
+            let mut leaves = twig.leaves.get(start..).unwrap_or(&[]).iter();
+            while let Some(leaf) = if backward { leaves.next_back() } else { leaves.next() } {
+                let items = Leaf::load(leaf,false)?;
+                let mut rows = items.iter();
+                while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
+                    if !each(e)? { return Ok(()); }
+                }
+            }
+            if !backward { at = at.saturating_add(1); }
         }
-        Ok(())
     }
 
     /// The entries one by one, to compare with another order of them.
-    pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { leaves: self.list.iter(), items: None, next: 0 } }
+    pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { twigs: self.twigs.iter(), leaves: [].iter(), items: None, next: 0 } }
 
     /// Replace, add or take away the entry under `key`; the one before.
     pub(crate) fn change(&mut self, key: &T::Key, value: Option<T>, home: &Home) -> Result<Option<T>,SqlError> {
-        let Some(end) = self.list.len().checked_sub(1) else {
+        let Some(end) = self.twigs.len().checked_sub(1) else {
             let value = value.ok_or_else(corrupt)?;
             let version = value.version();
-            self.append(Leaf::new(vec![value],version,home)?);
+            self.append(Leaf::new(vec![value],version,home)?)?;
             return Ok(None);
         };
-        let i = self.page(key).min(end);
-        let slot = self.list.get_mut(i).ok_or_else(corrupt)?;
+        let at = self.twig(key).min(end);
+        let twigs = Arc::make_mut(&mut self.twigs);
+        let slot = twigs.get_mut(at).ok_or_else(corrupt)?;
+        if !Arc::ptr_eq(&slot.meter,&home.meter) || Arc::get_mut(slot).is_none() {
+            let copy = Twig::new(slot.leaves.clone(),&home.meter)?;
+            *slot = Arc::new(copy);
+        }
+        let twig = Arc::get_mut(slot).ok_or_else(corrupt)?;
+        let i = twig.leaf(key).min(twig.leaves.len().saturating_sub(1));
+        let slot = twig.leaves.get_mut(i).ok_or_else(corrupt)?;
         // A private directory copies a published leaf onto its own meter
         // before editing, even when it happens to hold the last reference.
         // One that was handed to the cache may be in the scratch file only,
@@ -426,34 +502,52 @@ impl<T: Entry> Pages<T> {
         leaf.home.meter.sub(loss);
         leaf.bytes = bytes;
         leaf.newest = leaf.newest.max(version);
-        let Some(end) = end else { self.list.remove(i); return Ok(old); };
-        if end != leaf.last {
-            // The key by which `publish` finds this leaf may be gone.
-            self.made.push(end.clone());
-            leaf.last = end;
+        match end {
+            None => {
+                twig.leaves.remove(i);
+                if twig.leaves.is_empty() { twigs.remove(at); return Ok(old); }
+            }
+            Some(end) => {
+                if end != leaf.last {
+                    // The key by which `publish` finds this leaf may be gone.
+                    self.made.push(end.clone());
+                    leaf.last = end;
+                }
+                if split {
+                    let (head,tail) = halves(leaf)?;
+                    self.made.push(head.last.clone());
+                    self.made.push(tail.last.clone());
+                    *slot = Arc::new(head);
+                    twig.leaves.insert(i.saturating_add(1),Arc::new(tail));
+                }
+            }
         }
-        if split { self.split(i)?; }
+        twig.settle(version);
+        if twig.leaves.len() > LEAVES {
+            let half = twig.leaves.len() / 2;
+            let rest = twig.leaves.split_off(half);
+            twig.settle(version);
+            let rest = Twig::new(rest,&home.meter)?;
+            twigs.insert(at.saturating_add(1),Arc::new(rest));
+        }
         Ok(old)
     }
 
-    fn append(&mut self, leaf: Leaf<T>) {
+    /// Add a leaf behind all others.
+    fn append(&mut self, leaf: Leaf<T>) -> Result<(),SqlError> {
         self.made.push(leaf.last.clone());
-        self.list.push(Arc::new(leaf));
-    }
-
-    /// Divide leaf `i`, which nobody else has.
-    fn split(&mut self, i: usize) -> Result<(),SqlError> {
-        let leaf = self.list.get(i).ok_or_else(corrupt)?;
-        let items = Leaf::load(leaf,false)?;
-        let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
-        let (newest,home) = (leaf.newest,leaf.home.clone());
-        let head = Leaf::new(head.to_vec(),newest,&home)?;
-        let tail = Leaf::new(tail.to_vec(),newest,&home)?;
-        drop(items);
-        self.made.push(head.last.clone());
-        self.made.push(tail.last.clone());
-        *self.list.get_mut(i).ok_or_else(corrupt)? = Arc::new(head);
-        self.list.insert(i.saturating_add(1),Arc::new(tail));
+        let meter = leaf.home.meter.clone();
+        let newest = leaf.newest;
+        let leaf = Arc::new(leaf);
+        let twigs = Arc::make_mut(&mut self.twigs);
+        if let Some(twig) = twigs.last_mut().and_then(|t| Arc::get_mut(t)) {
+            if twig.leaves.len() < LEAVES / 2 {
+                twig.leaves.push(leaf);
+                twig.settle(newest);
+                return Ok(());
+            }
+        }
+        twigs.push(Arc::new(Twig::new(vec![leaf],&meter)?));
         Ok(())
     }
 
@@ -461,13 +555,23 @@ impl<T: Entry> Pages<T> {
     /// changed after this is copied first, like any that others may read.
     pub(crate) fn publish(&mut self, cache: &Cache) {
         for key in std::mem::take(&mut self.made) {
-            let Some(leaf) = self.list.get(self.page(&key)) else { continue; };
+            let Some(leaf) = self.page(&key) else { continue; };
             if !leaf.entered.swap(true,Ordering::Relaxed) { cache.enter(T::hold(leaf)); }
         }
     }
 }
 
+/// The two halves of a leaf that has become too large.
+fn halves<T: Entry>(leaf: &mut Leaf<T>) -> Result<(Leaf<T>,Leaf<T>),SqlError> {
+    let (newest,home) = (leaf.newest,leaf.home.clone());
+    let body = leaf.body.get_mut().unwrap_or_else(|e| e.into_inner());
+    let items = body.items.as_ref().ok_or_else(corrupt)?;
+    let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
+    Ok((Leaf::new(head.to_vec(),newest,&home)?,Leaf::new(tail.to_vec(),newest,&home)?))
+}
+
 pub(crate) struct Cursor<'a,T: Entry> {
+    twigs: std::slice::Iter<'a,Arc<Twig<T>>>,
     leaves: std::slice::Iter<'a,Arc<Leaf<T>>>,
     items: Option<Arc<Vec<T>>>,
     next: usize,
@@ -480,9 +584,13 @@ impl<T: Entry> Cursor<'_,T> {
                 self.next = self.next.saturating_add(1);
                 return Ok(Some(e.clone()));
             }
-            let Some(leaf) = self.leaves.next() else { return Ok(None); };
-            self.items = Some(Leaf::load(leaf,true)?);
-            self.next = 0;
+            if let Some(leaf) = self.leaves.next() {
+                self.items = Some(Leaf::load(leaf,true)?);
+                self.next = 0;
+                continue;
+            }
+            let Some(twig) = self.twigs.next() else { return Ok(None); };
+            self.leaves = twig.leaves.iter();
         }
     }
 }
@@ -500,9 +608,9 @@ impl<T: Entry> Builder<T> {
     pub(crate) fn new() -> Self { Builder { pages: Pages::default(), items: Vec::new(), bytes: 0, newest: 0 } }
 
     pub(crate) fn add(&mut self, e: T, home: &Home) -> Result<(),SqlError> {
-        let before = match (self.items.last(),self.pages.list.last()) {
+        let before = match (self.items.last(),self.pages.twigs.last()) {
             (Some(last),_) => Some(last.key()),
-            (None,Some(leaf)) => Some(&leaf.last),
+            (None,Some(twig)) => Some(&twig.last),
             (None,None) => None,
         };
         if let Some(k) = before { if k.cmp(e.key()) != Order::Less { return Err(corrupt()); } }
@@ -519,7 +627,7 @@ impl<T: Entry> Builder<T> {
         self.bytes = 0;
         // Nobody has read it, so it is the first to go.
         leaf.used.store(false,Ordering::Relaxed);
-        self.pages.append(leaf);
+        self.pages.append(leaf)?;
         let Some(cache) = &home.cache else { return Ok(()); };
         self.pages.publish(cache);
         if cache.trim() { Ok(()) } else { Err(full()) }

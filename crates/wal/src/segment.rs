@@ -6,6 +6,25 @@ use types::SqlError;
 
 pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 
+/// How far ahead of the log the disk space is taken. A sync that also has to
+/// record new blocks of the file takes about twice as long as one that
+/// doesn't, and a full disk shows before a commit needs the room.
+const AHEAD: u64 = 1024 * 1024;
+
+/// Write zeros from `at`, where the file stands, to the end of that piece.
+fn fill(file: &mut File, at: u64, size: u64) -> Result<(), SqlError> {
+    let past = at % AHEAD;
+    if past == 0 { return Ok(()); }
+    let mut left = AHEAD.saturating_sub(past).min(size.saturating_sub(at));
+    let zeros = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let n = (left as usize).min(zeros.len());
+        file.write_all(zeros.get(..n).unwrap_or(&zeros)).map_err(io_error)?;
+        left = left.saturating_sub(n as u64);
+    }
+    Ok(())
+}
+
 pub(crate) fn check_size(size: u64) -> Result<(), SqlError> {
     if size < 1024 || size > 1 << 30 {
         return Err(invalid("WAL segment size must be between 1 KiB and 1 GiB"));
@@ -65,10 +84,12 @@ impl Segments {
             } else {
                 base
             };
-            let last = OpenOptions::new().write(true).open(path(&self.dir, start)).map_err(io_error)?;
+            let mut last = OpenOptions::new().write(true).open(path(&self.dir, start)).map_err(io_error)?;
             if offset != 0 {
                 last.set_len(offset).map_err(io_error)?;
                 last.set_len(self.size).map_err(io_error)?;
+                last.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                fill(&mut last, offset, self.size)?;
             }
             // Also covers a process crash after write but before fdatasync.
             last.sync_data().map_err(io_error)?;
@@ -116,6 +137,10 @@ impl Segments {
             }
             file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
             file.write_all(data.get(..n).ok_or_else(|| corrupt("short WAL buffer"))?).map_err(io_error)?;
+            let end = offset.saturating_add(n as u64);
+            if offset % AHEAD == 0 || offset / AHEAD != end / AHEAD {
+                fill(&mut file, end, self.size)?;
+            }
             *calls = calls.saturating_add(1);
             file.sync_data().map_err(io_error)?;
             data = data.get(n..).ok_or_else(|| corrupt("short WAL buffer"))?;

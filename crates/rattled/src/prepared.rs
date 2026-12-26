@@ -125,7 +125,7 @@ impl<'a> Batch<'a> {
                 return Err(SqlError::new("0A000",
                     "cannot PREPARE a transaction whose deferred triggers need the serialized path".to_string()));
             }
-            self.lease = Some(self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?);
+            self.lease = Some(self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?);
         }
         let prior = {
             let root = self.space.lock();
@@ -256,7 +256,7 @@ impl<'a> Batch<'a> {
     /// Replay the log as this session's transaction and commit it.
     fn commit_record(&mut self, claim: &store::Claim, stream: &Arc<TcpStream>) -> Result<(), SqlError> {
         let client = self.client(stream);
-        let lease = self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
+        let lease = self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
         self.bind_session()?;
         self.begin_lsn = self.space.store.position()?;
         self.command = advance(self.command)?;
@@ -284,7 +284,7 @@ impl<'a> Batch<'a> {
 
     fn discard_record(&mut self, claim: &mut store::Claim, stream: &Arc<TcpStream>) -> Result<(), SqlError> {
         let client = self.client(stream);
-        let lease = self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
+        let lease = self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
         let before = self.space.store.position()?;
         let mut tx = self.space.store.begin()?;
         if let Err(e) = tx.delete_prepared(&claim.keys).and_then(|_| tx.commit()) {

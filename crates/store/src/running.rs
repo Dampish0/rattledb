@@ -3,7 +3,7 @@
 //! its ID until its session has published or dropped the work. The installer
 //! counts until its lease ends, so an ID never looks finished while a new
 //! snapshot could still miss its rows.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use types::{xids::Snapshot, SqlError};
 use crate::{Shared, State, Txn};
@@ -16,6 +16,8 @@ struct Ids {
     open: BTreeSet<u64>,
     /// The installer's, or 0.
     writer: u64,
+    /// Committed in the log, but not yet shown to anyone, and in which database.
+    later: BTreeMap<u64, u32>,
     aborted: BTreeSet<u64>,
     /// Nothing is known about how older transactions ended.
     floor: u64,
@@ -44,14 +46,30 @@ impl Running {
     /// The lease ends: what the installer wrote is published or gone.
     pub fn installed(&self) { self.lock().writer = 0; }
 
+    /// The installer's commit waits for its sync.
+    pub(crate) fn defer(&self, xid: u64, space: u32) {
+        let mut ids = self.lock();
+        ids.open.remove(&xid);
+        if ids.writer == xid { ids.writer = 0; }
+        ids.later.insert(xid, space);
+    }
+
+    /// The commit is published.
+    pub fn reveal(&self, xid: u64) { self.lock().later.remove(&xid); }
+
     pub(crate) fn forget(&self, before: u64) {
         let mut ids = self.lock();
         ids.floor = ids.floor.max(before);
     }
 
-    fn ids(&self) -> Vec<u64> {
+    /// All in progress, but for the unpublished commits of `space`.
+    fn ids(&self, space: Option<u32>) -> Vec<u64> {
         let ids = self.lock();
-        ids.open.iter().copied().chain(Some(ids.writer).filter(|x| *x != 0)).collect()
+        let mut all: Vec<u64> = ids.open.iter().copied().chain(Some(ids.writer).filter(|x| *x != 0)).collect();
+        for (xid, home) in &ids.later {
+            if space != Some(*home) { all.push(*xid); }
+        }
+        all
     }
 }
 
@@ -61,9 +79,14 @@ impl Running {
 pub(crate) struct Moment { next: u64, running: Vec<u64> }
 
 impl Moment {
-    /// As the image that `publisher` is about to publish will show it.
-    pub(crate) fn of(db: &Shared, s: &State, publisher: u64) -> Moment {
-        let mut running = db.running.ids();
+    pub(crate) fn now(db: &Shared, s: &State) -> Moment {
+        Moment { next: s.next_xid, running: db.running.ids(None) }
+    }
+
+    /// As the image that `publisher` made for its database will show it. That
+    /// has the commits before it, also those that wait for their sync.
+    pub(crate) fn of(db: &Shared, s: &State, publisher: u64, space: u32) -> Moment {
+        let mut running = db.running.ids(Some(space));
         running.retain(|x| *x != publisher);
         Moment { next: s.next_xid, running }
     }
@@ -91,7 +114,7 @@ impl Txn {
             if s.replica {
                 return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
             }
-            Moment::of(&db, &s, 0)
+            Moment::now(&db, &s)
         };
         if let Some(root) = &self.snapshot {
             // What has finished by now may have been committed after the
@@ -123,7 +146,7 @@ impl Txn {
         if s.replica || xid == 0 { return Ok(None); }
         // PostgreSQL's bootstrap and frozen IDs.
         if xid < 3 { return Ok(Some("committed")); }
-        if db.running.ids().contains(&xid) { return Ok(Some("in progress")); }
+        if db.running.ids(None).contains(&xid) { return Ok(Some("in progress")); }
         let ids = db.running.lock();
         if xid < ids.floor { return Ok(None); }
         Ok(Some(if ids.aborted.contains(&xid) { "aborted" } else { "committed" }))

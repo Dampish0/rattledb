@@ -252,8 +252,20 @@ impl Node {
     /// checkpoint's own undo/redo horizon remains an independent upper bound.
     pub fn publish(&self, store: &Store) -> Result<u64, SqlError> {
         let end = store.durable()?;
-        let mut s = self.lock()?;
-        if s.meta.received.is_some() { return Ok(end); }
+        self.offer(store, self.lock()?, end)?;
+        Ok(end)
+    }
+
+    /// Let standbys read a commit that ends at `end` and is on disk, while
+    /// later ones are still being written.
+    pub fn advertise(&self, store: &Store, end: u64) -> Result<(), SqlError> {
+        let s = self.lock()?;
+        if end <= s.end { return Ok(()); }
+        self.offer(store, s, end)
+    }
+
+    fn offer(&self, store: &Store, mut s: MutexGuard<'_, State>, end: u64) -> Result<(), SqlError> {
+        if s.meta.received.is_some() { return Ok(()); }
         s.end = end;
         let mut keep = end.min(s.archived);
         for peer in s.peers.values() { keep = keep.min(peer.keep); }
@@ -272,7 +284,7 @@ impl Node {
         if keep / wal::DEFAULT_SEGMENT_SIZE > s.pruned / wal::DEFAULT_SEGMENT_SIZE {
             s.pruned = store.prune(keep)?;
         }
-        Ok(end)
+        Ok(())
     }
 
     /// Only actual flush reports count. Polling also bounds the time to

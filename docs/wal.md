@@ -49,7 +49,9 @@ segments and syncs before reuse.
 Segments are named `wal/{start:016X}`. Default size is 64 MiB. Keep a custom
 size (1 KiB to 1 GiB) fixed across Wal and Reader `with_segment_size` calls
 and `recover_with_segment_size(dir, size, handler)`. New files are extended
-with set_len (zero-filled, potentially sparse). M2 retains history because
+with set_len (zero-filled, potentially sparse). A write that reaches a new
+1 MiB piece of the file fills it with zeros first, so that the syncs after it
+have no new blocks to record. M2 retains history because
 active undo chains and compensation records can reach behind redo. Delete
 obsolete segments once retention tracking exists. No recycling.
 

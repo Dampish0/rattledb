@@ -2,11 +2,12 @@
 
 use crate::admission::Gate;
 use engine::{Effects, Engine, Schema};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use types::SqlError;
 use store::{locks, Budget, Csn, SnapshotGuard};
+use crate::settle::Installed;
 
 /// The image, definitions and effect summary always change together, so
 /// a reader taking them under one lock sees a matching set.
@@ -39,6 +40,8 @@ pub(super) struct Published {
     pub(super) retry: Csn,
     pub(super) backoff: u64,
     pub(super) want: usize,
+    /// Commits in the order of the log that wait for their sync.
+    pub(super) tail: VecDeque<Installed>,
 }
 
 impl Published {
@@ -82,7 +85,7 @@ impl Space {
         let effects = Arc::new(schema.effects());
         let limit = budget.limit();
         let mut root = Published { schema, effects, version, breaks: version, revised: 0, cluster: 1, image: None, csn, readers: 0,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0 };
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new() };
         if attempt { root.attempted(&image,csn,true,limit); }
         root.image = image;
         let locks = Arc::new(locks::Manager::with(store.running()));
@@ -206,6 +209,8 @@ impl Shared {
                 used = used.saturating_sub(bytes.saturating_sub(other.budget.live()));
                 continue;
             }
+            // Its next commit builds on what is published by then.
+            if other.unsettled().map_or(false, |lsn| self.settle(&other, lsn).is_err()) { continue; }
             let mut root = other.lock();
             if root.image.take().is_none() { continue; }
             other.locks.publish(None);
@@ -330,7 +335,7 @@ impl Shared {
     }
 
     pub fn promote(&self) -> Result<(), SqlError> {
-        let _lease = self.gate.enter(|| Ok(()))?;
+        let _lease = self.enter(|| Ok(()))?;
         self.node.promote(&self.store)?;
         self.rebuild()
     }
@@ -391,7 +396,7 @@ impl Shared {
         let clock = |_| SqlError::new("58000", "clock unavailable".to_string());
         self.autovacuum.stop();
         let start = std::time::Instant::try_now().map_err(clock)?;
-        let _lease = self.gate.enter(|| {
+        let _lease = self.enter(|| {
             let waited = std::time::Instant::try_now().map_err(clock)?.duration_since(start);
             if waited < std::time::Duration::from_secs(10) { Ok(()) }
             else { Err(SqlError::new("25001", "transaction still active".to_string())) }
@@ -405,27 +410,29 @@ impl Shared {
 
 impl repl::Host for Shared {
     fn snapshot(&self, pid: u32) -> Result<repl::Snapshot, SqlError> {
-        let _lease = self.gate.enter(|| Ok(()))?;
+        let _lease = self.enter(|| Ok(()))?;
         self.node.snapshot(&self.store, pid)
     }
 
     fn offer(&self) -> Result<(), SqlError> {
         if self.store.position()? <= self.node.offered()? { return Ok(()); }
         let Some(_lease) = self.gate.try_enter() else { return Ok(()) };
+        // The sessions of these commits offer them after the sync.
+        if self.all().iter().any(|s| s.unsettled().is_some()) { return Ok(()); }
         let published = self.node.publish(&self.store);
         if published.is_err() { for s in self.all() { s.lock().offline = true; } }
         published.map(|_| ())
     }
 
     fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError> {
-        let _lease = self.gate.enter(|| Ok(()))?;
+        let _lease = self.enter(|| Ok(()))?;
         let stop = self.node.publish(&self.store)?;
         Ok((stop, self.store.consistent()?.0))
     }
 
     fn install(&self, history: &repl::History, input: &mut std::fs::File, start: u64, end: u64)
         -> Result<(), SqlError> {
-        let _lease = self.gate.enter(|| Ok(()))?;
+        let _lease = self.enter(|| Ok(()))?;
         self.node.install(&self.store, history, input, start, end)?;
         if start != end { self.rebuild()?; }
         Ok(())

@@ -64,6 +64,17 @@ impl Store {
         self.inner.wal.end_lsn()
     }
 
+    /// Bring the commits up to `lsn` to disk, together with those that others
+    /// have logged meanwhile. After a failure only recovery can tell which
+    /// of them survive, so nobody may go on.
+    pub fn settle(&self, lsn: u64) -> Result<(), SqlError> {
+        self.inner.wal.flush_to(lsn).map_err(|e| {
+            if let Ok(mut s) = self.inner.state.lock() { s.failed = true; }
+            self.inner.available.notify_all();
+            SqlError::new("08007", "transaction resolution unknown".to_string()).with_detail(e.message)
+        })
+    }
+
     /// Abort can leave buffered records. Never advertise those before sync.
     pub fn durable(&self) -> Result<u64, SqlError> {
         let end = self.position()?;

@@ -13,6 +13,7 @@ mod copy_file;
 mod login;
 mod config;
 mod slots;
+mod settle;
 mod analyzing;
 mod autovacuum;
 

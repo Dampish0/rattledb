@@ -148,6 +148,12 @@ impl Engine {
         result
     }
 
+    /// The commit that follows leaves the sync of the log to the caller, who
+    /// lets nobody see it before. Returns the transaction's ID.
+    pub fn commit_later(&mut self) -> u64 {
+        self.batch.get_mut().as_mut().map_or(0, |tx| tx.commit_later())
+    }
+
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<(), SqlError> {
         if commit {
             if let Err(e) = self.recheck(true) {

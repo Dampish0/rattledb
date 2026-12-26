@@ -95,13 +95,16 @@ ownership, allowing earlier writers to commit. An engine that must
 switch execution paths replays its private changes under exclusive
 writer admission. The switch translates savepoint marks as it goes.
 
-The server gate issues checked FIFO tickets under a short mutex. Each
-queued ticket has one condition variable. Only the head can claim a free
-lease. A timed wait checks cancellation, statement timeout and socket EOF
+The server gate issues checked tickets under a short mutex. Each
+queued ticket has one condition variable, and tickets are served in
+order. A session that finds the lease free takes it even if others wait,
+because waking one of them takes longer than most commits; after 16 such
+turns the head of the queue goes first. A timed wait checks cancellation, statement timeout and socket EOF
 outside the gate mutex. Removing a waiter passes a pending wakeup to
 the new head. The session owns the lease through rollback or local
-publication. A failed connection drops the batch and undoes its writes.
-The installer releases the gate before synchronous replication waits.
+publication, except in a [group commit](#group-commit). A failed connection
+drops the batch and undoes its writes. The installer releases the gate
+before synchronous replication waits.
 Backup boundaries, standby replay and promotion use the same gate.
 
 ## Two-phase commit
@@ -163,8 +166,11 @@ TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.
 Uncommitted private changes have no WAL or recovery state.
 
-A candidate root copies the directory and uses copy-on-write sorted
-leaves of up to 128 entries. Heap leaves map TIDs to IDs and encoded rows.
+A relation's entries are in sorted copy-on-write leaves of up to 128
+entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).
+A candidate root copies the leaves and twigs that it changes and shares the
+rest, so a commit costs about the same in a small and in a large table. Heap
+leaves map TIDs to IDs and encoded rows.
 Index leaves order encoded keys and TIDs using the physical tree's key
 codec and prefix rules. New and bulk-built relations enter by full scan.
 Drops retire the entire relation. A change batch carries the transaction
@@ -183,6 +189,27 @@ store's cluster-wide allocator ([sequences](dml.md#durability-and-replication)),
 so values taken by aborted transactions are never reissued. A newly
 created sequence stays private until commit.
 
+## Group commit
+
+A commit that only wrote rows doesn't hold the lease while its WAL record is
+forced to disk (`rattled/src/settle.rs`). Under the lease it installs its
+rows, logs its decision and puts its sealed root in a queue. Then it gives
+the lease back, so the next commit can be installed on top of it, and one
+sync covers all that have been logged by then. After the sync the queued
+roots are published in the order of the log.
+
+Until then nobody sees the commit: readers get the last published root, its
+transaction ID counts as running, and the session keeps its row and table
+locks. No session gets an answer, or reads a row, that a crash could take
+back. A serializable transaction gets its commit number under the lease and
+counts as unfinished until its root is published.
+
+Every other holder of the lease first waits for the queue to empty: changes
+of definitions, VACUUM, ANALYZE, a transaction on the serialized path,
+PREPARE and COMMIT PREPARED, notifications, backups, promotion. If the sync
+fails, nobody knows which of the queued commits survive, so the server stops
+serving until it has been restarted and has recovered.
+
 ## Transaction IDs
 
 A transaction gets its ID at its first write: its first private edit,
@@ -192,8 +219,8 @@ write set installs under that same ID at commit, so WAL, checkpoints,
 replication and `xid=` recovery targets see the ID the client saw.
 backend_xid reports it from then on. The `_if_assigned` forms never
 assign. Readers and transactions that never wrote have none. IDs are
-issued in first-write order but decided in commit order; installation
-stays serial, so the WAL still holds one transaction's records at a
+issued in first-write order but decided in commit order; the installation
+of rows stays serial, so the WAL still holds one transaction's records at a
 time and PITR stops exactly at the target's decision
 ([backup](backup.md)). An ID that wrote nothing durable can be issued
 again after a crash, as in PostgreSQL. A transaction falling back to
@@ -206,7 +233,7 @@ is not available. See [system columns](query.md#system-columns) for xmin.
 pg_current_snapshot() tells which transactions count as finished
 (`store/src/running.rs`). The cluster keeps the set of IDs in progress: one
 enters when it is drawn and leaves when its session has published or dropped
-its work, and the installer's leaves with the lease. Each image also carries
+its work, and the installer's when its commit is published. Each image also carries
 that set as it was when the image was published. A transaction reading the
 newest image takes the set as it is now; one reading an older image takes that
 image's. So an ID that counts as finished is never missing from the rows the
@@ -294,10 +321,10 @@ installation journal. Private SQL values, replay logs and lock tables
 are outside this estimate. Private write sets have their own pool and
 per-transaction allowance (see [locking](locks.md#what-runs-privately));
 exceeding it moves the transaction to the serialized path rather than
-failing. Each leaf charges a shared meter once while any root references
-it, and each root charges its unshared directory and journal. A new root
+failing. Each leaf and twig charges a shared meter once while any root
+references it, and each root charges its own maps and journal. A new root
 that shares most leaves with a pinned old one costs only the changed
-leaves. This is still an estimate, not RSS. Candidate construction and
+ones. This is still an estimate, not RSS. Candidate construction and
 temporary SQL memory are separate. If coverage exceeds the budget and the
 scratch file, the new decision disables the snapshot route. Previously pinned readers keep
 their images. Any other failure to build an image also disables the
@@ -351,12 +378,11 @@ history before each run, so history covers only the last one).
 | 16 | 166.1 | 179.8 | 4.51 | 80.53 |
 
 Other statements took 0.6 to 1.2 ms. `END` is the WAL fsync (about
-4 ms here) inside the installer lease. With more clients, teller and
-branch UPDATEs wait for the previous writer's row lock, held until its
+4 ms here), then still inside the installer lease. With more clients, teller
+and branch UPDATEs wait for the previous writer's row lock, held until its
 flush returns, as in PostgreSQL; with one branch row that bounds
-throughput near 1 / 5.4 ms. Group commit cannot lift that bound (it
-would help workloads without a hot row), needs the flush moved out of
-the lease with image publication ordered behind it, and is not built.
+throughput near 1 / 5.4 ms. [Group commit](#group-commit) can't lift that
+bound. It helps where the clients write different rows (`pgbench -N`).
 
 ## Serializable snapshot isolation
 
@@ -381,7 +407,8 @@ they read the same CSN snapshot as `REPEATABLE READ`.
   next step. A commit also dooms the active pivots that it would leave
   unsafe. DETAIL and HINT are PostgreSQL's.
 * **Commit order.** `stage_commit` makes the last check before the WAL,
-  under the installer lease. The transaction counts as unfinished until
+  under the installer lease, and takes the commit's number, so that the
+  order holds within a group. The transaction counts as unfinished until
   `finalize_commit`, which runs under the same lock that publishes the
   new CSN: a transaction that begins then either sees the commit or
   finds it tracked.
@@ -418,5 +445,4 @@ sums across all four tables at both scales:
 
 Wave 3 must persist identities and generations in a versioned format
 before replacing the bridge or sending logical edits to replicas.
-Write scaling beyond a single commit `fdatasync` per installer lease
-awaits group commit (M4).
+The installation of rows is serial across all databases of a cluster.
