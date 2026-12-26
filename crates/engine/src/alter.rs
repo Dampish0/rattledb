@@ -539,7 +539,7 @@ impl Engine {
     /// Add a column and give the rows that are there its default. They are
     /// written again only if the default differs between them.
     pub(super) fn append_column(&self, table: &mut Table, column: ColumnDef, required: bool) -> Result<(), SqlError> {
-        let name = column.name.clone();
+        let (name, domain, ty) = (column.name.clone(), column.domain, column.ty);
         let plain = column.generated.is_none();
         if !plain || column.default.is_some() || column.identity.is_some() { self.row_fixed(table)?; }
         let default = self.column_default(&column)?;
@@ -563,6 +563,7 @@ impl Engine {
         for (tid, mut row) in rows {
             self.check_cancel()?;
             let value = eval(&Execution::new(self), &default, &[], &[])?;
+            if plain { self.check_typed(domain, ty, &value)?; }
             if plain && value.is_null() && required { return Err(self.contains_null(table,&name)); }
             row.push(value);
             table.generate(self,&mut row)?;
