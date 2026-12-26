@@ -277,13 +277,17 @@ impl Engine {
                 e
             })?)
         } else { None };
+        let listed = match plan {
+            InsertPlan::Values(rows) => given::listed(&Execution::new(self),rows)?,
+            InsertPlan::Select(..) => None,
+        };
         let together = conflict.is_none() && match plan {
             InsertPlan::Values(rows) => rows.len() > 1 && events.gathers_selected(self,rows)?,
             InsertPlan::Select(_,bound) => events.gathers_selected(self,std::slice::from_ref(bound))?,
         };
         if together {
             match plan {
-                InsertPlan::Values(rows) => for row in rows { self.insert_waiting(&mut events,row,&[])?; },
+                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[])?; },
                 InsertPlan::Select(plan,bound) => {
                     for input in plan.execute(&Execution::new(self),&[])? { self.insert_waiting(&mut events,bound,&input)?; }
                 }
@@ -301,10 +305,7 @@ impl Engine {
             events.insert(db,row,conflict.as_ref(),update.as_mut(),&mut affected)
         };
         match plan {
-            InsertPlan::Values(rows) => {
-                let listed = given::listed(&Execution::new(self),rows)?;
-                for row in listed.as_ref().unwrap_or(rows) { insert(self,row,&[])?; }
-            }
+            InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { insert(self,row,&[])?; },
             InsertPlan::Select(plan,bound) => {
                 for input in plan.execute(&Execution::new(self),&[])? { insert(self,bound,&input)?; }
             }
