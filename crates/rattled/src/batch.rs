@@ -63,7 +63,6 @@ pub struct Batch<'a> {
     refresh: bool,
     ddl: bool,
     local: engine::Temporary,
-    registered: bool,
     pinned: Option<SnapshotGuard>,
     /// The effect summary matching the definitions of an RR cut.
     pinned_effects: Option<Arc<Effects>>,
@@ -106,7 +105,7 @@ impl<'a> Batch<'a> {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, refresh: true, shared, space, admin, canceled_wait: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
-            ddl: false, registered: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
+            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -242,11 +241,10 @@ impl<'a> Batch<'a> {
     }
 
     fn unregister(&mut self) {
-        if std::mem::take(&mut self.registered) {
+        let charge = std::mem::take(&mut self.charge);
+        if charge != 0 {
             let mut root = self.space.lock();
-            root.readers = root.readers.saturating_sub(1);
-            root.rr_bytes = root.rr_bytes.saturating_sub(std::mem::take(&mut self.charge));
-            if root.readers == 0 { self.space.drained.notify_one(); }
+            root.rr_bytes = root.rr_bytes.saturating_sub(charge);
         }
     }
 
@@ -340,6 +338,11 @@ impl<'a> Batch<'a> {
         let mut private = false;
         if !again { self.entry = client.manager.mark(client.pid); }
         while read && data {
+            // Most statements only read, as the session knows from before.
+            if !dml && !define && !coded {
+                let effects = self.pinned_effects.as_ref().unwrap_or(&root.effects);
+                if self.verdicts.known(effects,text).map_or(false,|v| v.read) { break; }
+            }
             let version = root.version;
             let effects = self.pinned_effects.clone().unwrap_or_else(||root.effects.clone());
             drop(root);
@@ -381,10 +384,6 @@ impl<'a> Batch<'a> {
             self.begin_lsn = self.space.store.position()?;
         }
         if root.offline { return Err(offline()); }
-        if read && data && !self.registered {
-            root.readers = root.readers.checked_add(1).ok_or_else(missing)?;
-            self.registered = true;
-        }
         // An RR cut keeps the definitions it was taken with, even when a
         // routine or trigger has since published a new generation.
         let keep = read && self.pinned.is_some();

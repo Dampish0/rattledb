@@ -59,7 +59,9 @@ A query is read in parts if
   user-defined function or type, and a volatile function keep it on one thread.
 
 Window functions, HAVING, DISTINCT and the final sort run on the session's
-thread after the scan. Each part sorts its own rows, so little is left to do.
+thread after the scan. Each part sorts its own rows, also for the first window,
+so little is left to do. Rows of a joined table that wait for their matches keep
+only the columns that the query still needs.
 
 ## Isolation
 

@@ -14,7 +14,6 @@ use crate::settle::Installed;
 pub(super) struct Published {
     pub(super) image: Option<SnapshotGuard>,
     pub(super) csn: Csn,
-    pub(super) readers: usize,
     pub(super) rr_bytes: usize,
     pub(super) peak_rr: usize,
     /// Fenced until recovery. A replay rebuild does not set it: Parse
@@ -68,7 +67,6 @@ pub struct Space {
     /// The database's LISTEN and NOTIFY mailboxes.
     pub(super) hub: crate::notify::Hub,
     pub(super) budget: Budget,
-    pub(super) drained: std::sync::Condvar,
     pub(super) published: Mutex<Published>,
     /// Set once DROP DATABASE committed; the space is never reused.
     pub(super) dropped: AtomicBool,
@@ -84,13 +82,13 @@ impl Space {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let limit = budget.limit();
-        let mut root = Published { schema, effects, version, breaks: version, revised: 0, cluster: 1, image: None, csn, readers: 0,
+        let mut root = Published { schema, effects, version, breaks: version, revised: 0, cluster: 1, image: None, csn,
             rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new() };
         if attempt { root.attempted(&image,csn,true,limit); }
         root.image = image;
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.publish(root.image.clone());
-        Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget, drained: std::sync::Condvar::new(),
+        Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
             published: Mutex::new(root), dropped: AtomicBool::new(false) })
     }
 }

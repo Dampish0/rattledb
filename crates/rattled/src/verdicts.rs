@@ -17,6 +17,12 @@ pub struct Verdicts {
 }
 
 impl Verdicts {
+    /// What was decided before by the same definitions.
+    pub fn known(&self, effects: &Arc<Effects>, text: &str) -> Option<Verdict> {
+        if !std::ptr::eq(self.by.as_ptr(), Arc::as_ptr(effects)) { return None; }
+        self.known.get(text).copied()
+    }
+
     pub fn of(&mut self, effects: &Arc<Effects>, text: &str) -> Verdict {
         if text.len() > LONGEST { return effects.verdict(text); }
         let by = Arc::downgrade(effects);

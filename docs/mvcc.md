@@ -277,7 +277,7 @@ definitions as they were at the export, and a transaction that has changed
 definitions can't export (0A000). The lists of exported snapshots are in
 memory only.
 
-A reader registers and takes an Arc guard under that same mutex. All
+A reader takes an Arc guard under that same mutex, once per statement. All
 row accesses then borrow its session-local transaction, including index
 fetches, subqueries, joins, nested SQL and policy evaluation. Reader
 transactions have no live store owner. The installer route handles

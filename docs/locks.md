@@ -296,7 +296,13 @@ the row. Session-level advisory locks stay with the session.
 
 ## Waiting and observability
 
-One mutex protects the queues and wait graph. Each waiting session
+The weak table modes, up to ROW EXCLUSIVE, don't conflict with each other. A
+session notes them in a list of its own, so that statements on many
+connections don't share a mutex (`crates/store/src/locks/light.rs`). Whoever
+wants SHARE or more on a table first turns this off for it and moves the locks
+that others have to the common lock table, where it then waits as usual.
+
+There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
 request except when a conversion already blocks that predecessor.
 Each queued request has a condition variable. Releasing a lock
@@ -350,7 +356,8 @@ O(N²) in its edit count. Unique and foreign key checks against a
 newer root reuse one overlay per root and stage only new edits. A switch
 from a stale RR cut to the physical transaction can raise `40001`
 on unrelated changes. The classifier remains conservative around
-effectful definitions. The lock table is process-local and unsharded.
+effectful definitions. The lock table belongs to
+the process; only weak table locks stay out of its one mutex.
 
 Run `tests/isolation/run.py` against a disposable cluster, followed by
 `tests/isolation/admission.py` on rattleDB. The latter also drains 1,000

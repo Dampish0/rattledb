@@ -49,10 +49,6 @@ impl<'a> Batch<'a> {
         let effects = {
             let mut root = self.space.lock();
             if root.offline { return Err(offline()); }
-            if !self.registered {
-                root.readers = root.readers.checked_add(1).ok_or_else(missing)?;
-                self.registered = true;
-            }
             root.rr_bytes = root.rr_bytes.checked_add(charge).ok_or_else(missing)?;
             root.peak_rr = root.peak_rr.max(root.rr_bytes);
             self.charge = charge;
