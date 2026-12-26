@@ -139,8 +139,6 @@ Known differences, kept out of those files:
 | `DROP OPERATOR` of one that only a table expression stored before rattleDB recorded operators uses, or a quantified `x op ANY (...)` in a CHECK, default or index | refused (2BP01) | accepted: the stored expression holds only the function or the written name |
 | `DROP OPERATOR` of one that only a SQL-standard function body or an argument default uses | refused (2BP01) | accepted |
 | `ALTER OPERATOR ... SET SCHEMA` of one that a view uses | the view follows | accepted: the view looks the written name up again |
-| `regoperator` | reads names too | print only |
-| `regoper` | a type | 42704 |
 | A built-in function over a type with an implicit cast (`abs(money2)`) | takes it | 42883 |
 | `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION | temporary object | refused |
 | `pg_get_viewdef` of a view with SQL/JSON aggregates, `row(t.*)`, a SEARCH or CYCLE clause or a VARIADIC argument | prints the parsed query | prints the source text |
@@ -149,20 +147,24 @@ Known differences, kept out of those files:
 | A system column in COPY's WHERE | accepted | 42703 |
 | A server file or program in COPY | superusers | 0A000 |
 | `XMLTABLE`, `XMLSERIALIZE ... INDENT`, the `table_to_xml` family, XPath's `namespace` axis and `id()` ([XML](xml.md#xpath)) | supported | 0A000, or 42883 for the family |
-| `'z'::"char"` | type `"char"` | bpchar |
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
-| Columns of type `"char"` | one byte, type 18 | text of any length, reported as `bpchar` |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
 | `COALESCE`, `CASE`, `ARRAY[...]` or `UNION` over different string types (`varchar` and `text`, `char` and `varchar`) | the first type unless only it converts to the other | `text`; `char` loses its padding |
 | An error in the text of an enum, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
 | `coalesce(name_column, "char_column")` | 42804 | the `name` value |
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
-| pg_attribute system columns (ctid, xmin, ...) | listed | absent (the columns themselves are readable) |
+| A `"char"` value of 128 to 255 in `ORDER BY`, `<` and `>` | sorts after ASCII | sorts as its text, `\377` |
+| `"char" \|\| 'text'` | 42725, ambiguous | joins them |
+| `pg_current_snapshot()` and `txid_current_snapshot()` on a standby | the transactions the primary runs | 0A000; the primary doesn't send them |
+| `pg_xact_status()` and `txid_status()` of a transaction from before the server started or was promoted | its outcome while the commit log keeps it | NULL, as for one that is too old |
+| `information_schema.tables` and `columns` | list the system catalogs too | list the user's relations only |
+| `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |
-| Domain NOT NULL as a pg_constraint row | `NOT NULL` row | absent |
+| An SQL-standard body with `INSERT`, `UPDATE`, `DELETE` or `MERGE` inside `WITH`, after one of its columns or tables is renamed | keeps working; the relations count as dependencies | 42703 or 42P01 at the next call; they don't |
+| `pg_constraint.conbin` | a node tree | the expression as SQL text |
 | `select` of a constant that a domain's check refuses | the row description, then the error | the error alone |
 | tzdata | as built | host files under `--timezone-dir` |
 | SQL/JSON in a stored expression's text (`pg_get_constraintdef`, `pg_get_indexdef`, column defaults) | shows the types that literals and the context item are cast to, as in `JSON_VALUE('1'::text, …) = 'x'::mood` | leaves those casts out |
@@ -174,6 +176,7 @@ Known differences, kept out of those files:
 | `json_agg_strict`, `json_object_agg_strict`, `_unique` and `_unique_strict` | listed in `pg_proc` | work, but aren't listed |
 | `PREPARE` of a statement that the role may not run | accepted; `EXECUTE` fails | 42501 already at `PREPARE` |
 | `PREPARE TRANSACTION` when a deferred trigger's function changes the schema | accepted | 0A000 |
+| `'jan-5 2026'::date`, `'10:20 2026-01-01 abc3'::timestamptz` (a made-up zone name after a date that follows the time) | 22007 | accepted |
 | A function called in an UPDATE changes a row that the statement has already passed | both changes apply | 27000, because every row's new values are computed before the first is written |
 | A function called in a `SELECT … FOR UPDATE` changes a row that the query has already found | the row is in the result | it is left out: rows are locked after all of them are found |
 | MERGE on a row that an earlier query of the same WITH deleted | 21000 | takes the row as not matched |
@@ -210,7 +213,8 @@ Known differences, kept out of those files:
 | `TABLESAMPLE` | its own row choice | another; the same seed still repeats |
 | Extended statistics | dependencies and MCV lists, used by the planner | `n_distinct` only, not used by the planner |
 | `pg_depend` for a user operator in a view | the operator | its function |
-| Counters of `pg_stat_io` | counted | 0 where PostgreSQL has a number; `stats_reset` is NULL |
+| Counters of `pg_stat_io`, `pg_stat_slru`, `pg_statio_*` and of the views about WAL receivers, recovery conflicts and progress | counted | 0 or no rows; `stats_reset` is NULL |
+| `information_schema.sql_features`, `sql_implementation_info`, `sql_parts` and `sql_sizing`; `pg_shmem_allocations`, `pg_backend_memory_contexts` | present | 42P01 |
 | Built-in rows of `pg_conversion` | 128 | the 68 between UTF8, encodings with one byte for a character and each other, with `conproc` 0 |
 | Descriptions of built-in operators and casts' functions, as `\do+` shows | present | NULL |
 | A view or `CREATE TABLE AS` column computed in a subquery or CTE and passed through, and the `pg_depend` row of a column collation | the collation of the expression | the default |
@@ -265,8 +269,7 @@ in-progress conflicting writers and raise `21000` and RR `40001` as
 PostgreSQL does. [COPY FROM](locks.md#copy-from) reads all of the data
 before it writes, so it reports a bad row only at the end. nextval is cluster-wide and never reissues a value
 after rollback or crash. Transactions get their ID at the first write
-(txid_current, backend_xid); pg_current_xact_id returns bigint, not
-xid8. pg_locks and Lock wait events follow PostgreSQL's
+(txid_current, backend_xid). pg_locks and Lock wait events follow PostgreSQL's
 transactionid/tuple shape. A stale RR upgrade to serialized execution
 can still raise `40001` on unrelated changes. SERIALIZABLE runs
 concurrently with predicate-locking [SSI](mvcc.md#serializable-snapshot-isolation),

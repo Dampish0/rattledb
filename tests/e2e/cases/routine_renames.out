@@ -1,0 +1,447 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema rr;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path to rr;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t2 (a int, b int, c int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into t2 values (5, 6, 7);
+--
+tag: INSERT 0 1
+
+=== #5 (line 6)
+create table log (id int primary key, note text, times int default 1);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+create function best() returns int return (select max(c) from t2 where a > 1);
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 8)
+create function both_ways() returns void begin atomic insert into t2 (a, b) values (1, 2); update t2 set b = 9 where a = 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+create function same() returns bigint begin atomic select count(*) from t2 x join t2 y using (b); end;
+--
+tag: CREATE FUNCTION
+
+=== #9 (line 10)
+create function plain() returns void begin atomic insert into t2 values (1, 1); delete from t2 where b = 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 11)
+create function noted(int, text) returns int begin atomic insert into log (id, note) values ($1, $2) on conflict (id) do update set note = excluded.note || log.note, times = log.times + 1 returning times; end;
+--
+tag: CREATE FUNCTION
+
+=== #11 (line 12)
+create function merged() returns void begin atomic merge into t2 using log on t2.a = log.id when matched then update set c = log.times when not matched then insert (a, c) values (log.id, -1); end;
+--
+tag: CREATE FUNCTION
+
+=== #12 (line 13)
+create function moved() returns setof int begin atomic update t2 set c = b from log where t2.a = log.id returning t2.c; end;
+--
+tag: CREATE FUNCTION
+
+=== #13 (line 14)
+select best(), same(), noted(5, 'x');
+--
+columns: best (int4 23) | same (int8 20) | noted (int4 23)
+row: 7 | 1 | 1
+tag: SELECT 1
+
+=== #14 (line 15)
+alter table t2 rename a to first;
+--
+tag: ALTER TABLE
+
+=== #15 (line 16)
+select best();
+--
+columns: best (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #16 (line 17)
+select both_ways();
+--
+columns: both_ways (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #17 (line 18)
+alter table t2 rename b to second;
+--
+tag: ALTER TABLE
+
+=== #18 (line 19)
+alter table t2 add b int;
+--
+tag: ALTER TABLE
+
+=== #19 (line 20)
+select same();
+--
+columns: same (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #20 (line 21)
+select both_ways();
+--
+columns: both_ways (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #21 (line 22)
+select plain();
+--
+columns: plain (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #22 (line 23)
+select * from t2 order by 1, 2;
+--
+columns: first (int4 23) | second (int4 23) | c (int4 23) | b (int4 23)
+row: 1 | 9 | NULL | NULL
+row: 1 | 9 | NULL | NULL
+row: 5 | 6 | 7 | NULL
+tag: SELECT 3
+
+=== #23 (line 24)
+alter table log rename id to nr;
+--
+tag: ALTER TABLE
+
+=== #24 (line 25)
+alter table log rename note to remark;
+--
+tag: ALTER TABLE
+
+=== #25 (line 26)
+alter table log rename times to seen;
+--
+tag: ALTER TABLE
+
+=== #26 (line 27)
+select noted(5, 'y'), noted(8, 'z');
+--
+columns: noted (int4 23) | noted (int4 23)
+row: 2 | 1
+tag: SELECT 1
+
+=== #27 (line 28)
+select * from log order by 1;
+--
+columns: nr (int4 23) | remark (text 25) | seen (int4 23)
+row: 5 | yx | 2
+row: 8 | z | 1
+tag: SELECT 2
+
+=== #28 (line 29)
+select merged();
+--
+columns: merged (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #29 (line 30)
+select moved();
+--
+columns: moved (int4 23)
+row: 6
+row: NULL
+tag: SELECT 2
+
+=== #30 (line 31)
+select * from t2 order by 1, 2, 3;
+--
+columns: first (int4 23) | second (int4 23) | c (int4 23) | b (int4 23)
+row: 1 | 9 | NULL | NULL
+row: 1 | 9 | NULL | NULL
+row: 5 | 6 | 6 | NULL
+row: 8 | NULL | NULL | NULL
+tag: SELECT 4
+
+=== #31 (line 32)
+alter table t2 rename to t3;
+--
+tag: ALTER TABLE
+
+=== #32 (line 33)
+alter schema rr rename to rs;
+--
+tag: ALTER SCHEMA
+
+=== #33 (line 34)
+set search_path to rs;
+--
+tag: SET
+
+=== #34 (line 35)
+select best();
+--
+columns: best (int4 23)
+row: 6
+tag: SELECT 1
+
+=== #35 (line 36)
+select moved();
+--
+columns: moved (int4 23)
+row: 6
+row: NULL
+tag: SELECT 2
+
+=== #36 (line 37)
+select merged();
+--
+columns: merged (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #37 (line 38)
+select noted(5, 'v');
+--
+columns: noted (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #38 (line 39)
+create schema other;
+--
+tag: CREATE SCHEMA
+
+=== #39 (line 40)
+create table other.t3 (first int, c int);
+--
+tag: CREATE TABLE
+
+=== #40 (line 41)
+insert into other.t3 values (5, 50);
+--
+tag: INSERT 0 1
+
+=== #41 (line 42)
+create function twins() returns setof int begin atomic select rs.t3.c + other.t3.c from rs.t3, other.t3 where rs.t3.first = other.t3.first; end;
+--
+tag: CREATE FUNCTION
+
+=== #42 (line 43)
+create function beside() returns setof int begin atomic update rs.t3 set c = other.t3.c from other.t3 where rs.t3.first = other.t3.first returning rs.t3.c; end;
+--
+tag: CREATE FUNCTION
+
+=== #43 (line 44)
+create function apart() returns setof t3 begin atomic delete from rs.t3 where rs.t3.first = 8 returning rs.t3.*; end;
+--
+tag: CREATE FUNCTION
+
+=== #44 (line 45)
+create function part(int) returns int begin atomic insert into log as l (nr) values ($1) on conflict (nr) where nr > 0 do update set seen = l.seen + 10 returning l.seen; end;
+--
+tag: CREATE FUNCTION
+
+=== #45 (line 46)
+select * from twins() order by 1;
+--
+columns: twins (int4 23)
+row: 52
+tag: SELECT 1
+
+=== #46 (line 47)
+alter table other.t3 rename to t4;
+--
+tag: ALTER TABLE
+
+=== #47 (line 48)
+alter table other.t4 rename c to d;
+--
+tag: ALTER TABLE
+
+=== #48 (line 49)
+select * from twins() order by 1;
+--
+columns: twins (int4 23)
+row: 52
+tag: SELECT 1
+
+=== #49 (line 50)
+select beside();
+--
+columns: beside (int4 23)
+row: 50
+tag: SELECT 1
+
+=== #50 (line 51)
+alter table t3 rename to t5;
+--
+tag: ALTER TABLE
+
+=== #51 (line 52)
+alter table log rename nr to number;
+--
+tag: ALTER TABLE
+
+=== #52 (line 53)
+select * from twins() order by 1;
+--
+columns: twins (int4 23)
+row: 100
+tag: SELECT 1
+
+=== #53 (line 54)
+select beside();
+--
+columns: beside (int4 23)
+row: 50
+tag: SELECT 1
+
+=== #54 (line 55)
+select first, second, c from apart() order by 1, 2, 3;
+--
+columns: first (int4 23) | second (int4 23) | c (int4 23)
+row: 8 | NULL | 1
+tag: SELECT 1
+
+=== #55 (line 56)
+select part(5);
+--
+columns: part (int4 23)
+row: 13
+tag: SELECT 1
+
+=== #56 (line 57)
+alter table other.t4 set schema rs;
+--
+tag: ALTER TABLE
+
+=== #57 (line 58)
+select * from twins() order by 1;
+--
+columns: twins (int4 23)
+row: 100
+tag: SELECT 1
+
+=== #58 (line 59)
+drop schema other;
+--
+tag: DROP SCHEMA
+
+=== #59 (line 60)
+alter table t5 rename to t3;
+--
+tag: ALTER TABLE
+
+=== #60 (line 61)
+alter table t3 drop column b;
+--
+ERROR 2BP01 cannot drop column b of table t3 because other objects depend on it
+
+=== #61 (line 62)
+alter table t3 add b int;
+--
+ERROR 42701 column "b" of relation "t3" already exists
+
+=== #62 (line 63)
+select both_ways();
+--
+columns: both_ways (? 2278)
+row: NULL
+tag: SELECT 1
+
+=== #63 (line 64)
+select routine_name::text, table_name::text, column_name::text from information_schema.routine_column_usage where table_schema = 'rs' order by 1, 2, 3;
+--
+columns: routine_name (text 25) | table_name (text 25) | column_name (text 25)
+row: apart | t3 | b
+row: apart | t3 | c
+row: apart | t3 | first
+row: apart | t3 | second
+row: beside | t3 | c
+row: beside | t3 | first
+row: beside | t4 | d
+row: beside | t4 | first
+row: best | t3 | c
+row: best | t3 | first
+row: both_ways | t3 | first
+row: both_ways | t3 | second
+row: merged | log | number
+row: merged | log | seen
+row: merged | t3 | first
+row: moved | log | number
+row: moved | t3 | c
+row: moved | t3 | first
+row: moved | t3 | second
+row: noted | log | number
+row: noted | log | remark
+row: noted | log | seen
+row: part | log | number
+row: part | log | remark
+row: part | log | seen
+row: plain | t3 | first
+row: plain | t3 | second
+row: same | t3 | second
+row: twins | t3 | c
+row: twins | t3 | first
+row: twins | t4 | d
+row: twins | t4 | first
+tag: SELECT 32
+
+=== #64 (line 65)
+-- connect rattledb
+--
+connected
+
+=== #65 (line 66)
+set search_path to rs;
+--
+tag: SET
+
+=== #66 (line 67)
+select best(), same(), noted(5, 'w');
+--
+columns: best (int4 23) | same (int8 20) | noted (int4 23)
+row: 50 | 10 | 14
+tag: SELECT 1
+
+=== #67 (line 68)
+create or replace function best() returns int return (select max(first) from t3);
+--
+tag: CREATE FUNCTION
+
+=== #68 (line 69)
+select best();
+--
+columns: best (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #69 (line 70)
+set client_min_messages to warning;
+--
+tag: SET
+
+=== #70 (line 71)
+drop schema rs cascade;
+--
+tag: DROP SCHEMA

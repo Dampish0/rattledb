@@ -229,7 +229,7 @@ impl Node {
         let e = SqlError::new("23514",format!("no partition of relation \"{}\" found for row",t.name))
             .with_constraint(db.space_name(t.schema),&t.name,"");
         if !shown { return Ok(e); }
-        let values: Vec<_> = self.key.values(db,row)?.iter().map(|v| db.settings.format(v).unwrap_or_else(|| "null".to_string())).collect();
+        let values: Vec<_> = self.key.values(db,row)?.iter().map(|v| crate::visibility::shortened(db.settings.format(v).unwrap_or_else(|| "null".to_string()))).collect();
         Ok(e.with_detail(format!("Partition key of the failing row contains ({}) = ({}).",key_columns(db,t,&self.key).join(", "),values.join(", "))))
     }
 
@@ -691,7 +691,7 @@ impl Engine {
                 let ty = found.1.ty;
                 KeyPart { slot:index::EXPR,expr:Some(found),ty }
             };
-            if matches!(part.ty,Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || part.ty.geo().is_some() {
+            if part.ty.unordered() {
                 let method = if by.strategy == Strategy::Hash { "hash" } else { "btree" };
                 let mut e = SqlError::new("42704",format!("data type {} has no default operator class for access method \"{}\"",part.ty.name(),method));
                 e.hint = Some(format!("You must specify a {} operator class or define a default {} operator class for the data type.",method,method));

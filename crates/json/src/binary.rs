@@ -82,7 +82,36 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Where `v` ends if it starts at `at` in PostgreSQL's stored form: a header
+/// and an entry of four bytes per key and item, then the keys and the items.
+/// Numbers and nested documents start at a multiple of four.
+fn stored_end(v: &Jsonb, at: usize) -> usize {
+    let aligned = at.saturating_add(3) / 4 * 4;
+    match &v.v {
+        Str(s) => at.saturating_add(s.len()),
+        Num(n) => aligned.saturating_add(n.send().len().saturating_sub(2)),
+        Arr(items) => {
+            let mut end = aligned.saturating_add(items.len().saturating_mul(4)).saturating_add(4);
+            for item in items { end = stored_end(item, end); }
+            end
+        }
+        Obj(pairs) => {
+            let mut end = aligned.saturating_add(pairs.len().saturating_mul(8)).saturating_add(4);
+            for (key, _) in pairs { end = end.saturating_add(key.len()); }
+            for (_, item) in pairs { end = stored_end(item, end); }
+            end
+        }
+        _ => at,
+    }
+}
+
 impl Jsonb {
+    /// The bytes that PostgreSQL needs to store the document uncompressed,
+    /// with a length word of four. A lone scalar is held in an array.
+    pub fn stored_size(&self) -> usize {
+        stored_end(self, if matches!(&self.v, Arr(_) | Obj(_)) { 4 } else { 12 })
+    }
+
     /// PostgreSQL jsonb_send payload without its length word.
     pub fn send(&self) -> Vec<u8> {
         let mut out = vec![1];

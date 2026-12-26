@@ -178,6 +178,11 @@ fn operator_function(symbol: &str, l: Type, r: Type) -> Option<&'static str> {
     let unknown = Type::Unknown;
     let pair = |a: Type, b: Type| (l == a || l == unknown) && (r == b || r == unknown) && (l == a || r == b);
     let string = |t: Type| matches!(t, Text | Type::Varchar | Type::Bpchar);
+    // `@@@` is the old name of `@@`, for a tsvector and a tsquery only.
+    let symbol = if symbol == "@@@" && (matches!(l, TsVector | TsQuery) || matches!(r, TsVector) || r == TsQuery && l == unknown) {
+        if l == unknown && r == TsQuery { return Some("ts_match_vq"); }
+        "@@"
+    } else { symbol };
     Some(match symbol {
         "@@" if l == TsQuery && (r == TsVector || r == unknown) => "ts_match_qv",
         "@@" if l == unknown && r == TsVector => "ts_match_qv",

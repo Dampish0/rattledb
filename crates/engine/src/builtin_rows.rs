@@ -111,6 +111,29 @@ pub(super) fn has_operator(oid: u32) -> bool {
     builtin_objects::operators().any(|line| line.starts_with(&prefix))
 }
 
+/// The built-in operators of this name: OID, left and right type.
+pub(super) fn operators_named(name: &str) -> Vec<(u32, u32, u32)> {
+    let mut found: Vec<(u32, u32, u32)> = builtin_objects::operators().filter_map(|line| {
+        let parts: Vec<_> = line.split(' ').collect();
+        let at = |i: usize| parts.get(i).map_or(0, |p| number(p));
+        (parts.get(1) == Some(&name)).then(|| (at(0), at(5), at(6)))
+    }).collect();
+    for line in syscat::opclasses::OPERATORS.lines() {
+        let parts: Vec<_> = line.split('|').collect();
+        let at = |i: usize| parts.get(i).map_or(0, |p| number(p));
+        if parts.get(1) == Some(&name) && !found.iter().any(|f| f.0 == at(0)) { found.push((at(0), at(2), at(3))); }
+    }
+    found
+}
+
+/// The name of a built-in operator.
+pub(super) fn operator_symbol(oid: u32) -> Option<&'static str> {
+    let key = oid.to_string();
+    let named = |mut parts: std::str::Split<'static, char>| (parts.next() == Some(key.as_str())).then(|| parts.next()).flatten();
+    builtin_objects::operators().find_map(|line| named(line.split(' ')))
+        .or_else(|| syscat::opclasses::OPERATORS.lines().find_map(|line| named(line.split('|'))))
+}
+
 /// Whether a built-in operator has this name and these operand types.
 pub(super) fn operator_named(name: &str, left: u32, right: u32) -> bool {
     builtin_objects::operators().any(|line| {

@@ -144,6 +144,9 @@ pub fn format_in(value: &Value, zone: Zone) -> Option<String> {
         Value::Money(v) => Some(builtins::money::format(*v)),
         Value::Geo(g) => Some(g.format(zone.style().digits.into())),
         Value::Xid(v) => Some(v.to_string()),
+        Value::Xid8(v) => Some(v.to_string()),
+        Value::Lsn(v) => Some(crate::lsn::format(*v)),
+        Value::Snapshot(_,s) => Some(s.format()),
         Value::Tid(block,line) => Some(format!("({},{})",block,line)),
         Value::Range(t,v) => Some(v.format(t.multi(),zone)),
         Value::Null => None,
@@ -272,13 +275,33 @@ pub fn settled(ty: Type, input: &str) -> Result<Option<Value>, SqlError> {
     }
 }
 
+/// A number as C's `strtoull` reads it with base 0: 0x starts a hexadecimal
+/// and 0 an octal one, and a minus sign wraps it around. Gives whether it was
+/// negative and its size; nothing if it isn't a number.
+fn c_unsigned(input: &str) -> Option<(bool,Option<u64>)> {
+    let t = input.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+    let digits = t.strip_prefix(|c| c == '-' || c == '+').unwrap_or(t);
+    let (digits,base) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        Some(hex) => (hex,16),
+        None if digits.len() > 1 && digits.starts_with('0') => (digits,8),
+        None => (digits,10),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) { return None; }
+    Some((t.starts_with('-'),u64::from_str_radix(digits,base).ok()))
+}
+
 /// PostgreSQL's `xidin`: any 32-bit number, a negative one wrapping around.
 fn parse_xid(input: &str) -> Result<Value, SqlError> {
-    let n: i64 = input.trim().parse().map_err(|_| invalid(Type::Xid,input))?;
-    if n < i64::from(i32::MIN) || n > i64::from(u32::MAX) {
-        return Err(out_of_range(Type::Xid,input));
-    }
-    Ok(Value::Xid(n as u32))
+    let (minus,n) = c_unsigned(input).ok_or_else(|| invalid(Type::Xid,input))?;
+    let n = n.and_then(|n| i64::try_from(n).ok()).map(|n| if minus { n.saturating_neg() } else { n })
+        .filter(|n| *n >= i64::from(i32::MIN) && *n <= i64::from(u32::MAX));
+    n.map(|n| Value::Xid(n as u32)).ok_or_else(|| out_of_range(Type::Xid,input))
+}
+
+/// `xid8in`: the same with 64 bits.
+fn parse_xid8(input: &str) -> Result<Value, SqlError> {
+    let (minus,n) = c_unsigned(input).ok_or_else(|| invalid(Type::Xid8,input))?;
+    n.map(|n| Value::Xid8(if minus { n.wrapping_neg() } else { n })).ok_or_else(|| out_of_range(Type::Xid8,input))
 }
 
 /// PostgreSQL's `tidin`: `(block,line)`, ignoring what surrounds the parentheses.
@@ -329,6 +352,10 @@ pub fn parse_in(ty: Type, input: &str, clock: Clock) -> Result<Value, SqlError> 
         Type::JsonPath => json::JsonPath::parse(input).map(Value::JsonPath),
         Type::Array(_) => crate::arrays::parse(ty,input,clock),
         Type::Xid => parse_xid(input),
+        Type::Xid8 => parse_xid8(input),
+        Type::Snapshot | Type::TxidSnapshot => crate::xids::Snapshot::parse(input)
+            .map(|s| Value::Snapshot(ty == Type::TxidSnapshot,Box::new(s))).ok_or_else(|| invalid(Type::Snapshot,input)),
+        Type::Lsn => crate::lsn::parse(input).map(Value::Lsn).ok_or_else(|| invalid(ty,input)),
         Type::Tid => parse_tid(input).ok_or_else(|| invalid(ty,input)),
         Type::Int2 => builtins::numbers::smallint(input).map(Value::Int2),
         Type::Float4 => builtins::numbers::float4(input).map(Value::Float4),

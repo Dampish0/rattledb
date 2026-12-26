@@ -151,6 +151,47 @@ fn append_bindings(all:&mut Vec<u32>,ids:&[u32]) -> Result<(),SqlError> {
     Ok(())
 }
 
+/// Give a column that a body knows by an older name the one it has now.
+fn now_called(t:&Table,known:&[String],name:&mut String) {
+    if let Some(c)=known.iter().position(|k| k==name).and_then(|i| t.columns.get(i)) { *name=c.name.clone(); }
+}
+
+/// The version of a routine's record that has the names which its body knows
+/// columns by: for each relation its OID, their count, and each with a length.
+const NAMED: u8 = 6;
+
+fn read_known<'a>(bytes:&'a [u8],known:&mut BTreeMap<u32,Vec<String>>) -> Result<&'a [u8],SqlError> {
+    let [a,b, tail @ ..]=bytes else { return Err(invalid()); };
+    let mut tail=tail;
+    for _ in 0..u16::from_le_bytes([*a,*b]) {
+        let [a,b,c,d, i,j, more @ ..]=tail else { return Err(invalid()); };
+        tail=more;
+        let mut names=Vec::new();
+        for _ in 0..u16::from_le_bytes([*i,*j]) {
+            let [n, more @ ..]=tail else { return Err(invalid()); };
+            let name=more.get(..usize::from(*n)).and_then(|s| std::str::from_utf8(s).ok()).ok_or_else(invalid)?;
+            names.push(name.to_string());
+            tail=more.get(usize::from(*n)..).ok_or_else(invalid)?;
+        }
+        known.insert(u32::from_le_bytes([*a,*b,*c,*d]),names);
+    }
+    Ok(tail)
+}
+
+fn write_known(bytes:&mut Vec<u8>,known:&BTreeMap<u32,Vec<String>>) -> Result<(),SqlError> {
+    let long=|_| SqlError::new("54000","too many stored column names".to_string());
+    bytes.extend_from_slice(&u16::try_from(known.len()).map_err(long)?.to_le_bytes());
+    for (oid,names) in known {
+        bytes.extend_from_slice(&oid.to_le_bytes());
+        bytes.extend_from_slice(&u16::try_from(names.len()).map_err(long)?.to_le_bytes());
+        for name in names {
+            bytes.push(u8::try_from(name.len()).map_err(long)?);
+            bytes.extend_from_slice(name.as_bytes());
+        }
+    }
+    Ok(())
+}
+
 impl Catalog {
     pub fn load(&mut self, oid: u32, bytes: &[u8]) -> Result<bool, SqlError> {
         if self.security.load(oid,bytes)? { return Ok(true); }
@@ -167,10 +208,12 @@ impl Catalog {
         if event_triggers::load(&mut self.events,oid,bytes)? { return Ok(true); }
         if statistics_objects::load(&mut self.extended,oid,bytes)? { return Ok(true); }
         let mut bindings=Vec::new();
+        let mut known=BTreeMap::new();
         let (mut from,mut renamed)=(0,String::new());
         let mut fires = b'O';
         let (tag, parent, function, src) = match bytes {
-            [tag @ (ROUTINE | ENABLED | DISABLED), 3, a,b,c,d, e,f,g,h, i,j, rest @ ..] => {
+            [tag @ (ROUTINE | ENABLED | DISABLED), 3, a,b,c,d, e,f,g,h, i,j, rest @ ..]
+            | [tag @ ROUTINE, NAMED, a,b,c,d, e,f,g,h, i,j, rest @ ..] => {
                 let mut tail=rest;
                 for _ in 0..u16::from_le_bytes([*i,*j]) {
                     let [k,l,m,n, more @ ..]=tail else { return Err(invalid()); };
@@ -178,6 +221,7 @@ impl Catalog {
                     tail=more;
                 }
                 if bindings.first()!=Some(&0) { return Err(invalid()); }
+                if bytes.get(1)==Some(&NAMED) { tail=read_known(tail,&mut known)?; }
                 (*tag,u32::from_le_bytes([*a,*b,*c,*d]),u32::from_le_bytes([*e,*f,*g,*h]),tail)
             }
             [tag @ (ENABLED | DISABLED), 4, a,b,c,d, e,f,g,h, k,l,m,n, length, rest @ ..]
@@ -228,6 +272,7 @@ impl Catalog {
                     }
                     if parts.next().is_some() { return Err(invalid()); }
                 }
+                f.known = known;
                 f.name = qualified(&f.name).name;
                 f.schema = parent;
                 f.source = text.to_string();
@@ -453,7 +498,7 @@ impl Engine {
             let mut bindings=Vec::new();
             for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
                 let saved=db.begin_bindings(None,true)?;
-                db.routine_inputs(&mut stmt).map_err(|e| routine_check::in_body(e,&f,original))?;
+                db.routine_inputs(&mut stmt,&f.known).map_err(|e| routine_check::in_body(e,&f,original))?;
                 last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(|e| routine_check::in_body(e,&f,original))?));
                 // modify() binds the joined sources for its physical scan.
                 let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
@@ -486,7 +531,19 @@ impl Engine {
         for ids in f.args.iter().map(|a| &a.bindings).filter(|ids| !ids.is_empty()).chain(&f.body_bindings) {
             append_bindings(&mut bindings,ids)?;
         }
-        let oid = self.save_object(id, ROUTINE, f.schema, 0, &f.source,&bindings)?;
+        let oid = if f.known.is_empty() { self.save_object(id, ROUTINE, f.schema, 0, &f.source,&bindings)? } else {
+            let mut bytes = vec![ROUTINE,NAMED];
+            for part in [f.schema,0] { bytes.extend_from_slice(&part.to_le_bytes()); }
+            let count = u16::try_from(bindings.len()).map_err(|_| SqlError::new("54000","too many stored expression dependencies".to_string()))?;
+            bytes.extend_from_slice(&count.to_le_bytes());
+            for part in &bindings { bytes.extend_from_slice(&part.to_le_bytes()); }
+            write_known(&mut bytes,&f.known)?;
+            bytes.extend_from_slice(f.source.as_bytes());
+            let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
+            let oid = match id { Some(n) => n, None => tx.catalog_oid()? };
+            tx.catalog_put(oid,&bytes)?;
+            oid
+        };
         self.objects.install(oid, f)?;
         Ok(oid)
     }
@@ -1212,7 +1269,7 @@ impl Engine {
         child
     }
 
-    fn routine_relation(&self,n:&mut QualifiedName) -> Result<(),SqlError> {
+    fn routine_relation(&self,n:&mut QualifiedName) -> Result<&Table,SqlError> {
         let t=match self.pinned()? {
             Some(id)=>self.input_table(id)?,
             None=>self.lookup(n)?,
@@ -1220,21 +1277,40 @@ impl Engine {
         self.record_binding(t.oid,false)?;
         n.name=t.name.clone();
         n.schema=Some(self.space_name(t.schema).to_string());
-        Ok(())
+        Ok(t)
     }
 
     /// Qualify stored table inputs by their recorded identities, including
     /// subqueries. The normal binder still checks the effective role.
-    fn routine_inputs(&self,stmt:&mut Statement) -> Result<(),SqlError> {
+    /// `known` has the names by which the statement knows changed columns.
+    pub(super) fn routine_inputs(&self,stmt:&mut Statement,known:&BTreeMap<u32,Vec<String>>) -> Result<(),SqlError> {
+        let names=|t:&Table| known.get(&t.oid).cloned().unwrap_or_default();
         let mut queries=Vec::new();
         let mut exprs=Vec::new();
+        let mut qualifiers:Vec<&mut String>=Vec::new();
         let mut extra=Select::default();
         let mut joined=None;
         let mut returning=None;
+        // What a statement writes to: its name in the body, alias and table.
+        let mut target:Option<(QualifiedName,&mut Option<String>,&Table)>=None;
         match stmt {
             Statement::Select(s)=>queries.push(s),
             Statement::Insert(s)=>{
-                self.routine_relation(&mut s.table)?;
+                let written=s.table.clone();
+                let t=self.routine_relation(&mut s.table)?;
+                target=Some((written,&mut s.alias,t));
+                s.known=names(t);
+                for id in s.columns.iter_mut().flatten() { now_called(t,&s.known,&mut id.name); }
+                if let Some(c)=&mut s.conflict {
+                    for a in &mut c.assignments { now_called(t,&s.known,&mut a.column.name); }
+                    // These are bound for the table itself, by its own names.
+                    let mut own:Vec<&mut sql::Expr>=c.columns.iter_mut().chain(c.predicate.iter_mut()).collect();
+                    let mut none=Vec::new();
+                    while let Some(e)=own.pop() {
+                        if let ExprKind::Column { name,.. }=&mut e.kind { now_called(t,&s.known,name); }
+                        views::children(e,&mut own,&mut none);
+                    }
+                }
                 match &mut s.source {
                     InsertSource::Select(q)=>{ queries.push(&mut **q); exprs.extend(s.places.iter_mut().flatten()); }
                     InsertSource::Values(rows)=>exprs.extend(rows.iter_mut().flatten()),
@@ -1247,14 +1323,28 @@ impl Engine {
                 returning=Some(&mut s.returning);
             }
             Statement::Update(s)=>{
-                self.routine_relation(&mut s.table.name)?;
+                let written=s.table.name.clone();
+                let t=self.routine_relation(&mut s.table.name)?;
+                target=Some((written,&mut s.table.alias,t));
+                s.table.known=names(t);
+                for a in &mut s.assignments { now_called(t,&s.table.known,&mut a.column.name); }
                 exprs.extend(s.assignments.iter_mut().map(|a|&mut a.value));
                 exprs.extend(s.filter.iter_mut());
                 joined=Some(&mut s.from);
                 returning=Some(&mut s.returning);
             }
             Statement::Merge(s)=>{
-                self.routine_relation(&mut s.table.name)?;
+                let written=s.table.name.clone();
+                let t=self.routine_relation(&mut s.table.name)?;
+                target=Some((written,&mut s.table.alias,t));
+                s.table.known=names(t);
+                for clause in &mut s.clauses {
+                    match &mut clause.action {
+                        sql::MergeAction::Update(list)=>for a in list { now_called(t,&s.table.known,&mut a.column.name); },
+                        sql::MergeAction::Insert { columns: Some(ids),.. }=>for id in ids { now_called(t,&s.table.known,&mut id.name); },
+                        _=>{}
+                    }
+                }
                 exprs.push(&mut s.on);
                 for clause in &mut s.clauses {
                     exprs.extend(clause.condition.iter_mut());
@@ -1268,7 +1358,10 @@ impl Engine {
                 returning=Some(&mut s.returning);
             }
             Statement::Delete(s)=>{
-                self.routine_relation(&mut s.table.name)?;
+                let written=s.table.name.clone();
+                let t=self.routine_relation(&mut s.table.name)?;
+                target=Some((written,&mut s.table.alias,t));
+                s.table.known=names(t);
                 exprs.extend(s.filter.iter_mut());
                 joined=Some(&mut s.from);
                 returning=Some(&mut s.returning);
@@ -1276,15 +1369,66 @@ impl Engine {
             _=>{}
         }
         if let Some(items)=returning {
-            for item in items { if let SelectItem::Expr { expr,.. }=item { exprs.push(expr); } }
+            for item in items {
+                match item {
+                    SelectItem::Expr { expr,.. }=>exprs.push(expr),
+                    SelectItem::TableWildcard { table,.. } if table.contains('\0')=>qualifiers.push(table),
+                    _=>{}
+                }
+            }
         }
-        while let Some(e)=exprs.pop() { views::children(e,&mut exprs,&mut queries); }
+        while let Some(e)=exprs.pop() {
+            if matches!(&e.kind,ExprKind::Column { .. }) {
+                if let ExprKind::Column { table: Some(t),.. }=&mut e.kind {
+                    if t.contains('\0') { qualifiers.push(t); }
+                }
+                continue;
+            }
+            views::children(e,&mut exprs,&mut queries);
+        }
         if let Some(from)=joined.as_mut() { extra.from=std::mem::take(*from); }
         queries.push(&mut extra);
+        let mut left=queries.len();
+        let mut moved=Vec::new();
         for q in queries {
-            for r in views::references(q) { self.routine_relation(&mut r.name)?; }
+            left=left.saturating_sub(1);
+            let (refs,more)=views::walk(q);
+            qualifiers.extend(more);
+            let mut plain=views::plain_names(&refs);
+            // The target stands beside the statement's own FROM list, the last.
+            if left==0 {
+                if let Some((written,alias,t))=target.take() {
+                    if alias.is_none() { plain.push((1,written.name.clone())); }
+                    let twin=views::twin(&plain,1,&written.name);
+                    views::keep_spelling(&written,alias,self.space_name(t.schema),&t.name,twin,&mut moved);
+                }
+            }
+            for (level,r) in refs {
+                let written=r.name.clone();
+                let t=self.routine_relation(&mut r.name)?;
+                r.known=names(t);
+                views::keep_spelling(&written,&mut r.alias,self.space_name(t.schema),&t.name,views::twin(&plain,level,&written.name),&mut moved);
+            }
         }
+        views::respell(qualifiers,&moved);
         if let Some(from)=joined { *from=extra.from; }
+        Ok(())
+    }
+
+    /// Let the SQL-standard bodies that use `t` go on knowing its columns by
+    /// the names that they had.
+    pub(super) fn keep_body_columns(&mut self,t:&Table,change:views::Change) -> Result<(),SqlError> {
+        let mut changed=Vec::new();
+        for (&id,f) in &self.objects.functions {
+            if !f.sql_body || !f.body_bindings.iter().flatten().any(|&x| x==t.oid) { continue; }
+            let mut names=f.known.get(&t.oid).cloned().unwrap_or_default();
+            if names.is_empty() && matches!(change,views::Change::Drop(_)) { continue; }
+            views::follow_names(t,&mut names,change);
+            let mut f=(**f).clone();
+            f.known.insert(t.oid,names);
+            changed.push((id,f));
+        }
+        for (id,f) in changed { self.store_routine(Some(id),f)?; }
         Ok(())
     }
 
@@ -1328,7 +1472,7 @@ impl Engine {
             self.parameters(&args);
             if let Some(ids)=f.body_bindings.get(i) {
                 let saved=self.begin_bindings(Some(ids),true)?;
-                let result=self.routine_inputs(&mut stmt).and_then(|_|self.spi_statement(&stmt));
+                let result=self.routine_inputs(&mut stmt,&f.known).and_then(|_|self.spi_statement(&stmt));
                 last=self.end_bindings(saved,result).map_err(inner)?.0;
             } else { last=self.spi_statement(&stmt).map_err(inner)?; }
         }

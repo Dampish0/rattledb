@@ -16,17 +16,17 @@ pub(super) struct Function {
 }
 
 pub fn supported(name: &str) -> bool {
-    matches!(name, "pg_partition_ancestors" | "regexp_matches" | "regexp_split_to_table" | "jsonb_path_query" | "jsonb_path_query_tz" |
+    matches!(name, "pg_partition_ancestors" | "pg_snapshot_xip" | "txid_snapshot_xip" | "regexp_matches" | "regexp_split_to_table" | "jsonb_path_query" | "jsonb_path_query_tz" |
         "generate_series" | "unnest" | "generate_subscripts" | "string_to_table" | "json_object_keys" |
         "jsonb_object_keys" | "json_array_elements" | "json_array_elements_text" |
         "jsonb_array_elements" | "jsonb_array_elements_text" | "pg_listening_channels" | "pg_partition_tree"
-        | "pg_event_trigger_ddl_commands" | "pg_event_trigger_dropped_objects" | "pg_prepared_xact" | "pg_prepared_statement")
+        | "pg_event_trigger_ddl_commands" | "pg_event_trigger_dropped_objects" | "pg_prepared_xact" | "pg_prepared_statement" | "pg_input_error_info")
         || crate::search::supported(name) || crate::hstore_ext::SETS.contains(&name)
 }
 
 /// The built-ins with several OUT parameters that a select list can call.
 pub fn has_outputs(name: &str) -> bool {
-    matches!(name, "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" | "pg_options_to_table" | "aclexplode")
+    matches!(name, "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" | "pg_options_to_table" | "aclexplode" | "pg_input_error_info")
 }
 
 /// The value a FROM item of functions has where its name stands for it.
@@ -177,8 +177,11 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
             ("parameter_types",Array(20)),("result_types",Array(20)),("from_sql",Bool),("generic_plans",Int8),("custom_plans",Int8)]),
         ("pg_prepared_xact",0) => (vec![],vec![("transaction",Int8),("gid",Text),("prepared",Timestamptz),
             ("ownerid",Int8),("dbid",Int8)]),
+        ("pg_snapshot_xip",1) => (vec![Snapshot],vec![(alias,Xid8)]),
+        ("txid_snapshot_xip",1) => (vec![TxidSnapshot],vec![(alias,Int8)]),
         ("pg_partition_ancestors",1) => (vec![Int8],vec![("relid",Int8)]),
         ("pg_partition_tree",1) => (vec![Int8],vec![("relid",Int8),("parentrelid",Int8),("isleaf",Bool),("level",Int4)]),
+        ("pg_input_error_info",2) => (vec![Text,Text],crate::input_check::FIELDS.iter().map(|f| (*f,Text)).collect()),
         ("aclexplode",1) => (vec![Array(25)],vec![("grantor",Int8),("grantee",Int8),("privilege_type",Text),("is_grantable",Bool)]),
         ("pg_options_to_table",1) => (vec![Array(25)],vec![("option_name",Text),("option_value",Text)]),
         ("regexp_matches" | "regexp_split_to_table",2..=3) =>
@@ -293,6 +296,8 @@ impl Function {
         let mut args = Vec::new();
         for b in &self.args {
             let v = eval(engine,b,outer,finished)?;
+            // It returns no set, so that NULL gives its one row.
+            if v.is_null() && self.name == "pg_input_error_info" { return Ok(vec![vec![Null; crate::input_check::FIELDS.len()]]); }
             if v.is_null() && !matches!(self.name.as_str(),"unnest" | "string_to_table") { return Ok(Vec::new()); }
             args.push(v);
         }
@@ -302,11 +307,13 @@ impl Function {
         let rows: Vec<Row> = match (name,args.as_slice()) {
             // These give records themselves where one is wanted.
             (_,_) if crate::tablefunc::is_call(name) => return crate::tablefunc::rows(db,self,&args),
+            ("pg_input_error_info",[Text(s),Text(ty)]) => vec![db.input_error_row(s,ty)?],
             ("aclexplode",[Array(_,a)]) => grants::explode(db,a)?,
             // Both give no rows for a table that has nothing to do with partitions.
             ("pg_partition_ancestors",[Int8(n)]) => db.lineage(u32::try_from(*n).unwrap_or(0)).into_iter().map(|o| vec![Int8(i64::from(o))]).collect(),
             ("pg_partition_tree",[Int8(n)]) => db.offspring(u32::try_from(*n).unwrap_or(0)).into_iter().map(|(o,parent,leaf,level)|
                 vec![Int8(i64::from(o)),parent.map_or(Null,|p| Int8(i64::from(p))),Bool(leaf),Int4(level)]).collect(),
+            (_,[Snapshot(old,s)]) => s.xip.iter().map(|x| vec![if *old { Int8(*x as i64) } else { Xid8(*x) }]).collect(),
             ("pg_event_trigger_ddl_commands",_) => db.event_command_rows()?,
             ("pg_event_trigger_dropped_objects",_) => db.event_dropped_rows()?,
             ("pg_prepared_xact",_) => db.prepared_rows()?,
@@ -349,7 +356,10 @@ impl Function {
             }
             (_,[Text(s),Text(p),..]) => {
                 let flags = match args.get(2) { Some(Text(v)) => v.as_str(), _ => "" };
-                let re = scalar::compile(db,p,flags)?;
+                let re = match scalar::compile(db,p,flags) {
+                    Ok(re) => re,
+                    Err(e) => { regex::check(name,flags,None,None,None,None)?; return Err(e); }
+                };
                 let mut m = re.on(s,|| db.check_cancel().is_err())?;
                 if name == "regexp_matches" {
                     let mut out = Vec::new();

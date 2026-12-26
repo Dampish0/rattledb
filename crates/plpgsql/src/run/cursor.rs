@@ -140,12 +140,7 @@ impl<S: Spi> Frame<'_, S> {
                               name: &str, index: usize, args: &[(Option<String>, String)]) -> Result<Flow> {
         let Some(cursor) = self.bound_cursor(index) else { return Ok(Flow::Next); };
         let unnamed = self.vars.get(index).map_or(true, |v| v.value.is_null());
-        let portal = self.open_bound(name, index, &cursor, args).map_err(|mut e| {
-            if e.context.is_none() {
-                e.context = Some(format!("PL/pgSQL function {} line {} at FOR over cursor", self.signature, self.line));
-            }
-            e
-        })?;
+        let portal = self.open_bound(name, index, &cursor, args).map_err(|e| e.within(|| format!("PL/pgSQL function {} line {} at FOR over cursor", self.signature, self.line)))?;
         if let Some(record) = names.first() {
             let mut v = self.spi.declare(record, "record")?;
             v.label = labelled(label);

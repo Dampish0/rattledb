@@ -1,0 +1,131 @@
+//! Which transaction IDs are in progress, for `pg_current_snapshot()` and
+//! `pg_xact_status()`. A private transaction counts from the moment it draws
+//! its ID until its session has published or dropped the work. The installer
+//! counts until its lease ends, so an ID never looks finished while a new
+//! snapshot could still miss its rows.
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
+use types::{xids::Snapshot, SqlError};
+use crate::{Shared, State, Txn};
+
+/// How many rolled back transactions are remembered.
+const ABORTED: usize = 1 << 16;
+
+#[derive(Default)]
+struct Ids {
+    open: BTreeSet<u64>,
+    /// The installer's, or 0.
+    writer: u64,
+    aborted: BTreeSet<u64>,
+    /// Nothing is known about how older transactions ended.
+    floor: u64,
+}
+
+#[derive(Default)]
+pub struct Running(Mutex<Ids>);
+
+impl Running {
+    fn lock(&self) -> MutexGuard<'_, Ids> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    pub(crate) fn open(&self, xid: u64) { self.lock().open.insert(xid); }
+
+    pub(crate) fn close(&self, xid: u64, committed: bool) {
+        let mut ids = self.lock();
+        ids.open.remove(&xid);
+        if committed { return; }
+        ids.aborted.insert(xid);
+        if ids.aborted.len() > ABORTED {
+            if let Some(oldest) = ids.aborted.pop_first() { ids.floor = ids.floor.max(oldest.saturating_add(1)); }
+        }
+    }
+
+    pub(crate) fn install(&self, xid: u64) { self.lock().writer = xid; }
+
+    /// The lease ends: what the installer wrote is published or gone.
+    pub fn installed(&self) { self.lock().writer = 0; }
+
+    pub(crate) fn forget(&self, before: u64) {
+        let mut ids = self.lock();
+        ids.floor = ids.floor.max(before);
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        let ids = self.lock();
+        ids.open.iter().copied().chain(Some(ids.writer).filter(|x| *x != 0)).collect()
+    }
+}
+
+/// What ran at one moment: the next ID and the IDs in progress. The state
+/// lock is held, so no ID is drawn in between.
+#[derive(Clone, Default)]
+pub(crate) struct Moment { next: u64, running: Vec<u64> }
+
+impl Moment {
+    /// As the image that `publisher` is about to publish will show it.
+    pub(crate) fn of(db: &Shared, s: &State, publisher: u64) -> Moment {
+        let mut running = db.running.ids();
+        running.retain(|x| *x != publisher);
+        Moment { next: s.next_xid, running }
+    }
+}
+
+impl crate::Store {
+    /// Shared by the lock tables of all databases and the installer's lease.
+    pub fn running(&self) -> Arc<Running> { self.inner.running.clone() }
+}
+
+impl Txn {
+    fn cluster(&self) -> Result<Arc<Shared>, SqlError> {
+        self.owner.clone().or_else(|| self.sequencer.as_ref().map(|s| s.shared().clone()))
+            .ok_or_else(|| SqlError::new("25006", "transaction IDs are not available here".to_string()))
+    }
+
+    /// The transactions that this one's snapshot counts as finished. Within a
+    /// statement, or a transaction that keeps its snapshot, it stays the same.
+    pub fn finished(&self) -> Result<Snapshot, SqlError> {
+        if let Some(seen) = &*self.seen.borrow() { return Ok(seen.clone()); }
+        let db = self.cluster()?;
+        let mut now = {
+            let s = db.lock()?;
+            // The primary doesn't say which of its transactions are running.
+            if s.replica {
+                return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
+            }
+            Moment::of(&db, &s, 0)
+        };
+        if let Some(root) = &self.snapshot {
+            // What has finished by now may have been committed after the
+            // image that this transaction reads.
+            let newest = match &self.locks { Some(l) => l.manager.latest()?, None => None };
+            if newest.map_or(true, |n| n.changes().csn != root.changes().csn) {
+                let then = root.moment();
+                // A prepared transaction that was found at startup is only
+                // known since then.
+                now.running.retain(|x| *x < then.next);
+                now.running.extend(then.running.iter().copied());
+                now.next = then.next;
+            }
+        }
+        let own = Some(if self.owner.is_some() { self.xid } else { self.early.get() }).filter(|x| *x != 0);
+        let seen = Snapshot::new(now.next, now.running, own);
+        *self.seen.borrow_mut() = Some(seen.clone());
+        Ok(seen)
+    }
+
+    /// How a transaction ended: `None` for one from before the start of this
+    /// server, or too many rollbacks ago.
+    pub fn status_of(&self, xid: u64) -> Result<Option<&'static str>, SqlError> {
+        let db = self.cluster()?;
+        let s = db.lock()?;
+        if xid >= s.next_xid {
+            return Err(SqlError::new("22023", format!("transaction ID {} is in the future", xid)));
+        }
+        if s.replica || xid == 0 { return Ok(None); }
+        // PostgreSQL's bootstrap and frozen IDs.
+        if xid < 3 { return Ok(Some("committed")); }
+        if db.running.ids().contains(&xid) { return Ok(Some("in progress")); }
+        let ids = db.running.lock();
+        if xid < ids.floor { return Ok(None); }
+        Ok(Some(if ids.aborted.contains(&xid) { "aborted" } else { "committed" }))
+    }
+}

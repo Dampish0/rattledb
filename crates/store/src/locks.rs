@@ -286,9 +286,13 @@ pub struct Manager {
     image: Mutex<Option<SnapshotGuard>>,
     altered: Mutex<Altered>,
     pub ssi: Arc<crate::ssi::Manager>,
+    /// The cluster's transactions in progress.
+    running: Arc<crate::running::Running>,
 }
 
 impl Manager {
+    pub fn with(running: Arc<crate::running::Running>) -> Manager { Manager { running, ..Manager::default() } }
+
     fn lock(&self) -> MutexGuard<'_,State> {
         self.state.lock().unwrap_or_else(|e|e.into_inner())
     }
@@ -357,7 +361,12 @@ impl Manager {
     }
 
     /// Record `pid`'s transaction ID until `end`.
-    pub fn own(&self,pid:u32,xid:u64) { self.lock().xids.insert(pid,xid); }
+    pub fn own(&self,pid:u32,xid:u64) {
+        self.running.open(xid);
+        let old = self.lock().xids.insert(pid,xid);
+        // The statement started over in a new transaction.
+        if let Some(old) = old.filter(|old| *old != xid) { self.running.close(old,false); }
+    }
 
     /// The transaction-level grants of `pid`.
     pub fn held(&self,pid:u32) -> Vec<(Resource,u8)> {
@@ -394,18 +403,22 @@ impl Manager {
         let image = self.latest()?;
         let mut state = self.lock();
         for (r,mode) in locks { state.grant(owner,&r,mode); }
+        self.running.open(xid);
         state.xids.insert(owner,xid);
         state.pinned.insert(owner,rows);
         if let Some(image) = image { state.repin(&image); }
         Ok(())
     }
 
-    /// Release everything `pid` holds at the end of its transaction.
-    pub fn end(&self,pid:u32) {
+    /// Release everything `pid` holds at the end of its transaction, whose
+    /// work has been published if it was committed.
+    pub fn end(&self,pid:u32,committed:bool) {
         self.rewind(pid,0);
         let mut state = self.lock();
-        state.xids.remove(&pid);
+        let xid = state.xids.remove(&pid);
         state.pinned.remove(&pid);
+        drop(state);
+        if let Some(xid) = xid { self.running.close(xid,committed); }
     }
 
     /// Sessions with a transaction ID, as pg_locks reports them.
@@ -673,7 +686,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(seen && !m.blocks(2));
-        m.end(1);
+        m.end(1,true);
         assert!(matches!(waiter.map(|w| w.join()),Ok(Ok(true))));
     }
 
@@ -699,9 +712,9 @@ mod tests {
         assert!(queued(3));
         // Only the line puts the exclusive request between them.
         assert!(matches!(s.acquire(Resource::Writers,ACCESS,WAIT,"t"),Ok(true)));
-        m.end(1);
+        m.end(1,true);
         assert!(matches!(first.map(|w| w.join()),Ok(Ok(true))));
-        m.end(2);
+        m.end(2,true);
         assert!(matches!(second.map(|w| w.join()),Ok(Ok(true))));
     }
 
@@ -715,11 +728,11 @@ mod tests {
         let ending = m.clone();
         let other = std::thread::Builder::new().spawn(move || {
             let got = b.acquire(Resource::Table(1),EXCLUSIVE,WAIT,"t").is_ok();
-            ending.end(2);
+            ending.end(2,true);
             got
         });
         let got = a.acquire(Resource::Table(2),EXCLUSIVE,WAIT,"u").is_ok();
-        m.end(1);
+        m.end(1,true);
         assert!(matches!(other.map(|w| w.join()),Ok(Ok(theirs)) if theirs != got));
     }
 
@@ -729,7 +742,7 @@ mod tests {
         let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Advisory(0,1,1);
-        let free = |m:&Manager| { let ok = matches!(b.acquire(r.clone(),UPDATE,SKIP,""),Ok(true)); m.end(2); ok };
+        let free = |m:&Manager| { let ok = matches!(b.acquire(r.clone(),UPDATE,SKIP,""),Ok(true)); m.end(2,true); ok };
         assert!(matches!(a.acquire_session(r.clone(),UPDATE,WAIT,""),Ok(true)));
         assert!(matches!(a.acquire_session(r.clone(),UPDATE,WAIT,""),Ok(true)));
         assert!(matches!(a.acquire(r.clone(),UPDATE,WAIT,""),Ok(true)));
@@ -738,12 +751,12 @@ mod tests {
         assert!(m.unlock(1,&r,UPDATE));
         assert!(!m.unlock(1,&r,UPDATE));
         assert!(!free(&m));
-        m.end(1);
+        m.end(1,true);
         assert!(free(&m));
         // And the end of a transaction keeps the session's.
         assert!(matches!(a.acquire(r.clone(),UPDATE,WAIT,""),Ok(true)));
         assert!(matches!(a.acquire_session(r.clone(),UPDATE,WAIT,""),Ok(true)));
-        m.end(1);
+        m.end(1,true);
         assert!(!free(&m));
         m.unlock_all(1);
         assert!(free(&m));
@@ -764,7 +777,7 @@ mod tests {
         assert!(m.mark(1) == mark);
         assert!(matches!(b.acquire(Resource::Schema,EXCLUSIVE,SKIP,""),Ok(true)));
         assert!(matches!(b.acquire(Resource::Table(9),EXCLUSIVE,SKIP,""),Ok(false)));
-        m.end(1);
+        m.end(1,true);
         assert!(matches!(b.acquire(Resource::Table(9),EXCLUSIVE,SKIP,""),Ok(true)));
     }
 

@@ -280,6 +280,14 @@ they had, so an old directory opens unchanged and is only rewritten when a
 trigger changes. A server from before version 5 refuses such a record with
 XX001 `invalid table definition in rattleDB catalog` and doesn't open the
 directory. Enable the trigger normally or disable it before going back.
+Version 6 is only written for a routine with an SQL-standard body, once a column
+of a relation that it uses is renamed. It is version 3 with a list between the
+bindings and the SQL: a u16 count, then for each relation its OID, a u16 count
+and the names by which the body knows the columns, each with a length byte.
+The body then goes on working without a change to its text. Routines of older
+servers keep versions 2 and 3 until such a rename; a server from before version
+6 doesn't open a directory that has one. `CREATE OR REPLACE FUNCTION` with the
+new names goes back to version 3.
 
 A stored table expression calls a user function as `#user:OID:RESULT:ARGS:PACK`,
 with `:ORDER` for named arguments. For a user operator the order, possibly
@@ -346,7 +354,10 @@ The newest ones are 42 (`money`, [builtins](builtins.md#money)), 43 to 49
 [range or multirange made by CREATE TYPE](range.md#range-types-made-by-create-type):
 the OIDs of range, multirange and subtype, then each range's flags and its two
 bounds as a row. 53 is [`xml`](xml.md): its length
-and text. A server from before a tag refuses a row that holds it.
+and text. 57 is `pg_lsn` and 58 `xid8`: the number in eight bytes, little
+endian. 59 is `pg_snapshot` and 60 `txid_snapshot`: a length, then the bytes
+of the type's binary format.
+A server from before a tag refuses a row that holds it.
 
 ## Query execution
 
@@ -360,14 +371,16 @@ extended Parse includes namespaces. Inside a transaction the writer sees
 its uncommitted changes.
 
 The [operations views](backup.md) pg_stat_activity, pg_stat_replication,
-pg_stat_wal_receiver and pg_stat_archiver take live samples. Their rows
+pg_stat_wal_receiver, pg_stat_archiver and pg_replication_slots take live samples. Their rows
 are independent of transaction snapshots. No new catalog record tags
 are required. The [WAL upgrade](wal.md) retains the legacy commit reader.
 krait.control is version 2 since the operations work; the first start
 upgrades it and earlier builds then refuse the directory (no downgrade,
 see [control file versions](wal.md#control-file-versions)).
 
-`pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys.
+`pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys,
+and the CHECKs and NOT NULL of domains. A domain's constraint has the OID
+`0x80000000 | domain << 8 | place`, and its NOT NULL is place 255.
 Stored columns have attgenerated = 's' and a pg_attrdef entry. For indexes,
 indkey contains zero for expression positions and ends with the included
 columns. indnkeyatts excludes those columns. indexprs and indpred expose
@@ -383,6 +396,8 @@ for total size. There is no separate PostgreSQL TOAST relation.
 PostgreSQL's kinds (`n`, `a`, `i`, `P`, `S`), and `pg_rewrite` one for each
 view. Nothing is stored for them: the rows are worked out from the
 definitions when they are read. pg_dump takes its order of objects from them.
+An SQL-standard function body needs the relations and columns that it names,
+so dropping one of those lists the function or, with CASCADE, takes it too.
 A view needs the columns that its query reads, found by binding the query
 again; `DROP COLUMN` and `ALTER COLUMN ... TYPE` go by the same columns.
 `pg_rewrite.ev_action` holds no node tree, so use `pg_get_viewdef` or

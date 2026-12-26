@@ -65,6 +65,11 @@ impl Table {
         let mut binder = Binder::new(Some(&scope),clause);
         binder.engine = db;
         let mut b = binder.bind(e)?;
+        if let (Some(c),Kind::Call(name,_)) = (column,&mut b.kind) {
+            // These gave a bigint up to 0.3.0, and defaults of that time stay.
+            let old = match name.as_str() { "pg_current_xact_id" => "txid_current", "pg_current_xact_id_if_assigned" => "txid_current_if_assigned", _ => "" };
+            if !old.is_empty() && c.ty == Type::Int8 && c.domain == 0 { *name = old.to_string(); b.ty = Type::Int8; }
+        }
         if let Some(c) = column { b = binder.assign_what(b,c,"default expression")?; }
         let mut stack = vec![&b];
         while let Some(node) = stack.pop() {

@@ -1,10 +1,12 @@
-//! CLOCK buffer pool. A guard takes the frame's box, leaving None as its
-//! exclusive pin. No page-table lock survives a file or WAL call.
+//! CLOCK buffer pool. A guard takes the frame's box and marks the frame as
+//! its own until it is dropped. No page-table lock survives a file or WAL
+//! call. A frame gets its memory with the first page it holds, so a server
+//! that reads little uses little.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use types::SqlError;
-use crate::{internal, page, DataFiles, Page, PAGE_SIZE};
+use crate::{internal, page, DataFiles, Page};
 
 pub type PageId = (u32, u32);
 
@@ -15,7 +17,10 @@ pub trait WalFlush: Send + Sync {
 
 struct Frame {
     key: Option<PageId>,
+    /// None while a guard holds the page, and before the first one.
     data: Option<Box<Page>>,
+    /// A guard has this frame.
+    pinned: bool,
     recent: bool,
     dirty: Option<u64>,
 }
@@ -35,7 +40,7 @@ impl Table {
                 let i = self.hand;
                 self.hand = if i + 1 == self.frames.len() { 0 } else { i + 1 };
                 let f = self.frames.get_mut(i).ok_or_else(internal)?;
-                if f.data.is_some() {
+                if !f.pinned {
                     if !f.recent {
                         return Ok(i);
                     }
@@ -73,6 +78,7 @@ impl Drop for ReadGuard<'_> {
         let mut table = self.pool.lock();
         if let Some(frame) = table.frames.get_mut(self.index) {
             frame.data = self.data.take();
+            frame.pinned = false;
             frame.dirty = if self.dirty {
                 frame.data.as_ref().map(|p| page::lsn(p))
             } else {
@@ -108,7 +114,7 @@ impl BufferPool {
             .map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
         for _ in 0..frames {
             table.frames.push(Frame {
-                key: None, data: Some(Box::new([0; PAGE_SIZE])), recent: false, dirty: None,
+                key: None, data: None, pinned: false, recent: false, dirty: None,
             });
         }
         Ok(BufferPool { files, wal, table: Mutex::new(table), available: Condvar::new() })
@@ -139,8 +145,9 @@ impl BufferPool {
 
     fn take<'a>(&'a self, table: &mut Table, i: usize) -> Result<ReadGuard<'a>, SqlError> {
         let f = table.frames.get_mut(i).ok_or_else(internal)?;
-        let data = f.data.take().ok_or_else(internal)?;
-        Ok(ReadGuard { pool: self, index: i, data: Some(data), dirty: f.dirty.is_some() })
+        if f.pinned { return Err(internal()); }
+        f.pinned = true;
+        Ok(ReadGuard { pool: self, index: i, data: f.data.take(), dirty: f.dirty.is_some() })
     }
 
     /// The only path from a dirty frame to disk. A failure leaves it dirty.
@@ -162,7 +169,7 @@ impl BufferPool {
         let mut table = self.lock();
         while let Some(&i) = table.index.get(&key) {
             let f = table.frames.get_mut(i).ok_or_else(internal)?;
-            if f.data.is_some() {
+            if !f.pinned {
                 f.recent = true;
                 return self.take(&mut table, i);
             }
@@ -191,7 +198,7 @@ impl BufferPool {
                 f.recent = true;
                 f.dirty = None;
                 drop(table);
-                guard.data.as_mut().ok_or_else(internal)?.copy_from_slice(image.as_slice());
+                guard.data = Some(image);
                 self.available.notify_all();
                 Ok(guard)
             }
@@ -220,7 +227,7 @@ impl BufferPool {
         let count = self.lock().frames.len();
         for i in 0..count {
             let mut table = self.lock();
-            while table.frames.get(i).ok_or_else(internal)?.data.is_none() {
+            while table.frames.get(i).ok_or_else(internal)?.pinned {
                 table = self.available.wait(table).map_err(|_| internal())?;
             }
             let key = table.frames.get(i).ok_or_else(internal)?.key;
@@ -237,7 +244,7 @@ impl BufferPool {
         let mut gone = Vec::new();
         for (&key, &i) in &table.index {
             if key.0 == rel {
-                if table.frames.get(i).ok_or_else(internal)?.data.is_none() {
+                if table.frames.get(i).ok_or_else(internal)?.pinned {
                     return Err(SqlError::new("55006", "relation is in use".to_string()));
                 }
                 gone.push((key, i));
@@ -287,6 +294,11 @@ mod tests {
             calls: Mutex::new(Vec::new()), files: files.clone(), fail: Mutex::new(true),
         });
         let pool = BufferPool::new(files.clone(), 4, wal.clone()).unwrap();
+        assert!(pool.lock().frames.iter().all(|f| f.data.is_none()));
+        // A page that can't be read leaves its frame usable.
+        assert!(pool.pin_read(1, 0).is_err());
+        assert!(pool.lock().frames.iter().all(|f| !f.pinned && f.key.is_none()));
+        pool.flush_all().unwrap();
         for n in 0..100 {
             assert!(files.extend(1) == Ok(n));
             if n == 4 {

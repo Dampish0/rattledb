@@ -384,6 +384,7 @@ pub(crate) fn default_sql(db:&Engine,t: &Table,n: usize,c: &ColumnDef,pretty: bo
 /// that allocated OIDs do not reach (they count up from 16384): the top
 /// bit set, the domain OID and the check's position. The mapping is
 /// one-to-one; a domain OID of 2^23 or more, or a 256th check, gets none.
+/// The last position is that of NOT NULL (see [`REQUIRED`]).
 pub(crate) fn domain_check_oid(domain: u32, index: usize) -> Option<u32> {
     let index = u32::try_from(index).ok().filter(|i| *i < 256)?;
     if domain >= 1 << 23 { return None; }

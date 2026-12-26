@@ -62,7 +62,7 @@ fn keyed(a: Type, b: Type) -> bool {
     use Type::*;
     let whole = |t: Type| matches!(t, Int2 | Int4 | Int8);
     whole(a) && whole(b) || a == b && matches!(a, Bool | Numeric | Float4 | Float8 | Text | Bpchar | Citext | Uuid | Bytea
-        | Date | Time | Timestamp | Timestamptz | Money)
+        | Date | Time | Timestamp | Timestamptz | Money | Lsn | Xid8)
 }
 
 /// Whether `b` has one value for the whole statement, whatever the row.

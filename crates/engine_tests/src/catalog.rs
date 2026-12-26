@@ -67,6 +67,9 @@ fn looking_up_catalog_rows_finds_what_reading_all_finds() {
     let mut checked = 0;
     for column in &columns {
         let [Some(table), Some(name), Some(number)] = column.as_slice() else { continue; };
+        // A view that is an SQL query looks up its tables, each tested here.
+        let (schema, view) = table.split_once('.').unwrap();
+        if syscat::views::text(if schema == "pg_catalog" { 11 } else { 13317 }, view).is_some() { continue; }
         let (cast, back) = if number == "t" { ("::oid", "::oid") } else { ("", "::text") };
         let all = rows(&mut db, &format!("select distinct {}{}::text from {} where {} is not null order by 1", name, cast, table, name), &mut wrong);
         let mut values: Vec<String> = Vec::new();

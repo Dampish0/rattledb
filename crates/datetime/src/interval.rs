@@ -210,7 +210,7 @@ pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> {
     if let Some(iso) = s.strip_prefix('p').filter(|_| src.trim_start().starts_with(['p','P'])) {
         if let Some((a,b)) = iso.split_once('t') {
             if !a.is_empty() { p.iso(a,false)?; }
-            p.iso(b,true)?;
+            if b.is_empty() { p.seen |= 1; } else { p.iso(b,true)?; }
         } else { p.iso(iso,false)?; }
     } else {
         let body = s.strip_prefix('@').unwrap_or(s).trim();

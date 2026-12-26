@@ -59,6 +59,8 @@ pub fn send(v: &Value) -> Result<Vec<u8>, SqlError> {
         Value::Xml(s) => xml::output(s).into_bytes(),
         Value::Geo(g) => g.send(),
         Value::Xid(v) => v.to_be_bytes().to_vec(),
+        Value::Snapshot(_,s) => s.send(),
+        Value::Lsn(v) | Value::Xid8(v) => v.to_be_bytes().to_vec(),
         Value::Tid(block,line) => {
             let mut out = block.to_be_bytes().to_vec();
             out.extend_from_slice(&line.to_be_bytes());
@@ -120,6 +122,11 @@ pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
             u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
         Type::Bool if bytes.len() == 1 => Ok(Value::Bool(bytes.first() != Some(&0))),
         Type::Xid => Ok(Value::Xid(u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        Type::Xid8 => Ok(Value::Xid8(u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        Type::Snapshot | Type::TxidSnapshot => crate::xids::Snapshot::receive(bytes)
+            .map(|s| Value::Snapshot(ty == Type::TxidSnapshot,Box::new(s)))
+            .ok_or_else(|| SqlError::new("22P03","invalid external pg_snapshot data".to_string())),
+        Type::Lsn => Ok(Value::Lsn(u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
         Type::Tid => {
             let (block,line) = (bytes.get(..4).ok_or_else(invalid)?,bytes.get(4..).ok_or_else(invalid)?);
             Ok(Value::Tid(u32::from_be_bytes(block.try_into().map_err(|_| invalid())?),

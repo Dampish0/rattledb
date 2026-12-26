@@ -37,7 +37,9 @@ pub enum Edit {
     Pair(u32, Vec<u8>, Tid, bool),
     /// A new empty heap, or a new empty index. Only private sets hold this
     /// and the two below: the installer's image reads the store instead.
-    Create(u32, Option<Arc<Spec>>),
+    Create(u32),
+    /// A new index with all its entries, in order.
+    Fill(u32, Arc<Spec>, Arc<crate::private::Keys>),
     Drop(u32),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
@@ -207,13 +209,19 @@ impl Image {
                 if *add { self.charge(weight,limit)?; }
                 else { self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?; }
             }
-            Edit::Create(rel,spec) => {
+            Edit::Create(rel) => {
                 if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
-                match spec {
-                    Some(spec) => { self.indexes.insert(*rel,Index { spec: (**spec).clone(), pairs: Pages::default() }); }
-                    None => { self.rows.insert(*rel,Pages::default()); }
-                }
+                self.rows.insert(*rel,Pages::default());
                 self.charge(512,limit)?;
+            }
+            Edit::Fill(rel,spec,keys) => {
+                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
+                let mut pairs = Builder::new();
+                for (key,tid) in keys.iter() { pairs.add(((key.clone(),*tid),()),&self.home)?; }
+                let pairs = pairs.finish(&self.home)?;
+                let size = pairs.bytes().saturating_add(512);
+                self.indexes.insert(*rel,Index { spec: (**spec).clone(), pairs });
+                self.charge(size,limit)?;
             }
             Edit::Drop(rel) => self.remove(*rel),
             Edit::Define(key,before,after) => {
@@ -338,6 +346,8 @@ struct Root {
     charge: usize,
     logical: usize,
     changes: ChangeBatch,
+    /// Which transactions ran when it was published.
+    moment: crate::running::Moment,
 }
 
 impl Drop for Root {
@@ -349,6 +359,7 @@ pub struct SnapshotGuard(Arc<Root>);
 
 impl SnapshotGuard {
     pub fn changes(&self) -> &ChangeBatch { &self.0.changes }
+    pub(crate) fn moment(&self) -> &crate::running::Moment { &self.0.moment }
     /// Logical size, counting leaves shared with other roots.
     pub fn bytes(&self) -> usize { self.0.logical }
     /// The physical file behind `rel` when this image read it.
@@ -410,7 +421,7 @@ impl SnapshotGuard {
         let changes = ChangeBatch { xid:0, csn:prior.csn, end:prior.end, schema:prior.schema,
             reset:false, edits:Vec::new() };
         image.home.meter.add(charge);
-        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes })))
+        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone() })))
     }
 
     /// No other guard or reader shares this root, so it can be staged.
@@ -585,7 +596,7 @@ impl Txn {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
         for (_,edit) in &self.journal.edits {
-            let rel = match edit { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r,_) | Edit::Drop(r) | Edit::Define(r,..) => r };
+            let rel = match edit { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Define(r,..) => r };
             if image.sizes.contains_key(rel) { image.apply(edit,limit)?; }
         }
         for (rel,phys) in s.names.space(space) {
@@ -622,9 +633,10 @@ impl Txn {
         let charge = image.directory().checked_add(self.journal.bytes).ok_or_else(full)?;
         let logical = image.bytes.checked_add(self.journal.bytes).ok_or_else(full)?;
         let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
+        let moment = crate::running::Moment::of(db,&s,self.xid);
         // From here the root's drop returns its own charge.
         budget.meter.add(charge);
-        let mut root = Root { image, charge, logical, changes };
+        let mut root = Root { image, charge, logical, changes, moment };
         // The directory counts against the cluster cap too.
         if !budget.cache.trim() { return Err(full()); }
         budget.meter.note_peak();

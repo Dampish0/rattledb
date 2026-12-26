@@ -84,6 +84,9 @@ pub fn type_of(value: &Value) -> Type {
         Value::Xml(_) => Type::Xml,
         Value::Geo(g) => Type::of_geo(g.kind()),
         Value::Xid(_) => Type::Xid,
+        Value::Xid8(_) => Type::Xid8,
+        Value::Snapshot(old,_) => if *old { Type::TxidSnapshot } else { Type::Snapshot },
+        Value::Lsn(_) => Type::Lsn,
         Value::Tid(..) => Type::Tid,
 
         Value::Timetz(..) => Type::Timetz,
@@ -157,6 +160,7 @@ pub fn arithmetic(op: ArithmeticOp, a: &Value, b: &Value) -> Result<Value, SqlEr
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::Money(_), _) | (_, Value::Money(_)) => crate::money::arithmetic(op, a, b),
+        (Value::Lsn(_), _) | (_, Value::Lsn(_)) => crate::lsn::arithmetic(op, a, b),
         (Value::Int2(x),Value::Int2(y)) => builtins::numbers::int2(op.symbol(),*x,*y).map(Value::Int2),
         (Value::Float4(x),Value::Float4(y)) => builtins::numbers::real(op.symbol(),*x,*y).map(Value::Float4),
         (Value::Int4(x), Value::Int4(y)) => {
@@ -251,6 +255,17 @@ pub fn timetz_key(t: &crate::Temporal, zone: &crate::Zone) -> (i128, i32) {
 ///
 /// Text compares by bytes, which is PostgreSQL's order under the "C" collation.
 pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
+    // Sorts and joins mostly compare these, millions of times.
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
+        (Value::Int4(x), Value::Int4(y)) => Ok(Some(x.cmp(y))),
+        (Value::Int8(x), Value::Int8(y)) => Ok(Some(x.cmp(y))),
+        _ => compare_any(a, b),
+    }
+}
+
+/// `compare` for values of all types.
+fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
     let ordering = match (a, b) {
         (Value::Null, _) | (_, Value::Null) => return Ok(None),
         (Value::Timetz(x,z),Value::Timetz(y,w)) => timetz_key(x,z).cmp(&timetz_key(y,w)),
@@ -296,13 +311,16 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         // SQL has no comparison of xml values; this only keeps sorting total.
         (Value::Xml(x),Value::Xml(y)) => x.cmp(y),
         (Value::Xid(x),Value::Xid(y)) => x.cmp(y),
+        (Value::Xid8(x),Value::Xid8(y)) => x.cmp(y),
+        (Value::Lsn(x),Value::Lsn(y)) => x.cmp(y),
+        // The same for these.
+        (Value::Snapshot(_,x),Value::Snapshot(_,y)) => (x.xmin,x.xmax,&x.xip).cmp(&(y.xmin,y.xmax,&y.xip)),
         // `xid = integer` compares the integer's 32 bits, as PostgreSQL does.
         (Value::Xid(x),Value::Int4(y)) => x.cmp(&(*y as u32)),
         (Value::Int4(x),Value::Xid(y)) => (*x as u32).cmp(y),
         (Value::Tid(a,b),Value::Tid(c,d)) => (a,b).cmp(&(c,d)),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Bpchar(x), Value::Bpchar(y)) => x.trim_end_matches(' ').cmp(y.trim_end_matches(' ')),
-        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
         // The same folding as SQL's lower().
         (Value::Citext(x), Value::Citext(y)) =>
             x.bytes().map(|b| b.to_ascii_lowercase()).cmp(y.bytes().map(|b| b.to_ascii_lowercase())),
@@ -394,6 +412,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
             let target = Type::scalar(oid).ok_or_else(|| cannot_cast(from,to))?;
             crate::arrays::map(a,target,|v| cast_in(v,*t,target,clock))
         }
+        (Value::Xid8(x),Type::Xid) => Ok(Value::Xid(*x as u32)),
         (Value::Money(c),Type::Numeric) => crate::money::to_numeric(*c).map(Value::Number),
         (Value::Number(n),Type::Money) => crate::money::from_numeric(n).map(Value::Money),
         (Value::Int4(n),Type::Money) => crate::money::from_integer(i64::from(*n)).map(Value::Money),

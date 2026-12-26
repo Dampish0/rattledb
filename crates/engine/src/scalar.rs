@@ -184,6 +184,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     if let Some(code) = name.strip_prefix("#ext#set@") { return crate::places::apply(db,code,a,ty); }
     if name.starts_with("#xml") { return crate::xml_sql::apply(name,a,db.settings.zone); }
     if crate::geometry::takes(name,a) { return crate::geometry::apply(name,a); }
+    if let (Some(spec),[v]) = (name.strip_prefix(crate::column_size::CALL),a) { return crate::column_size::apply(db,spec,v); }
     if let Some(op) = name.strip_prefix("#ext") { return crate::extras::apply(op,a,ty,db.settings.zone); }
     if let Some(f) = crate::search::called(name) { return crate::search::apply(db,f,a); }
     if let Some(f) = name.strip_prefix("#x:") { return crate::extensions::apply(db,f,a); }
@@ -475,7 +476,20 @@ fn pattern(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
         _ if similar => { pat = regex::similar_to_escape(&pat,s(2))?; "" }
         _ => s(2).unwrap_or(""),
     };
-    let re = compile(db,&pat,flags)?;
+    let re = match compile(db,&pat,flags) {
+        Ok(re) => re,
+        Err(e) => {
+            let (start,nth,end,group) = match name {
+                "regexp_replace" => (i(3),i(4),None,None),
+                "regexp_count" => (i(2),None,None,None),
+                "regexp_instr" => (i(2),i(3),i(4),i(6)),
+                "regexp_substr" => (i(2),i(3),None,i(5)),
+                _ => (None,None,None,None),
+            };
+            if name.starts_with("regexp_") { regex::check(name,flags,start,nth,end,group)?; }
+            return Err(e);
+        }
+    };
     let mut m = re.on(s(0).ok_or_else(bad)?,|| db.check_cancel().is_err())?;
     let start = i(2).unwrap_or(1);
     let nth = i(3).unwrap_or(1);

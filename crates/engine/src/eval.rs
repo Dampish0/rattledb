@@ -12,6 +12,9 @@ fn overflow() -> SqlError {
     SqlError::new(codes::NUMERIC_VALUE_OUT_OF_RANGE, String::from("value out of range: overflow"))
 }
 
+/// Bytes as the characters of the same numbers, for LIKE over bytea.
+fn each_byte(bytes: &[u8]) -> String { bytes.iter().map(|&b| char::from(b)).collect() }
+
 pub(crate) fn as_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(b) => Some(*b),
@@ -81,6 +84,10 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             if matches!(name.as_str(), "txid_current"|"pg_current_xact_id"|"txid_current_if_assigned"|"pg_current_xact_id_if_assigned") {
                 return engine.engine.current_xid(name);
             }
+            if matches!(name.as_str(), "pg_current_snapshot"|"txid_current_snapshot") {
+                return engine.engine.current_snapshot(name == "txid_current_snapshot");
+            }
+            if matches!(name.as_str(), "pg_xact_status"|"txid_status") { return engine.engine.xact_status(values.first()); }
             if name == "#row" {
                 let fields = args.iter().zip(values).map(|(a,v)| (if a.ty == Type::Unknown { Type::Text } else { a.ty },v)).collect();
                 let row = Value::Record(2249,fields,None);
@@ -114,7 +121,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
                 let runtime = matches!(name.as_str(), "pg_database_size" | "has_database_privilege" | "set_config" | "current_setting")
                     || name.strip_prefix("cast_").map_or(false,|n| crate::builtin_domains::lookup(n).is_some())
                     || name.starts_with("pg_event_trigger_") || name.starts_with("brin_")
-                    || matches!(name.as_str(), "to_regtype" | "to_regtypemod" | "cast_int2vector" | "cast_oidvector");
+                    || matches!(name.as_str(), "to_regtype" | "to_regtypemod" | "pg_input_is_valid" | "cast_int2vector" | "cast_oidvector");
                 return crate::builtin::apply(engine.engine,name,&values).map_err(|e| if runtime { e } else { e.or_at(b.pos) }).and_then(types::sized);
             }
             crate::scalar::apply(engine.engine,name,&values,b.ty).and_then(types::sized)
@@ -298,14 +305,16 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             };
             let (text, pattern) = match (v, p) {
                 (Value::Text(t) | Value::Bpchar(t), Value::Text(p)) => (t, p),
+                (Value::Bytea(t), Value::Bytea(p)) => (each_byte(&t), each_byte(&p)),
                 _ => return Ok(Value::Null),
             };
-            let escape = match &e {
-                Some(Value::Text(s)) => Some(s.as_str()),
+            let escape = match e {
+                Some(Value::Text(s)) => Some(s),
+                Some(Value::Bytea(s)) => Some(each_byte(&s)),
                 None => None,
                 _ => return Ok(Value::Null),
             };
-            let matched = regex::like(&text,&pattern,escape,*case_insensitive,|| engine.engine.check_cancel().is_err())?;
+            let matched = regex::like(&text,&pattern,escape.as_deref(),*case_insensitive,|| engine.engine.check_cancel().is_err())?;
             Ok(Value::Bool(matched != *negated))
         }
         Kind::Case { whens, else_result } => {

@@ -81,6 +81,9 @@ impl Engine {
                 },
             };
         }
+        if matches!(id,2203 | 2204) {
+            if let Err(e) = self.operator_oid(id,s) { return e; }
+        }
         // These name what was meant, without its quotes; functions keep them.
         let meant = || object(s).map_or_else(|| s.to_string(),|n| match n.schema {
             Some(schema) => format!("{}.{}",schema,n.name),

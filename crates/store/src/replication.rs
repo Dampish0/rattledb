@@ -83,6 +83,7 @@ impl Store {
     pub fn promote(&self) -> Result<(), SqlError> {
         let mut s = self.inner.lock()?;
         s.replica = false;
+        self.inner.running.forget(s.next_xid);
         Ok(())
     }
 

@@ -1,0 +1,526 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create role sv_reader;
+--
+tag: CREATE ROLE
+
+=== #2 (line 3)
+create role sv_boss;
+--
+tag: CREATE ROLE
+
+=== #3 (line 4)
+create schema sv;
+--
+tag: CREATE SCHEMA
+
+=== #4 (line 5)
+set search_path = sv, public;
+--
+tag: SET
+
+=== #5 (line 6)
+create type pair as (a integer, b varchar(10), c numeric(8,2), d timestamp(3)[], e interval day to second(2));
+--
+tag: CREATE TYPE
+
+=== #6 (line 7)
+create type mood as enum ('ok', 'bad');
+--
+tag: CREATE TYPE
+
+=== #7 (line 8)
+create function positive(n integer) returns boolean language sql immutable as 'select n > 0';
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+create domain amount as integer constraint amount_ok check (positive(value));
+--
+tag: CREATE DOMAIN
+
+=== #9 (line 10)
+create domain names as varchar(20)[] not null;
+--
+tag: CREATE DOMAIN
+
+=== #10 (line 11)
+create table t (id integer primary key, v amount, w integer generated always as (id * 2) stored, m mood, p pair, ns names, xs text[], constraint t_ok check (positive(id)));
+--
+tag: CREATE TABLE
+
+=== #11 (line 12)
+create view tv as select id, v, positive(id) as good from t;
+--
+tag: CREATE VIEW
+
+=== #12 (line 13)
+create sequence sq;
+--
+tag: CREATE SEQUENCE
+
+=== #13 (line 14)
+create function twice(n integer, out r integer[], variadic more text[]) language sql as 'select array[n, n]';
+--
+tag: CREATE FUNCTION
+
+=== #14 (line 15)
+create function touch() returns trigger language plpgsql as 'begin return new; end';
+--
+tag: CREATE FUNCTION
+
+=== #15 (line 16)
+create trigger upd before update of v, xs on t for each row execute function touch();
+--
+tag: CREATE TRIGGER
+
+=== #16 (line 17)
+create function atomic(n integer) returns bigint language sql begin atomic select count(*) from t where positive(n); end;
+--
+tag: CREATE FUNCTION
+
+=== #17 (line 18)
+grant select (id, v), update (xs) on t to sv_reader;
+--
+tag: GRANT
+
+=== #18 (line 19)
+grant execute on function positive(integer) to sv_reader with grant option;
+--
+tag: GRANT
+
+=== #19 (line 20)
+grant usage on type pair to sv_reader;
+--
+tag: GRANT
+
+=== #20 (line 21)
+grant usage on sequence sq to sv_reader;
+--
+tag: GRANT
+
+=== #21 (line 22)
+grant sv_boss to sv_reader with admin option;
+--
+tag: GRANT ROLE
+
+=== #22 (line 23)
+select attribute_name::text, ordinal_position, is_nullable::text, data_type::text, character_maximum_length, character_octet_length, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision, interval_type::text, attribute_udt_schema::text, attribute_udt_name::text, dtd_identifier::text from information_schema.attributes where udt_schema = 'sv' order by ordinal_position;
+--
+columns: attribute_name (text 25) | ordinal_position (int4 23) | is_nullable (text 25) | data_type (text 25) | character_maximum_length (int4 23) | character_octet_length (int4 23) | numeric_precision (int4 23) | numeric_precision_radix (int4 23) | numeric_scale (int4 23) | datetime_precision (int4 23) | interval_type (text 25) | attribute_udt_schema (text 25) | attribute_udt_name (text 25) | dtd_identifier (text 25)
+row: a | 1 | YES | integer | NULL | NULL | 32 | 2 | 0 | NULL | NULL | pg_catalog | int4 | 1
+row: b | 2 | YES | character varying | 10 | 40 | NULL | NULL | NULL | NULL | NULL | pg_catalog | varchar | 2
+row: c | 3 | YES | numeric | NULL | NULL | 8 | 10 | 2 | NULL | NULL | pg_catalog | numeric | 3
+row: d | 4 | YES | ARRAY | NULL | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | _timestamp | 4
+row: e | 5 | YES | interval | NULL | NULL | NULL | NULL | NULL | 2 | DAY TO SECOND(2) | pg_catalog | interval | 5
+tag: SELECT 5
+
+=== #23 (line 24)
+select user_defined_type_schema::text, user_defined_type_name::text, user_defined_type_category::text, is_instantiable::text from information_schema.user_defined_types where user_defined_type_schema = 'sv' order by 2;
+--
+columns: user_defined_type_schema (text 25) | user_defined_type_name (text 25) | user_defined_type_category (text 25) | is_instantiable (text 25)
+row: sv | pair | STRUCTURED | YES
+tag: SELECT 1
+
+=== #24 (line 25)
+select constraint_name::text, domain_schema::text, domain_name::text, is_deferrable::text, initially_deferred::text from information_schema.domain_constraints where domain_schema = 'sv' order by 1;
+--
+columns: constraint_name (text 25) | domain_schema (text 25) | domain_name (text 25) | is_deferrable (text 25) | initially_deferred (text 25)
+row: amount_ok | sv | amount | NO | NO
+row: names_not_null | sv | names | NO | NO
+tag: SELECT 2
+
+=== #25 (line 26)
+select udt_schema::text, udt_name::text, domain_name::text from information_schema.domain_udt_usage where domain_schema = 'sv' order by 3;
+--
+columns: udt_schema (text 25) | udt_name (text 25) | domain_name (text 25)
+row: pg_catalog | int4 | amount
+row: pg_catalog | _varchar | names
+tag: SELECT 2
+
+=== #26 (line 27)
+select constraint_name::text, specific_schema::text, regexp_replace(specific_name::text, '\d+$', 'N') from information_schema.check_constraint_routine_usage where constraint_schema = 'sv' order by 1;
+--
+columns: constraint_name (text 25) | specific_schema (text 25) | regexp_replace (text 25)
+row: amount_ok | sv | positive_N
+row: t_ok | sv | positive_N
+tag: SELECT 2
+
+=== #27 (line 28)
+select table_name::text, column_name::text, dependent_column::text from information_schema.column_column_usage where table_schema = 'sv' order by 1, 2;
+--
+columns: table_name (text 25) | column_name (text 25) | dependent_column (text 25)
+row: t | id | w
+tag: SELECT 1
+
+=== #28 (line 29)
+select domain_name::text, table_name::text, column_name::text from information_schema.column_domain_usage where domain_schema = 'sv' order by 1, 2, 3;
+--
+columns: domain_name (text 25) | table_name (text 25) | column_name (text 25)
+row: amount | t | v
+row: amount | tv | v
+row: names | t | ns
+tag: SELECT 3
+
+=== #29 (line 30)
+select udt_schema::text, udt_name::text, table_name::text, column_name::text from information_schema.column_udt_usage where table_schema = 'sv' order by 3, 4;
+--
+columns: udt_schema (text 25) | udt_name (text 25) | table_name (text 25) | column_name (text 25)
+row: pg_catalog | int4 | t | id
+row: sv | mood | t | m
+row: pg_catalog | _varchar | t | ns
+row: sv | pair | t | p
+row: pg_catalog | int4 | t | v
+row: pg_catalog | int4 | t | w
+row: pg_catalog | _text | t | xs
+row: pg_catalog | bool | tv | good
+row: pg_catalog | int4 | tv | id
+row: pg_catalog | int4 | tv | v
+tag: SELECT 10
+
+=== #30 (line 31)
+select view_name::text, table_name::text, column_name::text from information_schema.view_column_usage where view_schema = 'sv' order by 1, 2, 3;
+--
+columns: view_name (text 25) | table_name (text 25) | column_name (text 25)
+row: tv | t | id
+row: tv | t | v
+tag: SELECT 2
+
+=== #31 (line 32)
+select view_name::text, table_name::text from information_schema.view_table_usage where view_schema = 'sv' order by 1, 2;
+--
+columns: view_name (text 25) | table_name (text 25)
+row: tv | t
+tag: SELECT 1
+
+=== #32 (line 33)
+select table_name::text, regexp_replace(specific_name::text, '\d+$', 'N') from information_schema.view_routine_usage where table_schema = 'sv' order by 1, 2;
+--
+columns: table_name (text 25) | regexp_replace (text 25)
+row: tv | positive_N
+tag: SELECT 1
+
+=== #33 (line 34)
+select regexp_replace(specific_name::text, '\d+$', 'N'), regexp_replace(routine_name::text, '\d+$', 'N') from information_schema.routine_routine_usage where specific_schema = 'sv' order by 1, 2;
+--
+columns: regexp_replace (text 25) | regexp_replace (text 25)
+row: atomic_N | positive_N
+tag: SELECT 1
+
+=== #34 (line 35)
+select routine_name::text, table_name::text from information_schema.routine_table_usage where specific_schema = 'sv' order by 1, 2;
+--
+columns: routine_name (text 25) | table_name (text 25)
+row: atomic | t
+tag: SELECT 1
+
+=== #35 (line 36)
+select trigger_name::text, event_object_table::text, event_object_column::text from information_schema.triggered_update_columns where trigger_schema = 'sv' order by 1, 2, 3;
+--
+columns: trigger_name (text 25) | event_object_table (text 25) | event_object_column (text 25)
+row: upd | t | v
+row: upd | t | xs
+tag: SELECT 2
+
+=== #36 (line 37)
+select object_name::text, object_type::text, dtd_identifier::text from (select regexp_replace(object_name::text, '_\d+$', '_N') as object_name, object_type, dtd_identifier from information_schema.data_type_privileges where object_schema = 'sv') x order by 2, 1, 3;
+--
+columns: object_name (text 25) | object_type (text 25) | dtd_identifier (text 25)
+row: amount | DOMAIN | 1
+row: names | DOMAIN | 1
+row: atomic_N | ROUTINE | 0
+row: atomic_N | ROUTINE | 1
+row: positive_N | ROUTINE | 0
+row: positive_N | ROUTINE | 1
+row: touch_N | ROUTINE | 0
+row: twice_N | ROUTINE | 0
+row: twice_N | ROUTINE | 1
+row: twice_N | ROUTINE | 2
+row: twice_N | ROUTINE | 3
+row: t | TABLE | 1
+row: t | TABLE | 2
+row: t | TABLE | 3
+row: t | TABLE | 4
+row: t | TABLE | 5
+row: t | TABLE | 6
+row: t | TABLE | 7
+row: tv | TABLE | 1
+row: tv | TABLE | 2
+row: tv | TABLE | 3
+row: pair | USER-DEFINED TYPE | 1
+row: pair | USER-DEFINED TYPE | 2
+row: pair | USER-DEFINED TYPE | 3
+row: pair | USER-DEFINED TYPE | 4
+row: pair | USER-DEFINED TYPE | 5
+tag: SELECT 26
+
+=== #37 (line 38)
+select regexp_replace(object_name::text, '_\d+$', '_N'), object_type::text, collection_type_identifier::text, data_type::text, udt_schema::text, udt_name::text, dtd_identifier::text from information_schema.element_types where object_schema = 'sv' order by 2, 1, 3;
+--
+columns: regexp_replace (text 25) | object_type (text 25) | collection_type_identifier (text 25) | data_type (text 25) | udt_schema (text 25) | udt_name (text 25) | dtd_identifier (text 25)
+row: names | DOMAIN | 1 | character varying | pg_catalog | varchar | a1
+row: twice_N | ROUTINE | 0 | integer | pg_catalog | int4 | a0
+row: twice_N | ROUTINE | 2 | integer | pg_catalog | int4 | a2
+row: twice_N | ROUTINE | 3 | text | pg_catalog | text | a3
+row: t | TABLE | 7 | text | pg_catalog | text | a7
+row: pair | USER-DEFINED TYPE | 4 | timestamp without time zone | pg_catalog | timestamp | a4
+tag: SELECT 6
+
+=== #38 (line 39)
+select grantee::text, routine_name::text, privilege_type::text, is_grantable::text from information_schema.routine_privileges where specific_schema = 'sv' and grantee in ('PUBLIC', 'sv_reader') order by 1, 2;
+--
+columns: grantee (text 25) | routine_name (text 25) | privilege_type (text 25) | is_grantable (text 25)
+row: PUBLIC | atomic | EXECUTE | NO
+row: PUBLIC | positive | EXECUTE | NO
+row: PUBLIC | touch | EXECUTE | NO
+row: PUBLIC | twice | EXECUTE | NO
+row: sv_reader | positive | EXECUTE | YES
+tag: SELECT 5
+
+=== #39 (line 40)
+select grantee::text, routine_name::text, is_grantable::text from information_schema.role_routine_grants where specific_schema = 'sv' and grantee = 'sv_reader' order by 1, 2;
+--
+columns: grantee (text 25) | routine_name (text 25) | is_grantable (text 25)
+row: sv_reader | positive | YES
+tag: SELECT 1
+
+=== #40 (line 41)
+select grantee::text, udt_name::text, privilege_type::text, is_grantable::text from information_schema.udt_privileges where udt_schema = 'sv' and grantee in ('PUBLIC', 'sv_reader') order by 1, 2;
+--
+columns: grantee (text 25) | udt_name (text 25) | privilege_type (text 25) | is_grantable (text 25)
+row: PUBLIC | pair | TYPE USAGE | NO
+row: PUBLIC | t | TYPE USAGE | NO
+row: PUBLIC | tv | TYPE USAGE | NO
+row: sv_reader | pair | TYPE USAGE | NO
+tag: SELECT 4
+
+=== #41 (line 42)
+select grantee::text, object_name::text, object_type::text, privilege_type::text, is_grantable::text from information_schema.usage_privileges where object_schema = 'sv' and grantee in ('PUBLIC', 'sv_reader') order by 1, 2;
+--
+columns: grantee (text 25) | object_name (text 25) | object_type (text 25) | privilege_type (text 25) | is_grantable (text 25)
+row: PUBLIC | amount | DOMAIN | USAGE | NO
+row: PUBLIC | names | DOMAIN | USAGE | NO
+row: sv_reader | sq | SEQUENCE | USAGE | NO
+tag: SELECT 3
+
+=== #42 (line 43)
+select grantee::text, object_name::text from information_schema.role_usage_grants where object_schema = 'sv' and grantee = 'sv_reader' order by 1, 2;
+--
+columns: grantee (text 25) | object_name (text 25)
+row: sv_reader | sq
+tag: SELECT 1
+
+=== #43 (line 44)
+select grantee::text, table_name::text, column_name::text, privilege_type::text from information_schema.role_column_grants where table_schema = 'sv' and grantee = 'sv_reader' order by 2, 3, 4;
+--
+columns: grantee (text 25) | table_name (text 25) | column_name (text 25) | privilege_type (text 25)
+row: sv_reader | t | id | SELECT
+row: sv_reader | t | v | SELECT
+row: sv_reader | t | xs | UPDATE
+tag: SELECT 3
+
+=== #44 (line 45)
+select grantee::text, role_name::text, is_grantable::text from information_schema.administrable_role_authorizations where role_name like 'sv%' order by 1, 2;
+--
+columns: grantee (text 25) | role_name (text 25) | is_grantable (text 25)
+row: sv_reader | sv_boss | YES
+tag: SELECT 1
+
+=== #45 (line 46)
+select catalog_name = current_database() from information_schema.information_schema_catalog_name;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #46 (line 47)
+select collation_schema::text, collation_name::text, pad_attribute::text from information_schema.collations where collation_name in ('C', 'POSIX', 'default') order by 2;
+--
+columns: collation_schema (text 25) | collation_name (text 25) | pad_attribute (text 25)
+row: pg_catalog | C | NO PAD
+row: pg_catalog | POSIX | NO PAD
+row: pg_catalog | default | NO PAD
+tag: SELECT 3
+
+=== #47 (line 48)
+select collation_name::text, character_set_name::text from information_schema.collation_character_set_applicability where collation_name in ('C', 'POSIX') order by 1;
+--
+columns: collation_name (text 25) | character_set_name (text 25)
+row: C | UTF8
+row: POSIX | UTF8
+tag: SELECT 2
+
+=== #48 (line 49)
+select groname::text, array_length(grolist, 1) from pg_group where groname like 'sv%' order by 1;
+--
+columns: groname (text 25) | array_length (int4 23)
+row: sv_boss | 1
+row: sv_reader | NULL
+tag: SELECT 2
+
+=== #49 (line 50)
+select name from pg_config where name = 'VERSION';
+--
+columns: name (text 25)
+row: VERSION
+tag: SELECT 1
+
+=== #50 (line 51)
+select type, name, description from pg_wait_events where type = 'Client' and name = 'ClientRead';
+--
+columns: type (text 25) | name (text 25) | description (text 25)
+row: Client | ClientRead | Waiting to read data from the client
+tag: SELECT 1
+
+=== #51 (line 52)
+select count(*) from pg_stat_wal;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #52 (line 53)
+select count(*) from pg_stat_bgwriter;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #53 (line 54)
+select count(*) from pg_stat_checkpointer;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #54 (line 55)
+select count(*) from pg_stat_recovery_prefetch;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #55 (line 56)
+select name from pg_stat_slru order by name;
+--
+columns: name (text 25)
+row: commit_timestamp
+row: multixact_member
+row: multixact_offset
+row: notify
+row: other
+row: serializable
+row: subtransaction
+row: transaction
+tag: SELECT 8
+
+=== #56 (line 57)
+select confl_lock, confl_deadlock from pg_stat_database_conflicts where datname = current_database();
+--
+columns: confl_lock (int8 20) | confl_deadlock (int8 20)
+row: 0 | 0
+tag: SELECT 1
+
+=== #57 (line 58)
+select gss_authenticated, principal, encrypted from pg_stat_gssapi where pid = pg_backend_pid();
+--
+columns: gss_authenticated (bool 16) | principal (text 25) | encrypted (bool 16)
+row: f | NULL | f
+tag: SELECT 1
+
+=== #58 (line 59)
+select relname::text, n_tup_ins, n_tup_del from pg_stat_xact_user_tables where schemaname = 'sv';
+--
+columns: relname (text 25) | n_tup_ins (int8 20) | n_tup_del (int8 20)
+row: t | 0 | 0
+tag: SELECT 1
+
+=== #59 (line 60)
+select relname::text, blks_hit from pg_statio_user_sequences where schemaname = 'sv';
+--
+columns: relname (text 25) | blks_hit (int8 20)
+row: sq | 0
+tag: SELECT 1
+
+=== #60 (line 61)
+select count(*) from information_schema.foreign_tables where foreign_table_schema = 'sv';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #61 (line 62)
+select count(*) from pg_stat_progress_vacuum where relid = 'sv.t'::regclass;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #62 (line 63)
+select acldefault('f', 10) is not null, cardinality(acldefault('f', 10)), cardinality(acldefault('s', 10)), cardinality(acldefault('n', 10)), cardinality(acldefault('l', 10)), cardinality(acldefault('F', 10)), cardinality(acldefault('t', 10)), cardinality(acldefault('c', 10));
+--
+columns: ?column? (bool 16) | cardinality (int4 23) | cardinality (int4 23) | cardinality (int4 23) | cardinality (int4 23) | cardinality (int4 23) | cardinality (int4 23) | cardinality (int4 23)
+row: t | 2 | 1 | 1 | 2 | 1 | 1 | 0
+tag: SELECT 1
+
+=== #63 (line 64)
+set role sv_reader;
+--
+tag: SET
+
+=== #64 (line 65)
+select grantee::text, routine_name::text from information_schema.role_routine_grants where specific_schema = 'sv' order by 1, 2;
+--
+columns: grantee (text 25) | routine_name (text 25)
+row: sv_reader | positive
+tag: SELECT 1
+
+=== #65 (line 66)
+select column_name::text, privilege_type::text from information_schema.role_column_grants where table_schema = 'sv' order by 1, 2;
+--
+columns: column_name (text 25) | privilege_type (text 25)
+row: id | SELECT
+row: v | SELECT
+row: xs | UPDATE
+tag: SELECT 3
+
+=== #66 (line 67)
+select count(*) from information_schema.view_table_usage where view_schema = 'sv';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #67 (line 68)
+select attribute_name::text from information_schema.attributes where udt_schema = 'sv' order by 1;
+--
+columns: attribute_name (text 25)
+row: a
+row: b
+row: c
+row: d
+row: e
+tag: SELECT 5
+
+=== #68 (line 69)
+reset role;
+--
+tag: RESET
+
+=== #69 (line 70)
+drop schema sv cascade;
+--
+notice: NOTICE 00000 drop cascades to 11 other objects
+tag: DROP SCHEMA
+
+=== #70 (line 71)
+drop role sv_reader;
+--
+tag: DROP ROLE
+
+=== #71 (line 72)
+drop role sv_boss;
+--
+tag: DROP ROLE

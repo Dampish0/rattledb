@@ -240,20 +240,20 @@ fn label(text: &str) -> &'static str {
 
 /// A zone spelled as a POSIX TZ string, and its upper-cased spelling,
 /// which PostgreSQL reports. Nothing is cached but the abbreviations.
-fn posix_zone(name: &str) -> Option<(Zone, String)> {
+fn posix_zone(name: &str, any: bool) -> Option<(Zone, String)> {
     if name.len() > MAX_POSIX { return None; }
     let upper = name.to_ascii_uppercase();
-    let rule = posix::Posix::parse(&upper)?;
+    let rule = if any { posix::Posix::named(&upper)? } else { posix::Posix::parse(&upper)? };
     let (standard, daylight) = rule.names();
     let names = if daylight.is_empty() { label(standard) } else { label(&format!("{}\0{}", standard, daylight)) };
     Some((Zone::of(0, names, Some(Rule::Posix(rule.packed()?))), upper))
 }
 
 /// PostgreSQL's pg_tzset: a zone file, else a POSIX TZ string.
-fn named(name: &str) -> Option<(Zone, String)> {
+fn named(name: &str, any: bool) -> Option<(Zone, String)> {
     match file_zone(name) {
         Some((canonical, r)) => Some((Zone::of(0, "", Some(Rule::File(r))), canonical)),
-        None => posix_zone(name),
+        None => posix_zone(name, any),
     }
 }
 
@@ -341,16 +341,22 @@ impl Zone {
         off * SECOND
     }
 
-    /// A zone named in AT TIME ZONE, timezone(), date_trunc() or a literal,
-    /// in PostgreSQL's order: abbreviation, displacement, zone file, POSIX string.
-    pub fn parse(name: &str) -> Res<Self> {
+    /// A zone named in AT TIME ZONE, timezone() or date_trunc(), in
+    /// PostgreSQL's order: abbreviation, displacement, zone file, POSIX string.
+    pub fn parse(name: &str) -> Res<Self> { Self::read(name, true) }
+
+    /// The zone in a date or time, where a POSIX string's names have neither
+    /// `_` nor angle brackets.
+    pub(crate) fn literal(name: &str) -> Res<Self> { Self::read(name, !name.bytes().any(|b| b == b'_' || b == b'<')) }
+
+    fn read(name: &str, any: bool) -> Res<Self> {
         let trimmed = name.trim();
         if let Some((a, o, _, z)) = abbreviation(trimmed) {
             if z.is_empty() { return Ok(Zone::of(o, a, None)); }
             if let Some((_, r)) = file_zone(z) { return Ok(Zone::of(0, a, Some(Rule::File(r)))); }
         }
         if let Some(z) = parse::fixed(trimmed) { return Ok(z); }
-        named(trimmed).map(|(z, _)| z)
+        named(trimmed, any).map(|(z, _)| z)
             .ok_or_else(|| SqlError::new("22023", format!("time zone \"{}\" not recognized", name)))
     }
 
@@ -376,7 +382,7 @@ impl Zone {
         if let Some(z) = parse::fixed(s) {
             if lower.starts_with("utc") || lower.starts_with("gmt") { return Some((z, s.to_ascii_uppercase())); }
         }
-        posix_zone(s)
+        posix_zone(s, true)
     }
 
     /// The abbreviation to_char prints for TZ at an instant.

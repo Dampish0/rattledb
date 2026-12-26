@@ -150,6 +150,7 @@ impl Store {
 }
 
 impl Sequencer {
+    pub(crate) fn shared(&self) -> &Arc<Shared> { &self.0 }
     pub(crate) fn of(shared: Arc<Shared>, space: u32) -> Sequencer { Sequencer(shared, space) }
 
     /// The live state. A standby replays the primary's logged rows, so it
@@ -177,11 +178,13 @@ impl Sequencer {
     /// Allocate a transaction ID for a private write set at its first
     /// write. Nothing is logged: an ID whose set never installs is a gap,
     /// and after a crash an unlogged ID may be handed out again, exactly
-    /// as in PostgreSQL.
-    pub(crate) fn assign_xid(&self) -> Result<u64, SqlError> {
+    /// as in PostgreSQL. `tracked` if a lock table will say when it ends.
+    pub(crate) fn assign_xid(&self, tracked: bool) -> Result<u64, SqlError> {
         let mut s = self.0.lock()?;
         if s.replica { return Err(SqlError::new("XX000", "cannot assign TransactionIds during recovery".to_string())); }
-        crate::assign(&mut s)
+        let xid = crate::assign(&mut s)?;
+        if tracked { self.0.running.open(xid); }
+        Ok(xid)
     }
 
     /// Apply one allocation under the state lock, which also orders it
@@ -280,7 +283,7 @@ impl crate::Txn {
         }
         if self.early.get() == 0 {
             let s = self.sequencer.as_ref().ok_or_else(|| SqlError::new("25006", "cannot assign a transaction ID here".to_string()))?;
-            let xid = s.assign_xid()?;
+            let xid = s.assign_xid(self.locks.is_some())?;
             self.early.set(xid);
             if let Some(l) = &self.locks { l.manager.own(l.pid, xid); }
         }

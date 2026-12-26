@@ -128,8 +128,8 @@ query compares are intersected. `length` (1-4096) and `col1`..`col32`
 `float8`, `inet`, `int2`, `int4`, `int8`, `interval`, `macaddr`,
 `macaddr8`, `money`, `numeric`, `text`, `time`, `timestamp`,
 `timestamptz`, `timetz`, `uuid`, `varbit` and `varchar`, and `name_ops`,
-`oid_ops` and `char_ops`. `oid_ops` also takes the `reg*` types. rattleDB
-has no `"char"` columns, so `char_ops` is only listed.
+`oid_ops` and `char_ops`, which is for `"char"`. `oid_ops` also takes the
+`reg*` types.
 
 - `=` `<` `<=` `>` `>=`, `BETWEEN` and `IN (...)` use the index. `IS NULL`
   and `<>` don't. NULLs have no entry; the other columns of the row do.
@@ -181,9 +181,9 @@ column, in GIN's layout `[int2 key column, bytea entry]`, as
 | `range_inclusion_ops`, `inet_inclusion_ops` (the inet default), `box_inclusion_ops` | none: the operators read the whole column |
 
 - Types: `bit`, `bpchar`, `box`, `bytea`, `date`, `float4`, `float8`, `inet`,
-  `int2`, `int4`, `int8`, `interval`, `macaddr`, `macaddr8`, `numeric`, ranges,
-  `text`, `time`, `timestamp`, `timestamptz`, `timetz`, `uuid`, `varbit`. The
-  classes of `char`, `name`, `oid`, `tid` and `pg_lsn` are missing.
+  `int2`, `int4`, `int8`, `interval`, `macaddr`, `macaddr8`, `numeric`, `pg_lsn`,
+  ranges, `text`, `time`, `timestamp`, `timestamptz`, `timetz`, `uuid`, `varbit`.
+  The classes of `char`, `name`, `oid` and `tid` are missing.
 - Several key columns. No UNIQUE, ordering, INCLUDE, exclusion or CLUSTER.
 - `pages_per_range` (1-131072) and `autosummarize` are checked and reported.
   `brin_summarize_new_values`, `brin_summarize_range` and

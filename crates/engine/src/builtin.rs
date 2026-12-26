@@ -6,7 +6,6 @@ use system::quote;
 use Value::{Int8 as L,Int4 as I,Bool as B,Null as N,Text as S};
 
 pub(super) fn cast_alias(name: &str) -> Option<(Type,u32)> {
-    if name == "regoperator" { return Some((Type::Int8,2204)); }
     let (id,array) = builtin_domains::lookup(name)?;
     Some((builtin_domains::base(id,array),builtin_domains::wire_oid(id,array)))
 }
@@ -70,8 +69,8 @@ pub(super) fn wire(b: &Bound) -> Option<(u32,i16)> {
         "cast_int2vector" => (22,-1),
         "cast_oidvector" => (30,-1),
         _ => {
-            let oid = cast_alias(name.strip_prefix("cast_").or_else(|| name.strip_prefix("to_"))?)?.1;
-            (oid,if oid == 2204 { 4 } else { builtin_domains::size(oid) })
+            let oid = cast_alias(name.strip_prefix("cast_").or_else(|| name.strip_prefix("to_").filter(|k| k.starts_with("reg")))?)?.1;
+            (oid,builtin_domains::size(oid))
         }
     })
 }
@@ -79,6 +78,7 @@ pub(super) fn wire(b: &Bound) -> Option<(u32,i16)> {
 pub(super) fn signature(name: &str,n: usize) -> Option<Type> {
     use Type::*;
     Some(match (name,n) {
+        ("pg_input_is_valid",2) => Bool,
         ("current_user"|"session_user"|"user"|"current_role"|"current_catalog"|"current_schema"|"current_database"|"pg_client_encoding",0) => Text,
         ("acldefault",2)|("current_schemas",1) => Array(25),
         ("pg_get_function_sqlbody"|"vector_text"|"pg_get_functiondef"|"pg_get_function_identity_arguments"|"quote_ident"|"quote_literal"|"pg_get_function_result"|"pg_get_function_arguments",1) |
@@ -87,7 +87,7 @@ pub(super) fn signature(name: &str,n: usize) -> Option<Type> {
         ("pg_get_constraintdef",1|2) | ("pg_get_expr",2|3) | ("pg_get_userbyid"|"pg_size_pretty"|"pg_encoding_to_char"|"pg_tablespace_location",1) |
         ("pg_get_partkeydef"|"pg_get_partition_constraintdef",1) |
         ("obj_description",1|2) | ("col_description"|"shobj_description",2) => Text,
-        ("to_regrole"|"to_regclass"|"to_regtype"|"to_regproc"|"to_regnamespace"|"to_regcollation"|"pg_partition_root",1) |
+        ("to_regrole"|"to_regclass"|"to_regtype"|"to_regproc"|"to_regprocedure"|"to_regoper"|"to_regoperator"|"to_regnamespace"|"to_regcollation"|"pg_partition_root",1) |
         ("pg_relation_size",1|2) | ("pg_indexes_size"|"pg_table_size"|"pg_total_relation_size"|"pg_database_size",1) => Int8,
         ("pg_stat_get_numscans"|"pg_stat_get_tuples_returned"|"pg_stat_get_tuples_fetched"|"pg_stat_get_tuples_inserted"|"pg_stat_get_tuples_updated"|
          "pg_stat_get_tuples_deleted"|"pg_stat_get_tuples_hot_updated"|"pg_stat_get_tuples_newpage_updated"|"pg_stat_get_live_tuples"|
@@ -262,6 +262,8 @@ impl Engine {
         }
         if kind == "regtype" { return self.type_expression(s).ok().flatten().map(|t| t.0); }
         if kind == "regprocedure" { return self.procedure_oid(s); }
+        if kind == "regoper" { return self.operator_oid(2203,s).ok(); }
+        if kind == "regoperator" { return self.operator_oid(2204,s).ok(); }
         let n = object(s)?;
         match kind {
             "regrole" => self.sec().id(&n.name),
@@ -322,7 +324,7 @@ impl Engine {
     }
 
     pub(super) fn type_label(&self,oid: u32) -> Option<String> {
-        if let Some(name) = builtin_domains::label(oid) { return Some(name.to_string()); }
+        if let Some(name) = builtin_domains::shown(oid) { return Some(name.to_string()); }
         if let Some(name) = self.extension_type_label(oid) { return Some(name); }
         if let Some(t) = self.row_array_of(oid) { return self.type_label(t.oid).map(|name| format!("{}[]",name)); }
         if oid >= 16384 {
@@ -349,8 +351,8 @@ impl Engine {
                 else { format!("{}.{}",quote(self.space_name(schema)),quote(name)) }),
             2206 => self.type_label(oid).or_else(|| format_type(oid,None)),
             2202 => self.procedure_name(oid),
-            2204 => self.objects.operators.contains_key(&oid)
-                .then(|| self.operator_label(oid).replacen("operator ","",1)),
+            2203 => self.operator_name(oid),
+            2204 => self.operator_signature(oid),
             4096 => self.sec().roles.get(&oid).map(|r|quote(&r.name)),
             4089 => self.spaces.get(&oid).map(|s| quote(&s.name)),
             4191 => Some(self.collation_label(oid)).filter(|s| !s.is_empty()),
@@ -415,9 +417,14 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
     if let Some(kind) = name.strip_prefix("regout_") {
         return db.builtin_names(kind.parse().unwrap_or(0),v);
     }
+    if name == "cast_charcode" { return Ok(I(i32::from(types::char_type::code(&s) as i8))); }
     if let Some(wire) = name.strip_prefix("cast_").and_then(vectors::wire_of) { return db.vector_value(wire,v); }
     if let Some((id,array)) = name.strip_prefix("cast_").and_then(builtin_domains::lookup) {
         return db.builtin_value(id,array,v);
+    }
+    if name == "pg_input_is_valid" {
+        let Some(ty) = a.get(1).and_then(format_text) else { return Ok(N); };
+        return db.input_error(&s,&ty).map(|e| Value::Bool(e.is_none()));
     }
     if matches!(name,"to_regtype"|"to_regtypemod") {
         if s.trim().is_empty() { return Ok(N); }
@@ -487,16 +494,16 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
         "set_config" => db.set_config(a)?,
         "acldefault" if s=="n" && a.get(1).and_then(number)==Some(6171) =>
             types::parse_text(Type::Array(25),"{pg_database_owner=UC/pg_database_owner}")?,
-        "acldefault" if matches!(s.as_str(),"T"|"r"|"d") => {
+        "acldefault" if matches!(s.as_str(),"T"|"r"|"d"|"L"|"f"|"s"|"n"|"l"|"F"|"S"|"t"|"p") => {
             let owner=a.get(1).and_then(number).and_then(|n|u32::try_from(n).ok()).ok_or_else(no_transaction)?;
-            let kind=match s.as_str() { "T" => "type", "d" => "database", _ => "table" };
-            let acl=grants::Acl::new(16384,owner,kind);
-            types::arrays::strings(acl.strings(db.sec(),"").into_iter().map(Some).collect())?
-        }
-        "acldefault" if s=="L" => {
-            let owner=a.get(1).and_then(number).and_then(|n|u32::try_from(n).ok()).ok_or_else(no_transaction)?;
-            let acl=grants::Acl::new(16384,owner,"large object");
-            types::arrays::strings(acl.strings(db.sec(),"").into_iter().map(Some).collect())?
+            let kind=match s.as_str() { "r" => "table", "d" => "database", "L" => "large object", "f" => "function",
+                "s" => "sequence", "n" => "schema", _ => "type" };
+            let mut acl=grants::Acl::new(16384,owner,kind).strings(db.sec(),"");
+            // What only its owner may use. Tablespaces and parameters have other rights.
+            if matches!(s.as_str(),"F"|"S"|"t"|"p") { acl.retain(|item| !item.starts_with('=')); }
+            let right=match s.as_str() { "t" => "=C/", "p" => "=sA/", _ => "=U/" };
+            if right!="=U/" { for item in &mut acl { *item=item.replacen("=U/",right,1); } }
+            types::arrays::strings(acl.into_iter().map(Some).collect())?
         }
         "acldefault" => types::arrays::strings(Vec::new())?,
         "current_setting" => match settings.current(&s)? {
@@ -562,8 +569,9 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
             // Table rules, indexes and triggers first; then a domain CHECK (see system::domain_check_oid).
             if let (true, Some((domain,i))) = (name == "pg_get_constraintdef", system::domain_check_of(oid)) {
                 if let Some(named::Data::Domain(d)) = db.objects.types.get(&domain).map(|t| &t.kind) {
+                    if i == system::REQUIRED && d.required { return Ok(S("NOT NULL".to_string())); }
                     if let Some((_,check)) = d.checks.iter().nth(i) {
-                        return Ok(system::domain_check(db,if d.parent != 0 { d.parent } else { d.ty.oid() },check,a.get(1)==Some(&B(true))).map_or(N,S));
+                        return Ok(system::domain_check(db,system::domain_base(db,d),check,a.get(1)==Some(&B(true))).map_or(N,S));
                     }
                 }
             }

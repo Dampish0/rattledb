@@ -121,6 +121,7 @@ pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError>
             (Type::Uuid,Value::Uuid(v)) => out.extend_from_slice(&v.key()),
             (Type::Inet,Value::Inet(v)) | (Type::Cidr,Value::Cidr(v)) => out.extend_from_slice(&v.key()),
             (Type::Macaddr,Value::Macaddr(v)) => out.extend_from_slice(&v.key()),
+            (Type::Lsn,Value::Lsn(v)) | (Type::Xid8,Value::Xid8(v)) => out.extend_from_slice(&v.to_be_bytes()),
             (Type::Macaddr8,Value::Macaddr8(v)) => out.extend_from_slice(&v.key()),
             // PostgreSQL's order: the bytes, then the shorter string first.
             (Type::Bit | Type::Varbit,Value::Bit(b) | Value::Varbit(b)) => {

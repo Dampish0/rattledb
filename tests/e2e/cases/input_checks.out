@@ -1,0 +1,272 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+select pg_input_is_valid('42','integer'), pg_input_is_valid('x','integer'), pg_input_is_valid('9999999999','int4');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f | f
+tag: SELECT 1
+
+=== #2 (line 2)
+select pg_input_is_valid('abcde','varchar(4)'), pg_input_is_valid('1234.567','numeric(7,4)'), pg_input_is_valid('{1,x}','int[]'), pg_input_is_valid('{1,2}','int[]');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: f | f | f | t
+tag: SELECT 1
+
+=== #3 (line 3)
+select pg_input_is_valid(null,'int'), pg_input_is_valid('1',null);
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #4 (line 4)
+select pg_input_is_valid('1','nosuch');
+--
+ERROR 42704 type "nosuch" does not exist
+
+=== #5 (line 5)
+select pg_input_is_valid('1','no such type (');
+--
+ERROR 42601 syntax error at or near "such" [position 4]
+
+=== #6 (line 6)
+select pg_input_is_valid('1','');
+--
+ERROR 42601 invalid type name ""
+
+=== #7 (line 7)
+select * from pg_input_error_info('9999999999','int4');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "value \"9999999999\" is out of range for type integer" | NULL | NULL | 22003
+tag: SELECT 1
+
+=== #8 (line 8)
+select * from pg_input_error_info('42','int4');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: NULL | NULL | NULL | NULL
+tag: SELECT 1
+
+=== #9 (line 9)
+select * from pg_input_error_info('{1,2','int[]');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "malformed array literal: \"{1,2\"" | Unexpected end of input. | NULL | 22P02
+tag: SELECT 1
+
+=== #10 (line 10)
+select * from pg_input_error_info('abcde','varchar(4)');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: value too long for type character varying(4) | NULL | NULL | 22001
+tag: SELECT 1
+
+=== #11 (line 11)
+select * from pg_input_error_info('1234.567','numeric(7,4)');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: numeric field overflow | A field with precision 7, scale 4 must round to an absolute value less than 10^3. | NULL | 22003
+tag: SELECT 1
+
+=== #12 (line 12)
+select * from pg_input_error_info('2026-13-01','date');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "date/time field value out of range: \"2026-13-01\"" | NULL | "Perhaps you need a different \"datestyle\" setting." | 22008
+tag: SELECT 1
+
+=== #13 (line 13)
+select * from pg_input_error_info('{"a":','jsonb');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: invalid input syntax for type json | The input string ended unexpectedly. | NULL | 22P02
+tag: SELECT 1
+
+=== #14 (line 14)
+select (pg_input_error_info('x','bool')).message;
+--
+columns: message (text 25)
+row: "invalid input syntax for type boolean: \"x\""
+tag: SELECT 1
+
+=== #15 (line 15)
+select message, sql_error_code from (values ('1'),('b'),('7777777')) v(x), pg_input_error_info(x,'int2');
+--
+columns: message (text 25) | sql_error_code (text 25)
+row: NULL | NULL
+row: "invalid input syntax for type smallint: \"b\"" | 22P02
+row: "value \"7777777\" is out of range for type smallint" | 22003
+tag: SELECT 3
+
+=== #16 (line 16)
+create domain ivd as int check (value > 0) not null;
+--
+tag: CREATE DOMAIN
+
+=== #17 (line 17)
+select pg_input_is_valid('5','ivd'), pg_input_is_valid('-5','ivd');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f
+tag: SELECT 1
+
+=== #18 (line 18)
+select * from pg_input_error_info('-5','ivd');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "value for domain ivd violates check constraint \"ivd_check\"" | NULL | NULL | 23514
+tag: SELECT 1
+
+=== #19 (line 19)
+create type ive as enum ('a','b');
+--
+tag: CREATE TYPE
+
+=== #20 (line 20)
+select pg_input_is_valid('a','ive'), pg_input_is_valid('c','ive');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f
+tag: SELECT 1
+
+=== #21 (line 21)
+select * from pg_input_error_info('c','ive');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "invalid input value for enum ive: \"c\"" | NULL | NULL | 22P02
+tag: SELECT 1
+
+=== #22 (line 22)
+create type ivc as (a int, b text);
+--
+tag: CREATE TYPE
+
+=== #23 (line 23)
+select pg_input_is_valid('(1,x)','ivc'), pg_input_is_valid('(y,x)','ivc'), pg_input_is_valid('(1)','ivc');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f | f
+tag: SELECT 1
+
+=== #24 (line 24)
+select * from pg_input_error_info('(1)','ivc');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "malformed record literal: \"(1)\"" | Too few columns. | NULL | 22P02
+tag: SELECT 1
+
+=== #25 (line 25)
+select pg_typeof(pg_input_error_info('x','bool'));
+--
+columns: pg_typeof (? 2206)
+row: record
+tag: SELECT 1
+
+=== #26 (line 26)
+select * from pg_input_error_info(null,'bool');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: NULL | NULL | NULL | NULL
+tag: SELECT 1
+
+=== #27 (line 27)
+select pg_input_is_valid(x, t) from (values ('1','int4'),('x','int4'),('x','text')) v(x,t);
+--
+columns: pg_input_is_valid (bool 16)
+row: t
+row: f
+row: t
+tag: SELECT 3
+
+=== #28 (line 28)
+select pg_input_is_valid('pg_class','regclass'), pg_input_is_valid('nosuch','regclass'), pg_input_is_valid('1 day','interval(0)'), pg_input_is_valid('10','bit(2)');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f | t | t
+tag: SELECT 1
+
+=== #29 (line 29)
+create table ivt(x text check (pg_input_is_valid(x,'numeric')));
+--
+tag: CREATE TABLE
+
+=== #30 (line 30)
+insert into ivt values ('1.5');
+--
+tag: INSERT 0 1
+
+=== #31 (line 31)
+insert into ivt values ('z');
+--
+ERROR 23514 new row for relation "ivt" violates check constraint "ivt_x_check"
+
+=== #32 (line 32)
+drop table ivt; drop type ivc; drop type ive; drop domain ivd;
+--
+tag: DROP TABLE
+tag: DROP TYPE
+tag: DROP TYPE
+tag: DROP DOMAIN
+
+=== #33 (line 33)
+select oid, proname, provolatile, proisstrict, proretset, prorettype::regtype::text from pg_proc where proname like 'pg_input_%' order by oid;
+--
+columns: oid (oid 26) | proname (name 19) | provolatile (char 18) | proisstrict (bool 16) | proretset (bool 16) | prorettype (text 25)
+row: 6210 | pg_input_is_valid | s | t | f | boolean
+row: 6211 | pg_input_error_info | s | t | f | record
+tag: SELECT 2
+
+=== #34 (line 34)
+select pg_input_is_valid('t','bool'), pg_input_is_valid('1e400','float8'), pg_input_is_valid('<a','xml'), pg_input_is_valid('3 dogs','interval'), pg_input_is_valid('[5,1]','int4range');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f | f | f | f
+tag: SELECT 1
+
+=== #35 (line 35)
+select * from pg_input_error_info('[5,1]','int4range');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: range lower bound must be less than or equal to range upper bound | NULL | NULL | 22000
+tag: SELECT 1
+
+=== #36 (line 36)
+select * from pg_input_error_info('zz','uuid');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "invalid input syntax for type uuid: \"zz\"" | NULL | NULL | 22P02
+tag: SELECT 1
+
+=== #37 (line 37)
+select * from pg_input_error_info('0/x','pg_lsn');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "invalid input syntax for type pg_lsn: \"0/x\"" | NULL | NULL | 22P02
+tag: SELECT 1
+
+=== #38 (line 38)
+select * from pg_input_error_info('5:3:','txid_snapshot');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: "invalid input syntax for type pg_snapshot: \"5:3:\"" | NULL | NULL | 22P02
+tag: SELECT 1
+
+=== #39 (line 39)
+select x, (pg_input_error_info(x,'date')).sql_error_code from (values ('2026-02-30'),('2026-02-28'),('soon')) v(x);
+--
+columns: x (text 25) | sql_error_code (text 25)
+row: 2026-02-30 | 22008
+row: 2026-02-28 | NULL
+row: soon | 22007
+tag: SELECT 3
+
+=== #40 (line 40)
+select count(*) from (values ('1'),('x')) v(x) where pg_input_is_valid(x,'int8');
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1

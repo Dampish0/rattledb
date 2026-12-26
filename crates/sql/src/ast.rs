@@ -326,9 +326,12 @@ pub struct RangeDef {
 #[derive(Debug,Clone,PartialEq)]
 pub enum DomainAction {
     Default(Option<Expr>),
-    NotNull(bool),
+    /// `NOT NULL`, whose constraint may have a name, or `NULL`.
+    NotNull(bool,Option<String>),
     Check(Option<String>,Expr),
     Drop(String,bool),
+    /// `RENAME CONSTRAINT a TO b`.
+    Rename(String,String),
     /// `COLLATE` of `CREATE DOMAIN`.
     Collate(Ident),
 }
@@ -592,6 +595,8 @@ pub struct Insert {
     pub returning: Vec<SelectItem>,
     pub handed: Vec<Handed>,
     pub table: QualifiedName,
+    /// As `known` of a [`TableRef`], for the target.
+    pub known: Vec<String>,
     pub columns: Option<Vec<Ident>>,
     /// For a query as the source: the targets that are only a part of their
     /// column, one place per column, or nothing if there are none.

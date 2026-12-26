@@ -3,6 +3,7 @@ use sqlbase::SqlError;
 
 pub mod numbers;
 pub mod math;
+mod erf;
 pub mod bytea;
 pub mod encoding;
 pub mod bits;

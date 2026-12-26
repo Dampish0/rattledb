@@ -184,6 +184,7 @@ pub(super) fn check(cases: &[(&str, &str, &str, &str, &str)]) {
             Err(e) => {
                 let mut s = format!("{} {}", e.code, e.message);
                 if let Some(d) = e.detail { s.push('\n'); s.push_str(&d); }
+                if let Some(c) = e.context { s.push_str("\nCONTEXT:  "); s.push_str(&c); }
                 s
             }
         };

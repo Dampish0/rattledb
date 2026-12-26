@@ -221,7 +221,7 @@ impl Engine {
             Some(pin) => format!("{}{}", pin.write(), suffix),
             // `oid`, `name` and the like, whose values are of another type.
             None if builtin_domains::is(a.declared.domain) =>
-                format!("{}{}", builtin_domains::label(a.declared.domain).unwrap_or("text"), suffix),
+                format!("{}{}", builtin_domains::shown(a.declared.domain).unwrap_or("text"), suffix),
             None => format!("{}{}", a.ty.element().unwrap_or(a.ty).name(), suffix),
         }
     }

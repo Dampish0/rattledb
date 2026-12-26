@@ -1,0 +1,599 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+create schema xs;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 2)
+set search_path to xs;
+--
+tag: SET
+
+=== #3 (line 3)
+select '12'::xid8, '0x10'::xid8, '010'::xid8, ' 5 '::xid8, '-1'::xid8, '18446744073709551615'::xid8;
+--
+columns: xid8 (? 5069) | xid8 (? 5069) | xid8 (? 5069) | xid8 (? 5069) | xid8 (? 5069) | xid8 (? 5069)
+row: 12 | 16 | 8 | 5 | 18446744073709551615 | 18446744073709551615
+tag: SELECT 1
+
+=== #4 (line 4)
+select '-0x1'::xid8, '+7'::xid8, '-18446744073709551615'::xid8;
+--
+columns: xid8 (? 5069) | xid8 (? 5069) | xid8 (? 5069)
+row: 18446744073709551615 | 7 | 1
+tag: SELECT 1
+
+=== #5 (line 5)
+select '4294967295'::xid, '-1'::xid, '0x1F'::xid, '017'::xid, ' 9 '::xid;
+--
+columns: xid (? 28) | xid (? 28) | xid (? 28) | xid (? 28) | xid (? 28)
+row: 4294967295 | 4294967295 | 31 | 15 | 9
+tag: SELECT 1
+
+=== #6 (line 6)
+select '18446744073709551616'::xid8;
+--
+ERROR 22003 value "18446744073709551616" is out of range for type xid8 [position 8]
+
+=== #7 (line 7)
+select '-18446744073709551616'::xid8;
+--
+ERROR 22003 value "-18446744073709551616" is out of range for type xid8 [position 8]
+
+=== #8 (line 8)
+select 'x'::xid8;
+--
+ERROR 22P02 invalid input syntax for type xid8: "x" [position 8]
+
+=== #9 (line 9)
+select ''::xid8;
+--
+ERROR 22P02 invalid input syntax for type xid8: "" [position 8]
+
+=== #10 (line 10)
+select '0x'::xid8;
+--
+ERROR 22P02 invalid input syntax for type xid8: "0x" [position 8]
+
+=== #11 (line 11)
+select '08'::xid8;
+--
+ERROR 22P02 invalid input syntax for type xid8: "08" [position 8]
+
+=== #12 (line 12)
+select '1 2'::xid8;
+--
+ERROR 22P02 invalid input syntax for type xid8: "1 2" [position 8]
+
+=== #13 (line 13)
+select '4294967296'::xid;
+--
+ERROR 22003 value "4294967296" is out of range for type xid [position 8]
+
+=== #14 (line 14)
+select '-2147483649'::xid;
+--
+ERROR 22003 value "-2147483649" is out of range for type xid [position 8]
+
+=== #15 (line 15)
+select '08'::xid;
+--
+ERROR 22P02 invalid input syntax for type xid: "08" [position 8]
+
+=== #16 (line 16)
+select pg_input_is_valid('42','xid8'), pg_input_is_valid('asdf','xid8');
+--
+columns: pg_input_is_valid (bool 16) | pg_input_is_valid (bool 16)
+row: t | f
+tag: SELECT 1
+
+=== #17 (line 17)
+select '1'::xid8 = '1', '1'::xid8 < '2'::xid8, '1'::xid8 <> '1'::xid8, '18446744073709551615'::xid8 > '1';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | f | t
+tag: SELECT 1
+
+=== #18 (line 18)
+select '1'::xid8 = 1;
+--
+ERROR 42883 operator does not exist: xid8 = integer [position 18]
+
+=== #19 (line 19)
+select 1::xid8;
+--
+ERROR 42846 cannot cast type integer to xid8 [position 9]
+
+=== #20 (line 20)
+select 5::int8::xid8;
+--
+ERROR 42846 cannot cast type bigint to xid8 [position 15]
+
+=== #21 (line 21)
+select '5'::xid8::bigint;
+--
+ERROR 42846 cannot cast type xid8 to bigint [position 17]
+
+=== #22 (line 22)
+select '5'::xid8::xid::xid8;
+--
+ERROR 42846 cannot cast type xid to xid8 [position 22]
+
+=== #23 (line 23)
+select '5'::xid8::xid, '4294967301'::xid8::xid, '5'::xid8::text, '5'::text::xid8, '5'::xid8::text::bigint;
+--
+columns: xid (? 28) | xid (? 28) | text (text 25) | xid8 (? 5069) | int8 (int8 20)
+row: 5 | 5 | 5 | 5 | 5
+tag: SELECT 1
+
+=== #24 (line 24)
+select pg_typeof(pg_current_xact_id()), pg_typeof(txid_current()), pg_typeof(pg_current_xact_id_if_assigned());
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: xid8 | bigint | xid8
+tag: SELECT 1
+
+=== #25 (line 25)
+select pg_current_xact_id()::text = txid_current()::text;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #26 (line 26)
+select max(x), min(x), count(distinct x), array_agg(x order by x desc) from (values ('1'::xid8),('9'),('9')) v(x);
+--
+columns: max (? 5069) | min (? 5069) | count (int8 20) | array_agg (? 271)
+row: 9 | 1 | 2 | {9,9,1}
+tag: SELECT 1
+
+=== #27 (line 27)
+select xid8cmp('1','2'), xid8lt('1','2'), xid8_larger('3','4'), xid8_smaller('3','4'), xid8send('5');
+--
+columns: xid8cmp (int4 23) | xid8lt (bool 16) | xid8_larger (? 5069) | xid8_smaller (? 5069) | xid8send (bytea 17)
+row: -1 | t | 4 | 3 | "\\x0000000000000005"
+tag: SELECT 1
+
+=== #28 (line 28)
+select '{1,2}'::xid8[], array['1'::xid8], pg_typeof(array['1'::xid8]);
+--
+columns: xid8 (? 271) | array (? 271) | pg_typeof (? 2206)
+row: {1,2} | {1} | xid8[]
+tag: SELECT 1
+
+=== #29 (line 29)
+create table t(id int primary key, x xid8 not null default pg_current_xact_id());
+--
+tag: CREATE TABLE
+
+=== #30 (line 30)
+insert into t(id) values (1),(2);
+--
+tag: INSERT 0 2
+
+=== #31 (line 31)
+insert into t values (3,'7');
+--
+tag: INSERT 0 1
+
+=== #32 (line 32)
+create index on t(x);
+--
+tag: CREATE INDEX
+
+=== #33 (line 33)
+create unique index on t(x,id);
+--
+tag: CREATE INDEX
+
+=== #34 (line 34)
+select id from t where x = '7';
+--
+columns: id (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #35 (line 35)
+select id from t where x < '8' order by x;
+--
+columns: id (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #36 (line 36)
+select id from t where x < pg_snapshot_xmin(pg_current_snapshot()) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+tag: SELECT 3
+
+=== #37 (line 37)
+select id from t where pg_visible_in_snapshot(x, pg_current_snapshot()) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+tag: SELECT 3
+
+=== #38 (line 38)
+select column_name, data_type, udt_name, column_default from information_schema.columns where table_schema = 'xs' order by ordinal_position;
+--
+columns: column_name (name 19) | data_type (varchar 1043) | udt_name (name 19) | column_default (varchar 1043)
+row: id | integer | int4 | NULL
+row: x | xid8 | xid8 | pg_current_xact_id()
+tag: SELECT 2
+
+=== #39 (line 39)
+select pg_get_indexdef(indexrelid) from pg_index where indrelid = 't'::regclass order by 1;
+--
+columns: pg_get_indexdef (text 25)
+row: CREATE INDEX t_x_idx ON xs.t USING btree (x)
+row: CREATE UNIQUE INDEX t_pkey ON xs.t USING btree (id)
+row: CREATE UNIQUE INDEX t_x_id_idx ON xs.t USING btree (x, id)
+tag: SELECT 3
+
+=== #40 (line 40)
+create table wrong(a bigint default pg_current_xact_id());
+--
+ERROR 42804 column "a" is of type bigint but default expression is of type xid8
+
+=== #41 (line 41)
+create table old(a bigint default txid_current());
+--
+tag: CREATE TABLE
+
+=== #42 (line 42)
+insert into old default values;
+--
+tag: INSERT 0 1
+
+=== #43 (line 43)
+select a < txid_current(), txid_visible_in_snapshot(a, txid_current_snapshot()) from old;
+--
+columns: ?column? (bool 16) | txid_visible_in_snapshot (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #44 (line 44)
+insert into old values (pg_current_xact_id());
+--
+ERROR 42804 column "a" is of type bigint but expression is of type xid8 [position 25]
+
+=== #45 (line 45)
+select pg_typeof(pg_current_snapshot()), pg_typeof(txid_current_snapshot());
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206)
+row: pg_snapshot | txid_snapshot
+tag: SELECT 1
+
+=== #46 (line 46)
+select '10:20:10,14,15'::pg_snapshot, '10:20:'::pg_snapshot, '1:1:'::txid_snapshot, '12:16:14,14,15,15'::pg_snapshot, '12:16:14,'::pg_snapshot;
+--
+columns: pg_snapshot (? 5038) | pg_snapshot (? 5038) | txid_snapshot (? 2970) | pg_snapshot (? 5038) | pg_snapshot (? 5038)
+row: 10:20:10,14,15 | 10:20: | 1:1: | 12:16:14,15 | 12:16:14
+tag: SELECT 1
+
+=== #47 (line 47)
+select '10:20:15,14'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "10:20:15,14" [position 8]
+
+=== #48 (line 48)
+select '31:12:'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "31:12:" [position 8]
+
+=== #49 (line 49)
+select '0:1:'::txid_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "0:1:" [position 8]
+
+=== #50 (line 50)
+select '12:13:0'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "12:13:0" [position 8]
+
+=== #51 (line 51)
+select '12:16:16'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "12:16:16" [position 8]
+
+=== #52 (line 52)
+select '12:16:11'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "12:16:11" [position 8]
+
+=== #53 (line 53)
+select '12:16'::pg_snapshot;
+--
+ERROR 22P02 invalid input syntax for type pg_snapshot: "12:16" [position 8]
+
+=== #54 (line 54)
+select pg_snapshot_xmin('10:20:10,14,15'), pg_snapshot_xmax('10:20:10,14,15');
+--
+columns: pg_snapshot_xmin (? 5069) | pg_snapshot_xmax (? 5069)
+row: 10 | 20
+tag: SELECT 1
+
+=== #55 (line 55)
+select * from pg_snapshot_xip('10:20:10,14,15');
+--
+columns: pg_snapshot_xip (? 5069)
+row: 10
+row: 14
+row: 15
+tag: SELECT 3
+
+=== #56 (line 56)
+select pg_snapshot_xip('10:20:10,14,15');
+--
+columns: pg_snapshot_xip (? 5069)
+row: 10
+row: 14
+row: 15
+tag: SELECT 3
+
+=== #57 (line 57)
+select x, pg_typeof(x) from txid_snapshot_xip('10:20:10,14,15') as x;
+--
+columns: x (int8 20) | pg_typeof (? 2206)
+row: 10 | bigint
+row: 14 | bigint
+row: 15 | bigint
+tag: SELECT 3
+
+=== #58 (line 58)
+select n, pg_visible_in_snapshot(n::text::xid8,'10:20:10,14,15') from generate_series(9,21) n;
+--
+columns: n (int4 23) | pg_visible_in_snapshot (bool 16)
+row: 9 | t
+row: 10 | f
+row: 11 | t
+row: 12 | t
+row: 13 | t
+row: 14 | f
+row: 15 | f
+row: 16 | t
+row: 17 | t
+row: 18 | t
+row: 19 | t
+row: 20 | f
+row: 21 | f
+tag: SELECT 13
+
+=== #59 (line 59)
+select txid_snapshot_xmin('10:20:10,14,15'), txid_snapshot_xmax('10:20:10'), txid_visible_in_snapshot(9,'10:20:10');
+--
+columns: txid_snapshot_xmin (int8 20) | txid_snapshot_xmax (int8 20) | txid_visible_in_snapshot (bool 16)
+row: 10 | 20 | t
+tag: SELECT 1
+
+=== #60 (line 60)
+select '10:20:'::pg_snapshot = '10:20:'::pg_snapshot;
+--
+ERROR 42883 operator does not exist: pg_snapshot = pg_snapshot [position 30]
+
+=== #61 (line 61)
+select '10:20:'::pg_snapshot::text, '10:20:'::text::pg_snapshot;
+--
+columns: text (text 25) | pg_snapshot (? 5038)
+row: 10:20: | 10:20:
+tag: SELECT 1
+
+=== #62 (line 62)
+select '10:20:'::pg_snapshot::txid_snapshot;
+--
+ERROR 42846 cannot cast type pg_snapshot to txid_snapshot [position 29]
+
+=== #63 (line 63)
+create table s(a pg_snapshot, b txid_snapshot, c pg_snapshot[]);
+--
+tag: CREATE TABLE
+
+=== #64 (line 64)
+insert into s values ('1:9:3','1:9:4,5','{1:9:3,"1:9:3,4"}');
+--
+tag: INSERT 0 1
+
+=== #65 (line 65)
+select * from s;
+--
+columns: a (? 5038) | b (? 2970) | c (? 5039)
+row: 1:9:3 | 1:9:4,5 | "{1:9:3,\"1:9:3,4\"}"
+tag: SELECT 1
+
+=== #66 (line 66)
+select distinct a from s;
+--
+ERROR 42883 could not identify an equality operator for type pg_snapshot [position 17]
+
+=== #67 (line 67)
+select a from s order by a;
+--
+ERROR 42883 could not identify an ordering operator for type pg_snapshot [position 26]
+
+=== #68 (line 68)
+create index on s(a);
+--
+ERROR 42704 data type pg_snapshot has no default operator class for access method "btree"
+
+=== #69 (line 69)
+select pg_column_size('1:9:3,4'::pg_snapshot), pg_snapshot_send('1:9:3'), txid_snapshot_send('1:9:3');
+--
+columns: pg_column_size (int4 23) | pg_snapshot_send (bytea 17) | txid_snapshot_send (bytea 17)
+row: 40 | "\\x00000001000000000000000100000000000000090000000000000003" | "\\x00000001000000000000000100000000000000090000000000000003"
+tag: SELECT 1
+
+=== #70 (line 70)
+select pg_xact_status('1'), txid_status(2), pg_xact_status(null);
+--
+columns: pg_xact_status (text 25) | txid_status (text 25) | pg_xact_status (text 25)
+row: committed | committed | NULL
+tag: SELECT 1
+
+=== #71 (line 71)
+select pg_xact_status(pg_current_xact_id()), txid_status(txid_current());
+--
+columns: pg_xact_status (text 25) | txid_status (text 25)
+row: in progress | in progress
+tag: SELECT 1
+
+=== #72 (line 72)
+select pg_xact_status('99999999999');
+--
+ERROR 22023 transaction ID 99999999999 is in the future
+
+=== #73 (line 73)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #74 (line 74)
+select pg_current_xact_id_if_assigned() is null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+transaction status: T
+
+=== #75 (line 75)
+insert into t(id) values (9);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #76 (line 76)
+select pg_current_xact_id_if_assigned() = pg_current_xact_id(), pg_visible_in_snapshot(pg_current_xact_id(), pg_current_snapshot());
+--
+columns: ?column? (bool 16) | pg_visible_in_snapshot (bool 16)
+row: t | f
+tag: SELECT 1
+transaction status: T
+
+=== #77 (line 77)
+select pg_current_xact_id() >= pg_snapshot_xmin(pg_current_snapshot());
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+transaction status: T
+
+=== #78 (line 78)
+select count(*) from t where x < pg_snapshot_xmin(pg_current_snapshot());
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+transaction status: T
+
+=== #79 (line 79)
+commit;
+--
+tag: COMMIT
+
+=== #80 (line 80)
+select pg_xact_status(x), pg_visible_in_snapshot(x, pg_current_snapshot()) from t where id = 9;
+--
+columns: pg_xact_status (text 25) | pg_visible_in_snapshot (bool 16)
+row: committed | t
+tag: SELECT 1
+
+=== #81 (line 81)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #82 (line 82)
+create temp table seen as select pg_current_snapshot() as s;
+--
+tag: SELECT 1
+transaction status: T
+
+=== #83 (line 83)
+select s::text = pg_current_snapshot()::text from seen;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+transaction status: T
+
+=== #84 (line 84)
+rollback;
+--
+tag: ROLLBACK
+
+=== #85 (line 85)
+select typname, typlen, typbyval, typalign, typstorage, typarray, typcategory from pg_type where typname in ('xid8','_xid8','pg_snapshot','txid_snapshot','_pg_snapshot','_txid_snapshot') order by 1;
+--
+columns: typname (name 19) | typlen (int2 21) | typbyval (bool 16) | typalign (char 18) | typstorage (char 18) | typarray (oid 26) | typcategory (char 18)
+row: _pg_snapshot | -1 | f | d | x | 0 | A
+row: _txid_snapshot | -1 | f | d | x | 0 | A
+row: _xid8 | -1 | f | d | x | 0 | A
+row: pg_snapshot | -1 | f | d | x | 5039 | U
+row: txid_snapshot | -1 | f | d | x | 2949 | U
+row: xid8 | 8 | t | d | p | 271 | U
+tag: SELECT 6
+
+=== #86 (line 86)
+select oid, proname, proargtypes::text, prorettype::regtype::text, proretset, provolatile::text from pg_proc where proname ~ '^(pg|txid)_(.*snapshot.*|current.*|visible.*|status)$|xid8|xact_status|xact_id' and oid not in (2230,3067,3376,3788,3809,6305) and proname !~ 'wal|logfile|setting|query|role' order by oid;
+--
+columns: oid (oid 26) | proname (name 19) | proargtypes (text 25) | prorettype (text 25) | proretset (bool 16) | provolatile (text 25)
+row: 2939 | txid_snapshot_in | 2275 | txid_snapshot | f | i
+row: 2940 | txid_snapshot_out | 2970 | cstring | f | i
+row: 2941 | txid_snapshot_recv | 2281 | txid_snapshot | f | i
+row: 2942 | txid_snapshot_send | 2970 | bytea | f | i
+row: 2943 | txid_current | "" | bigint | f | s
+row: 2944 | txid_current_snapshot | "" | txid_snapshot | f | s
+row: 2945 | txid_snapshot_xmin | 2970 | bigint | f | i
+row: 2946 | txid_snapshot_xmax | 2970 | bigint | f | i
+row: 2947 | txid_snapshot_xip | 2970 | bigint | t | i
+row: 2948 | txid_visible_in_snapshot | 20 2970 | boolean | f | i
+row: 3348 | txid_current_if_assigned | "" | bigint | f | s
+row: 3360 | txid_status | 20 | text | f | v
+row: 5034 | xid8lt | 5069 5069 | boolean | f | i
+row: 5035 | xid8gt | 5069 5069 | boolean | f | i
+row: 5036 | xid8le | 5069 5069 | boolean | f | i
+row: 5037 | xid8ge | 5069 5069 | boolean | f | i
+row: 5055 | pg_snapshot_in | 2275 | pg_snapshot | f | i
+row: 5056 | pg_snapshot_out | 5038 | cstring | f | i
+row: 5057 | pg_snapshot_recv | 2281 | pg_snapshot | f | i
+row: 5058 | pg_snapshot_send | 5038 | bytea | f | i
+row: 5059 | pg_current_xact_id | "" | xid8 | f | s
+row: 5060 | pg_current_xact_id_if_assigned | "" | xid8 | f | s
+row: 5061 | pg_current_snapshot | "" | pg_snapshot | f | s
+row: 5062 | pg_snapshot_xmin | 5038 | xid8 | f | i
+row: 5063 | pg_snapshot_xmax | 5038 | xid8 | f | i
+row: 5064 | pg_snapshot_xip | 5038 | xid8 | t | i
+row: 5065 | pg_visible_in_snapshot | 5069 5038 | boolean | f | i
+row: 5066 | pg_xact_status | 5069 | text | f | v
+row: 5070 | xid8in | 2275 | xid8 | f | i
+row: 5081 | xid8out | 5069 | cstring | f | i
+row: 5082 | xid8recv | 2281 | xid8 | f | i
+row: 5083 | xid8send | 5069 | bytea | f | i
+row: 5084 | xid8eq | 5069 5069 | boolean | f | i
+row: 5085 | xid8ne | 5069 5069 | boolean | f | i
+row: 5096 | xid8cmp | 5069 5069 | integer | f | i
+row: 5097 | xid8_larger | 5069 5069 | xid8 | f | i
+row: 5098 | xid8_smaller | 5069 5069 | xid8 | f | i
+tag: SELECT 37
+
+=== #87 (line 87)
+select opcname, opcfamily, opcmethod, opcdefault from pg_opclass where opcintype = 'xid8'::regtype order by oid;
+--
+columns: opcname (name 19) | opcfamily (oid 26) | opcmethod (oid 26) | opcdefault (bool 16)
+row: xid8_ops | 5032 | 405 | t
+row: xid8_ops | 5067 | 403 | t
+tag: SELECT 2
+
+=== #88 (line 88)
+drop schema xs cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP SCHEMA

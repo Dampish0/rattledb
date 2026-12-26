@@ -1,0 +1,478 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+select '2026-01-01 00:00 AB3'::timestamptz,'2026-01-01 00:00 ab-3'::timestamptz,'2026-01-01 00:00 foo+3:30'::timestamptz,'2026-01-01 00:00 x3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184)
+row: 2026-01-01 03:00:00+00 | 2025-12-31 21:00:00+00 | 2026-01-01 03:30:00+00 | 2026-01-01 03:00:00+00
+tag: SELECT 1
+
+=== #2 (line 4)
+select '2026-01-01 00:00 qq/r-3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 21:00:00+00
+tag: SELECT 1
+
+=== #3 (line 5)
+select '2026-01-01 00:00 a_b-3'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 a_b-3" [position 8]
+
+=== #4 (line 6)
+select '2026-01-01 00:00 a.b-3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 21:00:00+00
+tag: SELECT 1
+
+=== #5 (line 7)
+select '2026-01-01 00:00 z-3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 21:00:00+00
+tag: SELECT 1
+
+=== #6 (line 8)
+select '2026-01-01 00:00 t-3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 21:00:00+00
+tag: SELECT 1
+
+=== #7 (line 9)
+select '00:00 X-2'::timetz;
+--
+columns: timetz (? 1266)
+row: 00:00:00+02
+tag: SELECT 1
+
+=== #8 (line 10)
+select '2026-01-01 00:00 X-2DST'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #9 (line 11)
+select '2026-01-01 X-2'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #10 (line 12)
+select '2026-01-01 00:00 bc-2'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #11 (line 13)
+select '2026-01-01 00:00 m-2'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #12 (line 14)
+select 'y2001m02d04'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "y2001m02d04" [position 8]
+
+=== #13 (line 15)
+select '2026 jan5'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #14 (line 16)
+select '5jan2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #15 (line 17)
+select '2026-01-01 00:00 d3'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 d3" [position 8]
+
+=== #16 (line 18)
+select '2026-01-01 00:00 s5'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 s5" [position 8]
+
+=== #17 (line 19)
+select '2026-01-01 00:00 h5'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 h5" [position 8]
+
+=== #18 (line 20)
+select '2026-01-01 00:00 pm3'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 pm3" [position 8]
+
+=== #19 (line 21)
+select '2026-01-01 00:00 am-3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 21:00:00+00
+tag: SELECT 1
+
+=== #20 (line 22)
+select '2026-01-01 00:00 x'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 x" [position 8]
+
+=== #21 (line 23)
+select '2026-01-01 00:00 x-'::timestamptz;
+--
+ERROR 22023 time zone "x-" not recognized [position 8]
+
+=== #22 (line 24)
+select '2026-01-01 ab99'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-05 03:00:00+00
+tag: SELECT 1
+
+=== #23 (line 25)
+select '2026-01-01 ab999'::timestamptz;
+--
+ERROR 22023 time zone "ab999" not recognized [position 8]
+
+=== #24 (line 26)
+select 'j2451187'::date,'j 2451187'::date;
+--
+columns: date (date 1082) | date (date 1082)
+row: 1999-01-08 | 1999-01-08
+tag: SELECT 1
+
+=== #25 (line 27)
+select '2026-01-01 t10:20'::timestamp,'20260101t1020'::timestamp,'2026-01-01 10:20 pm'::timestamp;
+--
+columns: timestamp (timestamp 1114) | timestamp (timestamp 1114) | timestamp (timestamp 1114)
+row: 2026-01-01 10:20:00 | 2026-01-01 10:20:00 | 2026-01-01 22:20:00
+tag: SELECT 1
+
+=== #26 (line 28)
+select '5jan2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #27 (line 29)
+select '05jan2026 10:00'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-01-05 10:00:00
+tag: SELECT 1
+
+=== #28 (line 30)
+select '20260105jan'::date;
+--
+ERROR 22007 invalid input syntax for type date: "20260105jan" [position 8]
+
+=== #29 (line 31)
+select 'jan-5-2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #30 (line 32)
+select 'jan/5/2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #31 (line 33)
+select '2026-jan-05'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #32 (line 34)
+select '2026jan05'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #33 (line 35)
+select '5january2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #34 (line 36)
+select 'jan5,2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #35 (line 37)
+select 'january5 2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #36 (line 38)
+select 'mon5jan2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-05
+tag: SELECT 1
+
+=== #37 (line 39)
+select '5th jan 2026'::date;
+--
+ERROR 22007 invalid input syntax for type date: "5th jan 2026" [position 8]
+
+=== #38 (line 40)
+select '2026-01-01 10z'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10z" [position 8]
+
+=== #39 (line 41)
+select '2026-01-01 10:20est'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #40 (line 42)
+select '2026-01-01 1020est'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #41 (line 43)
+select '2026-01-01 1020 abc3'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 13:20:00+00
+tag: SELECT 1
+
+=== #42 (line 44)
+select 'abc3 2026-01-01 10:20'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "abc3 2026-01-01 10:20" [position 8]
+
+=== #43 (line 45)
+select 'est 2026-01-01 10:20'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #44 (line 46)
+select 'utc 2026-01-01 10:20'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 10:20:00+00
+tag: SELECT 1
+
+=== #45 (line 47)
+select 'america/new_york 2026-01-01 10:20'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "america/new_york 2026-01-01 10:20" [position 8]
+
+=== #46 (line 48)
+select '2026-01-01 america/new_york 10:20'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #47 (line 49)
+select 'today abc3'::timestamptz is not null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #48 (line 50)
+select 'abc3 10:20'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "abc3 10:20" [position 8]
+
+=== #49 (line 51)
+select '10:20 america/nowhere'::timetz;
+--
+ERROR 22023 time zone "america/nowhere" not recognized [position 8]
+
+=== #50 (line 52)
+select '10:20 est5edt'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "10:20 est5edt" [position 8]
+
+=== #51 (line 53)
+select '2026-01-01 10:20 bc5'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10:20 bc5" [position 8]
+
+=== #52 (line 54)
+select '2026-01-01 10:20 bc+5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 05:20:00+00 BC
+tag: SELECT 1
+
+=== #53 (line 55)
+select '2026-01-01 10:20pm+5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 17:20:00+00
+tag: SELECT 1
+
+=== #54 (line 56)
+select '2026-01-01 10:20 utc+5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #55 (line 57)
+select '1jan26'::date;
+--
+columns: date (date 1082)
+row: 2026-01-01
+tag: SELECT 1
+
+=== #56 (line 58)
+select '08jan99'::date;
+--
+columns: date (date 1082)
+row: 1999-01-08
+tag: SELECT 1
+
+=== #57 (line 59)
+select 't10:20'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #58 (line 60)
+select 't10:20'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00+00
+tag: SELECT 1
+
+=== #59 (line 61)
+select 't1020'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #60 (line 62)
+select '2026-01-01t10'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "2026-01-01t10" [position 8]
+
+=== #61 (line 63)
+select '2026-01-01 t10'::timestamp;
+--
+ERROR 22007 invalid input syntax for type timestamp: "2026-01-01 t10" [position 8]
+
+=== #62 (line 64)
+select '2026-01-01 10:20 dst'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10:20 dst" [position 8]
+
+=== #63 (line 65)
+select '2026-01-01 10:20 est dst'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 14:20:00+00
+tag: SELECT 1
+
+=== #64 (line 66)
+select 'thu1jan2026'::date;
+--
+columns: date (date 1082)
+row: 2026-01-01
+tag: SELECT 1
+
+=== #65 (line 67)
+select 'yesterday10:20'::timestamp is not null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #66 (line 68)
+select 'today10:20'::timestamp is not null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #67 (line 69)
+select '2026-01-01 at10:20'::timestamp;
+--
+columns: timestamp (timestamp 1114)
+row: 2026-01-01 10:20:00
+tag: SELECT 1
+
+=== #68 (line 70)
+select '2026-01-01 10:20 foo_bar'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10:20 foo_bar" [position 8]
+
+=== #69 (line 71)
+select '2026-01-01 10:20 foo'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10:20 foo" [position 8]
+
+=== #70 (line 72)
+select '2026-01-01 10:20 america'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 10:20 america" [position 8]
+
+=== #71 (line 73)
+select '2026-01-01 10:20 zulu'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 10:20:00+00
+tag: SELECT 1
+
+=== #72 (line 74)
+select '2026-01-01 10:20 zulu5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 15:20:00+00
+tag: SELECT 1
+
+=== #73 (line 75)
+create temp table dw(a text not null,b text,c bytea);
+--
+tag: CREATE TABLE
+
+=== #74 (line 76)
+insert into dw values(null,repeat('ä',70),decode(repeat('ab',50),'hex'));
+--
+ERROR 23502 null value in column "a" of relation "dw" violates not-null constraint
+
+=== #75 (line 77)
+insert into dw values(null,repeat('y',64),null);
+--
+ERROR 23502 null value in column "a" of relation "dw" violates not-null constraint
+
+=== #76 (line 78)
+insert into dw values(null,repeat('y',65),null);
+--
+ERROR 23502 null value in column "a" of relation "dw" violates not-null constraint

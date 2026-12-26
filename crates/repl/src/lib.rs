@@ -111,6 +111,20 @@ pub struct Receiver {
     pub latest: u64,
 }
 
+/// One replication slot, for pg_replication_slots.
+pub struct Slot {
+    pub name: String,
+    pub temporary: bool,
+    /// The sender that uses it.
+    pub active: Option<u32>,
+    /// The oldest position it keeps, unless it lost that.
+    pub restart: Option<u64>,
+    /// Whether it fell too far behind to be used again.
+    pub lost: bool,
+    /// How many bytes may still be written before that happens.
+    pub spare: Option<i64>,
+}
+
 pub struct Sender {
     pub pid: u32,
     pub state: String,
@@ -201,6 +215,26 @@ impl Node {
             sync: if self.required > 0 { "quorum" } else { "async" }.to_string(),
             sent: lsn(p.sent), write: lsn(p.write), flush: lsn(p.flush), apply: lsn(p.apply), reply: p.reply,
         }).collect())
+    }
+
+    pub fn slots(&self) -> Result<Vec<Slot>, SqlError> {
+        let s = self.lock()?;
+        let mut slots = Vec::new();
+        for (name, &pos) in &s.meta.slots {
+            let lost = pos == u64::MAX;
+            let mut active = None;
+            for (&pid, p) in &s.peers {
+                if p.slot.as_deref() == Some(name.as_str()) { active = Some(pid); }
+            }
+            let left = self.cap.map(|limit| limit.saturating_sub(s.end.saturating_sub(pos)));
+            slots.push(Slot { name: name.clone(), temporary: false, active, restart: if lost { None } else { Some(pos) }, lost,
+                spare: if lost { None } else { left.and_then(|n| i64::try_from(n).ok()) } });
+        }
+        for (&pid, name) in &s.temporary {
+            slots.push(Slot { name: name.clone(), temporary: true, active: Some(pid),
+                restart: s.peers.get(&pid).map(|p| p.flush), lost: false, spare: None });
+        }
+        Ok(slots)
     }
 
     /// How far standbys may read the log.
@@ -323,16 +357,16 @@ impl Node {
         match name {
             "pg_switch_wal" | "pg_create_restore_point" | "pg_promote" | "pg_create_physical_replication_slot" | "pg_drop_replication_slot" if !admin =>
                 return Err(SqlError::new("42501", "must be superuser to manage replication".to_string())),
-            "pg_switch_wal" => return Ok(Value::Text(lsn(store.mark_wal(None)?))),
+            "pg_switch_wal" => return Ok(Value::Lsn(store.mark_wal(None)?)),
             "pg_create_restore_point" => {
                 let Some(Value::Text(name)) = args.first() else { return Ok(Value::Null); };
-                return Ok(Value::Text(lsn(store.mark_wal(Some(name))?)));
+                return Ok(Value::Lsn(store.mark_wal(Some(name))?));
             }
             "pg_promote" => { self.promote(store)?; return Ok(Value::Bool(true)); }
             "pg_create_physical_replication_slot" | "pg_drop_replication_slot" => {
                 let slot = match args.first() { Some(Value::Text(s)) => s, _ => return Ok(Value::Null) };
                 let pos = self.slot(slot, name == "pg_create_physical_replication_slot")?;
-                return Ok(Value::Text(lsn(pos)));
+                return Ok(Value::Lsn(pos));
             }
             _ => {}
         }
@@ -340,11 +374,19 @@ impl Node {
         let standby = s.meta.received.is_some();
         match name {
             "pg_is_in_recovery" => Ok(Value::Bool(standby)),
-            "pg_current_wal_lsn" if standby => Err(error("recovery is in progress")),
-            "pg_current_wal_lsn" => Ok(Value::Text(lsn(store.position()?))),
+            "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" | "pg_walfile_name" if standby =>
+                Err(error("recovery is in progress")
+                    .with_hint(String::from("WAL control functions cannot be executed during recovery."))),
+            // A record is on disk before its commit answers, so the three agree.
+            "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" => Ok(Value::Lsn(store.position()?)),
+            "pg_walfile_name" => Ok(match args.first() {
+                Some(Value::Lsn(at)) => Value::Text(standard::filename(s.meta.history.timeline(), *at)),
+                _ => Value::Null,
+            }),
             "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" =>
-                Ok(s.meta.received.map_or(Value::Null, |v| Value::Text(lsn(v)))),
-            "pg_last_xact_replay_timestamp" if s.meta.timestamp != 0 => Ok(Value::Text(s.meta.timestamp.to_string())),
+                Ok(s.meta.received.map_or(Value::Null, Value::Lsn)),
+            "pg_last_xact_replay_timestamp" if s.meta.timestamp != 0 =>
+                types::Temporal::recv(types::TimeKind::Timestamptz, &s.meta.timestamp.to_be_bytes()).map(Value::Temporal),
             "pg_last_xact_replay_timestamp" => Ok(Value::Null),
             "rattledb_replication_status" => {
                 let mut out = String::new();

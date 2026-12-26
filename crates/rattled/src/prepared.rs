@@ -220,7 +220,7 @@ impl<'a> Batch<'a> {
                 if let (false, Ok(Some(image))) = (tables.is_empty(), self.space.locks.latest()) {
                     self.space.locks.alter(&tables, image.changes().csn);
                 }
-                self.release_prepared(&mut claim);
+                self.release_prepared(&mut claim, true);
             }
             done
         } else {
@@ -228,9 +228,9 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn release_prepared(&self, claim: &mut store::Claim) {
+    fn release_prepared(&self, claim: &mut store::Claim, committed: bool) {
         claim.resolved();
-        self.space.locks.end(claim.holder);
+        self.space.locks.end(claim.holder, committed);
     }
 
     /// Replay the log as this session's transaction and commit it.
@@ -276,7 +276,7 @@ impl<'a> Batch<'a> {
             Err(e) => { for s in self.shared.all() { s.lock().offline = true; } return Err(e); }
         };
         if let Some(id) = claim.ssi { self.space.locks.ssi.abort(id); }
-        self.release_prepared(claim);
+        self.release_prepared(claim, false);
         drop(lease);
         let canceled = || -> Result<bool, SqlError> { Ok(self.cancel.load(Ordering::Relaxed) || self.settings.expired()?) };
         if end > before && !self.shared.node.wait(end, canceled)? {

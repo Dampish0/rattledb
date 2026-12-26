@@ -364,11 +364,9 @@ impl<S: Spi> Frame<'_, S> {
         if !value.is_null() && !matches!(value, Value::Record(..)) && self.row_result().is_some() && from != Type::Unknown {
             return Err(err("42804", "cannot return non-composite value from function returning composite type"));
         }
-        let value = self.spi.coerce(&value, from, to, None).map_err(|mut e| {
-            if !self.set && e.context.is_none() {
-                e.context = Some(format!("PL/pgSQL function {} while casting return value to function's return type", self.signature));
-            }
-            e
+        let value = self.spi.coerce(&value, from, to, None).map_err(|e| {
+            if self.set { return e; }
+            e.within(|| format!("PL/pgSQL function {} while casting return value to function's return type", self.signature))
         })?;
         self.rows.push(vec![value]);
         Ok(())
@@ -465,13 +463,8 @@ impl<S: Spi> Frame<'_, S> {
                     }
                     assign(self.spi, &mut v, x.ty, &x.value)
                 });
-                set.map_err(|mut e| {
-                    if e.context.is_none() {
-                        e.context = Some(format!("PL/pgSQL function {} line {} during statement block local variable initialization",
-                            self.signature, self.line));
-                    }
-                    e
-                })?;
+                set.map_err(|e| e.within(|| format!("PL/pgSQL function {} line {} during statement block local variable initialization",
+                    self.signature, self.line)))?;
             } else if v.required {
                 return Err(err("23502", &format!("variable \"{}\" must have a default value, since it's declared NOT NULL", v.name)));
             }
@@ -709,7 +702,7 @@ impl<S: Spi> Frame<'_, S> {
         self.vars.truncate(n);
         self.bound.retain(|b| b.0 < n);
         result.map_err(|mut e| {
-            if e.context.is_none() {
+            e = e.within(|| {
                 let op = match s.1 {
                     Op::Raise(_) => "RAISE", Op::Assert(..) => "ASSERT", Op::Assign(..) | Op::Place(..) => "assignment",
                     Op::Return(..) => "RETURN", Op::Branch(..) => "IF", Op::Loop(..) => "loop",
@@ -719,8 +712,8 @@ impl<S: Spi> Frame<'_, S> {
                     Op::End(true,_) => "COMMIT", Op::End(false,_) => "ROLLBACK", Op::Call(_) => "CALL",
                     _ => "SQL statement",
                 };
-                e.context = Some(format!("PL/pgSQL function {} line {} at {}", self.signature, s.0, op));
-            }
+                format!("PL/pgSQL function {} line {} at {}", self.signature, s.0, op)
+            });
             e.position = None;
             e
         })

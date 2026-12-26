@@ -64,18 +64,19 @@ create table iso_cascade(id int primary key, k int references iso_parent on dele
 create table iso_null(id int primary key, k int references iso_parent on delete set null on update set null, v int);
 create trigger iso_row after update or delete on iso_cascade for each row execute function iso_note();
 create table iso_end(k int primary key, v int);
+create table iso_box(n int, x xid8 default pg_current_xact_id());
 create function iso_finish() returns trigger language plpgsql as $$ declare c int; n int; begin
 c := iso_calm(); if new.v > 0 then update iso_a set v=v+new.v where k=1; end if;
 select v into n from iso_a where k=1;
 insert into iso_log values (new.k,tg_op,(select count(*) from iso_log)::text,c,n); return null; end $$;
 create constraint trigger iso_end after insert on iso_end initially deferred for each row execute function iso_finish()
 """
-CLEAN = ("drop table iso_end; drop function iso_finish(); drop table iso_cascade; drop table iso_null; drop table iso_parent; drop table iso_fire; drop table iso_log; "
+CLEAN = ("drop table iso_box; drop table iso_end; drop function iso_finish(); drop table iso_cascade; drop table iso_null; drop table iso_parent; drop table iso_fire; drop table iso_log; "
          "drop function iso_note(); drop function iso_calm(); drop view iso_view; drop view iso_over; drop table iso_part; drop table iso_trig; drop function iso_bump(); drop function iso_total(); drop function iso_move(); drop table iso_child; drop table iso_defer; "
          "drop table iso_pair; drop sequence iso_counter; drop role iso_reader; drop sequence iso_seq; "
          "drop table iso_serial; drop table iso_ident; drop table iso_room; drop table iso_hash; drop table iso_late; "
          "drop table iso_a; drop table iso_b; drop table iso_c")
-RESET = ("delete from iso_end; delete from iso_room; delete from iso_hash; delete from iso_late; insert into iso_room values (9,'[1,3)'); "
+RESET = ("delete from iso_box; delete from iso_end; delete from iso_room; delete from iso_hash; delete from iso_late; insert into iso_room values (9,'[1,3)'); "
          "delete from iso_cascade; delete from iso_null; delete from iso_parent; delete from iso_fire; "
          "delete from iso_defer; delete from iso_child; delete from iso_pair; "
          "insert into iso_pair values (1,40,'a'),(2,60,'b'),(11,-99,'hidden'); "
@@ -984,6 +985,24 @@ def xids():
         ("r", "create temp table iso_x as select txid_current() as x"),
         ("r", "select x = txid_current_if_assigned() from iso_x"), ("r", mine),
         ("r", "select x = txid_current() from iso_x"), ("r", "rollback")]
+    # An outbox: a reader may only move past transactions that have finished.
+    put = "insert into iso_box(n) values ({})"
+    box = ("select n, pg_visible_in_snapshot(x, pg_current_snapshot()), x < pg_snapshot_xmin(pg_current_snapshot()), "
+           "pg_xact_status(x) from iso_box order by n")
+    listed = "select count(*) from pg_snapshot_xip(pg_current_snapshot())"
+    note = ("insert into iso_box select 9, backend_xid::text::xid8 from pg_stat_activity "
+            "where backend_xid is not null and pid <> pg_backend_pid()")
+    yield "snapshot/outbox", [("w", "begin"), ("w", put.format(1)), ("s", put.format(2)), ("r", box), ("r", listed),
+        ("w", box), ("w", "commit"), ("r", box), ("r", listed)]
+    yield "snapshot/rollback", [("w", "begin"), ("w", put.format(1)), ("s", note), ("r", box), ("w", "rollback"), ("r", box)]
+    yield "snapshot/repeatable", [("r", RR), ("r", box), ("w", "begin"), ("w", put.format(1)), ("s", put.format(2)),
+        ("w", "commit"), ("r", box), ("r", listed), ("r", "commit"), ("r", box)]
+    yield "snapshot/repeatable_open", [("w", "begin"), ("w", put.format(1)), ("s", put.format(2)), ("r", RR), ("r", box),
+        ("w", "commit"), ("r", box), ("r", listed), ("r", "commit"), ("r", box)]
+    yield "snapshot/ddl", [("w", "begin"), ("w", put.format(1)), ("w", "create table iso_x(a int)"), ("s", put.format(2)),
+        ("r", box), ("w", box), ("w", "commit"), ("r", box), ("s", "drop table iso_x")]
+    yield "snapshot/failed", [("w", "begin"), ("w", put.format(1)), ("s", note), ("w", "select 1/0"), ("r", box),
+        ("w", "commit"), ("r", box)]
 
 
 def waits():

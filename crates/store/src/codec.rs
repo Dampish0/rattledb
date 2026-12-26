@@ -58,6 +58,20 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                 out.push(33);
                 out.extend_from_slice(&x.to_le_bytes());
             }
+            Value::Xid8(n) => {
+                out.push(58);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            Value::Snapshot(old,s) => {
+                out.push(if *old { 60 } else { 59 });
+                let bytes = s.send();
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&bytes);
+            }
+            Value::Lsn(n) => {
+                out.push(57);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
             Value::Tid(block,line) => {
                 out.push(34);
                 out.extend_from_slice(&block.to_le_bytes());
@@ -354,6 +368,12 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                 types::spans::user_value((range,multi,subtype),tag == 51,parts).map_err(|_| corrupt())?
             }
             33 => Value::Xid(input.word()?),
+            57 => Value::Lsn(input.long()?),
+            58 => Value::Xid8(input.long()?),
+            tag @ (59 | 60) => {
+                let n = input.word()? as usize;
+                Value::Snapshot(tag == 60,Box::new(types::xids::Snapshot::receive(input.take(n)?).ok_or_else(corrupt)?))
+            }
             42 => Value::Money(input.long()? as i64),
             53 => {
                 let n = input.word()? as usize;

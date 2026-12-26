@@ -96,11 +96,14 @@ SELECT pg_current_wal_lsn();
 SELECT rattledb_replication_status();
 ```
 
-Recovery and promotion return boolean. LSNs are uppercase hexadecimal
-`X/Y` text. The replay timestamp is decimal text in microseconds since
-2000-01-01 UTC, sampled locally on replay of a range containing a commit
-or abort. It is NULL before such a range. Receive and replay positions
-are NULL outside recovery. Current WAL position raises 55000 in recovery.
+Recovery and promotion return boolean. Positions are `pg_lsn` values, so
+they compare in log order and `a - b` or `pg_wal_lsn_diff(a, b)` gives the
+bytes between them. `pg_current_wal_insert_lsn()` and
+`pg_current_wal_flush_lsn()` equal `pg_current_wal_lsn()`.
+`pg_walfile_name(lsn)` names the 1 MB segment that standard tools receive.
+The replay timestamp is a `timestamptz`, sampled locally on replay of a
+range containing a commit or abort. It is NULL before such a range. Receive and replay positions
+are NULL outside recovery. Current WAL positions raise 55000 in recovery.
 Use `pg_stat_replication` and `pg_stat_wal_receiver` for live rows.
 The legacy status function returns one
 tab-separated line per sender in this order.
@@ -123,7 +126,12 @@ its advancing flush position in the primary's `krait.replication`. Use a
 dedicated slot per standby. Names are 1–63 lowercase ASCII letters, digits
 or underscores. Create before the backup. Drop after disconnect with
 `SELECT pg_drop_replication_slot('east')`. Both SQL functions return the
-current published LSN as text. Slot management is outside SQL rollback.
+current published LSN. Slot management is outside SQL rollback.
+
+`pg_replication_slots` lists the slots: whether a standby uses it, the
+oldest WAL position it still needs (`restart_lsn`) and, with a limit, how
+much more may be written before it's lost (`safe_wal_size`).
+`inactive_since` is always NULL.
 
 The default slot retention is unlimited. `--max-slot-wal-keep MB` measures
 bytes behind the published end in MiB. Crossing the limit invalidates and

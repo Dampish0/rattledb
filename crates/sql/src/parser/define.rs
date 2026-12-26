@@ -162,18 +162,24 @@ impl<'a> Parser<'a> {
     pub(super) fn domain_action(&mut self, alter: bool) -> Result<DomainAction,SqlError> {
         if alter && self.eat_kw("drop") {
             if self.eat_kw("default") { return Ok(DomainAction::Default(None)); }
-            if self.eat_kw("not") { self.expect_kw("null")?; return Ok(DomainAction::NotNull(false)); }
+            if self.eat_kw("not") { self.expect_kw("null")?; return Ok(DomainAction::NotNull(false,None)); }
             self.expect_kw("constraint")?;
             let skip = self.eat_kw("if");
             if skip { self.expect_kw("exists")?; }
             return Ok(DomainAction::Drop(self.col_id()?.name,skip));
         }
+        if alter && self.eat_kw("rename") {
+            self.expect_kw("constraint")?;
+            let old = self.col_id()?.name;
+            self.expect_kw("to")?;
+            return Ok(DomainAction::Rename(old,self.col_id()?.name));
+        }
         if alter && !self.eat_kw("set") { self.expect_kw("add")?; }
         if !alter && self.is_kw("collate") { return Ok(DomainAction::Collate(self.collate_clause()?)); }
         let name = if self.eat_kw("constraint") { Some(self.col_id()?.name) } else { None };
         if self.eat_kw("default") { return Ok(DomainAction::Default(Some(self.expr()?))); }
-        if self.eat_kw("not") { self.expect_kw("null")?; return Ok(DomainAction::NotNull(true)); }
-        if self.eat_kw("null") { return Ok(DomainAction::NotNull(false)); }
+        if self.eat_kw("not") { self.expect_kw("null")?; return Ok(DomainAction::NotNull(true,name)); }
+        if self.eat_kw("null") { return Ok(DomainAction::NotNull(false,None)); }
         self.expect_kw("check")?;
         self.expect(&TokenKind::LParen)?;
         let expr = self.expr()?;

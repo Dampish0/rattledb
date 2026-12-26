@@ -339,7 +339,7 @@ impl<'a> Parser<'a> {
             }
             Some(Conflict { predicate, columns: keys, constraint, assignments, filter })
         } else { None };
-        Ok(Insert { places: parts, alias, conflict, overriding, returning: self.returning()?, handed: Vec::new(), table, columns, source, system_columns: self.system_columns })
+        Ok(Insert { places: parts, alias, conflict, overriding, returning: self.returning()?, handed: Vec::new(), table, known: Vec::new(), columns, source, system_columns: self.system_columns })
     }
 
     pub(super) fn returning(&mut self) -> Result<Vec<SelectItem>, SqlError> {

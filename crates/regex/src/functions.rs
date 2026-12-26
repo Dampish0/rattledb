@@ -10,6 +10,24 @@ fn parameter(name: &str, value: i32, min: i32, max: i32) -> Result<usize> {
     Ok(value as usize)
 }
 
+fn once(name: &str, global: bool) -> Result<()> {
+    if !global { return Ok(()); }
+    let e = SqlError::new("22023", format!("{}() does not support the \"global\" option", name));
+    Err(if name == "regexp_match" { e.with_hint(String::from("Use the regexp_matches function instead.")) } else { e })
+}
+
+/// What is wrong with the arguments beside the pattern. PostgreSQL looks at
+/// them first, so this comes before the error of a pattern that is bad too.
+pub fn check(name: &str, flags: &str, start: Option<i32>, n: Option<i32>, end: Option<i32>, group: Option<i32>) -> Result<()> {
+    let replace = name == "regexp_replace";
+    if let Some(start) = start { start_pos(start)?; }
+    if let Some(n) = n { parameter("n", n, if replace { 0 } else { 1 }, i32::MAX)?; }
+    if let Some(end) = end { parameter("endoption", end, 0, 1)?; }
+    if let Some(group) = group { parameter("subexpr", group, 0, i32::MAX)?; }
+    let global = crate::parse::flags(flags)?.global;
+    if replace || name == "regexp_matches" { Ok(()) } else { once(name, global) }
+}
+
 fn start_pos(start: i32) -> Result<usize> {
     Ok(parameter("start", start, 1, i32::MAX)? - 1)
 }
@@ -30,12 +48,7 @@ fn advance(span: Span) -> usize {
 }
 
 impl<'a, F: FnMut() -> bool> Matcher<'a, F> {
-    fn single(&self, name: &str) -> Result<()> {
-        if self.input.flags.global {
-            return Err(SqlError::new("22023", format!("{}() does not support the \"global\" option", name)));
-        }
-        Ok(())
-    }
+    fn single(&self, name: &str) -> Result<()> { once(name, self.input.flags.global) }
 
     fn text(&self, span: Span) -> String {
         self.input.text.get(span.0..span.1).unwrap_or(&[]).iter().copied().collect()

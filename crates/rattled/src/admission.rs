@@ -26,10 +26,12 @@ impl Line {
 }
 
 #[derive(Default)]
-pub struct Gate(Mutex<Line>);
+pub struct Gate(Mutex<Line>, Arc<store::running::Running>);
 pub struct Lease<'a>(&'a Gate);
 
 impl Gate {
+    pub fn new(running: Arc<store::running::Running>) -> Gate { Gate(Mutex::default(), running) }
+
     /// Enter only if nobody is in or waits.
     pub fn try_enter(&self) -> Option<Lease<'_>> {
         let mut line = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,6 +71,7 @@ impl Gate {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        self.0.1.installed();
         let mut line = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         line.busy = false;
         line.wake();

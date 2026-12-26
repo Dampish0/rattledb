@@ -85,7 +85,7 @@ impl Space {
             rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0 };
         if attempt { root.attempted(&image,csn,true,limit); }
         root.image = image;
-        let locks = Arc::new(locks::Manager::default());
+        let locks = Arc::new(locks::Manager::with(store.running()));
         locks.publish(root.image.clone());
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget, drained: std::sync::Condvar::new(),
             published: Mutex::new(root), dropped: AtomicBool::new(false) })
@@ -142,7 +142,8 @@ impl Shared {
         let store = engine.store()?.clone();
         let root = Space::new(&engine, store.clone(), budget.space(), None, 1, 1, false);
         registry.track_locks(root.oid, &root.locks);
-        let shared = Shared { node, replication_user, store, gate: Gate::default(), budget, root: root.clone(),
+        let running = store.running();
+        let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, root: root.clone(),
             spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();
@@ -150,6 +151,8 @@ impl Shared {
         // the installer to read a catalog.
         shared.sync(&list, true)?;
         shared.restore_prepared()?;
+        // What was written so far had no lease.
+        shared.store.running().installed();
         Ok(shared)
     }
 

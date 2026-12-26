@@ -179,6 +179,9 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
     None
 }
 
+/// How many rows `Path::stored_order` gathers at most.
+const SHORT_READ: usize = 256;
+
 impl<'a> Path<'a> {
     /// How to read `table`, with its partitions unless `only`. The rows of
     /// several partitions come in no order.
@@ -357,6 +360,30 @@ impl<'a> Path<'a> {
         result
     }
 
+    /// The rows of a short read whose order nobody asked for, in the order
+    /// they are stored. PostgreSQL gives them like that too, from a table or
+    /// bitmap scan, and programs come to rely on it. A longer read stays in
+    /// index order, so that a LIMIT can still stop it early.
+    fn stored_order(&self, tx: &Txn, index: u32) -> Result<Option<Vec<Tid>>, SqlError> {
+        if self.ordered || !self.gathers() { return Ok(None); }
+        let mut tids = Vec::new();
+        for (lo, hi) in &self.spans {
+            tx.range(index, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
+                tids.push(tid);
+                Ok(tids.len() <= SHORT_READ)
+            })?;
+            if tids.len() > SHORT_READ { return Ok(None); }
+        }
+        tids.sort();
+        Ok(Some(tids))
+    }
+
+    /// Whether the index read covers more than one key.
+    fn gathers(&self) -> bool {
+        self.spans.len() > 1
+            || self.spans.iter().any(|(lo, hi)| !(lo.inclusive && hi.inclusive && lo.key == hi.key))
+    }
+
     fn read_rows<F>(&self, engine: &Engine, table: &Table, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
         let configurations: Vec<usize> = table.columns.iter().enumerate()
@@ -378,6 +405,13 @@ impl<'a> Path<'a> {
             return Ok(());
         }
         let direction = if self.backward { Direction::Backward } else { Direction::Forward };
+        if let Some(tids) = self.stored_order(&tx, index.oid)? {
+            for tid in tids {
+                engine.check_cancel()?;
+                if !visit(tid, fetch(&tx, table, tid)?)? { break; }
+            }
+            return Ok(());
+        }
         for (lo, hi) in &self.spans {
             engine.check_cancel()?;
             let mut more = true;

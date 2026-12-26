@@ -53,9 +53,21 @@ impl Engine {
         let tx = self.tx()?;
         let xid = if name.ends_with("_if_assigned") { tx.xid_if_assigned() } else { Some(tx.assign_xid()?) };
         match xid {
+            Some(x) if !name.starts_with("txid") => Ok(Value::Xid8(x)),
             Some(x) => Ok(Value::Int8(i64::try_from(x).map_err(|_| no_transaction())?)),
             None => Ok(Value::Null),
         }
+    }
+
+    /// `pg_current_snapshot()`, or `txid_current_snapshot()` if `old`.
+    pub(super) fn current_snapshot(&self, old: bool) -> Result<Value,SqlError> {
+        Ok(Value::Snapshot(old,Box::new(self.tx()?.finished()?)))
+    }
+
+    /// `pg_xact_status(xid8)` and `txid_status(bigint)`.
+    pub(super) fn xact_status(&self, xid: Option<&Value>) -> Result<Value,SqlError> {
+        let xid = match xid { Some(Value::Xid8(x)) => *x, Some(Value::Int8(x)) => *x as u64, _ => return Ok(Value::Null) };
+        Ok(self.tx()?.status_of(xid)?.map_or(Value::Null, |s| Value::Text(s.to_string())))
     }
 
     pub fn participate(&mut self,client:store::locks::Client,write:bool) -> Result<(),SqlError> {

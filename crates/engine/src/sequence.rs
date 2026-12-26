@@ -711,19 +711,17 @@ impl Engine {
         Ok(groups.into_iter().rev().flatten().collect())
     }
 
-    /// The routines and types that use a relation's row type, which goes
-    /// with the relation.
+    /// The routines that use a relation and the types that use its row type,
+    /// which goes with it.
     pub(super) fn row_type_dependents(&mut self, table: &Table, cascade: bool, gone: &Gone,
                                       out: &mut views::Cascade) -> Result<(),SqlError> {
         // The relation is out of the catalog by now; its type's name isn't.
         self.tables.insert(table.key(),table.clone());
-        let found = self.dependents_of(&[table.oid],gone);
+        let found = self.relation_users(table.oid,&format!("{} {}",table.kind(),table.name),gone);
         self.tables.remove(&table.key());
-        let mut found = found?;
-        // Views are reported with the foreign keys, by `dependents`.
-        found.retain(|f| !matches!(f.what,Dependent::View { .. }));
-        for f in &found { out.add(f.label.clone(),&f.on); }
-        if cascade { self.remove_dependents(found)?; }
+        let found = found?;
+        for (at,f) in &found { out.add_at(*at,f.label.clone(),&f.on); }
+        if cascade { self.remove_dependents(found.into_iter().map(|(_,f)| f).collect())?; }
         Ok(())
     }
 

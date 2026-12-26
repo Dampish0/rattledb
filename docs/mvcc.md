@@ -155,7 +155,8 @@ Its COW pages hold the transaction's own changes. Inserts take local
 TIDs with a slot outside the physical page range. Updates keep their
 local TID. An RC refresh applies the transaction's ordered edits to
 the new root. A rollback to a savepoint truncates the edits and
-reconstructs the surviving overlay. Commit translates every temporary
+reconstructs the surviving overlay. A new index is one edit with all its
+sorted keys, and commit writes it in bulk. Commit translates every temporary
 TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.
 Uncommitted private changes have no WAL or recovery state.
@@ -196,10 +197,23 @@ time and PITR stops exactly at the target's decision
 again after a crash, as in PostgreSQL. A transaction falling back to
 serialized execution keeps its ID. Deviations: an ID that only locked
 rows or was only read back logs no decision, so it is no `xid=` target
-([backup](backup.md)); pg_current_xact_id
-returns bigint, not xid8; a standby raises `XX000` "cannot assign
+([backup](backup.md)); a standby raises `XX000` "cannot assign
 TransactionIds during recovery"; backend_xmin
 is not available. See [system columns](query.md#system-columns) for xmin.
+
+pg_current_snapshot() tells which transactions count as finished
+(`store/src/running.rs`). The cluster keeps the set of IDs in progress: one
+enters when it is drawn and leaves when its session has published or dropped
+its work, and the installer's leaves with the lease. Each image also carries
+that set as it was when the image was published. A transaction reading the
+newest image takes the set as it is now; one reading an older image takes that
+image's. So an ID that counts as finished is never missing from the rows the
+same snapshot reads, which is what outbox readers rely on. The reverse can
+happen for a moment: a row whose transaction still counts as running.
+pg_xact_status() answers from the same set and a list of the last 65,536
+rollbacks. Neither is stored: after a start or a promotion the outcome of
+older transactions is NULL. A standby refuses pg_current_snapshot() (0A000),
+as the primary doesn't send its set.
 
 A reader registers and takes an Arc guard under that same mutex. All
 row accesses then borrow its session-local transaction, including index

@@ -7,12 +7,12 @@ use super::*;
 
 /// The functions that are not immutable in any of their forms. `stored`
 /// knows more, among them those that read the clock or the session.
-const STABLE: [&str; 44] = ["array_sample","array_shuffle","array_to_json","array_to_string","col_description",
+const STABLE: [&str; 47] = ["array_sample","array_shuffle","array_to_json","array_to_string","col_description",
     "convert","convert_from","convert_to","enum_first","enum_last","enum_range","format","format_type",
     "json_build_array","json_build_object","json_populate_record","json_populate_recordset","json_to_record",
     "json_to_recordset","jsonb_build_array","jsonb_build_object","jsonb_populate_record","jsonb_populate_recordset",
     "jsonb_to_record","jsonb_to_recordset","money","obj_description","oidvectortypes","row_to_json","shobj_description",
-    "to_char","to_date","to_json","to_jsonb","to_number","to_regclass","to_regnamespace","to_regproc","to_regrole",
+    "to_char","to_date","to_json","to_jsonb","to_number","to_regclass","to_regnamespace","to_regproc","to_regprocedure","to_regoper","to_regoperator","to_regrole",
     "to_regtype","ts_match_tq","ts_match_tt","xml","xml_is_well_formed"];
 
 fn string(t: Type) -> bool { matches!(t,Type::Text | Type::Varchar | Type::Bpchar) }
@@ -46,7 +46,7 @@ pub(super) fn stable(b: &Bound) -> bool {
             // The name in a literal is looked up when the definition is written.
             Kind::Call(name,args) if name.starts_with("cast_reg") =>
                 args.iter().any(|a| string(a.ty) && !matches!(a.kind,Kind::Const(_))),
-            Kind::Call(name,_) => STABLE.contains(&name.strip_prefix("#ext").unwrap_or(name)),
+            Kind::Call(name,_) => name.starts_with(crate::column_size::CALL) || STABLE.contains(&name.strip_prefix("#ext").unwrap_or(name)),
             _ => false,
         };
         if found { return true; }

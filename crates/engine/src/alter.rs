@@ -412,6 +412,15 @@ impl Engine {
                         policies.push(f);
                     }
                 }
+                for (id,label) in self.column_routines(&table,&old.name) {
+                    found.add_at(id,label.clone(),&root);
+                    let users = self.dependents_of(&[id],&gone)?;
+                    policies.push(sequence::Found { what: sequence::Dependent::Function { id },label,on: root.clone() });
+                    for f in users {
+                        found.add_at(id,f.label.clone(),&f.on);
+                        policies.push(f);
+                    }
+                }
                 // An exclusion constraint needs the columns that its expressions
                 // and predicate read; the loop below drops it with them.
                 if let Some(i) = table.column_index(&old.name) {
@@ -573,6 +582,7 @@ impl Engine {
         let mut user = view;
         if user.is_none() { user = trigger()?; }
         if user.is_none() { user = policy()?; }
+        if user.is_none() { user = self.column_routines(t,col).into_iter().next().map(|(_,label)| ("by a function or procedure",label)); }
         let Some((how,label)) = user else { return Ok(()); };
         Err(SqlError::new("0A000",format!("cannot alter type of a column used {}",how))
             .with_detail(format!("{} depends on column \"{}\"",label,col)))

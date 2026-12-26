@@ -1096,7 +1096,7 @@ impl Plan {
             self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output)?;
         }
         if sort {
-            output.sort_by(|a, b| compare_keys(&a.1, &b.1, &self.sort));
+            output = sorting::sort(output, &self.sort);
             engine.engine.check_cancel()?;
         }
         if let Some(indices) = &self.distinct {
@@ -1431,7 +1431,7 @@ impl Engine {
         let mut sort = Vec::new();
         for item in &s.order_by {
             let bound = resolve_key(&mut binder, &item.expr, &targets)?;
-            if matches!(bound.ty,Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || bound.ty.geo().is_some() {
+            if bound.ty.unordered() {
                 let mut e = SqlError::at("42883",format!("could not identify an ordering operator for type {}",bound.ty.name()),item.expr.position);
                 e.hint = Some("Use an explicit ordering operator or modify the query.".to_string());
                 return Err(e);
@@ -1570,12 +1570,12 @@ impl Engine {
             for ((col,v),formatted) in columns.iter().zip(r).zip(&mut out) {
                 if matches!(col.type_oid,22|30) { *formatted = system::vector_text(v); }
                 if let Value::Int8(n) = v {
-                    if matches!(col.type_oid,24|2202|2204|2205|2206|4089|4096|4191) {
+                    if matches!(col.type_oid,24|2202|2203|2204|2205|2206|4089|4096|4191) {
                         *formatted = Some(self.reg_name(col.type_oid,*n as u32));
                     }
                 }
                 // An array of `reg*` prints each element's name.
-                if matches!(v,Value::Array(..)) && builtin_domains::of_wire(col.type_oid).map_or(false,|(id,_)| id != 26 && id != 19) {
+                if matches!(v,Value::Array(..)) && builtin_domains::of_wire(col.type_oid).map_or(false,|(id,_)| id != 26 && !builtin_domains::textual(id)) {
                     if let Ok(names) = self.builtin_names(col.type_oid,v) { *formatted = self.settings.format(&names); }
                 }
             }

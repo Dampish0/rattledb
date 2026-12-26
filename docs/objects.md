@@ -163,6 +163,8 @@ working.
 `regtype` input, `to_regtype` and `to_regtypemod` read a type as SQL writes
 it: `character varying(10)`, `decimal[]`, `timestamp(3) with time zone`. A
 value cast to `oid`, `int4` or `int8` gives its number.
+`pg_input_is_valid(text, type)` and `pg_input_error_info` read the type the
+same way and convert the text as a column of that type does.
 
 `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole`,
 `regnamespace`, `regcollation`, `oid[]` and `name[]` (and the other arrays of these) work as

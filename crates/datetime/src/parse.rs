@@ -100,7 +100,7 @@ impl Zone {
             return displacement(s,false).map(|v| Zone::of(v,"",None)).ok_or_else(||
                 SqlError::new("22023",format!("numeric time zone \"{}\" out of range",name)));
         }
-        Zone::parse(name)
+        Zone::literal(name)
     }
 }
 
@@ -112,7 +112,7 @@ pub(super) fn literal_zone(s: &str, src: &str, bad: impl FnOnce() -> SqlError) -
         return displacement(s,false).map(|v| Zone::of(v,"",None)).ok_or_else(|| SqlError::new("22009",
             format!("time zone displacement out of range: \"{}\"", src)));
     }
-    Zone::parse(s)
+    Zone::literal(s)
 }
 
 fn month(s: &str) -> Option<i64> {
@@ -123,6 +123,15 @@ fn month(s: &str) -> Option<i64> {
         "oct" | "october" => 10, "nov" | "november" => 11, "dec" | "december" => 12,
         _ => return None,
     })
+}
+
+/// The words that PostgreSQL's table for dates has, but for `j`, whose number
+/// is read with it.
+fn meant(s: &str) -> bool {
+    month(s).is_some() || matches!(s, "ad" | "allballs" | "am" | "at" | "bc" | "d" | "dow" | "doy" | "dst" | "epoch"
+        | "fri" | "friday" | "h" | "infinity" | "isodow" | "isoyear" | "m" | "mm" | "mon" | "monday" | "now" | "on" | "pm"
+        | "s" | "sat" | "saturday" | "sun" | "sunday" | "t" | "thu" | "thur" | "thurs" | "thursday" | "today" | "tomorrow"
+        | "tue" | "tues" | "tuesday" | "wed" | "wednesday" | "weds" | "y" | "yesterday")
 }
 
 fn number(s: &str, k: Kind, src: &str) -> Res<i64> {
@@ -226,12 +235,42 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
     let mut julian = None;
     let mut relative = None;
     // A T between digits separates ISO date and time, unlike the T in October.
+    // A word that dates have a meaning for also ends where a digit follows it,
+    // as in `t10:20` and `jan5`; any other goes on, as a zone's name.
     let mut normalized = String::new();
     let mut digit = false;
-    for c in lower.chars() {
-        if digit && c == 't' { normalized.push_str(" t "); }
-        else { normalized.push(c); }
-        digit = c.is_ascii_digit();
+    let mut word = String::new();
+    // Only a number or a time of day so far: a letter ends them.
+    let mut start = true;
+    let mut colon = false;
+    for (i,c) in lower.char_indices() {
+        let number = c.is_ascii_digit();
+        let space = c.is_ascii_whitespace();
+        // `j 2451187` is one field.
+        if space && word == "j" && lower.get(i.saturating_add(1)..).map_or(false,|s| s.starts_with(|c: char| c.is_ascii_digit())) {
+            continue;
+        }
+        if (number || c == '+') && meant(&word) {
+            normalized.push(' ');
+            word.clear();
+            start = true;
+        }
+        if digit && c == 't' {
+            normalized.push_str(" t ");
+            word.clear();
+            start = true;
+            colon = false;
+            digit = false;
+            continue;
+        }
+        let letter = c.is_ascii_alphabetic();
+        if letter && digit && start { normalized.push(' '); }
+        normalized.push(c);
+        if letter && (start || !word.is_empty()) { word.push(c); } else { word.clear(); }
+        if space { colon = false; }
+        else if start && digit && c == ':' { colon = true; }
+        start = space || start && (number || colon && (c == ':' || c == '.'));
+        digit = number || colon && c == '.';
     }
     let mut iso = false;
     for token in normalized.split(|c: char| c.is_ascii_whitespace() || c == ',') {
@@ -248,12 +287,17 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
                 relative = Some(day + match token { "yesterday" => -1, "tomorrow" => 1, _ => 0 });
                 continue;
             }
-            "t" if !iso && !fields.is_empty() && k != Time => { iso = true; continue; }
+            // Summer time of the zone before it.
+            "dst" if zone.is_some() => {
+                let summer = zone.and_then(|z: Zone| z.fixed_offset()).and_then(|o| o.checked_add(3600));
+                zone = Some(Zone::east(summer.ok_or_else(bad)?)?);
+                continue;
+            }
+            "t" if !iso && (k == Time || !fields.is_empty()) => { iso = true; continue; }
             _ => {}
         }
         if token.starts_with('+') || token.starts_with('-') || token.starts_with("utc")
-            || token.starts_with("gmt") || token == "z"
-            || (token.contains('/') && token.starts_with(|c: char| c.is_ascii_alphabetic())) {
+            || token.starts_with("gmt") || token == "z" {
             if zone.is_some() { return Err(bad()); }
             zone = Some(literal_zone(token,src,bad)?);
             continue;
@@ -261,10 +305,16 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
         // Any other word that is not a month may be an abbreviation or a zone name.
         if token.starts_with(|c: char| c.is_ascii_alphabetic()) && month(token).is_none()
             && !(token.starts_with('j') && token.get(1..2).map_or(false, |c| digits(c))) {
-            if let Ok(z) = Zone::parse(token) {
-                if zone.is_some() { return Err(bad()); }
-                zone = Some(z);
-                continue;
+            // One with more than letters is a date, `jan-5-2026`, until there is one.
+            let plain = token.bytes().all(|c| c.is_ascii_alphabetic());
+            let dated = fields.len() == 3 || relative.is_some() || julian.is_some() || k == Time && time.is_some();
+            if plain || dated {
+                match Zone::literal(token) {
+                    Ok(_) if zone.is_some() => return Err(bad()),
+                    Ok(z) => { zone = Some(z); continue; }
+                    Err(e) if !plain => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
         if let Some(raw) = token.strip_prefix('j') {
@@ -315,6 +365,8 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
     } else if k == Time && fields.is_empty() { (0,0) }
     else { (calendar_day(&fields,bc.unwrap_or(false),session.zone.style().order,k,src)?,0) };
     if let Some(word) = time {
+        // After a date the time of day needs its colons.
+        if k == Time && !fields.is_empty() && !word.contains(':') { return Err(bad()); }
         let v = clock(word,pm,false).ok_or_else(bad)?;
         if v < 0 || v > DAY as i128 { return Err(field(src)); }
         t = v as i64;
@@ -328,10 +380,34 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
         .map_err(|e| SqlError::new(e.code, format!("{}: \"{}\"",e.message,src)))
 }
 
+/// The form that PostgreSQL prints, `2026-01-31` with or without
+/// ` 10:20:30.5`, read without splitting it into words. None for any other
+/// text and for one that is an error.
+fn iso_form(k: Kind, src: &str, session: Session) -> Option<Temporal> {
+    if k == Time || k == Interval { return None; }
+    let (day,rest) = (src.get(..10)?,src.get(10..)?);
+    let shaped = |s: &str, mark: u8| s.bytes().enumerate().all(|(i,c)|
+        if mark == b'-' && (i == 4 || i == 7) || mark == b':' && (i == 2 || i == 5) { c == mark } else { c.is_ascii_digit() });
+    if !shaped(day,b'-') { return None; }
+    let parts = [day.get(..4)?,day.get(5..7)?,day.get(8..)?];
+    let t = if rest.is_empty() { 0 } else {
+        let time = rest.strip_prefix(' ')?;
+        let (whole,part) = (time.get(..8)?,time.get(8..)?);
+        if !shaped(whole,b':') { return None; }
+        if !part.is_empty() && !digits(part.strip_prefix('.')?) { return None; }
+        let t = clock(time,None,false)?;
+        if t < 0 || t > DAY as i128 { return None; }
+        t as i64
+    };
+    let day = calendar_day(&parts,false,session.zone.style().order,k,src).ok()?;
+    if k == Date { date(day).ok() } else { local_stamp(k,day,t,session.zone).ok() }
+}
+
 impl Session {
     /// Parse in the order of DateStyle, using a transaction-stable clock for relative words.
     pub fn parse(self, k: Kind, src: &str) -> Res<Temporal> {
         if src.len() > 128 { return Err(syntax(k,src)); }
+        if let Some(found) = iso_form(k,src,self) { return Ok(found); }
         let lower = spaced(src);
         let s = lower.as_str();
         match s {

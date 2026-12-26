@@ -14,14 +14,20 @@ use locks::{Client,Resource};
 use types::Value;
 use crate::Counter;
 
+/// The entries of an index, each with the address of its row.
+pub type Keys = Vec<(Vec<u8>,Tid)>;
+
 /// One logical edit: `Row(relation, address, is an insert, new values)` and
 /// `Pair(relation, index, address, key, is an addition)`.
 #[derive(Clone)]
 pub enum Change {
     Row(u32,Tid,bool,Option<Vec<Value>>),
     Pair(u32,u32,Tid,Vec<Value>,bool),
-    /// A new heap, or a new index, under a reserved OID.
-    Create(u32,Option<Arc<btree::Spec>>),
+    /// A new heap under a reserved OID.
+    Create(u32),
+    /// A new index of a heap with all its entries, in order: relation,
+    /// index, keys as the tree holds them.
+    Fill(u32,u32,Arc<btree::Spec>,Arc<Keys>),
     /// The end of a relation that this transaction created.
     Drop(u32),
     /// A catalog entry's value before and after.
@@ -74,6 +80,8 @@ fn weight(e:&Edit) -> usize {
     let payload = match e {
         Edit::Row(_,_,Some((_,v))) | Edit::Pair(_,v,..) => v.len(),
         Edit::Define(_,_,Some(v)) => v.len(),
+        // Both copies share the keys.
+        Edit::Fill(_,_,keys) => keys.iter().fold(0usize,|n,(k,_)| n.saturating_add(k.len()).saturating_add(48)) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => 0,
     };
     payload.saturating_mul(2).saturating_add(160)
@@ -204,7 +212,7 @@ impl Txn {
 
     /// Whether the private set holds new relations or definitions.
     pub fn defined(&self) -> bool {
-        self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Create(..) | Edit::Drop(_) | Edit::Define(..)))
+        self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..)))
     }
 
     /// Whether this transaction created the relation, unseen by others.
@@ -213,11 +221,44 @@ impl Txn {
             && self.snapshot.as_ref().map_or(false,|v| v.has_relation(rel))
     }
 
-    pub(crate) fn create_private(&mut self,spec:Option<btree::Spec>) -> Result<u32,SqlError> {
+    pub(crate) fn create_private(&mut self) -> Result<u32,SqlError> {
         let rel = self.reserve_oid()?;
-        let spec = spec.map(Arc::new);
-        self.append_private(Edit::Create(rel,spec.clone()),Change::Create(rel,spec))?;
+        self.append_private(Edit::Create(rel),Change::Create(rel))?;
         Ok(rel)
+    }
+
+    /// Create an index of `heap` with these entries, as one edit: at the
+    /// install it is written from the leaves up like any new index.
+    pub(crate) fn fill_private<F>(&mut self,heap:u32,spec:btree::Spec,rows:&[(Vec<Value>,Tid)],mut check:F)
+        -> Result<u32,SqlError>
+    where F: FnMut() -> Result<(),SqlError> {
+        let allowed = self.allowance();
+        let mut size = 0usize;
+        let mut keys = Vec::new();
+        for (row,tid) in rows {
+            check()?;
+            let key = spec.key(row)?;
+            // Here and in the image.
+            size = size.saturating_add(key.len().saturating_mul(2)).saturating_add(160);
+            if size > allowed { return Err(self.fallback()); }
+            keys.push((key,*tid,!row.iter().any(|v| v.is_null())));
+        }
+        keys.sort_unstable();
+        if spec.unique {
+            let mut before: Option<&Vec<u8>> = None;
+            for (key,_,alone) in &keys {
+                // Only a key without NULL can clash with another.
+                if *alone && before == Some(key) {
+                    return Err(SqlError::new("23505",format!("could not create unique index \"{}\"",spec.name)));
+                }
+                before = Some(key);
+            }
+        }
+        let keys: Arc<Keys> = Arc::new(keys.into_iter().map(|(key,tid,_)| (key,tid)).collect());
+        let index = self.reserve_oid()?;
+        let spec = Arc::new(spec);
+        self.append_private(Edit::Fill(index,spec.clone(),keys.clone()),Change::Fill(heap,index,spec,keys))?;
+        Ok(index)
     }
 
     pub(crate) fn reserve_oid(&self) -> Result<u32,SqlError> {
@@ -306,7 +347,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => {}
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) => {}
             }
             s.check_write(&one)?;
         }
@@ -638,7 +679,8 @@ impl Txn {
                     Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
                     // Which readers a new definition affects is unknown.
-                    Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => return crate::ssi::WriteSet::everything(),
+                    Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) =>
+                        return crate::ssi::WriteSet::everything(),
                 }
             }
             return out;
@@ -659,7 +701,8 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => return crate::ssi::WriteSet::everything(),
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) =>
+                    return crate::ssi::WriteSet::everything(),
             }
         }
         out
@@ -708,9 +751,16 @@ impl Txn {
                 let tid = moved.get(&(*heap,*t)).copied().unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }
             }
-            Change::Create(rel,spec) => {
-                self.create_reserved(*rel)?;
-                if let Some(spec) = spec { self.fill_index(*rel,(**spec).clone(),&[],||Ok(()))?; }
+            Change::Create(rel) => self.create_reserved(*rel)?,
+            Change::Fill(heap,index,spec,keys) => {
+                self.create_reserved(*index)?;
+                let mut keys = (**keys).clone();
+                for (_,t) in keys.iter_mut() {
+                    if let Some(now) = moved.get(&(*heap,*t)) { *t = *now; }
+                }
+                // Equal keys follow the addresses, which may have changed.
+                keys.sort_unstable();
+                self.load_index(*index,(**spec).clone(),keys)?;
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
             Change::Define(key,before,after) => {

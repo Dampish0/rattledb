@@ -293,7 +293,7 @@ pub(crate) fn assignment_cast(from: Type, to: Type) -> bool {
 
 fn explicit_cast(from: Type, to: Type) -> bool {
     use Type::*;
-    crate::geometry::cast(from, to).is_some() || matches!(from, Text | Varchar | Bpchar | Citext) || matches!((from, to), (Hstore, Json | Jsonb) | (Array(25), Hstore)) || matches!((from, to), (Int4 | Int8, Bit) | (Bit, Int4 | Int8)) || matches!((from, to), (Int2 | Int4 | Int8, Regconfig | Regdictionary) | (Regconfig | Regdictionary, Int4 | Int8)) || matches!((from, to), (Int4, Bool) | (Bool, Int4) | (Jsonb, Bool | Numeric | Int2 | Int4 | Int8 | Float4 | Float8))
+    crate::geometry::cast(from, to).is_some() || matches!(from, Text | Varchar | Bpchar | Citext) || matches!((from, to), (Xid8, Xid) | (Hstore, Json | Jsonb) | (Array(25), Hstore)) || matches!((from, to), (Int4 | Int8, Bit) | (Bit, Int4 | Int8)) || matches!((from, to), (Int2 | Int4 | Int8, Regconfig | Regdictionary) | (Regconfig | Regdictionary, Int4 | Int8)) || matches!((from, to), (Int4, Bool) | (Bool, Int4) | (Jsonb, Bool | Numeric | Int2 | Int4 | Int8 | Float4 | Float8))
 }
 
 /// A value of an object-name type such as `regclass`, which is held as a
@@ -301,7 +301,7 @@ fn explicit_cast(from: Type, to: Type) -> bool {
 pub(crate) fn named(b: Bound) -> Bound {
     let wire = match &b.kind { Kind::WireColumn(_, oid) => Some(*oid), _ => crate::builtin::wire(&b).map(|w| w.0) };
     match wire {
-        Some(oid) if (oid == 2204 || crate::builtin_domains::is_wire(oid)) && b.ty.element().unwrap_or(b.ty) == Type::Int8 => {
+        Some(oid) if crate::builtin_domains::is_wire(oid) && b.ty.element().unwrap_or(b.ty) == Type::Int8 => {
             let pos = b.pos;
             let ty = if b.ty.element().is_some() { Type::Text.array() } else { Type::Text };
             Bound::new(Kind::Call(format!("regout_{}", oid), vec![b]), ty, pos)
@@ -880,9 +880,9 @@ impl<'a> Binder<'a> {
                         if type_name.name.starts_with("reg") && !type_name.name.ends_with("[]") { db.stored_literal(&type_name.name,operand,&mut arg)?; }
                     }
                     if let Some((id,array)) = crate::builtin_domains::lookup(&type_name.name) {
-                        let from = arg.ty;
+                        let from = self.label(&arg);
                         return self.builtin_coerce(arg,id,array,true)?.ok_or_else(|| SqlError::at(codes::CANNOT_COERCE,
-                            format!("cannot cast type {} to {}", from.name(), type_name.name), at));
+                            format!("cannot cast type {} to {}", from, crate::builtin_domains::full_label(id,array).unwrap_or_default()), at));
                     }
                     return Ok(Bound::new(Kind::Call(format!("cast_{}",type_name.name),vec![arg]),ty,pos));
                 }
@@ -1402,6 +1402,12 @@ impl<'a> Binder<'a> {
         let from = self.label(&b);
         // `x::oid::int8`: the value stays, but is no `oid` any more.
         let seen = b.wire().or_else(|| crate::builtin::wire(&b).map(|w| w.0));
+        // A `"char"` has its code as an integer, and is no other type's text.
+        if seen == Some(18) && !to.is_text() {
+            if to == Type::Int4 { return Ok(Bound::new(Kind::Call("cast_charcode".to_string(),vec![b]),to,pos)); }
+            return Err(SqlError::at(codes::CANNOT_COERCE,
+                format!("cannot cast type \"char\" to {}", self.engine.map_or_else(|| to.name().to_string(), |db| db.type_name(to))), at));
+        }
         let vector = matches!(seen,Some(22|30));
         if vector && to == Type::Text { return Ok(Bound::new(Kind::Call("vector_text".to_string(),vec![b]),to,pos)); }
         let relabels = b.ty == to && (vector || seen.map_or(false,crate::builtin_domains::is_wire));
@@ -1522,6 +1528,19 @@ impl<'a> Binder<'a> {
             (false, true) => "~~*",
             (true, true) => "!~~*",
         };
+        if !case_insensitive && matches!((a.ty, p.ty), (Type::Bytea, Type::Bytea | Type::Unknown) | (Type::Unknown, Type::Bytea)) {
+            let a = self.coerce_implicit(a, Type::Bytea)?;
+            let p = self.coerce_implicit(p, Type::Bytea)?;
+            let escape = match escape {
+                Some(e) => {
+                    let b = self.bind(e)?;
+                    if !matches!(b.ty, Type::Bytea | Type::Unknown) { return Err(not_exist_function("like_escape", &[p, b], at)); }
+                    Some(Box::new(self.coerce_implicit(b, Type::Bytea)?))
+                }
+                None => None,
+            };
+            return Ok(Bound::new(Kind::Like { operand: Box::new(a), pattern: Box::new(p), escape, negated, case_insensitive }, Type::Bool, pos));
+        }
         if !a.ty.is_text() || !p.ty.is_text() {
             return Err(not_exist_operator(a.ty, symbol, p.ty, at));
         }
@@ -1590,7 +1609,9 @@ impl<'a> Binder<'a> {
         }
         let db = self.engine;
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));
-        if let Some((params,ty)) = crate::extras::operator(op.symbol(),l.ty,r.ty,&family) {
+        // A view stored by an older version may hold what is refused now.
+        let strict = db.map_or(true,|db| !db.rebinding());
+        if let Some((params,ty)) = crate::extras::operator(op.symbol(),l.ty,r.ty,strict,&family) {
             let name = match (op.symbol(),params.as_slice()) {
                 ("||",[Type::Array(_),Type::Array(_)]) => "array_cat",
                 ("||",[Type::Array(_),_]) => "array_append",
@@ -1598,6 +1619,9 @@ impl<'a> Binder<'a> {
                 _ => op.symbol(),
             };
             return crate::scalar::bind(self,&format!("#ext{}",name),vec![l,r],params,ty,at);
+        }
+        if matches!(op.symbol(),"@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-") && family(l.ty).or(family(r.ty)).is_some() {
+            return Err(not_exist_operator(l.ty,op.symbol(),r.ty,at));
         }
         if let Some(found) = crate::search::operator(self, op.symbol(), &l, &r, at)? { return Ok(found); }
         if let Some(found) = crate::extensions::operator(self, op.symbol(), &l, &r, at)? { return Ok(found); }
@@ -1700,6 +1724,7 @@ impl<'a> Binder<'a> {
         pos: usize,
     ) -> Result<Bound, SqlError> {
         use Type::*;
+        if l.ty == Lsn || r.ty == Lsn { return self.log_position(op, symbol, l, r, at, pos); }
         // Against `money` an unknown literal is money too, except as a factor.
         let literal = if op == ArithmeticOp::Mul { Float8 } else { Money };
         let (l, r) = match (l.ty, r.ty) {
@@ -1728,6 +1753,23 @@ impl<'a> Binder<'a> {
         Ok(Bound::new(Kind::Arith(op, Box::new(l), Box::new(r)), result, pos))
     }
 
+    /// The operators of `pg_lsn`: the bytes between two positions, and a
+    /// position moved by a number of bytes.
+    fn log_position(&mut self, op: ArithmeticOp, symbol: &str, l: Bound, r: Bound, at: usize, pos: usize)
+        -> Result<Bound, SqlError> {
+        use Type::*;
+        let number = |t: Type| matches!(t, Int2 | Int4 | Int8 | Numeric);
+        let (left, right, ty) = match (op, l.ty, r.ty) {
+            (ArithmeticOp::Sub, Lsn | Unknown, Lsn | Unknown) => (Lsn, Lsn, Numeric),
+            (ArithmeticOp::Add | ArithmeticOp::Sub, Lsn, t) if t == Unknown || number(t) => (Lsn, Numeric, Lsn),
+            (ArithmeticOp::Add, t, Lsn) if t == Unknown || number(t) => (Numeric, Lsn, Lsn),
+            _ => return Err(not_exist_operator(l.ty, symbol, r.ty, at)),
+        };
+        let l = self.coerce_implicit(l, left)?;
+        let r = self.coerce_implicit(r, right)?;
+        Ok(Bound::new(Kind::Arith(op, Box::new(l), Box::new(r)), ty, pos))
+    }
+
     /// The operators of `money`: with itself, and scaled by a number.
     fn money(&mut self, op: ArithmeticOp, symbol: &str, l: Bound, r: Bound, at: usize, pos: usize)
         -> Result<Bound, SqlError> {
@@ -1749,7 +1791,7 @@ impl<'a> Binder<'a> {
     /// Resolves the operand types of a comparison, PostgreSQL's way.
     pub(super) fn comparison_operands(&mut self, l: Bound, r: Bound, symbol: &str, at: usize) -> Result<(Bound, Bound), SqlError> {
         use Type::*;
-        if matches!(l.ty, Json | JsonPath | Xml) || matches!(r.ty, Json | JsonPath | Xml) {
+        if matches!(l.ty, Json | JsonPath | Xml | Snapshot | TxidSnapshot) || matches!(r.ty, Json | JsonPath | Xml | Snapshot | TxidSnapshot) {
             return Err(not_exist_operator(l.ty,symbol,r.ty,at));
         }
         if l.ty.element() == Some(Xml) && r.ty.element() == Some(Xml) {
@@ -2333,7 +2375,7 @@ impl<'a> Binder<'a> {
             return match (name,argument) {
                 // The `reg*` types have only `oid`'s.
                 ("any_value",Some((id,array))) => Ok(self.builtin_coerce(value,id,array,true)?.ok_or_else(crate::scalar::bad)?),
-                ("min"|"max",Some((id,false))) if id != 19 => Ok(self.builtin_coerce(value,26,false,true)?.ok_or_else(crate::scalar::bad)?),
+                ("min"|"max",Some((id,false))) if !crate::builtin_domains::textual(id) => Ok(self.builtin_coerce(value,26,false,true)?.ok_or_else(crate::scalar::bad)?),
                 ("array_agg",Some((id,false))) => Ok(self.builtin_coerce(value,id,true,true)?.ok_or_else(crate::scalar::bad)?),
                 _ => Ok(value),
             };
@@ -2393,6 +2435,10 @@ impl<'a> Binder<'a> {
             bound = bound.into_iter().map(named).collect();
         }
         let db = self.engine;
+        if name == "pg_column_size" && bound.len() == 1 {
+            let call = bound.first().map_or_else(String::new,|b| crate::column_size::call(db,b));
+            return Ok(Bound::new(Kind::Call(call,bound),Type::Int4,pos));
+        }
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));
         if let Some((params,ty)) = crate::extras::signature(name,&bound,&family) {
             return crate::scalar::bind(self,&format!("#ext{}",name),bound,params,ty,at);
@@ -2453,7 +2499,14 @@ impl<'a> Binder<'a> {
                 Ok(Bound::new(Kind::Call(name.to_string(), args), ty, pos))
             }
             ("txid_current" | "pg_current_xact_id" | "txid_current_if_assigned" | "pg_current_xact_id_if_assigned", 0) =>
-                Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()), Type::Int8, pos)),
+                Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()), if name.starts_with("txid") { Type::Int8 } else { Type::Xid8 }, pos)),
+            ("pg_current_snapshot" | "txid_current_snapshot", 0) => Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()),
+                if name.starts_with("txid") { Type::TxidSnapshot } else { Type::Snapshot }, pos)),
+            ("pg_xact_status" | "txid_status", 1) => {
+                let mut args = Vec::new();
+                for b in bound { args.push(self.coerce_implicit(b, if name == "txid_status" { Type::Int8 } else { Type::Xid8 })?); }
+                Ok(Bound::new(Kind::Call(name.to_string(), args), Type::Text, pos))
+            }
             ("pg_cancel_backend", 1) | ("pg_terminate_backend", 1 | 2) => {
                 let func = if name == "pg_cancel_backend" { "pg_cancel_backend" } else { "pg_terminate_backend" };
                 let mut args = Vec::new();
@@ -2465,24 +2518,28 @@ impl<'a> Binder<'a> {
             ("pg_reload_conf", 0) => Ok(Bound::new(Kind::Func(Func::Replication("pg_reload_conf"), Vec::new()), Type::Bool, pos)),
             ("pg_create_restore_point", 1) |
             ("pg_switch_wal" | "pg_is_in_recovery" | "pg_promote" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "pg_last_xact_replay_timestamp" | "pg_current_wal_lsn" | "rattledb_replication_status", 0)
-            | ("pg_create_physical_replication_slot" | "pg_drop_replication_slot", 1) => {
+                | "pg_last_xact_replay_timestamp" | "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn"
+                | "rattledb_replication_status", 0)
+            | ("pg_create_physical_replication_slot" | "pg_drop_replication_slot" | "pg_walfile_name", 1) => {
                 let (func, ty) = match name {
                     "pg_is_in_recovery" => ("pg_is_in_recovery", Type::Bool),
-                    "pg_switch_wal" => ("pg_switch_wal", Type::Text),
-                    "pg_create_restore_point" => ("pg_create_restore_point", Type::Text),
+                    "pg_switch_wal" => ("pg_switch_wal", Type::Lsn),
+                    "pg_create_restore_point" => ("pg_create_restore_point", Type::Lsn),
                     "pg_promote" => ("pg_promote", Type::Bool),
-                    "pg_last_wal_receive_lsn" => ("pg_last_wal_receive_lsn", Type::Text),
-                    "pg_last_wal_replay_lsn" => ("pg_last_wal_replay_lsn", Type::Text),
-                    "pg_last_xact_replay_timestamp" => ("pg_last_xact_replay_timestamp", Type::Text),
-                    "pg_current_wal_lsn" => ("pg_current_wal_lsn", Type::Text),
-                    "pg_create_physical_replication_slot" => ("pg_create_physical_replication_slot", Type::Text),
-                    "pg_drop_replication_slot" => ("pg_drop_replication_slot", Type::Text),
+                    "pg_last_wal_receive_lsn" => ("pg_last_wal_receive_lsn", Type::Lsn),
+                    "pg_last_wal_replay_lsn" => ("pg_last_wal_replay_lsn", Type::Lsn),
+                    "pg_last_xact_replay_timestamp" => ("pg_last_xact_replay_timestamp", Type::Timestamptz),
+                    "pg_current_wal_lsn" => ("pg_current_wal_lsn", Type::Lsn),
+                    "pg_current_wal_insert_lsn" => ("pg_current_wal_insert_lsn", Type::Lsn),
+                    "pg_current_wal_flush_lsn" => ("pg_current_wal_flush_lsn", Type::Lsn),
+                    "pg_walfile_name" => ("pg_walfile_name", Type::Text),
+                    "pg_create_physical_replication_slot" => ("pg_create_physical_replication_slot", Type::Lsn),
+                    "pg_drop_replication_slot" => ("pg_drop_replication_slot", Type::Lsn),
                     _ => ("rattledb_replication_status", Type::Text),
                 };
                 if bound.len() == 1 {
                     let arg = bound.pop().ok_or_else(|| not_exist_function(name, &[], at))?;
-                    bound.push(self.coerce_implicit(arg, Type::Text)?);
+                    bound.push(self.coerce_implicit(arg, if name == "pg_walfile_name" { Type::Lsn } else { Type::Text })?);
                 }
                 Ok(Bound::new(Kind::Func(Func::Replication(func), bound), ty, pos))
             }
@@ -2497,7 +2554,7 @@ impl<'a> Binder<'a> {
                 self.common_domain(&mut bound,&order,context)?;
                 let ty = common_type(&bound, context)?;
                 let of = ty.element().unwrap_or(ty);
-                if name != "coalesce" && (matches!(of, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || of.geo().is_some()) {
+                if name != "coalesce" && of.unordered() {
                     return Err(SqlError::new("42883", format!("could not identify a comparison function for type {}", ty.name())));
                 }
                 let mut coerced = Vec::new();
@@ -2630,7 +2687,7 @@ impl<'a> Binder<'a> {
             "min" | "max" => {
                 let func = if name == "min" { AggFunc::Min } else { AggFunc::Max };
                 let arg = match arg.ty {
-                    Int2 | Float4 | Money | Array(_) | Inet | Int4 | Int8 | Float8 | Numeric | Text | Bpchar | Citext | Date | Timestamp | Timestamptz | Interval | Time | Timetz | Tid => arg,
+                    Int2 | Float4 | Money | Array(_) | Inet | Int4 | Int8 | Float8 | Numeric | Text | Bpchar | Citext | Date | Timestamp | Timestamptz | Interval | Time | Timetz | Tid | Lsn | Xid8 => arg,
                     Cidr => self.coerce_implicit(arg,Inet)?,
                     Varchar | Unknown => self.coerce_implicit(arg, Text)?,
                     _ => return Err(not_exist_function(name, &[arg], at)),

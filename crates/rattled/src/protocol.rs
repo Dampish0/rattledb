@@ -212,8 +212,11 @@ fn describe(out: &mut Vec<u8>, columns: &Option<Vec<Column>>, formats: &[i16]) {
 /// A binary array of `oid`, `reg*` or `name`. It's read as the array of
 /// `integer` or `text` with the same layout; an `oid` has no sign.
 fn builtin_array(element: u32, bytes: &[u8]) -> Result<Value, Failure> {
-    let name = element == 19;
-    let (header,array,held) = if name { (25u32,1009,types::Type::Text) } else { (23,1007,types::Type::Int8) };
+    let (header,array,held) = match element {
+        18 => (17u32,1001,types::Type::Text),
+        19 => (25,1009,types::Type::Text),
+        _ => (23,1007,types::Type::Int8),
+    };
     let mut copy = bytes.to_vec();
     match copy.get_mut(8..12) {
         Some(at) if *at == element.to_be_bytes() => at.copy_from_slice(&header.to_be_bytes()),
@@ -224,6 +227,7 @@ fn builtin_array(element: u32, bytes: &[u8]) -> Result<Value, Failure> {
     let Value::Array(_,a) = &value else { return Ok(value); };
     Ok(types::arrays::map(a,held,|x| match x {
         Value::Int4(n) => Ok(Value::Int8(i64::from(*n as u32))),
+        Value::Bytea(b) => Ok(Value::Text(types::char_type::written(b.first().copied().unwrap_or(0)))),
         Value::Text(s) if s.len() > 63 => Err(SqlError::new("42622", "identifier too long".to_string())),
         other => Ok(other.clone()),
     })?)
@@ -253,10 +257,11 @@ fn sized(e: SqlError, oid: u32, bytes: &[u8], format: i16, i: usize) -> SqlError
 /// The binary form of an array of `oid`, `reg*` or `name`, the reverse of
 /// `builtin_array`.
 fn builtin_array_bytes(element: u32, value: &Value) -> Result<Vec<u8>, Failure> {
-    let held = if element == 19 { types::Type::Text } else { types::Type::Int4 };
+    let held = match element { 18 => types::Type::Bytea, 19 => types::Type::Text, _ => types::Type::Int4 };
     let narrowed = match value {
         Value::Array(_,a) => types::arrays::map(a,held,|x| Ok(match x {
             Value::Int8(n) => Value::Int4(*n as u32 as i32),
+            Value::Text(s) if element == 18 => Value::Bytea(vec![types::char_type::code(s)]),
             other => other.clone(),
         }))?,
         other => other.clone(),
@@ -976,12 +981,12 @@ impl<'a> Session<'a> {
                     let mut error = if self.batch.recoverable() { error } else {
                         self.finish(stream,false, &mut out).err().unwrap_or(error)
                     };
-                    if let Some((detail,context)) = error.detail.as_deref().and_then(|d| d.split_once("\nCONTEXT:  ")) {
-                        self.context = Some(context.to_string());
-                        error.detail = Some(detail.to_string());
+                    // COPY says where it was after what the error itself says.
+                    if let Some(place) = self.context.take() {
+                        error.context = Some(match error.context.take() { Some(inner) => format!("{}\n{}", inner, place), None => place });
                     }
                     if self.batch.status == b'T' { self.batch.status = b'E'; }
-                    wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref().or(self.context.as_deref()));
+                    wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref());
                     let set = encoding::charset(&self.batch.settings);
                     if let Err(e) = self.border.seal(&mut out, set) {
                         wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &e, ""), None);

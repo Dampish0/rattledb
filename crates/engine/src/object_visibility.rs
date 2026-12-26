@@ -32,7 +32,7 @@ impl Engine {
         if found { Value::Bool(true) } else { Value::Null }
     }
 
-    fn operator_visible(&self, oid: u32) -> Option<bool> {
+    pub(super) fn operator_visible(&self, oid: u32) -> Option<bool> {
         let Some(o) = self.objects.operators.get(&oid) else {
             let prefix = format!("{}|", oid);
             let listed = builtin_rows::has_operator(oid)

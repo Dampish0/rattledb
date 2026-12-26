@@ -60,8 +60,8 @@ pub(super) fn expression(db: &Engine, table: &Table, b: &Bound, depth: usize) ->
             };
             // A constant has the type of the column it is compared with.
             let side = |x: &Bound, other: &Bound| match (&x.kind,other.wire()) {
-                (Kind::Const(v),Some(oid @ (19 | 26))) if !v.is_null() =>
-                    format!("'{}'::{}",display(v).replace('\'',"''"),if oid == 19 { "name" } else { "oid" }),
+                (Kind::Const(v),Some(oid @ (18 | 19 | 26))) if !v.is_null() =>
+                    format!("'{}'::{}",display(v).replace('\'',"''"),match oid { 18 => "\"char\"", 19 => "name", _ => "oid" }),
                 _ => child(x),
             };
             format!("({} {} {})", side(a,c), sign, side(c,a))

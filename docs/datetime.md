@@ -50,7 +50,10 @@ case-insensitively and shown with the file's spelling, and POSIX strings
 are shown uppercase. Abbreviations are refused there. `Zone::parse(name)`
 serves AT TIME ZONE, timezone(), date_trunc and make_timestamptz: it tries
 the abbreviation table, then UTC/GMT/Z and fixed POSIX offsets, then zone
-files, then POSIX strings, else `22023 time zone "X" not recognized`. POSIX
+files, then POSIX strings, else `22023 time zone "X" not recognized`. A
+POSIX string's names may have any length and characters (`X-2`, `<a b>3`);
+in a literal such as `2026-01-01 10:20 X-2` they have neither `_` nor angle
+brackets, and the date must come first. POSIX
 offsets are positive west, so +05:30 means UTC minus five and a half hours.
 A literal such as `2024-02-29 13:45:00+05:30` uses ISO signs, yielding 08:15
 UTC. For an explicit east-positive displacement use `Zone::east(seconds)`;
@@ -88,6 +91,9 @@ time in a spring-forward gap uses the offset before the gap (02:30 becomes
 literals may carry a zone name (`2024-07-01 12:00 Europe/Stockholm`) or an
 abbreviation from PostgreSQL 17's Default set (195 entries, compiled in;
 `MSK` and other dynamic entries take their zone's meaning at that instant).
+A date or time word that runs into a digit is a field of its own
+(`5jan2026`, `10:20pm`, `t10:20`); other letters with digits or signs after
+them are a zone name (`EST5EDT`, `ABC-3`).
 `timestamp` and `date` input ignore a zone name, as in PostgreSQL. `to_char`
 TZ/tz print the zone's abbreviation for that instant and OF its offset.
 to_timestamp's TZ accepts what PostgreSQL 17 does: the longest abbreviation

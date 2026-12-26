@@ -76,7 +76,7 @@ pub(super) fn references(query:&mut Select) -> Vec<&mut sql::TableRef> {
 /// FROM entries plus every multi-part column qualifier (`schema.table.col`,
 /// `schema.table.*`), so a rename can keep the qualified spellings working.
 /// Each entry carries the number of its SELECT, telling FROM lists apart.
-fn walk(query:&mut Select) -> (Vec<(usize,&mut sql::TableRef)>,Vec<&mut String>) {
+pub(super) fn walk(query:&mut Select) -> (Vec<(usize,&mut sql::TableRef)>,Vec<&mut String>) {
     let mut out=Vec::new();
     let mut qualifiers=Vec::new();
     let mut pending=vec![(query,BTreeSet::<String>::new())];
@@ -143,6 +143,50 @@ fn walk(query:&mut Select) -> (Vec<(usize,&mut sql::TableRef)>,Vec<&mut String>)
     (out,qualifiers)
 }
 
+/// A relation's schema, if written, and name in a stored query, and how its
+/// qualified columns are spelled now.
+pub(super) type Respelled = (Option<String>,String,String);
+
+/// The names of the relations without an alias, by the number of their SELECT.
+pub(super) fn plain_names(refs:&[(usize,&mut sql::TableRef)]) -> Vec<(usize,String)> {
+    refs.iter().filter(|(_,r)| r.alias.is_none()).map(|(level,r)| (*level,r.name.name.clone())).collect()
+}
+
+/// Whether relations without an alias share a name in one FROM list
+/// (`public.t, s.t`), so that only the schema tells them apart.
+pub(super) fn twin(plain:&[(usize,String)],level:usize,name:&str) -> bool {
+    plain.iter().filter(|(l,n)| *l == level && n == name).count() > 1
+}
+
+/// A renamed or moved relation keeps its original spelling as an alias, and
+/// qualified column references name that alias. A twin cannot take an alias
+/// without clashing with its sibling, so its qualified references follow the
+/// new schema and name instead.
+pub(super) fn keep_spelling(written:&sql::QualifiedName,alias:&mut Option<String>,space:&str,name:&str,twin:bool,moved:&mut Vec<Respelled>) {
+    let changed = written.name != name || written.schema.as_ref().map_or(false,|s| s != space);
+    if !changed || alias.is_some() { return; }
+    if twin {
+        let old = written.schema.clone().unwrap_or_else(|| space.to_string());
+        moved.push((Some(old),written.name.clone(),format!("{}\0{}",space,name)));
+    } else {
+        moved.push((written.schema.clone(),written.name.clone(),written.name.clone()));
+        *alias = Some(written.name.clone());
+    }
+}
+
+/// Let qualifiers with a schema name the relations as they are spelled now.
+pub(super) fn respell(qualifiers:Vec<&mut String>,moved:&[Respelled]) {
+    for q in qualifiers {
+        let mut parts = q.rsplit('\0');
+        let name = parts.next().unwrap_or("").to_string();
+        let schema = parts.next().map(|s| s.to_string());
+        // An exact schema match first, then a relation spelled without one.
+        let exact = moved.iter().find(|(s,n,_)| *n == name && s.is_some() && *s == schema);
+        let found = exact.or_else(|| moved.iter().find(|(s,n,_)| *n == name && s.is_none()));
+        if let Some((_,_,spelling)) = found { *q = spelling.clone(); }
+    }
+}
+
 /// Shared iterative traversal for view dependencies and stored scalar
 /// expressions. Scalar binders reject all subqueries independently.
 pub(super) fn children<'a>(e:&'a mut sql::Expr, expressions:&mut Vec<&'a mut sql::Expr>, subqueries:&mut Vec<&'a mut Select>) {
@@ -202,44 +246,19 @@ impl Definition {
         let mut ids = self.dependencies.iter();
         let mut known = self.known.iter();
         let (refs,qualifiers) = walk(&mut s);
-        // Unaliased relations sharing a name in one FROM list (`public.t, s.t`)
-        // are told apart only by schema.
-        let plain: Vec<(usize,String)> = refs.iter().filter(|(_,r)| r.alias.is_none())
-            .map(|(level,r)| (*level,r.name.name.clone())).collect();
-        let twin = |level: usize, name: &str| plain.iter().filter(|(l,n)| *l == level && n == name).count() > 1;
-        // A renamed or moved relation keeps its original spelling as an
-        // alias, and qualified column references name that alias. A twin
-        // cannot take an alias without clashing with its sibling, so its
-        // qualified references follow the new schema and name instead.
-        let mut moved: Vec<(Option<String>,String,String)> = Vec::new();
+        let plain = plain_names(&refs);
+        let mut moved: Vec<Respelled> = Vec::new();
         for (level,r) in refs {
             let id = ids.next().ok_or_else(invalid)?;
             if let Some(names) = known.next() { r.known = names.clone(); }
             let t = db.tables.values().chain(db.virtuals.values()).find(|t| t.oid == *id).ok_or_else(invalid)?;
             let space = db.space_name(t.schema).to_string();
-            let changed = r.name.name != t.name || r.name.schema.as_ref().map_or(false,|s| *s != space);
-            if changed && r.alias.is_none() {
-                if twin(level,&r.name.name) {
-                    let old = r.name.schema.clone().unwrap_or_else(|| space.clone());
-                    moved.push((Some(old),r.name.name.clone(),format!("{}\0{}",space,t.name)));
-                } else {
-                    moved.push((r.name.schema.clone(),r.name.name.clone(),r.name.name.clone()));
-                    r.alias = Some(r.name.name.clone());
-                }
-            }
+            keep_spelling(&r.name,&mut r.alias,&space,&t.name,twin(&plain,level,&r.name.name),&mut moved);
             r.name.name = t.name.clone();
             r.name.schema = Some(space);
         }
         if ids.next().is_some() { return Err(invalid()); }
-        for q in qualifiers {
-            let mut parts = q.rsplit('\0');
-            let name = parts.next().unwrap_or("").to_string();
-            let schema = parts.next().map(|s| s.to_string());
-            // An exact schema match first, then a relation spelled without one.
-            let exact = moved.iter().find(|(s,n,_)| *n == name && s.is_some() && *s == schema);
-            let found = exact.or_else(|| moved.iter().find(|(s,n,_)| *n == name && s.is_none()));
-            if let Some((_,_,spelling)) = found { *q = spelling.clone(); }
-        }
+        respell(qualifiers,&moved);
         Ok(s)
     }
 
@@ -601,7 +620,7 @@ impl Engine {
         for (id,mut p) in policies {
             if p.keep_columns(t,change) { self.put_policy(id,p)?; }
         }
-        Ok(())
+        self.keep_body_columns(t,change)
     }
 
     /// The views that read the relation `id` (or one of its columns),
@@ -640,8 +659,14 @@ impl Engine {
         for (oid,label,parent) in self.view_dependents(t.oid,root,col) {
             if gone.objects.contains(&oid) { continue; }
             relations.push((oid,label.clone()));
-            out.add_at(oid,label,&parent);
-            if cascade { self.drop_view(oid)?; }
+            out.add_at(oid,label.clone(),&parent);
+            // What uses the view follows it in the report.
+            let users = self.relation_users(oid,&label,gone)?;
+            for (_,f) in &users { out.add_at(oid,f.label.clone(),&f.on); }
+            if cascade {
+                self.remove_dependents(users.into_iter().map(|(_,f)| f).collect())?;
+                self.drop_view(oid)?;
+            }
         }
         match col {
             None => self.rule_dependents(&relations,gone,cascade,out)?,

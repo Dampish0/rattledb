@@ -31,6 +31,7 @@ mod parameters;
 mod tables;
 mod visibility;
 mod object_visibility;
+mod operator_names;
 mod conflict;
 mod changes;
 mod commands;
@@ -38,6 +39,10 @@ mod settle;
 mod transition;
 mod current_of;
 mod sequence;
+mod sorting;
+mod send;
+mod column_size;
+mod input_check;
 mod constraints;
 mod correlated;
 mod constraint_triggers;
@@ -163,6 +168,7 @@ mod routine_alter;
 mod catalog_names;
 mod overlaps;
 mod routine_check;
+mod routine_reads;
 mod routine_options;
 mod signature;
 mod volatility;
@@ -332,7 +338,7 @@ struct Target {
 impl Target {
     /// The type a query around this one sees, where that isn't the one the values have.
     fn seen(&self) -> Option<u32> {
-        self.bound.wire().or_else(|| self.wire.map(|w| w.0).filter(|&oid| oid == 2204 || builtin_domains::is_wire(oid)))
+        self.bound.wire().or_else(|| self.wire.map(|w| w.0).filter(|&oid| builtin_domains::is_wire(oid)))
     }
 }
 

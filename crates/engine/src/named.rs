@@ -34,11 +34,27 @@ pub(super) struct Domain {
     pub modifier: Option<usize>,
     pub default: Option<sql::Expr>,
     pub required: bool,
+    /// The name of the constraint behind `required`.
+    pub rule: String,
     pub checks: BTreeMap<String,sql::Expr>,
     pub collation: Option<String>,
 }
 
 impl Domain {
+    /// Whether one of the domain's own constraints has this name.
+    fn has(&self,name: &str) -> bool { self.checks.contains_key(name) || self.required && self.rule == name }
+
+    /// The name that PostgreSQL gives a constraint without one.
+    fn free_name(&self,domain: &str,kind: &str) -> Result<String,SqlError> {
+        let mut name = format!("{}_{}",domain,kind);
+        let mut i = 0usize;
+        while self.has(&name) {
+            i = i.checked_add(1).ok_or_else(invalid)?;
+            name = format!("{}_{}{}",domain,kind,i);
+        }
+        Ok(name)
+    }
+
     pub(super) fn bind_default(&self,e:&sql::Expr,db:literals::Session) -> Result<Bound,SqlError> {
         let mut binder=default_binder(db);
         let b=binder.bind(e)?;
@@ -101,6 +117,24 @@ fn label(s: &str) -> Result<(),SqlError> {
 }
 
 impl Named {
+    /// Refuse a name for a domain's constraint that another of them has. Old
+    /// definitions may hold such names, so `alter` doesn't mind.
+    fn check_names(mut self,ops: &[DomainAction]) -> Result<(),SqlError> {
+        for op in ops {
+            let Data::Domain(d) = &self.kind else { return Ok(()); };
+            let name = match op {
+                DomainAction::Check(Some(name),_) => Some(name),
+                DomainAction::NotNull(true,Some(name)) if !d.required => Some(name),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|n| d.has(n)) {
+                return Err(SqlError::new("42710",format!("constraint \"{}\" for domain \"{}\" already exists",name,self.name)));
+            }
+            self.alter(&TypeAction::AlterDomain(op.clone()),&stored_field)?;
+        }
+        Ok(())
+    }
+
     pub fn new(schema: u32,name: &str,a: &TypeAction,resolve: &Resolve) -> Result<Self,SqlError> {
         let mut domains = Vec::new();
         let mut modifiers = Vec::new();
@@ -115,7 +149,7 @@ impl Named {
             }
             TypeAction::Domain(t,_) => {
                 let (ty,modifier,parent) = resolve(t)?;
-                Data::Domain(Domain { parent,ty,modifier,default: None,required: false,checks: BTreeMap::new(),collation: None })
+                Data::Domain(Domain { parent,ty,modifier,default: None,required: false,rule: String::new(),checks: BTreeMap::new(),collation: None })
             }
             TypeAction::Composite(fields) => {
                 if fields.len() > MAX_COLUMNS { return Err(SqlError::new("54011","too many columns".to_string())); }
@@ -184,23 +218,43 @@ impl Named {
                 *labels.iter_mut().find(|x| *x == old).ok_or_else(|| missing(old))? = new.clone();
             }
             (Data::Domain(d),TypeAction::AlterDomain(action)) => match action {
-                DomainAction::NotNull(b) => d.required = *b,
+                DomainAction::NotNull(false,_) => d.required = false,
+                DomainAction::NotNull(true,name) => if !d.required {
+                    // Version 0.3 let a CHECK have the same name, so a stored
+                    // definition may: then this one takes another.
+                    d.rule = match name {
+                        Some(name) if !d.has(name) => name.clone(),
+                        _ => d.free_name(&self.name,"not_null")?,
+                    };
+                    d.required = true;
+                },
+                DomainAction::Rename(old,new) => {
+                    if !d.has(old) {
+                        return Err(SqlError::new("42704",format!("constraint \"{}\" for domain {} does not exist",old,self.name)));
+                    }
+                    if d.has(new) {
+                        return Err(SqlError::new("42710",format!("constraint \"{}\" for domain {} already exists",new,self.name)));
+                    }
+                    match d.checks.remove(old) {
+                        Some(e) => { d.checks.insert(new.clone(),e); }
+                        None => d.rule = new.clone(),
+                    }
+                }
                 DomainAction::Collate(name) => d.collation = Some(name.name.clone()),
                 DomainAction::Default(e) => d.default = e.clone(),
                 DomainAction::Drop(n,skip) => {
-                    if d.checks.remove(n).is_none() && !skip {
+                    if d.required && d.rule == *n { d.required = false; }
+                    else if d.checks.remove(n).is_none() && !skip {
                         return Err(SqlError::new("42704",format!("constraint \"{}\" of domain \"{}\" does not exist",n,self.name)));
                     }
                 }
                 DomainAction::Check(name,e) => {
-                    let mut n = format!("{}_check",self.name);
-                    if let Some(name) = name { n = name.clone(); }
-                    else {
-                        let mut i = 0usize;
-                        while d.checks.contains_key(&n) {
-                            i = i.checked_add(1).ok_or_else(invalid)?;
-                            n = format!("{}_check{}",self.name,i);
-                        }
+                    let n = match name { Some(name) => name.clone(),None => d.free_name(&self.name,"check")? };
+                    if d.required && d.rule == n {
+                        d.required = false;
+                        d.rule = d.free_name(&self.name,"not_null")?;
+                        if d.rule == n { d.rule.push('1'); }
+                        d.required = true;
                     }
                     if d.checks.insert(n.clone(),e.clone()).is_some() {
                         return Err(SqlError::new("42710",format!("constraint \"{}\" for domain \"{}\" already exists",n,self.name)));
@@ -549,7 +603,16 @@ impl Engine {
             if self.relation_exists(schema,&n.name) || self.type_in(schema,&n.name).is_some() {
                 return Err(SqlError::new("42710",format!("type \"{}\" already exists",n.name)));
             }
+            if let TypeAction::Domain(_,ops) = a {
+                let said: BTreeSet<bool> = ops.iter().filter_map(|o| if let DomainAction::NotNull(b,_) = o { Some(*b) } else { None }).collect();
+                if said.len() > 1 { return Err(SqlError::new("42601","conflicting NULL/NOT NULL constraints".to_string())); }
+            }
             let mut t = Named::new(schema,&n.name,a,&resolve)?;
+            if let (Data::Domain(d),TypeAction::Domain(_,ops)) = (&t.kind,a) {
+                let mut bare = t.clone();
+                bare.kind = Data::Domain(Domain { checks: BTreeMap::new(),required: false,..d.clone() });
+                bare.check_names(ops)?;
+            }
             if let Data::Domain(d) = &t.kind { self.column_collation(d.collation.as_deref(),d.ty)?; }
             self.check_range(&mut t)?;
             let range = matches!(t.kind,Data::Range(_));
@@ -572,6 +635,14 @@ impl Engine {
             }
             let mut ty = t.clone();
             let t = t.clone();
+            if let TypeAction::AlterDomain(op) = a {
+                t.clone().check_names(std::slice::from_ref(op))?;
+                if let (DomainAction::Drop(name,true),Data::Domain(d)) = (op,&t.kind) {
+                    if !d.has(name) {
+                        self.remark(SqlError::new("00000",format!("constraint \"{}\" of domain \"{}\" does not exist, skipping",name,t.name)));
+                    }
+                }
+            }
             match a {
                 TypeAction::Rename(to,_) => {
                     if self.relation_exists(t.schema,to) || self.type_in(t.schema,to).is_some() {
@@ -674,6 +745,7 @@ impl Engine {
             _ => Vec::new(),
         };
         ranges_user::register(&mut self.objects.types,id,ty.clone());
+        if let TypeAction::AlterDomain(DomainAction::Rename(old,new)) = a { self.move_constraint_comment(id,old,new)?; }
         if let TypeAction::RenameAttribute(old,_,_) = a { self.follow_field(readers,&format!("type \"{}\"",ty.name),old)?; }
         if let Data::Domain(d) = &ty.kind {
             for e in d.checks.values() { bind_check(d,e,None)?; }
@@ -967,7 +1039,7 @@ impl Engine {
     pub(super) fn revalidate(&mut self,id: u32,a: &TypeAction,before: &[(String,Type)]) -> Result<(),SqlError> {
         let shape = reshaped(before,a);
         if shape.is_none() && !matches!(a,TypeAction::AddValue(..) | TypeAction::RenameValue(..)
-            | TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true))) { return Ok(()); }
+            | TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true,_))) { return Ok(()); }
         self.rewrite_holders(id,Some(a),shape)
     }
 
@@ -977,7 +1049,7 @@ impl Engine {
         let after = self.row_fields(id).unwrap_or_default();
         let tables: Vec<_> = self.tables.values().filter(|t| t.kind() != "view" && (t.columns.iter().any(|c| self.holds(c.ty,c.domain,id,0)) || shape.is_some() && stored_fields::uses(t,id))).cloned().collect();
         if !tables.is_empty() && self.tx()?.defining() { return Err(private_ddl::not_private(&self.tx()?)); }
-        let constrains = matches!(a,Some(TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true))));
+        let constrains = matches!(a,Some(TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true,_))));
         if constrains {
             for t in &tables {
                 for c in &t.columns {

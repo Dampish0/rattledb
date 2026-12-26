@@ -233,7 +233,8 @@ impl Engine {
     /// `pg_constraint` OID and name.
     fn constraint(&self, owner: u32, sub: u32) -> Option<(u32, String)> {
         if let Some(named::Data::Domain(d)) = self.objects.types.get(&owner).map(|t| &t.kind) {
-            return d.checks.keys().enumerate().find(|(_, name)| hash(name) == sub)
+            return d.checks.keys().enumerate().chain(std::iter::once((system::REQUIRED, &d.rule)).filter(|_| d.required))
+                .find(|(_, name)| hash(name) == sub)
                 .and_then(|(i, name)| system::domain_check_oid(owner, i).map(|oid| (oid, name.clone())));
         }
         let table = self.tables.of(owner)?;
@@ -407,6 +408,14 @@ impl Engine {
             }
             _ => None,
         }).collect()
+    }
+
+    /// The comment of a domain's constraint goes with its new name.
+    pub(super) fn move_constraint_comment(&mut self, domain: u32, old: &str, new: &str) -> Result<(), SqlError> {
+        let (from, to) = ((CONSTRAINT, domain, hash(old)), (CONSTRAINT, domain, hash(new)));
+        let Some(text) = self.objects.comments.get(&from).map(|c| c.1.clone()) else { return Ok(()); };
+        self.set_comment(from, "")?;
+        self.set_comment(to, &text)
     }
 
     /// Move the comments of renamed constraints and shifted fields, then drop

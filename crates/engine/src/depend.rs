@@ -267,6 +267,7 @@ impl Edges<'_> {
                         self.add(rule, ty, AUTO);
                         self.expression(rule, e)?;
                     }
+                    if d.required { self.add((CONSTRAINT, system::domain_check_oid(oid, system::REQUIRED).unwrap_or(0), 0), ty, AUTO); }
                 }
             }
         }
@@ -288,6 +289,10 @@ impl Edges<'_> {
                 .chain(f.outputs.iter().zip(&f.results).map(|((_, ty), d)| signature::declared_oid(*ty, d))).collect();
             for ty in types { self.add(routine, (TYPE, ty, 0), NORMAL); }
             for ids in f.args.iter().map(|a| &a.bindings).chain(f.body_bindings.iter().filter(|_| f.sql_body)) { self.calls(routine, ids); }
+            for (table, columns) in db.body_reads(f) {
+                if columns.is_empty() { self.add(routine, (RELATION, table, 0), NORMAL); }
+                for n in columns { self.add(routine, (RELATION, table, usize::try_from(n).unwrap_or(0)), NORMAL); }
+            }
             if let Some(a) = db.objects.aggregates.get(&oid) {
                 self.calls(routine, &a.support);
                 if let Ok(state) = a.state() { self.add(routine, (TYPE, signature::declared_oid(state.ty, &state.declared), 0), NORMAL); }

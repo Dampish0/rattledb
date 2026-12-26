@@ -19,6 +19,7 @@ pub use private::Change;
 mod leaves;
 mod scratch;
 mod sequence;
+pub mod running;
 mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
@@ -125,6 +126,7 @@ struct Shared {
     /// The directory was initialized by this open.
     created: bool,
     prepared: Mutex<prepared::Registry>,
+    running: Arc<running::Running>,
 }
 
 impl Shared {
@@ -295,7 +297,9 @@ impl Store {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), created: control.is_none(),
             prepared: Mutex::default(),
+            running: Arc::default(),
         }), space: DEFAULT_SPACE };
+        store.inner.running.forget(report.next_xid);
         store.inner.sync_base()?;
         // Never admit a new writer until every deferred pair has been installed
         // and a checkpoint has retired its replay record.
@@ -343,6 +347,7 @@ impl Store {
             let reuse = early != 0 && early < s.next_xid;
             let xid = if reuse { early } else { assign(&mut s)? };
             s.active = Some((xid, 0));
+            self.inner.running.install(xid);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
             // The ID stays visibly assigned (backend_xid) before any write.
             if reuse { tx.early.set(xid); }

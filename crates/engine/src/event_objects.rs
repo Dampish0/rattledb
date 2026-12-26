@@ -271,7 +271,7 @@ impl Engine {
             types(&mut all, oid, &schema, &t.name, 0);
             let named::Data::Domain(d) = &t.kind else { continue; };
             let identity = dotted(&schema, &t.name);
-            for check in d.checks.keys() {
+            for check in d.checks.keys().chain(std::iter::once(&d.rule).filter(|_| d.required)) {
                 let mut o = plain("domain constraint", Some(&schema), None, format!("{} on {}", quote(check), identity),
                     vec![identity.clone()]);
                 o.args = vec![check.clone()];

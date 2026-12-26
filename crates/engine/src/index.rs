@@ -288,7 +288,7 @@ impl Table {
 
 /// Refuse a type whose values have no order.
 fn ordered(ty: Type) -> Result<(), SqlError> {
-    if !matches!(ty, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) && ty.geo().is_none() { return Ok(()); }
+    if !ty.unordered() { return Ok(()); }
     Err(SqlError::new("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.name()))
         .with_hint("You must specify an operator class for the index or define a default operator class for the data type.".to_string()))
 }

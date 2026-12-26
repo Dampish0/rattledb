@@ -226,11 +226,12 @@ pub(crate) fn value_bytes(value: &Value, depth: usize) -> usize {
     if depth > 32 { return 0; }
     let inner = depth.saturating_add(1);
     match value {
-        Null | Bool(_) | Int2(_) | Int4(_) | Int8(_) | Float4(_) | Float8(_) | Money(_) | Xid(_) | Tid(..)
+        Null | Bool(_) | Int2(_) | Int4(_) | Int8(_) | Float4(_) | Float8(_) | Money(_) | Xid(_) | Lsn(_) | Xid8(_) | Tid(..)
         | Temporal(_) | Timetz(..) | Uuid(_) | Inet(_) | Cidr(_) | Macaddr(_) | Macaddr8(_) => 0,
         Text(s) | Bpchar(s) | Citext(s) | Xml(s) | Enum(_, _, s) => heap(s.len()),
         Ltree(p) => heap(p.as_str().len()),
         Bytea(b) => heap(b.len()),
+        Snapshot(_, s) => 64usize.saturating_add(heap(s.xip.len().saturating_mul(8))),
         Bit(b) | Varbit(b) => heap(b.len() / 8 + 1),
         // The shared digits have a header of their own.
         Number(n) => 48usize.saturating_add(heap(n.digit_count().saturating_mul(2))),

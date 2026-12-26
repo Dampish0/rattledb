@@ -130,7 +130,7 @@ pub(super) fn claim(node: &Node, pid: u32, at: u64, tli: u32) -> Result<Option<u
     }
 }
 
-fn filename(tli: u32, at: u64) -> String {
+pub(crate) fn filename(tli: u32, at: u64) -> String {
     format!("{:08X}{:08X}{:08X}", tli, at >> 32, (at as u32) >> 20)
 }
 

@@ -9,6 +9,8 @@ pub mod exclusion;
 pub mod metadata;
 pub mod methods;
 pub mod opclasses;
+pub mod physical;
 pub mod settings;
 pub mod signatures;
 pub mod type_functions;
+pub mod views;

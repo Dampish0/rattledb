@@ -42,6 +42,8 @@ pub struct Txn {
     /// A snapshot transaction's ID, assigned at its first write; for the
     /// physical writer, whether txid_current() exposed its ID.
     pub(crate) early: std::cell::Cell<u64>,
+    /// What `finished` said, until the next snapshot.
+    pub(crate) seen: std::cell::RefCell<Option<types::xids::Snapshot>>,
     pub(crate) journal: crate::snapshot::Journal,
     pub(crate) owner: Option<Arc<Shared>>,
     pub(crate) xid: u64,
@@ -80,7 +82,7 @@ pub(crate) fn heap(s: &State, rel: u32) -> Result<Arc<Heap>, SqlError> {
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
-            sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
+            sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
             outdated: std::cell::Cell::new(false), known: 0 }
     }
@@ -89,7 +91,7 @@ impl Txn {
     pub fn reader(root: crate::SnapshotGuard) -> Txn {
         let known = root.changes().csn;
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
-            sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
+            sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false,
             denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known }
     }
@@ -114,6 +116,7 @@ impl Txn {
     pub fn statement(&mut self, command: crate::CommandId, limit: usize) {
         self.journal.command = command;
         self.journal.limit = limit;
+        if self.owner.is_some() { *self.seen.get_mut() = None; }
     }
 
     pub fn read_view(&self) -> bool { self.snapshot.is_some() }
@@ -150,6 +153,7 @@ impl Txn {
     pub fn repin(&mut self, root: crate::SnapshotGuard) -> Result<(),SqlError> {
         if self.snapshot.is_none() { return Err(invalid()); }
         let known = root.changes().csn;
+        if !self.locks.as_ref().map_or(false, |l| l.repeatable) { *self.seen.get_mut() = None; }
         self.rebase(root)?;
         self.known = known;
         self.refreshed();
@@ -365,12 +369,20 @@ impl Txn {
     where F: FnMut() -> Result<(), SqlError> {
         if !self.private.definitions || !self.created(heap) && !self.alters(heap) { return self.build_index_checked(spec, rows, check); }
         check()?;
-        let rel = self.create_private(Some(spec))?;
-        for (key, tid) in rows {
-            check()?;
-            self.membership(heap, rel, key, *tid, true)?;
-        }
-        Ok(rel)
+        self.fill_private(heap, spec, rows, check)
+    }
+
+    /// `fill_index` with keys as the tree holds them, in order. That no two
+    /// of a unique index are equal has been checked.
+    pub(crate) fn load_index(&mut self, rel: u32, spec: btree::Spec, keys: crate::private::Keys) -> Result<(), SqlError> {
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
+        tree.set_redo_lsn(s.horizon)?;
+        tree.rebuild(keys, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))?;
+        s.trees.insert(phys, tree);
+        Ok(())
     }
 
     /// Make the empty relation `rel` an index of these rows.

@@ -1,0 +1,406 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema rd;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path to rd;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t2 (a int, b int, c int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create function i1() returns void begin atomic insert into t2 values (1, 2); end;
+--
+tag: CREATE FUNCTION
+
+=== #5 (line 6)
+create function i2() returns void begin atomic insert into t2 (b) values (1); end;
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 7)
+create function i3() returns void begin atomic insert into t2 select 1; delete from t2; end;
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 8)
+create function i4() returns void begin atomic insert into t2 default values; end;
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+create function i5() returns void begin atomic update t2 set a = 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #9 (line 10)
+create function i6() returns setof t2 begin atomic select * from t2; end;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 11)
+create function i7() returns bigint begin atomic select count(*) from t2 x join t2 y using (b); end;
+--
+tag: CREATE FUNCTION
+
+=== #11 (line 12)
+create function i8() returns int return (select max(c) from t2 where a > 1);
+--
+tag: CREATE FUNCTION
+
+=== #12 (line 13)
+create function quoted() returns bigint language sql as 'select count(*) from rd.t2';
+--
+tag: CREATE FUNCTION
+
+=== #13 (line 14)
+select objid::regproc::text, refobjid::regclass::text, refobjsubid, deptype from pg_depend where classid = 'pg_proc'::regclass and refclassid = 'pg_class'::regclass and refobjid = 't2'::regclass order by 1, 3;
+--
+columns: objid (text 25) | refobjid (text 25) | refobjsubid (int4 23) | deptype (char 18)
+row: i1 | t2 | 1 | n
+row: i1 | t2 | 2 | n
+row: i2 | t2 | 2 | n
+row: i3 | t2 | 1 | n
+row: i4 | t2 | 0 | n
+row: i5 | t2 | 1 | n
+row: i6 | t2 | 1 | n
+row: i6 | t2 | 2 | n
+row: i6 | t2 | 3 | n
+row: i7 | t2 | 2 | n
+row: i8 | t2 | 1 | n
+row: i8 | t2 | 3 | n
+tag: SELECT 12
+
+=== #14 (line 15)
+select routine_name::text, table_name::text, column_name::text from information_schema.routine_column_usage where table_schema = 'rd' order by 1, 2, 3;
+--
+columns: routine_name (text 25) | table_name (text 25) | column_name (text 25)
+row: i1 | t2 | a
+row: i1 | t2 | b
+row: i2 | t2 | b
+row: i3 | t2 | a
+row: i5 | t2 | a
+row: i6 | t2 | a
+row: i6 | t2 | b
+row: i6 | t2 | c
+row: i7 | t2 | b
+row: i8 | t2 | a
+row: i8 | t2 | c
+tag: SELECT 11
+
+=== #15 (line 16)
+select routine_name::text, table_name::text from information_schema.routine_table_usage where table_schema = 'rd' order by 1, 2;
+--
+columns: routine_name (text 25) | table_name (text 25)
+row: i1 | t2
+row: i2 | t2
+row: i3 | t2
+row: i4 | t2
+row: i5 | t2
+row: i6 | t2
+row: i7 | t2
+row: i8 | t2
+tag: SELECT 8
+
+=== #16 (line 17)
+select routine_name::text, routine_type::text, data_type::text, type_udt_name::text, dtd_identifier::text, schema_level_routine::text, max_dynamic_result_sets::int, is_user_defined_cast::text, is_implicitly_invocable::text from information_schema.routines where routine_schema = 'rd' and routine_name in ('i1', 'i8') order by 1;
+--
+columns: routine_name (text 25) | routine_type (text 25) | data_type (text 25) | type_udt_name (text 25) | dtd_identifier (text 25) | schema_level_routine (text 25) | max_dynamic_result_sets (int4 23) | is_user_defined_cast (text 25) | is_implicitly_invocable (text 25)
+row: i1 | FUNCTION | void | void | 0 | YES | 0 | NULL | NULL
+row: i8 | FUNCTION | integer | int4 | 0 | YES | 0 | NULL | NULL
+tag: SELECT 2
+
+=== #17 (line 18)
+alter table t2 alter c type bigint;
+--
+ERROR 0A000 cannot alter type of a column used by a function or procedure
+
+=== #18 (line 19)
+alter table t2 drop column c;
+--
+ERROR 2BP01 cannot drop column c of table t2 because other objects depend on it
+
+=== #19 (line 20)
+create table t (a int, c int);
+--
+tag: CREATE TABLE
+
+=== #20 (line 21)
+create function f(int) returns int begin atomic select a from t where c = $1; end;
+--
+tag: CREATE FUNCTION
+
+=== #21 (line 22)
+create view v as select a from t;
+--
+tag: CREATE VIEW
+
+=== #22 (line 23)
+create function g() returns bigint begin atomic select count(*) from v; end;
+--
+tag: CREATE FUNCTION
+
+=== #23 (line 24)
+create function h() returns int return f(1);
+--
+tag: CREATE FUNCTION
+
+=== #24 (line 25)
+drop table t;
+--
+ERROR 2BP01 cannot drop table t because other objects depend on it
+
+=== #25 (line 26)
+drop view v;
+--
+ERROR 2BP01 cannot drop view v because other objects depend on it
+
+=== #26 (line 27)
+drop function f(int);
+--
+ERROR 2BP01 cannot drop function f(integer) because other objects depend on it
+
+=== #27 (line 28)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 29)
+drop table t cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP TABLE
+transaction status: T
+
+=== #29 (line 30)
+rollback;
+--
+tag: ROLLBACK
+
+=== #30 (line 31)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #31 (line 32)
+alter table t drop column c cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: ALTER TABLE
+transaction status: T
+
+=== #32 (line 33)
+rollback;
+--
+tag: ROLLBACK
+
+=== #33 (line 34)
+select g(), h() is null as nothing;
+--
+columns: g (int8 20) | nothing (bool 16)
+row: 0 | t
+tag: SELECT 1
+
+=== #34 (line 35)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #35 (line 36)
+drop view v cascade;
+--
+notice: NOTICE 00000 drop cascades to function g()
+tag: DROP VIEW
+transaction status: T
+
+=== #36 (line 37)
+select count(*) from pg_proc where pronamespace = 'rd'::regnamespace and proname in ('f', 'g', 'h');
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+transaction status: T
+
+=== #37 (line 38)
+rollback;
+--
+tag: ROLLBACK
+
+=== #38 (line 39)
+drop table t cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP TABLE
+
+=== #39 (line 40)
+select proname::text from pg_proc where pronamespace = 'rd'::regnamespace order by 1;
+--
+columns: proname (text 25)
+row: i1
+row: i2
+row: i3
+row: i4
+row: i5
+row: i6
+row: i7
+row: i8
+row: quoted
+tag: SELECT 9
+
+=== #40 (line 41)
+create table p (a int primary key, b int);
+--
+tag: CREATE TABLE
+
+=== #41 (line 42)
+create table k (x int references p, y int, constraint q foreign key (y) references p (a));
+--
+tag: CREATE TABLE
+
+=== #42 (line 43)
+create function fa() returns bigint begin atomic select count(*) from p; end;
+--
+tag: CREATE FUNCTION
+
+=== #43 (line 44)
+create function fb() returns int begin atomic select b from p where a = 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #44 (line 45)
+drop table p;
+--
+ERROR 2BP01 cannot drop table p because other objects depend on it
+
+=== #45 (line 46)
+alter table p drop column b;
+--
+ERROR 2BP01 cannot drop column b of table p because other objects depend on it
+
+=== #46 (line 47)
+create table goal (a int, b int, c int);
+--
+tag: CREATE TABLE
+
+=== #47 (line 48)
+create table feed (a int, b int);
+--
+tag: CREATE TABLE
+
+=== #48 (line 49)
+create function m1() returns void begin atomic merge into goal t using feed s on t.a = s.a when matched then update set c = s.b when not matched then insert (a, b) values (s.a, s.b); end;
+--
+tag: CREATE FUNCTION
+
+=== #49 (line 50)
+create function m2() returns void begin atomic merge into goal t using feed s on t.a = s.a when matched then update set c = t.b; end;
+--
+tag: CREATE FUNCTION
+
+=== #50 (line 51)
+create function m3() returns void begin atomic merge into goal t using feed s on true when not matched then insert values (s.a, s.b); end;
+--
+tag: CREATE FUNCTION
+
+=== #51 (line 52)
+create function m4() returns void begin atomic merge into goal t using feed s on true when matched then delete; end;
+--
+tag: CREATE FUNCTION
+
+=== #52 (line 53)
+select p.proname::text, c.relname::text, d.refobjsubid from pg_depend d join pg_proc p on p.oid = d.objid join pg_class c on c.oid = d.refobjid where d.classid = 'pg_proc'::regclass and d.refclassid = 'pg_class'::regclass and c.relname in ('goal', 'feed') and p.pronamespace = 'rd'::regnamespace order by 1, 2, 3;
+--
+columns: proname (text 25) | relname (text 25) | refobjsubid (int4 23)
+row: m1 | feed | 1
+row: m1 | feed | 2
+row: m1 | goal | 1
+row: m2 | feed | 1
+row: m2 | goal | 1
+row: m2 | goal | 2
+row: m3 | feed | 1
+row: m3 | feed | 2
+row: m3 | goal | 0
+row: m4 | feed | 0
+row: m4 | goal | 0
+tag: SELECT 11
+
+=== #53 (line 54)
+create table log (a int primary key, b text, c int, d int, e int);
+--
+tag: CREATE TABLE
+
+=== #54 (line 55)
+create function o1(int) returns int begin atomic insert into log as l (a) values ($1) on conflict (a) do update set c = l.c + 10 returning 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #55 (line 56)
+create function o2(int) returns int begin atomic insert into log (a) values ($1) on conflict (a) do nothing returning 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #56 (line 57)
+create function o3(int) returns int begin atomic insert into log (e, a) values (1, 2) on conflict (a) do update set b = excluded.b returning 1; end;
+--
+tag: CREATE FUNCTION
+
+=== #57 (line 58)
+select p.proname::text, string_agg(d.refobjsubid::text, ',' order by d.refobjsubid) from pg_depend d join pg_proc p on p.oid = d.objid where d.classid = 'pg_proc'::regclass and d.refobjid = 'log'::regclass group by 1 order by 1;
+--
+columns: proname (text 25) | string_agg (text 25)
+row: o1 | 1,2,3,4,5
+row: o2 | 1
+row: o3 | 1,2,3,4,5
+tag: SELECT 3
+
+=== #58 (line 59)
+create table keys (id int, name text);
+--
+tag: CREATE TABLE
+
+=== #59 (line 60)
+insert into keys select n, case when n % 7 = 0 then null else 'key ' || (n * 7919 % 100) end from generate_series(1, 200) n;
+--
+tag: INSERT 0 200
+
+=== #60 (line 61)
+select string_agg(id::text, ' ') from (select id from keys order by name, id) s;
+--
+columns: string_agg (text 25)
+row: 100 200 79 179 90 190 69 169 48 148 27 127 6 106 85 185 64 164 43 143 22 122 1 101 58 158 80 180 59 159 38 138 17 117 96 75 54 33 12 191 37 137 170 149 128 107 86 186 65 165 44 144 23 123 2 102 81 181 16 116 60 160 39 139 18 118 97 197 76 176 55 155 34 134 13 113 92 192 71 171 95 195 50 150 29 129 8 108 87 187 66 166 45 145 24 124 3 103 82 61 74 174 40 19 198 177 156 135 114 93 193 72 172 51 151 53 153 30 130 9 109 88 188 67 167 46 146 25 125 4 104 83 183 62 162 41 141 32 132 20 120 99 199 78 178 57 157 36 136 15 115 94 194 73 173 52 152 31 131 11 111 10 110 89 68 47 26 5 184 163 142 121 7 14 21 28 35 42 49 56 63 70 77 84 91 98 105 112 119 126 133 140 147 154 161 168 175 182 189 196
+tag: SELECT 1
+
+=== #61 (line 62)
+select string_agg(id::text, ' ') from (select id from keys order by name desc nulls last, id limit 30) s;
+--
+columns: string_agg (text 25)
+row: 121 142 163 184 5 26 47 68 89 10 110 11 111 31 131 52 152 73 173 94 194 15 115 36 136 57 157 78 178 99
+tag: SELECT 1
+
+=== #62 (line 63)
+select string_agg(id::text, ' ') from (select id from keys order by (id * 37) % 50 desc, name, id limit 30) s;
+--
+columns: string_agg (text 25)
+row: 27 127 177 77 54 4 104 154 81 181 31 131 58 158 8 108 85 185 135 35 12 62 162 112 39 139 89 189 16 116
+tag: SELECT 1
+
+=== #63 (line 64)
+set client_min_messages to warning;
+--
+tag: SET
+
+=== #64 (line 65)
+drop schema rd cascade;
+--
+tag: DROP SCHEMA

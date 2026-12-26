@@ -295,10 +295,11 @@ pub(crate) fn apply(name: &str, args: &[Value]) -> Result<Value, SqlError> {
     types::geometry::call(name.strip_prefix("#geo").unwrap_or(name), args)
 }
 
-/// Whether values of `ty` can't be told equal: the geometric types and xml have
+/// Whether values of `ty` can't be told equal: the geometric types, xml and snapshots have
 /// no equality, so nothing may group them or drop their duplicates.
 pub(crate) fn equality(ty: Type, at: usize) -> Result<(), SqlError> {
-    if ty != Type::Xml && ty.element() != Some(Type::Xml) && ty.geo().is_none() && ty.element().and_then(Type::geo).is_none() {
+    let without = |t: Type| matches!(t, Type::Xml | Type::Snapshot | Type::TxidSnapshot) || t.geo().is_some();
+    if !without(ty) && !ty.element().map_or(false, without) {
         return Ok(());
     }
     Err(SqlError::at("42883", format!("could not identify an equality operator for type {}", ty.name()), at))

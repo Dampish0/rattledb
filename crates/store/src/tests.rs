@@ -838,6 +838,64 @@ fn private_definitions() {
     assert!(rows.len() == 1 && rows.first().map(|r| r.1.clone()) == Some(row(1)));
 }
 
+/// A private index holds every row at once. Equal keys follow the rows to
+/// the addresses that they get at the install, and later rows join them.
+#[test]
+fn private_index() {
+    let dir = scratch("private_index");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let root = image(&db, 1);
+    let mut tx = definer(&db, &root);
+    let rel = ok(tx.create_relation());
+    // Room for the rows and three sets of keys.
+    tx.statement(2, 1 << 24);
+    let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut rows = Vec::new();
+    for n in 0..700i32 {
+        let key = if n % 50 == 0 { Value::Null } else { Value::Int4((700 - n) / 3) };
+        rows.push((vec![key], ok(tx.insert(rel, &row(n)))));
+    }
+    // Moved rows and deleted ones change the order of the addresses.
+    for (_, tid) in rows.iter().take(100) { ok(tx.update(rel, *tid, &row(9000))); }
+    let clash = tx.index_heap(rel, spec("one", true), &rows, || Ok(()));
+    assert!(matches!(clash, Err(e) if e.code == "23505"));
+    let nulls: Vec<_> = rows.iter().filter(|r| r.0.iter().any(|v| v.is_null())).cloned().collect();
+    let sparse = ok(tx.index_heap(rel, spec("nulls", true), &nulls, || Ok(())));
+    let index = ok(tx.index_heap(rel, spec("many", false), &rows, || Ok(())));
+    let count = |tx: &Txn, index: u32| {
+        let mut n = 0;
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |_, _| { n += 1; Ok(true) }));
+        n
+    };
+    assert!(count(&tx, index) == 700 && count(&tx, sparse) == 14);
+    let last = ok(tx.insert(rel, &row(1)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(5)], last, true)));
+    // Someone else's commit makes the image anew.
+    let mut other = ok(db.begin());
+    let _ = ok(other.create_relation());
+    ok(other.commit());
+    ok(tx.repin(image(&db, 2)));
+    assert!(count(&tx, index) == 701);
+    ok(install(&db, &tx, &mut []));
+    drop(tx);
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(index, spec("many", false)));
+    ok(tx.open_index(sparse, spec("nulls", true)));
+    ok(tx.check_index(index));
+    ok(tx.check_index(sparse));
+    assert!(count(&tx, index) == 701 && count(&tx, sparse) == 14);
+    let heap: BTreeSet<Tid> = ok(tx.scan(rel)).into_iter().map(|r| r.0).collect();
+    let mut found = BTreeSet::new();
+    ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+        |_, tid| { found.insert(tid); Ok(true) }));
+    assert!(found == heap);
+}
+
 /// A sequence made privately counts without the store's counters. A later
 /// OID never repeats one that was reserved, even after a crash.
 #[test]
@@ -896,7 +954,7 @@ fn private_names() {
     assert!(matches!(claim(&two, 2200, "t"), Err(e) if e.code == "55P03") && !two.outdated());
     ok(install(&db, &one, &mut []));
     manager.publish(Some(image(&db, 2)));
-    manager.end(1);
+    manager.end(1,true);
     ok(claim(&two, 2200, "unrelated"));
     assert!(!two.outdated() && !two.denied());
     assert!(matches!(claim(&two, 2200, "t"), Err(e) if e.code == "XX000"));
@@ -930,14 +988,14 @@ fn private_alterations() {
     assert!(!one.alters(rel) && one.altered().is_empty());
     ok(start(2, false).relation(rel, locks::ROW_EXCLUSIVE, locks::WAIT, "table"));
     assert!(matches!(alter(&one, rel), Err(e) if e.code == "55P03"));
-    manager.end(2);
+    manager.end(2,true);
     one.again();
     // A comment keeps nobody out and is no news.
     let quiet = start(3, true);
     ok(quiet.alter_lock(rel, &[], locks::MAINTAIN, "table"));
     assert!(quiet.alters(rel) && quiet.altered().is_empty());
     assert!(matches!(alter(&quiet, rel), Err(e) if e.code == "25006") && quiet.denied());
-    manager.end(3);
+    manager.end(3,true);
     ok(alter(&one, rel));
     ok(one.delete(rel, tid));
     ok(one.drop_relation(rel));
@@ -948,7 +1006,7 @@ fn private_alterations() {
     ok(install(&db, &one, &mut []));
     manager.publish(Some(image(&db, 2)));
     manager.alter(&one.altered(), 2);
-    manager.end(1);
+    manager.end(1,true);
     // Whoever read the table's definition before that commit runs again.
     assert!(two.relation(rel, locks::ACCESS, locks::WAIT, "table").is_err() && two.outdated());
     // A kept snapshot still has the table, but can't write to it.

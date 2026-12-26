@@ -821,7 +821,7 @@ impl<'a> Batch<'a> {
         }
         self.ddl = false;
         self.vacuum = false;
-        self.space.locks.end(self.settings.pid);
+        self.space.locks.end(self.settings.pid,commit && result.is_ok());
         self.lease = None;
         self.refresh = true;
         let (end,covered) = result?;

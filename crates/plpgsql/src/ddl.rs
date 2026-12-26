@@ -139,6 +139,9 @@ pub struct Routine {
     pub table_result: bool,
     pub sql_body: bool,
     pub body_bindings: Vec<Vec<u32>>,
+    /// The names that a relation's columns had before one was renamed or
+    /// added: what an SQL-standard body calls them. Nothing without a change.
+    pub known: std::collections::BTreeMap<u32, Vec<String>>,
     pub name: String,
     pub args: Vec<Argument>,
     pub outputs: Vec<(String, Type)>,

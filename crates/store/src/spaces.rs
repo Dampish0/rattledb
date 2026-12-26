@@ -277,7 +277,7 @@ impl Txn {
     /// Reserve a permanent OID before publishing the new file name. A new
     /// relation's physical number equals its logical OID.
     pub fn create_relation(&mut self) -> Result<u32, SqlError> {
-        if self.private.definitions { return self.create_private(None); }
+        if self.private.definitions { return self.create_private(); }
         let db = self.shared()?;
         let mut s = db.lock()?;
         let rel = allocate(&mut s)?;
