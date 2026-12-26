@@ -288,6 +288,13 @@ pub(crate) fn decode_wanted(bytes: &[u8], keep: &[bool]) -> Result<Vec<Value>, S
     decode(bytes,MAX_NESTING,keep)
 }
 
+/// `decode_wanted` into a row that is left from before, whatever it holds.
+/// A scan that keeps few of its rows doesn't have to make a new one for each.
+pub(crate) fn decode_into(bytes: &[u8], keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
+    if row.capacity() == 0 { row.reserve(keep.len()); }
+    fill(bytes,MAX_NESTING,keep,row)
+}
+
 /// Step over a value that starts with `tag`. False for one that has to be
 /// decoded to find its end.
 #[inline]
@@ -313,6 +320,31 @@ fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
 const MAX_NESTING: usize = 100;
 
 fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError> {
+    let mut row = Vec::with_capacity(keep.len());
+    fill(bytes,depth,keep,&mut row)?;
+    Ok(row)
+}
+
+/// Put `value` at `n`, which is in the row or right after it.
+#[inline]
+fn place(row: &mut Vec<Value>, n: usize, value: Value) {
+    match row.get_mut(n) {
+        Some(slot) => *slot = value,
+        None => row.push(value),
+    }
+}
+
+/// Make the value at `n` a NULL. Mostly it is one already.
+#[inline]
+fn blank(row: &mut Vec<Value>, n: usize) {
+    match row.get_mut(n) {
+        Some(Value::Null) => {}
+        Some(slot) => *slot = Value::Null,
+        None => row.push(Value::Null),
+    }
+}
+
+fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<(),SqlError> {
     let mut input = Input(bytes);
     let (count, to_end) = match input.byte()? {
         1 => (input.word()? as usize, false),
@@ -326,20 +358,22 @@ fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError
     if count > input.0.len() {
         return Err(corrupt());
     }
-    let mut row = Vec::with_capacity(keep.len());
     // Nobody asked for anything from here on.
     let end = if keep.is_empty() { usize::MAX } else { keep.iter().rposition(|k| *k).map_or(0,|n| n.saturating_add(1)) };
+    let mut seen = 0usize;
     for n in 0..count {
         if n >= end {
-            row.resize(keep.len(),Value::Null);
-            return Ok(row);
+            for n in n..keep.len() { blank(row,n); }
+            row.truncate(keep.len());
+            return Ok(());
         }
         if to_end && input.0.is_empty() {
             break;
         }
         let tag = input.byte()?;
         if keep.get(n) == Some(&false) && skip(&mut input,tag)? {
-            row.push(Value::Null);
+            blank(row,n);
+            seen = n.saturating_add(1);
             continue;
         }
         let value = match tag {
@@ -499,12 +533,14 @@ fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError
             }
             _ => return Err(corrupt()),
         };
-        row.push(value);
+        place(row,n,value);
+        seen = n.saturating_add(1);
     }
     if !input.0.is_empty() {
         return Err(corrupt());
     }
-    Ok(row)
+    row.truncate(seen);
+    Ok(())
 }
 
 #[cfg(test)]

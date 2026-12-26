@@ -747,18 +747,18 @@ impl Source {
         // What the tests read of a row can rule it out before the rest is decoded.
         let mut reads = vec![false; table.columns.len()];
         let early = policy.is_none() && *system == 0 && tests.iter().all(|t| query::mark_columns(t,&mut reads));
-        let passes = |row: Row| -> Result<bool,SqlError> {
-            for t in &tests { if !may_pass(engine,t,&row)? { return Ok(false); } }
+        let passes = |row: &mut Row| -> Result<bool,SqlError> {
+            for t in &tests { if !may_pass(engine,t,row)? { return Ok(false); } }
             Ok(true)
         };
         let sieve = access::Sieve { reads,passes: &passes };
-        path.sifted(db,table,!db.objects.functions.is_empty(),early.then_some(&sieve),|part,tid,mut row| {
+        path.sifted(db,table,!db.objects.functions.is_empty(),early.then_some(&sieve),|part,tid,row| {
             db.check_cancel()?;
-            if let Some(f) = &policy { if !f.passes(db,&row)? { return Ok(true); } }
-            system_columns::extend(&db.tx()?,part,*system,tid,&mut row)?;
-            for t in &tests { if !may_pass(engine,t,&row)? { return Ok(true); } }
-            engine.charge(&row)?;
-            rows.push(row);
+            if let Some(f) = &policy { if !f.passes(db,row)? { return Ok(true); } }
+            system_columns::extend(&db.tx()?,part,*system,tid,row)?;
+            for t in &tests { if !may_pass(engine,t,row)? { return Ok(true); } }
+            engine.charge(row)?;
+            rows.push(std::mem::take(row));
             Ok(true)
         })?;
         Ok(rows)

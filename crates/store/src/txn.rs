@@ -103,10 +103,14 @@ enum Stored<'a> {
 }
 
 impl Stored<'_> {
-    fn values(&self, keep: &[bool]) -> Result<Vec<Value>, SqlError> {
+    fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
         match self {
-            Stored::Row(row) => Ok(row.to_vec()),
-            Stored::Bytes(bytes) => codec::decode_wanted(bytes, keep),
+            Stored::Row(values) => {
+                row.clear();
+                row.extend_from_slice(values);
+                Ok(())
+            }
+            Stored::Bytes(bytes) => codec::decode_into(bytes, keep, row),
         }
     }
 }
@@ -356,17 +360,22 @@ impl Txn {
 
     /// No state lock or heap pin survives a callback. Subqueries can scan
     /// the same table. Heap::scan propagates our private stop signal.
-    pub fn visit<F>(&self, rel: u32, visit: F) -> Result<(), SqlError>
+    pub fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
-        self.visit_wanted(rel, &[], visit)
+        self.visit_wanted(rel, &[], |tid, row| visit(tid, std::mem::take(row)))
     }
 
     /// `visit` for a reader that uses some columns only. `keep` is empty, or
     /// names every column that the relation has. Those that it says no to may
-    /// be NULL, which saves decoding them.
+    /// be NULL, which saves decoding them. The next row goes where the last
+    /// one was, so `visit` takes out what it wants to hold on to.
     pub fn visit_wanted<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(), SqlError>
-    where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
-        self.visit_stored(rel, |tid, row| visit(tid, row.values(keep)?))
+    where F: FnMut(Tid, &mut Vec<Value>) -> Result<bool, SqlError> {
+        let mut values = Vec::new();
+        self.visit_stored(rel, |tid, row| {
+            row.values(keep, &mut values)?;
+            visit(tid, &mut values)
+        })
     }
 
     /// `visit_wanted` for a reader that has no use for the rows that fail
@@ -374,16 +383,19 @@ impl Txn {
     /// decoded once it passed. All of `reads` is in `keep`. Rows that pass may
     /// come untested, so `visit` has to test them again.
     pub fn sift<T, F>(&self, rel: u32, reads: &[bool], keep: &[bool], mut test: T, mut visit: F) -> Result<(), SqlError>
-    where T: FnMut(Vec<Value>) -> Result<bool, SqlError>, F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
+    where T: FnMut(&mut Vec<Value>) -> Result<bool, SqlError>, F: FnMut(Tid, &mut Vec<Value>) -> Result<bool, SqlError> {
+        let (mut few, mut values) = (Vec::new(), Vec::new());
         let (mut tested, mut passed) = (0usize, 0usize);
         self.visit_stored(rel, |tid, row| {
             // Where most rows pass, reading them twice is the slower way.
             if tested < SAMPLE || passed <= tested / 4 {
                 tested = tested.saturating_add(1);
-                if !test(row.values(reads)?)? { return Ok(true); }
+                row.values(reads, &mut few)?;
+                if !test(&mut few)? { return Ok(true); }
                 passed = passed.saturating_add(1);
             }
-            visit(tid, row.values(keep)?)
+            row.values(keep, &mut values)?;
+            visit(tid, &mut values)
         })
     }
 

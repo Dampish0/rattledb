@@ -1003,10 +1003,11 @@ impl Plan {
             && self.windows.is_empty() && self.srfs.is_empty()).then(|| sorting::Top::new(offset.saturating_add(limit)));
         // Nothing is lost where these are never evaluated for a row.
         let bare = late || self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Column(_) | Kind::WireColumn(..) | Kind::Const(_)));
-        let mut consume = |mut input: Row| -> Result<bool, SqlError> {
+        // It leaves the row in any state.
+        let mut consume = |input: &mut Row| -> Result<bool, SqlError> {
             engine.engine.check_cancel()?;
             input.extend_from_slice(outer);
-            let row = &input;
+            let row: &Row = input;
             if let Some(f) = &self.filter {
                 if !is_true(&eval(engine, f, row, &[])?) { return Ok(true); }
             }
@@ -1056,12 +1057,12 @@ impl Plan {
                 }
             } else if !self.windows.is_empty() {
                 engine.charge(row)?;
-                pending.push(window::Input { row:input,finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
+                pending.push(window::Input { row:std::mem::take(input),finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
             } else if self.srfs.is_empty() {
                 let (item,keys) = if bare {
                     let keys = self.sort_keys(engine,row,&[])?;
                     if top.as_ref().map_or(false,|t| t.misses(&keys,&self.sort)) { return Ok(true); }
-                    (if late { input } else { self.projected(engine,row)? },keys)
+                    (if late { std::mem::take(input) } else { self.projected(engine,row)? },keys)
                 } else {
                     let item = self.project(engine,row,&[])?;
                     if top.as_ref().map_or(false,|t| t.misses(&item.1,&self.sort)) { return Ok(true); }
@@ -1083,7 +1084,7 @@ impl Plan {
             Ok(output.len() < enough)
         };
         if let Some(rows) = kept {
-            for row in rows.iter() { if !consume(row.clone())? { break; } }
+            for row in rows.iter() { if !consume(&mut row.clone())? { break; } }
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
             if table.oid < 16384 {
@@ -1092,7 +1093,7 @@ impl Plan {
                     else { system::Sought::of_terms(engine,table,&access::terms(self.filter.as_ref()),outer) };
                 let mut rows = engine.engine.catalog_rows(table,&sought)?;
                 if system != 0 { system_columns::computed(table,&mut rows); }
-                for row in rows { if !consume(row)? { break; } }
+                for mut row in rows { if !consume(&mut row)? { break; } }
             } else {
                 let large = self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound))
                     .chain(&self.filter).any(Bound::writes_large);
@@ -1111,21 +1112,21 @@ impl Plan {
                 let mut reads = vec![false; table.columns.len()];
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
                     && mark_columns(f,&mut reads));
-                let passes = |mut row: Row| -> Result<bool,SqlError> {
+                let passes = |row: &mut Row| -> Result<bool,SqlError> {
                     let Some(f) = test else { return Ok(true); };
                     row.extend_from_slice(outer);
-                    Ok(is_true(&eval(engine,f,&row,&[])?))
+                    Ok(is_true(&eval(engine,f,row,&[])?))
                 };
                 let sieve = access::Sieve { reads,passes: &passes };
-                path.sifted(engine.engine, table, calls, test.map(|_| &sieve), |part, tid, mut row| {
-                    if let Some(f)=&policy { if !f.passes(engine.engine,&row)? { return Ok(true); } }
-                    if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,&mut row)?; }
+                path.sifted(engine.engine, table, calls, test.map(|_| &sieve), |part, tid, row| {
+                    if let Some(f)=&policy { if !f.passes(engine.engine,row)? { return Ok(true); } }
+                    if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,row)?; }
                     consume(row)
                 })?;
             }
         } else if let Some(f) = self.series() {
             if let Some(mut series) = f.series(engine,outer,&[])? {
-                while let Some(v) = series.next(engine.engine)? { if !consume(vec![v])? { break; } }
+                while let Some(v) = series.next(engine.engine)? { if !consume(&mut vec![v])? { break; } }
             }
         } else {
             let demand = if early && self.filter.is_none() && self.srfs.is_empty() && self.inputs.len() == 1 {
@@ -1141,7 +1142,7 @@ impl Plan {
                     _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0, self.columns_read(self.width))?,
                 },
             };
-            for row in source { if !consume(row)? { break; } }
+            for mut row in source { if !consume(&mut row)? { break; } }
         }
         // Their order is the one that people see who don't ask for another.
         let mut groups: Vec<_> = groups.into_iter().collect();

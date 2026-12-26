@@ -179,6 +179,15 @@ fn wanted_values() {
     assert!(ok(codec::decode_wanted(&short, &[true, false, false, true])).len() == 2);
     assert!(ok(codec::decode_wanted(&short, &[true, false, false, false])) == vec![Value::Int4(1), Value::Null, Value::Null, Value::Null]);
     assert!(ok(codec::decode_wanted(&short, &[false; 3])) == vec![Value::Null; 3]);
+    // Nothing of an earlier row shows, longer or shorter.
+    let long = ok(encode_row(&[Value::Text("a".to_string()), Value::Text("b".to_string()), Value::Bool(true), Value::Int8(9)]));
+    for keep in [&[][..], &[true, false, true, false], &[false, true, false, true], &[true, true, false, false]] {
+        let mut row = vec![Value::Int8(7); 6];
+        for bytes in [&short, &long, &short, &short, &long, &long] {
+            ok(codec::decode_into(bytes, keep, &mut row));
+            assert!(row == ok(codec::decode_wanted(bytes, keep)));
+        }
+    }
 }
 
 #[test]

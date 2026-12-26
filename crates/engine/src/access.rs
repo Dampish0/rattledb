@@ -35,7 +35,7 @@ pub(super) struct Sieve<'a> {
     pub reads: Vec<bool>,
     /// It gets a row in which only those have to be right. It has to say the
     /// same whenever it is asked, and must not write.
-    pub passes: &'a dyn Fn(Row) -> Result<bool, SqlError>,
+    pub passes: &'a dyn Fn(&mut Row) -> Result<bool, SqlError>,
 }
 
 /// What `reads` says about the columns of `table`, if it does for all.
@@ -383,13 +383,16 @@ impl<'a> Path<'a> {
 
     /// `visit` also gets the table that the row is stored in. `calls` says
     /// that it may write through the transaction.
-    pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, visit: F) -> Result<(), SqlError>
-    where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> { self.sifted(engine, table, calls, None, visit) }
+    pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, mut visit: F) -> Result<(), SqlError>
+    where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> {
+        self.sifted(engine, table, calls, None, |t, tid, row| visit(t, tid, std::mem::take(row)))
+    }
 
     /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
-    /// It may get them all the same.
+    /// It may get them all the same. The next row goes where the last one was,
+    /// so it takes out what it wants to hold on to.
     pub fn sifted<F>(&self, engine: &Engine, table: &Table, calls: bool, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
-    where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> {
+    where F: FnMut(&Table, Tid, &mut Row) -> Result<bool, SqlError> {
         if self.nothing { return Ok(()); }
         let sieve = sieve.filter(|s| !calls && self.parts.is_empty() && self.index.is_none() && !named(table,&s.reads).is_empty()
             && s.reads != self.wanted);
@@ -402,17 +405,18 @@ impl<'a> Path<'a> {
             for (t,path) in parts {
                 path.read(engine, t, None, |tid, row| {
                     engine.check_cancel()?;
-                    rows.push((t, tid, inherit::through(&path.lens,row)));
+                    rows.push((t, tid, inherit::through(&path.lens,std::mem::take(row))));
                     Ok(true)
                 })?;
             }
-            for (t, tid, row) in rows { if !visit(t, tid, row)? { break; } }
+            for (t, tid, mut row) in rows { if !visit(t, tid, &mut row)? { break; } }
             return Ok(());
         }
         for (t,path) in parts {
             let mut more = true;
             path.read(engine, t, sieve, |tid, row| {
-                more = visit(t, tid, inherit::through(&path.lens,row))?;
+                if path.lens.is_some() { *row = inherit::through(&path.lens,std::mem::take(row)); }
+                more = visit(t, tid, row)?;
                 Ok(more)
             })?;
             if !more { break; }
@@ -422,7 +426,7 @@ impl<'a> Path<'a> {
 
     /// Counts one scan and the rows it returned for `pg_stat_*_tables`.
     fn read<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
-    where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
+    where F: FnMut(Tid, &mut Row) -> Result<bool, SqlError> {
         let index = self.index.map(|i| i.oid);
         engine.counters.scan(table.oid, index, crate::settings::micros().unwrap_or(0));
         let mut seen: i64 = 0;
@@ -468,15 +472,17 @@ impl<'a> Path<'a> {
 
     /// `dropped` counts the rows that only the sieve saw.
     fn read_rows<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, dropped: &mut i64, mut visit: F) -> Result<(), SqlError>
-    where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
+    where F: FnMut(Tid, &mut Row) -> Result<bool, SqlError> {
         let configurations: Vec<usize> = table.columns.iter().enumerate()
             .filter(|(_, c)| c.ty.element().unwrap_or(c.ty) == types::Type::Regconfig).map(|(n, _)| n).collect();
-        let whole = |row: Row| {
-            let mut row = table.completed(row);
-            engine.name_configurations(&configurations, &mut row);
-            row
+        let complete = |row: &mut Row| {
+            table.complete(row);
+            engine.name_configurations(&configurations, row);
         };
-        let mut visit = |tid: Tid, row: Row| visit(tid, whole(row));
+        let mut visit = |tid: Tid, row: &mut Row| {
+            complete(row);
+            visit(tid, row)
+        };
         let wanted = named(table, &self.wanted);
         let tx = engine.tx()?;
         let index = match self.index {
@@ -484,7 +490,8 @@ impl<'a> Path<'a> {
                 None => tx.visit_wanted(table.oid, wanted, &mut visit),
                 Some(sieve) => tx.sift(table.oid, named(table, &sieve.reads), wanted, |row| {
                     engine.check_cancel()?;
-                    let passes = (sieve.passes)(whole(row))?;
+                    complete(row);
+                    let passes = (sieve.passes)(row)?;
                     if !passes { *dropped = dropped.saturating_add(1); }
                     Ok(passes)
                 }, &mut visit),
@@ -494,7 +501,7 @@ impl<'a> Path<'a> {
         if let Some(probe) = &self.probe {
             tx.read_relation(table.oid)?;
             for tid in probe.tids(engine,&tx,index.oid)? {
-                if !visit(tid, fetch_wanted(&tx, table, tid, wanted)?)? { break; }
+                if !visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)? { break; }
             }
             return Ok(());
         }
@@ -502,7 +509,7 @@ impl<'a> Path<'a> {
         if let Some(tids) = self.stored_order(&tx, index.oid)? {
             for tid in tids {
                 engine.check_cancel()?;
-                if !visit(tid, fetch_wanted(&tx, table, tid, wanted)?)? { break; }
+                if !visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)? { break; }
             }
             return Ok(());
         }
@@ -510,7 +517,7 @@ impl<'a> Path<'a> {
             engine.check_cancel()?;
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
-                more = visit(tid, fetch_wanted(&tx, table, tid, wanted)?)?;
+                more = visit(tid, &mut fetch_wanted(&tx, table, tid, wanted)?)?;
                 Ok(more)
             })?;
             if !more { break; }

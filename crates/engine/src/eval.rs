@@ -1,5 +1,6 @@
 //! Evaluating bound expressions against a row, and computing aggregates.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use types::{arithmetic, codes, compare, negate, Numeric, SqlError, Type, Value};
@@ -37,6 +38,30 @@ fn three_valued(value: Option<bool>) -> Value {
     match value {
         Some(b) => Value::Bool(b),
         None => Value::Null,
+    }
+}
+
+/// A value, or where it is.
+enum Seen<'a> { There(&'a Value), Made(Value) }
+
+impl Seen<'_> {
+    fn get(&self) -> &Value {
+        match self { Seen::There(v) => v, Seen::Made(v) => v }
+    }
+}
+
+/// `eval` for a value that is only looked at, without a copy of one that is
+/// there already.
+fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregates: &[Value]) -> Result<Seen<'a>, SqlError> {
+    let there = match &b.kind {
+        _ if !engine.missing.is_empty() => None,
+        Kind::Stable(_,v) | Kind::Const(v) => Some(v),
+        Kind::WireColumn(i,_) | Kind::Column(i) => row.get(*i),
+        _ => None,
+    };
+    match there {
+        Some(v) => Ok(Seen::There(v)),
+        None => eval(engine, b, row, aggregates).map(Seen::Made),
     }
 }
 
@@ -184,9 +209,9 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         }
         Kind::Neg(operand) => negate(&eval(engine, operand, row, aggregates)?),
         Kind::Cmp(op, l, r) => {
-            let lv = eval(engine, l, row, aggregates)?;
-            let rv = eval(engine, r, row, aggregates)?;
-            Ok(three_valued(compare(&lv, &rv)?.map(|o| matches_order(*op, o))))
+            let lv = seen(engine, l, row, aggregates)?;
+            let rv = seen(engine, r, row, aggregates)?;
+            Ok(three_valued(compare(lv.get(), rv.get())?.map(|o| matches_order(*op, o))))
         }
         Kind::ArrayQuery(plan) => {
             let values: Vec<_> = plan.subquery(engine,row,aggregates)?.iter()
@@ -285,8 +310,9 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             })
         }
         Kind::IsNull { operand, negated } => {
-            let v = eval(engine, operand, row, aggregates)?;
-            if let Value::Record(_,fields,_) = &v {
+            let v = seen(engine, operand, row, aggregates)?;
+            let v = v.get();
+            if let Value::Record(_,fields,_) = v {
                 return Ok(Value::Bool(fields.iter().all(|(_,f)| f.is_null() != *negated)));
             }
             Ok(Value::Bool(v.is_null() != *negated))
@@ -298,15 +324,15 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::InList { tests, negated, known } =>
             Ok(crate::in_list::evaluate(engine, tests, *known, row, aggregates)?.map_or(Value::Null, |found| Value::Bool(found != *negated))),
         Kind::Like { operand, pattern, escape, negated, case_insensitive } => {
-            let v = eval(engine, operand, row, aggregates)?;
-            let p = eval(engine, pattern, row, aggregates)?;
+            let v = seen(engine, operand, row, aggregates)?;
+            let p = seen(engine, pattern, row, aggregates)?;
             let e = match escape {
                 Some(e) => Some(eval(engine, e, row, aggregates)?),
                 None => None,
             };
-            let (text, pattern) = match (v, p) {
-                (Value::Text(t) | Value::Bpchar(t), Value::Text(p)) => (t, p),
-                (Value::Bytea(t), Value::Bytea(p)) => (each_byte(&t), each_byte(&p)),
+            let (text, pattern) = match (v.get(), p.get()) {
+                (Value::Text(t) | Value::Bpchar(t), Value::Text(p)) => (Cow::Borrowed(t.as_str()), Cow::Borrowed(p.as_str())),
+                (Value::Bytea(t), Value::Bytea(p)) => (Cow::Owned(each_byte(t)), Cow::Owned(each_byte(p))),
                 _ => return Ok(Value::Null),
             };
             let escape = match e {

@@ -89,12 +89,17 @@ impl Table {
     /// A stored row with the columns that `ADD COLUMN` gave the table after
     /// it was written. Everything that reads rows from the store needs it.
     pub fn completed(&self, mut row: Row) -> Row {
+        self.complete(&mut row);
+        row
+    }
+
+    /// `completed` in place.
+    pub fn complete(&self, row: &mut Row) {
         if row.len() < self.columns.len() {
             if let Some(rest) = row.len().checked_sub(self.grown()).and_then(|from| self.settings.filled.get(from..)) {
                 row.extend(rest.iter().cloned());
             }
         }
-        row
     }
 
     /// `pg_attribute.attmissingval` of the column at `n`.
