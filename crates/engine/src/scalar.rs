@@ -24,6 +24,8 @@ pub(super) fn bind(b: &mut Binder, name: &str, args: Vec<Bound>, params: Vec<Typ
 
 pub(super) fn operator(op: &str, a: Type, b: Type) -> Option<Signature> {
     use Type::*;
+    // Most conditions compare, and none of these is below.
+    if matches!(op,"=" | "<" | ">" | "<=" | ">=" | "<>") { return None; }
     let same = |t| (vec![a,b],t);
     Some(match (op,a,b) {
         ("~" | "~*" | "!~" | "!~*",_,_) => (vec![Text,Text],Bool),

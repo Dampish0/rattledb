@@ -1,0 +1,461 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 5)
+-- setup
+DROP SCHEMA IF EXISTS follow CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 6)
+CREATE SCHEMA follow;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 7)
+CREATE TABLE follow.t (id int PRIMARY KEY, a int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 8)
+INSERT INTO follow.t VALUES (1, 10), (2, 20);
+--
+tag: INSERT 0 2
+
+=== #5 (line 9)
+CREATE TABLE follow.child (id int REFERENCES follow.t);
+--
+tag: CREATE TABLE
+
+=== #6 (line 12)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: read committed
+tag: SHOW
+
+=== #7 (line 13)
+BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;
+--
+tag: BEGIN
+transaction status: T
+
+=== #8 (line 14)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: serializable
+tag: SHOW
+transaction status: T
+
+=== #9 (line 15)
+SHOW transaction_read_only;
+--
+columns: transaction_read_only (text 25)
+row: on
+tag: SHOW
+transaction status: T
+
+=== #10 (line 16)
+UPDATE follow.t SET a = 0 WHERE id = 1;
+--
+ERROR 25006 cannot execute UPDATE in a read-only transaction
+transaction status: E
+
+=== #11 (line 17)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #12 (line 18)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: read committed
+tag: SHOW
+
+=== #13 (line 19)
+SHOW transaction_read_only;
+--
+columns: transaction_read_only (text 25)
+row: off
+tag: SHOW
+
+=== #14 (line 20)
+UPDATE follow.t SET a = a + 1 WHERE id = 1 RETURNING a;
+--
+columns: a (int4 23)
+row: 11
+tag: UPDATE 1
+
+=== #15 (line 21)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #16 (line 22)
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+--
+tag: SET
+transaction status: T
+
+=== #17 (line 23)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: repeatable read
+tag: SHOW
+transaction status: T
+
+=== #18 (line 24)
+COMMIT;
+--
+tag: COMMIT
+
+=== #19 (line 25)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: read committed
+tag: SHOW
+
+=== #20 (line 28)
+SET default_transaction_read_only = on;
+--
+tag: SET
+
+=== #21 (line 29)
+UPDATE follow.t SET a = 0 WHERE id = 1;
+--
+ERROR 25006 cannot execute UPDATE in a read-only transaction
+
+=== #22 (line 30)
+SHOW transaction_read_only;
+--
+columns: transaction_read_only (text 25)
+row: on
+tag: SHOW
+
+=== #23 (line 31)
+SET default_transaction_read_only = off;
+--
+tag: SET
+
+=== #24 (line 32)
+UPDATE follow.t SET a = a + 1 WHERE id = 1 RETURNING a;
+--
+columns: a (int4 23)
+row: 12
+tag: UPDATE 1
+
+=== #25 (line 33)
+SET default_transaction_isolation = 'repeatable read';
+--
+tag: SET
+
+=== #26 (line 34)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: repeatable read
+tag: SHOW
+
+=== #27 (line 35)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 36)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: repeatable read
+tag: SHOW
+transaction status: T
+
+=== #29 (line 37)
+SET default_transaction_isolation = 'serializable';
+--
+tag: SET
+transaction status: T
+
+=== #30 (line 38)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: repeatable read
+tag: SHOW
+transaction status: T
+
+=== #31 (line 39)
+COMMIT;
+--
+tag: COMMIT
+
+=== #32 (line 40)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: serializable
+tag: SHOW
+
+=== #33 (line 41)
+RESET default_transaction_isolation;
+--
+tag: RESET
+
+=== #34 (line 42)
+SHOW transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: read committed
+tag: SHOW
+
+=== #35 (line 45)
+SET application_name = 'one';
+--
+tag: SET
+
+=== #36 (line 46)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #37 (line 47)
+SET application_name = 'two';
+--
+tag: SET
+transaction status: T
+
+=== #38 (line 48)
+SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid();
+--
+columns: application_name (text 25)
+row: two
+tag: SELECT 1
+transaction status: T
+
+=== #39 (line 49)
+SAVEPOINT s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #40 (line 50)
+SET LOCAL application_name = 'three';
+--
+tag: SET
+transaction status: T
+
+=== #41 (line 51)
+SHOW application_name;
+--
+columns: application_name (text 25)
+row: three
+tag: SHOW
+transaction status: T
+
+=== #42 (line 52)
+ROLLBACK TO s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #43 (line 53)
+SHOW application_name;
+--
+columns: application_name (text 25)
+row: two
+tag: SHOW
+transaction status: T
+
+=== #44 (line 54)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #45 (line 55)
+SHOW application_name;
+--
+columns: application_name (text 25)
+row: one
+tag: SHOW
+
+=== #46 (line 56)
+SELECT state, wait_event, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid();
+--
+columns: state (text 25) | wait_event (text 25) | application_name (text 25)
+row: active | NULL | one
+tag: SELECT 1
+
+=== #47 (line 57)
+RESET application_name;
+--
+tag: RESET
+
+=== #48 (line 60)
+SET escape_string_warning = off;
+--
+tag: SET
+
+=== #49 (line 61)
+SET standard_conforming_strings = off;
+--
+tag: SET
+
+=== #50 (line 62)
+SELECT 'a\\b' AS s;
+--
+columns: s (text 25)
+row: "a\\b"
+tag: SELECT 1
+
+=== #51 (line 63)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #52 (line 64)
+SET LOCAL standard_conforming_strings = on;
+--
+tag: SET
+transaction status: T
+
+=== #53 (line 65)
+SELECT 'a\\b' AS s;
+--
+columns: s (text 25)
+row: "a\\\\b"
+tag: SELECT 1
+transaction status: T
+
+=== #54 (line 66)
+COMMIT;
+--
+tag: COMMIT
+
+=== #55 (line 67)
+SELECT 'a\\b' AS s;
+--
+columns: s (text 25)
+row: "a\\b"
+tag: SELECT 1
+
+=== #56 (line 68)
+RESET standard_conforming_strings;
+--
+tag: RESET
+
+=== #57 (line 69)
+SELECT 'a\\b' AS s;
+--
+columns: s (text 25)
+row: "a\\\\b"
+tag: SELECT 1
+
+=== #58 (line 70)
+RESET escape_string_warning;
+--
+tag: RESET
+
+=== #59 (line 73)
+INSERT INTO follow.child VALUES (7);
+--
+ERROR 23503 insert or update on table "child" violates foreign key constraint "child_id_fkey"
+
+=== #60 (line 74)
+SET session_replication_role = replica;
+--
+tag: SET
+
+=== #61 (line 75)
+INSERT INTO follow.child VALUES (7);
+--
+tag: INSERT 0 1
+
+=== #62 (line 76)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #63 (line 77)
+SET LOCAL session_replication_role = origin;
+--
+tag: SET
+transaction status: T
+
+=== #64 (line 78)
+INSERT INTO follow.child VALUES (8);
+--
+ERROR 23503 insert or update on table "child" violates foreign key constraint "child_id_fkey"
+transaction status: E
+
+=== #65 (line 79)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #66 (line 80)
+INSERT INTO follow.child VALUES (9);
+--
+tag: INSERT 0 1
+
+=== #67 (line 81)
+RESET session_replication_role;
+--
+tag: RESET
+
+=== #68 (line 82)
+INSERT INTO follow.child VALUES (10);
+--
+ERROR 23503 insert or update on table "child" violates foreign key constraint "child_id_fkey"
+
+=== #69 (line 83)
+SELECT id FROM follow.child ORDER BY id;
+--
+columns: id (int4 23)
+row: 7
+row: 9
+tag: SELECT 2
+
+=== #70 (line 86)
+SET transaction_timeout = '1h';
+--
+tag: SET
+
+=== #71 (line 87)
+SELECT a FROM follow.t WHERE id = 2;
+--
+columns: a (int4 23)
+row: 20
+tag: SELECT 1
+
+=== #72 (line 88)
+SELECT a FROM follow.t WHERE id = 2;
+--
+columns: a (int4 23)
+row: 20
+tag: SELECT 1
+
+=== #73 (line 89)
+RESET transaction_timeout;
+--
+tag: RESET
+
+=== #74 (line 90)
+SELECT a FROM follow.t WHERE id = 2;
+--
+columns: a (int4 23)
+row: 20
+tag: SELECT 1
+
+=== #75 (line 93)
+DROP SCHEMA follow CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA

@@ -22,6 +22,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `ALTER TABLE ... ADD COLUMN` with a constant or stable default no longer writes the table's rows again.
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
 - A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
+- Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
 - A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.

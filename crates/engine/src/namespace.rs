@@ -21,7 +21,11 @@ pub(super) fn builtins() -> Spaces {
 }
 
 pub(super) fn key(id: u32, name: &str) -> String {
-    if id == 2200 { name.to_string() } else { format!("{}\0{}",id,name) }
+    if id == 2200 { return name.to_string(); }
+    let mut key = id.to_string();
+    key.push('\0');
+    key.push_str(name);
+    key
 }
 
 pub(super) fn display_name(n: &QualifiedName) -> String {

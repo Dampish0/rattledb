@@ -45,6 +45,18 @@ fn pointer(slot: u16) -> usize {
     HEADER_SIZE + slot as usize * LINE
 }
 
+/// Where the row of a slot starts, its length and its state, in one read:
+/// a change of a row looks at every line pointer of the page.
+fn line(p: &Page, slot: u16) -> (u16, u16, u16) {
+    let at = pointer(slot);
+    let mut bytes = [0; LINE];
+    if let Some(src) = p.get(at..at.saturating_add(LINE)) {
+        bytes.copy_from_slice(src);
+    }
+    let v = u64::from_le_bytes(bytes);
+    (v as u16, (v >> 16) as u16, (v >> 32) as u16)
+}
+
 fn state(p: &Page, slot: u16) -> u16 {
     page::word(p, pointer(slot) + 4)
 }
@@ -57,31 +69,52 @@ fn set_line(p: &mut Page, slot: u16, off: u16, len: u16, kind: u16) {
 }
 
 fn bounds(p: &Page, slot: u16, h: Header) -> Result<std::ops::Range<usize>, SqlError> {
-    let at = pointer(slot);
-    let start = page::word(p, at) as usize;
-    let end = start + page::word(p, at + 2) as usize;
+    let (off, len, _) = line(p, slot);
+    span(off, len, h)
+}
+
+fn span(off: u16, len: u16, h: Header) -> Result<std::ops::Range<usize>, SqlError> {
+    let start = off as usize;
+    let end = start + len as usize;
     if start < h.upper as usize || end > PAGE_SIZE {
         return Err(corrupt());
     }
     Ok(start..end)
 }
 
+/// Mark the bytes from `start` to `end`, one bit each. False if one was
+/// marked before or is outside of the page. Every change of a row checks its
+/// whole page, so this goes by words.
+fn claim(used: &mut [u64; PAGE_SIZE / 64], start: usize, end: usize) -> bool {
+    let mut at = start;
+    while at < end {
+        let bit = at % 64;
+        let n = (64 - bit).min(end - at);
+        let mask = (u64::MAX >> ((64 - n) % 64)) << bit;
+        let Some(word) = used.get_mut(at / 64) else { return false };
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        at += n;
+    }
+    true
+}
+
 /// Check every pointer, including overlap, before trusting a disk or WAL image.
 pub fn validate(p: &Page) -> Result<(), SqlError> {
     let h = layout(p)?;
-    let mut used = [false; PAGE_SIZE];
+    let mut used = [0u64; PAGE_SIZE / 64];
     for slot in 0..count(h) {
-        match state(p, slot) {
+        let (off, len, kind) = line(p, slot);
+        match kind {
             NORMAL => {
-                for bit in used.get_mut(bounds(p, slot, h)?).ok_or_else(corrupt)? {
-                    if *bit {
-                        return Err(corrupt());
-                    }
-                    *bit = true;
+                let row = span(off, len, h)?;
+                if !claim(&mut used, row.start, row.end) {
+                    return Err(corrupt());
                 }
             }
-            UNUSED | DEAD if page::word(p, pointer(slot)) == 0
-                && page::word(p, pointer(slot) + 2) == 0 => {}
+            UNUSED | DEAD if off == 0 && len == 0 => {}
             _ => return Err(corrupt()),
         }
     }
@@ -133,14 +166,18 @@ fn candidate(p: &Page, h: Header) -> u16 {
 pub(crate) fn capacity(p: &Page) -> Result<Option<usize>, SqlError> {
     let h = layout(p)?;
     let mut lower = h.lower as usize;
-    if candidate(p, h) == count(h) {
-        lower += LINE;
-    }
+    let mut full = true;
     let mut total = 0;
     for slot in 0..count(h) {
-        if state(p, slot) == NORMAL {
-            total += page::word(p, pointer(slot) + 2) as usize;
+        let (_, len, kind) = line(p, slot);
+        if kind == NORMAL {
+            total += len as usize;
+        } else {
+            full = false;
         }
+    }
+    if full {
+        lower += LINE;
     }
     Ok(PAGE_SIZE.checked_sub(lower + total))
 }
@@ -313,6 +350,21 @@ pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, Sq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_each_byte_once() {
+        for (start, end) in [(0, 1), (0, 64), (63, 65), (5, 200), (64, 128), (100, 100), (8000, 8192)] {
+            let mut used = [0; PAGE_SIZE / 64];
+            assert!(claim(&mut used, start, end));
+            let marked = used.iter().fold(0usize, |n, w| n + w.count_ones() as usize);
+            assert!(marked == end - start);
+            for at in 0..PAGE_SIZE {
+                let mut copy = used;
+                assert!(claim(&mut copy, at, at + 1) == (at < start || at >= end));
+            }
+        }
+        assert!(!claim(&mut [0; PAGE_SIZE / 64], 8190, 8193));
+    }
 
     #[test]
     fn fill_reuse_and_pack() {

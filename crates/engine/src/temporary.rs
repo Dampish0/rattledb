@@ -135,9 +135,11 @@ impl Engine {
         }
     }
 
+    /// Borrow the session's storage. `local` gets the engine's empty one, which
+    /// `detach_into` puts back: this happens for every statement.
     pub fn attach(&mut self, local: &mut Temporary) {
         self.mount(local);
-        self.temporary = std::mem::take(local);
+        std::mem::swap(&mut self.temporary,local);
         self.counters.put_local(std::mem::take(&mut self.temporary.counts));
         if let Some(tx) = self.batch.get_mut().as_mut() { tx.temp = std::mem::take(&mut self.temporary.data); }
     }
@@ -146,6 +148,13 @@ impl Engine {
         self.unmount();
         self.temporary.counts = self.counters.take_local();
         std::mem::take(&mut self.temporary)
+    }
+
+    /// Give the storage back to `local`, which holds the empty one of `attach`.
+    pub fn detach_into(&mut self, local: &mut Temporary) {
+        self.unmount();
+        self.temporary.counts = self.counters.take_local();
+        std::mem::swap(&mut self.temporary,local);
     }
 
     pub(super) fn finish_temporary(&mut self, mut data: store::Temporary, commit: bool) -> Result<(),SqlError> {

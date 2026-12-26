@@ -48,7 +48,10 @@ impl locks::Check for Probe {
 /// E is local to the session. A failed subtransaction retains its writer until rollback.
 pub struct Batch<'a> {
     pub settings: engine::Settings,
+    /// What they were before the transaction, and a former one of these whose
+    /// memory the next uses again.
     saved: Option<engine::Settings>,
+    spare: Option<engine::Settings>,
     shared: &'a Shared,
     space: Arc<Space>,
     pub status: u8,
@@ -103,7 +106,7 @@ impl<'a> Batch<'a> {
     pub fn new(shared: &'a Shared, space: Arc<Space>, cancel: Arc<AtomicBool>, admin: bool) -> Batch<'a> {
         Batch {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
-            saved: None, refresh: true, shared, space, admin, canceled_wait: false,
+            saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
             ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
@@ -174,22 +177,25 @@ impl<'a> Batch<'a> {
     /// What a description made now depends on. None if the session has
     /// definitions of its own, which carry no version.
     pub fn footing(&self) -> Option<Footing> {
-        if self.lease.is_some() || self.ddl || self.has_temporary() { return None; }
-        let (version,cluster) = if self.saved.is_some() && self.db.is_some() {
-            if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
-            (self.version,self.cluster)
-        } else {
-            let root = self.space.lock();
-            if root.offline { return None; }
-            (root.version,root.cluster)
-        };
+        let (version,cluster) = self.generation()?;
         Some(Footing { version, cluster, basis: self.settings.basis() })
+    }
+
+    /// The generations of the definitions that a description made now uses.
+    fn generation(&self) -> Option<(u64,u64)> {
+        if self.lease.is_some() || self.ddl || self.has_temporary() { return None; }
+        if self.saved.is_some() && self.db.is_some() {
+            if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
+            return Some((self.version,self.cluster));
+        }
+        let root = self.space.lock();
+        if root.offline { None } else { Some((root.version,root.cluster)) }
     }
 
     /// Whether what was described on `old` still holds.
     pub fn stands_on(&self, old: &Footing) -> bool {
         self.settings.rests_on(&old.basis)
-            && self.footing().map_or(false,|now| now.version == old.version && now.cluster == old.cluster)
+            && self.generation().map_or(false,|now| now == (old.version,old.cluster))
     }
 
     /// The statement and parameter types that a FunctionCall of `oid` runs.
@@ -224,11 +230,11 @@ impl<'a> Batch<'a> {
         }
         drop(root);
         let db = self.db.as_mut().ok_or_else(missing)?;
-        *db.settings_mut() = self.settings.clone();
+        db.settings_mut().take_over(&self.settings);
         db.refresh_identity()?;
         db.attach(&mut self.local);
         let result = f(db);
-        self.local = db.detach();
+        db.detach_into(&mut self.local);
         result
     }
 
@@ -282,7 +288,9 @@ impl<'a> Batch<'a> {
         if first {
             self.was_standby = self.standby();
             self.settings.begin(self.was_standby);
-            self.saved = Some(self.settings.clone());
+            let mut saved = self.spare.take();
+            match &mut saved { Some(s) => s.take_over(&self.settings), None => saved = Some(self.settings.clone()) }
+            self.saved = saved;
         }
         if let Some(level) = mode {
             if self.status != b'T' { self.settings.set_isolation(level)?; }
@@ -543,10 +551,15 @@ impl<'a> Batch<'a> {
     pub fn acquire(&mut self) -> Result<&mut Engine, SqlError> {
         self.check_cancel()?;
         let db = self.db.as_mut().ok_or_else(missing)?;
-        if std::mem::take(&mut self.refresh) { *db.settings_mut() = self.settings.clone(); }
+        if std::mem::take(&mut self.refresh) { db.settings_mut().take_over(&self.settings); }
         db.refresh_identity()?;
         db.set_implicit_block(self.implicit_block);
         Ok(db)
+    }
+
+    /// Keep the settings that the statement left in the engine.
+    pub fn adopt_settings(&mut self) {
+        if let Some(db) = &self.db { self.settings.take_over(db.settings()); }
     }
 
     /// The engine for the next row of a statement that has `acquire`d it.
@@ -818,7 +831,7 @@ impl<'a> Batch<'a> {
         let xid = if later { db.commit_later() } else { 0 };
         db.end_batch(commit)?;
         self.two_phase.resolved = commit && resolving.is_some();
-        self.local = db.detach();
+        db.detach_into(&mut self.local);
         self.attached = false;
         if later {
             match space.store.position().and_then(|end| { image.as_mut().ok_or_else(missing)?.seal(end)?; Ok(end) }) {
@@ -912,13 +925,16 @@ impl<'a> Batch<'a> {
         if let Some(db) = &self.db { db.take_sequence_lsn(); }
         self.invalid = false;
         if let Some(db) = &mut self.db {
-            if std::mem::take(&mut self.attached) { self.local = db.detach(); }
+            if std::mem::take(&mut self.attached) { db.detach_into(&mut self.local); }
             db.set_cancel(None);
         }
         if !commit || result.is_err() {
             self.settings = saved;
             self.version = 0;
-        } else { self.settings.commit(); }
+        } else {
+            self.settings.commit();
+            self.spare = Some(saved);
+        }
         self.settings.leave();
         if self.lease.is_some() {
             let mut root = self.space.lock();

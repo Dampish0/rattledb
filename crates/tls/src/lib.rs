@@ -88,6 +88,9 @@ pub struct Stream {
     tx: Option<Traffic>,
     input: Vec<u8>,
     pos: usize,
+    /// Where the socket writes what is read ahead. It stays as long as it is,
+    /// so it isn't filled with zeros for every read.
+    room: Vec<u8>,
     output: Vec<u8>,
     pending: Vec<u8>,
     prefix: Vec<u8>,
@@ -102,7 +105,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
-            rx:None, tx:None, input:Vec::new(), pos:0, output:Vec::new(),
+            rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
             pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false }
     }
 

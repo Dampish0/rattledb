@@ -40,21 +40,19 @@ pub const MAX_CHAIN: usize = 500;
 /// walks the tree.
 pub const MAX_TOTAL: usize = 5000;
 
-/// PostgreSQL's reserved keywords, which can't be column, table or function names unquoted.
-fn is_reserved(w: &str) -> bool {
-    matches!(
-        w,
-        "all" | "analyse" | "analyze" | "and" | "any" | "array" | "as" | "asc" | "asymmetric" | "both" | "case"
-            | "cast" | "check" | "collate" | "column" | "constraint" | "create" | "current_catalog" | "current_date"
-            | "current_role" | "current_time" | "current_timestamp" | "current_user" | "default" | "deferrable"
-            | "desc" | "distinct" | "do" | "else" | "end" | "except" | "false" | "fetch" | "for" | "foreign"
-            | "from" | "grant" | "group" | "having" | "in" | "initially" | "intersect" | "into" | "lateral"
-            | "leading" | "limit" | "localtime" | "localtimestamp" | "not" | "null" | "offset" | "on" | "only"
-            | "or" | "order" | "placing" | "primary" | "references" | "returning" | "select" | "session_user"
-            | "some" | "symmetric" | "system_user" | "table" | "then" | "to" | "trailing" | "true" | "union"
-            | "unique" | "user" | "using" | "variadic" | "when" | "where" | "window" | "with"
-    )
-}
+/// PostgreSQL's reserved keywords, which can't be column, table or function names unquoted. Sorted.
+const RESERVED: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast",
+    "check", "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role",
+    "current_time", "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do",
+    "else", "end", "except", "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in",
+    "initially", "intersect", "into", "lateral", "leading", "limit", "localtime", "localtimestamp", "not",
+    "null", "offset", "on", "only", "or", "order", "placing", "primary", "references", "returning", "select",
+    "session_user", "some", "symmetric", "system_user", "table", "then", "to", "trailing", "true", "union",
+    "unique", "user", "using", "variadic", "when", "where", "window", "with",
+];
+
+fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
 
 /// Keywords that can name functions and types but not columns or tables.
 fn is_type_func_keyword(w: &str) -> bool {
@@ -1018,6 +1016,13 @@ pub fn parse_type(src: &str) -> Result<TypeName, SqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_every_reserved_word() {
+        assert!(RESERVED.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        assert!(RESERVED.iter().all(|w| is_reserved(w)));
+        assert!(!is_reserved("") && !is_reserved("aaa") && !is_reserved("selects") && !is_reserved("zone"));
+    }
 
     fn one(src: &str) -> Statement {
         match parse(src) {

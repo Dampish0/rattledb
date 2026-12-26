@@ -281,25 +281,44 @@ impl Stream {
 /// How much plaintext one read asks for.
 const AHEAD: usize = 8192;
 
+impl Stream {
+    /// Get more plaintext if all has been read. False at the end of the stream.
+    fn refill(&mut self) -> io::Result<bool> {
+        if self.pos < self.input.len() { return Ok(true); }
+        if self.done {
+            return match self.application() {
+                Ok(()) => Ok(true),
+                Err(_) if self.eof => Ok(false),
+                Err(e) => Err(self.fail(e)),
+            };
+        }
+        self.pos = 0;
+        self.input.clear();
+        if self.room.len() != AHEAD { self.room.resize(AHEAD,0); }
+        let got = self.raw.read(&mut self.room)?;
+        self.input.extend_from_slice(self.room.get(..got).ok_or_else(invalid)?);
+        Ok(got != 0)
+    }
+
+    /// What has arrived and is still to be read, after waiting for some. Empty
+    /// at the end of the stream, or if nothing is read ahead.
+    pub fn arrived(&mut self) -> io::Result<&[u8]> {
+        if self.failed { return Err(invalid()); }
+        if self.eof || !self.done && !self.ahead || !self.refill()? { return Ok(&[]); }
+        self.input.get(self.pos..).ok_or_else(invalid)
+    }
+
+    /// Count the first `n` bytes of `arrived` as read.
+    pub fn consume(&mut self, n: usize) { self.pos = self.pos.saturating_add(n).min(self.input.len()); }
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.eof || buf.is_empty() { return Ok(0); }
         if self.failed { return Err(invalid()); }
         if !self.done && !self.ahead { return self.raw.read(buf); }
-        if self.pos >= self.input.len() && !self.done {
-            if buf.len() >= AHEAD { return self.raw.read(buf); }
-            self.pos = 0;
-            self.input.resize(AHEAD,0);
-            let got = self.raw.read(&mut self.input);
-            self.input.truncate(*got.as_ref().unwrap_or(&0));
-            if got? == 0 { return Ok(0); }
-        }
-        if self.pos >= self.input.len() {
-            if let Err(e) = self.application() {
-                if self.eof { return Ok(0); }
-                return Err(self.fail(e));
-            }
-        }
+        if self.pos >= self.input.len() && !self.done && buf.len() >= AHEAD { return self.raw.read(buf); }
+        if !self.refill()? { return Ok(0); }
         let src = self.input.get(self.pos..).ok_or_else(invalid)?;
         let n = buf.len().min(src.len());
         buf.get_mut(..n).ok_or_else(invalid)?.copy_from_slice(src.get(..n).ok_or_else(invalid)?);

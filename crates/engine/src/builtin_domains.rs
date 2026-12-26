@@ -51,7 +51,12 @@ pub fn converted_parameter(oid: u32) -> Option<bool> {
 
 /// The scalar type behind a wire OID, and whether the OID is its array's.
 pub(crate) fn of_wire(oid: u32) -> Option<(u32,bool)> {
-    TYPES.iter().find_map(|t| (t.1 == oid).then_some((t.1,false)).or_else(|| (t.2 == oid).then_some((t.1,true))))
+    // Asked for each parameter and column of every statement.
+    for &(_,scalar,array) in &TYPES {
+        if scalar == oid { return Some((scalar,false)); }
+        if array == oid { return Some((scalar,true)); }
+    }
+    None
 }
 
 /// The type of the values.

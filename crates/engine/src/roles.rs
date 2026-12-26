@@ -743,13 +743,17 @@ impl Engine {
     /// Keep a dropped role from inheriting permissions after a name is reused.
     pub fn refresh_identity(&mut self) -> Result<(),SqlError> {
         let [login,session,user]=self.settings.identities;
-        for id in [login,session,user] {
+        // They are one and the same in most sessions.
+        let single = login==session && session==user;
+        for id in if single { [0,0,user] } else { [login,session,user] } {
             if id!=0 && !self.sec().roles.contains_key(&id) {
                 return Err(denied("role has been dropped".to_string()));
             }
         }
         self.objects.security.mark(&mut self.settings,user);
         // This runs for every statement, and names hardly ever change.
+        if single && self.settings.session==self.settings.user && self.settings.login==self.settings.user
+            && (user==0 || self.settings.user==self.sec().name(user)) { return Ok(()); }
         if user!=0 && self.settings.user!=self.sec().name(user) { self.settings.user=self.sec().name(user).to_string(); }
         if session!=0 && self.settings.session!=self.sec().name(session) { self.settings.session=self.sec().name(session).to_string(); }
         if login!=0 && self.settings.login!=self.sec().name(login) { self.settings.login=self.sec().name(login).to_string(); }

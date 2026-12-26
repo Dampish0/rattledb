@@ -36,8 +36,29 @@ impl From<io::Error> for Failure {
 
 pub(super) type Response = Result<(), Failure>;
 
+/// The messages that a client may send after its login.
+const TAGS: &[u8] = b"QXSHBPDECdcfF";
+
+/// The first message in `bytes`, if it's a valid one that is all there.
+fn whole(bytes: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let header: [u8; 5] = bytes.get(..5)?.try_into().ok()?;
+    let (tag, length) = wire::message_header(header).ok()?;
+    if !TAGS.contains(&tag) { return None; }
+    Some((tag, bytes.get(5..length.checked_add(5)?)?.to_vec()))
+}
+
 /// Validate lengths before allocating. Grow only as bytes arrive.
 pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
+    // Nearly always the whole message has arrived with one read.
+    let arrived = match stream.arrived() {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => &[],
+        Err(e) => return Err(e.into()),
+    };
+    if let Some((tag, body)) = whole(arrived) {
+        stream.consume(body.len().saturating_add(5));
+        return Ok((tag, body));
+    }
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let (tag, length) = match wire::message_header(header) {
@@ -47,7 +68,7 @@ pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
             return Err(Failure::End);
         }
     };
-    if !b"QXSHBPDECdcfF".contains(&tag) {
+    if !TAGS.contains(&tag) {
         fatal(stream, "08P01", &format!("invalid frontend message type {}", tag))?;
         return Err(Failure::End);
     }
@@ -150,13 +171,13 @@ struct Prepared {
     runs: Arc<std::sync::atomic::AtomicU64>,
     /// The columns found last, and what they depend on. Clients bind the same
     /// statement again and again, mostly without any change in between.
-    found: Mutex<Option<(batch::Footing,Option<Vec<Column>>)>>,
+    found: Mutex<Option<(batch::Footing,Columns)>>,
     /// The statement's plan, and what it depends on.
     plan: Mutex<Option<(batch::Footing,Arc<engine::Kept>)>>,
 }
 
 impl Prepared {
-    fn found(&self) -> std::sync::MutexGuard<'_,Option<(batch::Footing,Option<Vec<Column>>)>> {
+    fn found(&self) -> std::sync::MutexGuard<'_,Option<(batch::Footing,Columns)>> {
         self.found.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -189,8 +210,11 @@ impl Prepared {
     }
 }
 
+/// What a statement returns, shared by all portals that run it.
+type Columns = Arc<Option<Vec<Column>>>;
+
 struct Portal {
-    columns: Option<Vec<Column>>,
+    columns: Columns,
     prepared: Arc<Prepared>,
     values: Vec<Value>,
     formats: Vec<i16>,
@@ -215,6 +239,8 @@ struct Session<'a> {
     context: Option<String>,
     /// What of the output is in the client's encoding.
     border: encoding::Border,
+    /// What `charset` found, and the parameters it comes from.
+    spoken: Option<(engine::Basis, Option<engine::encoding::Charset>)>,
 }
 
 fn absent(name: &str) -> SqlError {
@@ -382,6 +408,17 @@ fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<S
 }
 
 impl<'a> Session<'a> {
+    /// What the client speaks, if that has to be converted. Every message asks
+    /// more than once, so the answer is kept until a parameter changes.
+    fn charset(&mut self) -> Option<engine::encoding::Charset> {
+        if let Some((basis, set)) = &self.spoken {
+            if self.batch.settings.unmoved(basis) { return *set; }
+        }
+        let set = encoding::charset(&self.batch.settings);
+        self.spoken = Some((self.batch.settings.basis(), set));
+        set
+    }
+
     /// What depends on the session's temporary objects is dropped durably
     /// when it ends, however it ends.
     fn leave(&mut self, stream:&mut Arc<TcpStream>) {
@@ -413,21 +450,22 @@ impl<'a> Session<'a> {
 
     /// Rebind SELECT against the current catalog for fresh origins and
     /// column names. A change to the promised wire types requires a new Parse.
-    fn columns(&mut self, p: &Prepared) -> Result<Option<Vec<Column>>, SqlError> {
+    fn columns(&mut self, p: &Prepared) -> Result<Columns, SqlError> {
         if let Some(stmt @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_) | Statement::Explain(_))) = &p.statement {
             if let Some((footing,columns)) = p.found().as_ref() {
                 if self.batch.stands_on(footing) { return Ok(columns.clone()); }
             }
             let desc = self.batch.describe(stmt, &p.desc.parameters)?;
             p.check_columns(&desc.columns)?;
-            *p.found() = self.batch.footing().map(|f| (f,desc.columns.clone()));
-            return Ok(desc.columns);
+            let columns = Arc::new(desc.columns);
+            *p.found() = self.batch.footing().map(|f| (f,columns.clone()));
+            return Ok(columns);
         }
         // The cursor as it is now; there is no promised row type to keep.
         if let Some(Statement::Fetch { name, is_move: false, .. }) = &p.statement {
-            return Ok(self.batch.cursors().columns(name));
+            return Ok(Arc::new(self.batch.cursors().columns(name)));
         }
-        Ok(p.desc.columns.clone())
+        Ok(Arc::new(p.desc.columns.clone()))
     }
 
     fn check(&self, stmt: &Statement) -> Result<(), SqlError> {
@@ -479,7 +517,7 @@ impl<'a> Session<'a> {
                 b.values.len(), b.statement, oids.len())).into());
         }
         let columns = self.columns(&p)?;
-        let count = columns.as_ref().map_or(0, |c| c.len());
+        let count = (*columns).as_ref().map_or(0, |c| c.len());
         if b.results.len() > 1 && b.results.len() != count {
             return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count)).into());
         }
@@ -495,7 +533,7 @@ impl<'a> Session<'a> {
                 Some(bytes) => {
                     let format = wire::format_at(&b.formats, i);
                     let converted;
-                    let bytes = if let Some(set) = encoding::charset(&self.batch.settings) {
+                    let bytes = if let Some(set) = self.charset() {
                         converted = encoding::parameter(set, oid, format, bytes).map_err(|e| placed(e, &b.portal, i, None))?;
                         &converted
                     } else { bytes };
@@ -826,7 +864,7 @@ impl<'a> Session<'a> {
             if result.is_err() { error_notices(out,db,&self.text); }
             let result = result?;
             let block = db.in_block();
-            self.batch.settings = db.settings().clone();
+            self.batch.adopt_settings();
             return Ok((result, block));
         }
     }
@@ -840,7 +878,7 @@ impl<'a> Session<'a> {
             if simple && result.columns.is_some() { describe(out, &result.columns, formats); }
         }
         // Before the commit below, so that an untranslatable message aborts.
-        let set = encoding::charset(&self.batch.settings);
+        let set = self.charset();
         self.border.seal(out, set)?;
         let max = if limit <= 0 { usize::MAX } else { limit as usize };
         let mut count = 0usize;
@@ -871,7 +909,7 @@ impl<'a> Session<'a> {
     /// The client's text as `standard_conforming_strings = on` would write it.
     fn conforming(&mut self, text: String, out: &mut Vec<u8>) -> Result<String, SqlError> {
         let settings = &self.batch.settings;
-        if settings.value("standard_conforming_strings") != Some("off") { return Ok(text); }
+        if settings.conforms() { return Ok(text); }
         let found = sql::conforming::conforming(&text);
         let (new, warnings) = match found {
             Ok(found) => found,
@@ -957,7 +995,10 @@ impl<'a> Session<'a> {
                 };
                 let prepared = &p.prepared;
                 self.registry.running(self.batch.settings.pid, &prepared.text);
-                self.text = prepared.text.clone();
+                // Its memory serves again, unless a huge statement left it behind.
+                if self.text.capacity() > 65536 { self.text = String::new(); }
+                self.text.clear();
+                self.text.push_str(&prepared.text);
                 let mut keep = true;
                 if let Some(stmt) = &prepared.statement {
                     if p.result.is_none() {
@@ -1013,7 +1054,7 @@ impl<'a> Session<'a> {
             self.batch.cancel.store(false, Ordering::Relaxed);
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             self.context = None;
-            let body = match encoding::charset(&self.batch.settings) {
+            let body = match self.charset() {
                 Some(set) => encoding::request(set, tag, body),
                 None => Ok(body),
             };
@@ -1027,7 +1068,7 @@ impl<'a> Session<'a> {
             };
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             let result = result.and_then(|()| {
-                let set = encoding::charset(&self.batch.settings);
+                let set = self.charset();
                 Ok(self.border.seal(&mut out, set)?)
             });
             let failed = match result {
@@ -1053,7 +1094,7 @@ impl<'a> Session<'a> {
                     }
                     if self.batch.status == b'T' { self.batch.status = b'E'; }
                     wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref());
-                    let set = encoding::charset(&self.batch.settings);
+                    let set = self.charset();
                     if let Err(e) = self.border.seal(&mut out, set) {
                         wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &e, ""), None);
                         self.border.done(&out);
@@ -1070,7 +1111,7 @@ impl<'a> Session<'a> {
                 reported = self.batch.settings.reported();
             }
             // A setting that the client's encoding can't spell goes unreported.
-            let set = encoding::charset(&self.batch.settings);
+            let set = self.charset();
             let _ = self.border.seal(&mut out, set);
             let mut delivering = false;
             if matches!(tag, b'Q' | b'S' | b'F') {
@@ -1147,7 +1188,7 @@ impl Session<'_> {
             return Err(Failure::End);
         };
         for n in &queued { wire::put_notification(out, n.sender, &n.channel, &n.payload); }
-        let set = encoding::charset(&self.batch.settings);
+        let set = self.charset();
         if let Err(e) = self.border.seal(out, set) {
             socket(stream)?.flush_batch(out,false)?;
             fatal(socket(stream)?,e.code,&e.message)?;
@@ -1171,7 +1212,7 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
         portals: BTreeMap::new(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
-        border: encoding::Border::default(),
+        border: encoding::Border::default(), spoken: None,
     };
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// Whether a SELECT keeps out of the way of DDL statements: `monitor` or `advisory`.
 /// All of the functions and views that these are about have names with `pg_`.
 pub fn aside(text: &str) -> bool {
-    text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"pg_")) && (monitor(text) || advisory(text))
+    text.as_bytes().windows(3).any(|w| matches!(w, [p, g, b'_'] if matches!(p, b'p' | b'P') && matches!(g, b'g' | b'G'))) && (monitor(text) || advisory(text))
 }
 
 /// These single-source monitoring queries need only the committed
@@ -67,12 +67,25 @@ pub fn advisory(text: &str) -> bool {
 }
 
 struct Backend {
+    /// Without `state` and the wait for the client, which `list` fills in.
     row: Activity,
+    state: &'static str,
+    /// Waiting for the client's next message.
+    reading: bool,
     admin: bool,
     secret: u32,
     cancel: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     socket: std::net::TcpStream,
+}
+
+impl Backend {
+    fn shown(&self) -> Activity {
+        let mut row = self.row.clone();
+        row.state = self.state.to_string();
+        if self.reading { row.wait = Some(("Client".to_string(), "ClientRead".to_string())); }
+        row
+    }
 }
 
 /// Every statement writes its session's entry, so the entries are divided over
@@ -145,10 +158,8 @@ impl Registry {
         row.role = role.oid;
         row.start = now();
         row.changed = row.start;
-        row.state = "idle".to_string();
-        row.wait = Some(("Client".to_string(), "ClientRead".to_string()));
         let mut live = self.live(row.pid).ok_or("role")?;
-        live.insert(row.pid, Backend { row, secret, admin: role.admin, cancel, stopped, socket });
+        live.insert(row.pid, Backend { row, state: "idle", reading: true, secret, admin: role.admin, cancel, stopped, socket });
         Ok(())
     }
 
@@ -162,22 +173,26 @@ impl Registry {
 
     /// The lock manager can report a wait without exposing lock objects.
     pub fn wait(&self, pid: u32, wait: Option<(&str, &str)>) {
-        self.entry(pid, |b| b.row.wait = wait.map(|(kind, name)| (kind.to_string(), name.to_string())));
+        self.entry(pid, |b| {
+            b.reading = false;
+            b.row.wait = wait.map(|(kind, name)| (kind.to_string(), name.to_string()));
+        });
     }
 
     pub fn idle(&self, pid: u32, status: u8, xid: Option<u64>, application: &str) {
         self.entry(pid, |b| {
-            let r = &mut b.row;
-            r.state = match status {
+            b.state = match status {
                 b'T' => "idle in transaction",
                 b'E' => "idle in transaction (aborted)",
                 _ => "idle",
-            }.to_string();
+            };
+            b.reading = true;
+            let r = &mut b.row;
             if r.application != application { r.application = application.to_string(); }
             r.xid = xid;
             if status == b'I' { r.transaction = 0; }
             r.changed = now();
-            r.wait = Some(("Client".to_string(), "ClientRead".to_string()));
+            r.wait = None;
         });
     }
 }
@@ -201,7 +216,7 @@ impl Sessions for Registry {
     fn list(&self) -> Vec<Activity> {
         let mut all = Vec::new();
         for part in &self.parts {
-            all.extend(part.live.lock().unwrap_or_else(|e| e.into_inner()).values().map(|b| b.row.clone()));
+            all.extend(part.live.lock().unwrap_or_else(|e| e.into_inner()).values().map(Backend::shown));
         }
         all.sort_by_key(|row| row.pid);
         all
@@ -214,8 +229,9 @@ impl Sessions for Registry {
 
     fn running(&self, pid: u32, text: &str) {
         self.entry(pid, |b| {
+            b.state = "active";
+            b.reading = false;
             let r = &mut b.row;
-            r.state = "active".to_string();
             if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
             else if r.query != text { r.query = text.to_string(); }
             r.changed = now();

@@ -81,6 +81,12 @@ struct Pending {
     after: Vec<(u32, Box<dyn Fn(&mut TableCount) + Send>)>,
 }
 
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.indexes.is_empty() && self.changes.is_empty() && self.after.is_empty()
+    }
+}
+
 /// What an `Engine` holds: the shared hub and this session's pending counts.
 #[derive(Default)]
 pub struct Counters {
@@ -264,7 +270,9 @@ impl Counters {
 
     /// Transaction end: counts always land; live/dead follow `commit`.
     pub fn flush(&self, commit: bool) {
-        let Some(p) = self.pend(std::mem::take) else { return };
+        // Without any there is no reason to queue for the totals.
+        let gathered = self.pend(|p| if p.is_empty() { None } else { Some(std::mem::take(p)) });
+        let Some(p) = gathered.flatten() else { return };
         self.books(|hub, local| Self::land(hub, local, p, commit));
     }
 
