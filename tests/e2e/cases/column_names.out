@@ -945,35 +945,34 @@ CREATE VIEW cn_field AS SELECT (row(1, 2)::cn_pair).m;
 --
 tag: CREATE VIEW
 
-=== #158 (line 176)
--- expect: ERROR 0A000
+=== #158 (line 175)
 ALTER TYPE cn_pair RENAME ATTRIBUTE m TO mm;
 --
-ERROR 0A000 (M1 deviation: only the SQLSTATE is checked)
+tag: ALTER TYPE
 
-=== #159 (line 177)
+=== #159 (line 176)
 ALTER TYPE cn_pair RENAME ATTRIBUTE n TO nn;
 --
 tag: ALTER TYPE
 
-=== #160 (line 178)
+=== #160 (line 177)
 SELECT * FROM cn_field;
 --
 columns: m (int4 23)
 row: 1
 tag: SELECT 1
 
-=== #161 (line 179)
+=== #161 (line 178)
 SET client_min_messages = warning;
 --
 tag: SET
 
-=== #162 (line 180)
+=== #162 (line 179)
 DROP SCHEMA w18_names CASCADE;
 --
 tag: DROP SCHEMA
 
-=== #163 (line 181)
+=== #163 (line 180)
 DROP ROLE cn_role;
 --
 tag: DROP ROLE

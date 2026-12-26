@@ -27,7 +27,7 @@ pub(crate) fn carried(table: &Table, uses: u8) -> bool {
 
 pub(crate) fn slots(table: u32, alias: &str) -> Vec<Slot> {
     COLUMNS.iter().zip([-1i16,-2,-3,-4,-5,-6]).map(move |(&(name,ty,wire),number)| Slot {
-        wire, name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: Some((table,number)),
+        wire, name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: Some((table,number)), domain: 0,
     }).collect()
 }
 

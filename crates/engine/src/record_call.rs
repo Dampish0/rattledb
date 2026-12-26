@@ -33,7 +33,7 @@ pub(crate) fn outer_definitions(r: &sql::TableRef,ord: bool) -> Result<Definitio
 pub(crate) fn slots(fields: &[rows::Field],alias: &str) -> Vec<join::Slot> {
     fields.iter().map(|f| join::Slot { wire: builtin_domains::column_wire(f.domain,f.ty), name: f.name.clone(),
         table: alias.to_string(), ty: f.ty,
-        typmod: f.modifier.and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_add(4)).unwrap_or(-1), origin: None,
+        typmod: f.modifier.and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_add(4)).unwrap_or(-1), origin: None, domain: builtin_domains::user(f.domain),
     }).collect()
 }
 

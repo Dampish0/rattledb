@@ -122,6 +122,11 @@ counter is rejected. DEFAULT requests generation. Direct values fail with
 of a SELECT to export them. BEFORE ROW triggers run before generation, so
 constraints, excluded and RETURNING see the recomputed values.
 
+`ALTER COLUMN ... SET EXPRESSION AS (...)` replaces the expression and
+recomputes every row, rebuilds the indexes on the column and checks its
+constraints again. `DROP EXPRESSION [IF EXISTS]` makes it an ordinary column
+that keeps its values.
+
 A partial index contains only rows whose predicate evaluates to true.
 Updates remove the old entry and reconsider the new row. The same key
 projection drives initial builds, uniqueness checks and startup audits.
@@ -239,7 +244,9 @@ DROP CONSTRAINT and ALTER COLUMN SET or DROP NOT NULL. NOT VALID skips
 the initial scan. Validation scans existing rows.
 
 Foreign keys require REFERENCES on the parent table or every referenced
-column, plus a primary key or a matching unique index. They
+column, plus a primary key or a matching unique index. A column may have
+another type than its key if both are whole numbers, both are text, or the
+key is `numeric` and the column a whole number. They
 support composite keys, MATCH SIMPLE and FULL, NO ACTION, RESTRICT,
 CASCADE, SET NULL and SET DEFAULT. DELETE actions may name a subset
 of columns for SET NULL or SET DEFAULT. Checks run at statement end.

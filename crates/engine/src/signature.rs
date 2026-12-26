@@ -226,7 +226,9 @@ impl Engine {
             }
             v.present(false);
         } else if v.ty.oid() == 2249 {
-            let Value::Record(oid, parts, names) = value else { return Err(other()); };
+            let Value::Record(oid, parts, names) = value else {
+                return Err(SqlError::new("0A000", "input of anonymous composite types is not implemented".to_string()));
+            };
             let declared = self.row_fields(*oid).filter(|_| *oid != 2249);
             v.fields = Some(parts.iter().enumerate().map(|(i, (ty, value))| {
                 let name = declared.as_ref().and_then(|f| f.get(i)).map(|f| f.0.clone())
@@ -236,7 +238,12 @@ impl Engine {
             }).collect());
             v.present(true);
         } else {
-            if !matches!(value, Value::Record(..)) && from != Type::Unknown { return Err(other()); }
+            // Any other value goes through its text, as an I/O conversion does.
+            let text;
+            let value = if matches!(value, Value::Record(..) | Value::Text(_)) { value } else {
+                text = Value::Text(self.settings.format(value).unwrap_or_default());
+                &text
+            };
             let Value::Record(_, parts, _) = self.named_value(v.ty, value)? else { return Err(other()); };
             if let Some(fields) = &mut v.fields {
                 for (f, (_, value)) in fields.iter_mut().zip(parts) { f.value = value; }

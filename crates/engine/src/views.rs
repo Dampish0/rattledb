@@ -299,8 +299,8 @@ pub(super) fn columns(plan: &query::Plan, names: &[sql::Ident]) -> Result<Vec<Co
         if !seen.insert(name.clone()) { return Err(SqlError::new("42701",format!("column \"{}\" specified more than once",name))); }
         let ty = t.bound.ty;
         // A column that shows as `oid` or another built-in type keeps it.
-        let domain = t.seen().and_then(builtin_domains::of_wire)
-            .filter(|&(id,array)| builtin_domains::base(id,array) == ty).map_or(0,|(id,_)| id);
+        let domain = t.seen().and_then(builtin_domains::of_wire).filter(|_| t.domain == 0)
+            .filter(|&(id,array)| builtin_domains::base(id,array) == ty).map_or(t.domain,|(id,_)| id);
         // 0 stands for the default of a text type, which an array doesn't have.
         let collation = match t.collation {
             _ if !collations::collatable(ty) => 0,
@@ -437,8 +437,9 @@ impl Engine {
         self.defining_view.set(!populate);
         let bound=self.noting(true,||self.view_plan(&v.query,None,None,None));
         self.defining_view.set(false);
-        let ((plan,calls),literals)=bound?;
-        let cols = columns(&plan,&v.columns)?;
+        let ((plan,mut calls),literals)=bound?;
+        let mut cols = columns(&plan,&v.columns)?;
+        self.domain_sizes(&mut cols);
         for c in &cols { self.type_usage(c.ty,c.domain)?; }
         if !check.is_empty() {
             if let Some(reason) = plan.read_only() {
@@ -459,8 +460,11 @@ impl Engine {
             if t.columns.len() > cols.len() { return Err(SqlError::new("42P16","cannot drop columns from view".to_string())); }
             for (a,b) in t.columns.iter().zip(&cols) {
                 if a.name != b.name { return Err(SqlError::new("42P16",format!("cannot change name of view column \"{}\" to \"{}\"",a.name,b.name))); }
-                if a.ty != b.ty || a.max_length != b.max_length {
-                    return Err(SqlError::new("42P16",format!("cannot change data type of view column \"{}\" from {} to {}",a.name,a.type_display(),b.type_display())));
+                // Older versions stored the type that a domain is over.
+                let (from,to) = (builtin_domains::user(a.domain),builtin_domains::user(b.domain));
+                if a.ty != b.ty || a.max_length != b.max_length || from != 0 && from != to {
+                    let shown = |c: &ColumnDef,domain: u32| if domain == 0 { c.type_display() } else { self.declared_type(c.ty,domain) };
+                    return Err(SqlError::new("42P16",format!("cannot change data type of view column \"{}\" from {} to {}",a.name,shown(a,from),shown(b,to))));
                 }
             }
             let mut work = dependencies.clone();
@@ -483,20 +487,30 @@ impl Engine {
         };
         // A replaced view keeps the defaults of its columns, not its options.
         let defaults: Vec<_> = table.columns.iter().map(|c| c.default.clone()).collect();
+        let before = table.column_names();
         table.columns = cols;
         for (c,default) in table.columns.iter_mut().zip(defaults) { c.default = default; }
         let invoker = parameters::invoker(&options);
         table.settings.options = options;
         self.defining_view.set(true);
         let source=self.settle_view(&v.source,literals,|s|self.view_plan(s,None,None,None).map(|_|()));
+        // The stored text may call a function once for each of its fields.
+        let again=source.and_then(|text| {
+            if text!=v.source {
+                if let Some(Statement::Select(s))=sql::parse_stored(&text)?.pop() { calls=self.view_plan(&s,None,None,None)?.1; }
+            }
+            Ok(text)
+        });
         self.defining_view.set(false);
-        table.view = Some(Definition { source: source?,known: Vec::new(),dependencies,calls,check,
+        table.view = Some(Definition { source: again?,known: Vec::new(),dependencies,calls,check,
             materialized: v.materialized,invoker,populated: v.populated });
         let tag = if populate {
             format!("SELECT {}",self.populate(&table,&plan)?)
         } else if v.materialized { "CREATE MATERIALIZED VIEW".to_string() } else { "CREATE VIEW".to_string() };
         table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
+        let oid = table.oid;
         self.tables.insert(table.key(),table);
+        if !before.is_empty() { self.row_reshaped(oid,&before)?; }
         Ok(QueryResult::command(tag))
     }
 
@@ -564,6 +578,7 @@ impl Engine {
         let own = if materialized { matches!(a,sql::Alter::Cluster(_) | sql::Alter::AccessMethod(_) | sql::Alter::Storage(..) | sql::Alter::Compression(..) | sql::Alter::Statistics(..) | sql::Alter::ColumnSet(..) | sql::Alter::ColumnReset(..)) }
             else { matches!(a,sql::Alter::Default(..)) };
         if !common && !own {
+            self.alter_kind(n,a)?;
             return Err(SqlError::new("42809","operation not supported on views".to_string()));
         }
         self.alter(n,a)?;

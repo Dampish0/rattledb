@@ -172,7 +172,6 @@ SELECT * FROM cn_down;
 SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cn_down'::regclass;
 CREATE TYPE cn_pair AS (m int, n int);
 CREATE VIEW cn_field AS SELECT (row(1, 2)::cn_pair).m;
--- expect: ERROR 0A000
 ALTER TYPE cn_pair RENAME ATTRIBUTE m TO mm;
 ALTER TYPE cn_pair RENAME ATTRIBUTE n TO nn;
 SELECT * FROM cn_field;

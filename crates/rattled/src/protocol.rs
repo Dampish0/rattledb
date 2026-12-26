@@ -393,6 +393,11 @@ impl<'a> Session<'a> {
     }
 
     fn check(&self, stmt: &Statement) -> Result<(), SqlError> {
+        if let (b'E', Statement::RollbackTo(name)) = (self.batch.status, stmt) {
+            if !self.batch.recoverable() {
+                return Err(SqlError::new("3B001", format!("savepoint \"{}\" does not exist", name)));
+            }
+        }
         if self.batch.status == b'E' && !matches!(stmt, Statement::Commit | Statement::Rollback | Statement::Chain(_) | Statement::RollbackTo(_) | Statement::TwoPhase(sql::TwoPhase::Prepare, _)) {
             return Err(SqlError::new("25P02", String::from("current transaction is aborted, commands ignored until end of transaction block")));
         }

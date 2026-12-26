@@ -74,7 +74,7 @@ pub(crate) fn declared_type(db: &Engine,c: &ColumnDef) -> u32 { declared(db,c.ty
 
 /// The OID of a type or, if it is written as one, of the domain or its array.
 pub(crate) fn declared(db: &Engine,ty: Type,domain: u32) -> u32 {
-    if domain == 0 { return ty.oid(); }
+    if domain == 0 { return db.type_oid(ty); }
     if builtin_domains::is(domain) { return builtin_domains::wire_oid(domain,ty.element().is_some()); }
     let array = ty.element().is_some() && db.domain_chain(domain).first().map_or(false,|(_,_,d)| d.ty.element().is_none());
     domain.saturating_add(u32::from(array))
@@ -185,14 +185,28 @@ fn added(ty: Type) -> bool { matches!(ty,Type::Citext | Type::Hstore) || crate::
 fn own_type(db: &Engine,c: &ColumnDef) -> Option<(String,String)> {
     let oid = declared_type(db,c);
     let array = c.ty.element().is_some();
+    if let (0,Type::Named(id)) = (c.domain,c.ty.element().unwrap_or(c.ty)) {
+        if let Some(t) = db.tables.of(id) { return Some((db.space_name(t.schema).to_string(),t.name.clone())); }
+    }
     let mut found = if array { db.objects.types.get(&types::element_oid(oid)).or_else(|| db.objects.types.get(&oid)) }
         else { db.objects.types.get(&oid) }?;
-    // A domain reports its base type, an array of domains the domain.
-    if let (false,named::Data::Domain(d)) = (array,&found.kind) {
-        let Type::Named(base) = d.ty else { return None; };
-        found = db.objects.types.get(&base)?;
+    // A domain reports the type it is over, an array of domains the domain.
+    if let (Some(d),named::Data::Domain(domain)) = (domain_over(db,c),&found.kind) {
+        found = match (db.objects.types.get(&domain.parent),d.ty.element().unwrap_or(d.ty)) {
+            (Some(parent),_) => parent,
+            (None,Type::Named(base)) => db.objects.types.get(&base)?,
+            _ => return None,
+        };
     }
     Some((db.space_name(found.schema).to_string(),found.name.clone()))
+}
+
+/// The domain that a column has, but not the one it is an array of.
+fn domain_over<'a>(db: &'a Engine,c: &ColumnDef) -> Option<&'a named::Domain> {
+    match db.objects.types.get(&builtin_domains::user(c.domain)).map(|t| &t.kind) {
+        Some(named::Data::Domain(d)) if d.ty == c.ty => Some(d),
+        _ => None,
+    }
 }
 
 pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]) {
@@ -221,7 +235,13 @@ pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]
             _ => (N,N),
         };
         let own = own_type(db,c);
-        let len = if c.ty.is_text() || c.ty.is_bits() { c.max_length } else { None };
+        let over = domain_over(db,c);
+        // A domain over a domain says nothing about the base type.
+        let nested = over.map_or(false,|d| builtin_domains::user(d.parent) != 0);
+        // An `oid` is stored as a number, but it isn't one to SQL.
+        let (precision,scale,radix) = if nested || builtin_domains::is(c.domain) { (N,N,N) } else { (precision,scale,radix) };
+        let (seconds,interval_type) = if nested { (N,N) } else { (seconds,interval_type) };
+        let len = if nested { None } else if c.ty.is_text() || c.ty.is_bits() { c.max_length } else { None };
         let mut fields = base.to_vec();
         if let Some(always) = c.identity {
             fields.push(("identity_generation",text(if always {"ALWAYS"} else {"BY DEFAULT"})));
@@ -229,6 +249,10 @@ pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]
                 fields.extend([("identity_start",text(&s.start.to_string())),("identity_increment",text(&s.step.to_string())),
                     ("identity_maximum",text(&s.max.to_string())),("identity_minimum",text(&s.min.to_string())),("identity_cycle",yn(s.cycle))]);
             }
+        }
+        if let (Some(_),Some(t)) = (over,db.objects.types.get(&c.domain)) {
+            fields.extend([("domain_catalog",text(&db.settings.database)),("domain_schema",text(db.space_name(t.schema))),
+                ("domain_name",text(&t.name))]);
         }
         if let Some((space,name)) = db.collation_name(c.collation) {
             fields.extend([("collation_catalog",text(&db.settings.database)),("collation_schema",text(&space)),("collation_name",text(&name))]);

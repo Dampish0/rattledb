@@ -1,0 +1,574 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create schema stc;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+set search_path = stc;
+--
+tag: SET
+
+=== #3 (line 5)
+create table arr(id int primary key, q int[], t text[], i interval, d date, m money, ts timestamp, r int4range, b text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+create index a1 on arr((array_to_string(q,'-')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #5 (line 7)
+create index a2 on arr(array_to_string(t,'-'));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #6 (line 8)
+create index a3 on arr((i::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #7 (line 9)
+create index a4 on arr((d::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #8 (line 10)
+create index a5 on arr((q::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #9 (line 11)
+create index a6 on arr((b::int[]));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #10 (line 12)
+create index a7 on arr((b::interval));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #11 (line 13)
+create index a8 on arr((b::int4range));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #12 (line 14)
+create index a9 on arr((r::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #13 (line 15)
+create index a10 on arr((m::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #14 (line 16)
+create index a11 on arr((b::money));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #15 (line 17)
+create index a12 on arr((ts::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #16 (line 18)
+create index a13 on arr((b::jsonb));
+--
+tag: CREATE INDEX
+
+=== #17 (line 19)
+create index a14 on arr((b::numeric));
+--
+tag: CREATE INDEX
+
+=== #18 (line 20)
+create index a15 on arr((b::uuid));
+--
+tag: CREATE INDEX
+
+=== #19 (line 21)
+create index a16 on arr((id::text));
+--
+tag: CREATE INDEX
+
+=== #20 (line 22)
+create index a17 on arr((q::bigint[]));
+--
+tag: CREATE INDEX
+
+=== #21 (line 23)
+create index a18 on arr((t::varchar[]));
+--
+tag: CREATE INDEX
+
+=== #22 (line 24)
+create index a19 on arr((q::text[]));
+--
+tag: CREATE INDEX
+
+=== #23 (line 25)
+create index a20 on arr((t::int[]));
+--
+tag: CREATE INDEX
+
+=== #24 (line 26)
+create index a21 on arr((ts::date));
+--
+tag: CREATE INDEX
+
+=== #25 (line 27)
+create index a22 on arr((d::timestamp));
+--
+tag: CREATE INDEX
+
+=== #26 (line 28)
+create index a23 on arr((b::bytea));
+--
+tag: CREATE INDEX
+
+=== #27 (line 29)
+create index a24 on arr((b::inet));
+--
+tag: CREATE INDEX
+
+=== #28 (line 30)
+create index a25 on arr((b::bit(3)));
+--
+tag: CREATE INDEX
+
+=== #29 (line 31)
+create index a26 on arr((b::time));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #30 (line 32)
+create index a27 on arr((ts::time));
+--
+tag: CREATE INDEX
+
+=== #31 (line 33)
+create index a28 on arr((i::time));
+--
+tag: CREATE INDEX
+
+=== #32 (line 34)
+create index a29 on arr((b::box));
+--
+ERROR 42704 data type box has no default operator class for access method "btree"
+
+=== #33 (line 35)
+create index a30 on arr((b::json::jsonb));
+--
+tag: CREATE INDEX
+
+=== #34 (line 36)
+create index a31 on arr((b::xml::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #35 (line 37)
+create index a32 on arr((m::numeric));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #36 (line 38)
+create index a33 on arr((id::money));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #37 (line 39)
+create index a34 on arr((id::numeric::money));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #38 (line 40)
+create index a35 on arr((b::tsvector));
+--
+tag: CREATE INDEX
+
+=== #39 (line 41)
+create index a36 on arr((b::regclass));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #40 (line 42)
+create index a37 on arr((id::regclass));
+--
+tag: CREATE INDEX
+
+=== #41 (line 43)
+create index a38 on arr((b::name));
+--
+tag: CREATE INDEX
+
+=== #42 (line 44)
+create index a39 on arr((b::"char"));
+--
+tag: CREATE INDEX
+
+=== #43 (line 45)
+create index a40 on arr((b::boolean));
+--
+tag: CREATE INDEX
+
+=== #44 (line 46)
+create index a41 on arr((b::float8));
+--
+tag: CREATE INDEX
+
+=== #45 (line 47)
+create index a43 on arr((b::macaddr));
+--
+tag: CREATE INDEX
+
+=== #46 (line 48)
+create index a44 on arr((b::tsquery));
+--
+tag: CREATE INDEX
+
+=== #47 (line 49)
+create index a45 on arr((b::int4multirange));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #48 (line 50)
+create index a46 on arr((concat(b,'x')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #49 (line 51)
+create index a47 on arr((format('%s',b)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #50 (line 52)
+create index a48 on arr((quote_literal(b)));
+--
+tag: CREATE INDEX
+
+=== #51 (line 53)
+create index a49 on arr((quote_literal(id)));
+--
+tag: CREATE INDEX
+
+=== #52 (line 54)
+create index a50 on arr((quote_nullable(id)));
+--
+tag: CREATE INDEX
+
+=== #53 (line 55)
+create index a51 on arr((string_to_array(b,',')));
+--
+tag: CREATE INDEX
+
+=== #54 (line 56)
+create index a52 on arr((b||id));
+--
+tag: CREATE INDEX
+
+=== #55 (line 57)
+create index a53 on arr((b||d));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #56 (line 58)
+create index a54 on arr((id||b));
+--
+tag: CREATE INDEX
+
+=== #57 (line 59)
+create index a55 on arr((q||4));
+--
+tag: CREATE INDEX
+
+=== #58 (line 60)
+create index a56 on arr((b||q::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #59 (line 61)
+create index a57 on arr((jsonb_build_object('a',b)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #60 (line 62)
+create index a58 on arr((to_jsonb(b)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #61 (line 63)
+create index a59 on arr((length(b)));
+--
+tag: CREATE INDEX
+
+=== #62 (line 64)
+create index a60 on arr((b::text));
+--
+tag: CREATE INDEX
+
+=== #63 (line 65)
+create index a61 on arr((b::varchar(3)));
+--
+tag: CREATE INDEX
+
+=== #64 (line 66)
+create index a62 on arr((left(b,2)));
+--
+tag: CREATE INDEX
+
+=== #65 (line 67)
+create index a63 on arr((substring(b from 1 for 2)));
+--
+tag: CREATE INDEX
+
+=== #66 (line 68)
+create index a64 on arr((d + 1));
+--
+tag: CREATE INDEX
+
+=== #67 (line 69)
+create index a65 on arr((d - d));
+--
+tag: CREATE INDEX
+
+=== #68 (line 70)
+create index a66 on arr((ts - ts));
+--
+tag: CREATE INDEX
+
+=== #69 (line 71)
+create index a67 on arr((ts + i));
+--
+tag: CREATE INDEX
+
+=== #70 (line 72)
+create index a68 on arr((extract(year from ts)));
+--
+tag: CREATE INDEX
+
+=== #71 (line 73)
+create index a69 on arr((to_char(d,'YYYY')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #72 (line 74)
+create index a70 on arr((d::text::date));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #73 (line 75)
+create index a71 on arr((('1 day'::interval)::text));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #74 (line 76)
+create index a72 on arr((b || '1 day'::interval));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #75 (line 77)
+create index a73 on arr((q = '{1}'));
+--
+tag: CREATE INDEX
+
+=== #76 (line 78)
+create index a74 on arr(id) where b = '2020-01-01'::date::text;
+--
+ERROR 42P17 functions in index predicate must be marked IMMUTABLE
+
+=== #77 (line 79)
+create index a75 on arr(id) where i::text = 'x';
+--
+ERROR 42P17 functions in index predicate must be marked IMMUTABLE
+
+=== #78 (line 80)
+create index a76 on arr(id) where d = '2020-01-01';
+--
+tag: CREATE INDEX
+
+=== #79 (line 81)
+create index a77 on arr(id) where b::date = '2020-01-01';
+--
+ERROR 42P17 functions in index predicate must be marked IMMUTABLE
+
+=== #80 (line 82)
+alter table arr add g1 text generated always as (i) stored;
+--
+tag: ALTER TABLE
+
+=== #81 (line 83)
+alter table arr add g2 text generated always as (d) stored;
+--
+tag: ALTER TABLE
+
+=== #82 (line 84)
+alter table arr add g3 text generated always as (q) stored;
+--
+tag: ALTER TABLE
+
+=== #83 (line 85)
+alter table arr add g4 text generated always as (b||'z') stored;
+--
+tag: ALTER TABLE
+
+=== #84 (line 86)
+alter table arr add g5 text generated always as (id) stored;
+--
+tag: ALTER TABLE
+
+=== #85 (line 87)
+alter table arr add g6 int[] generated always as ('{1}') stored;
+--
+tag: ALTER TABLE
+
+=== #86 (line 88)
+alter table arr add g7 interval generated always as ('1 day') stored;
+--
+tag: ALTER TABLE
+
+=== #87 (line 89)
+alter table arr add g8 varchar(3) generated always as (b) stored;
+--
+tag: ALTER TABLE
+
+=== #88 (line 90)
+alter table arr add g9 text generated always as (ts) stored;
+--
+tag: ALTER TABLE
+
+=== #89 (line 91)
+alter table arr add g10 text generated always as (r) stored;
+--
+tag: ALTER TABLE
+
+=== #90 (line 92)
+create table pt(id int, i interval) partition by range ((i::text));
+--
+ERROR 42P17 functions in partition key expression must be marked IMMUTABLE
+
+=== #91 (line 93)
+select indexname from pg_indexes where tablename='arr' order by 1;
+--
+columns: indexname (name 19)
+row: a13
+row: a14
+row: a15
+row: a16
+row: a17
+row: a18
+row: a19
+row: a20
+row: a21
+row: a22
+row: a23
+row: a24
+row: a25
+row: a27
+row: a28
+row: a30
+row: a35
+row: a37
+row: a38
+row: a39
+row: a40
+row: a41
+row: a43
+row: a44
+row: a48
+row: a49
+row: a50
+row: a51
+row: a52
+row: a54
+row: a55
+row: a59
+row: a60
+row: a61
+row: a62
+row: a63
+row: a64
+row: a65
+row: a66
+row: a67
+row: a68
+row: a73
+row: a76
+row: arr_pkey
+tag: SELECT 44
+
+=== #92 (line 94)
+create table g(d date, s text generated always as (d) stored);
+--
+tag: CREATE TABLE
+
+=== #93 (line 95)
+create table g(d interval, s text generated always as (d::text) stored);
+--
+ERROR 42P07 relation "g" already exists
+
+=== #94 (line 96)
+create table g(d int, s text generated always as (d) stored);
+--
+ERROR 42P07 relation "g" already exists
+
+=== #95 (line 97)
+alter table g alter column s set expression as (now()::text);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #96 (line 98)
+alter table g alter column s set expression as ('x'||d);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #97 (line 99)
+insert into g values (4);
+--
+ERROR 42804 column "d" is of type date but expression is of type integer [position 23]
+
+=== #98 (line 100)
+select * from g;
+--
+columns: d (date 1082) | s (text 25)
+tag: SELECT 0
+
+=== #99 (line 101)
+create table ident(id int generated always as identity, k int primary key);
+--
+tag: CREATE TABLE
+
+=== #100 (line 102)
+alter table ident alter column id drop not null;
+--
+ERROR 42601 column "id" of relation "ident" is an identity column
+
+=== #101 (line 103)
+alter table ident alter column k drop not null;
+--
+ERROR 42P16 column "k" is in a primary key
+
+=== #102 (line 104)
+create function inner_error(int) returns int language sql as 'select 10 / $1';
+--
+tag: CREATE FUNCTION
+
+=== #103 (line 105)
+select inner_error(5), inner_error(0);
+--
+ERROR 22012 division by zero
+
+=== #104 (line 106)
+reset search_path;
+--
+tag: RESET
+
+=== #105 (line 107)
+drop schema stc cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA

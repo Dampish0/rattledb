@@ -9,19 +9,7 @@ pub(super) fn validate_default(column: &ColumnDef, db: literals::Session) -> Res
     if let Some(e) = &column.default {
         let mut binder = default_binder(db);
         let b = binder.bind(e)?;
-        let (from, pos) = (b.ty, b.pos);
-        if binder.try_coerce(b, column.ty, column.max_length, Coercion::Assignment, pos)?.is_none() {
-            return Err(SqlError::at(
-                codes::DATATYPE_MISMATCH,
-                format!(
-                    "column \"{}\" is of type {} but default expression is of type {}",
-                    column.name,
-                    column.ty.name(),
-                    from.name()
-                ),
-                pos,
-            ));
-        }
+        binder.assign_what(b, column, "default expression")?;
     }
     Ok(())
 }
@@ -30,7 +18,8 @@ impl Engine {
     /// `validate_default` of a new definition. Only the database knows a
     /// range type's constructor.
     pub(super) fn check_default(&self,column: &ColumnDef) -> Result<(),SqlError> {
-        validate_default(column,None).or_else(|e| if e.code == "42883" { validate_default(column,Some(self)) } else { Err(e) })
+        validate_default(column,None).or_else(|e| if matches!(e.code,"42883" | "42804") { Ok(()) } else { Err(e) })?;
+        validate_default(column,Some(self)).map_err(|mut e| { if e.code == "42804" { e.position = None; } e })
     }
 
     /// Utility statements report missing relations without a query cursor.
@@ -111,6 +100,8 @@ impl Engine {
             Alter::UsingIndex { .. } => "ADD CONSTRAINT",
             Alter::Inherit(_) => "INHERIT",
             Alter::NoInherit(_) => "NO INHERIT",
+            Alter::SetExpression(..) => "ALTER COLUMN ... SET EXPRESSION",
+            Alter::DropExpression(..) => "ALTER COLUMN ... DROP EXPRESSION",
             _ => return Ok(()),
         };
         let schema = self.resolve_schema(name);
@@ -144,7 +135,7 @@ impl Engine {
         self.alter_kind(name,action)?;
         let mut table = self.ddl_table(name)?.clone();
         if owner { self.require_owner(table.oid,"table",&table.name)?; }
-        let rewrites = matches!(action,Alter::Add(_) | Alter::Drop(..) | Alter::ColumnType(..) | Alter::PrimaryKey { .. } | Alter::Unique { .. });
+        let rewrites = matches!(action,Alter::Add(_) | Alter::Drop(..) | Alter::ColumnType(..) | Alter::SetExpression(..) | Alter::PrimaryKey { .. } | Alter::Unique { .. });
         self.change_table(&table,locks::EXCLUSIVE,rewrites)?;
         self.guard_alter(&table,action)?;
         if let Alter::RenameConstraint(old,new) = action {
@@ -178,13 +169,12 @@ impl Engine {
             }
         }
         let old_key = table.key();
+        let fields = table.column_names();
+        let readers = match action {
+            Alter::Rename(c,new) => self.field_readers(table.oid,&c.name,&new.name),
+            _ => Vec::new(),
+        };
         let mut result = QueryResult::command("ALTER TABLE".to_string());
-        if let Alter::ColumnType(c,..) = action {
-            if let Some((_,label)) = self.column_policies(table.oid,&c.name)?.first() {
-                return Err(SqlError::new("0A000","cannot alter type of a column used in a policy definition".to_string())
-                    .with_detail(format!("{} depends on column \"{}\"",label,c.name)));
-            }
-        }
         match action {
             Alter::Drop(c,_) => self.statistics_column_dropped(table.oid,&c.name)?,
             Alter::ColumnType(c,..) => self.statistics_column_changed(table.oid,&c.name,None)?,
@@ -261,12 +251,21 @@ impl Engine {
                 let i = table.required_column(&id.name)?;
                 let c = table.columns.get_mut(i).ok_or_else(no_transaction)?;
                 if c.generated.is_some() {
-                    return Err(SqlError::new("42601",format!("column \"{}\" of relation \"{}\" is a generated column",c.name,table.name)));
+                    return Err(SqlError::new("42601",format!("column \"{}\" of relation \"{}\" is a generated column",c.name,table.name))
+                        .with_hint(format!("Use ALTER TABLE ... ALTER COLUMN ... {} EXPRESSION instead.",if expr.is_some() { "SET" } else { "DROP" })));
                 }
-                if c.identity.is_some() { return Err(sequence::identity_error(c,false)); }
+                if c.identity.is_some() {
+                    let e = SqlError::new("42601",format!("column \"{}\" of relation \"{}\" is an identity column",c.name,table.name));
+                    return Err(if expr.is_some() { e }
+                        else { e.with_hint("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.".to_string()) });
+                }
                 c.default = expr.clone();
                 self.resolve_default(c)?;
                 self.check_default(c)?;
+            }
+            Alter::SetExpression(id,e) => self.set_expression(&mut table,id,e)?,
+            Alter::DropExpression(id,missing) => {
+                if let Some(note) = self.drop_expression(&mut table,id,*missing)? { result = result.with_notice("NOTICE",note); }
             }
             Alter::Identity(id,change) => {
                 if matches!(change,sql::IdentityChange::Drop(true)) {
@@ -281,10 +280,11 @@ impl Engine {
             Alter::NotNull(id,set) => {
                 let i = table.required_column(&id.name)?;
                 let c = table.columns.get(i).ok_or_else(no_transaction)?;
-                if !set && (table.primary_key.contains(&i) || c.identity.is_some()) {
-                    return Err(SqlError::new("42P16",if c.identity.is_some() {
-                        format!("column \"{}\" of relation \"{}\" is an identity column",id.name,table.name)
-                    } else { format!("column \"{}\" is in a primary key",id.name) }));
+                if !set && c.identity.is_some() {
+                    return Err(SqlError::new("42601",format!("column \"{}\" of relation \"{}\" is an identity column",id.name,table.name)));
+                }
+                if !set && table.primary_key.contains(&i) {
+                    return Err(SqlError::new("42P16",format!("column \"{}\" is in a primary key",id.name)));
                 }
                 if *set && table.scan(&self.tx()?,self.cancel.as_deref())?.iter().any(|(_,row)| row.get(i).map_or(true,Value::is_null)) {
                     return Err(self.contains_null(&table,&id.name));
@@ -326,6 +326,7 @@ impl Engine {
                 }
                 let column = self.make_column(table.schema,&table.name,c)?;
                 self.check_default(&column)?;
+                self.not_in_itself(&table,column.ty,column.domain)?;
                 self.append_column(&mut table,column,c.not_null)?;
                 if c.primary_key {
                     table.add_key(c.key_name.clone(), &[c.name.clone()], c.name.position)?;
@@ -405,6 +406,12 @@ impl Engine {
                     }
                     policies.push(sequence::Found { what: sequence::Dependent::Check { table: child,rule },label,on: root.clone() });
                 }
+                if let Some(i) = table.column_index(&old.name) {
+                    for (at,f) in self.field_users(table.oid,i,&root) {
+                        found.add_at(at,f.label.clone(),&root);
+                        policies.push(f);
+                    }
+                }
                 // An exclusion constraint needs the columns that its expressions
                 // and predicate read; the loop below drops it with them.
                 if let Some(i) = table.column_index(&old.name) {
@@ -483,7 +490,10 @@ impl Engine {
         table.tidy();
         table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
         self.tables.remove(&old_key);
+        let (oid,shown) = (table.oid,table.name.clone());
         self.tables.insert(table.key(), table);
+        if matches!(action,Alter::Add(_) | Alter::Drop(..)) { self.row_reshaped(oid,&fields)?; }
+        if let Alter::Rename(old,_) = action { self.follow_field(readers,&format!("table \"{}\"",shown),&old.name)?; }
         Ok(result)
     }
 }
@@ -493,10 +503,11 @@ impl Engine {
     pub(super) fn append_column(&self, table: &mut Table, column: ColumnDef, required: bool) -> Result<(), SqlError> {
         let name = column.name.clone();
         let plain = column.generated.is_none();
+        if !plain || column.default.is_some() || column.identity.is_some() { self.row_fixed(table)?; }
         let default = self.column_default(&column)?;
         table.columns.push(column);
-        self.settle_generated(table)?;
-        table.bind_generated().map_err(|mut e| { e.position = None; e })?;
+        let last = table.columns.len().saturating_sub(1);
+        self.settle_generated(table,|n| n == last).and_then(|_| table.bind_generated()).map_err(|mut e| { e.position = None; e })?;
         let rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
         for (tid, mut row) in rows {
             self.check_cancel()?;
@@ -567,27 +578,46 @@ impl Engine {
             .with_detail(format!("{} depends on column \"{}\"",label,col)))
     }
 
+    /// The default of `c` with a literal bound to the type that the column
+    /// has now, so that it stays that type's when the column changes.
+    fn typed_default(&self,c:&ColumnDef) -> Option<sql::Expr> {
+        let e = c.default.clone()?;
+        if !matches!(e.kind,ExprKind::String(_)) || builtin_domains::is(c.domain) { return Some(e); }
+        let suffix = if c.ty.element().is_some() { "[]" } else { "" };
+        let name = match self.type_pin(c.ty,0) {
+            Some(pin) => format!("{}{}",pin.write().trim_matches('"'),suffix),
+            None if c.ty == Type::Bpchar => "bpchar".to_string(),
+            None => c.ty.name().to_string(),
+        };
+        let (position,height) = (e.position,e.height.saturating_add(1));
+        let type_name = sql::TypeName { dimensions: 0,name,modifiers: Vec::new(),position };
+        Some(sql::Expr { kind: ExprKind::Cast { operand: Box::new(e),type_name },position,height })
+    }
+
     /// Evaluate USING against the old descriptor. Build trees from final
     /// tuples so a permutation of unique keys has no transient conflicts.
     fn change_type(&mut self,t:&mut Table,id:&sql::Ident,ty:&sql::TypeName,using:Option<&sql::Expr>,
         collation:Option<&sql::Ident>) -> Result<(),SqlError> {
         let i = t.required_column(&id.name)?;
-        if let Some(name) = t.dependent(i) {
-            return Err(SqlError::new("0A000","cannot alter type of a column used by a generated column".to_string())
-                .with_detail(format!("Column \"{}\" is used by generated column \"{}\".",id.name,name)));
+        let mut c = t.columns.get(i).ok_or_else(no_transaction)?.clone();
+        let (target,max,domain) = self.declared_column(ty)?;
+        self.not_in_itself(t,target,domain)?;
+        if c.identity.is_some() && (domain != 0 || !matches!(target,Type::Int2 | Type::Int4 | Type::Int8)) {
+            return Err(SqlError::new("22023","identity column type must be smallint, integer, or bigint".to_string()));
         }
-        self.fixed_type(t,&id.name)?;
-        let rules = self.rules_of(t,&id.name)?;
+        if c.generated.is_some() && using.is_some() {
+            return Err(SqlError::new("42611","cannot specify USING when altering type of generated column".to_string())
+                .with_detail(format!("Column \"{}\" is a generated column.",id.name)));
+        }
         let split = t.part.key.is_some() || t.part.parent.is_some();
         if split && !self.needing(t,&id.name).is_empty() {
             return Err(SqlError::new("0A000","changing the type of a partitioned table's column that a foreign key references is not supported".to_string()));
         }
-        let (target,max,domain) = self.declared_column(ty)?;
-        let mut c = t.columns.get(i).ok_or_else(no_transaction)?.clone();
         let value = match using {
             Some(e) => self.settled(t,e,"transform expression")?.1,
             None => Bound::new(Kind::Column(i),c.ty,id.position),
         };
+        c.default = self.typed_default(&c);
         c.collation = match collation {
             Some(n) => self.column_collation(Some(&n.name),target)?,
             None => self.domain_collation(domain)?,
@@ -596,16 +626,51 @@ impl Engine {
         c.max_length = max;
         c.domain = domain;
         c.dimensions = ty.dimensions;
-        self.check_default(&c)?;
-        let b = Binder::new(None,"ALTER TABLE").assign(value,&c).map_err(|_|SqlError::new("42804",
-            format!("column \"{}\" cannot be cast automatically to type {}",id.name,target.name())))?;
+        let shown = self.declared_type(target,domain);
+        let refused = |e: SqlError,message: String| if e.code == "42804" { SqlError::new("42804",message) } else { e };
+        let mut binder = Binder::new(None,"ALTER TABLE");
+        binder.engine = Some(self);
+        let b = binder.assign(value,&c).map_err(|e| {
+            if e.code != "42804" { return e; }
+            if using.is_some() {
+                return SqlError::new("42804",format!("result of USING clause for column \"{}\" cannot be cast automatically to type {}",id.name,shown))
+                    .with_hint("You might need to add an explicit cast.".to_string());
+            }
+            let (oid,modifier) = system::query_tree::column_type(self,t,i,&c);
+            let full = if domain == 0 { builtin::format_type(oid,Some(i64::from(modifier))) } else { None };
+            let e = SqlError::new("42804",format!("column \"{}\" cannot be cast automatically to type {}",id.name,shown));
+            if c.generated.is_some() { return e; }
+            e.with_hint(format!("You might need to specify \"USING {}::{}\".",system::quote(&id.name),full.unwrap_or_else(|| shown.clone())))
+        })?;
+        self.check_default(&c).map_err(|e| refused(e,format!("default for column \"{}\" cannot be cast automatically to type {}",id.name,shown)))?;
+        if let Some(e) = &c.generated {
+            t.stored(e,"column generation expression",Some(&c),Some(self)).map_err(|e|
+                refused(e,format!("generation expression for column \"{}\" cannot be cast automatically to type {}",id.name,shown)))?;
+        }
+        if let Some(name) = t.dependent(i) {
+            return Err(SqlError::new("0A000","cannot alter type of a column used by a generated column".to_string())
+                .with_detail(format!("Column \"{}\" is used by generated column \"{}\".",id.name,name)));
+        }
+        self.fixed_type(t,&id.name)?;
+        self.row_fixed(t)?;
+        let rules = self.rules_of(t,&id.name)?;
         *t.columns.get_mut(i).ok_or_else(no_transaction)? = c;
-        t.rebind()?;
+        // Only the database knows which class an enum or a composite type has.
+        if let Some((own,_)) = self.class_input(domain,target).filter(|(own,_)| matches!(own,3500 | 2249)) {
+            for x in &mut t.indexes {
+                let Some(access) = &mut x.extra.access else { continue; };
+                for (n,class) in std::sync::Arc::make_mut(access).classes.iter_mut().enumerate() {
+                    if x.keys.get(n) != Some(&i) || x.extra.expressions.contains_key(&n) { continue; }
+                    if let Some(oid) = syscat::methods::default_beside(*class,own) { *class = oid; }
+                }
+            }
+        }
+        t.rebind().map_err(|mut e| { e.position = None; e })?;
         // An index over the column may now read a user type as text.
         for x in &t.indexes {
             for (clause,(_,b)) in x.extra.expressions.values().map(|e| ("index expression",e))
                 .chain(x.extra.predicate.iter().map(|e| ("index predicate",e))) {
-                if constraints::references(b).contains(&i) && stored_types::text_conversion(b) {
+                if constraints::references(b).contains(&i) && volatility::stable(b) {
                     return Err(stored::volatility_error(clause));
                 }
             }
@@ -617,30 +682,93 @@ impl Engine {
                 self.bound_check(t,e).map_err(|mut e| { e.position = None; e })?;
             }
         }
+        self.recompute(t,i,Some(&b),&rules)
+    }
+
+    /// `SET EXPRESSION AS (e)`: a new expression for a generated column, and
+    /// new values for the rows.
+    fn set_expression(&mut self,t:&mut Table,id:&sql::Ident,e:&sql::Expr) -> Result<(),SqlError> {
+        let i = t.required_column(&id.name)?;
+        if !t.is_generated(&id.name) {
+            return Err(SqlError::new("55000",format!("column \"{}\" of relation \"{}\" is not a generated column",id.name,t.name)));
+        }
+        let rules = self.rules_of(t,&id.name)?;
+        t.columns.get_mut(i).ok_or_else(no_transaction)?.generated = Some(e.clone());
+        self.settle_generated(t,|n| n == i).and_then(|()| t.bind_generated()).map_err(|mut e| { e.position = None; e })?;
+        self.row_fixed(t)?;
+        self.statistics_column_changed(t.oid,&id.name,None)?;
+        self.column_changed(t.oid,&id.name,None)?;
+        self.recompute(t,i,None,&rules)
+    }
+
+    /// `DROP EXPRESSION [IF EXISTS]`: the values stay as they are.
+    fn drop_expression(&self,t:&mut Table,id:&sql::Ident,missing:bool) -> Result<Option<SqlError>,SqlError> {
+        if system_columns::is_name(&id.name) && t.column_index(&id.name).is_none() {
+            return Err(SqlError::new("0A000",format!("cannot alter system column \"{}\"",id.name)));
+        }
+        let i = t.required_column(&id.name)?;
+        if !t.is_generated(&id.name) {
+            let message = format!("column \"{}\" of relation \"{}\" is not a stored generated column",id.name,t.name);
+            return if missing { Ok(Some(SqlError::new("00000",format!("{}, skipping",message)))) } else { Err(SqlError::new("55000",message)) };
+        }
+        t.columns.get_mut(i).ok_or_else(no_transaction)?.generated = None;
+        t.bind_generated()?;
+        Ok(None)
+    }
+
+    /// Write the rows of `t` again after the column `i` took a new definition,
+    /// with `value` of the old row in it unless it is generated. Its indexes
+    /// and the constraints `rules` follow.
+    fn recompute(&mut self,t:&mut Table,i:usize,value:Option<&Bound>,rules:&[String]) -> Result<(),SqlError> {
+        let domain = t.columns.get(i).ok_or_else(no_transaction)?.domain;
         let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
         for (tid,mut row) in rows {
             self.check_cancel()?;
-            let next = eval(&Execution::new(self),&b,&row,&[])?;
-            if domain!=0 { self.check_domain(domain,&next)?; }
-            *row.get_mut(i).ok_or_else(no_transaction)? = next;
+            if let Some(b) = value {
+                let next = eval(&Execution::new(self),b,&row,&[])?;
+                *row.get_mut(i).ok_or_else(no_transaction)? = next;
+            }
             t.generate(self,&mut row)?;
+            let c = t.columns.get(i).ok_or_else(no_transaction)?;
+            if c.not_null && row.get(i).map_or(true,|v| v.is_null()) { return Err(self.contains_null(t,&c.name)); }
+            if domain != 0 { self.check_domain(domain,row.get(i).ok_or_else(no_transaction)?)?; }
             let row = check_row(t,row,&self.visibility(t,&[]))?;
             self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,tid,&row)?;
         }
         for n in 0..t.indexes.len() { self.rebuild(t,n)?; }
         let col = t.columns.get(i).ok_or_else(no_transaction)?.name.clone();
-        self.recheck_column(t,&col,&rules)
+        self.recheck_column(t,&col,rules)
     }
 }
 
+/// Why `DROP EXPRESSION` is refused on a child table.
+pub(super) fn expression_inherited() -> SqlError {
+    SqlError::new("42P16","cannot drop generation expression from inherited column".to_string())
+}
+
+/// Why `DROP EXPRESSION` is refused on a parent table alone.
+pub(super) fn expression_alone() -> SqlError {
+    SqlError::new("0A000","ALTER TABLE / DROP EXPRESSION must be applied to child tables too".to_string())
+}
+
 impl Table {
+    pub(super) fn is_generated(&self,name:&str) -> bool {
+        self.columns.iter().any(|c| c.name == name && c.generated.is_some())
+    }
+
     pub(super) fn dependent(&self,i:usize) -> Option<String> {
         self.generated.iter().find(|(_,b)|constraints::references(b).contains(&i))
             .and_then(|(n,_)|self.columns.get(*n)).map(|c|c.name.clone())
     }
 
     pub(super) fn rename_stored(&mut self,old:&str,new:&str,relation:bool) {
-        let mut pending:Vec<_> = self.columns.iter_mut().filter_map(|c|c.generated.as_mut()).collect();
+        rename_columns(self.stored_trees(),old,new,relation);
+    }
+
+    /// The expressions that the table's definition holds.
+    pub(super) fn stored_trees(&mut self) -> Vec<&mut sql::Expr> {
+        let mut pending:Vec<_> = self.columns.iter_mut()
+            .flat_map(|c|c.generated.iter_mut().chain(c.default.iter_mut())).collect();
         for x in &mut self.indexes {
             pending.extend(x.extra.expressions.values_mut().chain(x.extra.predicate.iter_mut()).map(|(e,_)|e));
         }
@@ -648,7 +776,7 @@ impl Table {
             if let constraints::Test::Check(e) = &mut r.test { pending.push(e); }
         }
         for p in self.part.key.iter_mut().flat_map(|k| &mut k.parts) { pending.extend(p.expr.as_mut().map(|(e,_)| e)); }
-        rename_columns(pending,old,new,relation);
+        pending
     }
 
     pub(super) fn rebind(&mut self) -> Result<(),SqlError> {

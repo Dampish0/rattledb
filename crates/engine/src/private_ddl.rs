@@ -144,7 +144,7 @@ fn lockable(t: &Table) -> bool {
     t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.plain()
 }
 
-fn not_private(tx: &Txn) -> SqlError {
+pub(super) fn not_private(tx: &Txn) -> SqlError {
     tx.deny();
     SqlError::new("25006", "cannot execute the statement on private definitions".to_string())
 }

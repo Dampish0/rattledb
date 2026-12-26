@@ -239,7 +239,14 @@ impl Engine {
         Ok(())
     }
 
-    fn column_label(&self, oid: u32) -> String {
+    /// The type of a column or value of the type `ty`, or of the domain
+    /// `domain` over it, as an error names it.
+    pub(super) fn declared_type(&self, ty: Type, domain: u32) -> String {
+        let array = domain != 0 && ty.element().is_some() && self.user_parameter(domain).map_or(true, |(own, _)| own.element().is_none());
+        self.declared_label(ty, &Declared { domain, array, ..Declared::default() })
+    }
+
+    pub(super) fn column_label(&self, oid: u32) -> String {
         if let Some((ty, domain)) = self.user_parameter(oid) {
             return self.declared_label(ty, &Declared { domain, array: domain != 0 && ty.element().is_some(), ..Declared::default() });
         }

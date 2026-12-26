@@ -186,7 +186,14 @@ impl Engine {
                 exprs.push(None);
             } else {
                 binder.target = targets.get(i).and_then(|&n| table.columns.get(n)).map(|c| c.ty);
-                exprs.push(Some(binder.bind(e)?));
+                exprs.push(Some(binder.bind(e).map_err(|mut error| {
+                    // The parser's array in `a[1]` has no name here.
+                    if let Some(rest) = error.message.strip_prefix("subscripted assignment to \"\"") {
+                        let name = targets.get(i).and_then(|&n| table.columns.get(n)).map_or("",|c| c.name.as_str());
+                        error.message = format!("subscripted assignment to \"{}\"{}",name,rest);
+                    }
+                    error
+                })?));
             }
         }
         if let Some(extra) = values.get(targets.len()) {

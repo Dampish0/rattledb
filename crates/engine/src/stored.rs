@@ -36,7 +36,7 @@ fn mutable(b:&Bound,db:literals::Session) -> bool {
             "clock_timestamp"|"jsonb_path_exists_tz"|"jsonb_path_match_tz"|"jsonb_path_query_first_tz"|"jsonb_path_query_array_tz"|"#extgen_random_uuid"|"set_config"|"nextval"|"setval"|"currval"|"lastval"|
             "current_user"|"session_user"|"current_schema"|"current_setting"|"random"|"random_normal"|"setseed") || crate::signals::volatile(name) || crate::lo_functions::is_function(name) ||
             crate::extensions::mutable(name) || crate::search::mutable(name) || crate::json_eval::mutable(name,args) ||
-            matches!(name.as_str(),"to_char"|"to_number"|"to_date"|"make_timestamptz"|"to_json"|"to_jsonb"|"row_to_json"|"array_to_json") ||
+            matches!(name.as_str(),"to_char"|"to_number"|"to_date"|"make_timestamptz"|"to_json"|"to_jsonb"|"row_to_json"|"array_to_json"|"array_to_string") ||
             matches!(name.as_str(),"age"|"timezone") && args.len()==1 || name=="to_timestamp" && args.len()==2 ||
             matches!(name.as_str(),"+"|"-"|"age"|"date_part"|"extract"|"date_trunc"|"date_add"|"date_subtract") && args.len()==2
                 && args.iter().any(|a|a.ty==Timestamptz) ||
@@ -65,7 +65,7 @@ impl Table {
         let mut binder = Binder::new(Some(&scope),clause);
         binder.engine = db;
         let mut b = binder.bind(e)?;
-        if let Some(c) = column { b = binder.assign(b,c)?; }
+        if let Some(c) = column { b = binder.assign_what(b,c,"default expression")?; }
         let mut stack = vec![&b];
         while let Some(node) = stack.pop() {
             if !matches!(clause,"transform expression"|"statistics expressions") && mutable(node,db) { return Err(volatility_error(clause)); }

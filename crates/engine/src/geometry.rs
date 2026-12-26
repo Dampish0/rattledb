@@ -256,10 +256,11 @@ impl crate::bind::Binder<'_> {
         let expected = if axes.chars().all(|c| c == 'i') { element } else { ty };
         let target = args.first().and_then(|b| b.kind.column_slot())
             .and_then(|i| self.scope.and_then(|s| s.columns.get(i))).map_or_else(String::new, |c| c.name.clone());
-        let (from, pos) = (new.ty, new.pos);
+        let (from, pos) = (self.label(&new), new.pos);
         let Some(new) = self.try_coerce(new, expected, None, crate::bind::Coercion::Assignment, pos)? else {
             return Err(SqlError::at(codes::DATATYPE_MISMATCH, format!(
-                "subscripted assignment to \"{}\" requires type {} but expression is of type {}", target, expected.name(), from.name()), at)
+                "subscripted assignment to \"{}\" requires type {} but expression is of type {}", target,
+                self.engine.map_or_else(|| expected.name().to_string(), |db| db.type_name(expected)), from), at)
                 .with_hint("You will need to rewrite or cast the expression.".to_string()));
         };
         if axes != "i" { return Err(out_of_range("wrong number of array subscripts")); }

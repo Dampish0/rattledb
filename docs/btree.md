@@ -175,6 +175,8 @@ the absent-link sentinel. Traversal is iterative with at most 32 levels.
 Each logical column is prefix-free. A separate marker orders NULLs.
 Descending inverts payload bytes. C text escapes NUL as 00 FF and ends
 in 00 00. Numeric compares sign, decimal point position and padded digits.
+A composite value holds the key of each field in turn, with 02 for a NULL
+field, and ends with 00.
 All indexes suffix the key with a big-endian TID for version ordering
 (its round trip is proved: [proofs.md](proofs.md)).
 A leaf split keeps the shortest prefix of the right minimum exceeding the

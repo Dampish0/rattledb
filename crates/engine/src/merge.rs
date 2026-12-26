@@ -224,7 +224,7 @@ impl Engine {
             let mut scope = full.clone();
             let action = scope.columns.len();
             scope.columns.push(join::Slot { wire: None, name: "#merge_action".to_string(), table: String::new(),
-                ty: Type::Text, typmod: -1, origin: None });
+                ty: Type::Text, typmod: -1, origin: None, domain: 0 });
             scope.names.insert("#merge".to_string(),vec![action]);
             // `*` lists the source's columns before the target's.
             let mut visible = source_visible;

@@ -73,6 +73,9 @@ pub const OPCLASSES: &str = "10047|403|money_ops|2099|790|t|0
 10089|405|jsonb_ops|4034|3802|t|0
 10090|2742|jsonb_ops|4036|3802|t|25
 10091|2742|jsonb_path_ops|4037|3802|f|23
+10034|403|record_ops|2994|2249|t|0
+10035|405|record_ops|6194|2249|t|0
+10036|403|record_image_ops|3194|2249|f|0
 ";
 // oid | method | name
 pub const OPFAMILIES: &str = "2099|403|money_ops
@@ -130,6 +133,9 @@ pub const OPFAMILIES: &str = "2099|403|money_ops
 4199|403|multirange_ops
 4225|405|multirange_ops
 6158|783|multirange_ops
+2994|403|record_ops
+6194|405|record_ops
+3194|403|record_image_ops
 ";
 // oid | family | left | right | strategy | purpose | operator | method | sort family
 pub const AMOPS: &str = "10225|2099|790|790|1|s|902|403|0
@@ -454,6 +460,17 @@ pub const AMOPS: &str = "10225|2099|790|790|1|s|902|403|0
 10222|2097|1042|1042|3|s|1054|403|0
 10223|2097|1042|1042|4|s|2329|403|0
 10224|2097|1042|1042|5|s|2330|403|0
+10235|2994|2249|2249|1|s|2990|403|0
+10236|2994|2249|2249|2|s|2992|403|0
+10237|2994|2249|2249|3|s|2988|403|0
+10238|2994|2249|2249|4|s|2993|403|0
+10239|2994|2249|2249|5|s|2991|403|0
+10240|3194|2249|2249|1|s|3190|403|0
+10241|3194|2249|2249|2|s|3192|403|0
+10242|3194|2249|2249|3|s|3188|403|0
+10243|3194|2249|2249|4|s|3193|403|0
+10244|3194|2249|2249|5|s|3191|403|0
+10277|6194|2249|2249|1|s|2988|405|0
 ";
 // oid | family | left | right | number | procedure
 pub const AMPROCS: &str = "10099|2099|790|790|1|cash_cmp
@@ -641,6 +658,10 @@ pub const AMPROCS: &str = "10099|2099|790|790|1|cash_cmp
 10096|2097|1042|1042|1|btbpchar_pattern_cmp
 10097|2097|1042|1042|2|btbpchar_pattern_sortsupport
 10098|2097|1042|1042|4|btequalimage
+10106|2994|2249|2249|1|btrecordcmp
+10107|3194|2249|2249|1|btrecordimagecmp
+10183|6194|2249|2249|1|hash_record
+10184|6194|2249|2249|2|hash_record_extended
 ";
 // oid | name | left | right | commutator
 pub const OPERATORS: &str = "900|=|790|790|900

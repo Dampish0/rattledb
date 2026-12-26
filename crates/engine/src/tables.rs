@@ -94,7 +94,7 @@ impl Engine {
         let mut table = Table { unlogged: s.unlogged, generated:Vec::new(), rules: Vec::new(), view: None, schema, owner: self.sec().name(self.uid()).to_string(), comments: BTreeMap::new(), key_name, name: name.clone(), oid, columns, primary_key, indexes: Vec::new(), part: Default::default(), settings };
         self.like_names(&mut table,&origins);
         self.descend_from(&mut table,lineage)?;
-        self.settle_generated(&mut table)?;
+        self.settle_generated(&mut table,|_| true)?;
         table.bind_generated()?;
         for (_,b) in &table.generated {
             if constraints::references(b).is_empty() { eval(&Execution::new(self),b,&[],&[])?; }

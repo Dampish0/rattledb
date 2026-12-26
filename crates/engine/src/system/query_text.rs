@@ -3,7 +3,7 @@
 
 use super::*;
 use super::query_tree::*;
-use super::resolve::{How,UNKNOWN};
+use super::resolve::{How,RECORD,UNKNOWN};
 use sql::JoinKind;
 
 /// The step of the indentation, and how far it goes before it starts over.
@@ -607,6 +607,10 @@ impl<'a> Printer<'a> {
                 self.part(arg,false,Around::Other)?;
                 self.put(&format!(" IS {}",text));
                 self.close();
+            }
+            Form::Cast { explicit,arg,.. } if arg.ty == RECORD && matches!(arg.kind,Form::Row(_)) => {
+                self.expr(arg,true)?;
+                if *explicit { let ty = self.label(e.ty,e.typmod)?; self.put(&format!("::{}",ty)); }
             }
             Form::Cast { explicit: false,arg,.. } if !implicit => self.part(arg,false,Around::Other)?,
             Form::Cast { arg,.. } => {

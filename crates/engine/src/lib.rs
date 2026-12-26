@@ -46,6 +46,7 @@ mod views;
 mod literals;
 mod named;
 mod rows;
+mod row_types;
 mod record_call;
 mod regtype;
 mod convalidated;
@@ -84,6 +85,7 @@ mod persistence;
 mod methods;
 mod exclusion;
 mod stored;
+mod stored_fields;
 mod stored_types;
 mod access;
 mod explain;
@@ -163,6 +165,8 @@ mod overlaps;
 mod routine_check;
 mod routine_options;
 mod signature;
+mod volatility;
+mod domain_columns;
 mod srf;
 pub use settings::{Settings, TRANSACTION_TIMEOUT, micros};
 mod join;
@@ -319,6 +323,8 @@ struct Target {
     name: String,
     /// The table's OID and the column's number, for a column taken straight from a table.
     origin: Option<(u32, i16)>,
+    /// The user's domain that the column has or is an array of, or 0.
+    domain: u32,
     /// The collation that a view or `CREATE TABLE AS` column of this gets, or 0.
     collation: u32,
 }

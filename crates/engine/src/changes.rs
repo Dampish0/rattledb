@@ -159,7 +159,7 @@ impl Engine {
                 let ty = if self.objects.types.contains_key(&col.type_oid) { Type::Named(col.type_oid) }
                     else { parameter_type(col.type_oid)? };
                 list.push(join::Slot { name:c.columns.get(i).map_or(col.name,|id|id.name.clone()),
-                    table:c.name.name.clone(),ty,wire:None,typmod:col.type_modifier,origin:None });
+                    table:c.name.name.clone(),ty,wire:None,typmod:col.type_modifier,origin:None,domain:0 });
             }
             slots = Some(list);
         }

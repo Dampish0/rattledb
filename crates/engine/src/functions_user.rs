@@ -1045,12 +1045,12 @@ impl Engine {
         let record = self.function_record(b);
         if !record.is_empty() {
             return Ok(record.iter().map(|f| join::Slot { wire: self.domain_wire(f.domain,f.ty),
-                name: f.name.clone(), table: alias.to_string(), ty: f.ty, typmod: -1, origin: None }).collect());
+                name: f.name.clone(), table: alias.to_string(), ty: f.ty, typmod: -1, origin: None, domain: builtin_domains::user(f.domain) }).collect());
         }
         let f = self.called(b)?;
         Ok(f.outputs.iter().enumerate().map(|(i,(n,ty))| join::Slot { wire: self.output_wire(&f,i),
             name: if n.is_empty() { alias.to_string() } else { n.clone() },
-            table: alias.to_string(), ty: *ty, typmod: -1, origin: None,
+            table: alias.to_string(), ty: *ty, typmod: -1, origin: None, domain: f.results.get(i).map_or(0,|d| builtin_domains::user(d.domain)),
         }).collect())
     }
 
@@ -1319,6 +1319,8 @@ impl Engine {
     fn invoke_sql(&mut self,f:&Routine,args:Vec<Var>) -> Result<Vec<Row>,SqlError> {
         self.sql_arguments = true;
         let mut last = Rows::default();
+        // A place in the body is none in the client's statement.
+        let inner = |mut e: SqlError| { e.position = None; e };
         let statements = if f.sql_body { sql::parse_stored(&f.body)? } else {
             sql::parse_in(&f.body,Some(&self.settings.database)).map_err(|mut e| { e.position=None; e })?
         };
@@ -1327,8 +1329,8 @@ impl Engine {
             if let Some(ids)=f.body_bindings.get(i) {
                 let saved=self.begin_bindings(Some(ids),true)?;
                 let result=self.routine_inputs(&mut stmt).and_then(|_|self.spi_statement(&stmt));
-                last=self.end_bindings(saved,result)?.0;
-            } else { last=self.spi_statement(&stmt)?; }
+                last=self.end_bindings(saved,result).map_err(inner)?.0;
+            } else { last=self.spi_statement(&stmt).map_err(inner)?; }
         }
         if f.outputs.is_empty() { return Ok(Vec::new()); }
         if !f.set { last.rows.truncate(1); }

@@ -324,6 +324,7 @@ impl Engine {
     pub(super) fn type_label(&self,oid: u32) -> Option<String> {
         if let Some(name) = builtin_domains::label(oid) { return Some(name.to_string()); }
         if let Some(name) = self.extension_type_label(oid) { return Some(name); }
+        if let Some(t) = self.row_array_of(oid) { return self.type_label(t.oid).map(|name| format!("{}[]",name)); }
         if oid >= 16384 {
             if let Some(t) = self.tables.of(oid) {
                 return Some(if self.visible(oid) { quote(&t.name) }

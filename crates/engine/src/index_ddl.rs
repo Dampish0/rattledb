@@ -63,6 +63,12 @@ impl Engine {
                 };
                 if t.kind() == "view" { return Err(not_a_table(&name.name)); }
                 self.require_owner(t.oid, "table", &t.name)?;
+                if t.part.key.is_some() {
+                    self.standalone("REINDEX TABLE").map_err(|mut e| {
+                        e.context = Some(format!("while reindexing partitioned table \"{}.{}\"", self.space_name(t.schema), t.name));
+                        e
+                    })?;
+                }
                 if t.indexes.is_empty() {
                     let message = if s.concurrently {
                         format!("table \"{}\" has no indexes that can be reindexed concurrently", t.name)
@@ -160,9 +166,11 @@ impl Engine {
         };
         if t.kind() == "view" { return Err(not_a_table(&name.name)); }
         self.require_owner(t.oid, "table", &t.name)?;
+        self.guard_events(&t,"CLUSTER")?;
         match &s.index {
             Some(index) => {
                 self.cluster_on(&mut t, Some(&index.name))?;
+                if t.part.key.is_some() { self.standalone("CLUSTER")?; }
                 t.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
                 self.tables.insert(key, t);
             }

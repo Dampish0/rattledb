@@ -1300,7 +1300,7 @@ impl Engine {
             for (i, t) in targets.iter().enumerate() {
                 namespace.visible.push(i);
                 namespace.columns.push(join::Slot { wire: t.seen(),
-                    name: t.name.clone(), table: String::new(), ty: t.bound.ty, typmod: t.bound.typmod, origin: None,
+                    name: t.name.clone(), table: String::new(), ty: t.bound.ty, typmod: t.bound.typmod, origin: None, domain: t.domain,
                 });
             }
         }
@@ -1325,7 +1325,7 @@ impl Engine {
                         if schema.is_none() && scope.map_or(Ok(None), |s| s.entry(None, name, *position))?.is_none() {
                             let fields = self.local_star(name)?;
                             if !fields.is_empty() {
-                                targets.extend(fields.into_iter().map(|(name, bound)| Target { bound, name, origin:None, wire:None, collation: 100 }));
+                                targets.extend(fields.into_iter().map(|(name, bound)| Target { bound, name, origin:None, domain:0, wire:None, collation: 100 }));
                                 continue;
                             }
                         }
@@ -1362,7 +1362,7 @@ impl Engine {
                             let bound = binder.column_at(i, *position)?;
                             let wire = column.origin.and_then(|(id,n)| system::wire(id,n)).or_else(|| column_wire(&bound));
                             let collation = self.derived_collation(None,&bound,&collations::Read { columns: &namespace.columns, aggregates: &binder.aggregates, windows: &binder.windows });
-                            targets.push(Target { bound, name: column.name.clone(), origin: column.origin,wire,collation });
+                            targets.push(Target { bound, name: column.name.clone(), origin: column.origin,domain: column.domain,wire,collation });
                         }
                     }
                 }
@@ -1370,12 +1370,16 @@ impl Engine {
                     if let ExprKind::Function { name,args,.. } = &expr.kind {
                         if name == "#field*" {
                             let row = binder.bind(args.first().ok_or_else(no_transaction)?)?;
-                            for (name, bound) in binder.fields(&row)? {
+                            let fields = binder.fields(&row)?;
+                            self.note_spread(expr.position, fields.iter().map(|f| f.0.clone()).collect());
+                            for (name, bound) in fields {
+                                self.note_field(expr.position, &name, &row);
                                 let wire = builtin::wire(&bound).or_else(|| column_wire(&bound));
-                                targets.push(Target { bound, name, origin:None, wire, collation: 100 });
+                                targets.push(Target { bound, name, origin:None, domain:0, wire, collation: 100 });
                             }
                             continue;
                         }
+                        if alias.is_none() && name.starts_with("#field") { self.note_label(expr.position); }
                     }
                     let bound = binder.bind(expr)?;
                     let bound = if resolve_unknown && bound.ty == Type::Unknown { binder.coerce_implicit(bound, Type::Text)? } else { bound };
@@ -1383,6 +1387,7 @@ impl Engine {
                         Kind::Column(i) | Kind::WireColumn(i,_) if !matches!(expr.kind,ExprKind::Cast { .. }) => namespace.columns.get(i).and_then(|c| c.origin),
                         _ => None,
                     };
+                    let domain = self.domain_of(&bound,expr,&namespace.columns);
                     let name = match (alias, &bound.kind) {
                         (Some(a), _) => a.clone(),
                         (None, Kind::Scalar(plan)) => plan.targets.first().map_or_else(|| column_name(expr), |t| t.name.clone()),
@@ -1400,7 +1405,7 @@ impl Engine {
                             .or_else(|| column_wire(&bound)),
                     };
                     let collation = self.derived_collation(Some(expr),&bound,&collations::Read { columns: &namespace.columns, aggregates: &binder.aggregates, windows: &binder.windows });
-                    targets.push(Target { bound, name, origin,wire,collation });
+                    targets.push(Target { bound, name, origin,domain,wire,collation });
                 }
             }
         }
@@ -1643,6 +1648,7 @@ impl Engine {
             // The arms' collation, unless they name two that differ.
             let collation = column.iter().map(|t| t.collation).reduce(collations::merged).unwrap_or(0);
             let ty = bind::common_type(&bounds, name)?;
+            let domain = column.iter().map(|t| t.domain).reduce(|a,b| if a == b { a } else { 0 }).unwrap_or(0);
             let (mut typmod, mut pos, mut called) = (-1, 0, String::new());
             for (n,t) in column.iter_mut().enumerate() {
                 if n == 0 {
@@ -1659,7 +1665,7 @@ impl Engine {
             if !(s.all && s.op == sql::SetOp::Union) { crate::geometry::equality(ty,pos)?; }
             types.push(ty);
             let bound = Bound { kind: Kind::Column(i), ty, typmod, pos };
-            targets.push(Target { bound, name: called, origin: None,wire,collation });
+            targets.push(Target { bound, name: called, origin: None,domain,wire,collation });
         }
         Ok((SetPlan { op: s.op, all: s.all, left, right, rows, types }, targets))
     }
@@ -1917,7 +1923,7 @@ fn slots(c: &sql::Cte, plan: &Plan) -> Result<Vec<join::Slot>,SqlError> {
     for (i,t) in plan.targets.iter().enumerate() {
         slots.push(join::Slot { wire: t.seen(),
             name: c.columns.get(i).map_or_else(|| t.name.clone(), |a| a.name.clone()),
-            table: c.name.name.clone(), ty:t.bound.ty, typmod:t.bound.typmod,origin:t.origin,
+            table: c.name.name.clone(), ty:t.bound.ty, typmod:t.bound.typmod,origin:t.origin,domain:t.domain,
         });
     }
     Ok(slots)
@@ -2001,7 +2007,7 @@ impl Engine {
             }
             let mut rec = Recursive { id:c.name.position, search:None,cycle:None };
             let generated = |id: &sql::Ident,ty,wire| join::Slot { wire,
-                name:id.name.clone(), table:c.name.name.clone(), ty, typmod:-1, origin:None,
+                name:id.name.clone(), table:c.name.name.clone(), ty, typmod:-1, origin:None, domain:0,
             };
             if let Some(s) = &c.search {
                 rec.search = Some((s.breadth,recursive_keys(&s.keys,&cols)?));

@@ -78,7 +78,7 @@ impl Engine {
                 (out, Column::Query(Query::read(form, words, out, Some(column.clone())), column_path, defaults))
             };
             let typmod = out.modifier.and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_add(4)).unwrap_or(-1);
-            slots.push(join::Slot { wire: None, name: column.clone(), table: alias.to_string(), ty: out.ty, typmod, origin: None });
+            slots.push(join::Slot { wire: None, name: column.clone(), table: alias.to_string(), ty: out.ty, typmod, origin: None, domain: 0 });
             columns.push((index, made));
         }
         let mut nested = Vec::new();

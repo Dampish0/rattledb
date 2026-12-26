@@ -116,7 +116,6 @@ Known differences, kept out of those files:
 | Whole row of a table in an error message (`upper(t)`, `max(t)`, `t + 1`) | names the row type | says `record` |
 | `pg_typeof` of a `record` variable, or of a domain variable | the row type, the domain | `record`, the base type |
 | `t.f` for a built-in function `f` other than `count`, `to_json`, `to_jsonb` and `row_to_json` | accepted | 42703 |
-| `RENAME ATTRIBUTE` that a view uses | the view follows | 0A000 |
 | `DROP TYPE` of a type that a `CHECK` or an index names only after `RETURNING` | not always recorded: it can drop the type and then fail with `cache lookup failed` | 2BP01 |
 | A SQL function returning `record` whose columns don't match the call | 42P13 or 22001 with a `during startup` context, before its statements run | the same error without the context, after they ran (and are rolled back) |
 | `lo_import`, `lo_export` of server files ([large objects](large_objects.md)) | accepted for a superuser | 0A000 |
@@ -196,7 +195,14 @@ Known differences, kept out of those files:
 | `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a `reg*` field in the text of a whole row; an untyped literal for a `reg*` field in `ROW(...)::t`; `pg_typeof` of a domain over them; `RAISE` of a `reg*` variable | `42883`; prints the name; read by its input rules; names the domain; prints the name | accepted; prints the number; `22P02`; names the base type; prints the number |
 | `CREATE CAST` from `oid`, `name` or a `reg*` type | makes the cast | warns that the source is a domain and ignores the cast |
 | `DROP EXTENSION pg_trgm` while a view uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that view too |
-| Row type of a relation as an array column (`orm_mv[]`) | accepted | 42704; the array type is only listed in `pg_type` |
+| Row type of a system catalog as a column type (`c pg_namespace`) | accepted | 42704 |
+| `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
+| `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |
+| `SET EXPRESSION` and `DROP EXPRESSION` on one column in the same statement | 55000 in either order | runs them as written |
+| An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
+| `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
+| Foreign keys that reference a partitioned table, in `pg_constraint` | one more row for each partition | one row |
+| `ROW(1, 'x'::text)` in a stored default, printed back | keeps the cast | `ROW(1, 'x')` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |
 | An index or constraint over `date(x)`, `int4pl(a, b)` and other functions behind a cast or operator, printed back | the call | the cast or operator, such as `(x)::date` |
 | `char(n) ~ 'x$'` | matches against the padded value | strips the padding first (`LIKE` keeps it) |

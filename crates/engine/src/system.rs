@@ -3,7 +3,7 @@
 mod activity;
 pub(crate) mod deparse;
 mod query_text;
-mod query_tree;
+pub(super) mod query_tree;
 pub(super) mod relations;
 mod resolve;
 pub(crate) use resolve::has_operator;

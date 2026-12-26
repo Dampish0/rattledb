@@ -26,23 +26,6 @@ pub(super) fn cast_types(e: &Expr) -> Vec<u32> {
     found
 }
 
-/// Whether an expression reads or writes a user type as text, which
-/// PostgreSQL holds to be stable, not immutable: labels can be renamed.
-pub(super) fn text_conversion(b: &Bound) -> bool {
-    let named = |t: Type| matches!(t.element().unwrap_or(t),Type::Named(id) if id != 2249);
-    let string = |t: Type| matches!(t.element().unwrap_or(t),Type::Text | Type::Varchar | Type::Bpchar);
-    let mut pending = vec![b];
-    while let Some(b) = pending.pop() {
-        match &b.kind {
-            Kind::Cast { operand,.. } if named(operand.ty) && string(b.ty) => return true,
-            Kind::Call(name,args) if name == "#named" && args.iter().any(|a| string(a.ty)) => return true,
-            _ => {}
-        }
-        pending.extend(b.children());
-    }
-    false
-}
-
 fn statistics_text(db: &Engine,e: &Expr) -> Option<String> {
     let text = system::deparse::expression(db,e)?;
     Some(if !matches!(e.kind,ExprKind::Function { .. }) && !text.starts_with('(') { format!("({})",text) } else { text })

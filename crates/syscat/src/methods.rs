@@ -175,10 +175,16 @@ fn takes(intype: u32, ty: Type) -> bool { accepts(intype,ty) || intype == 1042 &
 /// takes a named type. The catalog layer refuses a composite, which only
 /// it can tell from an enum.
 fn fits(c: &Class, ty: Type) -> bool {
-    takes(c.intype,ty) || c.method == 2742 && c.intype == ANYENUM && matches!(ty,Type::Named(_))
+    takes(c.intype,ty) || matches!(ty,Type::Named(_)) && (c.method == 2742 && c.intype == ANYENUM || user_class(c))
 }
 
 const ANYENUM: u32 = 3500;
+
+/// The input type of a class for composite types.
+const RECORD: u32 = 2249;
+
+/// Whether `c` is a btree or hash class for every enum or composite type.
+pub fn user_class(c: &Class) -> bool { matches!(c.method,403 | 405) && matches!(c.intype,ANYENUM | RECORD) }
 
 /// Whether the class is for enum types only.
 pub fn enum_class(oid: u32) -> bool { btree_gin::classes().any(|c| c.oid == oid && c.intype == ANYENUM) }
@@ -204,6 +210,13 @@ fn unsupported(method: &str, what: &str) -> SqlError {
 pub fn btree_class(name: &str, ty: Type) -> Option<bool> {
     let named: Vec<Class> = classes().into_iter().filter(|c| c.method == 403 && c.name == name).collect();
     if named.is_empty() { None } else { Some(named.iter().any(|c| accepts(c.intype,ty))) }
+}
+
+/// The default class for `intype` of the access method that the class `oid`
+/// belongs to.
+pub fn default_beside(oid: u32, intype: u32) -> Option<u32> {
+    let method = class(oid)?.method;
+    classes().into_iter().find(|c| c.method == method && c.default && c.intype == intype).map(|c| c.oid)
 }
 
 pub fn default_class(am: u32, ty: Type) -> Option<Class> { default_in(classes(),am,ty) }
@@ -327,7 +340,7 @@ pub fn resolve(spec: &sql::Access, columns: &[(Type,bool,bool)], declared: &[Opt
     let mut options = spec.options.clone();
     for (n,(ty,desc,first)) in columns.iter().enumerate() {
         let written = spec.opclasses.get(n).and_then(|c| c.as_deref());
-        let own = declared.get(n).copied().flatten().filter(|_| am == 2742);
+        let own = declared.get(n).copied().flatten().filter(|d| am == 2742 || matches!(am,403 | 405) && matches!(d.0,ANYENUM | RECORD));
         let c = resolve_class(name,am,written,*ty,own,installed)?;
         if let Some(op) = spec.operators.get(n) {
             exclusion_operator(&c,*ty,op)?;
@@ -352,7 +365,7 @@ pub fn btree_classes(spec: &sql::Access, types: &[Type], installed: Installed) -
     for (n,ty) in types.iter().enumerate() {
         let Some(name) = spec.opclasses.get(n).and_then(|c| c.as_deref()) else { continue; };
         let c = resolve_class("btree",403,Some(name),*ty,None,installed)?;
-        if default_class(403,*ty).map(|d| d.oid) != Some(c.oid) { out.insert(n,c.oid); }
+        if !(user_class(&c) && c.default) && default_class(403,*ty).map(|d| d.oid) != Some(c.oid) { out.insert(n,c.oid); }
     }
     Ok(out)
 }

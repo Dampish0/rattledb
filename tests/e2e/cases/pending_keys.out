@@ -1,0 +1,670 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema pek;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = pek;
+--
+tag: SET
+
+=== #3 (line 4)
+create table p(id int primary key, u int unique);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table c(id int primary key, r int references p deferrable initially deferred, x int);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #6 (line 7)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #7 (line 8)
+alter table c add y int;
+--
+ERROR 55006 cannot ALTER TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #8 (line 9)
+rollback;
+--
+tag: ROLLBACK
+
+=== #9 (line 10)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #10 (line 11)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #11 (line 12)
+create index on c(x);
+--
+ERROR 55006 cannot CREATE INDEX "c" because it has pending trigger events
+transaction status: E
+
+=== #12 (line 13)
+rollback;
+--
+tag: ROLLBACK
+
+=== #13 (line 14)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #14 (line 15)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #15 (line 16)
+truncate c;
+--
+ERROR 55006 cannot TRUNCATE "c" because it has pending trigger events
+transaction status: E
+
+=== #16 (line 17)
+rollback;
+--
+tag: ROLLBACK
+
+=== #17 (line 18)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #18 (line 19)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #19 (line 20)
+drop table c;
+--
+ERROR 55006 cannot DROP TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #20 (line 21)
+rollback;
+--
+tag: ROLLBACK
+
+=== #21 (line 22)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #22 (line 23)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #23 (line 24)
+alter table p add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #24 (line 25)
+rollback;
+--
+tag: ROLLBACK
+
+=== #25 (line 26)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #26 (line 27)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #27 (line 28)
+alter table c rename x to z;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #28 (line 29)
+rollback;
+--
+tag: ROLLBACK
+
+=== #29 (line 30)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #30 (line 31)
+insert into c values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #31 (line 32)
+set constraints all immediate;
+--
+tag: SET CONSTRAINTS
+transaction status: T
+
+=== #32 (line 33)
+alter table c add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #33 (line 34)
+rollback;
+--
+tag: ROLLBACK
+
+=== #34 (line 35)
+insert into c values (1);
+--
+tag: INSERT 0 1
+
+=== #35 (line 36)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #36 (line 37)
+update c set x = 2;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #37 (line 38)
+alter table c add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #38 (line 39)
+rollback;
+--
+tag: ROLLBACK
+
+=== #39 (line 40)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #40 (line 41)
+update c set r = null;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #41 (line 42)
+alter table c add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #42 (line 43)
+rollback;
+--
+tag: ROLLBACK
+
+=== #43 (line 44)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #44 (line 45)
+update c set r = 5;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #45 (line 46)
+alter table c add y int;
+--
+ERROR 55006 cannot ALTER TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #46 (line 47)
+rollback;
+--
+tag: ROLLBACK
+
+=== #47 (line 48)
+insert into p values (1,1),(2,2);
+--
+tag: INSERT 0 2
+
+=== #48 (line 49)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #49 (line 50)
+delete from p where id = 2;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #50 (line 51)
+alter table p add y int;
+--
+ERROR 55006 cannot ALTER TABLE "p" because it has pending trigger events
+transaction status: E
+
+=== #51 (line 52)
+rollback;
+--
+tag: ROLLBACK
+
+=== #52 (line 53)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #53 (line 54)
+update p set u = 7 where id = 2;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #54 (line 55)
+alter table p add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #55 (line 56)
+rollback;
+--
+tag: ROLLBACK
+
+=== #56 (line 57)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #57 (line 58)
+update p set id = 7 where id = 2;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #58 (line 59)
+alter table p add y int;
+--
+ERROR 55006 cannot ALTER TABLE "p" because it has pending trigger events
+transaction status: E
+
+=== #59 (line 60)
+rollback;
+--
+tag: ROLLBACK
+
+=== #60 (line 61)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #61 (line 62)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #62 (line 63)
+insert into c values (2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #63 (line 64)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #64 (line 65)
+alter table c add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #65 (line 66)
+rollback;
+--
+tag: ROLLBACK
+
+=== #66 (line 67)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #67 (line 68)
+insert into c values (2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #68 (line 69)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #69 (line 70)
+set constraints all immediate;
+--
+tag: SET CONSTRAINTS
+transaction status: T
+
+=== #70 (line 71)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #71 (line 72)
+alter table c add y int;
+--
+ERROR 55006 cannot ALTER TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #72 (line 73)
+rollback;
+--
+tag: ROLLBACK
+
+=== #73 (line 74)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #74 (line 75)
+insert into c values (2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #75 (line 76)
+delete from c where id = 2;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #76 (line 77)
+alter table c add y int;
+--
+ERROR 55006 cannot ALTER TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #77 (line 78)
+rollback;
+--
+tag: ROLLBACK
+
+=== #78 (line 79)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #79 (line 80)
+delete from c;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #80 (line 81)
+alter table c add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #81 (line 82)
+rollback;
+--
+tag: ROLLBACK
+
+=== #82 (line 83)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #83 (line 84)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #84 (line 85)
+vacuum c;
+--
+ERROR 25001 VACUUM cannot run inside a transaction block
+transaction status: E
+
+=== #85 (line 86)
+rollback;
+--
+tag: ROLLBACK
+
+=== #86 (line 87)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #87 (line 88)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #88 (line 89)
+cluster c using c_pkey;
+--
+ERROR 55006 cannot CLUSTER "c" because it has pending trigger events
+transaction status: E
+
+=== #89 (line 90)
+rollback;
+--
+tag: ROLLBACK
+
+=== #90 (line 91)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #91 (line 92)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #92 (line 93)
+reindex table c;
+--
+tag: REINDEX
+transaction status: T
+
+=== #93 (line 94)
+rollback;
+--
+tag: ROLLBACK
+
+=== #94 (line 95)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #95 (line 96)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #96 (line 97)
+create trigger tt before insert on c for each row execute function suppress_redundant_updates_trigger();
+--
+tag: CREATE TRIGGER
+transaction status: T
+
+=== #97 (line 98)
+rollback;
+--
+tag: ROLLBACK
+
+=== #98 (line 99)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #99 (line 100)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #100 (line 101)
+alter table c disable trigger all;
+--
+ERROR 55006 cannot ALTER TABLE "c" because it has pending trigger events
+transaction status: E
+
+=== #101 (line 102)
+rollback;
+--
+tag: ROLLBACK
+
+=== #102 (line 103)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #103 (line 104)
+insert into c values (3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #104 (line 105)
+comment on table c is 'x';
+--
+tag: COMMENT
+transaction status: T
+
+=== #105 (line 106)
+rollback;
+--
+tag: ROLLBACK
+
+=== #106 (line 107)
+create table c2(id int primary key, r int references p);
+--
+tag: CREATE TABLE
+
+=== #107 (line 108)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #108 (line 109)
+insert into c2 values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #109 (line 110)
+alter table c2 add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #110 (line 111)
+rollback;
+--
+tag: ROLLBACK
+
+=== #111 (line 112)
+create table u(id int unique deferrable initially deferred, v int);
+--
+tag: CREATE TABLE
+
+=== #112 (line 113)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #113 (line 114)
+insert into u values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #114 (line 115)
+alter table u add y int;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #115 (line 116)
+rollback;
+--
+tag: ROLLBACK
+
+=== #116 (line 117)
+reset search_path;
+--
+tag: RESET
+
+=== #117 (line 118)
+drop schema pek cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA

@@ -97,6 +97,7 @@ impl Engine {
 
     /// The element type of an array type, or 0.
     pub(super) fn element_of(&self, oid: u32) -> u32 {
+        if let Some(t) = self.row_array_of(oid) { return t.oid; }
         if oid > 16384 && !self.objects.types.contains_key(&oid) {
             let id = oid.saturating_sub(1);
             return if self.objects.types.contains_key(&id) { id } else { 0 };
@@ -112,6 +113,7 @@ impl Engine {
     /// The array type over a type, or 0.
     pub(super) fn array_over(&self, oid: u32) -> u32 {
         if self.objects.types.contains_key(&oid) { return types::array_oid(oid); }
+        if self.tables.of(oid).is_some() { return super::row_array(oid); }
         field(oid,6).map(number).or_else(|| added().into_iter().find(|t| t.oid() == oid).map(|t| t.array().oid())).unwrap_or(0)
     }
 

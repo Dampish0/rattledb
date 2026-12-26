@@ -284,6 +284,18 @@ impl<'a> Parser<'a> {
                     Alter::NotNull(id, set)
                 } else if self.eat_kw("default") {
                     Alter::Default(id,if set { Some(self.expr()?) } else { None })
+                } else if self.eat_kw("expression") {
+                    if set {
+                        self.expect_kw("as")?;
+                        self.expect(&TokenKind::LParen)?;
+                        let e = self.expr()?;
+                        self.expect(&TokenKind::RParen)?;
+                        Alter::SetExpression(id, e)
+                    } else {
+                        let missing = self.eat_kw("if");
+                        if missing { self.expect_kw("exists")?; }
+                        Alter::DropExpression(id, missing)
+                    }
                 } else if set {
                     Alter::Identity(id, IdentityChange::Set(self.generated()?))
                 } else {

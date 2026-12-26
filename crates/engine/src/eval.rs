@@ -48,6 +48,12 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             Ok(Value::Int4(mask))
         }
         Kind::TypeOf(arg) => {
+            if let Kind::Call(name,args) = &arg.kind {
+                if let Some(Ok(id)) = name.strip_prefix("#declared").map(str::parse::<u32>) {
+                    for a in args { eval(engine,a,row,aggregates)?; }
+                    return Ok(Value::Text(engine.engine.declared_type(arg.ty,id)));
+                }
+            }
             eval(engine,arg,row,aggregates)?;
             if let Kind::Call(name,_) = &arg.kind {
                 if name == "#pseudo2277" { return Ok(Value::Text("anyarray".to_string())); }

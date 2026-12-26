@@ -57,6 +57,22 @@ fn prefix(index: &index::Index, key: &[usize]) -> bool {
     index.eligible() && index.keys.len() >= key.len() && index.keys.iter().take(key.len()).all(|i| key.contains(i))
 }
 
+/// A key's value in the type of the column on the other side. None if that
+/// type has no such value, so no row there can have it.
+fn as_key(value: Value, ty: Type) -> Option<Value> {
+    match (value,ty) {
+        (Value::Int2(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v as i64))),
+        (Value::Int4(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v as i64))),
+        (Value::Int8(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v))),
+        (Value::Number(v),Type::Int2 | Type::Int4 | Type::Int8) => {
+            let n = v.to_i64().ok()?;
+            if types::compare(&Value::Number(v),&Value::Int8(n)).ok()? != Some(Ordering::Equal) { return None; }
+            access::compatible(Value::Int8(n),ty)
+        }
+        (v,_) => access::compatible(v,ty),
+    }
+}
+
 pub(super) fn same(a: &[Value], b: &[Value]) -> Result<bool,SqlError> {
     for (x,y) in a.iter().zip(b) {
         if x.is_null() && y.is_null() { continue; }
@@ -258,7 +274,7 @@ impl Engine {
                 let n = key.iter().position(|i| *i == slot).ok_or_else(no_transaction)?;
                 let ty = t.columns.get(slot).ok_or_else(no_transaction)?.ty;
                 let v = values.get(n).ok_or_else(no_transaction)?;
-                let Some(v) = access::compatible(v.clone(),ty) else { return Ok(rows); };
+                let Some(v) = as_key(v.clone(),ty) else { return Ok(rows); };
                 probe.push(v);
             }
             let probed = tx.range(ix.oid,btree::Bound::Included(&probe),btree::Bound::Included(&probe),btree::Direction::Forward,|_,tid| {
@@ -453,7 +469,7 @@ impl Engine {
                         if matches!(action,Action::NoAction) {
                             let r = c.rules.iter().find(|r|&r.name==rule).ok_or_else(no_transaction)?;
                             if self.timing.deferred(r.oid,initial) {
-                                self.timing.foreign(r.oid,initial,true,key);
+                                self.timing.foreign(Some(t.oid),r.oid,initial,true,key);
                                 continue;
                             }
                         }
@@ -508,7 +524,9 @@ impl Engine {
                         }
                         if let Some(mode) = f.mode {
                             if self.timing.deferred(rule.oid,mode) {
-                                self.timing.foreign(rule.oid,mode,false,project(t,&f.columns,&row)?);
+                                let key = project(t,&f.columns,&row)?;
+                                let on = Some(t.oid).filter(|_| old.is_none() || !key.iter().any(Value::is_null));
+                                self.timing.foreign(on,rule.oid,mode,false,key);
                                 continue;
                             }
                         }
@@ -582,7 +600,8 @@ impl Engine {
             let c = t.columns.get(a).ok_or_else(no_transaction)?;
             let k = parent.columns.get(b).ok_or_else(no_transaction)?;
             let (x,y) = (c.ty,k.ty);
-            if x != y && !(x.is_text() && y.is_text()) && !matches!((x,y),(Type::Int4,Type::Int8)|(Type::Int8,Type::Int4)) {
+            let whole = |t: Type| matches!(t,Type::Int2 | Type::Int4 | Type::Int8);
+            if x != y && !(x.is_text() && y.is_text()) && !(whole(x) && (whole(y) || y == Type::Numeric)) {
                 return Err(SqlError::new("42804",format!("foreign key constraint \"{}\" cannot be implemented",name))
                     .with_detail(format!("Key columns \"{}\" and \"{}\" are of incompatible types: {} and {}.",
                         c.name,k.name,self.type_name(x),self.type_name(y))));
@@ -797,7 +816,7 @@ impl Timing {
 
     pub fn waiting(&self) -> bool { self.state().queue.waiting() }
 
-    pub fn holds(&self,wanted:impl Fn(&constraint_triggers::Deferral) -> bool) -> bool { self.state().queue.holds(wanted) }
+    pub fn holds(&self,table:u32) -> bool { self.state().queue.holds(table) }
 
     /// Queue an event of a trigger that is deferred now. Gives the variables
     /// back when it is not.
@@ -817,10 +836,20 @@ impl Timing {
 
     pub fn mark(&self,id:u32,initial:bool) { self.state().constraints.insert(id,initial); }
 
-    fn foreign(&self,oid:u32,initial:bool,parent:bool,key:Row) {
+    /// `parent` says which side of the key changed, and `table` whose row it
+    /// was, unless the change needs no check in PostgreSQL.
+    fn foreign(&self,table:Option<u32>,oid:u32,initial:bool,parent:bool,key:Row) {
         let mut state = self.state();
+        if let Some(table) = table { state.queue.check(table,oid,initial); }
         state.constraints.insert(oid,initial);
         state.foreign.entry(oid).or_default().push((parent,key));
+    }
+
+    /// After the checks that were due have passed.
+    fn checked(&self) {
+        let mut state = self.state();
+        let Pending { modes,queue,.. } = &mut *state;
+        queue.checked(|id,initial| !modes.deferred(id,initial));
     }
 
     fn deferred(&self,id:u32,initial:bool) -> bool { self.state().modes.deferred(id,initial) }
@@ -907,6 +936,7 @@ impl Engine {
         }
         let saved = std::mem::replace(&mut self.timing.state().modes,next);
         if let Err(e) = self.recheck(false).and_then(|_| self.fire_events(false)) { self.timing.state().modes = saved; return Err(e); }
+        self.timing.checked();
         let mut result = QueryResult::command("SET CONSTRAINTS".to_string());
         if !self.explicit {
             result = result.with_notice("WARNING",SqlError::new("25P01","SET CONSTRAINTS can only be used in transaction blocks".to_string()));

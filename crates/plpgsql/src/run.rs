@@ -364,7 +364,13 @@ impl<S: Spi> Frame<'_, S> {
         if !value.is_null() && !matches!(value, Value::Record(..)) && self.row_result().is_some() && from != Type::Unknown {
             return Err(err("42804", "cannot return non-composite value from function returning composite type"));
         }
-        self.rows.push(vec![self.spi.coerce(&value, from, to, None)?]);
+        let value = self.spi.coerce(&value, from, to, None).map_err(|mut e| {
+            if !self.set && e.context.is_none() {
+                e.context = Some(format!("PL/pgSQL function {} while casting return value to function's return type", self.signature));
+            }
+            e
+        })?;
+        self.rows.push(vec![value]);
         Ok(())
     }
 
@@ -452,8 +458,20 @@ impl<S: Spi> Frame<'_, S> {
             let mut v = self.declare(&decl.name, &decl.spec)?;
             v.required = decl.required;
             if !decl.init.is_empty() {
-                let x = self.expr(&decl.init)?;
-                assign(self.spi, &mut v, x.ty, &x.value)?;
+                let set = self.expr(&decl.init).and_then(|x| {
+                    // Unlike an assignment, this doesn't read a row from text.
+                    if v.fields.is_some() && !matches!(x.value, Value::Null | Value::Record(..)) {
+                        return Err(err("42804", "cannot assign non-composite value to a record variable"));
+                    }
+                    assign(self.spi, &mut v, x.ty, &x.value)
+                });
+                set.map_err(|mut e| {
+                    if e.context.is_none() {
+                        e.context = Some(format!("PL/pgSQL function {} line {} during statement block local variable initialization",
+                            self.signature, self.line));
+                    }
+                    e
+                })?;
             } else if v.required {
                 return Err(err("23502", &format!("variable \"{}\" must have a default value, since it's declared NOT NULL", v.name)));
             }

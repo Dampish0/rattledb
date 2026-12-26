@@ -213,6 +213,10 @@ pub enum Alter {
     Constraint(Constraint, bool),
     Validate(Ident),
     Default(Ident, Option<Expr>),
+    /// `ALTER COLUMN c SET EXPRESSION AS (e)`.
+    SetExpression(Ident, Expr),
+    /// `ALTER COLUMN c DROP EXPRESSION`, with `IF EXISTS` true.
+    DropExpression(Ident, bool),
     Identity(Ident, IdentityChange),
     NotNull(Ident, bool),
     Add(ColumnDef),

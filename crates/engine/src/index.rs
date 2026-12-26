@@ -286,6 +286,13 @@ impl Table {
     }
 }
 
+/// Refuse a type whose values have no order.
+fn ordered(ty: Type) -> Result<(), SqlError> {
+    if !matches!(ty, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) && ty.geo().is_none() { return Ok(()); }
+    Err(SqlError::new("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.name()))
+        .with_hint("You must specify an operator class for the index or define a default operator class for the data type.".to_string()))
+}
+
 impl Engine {
     /// Each partition's index knows only its own keys, so a unique key of a
     /// partitioned table must tell the partitions apart.
@@ -436,8 +443,9 @@ impl Engine {
                     None => table.columns.get(i).map(|c| (c.ty,c.domain)).ok_or_else(invalid)?,
                 };
                 columns.push((ty,false,false));
-                declared.push(builtin_domains::gin_input(domain,ty));
+                declared.push(self.class_input(domain,ty));
             }
+            let declared: Vec<_> = declared.iter().map(|d| d.as_ref().map(|(oid,name)| (*oid,name.as_str()))).collect();
             self.user_range_method(&spec,&columns)?;
             let resolved = methods::resolve(&spec,&columns,&declared,false,!extra.include.is_empty(),self.class_extensions())?;
             if let Some(a) = &resolved { self.classes_reached(&spec,a)?; }
@@ -502,10 +510,7 @@ impl Engine {
                 continue;
             }
             let c = table.columns.get(i).ok_or_else(invalid)?;
-            if !general && (matches!(c.ty, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || c.ty.geo().is_some()) {
-                return Err(SqlError::new("42704", format!(
-                    "data type {} has no default operator class for access method \"btree\"", c.ty.name())));
-            }
+            if !general { ordered(c.ty)?; }
             keys.push(i);
             columns.push(btree::Column { ty: c.ty, desc, nulls_first });
         }
@@ -592,7 +597,7 @@ impl Engine {
                 Some((_,b)) => (b.ty,b.wire().unwrap_or(0)),
                 None => table.columns.get(i).map(|c| (c.ty,c.domain)).ok_or_else(invalid)?,
             };
-            declared.push(builtin_domains::gin_input(domain,ty));
+            declared.push(self.class_input(domain,ty));
             if let Some((name,at)) = collate {
                 if !collations::collatable(ty) { return Err(SqlError::new("42804",format!("collations are not supported by type {}",self.type_name(ty)))); }
                 extra.collations.insert(keys.len(),self.collation_oid(&name).map_err(|e| e.or_at(at))?);
@@ -603,12 +608,17 @@ impl Engine {
         let btree_only = |a: &sql::Access| a.method == "btree" && a.opclasses.iter().all(Option::is_none);
         if let Some(spec) = s.access.as_ref().filter(|a| !btree_only(a)) {
             self.user_range_method(spec,&columns)?;
+            let declared: Vec<_> = declared.iter().map(|d| d.as_ref().map(|(oid,name)| (*oid,name.as_str()))).collect();
             let resolved = methods::resolve(spec,&columns,&declared,s.unique || s.nulls_equal,!s.include.is_empty(),self.class_extensions())?;
             if let Some(a) = &resolved { self.classes_reached(spec,a)?; }
             if let Some(a) = &resolved { methods::check_enums(self,spec,a,&columns)?; }
             extra.access = resolved.map(std::sync::Arc::new);
             extra.classes = self.btree_classes(spec,&columns)?;
             if extra.access.is_none() { parameters::class_parameters(spec)?; }
+        }
+        // Not in `build`, which also makes an older version's indexes again.
+        if extra.access.is_none() {
+            for (_,b) in extra.expressions.values() { ordered(b.ty)?; }
         }
         match s.access.as_ref().filter(|a| a.method == "btree") {
             Some(spec) => (extra.fillfactor,extra.deduplicate) = parameters::btree(&spec.options)?,

@@ -197,7 +197,7 @@ impl Engine {
             owner:self.sec().name(self.uid()).to_string(),comments:BTreeMap::new(),key_name:None,name,oid,columns,
             primary_key:Vec::new(),indexes:Vec::new(),part:Part { parent:Some((parent.oid,span)),..Default::default() },
             settings:Settings { options:parameters::heap(&s.parameters)?,..Default::default() } };
-        self.settle_generated(&mut table)?;
+        self.settle_generated(&mut table,|_| false)?;
         table.bind_generated()?;
         if let Some(by) = &s.partition { table.part.key = Some(self.bind_key(&table,by)?); }
         self.inherit(&parent,&mut table)?;
@@ -468,7 +468,7 @@ impl Engine {
                 if check { for c in &children { self.alter_family(c,action,false,false,true)?; } }
                 else { self.relink(t.oid,&old.name,&new.name)?; }
             }
-            Alter::Rename(..) | Alter::ColumnType(..) | Alter::NotNull(..) | Alter::Default(..) => {
+            Alter::Rename(..) | Alter::ColumnType(..) | Alter::NotNull(..) | Alter::Default(..) | Alter::SetExpression(..) | Alter::DropExpression(..) => {
                 result = self.alter_one(name,action,owner)?;
                 if !only { for c in &children { self.alter_family(c,action,false,false,true)?; } }
             }
@@ -504,6 +504,7 @@ impl Engine {
             Alter::Drop(id,_) => column(id,"drop"),
             Alter::ColumnType(id,..) => column(id,"alter"),
             Alter::Rename(id,_) => column(id,"rename"),
+            Alter::DropExpression(id,_) if t.is_generated(&id.name) && parent.column_index(&id.name).is_some() => Err(alter::expression_inherited()),
             Alter::NotNull(id,false) if parent.column_index(&id.name).and_then(|i| parent.columns.get(i)).map_or(false,|c| c.not_null) =>
                 Err(SqlError::new("42P16",format!("column \"{}\" is marked NOT NULL in parent table",id.name))),
             Alter::DropConstraint(id,..) => constraint(id,"drop"),
@@ -545,6 +546,7 @@ impl Engine {
             Alter::Drop(..) => Err(hinted("42P16","cannot drop column from only the partitioned table when partitions exist".to_string())),
             Alter::Rename(old,_) => Err(SqlError::new("42P16",format!("inherited column \"{}\" must be renamed in child tables too",old.name))),
             Alter::ColumnType(id,..) => Err(SqlError::new("42P16",format!("type of inherited column \"{}\" must be changed in child tables too",id.name))),
+            Alter::DropExpression(..) => Err(alter::expression_alone()),
             Alter::RenameConstraint(old,_) if t.rules.iter().any(|r| r.name == old.name) =>
                 Err(SqlError::new("42P16",format!("inherited constraint \"{}\" must be renamed in child tables too",old.name))),
             Alter::DropConstraint(..) | Alter::NotNull(_,false) =>
@@ -571,8 +573,9 @@ impl Engine {
             self.keep_columns(&child,views::Change::Names)?;
             self.append_column(&mut child,column.clone(),required)?;
             child.rebind()?;
-            let key = child.key();
+            let (key,oid) = (child.key(),child.oid);
             self.keep_table(child)?;
+            self.row_grew(oid)?;
             self.add_below(&key,column,required)?;
         }
         Ok(())

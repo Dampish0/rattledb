@@ -19,6 +19,8 @@ pub(crate) struct Slot {
     pub ty: Type,
     pub typmod: i32,
     pub origin: Option<(u32, i16)>,
+    /// The user's domain that the column has or is an array of, or 0.
+    pub domain: u32,
 }
 
 /// What a FROM item's name denotes where it is used as a value.
@@ -121,7 +123,7 @@ impl Scope {
             let wire = crate::builtin_domains::column_wire(c.domain,c.ty);
             columns.push(Slot { wire,
                 name: seen, table: name.clone(), ty: c.ty, typmod: c.typmod(),
-                origin: Some((t.oid, column_number(i))),
+                origin: Some((t.oid, column_number(i))), domain: crate::builtin_domains::user(c.domain),
             });
         }
         let system: Vec<Slot> = if system_columns::carried(t,r.system_columns) {
@@ -291,7 +293,7 @@ impl Scope {
         }
         if used {
             self.columns.push(Slot { wire: None, name: "\0present".to_string(), table: String::new(),
-                ty: Type::Bool, typmod: -1, origin: None });
+                ty: Type::Bool, typmod: -1, origin: None, domain: 0 });
         }
         used
     }
@@ -422,7 +424,7 @@ impl Source {
                 for c in &mut cols { c.table = name.clone(); }
                 columns.extend(cols);
             }
-            if *ord { columns.push(Slot { wire: None, name:"ordinality".to_string(),table:name.clone(),ty:Type::Int8,typmod:-1,origin:None }); }
+            if *ord { columns.push(Slot { wire: None, name:"ordinality".to_string(),table:name.clone(),ty:Type::Int8,typmod:-1,origin:None,domain:0 }); }
             let kind = srf::row_kind(&f.parts);
             let mut scope = Scope::default();
             scope.add(name.clone(),r,columns)?;
@@ -457,7 +459,7 @@ impl Source {
             let foreign = r.derived.as_ref().map_or(false, |q| q.principal.is_some());
             let columns = plan.targets.iter().map(|t| Slot { wire: t.seen(),
                 name: t.name.clone(), table: name.clone(), ty: t.bound.ty, typmod: t.bound.typmod,
-                origin: t.origin.filter(|_| !foreign),
+                origin: t.origin.filter(|_| !foreign), domain: t.domain,
             }).collect();
             let mut scope = Scope::default();
             scope.add(name, r, columns)?;
@@ -503,7 +505,7 @@ impl Source {
             }
             let name = r.alias.as_ref().unwrap_or(&r.name.name).clone();
             let columns = [("last_value",Type::Int8),("log_cnt",Type::Int8),("is_called",Type::Bool)]
-                .into_iter().map(|(col,ty)| Slot { wire: None, name:col.to_string(),table:name.clone(),ty,typmod:-1,origin:None }).collect();
+                .into_iter().map(|(col,ty)| Slot { wire: None, name:col.to_string(),table:name.clone(),ty,typmod:-1,origin:None,domain:0 }).collect();
             let mut scope = Scope::default();
             if r.alias.is_none() { scope.relations.insert(name.clone(),(space,seq.id)); }
             scope.add(name,r,columns)?;
@@ -907,8 +909,10 @@ impl Step {
             match slot {
                 Some(i) => visible.push(i),
                 None => {
+                    let domain = |i: usize| scope.columns.get(i).map_or(0,|c| c.domain);
+                    let domain = if domain(a) == domain(b) { domain(a) } else { 0 };
                     visible.push(scope.columns.len());
-                    scope.columns.push(Slot { wire: None, name, table: String::new(), ty, typmod: -1, origin: None });
+                    scope.columns.push(Slot { wire: None, name, table: String::new(), ty, typmod: -1, origin: None, domain });
                 }
             }
         }

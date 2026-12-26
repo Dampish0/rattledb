@@ -106,7 +106,7 @@ pub(super) fn bind(db: &Engine, scope: &Scope, expr: &sql::Expr, alias: &str, de
         Err(missing) if missing.code == "42883" => {
             let call = b.bind(expr).map_err(|e| if e.code == "42883" && !types.is_empty() { missing.clone() } else { e })?;
             let slot = join::Slot { wire: None, name: alias.to_string(), table: alias.to_string(), ty: call.ty,
-                typmod: -1, origin: None };
+                typmod: -1, origin: None, domain: 0 };
             Ok((Function { args: vec![call],name: "#scalar".to_string(),pos: expr.position,user: None,
                 record: Vec::new(),table: None },vec![slot]))
         }
@@ -210,7 +210,7 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
     let mut args = Vec::new();
     for (a,t) in values.into_iter().zip(params) { args.push(b.coerce_implicit(a,t)?); }
     let slot = |name: &str,ty| join::Slot { wire: if relations && ty == Int8 { Some(2205) } else { None },
-        name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: None,
+        name: name.to_string(), table: alias.to_string(), ty, typmod: -1, origin: None, domain: 0,
     };
     let columns: Vec<_> = fields.into_iter().map(|(s,t)| slot(s,t)).collect();
     Ok((Function { pos,name: name.to_string(),args,user:None,record:Vec::new(),table:None },columns))

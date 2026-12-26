@@ -318,7 +318,7 @@ impl Engine {
                     for k in &keys { self.alter_one(n,&Alter::NotNull(sql::Ident { name:k.clone(),position:0 },true),false)?; }
                 }
             }
-            Alter::Default(..) | Alter::NotNull(..) | Alter::Storage(..) | Alter::Statistics(..) => {
+            Alter::Default(..) | Alter::SetExpression(..) | Alter::DropExpression(..) | Alter::NotNull(..) | Alter::Storage(..) | Alter::Statistics(..) => {
                 result = self.alter_one(name,action,owner)?;
                 for (_,n) in &below { self.alter_one(n,action,false)?; }
             }
@@ -342,6 +342,7 @@ impl Engine {
             Alter::Drop(id,_) => column(id,"drop"),
             Alter::ColumnType(id,..) => column(id,"alter"),
             Alter::Rename(id,_) => column(id,"rename"),
+            Alter::DropExpression(id,_) if t.is_generated(&id.name) && self.column_lineage(t,&id.name).0 > 0 => Err(alter::expression_inherited()),
             Alter::DropConstraint(id,..) if self.rule_lineage(t,&id.name).0 > 0 =>
                 fail("42P16",format!("cannot drop inherited constraint \"{}\" of relation \"{}\"",id.name,t.name)),
             Alter::RenameConstraint(id,_) if self.rule_lineage(t,&id.name).0 > 0 =>
@@ -356,6 +357,7 @@ impl Engine {
             Alter::Add(_) => fail("42P16","column must be added to child tables too".to_string()),
             Alter::Rename(id,_) => fail("42P16",format!("inherited column \"{}\" must be renamed in child tables too",id.name)),
             Alter::ColumnType(id,..) => fail("42P16",format!("type of inherited column \"{}\" must be changed in child tables too",id.name)),
+            Alter::DropExpression(..) => Err(alter::expression_alone()),
             Alter::RenameConstraint(id,_) if t.rules.iter().any(|r| r.name == id.name && hands_down(r)) =>
                 fail("42P16",format!("inherited constraint \"{}\" must be renamed in child tables too",id.name)),
             Alter::Validate(id) if t.rules.iter().any(|r| r.name == id.name && !r.valid && hands_down(r)) =>
@@ -401,6 +403,7 @@ impl Engine {
             c.rebind()?;
             let oid = c.oid;
             self.keep_table(c)?;
+            self.row_grew(oid)?;
             self.column_below(oid,column,required,depth)?;
         }
         Ok(())

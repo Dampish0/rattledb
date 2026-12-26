@@ -362,10 +362,9 @@ EACH ROW [WHEN (...)] EXECUTE FUNCTION f()` makes a row trigger whose time
   keep writing. If one does what a private transaction can't, such as `CREATE
   TABLE`, all of them run again on the serialized path. Only that second run
   has any effect.
-* `TRUNCATE`, `DROP TABLE`, `ALTER TABLE` and `CREATE INDEX` fail with 55006
-  while events of the table wait. A deferred foreign key that still has rows to
-  check doesn't stop them, as it does in PostgreSQL: it is checked at the commit,
-  also after `DISABLE TRIGGER ALL`.
+* `TRUNCATE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX` and `CLUSTER` fail
+  with 55006 while events of the table wait, or rows that a deferred foreign
+  key still has to check. `SET CONSTRAINTS ALL IMMEDIATE` settles both.
 * `pg_constraint` has a row of type `t` for each. Only `DROP TRIGGER` removes it.
 
 `ALTER TRIGGER ... RENAME TO` and `ALTER TABLE ... RENAME CONSTRAINT` change

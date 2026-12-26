@@ -20,6 +20,15 @@ struct Event {
     fired: bool,
 }
 
+/// A check of a deferred key that PostgreSQL would have as an event: which
+/// table it is on, whose constraint it is and whether that is deferred at first.
+struct Check {
+    table: u32,
+    rule: u32,
+    initial: bool,
+    done: bool,
+}
+
 /// The deferred events of a transaction, in the order they happened. Nothing
 /// leaves the queue before the transaction ends: a rollback forgets the events
 /// queued since its mark, and brings back those that fired since.
@@ -28,20 +37,45 @@ pub(super) struct Queue {
     events: Vec<Event>,
     /// Positions in `events`, in the order they fired.
     fired: Vec<usize>,
+    /// One for each table and constraint, however many rows changed.
+    checks: Vec<Check>,
+    /// Positions in `checks`, in the order they were done.
+    done: Vec<usize>,
 }
 
-/// How long both lists of a `Queue` were.
+/// How long the lists of a `Queue` were.
 #[derive(Clone, Copy)]
-pub(super) struct QueueMark(usize, usize);
+pub(super) struct QueueMark(usize, usize, usize, usize);
 
 impl Queue {
-    pub fn mark(&self) -> QueueMark { QueueMark(self.events.len(), self.fired.len()) }
+    pub fn mark(&self) -> QueueMark {
+        QueueMark(self.events.len(), self.fired.len(), self.checks.len(), self.done.len())
+    }
 
     pub fn rewind(&mut self, to: QueueMark) {
         for i in self.fired.drain(to.1.min(self.fired.len())..) {
             if let Some(e) = self.events.get_mut(i) { e.fired = false; }
         }
         self.events.truncate(to.0);
+        for i in self.done.drain(to.3.min(self.done.len())..) {
+            if let Some(c) = self.checks.get_mut(i) { c.done = false; }
+        }
+        self.checks.truncate(to.2);
+    }
+
+    /// Note that a key of `rule` is still to be checked for a row of `table`.
+    pub fn check(&mut self, table: u32, rule: u32, initial: bool) {
+        if self.checks.iter().any(|c| !c.done && c.table == table && c.rule == rule) { return; }
+        self.checks.push(Check { table, rule, initial, done: false });
+    }
+
+    /// Forget the checks of the constraints that are `due`, which were made.
+    pub fn checked(&mut self, due: impl Fn(u32, bool) -> bool) {
+        for (i, c) in self.checks.iter_mut().enumerate() {
+            if c.done || !due(c.rule, c.initial) { continue; }
+            c.done = true;
+            self.done.push(i);
+        }
     }
 
     pub fn push(&mut self, of: Deferral, function: u32, vars: Vec<Var>) {
@@ -52,8 +86,10 @@ impl Queue {
 
     pub fn waiting(&self) -> bool { self.events.len() > self.fired.len() }
 
-    pub fn holds(&self, wanted: impl Fn(&Deferral) -> bool) -> bool {
-        self.waiting() && self.events.iter().any(|e| !e.fired && wanted(&e.of))
+    /// Whether an event or a check on this table still waits.
+    pub fn holds(&self, table: u32) -> bool {
+        self.checks.iter().any(|c| !c.done && c.table == table)
+            || self.waiting() && self.events.iter().any(|e| !e.fired && e.of.table == table)
     }
 
     /// Take the first event in `from..to` that is still waiting and `due`: its
@@ -131,7 +167,7 @@ impl Engine {
 
     /// PostgreSQL lets no command change a table that queued events are on.
     pub(super) fn guard_events(&self, table: &Table, command: &str) -> Result<(), SqlError> {
-        if !self.timing.holds(|of| of.table == table.oid) { return Ok(()); }
+        if !self.timing.holds(table.oid) { return Ok(()); }
         Err(SqlError::new("55006", format!("cannot {} \"{}\" because it has pending trigger events", command, table.name)))
     }
 

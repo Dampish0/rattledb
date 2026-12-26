@@ -139,8 +139,9 @@ impl Engine {
     }
 
     pub(super) fn result_type(&self, b: &Bound) -> (u32, i16) {
-        if let Some(t) = self.objects.types.get(&b.ty.oid()) {
-            if matches!(t.kind,named::Data::Enum(_)) { return (b.ty.oid(),4); }
+        let own = self.type_oid(b.ty);
+        if let Some(t) = self.objects.types.get(&own) {
+            if matches!(t.kind,named::Data::Enum(_)) { return (own,4); }
         }
         if matches!(&b.kind, Kind::Call(name,_) if matches!(name.as_str(),"setseed"|"pg_sleep"|"pg_stat_reset"|"pg_stat_clear_snapshot"|"pg_stat_force_next_flush"|"pg_stat_reset_single_table_counters"|"pg_stat_reset_shared"|"brin_desummarize_range")) { return (2278,4); }
         if matches!(&b.kind, Kind::Call(name,_) if crate::signals::void(name) || name == "lo_put") { return (2278,4); }
@@ -159,7 +160,7 @@ impl Engine {
                 }
             }
         }
-        (b.ty.oid(), b.ty.size())
+        (own, b.ty.size())
     }
 
     /// The parameter that a statement writes as `$n`.
@@ -268,6 +269,7 @@ impl Engine {
         };
         if let Some(found) = of(oid) { return Some(found); }
         if self.row_columns(oid).is_some() { return Some((Type::Named(oid),0)); }
+        if let Some(t) = self.row_array_of(oid) { return Some((Type::Array(t.oid),0)); }
         let element = oid.checked_sub(1)?;
         if let Some((ty,domain)) = of(element) { return Some((ty.array(),domain)); }
         self.row_columns(element).map(|_| (Type::Array(element),0))
@@ -281,7 +283,7 @@ impl Engine {
             Err(e) => (Type::Named(self.relation_type(&t.name).ok_or(e)?),None,0),
         };
         let ty = if t.dimensions > 0 { ty.array() } else { ty };
-        Ok(if domain == 0 { ty.oid() } else { crate::builtin_domains::wire_oid_or_next(domain,t.dimensions > 0 || ty.element().is_some() && crate::builtin_domains::is(domain)) })
+        Ok(if domain == 0 { self.type_oid(ty) } else { crate::builtin_domains::wire_oid_or_next(domain,t.dimensions > 0 || ty.element().is_some() && crate::builtin_domains::is(domain)) })
     }
 
     /// Bind without evaluating even a constant or opening a scan.
@@ -362,14 +364,15 @@ impl Engine {
         for (i, (expr, &oid)) in args.iter().zip(oids).enumerate() {
             let b = binder.bind(expr)?;
             let (ty,domain) = match self.user_parameter(oid) { Some(found) => found, None => (parameter_type(oid)?,0) };
-            let from = b.ty;
+            let from = binder.label(&b);
             let cast = match crate::builtin_domains::of_wire(oid) {
                 Some((id,array)) => binder.builtin_coerce(b,id,array,false)?,
                 None => binder.try_coerce(b, ty, None, Coercion::Assignment, expr.position)?,
             };
             let cast = cast
                 .ok_or_else(|| SqlError::at("42804", format!("parameter ${} of type {} cannot be coerced to the expected type {}",
-                    i.saturating_add(1), from.name(), ty.name()), expr.position))?;
+                    i.saturating_add(1), from, self.declared_type(ty,domain)), bind::leftmost(expr))
+                    .with_hint("You will need to rewrite or cast the expression.".to_string()))?;
             let value = eval(&Execution::new(self), &cast, &[], &[])?;
             self.check_typed(domain, ty, &value)?;
             values.push(value);

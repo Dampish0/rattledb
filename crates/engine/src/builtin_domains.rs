@@ -30,6 +30,9 @@ pub(crate) fn lookup(name: &str) -> Option<(u32,bool)> {
 
 pub(crate) fn is(id: u32) -> bool { TYPES.iter().any(|t| t.1 == id) }
 
+/// `id` if it is a domain that a user made, and 0 otherwise.
+pub(crate) fn user(id: u32) -> u32 { if is(id) { 0 } else { id } }
+
 /// Whether `oid` is one of these types or an array of one, on the wire.
 pub(crate) fn is_wire(oid: u32) -> bool { TYPES.iter().any(|t| t.1 == oid || t.2 == oid) }
 
@@ -213,6 +216,19 @@ pub(crate) fn gin_input(domain: u32,ty: Type) -> Option<(u32,&'static str)> {
 }
 
 impl Engine {
+    /// `gin_input`, and for a column of the user's own enum or composite type
+    /// the input type of the classes for all of those.
+    pub(crate) fn class_input(&self,domain: u32,ty: Type) -> Option<(u32,String)> {
+        if let Some((oid,name)) = gin_input(domain,ty) { return Some((oid,name.to_string())); }
+        let Type::Named(id) = ty else { return None; };
+        let kind = match self.objects.types.get(&id).map(|t| &t.kind)? {
+            crate::named::Data::Enum(_) => 3500,
+            crate::named::Data::Composite(_) => 2249,
+            _ => return None,
+        };
+        Some((kind,self.type_name(ty)))
+    }
+
     /// The wire type of a column or field declared with the type `domain`: a
     /// user's domain over one of these types shows as the type itself.
     pub(crate) fn domain_wire(&self,domain: u32,ty: Type) -> Option<u32> {

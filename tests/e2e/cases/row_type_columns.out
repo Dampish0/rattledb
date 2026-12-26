@@ -1,0 +1,1437 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema rt1;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path=rt1;
+--
+tag: SET
+
+=== #3 (line 4)
+create table par(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table hold(id int primary key, p par, ps par[]);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into hold values(1,'(1,x)',array[row(2,'y')::par]),(2,row(3,'z'),null);
+--
+tag: INSERT 0 2
+
+=== #6 (line 7)
+insert into par values(7,'seven');
+--
+tag: INSERT 0 1
+
+=== #7 (line 8)
+insert into hold(id,p) select 4, par from par;
+--
+tag: INSERT 0 1
+
+=== #8 (line 9)
+insert into hold(id,p) select 5, p from par p;
+--
+tag: INSERT 0 1
+
+=== #9 (line 10)
+select id,p::text,(p).a,ps::text,(ps[1]).b from hold order by id;
+--
+columns: id (int4 23) | p (text 25) | a (int4 23) | ps (text 25) | b (text 25)
+row: 1 | "(1,x)" | 1 | "{\"(2,y)\"}" | y
+row: 2 | "(3,z)" | 3 | NULL | NULL
+row: 4 | "(7,seven)" | 7 | NULL | NULL
+row: 5 | "(7,seven)" | 7 | NULL | NULL
+tag: SELECT 4
+
+=== #10 (line 11)
+select id,(p).* from hold order by id;
+--
+columns: id (int4 23) | a (int4 23) | b (text 25)
+row: 1 | 1 | x
+row: 2 | 3 | z
+row: 4 | 7 | seven
+row: 5 | 7 | seven
+tag: SELECT 4
+
+=== #11 (line 12)
+update hold set p.a=10 where id=1;
+--
+tag: UPDATE 1
+
+=== #12 (line 13)
+update hold set p.zz=10 where id=1;
+--
+ERROR 42703 cannot assign to field "zz" of column "p" because there is no such column in data type par [position 17]
+
+=== #13 (line 14)
+select p::text from hold where p=row(10,'x')::par;
+--
+columns: p (text 25)
+row: "(10,x)"
+tag: SELECT 1
+
+=== #14 (line 15)
+select pg_typeof(p)::text,pg_typeof(ps)::text from hold limit 1;
+--
+columns: pg_typeof (text 25) | pg_typeof (text 25)
+row: par | par[]
+tag: SELECT 1
+
+=== #15 (line 16)
+select attname,format_type(atttypid,atttypmod) from pg_attribute where attrelid='hold'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: id | integer
+row: p | par
+row: ps | par[]
+tag: SELECT 3
+
+=== #16 (line 17)
+select column_name::text,data_type::text,udt_name::text from information_schema.columns where table_name='hold' and table_schema='rt1' order by 1;
+--
+columns: column_name (text 25) | data_type (text 25) | udt_name (text 25)
+row: id | integer | int4
+row: p | USER-DEFINED | par
+row: ps | ARRAY | _par
+tag: SELECT 3
+
+=== #17 (line 18)
+alter table par add column c int;
+--
+tag: ALTER TABLE
+
+=== #18 (line 19)
+select id,p::text,ps::text from hold order by id;
+--
+columns: id (int4 23) | p (text 25) | ps (text 25)
+row: 1 | "(10,x,)" | "{\"(2,y,)\"}"
+row: 2 | "(3,z,)" | NULL
+row: 4 | "(7,seven,)" | NULL
+row: 5 | "(7,seven,)" | NULL
+tag: SELECT 4
+
+=== #19 (line 20)
+alter table par add column d int default 5;
+--
+ERROR 0A000 cannot alter table "par" because column "hold.ps" uses its row type
+
+=== #20 (line 21)
+alter table par add column d int default random();
+--
+ERROR 0A000 cannot alter table "par" because column "hold.ps" uses its row type
+
+=== #21 (line 22)
+alter table par add column d int not null;
+--
+ERROR 23502 column "d" of relation "par" contains null values
+
+=== #22 (line 23)
+alter table par alter column a type bigint;
+--
+ERROR 0A000 cannot alter table "par" because column "hold.ps" uses its row type
+
+=== #23 (line 24)
+alter table par alter column b type varchar;
+--
+ERROR 0A000 cannot alter table "par" because column "hold.ps" uses its row type
+
+=== #24 (line 25)
+alter table par drop column b;
+--
+tag: ALTER TABLE
+
+=== #25 (line 26)
+select id,p::text,ps::text from hold order by id;
+--
+columns: id (int4 23) | p (text 25) | ps (text 25)
+row: 1 | "(10,)" | "{\"(2,)\"}"
+row: 2 | "(3,)" | NULL
+row: 4 | "(7,)" | NULL
+row: 5 | "(7,)" | NULL
+tag: SELECT 4
+
+=== #26 (line 27)
+alter table par rename column a to aa;
+--
+tag: ALTER TABLE
+
+=== #27 (line 28)
+select id,(p).aa from hold order by id;
+--
+columns: id (int4 23) | aa (int4 23)
+row: 1 | 10
+row: 2 | 3
+row: 4 | 7
+row: 5 | 7
+tag: SELECT 4
+
+=== #28 (line 29)
+alter table par rename to par2;
+--
+tag: ALTER TABLE
+
+=== #29 (line 30)
+select attname,format_type(atttypid,atttypmod) from pg_attribute where attrelid='hold'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: id | integer
+row: p | par2
+row: ps | par2[]
+tag: SELECT 3
+
+=== #30 (line 31)
+insert into hold values(9,'(1,2)',null);
+--
+tag: INSERT 0 1
+
+=== #31 (line 32)
+insert into hold values(10,'(1,2,3)',null);
+--
+ERROR 22P02 malformed record literal: "(1,2,3)" [position 28]
+
+=== #32 (line 33)
+create index hi on hold(p);
+--
+tag: CREATE INDEX
+
+=== #33 (line 34)
+create unique index hu on hold(p);
+--
+ERROR 23505 could not create unique index "hu" [DETAIL: Key (p)=((7,)) is duplicated.]
+
+=== #34 (line 35)
+insert into hold values(11,'(1,2)',null);
+--
+tag: INSERT 0 1
+
+=== #35 (line 36)
+create type ct as (x int, q par2);
+--
+tag: CREATE TYPE
+
+=== #36 (line 37)
+create table hc(v ct);
+--
+tag: CREATE TABLE
+
+=== #37 (line 38)
+insert into hc values(row(1,row(2,3)));
+--
+tag: INSERT 0 1
+
+=== #38 (line 39)
+select v::text,((v).q).aa from hc;
+--
+columns: v (text 25) | aa (int4 23)
+row: "(1,\"(2,3)\")" | 2
+tag: SELECT 1
+
+=== #39 (line 40)
+alter table par2 add column e text;
+--
+tag: ALTER TABLE
+
+=== #40 (line 41)
+select v::text from hc;
+--
+columns: v (text 25)
+row: "(1,\"(2,3,)\")"
+tag: SELECT 1
+
+=== #41 (line 42)
+alter table par2 add column me par2;
+--
+ERROR 42P16 composite type par2 cannot be made a member of itself
+
+=== #42 (line 43)
+alter table par2 add column me par2[];
+--
+ERROR 42P16 composite type par2 cannot be made a member of itself
+
+=== #43 (line 44)
+alter table par2 add column me ct;
+--
+ERROR 42P16 composite type par2 cannot be made a member of itself
+
+=== #44 (line 45)
+alter type ct add attribute z ct;
+--
+ERROR 42P16 composite type ct cannot be made a member of itself
+
+=== #45 (line 46)
+create table selfy(a int, b selfy);
+--
+ERROR 42704 type "selfy" does not exist [position 29]
+
+=== #46 (line 47)
+create table g(p par2, s int generated always as ((p).aa+1) stored, check ((p).aa>0));
+--
+tag: CREATE TABLE
+
+=== #47 (line 48)
+insert into g values(row(4,5,'e'));
+--
+tag: INSERT 0 1
+
+=== #48 (line 49)
+insert into g values(row(-4,5,'e'));
+--
+ERROR 23514 new row for relation "g" violates check constraint "g_p_check"
+
+=== #49 (line 50)
+select p::text,s from g;
+--
+columns: p (text 25) | s (int4 23)
+row: "(4,5,e)" | 5
+tag: SELECT 1
+
+=== #50 (line 51)
+alter table par2 drop column aa;
+--
+ERROR 2BP01 cannot drop column aa of table par2 because other objects depend on it
+
+=== #51 (line 52)
+alter table par2 drop column c;
+--
+tag: ALTER TABLE
+
+=== #52 (line 53)
+select p::text,s from g;
+--
+columns: p (text 25) | s (int4 23)
+row: "(4,e)" | 5
+tag: SELECT 1
+
+=== #53 (line 54)
+insert into g values('(8,e)');
+--
+tag: INSERT 0 1
+
+=== #54 (line 55)
+select p::text,s from g order by s;
+--
+columns: p (text 25) | s (int4 23)
+row: "(4,e)" | 5
+row: "(8,e)" | 9
+tag: SELECT 2
+
+=== #55 (line 56)
+create domain dp as par2;
+--
+tag: CREATE DOMAIN
+
+=== #56 (line 57)
+create view vw as select 1 as q, 'k'::text as r;
+--
+tag: CREATE VIEW
+
+=== #57 (line 58)
+create table hv(w vw);
+--
+tag: CREATE TABLE
+
+=== #58 (line 59)
+insert into hv values(row(3,'t'));
+--
+tag: INSERT 0 1
+
+=== #59 (line 60)
+select w::text,(w).r from hv;
+--
+columns: w (text 25) | r (text 25)
+row: "(3,t)" | t
+tag: SELECT 1
+
+=== #60 (line 61)
+create or replace view vw as select 1 as q, 'k'::text as r, 5 as s;
+--
+tag: CREATE VIEW
+
+=== #61 (line 62)
+select w::text from hv;
+--
+columns: w (text 25)
+row: "(3,t,)"
+tag: SELECT 1
+
+=== #62 (line 63)
+drop view vw;
+--
+ERROR 2BP01 cannot drop view vw because other objects depend on it
+
+=== #63 (line 64)
+create view vh as select (p).aa from hold;
+--
+tag: CREATE VIEW
+
+=== #64 (line 65)
+alter table par2 drop column aa cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: ALTER TABLE
+
+=== #65 (line 66)
+create table cc as select par2 from par2;
+--
+tag: SELECT 1
+
+=== #66 (line 67)
+select attname,format_type(atttypid,atttypmod) from pg_attribute where attrelid='cc'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: par2 | par2
+tag: SELECT 1
+
+=== #67 (line 68)
+create table hh(like hold);
+--
+tag: CREATE TABLE
+
+=== #68 (line 69)
+create temp table tt(p par2);
+--
+tag: CREATE TABLE
+
+=== #69 (line 70)
+drop table par2 cascade;
+--
+notice: NOTICE 00000 drop cascades to 9 other objects
+tag: DROP TABLE
+
+=== #70 (line 71)
+select attname,format_type(atttypid,atttypmod) from pg_attribute where attrelid='hold'::regclass and attnum>0 and not attisdropped order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: id | integer
+tag: SELECT 1
+
+=== #71 (line 72)
+create sequence sq;
+--
+tag: CREATE SEQUENCE
+
+=== #72 (line 73)
+create table hs(c sq);
+--
+ERROR 42704 type "sq" does not exist [position 19]
+
+=== #73 (line 74)
+create index ix on hold(id);
+--
+tag: CREATE INDEX
+
+=== #74 (line 75)
+create table hx(c ix);
+--
+ERROR 42704 type "ix" does not exist [position 19]
+
+=== #75 (line 76)
+create table pt(k int, v text) partition by list(k);
+--
+tag: CREATE TABLE
+
+=== #76 (line 77)
+create table pt1 partition of pt for values in (1);
+--
+tag: CREATE TABLE
+
+=== #77 (line 78)
+create table hp(c pt);
+--
+tag: CREATE TABLE
+
+=== #78 (line 79)
+insert into hp values(row(1,'a')::pt1);
+--
+tag: INSERT 0 1
+
+=== #79 (line 80)
+alter table pt add column z int;
+--
+tag: ALTER TABLE
+
+=== #80 (line 81)
+select c::text from hp;
+--
+columns: c (text 25)
+row: "(1,a,)"
+tag: SELECT 1
+
+=== #81 (line 82)
+alter table pt drop column v;
+--
+tag: ALTER TABLE
+
+=== #82 (line 83)
+select c::text from hp;
+--
+columns: c (text 25)
+row: "(1,)"
+tag: SELECT 1
+
+=== #83 (line 84)
+truncate pt;
+--
+tag: TRUNCATE TABLE
+
+=== #84 (line 85)
+drop table pt;
+--
+ERROR 2BP01 cannot drop table pt because other objects depend on it
+
+=== #85 (line 86)
+create table u(a int);
+--
+tag: CREATE TABLE
+
+=== #86 (line 87)
+create table hu2(x u default row(4));
+--
+tag: CREATE TABLE
+
+=== #87 (line 88)
+insert into hu2 default values;
+--
+tag: INSERT 0 1
+
+=== #88 (line 89)
+select x::text from hu2;
+--
+columns: x (text 25)
+row: "(4)"
+tag: SELECT 1
+
+=== #89 (line 90)
+alter table u add b int;
+--
+tag: ALTER TABLE
+
+=== #90 (line 91)
+insert into hu2 default values;
+--
+tag: INSERT 0 1
+
+=== #91 (line 92)
+select x::text from hu2;
+--
+columns: x (text 25)
+row: "(4,)"
+row: "(4,)"
+tag: SELECT 2
+
+=== #92 (line 93)
+alter table u drop column a;
+--
+tag: ALTER TABLE
+
+=== #93 (line 94)
+insert into hu2 default values;
+--
+tag: INSERT 0 1
+
+=== #94 (line 95)
+select x::text from hu2;
+--
+columns: x (text 25)
+row: "()"
+row: "()"
+row: "()"
+tag: SELECT 3
+
+=== #95 (line 96)
+drop schema rt1 cascade;
+--
+notice: NOTICE 00000 drop cascades to 13 other objects
+tag: DROP SCHEMA
+
+=== #96 (line 97)
+create schema rt2;
+--
+tag: CREATE SCHEMA
+
+=== #97 (line 98)
+set search_path=rt2;
+--
+tag: SET
+
+=== #98 (line 99)
+create table par(a int, b text, c int);
+--
+tag: CREATE TABLE
+
+=== #99 (line 100)
+create table hold(id int, p par, ps par[]);
+--
+tag: CREATE TABLE
+
+=== #100 (line 101)
+insert into par values(1,'x',9);
+--
+tag: INSERT 0 1
+
+=== #101 (line 102)
+insert into hold select 1, par, array[par] from par;
+--
+tag: INSERT 0 1
+
+=== #102 (line 103)
+create view v1 as select id,(p).a from hold;
+--
+tag: CREATE VIEW
+
+=== #103 (line 104)
+create view v2 as select (p).* from hold;
+--
+tag: CREATE VIEW
+
+=== #104 (line 105)
+create view v3 as select p from hold;
+--
+tag: CREATE VIEW
+
+=== #105 (line 106)
+create view v4 as select a from v1;
+--
+tag: CREATE VIEW
+
+=== #106 (line 107)
+create view v5 as select (ps[1]).b as z from hold;
+--
+tag: CREATE VIEW
+
+=== #107 (line 108)
+select * from v2;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 1 | x | 9
+tag: SELECT 1
+
+=== #108 (line 109)
+alter table par add column d int;
+--
+tag: ALTER TABLE
+
+=== #109 (line 110)
+select * from v2;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 1 | x | 9
+tag: SELECT 1
+
+=== #110 (line 111)
+select p::text from v3;
+--
+columns: p (text 25)
+row: "(1,x,9,)"
+tag: SELECT 1
+
+=== #111 (line 112)
+alter table par drop column c;
+--
+ERROR 2BP01 cannot drop column c of table par because other objects depend on it
+
+=== #112 (line 113)
+alter table par drop column b;
+--
+ERROR 2BP01 cannot drop column b of table par because other objects depend on it
+
+=== #113 (line 114)
+alter table par drop column c cascade;
+--
+notice: NOTICE 00000 drop cascades to view v2
+tag: ALTER TABLE
+
+=== #114 (line 115)
+select p::text from v3;
+--
+columns: p (text 25)
+row: "(1,x,)"
+tag: SELECT 1
+
+=== #115 (line 116)
+select * from v5;
+--
+columns: z (text 25)
+row: x
+tag: SELECT 1
+
+=== #116 (line 117)
+alter table par drop column a cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: ALTER TABLE
+
+=== #117 (line 118)
+select p::text from v3;
+--
+columns: p (text 25)
+row: "(x,)"
+tag: SELECT 1
+
+=== #118 (line 119)
+alter table par rename column b to bb;
+--
+tag: ALTER TABLE
+
+=== #119 (line 120)
+select pg_get_viewdef('v5'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT ps[1].bb AS z\n   FROM hold;"
+tag: SELECT 1
+
+=== #120 (line 121)
+select * from v5;
+--
+columns: z (text 25)
+row: x
+tag: SELECT 1
+
+=== #121 (line 122)
+select hold::text from hold;
+--
+columns: hold (text 25)
+row: "(1,\"(x,)\",\"{\"\"(x,)\"\"}\")"
+tag: SELECT 1
+
+=== #122 (line 123)
+select ps::text, pg_typeof(ps)::text, pg_typeof(p)::text from hold;
+--
+columns: ps (text 25) | pg_typeof (text 25) | pg_typeof (text 25)
+row: "{\"(x,)\"}" | par[] | par
+tag: SELECT 1
+
+=== #123 (line 124)
+create type ct as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #124 (line 125)
+create table ch(c ct);
+--
+tag: CREATE TABLE
+
+=== #125 (line 126)
+create view cv as select (c).x from ch;
+--
+tag: CREATE VIEW
+
+=== #126 (line 127)
+create view cv2 as select c from ch;
+--
+tag: CREATE VIEW
+
+=== #127 (line 128)
+alter type ct drop attribute x;
+--
+ERROR 2BP01 cannot drop column x of composite type ct because other objects depend on it
+
+=== #128 (line 129)
+alter type ct drop attribute x cascade;
+--
+notice: NOTICE 00000 drop cascades to view cv
+tag: ALTER TYPE
+
+=== #129 (line 130)
+select c::text from cv2;
+--
+columns: c (text 25)
+tag: SELECT 0
+
+=== #130 (line 131)
+select typname::text, typelem::regtype::text, format_type(oid,null) from pg_type where oid in (select atttypid from pg_attribute where attrelid='hold'::regclass and attnum>0) order by 1;
+--
+columns: typname (text 25) | typelem (text 25) | format_type (text 25)
+row: _par | par | par[]
+row: int4 | - | integer
+row: par | - | par
+tag: SELECT 3
+
+=== #131 (line 132)
+prepare q(par[]) as select $1::text;
+--
+tag: PREPARE
+
+=== #132 (line 133)
+execute q(array[row('b',4)::par]);
+--
+columns: text (text 25)
+row: "{\"(b,4)\"}"
+tag: SELECT 1
+
+=== #133 (line 134)
+execute q('{"(k,3)"}');
+--
+columns: text (text 25)
+row: "{\"(k,3)\"}"
+tag: SELECT 1
+
+=== #134 (line 135)
+update hold set p.bb='upd';
+--
+tag: UPDATE 1
+
+=== #135 (line 136)
+update hold set ps[1].d=77;
+--
+tag: UPDATE 1
+
+=== #136 (line 137)
+select p::text, ps::text from hold;
+--
+columns: p (text 25) | ps (text 25)
+row: "(upd,)" | "{\"(x,77)\"}"
+tag: SELECT 1
+
+=== #137 (line 138)
+create table lk(like hold);
+--
+tag: CREATE TABLE
+
+=== #138 (line 139)
+insert into lk select * from hold;
+--
+tag: INSERT 0 1
+
+=== #139 (line 140)
+select p::text from lk;
+--
+columns: p (text 25)
+row: "(upd,)"
+tag: SELECT 1
+
+=== #140 (line 141)
+create table cas as select p, ps from hold;
+--
+tag: SELECT 1
+
+=== #141 (line 142)
+select ps::text from cas;
+--
+columns: ps (text 25)
+row: "{\"(x,77)\"}"
+tag: SELECT 1
+
+=== #142 (line 143)
+create function f(x par) returns text language sql as $$ select ($1).bb $$;
+--
+tag: CREATE FUNCTION
+
+=== #143 (line 144)
+select f(p) from hold;
+--
+columns: f (text 25)
+row: upd
+tag: SELECT 1
+
+=== #144 (line 145)
+create function g(x par[]) returns int language sql as $$ select cardinality($1) $$;
+--
+tag: CREATE FUNCTION
+
+=== #145 (line 146)
+select g(ps) from hold;
+--
+columns: g (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #146 (line 147)
+alter table hold alter column p set default row('d',1);
+--
+tag: ALTER TABLE
+
+=== #147 (line 148)
+insert into hold(id) values(2);
+--
+tag: INSERT 0 1
+
+=== #148 (line 149)
+select p::text from hold order by id;
+--
+columns: p (text 25)
+row: "(upd,)"
+row: "(d,1)"
+tag: SELECT 2
+
+=== #149 (line 150)
+alter table par add column e int;
+--
+tag: ALTER TABLE
+
+=== #150 (line 151)
+insert into hold(id) values(3);
+--
+tag: INSERT 0 1
+
+=== #151 (line 152)
+select p::text from hold order by id;
+--
+columns: p (text 25)
+row: "(upd,,)"
+row: "(d,1,)"
+row: "(d,1,)"
+tag: SELECT 3
+
+=== #152 (line 153)
+create index on hold(p);
+--
+tag: CREATE INDEX
+
+=== #153 (line 154)
+create index on hold((p).d);
+--
+ERROR 42601 syntax error at or near "." [position 25]
+
+=== #154 (line 155)
+select id from hold where p = row('d',1,null)::par order by 1;
+--
+columns: id (int4 23)
+row: 2
+row: 3
+tag: SELECT 2
+
+=== #155 (line 156)
+create table child(z int) inherits(par);
+--
+tag: CREATE TABLE
+
+=== #156 (line 157)
+insert into child values('c',5,6,7);
+--
+tag: INSERT 0 1
+
+=== #157 (line 158)
+insert into hold(id,p) select 9, child::par from child;
+--
+tag: INSERT 0 1
+
+=== #158 (line 159)
+select p::text from hold where id=9;
+--
+columns: p (text 25)
+row: "(c,5,6)"
+tag: SELECT 1
+
+=== #159 (line 160)
+alter table par add column f int;
+--
+tag: ALTER TABLE
+
+=== #160 (line 161)
+select p::text from hold where id=9;
+--
+columns: p (text 25)
+row: "(c,5,6,)"
+tag: SELECT 1
+
+=== #161 (line 162)
+select child::par::text from child;
+--
+columns: child (text 25)
+row: "(c,5,6,)"
+tag: SELECT 1
+
+=== #162 (line 163)
+truncate hold;
+--
+tag: TRUNCATE TABLE
+
+=== #163 (line 164)
+insert into hold(id,p) values(1,row('x',2,3,4));
+--
+tag: INSERT 0 1
+
+=== #164 (line 165)
+select id, p::text, ps::text from hold;
+--
+columns: id (int4 23) | p (text 25) | ps (text 25)
+row: 1 | "(x,2,3,4)" | NULL
+tag: SELECT 1
+
+=== #165 (line 166)
+delete from hold where (p).d=2 returning (p).bb;
+--
+columns: bb (text 25)
+row: x
+tag: DELETE 1
+
+=== #166 (line 167)
+create table par3(x int) partition by range(x);
+--
+tag: CREATE TABLE
+
+=== #167 (line 168)
+create table par3a partition of par3 for values from (0) to (10);
+--
+tag: CREATE TABLE
+
+=== #168 (line 169)
+create table h3(p par3);
+--
+tag: CREATE TABLE
+
+=== #169 (line 170)
+insert into par3 values(3);
+--
+tag: INSERT 0 1
+
+=== #170 (line 171)
+insert into h3 select par3 from par3;
+--
+tag: INSERT 0 1
+
+=== #171 (line 172)
+alter table par3 add column y text;
+--
+tag: ALTER TABLE
+
+=== #172 (line 173)
+select p::text from h3;
+--
+columns: p (text 25)
+row: "(3,)"
+tag: SELECT 1
+
+=== #173 (line 174)
+create materialized view mv as select 1 as a, 'b'::text as b;
+--
+tag: SELECT 1
+
+=== #174 (line 175)
+create table hmv(m mv);
+--
+tag: CREATE TABLE
+
+=== #175 (line 176)
+insert into hmv select mv from mv;
+--
+tag: INSERT 0 1
+
+=== #176 (line 177)
+select m::text from hmv;
+--
+columns: m (text 25)
+row: "(1,b)"
+tag: SELECT 1
+
+=== #177 (line 178)
+drop schema rt2 cascade;
+--
+notice: NOTICE 00000 drop cascades to 16 other objects
+tag: DROP SCHEMA
+
+=== #178 (line 179)
+create schema rt3;
+--
+tag: CREATE SCHEMA
+
+=== #179 (line 180)
+set search_path=rt3;
+--
+tag: SET
+
+=== #180 (line 181)
+create type ct as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #181 (line 182)
+create table ch(c ct, a ct[]);
+--
+tag: CREATE TABLE
+
+=== #182 (line 183)
+insert into ch values(row(1,'q'),array[row(2,'w')::ct]);
+--
+tag: INSERT 0 1
+
+=== #183 (line 184)
+create view c1 as select (c).x, (c).y as yy, (a[1]).x as ax from ch;
+--
+tag: CREATE VIEW
+
+=== #184 (line 185)
+create view c2 as select (c).* from ch;
+--
+tag: CREATE VIEW
+
+=== #185 (line 186)
+create view c3 as select x from (select (c).x from ch) s;
+--
+tag: CREATE VIEW
+
+=== #186 (line 187)
+alter type ct rename attribute y to "Y z";
+--
+tag: ALTER TYPE
+
+=== #187 (line 188)
+select * from c1;
+--
+columns: x (int4 23) | yy (text 25) | ax (int4 23)
+row: 1 | q | 2
+tag: SELECT 1
+
+=== #188 (line 189)
+select pg_get_viewdef('c1'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (c).x AS x,\n    (c).\"Y z\" AS yy,\n    a[1].x AS ax\n   FROM ch;"
+tag: SELECT 1
+
+=== #189 (line 190)
+select * from c2;
+--
+columns: x (int4 23) | y (text 25)
+row: 1 | q
+tag: SELECT 1
+
+=== #190 (line 191)
+select pg_get_viewdef('c2'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (c).x AS x,\n    (c).\"Y z\" AS y\n   FROM ch;"
+tag: SELECT 1
+
+=== #191 (line 192)
+alter type ct rename attribute x to xx;
+--
+tag: ALTER TYPE
+
+=== #192 (line 193)
+drop view c3;
+--
+tag: DROP VIEW
+
+=== #193 (line 194)
+alter type ct rename attribute x to xx;
+--
+ERROR 42703 column "x" does not exist
+
+=== #194 (line 195)
+select * from c1;
+--
+columns: x (int4 23) | yy (text 25) | ax (int4 23)
+row: 1 | q | 2
+tag: SELECT 1
+
+=== #195 (line 196)
+select pg_get_viewdef('c1'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (c).xx AS x,\n    (c).\"Y z\" AS yy,\n    a[1].xx AS ax\n   FROM ch;"
+tag: SELECT 1
+
+=== #196 (line 197)
+alter table ch alter column c set default row(5,'def');
+--
+tag: ALTER TABLE
+
+=== #197 (line 198)
+alter type ct add attribute n int;
+--
+tag: ALTER TYPE
+
+=== #198 (line 199)
+insert into ch default values;
+--
+tag: INSERT 0 1
+
+=== #199 (line 200)
+select c::text from ch order by 1;
+--
+columns: c (text 25)
+row: "(1,q,)"
+row: "(5,def,)"
+tag: SELECT 2
+
+=== #200 (line 201)
+alter type ct drop attribute xx cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: ALTER TYPE
+
+=== #201 (line 202)
+insert into ch default values;
+--
+tag: INSERT 0 1
+
+=== #202 (line 203)
+select c::text from ch order by 1;
+--
+columns: c (text 25)
+row: "(def,)"
+row: "(def,)"
+row: "(q,)"
+tag: SELECT 3
+
+=== #203 (line 204)
+drop schema rt3 cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA
+
+=== #204 (line 205)
+create schema rt4;
+--
+tag: CREATE SCHEMA
+
+=== #205 (line 206)
+set search_path=rt4;
+--
+tag: SET
+
+=== #206 (line 207)
+create type ct as (x int, "Y z" text, d date);
+--
+tag: CREATE TYPE
+
+=== #207 (line 208)
+create table ch(c ct, a ct[], n int);
+--
+tag: CREATE TABLE
+
+=== #208 (line 209)
+insert into ch values(row(1,'q','2026-01-02'),array[row(2,'w',null)::ct],7);
+--
+tag: INSERT 0 1
+
+=== #209 (line 210)
+create function mk(int) returns ct language sql as 'select row($1,''m'',null)::ct';
+--
+tag: CREATE FUNCTION
+
+=== #210 (line 211)
+create function two(out p int, out q text) language sql as 'select 1,''two''';
+--
+tag: CREATE FUNCTION
+
+=== #211 (line 212)
+create view s1 as select (c).*, n from ch;
+--
+tag: CREATE VIEW
+
+=== #212 (line 213)
+create view s2 as select n, (a[1]).*, 'x' as "it's" from ch where n > 0;
+--
+tag: CREATE VIEW
+
+=== #213 (line 214)
+create view s3 as select (ch.c).*, (rt4.ch.c).x as again from ch;
+--
+tag: CREATE VIEW
+
+=== #214 (line 215)
+create view s4 as select (mk(n)).* from ch;
+--
+tag: CREATE VIEW
+
+=== #215 (line 216)
+create view s5 as select (two()).*;
+--
+tag: CREATE VIEW
+
+=== #216 (line 217)
+create view s6 as select (row(5,'r',null)::ct).*;
+--
+tag: CREATE VIEW
+
+=== #217 (line 218)
+create view s7 as select * from (select ( c ) . * from ch) q;
+--
+tag: CREATE VIEW
+
+=== #218 (line 219)
+create view s8 as select (ch).* from ch;
+--
+tag: CREATE VIEW
+
+=== #219 (line 220)
+create view s9 as select count(*) k, (max(c::text)::ct).* from ch;
+--
+tag: CREATE VIEW
+
+=== #220 (line 221)
+select pg_get_viewdef('s1'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (c).x AS x,\n    (c).\"Y z\" AS \"Y z\",\n    (c).d AS d,\n    n\n   FROM ch;"
+tag: SELECT 1
+
+=== #221 (line 222)
+select pg_get_viewdef('s2'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT n,\n    a[1].x AS x,\n    a[1].\"Y z\" AS \"Y z\",\n    a[1].d AS d,\n    'x'::text AS \"it's\"\n   FROM ch\n  WHERE (n > 0);"
+tag: SELECT 1
+
+=== #222 (line 223)
+select pg_get_viewdef('s3'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (c).x AS x,\n    (c).\"Y z\" AS \"Y z\",\n    (c).d AS d,\n    (c).x AS again\n   FROM ch;"
+tag: SELECT 1
+
+=== #223 (line 224)
+select pg_get_viewdef('s4'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (mk(n)).x AS x,\n    (mk(n)).\"Y z\" AS \"Y z\",\n    (mk(n)).d AS d\n   FROM ch;"
+tag: SELECT 1
+
+=== #224 (line 225)
+select pg_get_viewdef('s5'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (two()).p AS p,\n    (two()).q AS q;"
+tag: SELECT 1
+
+=== #225 (line 226)
+select pg_get_viewdef('s6'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (ROW(5, 'r'::text, NULL::date)::ct).x AS x,\n    (ROW(5, 'r'::text, NULL::date)::ct).\"Y z\" AS \"Y z\",\n    (ROW(5, 'r'::text, NULL::date)::ct).d AS d;"
+tag: SELECT 1
+
+=== #226 (line 227)
+select pg_get_viewdef('s7'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT x,\n    \"Y z\",\n    d\n   FROM ( SELECT (ch.c).x AS x,\n            (ch.c).\"Y z\" AS \"Y z\",\n            (ch.c).d AS d\n           FROM ch) q;"
+tag: SELECT 1
+
+=== #227 (line 228)
+select pg_get_viewdef('s8'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT c,\n    a,\n    n\n   FROM ch;"
+tag: SELECT 1
+
+=== #228 (line 229)
+select pg_get_viewdef('s9'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT count(*) AS k,\n    ((max((c)::text))::ct).x AS x,\n    ((max((c)::text))::ct).\"Y z\" AS \"Y z\",\n    ((max((c)::text))::ct).d AS d\n   FROM ch;"
+tag: SELECT 1
+
+=== #229 (line 230)
+alter type ct add attribute later int;
+--
+tag: ALTER TYPE
+
+=== #230 (line 231)
+alter table ch add column m int;
+--
+tag: ALTER TABLE
+
+=== #231 (line 232)
+select * from s1;
+--
+columns: x (int4 23) | "Y z" (text 25) | d (date 1082) | n (int4 23)
+row: 1 | q | 2026-01-02 | 7
+tag: SELECT 1
+
+=== #232 (line 233)
+select * from s2;
+--
+columns: n (int4 23) | x (int4 23) | "Y z" (text 25) | d (date 1082) | it's (text 25)
+row: 7 | 2 | w | NULL | x
+tag: SELECT 1
+
+=== #233 (line 234)
+select * from s3;
+--
+columns: x (int4 23) | "Y z" (text 25) | d (date 1082) | again (int4 23)
+row: 1 | q | 2026-01-02 | 1
+tag: SELECT 1
+
+=== #234 (line 235)
+select * from s4;
+--
+ERROR 42846 cannot cast type record to ct
+
+=== #235 (line 236)
+select * from s5;
+--
+columns: p (int4 23) | q (text 25)
+row: 1 | two
+tag: SELECT 1
+
+=== #236 (line 237)
+select * from s6;
+--
+columns: x (int4 23) | "Y z" (text 25) | d (date 1082)
+row: 5 | r | NULL
+tag: SELECT 1
+
+=== #237 (line 238)
+select * from s7;
+--
+columns: x (int4 23) | "Y z" (text 25) | d (date 1082)
+row: 1 | q | 2026-01-02
+tag: SELECT 1
+
+=== #238 (line 239)
+select s8::text from s8;
+--
+columns: s8 (text 25)
+row: "(\"(1,q,2026-01-02,)\",\"{\"\"(2,w,,)\"\"}\",7)"
+tag: SELECT 1
+
+=== #239 (line 240)
+alter type ct rename attribute "Y z" to yz;
+--
+tag: ALTER TYPE
+
+=== #240 (line 241)
+alter type ct rename attribute x to select1;
+--
+tag: ALTER TYPE
+
+=== #241 (line 242)
+select * from s1;
+--
+columns: x (int4 23) | "Y z" (text 25) | d (date 1082) | n (int4 23)
+row: 1 | q | 2026-01-02 | 7
+tag: SELECT 1
+
+=== #242 (line 243)
+select * from s2;
+--
+columns: n (int4 23) | x (int4 23) | "Y z" (text 25) | d (date 1082) | it's (text 25)
+row: 7 | 2 | w | NULL | x
+tag: SELECT 1
+
+=== #243 (line 244)
+select pg_get_viewdef('s2'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT n,\n    a[1].select1 AS x,\n    a[1].yz AS \"Y z\",\n    a[1].d AS d,\n    'x'::text AS \"it's\"\n   FROM ch\n  WHERE (n > 0);"
+tag: SELECT 1
+
+=== #244 (line 245)
+select pg_get_viewdef('s7'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT x,\n    \"Y z\",\n    d\n   FROM ( SELECT (ch.c).select1 AS x,\n            (ch.c).yz AS \"Y z\",\n            (ch.c).d AS d\n           FROM ch) q;"
+tag: SELECT 1
+
+=== #245 (line 246)
+alter type ct drop attribute d;
+--
+ERROR 2BP01 cannot drop column d of composite type ct because other objects depend on it
+
+=== #246 (line 247)
+drop schema rt4 cascade;
+--
+notice: NOTICE 00000 drop cascades to 13 other objects
+tag: DROP SCHEMA

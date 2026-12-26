@@ -167,6 +167,16 @@ pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError>
                 for (n,_) in a.shape() { out.extend_from_slice(&n.to_be_bytes()); }
                 for (_,lo) in a.shape() { out.extend_from_slice(&(*lo ^ i32::MIN).to_be_bytes()); }
             }
+            // Field by field, NULL after every value and a shorter row first:
+            // the order of `types::ops::compare`.
+            (Type::Named(_),Value::Record(_,fields,_)) => {
+                for (_,x) in fields {
+                    if x.is_null() { out.push(2); continue; }
+                    let column = Column::new(types::type_of(x),false);
+                    out.extend_from_slice(&encode(std::slice::from_ref(&column),std::slice::from_ref(x))?);
+                }
+                out.push(0);
+            }
             _ => return Err(SqlError::new("42804", "wrong index key type".to_string())),
         }
         if col.desc {

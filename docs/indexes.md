@@ -62,6 +62,7 @@ collation here compares bytes, so a pattern class's tree is the ordinary
 tree. `=`, `<` and friends use it, as does `LIKE 'abc%'`, which becomes a
 range over the prefix (`~>=~` and `~<~` in EXPLAIN for a pattern class).
 `bpchar` `LIKE` keeps the value's padding, as PostgreSQL's `bpcharlike`.
+Enums use `enum_ops` and composite types `record_ops`, for btree and hash.
 
 ## Invalid indexes
 

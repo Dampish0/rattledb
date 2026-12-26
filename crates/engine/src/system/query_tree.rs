@@ -192,7 +192,7 @@ impl<'a> Reader<'a> {
         if let Some(t) = t {
             let space = self.db.space_name(t.schema).to_string();
             let cols: Vec<Col> = t.columns.iter().enumerate().map(|(n,c)| {
-                let (ty,typmod) = column_type(t,n,c);
+                let (ty,typmod) = column_type(self.db,t,n,c);
                 Col { bound: own.get(n).unwrap_or(&c.name).clone(),shown: c.name.clone(),ty,typmod }
             }).collect();
             for (name,shown) in names {
@@ -275,7 +275,14 @@ impl<'a> Reader<'a> {
                 let value = types::parse_in(resolve::plain(ty)?,text,self.db.clock().ok()?).ok()?;
                 match value { Value::Bool(b) => b.to_string(), v => types::format_text(&v)? }
             }
-            _ => return None,
+            // A row, a range or an array of the user's types, as it's printed.
+            _ => {
+                let value = match self.db.element_of(ty) {
+                    0 => self.db.named_value(Type::Named(ty),&Value::Text(text.to_string())),
+                    element => self.db.named_value(Type::Array(element),&Value::Text(text.to_string())),
+                }.ok()?;
+                types::format_text(&value)?
+            }
         };
         Some(make(Form::Const(shown),ty))
     }
@@ -303,7 +310,20 @@ impl<'a> Reader<'a> {
             return Some(cast(How::Domain,explicit,self.sized(inner,base,typmod,false),ty,-1));
         }
         if ty == RECORD { return Some(n); }
-        if n.ty == RECORD { return None; }
+        if n.ty == RECORD {
+            let Form::Row(items) = n.kind else { return None; };
+            let fields = self.db.row_columns(ty)?;
+            if items.len() > fields.len() { return None; }
+            let mut items = items.into_iter();
+            let mut out = Vec::new();
+            for f in &fields {
+                // A field that the type got later has no value here.
+                let Some(item) = items.next() else { out.push(make(Form::Keyword("NULL".to_string()),UNKNOWN)); continue; };
+                let to = if f.domain != 0 { f.domain } else { self.db.type_oid(f.ty) };
+                out.push(self.sized(self.coerce(item,to,false)?,to,bind::typmod_of(f.ty,f.modifier),false));
+            }
+            return Some(cast(How::Relabel,explicit,make(Form::Row(out),RECORD),ty,-1));
+        }
         let (how,_) = self.db.pathway(n.ty,ty)?;
         Some(cast(how,explicit,n,ty,-1))
     }
@@ -911,18 +931,43 @@ impl<'a> Reader<'a> {
         }
         if let Some(axes) = name.strip_prefix("#get") { return self.subscript(axes,args); }
         if let Some(field) = name.strip_prefix("#field") {
+            let whole = args.first()?;
+            let arg = self.expr(whole)?;
+            if arg.ty == RECORD { return self.output_field(whole,arg,field); }
+            return self.field(arg,field);
+        }
+        if let Some(part) = stored_fields::Part::read(name) {
             let arg = self.expr(args.first()?)?;
-            if let Form::Var { table: Some(t),name: None,level,.. } = &arg.kind {
-                let r = self.levels.get(*level)?.rels.iter().find(|r| r.shown == *t)?;
-                let c = r.cols.iter().find(|c| c.bound == field)?;
-                return Some(Node { kind: Form::Var { table: Some(t.clone()),name: Some(c.shown.clone()),level: *level,label: String::new() },ty: c.ty,typmod: c.typmod });
-            }
-            let f = self.db.row_columns(arg.ty)?.into_iter().find(|f| f.name == field)?;
-            let ty = if f.domain != 0 { f.domain } else { resolve::oid(f.ty) };
-            return Some(Node { kind: Form::Field(Box::new(arg),field.to_string()),ty,typmod: bind::typmod_of(f.ty,f.modifier) });
+            let f = self.db.row_columns(arg.ty)?.into_iter().nth(part.number)?;
+            let ty = if f.domain != 0 { f.domain } else { self.db.type_oid(f.ty) };
+            return Some(Node { kind: Form::Field(Box::new(arg),f.name),ty,typmod: bind::typmod_of(f.ty,f.modifier) });
         }
         if name.starts_with('#') && !name.starts_with(sql::lexer::PIN) { return None; }
         self.plain(name,args,star,distinct,at,options)
+    }
+
+    /// A field of a row.
+    /// A field of what a function with several output parameters returns.
+    fn output_field(&self, call: &sql::Expr, arg: Node, field: &str) -> Option<Node> {
+        let ExprKind::Function { name,.. } = &call.kind else { return None; };
+        let settled = Some(name.as_str()).filter(|n| n.starts_with(sql::lexer::PIN));
+        let pin = literals::Pin::read(self.facts.call(call.position).or(settled)?)?;
+        let f = self.db.objects.functions.get(&pin.oid)?;
+        let n = f.outputs.iter().position(|(n,_)| n == field)?;
+        let domain = f.results.get(n).map_or(0,|r| r.domain);
+        let ty = if domain != 0 { domain } else { self.db.type_oid(f.outputs.get(n)?.1) };
+        Some(make(Form::Field(Box::new(arg),field.to_string()),ty))
+    }
+
+    fn field(&self, arg: Node, field: &str) -> Option<Node> {
+        if let Form::Var { table: Some(t),name: None,level,.. } = &arg.kind {
+            let r = self.levels.get(*level)?.rels.iter().find(|r| r.shown == *t)?;
+            let c = r.cols.iter().find(|c| c.bound == field)?;
+            return Some(Node { kind: Form::Var { table: Some(t.clone()),name: Some(c.shown.clone()),level: *level,label: String::new() },ty: c.ty,typmod: c.typmod });
+        }
+        let f = self.db.row_columns(arg.ty)?.into_iter().find(|f| f.name == field)?;
+        let ty = if f.domain != 0 { f.domain } else { self.db.type_oid(f.ty) };
+        Some(Node { kind: Form::Field(Box::new(arg),field.to_string()),ty,typmod: bind::typmod_of(f.ty,f.modifier) })
     }
 
     fn subscript(&mut self, axes: &str, args: &[sql::Expr]) -> Option<Node> {
@@ -1448,7 +1493,7 @@ impl<'a> Reader<'a> {
             for (n,c) in t.columns.iter().enumerate() {
                 let given = r.columns.get(n).map(|c| c.name.clone());
                 let bound = given.clone().or_else(|| r.known.get(n).cloned()).unwrap_or_else(|| c.name.clone());
-                let (ty,typmod) = column_type(t,n,c);
+                let (ty,typmod) = column_type(self.db,t,n,c);
                 cols.push(Col { bound,shown: given.unwrap_or_else(|| c.name.clone()),ty,typmod });
             }
             let changed = cols.iter().zip(&t.columns).any(|(a,b)| a.shown != b.name);
@@ -1480,11 +1525,11 @@ impl<'a> Reader<'a> {
 }
 
 /// The type and modifier of the table's column `n`, counted from zero.
-pub(crate) fn column_type(t: &Table, n: usize, c: &ColumnDef) -> (u32,i32) {
+pub(crate) fn column_type(db: &Engine, t: &Table, n: usize, c: &ColumnDef) -> (u32,i32) {
     if crate::builtin_domains::is(c.domain) { return (crate::builtin_domains::wire_oid(c.domain,c.ty.element().is_some()),-1); }
     if c.domain != 0 { return (c.domain,-1); }
     let wire = i16::try_from(n.saturating_add(1)).ok().and_then(|n| wire(t.oid,n)).map(|w| w.0);
-    (wire.unwrap_or_else(|| resolve::oid(c.ty)),c.typmod())
+    (wire.unwrap_or_else(|| db.type_oid(c.ty)),c.typmod())
 }
 
 fn key(node: Node, column: Option<usize>, o: &sql::OrderItem) -> Key {

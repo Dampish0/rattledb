@@ -332,8 +332,9 @@ pub(crate) fn leftmost(expr: &Expr) -> usize {
             | ExprKind::Between { operand, .. }
             | ExprKind::Quantified { operand, .. }
             | ExprKind::InList { operand, .. }
-            | ExprKind::Like { operand, .. }
-            | ExprKind::Cast { operand, .. } => Some(operand),
+            | ExprKind::Like { operand, .. } => Some(operand),
+            // A cast of ROW(...) is at its `::`.
+            ExprKind::Cast { operand, .. } if !matches!(&operand.kind, ExprKind::Function { name, .. } if name == "row") => Some(operand),
             _ => None,
         };
         match first {
@@ -512,7 +513,10 @@ fn figure_name(expr: &Expr) -> (Option<String>, u8) {
                 _ if crate::builtin_domains::lookup(&type_name.name).is_some() => String::from(crate::builtin_domains::lookup(&type_name.name)
                     .and_then(|(id,_)| crate::builtin_domains::label(id)).unwrap_or_default()),
                 Ok(Some(ty)) => String::from(ty.element().unwrap_or(ty).internal_name()),
-                _ => crate::builtin::object(&type_name.name).map_or_else(|| type_name.name.clone(),|n| n.name),
+                _ => {
+                    let name = type_name.name.trim_end_matches("[]");
+                    crate::builtin::object(name).map_or_else(|| name.to_string(),|n| n.name)
+                }
             };
             (Some(name), 1)
         }
@@ -645,7 +649,7 @@ impl<'a> Binder<'a> {
         for lift in lifts {
             plan.outer_slots.push(match lift {
                 Lift::Next(_,at) if !self.aggregates_allowed || self.in_aggregate =>
-                    return Err(SqlError::at("42803",format!("aggregate functions are not allowed in {}",self.clause),at)),
+                    return Err(SqlError::at("42803",format!("aggregate functions are not allowed in {}",self.clauses()),at)),
                 Lift::Next(spec,_) => {
                     self.aggregates.push(spec);
                     OuterSlot::Own(self.aggregates.len().saturating_sub(1))
@@ -904,7 +908,8 @@ impl<'a> Binder<'a> {
                 if matches!(&operand.kind, ExprKind::Function { name, .. } if name == "#xmlserialize") {
                     return self.xml_serialize(operand, ty, max_length, at, pos);
                 }
-                let b = self.bind(operand)?;
+                let mut b = self.bind(operand)?;
+                if let Some(db) = self.engine { db.widen_row(&mut b, ty); }
                 if ty == Type::Text {
                     if let Some(i) = b.kind.column_slot() {
                         let wire = self.scope.and_then(|s| s.columns.get(i)).and_then(|c| c.origin)
@@ -1253,6 +1258,7 @@ impl<'a> Binder<'a> {
         }
         if matches!(to.element().unwrap_or(to),Type::Named(_)) && b.ty != to {
             if let Some(db) = self.engine {
+                if !Self::reaches(db, b.ty, to, coercion) { return Ok(None); }
                 if let Kind::Const(v) = &b.kind {
                     let value = if coercion == Coercion::Explicit { db.named_cast(to,v) } else { db.named_value(to,v) }
                         .map_err(|e| e.or_at(b.pos))?;
@@ -1393,7 +1399,7 @@ impl<'a> Binder<'a> {
             Type::Int4 | Type::Int8 => crate::builtin_domains::numbered(b),
             _ => b,
         };
-        let from = b.ty;
+        let from = self.label(&b);
         // `x::oid::int8`: the value stays, but is no `oid` any more.
         let seen = b.wire().or_else(|| crate::builtin::wire(&b).map(|w| w.0));
         let vector = matches!(seen,Some(22|30));
@@ -1404,7 +1410,7 @@ impl<'a> Binder<'a> {
         }
         // A `ROW(...)` of the wrong width is refused here, where PostgreSQL points.
         if let (Kind::Call(name, items), Some(db)) = (&b.kind, self.engine) {
-            if name == "#row" {
+            if name == "#row" && b.ty.oid() == 2249 {
                 if let Some(fields) = db.row_fields(to.oid()).filter(|f| f.len() != items.len()) {
                     let detail = if items.len() < fields.len() { "few" } else { "many" };
                     return Err(SqlError::at(codes::CANNOT_COERCE,
@@ -1417,7 +1423,7 @@ impl<'a> Binder<'a> {
             Some(b) => Ok(b),
             None => Err(SqlError::at(
                 codes::CANNOT_COERCE,
-                format!("cannot cast type {} to {}", from.name(), to.name()),
+                format!("cannot cast type {} to {}", from, self.engine.map_or_else(|| to.name().to_string(), |db| db.type_name(to))),
                 at,
             )),
         }
@@ -1439,9 +1445,35 @@ impl<'a> Binder<'a> {
 
     /// Converts a value for a column in `INSERT` or `UPDATE`.
     pub fn assign(&mut self, b: Bound, column: &ColumnDef) -> Result<Bound, SqlError> {
+        self.assign_what(b, column, "expression")
+    }
+
+    /// The clause, as an error names all the expressions of its kind.
+    fn clauses(&self) -> &'static str {
+        match self.clause {
+            "trigger WHEN condition" => "trigger WHEN conditions",
+            "index expression" => "index expressions",
+            "index predicate" => "index predicates",
+            "partition key expression" => "partition key expressions",
+            "column generation expression" => "column generation expressions",
+            other => other,
+        }
+    }
+
+    /// The type of `b` as an error names it.
+    pub(crate) fn label(&self, b: &Bound) -> String {
+        match (self.engine, b.wire()) {
+            (Some(db), Some(oid)) => db.column_label(oid),
+            (Some(db), None) => db.type_name(b.ty),
+            (None, _) => b.ty.name().to_string(),
+        }
+    }
+
+    /// `assign` of what an error calls `what`.
+    pub(crate) fn assign_what(&mut self, b: Bound, column: &ColumnDef, what: &str) -> Result<Bound, SqlError> {
         let mut b = b;
         self.infer_domain(&mut b,column.domain,column.ty)?;
-        let (from, pos) = (b.ty, b.pos);
+        let (from, pos) = (self.label(&b), b.pos);
         let coerced = if crate::builtin_domains::is(column.domain) {
             self.builtin_coerce(b, column.domain, column.ty.element().is_some(), false)?
         } else {
@@ -1453,14 +1485,16 @@ impl<'a> Binder<'a> {
             None => Err(SqlError::at(
                 codes::DATATYPE_MISMATCH,
                 format!(
-                    "column \"{}\" is of type {} but expression is of type {}",
+                    "column \"{}\" is of type {} but {} is of type {}",
                     column.name,
-                    crate::builtin_domains::full_label(column.domain, column.ty.element().is_some())
+                    self.engine.map(|db| db.declared_type(column.ty, column.domain))
+                        .or_else(|| crate::builtin_domains::full_label(column.domain, column.ty.element().is_some()))
                         .unwrap_or_else(|| column.ty.name().to_string()),
-                    from.name()
+                    what,
+                    from
                 ),
                 pos,
-            )),
+            ).with_hint("You will need to rewrite or cast the expression.".to_string())),
         }
     }
 
@@ -1992,10 +2026,15 @@ impl<'a> Binder<'a> {
             return Ok(Bound::new(Kind::Call("#row".to_string(),fields),Type::Named(2249),pos));
         }
         if let Some(path) = name.strip_prefix("#put\0") { return self.put(path, args, at); }
+        if let (Some(part), [arg]) = (crate::stored_fields::Part::read(name), args) {
+            let row = self.bind(arg)?;
+            return Ok(part.of(row));
+        }
         if let (Some(field), [arg]) = (name.strip_prefix("#field"), args) {
             let mut row = self.bind(arg)?;
             row.pos = crate::record_call::origin(arg);
             let again = if self.callable_as_field(field) { Some(row.clone()) } else { None };
+            if let Some(db) = self.engine { db.note_field(at, field, &row); }
             return match (self.field(row, field), again) {
                 (Err(missing), Some(row)) => self.field_call(row,field,at)?.ok_or(missing),
                 (found, _) => found,
@@ -2030,7 +2069,7 @@ impl<'a> Binder<'a> {
             }
             if self.in_window { return Err(SqlError::at("42P20","window function calls cannot be nested".to_string(),at)); }
             if !matches!(self.clause,"SELECT"|"ORDER BY"|"DISTINCT ON") {
-                return Err(SqlError::at("42P20",format!("window functions are not allowed in {}",if self.clause=="trigger WHEN condition" { "trigger WHEN conditions" } else { self.clause }),at));
+                return Err(SqlError::at("42P20",format!("window functions are not allowed in {}",self.clauses()),at));
             }
             self.in_window = true;
         }
@@ -2108,6 +2147,16 @@ impl<'a> Binder<'a> {
         }
         if let (true,Some(b)) = (fixed,bound.first()) {
             return Err(SqlError::at("42804",format!("cannot subscript type {} because it does not support subscripting",self.engine.map_or_else(|| b.ty.name().to_string(),|db| db.type_name(b.ty))),b.pos));
+        }
+        if let (true,Some(a),Some(new)) = (name.starts_with("#set"),bound.first(),bound.last()) {
+            let expected = if name.chars().skip(4).any(|c| c != 'i') { a.ty } else { a.ty.element().unwrap_or(a.ty) };
+            let how = Coercion::Assignment;
+            if matches!(expected.element().unwrap_or(expected),Type::Named(_)) && self.try_coerce(new.clone(),expected,None,how,at)?.is_none() {
+                let target = a.kind.column_slot().and_then(|i| self.scope.and_then(|s| s.columns.get(i))).map_or("",|c| c.name.as_str());
+                return Err(SqlError::at(codes::DATATYPE_MISMATCH,format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}",
+                    target,self.engine.map_or_else(|| expected.name().to_string(),|db| db.type_name(expected)),self.label(new)),at)
+                    .with_hint("You will need to rewrite or cast the expression.".to_string()));
+            }
         }
         if let Some(symbol) = name.strip_prefix("#any").or_else(|| name.strip_prefix("#all")) {
             self.beside_any(&mut bound)?;
@@ -2266,8 +2315,7 @@ impl<'a> Binder<'a> {
             if !self.aggregates_allowed {
                 return Err(SqlError::at(
                     codes::GROUPING_ERROR,
-                    format!("aggregate functions are not allowed in {}",if self.clause=="trigger WHEN condition" { "trigger WHEN conditions" }
-                        else if self.clause=="index expression" { "index expressions" } else { self.clause }),
+                    format!("aggregate functions are not allowed in {}",self.clauses()),
                     at,
                 ));
             }
@@ -2305,6 +2353,17 @@ impl<'a> Binder<'a> {
         }
         if name == "pg_typeof" && bound.len() == 1 {
             let b = bound.pop().ok_or_else(crate::scalar::bad)?;
+            let b = match (&b.kind,args.first().map(|e| &e.kind)) {
+                (_,Some(ExprKind::Cast { .. })) => b,
+                (Kind::Column(i),_) => match self.scope.and_then(|s| s.columns.get(*i)).map_or(0,|c| c.domain) {
+                    0 => b,
+                    domain => {
+                        let (ty,at) = (b.ty,b.pos);
+                        Bound::new(Kind::Call(format!("#declared{}",domain),vec![b]),ty,at)
+                    }
+                },
+                _ => b,
+            };
             return Ok(Bound::new(Kind::TypeOf(Box::new(b)),Type::Text,pos));
         }
         let (space,local) = crate::extension_schemas::split(name);
