@@ -259,6 +259,12 @@ impl Temporal {
         }
     }
 
+    /// A number that is ordered like the values of one kind, though different
+    /// intervals may share one.
+    pub fn start(self) -> u64 {
+        (self.span().max(i64::MIN as i128).min(i64::MAX as i128) as i64 as u64) ^ (1u64 << 63)
+    }
+
     /// Ascending, bytewise comparable key for a column of one kind. Not a wire value.
     pub fn key(self) -> [u8; 16] {
         (self.span() ^ i128::MIN).to_be_bytes()

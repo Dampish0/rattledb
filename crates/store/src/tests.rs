@@ -148,7 +148,7 @@ fn codec() {
         }
         if let Ok(values) = decode_row(&bytes) {
             assert!(ok(encode_row(&values)) == bytes);
-            assert!(ok(codec::decode_wanted(&bytes, &[false])).len() == values.len());
+            assert!(ok(codec::decode_wanted(&bytes, &vec![false; values.len()])).len() == values.len());
         }
         if let Some(tail) = bytes.get(5..) {
             let _ = decode_row(tail);
@@ -172,9 +172,13 @@ fn wanted_values() {
         for (j, value) in some.iter().enumerate() {
             assert!(if j == i { Some(value) == values.get(j) } else { value.is_null() });
         }
-        // What isn't named is there.
-        assert!(ok(codec::decode_wanted(&bytes, &[false; 3])).get(3..) == values.get(3..));
     }
+    // A row from before the last columns were added ends where it did, unless
+    // nothing that it could lack is wanted.
+    let short = ok(encode_row(&[Value::Int4(1), Value::Int4(2)]));
+    assert!(ok(codec::decode_wanted(&short, &[true, false, false, true])).len() == 2);
+    assert!(ok(codec::decode_wanted(&short, &[true, false, false, false])) == vec![Value::Int4(1), Value::Null, Value::Null, Value::Null]);
+    assert!(ok(codec::decode_wanted(&short, &[false; 3])) == vec![Value::Null; 3]);
 }
 
 #[test]

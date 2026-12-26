@@ -2,6 +2,7 @@
 //! survive USING. A separate list describes unqualified references and star order.
 
 use super::*;
+use std::collections::HashMap;
 use sql::{JoinCondition, JoinKind, TableRef};
 use system::Sought;
 
@@ -743,7 +744,15 @@ impl Source {
         let mut rows = Vec::new();
         let mut path = access::Path::over(engine,table,all.as_ref(),&[],*only)?;
         if policy.is_none() { path.wanted = wanted.to_vec(); }
-        path.scan(db,table,!db.objects.functions.is_empty(),|part,tid,mut row| {
+        // What the tests read of a row can rule it out before the rest is decoded.
+        let mut reads = vec![false; table.columns.len()];
+        let early = policy.is_none() && *system == 0 && tests.iter().all(|t| query::mark_columns(t,&mut reads));
+        let passes = |row: Row| -> Result<bool,SqlError> {
+            for t in &tests { if !may_pass(engine,t,&row)? { return Ok(false); } }
+            Ok(true)
+        };
+        let sieve = access::Sieve { reads,passes: &passes };
+        path.sifted(db,table,!db.objects.functions.is_empty(),early.then_some(&sieve),|part,tid,mut row| {
             db.check_cancel()?;
             if let Some(f) = &policy { if !f.passes(db,&row)? { return Ok(true); } }
             system_columns::extend(&db.tx()?,part,*system,tid,&mut row)?;
@@ -808,7 +817,8 @@ struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    fn find(&self, db: &Engine, tx: &store::Txn, left: &[Value], mut found: impl FnMut(partitions::Spot,Row) -> Result<(),SqlError>)
+    /// `wanted` is empty or says which of the right side's columns matter.
+    fn find(&self, db: &Engine, tx: &store::Txn, left: &[Value], wanted: &[bool], mut found: impl FnMut(partitions::Spot,Row) -> Result<(),SqlError>)
         -> Result<(),SqlError> {
         let Some(v) = left.get(self.slot).filter(|v| !v.is_null()).and_then(|v| access::compatible(v.clone(),self.ty)) else { return Ok(()); };
         let values = [v];
@@ -816,7 +826,7 @@ impl Probe<'_> {
         for (table,index) in &self.parts {
             tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| {
                 db.check_cancel()?;
-                let mut row = access::fetch(tx,table,tid)?;
+                let mut row = access::fetch_wanted(tx,table,tid,wanted)?;
                 system_columns::extend(tx,table,self.system,tid,&mut row)?;
                 found((table.oid,tid),row)?;
                 Ok(true)
@@ -977,6 +987,16 @@ impl Step {
         Ok(None)
     }
 
+    /// Whether reading the whole table once is less work than `probe` for
+    /// each of `left` rows. The rows come in the same order either way.
+    fn hashes(&self, db: &Engine, probe: &Probe, left: usize) -> Result<bool, SqlError> {
+        let [(table,_)] = probe.parts.as_slice() else { return Ok(false); };
+        if left < MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(false); }
+        let keys = Lookup::equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width));
+        if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(false); }
+        Ok(db.tx()?.about(table.oid).map_or(false,|rows| rows <= left.saturating_mul(PROBE)))
+    }
+
     /// `wanted` says which columns of the joined rows matter.
     fn join(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool]) -> Result<Vec<Row>, SqlError> {
         // A lateral function sees each left row before the join filter runs.
@@ -993,13 +1013,13 @@ impl Step {
             }
             return Ok(joined);
         }
+        let end = self.left_width.saturating_add(self.right_width);
+        let own = wanted.get(self.left_width..end).unwrap_or_default();
         let probe = match self.probe(engine.engine)? {
-            Some(p) => p,
-            None => {
+            Some(p) if !self.hashes(engine.engine,&p,left.len())? => p,
+            _ => {
                 let sought = if matches!(self.kind,JoinKind::Left | JoinKind::Inner) { self.sought(engine,left,&self.right)? } else { Sought::default() };
-                let end = self.left_width.saturating_add(self.right_width);
-                let wanted = wanted.get(self.left_width..end).unwrap_or_default();
-                return self.execute(engine, outer, left, &self.right.rows_for(engine,outer,&sought,wanted)?);
+                return self.execute(engine, outer, left, &self.right.rows_for(engine,outer,&sought,own)?);
             }
         };
         let tx = engine.engine.tx()?;
@@ -1007,7 +1027,7 @@ impl Step {
         for row in left {
             engine.engine.check_cancel()?;
             let start = output.len();
-            probe.find(engine.engine, &tx, row, |_, right| {
+            probe.find(engine.engine, &tx, row, own, |_, right| {
                 let mut joined = row.clone();
                 joined.extend(right);
                 if let Some(r) = self.combine(engine, outer, joined, None)? { engine.charge(&r)?; output.push(r); }
@@ -1111,7 +1131,7 @@ impl Step {
         for (parts,row) in &left {
             db.check_cancel()?;
             let start = out.len();
-            probe.find(db,&tx,row,|spot,right| {
+            probe.find(db,&tx,row,&[],|spot,right| {
                 if !keep(at,&right)? { return Ok(()); }
                 let mut joined = row.clone();
                 joined.extend_from_slice(&right);
@@ -1236,6 +1256,10 @@ pub(super) const FIRST_USER: u32 = 16384;
 
 /// Up to how many rows of a join's left side choose the rows of a catalog.
 const MANY: usize = 1000;
+
+/// How many rows of a table can be read and hashed in the time that finding
+/// one through an index takes.
+const PROBE: usize = 4;
 
 /// The name of a locking clause.
 pub(super) fn strength(c: &sql::RowLock) -> &'static str {
@@ -1712,7 +1736,7 @@ pub(super) fn bind_from(engine: &Engine, env: &Scope, from: &[sql::FromItem], ou
 pub(super) struct Lookup<'a> {
     /// What must be equal, of the left and of the right side.
     keys: Vec<(&'a Bound,&'a Bound)>,
-    places: BTreeMap<Vec<u8>,Vec<usize>>,
+    places: HashMap<Vec<u8>,Vec<usize>>,
     /// Every row, when no such values are known or computing one can fail.
     every: Vec<usize>,
     /// Whether computing a value can fail. The condition might never have
@@ -1725,7 +1749,7 @@ pub(super) struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     /// `on`, `pairs` and `hints` read `left` columns followed by those of `rows`.
     pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
-        let mut lookup = Lookup { keys:Vec::new(),places:BTreeMap::new(),every:Vec::new(),fallible:false,bytes:0 };
+        let mut lookup = Lookup { keys:Vec::new(),places:HashMap::new(),every:Vec::new(),fallible:false,bytes:0 };
         // Looking a few rows up costs more than comparing them.
         if rows.len() > 4 && !on.map_or(false,Bound::can_call) { lookup.keys = Self::equal(on,pairs,hints,left,left.saturating_add(width)); }
         lookup.fallible = lookup.keys.iter().any(|(a,b)| !quiet(a) || !quiet(b));
@@ -2024,9 +2048,10 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
             if let Source::Table(id,who,system,only) = &input.first {
                 step.right = Source::Table(*id,*who,*system,*only);
                 step.on = conjunction(true);
-                if step.probe(engine.engine)?.is_some() {
+                let probe = step.probe(engine.engine)?;
+                if probe.map_or(Ok(false),|p| step.hashes(engine.engine,&p,rows.len()).map(|h| !h))? {
                     let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
-                    rows = passing(engine,step.join(engine,outer,&rows,&[])?,0,&unsure)?;
+                    rows = passing(engine,step.join(engine,outer,&rows,wanted)?,0,&unsure)?;
                     left = width;
                     continue;
                 }

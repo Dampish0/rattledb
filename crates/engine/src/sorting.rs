@@ -20,12 +20,16 @@ struct Entry {
 
 /// How the first keys can be shortened, which needs all of one kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Kind { Text, Whole, Other }
+enum Kind { Text, Whole, Number, Float, Time, Other }
 
 fn kind_of(v: &Value) -> Kind {
     match v {
         Value::Text(_) => Kind::Text,
-        Value::Int4(_) | Value::Int8(_) => Kind::Whole,
+        Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => Kind::Whole,
+        Value::Number(_) => Kind::Number,
+        Value::Float8(_) => Kind::Float,
+        // Those of one column are all of one type.
+        Value::Temporal(_) => Kind::Time,
         _ => Kind::Other,
     }
 }
@@ -44,6 +48,13 @@ fn start_of(s: &str) -> u64 {
 /// A whole number in the order of unsigned ones.
 fn shifted(n: i64) -> u64 { (n as u64) ^ (1u64 << 63) }
 
+/// A float in the order that SQL has: NaN is the greatest, and the zeros are equal.
+fn ranked(f: f64) -> u64 {
+    if f.is_nan() { return u64::MAX; }
+    let bits = if f == 0.0 { 0 } else { f.to_bits() };
+    if bits >> 63 == 1 { !bits } else { bits | (1u64 << 63) }
+}
+
 fn entry(place: u32,first: Option<&Value>,key: &SortKey,kind: Kind) -> Entry {
     let start = match first {
         None | Some(Value::Null) => return Entry { class: if key.nulls_first { 0 } else { 2 },start: 0,place },
@@ -51,6 +62,10 @@ fn entry(place: u32,first: Option<&Value>,key: &SortKey,kind: Kind) -> Entry {
         Some(Value::Text(s)) => start_of(s),
         Some(Value::Int4(n)) => shifted(i64::from(*n)),
         Some(Value::Int8(n)) => shifted(*n),
+        Some(Value::Int2(n)) => shifted(i64::from(*n)),
+        Some(Value::Number(n)) => n.start(),
+        Some(Value::Float8(f)) => ranked(*f),
+        Some(Value::Temporal(t)) => t.start(),
         Some(_) => 0,
     };
     Entry { class: 1,start: if key.descending { !start } else { start },place }
@@ -99,6 +114,36 @@ pub(super) fn sort(mut rows: Vec<(Row,Row)>,keys: &[SortKey]) -> Vec<(Row,Row)> 
     sorted
 }
 
+/// The first rows of a sort whose other rows nobody asked for. They come one
+/// after the other, and most of those that are too late never have to be kept.
+pub(super) struct Top {
+    /// How many rows are asked for, at least one.
+    size: usize,
+    /// The keys of the last of the first `size` rows so far.
+    last: Option<Row>,
+}
+
+impl Top {
+    pub fn new(size: usize) -> Top { Top { size, last: None } }
+
+    /// Whether a row that comes now with `row` as its keys is too late. One
+    /// that is equal to the last is, as equal ones stay in order.
+    pub fn misses(&self,row: &[Value],keys: &[SortKey]) -> bool {
+        self.last.as_ref().map_or(false,|last| compare_keys(row,last,keys) != Ordering::Less)
+    }
+
+    /// Whether there are enough rows for `cut` to be worth it.
+    pub fn full(&self,rows: usize) -> bool { rows >= self.size.saturating_mul(2).saturating_add(FEW) }
+
+    /// Sort `rows` and leave the first of them. Returns the others.
+    pub fn cut(&mut self,rows: &mut Vec<(Row,Row)>,keys: &[SortKey]) -> Vec<(Row,Row)> {
+        *rows = sort(std::mem::take(rows),keys);
+        let rest = rows.split_off(self.size.min(rows.len()));
+        self.last = rows.last().map(|r| r.1.clone());
+        rest
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,12 +152,14 @@ mod tests {
         SortKey { bound: Bound { kind: crate::Kind::Const(Value::Null),ty: Type::Text,typmod: -1,pos: 0 },descending,nulls_first }
     }
 
+    fn places(rows: &[(Row,Row)]) -> Vec<Row> { rows.iter().map(|r| r.0.clone()).collect() }
+
     /// The short comparison never changes the order that the keys have.
     #[test]
     fn it_sorts_like_the_keys_compare() {
         let words = ["","a","ab","abcdefgh","abcdefghi","abcdefgha","b","é","\u{1}","zzzzzzzzz","zzzzzzzz"];
         let mut n = 12345u64;
-        for kind in 0..4 {
+        for kind in 0..7 {
             for (descending,nulls_first) in [(false,false),(false,true),(true,false),(true,true)] {
                 let mut rows = Vec::new();
                 for i in 0..500 {
@@ -126,7 +173,19 @@ mod tests {
                         (1,1) => Value::Int8(if pick % 2 == 0 { i64::MAX } else { i64::MIN }),
                         (2,1) => Value::Int8(number),
                         (_,1) => Value::Int4(number as i32),
-                        (_,2) => Value::Float8(number as f64),
+                        (1,2) => Value::Float8(if pick % 2 == 0 { f64::NAN } else { -0.0 }),
+                        (2,2) => Value::Float8(if pick % 2 == 0 { f64::INFINITY } else { f64::NEG_INFINITY }),
+                        (_,2) => Value::Float8(number as f64 / 3.0),
+                        (_,4) => {
+                            let text = ["0","1","-1","1.5","1.50","-1.5","10000","9999","0.0001","-0.0001","123456789012","123456789013",
+                                "-123456789012","-123456789013","1234567890123456789","1234567890123456788","NaN","Infinity","-Infinity"];
+                            types::Numeric::parse(text[pick % text.len()]).map_or(Value::Null,Value::Number)
+                        }
+                        (_,5) => Value::Int2(number as i16),
+                        (_,6) => {
+                            let text = ["1 day","24:00:00","-1 day","1 month","30 days","170000000 years","-170000000 years","1 us"];
+                            types::parse_text(Type::Interval,text[pick % text.len()]).unwrap_or(Value::Null)
+                        }
                         (_,_) => Value::Bool(number > 0),
                     };
                     rows.push((vec![Value::Int4(i)],vec![v,Value::Int4((pick % 3) as i32)]));
@@ -134,7 +193,18 @@ mod tests {
                 let keys = [key(descending,nulls_first),key(!descending,false)];
                 let mut plain = rows.clone();
                 plain.sort_by(|a,b| compare_keys(&a.1,&b.1,&keys));
-                assert!(sort(rows,&keys) == plain);
+                for size in [1,3,100,400] {
+                    let mut top = Top::new(size);
+                    let mut kept = Vec::new();
+                    for row in rows.clone() {
+                        if top.misses(&row.1,&keys) { continue; }
+                        kept.push(row);
+                        if top.full(kept.len()) { top.cut(&mut kept,&keys); }
+                    }
+                    // The numbers of the rows, as a NaN isn't equal to itself.
+                    assert!(places(&sort(kept,&keys)).get(..size) == places(&plain).get(..size));
+                }
+                assert!(places(&sort(rows,&keys)) == places(&plain));
             }
         }
     }

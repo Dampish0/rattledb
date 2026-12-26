@@ -213,7 +213,8 @@ impl Txn {
         if !self.created(rel) { return Ok(None); }
         if let Some(c) = self.private.counters.try_borrow().map_err(|_|corrupt())?.get(&rel) { return Ok(Some(*c)); }
         let mut found = None;
-        self.view()?.visit(rel,&[],|_,row| {
+        self.view()?.visit(rel,|_,bytes| {
+            let row = crate::codec::decode_row(bytes)?;
             if let [Value::Int8(value),Value::Bool(called)] = row.as_slice() {
                 found = Some(Counter { value:*value,called:*called,log:0 });
             }
@@ -692,7 +693,7 @@ impl Txn {
             None if l.repeatable => Err(locks::deleted()),
             _ if l.repeatable => Err(locks::stale()),
             None => Ok(None),
-            Some((t,true)) => Ok(Some((t,Some(latest.get(rel,t)?.ok_or_else(corrupt)?)))),
+            Some((t,true)) => Ok(Some((t,Some(latest.get(rel,t,&[])?.ok_or_else(corrupt)?)))),
         }
     }
 

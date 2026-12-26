@@ -546,9 +546,9 @@ impl SnapshotGuard {
         self.0.image.sizes.get(&rel).copied().ok_or_else(corrupt)
     }
 
-    pub(crate) fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> {
+    pub(crate) fn get(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>,SqlError> {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)?
-            .map(|(_,(_,_,v))| decode_row(&v)).transpose()
+            .map(|(_,(_,_,v))| crate::codec::decode_wanted(&v,keep)).transpose()
     }
 
     pub(crate) fn stamp(&self, rel: u32, tid: Tid) -> Result<u32,SqlError> {
@@ -559,11 +559,13 @@ impl SnapshotGuard {
     }
 
     /// Sequence heaps are read through crate::sequence, never the image.
-    pub(crate) fn visit<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(),SqlError>
-    where F: FnMut(Tid,Vec<Value>) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?
-            .scan(|(tid,(_,_,bytes))| visit(*tid,crate::codec::decode_wanted(bytes,keep)?))
+    pub(crate) fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(),SqlError>
+    where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes))
     }
+
+    /// About how many rows the relation has, from what they weigh.
+    pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
 
     pub(crate) fn range_pred(&self, rel: u32, lo: Bound, hi: Bound) -> Result<crate::ssi::RangePred,SqlError> {
         let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
@@ -616,7 +618,7 @@ impl SnapshotGuard {
     }
 
     /// One tuple of this root, as `Txn::get` reads a reader's.
-    pub fn read_row(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> { self.get(rel,tid) }
+    pub fn read_row(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> { self.get(rel,tid,&[]) }
 
     /// One index range of this root, as `Txn::range` reads a reader's.
     pub fn read_range<F>(&self, rel: u32, lo: Bound, hi: Bound, dir: Direction, visit: F) -> Result<(),SqlError>

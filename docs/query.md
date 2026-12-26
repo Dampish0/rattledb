@@ -42,6 +42,18 @@ output, filter, joins, grouping, sorting, aggregates and windows
 It decodes all of them for a query with a sub-query in an expression, a
 set-returning or user-defined aggregate function, a lateral item or a row
 lock, for tables with row-level security, and for partitioned tables.
+Rows that an index finds are decoded the same way.
+
+The scan first decodes the columns of the WHERE clause alone and tests it, and
+the rest only for rows that pass (`Txn::sift`). It stops doing so when more
+than a quarter of the first 64 rows pass. A clause with a volatile or
+user-defined function is tested on the whole row, once.
+
+ORDER BY with a LIMIT keeps at most twice the rows asked for, plus a few
+(`sorting.rs` `Top`): a row whose keys come after those of the last row kept is
+dropped at once. The expressions of the output are still evaluated for every
+row, as in PostgreSQL, so an error in one shows. WITH TIES, DISTINCT, window
+functions and set-returning functions need all the rows.
 [EXPLAIN](explain.md) uses the same path selection as execution.
 FETCH FIRST or NEXT WITH TIES requires ORDER BY and extends the requested
 page through the last peer group using all sort keys and NULL ordering.
@@ -155,6 +167,11 @@ three or more and no LATERAL among them, `join.rs` `linked` takes the next table
 that an equality in WHERE links to those already joined. `FROM a, b, c WHERE
 a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`. Explicit JOINs
 keep their order, no statistics are used, and EXPLAIN shows the written order.
+
+An equality on an indexed column looks each left row up in the index. With at
+least 1,000 left rows, and no more than four times as many in the table, the
+table is read once and its keys are hashed instead (`Step::hashes`). Both
+give the rows in the same order. EXPLAIN shows the index either way.
 
 Conditions in WHERE that always give the same value are applied as soon as their
 columns are there (`join.rs` `narrowed`). A row for which one fails is kept: a

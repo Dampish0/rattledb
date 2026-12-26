@@ -92,6 +92,25 @@ pub(crate) fn heap(s: &State, rel: u32) -> Result<Arc<Heap>, SqlError> {
     s.heaps.get(&rel).cloned().ok_or_else(missing)
 }
 
+/// How many rows of a scan are tested before it judges whether that helps.
+const SAMPLE: usize = 64;
+
+/// A row as a scan finds it.
+enum Stored<'a> {
+    /// Of a temporary table.
+    Row(&'a [Value]),
+    Bytes(&'a [u8]),
+}
+
+impl Stored<'_> {
+    fn values(&self, keep: &[bool]) -> Result<Vec<Value>, SqlError> {
+        match self {
+            Stored::Row(row) => Ok(row.to_vec()),
+            Stored::Bytes(bytes) => codec::decode_wanted(bytes, keep),
+        }
+    }
+}
+
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
@@ -311,7 +330,10 @@ impl Txn {
     }
 
     /// Read the transaction's current version of a tuple.
-    pub fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>, SqlError> {
+    pub fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>, SqlError> { self.get_wanted(rel, tid, &[]) }
+
+    /// `get` for a reader that uses some columns only, as with [`Txn::visit_wanted`].
+    pub fn get_wanted(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>, SqlError> {
         if let Some(rows) = self.temp.rows(rel) { return Ok(rows.get(&tid).cloned()); }
         if let Some(view) = &self.snapshot {
             if tid.1 != u16::MAX {
@@ -319,7 +341,7 @@ impl Txn {
                     if let Some(id) = view.row_id(rel, tid)? { s.read_tuple(rel, id)?; }
                 }
             }
-            return view.get(rel,tid);
+            return view.get(rel,tid,keep);
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
@@ -327,7 +349,7 @@ impl Txn {
         let db = self.shared()?;
         let s = db.lock()?;
         match crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)? {
-            Some(bytes) => Ok(Some(decode_row(&bytes)?)),
+            Some(bytes) => Ok(Some(codec::decode_wanted(&bytes, keep)?)),
             None => Ok(None),
         }
     }
@@ -339,17 +361,50 @@ impl Txn {
         self.visit_wanted(rel, &[], visit)
     }
 
-    /// `visit` for a reader that uses some columns only. Those that `keep`
-    /// says no to may be NULL, which saves decoding them.
+    /// `visit` for a reader that uses some columns only. `keep` is empty, or
+    /// names every column that the relation has. Those that it says no to may
+    /// be NULL, which saves decoding them.
     pub fn visit_wanted<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
+        self.visit_stored(rel, |tid, row| visit(tid, row.values(keep)?))
+    }
+
+    /// `visit_wanted` for a reader that has no use for the rows that fail
+    /// `test`, which gets the columns in `reads`. The others of a row are
+    /// decoded once it passed. All of `reads` is in `keep`. Rows that pass may
+    /// come untested, so `visit` has to test them again.
+    pub fn sift<T, F>(&self, rel: u32, reads: &[bool], keep: &[bool], mut test: T, mut visit: F) -> Result<(), SqlError>
+    where T: FnMut(Vec<Value>) -> Result<bool, SqlError>, F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
+        let (mut tested, mut passed) = (0usize, 0usize);
+        self.visit_stored(rel, |tid, row| {
+            // Where most rows pass, reading them twice is the slower way.
+            if tested < SAMPLE || passed <= tested / 4 {
+                tested = tested.saturating_add(1);
+                if !test(row.values(reads)?)? { return Ok(true); }
+                passed = passed.saturating_add(1);
+            }
+            visit(tid, row.values(keep)?)
+        })
+    }
+
+    /// About how many rows a relation has. `None` where that isn't known
+    /// without counting.
+    pub fn about(&self, rel: u32) -> Option<usize> {
+        match self.temp.rows(rel) {
+            Some(rows) => Some(rows.len()),
+            None => self.snapshot.as_ref().and_then(|view| view.about(rel)),
+        }
+    }
+
+    fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
+    where F: FnMut(Tid, Stored) -> Result<bool, SqlError> {
         if let Some(rows) = self.temp.rows(rel) {
-            for (&tid,row) in rows { if !visit(tid,row.clone())? { break; } }
+            for (&tid,row) in rows { if !visit(tid,Stored::Row(row))? { break; } }
             return Ok(());
         }
         if let Some(view) = &self.snapshot {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
-            return view.visit(rel,keep,visit);
+            return view.visit(rel,|tid,bytes| visit(tid,Stored::Bytes(bytes)));
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
@@ -360,7 +415,7 @@ impl Txn {
         drop(s);
         let mut stopped = false;
         let result = crate::spill::scan(&h, |tid, bytes| {
-            if visit(tid, codec::decode_wanted(bytes, keep)?)? { return Ok(()); }
+            if visit(tid, Stored::Bytes(bytes))? { return Ok(()); }
             stopped = true;
             Err(invalid())
         });
@@ -520,7 +575,7 @@ impl Txn {
             if !self.temp.contains(rel) {
                 if let Some(s) = &self.ssi { s.read_relation(rel)?; }
                 let mut out = Vec::new();
-                view.visit(rel, &[], |tid,row| { check()?; out.push((tid,row)); Ok(true) })?;
+                view.visit(rel, |tid,bytes| { check()?; out.push((tid,decode_row(bytes)?)); Ok(true) })?;
                 return Ok(out);
             }
         }

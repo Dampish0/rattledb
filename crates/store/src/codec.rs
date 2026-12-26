@@ -241,28 +241,33 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
 pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Input<'a> {
+    #[inline]
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], SqlError> {
         let bytes = self.0.get(..n).ok_or_else(corrupt)?;
         self.0 = self.0.get(n..).ok_or_else(corrupt)?;
         Ok(bytes)
     }
 
+    #[inline]
     pub(crate) fn byte(&mut self) -> Result<u8, SqlError> {
         self.take(1)?.first().copied().ok_or_else(corrupt)
     }
 
+    #[inline]
     pub(crate) fn short(&mut self) -> Result<u16, SqlError> {
         let mut bytes = [0; 2];
         bytes.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub(crate) fn word(&mut self) -> Result<u32, SqlError> {
         let mut bytes = [0; 4];
         bytes.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub(crate) fn long(&mut self) -> Result<u64, SqlError> {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(self.take(8)?);
@@ -275,14 +280,17 @@ pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SqlError> {
     decode(bytes,MAX_NESTING,&[])
 }
 
-/// Decode a row for a reader that wants some of its values: those that `keep`
-/// says no to are NULL. What it doesn't name is wanted.
+/// Decode a row for a reader that wants some of its values. `keep` is empty
+/// for all of them, or says it for every column of the relation. The others
+/// are NULL, also those that the row was stored without if it holds
+/// everything that is wanted.
 pub(crate) fn decode_wanted(bytes: &[u8], keep: &[bool]) -> Result<Vec<Value>, SqlError> {
     decode(bytes,MAX_NESTING,keep)
 }
 
 /// Step over a value that starts with `tag`. False for one that has to be
 /// decoded to find its end.
+#[inline]
 fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
     let size = match tag {
         0..=2 => 0,
@@ -319,7 +327,13 @@ fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError
         return Err(corrupt());
     }
     let mut row = Vec::with_capacity(keep.len());
+    // Nobody asked for anything from here on.
+    let end = if keep.is_empty() { usize::MAX } else { keep.iter().rposition(|k| *k).map_or(0,|n| n.saturating_add(1)) };
     for n in 0..count {
+        if n >= end {
+            row.resize(keep.len(),Value::Null);
+            return Ok(row);
+        }
         if to_end && input.0.is_empty() {
             break;
         }

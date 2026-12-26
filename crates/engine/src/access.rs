@@ -24,10 +24,22 @@ pub(super) struct Path<'a> {
     pub lens: inherit::Lens,
     /// A constant in the filter lets no row pass.
     pub nothing: bool,
-    /// Which columns a scan of the whole table has to give. The others may
-    /// be NULL. Empty for all.
+    /// Which columns the rows of the table itself, not of `parts`, have to
+    /// give. The others may be NULL. Empty for all.
     pub wanted: Vec<bool>,
 }
+
+/// Tells which rows are of no use before the rest of their columns is decoded.
+pub(super) struct Sieve<'a> {
+    /// The columns that `passes` reads.
+    pub reads: Vec<bool>,
+    /// It gets a row in which only those have to be right. It has to say the
+    /// same whenever it is asked, and must not write.
+    pub passes: &'a dyn Fn(Row) -> Result<bool, SqlError>,
+}
+
+/// What `reads` says about the columns of `table`, if it does for all.
+fn named<'a>(table: &Table, reads: &'a [bool]) -> &'a [bool] { reads.get(..table.columns.len()).unwrap_or(&[]) }
 
 /// For every table that holds rows of `table`, an index led by column `slot`.
 pub(super) fn led<'a>(engine: &'a Engine, table: &'a Table, slot: usize, only: bool) -> Option<Vec<(&'a Table, &'a Index)>> {
@@ -371,9 +383,16 @@ impl<'a> Path<'a> {
 
     /// `visit` also gets the table that the row is stored in. `calls` says
     /// that it may write through the transaction.
-    pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, mut visit: F) -> Result<(), SqlError>
+    pub fn scan<F>(&self, engine: &Engine, table: &Table, calls: bool, visit: F) -> Result<(), SqlError>
+    where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> { self.sifted(engine, table, calls, None, visit) }
+
+    /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
+    /// It may get them all the same.
+    pub fn sifted<F>(&self, engine: &Engine, table: &Table, calls: bool, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(&Table, Tid, Row) -> Result<bool, SqlError> {
         if self.nothing { return Ok(()); }
+        let sieve = sieve.filter(|s| !calls && self.parts.is_empty() && self.index.is_none() && !named(table,&s.reads).is_empty()
+            && s.reads != self.wanted);
         let own = [(table,self)];
         let parts: Vec<(&Table,&Path)> = if self.parts.is_empty() { own.to_vec() } else { self.parts.iter().map(|(t,p)| (*t,p)).collect() };
         // An invoked function can write through this transaction. Release
@@ -381,7 +400,7 @@ impl<'a> Path<'a> {
         if calls {
             let mut rows = Vec::new();
             for (t,path) in parts {
-                path.read(engine, t, |tid, row| {
+                path.read(engine, t, None, |tid, row| {
                     engine.check_cancel()?;
                     rows.push((t, tid, inherit::through(&path.lens,row)));
                     Ok(true)
@@ -392,7 +411,7 @@ impl<'a> Path<'a> {
         }
         for (t,path) in parts {
             let mut more = true;
-            path.read(engine, t, |tid, row| {
+            path.read(engine, t, sieve, |tid, row| {
                 more = visit(t, tid, inherit::through(&path.lens,row))?;
                 Ok(more)
             })?;
@@ -402,15 +421,17 @@ impl<'a> Path<'a> {
     }
 
     /// Counts one scan and the rows it returned for `pg_stat_*_tables`.
-    fn read<F>(&self, engine: &Engine, table: &Table, mut visit: F) -> Result<(), SqlError>
+    fn read<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
         let index = self.index.map(|i| i.oid);
         engine.counters.scan(table.oid, index, crate::settings::micros().unwrap_or(0));
         let mut seen: i64 = 0;
-        let result = self.read_rows(engine, table, |tid, row| {
+        let mut dropped: i64 = 0;
+        let result = self.read_rows(engine, table, sieve, &mut dropped, |tid, row| {
             seen = seen.saturating_add(1);
             visit(tid, row)
         });
+        let seen = seen.saturating_add(dropped);
         // PostgreSQL reads an unordered range through a bitmap, which counts
         // fetched heap tuples on the table but not on the index. A hash, GIN
         // or GiST probe is always a bitmap scan: the index reads one entry
@@ -445,24 +466,35 @@ impl<'a> Path<'a> {
             || self.spans.iter().any(|(lo, hi)| !(lo.inclusive && hi.inclusive && lo.key == hi.key))
     }
 
-    fn read_rows<F>(&self, engine: &Engine, table: &Table, mut visit: F) -> Result<(), SqlError>
+    /// `dropped` counts the rows that only the sieve saw.
+    fn read_rows<F>(&self, engine: &Engine, table: &Table, sieve: Option<&Sieve>, dropped: &mut i64, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Row) -> Result<bool, SqlError> {
         let configurations: Vec<usize> = table.columns.iter().enumerate()
             .filter(|(_, c)| c.ty.element().unwrap_or(c.ty) == types::Type::Regconfig).map(|(n, _)| n).collect();
-        let mut visit = |tid: Tid, row: Row| {
+        let whole = |row: Row| {
             let mut row = table.completed(row);
             engine.name_configurations(&configurations, &mut row);
-            visit(tid, row)
+            row
         };
+        let mut visit = |tid: Tid, row: Row| visit(tid, whole(row));
+        let wanted = named(table, &self.wanted);
         let tx = engine.tx()?;
         let index = match self.index {
-            None => return tx.visit_wanted(table.oid, &self.wanted, &mut visit),
+            None => return match sieve {
+                None => tx.visit_wanted(table.oid, wanted, &mut visit),
+                Some(sieve) => tx.sift(table.oid, named(table, &sieve.reads), wanted, |row| {
+                    engine.check_cancel()?;
+                    let passes = (sieve.passes)(whole(row))?;
+                    if !passes { *dropped = dropped.saturating_add(1); }
+                    Ok(passes)
+                }, &mut visit),
+            },
             Some(index) => index,
         };
         if let Some(probe) = &self.probe {
             tx.read_relation(table.oid)?;
             for tid in probe.tids(engine,&tx,index.oid)? {
-                if !visit(tid, fetch(&tx, table, tid)?)? { break; }
+                if !visit(tid, fetch_wanted(&tx, table, tid, wanted)?)? { break; }
             }
             return Ok(());
         }
@@ -470,7 +502,7 @@ impl<'a> Path<'a> {
         if let Some(tids) = self.stored_order(&tx, index.oid)? {
             for tid in tids {
                 engine.check_cancel()?;
-                if !visit(tid, fetch(&tx, table, tid)?)? { break; }
+                if !visit(tid, fetch_wanted(&tx, table, tid, wanted)?)? { break; }
             }
             return Ok(());
         }
@@ -478,7 +510,7 @@ impl<'a> Path<'a> {
             engine.check_cancel()?;
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
-                more = visit(tid, fetch(&tx, table, tid)?)?;
+                more = visit(tid, fetch_wanted(&tx, table, tid, wanted)?)?;
                 Ok(more)
             })?;
             if !more { break; }
@@ -487,6 +519,10 @@ impl<'a> Path<'a> {
     }
 }
 
-pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> {
-    tx.get(table.oid, tid)?.map(|row| table.completed(row)).ok_or_else(|| SqlError::new("XX001", "dangling index entry".to_string()))
+pub fn fetch(tx: &Txn, table: &Table, tid: Tid) -> Result<Row, SqlError> { fetch_wanted(tx, table, tid, &[]) }
+
+/// `fetch` where only some columns matter: `wanted` is empty or says it of
+/// each, and may go on for others that follow them.
+pub fn fetch_wanted(tx: &Txn, table: &Table, tid: Tid, wanted: &[bool]) -> Result<Row, SqlError> {
+    tx.get_wanted(table.oid, tid, named(table, wanted))?.map(|row| table.completed(row)).ok_or_else(|| SqlError::new("XX001", "dangling index entry".to_string()))
 }

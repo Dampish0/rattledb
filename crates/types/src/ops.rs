@@ -260,6 +260,8 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         (Value::Text(x), Value::Text(y)) => Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
         (Value::Int4(x), Value::Int4(y)) => Ok(Some(x.cmp(y))),
         (Value::Int8(x), Value::Int8(y)) => Ok(Some(x.cmp(y))),
+        (Value::Number(x), Value::Number(y)) => Ok(Some(x.cmp(y))),
+        (Value::Temporal(x), Value::Temporal(y)) => Ok(Some(x.cmp(y))),
         _ => compare_any(a, b),
     }
 }

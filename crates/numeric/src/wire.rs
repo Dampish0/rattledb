@@ -54,7 +54,7 @@ impl Numeric {
         if scale > MAX_SCALE {
             return Err(invalid("scale"));
         }
-        let mut digits = Vec::new();
+        let mut digits = Vec::with_capacity(n.min(bytes.len() / 2));
         for i in 0..n {
             let d = word(bytes, 8 + 2 * i)?;
             if d >= 10000 {
@@ -68,7 +68,20 @@ impl Numeric {
         if !matches!(kind, Positive | Negative) {
             return Ok(Self::empty(kind));
         }
-        Self::finite(kind == Negative, weight, scale, digits).quantize(scale, false).checked()
+        let value = Self::finite(kind == Negative, weight, scale, digits);
+        // Usually there is nothing beyond dscale.
+        if (value.weight + 1) * 4 + scale >= value.digits.len() as i32 * 4 { return value.checked(); }
+        value.quantize(scale, false).checked()
+    }
+
+    /// A number that is ordered like the values, though different values may
+    /// share one: the first bytes of `key`.
+    pub fn start(&self) -> u64 {
+        let class = (self.kind as u64) << 56;
+        if !matches!(self.kind, Negative | Positive) { return class; }
+        let digit = |i: usize| self.digits.get(i).map_or(0, |d| u64::from(*d) + 1);
+        let rest = (((self.weight + 32768) as u16 as u64) << 40) | (digit(0) << 24) | (digit(1) << 8) | (digit(2) >> 8);
+        class | if self.negative() { rest ^ 0x00ff_ffff_ffff_ffff } else { rest }
     }
 
     /// Prefix-free ascending B+tree key. Compare as unsigned bytes. For a

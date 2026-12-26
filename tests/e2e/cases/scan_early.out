@@ -1,0 +1,800 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE se (id int PRIMARY KEY, a int, b text, c numeric(12,3), d timestamp, f float8, j jsonb, s int2, iv interval);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+INSERT INTO se SELECT i, (i * 7919) % 1000, 'b' || (i * 31) % 977, ((i * 104729) % 100000) / 8.0 - 5000, timestamp '2026-01-01' + ((i * 7919) % 5000) * interval '1 minute', ((i * 15485863::bigint) % 10007) / 7.0 - 700, jsonb_build_object('k', i % 50), i % 300, ((i * 37) % 400) * interval '1 hour' FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+
+=== #3 (line 4)
+INSERT INTO se (id) SELECT i FROM generate_series(5001, 5020) i;
+--
+tag: INSERT 0 20
+
+=== #4 (line 5)
+INSERT INTO se VALUES (6001, 1, 'nan', 'NaN', 'infinity', 'NaN', '{}', 1, '1 month'), (6002, 2, 'inf', -99999, '-infinity', '-Infinity', '{}', 2, '-1 month'), (6003, 3, 'zero', 0, '2026-01-01', '-0', '{}', 3, '30 days');
+--
+tag: INSERT 0 3
+
+=== #5 (line 6)
+SELECT * FROM se WHERE a = 77 ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | b (text 25) | c (numeric 1700) | d (timestamp 1114) | f (float8 701) | j (? 3802) | s (int2 21) | iv (? 1186)
+row: 283 | 77 | b957 | -211.625 | 2026-01-01 17:57:00 | -181.71428571428572 | "{\"k\": 33}" | 283 | 71:00:00
+row: 1283 | 77 | b693 | 3413.375 | 2026-01-01 01:17:00 | -113.28571428571429 | "{\"k\": 33}" | 83 | 271:00:00
+row: 2283 | 77 | b429 | 7038.375 | 2026-01-03 19:57:00 | -44.857142857142854 | "{\"k\": 33}" | 183 | 71:00:00
+row: 3283 | 77 | b165 | -1836.625 | 2026-01-03 03:17:00 | 23.571428571428573 | "{\"k\": 33}" | 283 | 271:00:00
+row: 4283 | 77 | b878 | 1788.375 | 2026-01-02 10:37:00 | 92 | "{\"k\": 33}" | 83 | 71:00:00
+tag: SELECT 5
+
+=== #6 (line 7)
+SELECT count(*), sum(c) FROM se WHERE a < 10 AND c > 0;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 32 | NaN
+tag: SELECT 1
+
+=== #7 (line 8)
+SELECT count(*), sum(id) FROM se WHERE a >= 0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5003 | 12520506
+tag: SELECT 1
+
+=== #8 (line 9)
+SELECT id, b FROM se WHERE a IS NULL ORDER BY id LIMIT 3;
+--
+columns: id (int4 23) | b (text 25)
+row: 5001 | NULL
+row: 5002 | NULL
+row: 5003 | NULL
+tag: SELECT 3
+
+=== #9 (line 10)
+SELECT id FROM se WHERE j @> '{"k": 7}' AND s = 7 ORDER BY id;
+--
+columns: id (int4 23)
+row: 7
+row: 307
+row: 607
+row: 907
+row: 1207
+row: 1507
+row: 1807
+row: 2107
+row: 2407
+row: 2707
+row: 3007
+row: 3307
+row: 3607
+row: 3907
+row: 4207
+row: 4507
+row: 4807
+tag: SELECT 17
+
+=== #10 (line 11)
+SELECT id, 1000 / (a - 77) FROM se WHERE a BETWEEN 78 AND 79 ORDER BY id;
+--
+columns: id (int4 23) | ?column? (int4 23)
+row: 641 | 500
+row: 962 | 1000
+row: 1641 | 500
+row: 1962 | 1000
+row: 2641 | 500
+row: 2962 | 1000
+row: 3641 | 500
+row: 3962 | 1000
+row: 4641 | 500
+row: 4962 | 1000
+tag: SELECT 10
+
+=== #11 (line 12)
+SELECT count(*) FROM se WHERE 100 / (a - 77) > 3;
+--
+ERROR 22012 division by zero
+
+=== #12 (line 13)
+SELECT c, id FROM se ORDER BY c LIMIT 5;
+--
+columns: c (numeric 1700) | id (int4 23)
+row: -99999.000 | 6002
+row: -4997.375 | 2749
+row: -4994.625 | 867
+row: -4992.000 | 3616
+row: -4989.250 | 1734
+tag: SELECT 5
+
+=== #13 (line 14)
+SELECT c, id FROM se ORDER BY c DESC NULLS LAST, id LIMIT 5;
+--
+columns: c (numeric 1700) | id (int4 23)
+row: NaN | 6001
+row: 7499.875 | 4631
+row: 7497.250 | 1882
+row: 7494.500 | 3764
+row: 7491.875 | 1015
+tag: SELECT 5
+
+=== #14 (line 15)
+SELECT c, id FROM se ORDER BY c DESC, id LIMIT 3 OFFSET 19;
+--
+columns: c (numeric 1700) | id (int4 23)
+row: NULL | 5020
+row: NaN | 6001
+row: 7499.875 | 4631
+tag: SELECT 3
+
+=== #15 (line 16)
+SELECT f, id FROM se ORDER BY f, id LIMIT 4;
+--
+columns: f (float8 701) | id (int4 23)
+row: -Infinity | 6002
+row: -699.7142857142857 | 3117
+row: -699.2857142857143 | 2789
+row: -698.8571428571429 | 2461
+tag: SELECT 4
+
+=== #16 (line 17)
+SELECT f, id FROM se ORDER BY f DESC NULLS LAST, id LIMIT 4;
+--
+columns: f (float8 701) | id (int4 23)
+row: NaN | 6001
+row: 729.4285714285714 | 3445
+row: 729.1428571428571 | 328
+row: 729 | 3773
+tag: SELECT 4
+
+=== #17 (line 18)
+SELECT d, id FROM se ORDER BY d DESC NULLS LAST, id LIMIT 4;
+--
+columns: d (timestamp 1114) | id (int4 23)
+row: infinity | 6001
+row: 2026-01-04 11:19:00 | 2321
+row: 2026-01-04 11:18:00 | 4642
+row: 2026-01-04 11:17:00 | 1963
+tag: SELECT 4
+
+=== #18 (line 19)
+SELECT d, id FROM se ORDER BY d, id LIMIT 4 OFFSET 200;
+--
+columns: d (timestamp 1114) | id (int4 23)
+row: 2026-01-01 03:18:00 | 442
+row: 2026-01-01 03:19:00 | 3121
+row: 2026-01-01 03:20:00 | 800
+row: 2026-01-01 03:21:00 | 3479
+tag: SELECT 4
+
+=== #19 (line 20)
+SELECT iv, id FROM se ORDER BY iv DESC NULLS LAST, id LIMIT 4;
+--
+columns: iv (? 1186) | id (int4 23)
+row: 1 mon | 6001
+row: 30 days | 6003
+row: 399:00:00 | 227
+row: 399:00:00 | 627
+tag: SELECT 4
+
+=== #20 (line 21)
+SELECT iv, id FROM se ORDER BY iv, id LIMIT 4;
+--
+columns: iv (? 1186) | id (int4 23)
+row: -1 mons | 6002
+row: 00:00:00 | 400
+row: 00:00:00 | 800
+row: 00:00:00 | 1200
+tag: SELECT 4
+
+=== #21 (line 22)
+SELECT s, id FROM se ORDER BY s DESC NULLS LAST, id DESC LIMIT 4;
+--
+columns: s (int2 21) | id (int4 23)
+row: 299 | 4799
+row: 299 | 4499
+row: 299 | 4199
+row: 299 | 3899
+tag: SELECT 4
+
+=== #22 (line 23)
+SELECT b, id FROM se ORDER BY b COLLATE "C", id LIMIT 6;
+--
+columns: b (text 25) | id (int4 23)
+row: b0 | 977
+row: b0 | 1954
+row: b0 | 2931
+row: b0 | 3908
+row: b0 | 4885
+row: b1 | 914
+tag: SELECT 6
+
+=== #23 (line 24)
+SELECT a, id FROM se ORDER BY a, id LIMIT 300 OFFSET 4000;
+--
+columns: a (int4 23) | id (int4 23)
+row: 799 | 2521
+row: 799 | 3521
+row: 799 | 4521
+row: 800 | 200
+row: 800 | 1200
+row: 800 | 2200
+row: 800 | 3200
+row: 800 | 4200
+row: 801 | 879
+row: 801 | 1879
+row: 801 | 2879
+row: 801 | 3879
+row: 801 | 4879
+row: 802 | 558
+row: 802 | 1558
+row: 802 | 2558
+row: 802 | 3558
+row: 802 | 4558
+row: 803 | 237
+row: 803 | 1237
+row: 803 | 2237
+row: 803 | 3237
+row: 803 | 4237
+row: 804 | 916
+row: 804 | 1916
+row: 804 | 2916
+row: 804 | 3916
+row: 804 | 4916
+row: 805 | 595
+row: 805 | 1595
+row: 805 | 2595
+row: 805 | 3595
+row: 805 | 4595
+row: 806 | 274
+row: 806 | 1274
+row: 806 | 2274
+row: 806 | 3274
+row: 806 | 4274
+row: 807 | 953
+row: 807 | 1953
+row: 807 | 2953
+row: 807 | 3953
+row: 807 | 4953
+row: 808 | 632
+row: 808 | 1632
+row: 808 | 2632
+row: 808 | 3632
+row: 808 | 4632
+row: 809 | 311
+row: 809 | 1311
+row: 809 | 2311
+row: 809 | 3311
+row: 809 | 4311
+row: 810 | 990
+row: 810 | 1990
+row: 810 | 2990
+row: 810 | 3990
+row: 810 | 4990
+row: 811 | 669
+row: 811 | 1669
+row: 811 | 2669
+row: 811 | 3669
+row: 811 | 4669
+row: 812 | 348
+row: 812 | 1348
+row: 812 | 2348
+row: 812 | 3348
+row: 812 | 4348
+row: 813 | 27
+row: 813 | 1027
+row: 813 | 2027
+row: 813 | 3027
+row: 813 | 4027
+row: 814 | 706
+row: 814 | 1706
+row: 814 | 2706
+row: 814 | 3706
+row: 814 | 4706
+row: 815 | 385
+row: 815 | 1385
+row: 815 | 2385
+row: 815 | 3385
+row: 815 | 4385
+row: 816 | 64
+row: 816 | 1064
+row: 816 | 2064
+row: 816 | 3064
+row: 816 | 4064
+row: 817 | 743
+row: 817 | 1743
+row: 817 | 2743
+row: 817 | 3743
+row: 817 | 4743
+row: 818 | 422
+row: 818 | 1422
+row: 818 | 2422
+row: 818 | 3422
+row: 818 | 4422
+row: 819 | 101
+row: 819 | 1101
+row: 819 | 2101
+row: 819 | 3101
+row: 819 | 4101
+row: 820 | 780
+row: 820 | 1780
+row: 820 | 2780
+row: 820 | 3780
+row: 820 | 4780
+row: 821 | 459
+row: 821 | 1459
+row: 821 | 2459
+row: 821 | 3459
+row: 821 | 4459
+row: 822 | 138
+row: 822 | 1138
+row: 822 | 2138
+row: 822 | 3138
+row: 822 | 4138
+row: 823 | 817
+row: 823 | 1817
+row: 823 | 2817
+row: 823 | 3817
+row: 823 | 4817
+row: 824 | 496
+row: 824 | 1496
+row: 824 | 2496
+row: 824 | 3496
+row: 824 | 4496
+row: 825 | 175
+row: 825 | 1175
+row: 825 | 2175
+row: 825 | 3175
+row: 825 | 4175
+row: 826 | 854
+row: 826 | 1854
+row: 826 | 2854
+row: 826 | 3854
+row: 826 | 4854
+row: 827 | 533
+row: 827 | 1533
+row: 827 | 2533
+row: 827 | 3533
+row: 827 | 4533
+row: 828 | 212
+row: 828 | 1212
+row: 828 | 2212
+row: 828 | 3212
+row: 828 | 4212
+row: 829 | 891
+row: 829 | 1891
+row: 829 | 2891
+row: 829 | 3891
+row: 829 | 4891
+row: 830 | 570
+row: 830 | 1570
+row: 830 | 2570
+row: 830 | 3570
+row: 830 | 4570
+row: 831 | 249
+row: 831 | 1249
+row: 831 | 2249
+row: 831 | 3249
+row: 831 | 4249
+row: 832 | 928
+row: 832 | 1928
+row: 832 | 2928
+row: 832 | 3928
+row: 832 | 4928
+row: 833 | 607
+row: 833 | 1607
+row: 833 | 2607
+row: 833 | 3607
+row: 833 | 4607
+row: 834 | 286
+row: 834 | 1286
+row: 834 | 2286
+row: 834 | 3286
+row: 834 | 4286
+row: 835 | 965
+row: 835 | 1965
+row: 835 | 2965
+row: 835 | 3965
+row: 835 | 4965
+row: 836 | 644
+row: 836 | 1644
+row: 836 | 2644
+row: 836 | 3644
+row: 836 | 4644
+row: 837 | 323
+row: 837 | 1323
+row: 837 | 2323
+row: 837 | 3323
+row: 837 | 4323
+row: 838 | 2
+row: 838 | 1002
+row: 838 | 2002
+row: 838 | 3002
+row: 838 | 4002
+row: 839 | 681
+row: 839 | 1681
+row: 839 | 2681
+row: 839 | 3681
+row: 839 | 4681
+row: 840 | 360
+row: 840 | 1360
+row: 840 | 2360
+row: 840 | 3360
+row: 840 | 4360
+row: 841 | 39
+row: 841 | 1039
+row: 841 | 2039
+row: 841 | 3039
+row: 841 | 4039
+row: 842 | 718
+row: 842 | 1718
+row: 842 | 2718
+row: 842 | 3718
+row: 842 | 4718
+row: 843 | 397
+row: 843 | 1397
+row: 843 | 2397
+row: 843 | 3397
+row: 843 | 4397
+row: 844 | 76
+row: 844 | 1076
+row: 844 | 2076
+row: 844 | 3076
+row: 844 | 4076
+row: 845 | 755
+row: 845 | 1755
+row: 845 | 2755
+row: 845 | 3755
+row: 845 | 4755
+row: 846 | 434
+row: 846 | 1434
+row: 846 | 2434
+row: 846 | 3434
+row: 846 | 4434
+row: 847 | 113
+row: 847 | 1113
+row: 847 | 2113
+row: 847 | 3113
+row: 847 | 4113
+row: 848 | 792
+row: 848 | 1792
+row: 848 | 2792
+row: 848 | 3792
+row: 848 | 4792
+row: 849 | 471
+row: 849 | 1471
+row: 849 | 2471
+row: 849 | 3471
+row: 849 | 4471
+row: 850 | 150
+row: 850 | 1150
+row: 850 | 2150
+row: 850 | 3150
+row: 850 | 4150
+row: 851 | 829
+row: 851 | 1829
+row: 851 | 2829
+row: 851 | 3829
+row: 851 | 4829
+row: 852 | 508
+row: 852 | 1508
+row: 852 | 2508
+row: 852 | 3508
+row: 852 | 4508
+row: 853 | 187
+row: 853 | 1187
+row: 853 | 2187
+row: 853 | 3187
+row: 853 | 4187
+row: 854 | 866
+row: 854 | 1866
+row: 854 | 2866
+row: 854 | 3866
+row: 854 | 4866
+row: 855 | 545
+row: 855 | 1545
+row: 855 | 2545
+row: 855 | 3545
+row: 855 | 4545
+row: 856 | 224
+row: 856 | 1224
+row: 856 | 2224
+row: 856 | 3224
+row: 856 | 4224
+row: 857 | 903
+row: 857 | 1903
+row: 857 | 2903
+row: 857 | 3903
+row: 857 | 4903
+row: 858 | 582
+row: 858 | 1582
+row: 858 | 2582
+row: 858 | 3582
+row: 858 | 4582
+row: 859 | 261
+row: 859 | 1261
+tag: SELECT 300
+
+=== #24 (line 25)
+SELECT a, count(*) FROM (SELECT a, id FROM se ORDER BY a DESC NULLS LAST, id LIMIT 100) t GROUP BY a ORDER BY a;
+--
+columns: a (int4 23) | count (int8 20)
+row: 980 | 5
+row: 981 | 5
+row: 982 | 5
+row: 983 | 5
+row: 984 | 5
+row: 985 | 5
+row: 986 | 5
+row: 987 | 5
+row: 988 | 5
+row: 989 | 5
+row: 990 | 5
+row: 991 | 5
+row: 992 | 5
+row: 993 | 5
+row: 994 | 5
+row: 995 | 5
+row: 996 | 5
+row: 997 | 5
+row: 998 | 5
+row: 999 | 5
+tag: SELECT 20
+
+=== #25 (line 26)
+SELECT id, a FROM se ORDER BY a, id FETCH FIRST 3 ROWS WITH TIES;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1000 | 0
+row: 2000 | 0
+row: 3000 | 0
+tag: SELECT 3
+
+=== #26 (line 27)
+SELECT a FROM se ORDER BY a FETCH FIRST 3 ROWS WITH TIES;
+--
+columns: a (int4 23)
+row: 0
+row: 0
+row: 0
+row: 0
+row: 0
+tag: SELECT 5
+
+=== #27 (line 28)
+SELECT DISTINCT a FROM se ORDER BY a LIMIT 4;
+--
+columns: a (int4 23)
+row: 0
+row: 1
+row: 2
+row: 3
+tag: SELECT 4
+
+=== #28 (line 29)
+SELECT DISTINCT ON (s) s, id FROM se ORDER BY s, id LIMIT 4;
+--
+columns: s (int2 21) | id (int4 23)
+row: 0 | 300
+row: 1 | 1
+row: 2 | 2
+row: 3 | 3
+tag: SELECT 4
+
+=== #29 (line 30)
+SELECT id, 10 / (a - 77) FROM se ORDER BY id DESC LIMIT 2;
+--
+columns: id (int4 23) | ?column? (int4 23)
+row: 6003 | 0
+row: 6002 | 0
+tag: SELECT 2
+
+=== #30 (line 31)
+SELECT count(*) FROM (SELECT id FROM se ORDER BY random() LIMIT 40) t;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #31 (line 32)
+SELECT a, count(*), sum(c) FROM se WHERE a < 5 GROUP BY a ORDER BY a;
+--
+columns: a (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 0 | 5 | 4375.000
+row: 1 | 6 | NaN
+row: 2 | 6 | -93135.250
+row: 3 | 6 | 8108.125
+row: 4 | 5 | 2477.500
+tag: SELECT 5
+
+=== #32 (line 33)
+SELECT s, count(*) FROM se GROUP BY s ORDER BY count(*) DESC, s LIMIT 5;
+--
+columns: s (int2 21) | count (int8 20)
+row: NULL | 20
+row: 1 | 18
+row: 2 | 18
+row: 3 | 18
+row: 4 | 17
+tag: SELECT 5
+
+=== #33 (line 34)
+CREATE TABLE sv (k int PRIMARY KEY, name text, big int8);
+--
+tag: CREATE TABLE
+
+=== #34 (line 35)
+INSERT INTO sv SELECT i, 'n' || i, i FROM generate_series(0, 999) i;
+--
+tag: INSERT 0 1000
+
+=== #35 (line 36)
+SELECT count(*), sum(v.k), min(v.name), max(v.name) FROM se JOIN sv v ON v.k = se.a;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: 5003 | 2497506 | n0 | n999
+tag: SELECT 1
+
+=== #36 (line 37)
+SELECT count(*), sum(v.k), count(v.k) FROM se LEFT JOIN sv v ON v.k = se.s AND v.name <> 'n5';
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 5023 | 737621 | 4986
+tag: SELECT 1
+
+=== #37 (line 38)
+SELECT v.name, count(*) FROM se, sv v WHERE v.k = se.a AND v.k < 5 GROUP BY v.name ORDER BY v.name;
+--
+columns: name (text 25) | count (int8 20)
+row: n0 | 5
+row: n1 | 6
+row: n2 | 6
+row: n3 | 6
+row: n4 | 5
+tag: SELECT 5
+
+=== #38 (line 39)
+SELECT se.id, v.* FROM se JOIN sv v ON v.k = se.a WHERE se.id < 6 ORDER BY se.id;
+--
+columns: id (int4 23) | k (int4 23) | name (text 25) | big (int8 20)
+row: 1 | 919 | n919 | 919
+row: 2 | 838 | n838 | 838
+row: 3 | 757 | n757 | 757
+row: 4 | 676 | n676 | 676
+row: 5 | 595 | n595 | 595
+tag: SELECT 5
+
+=== #39 (line 40)
+SELECT count(*) FROM se JOIN sv v ON v.big = se.a AND v.k = se.a;
+--
+columns: count (int8 20)
+row: 5003
+tag: SELECT 1
+
+=== #40 (line 41)
+SELECT count(*) FROM se JOIN sv v USING (k) RIGHT JOIN sv w USING (k);
+--
+ERROR 42703 column "k" specified in USING clause does not exist in left table
+
+=== #41 (line 42)
+SELECT count(*), sum(x.id) FROM se x JOIN se y ON y.id = x.a;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4998 | 12505506
+tag: SELECT 1
+
+=== #42 (line 43)
+SELECT count(*) FROM se x JOIN se y ON y.id = x.a JOIN sv v ON v.k = y.a WHERE v.name LIKE 'n1%';
+--
+columns: count (int8 20)
+row: 555
+tag: SELECT 1
+
+=== #43 (line 44)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #44 (line 45)
+ALTER TABLE se ADD COLUMN late int DEFAULT 5, ADD COLUMN last text DEFAULT 'end';
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #45 (line 46)
+SELECT count(*) FROM se WHERE late = 5;
+--
+columns: count (int8 20)
+row: 5023
+tag: SELECT 1
+transaction status: T
+
+=== #46 (line 47)
+SELECT id, last FROM se WHERE a = 77 AND late = 5 ORDER BY id LIMIT 2;
+--
+columns: id (int4 23) | last (text 25)
+row: 283 | end
+row: 1283 | end
+tag: SELECT 2
+transaction status: T
+
+=== #47 (line 48)
+SELECT id, b FROM se WHERE last <> 'end';
+--
+columns: id (int4 23) | b (text 25)
+tag: SELECT 0
+transaction status: T
+
+=== #48 (line 49)
+INSERT INTO se (id, late) VALUES (7001, 6);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #49 (line 50)
+SELECT * FROM se WHERE late <> 5;
+--
+columns: id (int4 23) | a (int4 23) | b (text 25) | c (numeric 1700) | d (timestamp 1114) | f (float8 701) | j (? 3802) | s (int2 21) | iv (? 1186) | late (int4 23) | last (text 25)
+row: 7001 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 6 | end
+tag: SELECT 1
+transaction status: T
+
+=== #50 (line 51)
+SELECT sum(late), count(last) FROM se;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 25121 | 5024
+tag: SELECT 1
+transaction status: T
+
+=== #51 (line 52)
+COMMIT;
+--
+tag: COMMIT
+
+=== #52 (line 53)
+SELECT id, late, last FROM se WHERE late > 4 ORDER BY id DESC LIMIT 2;
+--
+columns: id (int4 23) | late (int4 23) | last (text 25)
+row: 7001 | 6 | end
+row: 6003 | 5 | end
+tag: SELECT 2
+
+=== #53 (line 54)
+CREATE TEMP TABLE st AS SELECT * FROM se WHERE id <= 2000;
+--
+tag: SELECT 2000
+
+=== #54 (line 55)
+SELECT id, late, b FROM st WHERE a = 77 ORDER BY id;
+--
+columns: id (int4 23) | late (int4 23) | b (text 25)
+row: 283 | 5 | b957
+row: 1283 | 5 | b693
+tag: SELECT 2
+
+=== #55 (line 56)
+SELECT count(*), sum(v.k) FROM st JOIN sv v ON v.k = st.a;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2000 | 999000
+tag: SELECT 1
+
+=== #56 (line 57)
+DROP TABLE st;
+--
+tag: DROP TABLE
+
+=== #57 (line 58)
+DROP TABLE sv;
+--
+tag: DROP TABLE
+
+=== #58 (line 59)
+DROP TABLE se;
+--
+tag: DROP TABLE

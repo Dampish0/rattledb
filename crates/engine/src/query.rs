@@ -3,7 +3,7 @@
 use super::*;
 use bind::AggSpec;
 use std::sync::{Arc, Mutex};
-use std::collections::btree_map::Entry;
+use std::collections::{HashMap, hash_map::Entry};
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -548,11 +548,15 @@ impl Plan {
     }
 
     fn project(&self, engine: &Execution, row: &[Value], finished: &[Value]) -> Result<(Row, Row), SqlError> {
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(self.targets.len());
         for t in &self.targets { values.push(eval(engine, &t.bound, row, finished)?); }
-        let mut keys = Vec::new();
+        Ok((values, self.sort_keys(engine, row, finished)?))
+    }
+
+    fn sort_keys(&self, engine: &Execution, row: &[Value], finished: &[Value]) -> Result<Row, SqlError> {
+        let mut keys = Vec::with_capacity(self.sort.len());
         for k in &self.sort { keys.push(eval(engine, &k.bound, row, finished)?); }
-        Ok((values, keys))
+        Ok(keys)
     }
 
     /// `generate_series` if this query reads nothing else.
@@ -968,7 +972,7 @@ impl Plan {
         if limit == 0 { return Ok(Vec::new()); }
         if !self.marks.is_empty() { return self.locking(engine,outer,offset,limit); }
         let grouped = !self.sets.is_empty();
-        let mut groups = BTreeMap::new();
+        let mut groups = HashMap::new();
         let mut pending = Vec::new();
         let mut contexts = Vec::new();
         for (id,set) in self.sets.iter().enumerate() {
@@ -995,6 +999,10 @@ impl Plan {
             && self.targets.iter().any(|t| !repeatable(&t.bound))
             && self.sort.iter().all(|k| repeatable(&k.bound));
         let enough = if early { offset.saturating_add(limit) } else { usize::MAX };
+        let mut top = (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
+            && self.windows.is_empty() && self.srfs.is_empty()).then(|| sorting::Top::new(offset.saturating_add(limit)));
+        // Nothing is lost where these are never evaluated for a row.
+        let bare = late || self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Column(_) | Kind::WireColumn(..) | Kind::Const(_)));
         let mut consume = |mut input: Row| -> Result<bool, SqlError> {
             engine.engine.check_cancel()?;
             input.extend_from_slice(outer);
@@ -1049,17 +1057,26 @@ impl Plan {
             } else if !self.windows.is_empty() {
                 engine.charge(row)?;
                 pending.push(window::Input { row:input,finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
-            } else if late {
-                let mut keys = Vec::new();
-                for k in &self.sort { keys.push(eval(engine,&k.bound,row,&[])?); }
-                engine.charge(row)?;
-                if !keys.is_empty() { engine.hold(memory::row_bytes(&keys))?; }
-                output.push((input,keys));
             } else if self.srfs.is_empty() {
-                let item = self.project(engine,row,&[])?;
-                engine.charge(&item.0)?;
-                if !item.1.is_empty() { engine.hold(memory::row_bytes(&item.1))?; }
-                output.push(item);
+                let (item,keys) = if bare {
+                    let keys = self.sort_keys(engine,row,&[])?;
+                    if top.as_ref().map_or(false,|t| t.misses(&keys,&self.sort)) { return Ok(true); }
+                    (if late { input } else { self.projected(engine,row)? },keys)
+                } else {
+                    let item = self.project(engine,row,&[])?;
+                    if top.as_ref().map_or(false,|t| t.misses(&item.1,&self.sort)) { return Ok(true); }
+                    item
+                };
+                engine.charge(&item)?;
+                if !keys.is_empty() { engine.hold(memory::row_bytes(&keys))?; }
+                output.push((item,keys));
+                if let Some(top) = top.as_mut().filter(|t| t.full(output.len())) {
+                    let mut dropped = 0usize;
+                    for (row,keys) in top.cut(&mut output,&self.sort) {
+                        dropped = dropped.saturating_add(memory::row_bytes(&row)).saturating_add(memory::row_bytes(&keys));
+                    }
+                    engine.engine.memory.sub(dropped);
+                }
             } else {
                 self.emit(engine,row,&mut vec![Value::Null;self.extra],&mut output,enough)?;
             }
@@ -1090,7 +1107,17 @@ impl Plan {
                 let policy=engine.engine.row_filter_as(table,"select",false,who)?;
                 let calls = calls || policy.as_ref().map_or(false,|f| f.can_call());
                 if policy.is_none() && path.parts.is_empty() { path.wanted = self.columns_read(table.columns.len()); }
-                path.scan(engine.engine, table, calls, |part, tid, mut row| {
+                // The filter alone is tested on rows that aren't decoded any further.
+                let mut reads = vec![false; table.columns.len()];
+                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
+                    && mark_columns(f,&mut reads));
+                let passes = |mut row: Row| -> Result<bool,SqlError> {
+                    let Some(f) = test else { return Ok(true); };
+                    row.extend_from_slice(outer);
+                    Ok(is_true(&eval(engine,f,&row,&[])?))
+                };
+                let sieve = access::Sieve { reads,passes: &passes };
+                path.sifted(engine.engine, table, calls, test.map(|_| &sieve), |part, tid, mut row| {
                     if let Some(f)=&policy { if !f.passes(engine.engine,&row)? { return Ok(true); } }
                     if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,&mut row)?; }
                     consume(row)
@@ -1116,6 +1143,9 @@ impl Plan {
             };
             for row in source { if !consume(row)? { break; } }
         }
+        // Their order is the one that people see who don't ask for another.
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|a,b| a.0.cmp(&b.0));
         for ((id,_), g) in groups {
             engine.engine.check_cancel()?;
             let context = contexts.get(id).ok_or_else(scalar::bad)?;
