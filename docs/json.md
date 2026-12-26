@@ -100,19 +100,32 @@ equal values without promising PostgreSQL's hash function bit pattern.
 
 Compile `JsonPath::parse(&str)` once. `to_string()` normalizes the path.
 Call `query`, `query_array`, `query_first`, `exists` or `matches` with
-`(&Jsonb, Option<&Jsonb>, silent)`. Omitted vars mean an empty object.
-For @? and @@ use exists and matches with None and true. A missing
+`(&Jsonb, Option<&Jsonb>, silent, zones)`. Omitted vars mean an empty object.
+`zones` is the session's clock for the functions ending in `_tz` and for the
+SQL/JSON functions, and None otherwise. For @? and @@ use exists and matches
+with None and true. A missing
 variable is an error even in silent mode. Unknown predicates produce
 JSON null in query results and SQL NULL in matches.
 
 The parser supports lax and strict accessors, ranges, last, recursive
 descent, filters, variables, comparisons, arithmetic, boolean predicates,
-starts with, like_regex and scalar methods. The regex subset has anchors,
-dot, literal characters, bracket ranges, negation, \d, \s, \w and
-*, +, ? quantifiers. Flags are i (ASCII), s, m and q. Grouping, counted
-repetition, alternation and full PostgreSQL regex syntax are unsupported.
-.datetime() returns 0A000. The path language has no record conversion;
-rows convert in the engine, as below.
+starts with, like_regex and all item methods. like_regex takes PostgreSQL's
+regular expressions with the flags i, s, m and q; x is refused (0A000), as in
+PostgreSQL. The path language has no record conversion; rows convert in the
+engine, as below.
+
+`.datetime()` reads the ISO 8601 forms, or any other form with a template,
+and `.date()`, `.time()`, `.time_tz()`, `.timestamp()` and `.timestamp_tz()`
+convert. The result is a datetime item: comparisons follow time, and it is
+written in ISO 8601 with its own zone. A conversion or comparison between
+values with and without a zone needs the session's zone: it works in the
+`_tz` functions and in JSON_EXISTS, JSON_VALUE, JSON_QUERY and JSON_TABLE,
+and is an error (0A000) elsewhere. An index can't use a path that depends on
+the zone (42P17). A precision above 6 counts as 6; PostgreSQL also gives a
+warning. A precision too large for an integer is refused when the path is
+read, not when it runs. `.time_tz()` of a timestamp with time zone needs a
+zone like the others; PostgreSQL uses the session's even where it refuses
+the rest.
 
 Tree depth and path expression complexity are capped at 96 (54001).
 Path scanning accepts at most 4096 tokens. Intermediate step results have

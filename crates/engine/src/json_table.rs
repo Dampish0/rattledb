@@ -136,7 +136,7 @@ impl Walk<'_, '_> {
     /// Appends the rows of one path under `parent`. The parser bounds the depth.
     fn node(&self, node: &Node, doc: &json::Jsonb, parent: &[Value], out: &mut Vec<Row>) -> Result<(), SqlError> {
         let db = self.engine.engine;
-        let items = match node.path.query(doc, self.vars, false) {
+        let items = match node.path.query(doc, self.vars, false, Some(db.clock()?)) {
             Ok(items) => items,
             Err(e) if self.strict => return Err(e),
             Err(_) => return Ok(()),

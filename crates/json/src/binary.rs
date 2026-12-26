@@ -119,6 +119,7 @@ impl Jsonb {
         out.push(self.tag(false));
         match &self.v {
             Str(s) => blob(out, s.as_bytes())?,
+            When(t) => blob(out, t.iso().as_bytes())?,
             Num(n) => blob(out, &n.send())?,
             Arr(a) => {
                 length(out, a.len())?;
@@ -138,7 +139,7 @@ impl Jsonb {
     fn tag(&self, root: bool) -> u8 {
         match &self.v {
             Null => 1,
-            Str(_) => 2,
+            Str(_) | When(_) => 2,
             Num(_) => 3,
             Bool(false) => 4,
             Bool(true) => 5,
@@ -159,6 +160,7 @@ impl Jsonb {
         out.push(self.tag(root));
         match &self.v {
             Str(s) => { out.extend_from_slice(s.as_bytes()); out.push(0); }
+            When(t) => { out.extend_from_slice(t.iso().as_bytes()); out.push(0); }
             Num(n) => out.extend_from_slice(&n.key()),
             Arr(a) => {
                 out.extend_from_slice(&(a.len() as u64).to_be_bytes());
@@ -181,6 +183,7 @@ impl Jsonb {
         if order != Ordering::Equal { return order; }
         match (&self.v, &rhs.v) {
             (Str(a), Str(b)) => a.cmp(b),
+            (When(_), Str(_)) | (Str(_), When(_)) | (When(_), When(_)) => self.text().cmp(&rhs.text()),
             (Num(a), Num(b)) => a.cmp(b),
             (Arr(a), Arr(b)) => {
                 if a.len() != b.len() { return a.len().cmp(&b.len()); }

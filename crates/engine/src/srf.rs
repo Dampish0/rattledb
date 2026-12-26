@@ -16,7 +16,7 @@ pub(super) struct Function {
 }
 
 pub fn supported(name: &str) -> bool {
-    matches!(name, "pg_partition_ancestors" | "regexp_matches" | "regexp_split_to_table" | "jsonb_path_query" |
+    matches!(name, "pg_partition_ancestors" | "regexp_matches" | "regexp_split_to_table" | "jsonb_path_query" | "jsonb_path_query_tz" |
         "generate_series" | "unnest" | "generate_subscripts" | "string_to_table" | "json_object_keys" |
         "jsonb_object_keys" | "json_array_elements" | "json_array_elements_text" |
         "jsonb_array_elements" | "jsonb_array_elements_text" | "pg_listening_channels" | "pg_partition_tree"
@@ -192,7 +192,7 @@ pub(super) fn resolve(b: &mut Binder,name: &str, values: Vec<Bound>,alias: &str,
             (vec![Hstore],vec![(alias,Text)]),
         ("each",1) if b.engine.map_or(true,|db| db.extension_reached("hstore",space)) =>
             (vec![Hstore],vec![("key",Text),("value",Text)]),
-        ("jsonb_path_query",2..=4) =>
+        ("jsonb_path_query" | "jsonb_path_query_tz",2..=4) =>
             (vec![Jsonb,JsonPath,Jsonb,Bool],vec![(alias,Jsonb)]),
         ("generate_series",3) if first.temporal().is_some() || values.get(2).map(|a| a.ty) == Some(Interval) => {
             let t = if first == Timestamp { Timestamp } else { Timestamptz };
@@ -341,10 +341,11 @@ impl Function {
             ("jsonb_array_elements",[Jsonb(j)]) => j.elements()?.iter().map(|v| vec![Jsonb(v.clone())]).collect(),
             ("json_array_elements_text",[Json(j)]) => j.elements_text()?.into_iter().map(|v| vec![text(v)]).collect(),
             ("jsonb_array_elements_text",[Jsonb(j)]) => j.elements_text()?.into_iter().map(|v| vec![text(v)]).collect(),
-            ("jsonb_path_query",[Jsonb(j),JsonPath(p),..]) => {
+            ("jsonb_path_query" | "jsonb_path_query_tz",[Jsonb(j),JsonPath(p),..]) => {
                 let vars = match args.get(2) { Some(Jsonb(v)) => Some(v), _ => None };
                 let silent = args.get(3) == Some(&Bool(true));
-                p.query(j,vars,silent)?.into_iter().map(|v| vec![Jsonb(v)]).collect()
+                let zones = if name == "jsonb_path_query_tz" { Some(db.clock()?) } else { None };
+                p.query(j,vars,silent,zones)?.into_iter().map(|v| vec![Jsonb(v)]).collect()
             }
             (_,[Text(s),Text(p),..]) => {
                 let flags = match args.get(2) { Some(Text(v)) => v.as_str(), _ => "" };

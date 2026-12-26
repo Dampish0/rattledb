@@ -1,7 +1,7 @@
 //! PostgreSQL pattern matching for UTF-8 text with C collation.
 mod parse;
 
-use types::SqlError;
+use sqlbase::SqlError;
 type Result<T> = std::result::Result<T, SqlError>;
 
 fn invalid(reason: &str) -> SqlError {

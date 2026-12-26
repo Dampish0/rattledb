@@ -12,7 +12,8 @@ fn defaults(name: &str) -> &'static [&'static str] {
         "jsonb_set" | "parse_ident" => &["true"],
         "jsonb_set_lax" => &["true","'use_json_null"],
         "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array"
-            | "jsonb_path_query_first" => &["'{}","false"],
+            | "jsonb_path_query_first" | "jsonb_path_exists_tz" | "jsonb_path_match_tz" | "jsonb_path_query_tz"
+            | "jsonb_path_query_array_tz" | "jsonb_path_query_first_tz" => &["'{}","false"],
         "json_populate_record" | "json_populate_recordset" => &["false"],
         _ => &[],
     }

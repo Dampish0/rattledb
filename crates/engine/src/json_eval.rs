@@ -241,7 +241,7 @@ impl Engine {
         let mut value = if item.kind() == "null" && (q.form == Form::Value || !matches!(ty, Type::Json | Type::Jsonb)) {
             Value::Null
         } else if ty == Type::Jsonb && !omit {
-            Value::Jsonb(item.clone())
+            Value::Jsonb(item.clone().plain())
         } else if ty == Type::Json && !omit {
             Value::Json(json::Json::parse(&item.to_string())?)
         } else if container && !omit && !string {
@@ -250,6 +250,8 @@ impl Engine {
             return self.from_json(&doc, &rows::Field { name, ty, modifier, domain }, 0);
         } else {
             let text = match item.text() {
+                // A date or time as its type is written.
+                Some(s) if q.form == Form::Value && item.as_moment().is_some() => self.json_moment(item).unwrap_or(s),
                 // As boolean output spells it, where JSON_VALUE gives text.
                 Some(s) if q.form == Form::Value && item.kind() == "boolean" && textual(ty) => s.chars().take(1).collect(),
                 Some(s) if string && (q.form == Form::Value || q.omit) => s,
@@ -266,6 +268,16 @@ impl Engine {
         apply_modifier(&mut value, modifier)?;
         self.check_domain(domain, &value)?;
         Ok(value)
+    }
+
+    /// A date or time of a path, as its SQL type is written.
+    fn json_moment(&self, item: &json::Jsonb) -> Option<String> {
+        let moment = item.as_moment()?;
+        let value = match moment.zone {
+            Some(zone) if moment.value.kind() == types::TimeKind::Time => Value::Timetz(moment.value, zone),
+            _ => Value::Temporal(moment.value),
+        };
+        self.settings.format(&value)
     }
 
     /// The result for the items the path found.
@@ -292,7 +304,7 @@ impl Engine {
 
     pub(crate) fn json_query(&self, q: &Query, doc: &json::Jsonb, path: &json::JsonPath, vars: Option<&json::Jsonb>,
         default: &dyn Fn(bool) -> Result<Value, SqlError>) -> Result<Value, SqlError> {
-        let result = match path.query(doc, vars, false) {
+        let result = match path.items(doc, vars, false, Some(self.clock()?)) {
             Ok(items) if items.is_empty() && q.form != Form::Exists => {
                 return match q.on_empty {
                     Some(Behavior::Error) => {
@@ -326,8 +338,42 @@ impl Engine {
         let mut data = Vec::new();
         for v in pairs { data.push(self.datum(v)?); }
         let inputs: Vec<json::Input<'_>> = data.iter().zip(pairs).map(|(d, v)| d.input(v)).collect();
-        Ok(Some(json::Jsonb::build_object(&inputs)?))
+        let mut vars = json::Jsonb::build_object(&inputs)?;
+        // Dates and times stay what they are.
+        for pair in pairs.chunks(2) {
+            let (Some(Value::Text(name)), Some(value)) = (pair.first(), pair.get(1)) else { continue; };
+            let item = match value {
+                Value::Temporal(t) if t.kind() != types::TimeKind::Interval => json::Jsonb::moment(*t, None),
+                Value::Timetz(t, zone) => json::Jsonb::moment(*t, Some(*zone)),
+                _ => continue,
+            };
+            vars.pass(name, item);
+        }
+        Ok(Some(vars))
     }
+}
+
+/// Whether a query's result depends on the time zone: its path compares dates
+/// and times with and without a zone, or converts them.
+pub(crate) fn mutable(name: &str, args: &[Bound]) -> bool {
+    let Some(words) = Words::read(name) else { return false; };
+    if !matches!(words.form(), "exists" | "value" | "query") { return false; }
+    let path = match args.get(1).map(|a| &a.kind) {
+        Some(Kind::Const(Value::JsonPath(path))) => path,
+        Some(Kind::Const(_)) => return false,
+        _ => return true,
+    };
+    let used = words.number("vars").unwrap_or(0).saturating_mul(2);
+    let mut vars = Vec::new();
+    for pair in args.get(2..).unwrap_or(&[]).get(..used).unwrap_or(&[]).chunks(2) {
+        let [Bound { kind: Kind::Const(Value::Text(name)), .. }, value] = pair else { continue; };
+        match value.ty {
+            Type::Date | Type::Time | Type::Timestamp => vars.push((name.as_str(), false)),
+            Type::Timetz | Type::Timestamptz => vars.push((name.as_str(), true)),
+            _ => {}
+        }
+    }
+    path.mutable(&vars)
 }
 
 /// Evaluates a `#json` call. A DEFAULT is evaluated only when it is used.

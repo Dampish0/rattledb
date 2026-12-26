@@ -60,8 +60,9 @@ fn field(s: &str) -> Option<(&'static str,&str,&str)> {
     None
 }
 
-/// The parts of a template.
-pub(super) fn nodes(fmt: &str) -> Res<Vec<Node<'_>>> {
+/// The parts of a template. `strict`: only the separators that the SQL
+/// standard has, besides quoted text.
+pub(super) fn nodes(fmt: &str, strict: bool) -> Res<Vec<Node<'_>>> {
     if fmt.len() > 4096 { return Err(err("54000","format string too long")); }
     let mut out = Vec::new();
     let mut s = fmt;
@@ -82,6 +83,9 @@ pub(super) fn nodes(fmt: &str) -> Res<Vec<Node<'_>>> {
         }
         let mut chars = s.chars();
         let Some(first) = chars.next() else { break; };
+        if strict && !"-./,':; \"".contains(first) {
+            return Err(SqlError::new("22007",format!("invalid datetime format separator: \"{}\"",first)));
+        }
         if first == '"' {
             // Quoted text; a backslash quotes the next character.
             loop {
@@ -297,7 +301,7 @@ impl Temporal {
             }
         };
         let mut out = String::new();
-        for node in nodes(fmt)? {
+        for node in nodes(fmt,false)? {
             let f = match node {
                 Node::Field(f) => f,
                 Node::Text(c) | Node::Space(c) | Node::Separator(c) => { out.push(c); continue; }

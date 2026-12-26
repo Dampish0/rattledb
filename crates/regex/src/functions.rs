@@ -1,7 +1,7 @@
 //! SQL uses one-based character positions. Only a zero-width match advances past
 //! its end, and only split suppresses zero-width separators at adjacent boundaries.
 use crate::{complex, Captures, Matcher, Result, Span};
-use types::SqlError;
+use sqlbase::SqlError;
 
 fn parameter(name: &str, value: i32, min: i32, max: i32) -> Result<usize> {
     if value < min || value > max {

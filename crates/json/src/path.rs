@@ -1,6 +1,7 @@
 //! Precedence-climbing SQL/JSON path parser. Bound both nesting and the
 //! left spine built by a long flat chain before constructing the tree.
 use super::*;
+use super::pattern::Pattern;
 
 #[derive(Clone, Debug)]
 pub struct JsonPath {
@@ -18,7 +19,7 @@ enum Expr {
     Access(Box<Expr>, Step),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
-    Regex(Box<Expr>, String, String),
+    Regex(Box<Expr>, Pattern),
 }
 
 #[derive(Clone, Debug)]
@@ -30,10 +31,81 @@ enum Step {
     Descend(usize, usize),
     Filter(Box<Expr>),
     Method(String, Vec<i32>),
+    /// `.datetime()` with a template.
+    Template(String),
 }
 
 use Expr::*;
 use Step::*;
+
+/// What is known about an item before the path runs: a date or time with a
+/// zone, without, or either.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Known { Other, Moment, Plain, Zoned }
+
+/// Finds what makes a path depend on the session's time zone.
+struct Zones<'a> {
+    strict: bool,
+    /// The variables that are dates or times, and whether they have a zone.
+    vars: &'a [(&'a str, bool)],
+    found: bool,
+}
+
+impl Zones<'_> {
+    fn walk(&mut self, e: &Expr, current: Known) -> Known {
+        match e {
+            Current => current,
+            Var(name) => match self.vars.iter().find(|v| v.0 == name.as_str()) {
+                Some(v) => if v.1 { Known::Zoned } else { Known::Plain },
+                None => Known::Other,
+            },
+            Root | Last | Literal(_) => Known::Other,
+            Unary(_, x) | Regex(x, _) => { self.walk(x, current); Known::Other }
+            Binary(op, a, b) => {
+                let (x, y) = (self.walk(a, current), self.walk(b, current));
+                if matches!(op.as_str(), "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=") && x != Known::Other && y != Known::Other
+                    && (x != y || x == Known::Moment) { self.found = true; }
+                Known::Other
+            }
+            Access(base, step) => {
+                let known = self.walk(base, current);
+                match step {
+                    Filter(x) => { self.walk(x, known); known }
+                    Index(parts) => {
+                        for (from, to) in parts {
+                            self.walk(from, current);
+                            if let Some(to) = to { self.walk(to, current); }
+                        }
+                        known
+                    }
+                    Elements => if self.strict { Known::Other } else { known },
+                    Descend(from, _) => if *from > 0 { Known::Other } else { known },
+                    Template(s) => match Zoned::template_zoned(s) {
+                        true => Known::Zoned,
+                        false => Known::Plain,
+                    },
+                    Method(name, _) => match name.as_str() {
+                        "datetime" => Known::Moment,
+                        "date" | "time" | "time_tz" | "timestamp" | "timestamp_tz" => { self.found = true; Known::Other }
+                        _ => Known::Other,
+                    },
+                    Field(_) | Members => Known::Other,
+                }
+            }
+        }
+    }
+}
+
+impl JsonPath {
+    /// Whether the result can depend on the session's time zone when dates
+    /// and times are converted. `vars`: the variables that are dates or
+    /// times, and whether they have a zone.
+    pub fn mutable(&self, vars: &[(&str, bool)]) -> bool {
+        let mut zones = Zones { strict: self.strict, vars, found: false };
+        zones.walk(&self.expr, Known::Other);
+        zones.found
+    }
+}
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Kind { Word, Symbol, Number, String, End }
@@ -135,6 +207,12 @@ impl Parser {
         self.tokens.get(self.pos).map(|t| t.text.as_str()).unwrap_or("")
     }
 
+    /// The error for a token that can't be here. A string is named by its
+    /// quotation mark.
+    fn unexpected(&self) -> SqlError {
+        syntax(if self.kind() == Kind::String { "\"" } else { self.peek() })
+    }
+
     fn take(&mut self) -> Res<String> {
         let t = self.tokens.get(self.pos).ok_or_else(|| syntax(""))?;
         self.pos += 1;
@@ -148,7 +226,7 @@ impl Parser {
     }
 
     fn need(&mut self, s: &str) -> Res<()> {
-        if self.eat(s) { Ok(()) } else { Err(syntax(self.peek())) }
+        if self.eat(s) { Ok(()) } else { Err(self.unexpected()) }
     }
 
     fn string(&mut self) -> Res<String> {
@@ -223,12 +301,25 @@ impl Parser {
         let name = key.to_ascii_lowercase();
         if !matches!(name.as_str(), "type" | "size" | "double" | "ceiling" | "floor" |
             "abs" | "keyvalue" | "datetime" | "number" | "string" | "boolean" |
-            "integer" | "bigint" | "decimal") { return Err(syntax("(")); }
+            "integer" | "bigint" | "decimal" | "date" | "time" | "time_tz" | "timestamp" | "timestamp_tz") {
+            return Err(syntax("("));
+        }
+        if name == "datetime" && self.kind() == Kind::String {
+            let template = self.take()?;
+            self.need(")")?;
+            return Ok(Template(template));
+        }
         let mut args = Vec::new();
+        if matches!(name.as_str(), "time" | "time_tz" | "timestamp" | "timestamp_tz") && self.kind() == Kind::Number {
+            let s = self.take()?;
+            if s.bytes().any(|b| !b.is_ascii_digit()) { return Err(syntax(&s)); }
+            args.push(s.parse::<i32>().map_err(|_| SqlError::new("22031", format!(
+                "time precision of jsonpath item method .{}() is out of range for type integer", name)))?);
+        }
         if name == "decimal" && self.peek() != ")" {
             loop {
                 let minus = self.eat("-");
-                if self.kind() != Kind::Number { return Err(syntax(self.peek())); }
+                if self.kind() != Kind::Number { return Err(self.unexpected()); }
                 let s = self.take()?;
                 let x = s.parse::<i32>().map_err(|_| syntax(&s))?;
                 args.push(if minus { x.checked_neg().ok_or_else(|| syntax(&s))? } else { x });
@@ -286,8 +377,7 @@ impl Parser {
             } else if op == "like_regex" {
                 let pattern = self.string()?;
                 let flags = if self.eat("flag") { self.string()? } else { String::new() };
-                super::pattern::validate(&pattern, &flags)?;
-                x = Regex(Box::new(x), pattern, flags);
+                x = Regex(Box::new(x), Pattern::new(pattern, &flags)?);
             } else {
                 if op == "starts" { self.need("with")?; op.push_str(" with"); }
                 if op == "<>" { op = "!=".to_string(); }
@@ -316,7 +406,7 @@ impl Expr {
         match self {
             Unary(op, _) => matches!(op.as_str(), "exists" | "!" | "is unknown"),
             Binary(op, _, _) => precedence(op) <= 3,
-            Regex(_, _, _) => true,
+            Regex(_, _) => true,
             _ => false,
         }
     }
@@ -351,6 +441,7 @@ impl Step {
                 }
             }
             Filter(x) => { out.push_str("?("); x.print(out, 0); out.push(')'); }
+            Template(s) => { out.push_str(".datetime("); quote(out, s); out.push(')'); }
             Method(name, args) => {
                 out.push('.');
                 out.push_str(name);
@@ -369,7 +460,7 @@ impl Expr {
     fn print(&self, out: &mut String, parent: u8) {
         let p = match self {
             Binary(op, _, _) => precedence(op),
-            Regex(_, _, _) => 3,
+            Regex(_, _) => 3,
             Unary(op, _) if op == "-" || op == "+" => 6,
             _ => 8,
         };
@@ -395,11 +486,11 @@ impl Expr {
                 out.push(' ');
                 b.print(out, p);
             }
-            Regex(x, pattern, flags) => {
+            Regex(x, pattern) => {
                 x.print(out, p);
                 out.push_str(" like_regex ");
-                quote(out, pattern);
-                if !flags.is_empty() { out.push_str(" flag "); quote(out, flags); }
+                quote(out, &pattern.text);
+                if !pattern.flags.is_empty() { out.push_str(" flag "); quote(out, &pattern.flags); }
             }
         }
         if wrap { out.push(')'); }

@@ -2,7 +2,7 @@
 //! of an interior piece leaves the most space for all following pieces.
 use crate::{complex, Regex, Result, Work};
 use std::collections::HashMap;
-use types::SqlError;
+use sqlbase::SqlError;
 
 fn escape_char(escape: Option<&str>) -> Result<Option<char>> {
     let mut chars = escape.unwrap_or("\\").chars();

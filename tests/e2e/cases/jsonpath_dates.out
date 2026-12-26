@@ -1,0 +1,2025 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+set timezone = 'Europe/Berlin';
+--
+tag: SET
+
+=== #2 (line 3)
+create table jd(id int, j jsonb);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into jd select o, jsonb_build_object('a', v) from jsonb_array_elements('["2026-02-28", "2026-2-3", " 2026-02-28 ", "2026-02-30", "13:14", "13:14:15", "13:14:15.5", "13:14:15.678901", "13:14:15.1234567", "24:00:00", "13:14:15Z", "13:14:15+05", "13:14:15 +3", "13:14:15-05:30", "13:14:15.25+05:30", "2026-02-28 13:14:15", "2026-02-28T13:14:15", "2026-02-28 13:14:15.678901", "2026-02-28 13:14:15+05", "2026-02-28T13:14:15.678901+05:30", "2026-02-28T13:14:15Z", "2026-07-01 13:14:15-08", "infinity", "", "today", "2026-02-28 x"]'::jsonb) with ordinality t(v, o);
+--
+tag: INSERT 0 26
+
+=== #4 (line 5)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.datetime()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:15.5\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:15.678901\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15+00:00\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15+03:00\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15-05:30\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15.25+05:30\"]"
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.678901\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15+05:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T13:14:15.678901+05:30\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T13:14:15+00:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T13:14:15-08:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #5 (line 6)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.date()', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from timestamptz to date without time zone usage
+
+=== #6 (line 7)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.date()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | []
+row: 7 | 13:14:15.5 | []
+row: 8 | 13:14:15.678901 | []
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | []
+row: 12 | 13:14:15+05 | []
+row: 13 | 13:14:15 +3 | []
+row: 14 | 13:14:15-05:30 | []
+row: 15 | 13:14:15.25+05:30 | []
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #7 (line 8)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.time()', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from timetz to time without time zone usage
+
+=== #8 (line 9)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.time()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | []
+row: 2 | 2026-2-3 | []
+row: 3 | " 2026-02-28 " | []
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:15.5\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:15.678901\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15.25\"]"
+row: 16 | 2026-02-28 13:14:15 | "[\"13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"13:14:15.678901\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"09:14:15\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"08:44:15.678901\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"14:14:15\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"23:14:15\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #9 (line 10)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.time_tz()', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from time to timetz without time zone usage
+
+=== #10 (line 11)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.time_tz()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | []
+row: 2 | 2026-2-3 | []
+row: 3 | " 2026-02-28 " | []
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15+01:00\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:15.5+01:00\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:15.678901+01:00\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15+00:00\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15+03:00\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15-05:30\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15.25+05:30\"]"
+row: 16 | 2026-02-28 13:14:15 | []
+row: 17 | 2026-02-28T13:14:15 | []
+row: 18 | 2026-02-28 13:14:15.678901 | []
+row: 19 | 2026-02-28 13:14:15+05 | "[\"09:14:15+01:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"08:44:15.678901+01:00\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"14:14:15+01:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"23:14:15+02:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #11 (line 12)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.timestamp()', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from timestamptz to timestamp without time zone usage
+
+=== #12 (line 13)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.timestamp()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28T00:00:00\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03T00:00:00\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28T00:00:00\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | []
+row: 7 | 13:14:15.5 | []
+row: 8 | 13:14:15.678901 | []
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | []
+row: 12 | 13:14:15+05 | []
+row: 13 | 13:14:15 +3 | []
+row: 14 | 13:14:15-05:30 | []
+row: 15 | 13:14:15.25+05:30 | []
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.678901\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T09:14:15\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T08:44:15.678901\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T14:14:15\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T23:14:15\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #13 (line 14)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.timestamp_tz()', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #14 (line 15)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.timestamp_tz()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28T00:00:00+01:00\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03T00:00:00+01:00\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28T00:00:00+01:00\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | []
+row: 7 | 13:14:15.5 | []
+row: 8 | 13:14:15.678901 | []
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | []
+row: 12 | 13:14:15+05 | []
+row: 13 | 13:14:15 +3 | []
+row: 14 | 13:14:15-05:30 | []
+row: 15 | 13:14:15.25+05:30 | []
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15+01:00\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15+01:00\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.678901+01:00\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15+05:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T13:14:15.678901+05:30\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T13:14:15+00:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T13:14:15-08:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #15 (line 16)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.time(0)', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from timetz to time without time zone usage
+
+=== #16 (line 17)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.time(0)', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | []
+row: 2 | 2026-2-3 | []
+row: 3 | " 2026-02-28 " | []
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:16\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:16\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15\"]"
+row: 16 | 2026-02-28 13:14:15 | "[\"13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"13:14:16\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"09:14:15\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"08:44:16\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"14:14:15\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"23:14:15\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #17 (line 18)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.time_tz(1)', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from time to timetz without time zone usage
+
+=== #18 (line 19)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.time_tz(1)', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | []
+row: 2 | 2026-2-3 | []
+row: 3 | " 2026-02-28 " | []
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15+01:00\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:15.5+01:00\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:15.7+01:00\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15+00:00\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15+03:00\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15-05:30\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15.3+05:30\"]"
+row: 16 | 2026-02-28 13:14:15 | []
+row: 17 | 2026-02-28T13:14:15 | []
+row: 18 | 2026-02-28 13:14:15.678901 | []
+row: 19 | 2026-02-28 13:14:15+05 | "[\"09:14:15+01:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"08:44:15.7+01:00\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"14:14:15+01:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"23:14:15+02:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #19 (line 20)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.timestamp(2)', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from timestamptz to timestamp without time zone usage
+
+=== #20 (line 21)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.timestamp(2)', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28T00:00:00\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03T00:00:00\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28T00:00:00\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | []
+row: 7 | 13:14:15.5 | []
+row: 8 | 13:14:15.678901 | []
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | []
+row: 12 | 13:14:15+05 | []
+row: 13 | 13:14:15 +3 | []
+row: 14 | 13:14:15-05:30 | []
+row: 15 | 13:14:15.25+05:30 | []
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.68\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T09:14:15\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T08:44:15.68\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T14:14:15\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T23:14:15\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #21 (line 22)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.timestamp_tz(3)', silent => true) from jd order by id;
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #22 (line 23)
+select id, j->>'a' as a, jsonb_path_query_array_tz(j, '$.a.timestamp_tz(3)', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28T00:00:00+01:00\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03T00:00:00+01:00\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28T00:00:00+01:00\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | []
+row: 7 | 13:14:15.5 | []
+row: 8 | 13:14:15.678901 | []
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | []
+row: 12 | 13:14:15+05 | []
+row: 13 | 13:14:15 +3 | []
+row: 14 | 13:14:15-05:30 | []
+row: 15 | 13:14:15.25+05:30 | []
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15+01:00\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15+01:00\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.679+01:00\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15+05:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T13:14:15.679+05:30\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T13:14:15+00:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T13:14:15-08:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #23 (line 24)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.datetime().type()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array (? 3802)
+row: 1 | 2026-02-28 | "[\"date\"]"
+row: 2 | 2026-2-3 | "[\"date\"]"
+row: 3 | " 2026-02-28 " | "[\"date\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"time without time zone\"]"
+row: 7 | 13:14:15.5 | "[\"time without time zone\"]"
+row: 8 | 13:14:15.678901 | "[\"time without time zone\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"time with time zone\"]"
+row: 12 | 13:14:15+05 | "[\"time with time zone\"]"
+row: 13 | 13:14:15 +3 | "[\"time with time zone\"]"
+row: 14 | 13:14:15-05:30 | "[\"time with time zone\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"time with time zone\"]"
+row: 16 | 2026-02-28 13:14:15 | "[\"timestamp without time zone\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"timestamp without time zone\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"timestamp without time zone\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"timestamp with time zone\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"timestamp with time zone\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"timestamp with time zone\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"timestamp with time zone\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #24 (line 25)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.datetime().string()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array (? 3802)
+row: 1 | 2026-02-28 | "[\"2026-02-28\"]"
+row: 2 | 2026-2-3 | "[\"2026-02-03\"]"
+row: 3 | " 2026-02-28 " | "[\"2026-02-28\"]"
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | "[\"13:14:15\"]"
+row: 7 | 13:14:15.5 | "[\"13:14:15.5\"]"
+row: 8 | 13:14:15.678901 | "[\"13:14:15.678901\"]"
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | "[\"13:14:15+00:00\"]"
+row: 12 | 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 13 | 13:14:15 +3 | "[\"13:14:15+03:00\"]"
+row: 14 | 13:14:15-05:30 | "[\"13:14:15-05:30\"]"
+row: 15 | 13:14:15.25+05:30 | "[\"13:14:15.25+05:30\"]"
+row: 16 | 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 17 | 2026-02-28T13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 18 | 2026-02-28 13:14:15.678901 | "[\"2026-02-28T13:14:15.678901\"]"
+row: 19 | 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15+05:00\"]"
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | "[\"2026-02-28T13:14:15.678901+05:30\"]"
+row: 21 | 2026-02-28T13:14:15Z | "[\"2026-02-28T13:14:15+00:00\"]"
+row: 22 | 2026-07-01 13:14:15-08 | "[\"2026-07-01T13:14:15-08:00\"]"
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #25 (line 26)
+select id, j->>'a' as a, jsonb_path_query_array(j, '$.a.datetime().size()', silent => true) from jd order by id;
+--
+columns: id (int4 23) | a (text 25) | jsonb_path_query_array (? 3802)
+row: 1 | 2026-02-28 | [1]
+row: 2 | 2026-2-3 | [1]
+row: 3 | " 2026-02-28 " | [1]
+row: 4 | 2026-02-30 | []
+row: 5 | 13:14 | []
+row: 6 | 13:14:15 | [1]
+row: 7 | 13:14:15.5 | [1]
+row: 8 | 13:14:15.678901 | [1]
+row: 9 | 13:14:15.1234567 | []
+row: 10 | 24:00:00 | []
+row: 11 | 13:14:15Z | [1]
+row: 12 | 13:14:15+05 | [1]
+row: 13 | 13:14:15 +3 | [1]
+row: 14 | 13:14:15-05:30 | [1]
+row: 15 | 13:14:15.25+05:30 | [1]
+row: 16 | 2026-02-28 13:14:15 | [1]
+row: 17 | 2026-02-28T13:14:15 | [1]
+row: 18 | 2026-02-28 13:14:15.678901 | [1]
+row: 19 | 2026-02-28 13:14:15+05 | [1]
+row: 20 | 2026-02-28T13:14:15.678901+05:30 | [1]
+row: 21 | 2026-02-28T13:14:15Z | [1]
+row: 22 | 2026-07-01 13:14:15-08 | [1]
+row: 23 | infinity | []
+row: 24 | "" | []
+row: 25 | today | []
+row: 26 | 2026-02-28 x | []
+tag: SELECT 26
+
+=== #26 (line 27)
+select jsonb_path_query('"2026-02-28"', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #27 (line 28)
+select jsonb_path_query('"13:14:15"', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15\""
+tag: SELECT 1
+
+=== #28 (line 29)
+select jsonb_path_query('"13:14:15+05"', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15+05:00\""
+tag: SELECT 1
+
+=== #29 (line 30)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:15\""
+tag: SELECT 1
+
+=== #30 (line 31)
+select jsonb_path_query('"2026-02-28 13:14:15+05"', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:15+05:00\""
+tag: SELECT 1
+
+=== #31 (line 32)
+select jsonb_path_query('"x"', '$.datetime()');
+--
+ERROR 22031 datetime format is not recognized: "x"
+
+=== #32 (line 33)
+select jsonb_path_query('1', '$.datetime()');
+--
+ERROR 22031 jsonpath item method .datetime() can only be applied to a string
+
+=== #33 (line 34)
+select jsonb_path_query('null', '$.datetime()');
+--
+ERROR 22031 jsonpath item method .datetime() can only be applied to a string
+
+=== #34 (line 35)
+select jsonb_path_query('["2026-02-28"]', '$.datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #35 (line 36)
+select jsonb_path_query('{"a": 1}', '$.datetime()');
+--
+ERROR 22031 jsonpath item method .datetime() can only be applied to a string
+
+=== #36 (line 37)
+select jsonb_path_query('["2026-02-28"]', 'strict $.datetime()');
+--
+ERROR 22031 jsonpath item method .datetime() can only be applied to a string
+
+=== #37 (line 38)
+select jsonb_path_query('"2026-02-28"', '$.date()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #38 (line 39)
+select jsonb_path_query('"13:14:15"', '$.date()');
+--
+ERROR 22031 date format is not recognized: "13:14:15"
+
+=== #39 (line 40)
+select jsonb_path_query('"13:14:15+05"', '$.date()');
+--
+ERROR 22031 date format is not recognized: "13:14:15+05"
+
+=== #40 (line 41)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.date()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #41 (line 42)
+select jsonb_path_query('"2026-02-28 13:14:15+05"', '$.date()');
+--
+ERROR 0A000 cannot convert value from timestamptz to date without time zone usage
+
+=== #42 (line 43)
+select jsonb_path_query('"x"', '$.date()');
+--
+ERROR 22031 date format is not recognized: "x"
+
+=== #43 (line 44)
+select jsonb_path_query('1', '$.date()');
+--
+ERROR 22031 jsonpath item method .date() can only be applied to a string
+
+=== #44 (line 45)
+select jsonb_path_query('null', '$.date()');
+--
+ERROR 22031 jsonpath item method .date() can only be applied to a string
+
+=== #45 (line 46)
+select jsonb_path_query('["2026-02-28"]', '$.date()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #46 (line 47)
+select jsonb_path_query('{"a": 1}', '$.date()');
+--
+ERROR 22031 jsonpath item method .date() can only be applied to a string
+
+=== #47 (line 48)
+select jsonb_path_query('["2026-02-28"]', 'strict $.date()');
+--
+ERROR 22031 jsonpath item method .date() can only be applied to a string
+
+=== #48 (line 49)
+select jsonb_path_query('"2026-02-28"', '$.time()');
+--
+ERROR 22031 time format is not recognized: "2026-02-28"
+
+=== #49 (line 50)
+select jsonb_path_query('"13:14:15"', '$.time()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15\""
+tag: SELECT 1
+
+=== #50 (line 51)
+select jsonb_path_query('"13:14:15+05"', '$.time()');
+--
+ERROR 0A000 cannot convert value from timetz to time without time zone usage
+
+=== #51 (line 52)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.time()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15\""
+tag: SELECT 1
+
+=== #52 (line 53)
+select jsonb_path_query('"2026-02-28 13:14:15+05"', '$.time()');
+--
+ERROR 0A000 cannot convert value from timestamptz to time without time zone usage
+
+=== #53 (line 54)
+select jsonb_path_query('"x"', '$.time()');
+--
+ERROR 22031 time format is not recognized: "x"
+
+=== #54 (line 55)
+select jsonb_path_query('1', '$.time()');
+--
+ERROR 22031 jsonpath item method .time() can only be applied to a string
+
+=== #55 (line 56)
+select jsonb_path_query('null', '$.time()');
+--
+ERROR 22031 jsonpath item method .time() can only be applied to a string
+
+=== #56 (line 57)
+select jsonb_path_query('["2026-02-28"]', '$.time()');
+--
+ERROR 22031 time format is not recognized: "2026-02-28"
+
+=== #57 (line 58)
+select jsonb_path_query('{"a": 1}', '$.time()');
+--
+ERROR 22031 jsonpath item method .time() can only be applied to a string
+
+=== #58 (line 59)
+select jsonb_path_query('["2026-02-28"]', 'strict $.time()');
+--
+ERROR 22031 jsonpath item method .time() can only be applied to a string
+
+=== #59 (line 60)
+select jsonb_path_query('"2026-02-28"', '$.time_tz()');
+--
+ERROR 22031 time_tz format is not recognized: "2026-02-28"
+
+=== #60 (line 61)
+select jsonb_path_query('"13:14:15"', '$.time_tz()');
+--
+ERROR 0A000 cannot convert value from time to timetz without time zone usage
+
+=== #61 (line 62)
+select jsonb_path_query('"13:14:15+05"', '$.time_tz()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15+05:00\""
+tag: SELECT 1
+
+=== #62 (line 63)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.time_tz()');
+--
+ERROR 22031 time_tz format is not recognized: "2026-02-28 13:14:15"
+
+=== #63 (line 64)
+select jsonb_path_query('"x"', '$.time_tz()');
+--
+ERROR 22031 time_tz format is not recognized: "x"
+
+=== #64 (line 65)
+select jsonb_path_query('1', '$.time_tz()');
+--
+ERROR 22031 jsonpath item method .time_tz() can only be applied to a string
+
+=== #65 (line 66)
+select jsonb_path_query('null', '$.time_tz()');
+--
+ERROR 22031 jsonpath item method .time_tz() can only be applied to a string
+
+=== #66 (line 67)
+select jsonb_path_query('["2026-02-28"]', '$.time_tz()');
+--
+ERROR 22031 time_tz format is not recognized: "2026-02-28"
+
+=== #67 (line 68)
+select jsonb_path_query('{"a": 1}', '$.time_tz()');
+--
+ERROR 22031 jsonpath item method .time_tz() can only be applied to a string
+
+=== #68 (line 69)
+select jsonb_path_query('["2026-02-28"]', 'strict $.time_tz()');
+--
+ERROR 22031 jsonpath item method .time_tz() can only be applied to a string
+
+=== #69 (line 70)
+select jsonb_path_query('"2026-02-28"', '$.timestamp()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T00:00:00\""
+tag: SELECT 1
+
+=== #70 (line 71)
+select jsonb_path_query('"13:14:15"', '$.timestamp()');
+--
+ERROR 22031 timestamp format is not recognized: "13:14:15"
+
+=== #71 (line 72)
+select jsonb_path_query('"13:14:15+05"', '$.timestamp()');
+--
+ERROR 22031 timestamp format is not recognized: "13:14:15+05"
+
+=== #72 (line 73)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.timestamp()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:15\""
+tag: SELECT 1
+
+=== #73 (line 74)
+select jsonb_path_query('"2026-02-28 13:14:15+05"', '$.timestamp()');
+--
+ERROR 0A000 cannot convert value from timestamptz to timestamp without time zone usage
+
+=== #74 (line 75)
+select jsonb_path_query('"x"', '$.timestamp()');
+--
+ERROR 22031 timestamp format is not recognized: "x"
+
+=== #75 (line 76)
+select jsonb_path_query('1', '$.timestamp()');
+--
+ERROR 22031 jsonpath item method .timestamp() can only be applied to a string
+
+=== #76 (line 77)
+select jsonb_path_query('null', '$.timestamp()');
+--
+ERROR 22031 jsonpath item method .timestamp() can only be applied to a string
+
+=== #77 (line 78)
+select jsonb_path_query('["2026-02-28"]', '$.timestamp()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T00:00:00\""
+tag: SELECT 1
+
+=== #78 (line 79)
+select jsonb_path_query('{"a": 1}', '$.timestamp()');
+--
+ERROR 22031 jsonpath item method .timestamp() can only be applied to a string
+
+=== #79 (line 80)
+select jsonb_path_query('["2026-02-28"]', 'strict $.timestamp()');
+--
+ERROR 22031 jsonpath item method .timestamp() can only be applied to a string
+
+=== #80 (line 81)
+select jsonb_path_query('"2026-02-28"', '$.timestamp_tz()');
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #81 (line 82)
+select jsonb_path_query('"13:14:15"', '$.timestamp_tz()');
+--
+ERROR 22031 timestamp_tz format is not recognized: "13:14:15"
+
+=== #82 (line 83)
+select jsonb_path_query('"13:14:15+05"', '$.timestamp_tz()');
+--
+ERROR 22031 timestamp_tz format is not recognized: "13:14:15+05"
+
+=== #83 (line 84)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.timestamp_tz()');
+--
+ERROR 0A000 cannot convert value from timestamp to timestamptz without time zone usage
+
+=== #84 (line 85)
+select jsonb_path_query('"2026-02-28 13:14:15+05"', '$.timestamp_tz()');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:15+05:00\""
+tag: SELECT 1
+
+=== #85 (line 86)
+select jsonb_path_query('"x"', '$.timestamp_tz()');
+--
+ERROR 22031 timestamp_tz format is not recognized: "x"
+
+=== #86 (line 87)
+select jsonb_path_query('1', '$.timestamp_tz()');
+--
+ERROR 22031 jsonpath item method .timestamp_tz() can only be applied to a string
+
+=== #87 (line 88)
+select jsonb_path_query('null', '$.timestamp_tz()');
+--
+ERROR 22031 jsonpath item method .timestamp_tz() can only be applied to a string
+
+=== #88 (line 89)
+select jsonb_path_query('["2026-02-28"]', '$.timestamp_tz()');
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #89 (line 90)
+select jsonb_path_query('{"a": 1}', '$.timestamp_tz()');
+--
+ERROR 22031 jsonpath item method .timestamp_tz() can only be applied to a string
+
+=== #90 (line 91)
+select jsonb_path_query('["2026-02-28"]', 'strict $.timestamp_tz()');
+--
+ERROR 22031 jsonpath item method .timestamp_tz() can only be applied to a string
+
+=== #91 (line 92)
+select jsonb_path_query('"13:14:15.1234567"', '$.time(9)');
+--
+ERROR 22031 time format is not recognized: "13:14:15.1234567"
+
+=== #92 (line 93)
+select jsonb_path_query('"2026-02-28"', '$.date(3)');
+--
+ERROR 42601 syntax error at or near "3" of jsonpath input [position 41]
+
+=== #93 (line 94)
+select jsonb_path_query('"13:14:15"', '$.time(-1)');
+--
+ERROR 42601 syntax error at or near "-" of jsonpath input [position 39]
+
+=== #94 (line 95)
+select jsonb_path_query('"13:14:15"', '$.time("x")');
+--
+ERROR 42601 syntax error at or near """ of jsonpath input [position 39]
+
+=== #95 (line 96)
+select jsonb_path_query('"13:14:15"', '$.time(1,2)');
+--
+ERROR 42601 syntax error at or near "," of jsonpath input [position 39]
+
+=== #96 (line 97)
+select jsonb_path_query('"13:14:15"', '$.time(1.5)');
+--
+ERROR 42601 syntax error at or near "1.5" of jsonpath input [position 39]
+
+=== #97 (line 98)
+select jsonb_path_query('{"date": 1}', '$.date');
+--
+columns: jsonb_path_query (? 3802)
+row: 1
+tag: SELECT 1
+
+=== #98 (line 99)
+select jsonb_path_query('{"time": 2}', '$.time');
+--
+columns: jsonb_path_query (? 3802)
+row: 2
+tag: SELECT 1
+
+=== #99 (line 100)
+select jsonb_path_query('{"datetime": 3}', '$.datetime');
+--
+columns: jsonb_path_query (? 3802)
+row: 3
+tag: SELECT 1
+
+=== #100 (line 101)
+select jsonb_path_query('"2026-02-28"', '$.datetime().datetime()');
+--
+ERROR 22031 jsonpath item method .datetime() can only be applied to a string
+
+=== #101 (line 102)
+select jsonb_path_query('"2026-02-28"', '$.datetime() + 1');
+--
+ERROR 22038 left operand of jsonpath operator + is not a single numeric value
+
+=== #102 (line 103)
+select jsonb_path_query('"2026-02-28"', '$.datetime().keyvalue()');
+--
+ERROR 2203C jsonpath item method .keyvalue() can only be applied to an object
+
+=== #103 (line 104)
+select jsonb_path_query('"2026-02-28"', '$.datetime().double()');
+--
+ERROR 22036 jsonpath item method .double() can only be applied to a string or numeric value
+
+=== #104 (line 105)
+select jsonb_path_query('"2026-02-28"', '$.datetime() == "2026-02-28"');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #105 (line 106)
+select jsonb_path_query('"2026-02-28"', '$.datetime() == null');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #106 (line 107)
+select jsonb_path_query('"2026-02-28"', '$.datetime() starts with "2026"');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #107 (line 108)
+select jsonb_path_query('"2026-02-28"', '$.datetime() like_regex "2026"');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #108 (line 109)
+select jsonb_path_query('"2026-02-28 13:14:15"', '$.datetime().date()');
+--
+ERROR 22031 jsonpath item method .date() can only be applied to a string
+
+=== #109 (line 110)
+select jsonb_path_query('"2026-02-28"', '-$.datetime()');
+--
+ERROR 2203B operand of unary jsonpath operator - is not a numeric value
+
+=== #110 (line 111)
+select jsonb_path_query('"2026-02-28"', '$.datetime(1)');
+--
+ERROR 42601 syntax error at or near "1" of jsonpath input [position 41]
+
+=== #111 (line 112)
+select jsonb_path_query('"28.02.2026"', '$.datetime("dd.mm.yyyy")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #112 (line 113)
+select jsonb_path_query('"28-02-2026"', '$.datetime("dd.mm.yyyy")');
+--
+ERROR 22007 unmatched format separator "."
+
+=== #113 (line 114)
+select jsonb_path_query('"28.02.2026 x"', '$.datetime("dd.mm.yyyy")');
+--
+ERROR 22007 trailing characters remain in input string after datetime format
+
+=== #114 (line 115)
+select jsonb_path_query('"28.02.2026"', '$.datetime("dd.mm.yyyy HH24:MI")');
+--
+ERROR 22007 input string is too short for datetime format
+
+=== #115 (line 116)
+select jsonb_path_query('"28.02.2026 13:14"', '$.datetime("dd.mm.yyyy HH24:MI")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:00\""
+tag: SELECT 1
+
+=== #116 (line 117)
+select jsonb_path_query('"28.02.2026 13:14 +05"', '$.datetime("dd.mm.yyyy HH24:MI TZH")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:00+05:00\""
+tag: SELECT 1
+
+=== #117 (line 118)
+select jsonb_path_query('"28.02.2026 13:14 -05:30"', '$.datetime("dd.mm.yyyy HH24:MI TZH:TZM")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28T13:14:00-05:30\""
+tag: SELECT 1
+
+=== #118 (line 119)
+select jsonb_path_query('"13:14"', '$.datetime("HH24:MI")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:00\""
+tag: SELECT 1
+
+=== #119 (line 120)
+select jsonb_path_query('"13:14 +05"', '$.datetime("HH24:MI TZH")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:00+05:00\""
+tag: SELECT 1
+
+=== #120 (line 121)
+select jsonb_path_query('"01:14 PM"', '$.datetime("HH12:MI AM")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:00\""
+tag: SELECT 1
+
+=== #121 (line 122)
+select jsonb_path_query('"28:14"', '$.datetime("HH24:MI")');
+--
+ERROR 22008 date/time field value out of range: "28:14"
+
+=== #122 (line 123)
+select jsonb_path_query('"28"', '$.datetime("HH24")');
+--
+ERROR 22008 date/time field value out of range: "28"
+
+=== #123 (line 124)
+select jsonb_path_query('"2026-02-28 +05"', '$.datetime("yyyy-mm-dd TZH")');
+--
+ERROR 22007 datetime format is zoned but not timed
+
+=== #124 (line 125)
+select jsonb_path_query('"+05"', '$.datetime("TZH")');
+--
+ERROR 22007 datetime format is not dated and not timed
+
+=== #125 (line 126)
+select jsonb_path_query('"2026"', '$.datetime("aaaa")');
+--
+ERROR 22007 invalid datetime format separator: "a"
+
+=== #126 (line 127)
+select jsonb_path_query('"2026year02"', '$.datetime("yyyy\"year\"mm")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-01\""
+tag: SELECT 1
+
+=== #127 (line 128)
+select jsonb_path_query('"2026yaar02"', '$.datetime("yyyy\"year\"mm")');
+--
+ERROR 22007 unmatched format character "e"
+
+=== #128 (line 129)
+select jsonb_path_query('"2026 a 02"', '$.datetime("yyyy a mm")');
+--
+ERROR 22007 invalid datetime format separator: "a"
+
+=== #129 (line 130)
+select jsonb_path_query('"20260228"', '$.datetime("YYYYMMDD")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #130 (line 131)
+select jsonb_path_query('"13:14:15.126"', '$.datetime("HH24:MI:SS.FF2")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15.13\""
+tag: SELECT 1
+
+=== #131 (line 132)
+select jsonb_path_query('"13:14:15.126"', '$.datetime("HH24:MI:SS.FF6")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"13:14:15.126\""
+tag: SELECT 1
+
+=== #132 (line 133)
+select jsonb_path_query('"2026-07-01 13:14:15 CEST"', '$.datetime("yyyy-mm-dd HH24:MI:SS TZ")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-07-01T13:14:15+02:00\""
+tag: SELECT 1
+
+=== #133 (line 134)
+select jsonb_path_query('"2026-07-01 13:14:15 MSK"', '$.datetime("yyyy-mm-dd HH24:MI:SS TZ")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-07-01T13:14:15+03:00\""
+tag: SELECT 1
+
+=== #134 (line 135)
+select jsonb_path_query('"2026-02-30"', '$.datetime("yyyy-mm-dd")');
+--
+ERROR 22008 date/time field value out of range: "2026-02-30"
+
+=== #135 (line 136)
+select jsonb_path_query('"2026"', '$.datetime("yyyy")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-01-01\""
+tag: SELECT 1
+
+=== #136 (line 137)
+select jsonb_path_query('"13"', '$.datetime("mm")');
+--
+ERROR 22008 date/time field value out of range: "13"
+
+=== #137 (line 138)
+select jsonb_path_query('"Feb 28, 2026"', '$.datetime("Mon DD, YYYY")');
+--
+columns: jsonb_path_query (? 3802)
+row: "\"2026-02-28\""
+tag: SELECT 1
+
+=== #138 (line 139)
+select jsonb_path_query('""', '$.datetime("")');
+--
+ERROR 22007 datetime format is not dated and not timed
+
+=== #139 (line 140)
+select jsonb_path_query('"2026-02-28 13:14 "', '$.datetime("yyyy-mm-dd HH24:MI TZH")');
+--
+ERROR 22007 input string is too short for datetime format
+
+=== #140 (line 141)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ == $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 13:14:15 | "[\"13:14:15\", \"13:14:15+01:00\"]"
+row: 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15+05:00\"]"
+row: 2026-02-28 00:00:00 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00+01 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 08:14:15+00 | "[\"08:14:15+00:00\"]"
+row: 13:14:15+01 | "[\"13:14:15\", \"13:14:15+01:00\"]"
+tag: SELECT 9
+
+=== #141 (line 142)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ != $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 13:14:15 | "[\"13:14:15+05:00\", \"08:14:15+00:00\"]"
+row: 13:14:15+05 | "[\"13:14:15\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+row: 2026-02-28 13:14:15 | "[\"2026-02-28\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28\", \"2026-02-28T13:14:15\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 2026-02-28 00:00:00+01 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 08:14:15+00 | "[\"13:14:15\", \"13:14:15+05:00\", \"13:14:15+01:00\"]"
+row: 13:14:15+01 | "[\"13:14:15+05:00\", \"08:14:15+00:00\"]"
+tag: SELECT 9
+
+=== #142 (line 143)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ < $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | []
+row: 13:14:15 | "[\"13:14:15+05:00\", \"08:14:15+00:00\"]"
+row: 13:14:15+05 | []
+row: 2026-02-28 13:14:15 | "[\"2026-02-28\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00 | []
+row: 2026-02-28 00:00:00+01 | []
+row: 08:14:15+00 | "[\"13:14:15+05:00\"]"
+row: 13:14:15+01 | "[\"13:14:15+05:00\", \"08:14:15+00:00\"]"
+tag: SELECT 9
+
+=== #143 (line 144)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ <= $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 13:14:15 | "[\"13:14:15\", \"13:14:15+05:00\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+row: 13:14:15+05 | "[\"13:14:15+05:00\"]"
+row: 2026-02-28 13:14:15 | "[\"2026-02-28\", \"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00+01 | "[\"2026-02-28\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 08:14:15+00 | "[\"13:14:15+05:00\", \"08:14:15+00:00\"]"
+row: 13:14:15+01 | "[\"13:14:15\", \"13:14:15+05:00\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+tag: SELECT 9
+
+=== #144 (line 145)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ > $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 13:14:15 | []
+row: 13:14:15+05 | "[\"13:14:15\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+row: 2026-02-28 13:14:15 | []
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15\"]"
+row: 2026-02-28 00:00:00 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 2026-02-28 00:00:00+01 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 08:14:15+00 | "[\"13:14:15\", \"13:14:15+01:00\"]"
+row: 13:14:15+01 | []
+tag: SELECT 9
+
+=== #145 (line 146)
+select a, jsonb_path_query_array_tz('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime() ? (@ >= $a.datetime())', jsonb_build_object('a', a)) from unnest('{"2026-02-28","13:14:15","13:14:15+05","2026-02-28 13:14:15","2026-02-28 13:14:15+05","2026-02-28 00:00:00","2026-02-28 00:00:00+01","08:14:15+00","13:14:15+01"}'::text[]) a;
+--
+columns: a (text 25) | jsonb_path_query_array_tz (? 3802)
+row: 2026-02-28 | "[\"2026-02-28\", \"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 13:14:15 | "[\"13:14:15\", \"13:14:15+01:00\"]"
+row: 13:14:15+05 | "[\"13:14:15\", \"13:14:15+05:00\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+row: 2026-02-28 13:14:15 | "[\"2026-02-28T13:14:15\"]"
+row: 2026-02-28 13:14:15+05 | "[\"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\"]"
+row: 2026-02-28 00:00:00 | "[\"2026-02-28\", \"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 2026-02-28 00:00:00+01 | "[\"2026-02-28\", \"2026-02-28T13:14:15\", \"2026-02-28T13:14:15+05:00\", \"2026-02-28T00:00:00\", \"2026-02-28T00:00:00+01:00\"]"
+row: 08:14:15+00 | "[\"13:14:15\", \"08:14:15+00:00\", \"13:14:15+01:00\"]"
+row: 13:14:15+01 | "[\"13:14:15\", \"13:14:15+01:00\"]"
+tag: SELECT 9
+
+=== #146 (line 147)
+select jsonb_path_query('["2026-02-28", "2026-02-28"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #147 (line 148)
+select jsonb_path_query('["2026-02-28", "13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #148 (line 149)
+select jsonb_path_query('["2026-02-28", "13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #149 (line 150)
+select jsonb_path_query('["2026-02-28", "2026-02-28 13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: true
+tag: SELECT 1
+
+=== #150 (line 151)
+select jsonb_path_query('["2026-02-28", "2026-02-28 13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #151 (line 152)
+select jsonb_path_query('["13:14:15", "2026-02-28"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #152 (line 153)
+select jsonb_path_query('["13:14:15", "13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #153 (line 154)
+select jsonb_path_query('["13:14:15", "13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from time to timetz without time zone usage
+
+=== #154 (line 155)
+select jsonb_path_query('["13:14:15", "2026-02-28 13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #155 (line 156)
+select jsonb_path_query('["13:14:15", "2026-02-28 13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #156 (line 157)
+select jsonb_path_query('["13:14:15+05", "2026-02-28"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #157 (line 158)
+select jsonb_path_query('["13:14:15+05", "13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from time to timetz without time zone usage
+
+=== #158 (line 159)
+select jsonb_path_query('["13:14:15+05", "13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #159 (line 160)
+select jsonb_path_query('["13:14:15+05", "2026-02-28 13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #160 (line 161)
+select jsonb_path_query('["13:14:15+05", "2026-02-28 13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #161 (line 162)
+select jsonb_path_query('["2026-02-28 13:14:15", "2026-02-28"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #162 (line 163)
+select jsonb_path_query('["2026-02-28 13:14:15", "13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #163 (line 164)
+select jsonb_path_query('["2026-02-28 13:14:15", "13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #164 (line 165)
+select jsonb_path_query('["2026-02-28 13:14:15", "2026-02-28 13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #165 (line 166)
+select jsonb_path_query('["2026-02-28 13:14:15", "2026-02-28 13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from timestamp to timestamptz without time zone usage
+
+=== #166 (line 167)
+select jsonb_path_query('["2026-02-28 13:14:15+05", "2026-02-28"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #167 (line 168)
+select jsonb_path_query('["2026-02-28 13:14:15+05", "13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #168 (line 169)
+select jsonb_path_query('["2026-02-28 13:14:15+05", "13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: null
+tag: SELECT 1
+
+=== #169 (line 170)
+select jsonb_path_query('["2026-02-28 13:14:15+05", "2026-02-28 13:14:15"]', '$[0].datetime() < $[1].datetime()');
+--
+ERROR 0A000 cannot convert value from timestamp to timestamptz without time zone usage
+
+=== #170 (line 171)
+select jsonb_path_query('["2026-02-28 13:14:15+05", "2026-02-28 13:14:15+05"]', '$[0].datetime() < $[1].datetime()');
+--
+columns: jsonb_path_query (? 3802)
+row: false
+tag: SELECT 1
+
+=== #171 (line 172)
+select jsonb_path_exists('["2026-02-28", "2026-02-28 13:14:15+05"]', '$[*].datetime() ? (@ < $x.datetime())', '{"x": "2020-01-01"}', true);
+--
+ERROR 0A000 cannot convert value from date to timestamptz without time zone usage
+
+=== #172 (line 173)
+select jsonb_path_exists_tz('["2026-02-28", "2026-02-28 13:14:15+05"]', '$[*].datetime() ? (@ < $x.datetime())', '{"x": "2027-01-01"}', true);
+--
+columns: jsonb_path_exists_tz (bool 16)
+row: t
+tag: SELECT 1
+
+=== #173 (line 174)
+select jsonb_path_query_array('["2026-02-28", "13:14:15", "13:14:15+05", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-02-28 00:00:00", "2026-02-28 00:00:00+01", "08:14:15+00", "13:14:15+01"]', '$[*].datetime().type()');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"date\", \"time without time zone\", \"time with time zone\", \"timestamp without time zone\", \"timestamp with time zone\", \"timestamp without time zone\", \"timestamp with time zone\", \"time with time zone\", \"time with time zone\"]"
+tag: SELECT 1
+
+=== #174 (line 175)
+select jsonb_path_match_tz('"2026-02-28 13:14:15+05"', '$.datetime() > $x.datetime()', '{"x": "2026-02-28"}');
+--
+columns: jsonb_path_match_tz (bool 16)
+row: t
+tag: SELECT 1
+
+=== #175 (line 176)
+select jsonb_path_query_first_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05"]', '$[*].timestamp_tz()');
+--
+columns: jsonb_path_query_first_tz (? 3802)
+row: "\"2026-02-28T00:00:00+01:00\""
+tag: SELECT 1
+
+=== #176 (line 177)
+select jsonb_path_query_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-07-01"]', '$[*].timestamp_tz()');
+--
+columns: jsonb_path_query_tz (? 3802)
+row: "\"2026-02-28T00:00:00+01:00\""
+row: "\"2026-02-28T13:14:15+01:00\""
+row: "\"2026-02-28T13:14:15+05:00\""
+row: "\"2026-07-01T00:00:00+02:00\""
+tag: SELECT 4
+
+=== #177 (line 178)
+select jsonb_path_query_array_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05"]', '$[*].timestamp()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28T00:00:00\", \"2026-02-28T13:14:15\", \"2026-02-28T09:14:15\"]"
+tag: SELECT 1
+
+=== #178 (line 179)
+select jsonb_path_match('"2026-02-28"', '$.datetime()');
+--
+ERROR 22038 single boolean result is expected
+
+=== #179 (line 180)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #180 (line 181)
+select jsonb_path_query_array_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-07-01"]', '$[*].timestamp_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28T00:00:00+00:00\", \"2026-02-28T13:14:15+00:00\", \"2026-02-28T13:14:15+05:00\", \"2026-07-01T00:00:00+00:00\"]"
+tag: SELECT 1
+
+=== #181 (line 182)
+select jsonb_path_query_array_tz('["13:14:15", "13:14:15+05", "2026-02-28 13:14:15+05", "2026-07-01 10:00:00+00"]', '$[*].time_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"13:14:15+00:00\", \"13:14:15+05:00\", \"08:14:15+00:00\", \"10:00:00+00:00\"]"
+tag: SELECT 1
+
+=== #182 (line 183)
+select jsonb_path_query_array_tz('["2026-02-28 13:14:15+05", "2026-02-28 23:30:00-08"]', '$[*].date()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28\", \"2026-03-01\"]"
+tag: SELECT 1
+
+=== #183 (line 184)
+set timezone = 'America/New_York';
+--
+tag: SET
+
+=== #184 (line 185)
+select jsonb_path_query_array_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-07-01"]', '$[*].timestamp_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28T00:00:00-05:00\", \"2026-02-28T13:14:15-05:00\", \"2026-02-28T13:14:15+05:00\", \"2026-07-01T00:00:00-04:00\"]"
+tag: SELECT 1
+
+=== #185 (line 186)
+select jsonb_path_query_array_tz('["13:14:15", "13:14:15+05", "2026-02-28 13:14:15+05", "2026-07-01 10:00:00+00"]', '$[*].time_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"13:14:15-05:00\", \"13:14:15+05:00\", \"03:14:15-05:00\", \"06:00:00-04:00\"]"
+tag: SELECT 1
+
+=== #186 (line 187)
+select jsonb_path_query_array_tz('["2026-02-28 13:14:15+05", "2026-02-28 23:30:00-08"]', '$[*].date()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28\", \"2026-03-01\"]"
+tag: SELECT 1
+
+=== #187 (line 188)
+set timezone = 'Asia/Kolkata';
+--
+tag: SET
+
+=== #188 (line 189)
+select jsonb_path_query_array_tz('["2026-02-28", "2026-02-28 13:14:15", "2026-02-28 13:14:15+05", "2026-07-01"]', '$[*].timestamp_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28T00:00:00+05:30\", \"2026-02-28T13:14:15+05:30\", \"2026-02-28T13:14:15+05:00\", \"2026-07-01T00:00:00+05:30\"]"
+tag: SELECT 1
+
+=== #189 (line 190)
+select jsonb_path_query_array_tz('["13:14:15", "13:14:15+05", "2026-02-28 13:14:15+05", "2026-07-01 10:00:00+00"]', '$[*].time_tz()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"13:14:15+05:30\", \"13:14:15+05:00\", \"13:44:15+05:30\", \"15:30:00+05:30\"]"
+tag: SELECT 1
+
+=== #190 (line 191)
+select jsonb_path_query_array_tz('["2026-02-28 13:14:15+05", "2026-02-28 23:30:00-08"]', '$[*].date()');
+--
+columns: jsonb_path_query_array_tz (? 3802)
+row: "[\"2026-02-28\", \"2026-03-01\"]"
+tag: SELECT 1
+
+=== #191 (line 192)
+set timezone = 'Europe/Berlin';
+--
+tag: SET
+
+=== #192 (line 194)
+select j, json_value(j, '$.datetime()') from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_value (text 25)
+row: "\"2026-02-28\"" | 2026-02-28
+row: "\"13:14:15\"" | 13:14:15
+row: "\"13:14:15+05\"" | 13:14:15+05
+row: "\"2026-02-28 13:14:15\"" | 2026-02-28 13:14:15
+row: "\"2026-02-28 13:14:15+05\"" | 2026-02-28 09:14:15+01
+tag: SELECT 5
+
+=== #193 (line 195)
+select j, json_query(j, '$.datetime()') from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_query (? 3802)
+row: "\"2026-02-28\"" | "\"2026-02-28\""
+row: "\"13:14:15\"" | "\"13:14:15\""
+row: "\"13:14:15+05\"" | "\"13:14:15+05:00\""
+row: "\"2026-02-28 13:14:15\"" | "\"2026-02-28T13:14:15\""
+row: "\"2026-02-28 13:14:15+05\"" | "\"2026-02-28T13:14:15+05:00\""
+tag: SELECT 5
+
+=== #194 (line 196)
+select j, json_query(j, '$.timestamp_tz()' with wrapper) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_query (? 3802)
+row: "\"2026-02-28\"" | "[\"2026-02-28T00:00:00+01:00\"]"
+row: "\"13:14:15\"" | NULL
+row: "\"13:14:15+05\"" | NULL
+row: "\"2026-02-28 13:14:15\"" | "[\"2026-02-28T13:14:15+01:00\"]"
+row: "\"2026-02-28 13:14:15+05\"" | "[\"2026-02-28T13:14:15+05:00\"]"
+tag: SELECT 5
+
+=== #195 (line 197)
+select j, json_value(j, '$.timestamp_tz()' null on error) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_value (text 25)
+row: "\"2026-02-28\"" | 2026-02-28 00:00:00+01
+row: "\"13:14:15\"" | NULL
+row: "\"13:14:15+05\"" | NULL
+row: "\"2026-02-28 13:14:15\"" | 2026-02-28 13:14:15+01
+row: "\"2026-02-28 13:14:15+05\"" | 2026-02-28 09:14:15+01
+tag: SELECT 5
+
+=== #196 (line 198)
+select j, json_value(j, '$.timestamp_tz()' returning timestamptz) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_value (timestamptz 1184)
+row: "\"2026-02-28\"" | 2026-02-28 00:00:00+01
+row: "\"13:14:15\"" | NULL
+row: "\"13:14:15+05\"" | NULL
+row: "\"2026-02-28 13:14:15\"" | 2026-02-28 13:14:15+01
+row: "\"2026-02-28 13:14:15+05\"" | 2026-02-28 09:14:15+01
+tag: SELECT 5
+
+=== #197 (line 199)
+select j, json_value(j, '$.date()' returning date) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_value (date 1082)
+row: "\"2026-02-28\"" | 2026-02-28
+row: "\"13:14:15\"" | NULL
+row: "\"13:14:15+05\"" | NULL
+row: "\"2026-02-28 13:14:15\"" | 2026-02-28
+row: "\"2026-02-28 13:14:15+05\"" | 2026-02-28
+tag: SELECT 5
+
+=== #198 (line 200)
+select j, json_value(j, '$.datetime()' returning jsonb) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_value (? 3802)
+row: "\"2026-02-28\"" | "\"2026-02-28\""
+row: "\"13:14:15\"" | "\"13:14:15\""
+row: "\"13:14:15+05\"" | "\"13:14:15+05:00\""
+row: "\"2026-02-28 13:14:15\"" | "\"2026-02-28T13:14:15\""
+row: "\"2026-02-28 13:14:15+05\"" | "\"2026-02-28T13:14:15+05:00\""
+tag: SELECT 5
+
+=== #199 (line 201)
+select j, json_exists(j, '$.datetime() ? (@ < $d)' passing date '2026-03-01' as d) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_exists (bool 16)
+row: "\"2026-02-28\"" | t
+row: "\"13:14:15\"" | f
+row: "\"13:14:15+05\"" | f
+row: "\"2026-02-28 13:14:15\"" | t
+row: "\"2026-02-28 13:14:15+05\"" | t
+tag: SELECT 5
+
+=== #200 (line 202)
+select j, json_exists(j, '$.datetime() ? (@ >= $d)' passing timestamptz '2026-02-28 09:00:00+01' as d) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_exists (bool 16)
+row: "\"2026-02-28\"" | f
+row: "\"13:14:15\"" | f
+row: "\"13:14:15+05\"" | f
+row: "\"2026-02-28 13:14:15\"" | t
+row: "\"2026-02-28 13:14:15+05\"" | t
+tag: SELECT 5
+
+=== #201 (line 203)
+select j, json_exists(j, '$.datetime() ? (@ >= $d)' passing time '10:00' as d) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_exists (bool 16)
+row: "\"2026-02-28\"" | f
+row: "\"13:14:15\"" | t
+row: "\"13:14:15+05\"" | f
+row: "\"2026-02-28 13:14:15\"" | f
+row: "\"2026-02-28 13:14:15+05\"" | f
+tag: SELECT 5
+
+=== #202 (line 204)
+select j, json_exists(j, '$.datetime() ? (@ >= $d)' passing timetz '10:00+01' as d) from unnest(array['"2026-02-28"', '"13:14:15"', '"13:14:15+05"', '"2026-02-28 13:14:15"', '"2026-02-28 13:14:15+05"']::jsonb[]) j;
+--
+columns: j (? 3802) | json_exists (bool 16)
+row: "\"2026-02-28\"" | f
+row: "\"13:14:15\"" | t
+row: "\"13:14:15+05\"" | f
+row: "\"2026-02-28 13:14:15\"" | f
+row: "\"2026-02-28 13:14:15+05\"" | f
+tag: SELECT 5
+
+=== #203 (line 205)
+select json_query('{}', '$d' passing timestamptz '2026-03-01 00:00:00+01' as d), json_value('{}', '$d' passing timestamptz '2026-03-01 00:00:00+01' as d), json_query('{}', '$d.type()' passing timetz '10:00+02' as d), json_value('{}', '$d' passing interval '1 day' as d);
+--
+columns: json_query (? 3802) | json_value (text 25) | json_query (? 3802) | json_value (text 25)
+row: "\"2026-02-28T23:00:00+00:00\"" | 2026-03-01 00:00:00+01 | "\"time with time zone\"" | 1 day
+tag: SELECT 1
+
+=== #204 (line 206)
+select * from json_table('["2026-02-28 13:14:15+05", "2026-07-01", "x"]', '$[*]' columns (n for ordinality, a timestamptz path '$.timestamp_tz()', b date path '$.date()', c text path '$.datetime()', d jsonb path '$.datetime()', e bool exists path '$.datetime()')) t;
+--
+columns: n (int4 23) | a (timestamptz 1184) | b (date 1082) | c (text 25) | d (? 3802) | e (bool 16)
+row: 1 | 2026-02-28 09:14:15+01 | 2026-02-28 | 2026-02-28 09:14:15+01 | "\"2026-02-28T13:14:15+05:00\"" | t
+row: 2 | 2026-07-01 00:00:00+02 | 2026-07-01 | 2026-07-01 | "\"2026-07-01\"" | t
+row: 3 | NULL | NULL | NULL | NULL | f
+tag: SELECT 3
+
+=== #205 (line 207)
+set datestyle = 'German, DMY';
+--
+tag: SET
+
+=== #206 (line 208)
+select json_value('"2026-02-28 13:14:15+05"', '$.datetime()'), json_query('"2026-02-28 13:14:15+05"', '$.datetime()'), json_value('"2026-02-28"', '$.date()' returning date);
+--
+columns: json_value (text 25) | json_query (? 3802) | json_value (date 1082)
+row: 28.02.2026 09:14:15 CET | "\"2026-02-28T13:14:15+05:00\"" | 28.02.2026
+tag: SELECT 1
+
+=== #207 (line 209)
+reset datestyle;
+--
+tag: RESET
+
+=== #208 (line 211)
+create index on jd ((json_value(j, '$.a.timestamp()')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #209 (line 212)
+create index on jd ((json_value(j, '$.a.date()')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #210 (line 213)
+create index on jd ((json_value(j, '$.a.time()')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #211 (line 214)
+create index on jd ((json_value(j, '$.a.time_tz(2)')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #212 (line 215)
+create index on jd ((json_value(j, '$.a.timestamp_tz()')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #213 (line 216)
+create index on jd ((json_exists(j, '$.a.datetime() ? (@ < $.b.datetime())')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #214 (line 217)
+create index on jd ((json_exists(j, '$.a.datetime() ? (@ < $.b.datetime("HH24:MI"))')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #215 (line 218)
+create index on jd ((json_exists(j, '$.a.datetime("HH24:MI TZH") ? (@ < $.b.datetime("HH24:MI"))')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #216 (line 219)
+create index on jd ((json_exists(j, '$.a.datetime("HH24:MI TZH") ? (@ < $.b.datetime("HH24:MI TZH"))')));
+--
+tag: CREATE INDEX
+
+=== #217 (line 220)
+create index on jd ((json_exists(j, '$.a.datetime("HH24:MI") ? (@ < $.b.datetime("HH24:MI"))')));
+--
+tag: CREATE INDEX
+
+=== #218 (line 221)
+create index on jd ((json_value(j, '$.a.datetime()')));
+--
+tag: CREATE INDEX
+
+=== #219 (line 222)
+create index on jd ((json_value(j, '$.a.datetime().type()')));
+--
+tag: CREATE INDEX
+
+=== #220 (line 223)
+create index on jd ((json_exists(j, '$.a.datetime() ? (@ < $x)' passing 3 as x)));
+--
+tag: CREATE INDEX
+
+=== #221 (line 224)
+create index on jd ((json_exists(j, '$.a.datetime() ? (@ < $x)' passing date '2026-01-01' as x)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #222 (line 225)
+create index on jd ((json_exists(j, '$.a.datetime("yyyy") ? (@ < $x)' passing date '2026-01-01' as x)));
+--
+tag: CREATE INDEX
+
+=== #223 (line 226)
+create index on jd ((json_exists(j, '$.a.datetime("yyyy") ? (@ < $x)' passing timestamptz '2026-01-01' as x)));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #224 (line 227)
+create index on jd ((jsonb_path_exists(j, '$.a.datetime()')));
+--
+ERROR 22031 datetime format is not recognized: "2026-02-30"
+
+=== #225 (line 228)
+create index on jd ((jsonb_path_exists_tz(j, '$.a.datetime()')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #226 (line 229)
+create index on jd ((jsonb_path_query_first_tz(j, '$.a')));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #227 (line 230)
+drop table jd;
+--
+tag: DROP TABLE
+
+=== #228 (line 232)
+select '$.datetime()'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: $.datetime()
+tag: SELECT 1
+
+=== #229 (line 233)
+select '$.datetime("yyyy\"T\"mm")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$.datetime(\"yyyy\\\"T\\\"mm\")"
+tag: SELECT 1
+
+=== #230 (line 234)
+select '$.time(3)'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: $.time(3)
+tag: SELECT 1
+
+=== #231 (line 235)
+select '$.timestamp_tz()'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: $.timestamp_tz()
+tag: SELECT 1
+
+=== #232 (line 236)
+select '$.date().type()'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: $.date().type()
+tag: SELECT 1
+
+=== #233 (line 237)
+select '$ ? (@ like_regex "a(b|c){2}" flag "xqi")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$?(@ like_regex \"a(b|c){2}\" flag \"ixq\")"
+tag: SELECT 1
+
+=== #234 (line 238)
+select '$ ? (@ like_regex "a" flag "smi")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$?(@ like_regex \"a\" flag \"ism\")"
+tag: SELECT 1
+
+=== #235 (line 239)
+select '$ ? (@ like_regex "a" flag "ii")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$?(@ like_regex \"a\" flag \"i\")"
+tag: SELECT 1
+
+=== #236 (line 240)
+select '$ ? (@ like_regex "a" flag "")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$?(@ like_regex \"a\")"
+tag: SELECT 1
+
+=== #237 (line 241)
+select '$ ? (@ like_regex "a" flag "g")'::jsonpath;
+--
+ERROR 42601 invalid input syntax for type jsonpath [position 8]
+
+=== #238 (line 242)
+select '$ ? (@ like_regex "a" flag "x")'::jsonpath;
+--
+ERROR 0A000 XQuery "x" flag (expanded regular expressions) is not implemented [position 8]
+
+=== #239 (line 243)
+select '$ ? (@ like_regex "(a" flag "q")'::jsonpath;
+--
+columns: jsonpath (? 4072)
+row: "$?(@ like_regex \"(a\" flag \"q\")"
+tag: SELECT 1
+
+=== #240 (line 244)
+select '$ ? (@ like_regex "(a")'::jsonpath;
+--
+ERROR 2201B invalid regular expression: parentheses () not balanced [position 8]
+
+=== #241 (line 245)
+select '$ ? (@ like_regex "a{3,1}")'::jsonpath;
+--
+ERROR 2201B invalid regular expression: invalid repetition count(s) [position 8]
+
+=== #242 (line 246)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^abc$")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\"]"
+tag: SELECT 1
+
+=== #243 (line 247)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^abc$" flag "i")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"ABC\"]"
+tag: SELECT 1
+
+=== #244 (line 248)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^abc$" flag "m")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #245 (line 249)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^abc$" flag "s")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\"]"
+tag: SELECT 1
+
+=== #246 (line 250)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^abc$" flag "sm")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #247 (line 251)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a.c")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"a.c\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #248 (line 252)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a.c" flag "s")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"a.c\", \"a\\nc\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #249 (line 253)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a.c" flag "q")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"a.c\"]"
+tag: SELECT 1
+
+=== #250 (line 254)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "A.C" flag "iq")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"a.c\"]"
+tag: SELECT 1
+
+=== #251 (line 255)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a.c" flag "m")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"a.c\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #252 (line 256)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a.c" flag "sm")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"a.c\", \"a\\nc\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #253 (line 257)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^a(b{2,3}|\\.)c$")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abbbc\", \"a.c\"]"
+tag: SELECT 1
+
+=== #254 (line 258)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "(foo) \\1")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"foo foo\"]"
+tag: SELECT 1
+
+=== #255 (line 259)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "\\yfoo\\y")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"foo foo\"]"
+tag: SELECT 1
+
+=== #256 (line 260)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "^(?!abc)")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"ABC\", \"abbbc\", \"a.c\", \"a\\nc\", \"x\\nabc\\ny\", \"\", \"foo foo\", \"bar(1)\", \"ab12\"]"
+tag: SELECT 1
+
+=== #257 (line 261)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "bar(1)" flag "q")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"bar(1)\"]"
+tag: SELECT 1
+
+=== #258 (line 262)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "bar\\(\\d\\)")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"bar(1)\"]"
+tag: SELECT 1
+
+=== #259 (line 263)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "[[:alpha:]]+[[:digit:]]{2}$")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"ab12\"]"
+tag: SELECT 1
+
+=== #260 (line 264)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "(?i)ABC")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"ABC\", \"x\\nabc\\ny\"]"
+tag: SELECT 1
+
+=== #261 (line 265)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "***=a.c")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"a.c\"]"
+tag: SELECT 1
+
+=== #262 (line 266)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "a*?b")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"abbbc\", \"x\\nabc\\ny\", \"bar(1)\", \"ab12\"]"
+tag: SELECT 1
+
+=== #263 (line 267)
+select jsonb_path_query_array('["abc", "ABC", "abbbc", "a.c", "a\nc", "x\nabc\ny", "", "foo foo", "bar(1)", "ab12"]', '$[*] ? (@ like_regex "")');
+--
+columns: jsonb_path_query_array (? 3802)
+row: "[\"abc\", \"ABC\", \"abbbc\", \"a.c\", \"a\\nc\", \"x\\nabc\\ny\", \"\", \"foo foo\", \"bar(1)\", \"ab12\"]"
+tag: SELECT 1
+
+=== #264 (line 268)
+select jsonb '"aXb"' @@ '$ like_regex "a[W-Y]b"', jsonb '["a1", 5, null]' @? '$[*] ? (@ like_regex "^a\\d$")', jsonb '5' @@ '$ like_regex "5"';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | NULL
+tag: SELECT 1
+
+=== #265 (line 269)
+reset timezone;
+--
+tag: RESET

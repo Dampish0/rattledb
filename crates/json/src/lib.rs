@@ -1,4 +1,5 @@
 //! PostgreSQL JSON values. SQL NULL is always outside the value, as None.
+use datetime::{Kind as TimeKind, Session, Temporal, Zone, Zoned};
 use numeric::Numeric;
 use sqlbase::SqlError;
 use std::cmp::Ordering;
@@ -55,6 +56,10 @@ enum Value {
     Str(String),
     Arr(Vec<Jsonb>),
     Obj(Vec<(String, Jsonb)>),
+    /// A datetime item of a path. It never leaves a path's evaluation in a
+    /// stored value: `plain` makes it a string. Boxed because it is rare and
+    /// would make every value larger.
+    When(Box<Zoned>),
 }
 use Value::*;
 
@@ -63,7 +68,7 @@ fn held(j: &Jsonb, depth: usize) -> usize {
     if depth > 128 { return 0; }
     let below = depth.saturating_add(1);
     match &j.v {
-        Null | Bool(_) => 0,
+        Null | Bool(_) | When(_) => 0,
         Num(n) => n.digit_count().saturating_mul(2).saturating_add(80),
         Str(s) => s.len().saturating_add(32),
         Arr(items) => items.iter().fold(32,|n,v| n.saturating_add(std::mem::size_of::<Jsonb>())
@@ -126,6 +131,30 @@ impl Json {
 }
 
 impl Jsonb {
+    /// A date or time as an item of a path. A timestamp with time zone gets
+    /// UTC unless it has a zone.
+    pub fn moment(value: Temporal, zone: Option<Zone>) -> Jsonb {
+        let zone = if value.kind() == TimeKind::Timestamptz { zone.or(Some(Zone::UTC)) } else { zone };
+        node(When(Box::new(Zoned { value, zone })))
+    }
+
+    /// Gives a variable of a path another value.
+    pub fn pass(&mut self, name: &str, value: Jsonb) {
+        if let Obj(fields) = &mut self.v {
+            for (key, v) in fields { if key == name { *v = value.clone(); } }
+        }
+    }
+
+    /// The date or time that a path's item is.
+    pub fn as_moment(&self) -> Option<Zoned> {
+        match &self.v { When(t) => Some(**t), _ => None }
+    }
+
+    /// The item as JSON has it, a date or time as an ISO 8601 string.
+    pub fn plain(self) -> Jsonb {
+        match self.v { When(t) => node(Str(t.iso())), v => Jsonb { v, span: self.span } }
+    }
+
     /// An estimate of the memory that the value holds besides itself.
     pub fn heap_bytes(&self) -> usize { held(self,0) }
 
@@ -135,7 +164,7 @@ impl Jsonb {
             Null => "null",
             Bool(_) => "boolean",
             Num(_) => "number",
-            Str(_) => "string",
+            Str(_) | When(_) => "string",
             Arr(_) => "array",
             Obj(_) => "object",
         }
@@ -163,6 +192,7 @@ impl Jsonb {
             Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Num(n) => out.push_str(&n.to_string()),
             Str(s) => quote(out, s),
+            When(t) => quote(out, &t.iso()),
             Arr(a) => {
                 out.push('[');
                 for (i, v) in a.iter().enumerate() {
@@ -205,6 +235,7 @@ impl Jsonb {
         match &self.v {
             Null => None,
             Str(s) => Some(s.clone()),
+            When(t) => Some(t.iso()),
             _ => Some(self.to_string()),
         }
     }

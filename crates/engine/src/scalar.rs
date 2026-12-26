@@ -171,8 +171,8 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("jsonb_strip_nulls",1) => (vec![Jsonb],Jsonb),
         ("jsonb_set" | "jsonb_insert",3..=4) | ("jsonb_set_lax",3..=5) =>
             optional(vec![Jsonb,Array(25),Jsonb,Bool,Text],Jsonb),
-        ("jsonb_path_exists" | "jsonb_path_match",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Bool),
-        ("jsonb_path_query_first" | "jsonb_path_query_array",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Jsonb),
+        ("jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_exists_tz" | "jsonb_path_match_tz",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Bool),
+        ("jsonb_path_query_first" | "jsonb_path_query_array" | "jsonb_path_query_first_tz" | "jsonb_path_query_array_tz",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Jsonb),
         _ => return None,
     })
 }
@@ -433,11 +433,12 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
         (_,[Jsonb(j),JsonPath(p),..]) => {
             let vars = match a.get(2) { Some(Jsonb(v)) => Some(v), _ => None };
             let silent = option(3,name.starts_with('@'));
-            match name {
-                "@?" | "jsonb_path_exists" => p.exists(j,vars,silent)?.map(Bool).unwrap_or(Null),
-                "@@" | "jsonb_path_match" => p.matches(j,vars,silent)?.map(Bool).unwrap_or(Null),
-                "jsonb_path_query_first" => p.query_first(j,vars,silent)?.map(Jsonb).unwrap_or(Null),
-                _ => Jsonb(p.query_array(j,vars,silent)?),
+            let zones = if name.ends_with("_tz") { Some(db.clock()?) } else { None };
+            match name.strip_suffix("_tz").unwrap_or(name) {
+                "@?" | "jsonb_path_exists" => p.exists(j,vars,silent,zones)?.map(Bool).unwrap_or(Null),
+                "@@" | "jsonb_path_match" => p.matches(j,vars,silent,zones)?.map(Bool).unwrap_or(Null),
+                "jsonb_path_query_first" => p.query_first(j,vars,silent,zones)?.map(Jsonb).unwrap_or(Null),
+                _ => Jsonb(p.query_array(j,vars,silent,zones)?),
             }
         }
         _ => return Err(bad()),
