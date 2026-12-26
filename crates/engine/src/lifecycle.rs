@@ -138,13 +138,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Final success waits for the synchronous commit barrier. Exclusion
-    /// announcements are dropped only after the outcome is published.
+    /// Final success waits for the synchronous commit barrier. After a commit
+    /// the caller publishes the rows and then calls [`end_exclusion`].
     pub fn end_batch(&mut self, commit: bool) -> Result<(), SqlError> {
         let result = self.end_transaction(commit);
         self.temporary.cursors.end(commit && result.is_ok());
         self.temporary.signals.end(commit && result.is_ok());
-        exclusion::finish(self);
+        if !commit || result.is_err() { end_exclusion(self.settings.pid); }
         result
     }
 

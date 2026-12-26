@@ -255,9 +255,13 @@ expression index stores it.
   lock timeouts (`55P03`) and cancels. Serialized transactions already
   exclude private writers and only check their own view. Temporary
   tables never announce.
-- The registry holds only keys of transactions in progress: commit,
-  rollback and disconnect drop a session's keys, and a savepoint, exception
-  block or failed statement rollback drops the keys it announced. Each
+- The registry holds only keys that others can't see in the data yet. A
+  commit drops a session's keys once its rows are visible to everyone, not
+  when they are durable. Rollback and disconnect drop them too, and a
+  savepoint, exception block or failed statement rollback drops the keys it
+  announced. `PREPARE TRANSACTION` passes them to the stand-in that holds its
+  locks. They don't survive a restart: until the prepared transaction is
+  finished, every other writer of that table then waits. Each
   announcement scans the index's other live announcements under one
   process-wide mutex.
   Deleting or replacing a row announces its old key without waiting, so

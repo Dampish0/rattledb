@@ -118,6 +118,7 @@ pub use builtin_domains::{converted_parameter,element_parameter};
 pub use builtins::encoding;
 pub use snapshot::Effects;
 
+pub use exclusion::{end_exclusion, hand_over_exclusion};
 /// Exclusion constraint keys announced by transactions in progress; zero
 /// once every session has ended. Reported at shutdown for leak checks.
 pub fn exclusion_announcements() -> usize { am::registry::len() }

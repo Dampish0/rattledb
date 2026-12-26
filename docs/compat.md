@@ -251,6 +251,7 @@ operation has no `Subquery Scan` nodes.
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
 | A prepared transaction that wrote rows, then DDL, VACUUM FULL or a serialized write of the database | waits only on the tables it uses | waits for any table |
 | SSI conflicts of a prepared serializable transaction after a restart | still checked | forgotten; its row locks remain |
+| A prepared transaction that wrote to a table with an exclusion constraint, after a restart | blocks the values it wrote | every other writer of that table waits |
 | A standby read of a table a prepared transaction truncated | waits for its lock | reads the committed rows |
 | `DROP DATABASE` of one with prepared transactions and other sessions | names both in DETAIL | reports the sessions first |
 

@@ -193,6 +193,38 @@ def foreign_keys(s):
         assert rows(a, "select count(*) from d") == [["0"]] and prepared(a) == []
 
 
+def exclusion(s):
+    """Rivals of a prepared key wait for it, also after a restart."""
+    with s.connect() as c:
+        run(c, "create table room (during int4range, exclude using gist (during with &&))")
+        run(c, "create table late (during int4range, "
+               "exclude using gist (during with &&) deferrable initially deferred)")
+        run(c, "insert into room values ('[50,60)')")
+    for table in ("room", "late"):
+        for restart in (False, True):
+            for end in ("commit", "rollback"):
+                with s.connect() as a:
+                    run(a, f"delete from {table}")
+                    run(a, "begin")
+                    run(a, f"insert into {table} values ('[1,5)')")
+                    run(a, "prepare transaction 'room'")
+                if restart:
+                    s.stop(signal.SIGKILL)
+                    s.start()
+                with s.connect() as c:
+                    blocked(c, f"insert into {table} values ('[4,8)')")
+                    if not restart:
+                        run(c, f"insert into {table} values ('[10,20)')")
+                    run(c, f"{end} prepared 'room'")
+                    if end == "commit":
+                        fails(c, f"insert into {table} values ('[4,8)')", "23P01")
+                    else:
+                        run(c, f"insert into {table} values ('[4,8)')")
+    with s.connect() as c:
+        run(c, "drop table room")
+        run(c, "drop table late")
+
+
 def serialized(s):
     """A transaction that ran DO wrote physically."""
     with s.connect() as c:
@@ -431,7 +463,7 @@ def main():
         s, t = Server(Path(tmp), "a", PORT), Server(Path(tmp), "b", PORT + 1)
         try:
             s.start()
-            for test in (basics, rollback, foreign_keys, serialized, triggers, restrictions, serializable):
+            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, serializable):
                 test(s)
                 print("ok", test.__name__, flush=True)
             kills(s, count)

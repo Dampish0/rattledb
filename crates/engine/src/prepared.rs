@@ -9,6 +9,15 @@ fn refused(what: &str) -> SqlError {
     SqlError::new("0A000", format!("cannot PREPARE a transaction that has {}", what))
 }
 
+impl Schema {
+    /// The table of `index` if that enforces an exclusion constraint whose
+    /// keys are announced.
+    pub fn exclusion_table(&self, index: u32) -> Option<u32> {
+        self.0.tables.values().find(|t| t.indexes.iter().any(|x| x.oid == index && x.extra.options.exclude && x.extra.access.is_some()))
+            .map(|t| t.oid)
+    }
+}
+
 impl Engine {
     /// The role that owns what the session does now.
     pub fn role_oid(&self) -> u32 { self.uid() }

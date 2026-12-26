@@ -4,10 +4,11 @@
 //! for each other announcement that conflicts with it.
 //!
 //! Lifetime: a session's announcements are dropped when its transaction
-//! commits or aborts ([`finish`], also reached on disconnect), when a
-//! savepoint or exception block rolls back past them ([`rewind`]), and
-//! when a waiter finds their token ended ([`forget`]). So the registry
-//! holds only keys of transactions in progress.
+//! aborts or when its commit is visible to everyone ([`finish`], also
+//! reached on disconnect), when a savepoint or exception block rolls back
+//! past them ([`rewind`]), and when a waiter finds their token ended
+//! ([`forget`]). PREPARE TRANSACTION passes them on ([`adopt`]). So the
+//! registry holds only keys that others can't see in the data yet.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -134,6 +135,18 @@ pub fn rewind(pid: u32, mark: u64) {
     prune(&mut state(), pid, None, |k| k.0 > mark);
 }
 
+/// `to` stands in for the transaction of `from`, which was prepared.
+pub fn adopt(from: u32, to: u32) {
+    let mut all = state();
+    let Some(session) = all.sessions.remove(&from) else { return; };
+    for space in &session.spaces {
+        if let Some(sessions) = all.spaces.get_mut(space) {
+            if let Some(entry) = sessions.remove(&from) { sessions.insert(to, entry); }
+        }
+    }
+    all.sessions.insert(to, session);
+}
+
 /// Drop every announcement of the session: its transaction ended.
 pub fn finish(pid: u32) {
     let mut all = state();
@@ -181,9 +194,14 @@ mod tests {
         suspect((0, 8), 102);
         assert!(rivals((0, 8), 102, equal).unwrap() == vec![(101, c)]);
         assert!(rivals((0, 8), 101, equal).unwrap().is_empty());
+        // A prepared transaction keeps its keys after the session went on.
+        adopt(101, 105);
+        assert!(session_len(101) == 0 && session_len(105) == 1);
         finish(101);
+        assert!(rivals((0, 8), 102, equal).unwrap() == vec![(105, c)]);
+        finish(105);
         finish(102);
-        assert!(session_len(101) == 0 && session_len(102) == 0);
+        assert!(session_len(105) == 0 && session_len(102) == 0);
     }
 
     #[test]

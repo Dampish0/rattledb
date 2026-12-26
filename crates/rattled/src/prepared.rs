@@ -18,6 +18,8 @@ pub struct State {
     pub resolving: Option<Option<u64>>,
     /// That commit is durable.
     pub resolved: bool,
+    /// The stand-in that a PREPARE gave the exclusion keys to.
+    heir: Option<u32>,
     /// The transaction that is ending had exported snapshots.
     pub exported: bool,
 }
@@ -40,7 +42,14 @@ impl Shared {
                     PreparedLock::Schema => Resource::Schema,
                     PreparedLock::Writers => Resource::Writers,
                     PreparedLock::Table(rel) => Resource::Table(*rel),
-                    PreparedLock::Key(index, key) => Resource::Key(*index, key.clone()),
+                    PreparedLock::Key(index, key) => {
+                        // The keys that it announced for an exclusion
+                        // constraint are gone: keep all writers out instead.
+                        if let Some(table) = space.lock().schema.exclusion_table(*index) {
+                            grants.push((Resource::Table(table), locks::SHARE));
+                        }
+                        Resource::Key(*index, key.clone())
+                    }
                     PreparedLock::Advisory(a, b, c) => Resource::Advisory(*a, *b, *c),
                     PreparedLock::Row { rel, tid, key } => {
                         rows.push(Pinned { rel: *rel, tid: *tid, key: key.clone(), mode: *mode });
@@ -70,7 +79,9 @@ impl<'a> Batch<'a> {
     /// The commit decision of a PREPARE.
     pub(super) fn decide_prepare(&mut self, gid: &str, stream: Option<&Arc<TcpStream>>) -> Result<(u64, u64), SqlError> {
         let result = self.record_prepared(gid, stream);
+        let heir = self.two_phase.heir.take();
         if result.is_err() {
+            if let Some(holder) = heir { engine::end_exclusion(holder); }
             if let Some(db) = &mut self.db { db.end_batch(false)?; }
         }
         result
@@ -144,6 +155,9 @@ impl<'a> Batch<'a> {
             at: engine::micros()?, xid, serialized: physical, log, locks: held };
         let covered = db.take_sequence_lsn();
         self.begin_lsn = self.space.store.position()?;
+        // Rivals for an exclusion constraint go on waiting.
+        engine::hand_over_exclusion(pid, reservation.holder);
+        self.two_phase.heir = Some(reservation.holder);
         // A physical writer gives its changes back before the record.
         db.end_batch(false)?;
         let mut tx = self.space.store.begin()?;
@@ -236,6 +250,7 @@ impl<'a> Batch<'a> {
     fn release_prepared(&self, claim: &mut store::Claim, committed: bool) {
         claim.resolved();
         self.space.locks.end(claim.holder, committed);
+        engine::end_exclusion(claim.holder);
     }
 
     /// Replay the log as this session's transaction and commit it.

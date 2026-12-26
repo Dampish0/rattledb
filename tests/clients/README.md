@@ -45,6 +45,10 @@ with prepared transactions enabled, across restarts, SIGKILL, a standby and
 its promotion. It starts its own servers, on two ports from `RATTLEDB_PORT`,
 from `RATTLEDB_BIN` or the tree's build.
 
+`python3 -B tests/clients/exclusion_race.py PORT` lets sessions aim at the same
+value at the same moment, under exclusion constraints of several kinds and a
+unique one, and checks that nobody got a value that was taken.
+
 `limits.py` (the connection limit) and `autovacuum.py` (ANALYZE beside writers
 and automatic ANALYZE) start their own servers from `RATTLEDB_BIN`.
 
