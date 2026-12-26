@@ -37,6 +37,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
 - Calls of PL/pgSQL functions, row triggers and longer functions in SQL cost several times less, and so do loops, assignments and conditions in PL/pgSQL. Functions in SQL with several statements keep their plans too.
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
+- Connecting costs the server less, most of all when many clients connect at once, since the threads of ended sessions serve the next ones. A session that has been idle for 5 seconds gives back the memory that large results left behind, and an idle one that listens to a channel no longer wakes up a hundred times a second.
 
 ### Fixed
 

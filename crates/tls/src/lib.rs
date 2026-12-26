@@ -100,13 +100,16 @@ pub struct Stream {
     eof: bool,
     /// Whether to read more plaintext than was asked for.
     ahead: bool,
+    /// The read timeout that `quiet` has set on the socket. The other reads
+    /// go on when it ends them.
+    standing: Option<Duration>,
 }
 
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
             rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
-            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false }
+            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None }
     }
 
     /// Probe a queued connection without consuming a byte or changing
@@ -135,7 +138,7 @@ impl Stream {
             let left = limit.saturating_sub(Instant::try_now()?.duration_since(start)).max(Duration::from_millis(1));
             self.raw.set_read_timeout(Some(left))?;
             let result = self.raw.peek(&mut [0u8]);
-            self.raw.set_read_timeout(None)?;
+            self.set_read_timeout(None)?;
             match result {
                 Ok(_) => return Ok(true),
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
@@ -145,6 +148,44 @@ impl Stream {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Wait for more from the peer. True means that it said nothing for this
+    /// long; the reads after that wait without end. The timeout stays on the
+    /// socket from one call to the next, so asking before every message costs
+    /// no system call, or one with TLS.
+    pub fn quiet(&mut self, limit: Duration) -> io::Result<bool> {
+        if self.pos < self.input.len() || self.eof || self.failed || !self.done && !self.ahead { return Ok(false); }
+        if self.standing != Some(limit) {
+            self.raw.set_read_timeout(Some(limit))?;
+            self.standing = Some(limit);
+        }
+        loop {
+            let result = if self.done { self.raw.peek(&mut [0u8]).map(|_| true) } else { self.gather() };
+            match result {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    self.set_read_timeout(None)?;
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Whether something that has arrived is still to be read.
+    pub fn buffered(&self) -> bool { self.pos < self.input.len() || self.eof || self.failed }
+
+    /// Give back the buffers that hold nothing.
+    pub fn slim(&mut self) {
+        if self.pos >= self.input.len() {
+            self.pos = 0;
+            self.input = Vec::new();
+        }
+        self.room = Vec::new();
+        if self.output.is_empty() { self.output = Vec::new(); }
+        if self.pending.is_empty() { self.pending = Vec::new(); }
     }
 
     pub fn verification(&self) -> Option<Verification> { self.verification }
@@ -159,7 +200,17 @@ impl Stream {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.raw.local_addr() }
     pub fn set_nodelay(&self, yes: bool) -> io::Result<()> { self.raw.set_nodelay(yes) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> { self.raw.set_read_timeout(d) }
+    pub fn set_read_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
+        self.standing = None;
+        self.raw.set_read_timeout(d)
+    }
+
+    /// Take the timeout that `quiet` leaves off the socket again, for one who
+    /// waits on another handle of it.
+    pub fn steady(&mut self) -> io::Result<()> {
+        if self.standing.is_some() { self.set_read_timeout(None)?; }
+        Ok(())
+    }
     pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> { self.raw.set_write_timeout(d) }
 
     pub fn deadline(&mut self, timeout: Option<Duration>) -> io::Result<()> {

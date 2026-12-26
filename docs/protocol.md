@@ -99,8 +99,9 @@ payload shorter than 8000. On a standby LISTEN and NOTIFY give 25006.
 Nothing is written to disk and nothing is replicated.
 
 Delivery is a `NotificationResponse` carrying the sender's process ID, the
-channel and the payload. An idle session is sent it within about 10 ms,
-without asking. A session in a transaction block is sent it when the block
+channel and the payload. An idle session is sent it at once,
+without asking: a second small thread watches its socket meanwhile, so that
+neither has to wake up without a reason (`crates/rattled/src/lookout.rs`). A session in a transaction block is sent it when the block
 ends, before ReadyForQuery. A session that listens to a channel also gets its
 own notifications.
 

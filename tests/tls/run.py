@@ -294,8 +294,75 @@ def forwarded():
         print("mandatory PROXY v2, HBA and activity passed")
 
 
+def quiet():
+    """A session may be silent for longer than it keeps its buffers and its read
+    timeout (5 s), also within a record."""
+    def session(sock):
+        client, incoming, outgoing = hello()
+        sock.sendall(REQUEST)
+        assert read(sock, 1) == b"S"
+
+        def record():
+            hdr = read(sock, 5)
+            incoming.write(hdr + read(sock, int.from_bytes(hdr[3:], "big")))
+
+        while True:
+            sock.sendall(outgoing.read())
+            try:
+                client.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                record()
+
+        def send(data, cut=0):
+            client.write(data)
+            out = outgoing.read()
+            if cut:
+                sock.sendall(out[:cut])
+                time.sleep(6)
+            sock.sendall(out[cut:])
+
+        def until(end):
+            data = b""
+            while end not in data:
+                try:
+                    data += client.read(65536)
+                except ssl.SSLWantReadError:
+                    record()
+            return data
+
+        send(struct.pack("!II", 41, 196608) + b"user\0rattledb\0database\0rattledb\0\0")
+        until(b"Z\0\0\0\x05I")
+        return send, until
+
+    def query(text):
+        return b"Q" + struct.pack("!I", len(text) + 5) + text + b"\0"
+
+    ready = b"Z\0\0\0\x05I"
+    with server(), socket.create_connection(ADDR, timeout=20) as one:
+        send, until = session(one)
+        for cut in (3, 9):
+            send(query(b"select repeat('x', 1000) from generate_series(1, 2000)"))
+            assert until(ready).count(b"x" * 1000) == 2000
+            time.sleep(6)
+            send(query(b"select 'who' || 'le'"), cut)
+            assert b"whole" in until(ready)
+        send(query(b"listen quiet"))
+        until(ready)
+        time.sleep(6)
+        with socket.create_connection(ADDR, timeout=20) as two:
+            other, answer = session(two)
+            other(query(b"notify quiet, 'awake'"))
+            answer(ready)
+        until(b"quiet\0awake\0")
+        send(query(b"select 'who' || 'le'"))
+        assert b"whole" in until(ready)
+    print("silent sessions, cut records and a silent listener passed")
+
+
 if __name__ == "__main__":
     credentials()
     private_files()
     exercise()
+    quiet()
     forwarded()

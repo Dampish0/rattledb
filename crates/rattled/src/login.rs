@@ -87,7 +87,7 @@ impl Deadline {
         Ok(())
     }
 
-    pub fn clear(&self, stream: &TcpStream) -> io::Result<()> {
+    pub fn clear(&self, stream: &mut TcpStream) -> io::Result<()> {
         self.remaining()?;
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)

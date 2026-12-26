@@ -57,6 +57,8 @@ pub struct Batch<'a> {
     pub status: u8,
     admin: bool,
     pub canceled_wait: bool,
+    /// Whether the session has ever listened. If not, it needn't ask the hub.
+    pub listened: bool,
     lease: Option<Lease<'a>>,
     db: Option<Engine>,
     /// Generations of the definitions bound in `db` (see `Published`).
@@ -106,7 +108,7 @@ impl<'a> Batch<'a> {
     pub fn new(shared: &'a Shared, space: Arc<Space>, cancel: Arc<AtomicBool>, admin: bool) -> Batch<'a> {
         Batch {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
-            saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false,
+            saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false, listened: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
             ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
@@ -950,7 +952,7 @@ impl<'a> Batch<'a> {
         // a writer still holds the installer lease, so listeners hear
         // commits in order.
         let (channels, raised) = signals.take();
-        if let Some(channels) = channels { self.space.hub.subscribe(self.settings.pid, channels); }
+        if let Some(channels) = channels { self.listened = true; self.space.hub.subscribe(self.settings.pid, channels); }
         if !raised.is_empty() { self.space.hub.publish(self.settings.pid, &raised); }
         self.abort_ssi();
         self.two_phase.preparing = None;

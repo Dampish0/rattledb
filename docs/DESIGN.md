@@ -80,7 +80,7 @@ These shape the design more than any preference does. Each is from upstream's do
 - **WAL writer**: one thread that batches commit records and calls `fdatasync` (group commit).
 - **Background**: checkpointer, garbage collector for old row versions, and WAL sender(s) for replication.
 
-**As built today**: one acceptor thread and one blocking session thread per connection, WAL sender threads for standbys, and group commit led by one of the waiting sessions rather than by a WAL writer thread. The reactor, worker pool and I/O threads above are the M4 target; the plan is in `docs/moon/PLAN.md` on the `w13-moon` research branch. Execution is row-at-a-time, not vectorized, until then.
+**As built today**: one acceptor thread and one blocking session thread per connection (a thread whose connection has ended serves the next one, and a session that listens has a second small one while it is idle), WAL sender threads for standbys, and group commit led by one of the waiting sessions rather than by a WAL writer thread. The reactor, worker pool and I/O threads above are the M4 target; the plan is in `docs/moon/PLAN.md` on the `w13-moon` research branch. Execution is row-at-a-time, not vectorized, until then.
 
 ## 4. Storage
 

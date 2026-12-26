@@ -78,6 +78,10 @@ needs more [fails with `53200`](query.md#memory) and the others go on.
 `RATTLEDB_QUERY_MEMORY` sets another limit in bytes. See also
 [MVCC](mvcc.md#budget-and-reclamation).
 
+A connection that has been idle for 5 seconds gives back what its statements
+only left behind for the next one. `tests/bench/connections.py` measures what
+idle connections hold.
+
 ## Maintenance
 
 - **ANALYZE** runs by itself about once a minute for
