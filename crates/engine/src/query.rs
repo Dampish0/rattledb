@@ -921,6 +921,20 @@ impl Plan {
         Ok(rows)
     }
 
+    /// Whether something it computes for a row could write: then nothing must
+    /// be in the middle of being read.
+    fn may_write(&self, db: &Engine) -> bool {
+        let large = self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound))
+            .chain(&self.filter).any(Bound::writes_large);
+        (large || !db.objects.functions.is_empty()) && (
+            self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
+            || self.filter.as_ref().map_or(false, Bound::can_call) || self.group.iter().any(Bound::can_call)
+            || self.aggregates.iter().any(|a| a.user.is_some() || a.arg.as_ref().map_or(false, Bound::can_call)
+                || a.separator.as_ref().map_or(false, Bound::can_call)
+                || a.filter.as_ref().map_or(false, Bound::can_call)
+                || a.order.iter().any(|k| k.bound.can_call())))
+    }
+
     /// Which of the first `width` columns of its input it reads. Empty for
     /// all of them, and where that isn't plain to see.
     fn columns_read(&self, width: usize) -> Vec<bool> {
@@ -1095,15 +1109,7 @@ impl Plan {
                 if system != 0 { system_columns::computed(table,&mut rows); }
                 for mut row in rows { if !consume(&mut row)? { break; } }
             } else {
-                let large = self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound))
-                    .chain(&self.filter).any(Bound::writes_large);
-                let calls = (large || !engine.engine.objects.functions.is_empty()) && (
-                    self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
-                    || self.filter.as_ref().map_or(false, Bound::can_call) || self.group.iter().any(Bound::can_call)
-                    || self.aggregates.iter().any(|a| a.user.is_some() || a.arg.as_ref().map_or(false, Bound::can_call)
-                        || a.separator.as_ref().map_or(false, Bound::can_call)
-                        || a.filter.as_ref().map_or(false, Bound::can_call)
-                        || a.order.iter().any(|k| k.bound.can_call())));
+                let calls = self.may_write(engine.engine);
                 let who=self.inputs.first().and_then(|i|i.principal()).ok_or_else(no_transaction)?;
                 let policy=engine.engine.row_filter_as(table,"select",false,who)?;
                 let calls = calls || policy.as_ref().map_or(false,|f| f.can_call());
@@ -1134,6 +1140,10 @@ impl Plan {
             } else { None };
             let source = match &self.set {
                 Some(set) => set.execute(engine, outer)?,
+                None if demand.is_none() && !self.may_write(engine.engine) => {
+                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),&mut consume)?;
+                    Vec::new()
+                }
                 None => match demand.and_then(|id| engine.ctes.get(&id)) {
                     Some((plan,base,_,None)) if plan.recursive.is_some() && limit != usize::MAX && engine.working.is_empty() => {
                         let rec = plan.recursive.as_ref().ok_or_else(scalar::bad)?;

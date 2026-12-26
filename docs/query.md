@@ -173,6 +173,15 @@ least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows the index either way.
 
+Rows of the last join go straight on to grouping, sorting or the output, and a
+LIMIT without ORDER BY ends it early (`join.rs` `Pairing`, `Emit`). When that
+join has a table on the left and nothing before it, the table's rows aren't
+collected either: the right side is hashed after the first 1,000 of them, and
+the rest is joined as it is read (`Flow`). A query that calls a user-defined
+function or writes large objects collects the joined rows first, because such
+a function may write while the tables are still being read. Joins before the
+last one collect their rows, and so do UPDATE … FROM, DELETE … USING and MERGE.
+
 Conditions in WHERE that always give the same value are applied as soon as their
 columns are there (`join.rs` `narrowed`). A row for which one fails is kept: a
 later join may still drop it, and otherwise the whole WHERE reports the error.
@@ -308,7 +317,7 @@ limit if that is lower. No statement gets more than three quarters of it. When t
 total is reached, statements that hold less than 16 MB still run.
 
 The count is an estimate from the sizes of the values, for the rows that a
-statement keeps: rows of scans and joins, results, sorts, groups and what
+statement keeps: rows of joins that have to wait, results, sorts, groups and what
 their aggregates collect, keys of joins, DISTINCT and set operations, windows,
 subquery and CTE results, rows that a write keeps for triggers, RETURNING or
 its own second pass, the rows of PL/pgSQL's query loops and `RETURN NEXT`, and
