@@ -221,24 +221,31 @@ pub fn trim(mut b: &[u8], set: &[u8], left: bool, right: bool) -> Vec<u8> {
 
 /// The encoding that `name` names, or `error`'s 22023.
 fn named(name: &str, role: &str) -> Result<Encoding> {
-    Encoding::parse(name).ok_or_else(|| SqlError::new("22023", format!("invalid {} encoding name \"{}\"", role, name)))
+    Encoding::parse(name).ok_or_else(|| encoding::unsupported(name).unwrap_or_else(||
+        SqlError::new("22023", format!("invalid {}encoding name \"{}\"", role, name))))
 }
 
 pub fn convert_to(s: &str, name: &str) -> Result<Vec<u8>> {
-    let to = named(name, "destination")?;
+    let to = named(name, "destination ")?;
     encoding::convert(s.as_bytes(), Encoding::Utf8, to)
 }
 
 pub fn convert_from(b: &[u8], name: &str) -> Result<String> {
-    let from = named(name, "source")?;
+    let from = named(name, "source ")?;
     let bytes = encoding::convert(b, from, Encoding::Utf8)?;
     encoding::utf8(&bytes).map(str::to_string)
 }
 
+/// `length(bytes, encoding)`: how many characters they are.
+pub fn characters(b: &[u8], name: &str) -> Result<i32> {
+    let count = encoding::length(b, named(name, "")?)?;
+    Ok(i32::try_from(count).unwrap_or(i32::MAX))
+}
+
 /// `convert(bytes, from, to)`.
 pub fn convert(b: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
-    let from = named(from, "source")?;
-    let to = named(to, "destination")?;
+    let from = named(from, "source ")?;
+    let to = named(to, "destination ")?;
     encoding::convert(b, from, to)
 }
 

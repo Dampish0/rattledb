@@ -5,7 +5,7 @@ use super::*;
 use batch::Batch;
 use protocol::{Failure, Response};
 use sql::{CopySource, CopyStatement};
-use engine::encoding::Encoding;
+use engine::encoding::{Charset, Encoding};
 use sql::CopyHeader;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -17,7 +17,7 @@ use types::Value;
 pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batch,
                       spec: &CopyStatement, context: &mut Option<String>) -> Result<Spool, Failure> {
     let (table, list) = source(spec)?;
-    let latin1 = converts(batch,spec)?;
+    let set = converts(batch,spec)?;
     let columns = batch.acquire()?.copy_names(table,list,spec)?;
     wire::put_copy_response(out, true, columns.len(), spec.binary);
     stream.flush_batch(out,false)?;
@@ -26,7 +26,7 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
         spec, batch, context, name: &table.name, raw: Vec::new(),
         // One name for each session that the process serves.
         spool: Spool { memory: Vec::new(), file: None, records: 0, path, crlf: false },
-        latin1,
+        set,
         quoted: false, escaped: false, cr: false, ended: false,
         columns, started: false, skip: 0,
     };
@@ -34,13 +34,13 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
     Ok(input.spool)
 }
 
-/// Whether the data is in LATIN1. The fields of the binary format have the
+/// The encoding that the data has to be converted from or to. The fields of the binary format have the
 /// session's encoding, whatever the option says.
-fn converts(batch: &Batch, spec: &CopyStatement) -> Result<bool, SqlError> {
-    let Some((name, at)) = &spec.encoding else { return Ok(encoding::latin1(&batch.settings)) };
-    let named = Encoding::parse(name).ok_or_else(||
-        SqlError::at("22023", String::from("argument to option \"encoding\" must be a valid encoding name"), *at))?;
-    Ok(if spec.binary { encoding::latin1(&batch.settings) } else { named == Encoding::Latin1 })
+fn converts(batch: &Batch, spec: &CopyStatement) -> Result<Option<Charset>, SqlError> {
+    let Some((name, at)) = &spec.encoding else { return Ok(encoding::charset(&batch.settings)) };
+    let named = Encoding::parse(name).ok_or_else(|| engine::encoding::unsupported(name).map(|e| e.or_at(*at)).unwrap_or_else(||
+        SqlError::at("22023", String::from("argument to option \"encoding\" must be a valid encoding name"), *at)))?;
+    Ok(if spec.binary { encoding::charset(&batch.settings) } else { named.charset() })
 }
 
 /// Text of the client's in a message, cut as PostgreSQL cuts it.
@@ -145,7 +145,7 @@ struct Input<'a, 'b> {
     cr: bool,
     ended: bool,
     columns: Vec<String>,
-    latin1: bool,
+    set: Option<Charset>,
     /// In the binary format: whether the header was read, and how much of
     /// its extension is still to come.
     started: bool,
@@ -188,8 +188,8 @@ impl Input<'_, '_> {
         loop {
             let (tag, mut body) = protocol::frame(stream)?;
             self.batch.check_cancel()?;
-            if (tag == b'd' && !self.spec.binary && self.latin1) || (tag == b'f' && encoding::latin1(&self.batch.settings)) {
-                body = encoding::request(tag, body);
+            if tag == b'f' {
+                if let Some(set) = encoding::charset(&self.batch.settings) { body = encoding::request(set, tag, body)?; }
             }
             match tag {
                 b'd' if self.spec.binary => {
@@ -198,7 +198,17 @@ impl Input<'_, '_> {
                 }
                 b'c' if self.spec.binary && body.is_empty() => return self.finished(),
                 b'd' => {
-                    for byte in body { self.byte(byte)?; }
+                    let Some(set) = self.set else {
+                        for byte in body { self.byte(byte)?; }
+                        continue;
+                    };
+                    // The rows before a byte that has no character come first.
+                    let rest = body.split_off(set.known(&body).min(body.len()));
+                    for byte in set.to_utf8(&body)? { self.byte(byte)?; }
+                    if !rest.is_empty() {
+                        *self.context = Some(format!("COPY {}, line {}", self.name, self.spool.records.saturating_add(1)));
+                        set.to_utf8(&rest)?;
+                    }
                 }
                 b'c' if body.is_empty() => {
                     if !self.raw.is_empty() { self.record()?; }
@@ -525,7 +535,7 @@ fn row(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine:
 /// The values of a row in the binary format.
 fn received(batch: &mut Batch, target: &engine::CopyTarget, raw: &[u8], prefix: &str,
             context: &mut Option<String>) -> Result<Vec<Option<Value>>, Failure> {
-    let latin1 = encoding::latin1(&batch.settings);
+    let set = encoding::charset(&batch.settings);
     let mut row = Vec::new();
     let mut rest = raw;
     for (i, (name, _)) in target.columns.iter().enumerate() {
@@ -537,7 +547,7 @@ fn received(batch: &mut Batch, target: &engine::CopyTarget, raw: &[u8], prefix: 
             continue;
         };
         let oid = target.wire(i);
-        let bytes = if latin1 { encoding::parameter(oid, 1, bytes)? } else { bytes.to_vec() };
+        let bytes = if let Some(set) = set { encoding::parameter(set, oid, 1, bytes)? } else { bytes.to_vec() };
         let value = protocol::parameter(oid, &bytes, 1, batch.settings.clock()?)?;
         let value = batch.acquire()?.client_value(oid, &value)?;
         row.push(Some(target.fit(i, value)?));
@@ -661,7 +671,7 @@ fn encode(s: &CopyStatement, out: &mut Vec<u8>, value: &str, force: bool, single
 }
 
 pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batch, s: &CopyStatement) -> Result<usize, Failure> {
-    let latin1 = converts(batch, s)?;
+    let set = converts(batch, s)?;
     let result = batch.acquire()?.copy_source(&s.source, s.binary)?;
     let columns = result.columns.as_deref().unwrap_or_default();
     let force = batch.acquire()?.copy_quoted(s, columns)?;
@@ -679,7 +689,7 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
                     continue;
                 };
                 let mut bytes = protocol::binary_field(&result, index, i, c.type_oid, text)?;
-                if latin1 { bytes = encoding::value(c.type_oid, c.type_size, 1, &bytes)?; }
+                if let Some(set) = set { bytes = encoding::value(set, c.type_oid, c.type_size, 1, &bytes)?; }
                 line.extend_from_slice(&i32::try_from(bytes.len()).unwrap_or(i32::MAX).to_be_bytes());
                 line.extend_from_slice(&bytes);
             }
@@ -698,7 +708,7 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
             encode(s, &mut line, &c.name, false, columns.len() == 1);
         }
         line.push(b'\n');
-        if latin1 { line = encoding::encode(&line)?; }
+        if let Some(set) = set { line = encoding::encode(set, &line)?; }
         wire::put_copy_data(out, &line);
     }
     for row in &result.rows {
@@ -712,8 +722,8 @@ pub(super) fn output(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Batc
             }
         }
         line.push(b'\n');
-        if latin1 {
-            wire::put_copy_data(out, &encoding::encode(&line)?);
+        if let Some(set) = set {
+            wire::put_copy_data(out, &encoding::encode(set, &line)?);
         } else {
             wire::put_copy_data(out, &line);
         }

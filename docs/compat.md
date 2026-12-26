@@ -146,7 +146,7 @@ Known differences, kept out of those files:
 | `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION | temporary object | refused |
 | `pg_get_viewdef` of a view with SQL/JSON aggregates, `row(t.*)`, a SEARCH or CYCLE clause or a VARIADIC argument | prints the parsed query | prints the source text |
 | `AT TIME ZONE`, `TRIM` and `SUBSTRING ... FROM` in a stored CHECK, default or index expression, printed back | SQL syntax | the plain function call |
-| `COPY ... (ENCODING ...)` with an encoding other than UTF8, LATIN1 and SQL_ASCII | converts | 22023 |
+| `COPY ... (ENCODING ...)` and `convert*` with an encoding of several bytes, such as EUC_JP or GBK | converts | 0A000 |
 | A system column in COPY's WHERE | accepted | 42703 |
 | A server file or program in COPY | superusers | 0A000 |
 | `XMLTABLE`, `XMLSERIALIZE ... INDENT`, the `table_to_xml` family, XPath's `namespace` axis and `id()` ([XML](xml.md#xpath)) | supported | 0A000, or 42883 for the family |
@@ -188,7 +188,7 @@ Known differences, kept out of those files:
 | `DROP TABLE a, b` in `pg_event_trigger_dropped_objects()` | lists `b` first | lists `a` first |
 | `time(7)` and the like in a column definition | warns twice | warns once |
 | A quoted name that starts with `#user:` or `#type:` | accepted | 42939; stored definitions use these |
-| `client_encoding` other than UTF8, LATIN1 and SQL_ASCII | converts | 22023 |
+| `client_encoding` with several bytes for a character, such as EUC_JP, SJIS or GBK | converts | 0A000 (22023 at login) |
 | `CREATE INDEX ... USING` an index access method made with `CREATE ACCESS METHOD` | builds the index | 42704 |
 | `default_table_access_method` naming such a method, as `pg_dump` writes for its tables | accepted | refused; only `heap` |
 | `ALTER TABLE ... SET ACCESS METHOD` | rewrites the table | records the method: every table method stores rows the same way |
@@ -205,7 +205,7 @@ Known differences, kept out of those files:
 | Extended statistics | dependencies and MCV lists, used by the planner | `n_distinct` only, not used by the planner |
 | `pg_depend` for a user operator in a view | the operator | its function |
 | Counters of `pg_stat_io` | counted | 0 where PostgreSQL has a number; `stats_reset` is NULL |
-| Built-in rows of `pg_conversion` | 128 | the two between UTF8 and LATIN1, with `conproc` 0 |
+| Built-in rows of `pg_conversion` | 128 | the 68 between UTF8, encodings with one byte for a character and each other, with `conproc` 0 |
 | Descriptions of built-in operators and casts' functions, as `\do+` shows | present | NULL |
 | A view or `CREATE TABLE AS` column computed in a subquery or CTE and passed through, and the `pg_depend` row of a column collation | the collation of the expression | the default |
 | `CREATE TABLE x AS` a query of `pg_class` | the query doesn't see `x` | it does; a materialized view's query doesn't, where PostgreSQL's does |

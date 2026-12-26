@@ -1433,6 +1433,252 @@ C 554e4c495354454e00
 C 524553455400
 S 636c69656e745f656e636f64696e67005554463800
 Z 49
+-- win1252 session
+C 53455400
+T [('client_encoding', False, 0, 25, -1, -1, 0)]
+D 00010000000757494e31323532
+C 53484f5700
+S 636c69656e745f656e636f64696e670057494e3132353200
+Z 49
+-- win1252 table
+C 435245415445205441424c4500
+C 494e534552542030203100
+Z 49
+-- win1252 rows
+T [('\\x80', True, 1, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('octet_length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000400000005802093e99400000001350000000231320000001a5c78653238326163323065323830396363336139653238303964
+C 53454c454354203100
+Z 49
+-- win1252 no such character
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"'}
+Z 49
+-- win1252 no such character in a name
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x9d in encoding "WIN1252" has no equivalent in encoding "UTF8"'}
+Z 49
+-- win1252 after it
+T [('?column?', False, 0, 25, -1, -1, 0)]
+D 000100000001fe
+C 53454c454354203100
+Z 49
+-- win1252 notice and error
+N {'S': 'NOTICE', 'C': '00000', 'M': 'table "\\x9c" does not exist, skipping'}
+C 44524f50205441424c4500
+E {'S': 'ERROR', 'C': 'P0001', 'M': '\\x99', 'D': '\\x85', 'W': 'PL/pgSQL function inline_code_block line 1 at RAISE'}
+Z 49
+-- win1252 untranslatable
+T [('chr', False, 0, 25, -1, -1, 0)]
+D 00010000000180
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xd0 0xb6 in encoding "UTF8" has no equivalent in encoding "WIN1252"'}
+Z 49
+-- win1252 text parameter
+1
+2
+T [('text', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0)]
+D 00020000000280ff0000000132
+C 53454c454354203100
+Z 49
+-- win1252 bad text parameter
+1
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x8d in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 zero byte
+1
+E {'S': 'ERROR', 'C': '22021', 'M': 'invalid byte sequence for encoding "WIN1252": 0x00', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 binary parameters
+1
+2
+D 00040000000180000000190000000100000000000000190000000100000001000000018000000004012280220000000180
+C 53454c454354203100
+Z 49
+-- win1252 bad binary parameter
+1
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x90 in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 notification
+C 4c495354454e00
+T [('pg_notify', False, 0, 2278, 4, -1, 0)]
+D 000100000000
+C 53454c454354203100
+A self 'proto_ch' '\\x80'
+Z 49
+-- win1252 copy out
+H 0000010000
+d 740a
+d 802093e9940a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy in
+G 0000010000
+C 434f5059203100
+Z 49
+-- win1252 copy bad
+G 0000010000
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'COPY proto_win, line 2'}
+Z 49
+-- win1252 copy latin2
+G 0000010000
+C 434f5059203100
+Z 49
+-- win1252 copy to win1250
+H 0000010000
+d b9800a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy to koi8r
+H 0000010000
+d d60a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy to koi8r, lacking
+H 0000010000
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "KOI8R"'}
+Z 49
+-- win1252 cleanup
+C 44524f50205441424c4500
+C 554e4c495354454e00
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1251 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353100
+Z 49
+-- win1251 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002c6b900000001320000000c5c7864303936653238343936
+C 53454c454354203100
+Z 49
+-- win1251 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1251"'}
+Z 49
+-- win1251 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- koi8r session
+C 53455400
+S 636c69656e745f656e636f64696e67004b4f49385200
+Z 49
+-- koi8r text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002d68000000001320000000c5c7864306236653239343830
+C 53454c454354203100
+Z 49
+-- koi8r lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "KOI8R"'}
+Z 49
+-- koi8r end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- latin9 session
+C 53455400
+S 636c69656e745f656e636f64696e67004c4154494e3900
+Z 49
+-- latin9 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002a4bd00000001320000000c5c7865323832616363353933
+C 53454c454354203100
+Z 49
+-- latin9 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "LATIN9"'}
+Z 49
+-- latin9 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- iso_8859_7 session
+C 53455400
+S 636c69656e745f656e636f64696e670049534f5f383835395f3700
+Z 49
+-- iso_8859_7 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002e1a400000001320000000c5c7863656231653238326163
+C 53454c454354203100
+Z 49
+-- iso_8859_7 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "ISO_8859_7"'}
+Z 49
+-- iso_8859_7 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1255 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353500
+Z 49
+-- win1255 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002e0a400000001320000000c5c7864373930653238326161
+C 53454c454354203100
+Z 49
+-- win1255 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1255"'}
+Z 49
+-- win1255 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win874 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e38373400
+Z 49
+-- win874 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002a18000000001320000000e5c78653062383831653238326163
+C 53454c454354203100
+Z 49
+-- win874 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN874"'}
+Z 49
+-- win874 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1258 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353800
+Z 49
+-- win1258 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002d0fe00000001320000000c5c7863343930653238326162
+C 53454c454354203100
+Z 49
+-- win1258 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1258"'}
+Z 49
+-- win1258 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win866 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e38363600
+Z 49
+-- win866 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002b08000000001320000000c5c7865323936393164303930
+C 53454c454354203100
+Z 49
+-- win866 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN866"'}
+Z 49
+-- win866 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
 -- error fields setup
 N {'S': 'NOTICE', 'C': '00000', 'M': 'schema "proto_orm" does not exist, skipping'}
 C 44524f5020534348454d4100

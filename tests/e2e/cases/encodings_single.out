@@ -1,0 +1,679 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+create table charset_t (name text primary key);
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+insert into charset_t select unnest('{latin1,latin2,latin3,latin4,latin5,latin6,latin7,latin8,latin9,latin10,win1256,win1258,win866,win874,koi8r,win1251,win1252,iso_8859_5,iso_8859_6,iso_8859_7,iso_8859_8,win1250,win1253,win1254,win1255,win1257,koi8u}'::text[]);
+--
+tag: INSERT 0 27
+
+=== #3 (line 5)
+create function charset_from(b int, name text) returns text language plpgsql immutable as $$
+begin return convert_from(set_byte('\x00', 0, b), name); exception when untranslatable_character then return '?'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 7)
+create function charset_direct(b int, f text, t text) returns text language plpgsql immutable as $$
+begin return encode(convert(set_byte('\x00', 0, b), f, t), 'hex'); exception when untranslatable_character then return '?'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #5 (line 11)
+select n, pg_encoding_to_char(n), pg_encoding_max_length(n) from generate_series(-1, 42) n;
+--
+columns: n (int4 23) | pg_encoding_to_char (name 19) | pg_encoding_max_length (int4 23)
+row: -1 | "" | NULL
+row: 0 | SQL_ASCII | 1
+row: 1 | EUC_JP | 3
+row: 2 | EUC_CN | 3
+row: 3 | EUC_KR | 3
+row: 4 | EUC_TW | 4
+row: 5 | EUC_JIS_2004 | 3
+row: 6 | UTF8 | 4
+row: 7 | MULE_INTERNAL | 4
+row: 8 | LATIN1 | 1
+row: 9 | LATIN2 | 1
+row: 10 | LATIN3 | 1
+row: 11 | LATIN4 | 1
+row: 12 | LATIN5 | 1
+row: 13 | LATIN6 | 1
+row: 14 | LATIN7 | 1
+row: 15 | LATIN8 | 1
+row: 16 | LATIN9 | 1
+row: 17 | LATIN10 | 1
+row: 18 | WIN1256 | 1
+row: 19 | WIN1258 | 1
+row: 20 | WIN866 | 1
+row: 21 | WIN874 | 1
+row: 22 | KOI8R | 1
+row: 23 | WIN1251 | 1
+row: 24 | WIN1252 | 1
+row: 25 | ISO_8859_5 | 1
+row: 26 | ISO_8859_6 | 1
+row: 27 | ISO_8859_7 | 1
+row: 28 | ISO_8859_8 | 1
+row: 29 | WIN1250 | 1
+row: 30 | WIN1253 | 1
+row: 31 | WIN1254 | 1
+row: 32 | WIN1255 | 1
+row: 33 | WIN1257 | 1
+row: 34 | KOI8U | 1
+row: 35 | SJIS | 2
+row: 36 | BIG5 | 2
+row: 37 | GBK | 2
+row: 38 | UHC | 2
+row: 39 | GB18030 | 4
+row: 40 | JOHAB | 3
+row: 41 | SHIFT_JIS_2004 | 2
+row: 42 | "" | NULL
+tag: SELECT 44
+
+=== #6 (line 12)
+select n, pg_char_to_encoding(n) from unnest('{abc,alt,tcvn,vscii,win,koi8,windows-1252,Win1252,ISO 8859-15,iso885916,cp1252,windows950,mskanji,euc-jp,gb18030,tis620,"",ascii}'::text[]) n;
+--
+columns: n (text 25) | pg_char_to_encoding (int4 23)
+row: abc | 19
+row: alt | 20
+row: tcvn | 19
+row: vscii | 19
+row: win | 23
+row: koi8 | 22
+row: windows-1252 | 24
+row: Win1252 | 24
+row: ISO 8859-15 | 16
+row: iso885916 | 17
+row: cp1252 | -1
+row: windows950 | 36
+row: mskanji | 35
+row: euc-jp | 1
+row: gb18030 | 39
+row: tis620 | -1
+row: "" | -1
+row: ascii | -1
+tag: SELECT 18
+
+=== #7 (line 13)
+select oid, conname, conforencoding, contoencoding, condefault from pg_conversion
+  where pg_encoding_max_length(conforencoding) = 1 and (pg_encoding_max_length(contoencoding) = 1 or contoencoding = 6)
+     or conforencoding = 6 and pg_encoding_max_length(contoencoding) = 1 order by oid;
+--
+columns: oid (oid 26) | conname (name 19) | conforencoding (int4 23) | contoencoding (int4 23) | condefault (bool 16)
+row: 4410 | koi8_r_to_windows_1251 | 22 | 23 | t
+row: 4411 | windows_1251_to_koi8_r | 23 | 22 | t
+row: 4412 | koi8_r_to_windows_866 | 22 | 20 | t
+row: 4413 | windows_866_to_koi8_r | 20 | 22 | t
+row: 4414 | windows_866_to_windows_1251 | 20 | 23 | t
+row: 4415 | windows_1251_to_windows_866 | 23 | 20 | t
+row: 4416 | iso_8859_5_to_koi8_r | 25 | 22 | t
+row: 4417 | koi8_r_to_iso_8859_5 | 22 | 25 | t
+row: 4418 | iso_8859_5_to_windows_1251 | 25 | 23 | t
+row: 4419 | windows_1251_to_iso_8859_5 | 23 | 25 | t
+row: 4420 | iso_8859_5_to_windows_866 | 25 | 20 | t
+row: 4421 | windows_866_to_iso_8859_5 | 20 | 25 | t
+row: 4442 | iso_8859_2_to_windows_1250 | 9 | 29 | t
+row: 4443 | windows_1250_to_iso_8859_2 | 29 | 9 | t
+row: 4454 | utf8_to_koi8_r | 6 | 22 | t
+row: 4455 | koi8_r_to_utf8 | 22 | 6 | t
+row: 4456 | utf8_to_koi8_u | 6 | 34 | t
+row: 4457 | koi8_u_to_utf8 | 34 | 6 | t
+row: 4458 | utf8_to_windows_866 | 6 | 20 | t
+row: 4459 | windows_866_to_utf8 | 20 | 6 | t
+row: 4460 | utf8_to_windows_874 | 6 | 21 | t
+row: 4461 | windows_874_to_utf8 | 21 | 6 | t
+row: 4462 | utf8_to_windows_1250 | 6 | 29 | t
+row: 4463 | windows_1250_to_utf8 | 29 | 6 | t
+row: 4464 | utf8_to_windows_1251 | 6 | 23 | t
+row: 4465 | windows_1251_to_utf8 | 23 | 6 | t
+row: 4466 | utf8_to_windows_1252 | 6 | 24 | t
+row: 4467 | windows_1252_to_utf8 | 24 | 6 | t
+row: 4468 | utf8_to_windows_1253 | 6 | 30 | t
+row: 4469 | windows_1253_to_utf8 | 30 | 6 | t
+row: 4470 | utf8_to_windows_1254 | 6 | 31 | t
+row: 4471 | windows_1254_to_utf8 | 31 | 6 | t
+row: 4472 | utf8_to_windows_1255 | 6 | 32 | t
+row: 4473 | windows_1255_to_utf8 | 32 | 6 | t
+row: 4474 | utf8_to_windows_1256 | 6 | 18 | t
+row: 4475 | windows_1256_to_utf8 | 18 | 6 | t
+row: 4476 | utf8_to_windows_1257 | 6 | 33 | t
+row: 4477 | windows_1257_to_utf8 | 33 | 6 | t
+row: 4478 | utf8_to_windows_1258 | 6 | 19 | t
+row: 4479 | windows_1258_to_utf8 | 19 | 6 | t
+row: 4492 | utf8_to_iso_8859_2 | 6 | 9 | t
+row: 4493 | iso_8859_2_to_utf8 | 9 | 6 | t
+row: 4494 | utf8_to_iso_8859_3 | 6 | 10 | t
+row: 4495 | iso_8859_3_to_utf8 | 10 | 6 | t
+row: 4496 | utf8_to_iso_8859_4 | 6 | 11 | t
+row: 4497 | iso_8859_4_to_utf8 | 11 | 6 | t
+row: 4498 | utf8_to_iso_8859_9 | 6 | 12 | t
+row: 4499 | iso_8859_9_to_utf8 | 12 | 6 | t
+row: 4500 | utf8_to_iso_8859_10 | 6 | 13 | t
+row: 4501 | iso_8859_10_to_utf8 | 13 | 6 | t
+row: 4502 | utf8_to_iso_8859_13 | 6 | 14 | t
+row: 4503 | iso_8859_13_to_utf8 | 14 | 6 | t
+row: 4504 | utf8_to_iso_8859_14 | 6 | 15 | t
+row: 4505 | iso_8859_14_to_utf8 | 15 | 6 | t
+row: 4506 | utf8_to_iso_8859_15 | 6 | 16 | t
+row: 4507 | iso_8859_15_to_utf8 | 16 | 6 | t
+row: 4508 | utf8_to_iso_8859_16 | 6 | 17 | t
+row: 4509 | iso_8859_16_to_utf8 | 17 | 6 | t
+row: 4510 | utf8_to_iso_8859_5 | 6 | 25 | t
+row: 4511 | iso_8859_5_to_utf8 | 25 | 6 | t
+row: 4512 | utf8_to_iso_8859_6 | 6 | 26 | t
+row: 4513 | iso_8859_6_to_utf8 | 26 | 6 | t
+row: 4514 | utf8_to_iso_8859_7 | 6 | 27 | t
+row: 4515 | iso_8859_7_to_utf8 | 27 | 6 | t
+row: 4516 | utf8_to_iso_8859_8 | 6 | 28 | t
+row: 4517 | iso_8859_8_to_utf8 | 28 | 6 | t
+row: 4518 | iso_8859_1_to_utf8 | 8 | 6 | t
+row: 4519 | utf8_to_iso_8859_1 | 6 | 8 | t
+tag: SELECT 68
+
+=== #8 (line 18)
+select string_agg(charset_from(b, 'latin1'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ
+tag: SELECT 1
+
+=== #9 (line 19)
+select string_agg(charset_from(b, 'latin2'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  Ą˘Ł¤ĽŚ§¨ŠŞŤŹ­ŽŻ°ą˛ł´ľśˇ¸šşťź˝žżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙
+tag: SELECT 1
+
+=== #10 (line 20)
+select string_agg(charset_from(b, 'latin3'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  Ħ˘£¤?Ĥ§¨İŞĞĴ­?Ż°ħ²³´µĥ·¸ışğĵ½?żÀÁÂ?ÄĊĈÇÈÉÊËÌÍÎÏ?ÑÒÓÔĠÖ×ĜÙÚÛÜŬŜßàáâ?äċĉçèéêëìíîï?ñòóôġö÷ĝùúûüŭŝ˙
+tag: SELECT 1
+
+=== #11 (line 21)
+select string_agg(charset_from(b, 'latin4'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ĄĸŖ¤ĨĻ§¨ŠĒĢŦ­Ž¯°ą˛ŗ´ĩļˇ¸šēģŧŊžŋĀÁÂÃÄÅÆĮČÉĘËĖÍÎĪĐŅŌĶÔÕÖ×ØŲÚÛÜŨŪßāáâãäåæįčéęëėíîīđņōķôõö÷øųúûüũū˙
+tag: SELECT 1
+
+=== #12 (line 22)
+select string_agg(charset_from(b, 'latin5'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ
+tag: SELECT 1
+
+=== #13 (line 23)
+select string_agg(charset_from(b, 'latin6'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ĄĒĢĪĨĶ§ĻĐŠŦŽ­ŪŊ°ąēģīĩķ·ļđšŧž―ūŋĀÁÂÃÄÅÆĮČÉĘËĖÍÎÏÐŅŌÓÔÕÖŨØŲÚÛÜÝÞßāáâãäåæįčéęëėíîïðņōóôõöũøųúûüýþĸ
+tag: SELECT 1
+
+=== #14 (line 24)
+select string_agg(charset_from(b, 'latin7'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ”¢£¤„¦§Ø©Ŗ«¬­®Æ°±²³“µ¶·ø¹ŗ»¼½¾æĄĮĀĆÄÅĘĒČÉŹĖĢĶĪĻŠŃŅÓŌÕÖ×ŲŁŚŪÜŻŽßąįāćäåęēčéźėģķīļšńņóōõö÷ųłśūüżž’
+tag: SELECT 1
+
+=== #15 (line 25)
+select string_agg(charset_from(b, 'latin8'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  Ḃḃ£ĊċḊ§Ẁ©ẂḋỲ­®ŸḞḟĠġṀṁ¶ṖẁṗẃṠỳẄẅṡÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏŴÑÒÓÔÕÖṪØÙÚÛÜÝŶßàáâãäåæçèéêëìíîïŵñòóôõöṫøùúûüýŷÿ
+tag: SELECT 1
+
+=== #16 (line 26)
+select string_agg(charset_from(b, 'latin9'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ¡¢£€¥Š§š©ª«¬­®¯°±²³Žµ¶·ž¹º»ŒœŸ¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ
+tag: SELECT 1
+
+=== #17 (line 27)
+select string_agg(charset_from(b, 'latin10'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ĄąŁ€„Š§š©Ș«Ź­źŻ°±ČłŽ”¶·žčș»ŒœŸżÀÁÂĂÄĆÆÇÈÉÊËÌÍÎÏĐŃÒÓÔŐÖŚŰÙÚÛÜĘȚßàáâăäćæçèéêëìíîïđńòóôőöśűùúûüęțÿ
+tag: SELECT 1
+
+=== #18 (line 28)
+select string_agg(charset_from(b, 'win1256'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €پ‚ƒ„…†‡ˆ‰ٹ‹Œچژڈگ‘’“”•–—ک™ڑ›œ‌‍ں ،¢£¤¥¦§¨©ھ«¬­®¯°±²³´µ¶·¸¹؛»¼½¾؟ہءآأؤإئابةتثجحخدذرزسشصض×طظعغـفقكàلâمنهوçèéêëىيîïًٌٍَôُِ÷ّùْûü‎‏ے
+tag: SELECT 1
+
+=== #19 (line 29)
+select string_agg(charset_from(b, 'win1258'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚ƒ„…†‡ˆ‰?‹Œ????‘’“”•–—˜™?›œ??Ÿ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂĂÄÅÆÇÈÉÊË̀ÍÎÏĐÑ̉ÓÔƠÖ×ØÙÚÛÜỮßàáâăäåæçèéêë́íîïđṇ̃óôơö÷øùúûüư₫ÿ
+tag: SELECT 1
+
+=== #20 (line 30)
+select string_agg(charset_from(b, 'win866'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмноп░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀рстуфхцчшщъыьэюяЁёЄєЇїЎў°∙·√№¤■ "
+tag: SELECT 1
+
+=== #21 (line 31)
+select string_agg(charset_from(b, 'win874'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €????…???????????‘’“”•–—???????? กขฃคฅฆงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรฤลฦวศษสหฬอฮฯะัาำิีึืฺุู????฿เแโใไๅๆ็่้๊๋์ํ๎๏๐๑๒๓๔๕๖๗๘๙๚๛????
+tag: SELECT 1
+
+=== #22 (line 32)
+select string_agg(charset_from(b, 'koi8r'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: ─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓⌠■∙√≈≤≥ ⌡°²·÷═║╒ё╓╔╕╖╗╘╙╚╛╜╝╞╟╠╡Ё╢╣╤╥╦╧╨╩╪╫╬©юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ
+tag: SELECT 1
+
+=== #23 (line 33)
+select string_agg(charset_from(b, 'win1251'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—?™љ›њќћџ ЎўЈ¤Ґ¦§Ё©Є«¬­®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя
+tag: SELECT 1
+
+=== #24 (line 34)
+select string_agg(charset_from(b, 'win1252'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚ƒ„…†‡ˆ‰Š‹Œ?Ž??‘’“”•–—˜™š›œ?žŸ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ
+tag: SELECT 1
+
+=== #25 (line 35)
+select string_agg(charset_from(b, 'iso_8859_5'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ЁЂЃЄЅІЇЈЉЊЋЌ­ЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя№ёђѓєѕіїјљњћќ§ўџ
+tag: SELECT 1
+
+=== #26 (line 36)
+select string_agg(charset_from(b, 'iso_8859_6'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ???¤???????،­?????????????؛???؟?ءآأؤإئابةتثجحخدذرزسشصضطظعغ?????ـفقكلمنهوىيًٌٍَُِّْ?????????????
+tag: SELECT 1
+
+=== #27 (line 37)
+select string_agg(charset_from(b, 'iso_8859_7'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ‘’£€₯¦§¨©ͺ«¬­?―°±²³΄΅Ά·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ?ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ?
+tag: SELECT 1
+
+=== #28 (line 38)
+select string_agg(charset_from(b, 'iso_8859_8'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row:  ?¢£¤¥¦§¨©×«¬­®¯°±²³´µ¶·¸¹÷»¼½¾????????????????????????????????‗אבגדהוזחטיךכלםמןנסעףפץצקרשת??‎‏?
+tag: SELECT 1
+
+=== #29 (line 39)
+select string_agg(charset_from(b, 'win1250'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚?„…†‡?‰Š‹ŚŤŽŹ?‘’“”•–—?™š›śťžź ˇ˘Ł¤Ą¦§¨©Ş«¬­®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙
+tag: SELECT 1
+
+=== #30 (line 40)
+select string_agg(charset_from(b, 'win1253'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚ƒ„…†‡?‰?‹?????‘’“”•–—?™?›???? ΅Ά£¤¥¦§¨©?«¬­®―°±²³΄µ¶·ΈΉΊ»Ό½ΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡ?ΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ?
+tag: SELECT 1
+
+=== #31 (line 41)
+select string_agg(charset_from(b, 'win1254'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚ƒ„…†‡ˆ‰Š‹Œ????‘’“”•–—˜™š›œ??Ÿ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏĞÑÒÓÔÕÖ×ØÙÚÛÜİŞßàáâãäåæçèéêëìíîïğñòóôõö÷øùúûüışÿ
+tag: SELECT 1
+
+=== #32 (line 42)
+select string_agg(charset_from(b, 'win1255'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚ƒ„…†‡ˆ‰?‹?????‘’“”•–—˜™?›???? ¡¢£₪¥¦§¨©×«¬­®¯°±²³´µ¶·¸¹÷»¼½¾¿ְֱֲֳִֵֶַָֹ?ֻּֽ־ֿ׀ׁׂ׃װױײ׳״???????אבגדהוזחטיךכלםמןנסעףפץצקרשת??‎‏?
+tag: SELECT 1
+
+=== #33 (line 43)
+select string_agg(charset_from(b, 'win1257'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: €?‚?„…†‡?‰?‹?¨ˇ¸?‘’“”•–—?™?›?¯˛? ?¢£¤?¦§Ø©Ŗ«¬­®Æ°±²³´µ¶·ø¹ŗ»¼½¾æĄĮĀĆÄÅĘĒČÉŹĖĢĶĪĻŠŃŅÓŌÕÖ×ŲŁŚŪÜŻŽßąįāćäåęēčéźėģķīļšńņóōõö÷ųłśūüżž˙
+tag: SELECT 1
+
+=== #34 (line 44)
+select string_agg(charset_from(b, 'koi8u'), '' order by b) from generate_series(128, 255) b;
+--
+columns: string_agg (text 25)
+row: ─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓⌠■∙√≈≤≥ ⌡°²·÷═║╒ёє╔ії╗╘╙╚╛ґ╝╞╟╠╡ЁЄ╣ІЇ╦╧╨╩╪Ґ╬©юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ
+tag: SELECT 1
+
+=== #35 (line 45)
+select name, count(*) from charset_t, generate_series(1, 255) b
+  where charset_from(b, name) <> '?' and convert_to(charset_from(b, name), name) = set_byte('\x00', 0, b) group by name order by name;
+--
+columns: name (text 25) | count (int8 20)
+row: iso_8859_5 | 254
+row: iso_8859_6 | 209
+row: iso_8859_7 | 251
+row: iso_8859_8 | 218
+row: koi8r | 254
+row: koi8u | 254
+row: latin1 | 254
+row: latin10 | 254
+row: latin2 | 254
+row: latin3 | 247
+row: latin4 | 254
+row: latin5 | 254
+row: latin6 | 254
+row: latin7 | 254
+row: latin8 | 254
+row: latin9 | 254
+row: win1250 | 249
+row: win1251 | 253
+row: win1252 | 249
+row: win1253 | 237
+row: win1254 | 247
+row: win1255 | 231
+row: win1256 | 254
+row: win1257 | 242
+row: win1258 | 245
+row: win866 | 254
+row: win874 | 223
+tag: SELECT 27
+
+=== #36 (line 49)
+select string_agg(charset_direct(b, 'ISO_8859_5', 'KOI8R'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f?????????????????????????????????b3??????????????e1e2f7e7e4e5f6fae9eaebecedeeeff0f2f3f4f5e6e8e3fefbfdfff9f8fce0f1c1c2d7c7c4c5d6dac9cacbcccdcecfd0d2d3d4d5c6c8c3dedbdddfd9d8dcc0d1?a3??????????????
+tag: SELECT 1
+
+=== #37 (line 50)
+select string_agg(charset_direct(b, 'ISO_8859_5', 'WIN1251'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f?????????????????????????????????a8??????????????c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff?b8??????????????
+tag: SELECT 1
+
+=== #38 (line 51)
+select string_agg(charset_direct(b, 'ISO_8859_5', 'WIN866'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f?????????????????????????????????f0??????????????808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafe0e1e2e3e4e5e6e7e8e9eaebecedeeef?f1??????????????
+tag: SELECT 1
+
+=== #39 (line 52)
+select string_agg(charset_direct(b, 'KOI8R', 'ISO_8859_5'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f???????????????????????????????????f1???????????????a1????????????eed0d1e6d4d5e4d3e5d8d9dadbdcdddedfefe0e1e2e3d6d2ecebd7e8ede9e7eaceb0b1c6b4b5c4b3c5b8b9babbbcbdbebfcfc0c1c2c3b6b2cccbb7c8cdc9c7ca
+tag: SELECT 1
+
+=== #40 (line 53)
+select string_agg(charset_direct(b, 'KOI8R', 'WIN1251'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f???????????????????????????????????b8ba?b3bf?????b4?????a8aa?b2af?????a5??fee0e1f6e4e5f4e3f5e8e9eaebecedeeeffff0f1f2f3e6e2fcfbe7f8fdf9f7fadec0c1d6c4c5d4c3d5c8c9cacbcccdcecfdfd0d1d2d3c6c2dcdbc7d8ddd9d7da
+tag: SELECT 1
+
+=== #41 (line 54)
+select string_agg(charset_direct(b, 'KOI8R', 'WIN866'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f???????????????????????????????????f1f3?f9f5?????ad?????f0f2?f8f4?????bd??eea0a1e6a4a5e4a3e5a8a9aaabacadaeafefe0e1e2e3a6a2eceba7e8ede9e7ea9e808196848594839588898a8b8c8d8e8f9f9091929386829c9b87989d99979a
+tag: SELECT 1
+
+=== #42 (line 55)
+select string_agg(charset_direct(b, 'LATIN2', 'WIN1250'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878889?8b????90919293949596979899?9b????a0a5a2a3a4bc8ca7a88aaa8d8fad8eafb0b9b2b3b4be9ca1b89aba9d9fbd9ebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+tag: SELECT 1
+
+=== #43 (line 56)
+select string_agg(charset_direct(b, 'WIN1250', 'LATIN2'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878889a98ba6abaeac90919293949596979899b99bb6bbbebca0b7a2a3a4a1?a7a8?aa??ad?afb0?b2b3b4???b8b1ba?a5bdb5bfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+tag: SELECT 1
+
+=== #44 (line 57)
+select string_agg(charset_direct(b, 'WIN1251', 'ISO_8859_5'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f????????????????????????????????????????a1???????????????f1???????b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+tag: SELECT 1
+
+=== #45 (line 58)
+select string_agg(charset_direct(b, 'WIN1251', 'KOI8R'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f?????????????????????????????????????bd??b3?b4????b7??b6a6ad???a3?a4????a7e1e2f7e7e4e5f6fae9eaebecedeeeff0f2f3f4f5e6e8e3fefbfdfff9f8fce0f1c1c2d7c7c4c5d6dac9cacbcccdcecfd0d2d3d4d5c6c8c3dedbdddfd9d8dcc0d1
+tag: SELECT 1
+
+=== #46 (line 59)
+select string_agg(charset_direct(b, 'WIN1251', 'WIN866'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f?????????????????????????????????????bd??f0?f2????f4??f8f9ad???f1?f3????f5808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+tag: SELECT 1
+
+=== #47 (line 60)
+select string_agg(charset_direct(b, 'WIN866', 'ISO_8859_5'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7fb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf????????????????????????????????????????????????e0e1e2e3e4e5e6e7e8e9eaebecedeeefa1f1??????????????
+tag: SELECT 1
+
+=== #48 (line 61)
+select string_agg(charset_direct(b, 'WIN866', 'KOI8R'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7fe1e2f7e7e4e5f6fae9eaebecedeeeff0f2f3f4f5e6e8e3fefbfdfff9f8fce0f1c1c2d7c7c4c5d6dac9cacbcccdcecfd0?????????????bd??????????????????????????????????d2d3d4d5c6c8c3dedbdddfd9d8dcc0d1b3a3b4a4b7a7??b6a6??????
+tag: SELECT 1
+
+=== #49 (line 62)
+select string_agg(charset_direct(b, 'WIN866', 'WIN1251'), '' order by b) from generate_series(1, 255) b;
+--
+columns: string_agg (text 25)
+row: 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7fc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef?????????????a5??????????????????????????????????f0f1f2f3f4f5f6f7f8f9fafbfcfdfeffa8b8aabaafbf??b2b3??????
+tag: SELECT 1
+
+=== #50 (line 63)
+select convert('\xe9', 'latin2', 'win1252');
+--
+ERROR 42883 default conversion function for encoding "LATIN2" to "WIN1252" does not exist
+
+=== #51 (line 64)
+select convert('\xe9', 'latin1', 'win1252');
+--
+ERROR 42883 default conversion function for encoding "LATIN1" to "WIN1252" does not exist
+
+=== #52 (line 65)
+select convert('\x81', 'win1252', 'win1252'), convert('\x81', 'win1252', 'sql_ascii'), convert('\x81', 'sql_ascii', 'win1252');
+--
+columns: convert (bytea 17) | convert (bytea 17) | convert (bytea 17)
+row: "\\x81" | "\\x81" | "\\x81"
+tag: SELECT 1
+
+=== #53 (line 68)
+select convert_from('\x4181', 'win1252');
+--
+ERROR 22P05 character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"
+
+=== #54 (line 69)
+select convert('\x81', 'win1252', 'utf8');
+--
+ERROR 22P05 character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"
+
+=== #55 (line 70)
+select convert_from('\x4100', 'win1252');
+--
+ERROR 22021 invalid byte sequence for encoding "WIN1252": 0x00
+
+=== #56 (line 71)
+select convert('\x4100', 'win1252', 'win1252');
+--
+ERROR 22021 invalid byte sequence for encoding "WIN1252": 0x00
+
+=== #57 (line 72)
+select convert('\x4100', 'sql_ascii', 'win1252');
+--
+ERROR 22021 invalid byte sequence for encoding "SQL_ASCII": 0x00
+
+=== #58 (line 73)
+select convert_to('ж', 'win1252');
+--
+ERROR 22P05 character with byte sequence 0xd0 0xb6 in encoding "UTF8" has no equivalent in encoding "WIN1252"
+
+=== #59 (line 74)
+select convert_to('a😀', 'koi8r');
+--
+ERROR 22P05 character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "KOI8R"
+
+=== #60 (line 75)
+select convert_from('\xff', 'iso_8859_6');
+--
+ERROR 22P05 character with byte sequence 0xff in encoding "ISO_8859_6" has no equivalent in encoding "UTF8"
+
+=== #61 (line 78)
+select length('\xc3a9'::bytea, 'UTF8'), length('\xc3a9'::bytea, 'WIN1252'), length('\x81'::bytea, 'win1252'), length('\x'::bytea, 'utf8'), length('\xff'::bytea, 'sql_ascii');
+--
+columns: length (int4 23) | length (int4 23) | length (int4 23) | length (int4 23) | length (int4 23)
+row: 1 | 2 | 1 | 0 | 1
+tag: SELECT 1
+
+=== #62 (line 79)
+select length('\xc3'::bytea, 'UTF8');
+--
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0xc3
+
+=== #63 (line 80)
+select length('\x4100'::bytea, 'win1252');
+--
+ERROR 22021 invalid byte sequence for encoding "WIN1252": 0x00
+
+=== #64 (line 81)
+select length('\xc3'::bytea, 'nope');
+--
+ERROR 22023 invalid encoding name "nope"
+
+=== #65 (line 82)
+select length(null::bytea, 'nope');
+--
+columns: length (int4 23)
+row: NULL
+tag: SELECT 1
+
+=== #66 (line 85)
+set client_encoding = 'windows-1252';
+--
+tag: SET
+
+=== #67 (line 86)
+show client_encoding;
+--
+columns: client_encoding (text 25)
+row: WIN1252
+tag: SHOW
+
+=== #68 (line 87)
+select 'é', length('é'), pg_client_encoding();
+--
+columns: ?column? (text 25) | length (int4 23) | pg_client_encoding (name 19)
+row: é | 2 | WIN1252
+tag: SELECT 1
+
+=== #69 (line 88)
+select 'ě' as "ě";
+--
+columns: ě (text 25)
+row: ě
+tag: SELECT 1
+
+=== #70 (line 89)
+select chr(1078);
+--
+ERROR 22P05 character with byte sequence 0xd0 0xb6 in encoding "UTF8" has no equivalent in encoding "WIN1252"
+
+=== #71 (line 90)
+select 'Á';
+--
+ERROR 22P05 character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"
+
+=== #72 (line 91)
+select 1;
+--
+columns: ?column? (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #73 (line 92)
+set client_encoding = 'cp1252';
+--
+ERROR 22023 invalid value for parameter "client_encoding": "cp1252"
+
+=== #74 (line 93)
+set client_encoding = 'MULE_INTERNAL';
+--
+ERROR 0A000 invalid value for parameter "client_encoding": "MULE_INTERNAL"
+
+=== #75 (line 94)
+reset client_encoding;
+--
+tag: RESET
+
+=== #76 (line 95)
+set names 'latin2';
+--
+tag: SET
+
+=== #77 (line 96)
+show client_encoding;
+--
+columns: client_encoding (text 25)
+row: LATIN2
+tag: SHOW
+
+=== #78 (line 97)
+set names default;
+--
+tag: SET
+
+=== #79 (line 98)
+select set_config('client_encoding', 'koi8', false);
+--
+columns: set_config (text 25)
+row: KOI8R
+tag: SELECT 1
+
+=== #80 (line 99)
+reset client_encoding;
+--
+tag: RESET
+
+=== #81 (line 102)
+drop function charset_from, charset_direct;
+--
+tag: DROP FUNCTION
+
+=== #82 (line 103)
+drop table charset_t;
+--
+tag: DROP TABLE

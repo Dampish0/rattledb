@@ -35,11 +35,11 @@ impl Session<'_> {
         if !cursors.contains(name) { return Err(no_portal(name).into()); }
         let count = if limit > 0 { Some(i64::from(limit)) } else { None };
         let result = cursors.fetch(name, FetchDirection::Forward(count), false)?;
-        let latin1 = super::encoding::latin1(&self.batch.settings);
-        self.border.seal(out, latin1)?;
+        let set = super::encoding::charset(&self.batch.settings);
+        self.border.seal(out, set)?;
         for (index, values) in result.rows.iter().enumerate() {
             self.batch.check_cancel()?;
-            row(out, &result, index, values, &[], latin1)?;
+            row(out, &result, index, values, &[], set)?;
             self.border.done(out);
             flush_large(socket(stream)?, out)?;
             self.border.done(out);

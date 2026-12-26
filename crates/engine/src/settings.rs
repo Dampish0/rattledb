@@ -586,7 +586,13 @@ impl Settings {
                 value = types::search::config_setting(raw).ok_or_else(bad)?;
             }
             "client_encoding" => {
-                value = builtins::encoding::Encoding::parse(raw).ok_or_else(bad)?.name().to_string();
+                use builtins::encoding::{self, Encoding};
+                value = match (Encoding::parse(raw), encoding::number(raw).and_then(encoding::label)) {
+                    (Some(found), _) => found.name().to_string(),
+                    (None, Some(known)) => return Err(SqlError::new("0A000", bad().message)
+                        .with_detail(format!("Conversion between {} and UTF8 is not supported.", known))),
+                    (None, None) => return Err(bad()),
+                };
             }
             "statement_timeout" => self.timeout = i64::try_from(value::millis(s,&value)).unwrap_or(i64::MAX).saturating_mul(1000),
             "transaction_timeout" => match value::millis(s,&value) {

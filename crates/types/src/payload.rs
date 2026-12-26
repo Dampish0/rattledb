@@ -81,14 +81,17 @@ fn bad_xml(bytes: &[u8]) -> SqlError {
 
 /// An xml value declares its own encoding, whatever the client's is: UTF8
 /// unless it says otherwise.
-fn xml_text(bytes: &[u8]) -> Vec<u8> {
+fn xml_text(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     let end = bytes.windows(2).position(|w| w == b"?>").map_or(0,|at| at.saturating_add(2));
     let head = bytes.get(..end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
-    let latin1 = match xml::declaration(head) {
-        Ok(Some(d)) => d.encoding.and_then(builtins::encoding::Encoding::parse) == Some(builtins::encoding::Encoding::Latin1),
-        _ => false,
+    let declared = match xml::declaration(head) {
+        Ok(Some(d)) => d.encoding.and_then(builtins::encoding::Encoding::parse),
+        _ => None,
     };
-    if latin1 { builtins::encoding::latin1_to_utf8(bytes) } else { bytes.to_vec() }
+    match declared.and_then(builtins::encoding::Encoding::charset) {
+        Some(set) => set.to_utf8(bytes),
+        None => Ok(bytes.to_vec()),
+    }
 }
 
 /// An xml value for a client whose encoding isn't UTF8.
@@ -97,7 +100,7 @@ pub fn labelled_xml(text: &str, encoding: &str) -> String { xml::labelled(text,e
 pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
     match ty {
         Type::Xml => {
-            let text = xml_text(bytes);
+            let text = xml_text(bytes)?;
             if std::str::from_utf8(&text).is_err() { return Err(bad_xml(&text)); }
             parse_text(ty,utf8(&text)?)
         }

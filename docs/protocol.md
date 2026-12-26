@@ -169,26 +169,33 @@ and is reported before any row is written.
 
 ## Client encoding
 
-The server stores and works in UTF8. `client_encoding` is `UTF8`, `LATIN1`
-(also `ISO_8859_1`) or `SQL_ASCII`, set at startup, by `SET`, `SET NAMES` or
-`set_config`; other names give `22023`.
+The server stores and works in UTF8. `client_encoding` is set at startup, by
+`SET`, `SET NAMES` or `set_config`, with PostgreSQL's spellings:
 
-Under `LATIN1` the session converts at the protocol border: query text,
-statement and portal names, text and binary parameters, `COPY` data both
+- `UTF8` and `SQL_ASCII`, which convert nothing; input must be UTF8.
+- The encodings with one byte for a character: `LATIN1` to `LATIN10`,
+  `ISO_8859_5` to `ISO_8859_8`, `WIN1250` to `WIN1258`, `WIN866`, `WIN874`,
+  `KOI8R` and `KOI8U`. `psql` on Windows asks for the one of its console.
+
+With one of the second kind the session converts at the protocol border: query
+text, statement and portal names, text and binary parameters, `COPY` data both
 ways, column names, row values, notices, errors and notification payloads.
-A character that LATIN1 lacks gives `22P05` in place of the message that
-holds it (rows sent before it stand); in a notification it closes the
-connection. `SQL_ASCII` converts nothing, and input must still be UTF8.
+A character that the encoding lacks gives `22P05` in place of the message
+that holds it (rows sent before it stand); in a notification it closes the
+connection. A byte without a character in what the client sends is `22P05`.
 A binary `xml` value is read in the encoding that its declaration names, or
-UTF8, whatever `client_encoding` is, and is sent declared as `LATIN1`.
+UTF8, whatever `client_encoding` is, and is sent declared as the client's.
 
-`convert`, `convert_from` and `convert_to` accept `UTF8`, `LATIN1` and
-`SQL_ASCII`. `pg_client_encoding()` gives the session's encoding.
+`convert`, `convert_from`, `convert_to`, `length(bytea, name)` and `COPY`'s
+`ENCODING` accept the same encodings. Between two of them `convert` has the
+14 direct pairs that PostgreSQL has, and gives `42883` for others.
+`crates/builtins/src/encoding/pages.rs` holds the tables, recorded from
+PostgreSQL 17.
 
 Differences from PostgreSQL:
 
-- PostgreSQL has many more encodings. `pg_char_to_encoding` returns -1 for
-  them.
+- The encodings with several bytes for a character (`EUC_JP`, `SJIS`, `BIG5`,
+  `GBK`, `GB18030`, `UHC` and others) are `0A000`; at login `22023`.
 - Not converted: the startup packet's user, database and application name,
   the parameter values reported at startup, fatal errors at login, and the
   fast-path function call's arguments and result.

@@ -319,8 +319,8 @@ pub(super) fn binary_field(result: &QueryResult, index: usize, i: usize, oid: u3
     })
 }
 
-fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<String>], formats: &[i16], latin1: bool) -> Response {
-    if !latin1 && (formats.is_empty() || formats == [0]) {
+fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<String>], formats: &[i16], set: Option<engine::encoding::Charset>) -> Response {
+    if set.is_none() && (formats.is_empty() || formats == [0]) {
         let fields: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_ref().map(|s| s.as_bytes())).collect();
         wire::put_data_row(out, &fields);
         return Ok(());
@@ -334,12 +334,12 @@ fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<S
             Some(s) => Some(s.as_bytes().to_vec()),
         });
     }
-    if latin1 {
+    if let Some(set) = set {
         for (i, v) in encoded.iter_mut().enumerate() {
             let Some(bytes) = v else { continue };
             let column = result.columns.as_ref().and_then(|cols| cols.get(i));
             let (oid, size) = column.map_or((0, 0), |c| (c.type_oid, c.type_size));
-            *bytes = encoding::value(oid, size, wire::format_at(formats, i), bytes)?;
+            *bytes = encoding::value(set, oid, size, wire::format_at(formats, i), bytes)?;
         }
     }
     let fields: Vec<Option<&[u8]>> = encoded.iter().map(|v| v.as_deref()).collect();
@@ -452,8 +452,8 @@ impl<'a> Session<'a> {
                 Some(bytes) => {
                     let format = wire::format_at(&b.formats, i);
                     let converted;
-                    let bytes = if encoding::latin1(&self.batch.settings) {
-                        converted = encoding::parameter(oid, format, bytes).map_err(|e| placed(e, &b.portal, i, None))?;
+                    let bytes = if let Some(set) = encoding::charset(&self.batch.settings) {
+                        converted = encoding::parameter(set, oid, format, bytes).map_err(|e| placed(e, &b.portal, i, None))?;
                         &converted
                     } else { bytes };
                     let clock = self.batch.settings.clock()?;
@@ -764,13 +764,13 @@ impl<'a> Session<'a> {
             if simple && result.columns.is_some() { describe(out, &result.columns, formats); }
         }
         // Before the commit below, so that an untranslatable message aborts.
-        let latin1 = encoding::latin1(&self.batch.settings);
-        self.border.seal(out, latin1)?;
+        let set = encoding::charset(&self.batch.settings);
+        self.border.seal(out, set)?;
         let max = if limit <= 0 { usize::MAX } else { limit as usize };
         let mut count = 0usize;
         for values in result.rows.get(*next..).unwrap_or(&[]).iter().take(max) {
             self.batch.check_cancel()?;
-            row(out, result, next.saturating_add(count), values, formats, latin1)?;
+            row(out, result, next.saturating_add(count), values, formats, set)?;
             self.border.done(out);
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
@@ -937,17 +937,22 @@ impl<'a> Session<'a> {
             self.batch.cancel.store(false, Ordering::Relaxed);
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             self.context = None;
-            let body = if encoding::latin1(&self.batch.settings) { encoding::request(tag, body) } else { body };
-            let decoded = wire::decode(tag, &body);
-            drop(body);
+            let body = match encoding::charset(&self.batch.settings) {
+                Some(set) => encoding::request(set, tag, body),
+                None => Ok(body),
+            };
+            let decoded = match body {
+                Ok(body) => wire::decode(tag, &body).map_err(Failure::from),
+                Err(e) => Err(Failure::from(e)),
+            };
             let result = match decoded {
                 Ok(msg) => self.dispatch(stream, &mut out, msg),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             };
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             let result = result.and_then(|()| {
-                let latin1 = encoding::latin1(&self.batch.settings);
-                Ok(self.border.seal(&mut out, latin1)?)
+                let set = encoding::charset(&self.batch.settings);
+                Ok(self.border.seal(&mut out, set)?)
             });
             let failed = match result {
                 Ok(()) => false,
@@ -972,8 +977,8 @@ impl<'a> Session<'a> {
                     }
                     if self.batch.status == b'T' { self.batch.status = b'E'; }
                     wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref().or(self.context.as_deref()));
-                    let latin1 = encoding::latin1(&self.batch.settings);
-                    if let Err(e) = self.border.seal(&mut out, latin1) {
+                    let set = encoding::charset(&self.batch.settings);
+                    if let Err(e) = self.border.seal(&mut out, set) {
                         wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &e, ""), None);
                         self.border.done(&out);
                     }
@@ -987,8 +992,8 @@ impl<'a> Session<'a> {
             }
             reported = self.batch.settings.clone();
             // A setting that the client's encoding can't spell goes unreported.
-            let latin1 = encoding::latin1(&self.batch.settings);
-            let _ = self.border.seal(&mut out, latin1);
+            let set = encoding::charset(&self.batch.settings);
+            let _ = self.border.seal(&mut out, set);
             let mut delivering = false;
             if matches!(tag, b'Q' | b'S' | b'F') {
                 // Outside a transaction block, what has arrived goes out
@@ -1064,8 +1069,8 @@ impl Session<'_> {
             return Err(Failure::End);
         };
         for n in &queued { wire::put_notification(out, n.sender, &n.channel, &n.payload); }
-        let latin1 = encoding::latin1(&self.batch.settings);
-        if let Err(e) = self.border.seal(out, latin1) {
+        let set = encoding::charset(&self.batch.settings);
+        if let Err(e) = self.border.seal(out, set) {
             socket(stream)?.flush_batch(out,false)?;
             fatal(socket(stream)?,e.code,&e.message)?;
             return Err(Failure::End);

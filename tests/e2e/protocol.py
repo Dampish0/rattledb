@@ -300,6 +300,7 @@ def cases():
 
     yield from cursors()
     yield from latin1()
+    yield from charsets()
     yield from orm()
     yield from parameter_errors()
     yield from xml()
@@ -340,6 +341,47 @@ def latin1():
     yield 'latin1 copy in', query(b'copy proto_latin from stdin'), (b'd', b'\xfc\xfe\n'), done
     yield 'latin1 copy back', query(b'copy proto_latin to stdout')
     yield 'latin1 cleanup', query(b"drop table proto_latin; unlisten *; reset client_encoding")
+
+
+def charsets():
+    """Other encodings with one byte for a character: WIN1252 is what psql on Windows asks for."""
+    def query(sql):
+        return b'Q', sql + b'\0'
+
+    def statement(sql, types=()):
+        return b'P', b'\0' + sql + b'\0' + vector('I', types)
+
+    yield 'win1252 session', query(b"set client_encoding = 'win1252'; show client_encoding")
+    yield 'win1252 table', query(b"create table proto_win(t text); insert into proto_win values ('\x80 \x93\xe9\x94')")
+    yield 'win1252 rows', query(b'select t as "\x80", length(t), octet_length(t), convert_to(t, \'utf8\') from proto_win')
+    yield 'win1252 no such character', query(b"select '\x81'")
+    yield 'win1252 no such character in a name', statement(b'select 1 as "\x9d"'), describe, sync
+    yield 'win1252 after it', query(b"select '\xfe'")
+    yield 'win1252 notice and error', query(b'drop table if exists "\x9c"; ' +
+        b"do $$begin raise exception '\x99' using detail = '\x85', hint = '\x8a'; end$$")
+    yield 'win1252 untranslatable', query(b"select chr(n) from (values (8364), (1078)) v(n)")
+    yield 'win1252 text parameter', statement(b'select $1::text, length($1)', [25]), bind([b'\x80\xff']), portal, execute(), sync
+    yield 'win1252 bad text parameter', statement(b'select $1::text', [25]), bind([b'a\x8d']), execute(), sync
+    yield 'win1252 zero byte', statement(b'select $1::text', [25]), bind([b'a\0']), execute(), sync
+    array = pack('!iiiiii', 1, 0, 25, 1, 1, 1) + b'\x80'
+    yield 'win1252 binary parameters', statement(b'select $1::text, $2::text[], $3::jsonb, $4::bytea', [25, 1009, 3802, 17]), \
+        bind([b'\x80', array, b'\x01"\x80"', b'\x80'], formats=[1], results=[1]), execute(), sync
+    yield 'win1252 bad binary parameter', statement(b'select $1::text', [25]), bind([b'\x90'], formats=[1]), execute(), sync
+    yield 'win1252 notification', query(b"listen proto_ch; select pg_notify('proto_ch', '\x80'); ")
+    yield 'win1252 copy out', query(b'copy proto_win to stdout with (header)')
+    yield 'win1252 copy in', query(b'copy proto_win from stdin'), (b'd', b'\x8a\x8e\n'), done
+    yield 'win1252 copy bad', query(b'copy proto_win from stdin'), (b'd', b'ok\n\x81\n'), done
+    yield 'win1252 copy latin2', query(b"copy proto_win from stdin with (encoding 'latin2')"), (b'd', b'\xb1\n'), done
+    yield 'win1252 copy to win1250', query(b"copy (select chr(261) || chr(8364)) to stdout with (encoding 'win1250')")
+    yield 'win1252 copy to koi8r', query(b"copy (select chr(1078)) to stdout with (encoding 'koi8r')")
+    yield 'win1252 copy to koi8r, lacking', query(b"copy (select chr(8364)) to stdout with (encoding 'koi8r')")
+    yield 'win1252 cleanup', query(b"drop table proto_win; unlisten *; reset client_encoding")
+    for name, sample in [('win1251', b'\xc6\xb9'), ('koi8r', b'\xd6\x80'), ('latin9', b'\xa4\xbd'), ('iso_8859_7', b'\xe1\xa4'),
+                         ('win1255', b'\xe0\xa4'), ('win874', b'\xa1\x80'), ('win1258', b'\xd0\xfe'), ('win866', b'\xb0\x80')]:
+        yield name + ' session', query(b"set client_encoding = '" + name.encode() + b"'")
+        yield name + ' text', query(b"select '" + sample + b"', length('" + sample + b"'), convert_to('" + sample + b"', 'utf8')")
+        yield name + ' lacking', query(b"select '\\xf09f9880'::bytea::text, chr(128512)")
+        yield name + ' end', query(b'reset client_encoding')
 
 
 def cursors():

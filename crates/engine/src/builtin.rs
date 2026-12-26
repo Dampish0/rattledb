@@ -503,7 +503,7 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
             None if matches!(a.get(1),Some(B(true))) => N,
             None => return Err(crate::settings::unrecognized(&s)),
         }
-        "pg_encoding_to_char" => S(match oid { 0=>"SQL_ASCII",6=>"UTF8",8=>"LATIN1",_=>"" }.to_string()),
+        "pg_encoding_to_char" => S(i32::try_from(oid).ok().and_then(builtins::encoding::label).unwrap_or("").to_string()),
         "pg_get_userbyid" => S(db.sec().roles.get(&oid).map_or_else(||format!("unknown (OID={})",oid),|r|r.name.clone())),
         "pg_table_is_visible" => db.relation(oid).map_or(N,|_| B(db.visible(oid))),
         "pg_get_statisticsobjdef"|"pg_get_statisticsobjdef_columns"|"pg_get_statisticsobjdef_expressions" => db.statistics_text(name,oid),

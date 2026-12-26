@@ -93,7 +93,8 @@ mod tests {
         assert!(supports_encoding("UnICode"));
         assert!(supports_encoding("iso_8859_1"));
         assert!(supports_encoding("SQL_ASCII"));
-        assert!(!supports_encoding("LATIN2"));
+        assert!(supports_encoding("LATIN2"));
+        assert!(!supports_encoding("EUC_JP"));
         assert!(!supports_encoding(""));
     }
 
