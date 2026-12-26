@@ -69,9 +69,13 @@ create function iso_finish() returns trigger language plpgsql as $$ declare c in
 c := iso_calm(); if new.v > 0 then update iso_a set v=v+new.v where k=1; end if;
 select v into n from iso_a where k=1;
 insert into iso_log values (new.k,tg_op,(select count(*) from iso_log)::text,c,n); return null; end $$;
+create function iso_add(n int, more int) returns int language plpgsql as $$ declare c int; o int; begin
+c := iso_calm(); select v into o from iso_a where k=1;
+update iso_pair set v=v+more where k=n returning v into c; insert into iso_log values (n,'add',null,c,o); return c; end $$;
+create procedure iso_step(n int, inout more int) language plpgsql as $$ begin more := iso_add(n,more); end $$;
 create constraint trigger iso_end after insert on iso_end initially deferred for each row execute function iso_finish()
 """
-CLEAN = ("drop table iso_box; drop table iso_end; drop function iso_finish(); drop table iso_cascade; drop table iso_null; drop table iso_parent; drop table iso_fire; drop table iso_log; "
+CLEAN = ("drop procedure iso_step(int,int); drop function iso_add(int,int); drop table iso_box; drop table iso_end; drop function iso_finish(); drop table iso_cascade; drop table iso_null; drop table iso_parent; drop table iso_fire; drop table iso_log; "
          "drop function iso_note(); drop function iso_calm(); drop view iso_view; drop view iso_over; drop table iso_part; drop table iso_trig; drop function iso_bump(); drop function iso_total(); drop function iso_move(); drop table iso_child; drop table iso_defer; "
          "drop table iso_pair; drop sequence iso_counter; drop role iso_reader; drop sequence iso_seq; "
          "drop table iso_serial; drop table iso_ident; drop table iso_room; drop table iso_hash; drop table iso_late; "
@@ -293,6 +297,7 @@ def schedules():
     yield from layers()
     yield from fires()
     yield from finishes()
+    yield from routines()
     yield from cascades()
     yield from cursors()
     yield from xids()
@@ -950,6 +955,51 @@ def finishes():
         yield f"finish/{label}/early", [("r", level), ("r", "insert into iso_end values (5,5)"),
             ("r", "set constraints iso_end immediate"), ("s", "@wait update iso_a set v=v+1 where k=1"), ("r", "commit"),
             ("s", "@drain"), ("w", log), ("w", look)]
+
+
+def routines():
+    """DO, CALL and a function called by itself write beside other writers,
+    and each of their statements sees the newest commits."""
+    log = "select k,op,calm,v from iso_log order by k,op,calm"
+    ways = {"do": "do $$ begin perform iso_add(%d,1); end $$", "call": "call iso_step(%d,1)", "select": "select iso_add(%d,1)",
+            "plain": "do $$ begin update iso_pair set v=v+1 where k=%d; end $$",
+            "dynamic": "do $$ begin execute 'update iso_pair set v=v+1 where k='||%d; end $$"}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        for name, way in ways.items():
+            first, second = way % 1, way % 2
+            for decision in ("commit", "rollback"):
+                yield f"routine/{label}/{name}/beside/{decision}", [("r", level), ("s", level), ("r", first), ("s", second),
+                    ("w", "update iso_a set v=41 where k=1"), ("r", decision), ("s", "commit"), ("w", log), ("w", PAIR)]
+                yield f"routine/{label}/{name}/same/{decision}", [("r", level), ("s", level), ("s", PAIR), ("r", first),
+                    ("s", "@wait " + first), ("r", decision), ("s", "@drain"), ("s", "commit"), ("w", log), ("w", PAIR)]
+            if name in ("do", "call", "select"):
+                yield f"routine/{label}/{name}/newest", [("s", "begin"), ("s", "select pg_advisory_xact_lock(4243,1)"),
+                    ("r", level), ("r", "@wait " + first), ("s", "update iso_a set v=42 where k=1"), ("s", "commit"),
+                    ("r", "@drain"), ("r", log), ("w", "update iso_a set v=43 where k=1"), ("r", "commit"), ("w", log)]
+    # Outside of a block, while another session keeps its transaction open.
+    for name, way in ways.items():
+        yield f"routine/alone/{name}", [("r", "begin"), ("r", way % 1), ("s", way % 2), ("w", "update iso_a set v=41 where k=1"),
+            ("r", "commit"), ("w", log), ("w", PAIR)]
+    lock, unlock = "pg_advisory_lock(4242,1)", "select pg_advisory_unlock(4242,1)"
+    yield "routine/advisory", [("r", "select " + lock), ("s", f"@wait do $$ begin perform {lock}; perform iso_add(2,1); end $$"),
+        ("r", way % 1), ("w", "update iso_a set v=42 where k=1"), ("r", unlock), ("s", "@drain"), ("s", unlock), ("s", unlock),
+        ("w", log), ("w", PAIR)]
+    # What only shows at run time to need more is run again, once in effect.
+    yield "routine/again", [("r", "select " + lock), ("r", f"do $$ begin perform {lock}; update iso_pair set v=v+1 where k=1; "
+        "execute 'cre'||'ate table iso_new(a int)'; end $$"), ("r", unlock), ("r", unlock), ("r", unlock),
+        ("r", "drop table iso_new"), ("w", PAIR)]
+    yield "routine/again-caught", [("r", "do $$ begin update iso_pair set v=v+1 where k=1; "
+        "begin execute 'cre'||'ate table iso_new(a int)'; exception when others then raise notice 'caught'; end; end $$"),
+        ("r", "select a from iso_new"), ("r", "drop table iso_new"), ("w", PAIR)]
+    # Its transaction ends in the middle, and nobody else is held up.
+    yield "routine/ends", [("s", "begin"), ("s", way % 2), ("s", "commit"),
+        ("r", "do $$ begin for i in 1..3 loop perform iso_add(1,1); commit; end loop; end $$"), ("w", log), ("w", PAIR)]
+    level = "begin isolation level serializable"
+    skew = "do $$ begin update %s set v=(select sum(v) from %s) where k=1; end $$"
+    yield "routine/serializable/skew", [("r", level), ("s", level), ("r", skew % ("iso_a", "iso_b")), ("s", skew % ("iso_b", "iso_a")),
+        ("r", "commit"), ("s", "commit"), ("w", "select v from iso_a union all select v from iso_b")]
+    yield "routine/serializable/apart", [("r", level), ("s", level), ("r", skew % ("iso_a", "iso_a")), ("s", skew % ("iso_b", "iso_b")),
+        ("r", "commit"), ("s", "commit"), ("w", "select v from iso_a union all select v from iso_b")]
 
 
 def cascades():

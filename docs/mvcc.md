@@ -37,10 +37,11 @@ changes to indexes and definitions.
 * Plain INSERT, UPDATE and DELETE, upserts, sequence calls and serial
   defaults, locking SELECT and LOCK TABLE use private write sets.
   Disjoint writers can execute statements and remain open together.
-  So do the triggers and referential actions of those statements.
+  So do the triggers and referential actions of those statements, DO, CALL
+  and functions called without FROM that only change rows.
   So does DDL that makes [new objects](locks.md#new-objects) or [changes a
-  table](locks.md#changing-a-table). Effectful routines called by a query
-  and other DDL take the installer for the rest of the transaction. See
+  table](locks.md#changing-a-table). Routines that write while a query reads
+  rows and other DDL take the installer for the rest of the transaction. See
   [locking](locks.md#what-runs-privately) for the exact list,
   the write-set allowance, waits and SQL support.
 * The protocol uses SQL lexer tokens for BEGIN and START options because

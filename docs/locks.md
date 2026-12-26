@@ -46,7 +46,7 @@ ROW EXCLUSIVE. Making [new objects](#new-objects) and [changing a
 table](#changing-a-table) keep out only those who need the same name or
 table. Other schema changes take a coarse database-wide lock: a transaction
 that made one keeps out every other session's queries until it ends. One
-that only created functions or extensions, set comments or used CALL lets
+that only created functions or extensions, set comments or ran serialized code lets
 READ COMMITTED and read-only queries go on, on the committed
 definitions, but no writers and no other schema changes, even of
 unrelated objects, where PostgreSQL lets them go on.
@@ -155,13 +155,31 @@ FROM](#copy-from), SELECT with a locking clause, LOCK TABLE, and foreign key
 and unique checks on those statements. The same holds when they write a
 partitioned table or go through an updatable view, which locks the row of
 the table below, when they fire triggers, and for the referential actions
-(CASCADE, SET NULL, SET DEFAULT) they cause. Every other write runs on the
+(CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
+that write](#code-that-writes). Every other write runs on the
 serialized path, holding exclusive writer admission through transaction end.
 It also holds the installer, which all databases of the cluster share: a
 serialized statement or a commit in another database waits for that
-transaction. That includes DO, CALL, effectful functions in a statement of their own, row
+transaction. That includes functions that write while a query reads rows, row
 security policies that call them and DDL other than what [New
-objects](#new-objects) and [Changing a table](#changing-a-table) list. The classifier errs toward serializing.
+objects](#new-objects) and [Changing a table](#changing-a-table) list. The
+classifier errs toward serializing.
+
+### Code that writes
+
+DO, CALL and a SELECT of expressions without FROM, such as `SELECT
+transfer(1, 2, 50)`, run privately if the code only changes rows. In READ
+COMMITTED each statement of a VOLATILE routine sees the newest commits.
+Every function that the text names counts, and what those name in turn, by
+their words: one that mentions DDL, TRUNCATE, COPY, `lo_import` or the like,
+also in a string or a comment, keeps the statement on the serialized path.
+So does a COMMIT or ROLLBACK in DO or a procedure.
+
+Dynamic SQL and functions that a query of the code calls for its rows show
+only at run time. If they need the serialized path, the statement is rolled
+back and runs again there, so its work until then is done twice. Session-level
+advisory locks return to what they were, and notices of the first run aren't
+sent. Sequence values that it took are skipped.
 
 ### COPY FROM
 
@@ -186,9 +204,7 @@ raises `23505` at its end.
 
 A trigger function may write to any table. In READ COMMITTED each
 statement of a VOLATILE one sees the newest commits, and a STABLE one
-sees what the statement around it sees. When a query calls a function
-that writes while it reads rows, inside a trigger too, the whole
-statement moves to the serialized path.
+sees what the statement around it sees.
 
 A referential action locks the rows that refer to the key before it
 changes them. It waits for another transaction that changed one, then

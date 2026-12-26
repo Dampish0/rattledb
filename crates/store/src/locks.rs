@@ -113,13 +113,16 @@ impl Queue {
     }
 }
 
+/// Session-level advisory locks with the number of times each was taken.
+pub type SessionHolds = BTreeMap<(Resource,u8),u64>;
+
 #[derive(Default)]
 struct State {
     queues: BTreeMap<Resource,Queue>,
     history: BTreeMap<u32,Vec<(Resource,u8)>>,
     /// Advisory locks held until released, with how often each was taken.
     /// A grant stays in `held` while this or `history` still has it.
-    session: BTreeMap<u32,BTreeMap<(Resource,u8),u64>>,
+    session: BTreeMap<u32,SessionHolds>,
     /// The advisory grants in `history`, so finding one doesn't scan it.
     xact: BTreeMap<u32,BTreeSet<(Resource,u8)>>,
     waiting: BTreeMap<u32,(Resource,u8,Arc<Condvar>)>,
@@ -525,6 +528,30 @@ impl Manager {
         }
     }
 
+    /// The session-level advisory holds of `pid`.
+    pub fn session_holds(&self,pid:u32) -> SessionHolds { self.lock().session.get(&pid).cloned().unwrap_or_default() }
+
+    /// Give `pid` the session-level holds back that it had: the statement
+    /// that changed them runs again. One that somebody else took meanwhile
+    /// stays theirs.
+    pub fn restore_holds(&self,pid:u32,saved:&SessionHolds) {
+        let mut state = self.lock();
+        let now = state.session.get(&pid).cloned().unwrap_or_default();
+        if now == *saved { return; }
+        let mut kept = SessionHolds::new();
+        for ((r,mode),count) in saved {
+            let key = (r.clone(),*mode);
+            if !now.contains_key(&key) {
+                if state.queues.get(r).map_or(false,|q| q.held.iter().any(|(p,_)| *p != pid)) { continue; }
+                state.hold(pid,r,*mode,true);
+            }
+            kept.insert(key,*count);
+        }
+        let gone: Vec<(Resource,u8)> = now.keys().filter(|k| !kept.contains_key(k)).cloned().collect();
+        if kept.is_empty() { state.session.remove(&pid); } else { state.session.insert(pid,kept); }
+        for (r,mode) in gone { state.drop_session(&r,pid,mode); }
+    }
+
     pub fn report(&self) -> Vec<(Resource,u32,u8,bool)> {
         let mut rows = Vec::new();
         for (r,q) in &self.lock().queues {
@@ -769,6 +796,31 @@ mod tests {
         assert!(!free(&m));
         m.unlock_all(1);
         assert!(free(&m));
+    }
+
+    #[test]
+    fn restored_holds() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let b = Client { pid:2,..a.clone() };
+        let (r,s,t) = (Resource::Advisory(0,1,1),Resource::Advisory(0,1,2),Resource::Advisory(0,1,3));
+        for x in [&r,&s,&s] { assert!(matches!(a.acquire_session(x.clone(),UPDATE,WAIT,""),Ok(true))); }
+        let saved = m.session_holds(1);
+        assert!(matches!(a.acquire_session(r.clone(),UPDATE,WAIT,""),Ok(true)));
+        assert!(matches!(a.acquire_session(t.clone(),UPDATE,WAIT,""),Ok(true)));
+        assert!(m.unlock(1,&s,UPDATE));
+        assert!(m.unlock(1,&s,UPDATE));
+        m.restore_holds(1,&saved);
+        assert!(m.session_holds(1) == saved);
+        // What it had is taken again, and the rest is free.
+        assert!(matches!(b.acquire_session(s.clone(),UPDATE,SKIP,""),Ok(false)));
+        assert!(matches!(b.acquire_session(t.clone(),UPDATE,SKIP,""),Ok(true)));
+        // A lock that someone took meanwhile is theirs.
+        assert!(m.unlock(1,&r,UPDATE));
+        assert!(matches!(b.acquire_session(r.clone(),UPDATE,SKIP,""),Ok(true)));
+        m.restore_holds(1,&saved);
+        assert!(!m.unlock(1,&r,UPDATE));
+        assert!(m.unlock(1,&s,UPDATE));
     }
 
     #[test]

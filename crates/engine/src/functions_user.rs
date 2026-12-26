@@ -1142,7 +1142,7 @@ impl Engine {
         let b = self.procedure(e)?;
         let mut result = QueryResult::command("CALL".to_string());
         result.columns = self.call_columns(e)?;
-        let rows = self.function_rows(&Execution::new(self), &b, &[], &[])?;
+        let rows = self.beside_rows(b.queries(), || self.function_rows(&Execution::new(self), &b, &[], &[]))?;
         if result.columns.is_some() {
             result.rows = rows.iter().map(|r| format_row(r, &self.settings)).collect();
             result.typed_rows = rows;
@@ -1450,7 +1450,7 @@ impl Engine {
             db.stack = self.stack;
             db.argument_default(&a.default,None)?.0
         } else { self.argument_default(&a.default,Some(&a.bindings))?.0 };
-        let value=eval(&Execution::new(self),&b,&[],&[])?;
+        let value=self.beside_rows(b.queries(),|| eval(&Execution::new(self),&b,&[],&[]))?;
         self.converted(&value,b.ty,a.ty)
     }
 

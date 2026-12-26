@@ -14,7 +14,7 @@ pub(super) struct Reading {
     pub nested: bool,
     /// The routine is STABLE or IMMUTABLE.
     pub steady: bool,
-    /// The running SELECT is a list of expressions that reads no table.
+    /// What runs is a list of expressions that reads no table.
     pub alone: std::cell::Cell<bool>,
 }
 
@@ -36,9 +36,14 @@ impl Engine {
     pub(super) fn select_advanced(&mut self,plan:&query::Plan) -> Result<Vec<Row>,SqlError> {
         let alone = plan.tableless();
         if !alone || plan.targets.iter().map(|t| &t.bound).chain(&plan.filter).any(Bound::can_call) { self.advance()?; }
-        let before = self.reading.alone.replace(alone);
-        let rows = plan.execute(&Execution::new(self),&[]);
+        self.beside_rows(!alone,|| plan.execute(&Execution::new(self),&[]))
+    }
+
+    /// Evaluate something that reads rows, or only calls functions.
+    pub(super) fn beside_rows<T>(&self,reads: bool,run: impl FnOnce() -> Result<T,SqlError>) -> Result<T,SqlError> {
+        let before = self.reading.alone.replace(!reads);
+        let result = run();
         self.reading.alone.set(before);
-        rows
+        result
     }
 }

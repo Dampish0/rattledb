@@ -145,6 +145,11 @@ const CALLS: &[&str] = &["nextval","setval","pg_switch_wal","pg_create_restore_p
 const STATEMENTS: &[&str] = &["truncate","create","drop","alter","grant","revoke","comment","refresh","lock","vacuum","analyze",
     "reindex","cluster","execute","call","do","copy","notify","listen","unlisten"];
 
+/// The members of `EFFECTS` that a private write set can hold, or that lead to
+/// code which is classified by itself. What dynamic SQL does shows when it
+/// runs; the words of its text count as well.
+const ROWS: &[&str] = &["insert","update","delete","merge","share","lock","do","call","execute","notify","listen","unlisten","nextval","setval"];
+
 /// The first words of statements that contain no other statement than the
 /// data-modifying ones in a WITH list.
 const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","copy to","lock","declare"];
@@ -191,6 +196,32 @@ fn copies_out(tokens: &[sql::lexer::Token]) -> bool {
 
 fn effect_word(w: &str) -> bool { EFFECTS.contains(&w) }
 
+/// Whether a word of code can do more than change rows.
+fn heavy_word(w: &str) -> bool { effect_word(w) && !ROWS.contains(&w) }
+
+/// Every word that code could use, also in its strings and comments.
+fn code(text: &str) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for w in text.split(|c: char| !plain(c)).filter(|w| !w.is_empty()) {
+        all.insert(w.to_lowercase());
+        all.insert(w.to_string());
+    }
+    all
+}
+
+fn plain(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+
+/// `names` and every node that uses one of them, directly or through others.
+fn reach(nodes: &[(String,BTreeSet<String>)], mut names: BTreeSet<String>) -> BTreeSet<String> {
+    loop {
+        let before = names.len();
+        for (name,all) in nodes {
+            if !names.contains(name) && all.iter().any(|w| names.contains(w)) { names.insert(name.clone()); }
+        }
+        if names.len() == before { return names; }
+    }
+}
+
 /// Whether a word of a query can reach a write.
 fn query_effect(w: &str) -> bool { effect_word(w) && !STATEMENTS.contains(&w) }
 
@@ -202,6 +233,10 @@ fn unqualified(name: &str) -> String { name.rsplit('.').next().unwrap_or(name).t
 /// effectful policy taints every statement.
 pub struct Effects {
     names: BTreeSet<String>,
+    /// Those of them that can do more than change rows.
+    heavy: BTreeSet<String>,
+    /// Routines that can reach a COMMIT or ROLLBACK.
+    ending: BTreeSet<String>,
     /// Tables whose defaults, checks, generated columns or index keys can
     /// reach a write: reading them is safe, but writing rows is not.
     written: BTreeSet<String>,
@@ -276,6 +311,22 @@ impl Schema {
             }
             if !grew { break; }
         }
+        let (mut routines,mut heavy,mut ending) = (Vec::new(),BTreeSet::new(),BTreeSet::new());
+        for (oid,f) in db.objects.functions.iter() {
+            let name = unqualified(&f.name);
+            let mut all = code(&f.body);
+            for a in &f.args { all.extend(code(&a.default)); }
+            if let Some(a) = db.objects.aggregates.get(oid) {
+                all.extend(a.support.iter().filter_map(|id| db.objects.functions.get(id)).map(|f| unqualified(&f.name)));
+            }
+            if all.iter().any(|w| heavy_word(w)) { heavy.insert(name.clone()); }
+            if all.contains("commit") || all.contains("rollback") { ending.insert(name.clone()); }
+            routines.push((name,all));
+        }
+        // What isn't a routine keeps to the serialized path.
+        heavy.extend(names.iter().filter(|n| !routines.iter().any(|(r,_)| &r == n)).cloned());
+        let heavy = reach(&routines,heavy);
+        let ending = reach(&routines,ending);
         // Policies name their functions by pins.
         let policy = |c: &policies::Clause| match words(&c.src) {
             Some(w) => c.calls.iter().filter_map(|id| db.objects.functions.get(id)).any(|f| names.contains(&unqualified(&f.name))) || w.iter().any(|x| query_effect(x) || names.contains(x) || names.contains(&db.called_name(x))),
@@ -291,7 +342,7 @@ impl Schema {
             let domains = t.columns.iter().filter_map(|c| db.objects.types.get(&c.domain)).any(|d| names.contains(&unqualified(&d.name)));
             if domains || t.expressions().any(|e| self.called(e).iter().any(|f| names.contains(f))) { written.insert(unqualified(&t.name)); }
         }
-        Effects { names, written, global, cache: std::sync::Mutex::new(BTreeMap::new()) }
+        Effects { names, heavy, ending, written, global, cache: std::sync::Mutex::new(BTreeMap::new()) }
     }
 }
 
@@ -299,11 +350,27 @@ impl Effects {
     /// DML and locking SELECT have their own snapshot execution paths.
     /// Keep potentially effectful calls and views on the legacy route.
     /// Counters are cluster-wide and non-transactional, so nextval and
-    /// setval are safe on the private path too, and so is ON CONFLICT ...
-    /// DO (a DO statement is not a data statement and never gets here).
+    /// setval are safe on the private path too, and so is ON CONFLICT ... DO.
+    /// A list of expressions that reads no table may call what changes rows.
     pub fn private_safe(&self,source:&str) -> bool {
+        if let Some((w,first)) = scan(source) {
+            if first == "select" && !w.contains("from") && w.iter().any(|x| self.names.contains(x)) {
+                return !self.global && !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && heavy_word(x));
+            }
+        }
         !self.global && scan(source).map_or(false, |(w,first)| !w.is_empty() && !w.iter().any(|x|
             self.names.contains(x) || self.written.contains(x) || ((if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do"))))
+    }
+
+    /// Whether a DO or CALL can run on a snapshot with a private write set: it
+    /// only changes rows and doesn't end its transaction. Like a trigger, it
+    /// runs again under the installer if it turns out to do more.
+    pub fn code_safe(&self, source: &str) -> bool {
+        let all = code(source);
+        // A name with other characters isn't one word there.
+        let split = |names: &BTreeSet<String>| names.iter().any(|n| !n.chars().all(plain));
+        !self.global && !split(&self.ending) && !all.contains("commit") && !all.contains("rollback")
+            && !all.iter().any(|w| heavy_word(w) || self.heavy.contains(w) || self.ending.contains(w))
     }
 
     /// Decide before evaluating anything whether a statement can run on a

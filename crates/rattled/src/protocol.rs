@@ -762,7 +762,7 @@ impl<'a> Session<'a> {
     fn execute(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                mode: Option<&str>, args: Option<&[sql::Expr]>, params: Option<(&[u32], Vec<Value>)>)
         -> Result<(QueryResult, bool), Failure> {
-        if args.is_none() && self.turns(stmt) { return Ok((self.run_turning(stream, out, stmt, text, params)?, false)); }
+        if args.is_none() && self.turns(stmt) && !self.batch.codes(stmt, text) { return Ok((self.run_turning(stream, out, stmt, text, params)?, false)); }
         let mut retried = false;
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;

@@ -153,7 +153,7 @@ impl Engine {
     /// Run the procedure that `b` calls. It may end transactions if there is
     /// a `turn`, unless it changes settings or the role for its duration.
     fn perform(&mut self, b: &Bound, turn: Option<&mut dyn Turn>, guard: Guard) -> Result<Vec<Row>, SqlError> {
-        let (id, values, types) = self.call_arguments(&Execution::new(self), b, &[], &[])?;
+        let (id, values, types) = self.beside_rows(b.queries(), || self.call_arguments(&Execution::new(self), b, &[], &[]))?;
         let plain = self.objects.functions.get(&id).map_or(false, |f| f.config.is_empty() && !f.definer && f.language == "plpgsql");
         let Some(turn) = turn.filter(|_| plain) else { return self.invoke_with(id, values, types, Vec::new(), Default::default()); };
         let marker = 0u8;

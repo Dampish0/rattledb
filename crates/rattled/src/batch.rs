@@ -71,8 +71,12 @@ pub struct Batch<'a> {
     /// joined the concurrent writers itself or found the session there.
     entry: usize,
     joined: bool,
+    /// The session's advisory locks before the present statement.
+    holds: store::locks::SessionHolds,
     /// The statement runs again on newer definitions.
     again: bool,
+    /// The statement may end its transaction, so it can't run again.
+    pub turning: bool,
     vacuum: bool,
     /// The open transaction stores ANALYZE's result and nothing else.
     pub statistics: bool,
@@ -97,7 +101,7 @@ impl<'a> Batch<'a> {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, refresh: true, shared, space, admin, canceled_wait: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
-            ddl: false, registered: false, pinned: None, pinned_effects: None, sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, again: false,
+            ddl: false, registered: false, pinned: None, pinned_effects: None, sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -243,7 +247,10 @@ impl<'a> Batch<'a> {
         self.check_cancel()?;
         // A statement that runs again keeps the place it has among the writers.
         let again = std::mem::take(&mut self.again);
-        if !again { self.joined = true; }
+        if !again {
+            self.joined = true;
+            self.holds = self.space.locks.session_holds(self.settings.pid);
+        }
         if self.space.dropped.load(Ordering::Acquire) {
             return Err(SqlError::new("3D000", format!("database with OID {} does not exist", self.space.oid)));
         }
@@ -257,7 +264,8 @@ impl<'a> Batch<'a> {
             if self.status != b'T' { self.settings.set_isolation(level)?; }
         }
         let define = ddl && self.defines(stmt,first);
-        let ddl = ddl && !define;
+        let coded = ddl && self.codes(stmt,text);
+        let ddl = ddl && !define && !coded;
         let client = self.client(stream);
         let repeatable = client.repeatable;
         if ddl { self.lock_schema(&client,stmt)?; }
@@ -265,7 +273,7 @@ impl<'a> Batch<'a> {
             Statement::LockTable(..) | Statement::With(..)) || matches!(stmt,Statement::Copy(c) if c.input || matches!(c.source,sql::CopySource::Change(_)));
         // It reads like a query. If a function in it writes, it has the store to itself.
         let copying = !dml && matches!(stmt,Statement::Copy(_));
-        let data = dml || define || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
+        let data = dml || define || coded || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
         let control = matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
             Statement::BeginReadWrite | Statement::Setting { .. } | Statement::Savepoint(_) |
             Statement::Release(_) | Statement::RollbackTo(_) | Statement::SetConstraints(..) |
@@ -308,9 +316,9 @@ impl<'a> Batch<'a> {
             let version = root.version;
             let effects = self.pinned_effects.clone().unwrap_or_else(||root.effects.clone());
             drop(root);
-            private = dml || define || !effects.read_safe(text);
+            private = dml || define || coded || !effects.read_safe(text);
             if private {
-                read = define || !copying && effects.private_safe(text);
+                read = define || !copying && if coded { effects.code_safe(text) } else { effects.private_safe(text) };
                 if read {
                     admit(&client,locks::ACCESS,reads.then_some(locks::ACCESS))?;
                     // An earlier statement of the transaction took it.
@@ -326,13 +334,13 @@ impl<'a> Batch<'a> {
         }
         if !read {
             drop(root);
-            if define {
-                // The image has gone meanwhile.
+            if define || coded {
+                // The image has gone meanwhile, or the code is another one.
                 self.force_lease();
                 self.force = false;
                 self.lock_schema(&client,stmt)?;
             }
-            let held = if ddl || define { Some(self.schema_mode(stmt)) } else { reads.then_some(locks::ACCESS) };
+            let held = if ddl || define || coded { Some(self.schema_mode(stmt)) } else { reads.then_some(locks::ACCESS) };
             admit(&client,locks::EXCLUSIVE,held)?;
             self.unregister();
             self.invalid = true;
@@ -439,9 +447,21 @@ impl<'a> Batch<'a> {
         known && self.space.lock().image.is_some()
     }
 
+    /// Whether `stmt` is a DO or CALL that only changes rows, so that it can
+    /// run beside other writers. It can't end its transaction then.
+    pub fn codes(&self, stmt: &Statement, text: &str) -> bool {
+        if self.turning || self.force || self.lease.is_some() || self.standby() || !Engine::turns(stmt) { return false; }
+        let (effects,image) = {
+            let root = self.space.lock();
+            (self.pinned_effects.clone().unwrap_or_else(|| root.effects.clone()),root.image.is_some())
+        };
+        image && effects.code_safe(text)
+    }
+
     /// Rerun the current statement as a snapshot reader or writer: others
     /// have committed definitions since it began.
     pub fn rerun(&mut self) {
+        self.space.locks.restore_holds(self.settings.pid,&self.holds);
         self.again = true;
         self.portal_pin = None;
     }
@@ -449,6 +469,7 @@ impl<'a> Batch<'a> {
     /// Rerun the current statement under the installer lease: a snapshot
     /// reader reached a write. Nothing from the first run was sent.
     pub fn force_lease(&mut self) {
+        self.space.locks.restore_holds(self.settings.pid,&self.holds);
         // The first run changed nothing, so its place among the concurrent
         // writers and its row locks go. Two sessions that kept theirs would
         // each wait for the other to leave.
@@ -552,8 +573,8 @@ impl<'a> Batch<'a> {
         let define = self.begin(stream,stmt,text,mode,ddl)?;
         if let Some(id) = importing::named(stmt) { self.import(id)?; }
         // Code that changes definitions says so itself. But a serializable
-        // transaction isn't tracked while it runs code.
-        self.ddl |= ddl && (!Engine::turns(stmt) || self.settings.isolation() == "serializable");
+        // transaction isn't tracked while it runs code with the store to itself.
+        self.ddl |= ddl && (!Engine::turns(stmt) || self.lease.is_some() && self.settings.isolation() == "serializable");
         // COPY needs the only handle of the stream for its transfer, so its
         // lock waits watch a second one.
         let mut client = self.client(stream);

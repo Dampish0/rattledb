@@ -51,6 +51,15 @@ impl Session<'_> {
 
     pub(super) fn run_turning(&mut self, stream: &Arc<TcpStream>, out: &mut Vec<u8>, statement: &Statement, text: &str,
                               params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+        // Definitions may change before it starts, but not what it is.
+        self.batch.turning = true;
+        let result = self.run_turns(stream, out, statement, text, params);
+        self.batch.turning = false;
+        result
+    }
+
+    fn run_turns(&mut self, stream: &Arc<TcpStream>, out: &mut Vec<u8>, statement: &Statement, text: &str,
+                 params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
         self.batch.note_statement(statement, stream, text, None)?;
         let mut db = self.batch.lend()?;
         let mut turning = Turning { batch: &mut self.batch, stream, statement, text };

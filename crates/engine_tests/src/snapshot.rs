@@ -60,6 +60,13 @@ fn effects_follow_routines_views_and_domains() {
         create function pure(x int) returns int language sql as $$ select x + 1 $$; \
         create function outer_call() returns boolean language sql as $$ select g(1) $$; \
         create domain d as int check (nextval('s') > 0); \
+        create function two() returns int language plpgsql as $$ begin insert into t values(1); return 1; end $$; \
+        create function three() returns int language plpgsql as $$ begin perform two(); return 1; end $$; \
+        create function made() returns int language plpgsql as $$ begin create table u(i int); return 1; end $$; \
+        create function making() returns int language plpgsql as $$ begin return made(); end $$; \
+        create procedure p() language plpgsql as $$ begin perform two(); end $$; \
+        create procedure ends() language plpgsql as $$ begin commit; end $$; \
+        create procedure leads() language plpgsql as $$ begin call ends(); end $$; \
         create view v as select 1::d as x; create view w as select i as comment from t").is_ok());
     let effects = db.schema().effects();
     for safe in ["select i from t", "select pure(i) from t", "select * from w", "select 1::int",
@@ -74,7 +81,20 @@ fn effects_follow_routines_views_and_domains() {
         assert!(!effects.read_safe(private));
         assert!(effects.private_safe(private));
     }
-    for serialized in ["select g(1) as comment", "insert into t(comment) select 1::d", "explain analyze execute p"] {
+    // Expressions that read no table may call what changes rows.
+    for private in ["select g(1) as comment", "select two(), three()", "select outer_call()"] {
+        assert!(!effects.read_safe(private));
+        assert!(effects.private_safe(private));
+    }
+    for code in ["do $$ begin perform two(); end $$", "call p()", "do 'begin insert into t values(2); end'",
+        "do $$ begin execute 'select 1'; end $$"] {
+        assert!(effects.code_safe(code));
+    }
+    for alone in ["do $$ begin commit; end $$", "call ends()", "call leads()", "do $$ begin perform making(); end $$",
+        "do $$ begin execute 'drop table t'; end $$", "do 'begin create table x(i int); end'"] {
+        assert!(!effects.code_safe(alone));
+    }
+    for serialized in ["select made()", "select making()", "select two(), pg_switch_wal()", "select two() from t", "select 1::d", "insert into t(comment) select 1::d", "explain analyze execute p"] {
         assert!(!effects.private_safe(serialized));
     }
     for unsafe_text in ["", " ", "select g(1)", "select outer_call()", "select 1::d", "select * from v",
