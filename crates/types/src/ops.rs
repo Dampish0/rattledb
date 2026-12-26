@@ -528,6 +528,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refilled_value_is_the_other_one() {
+        let long = "long ".repeat(100);
+        let all = [Value::Null,Value::Int4(-5),Value::Int8(1 << 40),Value::Float8(0.5),Value::Bool(true),Value::Text(String::new()),
+            Value::Text(String::from("short")),Value::Text(long)];
+        for from in &all {
+            for to in &all {
+                let mut v = from.clone();
+                v.refill(to);
+                assert!(v == *to);
+            }
+        }
+        // A short text doesn't keep the memory of a long one.
+        let mut v = Value::Text("x".repeat(10_000));
+        v.write_text("y");
+        assert!(matches!(&v,Value::Text(t) if t == "y" && t.capacity() < 1_000));
+    }
+
+    #[test]
     fn value_stays_small() {
         // Scans, sorts and joins hold millions of values.
         let size = std::mem::size_of::<Value>();

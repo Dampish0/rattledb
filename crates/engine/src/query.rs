@@ -59,36 +59,36 @@ impl PartialEq for Fixed {
 /// The values of a subquery or a list that `IN` tests.
 #[derive(Default)]
 pub(crate) struct Members {
-    keys: BTreeSet<Vec<u8>>,
+    keys: crate::hashing::Set,
     null: bool,
 }
 
 impl Members {
     pub fn add(&mut self, engine: &Execution, v: &Value) -> Result<(), SqlError> {
         if v.is_null() { self.null = true; return Ok(()); }
-        let mut key = Vec::new();
-        catalog::encode_key_part(v, &mut key);
-        engine.engine.memory.keep(key.len().saturating_add(KEY))?;
-        self.keys.insert(key);
-        Ok(())
+        let bytes = self.keys.add(v);
+        engine.engine.memory.keep(bytes.saturating_add(KEY))
     }
 
     /// Whether `v` is one of them; `None` if NULLs leave it open.
     pub fn contains(&self, v: &Value) -> Option<bool> {
         if self.keys.is_empty() && !self.null { return Some(false); }
         if v.is_null() { return None; }
-        let mut key = Vec::new();
-        catalog::encode_key_part(v, &mut key);
-        if self.keys.contains(&key) { Some(true) } else if self.null { None } else { Some(false) }
+        if self.keys.has(v) { Some(true) } else if self.null { None } else { Some(false) }
     }
 }
+
+/// Something that several threads read, with a count that only one of them
+/// changes: every row takes it and gives it back, and threads that did that
+/// with the same count would wait for each other.
+pub(crate) type Mine<T> = Arc<Arc<T>>;
 
 /// The results of a statement's [`Fixed`] subqueries, which PostgreSQL
 /// computes in its InitPlans and hashed SubPlans.
 #[derive(Default)]
 pub(crate) struct Memo {
     rows: BTreeMap<u64, Arc<Vec<Row>>>,
-    members: BTreeMap<u64, Arc<Members>>,
+    members: BTreeMap<u64, Mine<Members>>,
     /// Of the lists in [`crate::in_list`]; `None` for one to compare with.
     pub(super) lists: BTreeMap<u64, Arc<Option<Members>>>,
     /// The rows of a query as keys; `None` if one holds a NULL.
@@ -115,6 +115,18 @@ impl<T> From<T> for Later<T> {
 
 impl<T: Clone + Default> Clone for Later<T> {
     fn clone(&self) -> Self { Later::from(self.get().clone()) }
+}
+
+impl Memo {
+    /// What another thread needs to answer `IN` and `EXISTS` as this one does.
+    pub(super) fn answers(&self) -> Memo {
+        let mut memo = Memo::default();
+        for (id, m) in &self.members { memo.members.insert(*id, Arc::new(Arc::clone(m))); }
+        for (id, seen) in &self.matches {
+            if let correlated::Seen::Known(k) = seen { memo.matches.insert(*id, correlated::Seen::Known(Arc::new(Arc::clone(k)))); }
+        }
+        memo
+    }
 }
 
 /// How deeply queries, set operations and views nest in one plan. The
@@ -459,6 +471,8 @@ pub(crate) struct Plan {
 
 /// Mark the columns that `b` reads in `read`. False if that isn't plain to
 /// see, as with a sub-query, which can read them too.
+///
+/// This one doesn't look into sub-queries. [`mark_all`] does.
 pub(super) fn mark_columns(b: &Bound, read: &mut [bool]) -> bool {
     if b.plan().is_some() || matches!(b.kind, Kind::Rows { .. }) { return false; }
     if let Some(i) = b.kind.column_slot() {
@@ -467,7 +481,54 @@ pub(super) fn mark_columns(b: &Bound, read: &mut [bool]) -> bool {
     b.children().into_iter().all(|x| mark_columns(x, read))
 }
 
+/// Like [`mark_columns`], also for what `EXISTS` and `IN` read of the row.
+fn mark_all(b: &Bound, read: &mut [bool]) -> bool {
+    match &b.kind {
+        Kind::Exists(plan) | Kind::Quantified { plan, .. } => if !plan.mark_around(read) { return false; },
+        _ => if b.plan().is_some() || matches!(b.kind, Kind::Rows { .. }) { return false; },
+    }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_all(x, read))
+}
+
 impl Plan {
+    /// Marks what this sub-query reads of the row around it. False if that
+    /// isn't plain to see.
+    fn mark_around(&self, read: &mut [bool]) -> bool {
+        if self.alone() { return true; }
+        if !self.one_block() || self.base_input().is_none() { return false; }
+        let mut pending: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.limit).collect();
+        while let Some(b) = pending.pop() {
+            if let Some(plan) = b.plan() { if !plan.alone() { return false; } }
+            if let Some(read) = b.kind.column_slot().and_then(|i| i.checked_sub(self.width)).and_then(|i| read.get_mut(i)) { *read = true; }
+            pending.extend(b.children());
+        }
+        true
+    }
+
+    /// Whether it only filters the rows of its FROM list and makes one row
+    /// of each, up to its LIMIT.
+    pub(super) fn one_block(&self) -> bool {
+        self.joins_only() && self.marks.is_empty() && !self.pulled && !self.lifted && !self.with_ties && self.outer_slots.is_empty()
+            && self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && self.group.is_empty() && self.sets.is_empty()
+            && self.aggregates.is_empty() && self.having.is_none() && self.distinct.is_none() && self.offset.is_none()
+    }
+
+    pub(super) fn unlimited(&self) -> bool { self.limit.is_none() }
+
+    /// Whether its LIMIT leaves at least one of the rows that there are, as
+    /// [`Plan::for_exists`] has it.
+    pub(super) fn leaves_one(&self) -> bool {
+        self.limit.as_ref().map_or(true, |b| matches!(b.kind, Kind::Const(Value::Int8(n)) if n > 0))
+    }
+
+    /// The only source, if it is a stored table.
+    fn base_input(&self) -> Option<&join::Input> {
+        match self.inputs.as_slice() { [input] if input.stored() => Some(input), _ => None }
+    }
+
     /// The slots of its row that its list reads.
     pub(crate) fn listed(&self) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
@@ -695,7 +756,7 @@ impl Plan {
     pub fn alone(&self) -> bool { self.fixed.0.is_some() }
 
     /// The values of a subquery that depends on no outer row, to be looked up.
-    pub fn members(&self, engine: &Execution, from: Type, ty: Type) -> Result<Option<Arc<Members>>, SqlError> {
+    pub fn members(&self, engine: &Execution, from: Type, ty: Type) -> Result<Option<Mine<Members>>, SqlError> {
         let Some(id) = self.fixed.0 else { return Ok(None); };
         if let Some(found) = engine.memo()?.members.get(&id) { return Ok(Some(found.clone())); }
         let mut members = Members::default();
@@ -706,7 +767,7 @@ impl Plan {
             let v = types::cast_in(r.first().unwrap_or(&Value::Null), from, ty, engine.engine.clock()?)?;
             members.add(engine, &v)?;
         }
-        let members = Arc::new(members);
+        let members = Arc::new(Arc::new(members));
         engine.memo()?.members.insert(id, members.clone());
         Ok(Some(members))
     }
@@ -987,7 +1048,7 @@ impl Plan {
             pending.extend(a.arg.iter().chain(&a.direct).chain(&a.separator).chain(&a.filter).chain(a.order.iter().map(|k| &k.bound)));
         }
         let mut out = vec![false; width];
-        if pending.into_iter().all(|b| mark_columns(b, &mut out)) { out } else { Vec::new() }
+        if pending.into_iter().all(|b| mark_all(b, &mut out)) { out } else { Vec::new() }
     }
 
     /// Whether it only filters and projects the rows of one table.
@@ -996,6 +1057,15 @@ impl Plan {
             && self.recursive.is_none() && self.set.is_none() && self.marks.is_empty() && self.sets.is_empty()
             && self.windows.is_empty() && self.srfs.is_empty() && self.sort.is_empty() && self.distinct.is_none()
             && self.offset.is_none()
+    }
+
+    /// Whether the order in which it gets the rows of its FROM list says
+    /// nothing about the result but how groups and equal sort keys follow
+    /// each other.
+    fn any_order(&self) -> bool {
+        let sorted = !self.sort.is_empty() && self.distinct.is_none();
+        self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && !self.lifted
+            && if self.sets.is_empty() { sorted } else { self.aggregates.iter().all(|a| eval::merges(a) && a.func != bind::AggFunc::Any) }
     }
 
     fn produce(&self, engine: &Execution, outer: &[Value]) -> Result<Vec<Row>, SqlError> {
@@ -1108,7 +1178,7 @@ impl Plan {
                 None if demand.is_none() && !self.may_write(engine.engine) => {
                     let share = |table: &Table,path: &access::Path,job: &join::Job| parallel::spread(engine,self,shape,outer,table,path,job,&sink);
                     let share: Option<join::Share> = if parallel::divides(self,shape,engine.engine) { Some(&share) } else { None };
-                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,&mut take)?;
+                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,enough == usize::MAX && self.any_order(),&mut take)?;
                     Vec::new()
                 }
                 None => match demand.and_then(|id| engine.ctes.get(&id)) {
@@ -1121,7 +1191,7 @@ impl Plan {
             };
             for mut row in source { if !take(&mut row)? { break; } }
         }
-        let sink::Sink { groups,mut pending,mut output,.. } = sink.into_inner();
+        let sink::Sink { groups,mut pending,mut output,sorted,arranged,.. } = sink.into_inner();
         // Their order is the one that people see who don't ask for another.
         let mut ordered = Vec::new();
         for (id,found) in groups.into_iter().enumerate() {
@@ -1150,12 +1220,9 @@ impl Plan {
         }
         if !self.windows.is_empty() {
             if contexts.is_empty() { contexts.push(engine.clone()); }
-            // Only the threads that read the rows have worked out keys.
-            let mut arranged = pending.iter().all(|r| !r.keys.is_empty());
-            for call in &self.windows {
-                call.run(&contexts,&mut pending,arranged)?;
-                arranged = false;
-            }
+            // Only the threads that read the rows have arranged them.
+            let mut known = (arranged != 0 && arranged == pending.len()).then_some(sorted);
+            for call in &self.windows { call.run(&contexts,&mut pending,known.take(),self.extra)?; }
         }
         for mut r in pending {
             self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output,usize::MAX)?;

@@ -9,6 +9,9 @@
 //! to them again. PostgreSQL gets there with semi-joins, hashed subplans
 //! and Memoize.
 //!
+//! `EXISTS` often asks for nothing but equal values. Then only those are
+//! kept, and nothing has to run for an outer row.
+//!
 //! Whatever could make the kept rows differ from those that a new scan
 //! gives, or raise an error that the plain way would not, leaves the
 //! subquery to be read the plain way.
@@ -16,6 +19,8 @@
 use super::*;
 use bind::CmpOp;
 use query::Plan;
+use hashing::{Seed, Set};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// How much the kept rows of one subquery may take.
@@ -27,12 +32,36 @@ const LOOKUPS: usize = 1000;
 
 /// The rows of a subquery by the values that outer rows are compared with.
 pub(crate) struct Matches {
+    sides: Sides,
+    places: HashMap<Vec<u8>, Arc<Vec<Row>>, Seed>,
+    none: Arc<Vec<Row>>,
+}
+
+/// What a subquery's WHERE asks of the row around it.
+struct Sides {
     /// Conditions that read outer columns only.
     gates: Vec<Bound>,
     /// The outer sides of the equalities.
     keys: Vec<Bound>,
-    places: BTreeMap<Vec<u8>, Arc<Vec<Row>>>,
-    none: Arc<Vec<Row>>,
+}
+
+/// For which outer rows an `EXISTS` holds.
+pub(crate) struct Known {
+    sides: Sides,
+    /// The other sides of the equalities.
+    found: Set,
+}
+
+/// The parts of a subquery's WHERE.
+struct Split {
+    /// Conditions on its own rows.
+    own: Option<Bound>,
+    /// Its own sides of the equalities.
+    inner: Vec<Bound>,
+    sides: Sides,
+    /// Whether these are all that it asks for, and equal keys say that the
+    /// values are equal.
+    exact: bool,
 }
 
 /// What a statement knows about one of its subqueries.
@@ -42,6 +71,8 @@ pub(crate) enum Seen {
     Ran(usize),
     Plain,
     Kept(Arc<Matches>),
+    /// Only for `EXISTS`.
+    Known(query::Mine<Known>),
 }
 
 /// Which columns `b` reads: its own query's, before `width`, and outer ones.
@@ -76,6 +107,145 @@ fn key(e: &Execution, parts: &[Bound], row: &[Value]) -> Result<Option<Vec<u8>>,
     Ok(Some(key))
 }
 
+/// One more than the last column that `b` reads.
+fn end(b: &Bound) -> usize {
+    let mut last = b.kind.column_slot().map_or(0, |i| i.saturating_add(1));
+    for c in b.children() { last = last.max(end(c)); }
+    last
+}
+
+/// Makes `b`, which reads outer columns only, read them from the outer row
+/// alone.
+fn outside(b: &Bound, width: usize) -> Option<Bound> {
+    let places: Vec<usize> = (0..end(b)).map(|i| i.saturating_sub(width)).collect();
+    let mut b = b.clone();
+    join::relocate(&mut b, &places).then_some(b)
+}
+
+impl Split {
+    /// `None` if the condition has no part that equates the two sides.
+    fn of(plan: &Plan) -> Option<Split> {
+        let width = plan.width;
+        let (mut own, mut gates, mut keys, mut inner, mut exact) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), true);
+        for term in access::terms(plan.filter.as_ref()) {
+            if !query::repeatable(term) {
+                // A nested query is left to the matching rows. Anything
+                // else has to run as often as it would.
+                if !term.queries() { return None; }
+                exact = false;
+                continue;
+            }
+            match reads(term, width) {
+                Some((true, false)) => { own.push(term.clone()); continue; }
+                Some((false, _)) => { gates.push(outside(term, width)?); continue; }
+                Some((true, true)) => if let Kind::Cmp(CmpOp::Eq, a, b) = &term.kind {
+                    let pair = match (reads(a, width), reads(b, width)) {
+                        _ if !hashing::alike(a.ty, b.ty) => None,
+                        (Some((true, false)), Some((false, true))) => Some((a, b)),
+                        (Some((false, true)), Some((true, false))) => Some((b, a)),
+                        _ => None,
+                    };
+                    if let Some((mine, theirs)) = pair {
+                        inner.push((**mine).clone());
+                        keys.push(outside(theirs, width)?);
+                        exact = exact && in_list::keyed(a.ty, b.ty);
+                        continue;
+                    }
+                },
+                None => {}
+            }
+            exact = false;
+        }
+        if keys.is_empty() { return None; }
+        let own = own.into_iter().reduce(|a, b| Bound::new(Kind::And(Box::new(a), Box::new(b)), Type::Bool, 0));
+        Some(Split { own, inner, sides: Sides { gates, keys }, exact })
+    }
+}
+
+impl Sides {
+    /// Whether no row can match `outer`, as far as the conditions on it say.
+    fn shut(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
+        for g in &self.gates {
+            if !holds(e, g, outer, &[])? { return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    /// Whether another thread can evaluate them, and they can't fail there.
+    fn portable(&self, db: &Engine) -> bool { self.gates.iter().chain(&self.keys).all(|b| join::quiet(b) && db.portable(b)) }
+}
+
+impl Known {
+    /// Also returns how many bytes it takes.
+    fn collect(plan: &Plan, e: &Execution, split: Split) -> Result<(Known, usize), SqlError> {
+        let Split { own, inner, sides, .. } = split;
+        let single = inner.len() == 1;
+        let targets = inner.into_iter().map(|bound| Target { name: String::new(), bound, wire: None, origin: None, domain: 0, collation: 0 }).collect();
+        let rows = Plan::reading(plan.inputs.clone(), plan.width, own, targets).execute(&e.within(KEPT_BYTES), &[])?;
+        let (mut found, mut held) = (Set::default(), 0usize);
+        for row in rows {
+            e.engine.check_cancel()?;
+            if row.iter().any(Value::is_null) { continue; }
+            let bytes = match row.as_slice() {
+                [v] if single => found.add(v),
+                _ => {
+                    let mut key = Vec::new();
+                    for v in &row { catalog::encode_key_part(v, &mut key); }
+                    found.add_key(key)
+                }
+            };
+            held = held.saturating_add(bytes).saturating_add(query::KEY);
+        }
+        Ok((Known { sides, found }, held))
+    }
+
+    fn holds(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
+        if self.found.is_empty() || self.sides.shut(e, outer)? { return Ok(false); }
+        if let [k] = self.sides.keys.as_slice() {
+            let v = eval(e, k, outer, &[])?;
+            return Ok(!v.is_null() && self.found.has(&v));
+        }
+        Ok(key(e, &self.sides.keys, outer)?.map_or(false, |k| self.found.has_key(&k)))
+    }
+}
+
+/// The subquery of an `EXISTS` or `NOT EXISTS`.
+fn asked(b: &Bound) -> Option<&Plan> {
+    match &b.kind {
+        Kind::Not(b) => asked(b),
+        Kind::Exists(plan) => Some(&**plan),
+        _ => None,
+    }
+}
+
+/// Whether other threads might test this part of a WHERE, with the answers
+/// that [`answered`] gets.
+pub(super) fn answerable(db: &Engine, term: &Bound) -> bool {
+    if let Some(plan) = asked(term) { return !plan.alone() && plan.only_asks(); }
+    match &term.kind {
+        Kind::Quantified { left, op, ty, all, plan } => matches!((op, all), (CmpOp::Eq, false) | (CmpOp::NotEq, true)) && in_list::keyed(left.ty, *ty) && db.portable(left) && plan.alone() && plan.one_block() && plan.unlimited()
+            && plan.filter.iter().chain(plan.targets.iter().map(|t| &t.bound)).all(join::repeatable),
+        _ => false,
+    }
+}
+
+/// Reads what the subquery of an [`answerable`] condition gives, for a
+/// statement that tests `rows` rows. False if that isn't worth it or fails,
+/// which is left to the row that needs it.
+pub(super) fn answered(e: &Execution, term: &Bound, rows: usize) -> Result<bool, SqlError> {
+    let Some(plan) = term.plan().or_else(|| asked(term)) else { return Ok(false); };
+    let Some((table, _)) = plan.base(e.engine)? else { return Ok(false); };
+    if table.oid < join::FIRST_USER || e.engine.tx()?.about(table.oid).map_or(true, |n| n > rows) { return Ok(false); }
+    let done = match &term.kind {
+        Kind::Quantified { ty, plan, .. } => plan.members(e, plan.targets.first().map_or(*ty, |t| t.bound.ty), *ty).map(|m| m.is_some()),
+        _ => plan.foresee(e),
+    };
+    match done {
+        Err(error) if !final_error(&error) => Ok(false),
+        done => done,
+    }
+}
+
 /// An error that the statement has to end with, whoever meets it.
 pub(super) fn final_error(e: &SqlError) -> bool { matches!(e.code, "57014" | "57P01" | "54001") }
 
@@ -83,50 +253,22 @@ impl Matches {
     /// `None` if the condition has no part that equates the two sides.
     fn collect(plan: &Plan, e: &Execution, outer: usize) -> Result<Option<Matches>, SqlError> {
         let width = plan.width;
-        let (mut own, mut gates, mut keys, mut inner) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for term in access::terms(plan.filter.as_ref()) {
-            if !query::repeatable(term) {
-                // A nested query is left to the matching rows. Anything
-                // else has to run as often as it would.
-                if term.queries() { continue; }
-                return Ok(None);
-            }
-            match reads(term, width) {
-                Some((true, false)) => own.push(term.clone()),
-                Some((false, _)) => gates.push(term.clone()),
-                Some((true, true)) => if let Kind::Cmp(CmpOp::Eq, a, b) = &term.kind {
-                    if a.ty != b.ty { continue; }
-                    match (reads(a, width), reads(b, width)) {
-                        (Some((true, false)), Some((false, true))) => { inner.push((**a).clone()); keys.push((**b).clone()); }
-                        (Some((false, true)), Some((true, false))) => { inner.push((**b).clone()); keys.push((**a).clone()); }
-                        _ => {}
-                    }
-                },
-                None => {}
-            }
-        }
-        if keys.is_empty() { return Ok(None); }
-        let filter = own.into_iter().reduce(|a, b| Bound::new(Kind::And(Box::new(a), Box::new(b)), Type::Bool, 0));
-        let mut places: BTreeMap<Vec<u8>, Vec<Row>> = BTreeMap::new();
-        for mut row in plan.sources(filter).execute(&e.within(KEPT_BYTES), &[])? {
+        let Some(Split { own, inner, sides, .. }) = Split::of(plan) else { return Ok(None); };
+        let mut places: HashMap<Vec<u8>, Vec<Row>, Seed> = HashMap::default();
+        for mut row in plan.sources(own).execute(&e.within(KEPT_BYTES), &[])? {
             e.engine.check_cancel()?;
             row.resize(width.saturating_add(outer), Value::Null);
             let Some(k) = key(e, &inner, &row)? else { continue; };
             row.truncate(width);
             places.entry(k).or_default().push(row);
         }
-        Ok(Some(Matches { gates, keys, none: Arc::new(Vec::new()),
+        Ok(Some(Matches { sides, none: Arc::new(Vec::new()),
             places: places.into_iter().map(|(k, rows)| (k, Arc::new(rows))).collect() }))
     }
 
-    fn find(&self, plan: &Plan, e: &Execution, outer: &[Value]) -> Result<Arc<Vec<Row>>, SqlError> {
-        if self.places.is_empty() { return Ok(self.none.clone()); }
-        let mut row = vec![Value::Null; plan.width];
-        row.extend_from_slice(outer);
-        for g in &self.gates {
-            if !holds(e, g, &row, &[])? { return Ok(self.none.clone()); }
-        }
-        let found = key(e, &self.keys, &row)?.and_then(|k| self.places.get(&k));
+    fn find(&self, e: &Execution, outer: &[Value]) -> Result<Arc<Vec<Row>>, SqlError> {
+        if self.places.is_empty() || self.sides.shut(e, outer)? { return Ok(self.none.clone()); }
+        let found = key(e, &self.sides.keys, outer)?.and_then(|k| self.places.get(&k));
         Ok(found.unwrap_or(&self.none).clone())
     }
 }
@@ -139,6 +281,73 @@ impl Plan {
         Plan::reading(self.inputs.clone(), self.width, filter, targets)
     }
 
+    /// Whether nothing but its WHERE matters to an `EXISTS`: its list can't
+    /// fail or do anything.
+    fn only_asks(&self) -> bool { self.one_block() && self.leaves_one() && self.filter.is_some() && self.targets.iter().all(|t| join::quiet(&t.bound)) }
+
+    /// Whether it returns a row beside `row`.
+    pub(crate) fn exists(&self, e: &Execution, row: &[Value], aggregates: &[Value]) -> Result<bool, SqlError> {
+        match self.known(e, row)? {
+            Some(found) => Ok(found),
+            None => Ok(!self.subquery(e, row, aggregates)?.is_empty()),
+        }
+    }
+
+    /// Whether the statement knows that already, or can from now on. `None`
+    /// if the subquery has to run for this row.
+    fn known(&self, e: &Execution, outer: &[Value]) -> Result<Option<bool>, SqlError> {
+        let Some(id) = self.id.0 else { return Ok(None); };
+        // Where a grouping set lacks a column, the subquery sees NULL.
+        if self.alone() || !e.missing.is_empty() { return Ok(None); }
+        let seen = e.memo()?.matches.get(&id).cloned();
+        let known = match seen {
+            Some(Seen::Known(known)) => known,
+            // The second row decides whether an index does better, and the
+            // last one that it is asked for ends that.
+            Some(Seen::Ran(n)) if (n == 1 || n >= LOOKUPS) && !outer.is_empty() && self.only_asks() => {
+                if n < LOOKUPS && self.looks_up(e, outer)? { return Ok(None); }
+                match self.learn(e, id, false) {
+                    Ok(Some(known)) => known,
+                    Err(error) if final_error(&error) => return Err(error),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        match known.holds(e, outer) {
+            Err(error) if !final_error(&error) => Ok(None),
+            found => found.map(Some),
+        }
+    }
+
+    /// Reads for which outer rows it returns one, and keeps that for the
+    /// statement. `None` if its WHERE asks for more than equal values, or if
+    /// other threads have to use it and can't.
+    fn learn(&self, e: &Execution, id: u64, portable: bool) -> Result<Option<query::Mine<Known>>, SqlError> {
+        let Some(split) = Split::of(self).filter(|s| s.exact) else { return Ok(None); };
+        if portable && !split.sides.portable(e.engine) { return Ok(None); }
+        let meter = &e.engine.memory;
+        let mark = meter.mark();
+        let found = Known::collect(self, e, split);
+        meter.release(mark);
+        let (known, bytes) = found?;
+        meter.keep(bytes)?;
+        let known = Arc::new(Arc::new(known));
+        e.memo()?.matches.insert(id, Seen::Known(known.clone()));
+        Ok(Some(known))
+    }
+
+    /// Learns it before any row asks, for other threads to use.
+    fn foresee(&self, e: &Execution) -> Result<bool, SqlError> {
+        let Some(id) = self.id.0 else { return Ok(false); };
+        let seen = e.memo()?.matches.get(&id).cloned();
+        match seen {
+            Some(Seen::Known(known)) => Ok(known.sides.portable(e.engine)),
+            Some(Seen::Plain) => Ok(false),
+            _ => Ok(self.steady(e) && self.learn(e, id, true)?.is_some()),
+        }
+    }
+
     /// The rows that can pass WHERE beside `outer`, as far as the statement
     /// keeps them; `None` if the sources have to be read.
     pub(super) fn matching(&self, e: &Execution, outer: &[Value]) -> Result<Option<Arc<Vec<Row>>>, SqlError> {
@@ -146,8 +355,8 @@ impl Plan {
         if outer.is_empty() || self.filter.is_none() || self.alone() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
         let next = match seen {
-            Some(Seen::Plain) => return Ok(None),
-            Some(Seen::Kept(m)) => return match m.find(self, e, outer) {
+            Some(Seen::Plain | Seen::Known(_)) => return Ok(None),
+            Some(Seen::Kept(m)) => return match m.find(e, outer) {
                 Err(error) if !final_error(&error) => Ok(None),
                 found => found.map(Some),
             },

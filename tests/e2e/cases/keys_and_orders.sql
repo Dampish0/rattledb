@@ -1,0 +1,40 @@
+-- groups, windows and first rows by keys of all kinds, with NULLs
+create schema keys_and_orders;
+set search_path = keys_and_orders;
+create table g (id int primary key, i2 int2, i4 int4, i8 int8, n numeric, t text, f float8, b bool, pad text);
+insert into g select i, case when i % 10 = 0 then null else (i % 7 - 3)::int2 end, case when i % 9 = 0 then null else i % 1000 - 500 end, case when i % 8 = 0 then null else (i % 5)::int8 * 4000000000 - 8000000000 end, case when i % 7 = 0 then null else (i % 40)::numeric / 4 end, case when i % 6 = 0 then null else 'text ' || i % 30 end, (i % 16) / 4.0, i % 3 = 0, repeat('z', 60) from generate_series(1, 60000) i;
+create table small as select * from g where id <= 40;
+analyze;
+select i2, count(*), sum(id), min(t), max(t) from g group by i2 order by i2;
+select i8, count(*), sum(i4), avg(n), min(n), max(n) from g group by i8 order by i8;
+select count(*), sum(c), min(i4), max(i4) from (select i4, count(*) c from g group by i4) q;
+select n, count(*), sum(i8) from g where i2 = 2 group by n order by n nulls first limit 6;
+select t, count(*), max(f), bool_and(b) from g where id % 3 = 1 group by t order by t;
+select i2, t, count(*) from g where i4 between 1 and 40 group by i2, t order by i2, t limit 8;
+select i2, count(*) from small group by i2 order by i2;
+select i2, i4 is null, count(*), count(i4), count(distinct t), count(distinct n) from g group by 1, 2 order by 1, 2 limit 7;
+select count(distinct i4), count(distinct i8), count(distinct t), count(distinct n), count(distinct f) from g;
+select max(t), min(t), max(pad), max(i2), min(i8), max(n), max(f) from g;
+select i2 from small group by i2 having count(*) > 3 order by i2;
+select coalesce(i2, 0::int2), count(*) from g group by coalesce(i2, 0::int2) order by 1;
+select i2, i8, grouping(i2, i8), count(*) from g where id < 5000 group by rollup (i2, i8) order by 1, 2, 3 limit 9;
+-- windows: the partitions' and peers' borders, with NULLs on either side
+select count(*), sum(r), sum(k), sum(d) from (select row_number() over w r, rank() over w k, dense_rank() over w d from g window w as (partition by i2 order by i4)) q;
+select sum(s), max(s), min(c) from (select sum(i4) over (partition by i8 order by i4, id) s, count(*) over (partition by i8 order by i4) c from g) q;
+select id, i2, row_number() over (partition by i2 order by t nulls first, id desc) r, count(*) over (partition by i2) c from small order by id limit 12;
+select id, t, rank() over (order by t), sum(id) over (order by t), lag(t) over (order by id), first_value(id) over (partition by t order by id desc) from small order by id limit 12;
+select id, n, i4, sum(n) over (partition by b order by i4 desc nulls last, id), max(t) over (partition by b order by id) from small order by id limit 12;
+select id, avg(n) over (partition by i2 order by id rows between 1 preceding and 1 following), last_value(t) over (partition by i2 order by f range between unbounded preceding and current row) is null as l from small order by id limit 12;
+select id, row_number() over (order by i2 % 2, id), row_number() over (partition by i4 % 3 order by f, id) from small order by id limit 12;
+select id, row_number() over (partition by i2 order by id) from small where id < 0;
+select t, r from (select t, row_number() over (partition by t order by i4, id) r from g) q where r = 1 order by t limit 4;
+-- the first rows
+select id, i4, t from g order by i4, id limit 4;
+select id, i4, t from g order by i4 desc, id limit 4;
+select id, i4, t from g order by i4 nulls first, id desc limit 4;
+select id, t from g order by t desc nulls last, id limit 4 offset 3;
+select id, n, i8 from g order by n desc, i8, id limit 4;
+select id, f from g where t is not null order by f, t, id limit 4;
+select id, i4 + i2 from g order by i4 + i2, id limit 4;
+select id, i4 from small order by i4, id limit 100 offset 38;
+drop schema keys_and_orders cascade;

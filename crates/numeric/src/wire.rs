@@ -57,8 +57,12 @@ impl Numeric {
         // Nearly every number fits into the first of the two.
         let mut few = [0u16; FEW];
         let mut many = Vec::with_capacity(if n > FEW { n.min(bytes.len() / 2) } else { 0 });
+        let mut groups = bytes.get(8..).unwrap_or_default().chunks(2);
         for i in 0..n {
-            let d = word(bytes, 8 + 2 * i)?;
+            let d = match groups.next() {
+                Some(&[a, b]) => u16::from_be_bytes([a, b]),
+                _ => return Err(short()),
+            };
             if d >= 10000 {
                 return Err(invalid("digit"));
             }

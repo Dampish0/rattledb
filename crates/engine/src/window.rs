@@ -160,12 +160,29 @@ pub fn put(values: &mut Row,slot: usize,v: Value) -> Result<(),SqlError> {
 
 pub struct Input {
     pub row: Row,
+    /// Empty until there is a first value to put into it.
     pub finished: Row,
     pub set: usize,
+    /// Empty if the sort keys are columns of `row`.
     pub keys: Row,
 }
 
 impl Input {
+    /// The sort key at `n`, which is in the column that `slots` has for it if
+    /// that is given.
+    fn key(&self,n: usize,slots: Option<&[usize]>) -> Option<&Value> {
+        sorting::key_of(if slots.is_some() { &self.row } else { &self.keys },slots,n)
+    }
+
+    /// Whether one of `keys` isn't the same in both, from the one at `from` on.
+    fn differs(&self,other: &Input,keys: &[SortKey],from: usize,slots: Option<&[usize]>) -> bool {
+        for (n,key) in keys.iter().enumerate().skip(from) {
+            let (Some(a),Some(b)) = (self.key(n,slots),other.key(n,slots)) else { return false; };
+            if compare_keys(std::slice::from_ref(a),std::slice::from_ref(b),std::slice::from_ref(key)) != Ordering::Equal { return true; }
+        }
+        false
+    }
+
     fn value(&self,contexts: &[Execution],b: &Bound) -> Result<Value,SqlError> {
         eval(contexts.get(self.set).ok_or_else(scalar::bad)?,b,&self.row,&self.finished)
     }
@@ -198,56 +215,89 @@ impl Call {
         !self.keys.is_empty() && self.keys.iter().all(|k| db.portable(&k.bound) && join::quiet(&k.bound))
     }
 
-    /// Works out the keys of the rows and sorts them.
-    pub fn arrange(&self,contexts: &[Execution],rows: &mut Vec<Input>) -> Result<(),SqlError> {
+    /// The columns of the rows that the sort keys are, if they are nothing else.
+    fn slots(&self,contexts: &[Execution]) -> Option<Vec<usize>> {
+        // What a grouping set doesn't have is NULL, whatever the row says.
+        if contexts.len() != 1 || !contexts.iter().all(|e| e.missing.is_empty()) { return None; }
+        self.keys.iter().map(|k| k.bound.kind.column_slot()).collect()
+    }
+
+    /// Works out the keys of the rows and sorts them. Returns the keys if
+    /// they have a short form.
+    pub(super) fn arrange(&self,contexts: &[Execution],rows: &mut Vec<Input>) -> Result<Option<sorting::Sorted>,SqlError> {
         let db = contexts.first().ok_or_else(scalar::bad)?;
+        if let Some(slots) = self.slots(contexts) {
+            db.engine.check_cancel()?;
+            if self.keys.is_empty() { return Ok(None); }
+            return Ok(sorting::sort_window(rows,&self.keys,Some(&slots),None));
+        }
         for r in rows.iter_mut() {
             db.engine.check_cancel()?;
             r.keys.clear();
             for key in &self.keys { r.keys.push(r.value(contexts,&key.bound)?); }
             if !r.keys.is_empty() { db.hold(crate::memory::row_bytes(&r.keys))?; }
         }
-        if !self.keys.is_empty() {
-            sorting::sort_window(rows,&self.keys);
-        }
-        Ok(())
+        if self.keys.is_empty() { return Ok(None); }
+        Ok(sorting::sort_window(rows,&self.keys,None,None))
     }
 
     /// Whether it doesn't matter which rows are peers.
     fn peerless(&self) -> bool { matches!(self.name.as_str(),"row_number"|"ntile"|"lead"|"lag") }
 
     /// `arranged` says that the rows are those of parts that went through
-    /// [`Self::arrange`], which leaves little to do for the sort.
+    /// [`Self::arrange`], which leaves little to do for the sort, and has the
+    /// keys if it gave them for every part. `extra` is how many values the
+    /// calls of the query add to a row.
     /// Peer starts include a partition-end sentinel, so every group is a half-open interval.
     /// Where peers don't matter, the partition is one group.
-    pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>,arranged: bool) -> Result<(),SqlError> {
-        if arranged { sorting::sort_window(rows,&self.keys); } else { self.arrange(contexts,rows)?; }
+    pub fn run(&self,contexts: &[Execution],rows: &mut Vec<Input>,arranged: Option<Option<sorting::Sorted>>,extra: usize) -> Result<(),SqlError> {
+        let slots = self.slots(contexts);
+        let slots = slots.as_deref();
+        let sorted = match arranged {
+            Some(known) => sorting::sort_window(rows,&self.keys,slots,known),
+            None => self.arrange(contexts,rows)?,
+        };
+        contexts.first().ok_or_else(scalar::bad)?.engine.check_cancel()?;
         let part = self.keys.get(..self.split).ok_or_else(scalar::bad)?;
-        let rest: &[SortKey] = if self.peerless() { &[] } else { self.keys.get(self.split..).ok_or_else(scalar::bad)? };
+        let peerless = self.peerless() || self.keys.len() <= self.split;
+        let all = self.keys.len();
         let mut start = 0usize;
         while start < rows.len() {
             let mut end = start.saturating_add(1);
             let mut peers = vec![0usize];
-            while let Some(r) = rows.get(end) {
-                let prev = rows.get(end.saturating_sub(1)).ok_or_else(scalar::bad)?;
-                if compare_keys(&prev.keys,&r.keys,part) != Ordering::Equal { break; }
-                if !rest.is_empty() {
-                    let (a,b) = (prev.keys.get(self.split..).unwrap_or_default(),r.keys.get(self.split..).unwrap_or_default());
-                    if compare_keys(a,b,rest) != Ordering::Equal { peers.push(end.saturating_sub(start)); }
+            while end < rows.len() {
+                if let Some(keys) = &sorted {
+                    if !keys.equal(end,0,self.split) { break; }
+                    if !peerless && !keys.equal(end,self.split,all) { peers.push(end.saturating_sub(start)); }
+                } else {
+                    let (Some(prev),Some(r)) = (rows.get(end.saturating_sub(1)),rows.get(end)) else { return Err(scalar::bad()); };
+                    if prev.differs(r,part,0,slots) { break; }
+                    if !peerless && prev.differs(r,&self.keys,self.split,slots) { peers.push(end.saturating_sub(start)); }
                 }
                 end = end.saturating_add(1);
             }
             peers.push(end.saturating_sub(start));
             let slice = rows.get_mut(start..end).ok_or_else(scalar::bad)?;
-            self.partition(contexts,slice,&peers)?;
+            for r in slice.iter_mut() { if r.finished.is_empty() { r.finished.resize(extra,Value::Null); } }
+            self.partition(contexts,slice,&peers,slots)?;
             start = end;
         }
         Ok(())
     }
 
-    fn partition(&self,contexts: &[Execution],rows: &mut [Input],peers: &[usize]) -> Result<(),SqlError> {
+    fn partition(&self,contexts: &[Execution],rows: &mut [Input],peers: &[usize],slots: Option<&[usize]>) -> Result<(),SqlError> {
         let db = contexts.first().ok_or_else(scalar::bad)?;
         let n = rows.len();
+        // An aggregate can have any of the names below.
+        let name = if self.agg.is_some() { "" } else { self.name.as_str() };
+        if name == "row_number" {
+            for (i,r) in rows.iter_mut().enumerate() {
+                db.engine.check_cancel()?;
+                put(&mut r.finished,self.slot,Value::Int8(i.saturating_add(1) as i64))?;
+            }
+            return Ok(());
+        }
+        let plain = self.agg.as_ref().and_then(eval::plain);
         let mut group = 0usize;
         let mut running = self.agg.as_ref().map(AggState::new);
         let mut tree = Vec::new();
@@ -265,8 +315,7 @@ impl Call {
             };
             // Of what a frame's aggregate collects, only the value stays.
             let mark = db.engine.memory.mark();
-            let value = match self.name.as_str() {
-                "row_number" => Value::Int8(i.saturating_add(1) as i64),
+            let value = match name {
                 "rank" => Value::Int8(lo.saturating_add(1) as i64),
                 "dense_rank" => Value::Int8(group.saturating_add(1) as i64),
                 "percent_rank" => Value::Float8(lo as f64 / n.saturating_sub(1).max(1) as f64),
@@ -286,14 +335,14 @@ impl Call {
                 "lead"|"lag" => {
                     let delta = if self.args.len() > 1 { arg(i,1)? } else { Value::Int4(1) };
                     if let Value::Int4(d) = delta {
-                        let d = if self.name == "lag" { -(d as i64) } else { d as i64 };
+                        let d = if name == "lag" { -(d as i64) } else { d as i64 };
                         let pos = (i as i64).saturating_add(d);
                         if pos >= 0 && (pos as usize) < n { arg(pos as usize,0)? }
                         else if self.args.len() == 3 { arg(i,2)? } else { Value::Null }
                     } else { Value::Null }
                 }
                 _ => {
-                    let edge = |b: &Boundary,end| self.boundary(db,rows,peers,i,group,b,end);
+                    let edge = |b: &Boundary,end| self.boundary(db,rows,peers,i,group,b,end,slots);
                     let a = edge(&self.frame.start,false)?;
                     let b = edge(&self.frame.end,true)?;
                     if let Some(spec) = &self.agg {
@@ -302,7 +351,11 @@ impl Call {
                             if a == 0 && self.frame.exclude.is_empty() && b >= cursor {
                                 if let Some(state) = &mut running {
                                     for r in rows.get(cursor..b).ok_or_else(scalar::bad)? {
-                                        state.step(contexts.get(r.set).ok_or_else(scalar::bad)?,spec,&r.row,&r.finished)?;
+                                        let e = contexts.get(r.set).ok_or_else(scalar::bad)?;
+                                        match &plain {
+                                            Some(plain) => state.count_in(e,spec,plain,&r.row)?,
+                                            None => state.step(e,spec,&r.row,&r.finished)?,
+                                        }
                                     }
                                     cursor = b;
                                     answer = state.peek(db,spec)?;
@@ -327,7 +380,7 @@ impl Call {
                         result.clone()
                     } else {
                         let ranges = spans(a,b,lo,hi,i,&self.frame.exclude);
-                        let mut nth = match self.name.as_str() {
+                        let mut nth = match name {
                             "first_value" => Some(1usize),
                             "last_value" => Some(ranges.iter().fold(0usize,|n,(x,y)| n.saturating_add(y.saturating_sub(*x)))),
                             _ => match arg(i,1)? {
@@ -352,7 +405,7 @@ impl Call {
     }
 
     fn boundary(&self, db: &Execution, rows: &[Input], peers: &[usize], i: usize,
-        group: usize, edge: &Boundary, end: bool) -> Result<usize,SqlError> {
+        group: usize, edge: &Boundary, end: bool, slots: Option<&[usize]>) -> Result<usize,SqlError> {
         let n = rows.len();
         let physical = self.frame.unit == "rows";
         let plus = usize::from(end);
@@ -383,7 +436,7 @@ impl Call {
         // A RANGE bound is a lower/upper bound in the sorted partition.
         // NULL ordering keys only match their own peer group.
         let key = self.keys.get(self.split).ok_or_else(scalar::bad)?;
-        let at = |j| rows.get(j).and_then(|r: &Input| r.keys.get(self.split)).ok_or_else(scalar::bad);
+        let at = |j| rows.get(j).and_then(|r: &Input| r.key(self.split,slots)).ok_or_else(scalar::bad);
         let x = at(i)?;
         if x.is_null() { return Ok(current); }
         let add = after != key.descending;

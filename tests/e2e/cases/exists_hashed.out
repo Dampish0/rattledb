@@ -1,0 +1,475 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema exists_hashed;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = exists_hashed;
+--
+tag: SET
+
+=== #3 (line 4)
+create table o (id int primary key, a int, t text, n numeric, d date, pad text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into o select i, case when i % 11 = 0 then null else i % 5000 end, case when i % 13 = 0 then null else 'k' || i % 3000 end, case when i % 17 = 0 then null else (i % 700)::numeric / 10 end, date '2024-01-01' + i % 400, repeat('x', 60) from generate_series(1, 70000) i;
+--
+tag: INSERT 0 70000
+
+=== #5 (line 6)
+create table s (id int primary key, a int, b bigint, t text, n numeric, d date, x int);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into s select i, case when i % 7 = 0 then null else i * 3 end, i * 5, case when i % 9 = 0 then null else 'k' || i * 2 end, case when i % 8 = 0 then null else (i % 300)::numeric(10, 3) / 5 end, date '2024-06-01' + i % 90, i % 50 from generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #7 (line 8)
+create table few (id int, a int, t text);
+--
+tag: CREATE TABLE
+
+=== #8 (line 9)
+insert into few values (1, 3, 'k2'), (2, null, 'k4'), (3, 9, null), (4, 100000, 'none');
+--
+tag: INSERT 0 4
+
+=== #9 (line 10)
+create table none (a int, t text);
+--
+tag: CREATE TABLE
+
+=== #10 (line 11)
+analyze;
+--
+tag: ANALYZE
+
+=== #11 (line 12)
+select count(*), sum(id) from o where exists (select 1 from s where s.a = o.a);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 18176 | 636151347
+tag: SELECT 1
+
+=== #12 (line 13)
+select count(*), sum(id) from o where not exists (select 1 from s where s.a = o.a);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 51824 | 1813883653
+tag: SELECT 1
+
+=== #13 (line 14)
+select count(*), sum(id) from o where exists (select * from s where s.a = o.a and s.x < 10);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3719 | 130097252
+tag: SELECT 1
+
+=== #14 (line 15)
+select count(*), sum(id) from o where not exists (select from s where o.a = s.a and s.x < 10 and s.t is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 66694 | 2334316273
+tag: SELECT 1
+
+=== #15 (line 16)
+select count(*), sum(id) from o where exists (select 1 from s where s.t = o.t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 28710 | 1004867866
+tag: SELECT 1
+
+=== #16 (line 17)
+select count(*), sum(id) from o where not exists (select 1 from s where s.t = o.t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 41290 | 1445167134
+tag: SELECT 1
+
+=== #17 (line 18)
+select count(*), sum(id) from o where exists (select 1 from s where s.n = o.n);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 28237 | 986915272
+tag: SELECT 1
+
+=== #18 (line 19)
+select count(*), sum(id) from o where exists (select 1 from s where s.d = o.d);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 15750 | 551194875
+tag: SELECT 1
+
+=== #19 (line 20)
+select count(*), sum(id) from o where exists (select 1 from s where s.b = o.a);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12715 | 445035460
+tag: SELECT 1
+
+=== #20 (line 21)
+select count(*), sum(id) from o where exists (select 1 from s where s.b = o.a + 1);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12728 | 445505452
+tag: SELECT 1
+
+=== #21 (line 22)
+select count(*), sum(id) from o where exists (select 1 from s where s.a = o.a and s.t = o.t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5 | 190000
+tag: SELECT 1
+
+=== #22 (line 23)
+select count(*), sum(id) from o where not exists (select 1 from s where s.a = o.a and s.n = o.n);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 69990 | 2449568400
+tag: SELECT 1
+
+=== #23 (line 25)
+select count(*), sum(id) from o where exists (select 1 from s where s.a = o.a and o.id > 60000);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2598 | 168867402
+tag: SELECT 1
+
+=== #24 (line 26)
+select count(*), sum(id) from o where not exists (select 1 from s where s.a = o.a and o.id > 60000);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 67402 | 2281167598
+tag: SELECT 1
+
+=== #25 (line 27)
+select count(*), sum(id) from o where id < 3000 and exists (select 1 from s where s.a = o.a and s.x < o.id % 40);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 299 | 433779
+tag: SELECT 1
+
+=== #26 (line 28)
+select count(*), sum(id) from o where id < 3000 and exists (select 1 from s where s.a = o.a and s.n is distinct from o.n);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 773 | 1159602
+tag: SELECT 1
+
+=== #27 (line 30)
+select count(*), sum(id) from o where exists (select 1 from s where s.a = o.a) and not exists (select 1 from s where s.t = o.t) and n > 5;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 9441 | 328952552
+tag: SELECT 1
+
+=== #28 (line 31)
+select count(*), sum(id) from o where exists (select 1 from s where s.a = o.a) or exists (select 1 from few where few.t = o.t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 18208 | 637204447
+tag: SELECT 1
+
+=== #29 (line 32)
+select exists (select 1 from s where s.a = o.a) as e, count(*), sum(id) from o group by 1 order by 1;
+--
+columns: e (bool 16) | count (int8 20) | sum (int8 20)
+row: f | 51824 | 1813883653
+row: t | 18176 | 636151347
+tag: SELECT 2
+
+=== #30 (line 33)
+select a % 3 as g, count(*) from o where exists (select 1 from s where s.a = o.a and s.x = 7) group by 1 order by 1;
+--
+columns: g (int4 23) | count (int8 20)
+row: 0 | 368
+tag: SELECT 1
+
+=== #31 (line 34)
+select id, a, t from o where exists (select 1 from s where s.a = o.a and s.x = 7) order by id limit 5;
+--
+columns: id (int4 23) | a (int4 23) | t (text 25)
+row: 171 | 171 | k171
+row: 321 | 321 | k321
+row: 471 | 471 | k471
+row: 621 | 621 | k621
+row: 771 | 771 | k771
+tag: SELECT 5
+
+=== #32 (line 35)
+select id, a from o where exists (select 1 from s where s.a = o.a) and not exists (select 1 from s where s.t = o.t) order by a desc, id limit 5;
+--
+columns: id (int4 23) | a (int4 23)
+row: 4995 | 4995
+row: 9995 | 4995
+row: 14995 | 4995
+row: 19995 | 4995
+row: 24995 | 4995
+tag: SELECT 5
+
+=== #33 (line 36)
+select o.id, few.id from o join few on few.a = o.a where exists (select 1 from s where s.a = o.a) order by 1, 2 limit 4;
+--
+columns: id (int4 23) | id (int4 23)
+row: 3 | 1
+row: 9 | 3
+row: 5003 | 1
+row: 5009 | 3
+tag: SELECT 4
+
+=== #34 (line 38)
+select count(*) from o where exists (select 1 from s where s.a = o.a limit 1);
+--
+columns: count (int8 20)
+row: 18176
+tag: SELECT 1
+
+=== #35 (line 39)
+select count(*) from o where exists (select 1 from s where s.a = o.a limit 0);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #36 (line 40)
+select count(*) from o where id < 2000 and exists (select 1 from s where s.x = o.a offset 1);
+--
+columns: count (int8 20)
+row: 45
+tag: SELECT 1
+
+=== #37 (line 41)
+select count(*) from o where id < 2000 and exists (select count(*) from s where s.a = o.a);
+--
+columns: count (int8 20)
+row: 1999
+tag: SELECT 1
+
+=== #38 (line 42)
+select count(*) from o where id < 2000 and exists (select s.x from s where s.a = o.a group by s.x having count(*) > 1);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #39 (line 43)
+select count(*) from o where id < 2000 and exists (select 1 / 0 from s where s.a = o.a);
+--
+columns: count (int8 20)
+row: 519
+tag: SELECT 1
+
+=== #40 (line 44)
+select count(*) from o where exists (select 1 from none where none.a = o.a);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #41 (line 45)
+select count(*) from o where not exists (select 1 from none where none.a = o.a);
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #42 (line 46)
+select count(*) from o where exists (select 1 from s where s.a = 9);
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #43 (line 48)
+select count(*) from o where exists (select 1 from s where s.a = o.a and 1 / (s.id - 5) = 0);
+--
+ERROR 22012 division by zero
+
+=== #44 (line 49)
+select count(*) from none where exists (select 1 from s where s.a = none.a and 1 / (s.id - 5) = 0);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #45 (line 51)
+select count(*), sum(id) from o where a in (select a from s where x < 10);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3719 | 130097252
+tag: SELECT 1
+
+=== #46 (line 52)
+select count(*), sum(id) from o where a not in (select a from s where x < 10);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 0 | NULL
+tag: SELECT 1
+
+=== #47 (line 53)
+select count(*), sum(id) from o where a not in (select a from s where a is not null and x < 10);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 59918 | 2097220022
+tag: SELECT 1
+
+=== #48 (line 54)
+select count(*), sum(id) from o where a in (select b from s);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12715 | 445035460
+tag: SELECT 1
+
+=== #49 (line 55)
+select count(*), sum(id) from o where t in (select t from s where x > 40);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5174 | 181408048
+tag: SELECT 1
+
+=== #50 (line 56)
+select count(*), sum(id) from o where t not in (select t from s where x > 40 and t is not null) and a = 3;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 12 | 375036
+tag: SELECT 1
+
+=== #51 (line 57)
+select count(*), sum(id) from o where n in (select n from s);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 28237 | 986915272
+tag: SELECT 1
+
+=== #52 (line 58)
+select count(*), sum(id) from o where n <> all (select n from s where n is not null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 37646 | 1319012377
+tag: SELECT 1
+
+=== #53 (line 59)
+select count(*) from o where a in (select a from none);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #54 (line 60)
+select count(*) from o where a not in (select a from none);
+--
+columns: count (int8 20)
+row: 70000
+tag: SELECT 1
+
+=== #55 (line 61)
+select a in (select a from s where x < 10) as i, count(*) from o group by 1 order by 1;
+--
+columns: i (bool 16) | count (int8 20)
+row: t | 3719
+row: NULL | 66281
+tag: SELECT 2
+
+=== #56 (line 62)
+select b, count(*) from (select a in (select max(a) from s group by x) as b from o) q group by b order by b;
+--
+columns: b (bool 16) | count (int8 20)
+row: f | 63637
+row: NULL | 6363
+tag: SELECT 2
+
+=== #57 (line 64)
+select id from few where exists (select 1 from s where s.a = few.a) order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 3
+tag: SELECT 2
+
+=== #58 (line 65)
+select id from few where not exists (select 1 from s where s.a = few.a) order by id;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+tag: SELECT 2
+
+=== #59 (line 66)
+select id from few where not exists (select 1 from few f where f.a = few.a) order by id;
+--
+columns: id (int4 23)
+row: 2
+tag: SELECT 1
+
+=== #60 (line 67)
+select id, exists (select 1 from o where o.a = few.a), t in (select t from s) from few order by id;
+--
+columns: id (int4 23) | exists (bool 16) | ?column? (bool 16)
+row: 1 | t | t
+row: 2 | f | t
+row: 3 | t | NULL
+row: 4 | f | NULL
+tag: SELECT 4
+
+=== #61 (line 68)
+select a, count(*) from few group by grouping sets ((a), ()) having exists (select 1 from s where s.a = few.a) order by a;
+--
+columns: a (int4 23) | count (int8 20)
+row: 3 | 1
+row: 9 | 1
+tag: SELECT 2
+
+=== #62 (line 70)
+update few set t = 'seen' where exists (select 1 from s where s.a = few.a) returning id, t;
+--
+columns: id (int4 23) | t (text 25)
+row: 1 | seen
+row: 3 | seen
+tag: UPDATE 2
+
+=== #63 (line 71)
+delete from few where not exists (select 1 from s where s.a = few.a) returning id;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+tag: DELETE 2
+
+=== #64 (line 72)
+prepare p (int) as select count(*) from o where exists (select 1 from s where s.a = o.a and s.x < $1);
+--
+tag: PREPARE
+
+=== #65 (line 73)
+execute p (5);
+--
+columns: count (int8 20)
+row: 1860
+tag: SELECT 1
+
+=== #66 (line 74)
+execute p (50);
+--
+columns: count (int8 20)
+row: 18176
+tag: SELECT 1
+
+=== #67 (line 75)
+execute p (null);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #68 (line 76)
+drop schema exists_hashed cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA

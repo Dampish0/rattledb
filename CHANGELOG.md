@@ -25,6 +25,10 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
 - Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
+- Grouping, hash joins, window functions, `ORDER BY ... LIMIT` and `min` and `max` of text take a third to a half less processor time.
+- `EXISTS`, `NOT EXISTS` and `IN` over a sub-query that asks for equal values look each row up in a set of them, with several threads for a large table.
+- Large tables of inner joins are joined in the order that promises the least work, also with explicit `JOIN ... ON`, if the query groups or sorts the rows.
+- Joins and sub-queries that compare an `integer` with a `bigint` or `smallint` hash the values like those of one type, instead of comparing each pair.
 - A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
 - Calls of PL/pgSQL functions, row triggers and longer functions in SQL cost several times less, and so do loops, assignments and conditions in PL/pgSQL. Functions in SQL with several statements keep their plans too.
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.

@@ -30,7 +30,9 @@ They are the same as with one thread, down to the order of rows without an
 ORDER BY and to the row whose error is reported: the parts are put together in
 the table's order, and if several fail, the first part's error counts. Only
 sums, averages and statistics of `real` and `double precision` columns can
-differ in their last digits, as with PostgreSQL's parallel plans.
+differ in their last digits, as with PostgreSQL's parallel plans. That large
+tables may be [joined in another order](query.md) has nothing to do with the
+threads.
 
 ## When
 
@@ -62,6 +64,10 @@ A query is read in parts if
 - the expressions evaluated per row use operators and common functions on
   numbers, texts, dates, times, UUIDs, JSON and arrays of them. A sub-query, a
   user-defined function or type, and a volatile function keep it on one thread.
+  In the WHERE of a query over one table, `EXISTS`, `NOT EXISTS`, `IN` and
+  `NOT IN` over one table that isn't larger don't: the session's thread
+  collects their values first, and each thread looks its rows up in them
+  (`correlated.rs` `answered`).
 
 Window functions, HAVING, DISTINCT and the final sort run on the session's
 thread after the scan. Each part sorts its own rows, also for the first window,

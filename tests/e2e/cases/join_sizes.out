@@ -1,0 +1,362 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema join_sizes;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = join_sizes;
+--
+tag: SET
+
+=== #3 (line 4)
+create table big (id int primary key, a int, b int, v numeric, pad text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into big select i, i % 500, case when i % 19 = 0 then null else i % 20000 end, (i % 997)::numeric / 100, repeat('p', 60) from generate_series(1, 60000) i;
+--
+tag: INSERT 0 60000
+
+=== #5 (line 6)
+create table mid (id int primary key, big int, dim int, t text, pad text);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into mid select i, case when i % 23 = 0 then null else (i * 13) % 60000 + 1 end, i % 300, 't' || i % 40, repeat('q', 60) from generate_series(1, 50000) i;
+--
+tag: INSERT 0 50000
+
+=== #7 (line 8)
+create table dim (id int primary key, k int, name text);
+--
+tag: CREATE TABLE
+
+=== #8 (line 9)
+insert into dim select i, i % 25, 'd' || i from generate_series(1, 300) i;
+--
+tag: INSERT 0 300
+
+=== #9 (line 10)
+create table twice (k int, n int);
+--
+tag: CREATE TABLE
+
+=== #10 (line 11)
+insert into twice select i % 25, i from generate_series(1, 50) i;
+--
+tag: INSERT 0 50
+
+=== #11 (line 12)
+insert into twice values (null, 99), (null, 98);
+--
+tag: INSERT 0 2
+
+=== #12 (line 13)
+create table none (id int);
+--
+tag: CREATE TABLE
+
+=== #13 (line 14)
+analyze;
+--
+tag: ANALYZE
+
+=== #14 (line 15)
+select count(*), sum(big.a), sum(big.v) from big join mid on mid.big = big.id join dim on dim.id = mid.dim where dim.k = 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 1913 | 483295 | 9488.07000000000000000000
+tag: SELECT 1
+
+=== #15 (line 16)
+select count(*), sum(big.a), sum(big.v) from dim join mid on dim.id = mid.dim join big on mid.big = big.id where dim.k = 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 1913 | 483295 | 9488.07000000000000000000
+tag: SELECT 1
+
+=== #16 (line 17)
+select count(*), sum(big.a), sum(big.v) from big, mid, dim where mid.big = big.id and dim.id = mid.dim and dim.k = 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 1913 | 483295 | 9488.07000000000000000000
+tag: SELECT 1
+
+=== #17 (line 18)
+select count(*), sum(big.a), min(mid.t), max(dim.name) from dim join mid on dim.id = mid.dim join big on mid.big = big.id;
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: 47668 | 11899619 | t0 | d99
+tag: SELECT 1
+
+=== #18 (line 19)
+select dim.k, count(*), sum(big.a), avg(big.v) from big join mid on mid.big = big.id join dim on dim.id = mid.dim group by dim.k order by dim.k;
+--
+columns: k (int4 23) | count (int8 20) | sum (int8 20) | avg (numeric 1700)
+row: 0 | 1755 | 423480 | 4.94567521367521367521
+row: 1 | 1913 | 481282 | 4.96464715107161526398
+row: 2 | 1914 | 459153 | 4.95673981191222570533
+row: 3 | 1913 | 483295 | 4.95978567694720334553
+row: 4 | 1913 | 459639 | 4.95354417145844223732
+row: 5 | 1913 | 483808 | 4.94971249346576058547
+row: 6 | 1913 | 462152 | 4.96431782540512284370
+row: 7 | 1913 | 487821 | 4.96048614741244119185
+row: 8 | 1913 | 464165 | 4.94903293256664924203
+row: 9 | 1913 | 488334 | 4.95562467328802927339
+row: 10 | 1913 | 464678 | 4.93990067956089911134
+row: 11 | 1913 | 490847 | 4.95170412963930998432
+row: 12 | 1913 | 468691 | 4.95067433350757971772
+row: 13 | 1913 | 492860 | 4.94496079456351280711
+row: 14 | 1913 | 469204 | 4.94060115002613695766
+row: 15 | 1913 | 493373 | 4.93915838996340825928
+row: 16 | 1913 | 471717 | 4.95137480397281756404
+row: 17 | 1913 | 497386 | 4.95326189231573444851
+row: 18 | 1913 | 473730 | 4.94130162049137480397
+row: 19 | 1913 | 497899 | 4.94224777835859905907
+row: 20 | 1913 | 474243 | 4.93738107684265551490
+row: 21 | 1913 | 500412 | 4.95729221118661787768
+row: 22 | 1913 | 478256 | 4.96378985886042864611
+row: 23 | 1913 | 454425 | 4.95148980658651332985
+row: 24 | 1913 | 478769 | 4.94850496602195504443
+tag: SELECT 25
+
+=== #19 (line 20)
+select dim.k, count(*), sum(twice.n) from big join mid on mid.big = big.id join dim on dim.id = mid.dim join twice on twice.k = dim.k group by dim.k order by 2 desc, 1 limit 5;
+--
+columns: k (int4 23) | count (int8 20) | sum (int8 20)
+row: 2 | 3828 | 55506
+row: 1 | 3826 | 51651
+row: 3 | 3826 | 59303
+row: 4 | 3826 | 63129
+row: 5 | 3826 | 66955
+tag: SELECT 5
+
+=== #20 (line 21)
+select count(*), sum(twice.n) from twice join dim on dim.k = twice.k join mid on mid.dim = dim.id join big on big.id = mid.big and big.a < 50;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 9508 | 241714
+tag: SELECT 1
+
+=== #21 (line 23)
+select count(*), sum(big.a) from big join mid on mid.big = big.id and mid.t = 't7' join dim on dim.id = mid.dim and dim.k in (1, 2, 3);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 239 | 60328
+tag: SELECT 1
+
+=== #22 (line 24)
+select count(*), sum(big.a) from dim join mid on dim.id = mid.dim and dim.k < 5 and mid.id > 20000 join big on mid.big = big.id and big.a <> mid.dim;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5644 | 1384207
+tag: SELECT 1
+
+=== #23 (line 25)
+select count(*), sum(big.a) from big join mid on mid.big = big.id and mid.dim < big.a join dim on dim.id = mid.dim where big.b > 10000 or dim.k = 1;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 16400 | 5120719
+tag: SELECT 1
+
+=== #24 (line 26)
+select count(*), sum(big.a) from dim join mid on true join big on big.id = mid.big where dim.id = 5 and mid.dim = 7;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 160 | 46620
+tag: SELECT 1
+
+=== #25 (line 27)
+select count(*) from big join none on none.id = big.id join mid on mid.big = big.id;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #26 (line 29)
+select count(*), sum(big.a) from big join mid on mid.big = big.id join mid m2 on m2.big = big.id where m2.t = 't5' and m2.dim = 5;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 80 | 21380
+tag: SELECT 1
+
+=== #27 (line 30)
+select count(*), sum(x.a) from big x join big y on y.id = x.b join dim on dim.id = y.a where dim.name = 'd17';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 114 | 1938
+tag: SELECT 1
+
+=== #28 (line 32)
+select count(*), sum(big.a), count(dim.id) from big join mid on mid.big = big.id left join dim on dim.id = mid.dim and dim.k = 3;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 47827 | 11931578 | 1913
+tag: SELECT 1
+
+=== #29 (line 33)
+select count(*), count(big.id), count(dim.id) from dim left join mid on dim.id = mid.dim join big on mid.big = big.id;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 47668 | 47668 | 47668
+tag: SELECT 1
+
+=== #30 (line 34)
+select count(*), sum(big.a) from big join (select big as id, dim from mid where t = 't1') m using (id) join dim on dim.id = m.dim;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1195 | 303730
+tag: SELECT 1
+
+=== #31 (line 35)
+select count(*), sum(q.n) from (select count(*) as n from big join mid on mid.big = big.id join dim on dim.id = mid.dim group by dim.name) q;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 299 | 47668
+tag: SELECT 1
+
+=== #32 (line 37)
+select big.id, mid.id, dim.name from dim join mid on dim.id = mid.dim join big on mid.big = big.id where dim.k = 3 order by mid.id limit 5;
+--
+columns: id (int4 23) | id (int4 23) | name (text 25)
+row: 40 | 3 | d3
+row: 365 | 28 | d28
+row: 690 | 53 | d53
+row: 1015 | 78 | d78
+row: 1340 | 103 | d103
+tag: SELECT 5
+
+=== #33 (line 38)
+select big.id, mid.id, dim.name, twice.n from twice join dim on dim.k = twice.k join mid on mid.dim = dim.id join big on big.id = mid.big order by mid.id desc, twice.n limit 6;
+--
+columns: id (int4 23) | id (int4 23) | name (text 25) | n (int4 23)
+row: 50001 | 50000 | d200 | 25
+row: 50001 | 50000 | d200 | 50
+row: 49988 | 49999 | d199 | 24
+row: 49988 | 49999 | d199 | 49
+row: 49975 | 49998 | d198 | 23
+row: 49975 | 49998 | d198 | 48
+tag: SELECT 6
+
+=== #34 (line 39)
+select * from (select dim.id as d, big.id as b, mid.t from dim join mid on dim.id = mid.dim join big on mid.big = big.id order by mid.id, 1 offset 1000 limit 3) q order by b;
+--
+columns: d (int4 23) | b (int4 23) | t (text 25)
+row: 149 | 13638 | t9
+row: 150 | 13651 | t10
+row: 151 | 13664 | t11
+tag: SELECT 3
+
+=== #35 (line 40)
+select big.id, m.id from mid m join big on big.id = m.big where big.a = 499 and m.dim = 17 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #36 (line 42)
+create table sizes (i2 int2, i4 int4, i8 int8);
+--
+tag: CREATE TABLE
+
+=== #37 (line 43)
+insert into sizes select case when i % 5 = 0 then null else i end, i * 3, i * 7 from generate_series(-50, 3000) i;
+--
+tag: INSERT 0 3051
+
+=== #38 (line 44)
+insert into sizes values (32767, 2147483647, 9223372036854775807), (-32768, -2147483648, -9223372036854775808);
+--
+tag: INSERT 0 2
+
+=== #39 (line 45)
+select count(*), sum(big.a), sum(sizes.i4) from big join sizes on sizes.i8 = big.id;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 3000 | 748500 | 13504500
+tag: SELECT 1
+
+=== #40 (line 46)
+select count(*), sum(big.a), sum(sizes.i4) from sizes join big on sizes.i2 = big.b;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 6821 | 1706356 | 30697068
+tag: SELECT 1
+
+=== #41 (line 47)
+select count(*), sum(x.i4) from sizes x join sizes y on x.i2 = y.i8 and x.i8 > y.i4;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 343 | 1544151
+tag: SELECT 1
+
+=== #42 (line 48)
+select count(*), sum(x.i4) from sizes x left join sizes y on x.i8 = y.i2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3053 | 13500674
+tag: SELECT 1
+
+=== #43 (line 49)
+select x.i2, y.i8 from sizes x full join sizes y on x.i2 = y.i8 where x.i4 > 8970 or y.i8 > 20980 order by 1, 2;
+--
+columns: i2 (int2 21) | i8 (int8 20)
+row: 2991 | NULL
+row: 2992 | NULL
+row: 2993 | NULL
+row: 2994 | NULL
+row: 2996 | 2996
+row: 2997 | NULL
+row: 2998 | NULL
+row: 2999 | NULL
+row: 32767 | NULL
+row: NULL | 20986
+row: NULL | 20993
+row: NULL | 21000
+row: NULL | 9223372036854775807
+row: NULL | NULL
+row: NULL | NULL
+tag: SELECT 15
+
+=== #44 (line 50)
+select count(*) from big where id in (select i8 from sizes) and a not in (select i2 from sizes where i2 is not null);
+--
+columns: count (int8 20)
+row: 600
+tag: SELECT 1
+
+=== #45 (line 51)
+select count(*) from sizes where i8 = any (select id from big) or exists (select 1 from mid where mid.big = sizes.i8 and mid.dim = 7);
+--
+columns: count (int8 20)
+row: 3000
+tag: SELECT 1
+
+=== #46 (line 52)
+select count(*), sum(big.a) from sizes join mid on mid.big = sizes.i8 join big on big.id = sizes.i8 join dim on dim.id = mid.dim where dim.k = 4;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 99 | 23972
+tag: SELECT 1
+
+=== #47 (line 54)
+select count(*) from dim join mid on dim.id = mid.dim join big on mid.big = big.id where 1 / (dim.k - 100) = 0;
+--
+columns: count (int8 20)
+row: 47668
+tag: SELECT 1
+
+=== #48 (line 55)
+select count(*) from dim join mid on dim.id = mid.dim join big on mid.big = big.id where 1 / (big.a - 7) = 0;
+--
+ERROR 22012 division by zero
+
+=== #49 (line 56)
+drop schema join_sizes cascade;
+--
+notice: NOTICE 00000 drop cascades to 6 other objects
+tag: DROP SCHEMA

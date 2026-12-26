@@ -1,0 +1,394 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema keys_and_orders;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = keys_and_orders;
+--
+tag: SET
+
+=== #3 (line 4)
+create table g (id int primary key, i2 int2, i4 int4, i8 int8, n numeric, t text, f float8, b bool, pad text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into g select i, case when i % 10 = 0 then null else (i % 7 - 3)::int2 end, case when i % 9 = 0 then null else i % 1000 - 500 end, case when i % 8 = 0 then null else (i % 5)::int8 * 4000000000 - 8000000000 end, case when i % 7 = 0 then null else (i % 40)::numeric / 4 end, case when i % 6 = 0 then null else 'text ' || i % 30 end, (i % 16) / 4.0, i % 3 = 0, repeat('z', 60) from generate_series(1, 60000) i;
+--
+tag: INSERT 0 60000
+
+=== #5 (line 6)
+create table small as select * from g where id <= 40;
+--
+tag: SELECT 40
+
+=== #6 (line 7)
+analyze;
+--
+tag: ANALYZE
+
+=== #7 (line 8)
+select i2, count(*), sum(id), min(t), max(t) from g group by i2 order by i2;
+--
+columns: i2 (int2 21) | count (int8 20) | sum (int8 20) | min (text 25) | max (text 25)
+row: -3 | 7714 | 231411432 | text 1 | text 9
+row: -2 | 7715 | 231437144 | text 1 | text 9
+row: -1 | 7715 | 231462856 | text 1 | text 9
+row: 0 | 7714 | 231428568 | text 1 | text 9
+row: 1 | 7714 | 231394289 | text 1 | text 9
+row: 2 | 7714 | 231420000 | text 1 | text 9
+row: 3 | 7714 | 231445711 | text 1 | text 9
+row: NULL | 6000 | 180030000 | text 10 | text 20
+tag: SELECT 8
+
+=== #8 (line 9)
+select i8, count(*), sum(i4), avg(n), min(n), max(n) from g group by i8 order by i8;
+--
+columns: i8 (int8 20) | count (int8 20) | sum (int8 20) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: -8000000000 | 10500 | -535 | 4.9993055555555556 | 1.2500000000000000 | 8.7500000000000000
+row: -4000000000 | 10500 | -10966 | 4.71422619708921230974 | 0.25000000000000000000 | 9.0000000000000000
+row: 0 | 10500 | -22017 | 4.42876986331814646072 | 0.50000000000000000000 | 9.2500000000000000
+row: 4000000000 | 10500 | 21504 | 5.57125000000000000000 | 0.75000000000000000000 | 9.5000000000000000
+row: 8000000000 | 10500 | 10507 | 5.28625000000000000000 | 1.00000000000000000000 | 9.7500000000000000
+row: NULL | 7500 | -26492 | 4.00000000000000000000 | 0.00000000000000000000 | 8.0000000000000000
+tag: SELECT 6
+
+=== #9 (line 10)
+select count(*), sum(c), min(i4), max(i4) from (select i4, count(*) c from g group by i4) q;
+--
+columns: count (int8 20) | sum (numeric 1700) | min (int4 23) | max (int4 23)
+row: 1001 | 60000 | -500 | 499
+tag: SELECT 1
+
+=== #10 (line 11)
+select n, count(*), sum(i8) from g where i2 = 2 group by n order by n nulls first limit 6;
+--
+columns: n (numeric 1700) | count (int8 20) | sum (numeric 1700)
+row: 0.25000000000000000000 | 214 | -856000000000
+row: 0.50000000000000000000 | 214 | 0
+row: 0.75000000000000000000 | 214 | 856000000000
+row: 1.00000000000000000000 | 214 | 1712000000000
+row: 1.2500000000000000 | 215 | -1720000000000
+row: 1.5000000000000000 | 214 | -856000000000
+tag: SELECT 6
+
+=== #11 (line 12)
+select t, count(*), max(f), bool_and(b) from g where id % 3 = 1 group by t order by t;
+--
+columns: t (text 25) | count (int8 20) | max (float8 701) | bool_and (bool 16)
+row: text 1 | 2000 | 3.75 | f
+row: text 10 | 2000 | 3.5 | f
+row: text 13 | 2000 | 3.75 | f
+row: text 16 | 2000 | 3.5 | f
+row: text 19 | 2000 | 3.75 | f
+row: text 22 | 2000 | 3.5 | f
+row: text 25 | 2000 | 3.75 | f
+row: text 28 | 2000 | 3.5 | f
+row: text 4 | 2000 | 3.5 | f
+row: text 7 | 2000 | 3.75 | f
+tag: SELECT 10
+
+=== #12 (line 13)
+select i2, t, count(*) from g where i4 between 1 and 40 group by i2, t order by i2, t limit 8;
+--
+columns: i2 (int2 21) | t (text 25) | count (int8 20)
+row: -3 | text 1 | 12
+row: -3 | text 11 | 11
+row: -3 | text 13 | 11
+row: -3 | text 14 | 12
+row: -3 | text 15 | 8
+row: -3 | text 16 | 11
+row: -3 | text 17 | 12
+row: -3 | text 19 | 11
+tag: SELECT 8
+
+=== #13 (line 14)
+select i2, count(*) from small group by i2 order by i2;
+--
+columns: i2 (int2 21) | count (int8 20)
+row: -3 | 5
+row: -2 | 6
+row: -1 | 5
+row: 0 | 5
+row: 1 | 6
+row: 2 | 5
+row: 3 | 4
+row: NULL | 4
+tag: SELECT 8
+
+=== #14 (line 15)
+select i2, i4 is null, count(*), count(i4), count(distinct t), count(distinct n) from g group by 1, 2 order by 1, 2 limit 7;
+--
+columns: i2 (int2 21) | ?column? (bool 16) | count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20)
+row: -3 | f | 6857 | 6857 | 23 | 0
+row: -3 | t | 857 | 0 | 5 | 0
+row: -2 | f | 6858 | 6858 | 23 | 36
+row: -2 | t | 857 | 0 | 5 | 36
+row: -1 | f | 6857 | 6857 | 23 | 36
+row: -1 | t | 858 | 0 | 5 | 36
+row: 0 | f | 6857 | 6857 | 23 | 36
+tag: SELECT 7
+
+=== #15 (line 16)
+select count(distinct i4), count(distinct i8), count(distinct t), count(distinct n), count(distinct f) from g;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20)
+row: 1000 | 5 | 25 | 40 | 16
+tag: SELECT 1
+
+=== #16 (line 17)
+select max(t), min(t), max(pad), max(i2), min(i8), max(n), max(f) from g;
+--
+columns: max (text 25) | min (text 25) | max (text 25) | max (int2 21) | min (int8 20) | max (numeric 1700) | max (float8 701)
+row: text 9 | text 1 | zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz | 3 | -8000000000 | 9.7500000000000000 | 3.75
+tag: SELECT 1
+
+=== #17 (line 18)
+select i2 from small group by i2 having count(*) > 3 order by i2;
+--
+columns: i2 (int2 21)
+row: -3
+row: -2
+row: -1
+row: 0
+row: 1
+row: 2
+row: 3
+row: NULL
+tag: SELECT 8
+
+=== #18 (line 19)
+select coalesce(i2, 0::int2), count(*) from g group by coalesce(i2, 0::int2) order by 1;
+--
+columns: coalesce (int2 21) | count (int8 20)
+row: -3 | 7714
+row: -2 | 7715
+row: -1 | 7715
+row: 0 | 13714
+row: 1 | 7714
+row: 2 | 7714
+row: 3 | 7714
+tag: SELECT 7
+
+=== #19 (line 20)
+select i2, i8, grouping(i2, i8), count(*) from g where id < 5000 group by rollup (i2, i8) order by 1, 2, 3 limit 9;
+--
+columns: i2 (int2 21) | i8 (int8 20) | grouping (int4 23) | count (int8 20)
+row: -3 | -8000000000 | 0 | 71
+row: -3 | -4000000000 | 0 | 125
+row: -3 | 0 | 0 | 125
+row: -3 | 4000000000 | 0 | 125
+row: -3 | 8000000000 | 0 | 125
+row: -3 | NULL | 0 | 72
+row: -3 | NULL | 1 | 643
+row: -2 | -8000000000 | 0 | 72
+row: -2 | -4000000000 | 0 | 125
+tag: SELECT 9
+
+=== #20 (line 22)
+select count(*), sum(r), sum(k), sum(d) from (select row_number() over w r, rank() over w k, dense_rank() over w d from g window w as (partition by i2 order by i4)) q;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (numeric 1700) | sum (numeric 1700)
+row: 60000 | 226315715 | 223226638 | 27366492
+tag: SELECT 1
+
+=== #21 (line 23)
+select sum(s), max(s), min(c) from (select sum(i4) over (partition by i8 order by i4, id) s, count(*) over (partition by i8 order by i4) c from g) q;
+--
+columns: sum (numeric 1700) | max (int8 20) | min (int8 20)
+row: -40118345344 | 21504 | 53
+tag: SELECT 1
+
+=== #22 (line 24)
+select id, i2, row_number() over (partition by i2 order by t nulls first, id desc) r, count(*) over (partition by i2) c from small order by id limit 12;
+--
+columns: id (int4 23) | i2 (int2 21) | r (int8 20) | c (int8 20)
+row: 1 | -2 | 2 | 6
+row: 2 | -1 | 2 | 5
+row: 3 | 0 | 4 | 5
+row: 4 | 1 | 5 | 6
+row: 5 | 2 | 5 | 5
+row: 6 | 3 | 1 | 4
+row: 7 | -3 | 5 | 5
+row: 8 | -2 | 6 | 6
+row: 9 | -1 | 5 | 5
+row: 10 | NULL | 3 | 4
+row: 11 | 1 | 2 | 6
+row: 12 | 2 | 1 | 5
+tag: SELECT 12
+
+=== #23 (line 25)
+select id, t, rank() over (order by t), sum(id) over (order by t), lag(t) over (order by id), first_value(id) over (partition by t order by id desc) from small order by id limit 12;
+--
+columns: id (int4 23) | t (text 25) | rank (int8 20) | sum (int8 20) | lag (text 25) | first_value (int4 23)
+row: 1 | text 1 | 1 | 32 | NULL | 31
+row: 2 | text 2 | 12 | 221 | text 1 | 32
+row: 3 | text 3 | 23 | 478 | text 2 | 33
+row: 4 | text 4 | 25 | 516 | text 3 | 34
+row: 5 | text 5 | 27 | 556 | text 4 | 35
+row: 6 | NULL | 35 | 820 | text 5 | 36
+row: 7 | text 7 | 29 | 600 | NULL | 37
+row: 8 | text 8 | 31 | 646 | text 7 | 38
+row: 9 | text 9 | 33 | 694 | text 8 | 39
+row: 10 | text 10 | 3 | 82 | text 9 | 40
+row: 11 | text 11 | 5 | 93 | text 10 | 11
+row: 12 | NULL | 35 | 820 | text 11 | 36
+tag: SELECT 12
+
+=== #24 (line 26)
+select id, n, i4, sum(n) over (partition by b order by i4 desc nulls last, id), max(t) over (partition by b order by id) from small order by id limit 12;
+--
+columns: id (int4 23) | n (numeric 1700) | i4 (int4 23) | sum (numeric 1700) | max (text 25)
+row: 1 | 0.25000000000000000000 | -499 | 105.75000000000000000000 | text 1
+row: 2 | 0.50000000000000000000 | -498 | 105.50000000000000000000 | text 2
+row: 3 | 0.75000000000000000000 | -497 | 40.50000000000000000000 | text 3
+row: 4 | 1.00000000000000000000 | -496 | 105.00000000000000000000 | text 4
+row: 5 | 1.2500000000000000 | -495 | 104.00000000000000000000 | text 5
+row: 6 | 1.5000000000000000 | -494 | 39.7500000000000000 | text 3
+row: 7 | NULL | -493 | 102.75000000000000000000 | text 7
+row: 8 | 2.0000000000000000 | -492 | 102.75000000000000000000 | text 8
+row: 9 | 2.2500000000000000 | NULL | 42.75000000000000000000 | text 9
+row: 10 | 2.5000000000000000 | -490 | 100.75000000000000000000 | text 8
+row: 11 | 2.7500000000000000 | -489 | 98.25000000000000000000 | text 8
+row: 12 | 3.0000000000000000 | -488 | 38.2500000000000000 | text 9
+tag: SELECT 12
+
+=== #25 (line 27)
+select id, avg(n) over (partition by i2 order by id rows between 1 preceding and 1 following), last_value(t) over (partition by i2 order by f range between unbounded preceding and current row) is null as l from small order by id limit 12;
+--
+columns: id (int4 23) | avg (numeric 1700) | l (bool 16)
+row: 1 | 1.12500000000000000000 | f
+row: 2 | 1.37500000000000000000 | f
+row: 3 | 2.50000000000000000000 | f
+row: 4 | 1.87500000000000000000 | f
+row: 5 | 2.1250000000000000 | f
+row: 6 | 2.3750000000000000 | t
+row: 7 | NULL | f
+row: 8 | 2.00000000000000000000 | f
+row: 9 | 2.25000000000000000000 | f
+row: 10 | 3.7500000000000000 | f
+row: 11 | 2.75000000000000000000 | f
+row: 12 | 3.0000000000000000 | t
+tag: SELECT 12
+
+=== #26 (line 28)
+select id, row_number() over (order by i2 % 2, id), row_number() over (partition by i4 % 3 order by f, id) from small order by id limit 12;
+--
+columns: id (int4 23) | row_number (int8 20) | row_number (int8 20)
+row: 1 | 11 | 2
+row: 2 | 1 | 3
+row: 3 | 12 | 2
+row: 4 | 27 | 5
+row: 5 | 13 | 6
+row: 6 | 28 | 4
+row: 7 | 2 | 8
+row: 8 | 14 | 9
+row: 9 | 3 | 3
+row: 10 | 37 | 11
+row: 11 | 29 | 11
+row: 12 | 15 | 7
+tag: SELECT 12
+
+=== #27 (line 29)
+select id, row_number() over (partition by i2 order by id) from small where id < 0;
+--
+columns: id (int4 23) | row_number (int8 20)
+tag: SELECT 0
+
+=== #28 (line 30)
+select t, r from (select t, row_number() over (partition by t order by i4, id) r from g) q where r = 1 order by t limit 4;
+--
+columns: t (text 25) | r (int8 20)
+row: text 1 | 1
+row: text 10 | 1
+row: text 11 | 1
+row: text 13 | 1
+tag: SELECT 4
+
+=== #29 (line 32)
+select id, i4, t from g order by i4, id limit 4;
+--
+columns: id (int4 23) | i4 (int4 23) | t (text 25)
+row: 1000 | -500 | text 10
+row: 2000 | -500 | text 20
+row: 3000 | -500 | NULL
+row: 4000 | -500 | text 10
+tag: SELECT 4
+
+=== #30 (line 33)
+select id, i4, t from g order by i4 desc, id limit 4;
+--
+columns: id (int4 23) | i4 (int4 23) | t (text 25)
+row: 9 | NULL | text 9
+row: 18 | NULL | NULL
+row: 27 | NULL | text 27
+row: 36 | NULL | NULL
+tag: SELECT 4
+
+=== #31 (line 34)
+select id, i4, t from g order by i4 nulls first, id desc limit 4;
+--
+columns: id (int4 23) | i4 (int4 23) | t (text 25)
+row: 59994 | NULL | NULL
+row: 59985 | NULL | text 15
+row: 59976 | NULL | NULL
+row: 59967 | NULL | text 27
+tag: SELECT 4
+
+=== #32 (line 35)
+select id, t from g order by t desc nulls last, id limit 4 offset 3;
+--
+columns: id (int4 23) | t (text 25)
+row: 99 | text 9
+row: 129 | text 9
+row: 159 | text 9
+row: 189 | text 9
+tag: SELECT 4
+
+=== #33 (line 36)
+select id, n, i8 from g order by n desc, i8, id limit 4;
+--
+columns: id (int4 23) | n (numeric 1700) | i8 (int8 20)
+row: 35 | NULL | -8000000000
+row: 70 | NULL | -8000000000
+row: 105 | NULL | -8000000000
+row: 140 | NULL | -8000000000
+tag: SELECT 4
+
+=== #34 (line 37)
+select id, f from g where t is not null order by f, t, id limit 4;
+--
+columns: id (int4 23) | f (float8 701)
+row: 160 | 0
+row: 400 | 0
+row: 640 | 0
+row: 880 | 0
+tag: SELECT 4
+
+=== #35 (line 38)
+select id, i4 + i2 from g order by i4 + i2, id limit 4;
+--
+columns: id (int4 23) | ?column? (int4 23)
+row: 1001 | -502
+row: 15001 | -502
+row: 22001 | -502
+row: 29001 | -502
+tag: SELECT 4
+
+=== #36 (line 39)
+select id, i4 from small order by i4, id limit 100 offset 38;
+--
+columns: id (int4 23) | i4 (int4 23)
+row: 27 | NULL
+row: 36 | NULL
+tag: SELECT 2
+
+=== #37 (line 40)
+drop schema keys_and_orders cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA

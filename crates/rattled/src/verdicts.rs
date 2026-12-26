@@ -12,23 +12,27 @@ const MANY: usize = 64;
 #[derive(Default)]
 pub struct Verdicts {
     /// What they were decided by, which changes with the definitions.
-    by: Weak<Effects>,
+    _by: Weak<Effects>,
+    /// Where these are. `_by` keeps anything else from getting that place.
+    place: usize,
     known: BTreeMap<String, Verdict>,
 }
+
+fn place(effects: &Effects) -> usize { std::ptr::from_ref(effects).addr() }
 
 impl Verdicts {
     /// What was decided before by the same definitions.
     pub fn known(&self, effects: &Arc<Effects>, text: &str) -> Option<Verdict> {
-        if !std::ptr::eq(self.by.as_ptr(), Arc::as_ptr(effects)) { return None; }
+        if self.place != place(effects) { return None; }
         self.known.get(text).copied()
     }
 
     pub fn of(&mut self, effects: &Arc<Effects>, text: &str) -> Verdict {
         if text.len() > LONGEST { return effects.verdict(text); }
-        let by = Arc::downgrade(effects);
-        if !self.by.ptr_eq(&by) {
+        if self.place != place(effects) {
             self.known.clear();
-            self.by = by;
+            self._by = Arc::downgrade(effects);
+            self.place = place(effects);
         }
         if let Some(verdict) = self.known.get(text) { return *verdict; }
         let verdict = effects.verdict(text);

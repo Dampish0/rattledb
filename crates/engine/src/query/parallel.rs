@@ -118,8 +118,8 @@ impl Turn<'_> {
     /// Whether nobody needs its rows any more.
     pub fn over(&self) -> bool { self.failed.load(Memory::Relaxed) < self.part }
 
-    fn take<T>(&self, db: Engine, table: u32, work: &Work<T>) -> Done<T> {
-        let (result,made) = work(&Execution::new(&db),self);
+    fn take<T>(&self, db: Engine, memo: SharedMemo, table: u32, work: &Work<T>) -> Done<T> {
+        let (result,made) = work(&Execution::sharing(&db,memo),self);
         if result.is_err() { self.failed.fetch_min(self.part,Memory::Relaxed); }
         Done { result,made,seen: db.counters.read_of(table),memory: db.memory.clone() }
     }
@@ -159,7 +159,7 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<
     let Some(view) = view else { return Ok(false); };
     db.counters.scan(table.oid,index,crate::settings::micros().unwrap_or(0));
     let (mut seen,mut error) = (0i64,None);
-    for part in each(db,table.oid,&view,crew.0.saturating_add(1),work) {
+    for part in each(engine,table.oid,&view,crew.0.saturating_add(1),work) {
         seen = seen.saturating_add(part.seen);
         if error.is_some() { continue; }
         let held = part.memory.total();
@@ -171,26 +171,29 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<
 }
 
 /// Does `work` for each part in a thread of its own, the first one in this.
-fn each<T: Send>(db: &Engine, table: u32, view: &store::SnapshotGuard, parts: usize, work: &Work<T>) -> Vec<Done<T>> {
+fn each<T: Send>(engine: &Execution, table: u32, view: &store::SnapshotGuard, parts: usize, work: &Work<T>) -> Vec<Done<T>> {
     let mut done = Vec::new();
+    let db = engine.engine;
+    // A copy for each thread, so that none waits for another at every row.
+    let memo = || engine.memo().map_or_else(|_| SharedMemo::default(),|m| Arc::new(Mutex::new(m.answers())));
     let failed = AtomicUsize::new(usize::MAX);
     let failed = &failed;
     std::thread::scope(|s| {
         let mut started = Vec::new();
         let mut meters = db.memory.divide(parts);
         for part in 1..parts {
-            let helper = db.helper(view.clone(),part,parts,meters.pop().unwrap_or_default());
+            let (helper,known) = (db.helper(view.clone(),part,parts,meters.pop().unwrap_or_default()),memo());
             started.push(std::thread::Builder::new().stack_size(functions_user::SESSION_STACK)
-                .spawn_scoped(s,move || Turn { part,failed }.take(helper,table,work)).ok());
+                .spawn_scoped(s,move || Turn { part,failed }.take(helper,known,table,work)).ok());
         }
-        done.push(Turn { part: 0,failed }.take(db.helper(view.clone(),0,parts,meters.pop().unwrap_or_default()),table,work));
+        done.push(Turn { part: 0,failed }.take(db.helper(view.clone(),0,parts,meters.pop().unwrap_or_default()),memo(),table,work));
         let mut part = 0usize;
         for thread in started {
             part = part.saturating_add(1);
             // Without a thread of its own, the part is read here.
             done.push(match thread.and_then(|t| t.join().ok()) {
                 Some(d) => d,
-                None => Turn { part,failed }.take(db.helper(view.clone(),part,parts,Default::default()),table,work),
+                None => Turn { part,failed }.take(db.helper(view.clone(),part,parts,Default::default()),memo(),table,work),
             });
         }
     });
@@ -198,9 +201,12 @@ fn each<T: Send>(db: &Engine, table: u32, view: &store::SnapshotGuard, parts: us
 }
 
 /// Whether helpers can do all that a query does with a row of its FROM list.
-pub(super) fn divides(p: &Plan, shape: Shape, db: &Engine) -> bool {
+pub(super) fn divides(p: &Plan, shape: Shape, db: &Engine) -> bool { p.filter.iter().all(|b| db.portable(b)) && divides_passing(p,shape,db) }
+
+/// The same for what it does with the rows that pass its filter.
+fn divides_passing(p: &Plan, shape: Shape, db: &Engine) -> bool {
     if shape.enough != usize::MAX || !p.srfs.is_empty() || !p.group_srfs.is_empty() || p.lifted
-        || !p.filter.iter().chain(&p.group).all(|b| db.portable(b)) { return false; }
+        || !p.group.iter().all(|b| db.portable(b)) { return false; }
     if !p.sets.is_empty() {
         return p.aggregates.iter().all(|a| eval::merges(a) && plain(a.ty)
             && a.arg.iter().chain(&a.separator).chain(&a.filter).all(|b| db.portable(b)));
@@ -239,6 +245,18 @@ impl<'p> Scan<'_,'p> {
         self.path.sifted(engine.engine,self.table,calls,self.test.map(|_| &sieve),visit)
     }
 
+    /// Whether helpers can test the filter. For `EXISTS` and `IN` they need
+    /// the answers of the sub-query, which this thread gets for them.
+    fn testable(&self, engine: &Execution) -> Result<bool,SqlError> {
+        let db = engine.engine;
+        let others: Vec<&Bound> = access::terms(self.plan.filter.as_ref()).into_iter().filter(|t| !db.portable(t)).collect();
+        if others.is_empty() { return Ok(true); }
+        if helpers(engine,self.table,self.path.reads().1) == 0 || !others.iter().all(|t| correlated::answerable(db,t)) { return Ok(false); }
+        let rows = db.tx()?.about(self.table.oid).unwrap_or(0);
+        for t in others { if !correlated::answered(engine,t,rows)? { return Ok(false); } }
+        Ok(true)
+    }
+
     /// Reads the table by columns or with the help of other threads. False if
     /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
@@ -251,7 +269,7 @@ impl<'p> Scan<'_,'p> {
             let mut own = sink.try_borrow_mut().map_err(|_| no_transaction())?;
             if v.run(engine,&mut own,&|| false)? { return Ok(true); }
         }
-        if !self.path.whole() || !divides(self.plan,self.shape,engine.engine) { return Ok(false); }
+        if !self.path.whole() || !divides_passing(self.plan,self.shape,engine.engine) || !self.testable(engine)? { return Ok(false); }
         spread(engine,self.plan,self.shape,self.outer,self.table,self.path,&|e: &Execution,turn: &Turn,emit: join::Emit| self.read(e,false,|_,_,row| {
             if turn.over() { return Ok(false); }
             emit(row)

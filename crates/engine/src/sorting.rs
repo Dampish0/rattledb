@@ -67,18 +67,6 @@ fn ranked(f: f64) -> u64 {
 /// Whether two keys with the same start are equal.
 fn exact(kind: Kind) -> bool { matches!(kind,Kind::Whole | Kind::Float) }
 
-/// The kind that all keys at `at` have.
-fn common_kind(rows: &[&Row],at: usize) -> Kind {
-    let mut kind = None;
-    for k in rows {
-        let Some(v) = k.get(at).filter(|v| !v.is_null()) else { continue; };
-        let this = kind_of(v);
-        if this == Kind::Other || kind.map_or(false,|k| k != this) { return Kind::Other; }
-        kind = Some(this);
-    }
-    kind.unwrap_or(Kind::Other)
-}
-
 fn part(value: Option<&Value>,key: &SortKey,kind: Kind) -> Part {
     let start = match value {
         None | Some(Value::Null) => return Part { class: if key.nulls_first { 0 } else { 2 },start: 0 },
@@ -95,39 +83,153 @@ fn part(value: Option<&Value>,key: &SortKey,kind: Kind) -> Part {
     Part { class: 1,start: if key.descending { !start } else { start } }
 }
 
+/// Rows to sort, and where the keys of one are: in these columns of it, or
+/// else they are all that it has.
+struct Rows<'a> {
+    all: Vec<&'a [Value]>,
+    slots: Option<&'a [usize]>,
+}
+
+impl Rows<'_> {
+    fn key<'r>(&self,row: &'r [Value],n: usize) -> Option<&'r Value> { key_of(row,self.slots,n) }
+
+    fn compare(&self,a: usize,b: usize,keys: &[SortKey]) -> Ordering {
+        match (self.all.get(a),self.all.get(b)) {
+            (Some(a),Some(b)) => compare_at(a,b,keys,self.slots),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
+/// The key at `n` of a row that has its keys in the columns `slots`, or has
+/// nothing but keys.
+#[inline]
+pub(super) fn key_of<'r>(row: &'r [Value],slots: Option<&[usize]>,n: usize) -> Option<&'r Value> {
+    match slots { Some(slots) => row.get(*slots.get(n)?), None => row.get(n) }
+}
+
+/// `compare_keys` for rows that have their keys in the columns `slots`, if
+/// those are given.
+#[inline]
+pub(super) fn compare_at(a: &[Value],b: &[Value],keys: &[SortKey],slots: Option<&[usize]>) -> Ordering {
+    let Some(slots) = slots else { return compare_keys(a,b,keys); };
+    for (key,&slot) in keys.iter().zip(slots) {
+        let (Some(x),Some(y)) = (a.get(slot),b.get(slot)) else { return Ordering::Equal; };
+        let order = compare_keys(std::slice::from_ref(x),std::slice::from_ref(y),std::slice::from_ref(key));
+        if order != Ordering::Equal { return order; }
+    }
+    Ordering::Equal
+}
+
 /// The order of two rows, those with equal keys as they came. `whole` if the
 /// entries hold all of the keys.
-fn order(a: &Entry,b: &Entry,rows: &[&Row],keys: &[SortKey],whole: bool) -> Ordering {
+fn order(a: &Entry,b: &Entry,rows: &Rows,keys: &[SortKey],whole: bool) -> Ordering {
     let short = a.first.cmp(&b.first).then(a.second.cmp(&b.second));
     if short != Ordering::Equal { return short; }
-    let long = match (rows.get(a.place as usize),rows.get(b.place as usize)) {
-        (Some(x),Some(y)) if !whole => compare_keys(x,y,keys),
-        _ => Ordering::Equal,
-    };
+    let long = if whole { Ordering::Equal } else { rows.compare(a.place as usize,b.place as usize,keys) };
     long.then(a.place.cmp(&b.place))
+}
+
+/// Notes the kind of `v` as that of the keys so far, or that they differ.
+fn join_kind(kind: &mut Option<Kind>,v: Option<&Value>) {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return; };
+    let this = kind_of(v);
+    match kind {
+        None => *kind = Some(this),
+        Some(k) if *k != this => *k = Kind::Other,
+        Some(_) => {}
+    }
+}
+
+/// The copied starts of the keys of some rows, in the order of the rows, and
+/// what is known about them.
+struct Starts {
+    /// The kinds of the first two keys.
+    kinds: (Kind,Kind),
+    /// The entries hold all of the keys.
+    whole: bool,
+    entries: Vec<Entry>,
+}
+
+/// `None` if there are too few rows for it to be worth it.
+fn starts(rows: &Rows,keys: &[SortKey]) -> Option<Starts> {
+    let first = keys.first()?;
+    if rows.all.len() < FEW || u32::try_from(rows.all.len()).is_err() { return None; }
+    // A row is far from the last one in memory, so each is read just once:
+    // as if all keys were of the kind of the first one that isn't NULL.
+    let (mut kind,mut next_kind) = (None,None);
+    for row in &rows.all {
+        if kind.is_none() { join_kind(&mut kind,rows.key(row,0)); }
+        if next_kind.is_none() { join_kind(&mut next_kind,rows.key(row,1)); }
+        if kind.is_some() && (next_kind.is_some() || keys.len() < 2) { break; }
+    }
+    let (mut kind,mut next_kind) = (kind.unwrap_or(Kind::Other),next_kind.unwrap_or(Kind::Other));
+    loop {
+        let next = keys.get(1).filter(|_| exact(kind));
+        let (mut met,mut next_met) = (Some(kind),Some(next_kind));
+        let mut entries = Vec::with_capacity(rows.all.len());
+        let mut place = 0u32;
+        for row in &rows.all {
+            let own = rows.key(row,0);
+            join_kind(&mut met,own);
+            let second = match next {
+                Some(key) => {
+                    let own = rows.key(row,1);
+                    join_kind(&mut next_met,own);
+                    part(own,key,next_kind)
+                }
+                None => Part { class: 0,start: 0 },
+            };
+            entries.push(Entry { first: part(own,first,kind),second,place });
+            place = place.saturating_add(1);
+        }
+        let (met,next_met) = (met.unwrap_or(Kind::Other),next_met.unwrap_or(Kind::Other));
+        if met == kind && next_met == next_kind {
+            let whole = exact(kind) && (keys.len() == 1 || keys.len() == 2 && exact(next_kind));
+            return Some(Starts { kinds: (kind,next_kind),whole,entries });
+        }
+        // Then no start says anything about keys of kinds that differ. A
+        // kind only changes to that, so this ends.
+        kind = met;
+        next_kind = next_met;
+    }
 }
 
 /// The places of the rows with these keys in their order, equal ones as they
 /// came. `None` if they are too few for it to be worth it.
 fn places(rows: &[&Row],keys: &[SortKey]) -> Option<Vec<u32>> {
-    let first = keys.first()?;
-    if rows.len() < FEW || u32::try_from(rows.len()).is_err() { return None; }
-    let kind = common_kind(rows,0);
-    let next = keys.get(1).filter(|_| exact(kind));
-    let next_kind = if next.is_some() { common_kind(rows,1) } else { Kind::Other };
-    let whole = exact(kind) && (keys.len() == 1 || keys.len() == 2 && exact(next_kind));
-    let mut entries = Vec::with_capacity(rows.len());
-    let mut place = 0u32;
-    for k in rows {
-        let second = match next {
-            Some(key) => part(k.get(1),key,next_kind),
-            None => Part { class: 0,start: 0 },
-        };
-        entries.push(Entry { first: part(k.first(),first,kind),second,place });
-        place = place.saturating_add(1);
-    }
-    entries.sort_by(|a,b| order(a,b,rows,keys,whole));
+    let rows = Rows { all: rows.iter().map(|r| r.as_slice()).collect(),slots: None };
+    let Starts { whole,mut entries,.. } = starts(&rows,keys)?;
+    entries.sort_by(|a,b| order(a,b,&rows,keys,whole));
     Some(entries.iter().map(|e| e.place).collect())
+}
+
+/// All keys of rows that were sorted, in a short form that tells whether two
+/// are equal. Nobody has to look into the rows for that any more.
+pub(super) struct Sorted {
+    kinds: (Kind,Kind),
+    entries: Vec<Entry>,
+}
+
+impl Sorted {
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    /// Puts the keys of other rows after these. `None` if they can't be
+    /// compared with them.
+    pub fn followed(mut self,other: Sorted) -> Option<Sorted> {
+        let before = u32::try_from(self.entries.len()).ok()?;
+        u32::try_from(self.entries.len().checked_add(other.entries.len())?).ok()?;
+        if self.kinds != other.kinds { return None; }
+        self.entries.extend(other.entries.into_iter().map(|e| Entry { place: e.place.saturating_add(before),..e }));
+        Some(self)
+    }
+
+    /// Whether the keys from `from` up to `to` of row `n` are those of the row before it.
+    #[inline]
+    pub fn equal(&self,n: usize,from: usize,to: usize) -> bool {
+        let (Some(a),Some(b)) = (n.checked_sub(1).and_then(|n| self.entries.get(n)),self.entries.get(n)) else { return false; };
+        (from > 0 || to < 1 || a.first == b.first) && (from > 1 || to < 2 || a.second == b.second)
+    }
 }
 
 /// `rows` in the order of `places`, each of which is there once.
@@ -155,16 +257,36 @@ pub(super) fn sort(mut rows: Vec<(Row,Row)>,keys: &[SortKey]) -> Vec<(Row,Row)> 
     }
 }
 
-/// The same for the rows of a window.
-pub(super) fn sort_window(rows: &mut Vec<window::Input>,keys: &[SortKey]) {
+/// The same for the rows of a window. Their keys are in the columns `slots`,
+/// if that is given. `known` has what this gave for parts of the rows that
+/// were sorted before. Returns the keys if they have a short form.
+pub(super) fn sort_window(rows: &mut Vec<window::Input>,keys: &[SortKey],slots: Option<&[usize]>,known: Option<Sorted>) -> Option<Sorted> {
+    let known = known.filter(|k| k.len() == rows.len());
     let found = {
-        let all: Vec<&Row> = rows.iter().map(|r| &r.keys).collect();
-        places(&all,keys)
+        let all = Rows { all: if known.is_some() { Vec::new() } else { rows.iter().map(|r| if slots.is_some() { r.row.as_slice() } else { r.keys.as_slice() }).collect() },slots };
+        let made = match known {
+            Some(k) => Some(Starts { kinds: k.kinds,whole: true,entries: k.entries }),
+            None => starts(&all,keys),
+        };
+        made.map(|mut made| {
+            let whole = made.whole;
+            made.entries.sort_by(|a,b| order(a,b,&all,keys,whole));
+            made
+        })
     };
-    match found {
-        Some(found) => *rows = arranged(std::mem::take(rows),&found),
-        None => rows.sort_by(|a,b| compare_keys(&a.keys,&b.keys,keys)),
+    let Some(mut found) = found else {
+        rows.sort_by(|a,b| if slots.is_some() { compare_at(&a.row,&b.row,keys,slots) } else { compare_keys(&a.keys,&b.keys,keys) });
+        return None;
+    };
+    let places: Vec<u32> = found.entries.iter().map(|e| e.place).collect();
+    *rows = arranged(std::mem::take(rows),&places);
+    if !found.whole { return None; }
+    let mut place = 0u32;
+    for e in found.entries.iter_mut() {
+        e.place = place;
+        place = place.saturating_add(1);
     }
+    Some(Sorted { kinds: found.kinds,entries: found.entries })
 }
 
 /// The first rows of a sort whose other rows nobody asked for. They come one
@@ -183,6 +305,17 @@ impl Top {
     /// that is equal to the last is, as equal ones stay in order.
     pub fn misses(&self,row: &[Value],keys: &[SortKey]) -> bool {
         self.last.as_ref().map_or(false,|last| compare_keys(row,last,keys) != Ordering::Less)
+    }
+
+    /// `misses` for a row that has its keys in the columns `slots`.
+    pub fn misses_at(&self,row: &[Value],keys: &[SortKey],slots: &[usize]) -> bool {
+        let Some(last) = &self.last else { return false; };
+        for ((key,&slot),y) in keys.iter().zip(slots).zip(last) {
+            let Some(x) = row.get(slot) else { return false; };
+            let order = compare_keys(std::slice::from_ref(x),std::slice::from_ref(y),std::slice::from_ref(key));
+            if order != Ordering::Equal { return order != Ordering::Less; }
+        }
+        true
     }
 
     /// Whether there are enough rows for `cut` to be worth it.

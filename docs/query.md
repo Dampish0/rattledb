@@ -153,7 +153,10 @@ equates a column of its own with an outer value, as in `EXISTS (SELECT 1
 FROM b WHERE b.aid = a.id)`, uses an index on that column for up to 1,000 outer
 rows. Without an index, or after that, it reads its tables once more: the rows
 that pass its own conditions are kept by the equated values, and the subquery
-runs over those that match. This covers EXISTS, IN,
+runs over those that match. An EXISTS or NOT EXISTS that asks its rows for
+nothing but such equalities, besides conditions on one side alone, doesn't run
+for them at all: only the values are kept (`correlated.rs` `Known`). Whole
+numbers of different sizes are equated like those of one size. This covers EXISTS, IN,
 scalar, ARRAY and LATERAL subqueries over tables, views and CTEs. A subquery
 whose WHERE calls a volatile or user-defined function, that locks rows, or
 whose rows need more than 128 MB is still read for every outer row.
@@ -170,8 +173,17 @@ always as a scan of `x`'s table, since planning never runs a query.
 Tables in a FROM list are joined in the written order, with one exception: with
 three or more and no LATERAL among them, `join.rs` `linked` takes the next table
 that an equality in WHERE links to those already joined. `FROM a, b, c WHERE
-a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`. Explicit JOINs
-keep their order, no statistics are used, and EXPLAIN shows the written order.
+a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`.
+
+Large tables may be joined in another order, also those of explicit JOINs
+(`join/order.rs`). That takes two to six stored tables without children, one of
+them with 20,000 rows or more, only inner joins with plain comparisons in ON,
+and a query that groups or sorts all the rows: groups and equal sort keys may
+then follow each other differently. The order is chosen when the query runs,
+from the size of the tables, their unique indexes and a guess of what each
+condition leaves. No statistics of ANALYZE are used. It replaces the written one
+only if it promises to save a quarter of the work, and EXPLAIN shows the written
+order.
 
 An equality on an indexed column looks each left row up in the index. With at
 least 1,000 left rows, and no more than four times as many in the table, the

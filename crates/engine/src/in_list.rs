@@ -58,7 +58,8 @@ fn plain(tests: &[Bound]) -> bool {
     true
 }
 
-fn keyed(a: Type, b: Type) -> bool {
+/// Whether equal values of the two types, and no others, have equal keys.
+pub(crate) fn keyed(a: Type, b: Type) -> bool {
     use Type::*;
     let whole = |t: Type| matches!(t, Int2 | Int4 | Int8);
     whole(a) && whole(b) || a == b && matches!(a, Bool | Numeric | Float4 | Float8 | Text | Bpchar | Citext | Uuid | Bytea

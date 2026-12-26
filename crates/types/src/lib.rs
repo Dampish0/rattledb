@@ -560,9 +560,41 @@ pub enum Value {
     Record(u32,Box<Vec<(Type,Value)>>,FieldNames),
 }
 
+/// How much larger than its text the memory may be that a value keeps for it.
+const SPARE: usize = 64;
+
 impl Value {
+    #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    /// Makes this a copy of `other`. In a row that is written again and again
+    /// a value mostly has the type of the one before it, and then this needs
+    /// no new memory for a text, and has nothing to drop.
+    #[inline]
+    pub fn refill(&mut self, other: &Value) {
+        match (&mut *self, other) {
+            (Value::Null, Value::Null) => {}
+            (Value::Int4(old), Value::Int4(new)) => *old = *new,
+            (Value::Int8(old), Value::Int8(new)) => *old = *new,
+            (Value::Float8(old), Value::Float8(new)) => *old = *new,
+            (Value::Text(_), Value::Text(new)) => self.write_text(new),
+            _ => *self = other.clone(),
+        }
+    }
+
+    /// Makes this the text `new`, in the memory of the one it is if that
+    /// isn't far too much.
+    #[inline]
+    pub fn write_text(&mut self, new: &str) {
+        match self {
+            Value::Text(old) if old.capacity() / 2 <= new.len().saturating_add(SPARE) => {
+                old.clear();
+                old.push_str(new);
+            }
+            _ => *self = Value::Text(new.to_string()),
+        }
     }
 
     pub fn jsonb(doc: Jsonb) -> Value { Value::Jsonb(Box::new(doc)) }

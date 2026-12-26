@@ -44,6 +44,7 @@ mod current_of;
 mod sequence;
 mod series;
 mod sorting;
+mod hashing;
 mod send;
 mod column_size;
 mod file_functions;

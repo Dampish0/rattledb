@@ -281,12 +281,12 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         }
         Kind::Rows { left, test, keys, all, plan } =>
             crate::row_compare::quantified(engine, (left, test, keys, *all), plan.as_deref(), row, aggregates),
-        Kind::Exists(plan) => Ok(Value::Bool(!plan.subquery(engine,row,aggregates)?.is_empty())),
+        Kind::Exists(plan) => Ok(Value::Bool(plan.exists(engine,row,aggregates)?)),
         Kind::Quantified { left, op, ty, all, plan } => {
             let lhs = eval(engine, left, row, aggregates)?;
             let from = plan.targets.first().map_or(*ty, |t| t.bound.ty);
             let equality = matches!((op, all), (CmpOp::Eq, false) | (CmpOp::NotEq, true));
-            if equality && left.ty == *ty && !matches!(ty, Type::Named(_)) {
+            if equality && crate::hashing::alike(left.ty,*ty) && !matches!(ty, Type::Named(_)) {
                 if let Some(members) = plan.members(engine, from, *ty)? {
                     return Ok(match members.contains(&lhs) {
                         Some(true) => Value::Bool(!*all),
@@ -542,8 +542,8 @@ fn function(func: Func, mut values: Vec<Value>, settings: &crate::Settings) -> R
 /// type, so one of the two sets stays empty.
 #[derive(Default)]
 struct Known {
-    whole: std::collections::HashSet<i64>,
-    others: std::collections::HashSet<Vec<u8>>,
+    whole: std::collections::HashSet<i64,crate::hashing::Seed>,
+    others: std::collections::HashSet<Vec<u8>,crate::hashing::Seed>,
     /// The last value's key, to use its memory again.
     key: Vec<u8>,
 }
@@ -597,6 +597,22 @@ pub(crate) fn merges(a: &AggSpec) -> bool {
     a.user.is_none() && a.order.is_empty() && a.direct.is_none() && (!unique(a) || a.func == AggFunc::Count)
         && matches!(a.func,AggFunc::CountStar | AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
             | AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Any | AggFunc::Stats(_) | AggFunc::FloatStats(_) | AggFunc::Bits(_))
+}
+
+/// What an aggregate that has nothing but a function and a column looks at.
+pub(crate) enum Plain { Rows, Column(usize) }
+
+/// How [`AggState::count_in`] steps this aggregate, if it can.
+pub(crate) fn plain(a: &AggSpec) -> Option<Plain> {
+    if a.user.is_some() || a.filter.is_some() || a.separator.is_some() || a.direct.is_some() || !a.order.is_empty() || unique(a) { return None; }
+    match (a.func,&a.arg) {
+        (AggFunc::CountStar,_) => Some(Plain::Rows),
+        (AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max,Some(arg)) => match arg.kind {
+            Kind::Column(i) | Kind::WireColumn(i,_) => Some(Plain::Column(i)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The running state of one aggregate.
@@ -657,6 +673,28 @@ impl AggState {
             engine.hold(item.saturating_add(memory::value_bytes(value.get(),0)).saturating_add(memory::value_bytes(sep.get(),0)))?;
         }
         self.add(engine,spec,value,sep)
+    }
+
+    /// `step` for an aggregate that is [`plain`], which most are. It doesn't
+    /// have to ask for every row what the aggregate hasn't got.
+    #[inline]
+    pub fn count_in(&mut self, engine: &crate::Execution, spec: &AggSpec, plain: &Plain, row: &[Value]) -> Result<(),SqlError> {
+        let Plain::Column(i) = plain else {
+            if let Accumulator::Count(n) = &mut self.value { *n = n.saturating_add(1); }
+            return Ok(());
+        };
+        let Some(v) = row.get(*i).filter(|_| engine.missing.is_empty()) else { return self.step(engine,spec,row,&[]); };
+        match (&mut self.value,v) {
+            (_,Value::Null) => return Ok(()),
+            (Accumulator::Count(n),_) => { *n = n.saturating_add(1); return Ok(()); }
+            (Accumulator::SumInt(Some(sum)),Value::Int4(x)) => if let Some(next) = sum.checked_add(i64::from(*x)) {
+                *sum = next;
+                return Ok(());
+            },
+            (Accumulator::Numbers(a),Value::Number(x)) => return a.add(x),
+            _ => {}
+        }
+        self.add(engine,spec,Seen::There(v),Seen::Made(Value::Null))
     }
 
     fn add(&mut self, engine: &crate::Execution, spec: &AggSpec, value: Seen, sep: Seen) -> Result<(),SqlError> {

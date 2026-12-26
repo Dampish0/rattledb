@@ -243,14 +243,16 @@ pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
 impl<'a> Input<'a> {
     #[inline]
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], SqlError> {
-        let bytes = self.0.get(..n).ok_or_else(corrupt)?;
-        self.0 = self.0.get(n..).ok_or_else(corrupt)?;
+        let (bytes,rest) = self.0.split_at_checked(n).ok_or_else(corrupt)?;
+        self.0 = rest;
         Ok(bytes)
     }
 
     #[inline]
     pub(crate) fn byte(&mut self) -> Result<u8, SqlError> {
-        self.take(1)?.first().copied().ok_or_else(corrupt)
+        let (&first,rest) = self.0.split_first().ok_or_else(corrupt)?;
+        self.0 = rest;
+        Ok(first)
     }
 
     #[inline]
@@ -377,16 +379,37 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
             continue;
         }
         let value = match tag {
-            0 => Value::Null,
+            0 => { blank(row,n); seen = n.saturating_add(1); continue; }
             1 => Value::Bool(false),
             2 => Value::Bool(true),
-            3 => Value::Int4(input.word()? as i32),
-            4 => Value::Int8(input.long()? as i64),
+            3 => {
+                let new = input.word()? as i32;
+                if let Some(Value::Int4(old)) = row.get_mut(n) { *old = new; seen = n.saturating_add(1); continue; }
+                Value::Int4(new)
+            }
+            4 => {
+                let new = input.long()? as i64;
+                if let Some(Value::Int8(old)) = row.get_mut(n) { *old = new; seen = n.saturating_add(1); continue; }
+                Value::Int8(new)
+            }
+            6 => {
+                let size = input.word()? as usize;
+                let text = std::str::from_utf8(input.take(size)?).map_err(|_| corrupt())?;
+                match row.get_mut(n) {
+                    Some(slot) => slot.write_text(text),
+                    None => row.push(Value::Text(text.to_string())),
+                }
+                seen = n.saturating_add(1);
+                continue;
+            }
+            9 => {
+                let size = input.word()? as usize;
+                Value::Number(Numeric::recv(input.take(size)?).map_err(|_| corrupt())?)
+            }
             5 => Value::Float8(f64::from_bits(input.long()?)),
-            tag @ (6 | 8) => {
+            8 => {
                 let n = input.word()? as usize;
-                let text = String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?;
-                if tag == 8 { Value::Bpchar(text) } else { Value::Text(text) }
+                Value::Bpchar(String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?)
             }
             tag @ 54..=56 => {
                 let ty = match tag {
@@ -409,11 +432,11 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 let s = format!("{}e-{}", i128::from_le_bytes(raw), scale);
                 Value::Number(Numeric::parse(&s).map_err(|_| corrupt())?)
             }
-            tag @ 9..=27 => {
+            tag @ 10..=27 => {
                 use types::Type::*;
-                let ty = [Numeric, Date, Time, Timestamp, Timestamptz, Interval, Json, Jsonb, JsonPath, Array(25), Timetz,
+                let ty = [Date, Time, Timestamp, Timestamptz, Interval, Json, Jsonb, JsonPath, Array(25), Timetz,
                     Int2, Float4, Bytea, Uuid, Inet, Cidr, Macaddr, Macaddr8]
-                    .get((tag - 9) as usize).copied().ok_or_else(corrupt)?;
+                    .get((tag - 10) as usize).copied().ok_or_else(corrupt)?;
                 let n = input.word()? as usize;
                 let b = input.take(n)?;
                 if ty == Jsonb {

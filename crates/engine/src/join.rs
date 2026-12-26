@@ -9,6 +9,7 @@ use lookup::{equal, Gate, Held, Met, Pairing, Rows};
 pub(crate) use lookup::Lookup;
 
 mod lookup;
+mod order;
 
 /// The name of a column that a stored definition doesn't know. Only the
 /// whole row of its table has it.
@@ -1515,6 +1516,11 @@ impl Step {
                 row.truncate(width);
             }
         }
+        self.complete(engine,row,padded)
+    }
+
+    /// `combined` for a row that is known to pass ON.
+    fn complete(&self, engine: &Execution, row: &mut Row, padded: Option<Side>) -> Result<bool, SqlError> {
         for (a, b, merge) in &self.pairs {
             let x = eval(engine, a, row, &[])?;
             let y = eval(engine, b, row, &[])?;
@@ -2241,18 +2247,19 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 /// has not filled in yet. Parts of `filter` leave rows out as soon as their
 /// columns are there; the caller still has to apply all of it.
 pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, wanted: Vec<bool>) -> Result<Vec<Row>, SqlError> {
-    arranged(engine,inputs,outer,filter,ahead,wanted,None,None)
+    arranged(engine,inputs,outer,filter,ahead,wanted,None,false,None)
 }
 
 /// `scan` with the rows one at a time, some while the tables are being read.
-/// `emit` must not call functions that could write.
-pub(super) fn stream(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, wanted: Vec<bool>, share: Option<Share>, emit: Emit) -> Result<(), SqlError> {
-    arranged(engine,inputs,outer,filter,0,wanted,share,Some(emit)).map(|_| ())
+/// `emit` must not call functions that could write. `free` if it needs all
+/// rows and their order doesn't matter to it.
+pub(super) fn stream(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, wanted: Vec<bool>, share: Option<Share>, free: bool, emit: Emit) -> Result<(), SqlError> {
+    arranged(engine,inputs,outer,filter,0,wanted,share,free,Some(emit)).map(|_| ())
 }
 
 /// The rows that don't go to `emit`: all or none.
 fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, mut wanted: Vec<bool>,
-    share: Option<Share>, emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
+    share: Option<Share>, free: bool, emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
     let tests = given::tests(engine,None,filter,total,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
@@ -2266,7 +2273,26 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         start = end;
     }
     let written: Vec<&Input> = inputs.iter().collect();
-    let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead,&wanted,share,emit); };
+    // Large tables may be worth another order than the written one.
+    let apart = if free && ahead == 0 && emit.is_some() && !alone { order::apart(engine.engine,inputs) } else { None };
+    let mut better = None;
+    if let Some(a) = &apart {
+        let all: Vec<&Bound> = terms.iter().copied().chain(a.terms.iter().copied()).collect();
+        better = order::better(engine,&a.inputs,&all)?.map(|order| (a.inputs.as_slice(),all,order));
+    }
+    // The caller doesn't test the ON conditions again. Those on two tables
+    // are part of a join, and the others are tested at the end.
+    let checks: Vec<&Bound> = match (&better,&apart) {
+        (Some((tables,..)),Some(a)) => a.terms.iter().copied().filter(|t| within_one(tables,t)).collect(),
+        _ => Vec::new(),
+    };
+    let (inputs,terms,order) = match better {
+        Some(found) => found,
+        None => match linked(inputs,&terms,ahead) {
+            Some(order) => (inputs,terms,order),
+            None => return joined(engine,&written,outer,&terms,ahead,&wanted,share,emit),
+        },
+    };
     // Where each column is meanwhile.
     let mut places: Vec<usize> = (0..total).collect();
     let mut taken = Vec::new();
@@ -2307,14 +2333,31 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
     let spread = |table: &Table,path: &access::Path,job: &Job| match share {
         Some(share) => share(table,path,&|e: &Execution,turn: &Turn,emit: Emit| job(e,turn,&mut |row| {
             back(row);
-            emit(row)
+            if all_true(e,&checks,row)? { emit(row) } else { Ok(true) }
         })),
         None => Ok(false),
     };
     joined(engine,&taken,outer,&elsewhere,ahead,&moved,Some(&spread),Some(&mut |row| {
         back(row);
-        emit(row)
+        if all_true(engine,&checks,row)? { emit(row) } else { Ok(true) }
     }))
+}
+
+fn all_true(engine: &Execution, terms: &[&Bound], row: &[Value]) -> Result<bool,SqlError> {
+    for t in terms { if !holds(engine,t,row,&[])? { return Ok(false); } }
+    Ok(true)
+}
+
+/// Whether `b` reads only one of `inputs`.
+fn within_one(inputs: &[Input], b: &Bound) -> bool {
+    let Some((low,high)) = span(b) else { return false; };
+    let mut start = 0usize;
+    for input in inputs {
+        let end = start.saturating_add(input.width);
+        if low < end { return low >= start && high < end; }
+        start = end;
+    }
+    false
 }
 
 /// The order to join `inputs` in when the written one would pair all rows of
@@ -2336,7 +2379,7 @@ fn linked(inputs: &[Input], terms: &[&Bound], ahead: usize) -> Option<Vec<usize>
     let mut links = Vec::new();
     for t in terms {
         if let Kind::Cmp(bind::CmpOp::Eq,a,b) = &t.kind {
-            if let (true,Some(x),Some(y)) = (a.ty == b.ty,input_of(a),input_of(b)) { links.push((x,y)); }
+            if let (true,Some(x),Some(y)) = (hashing::alike(a.ty,b.ty),input_of(a),input_of(b)) { links.push((x,y)); }
         }
     }
     let mut order = vec![0];
@@ -2362,7 +2405,7 @@ fn hint(b: &Bound) -> bool {
 
 /// Make a `repeatable` expression read its columns at their new places.
 /// False if it can't.
-fn relocate(b: &mut Bound, places: &[usize]) -> bool {
+pub(super) fn relocate(b: &mut Bound, places: &[usize]) -> bool {
     match &mut b.kind {
         Kind::Stable(..) => true,
         Kind::Column(i) | Kind::WireColumn(i,_) => match places.get(*i) {

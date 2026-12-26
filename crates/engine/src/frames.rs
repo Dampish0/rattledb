@@ -211,7 +211,9 @@ impl Frames {
     /// Whether the engine that this belongs to runs the routine `id` as it's
     /// defined, `f`, and not one made for the types of a call.
     pub(super) fn runs(&self, id: u32, f: &Routine) -> bool {
-        self.call.as_ref().map_or(false,|c| c.id == id && std::ptr::eq::<Routine>(&*c.routine,f))
+        let Some(c) = &self.call else { return false; };
+        let own: &Routine = &c.routine;
+        c.id == id && std::ptr::from_ref(own).addr() == std::ptr::from_ref(f).addr()
     }
 
     /// The code of the routine `id`, if it ran here as `f`.
