@@ -25,6 +25,11 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Fixed
 
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
+- `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
+- A sub-query or stable function in a later row of `INSERT ... VALUES` no longer sees the rows that the same statement inserted before it.
+- A row-level security policy can query its own table in `WITH CHECK`.
+- `age(xid)`, which `vacuumdb --min-xid-age` and monitoring tools call, and `pg_lsn('0/0')`.
+- `ALTER TABLE ... DROP COLUMN ... CASCADE` also drops what depends on the generated columns made of that column.
 - A domain whose `CHECK` or `DEFAULT` uses a user-defined operator works after a restart.
 - Columns of a domain type keep it in views and `CREATE TABLE AS`.
 
