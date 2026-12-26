@@ -655,6 +655,7 @@ def verify(c, committed, pending, audit=False, copied=()):
     assert query(c, "select has_table_privilege('ledger_reader','ledger','SELECT')").rows == [['t']]
     assert query(c, "select has_table_privilege('ledger_reader','ledger','DELETE')").rows == [['f']]
     assert query(c, "select count(*) from pg_namespace where nspname='abandoned'").rows == [["0"]]
+    assert query(c, "select count(*) from pg_roles where rolname='abandoned_role'").rows == [["0"]]
     assert query(c, "select * from durable.marker").rows == [["1"]]
     assert query(c, "select * from typed").rows == [
         ["123456789012345678901234567890123456789.460", "2024-01-01 00:00:00+00", '{"a": 2}']]
@@ -755,10 +756,9 @@ def crash(root, n, audit=False):
                         copied.append(i)
                 else:
                     query(c, "create schema abandoned; create table abandoned.docs(x int); create table transient(i int); insert into transient values(1)", "T")
-                    if mode == 1:
-                        # Until it changes an older object the block keeps its
-                        # writes to itself, and the UPDATE would touch no page.
-                        query(c, "alter table total add extra int", "T")
+                    # A block keeps its changes to itself until COMMIT and would
+                    # touch no page. After CREATE ROLE it writes them at once.
+                    query(c, "create role abandoned_role", "T")
                     operations = ["alter table payload add extra int default 7",
                                   "update payload set v=repeat('z',800)", "truncate payload"]
                     mid[mode] += interrupt(proc, c, operations[mode])
@@ -769,8 +769,8 @@ def crash(root, n, audit=False):
             error(c, "insert into ledger values(2)", "23505")
     if n >= 7:
         assert copies and before_sync and sync_races
-    if n >= 100:
-        assert all(mid), mid
+    # Even a short run must have interrupted some page work.
+    assert all(mid) if n >= 100 else any(mid) or n < 30, mid
     print("pre-Sync kills", before_sync, "Sync races", sync_races, "interrupted COPY", copies, "answered", len(copied))
     print(n, "kills passed,", acks, "ACKs,", len(committed) - acks, "unacknowledged commits")
 
