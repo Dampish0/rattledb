@@ -111,7 +111,7 @@ mod places;
 mod snapshot;
 mod prepared;
 mod private_ddl;
-pub use private_ddl::may_define;
+pub use private_ddl::{may_define,may_define_locally};
 mod copy;
 pub use params::{parameter_type, Description, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};

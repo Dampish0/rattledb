@@ -40,7 +40,8 @@ changes to indexes and definitions.
   So do the triggers and referential actions of those statements, DO, CALL
   and functions called without FROM that only change rows.
   So does DDL that makes [new objects](locks.md#new-objects) or [changes a
-  table](locks.md#changing-a-table). Routines that write while a query reads
+  table](locks.md#changing-a-table), and work on [temporary
+  objects](locks.md#temporary-objects). Routines that write while a query reads
   rows and other DDL take the installer for the rest of the transaction. See
   [locking](locks.md#what-runs-privately) for the exact list,
   the write-set allowance, waits and SQL support.

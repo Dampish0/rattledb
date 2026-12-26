@@ -91,8 +91,8 @@ as in PostgreSQL. Queries of them raise `54001`, not `42P17`.
 
 They need the serialized path after all when they refer to an older table as
 a partition's parent, by INHERITS or by OWNED BY, when the database has event
-triggers, in SERIALIZABLE, and for temporary or replaced objects other than
-functions and views. In REPEATABLE READ so does a foreign key to an older
+triggers, in SERIALIZABLE, and for replaced objects other than functions and
+views. In REPEATABLE READ so does a foreign key to an older
 table.
 
 A name that another open transaction is defining makes the second one wait,
@@ -103,6 +103,21 @@ the first commits, the statement runs again and reports the name as taken:
 PostgreSQL raises `23505` on a catalog index. REPEATABLE READ raises `40001`.
 Definitions with other names that are committed meanwhile don't matter to
 either.
+
+## Temporary objects
+
+A temporary table, view or sequence is the session's own, so making, changing,
+emptying, analyzing, reindexing, clustering or dropping it keeps nobody waiting,
+and nobody's commit gets in its way. This holds at every isolation level, for `ON COMMIT`,
+`CREATE TEMP TABLE ... AS`, `DISCARD TEMP`, and inside functions and DO blocks
+that otherwise only change rows. Code that mentions a temporary object and then
+changes a permanent definition runs twice; the first run is discarded. It takes the serialized path
+
+- when a stored definition names a temporary sequence, for all but CREATE;
+- when DROP ... CASCADE also reaches a permanent object;
+- when a routine does it that a query calls while it goes through rows;
+- in a database with event triggers;
+- for VACUUM of a temporary table, and for GRANT and COMMENT on one.
 
 ## Changing a table
 
@@ -130,7 +145,7 @@ Differences from PostgreSQL:
 
 These changes still need the serialized path: in REPEATABLE READ and
 SERIALIZABLE; of partitioned tables, partitions, parents and children of
-INHERITS, views and temporary tables; ALTER TABLE ... OWNER, SET LOGGED and
+INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
 SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; CREATE INDEX CONCURRENTLY and
 REINDEX; a rewrite or an index of a table too big for the private write set
 (see below); DROP ... CASCADE and other changes that reach further objects;

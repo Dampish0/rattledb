@@ -294,6 +294,7 @@ def schedules():
     yield from upserts()
     yield from merges()
     yield from writers()
+    yield from temporaries()
     yield from layers()
     yield from fires()
     yield from finishes()
@@ -887,6 +888,64 @@ def writers():
              ["select sum(v) from iso_c", pair(7)])):
         yield f"writers/serializable/{name}", [("r", level), ("s", level), *(("r", q) for q in first),
             *(("s", q) for q in second), ("r", "commit"), ("s", "commit"), ("w", PAIR)]
+
+
+def temporaries():
+    """Temporary objects are the session's own: at no isolation level do they
+    keep others from writing, and no commit of another gets in their way."""
+    other = ("w", "update iso_pair set v=v+1 where k=1")
+    # Another session's definition makes the open transaction look again.
+    define = [("w", "create table iso_made(a int)"), ("w", "drop table iso_made")]
+    steps = ["create temp table iso_t(k serial primary key, v int unique, t text default 'd')",
+        "insert into iso_t(v) values(10),(20),(30) returning k,v,t",
+        "create temp table iso_u on commit drop as select k,v from iso_pair order by k",
+        "create index iso_ti on iso_t(t)", "alter table iso_t add column w int default 7",
+        "create temp view iso_tv as select k,w from iso_t", "create temp sequence iso_ts start 5",
+        "select nextval('iso_ts'),(select count(*) from iso_tv),(select count(*) from iso_u)",
+        "truncate iso_t restart identity", "insert into iso_t(v) values(1) returning *", "analyze iso_t",
+        "alter table iso_t rename to iso_t2", "drop view iso_tv", "alter table iso_t2 drop column t",
+        "select * from iso_t2", "select v from iso_pair where k=1"]
+    names = "select relname from pg_class where relname like 'iso\\_t%' or relname='iso_u' order by 1"
+    for label, level in (("rc", "begin"), ("rr", RR), ("ser", "begin isolation level serializable")):
+        for decision in ("commit", "rollback"):
+            yield f"temporary/all/{label}/{decision}", [("r", level), ("r", PAIR), *define,
+                *(x for n, q in enumerate(steps) for x in (("r", q), *(define if n % 4 == 1 else [other]))),
+                ("r", decision), ("r", names), ("r", "discard temp"), ("r", names), ("w", PAIR)]
+        # First in its transaction, beside one that holds a row and one that defines.
+        for name, first in (("table", "create temp table iso_t(a int)"), ("as", "create temp table iso_t as select 1 a"),
+                            ("sequence", "create temp sequence iso_t"), ("view", "create temp view iso_t as select 1 a")):
+            yield f"temporary/first/{name}/{label}", [("s", "begin"), ("s", "create table iso_made(a int)"),
+                ("s", "update iso_pair set v=0 where k=2"), ("r", level), ("r", first), ("w", "insert into iso_pair values(5,1,'w')"),
+                ("s", "commit"), ("r", "select count(*) from iso_pair"), ("r", "commit"), ("r", "select 1 from iso_t"),
+                ("w", "drop table iso_made"), ("w", PAIR)]
+        # What a savepoint takes back, and what an error does.
+        yield f"temporary/savepoint/{label}", [("r", level), ("r", PAIR), other, ("r", "create temp table iso_t(a int primary key)"),
+            ("r", "insert into iso_t values(1)"), ("r", "savepoint x"), ("r", "alter table iso_t add b int"), *define,
+            ("r", "create temp table iso_u(a int references iso_t)"), ("r", "drop table iso_t"), ("r", "rollback to x"),
+            ("r", "drop table iso_t cascade"), ("r", "rollback to x"), other, ("r", "select * from iso_t"), ("r", "commit"),
+            ("r", "insert into iso_t values(1)"), ("r", "table iso_t"), ("w", PAIR)]
+        # A routine that keeps its rows in a temporary table.
+        yield f"temporary/routine/{label}", [("r", level), ("r", PAIR), other,
+            ("r", "do $$ begin create temp table iso_t on commit drop as select 1 a; insert into iso_t values(2); "
+                  "update iso_pair set v=(select sum(a) from iso_t) where k=2; drop table iso_t; "
+                  "create temp table iso_t(b int); insert into iso_t values(9); end $$"),
+            other, ("w", "insert into iso_pair values(6,6,'w')"), ("r", "select * from iso_t"), ("r", "commit"), ("r", "table iso_t"), ("w", PAIR)]
+        # The schema says that it is temporary; owners and indexes are the session's too.
+        yield f"temporary/more/{label}", [("r", level), ("r", PAIR), other, ("r", "create table pg_temp.iso_t(a int primary key)"),
+            ("r", "insert into iso_t values(2),(1)"), ("r", "create view pg_temp.iso_tv as select a from iso_t"),
+            ("r", "create sequence pg_temp.iso_ts"), other, ("r", "alter table iso_t owner to current_user"),
+            ("r", "reindex table iso_t"), ("r", "reindex index iso_t_pkey"), ("r", "cluster iso_t using iso_t_pkey"), other,
+            ("r", "select relname, relpersistence from pg_class where relname like 'iso\\_t%' order by 1"),
+            ("r", "select a from iso_tv order by a"), ("r", "commit"), ("r", "drop table iso_t cascade"), ("w", PAIR)]
+    # A permanent table that a temporary one's transaction changes too.
+    yield "temporary/mixed", [("r", "begin"), ("r", "create temp table iso_t(a int)"), ("r", "create table iso_made(a int)"),
+        other, ("r", "insert into iso_made values(1)"), ("r", "insert into iso_t select * from iso_made"), other,
+        ("r", "commit"), ("w", "table iso_made"), ("r", "table iso_t"), ("w", "drop table iso_made")]
+    # Dropping what a stored function uses changes that function.
+    yield "temporary/cascade", [("r", "create temp table iso_t(a int)"),
+        ("r", "create function iso_tf() returns bigint begin atomic select count(*) from iso_t; end"), ("r", "begin"),
+        ("r", "drop table iso_t"), ("r", "rollback"), ("r", "begin"), ("r", "drop table iso_t cascade"),
+        ("r", "commit"), ("w", "select count(*) from pg_proc where proname='iso_tf'")]
 
 
 def layers():

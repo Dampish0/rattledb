@@ -36,9 +36,23 @@ impl Temporary {
     /// Whether the session's end may have permanent definitions to drop, so
     /// that it has to run `DISCARD TEMP`.
     pub fn referenced(&self) -> bool { self.referenced.get() }
+    /// Whether a name without a schema, or in `pg_temp`, is one of these.
+    pub(super) fn has_table(&self, name: &QualifiedName) -> bool {
+        local_name(name).map_or(false, |key| self.tables.contains_key(&key))
+    }
+    pub(super) fn has_sequence(&self, name: &QualifiedName) -> bool {
+        local_name(name).map_or(false, |key| self.sequences.contains_key(&key))
+    }
+    pub(super) fn has_index(&self, name: &QualifiedName) -> bool {
+        local_name(name).is_some() && self.tables.values().any(|t| t.indexes.iter().any(|x| x.spec.name == name.name))
+    }
     pub fn cursors(&self) -> cursors::Cursors { self.cursors.clone() }
     pub fn statements(&self) -> prepared_list::PreparedList { self.statements.clone() }
     pub fn signals(&self) -> signals::Signals { self.signals.clone() }
+}
+
+fn local_name(name: &QualifiedName) -> Option<String> {
+    if name.schema.as_ref().map_or(true, |s| s == "pg_temp") { Some(namespace::key(TEMP,&name.name)) } else { None }
 }
 
 /// What a routine did to the temporary objects outside of the transaction.

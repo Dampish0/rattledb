@@ -111,6 +111,18 @@ impl Engine {
     pub fn error_notices(&self) -> Vec<Notice> { self.runtime.take_notices() }
 
     pub(crate) fn run(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
+        let opened = self.open_local(statement)?;
+        let before = self.local_edits(statement);
+        let result = self.run_allowed(statement);
+        if opened { self.define_privately(false)?; }
+        if let Some(before) = before {
+            let tx = self.tx()?;
+            if tx.definition_edits() != before { return Err(private_ddl::not_private(&tx)); }
+        }
+        result
+    }
+
+    fn run_allowed(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
         // What a nested statement held is given back; a caller that keeps its
         // rows counts them again.
         let _memory = memory::scope(&self.memory);

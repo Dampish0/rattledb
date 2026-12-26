@@ -383,6 +383,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.eat_kw("if");
         if if_not_exists { self.expect_kw("not")?; self.expect_kw("exists")?; }
         let name = self.qualified_name()?;
+        let temporary = temporary || in_temporary(&name);
         // A list of names alone introduces CTAS. A type following the
         // first name belongs to an ordinary table declaration.
         let columns = if self.is(&TokenKind::LParen) &&
@@ -414,6 +415,7 @@ impl<'a> Parser<'a> {
         let skip = materialized && self.eat_kw("if");
         if skip { self.expect_kw("not")?; self.expect_kw("exists")?; }
         let name = self.qualified_name()?;
+        let temporary = temporary || !materialized && in_temporary(&name);
         let columns = if self.is(&TokenKind::LParen) { self.name_list()? } else { Vec::new() };
         let parameters = if materialized { self.table_parameters()? }
             else if self.eat_kw("with") { self.parameters()? } else { Vec::new() };
@@ -918,3 +920,6 @@ impl<'a> Parser<'a> {
         Ok(ColumnDef { collation, storage, compression, primary_mode, options, generated, constraints, identity, name, type_name, not_null, primary_key, key_name, unique, unique_name, default })
     }
 }
+
+/// What is created in `pg_temp` is temporary without saying so.
+pub(super) fn in_temporary(name: &QualifiedName) -> bool { name.schema.as_deref() == Some("pg_temp") }

@@ -225,7 +225,12 @@ impl Txn {
 
     /// Whether the private set holds new relations or definitions.
     pub fn defined(&self) -> bool {
-        self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..)))
+        self.definition_edits() > 0
+    }
+
+    /// How many changes of relations and definitions it holds.
+    pub fn definition_edits(&self) -> usize {
+        self.private.edits.iter().filter(|(_,e)| matches!(e,Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..))).count()
     }
 
     /// Whether this transaction created the relation, unseen by others.

@@ -87,11 +87,15 @@ fn effects_follow_routines_views_and_domains() {
         assert!(effects.private_safe(private));
     }
     for code in ["do $$ begin perform two(); end $$", "call p()", "do 'begin insert into t values(2); end'",
-        "do $$ begin execute 'select 1'; end $$"] {
+        "do $$ begin execute 'select 1'; end $$",
+        "do $$ begin create temp table x(i int); insert into x values(1); drop table x; end $$",
+        "do $$ begin create temporary table x as select 1; analyze x; end $$",
+        "do $$ begin create temp table x(i int) ON  Commit\n Drop; end $$"] {
         assert!(effects.code_safe(code));
     }
-    for alone in ["do $$ begin commit; end $$", "call ends()", "call leads()", "do $$ begin perform making(); end $$",
-        "do $$ begin execute 'drop table t'; end $$", "do 'begin create table x(i int); end'"] {
+    for alone in ["do $$ begin commit; end $$", "do $$ begin -- on\n commit; drop table x; end $$", "do $$ begin perform on; commit drop; end $$", "call ends()", "call leads()", "do $$ begin perform making(); end $$",
+        "do $$ begin execute 'drop table t'; end $$", "do 'begin create table x(i int); end'",
+        "do $$ begin create temp table x(i int); grant select on x to public; end $$"] {
         assert!(!effects.code_safe(alone));
     }
     for serialized in ["select made()", "select making()", "select two(), pg_switch_wal()", "select two() from t", "select 1::d", "insert into t(comment) select 1::d", "explain analyze execute p"] {

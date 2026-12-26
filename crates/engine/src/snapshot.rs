@@ -199,6 +199,17 @@ fn effect_word(w: &str) -> bool { EFFECTS.contains(&w) }
 /// Whether a word of code can do more than change rows.
 fn heavy_word(w: &str) -> bool { effect_word(w) && !ROWS.contains(&w) }
 
+/// The heavy words that work on a temporary table needs.
+const LOCAL: &[&str] = &["create","drop","alter","truncate","analyze"];
+
+/// Whether code can do more than change rows and temporary objects. Code that
+/// mentions a temporary object is taken to make, change and drop only those.
+/// The engine refuses anything else there, and the code runs again alone.
+fn heavy_code(all: &BTreeSet<String>) -> bool {
+    let local = all.contains("temp") || all.contains("temporary");
+    all.iter().any(|w| heavy_word(w) && !(local && LOCAL.contains(&w.as_str())))
+}
+
 /// Every word that code could use, also in its strings and comments.
 fn code(text: &str) -> BTreeSet<String> {
     let mut all = BTreeSet::new();
@@ -207,6 +218,26 @@ fn code(text: &str) -> BTreeSet<String> {
         all.insert(w.to_string());
     }
     all
+}
+
+/// Whether code could end its transaction. `ON COMMIT DROP`, `DELETE` and
+/// `PRESERVE` of a temporary table don't.
+fn ends(text: &str) -> bool {
+    // Each word, and whether only white space separates it from the one before.
+    let mut words: Vec<(String,bool)> = Vec::new();
+    let (mut word,mut near) = (String::new(),true);
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if plain(c) { word.push(c); continue; }
+        if !word.is_empty() {
+            words.push((std::mem::take(&mut word).to_lowercase(),near));
+            near = true;
+        }
+        near &= c.is_whitespace();
+    }
+    let is = |n: usize, any: &[&str]| words.get(n).map_or(false,|(w,near)| *near && any.contains(&w.as_str()));
+    words.iter().enumerate().any(|(n,(w,near))| w == "rollback" || w == "commit" && !(*near
+        && n.checked_sub(1).and_then(|p| words.get(p)).map_or(false,|(p,_)| p == "on")
+        && is(n.saturating_add(1),&["drop","delete","preserve"])))
 }
 
 fn plain(c: char) -> bool { c.is_alphanumeric() || c == '_' }
@@ -319,8 +350,8 @@ impl Schema {
             if let Some(a) = db.objects.aggregates.get(oid) {
                 all.extend(a.support.iter().filter_map(|id| db.objects.functions.get(id)).map(|f| unqualified(&f.name)));
             }
-            if all.iter().any(|w| heavy_word(w)) { heavy.insert(name.clone()); }
-            if all.contains("commit") || all.contains("rollback") { ending.insert(name.clone()); }
+            if heavy_code(&all) { heavy.insert(name.clone()); }
+            if ends(&f.body) || f.args.iter().any(|a| ends(&a.default)) { ending.insert(name.clone()); }
             routines.push((name,all));
         }
         // What isn't a routine keeps to the serialized path.
@@ -369,8 +400,8 @@ impl Effects {
         let all = code(source);
         // A name with other characters isn't one word there.
         let split = |names: &BTreeSet<String>| names.iter().any(|n| !n.chars().all(plain));
-        !self.global && !split(&self.ending) && !all.contains("commit") && !all.contains("rollback")
-            && !all.iter().any(|w| heavy_word(w) || self.heavy.contains(w) || self.ending.contains(w))
+        !self.global && !split(&self.ending) && !ends(source)
+            && !heavy_code(&all) && !all.iter().any(|w| self.heavy.contains(w) || self.ending.contains(w))
     }
 
     /// Decide before evaluating anything whether a statement can run on a

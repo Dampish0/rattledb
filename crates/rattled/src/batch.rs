@@ -263,7 +263,8 @@ impl<'a> Batch<'a> {
         if let Some(level) = mode {
             if self.status != b'T' { self.settings.set_isolation(level)?; }
         }
-        let define = ddl && self.defines(stmt,first);
+        let session = (ddl || matches!(stmt,Statement::Maintenance { vacuum: false, .. })) && self.defines_locally(stmt,first);
+        let define = session || ddl && self.defines(stmt,first);
         let coded = ddl && self.codes(stmt,text);
         let ddl = ddl && !define && !coded;
         let client = self.client(stream);
@@ -401,7 +402,11 @@ impl<'a> Batch<'a> {
         let began = if read {
             if let Some(image) = view { db.pin(image)?; }
             db.participate(Client { check:None,..client },private)
-        } else { db.install(view) };
+        } else {
+            // The new writer doesn't know what the former one defined.
+            self.ddl |= db.shares_definitions();
+            db.install(view)
+        };
         let began = if merge { began.and_then(|_| db.merge_definitions()) } else { began };
         if began.is_ok() {
             if let Some(id) = self.sxid {
@@ -432,6 +437,17 @@ impl<'a> Batch<'a> {
     fn schema_mode(&self, stmt: &Statement) -> u8 {
         // A serializable transaction's DDL is not tracked for conflicts.
         if beside_readers(stmt) && self.settings.isolation() != "serializable" { locks::DEFINE } else { locks::EXCLUSIVE }
+    }
+
+    /// Whether the statement only touches definitions of this session.
+    fn defines_locally(&self, stmt: &Statement, first: bool) -> bool {
+        if self.force || self.lease.is_some() { return false; }
+        let known = match &self.db {
+            Some(db) if !first => db.defines_locally(stmt),
+            // ANALYZE by itself has its own way beside writers.
+            _ => !matches!(stmt,Statement::Maintenance { .. }) && engine::may_define_locally(stmt,&self.local),
+        };
+        known && self.space.lock().image.is_some()
     }
 
     /// Whether the statement makes objects that stay private until COMMIT.
@@ -574,7 +590,8 @@ impl<'a> Batch<'a> {
         if let Some(id) = importing::named(stmt) { self.import(id)?; }
         // Code that changes definitions says so itself. But a serializable
         // transaction isn't tracked while it runs code with the store to itself.
-        self.ddl |= ddl && (!Engine::turns(stmt) || self.lease.is_some() && self.settings.isolation() == "serializable");
+        // What stayed private shows at COMMIT.
+        self.ddl |= ddl && !define && (!Engine::turns(stmt) || self.lease.is_some() && self.settings.isolation() == "serializable");
         // COPY needs the only handle of the stream for its transfer, so its
         // lock waits watch a second one.
         let mut client = self.client(stream);
@@ -613,6 +630,11 @@ impl<'a> Batch<'a> {
         let own_only = self.lease.is_none() && !db.deferred_events();
         // The install starts a new writer, which doesn't know the former.
         let revises = own_only && db.revises_definitions();
+        if self.lease.is_none() {
+            // Temporary definitions are no change for others.
+            db.catalog_published();
+            self.ddl |= db.shares_definitions();
+        }
         let altered = db.altered_tables();
         if commit && self.lease.is_none() && db.pending() {
             if self.ssi_poisoned.load(Ordering::Relaxed) {

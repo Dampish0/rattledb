@@ -109,6 +109,61 @@ fn security(src: &str, table: Named<'_>) -> Option<bool> {
     None
 }
 
+/// What the names in a statement about temporary objects stand for.
+struct Local<'a> {
+    table: Named<'a>,
+    sequence: Named<'a>,
+    index: Named<'a>,
+    /// A stored definition names a temporary object, and changes with it.
+    referenced: bool,
+}
+
+/// Whether a statement only makes, changes or drops temporary objects.
+fn locally(statement: &Statement, own: &Local<'_>) -> bool {
+    let table = own.table;
+    let names = Names { own: table, table, dropped: table, index: own.index, permanent: &|_| false };
+    match statement {
+        Statement::Temporary(s, _) => return refers(s, &names),
+        Statement::TableAs(_, action, ..) => return action.is_some(),
+        Statement::View(v) => return v.temporary && !v.materialized,
+        _ => {}
+    }
+    let owner = |o: &sql::SequenceOptions| o.owner.iter().flatten().all(|(t, _)| table(t));
+    if let Statement::Sequence { alter: false, options, .. } = statement { return options.temporary && owner(options); }
+    if own.referenced { return false; }
+    let all = |s: &sql::DropTable, named: Named<'_>| !s.names.is_empty() && s.names.iter().all(named);
+    match statement {
+        Statement::Existing(inner) => match &**inner {
+            Statement::Alter(name, action) => table(name) && alters(action, &names, 0),
+            _ => false,
+        },
+        Statement::Alter(name, action) => table(name) && alters(action, &names, 0),
+        Statement::Owner(name, false, _) => table(name) || (own.sequence)(name),
+        Statement::Reindex(sql::Reindex { kind, name: Some(name), concurrently: false }) => match kind {
+            sql::ReindexKind::Table => table(name),
+            sql::ReindexKind::Index => (own.index)(name),
+            _ => false,
+        },
+        Statement::Cluster(s) => s.table.as_ref().map_or(false, table),
+        Statement::Sequence { name, options, .. } => (own.sequence)(name) && owner(options),
+        Statement::CreateIndex(s) => !s.concurrently && table(&s.table),
+        Statement::DropTable(s) | Statement::DropView(s, false) => all(s, table),
+        Statement::DropSequence(s) => all(s, own.sequence),
+        Statement::DropIndex(s, false) => all(s, own.index),
+        Statement::Truncate(names, ..) => names.iter().all(table),
+        Statement::Discard(sql::Discard::All | sql::Discard::Temp) => true,
+        Statement::Maintenance { vacuum: false, spec, .. } => !spec.targets.is_empty() && spec.targets.iter().all(|(n, _)| table(n)),
+        _ => false,
+    }
+}
+
+/// `Engine::defines_locally` for the first statement of a transaction, given
+/// the session's temporary objects.
+pub fn may_define_locally(statement: &Statement, session: &Temporary) -> bool {
+    locally(statement, &Local { table: &|n| session.has_table(n), sequence: &|n| session.has_sequence(n),
+        index: &|n| session.has_index(n), referenced: session.referenced() })
+}
+
 /// A foreign key also changes what writers of the other table have to do, so
 /// that one is locked. A parent has to be one that nobody else writes.
 fn refers(s: &CreateTable, names: &Names<'_>) -> bool {
@@ -158,6 +213,40 @@ pub fn may_define(statement: &Statement, older: bool) -> bool {
 }
 
 impl Engine {
+    /// Whether the statement only touches definitions of this session, which
+    /// no other one ever sees. That needs no lock at any isolation level.
+    pub fn defines_locally(&self, statement: &Statement) -> bool {
+        if !self.objects.events.is_empty() { return false; }
+        let find = |n: &QualifiedName| namespace::key(self.resolve_schema(n), &n.name);
+        locally(statement, &Local {
+            table: &|n| self.tables.get(&find(n)).map_or(false, |t| t.schema == temporary::TEMP),
+            sequence: &|n| self.objects.sequences.get(&find(n)).map_or(false, |s| s.schema == temporary::TEMP),
+            index: &|n| {
+                let schema = self.resolve_schema(n);
+                schema == temporary::TEMP && self.tables.values().any(|t| t.schema == schema && t.indexes.iter().any(|x| x.spec.name == n.name))
+            },
+            referenced: self.temporary.referenced(),
+        })
+    }
+
+    /// Let a statement of a routine that runs beside other writers change
+    /// this session's own definitions. True if that has to end with it.
+    pub(super) fn open_local(&mut self, statement: &Statement) -> Result<bool, SqlError> {
+        let tx = self.tx()?;
+        if self.reading.nested || !tx.private_writer() || tx.defining() || !self.defines_locally(statement) { return Ok(false); }
+        drop(tx);
+        self.define_privately(true)?;
+        Ok(true)
+    }
+
+    /// How many shared definitions a private transaction has changed, if the
+    /// statement should change none. CASCADE can still reach one.
+    pub(super) fn local_edits(&self, statement: &Statement) -> Option<usize> {
+        let tx = self.tx().ok()?;
+        if tx.defining() && locally(statement, &Local { table: &|_| true, sequence: &|_| true, index: &|_| true, referenced: false })
+            && self.defines_locally(statement) { Some(tx.definition_edits()) } else { None }
+    }
+
     /// Whether the statement can run on a private transaction. It is asked
     /// before the statement runs. A denial in the middle remains possible,
     /// and only costs the time until then. `older` says whether it may
@@ -189,7 +278,7 @@ impl Engine {
     /// there is one.
     fn changeable(&self, name: &QualifiedName, older: bool) -> Option<bool> {
         let key = namespace::key(self.resolve_schema(name), &name.name);
-        self.tables.get(&key).map(|t| self.made(t) || older && lockable(t))
+        self.tables.get(&key).map(|t| self.made(t) || self.private_to_session(t) || older && lockable(t))
     }
 
     /// Lock a table that others may be using before changing it. One that a
@@ -217,7 +306,9 @@ impl Engine {
     pub(super) fn keep_private(&self, statement: &Statement) -> Result<(), SqlError> {
         if !self.tx()?.defining() || matches!(statement, Statement::Select(_) | Statement::Explain(_) | Statement::Insert(_)
             | Statement::Update(_) | Statement::Delete(_) | Statement::With(..) | Statement::Setting { .. }
-            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) || self.defines_privately(statement, true) {
+            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) || self.defines_locally(statement)
+            // A serializable transaction's DDL is not tracked for conflicts.
+            || self.settings.isolation() != "serializable" && self.defines_privately(statement, true) {
             return Ok(());
         }
         Err(not_private(&self.tx()?))
@@ -236,8 +327,12 @@ impl Engine {
     fn owns_index(&self, name: &QualifiedName, older: bool) -> bool {
         let schema = self.resolve_schema(name);
         self.tables.values().find(|t| t.schema == schema && t.indexes.iter().any(|x| x.spec.name == name.name))
-            .map_or(older, |t| self.made(t) || older && lockable(t))
+            .map_or(older, |t| self.made(t) || self.private_to_session(t) || older && lockable(t))
     }
+
+    /// Whether a change of the table stays in this session: it's temporary,
+    /// and no stored definition names a temporary object.
+    fn private_to_session(&self, t: &Table) -> bool { t.schema == temporary::TEMP && !self.temporary.referenced() }
 
     /// Whether the open transaction itself made this permanent table.
     pub(super) fn made(&self, table: &Table) -> bool {
@@ -297,7 +392,10 @@ impl Engine {
     }
 
     /// Whether the open transaction holds definitions that are private.
-    pub fn own_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.defined()) }
+    pub fn own_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.defined() || tx.temp.redefined()) }
+
+    /// Whether some of them are for other sessions too, once it commits.
+    pub fn shares_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.defined()) }
 
     /// Whether it changed, privately, definitions that other sessions had.
     pub fn revises_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.revises()) }

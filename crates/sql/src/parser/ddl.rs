@@ -25,7 +25,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.create_schema()
             }
-            Some("sequence") => self.sequence(false),
+            Some("sequence") => {
+                let mut stmt = self.sequence(false)?;
+                if let Statement::Sequence { name, options, .. } = &mut stmt { options.temporary = define::in_temporary(name); }
+                Ok(stmt)
+            }
             Some("unique" | "index") => {
                 let unique = self.eat_kw("unique");
                 self.expect_kw("index")?;
@@ -90,6 +94,9 @@ impl<'a> Parser<'a> {
         }
         if !self.is_kw("table") { return Err(unsupported("unlogged sequences", position)); }
         let mut statement = self.table_statement(false)?;
+        if matches!(statement, Statement::Temporary(..) | Statement::TableAs(_, Some(_), ..)) {
+            return Err(SqlError::at("42P16", String::from("only temporary relations may be created in temporary schemas"), position));
+        }
         if let Statement::CreateTable(t) | Statement::TableAs(t, ..) = &mut statement { t.unlogged = true; }
         Ok(statement)
     }
