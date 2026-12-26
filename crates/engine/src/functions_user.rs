@@ -1506,22 +1506,48 @@ impl Engine {
         types::cast_in(value,from,to,self.clock()?)
     }
 
-    fn invoke_sql(&mut self,f:&Routine,args:Vec<Var>) -> Result<Vec<Row>,SqlError> {
+    /// Run the body of an SQL function. The plan of a single query is kept for
+    /// the next call, like those of PL/pgSQL.
+    fn invoke_sql(&mut self,id:u32,f:&Routine,args:Vec<Var>) -> Result<Vec<Row>,SqlError> {
         self.sql_arguments = true;
-        let mut last = Rows::default();
         // A place in the body is none in the client's statement.
         let inner = |mut e: SqlError| { e.position = None; e };
+        let shape = self.parameters(&args);
+        let key = self.plan_key(&format!("\0{}",id),shape);
+        if let Some(p) = self.kept_plan(&key) {
+            let last = self.prepared(&p).map_err(inner)?;
+            return self.sql_results(f,last);
+        }
+        let mut last = Rows::default();
         let statements = if f.sql_body { sql::parse_stored(&f.body)? } else {
             sql::parse_in(&f.body,Some(&self.settings.database)).map_err(|mut e| { e.position=None; e })?
         };
+        let alone = statements.len() == 1;
         for (i,mut stmt) in statements.into_iter().enumerate() {
             self.parameters(&args);
+            if alone && matches!(stmt,Statement::Select(_)) {
+                self.momentary.set(false);
+                let plan = if let Some(ids)=f.body_bindings.get(i) {
+                    let saved=self.begin_bindings(Some(ids),true)?;
+                    let result=self.routine_inputs(&mut stmt,&f.known).and_then(|_|self.prepare_spi(stmt));
+                    self.end_bindings(saved,result).map_err(inner)?.0
+                } else { self.prepare_spi(stmt).map_err(inner)? };
+                // The next call has another time, and maybe other settings.
+                if !self.momentary.get() { self.keep_plan(key,plan.clone()); }
+                last=self.prepared(&plan).map_err(inner)?;
+                break;
+            }
             if let Some(ids)=f.body_bindings.get(i) {
                 let saved=self.begin_bindings(Some(ids),true)?;
                 let result=self.routine_inputs(&mut stmt,&f.known).and_then(|_|self.spi_statement(&stmt));
                 last=self.end_bindings(saved,result).map_err(inner)?.0;
             } else { last=self.spi_statement(&stmt).map_err(inner)?; }
         }
+        self.sql_results(f,last)
+    }
+
+    /// What an SQL function returns, from the rows of its last statement.
+    fn sql_results(&self,f:&Routine,mut last:Rows) -> Result<Vec<Row>,SqlError> {
         if f.outputs.is_empty() { return Ok(Vec::new()); }
         if !f.set { last.rows.truncate(1); }
         if matches!(f.outputs.as_slice(), [(_,ty)] if ty.oid() == 2249) { return self.record_results(f,last); }
@@ -1600,7 +1626,7 @@ impl Engine {
         }
         self.enter_config(&f.config)?;
         if f.language == "sql" {
-            let rows = self.invoke_sql(&f,args)?;
+            let rows = self.invoke_sql(id,&f,args)?;
             self.check_results(&f,&rows)?;
             return Ok(rows);
         }
@@ -1628,7 +1654,9 @@ impl Engine {
 /// A session retains plans across batches. Invalidate on any catalog change,
 /// including rollback. Variable names and OIDs distinguish RECORD shapes.
 #[derive(Clone, Default)]
-pub struct Plans(Arc<Mutex<BTreeMap<(usize,String,Vec<(String,u32)>),Arc<Prepared>>>>);
+pub struct Plans(Arc<Mutex<BTreeMap<PlanKey,Arc<Prepared>>>>);
+
+type PlanKey = (usize,String,Vec<(String,u32)>);
 
 pub(super) enum Prepared {
     Select(query::Plan),
@@ -1823,15 +1851,29 @@ impl Engine {
         }))
     }
 
+    /// What a plan of `text` depends on: the definitions, who runs it, where
+    /// names are looked up and the types of the variables.
+    fn plan_key(&self, text: &str, shape: Vec<(String,u32)>) -> PlanKey {
+        (self.runtime.generation.load(Order::Relaxed),format!("{}:{:?}:{}{}",self.uid(),self.path_ids(true),self.transitions.shape(),text),shape)
+    }
+
+    fn kept_plan(&self, key: &PlanKey) -> Option<Arc<Prepared>> {
+        self.plans.0.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    fn keep_plan(&self, key: PlanKey, plan: Arc<Prepared>) {
+        let mut plans = self.plans.0.lock().unwrap_or_else(|e| e.into_inner());
+        if plans.len() >= 512 { plans.clear(); }
+        plans.insert(key,plan);
+    }
+
     fn spi_query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> {
         let _memory = crate::memory::scope(&self.memory);
         let shape = self.parameters(vars);
         // Only a name with a dot may use the labels.
         let labels = if text.contains('.') { format!("{:?}",self.locals.labels) } else { String::new() };
-        let key = (self.runtime.generation.load(Order::Relaxed),format!("{}:{:?}:{}{}\0{}",self.uid(),self.path_ids(true),self.transitions.shape(),labels,text),shape);
-        let cached = if dynamic { None } else {
-            self.plans.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
-        };
+        let key = self.plan_key(&format!("{}\0{}",labels,text),shape);
+        let cached = if dynamic { None } else { self.kept_plan(&key) };
         let plan = if let Some(p) = cached { p } else {
             let mut last = Rows::default();
             let mut statements = sql::parse_in(text,Some(&self.settings.database))?.into_iter().peekable();
@@ -1847,10 +1889,7 @@ impl Engine {
                 let p = self.prepare_spi(stmt)?;
                 // The next call has another time, and maybe other settings.
                 if self.momentary.get() { return self.prepared(&p); }
-                let mut plans = self.plans.0.lock().unwrap_or_else(|e| e.into_inner());
-                if plans.len() >= 512 { plans.clear(); }
-                plans.insert(key, p.clone());
-                drop(plans);
+                self.keep_plan(key,p.clone());
                 return self.prepared(&p);
             }
             return Ok(last);

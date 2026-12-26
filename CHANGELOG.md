@@ -22,6 +22,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
 - A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
+- A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
 
 ### Fixed
 
@@ -45,6 +46,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Joins on computed values look up equal values instead of comparing every pair of rows.
 - Indexes and partition pruning work with expressions that have one value for the whole query, such as `$1 + 1` or `now() - interval '1 day'`.
 - Text search reads long documents in linear time: 17,000 words took over 10 s, now 0.1 s.
+- A transaction that adds many rows to a table with a primary key no longer slows down with every commit of other sessions: `COPY` of 10,000 rows beside one busy writer took 40 s.
 
 ### Fixed
 
@@ -52,6 +54,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
 - `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
 - A sub-query or stable function in a later row of `INSERT ... VALUES` no longer sees the rows that the same statement inserted before it.
+- A grouping set made of an expression, such as `GROUPING SETS ((k), (k % 2))`, shows that expression's value. It came out as NULL when a column in it was a key of another set.
 - A row-level security policy can query its own table in `WITH CHECK`.
 - `age(xid)`, which `vacuumdb --min-xid-age` and monitoring tools call, and `pg_lsn('0/0')`.
 - `ALTER TABLE ... DROP COLUMN ... CASCADE` also drops what depends on the generated columns made of that column.

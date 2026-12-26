@@ -230,6 +230,7 @@ plans keyed by catalog generation, effective search path, SQL text and variable 
 Record shapes participate in the key. DDL and undo invalidate plans.
 A plan in which binding computed a value for one statement only, such as `now()` or
 `current_setting(...)` in a comparison, isn't kept: the next call binds anew.
+A SQL-language function whose body is one query keeps its plan in the same way. Longer
 SQL-language bodies and dynamic EXECUTE are planned at each invocation.
 
 Declarations use the SQL type grammar. An assignment to a local, a
