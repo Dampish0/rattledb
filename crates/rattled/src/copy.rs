@@ -404,6 +404,7 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
         if spec.csv && (index != 0 || end == b'\r') {
             line = line.saturating_add(raw.iter().filter(|&&b| b == end).count());
         }
+        target.place = (line, if spec.binary { 0 } else { raw.len() });
         match row(batch, spec, name, target, (index == 0, line), &raw, context)? {
             Row::Written => count = count.saturating_add(1),
             Row::Skipped => skipped = skipped.saturating_add(1),
@@ -415,7 +416,10 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
         batch.acquire()?.copy_notice(format!("{} {} skipped due to data type incompatibility", skipped,
             if skipped == 1 { "row was" } else { "rows were" }), None)?;
     }
-    batch.acquire()?.copy_finish(target)?;
+    if let Err(e) = batch.acquire()?.copy_finish(target) {
+        *context = target.failed().map(|line| format!("COPY {}, line {}", name, line));
+        return Err(e.into());
+    }
     Ok(count)
 }
 
@@ -497,6 +501,8 @@ fn record(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engi
             Err(e) => {
                 if let Some((name, _)) = target.invalid_field.and_then(|i| target.columns.get(i)) {
                     *context = Some(format!("{}, column {}", prefix, name));
+                } else if let Some(line) = target.failed() {
+                    *context = Some(format!("COPY {}, line {}", name, line));
                 }
                 Err(e.into())
             }
@@ -562,7 +568,11 @@ fn record(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engi
                     *context = Some(format!("{}, column {}: {}",prefix(),column,value));
                 }
             }
-            if e.code == "23505" { *context = Some(prefix()); }
+            if let Some(line) = target.failed() {
+                *context = Some(format!("COPY {}, line {}", name, line));
+            } else if e.code == "23505" && target.bare {
+                *context = Some(prefix());
+            }
             return Err(e.into());
         }
         Ok(written) => written,

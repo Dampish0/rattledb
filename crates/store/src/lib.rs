@@ -3,6 +3,7 @@
 mod codec;
 mod index;
 mod recovery;
+mod many;
 mod run;
 mod replication;
 mod txn;

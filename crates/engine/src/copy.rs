@@ -61,7 +61,16 @@ pub struct CopyTarget {
     modifiers: Vec<Option<usize>>,
     domains: Vec<u32>,
     pub invalid_field: Option<usize>,
+    /// The line of the next row and its length.
+    pub place: (usize,usize),
+    /// Whether rows are written together.
+    gathers: bool,
+    /// Whether an error in a key names the line without its text.
+    pub bare: bool,
 }
+
+/// PostgreSQL's COPY writes the rows it gathered once this much text waits.
+const TEXT: usize = 65_535;
 
 impl CopyTarget {
     /// Whether this field's text goes to `copy_row` as it is, because the
@@ -75,6 +84,9 @@ impl CopyTarget {
         apply_modifier(&mut value,self.modifiers.get(field).copied().flatten())?;
         Ok(value)
     }
+
+    /// The line of the row that failed, if it was read before the last one.
+    pub fn failed(&self) -> Option<usize> { self.events.failed() }
 
     /// Whether the data may ask for this field's default.
     pub fn defaulted(&self,field: usize) -> bool { self.marked.get(field).is_some_and(|d| d.is_some()) }
@@ -208,7 +220,10 @@ impl Engine {
                 return Err(result.err().unwrap_or_else(refused));
             }
         };
-        Ok(CopyTarget { mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), force_null, force_not_null, columns, slots, modifiers, domains,invalid_field: None })
+        let settled = defaults.iter().chain(&marked).chain(std::iter::once(&filter)).flatten().all(|b| trigger::settled(b));
+        let gathers = settled && events.gathers(self)?;
+        let bare = gathers || events.scatters();
+        Ok(CopyTarget { place: (0,0), gathers, bare, mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), force_null, force_not_null, columns, slots, modifiers, domains,invalid_field: None })
     }
 
     /// Roll back every frame, including writes already evicted from the pool.
@@ -269,13 +284,15 @@ impl Engine {
                 return if self.snapshot_denied() { Err(refused()) } else { Ok(false) };
             }
         }
-        let written = target.events.write(self,None,None,Some(row))?;
+        let (line,size) = target.place;
+        let written = if target.gathers { target.events.gather(self,line,size,TEXT,row)? } else { target.events.write(self,None,None,Some(row))? };
         // A trigger may have caught the refusal.
         if self.snapshot_denied() { return Err(refused()); }
         Ok(written)
     }
 
     pub fn copy_finish(&mut self, target: &mut CopyTarget) -> Result<(),SqlError> {
+        target.events.flush(self)?;
         target.events.fire(self)?;
         if self.snapshot_denied() { return Err(refused()); }
         self.memory.clear();

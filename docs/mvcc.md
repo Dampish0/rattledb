@@ -170,6 +170,13 @@ many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
 page by page, then the pairs of each index in key order, up to 16,384 under
 one hold of the state lock. Each page is logged once. The new image takes
 their additions together too, so it copies a leaf once, not once per row.
+The private overlay takes them together as well (`store/src/many.rs`). COPY and
+INSERT with a SELECT, where no trigger or function could notice, gather their
+rows, check and reserve the unique keys of all of them, then add the rows and
+the pairs of each index at once (`engine/src/trigger/gather.rs`). A load that
+has to wait for another transaction's key first takes the free keys before it
+and checks their rows, in order, as if it had added them one by one. So it
+never waits with the key of an old row, which its deleter would need.
 
 A relation's entries are in sorted copy-on-write leaves of up to 128
 entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).

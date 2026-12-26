@@ -591,6 +591,25 @@ impl Client {
         self.request(r,mode,how,table,false)
     }
 
+    /// Take these keys from the `from`th on, up to the first that somebody
+    /// else has or awaits: its place, or the end.
+    pub(crate) fn take_free(&self,keys:&[Resource],from:usize) -> usize {
+        let mut state = self.manager.lock();
+        let mut n = from;
+        while let Some(r) = keys.get(n) {
+            if let Some(q) = state.queues.get(r) {
+                if q.held.iter().any(|&(p,h)| p==self.pid && covers(h,UPDATE)) {
+                    n = n.saturating_add(1);
+                    continue;
+                }
+                if !q.held.is_empty() || !q.line.is_empty() { break; }
+            }
+            state.hold(self.pid,r,UPDATE,false);
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
     /// Take an advisory lock that stays until it is unlocked as often as it
     /// was taken, or the session ends.
     pub fn acquire_session(&self,r:Resource,mode:u8,how:u8,table:&str) -> Result<bool,SqlError> {
@@ -706,6 +725,25 @@ mod tests {
         m.rewind(1,mark);
         assert!(matches!(b.acquire(r.clone(),KEY_SHARE,SKIP,"t"),Ok(true)));
         assert!(matches!(b.acquire(r,SHARE,SKIP,"t"),Ok(false)));
+    }
+
+    #[test]
+    fn free_keys_up_to_a_busy_one() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let b = Client { pid:2,..a.clone() };
+        let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,vec![n])).collect();
+        assert!(matches!(b.acquire(keys[3].clone(),UPDATE,WAIT,"i"),Ok(true)));
+        let mark = m.mark(1);
+        assert!(a.take_free(&keys,0) == 3);
+        assert!(a.take_free(&keys,4) == 5);
+        assert!(matches!(b.acquire(keys[2].clone(),UPDATE,SKIP,"i"),Ok(false)));
+        m.end(2,true);
+        // Its own are no obstacle.
+        assert!(a.take_free(&keys,0) == 5);
+        // Going back to the savepoint frees them.
+        m.rewind(1,mark);
+        assert!(b.take_free(&keys,0) == 5);
     }
 
     #[test]

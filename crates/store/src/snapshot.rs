@@ -249,11 +249,12 @@ impl Image {
     }
 
     /// Apply edits, additions together: a leaf that gets many of them is
-    /// copied once. Those of what the image doesn't have are left out.
-    fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize) -> Result<(),SqlError> {
+    /// copied once. With `known`, those of relations that the image doesn't
+    /// have are left out: it reads them from the store afterwards.
+    fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
         if edits.len() < FEW {
             for (_,edit) in edits {
-                if self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+                if !known || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
             }
             return Ok(());
         }
@@ -262,7 +263,7 @@ impl Image {
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
                 let rel = edit.relation();
-                if !self.sizes.contains_key(&rel) { continue; }
+                if known && !self.sizes.contains_key(&rel) { continue; }
                 match edit {
                     Edit::Row(_,None,Some((tid,bytes))) => {
                         let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
@@ -496,6 +497,10 @@ impl SnapshotGuard {
         Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.apply(edit,limit)
     }
 
+    pub(crate) fn stage_all(&mut self,edits:&[(CommandId,Edit)],limit:usize) -> Result<(),SqlError> {
+        Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.apply_all(edits,limit,false)
+    }
+
     pub(crate) fn encoded_key(&self,rel:u32,key:&[Value]) -> Result<Vec<u8>,SqlError> {
         self.0.image.indexes.get(&rel).ok_or_else(corrupt)?.spec.key(key)
     }
@@ -660,7 +665,7 @@ impl Txn {
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
-        image.apply_all(&self.journal.edits,limit)?;
+        image.apply_all(&self.journal.edits,limit,true)?;
         for (rel,phys) in s.names.space(space) {
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;

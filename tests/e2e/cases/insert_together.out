@@ -1,0 +1,515 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table it_t(a int primary key, b text unique, c int default 7 check (c < 5000));
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into it_t select n, 'k' || n, n from generate_series(1, 2500) n;
+--
+tag: INSERT 0 2500
+
+=== #3 (line 4)
+select count(*), sum(a), sum(c), max(b) from it_t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | max (text 25)
+row: 2500 | 3126250 | 3126250 | k999
+tag: SELECT 1
+
+=== #4 (line 5)
+select a, c from it_t where b = 'k1234';
+--
+columns: a (int4 23) | c (int4 23)
+row: 1234 | 1234
+tag: SELECT 1
+
+=== #5 (line 6)
+insert into it_t select n, 'x' || n from generate_series(3000, 2400, -1) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(2500) already exists.]
+
+=== #6 (line 7)
+insert into it_t select n, 'k' || (n - 3000) from generate_series(3000, 3100) n where n <> 3000;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_b_key" [DETAIL: Key (b)=(k1) already exists.]
+
+=== #7 (line 8)
+insert into it_t select 4000 + n / 2, 'd' || n from generate_series(1, 5) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(4001) already exists.]
+
+=== #8 (line 9)
+insert into it_t select n, 'e' || n, n from generate_series(4998, 5002) n;
+--
+ERROR 23514 new row for relation "it_t" violates check constraint "it_t_c_check"
+
+=== #9 (line 11)
+insert into it_t select case when n = 3 then 1 else n + 6000 end, 'f' || n, case when n = 7 then 9999 else 1 end from generate_series(1, 10) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(1) already exists.]
+
+=== #10 (line 12)
+insert into it_t select n + 6000, 'f' || n, case when n = 7 then 9999 else 1 end from generate_series(1, 10) n;
+--
+ERROR 23514 new row for relation "it_t" violates check constraint "it_t_c_check"
+
+=== #11 (line 13)
+select count(*) from it_t;
+--
+columns: count (int8 20)
+row: 2500
+tag: SELECT 1
+
+=== #12 (line 14)
+insert into it_t(a) select n from generate_series(7001, 7003) n;
+--
+tag: INSERT 0 3
+
+=== #13 (line 15)
+select * from it_t where a > 7000 order by a;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 7001 | NULL | 7
+row: 7002 | NULL | 7
+row: 7003 | NULL | 7
+tag: SELECT 3
+
+=== #14 (line 17)
+insert into it_t select a + 10000, null, c from it_t;
+--
+tag: INSERT 0 2503
+
+=== #15 (line 18)
+select count(*), count(b) from it_t;
+--
+columns: count (int8 20) | count (int8 20)
+row: 5006 | 2500
+tag: SELECT 1
+
+=== #16 (line 19)
+insert into it_t select a + 20000, b from it_t where a < 10 returning a;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_b_key" [DETAIL: Key (b)=(k1) already exists.]
+
+=== #17 (line 20)
+insert into it_t select a + 20000, null from it_t where a < 5 returning a, c;
+--
+columns: a (int4 23) | c (int4 23)
+row: 20001 | 7
+row: 20002 | 7
+row: 20003 | 7
+row: 20004 | 7
+tag: INSERT 0 4
+
+=== #18 (line 21)
+insert into it_t select n, 'g' || n from generate_series(1, 5) n on conflict do nothing;
+--
+tag: INSERT 0 0
+
+=== #19 (line 22)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #20 (line 23)
+insert into it_t select n, 'h' || n from generate_series(30001, 30100) n;
+--
+tag: INSERT 0 100
+transaction status: T
+
+=== #21 (line 24)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #22 (line 25)
+insert into it_t select n, 'i' || n from generate_series(30101, 30200) n;
+--
+tag: INSERT 0 100
+transaction status: T
+
+=== #23 (line 26)
+insert into it_t select n, 'j' || n from generate_series(30150, 30250) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(30150) already exists.]
+transaction status: E
+
+=== #24 (line 27)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #25 (line 28)
+insert into it_t select n, 'i' || n from generate_series(30101, 30150) n;
+--
+tag: INSERT 0 50
+transaction status: T
+
+=== #26 (line 29)
+update it_t set c = 1 where a between 30050 and 30149;
+--
+tag: UPDATE 100
+transaction status: T
+
+=== #27 (line 30)
+delete from it_t where a > 30140;
+--
+tag: DELETE 10
+transaction status: T
+
+=== #28 (line 31)
+insert into it_t select n, 'h' || n from generate_series(30141, 30143) n;
+--
+tag: INSERT 0 3
+transaction status: T
+
+=== #29 (line 32)
+commit;
+--
+tag: COMMIT
+
+=== #30 (line 33)
+select count(*), sum(c), max(a) from it_t where a > 30000;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 143 | 455 | 30143
+tag: SELECT 1
+
+=== #31 (line 35)
+create table it_s(id serial primary key, n int unique, twice int generated always as (n * 2) stored, k int generated always as identity);
+--
+tag: CREATE TABLE
+
+=== #32 (line 36)
+insert into it_s(n) select n from generate_series(1, 5) n;
+--
+tag: INSERT 0 5
+
+=== #33 (line 37)
+insert into it_s(n) select 8 - n from generate_series(1, 5) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_s_n_key" [DETAIL: Key (n)=(5) already exists.]
+
+=== #34 (line 38)
+select nextval('it_s_id_seq');
+--
+columns: nextval (int8 20)
+row: 9
+tag: SELECT 1
+
+=== #35 (line 39)
+select * from it_s order by id;
+--
+columns: id (int4 23) | n (int4 23) | twice (int4 23) | k (int4 23)
+row: 1 | 1 | 2 | 1
+row: 2 | 2 | 4 | 2
+row: 3 | 3 | 6 | 3
+row: 4 | 4 | 8 | 4
+row: 5 | 5 | 10 | 5
+tag: SELECT 5
+
+=== #36 (line 40)
+create table it_i(id int generated by default as identity primary key, n int);
+--
+tag: CREATE TABLE
+
+=== #37 (line 41)
+insert into it_i(n) select n from generate_series(1, 2000) n;
+--
+tag: INSERT 0 2000
+
+=== #38 (line 42)
+select count(*), max(id), sum(n) from it_i;
+--
+columns: count (int8 20) | max (int4 23) | sum (int8 20)
+row: 2000 | 2000 | 2001000
+tag: SELECT 1
+
+=== #39 (line 43)
+insert into it_i values (2003, 0);
+--
+tag: INSERT 0 1
+
+=== #40 (line 44)
+insert into it_i(n) select n from generate_series(1, 5) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_i_pkey" [DETAIL: Key (id)=(2003) already exists.]
+
+=== #41 (line 46)
+create table it_x(a int, b text, c int[]);
+--
+tag: CREATE TABLE
+
+=== #42 (line 47)
+create unique index it_x_part on it_x(a) where b is not null;
+--
+tag: CREATE INDEX
+
+=== #43 (line 48)
+create unique index it_x_low on it_x(lower(b));
+--
+tag: CREATE INDEX
+
+=== #44 (line 49)
+create index it_x_gin on it_x using gin(c);
+--
+tag: CREATE INDEX
+
+=== #45 (line 50)
+create index it_x_desc on it_x(a desc nulls last, b);
+--
+tag: CREATE INDEX
+
+=== #46 (line 51)
+insert into it_x select n / 2, null, array[n, n % 10] from generate_series(1, 1500) n;
+--
+tag: INSERT 0 1500
+
+=== #47 (line 52)
+insert into it_x select n, 'B' || n, array[n % 3] from generate_series(1, 1500) n;
+--
+tag: INSERT 0 1500
+
+=== #48 (line 53)
+select count(*) from it_x where c @> array[7];
+--
+columns: count (int8 20)
+row: 150
+tag: SELECT 1
+
+=== #49 (line 54)
+select a, b from it_x where lower(b) = 'b77';
+--
+columns: a (int4 23) | b (text 25)
+row: 77 | B77
+tag: SELECT 1
+
+=== #50 (line 55)
+insert into it_x select n, 'c' || n from generate_series(1499, 1502) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_x_part" [DETAIL: Key (a)=(1499) already exists.]
+
+=== #51 (line 56)
+insert into it_x select 2000 + n, 'b' || n from generate_series(1500, 1502) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_x_low" [DETAIL: Key (lower(b))=(b1500) already exists.]
+
+=== #52 (line 57)
+select a, b from it_x order by a desc nulls last, b limit 3;
+--
+columns: a (int4 23) | b (text 25)
+row: 1500 | B1500
+row: 1499 | B1499
+row: 1498 | B1498
+tag: SELECT 3
+
+=== #53 (line 58)
+create table it_n(a int, unique nulls not distinct (a));
+--
+tag: CREATE TABLE
+
+=== #54 (line 59)
+insert into it_n select nullif(n, 2) from generate_series(1, 3) n;
+--
+tag: INSERT 0 3
+
+=== #55 (line 60)
+insert into it_n select null from generate_series(1, 2) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_n_a_key" [DETAIL: Key (a)=(null) already exists.]
+
+=== #56 (line 62)
+create table it_log(n serial, t text);
+--
+tag: CREATE TABLE
+
+=== #57 (line 63)
+create function it_note() returns trigger language plpgsql as $$ begin
+  insert into it_log(t) select tg_op || ' ' || new.a || ' of ' || count(*) from it_c; return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #58 (line 65)
+create function it_all() returns trigger language plpgsql as $$ begin
+  insert into it_log(t) select 'all ' || count(*) || ' ' || sum(a) from fresh; return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #59 (line 67)
+create table it_c(a int primary key, p int references it_t);
+--
+tag: CREATE TABLE
+
+=== #60 (line 68)
+create trigger r after insert on it_c for each row when (new.a % 2 = 1) execute function it_note();
+--
+tag: CREATE TRIGGER
+
+=== #61 (line 69)
+create trigger s after insert on it_c referencing new table as fresh for each statement execute function it_all();
+--
+tag: CREATE TRIGGER
+
+=== #62 (line 70)
+insert into it_c select n, n from generate_series(1, 5) n;
+--
+tag: INSERT 0 5
+
+=== #63 (line 71)
+insert into it_c select n, n + 50000 from generate_series(6, 8) n;
+--
+ERROR 23503 insert or update on table "it_c" violates foreign key constraint "it_c_p_fkey"
+
+=== #64 (line 72)
+insert into it_c select 9 - n, 1 from generate_series(1, 5) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_c_pkey" [DETAIL: Key (a)=(5) already exists.]
+
+=== #65 (line 73)
+select t from it_log order by n;
+--
+columns: t (text 25)
+row: INSERT 1 of 5
+row: INSERT 3 of 5
+row: INSERT 5 of 5
+row: all 5 15
+tag: SELECT 4
+
+=== #66 (line 75)
+create table it_f(a int, b bigint);
+--
+tag: CREATE TABLE
+
+=== #67 (line 76)
+create function it_seen() returns bigint language sql volatile as 'select count(*) from it_f';
+--
+tag: CREATE FUNCTION
+
+=== #68 (line 77)
+alter table it_f alter b set default it_seen(), add check (it_seen() < 100);
+--
+tag: ALTER TABLE
+
+=== #69 (line 78)
+insert into it_f select n from generate_series(1, 4) n;
+--
+tag: INSERT 0 4
+
+=== #70 (line 79)
+select * from it_f order by a;
+--
+columns: a (int4 23) | b (int8 20)
+row: 1 | 0
+row: 2 | 1
+row: 3 | 2
+row: 4 | 3
+tag: SELECT 4
+
+=== #71 (line 81)
+create table it_e(a int, r int4range, exclude using gist (r with &&));
+--
+tag: CREATE TABLE
+
+=== #72 (line 82)
+insert into it_e select n, int4range(n * 10, n * 10 + 5) from generate_series(1, 5) n;
+--
+tag: INSERT 0 5
+
+=== #73 (line 83)
+insert into it_e select n, int4range(n, n + 2) from generate_series(1, 5) n;
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "it_e_r_excl"
+
+=== #74 (line 84)
+select count(*) from it_e;
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #75 (line 85)
+create temp table it_temp(a int primary key, b text);
+--
+tag: CREATE TABLE
+
+=== #76 (line 86)
+insert into it_temp select n, 't' || n from generate_series(1, 1200) n;
+--
+tag: INSERT 0 1200
+
+=== #77 (line 87)
+insert into it_temp select n, 't' || n from generate_series(1199, 1202) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_temp_pkey" [DETAIL: Key (a)=(1199) already exists.]
+
+=== #78 (line 88)
+select count(*), max(a) from it_temp;
+--
+columns: count (int8 20) | max (int4 23)
+row: 1200 | 1200
+tag: SELECT 1
+
+=== #79 (line 89)
+begin isolation level serializable;
+--
+tag: BEGIN
+transaction status: T
+
+=== #80 (line 90)
+insert into it_t select n, 'z' || n from generate_series(40001, 40010) n;
+--
+tag: INSERT 0 10
+transaction status: T
+
+=== #81 (line 91)
+insert into it_t select n, 'y' || n from generate_series(40010, 40020) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(40010) already exists.]
+transaction status: E
+
+=== #82 (line 92)
+rollback;
+--
+tag: ROLLBACK
+
+=== #83 (line 93)
+create view it_v as select a, b from it_t where a > 1 with check option;
+--
+tag: CREATE VIEW
+
+=== #84 (line 94)
+insert into it_v select n, 'v' || n from generate_series(41001, 41003) n;
+--
+tag: INSERT 0 3
+
+=== #85 (line 95)
+insert into it_v select 3 - n, 'w' || n from generate_series(1, 3) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "it_t_pkey" [DETAIL: Key (a)=(2) already exists.]
+
+=== #86 (line 96)
+select count(*) from it_v where a > 41000;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #87 (line 97)
+drop view it_v;
+--
+tag: DROP VIEW
+
+=== #88 (line 98)
+drop table it_t, it_s, it_i, it_x, it_n, it_log, it_c, it_f, it_e, it_temp cascade;
+--
+tag: DROP TABLE
+
+=== #89 (line 99)
+drop function it_note(), it_all(), it_seen();
+--
+tag: DROP FUNCTION

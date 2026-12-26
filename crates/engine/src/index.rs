@@ -51,6 +51,9 @@ impl Index {
     /// is owned but checked by `exclusion`.
     pub fn unique(&self) -> bool { self.extra.access.is_none() && (self.spec.unique || self.owner != Owner::None) }
 
+    /// Whether two rows with this key would be duplicates of each other.
+    pub fn distinct(&self, key: &[Value]) -> bool { self.extra.options.nulls_equal || !key.iter().any(Value::is_null) }
+
     /// Whether it was declared UNIQUE, though an invalid one enforces nothing.
     pub fn declared_unique(&self) -> bool { self.unique() || self.extra.invalid }
 
@@ -60,7 +63,7 @@ impl Index {
     }
 
     /// The tree's physical key: a btree's logical key, or one per access method entry.
-    fn physical(&self, table: &Table, key: &[Value]) -> Result<Vec<Row>,SqlError> {
+    pub(super) fn physical(&self, table: &Table, key: &[Value]) -> Result<Vec<Row>,SqlError> {
         match &self.extra.access {
             None => Ok(vec![key.to_vec()]),
             Some(access) => access.entries(&methods::types(table,self),key),
@@ -114,7 +117,7 @@ impl Index {
         Ok(Some(values))
     }
 
-    fn duplicate(&self, table: &Table, key: &[Value], db: &Engine, building: bool, visible:&Visibility) -> SqlError {
+    pub(super) fn duplicate(&self, table: &Table, key: &[Value], db: &Engine, building: bool, visible:&Visibility) -> SqlError {
         let message = if building {
             format!("could not create unique index \"{}\"", self.spec.name)
         } else {
@@ -215,6 +218,11 @@ impl Index {
 pub struct Keyed<'a> {
     pub row: &'a [Value],
     keys: Vec<Option<Row>>,
+}
+
+impl Keyed<'_> {
+    /// The row's key in the table's `n`th index.
+    pub fn key(&self, n: usize) -> Option<&Row> { self.keys.get(n)?.as_ref() }
 }
 
 impl Table {

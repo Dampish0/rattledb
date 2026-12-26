@@ -181,12 +181,14 @@ impl Counters {
         });
     }
 
-    pub fn inserted(&self, table: u32) {
+    pub fn inserted(&self, table: u32) { self.inserted_many(table, 1); }
+
+    pub fn inserted_many(&self, table: u32, rows: i64) {
         self.pend(|p| {
             let t = p.tables.entry(table).or_default();
-            add(&mut t.ins, 1);
-            add(&mut t.ins_since_vacuum, 1);
-            add(&mut p.changes.entry(table).or_default().ins, 1);
+            add(&mut t.ins, rows);
+            add(&mut t.ins_since_vacuum, rows);
+            add(&mut p.changes.entry(table).or_default().ins, rows);
         });
     }
 

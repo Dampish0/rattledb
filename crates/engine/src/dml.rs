@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How much memory the rows of INSERT … SELECT take that are written together.
+const TOGETHER: usize = 1 << 20;
+
 /// SELECT produces typed rows before assignments, defaults and index edits.
 pub(crate) enum InsertPlan {
     Values(Vec<Vec<Bound>>),
@@ -274,6 +277,12 @@ impl Engine {
                 e
             })?)
         } else { None };
+        if let (InsertPlan::Select(plan,bound),None) = (plan,&conflict) {
+            if events.gathers_selected(self,bound)? {
+                self.insert_together(&mut events,plan,bound)?;
+                return events.finish_insert(self,update);
+            }
+        }
         let mut affected = BTreeSet::new();
         // SELECT freezes its input before the first write. Evaluate defaults
         // per candidate, so a failed insert consumes only values it reached.
@@ -290,6 +299,24 @@ impl Engine {
             }
         }
         events.finish_insert(self,update)
+    }
+
+    /// Write the rows of a query many at a time.
+    fn insert_together(&mut self, events: &mut trigger::Events, plan: &query::Plan, bound: &[Bound]) -> Result<(),SqlError> {
+        for input in plan.execute(&Execution::new(self),&[])? {
+            self.check_cancel()?;
+            let row = bound.iter().map(|b| eval(&Execution::new(self),b,&input,&[])).collect::<Result<Row,_>>();
+            let done = match row {
+                Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = done {
+                // An error in a row before this one comes first.
+                events.flush(self)?;
+                return Err(e);
+            }
+        }
+        events.flush(self)
     }
 
     pub(crate) fn bind_update(&self, s: &Update) -> Result<(Option<Bound>, Vec<(usize, Bound)>), SqlError> {

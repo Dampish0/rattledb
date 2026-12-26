@@ -5,6 +5,9 @@ use partitions::{Router,Spot};
 use plpgsql::{Trigger, Var};
 use std::sync::Arc;
 
+mod gather;
+pub(super) use gather::settled;
+
 /// What BEFORE ROW triggers and the row's checks decided.
 #[derive(Clone,Copy,PartialEq)]
 enum Fate {
@@ -58,6 +61,7 @@ pub(super) struct Events {
     memo: query::SharedMemo,
     result: QueryResult,
     count: usize,
+    waiting: gather::Waiting,
 }
 
 /// What `WHEN` may read of the old and the new row.
@@ -199,7 +203,7 @@ impl Engine {
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0 };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default() };
         self.take_images()?;
         if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(table.oid)?); }
         // The statements of one WITH fire these triggers once.
@@ -258,7 +262,7 @@ impl Engine {
             leaves:BTreeMap::new(),touched:BTreeSet::new(),conflict:None,at:None,who:root.who,reads:root.reads,visible,
             checks:if op == "DELETE" { Vec::new() } else { root.checks.clone() },
             projection:if moved { None } else { root.projection.clone() },memo:root.memo.clone(),
-            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0 })
+            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0,waiting:gather::Waiting::default() })
     }
 
     /// An update takes a row out of `leaf`. A key that refers to part of the
@@ -728,9 +732,7 @@ impl Events {
         // RETURNING may name system columns; a removed row's `xmin` is read first.
         let system = self.projection.as_ref().map_or(0,|p| p.system_columns());
         let mut removed = None;
-        let (changed,live) = if self.route.is_some() || self.instead {
-            (new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?,None)
-        } else {
+        let live = if self.route.is_some() || self.instead { None } else {
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let before = old.as_ref().map(|row|table.keyed(db,row)).transpose()?;
             let after = new.as_ref().map(|row|table.keyed(db,row)).transpose()?;
@@ -750,8 +752,18 @@ impl Events {
             let oid = table.oid;
             drop(slot);
             db.note_write(oid,tid,live)?;
-            (new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?,live)
+            live
         };
+        self.follow(db,(tid,live,removed),old,new,source,update)?;
+        Ok(live)
+    }
+
+    /// What follows from a written row: AFTER ROW triggers, transition
+    /// tables, RETURNING and foreign keys. `at` is where the row was, where
+    /// it is and the stamp of a removed one.
+    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), old: Option<Row>, new: Option<Row>,
+        source: &[Value], update: Option<&Events>) -> Result<(),SqlError> {
+        let (tid,live,removed) = at;
         self.count = self.count.saturating_add(1);
         let (triggers,op,foreign,keep) = match update {
             Some(u) => (&u.triggers,u.op,u.foreign,u.keep),
@@ -776,6 +788,8 @@ impl Events {
             }
         }
         if let Some(p) = &self.projection {
+            let system = p.system_columns();
+            let changed = new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?;
             let mut input = inherit::through(&self.lens,changed.clone());
             if system != 0 {
                 let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
@@ -800,7 +814,7 @@ impl Events {
             let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
             self.edits.push((oid,live.map(|tid| (oid,tid)),old));
         }
-        Ok(live)
+        Ok(())
     }
 
     /// Hand over what the rows written so far leave to do.

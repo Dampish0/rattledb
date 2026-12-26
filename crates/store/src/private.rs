@@ -67,6 +67,7 @@ pub(crate) struct Writes {
     sizes: Vec<usize>,
     bytes: usize,
     meter: Option<Arc<Meter>>,
+    /// The rows of others that this changed.
     touched: BTreeSet<(u32,Tid)>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
@@ -320,7 +321,7 @@ impl Txn {
         if !self.pending() { return Ok(base); }
         let meter = self.private.meter.as_ref().ok_or_else(corrupt)?;
         let mut image = base.fork(meter)?;
-        for (_,e) in &self.private.edits { image.stage(e,usize::MAX)?; }
+        image.stage_all(&self.private.edits,usize::MAX)?;
         Ok(image)
     }
 
@@ -344,7 +345,9 @@ impl Txn {
         self.private.log.truncate(n);
         self.private.touched.clear();
         for change in &self.private.log {
-            if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change { self.private.touched.insert((*rel,*tid)); }
+            if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change {
+                if !synthetic(*tid) { self.private.touched.insert((*rel,*tid)); }
+            }
         }
         let root = self.private.base.clone().ok_or_else(corrupt)?;
         self.snapshot = Some(self.overlay(root)?);
@@ -372,17 +375,7 @@ impl Txn {
             }
             s.check_write(&one)?;
         }
-        if !self.pending() {
-            self.assign_xid()?;
-            let root = self.view()?.clone();
-            let meter = match &self.private.meter {
-                Some(m) => m.clone(),
-                None => root.private_meter(),
-            };
-            self.private.meter = Some(meter.clone());
-            self.snapshot = Some(root.fork(&meter)?);
-            self.private.base = Some(root);
-        }
+        self.fork_private()?;
         let size = weight(&e).saturating_add(extra(&change));
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(size);
         self.private.bytes = self.private.bytes.saturating_add(size);
@@ -394,22 +387,65 @@ impl Txn {
         staged.map_err(|x|self.spill(x))
     }
 
+    /// `append_private` for each of these. Not for SERIALIZABLE.
+    pub(crate) fn append_many(&mut self,new:Vec<(Edit,Change)>) -> Result<(),SqlError> {
+        if new.is_empty() { return Ok(()); }
+        self.fork_private()?;
+        let start = self.private.edits.len();
+        let mut total = 0usize;
+        for (e,change) in new {
+            let size = weight(&e).saturating_add(extra(&change));
+            total = total.saturating_add(size);
+            self.private.sizes.push(size);
+            self.private.log.push(change);
+            self.private.edits.push((self.journal.command,e));
+        }
+        self.private.meter.as_ref().ok_or_else(corrupt)?.add(total);
+        self.private.bytes = self.private.bytes.saturating_add(total);
+        let limit = self.allowance();
+        let edits = self.private.edits.get(start..).ok_or_else(corrupt)?;
+        let staged = self.snapshot.as_mut().ok_or_else(corrupt)?.stage_all(edits,limit);
+        staged.map_err(|x|self.spill(x))
+    }
+
+    /// Before the first edit: a view of its own.
+    fn fork_private(&mut self) -> Result<(),SqlError> {
+        if !self.pending() {
+            self.assign_xid()?;
+            let root = self.view()?.clone();
+            let meter = match &self.private.meter {
+                Some(m) => m.clone(),
+                None => root.private_meter(),
+            };
+            self.private.meter = Some(meter.clone());
+            self.snapshot = Some(root.fork(&meter)?);
+            self.private.base = Some(root);
+        }
+        Ok(())
+    }
+
+    /// The address of a new row until the install.
+    pub(crate) fn new_name(&mut self) -> Result<Tid,SqlError> {
+        self.private.next = self.private.next.checked_add(1)
+            .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
+        // Physical slot numbers are bounded by the 8 KiB page.
+        Ok((self.private.next,u16::MAX))
+    }
+
+    /// Whether this transaction made the row or changed it.
+    fn own(&self,rel:u32,tid:Tid) -> bool { synthetic(tid) || self.private.touched.contains(&(rel,tid)) }
+
     pub(crate) fn stage(&mut self,rel:u32,old:Option<Tid>,row:Option<&[Value]>) -> Result<Tid,SqlError> {
         let tid = match old {
             Some(t) => t,
-            None => {
-                self.private.next = self.private.next.checked_add(1)
-                    .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
-                // Physical slot numbers are bounded by the 8 KiB page.
-                (self.private.next,u16::MAX)
-            }
+            None => self.new_name()?,
         };
         let new = match row {
             Some(row) => Some(Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?)),
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
-        self.private.touched.insert((rel,tid));
+        if !synthetic(tid) { self.private.touched.insert((rel,tid)); }
         Ok(tid)
     }
 
@@ -420,7 +456,7 @@ impl Txn {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
         let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
         self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
-        self.private.touched.insert((rel,tid));
+        if !synthetic(tid) { self.private.touched.insert((rel,tid)); }
         Ok(tid)
     }
 
@@ -428,7 +464,7 @@ impl Txn {
     /// write gets its place at commit, so the statement reruns serialized.
     pub fn locator(&self,rel:u32,tid:Tid) -> Result<(),SqlError> {
         if self.private.enabled && !self.temp.contains(rel)
-            && (synthetic(tid) || self.private.touched.contains(&(rel,tid))) {
+            && self.own(rel,tid) {
             return Err(self.fallback());
         }
         Ok(())
@@ -553,9 +589,14 @@ impl Txn {
     /// A new statement sees everything up to now.
     pub(crate) fn refreshed(&mut self) { self.private.late.get_mut().clear(); }
 
+    /// Whether a new key of this index has to be locked first.
+    pub(crate) fn reserves(&self,index:u32) -> bool {
+        self.private.enabled && !self.temp.contains(index) && !self.alone(index)
+    }
+
     pub fn reserve(&self,index:u32,key:Vec<u8>) -> Result<(),SqlError> {
         if let Some(l) = &self.locks {
-            if self.private.enabled && !self.temp.contains(index) && !self.alone(index) {
+            if self.reserves(index) {
                 // An inserter has its ID before it can wait, as in PostgreSQL.
                 self.assign_xid()?;
                 l.acquire(Resource::Key(index,key),locks::UPDATE,locks::WAIT,"unique index")?;
@@ -606,7 +647,7 @@ impl Txn {
         let image = match reuse {
             Some(cached) => {
                 let (_,n,mut image) = *cached;
-                for (_,e) in self.private.edits.get(n..).ok_or_else(corrupt)? { image.stage(e,usize::MAX)?; }
+                image.stage_all(self.private.edits.get(n..).ok_or_else(corrupt)?,usize::MAX)?;
                 image
             }
             None => self.overlay(latest)?,
@@ -642,7 +683,7 @@ impl Txn {
         if self.private.enabled || self.owner.is_some() { self.assign_xid()?; }
         if !l.acquire(Resource::Row(rel,id.generation,id.slot),mode,how,name)? { return Ok(None); }
         // Our own version is authoritative; nobody else could change it.
-        if self.private.touched.contains(&(rel,tid)) { return Ok(same); }
+        if self.own(rel,tid) { return Ok(same); }
         let latest = self.latest(l)?;
         // The row can't be found by an identity that it no longer has.
         if !latest.related(view) { return Err(if l.repeatable { locks::stale() } else { self.fallback() }); }
@@ -670,7 +711,7 @@ impl Txn {
     pub fn sees_latest(&self,rel:u32,tid:Tid) -> Result<bool,SqlError> {
         let Some(l) = &self.locks else { return Ok(true); };
         if !self.private.enabled || self.temp.contains(rel) || synthetic(tid) { return Ok(true); }
-        if self.private.touched.contains(&(rel,tid)) { return Ok(true); }
+        if self.own(rel,tid) { return Ok(true); }
         let view = self.view()?;
         let latest = self.latest(l)?;
         if latest.changes().csn == view.changes().csn { return Ok(true); }

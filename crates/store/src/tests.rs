@@ -1000,6 +1000,81 @@ fn runs_of_new_rows() {
     assert!(content(&tx) == expected);
 }
 
+/// Rows and pairs added together leave the same as one by one, in tables of
+/// others and one's own, also after going back to a savepoint.
+#[test]
+fn many_like_one_by_one() {
+    let dir = scratch("many_rows");
+    let db = open(&dir);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let old = ok(tx.create_relation());
+    let tid = ok(tx.insert(old, &row(-1)));
+    let index = ok(tx.build_index(spec("one"), &[(vec![Value::Int4(-1)], tid)]));
+    let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 28), 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let mut single = definer(&db, &root);
+    let mut many = definer(&db, &root);
+    let mut made = Vec::new();
+    for tx in [&mut single, &mut many] {
+        tx.statement(1, 1 << 28);
+        let rel = ok(tx.create_relation());
+        made.push((rel, ok(tx.index_heap(rel, spec("two"), &[], || Ok(())))));
+    }
+    let content = |tx: &Txn, rel: u32, index: u32| {
+        let rows = ok(tx.scan(rel));
+        let mut keys = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |key, tid| { keys.push((key.to_vec(), tid)); Ok(true) }));
+        assert!(rows.len() == keys.len());
+        (rows, keys)
+    };
+    let add = |single: &mut Txn, many: &mut Txn, from: i32, to: i32| {
+        for n in 0..2 {
+            let (a, b) = if n == 0 { ((old, index), (old, index)) } else { (made[0], made[1]) };
+            let rows: Vec<Vec<Value>> = (from..to).map(|n| row(if n % 2 == 0 { n } else { 100_000 - n })).collect();
+            let key = |r: &Vec<Value>| r.iter().take(1).cloned().collect::<Vec<_>>();
+            for r in &rows {
+                let tid = ok(single.insert(a.0, r));
+                assert!(ok(single.membership(a.0, a.1, &key(r), tid, true)));
+            }
+            let encoded: Vec<_> = rows.iter().map(|r| ok(many.encoded_key(b.1, &key(r)))).collect();
+            assert!(many.gathers(b.0));
+            let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, k.clone())).collect();
+            assert!(ok(many.lock_free_keys(&locks, 0)) == locks.len());
+            for k in &encoded { assert!(!ok(many.has_key(b.1, k))); }
+            let tids = ok(many.insert_many(b.0, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
+            let pairs = encoded.iter().zip(&rows).zip(&tids).map(|((k, r), tid)| (k.clone(), key(r), *tid)).collect();
+            ok(many.pair_many(b.0, b.1, pairs));
+            for k in &encoded { assert!(ok(many.has_key(b.1, k))); }
+        }
+    };
+    let same = |single: &Txn, many: &Txn| {
+        assert!(content(single, old, index) == content(many, old, index));
+        assert!(content(single, made[0].0, made[0].1) == content(many, made[1].0, made[1].1));
+    };
+    add(&mut single, &mut many, 0, 700);
+    same(&single, &many);
+    let marks = (single.mark(), many.mark());
+    let before = content(&many, old, index);
+    add(&mut single, &mut many, 700, 703);
+    add(&mut single, &mut many, 703, 2703);
+    same(&single, &many);
+    ok(single.rollback_to(marks.0));
+    ok(many.rollback_to(marks.1));
+    same(&single, &many);
+    assert!(content(&many, old, index) == before);
+    add(&mut single, &mut many, 5000, 5400);
+    same(&single, &many);
+    let expected = content(&many, old, index).0.len();
+    let mut writer = ok(db.begin());
+    ok(many.replay(&mut writer, &mut []));
+    ok(writer.check_index(index));
+    assert!(ok(writer.scan(old)).len() == expected);
+    ok(writer.commit());
+}
+
 /// A sequence made privately counts without the store's counters. A later
 /// OID never repeats one that was reserved, even after a crash.
 #[test]

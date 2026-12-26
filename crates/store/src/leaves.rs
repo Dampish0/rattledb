@@ -427,12 +427,13 @@ impl<T: Entry> Pages<T> {
         Ok(())
     }
 
-    /// Visit the entries from the leaf where `from` belongs while `each`
-    /// returns true; backwards, from the end down to that leaf.
+    /// Visit the entries from `from` on while `each` returns true;
+    /// backwards, from the end down to the leaf where `from` belongs.
     pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
     where F: FnMut(&T) -> Result<bool,SqlError> {
         let first = from.map_or(0, |k| self.twig(k));
         let mut at = if backward { self.twigs.len() } else { first };
+        let mut low = from.filter(|_| !backward);
         loop {
             if backward {
                 if at <= first { return Ok(()); }
@@ -444,7 +445,11 @@ impl<T: Entry> Pages<T> {
             let mut leaves = twig.leaves.get(start..).unwrap_or(&[]).iter();
             while let Some(leaf) = if backward { leaves.next_back() } else { leaves.next() } {
                 let items = Leaf::load(leaf,false)?;
-                let mut rows = items.iter();
+                let before = match low.take() {
+                    Some(k) => match items.binary_search_by(|e| e.key().cmp(k)) { Ok(i) | Err(i) => i },
+                    None => 0,
+                };
+                let mut rows = items.get(before..).unwrap_or(&[]).iter();
                 while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
                     if !each(e)? { return Ok(()); }
                 }

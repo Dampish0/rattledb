@@ -1,0 +1,219 @@
+//! New rows that wait to be written together, as COPY FROM and INSERT …
+//! SELECT of many rows make them. Each has passed its checks; what is left
+//! are the keys, the rows themselves and what follows from them.
+use super::*;
+use std::collections::BTreeSet;
+use store::Tid;
+
+/// As many rows as PostgreSQL's COPY gathers.
+const ROWS: usize = 1000;
+
+#[derive(Default)]
+pub(in crate) struct Waiting {
+    /// Each with the line it came from.
+    rows: Vec<(usize,Row)>,
+    size: usize,
+    /// The line of the row that could not be written.
+    failed: Option<usize>,
+}
+
+/// The keys of the waiting rows for one index, as it holds them: the encoded
+/// key, its values and the row's position.
+type Keys = Vec<(Vec<u8>,Row,usize)>;
+
+impl Events {
+    /// Whether new rows may wait for others: nothing looks at the table
+    /// between them, and nobody asks for them one by one.
+    pub fn gathers(&self, db: &Engine) -> Result<bool,SqlError> {
+        if self.op != "INSERT" || self.route.is_some() || self.instead || self.partitioned() || self.projection.is_some()
+            || self.conflict.is_some() || self.triggers.iter().any(|(t,_)| t.row && t.before) { return Ok(false); }
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        // An exclusion constraint compares each row with those before it.
+        Ok(!table.indexes.iter().any(|x| x.extra.access.is_some() && x.extra.options.exclude))
+    }
+
+    /// Whether rows go to partitions, where PostgreSQL gathers them too.
+    pub fn scatters(&self) -> bool { self.partitioned() }
+
+    /// `gathers` for INSERT … SELECT, whose rows see those before them. The
+    /// columns come from `values`.
+    pub fn gathers_selected(&self, db: &Engine, values: &[Bound]) -> Result<bool,SqlError> {
+        if !self.gathers(db)? || !self.checks.is_empty() || values.iter().any(|b| b.can_call()) { return Ok(false); }
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        if table.columns.iter().any(|c| c.domain != 0) || table.generated.iter().any(|(_,b)| b.can_call())
+            || table.indexes.iter().any(|x| x.routines()) { return Ok(false); }
+        for rule in &table.rules {
+            if let constraints::Test::Check(e) = &rule.test { if !literals::calls(e).is_empty() { return Ok(false); } }
+        }
+        // A duplicate key must not use up numbers of a sequence for the rows
+        // after it, unless the numbers are the key.
+        let mut numbered = BTreeSet::new();
+        for (i,b) in values.iter().enumerate() { if numbers(b) { numbered.insert(i); } }
+        Ok(numbered.is_empty() || table.indexes.iter().filter(|x| x.unique())
+            .all(|x| x.extra.expressions.is_empty() && x.keys.iter().any(|i| numbered.contains(i))))
+    }
+
+    /// Check a new row and keep it until `limit` bytes wait, or enough rows.
+    /// False if it is dropped.
+    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, row: Row) -> Result<bool,SqlError> {
+        let mut new = Some(row);
+        if self.before(db,&None,&mut new)? != Fate::Keep { return Ok(false); }
+        self.waiting.rows.push((line,new.ok_or_else(no_transaction)?));
+        self.waiting.size = self.waiting.size.saturating_add(size);
+        if self.waiting.rows.len() >= ROWS || self.waiting.size >= limit { self.flush(db)?; }
+        Ok(true)
+    }
+
+    /// The line of the waiting row that failed, if one did.
+    pub fn failed(&self) -> Option<usize> { self.waiting.failed }
+
+    /// Write the rows that wait.
+    pub fn flush(&mut self, db: &mut Engine) -> Result<(),SqlError> {
+        let rows = std::mem::take(&mut self.waiting.rows);
+        self.waiting.size = 0;
+        if rows.is_empty() { return Ok(()); }
+        db.check_cancel()?;
+        let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
+        if rows.len() == 1 || !db.tx()?.gathers(oid) {
+            for (line,row) in rows {
+                self.waiting.failed = Some(line);
+                self.at = self.apply(db,None,None,Some(row),&[],None)?;
+            }
+            self.waiting.failed = None;
+            return Ok(());
+        }
+        let tids = self.together(db,&rows)?;
+        for ((line,row),tid) in rows.into_iter().zip(tids) {
+            db.note_write(oid,None,Some(tid))?;
+            self.waiting.failed = Some(line);
+            self.follow(db,(None,Some(tid),None),None,Some(row),&[],None)?;
+            self.at = Some(tid);
+        }
+        self.waiting.failed = None;
+        Ok(())
+    }
+
+    /// Write rows and their keys into the private set, or report the first
+    /// row whose key is taken.
+    fn together(&mut self, db: &mut Engine, rows: &[(usize,Row)]) -> Result<Vec<Tid>,SqlError> {
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        // Before the transaction is borrowed, as for a single row.
+        let mut keyed = Vec::with_capacity(rows.len());
+        let mut broken = None;
+        for (line,row) in rows {
+            match table.keyed(db,row) {
+                Ok(k) => keyed.push(k),
+                // A duplicate in a row before this one comes first.
+                Err(e) => { broken = Some((*line,e)); break; }
+            }
+        }
+        let (table,mut slot) = db.writer(&self.table)?;
+        let tx = slot.as_mut().ok_or_else(no_transaction)?;
+        let mut found = Vec::new();
+        if let Err((n,e)) = table.gathered_keys(tx,db,&keyed,&self.visible,&mut found) {
+            self.waiting.failed = rows.get(n).map(|r| r.0);
+            return Err(e);
+        }
+        if let Some((line,e)) = broken {
+            self.waiting.failed = Some(line);
+            return Err(e);
+        }
+        drop(keyed);
+        let mut new: Vec<&[Value]> = Vec::with_capacity(rows.len());
+        for (_,row) in rows { new.push(row); }
+        let tids = tx.insert_many(table.oid,&new)?;
+        for (index,keys) in found {
+            let mut pairs = Vec::with_capacity(keys.len());
+            for (bytes,key,n) in keys { pairs.push((bytes,key,*tids.get(n).ok_or_else(no_transaction)?)); }
+            tx.pair_many(table.oid,index,pairs)?;
+        }
+        db.counters.inserted_many(table.oid,i64::try_from(rows.len()).unwrap_or(0));
+        Ok(tids)
+    }
+}
+
+fn sequence(b: &Bound) -> bool { matches!(&b.kind,Kind::Call(name,_) if name == "nextval" || name == "#identity") }
+
+/// Whether an expression takes a number from a sequence.
+fn numbers(b: &Bound) -> bool { sequence(b) || b.children().iter().any(|c| numbers(c)) }
+
+/// Whether an expression has nothing volatile but numbers of sequences.
+/// PostgreSQL's COPY gathers rows only then.
+pub(crate) fn settled(b: &Bound) -> bool {
+    (sequence(b) || query::steady(b)) && b.children().iter().all(|c| settled(c))
+}
+
+/// What `Table::gathered_keys` has checked so far.
+struct Checked<'a> {
+    rows: &'a [index::Keyed<'a>],
+    /// How many of them.
+    done: usize,
+    /// The unique keys of those rows, for each index.
+    taken: Vec<BTreeSet<Vec<u8>>>,
+}
+
+impl Table {
+    /// The keys of new rows for each index, once the unique ones are locked
+    /// and nobody has them. An error comes with the position of its row.
+    fn gathered_keys(&self, tx: &Txn, db: &Engine, rows: &[index::Keyed], visible: &Visibility, found: &mut Vec<(u32,Keys)>)
+        -> Result<(),(usize,SqlError)> {
+        let mut order: Vec<usize> = (0..self.indexes.len()).collect();
+        order.sort_by_key(|&n| self.indexes.get(n).map_or(0,|x| x.oid));
+        let mut wanted = Vec::new();
+        let mut places = Vec::new();
+        for (at,row) in rows.iter().enumerate() {
+            // The order of `reserve_keys`.
+            for &n in &order {
+                let Some(index) = self.indexes.get(n).filter(|x| x.unique()) else { continue; };
+                let Some(key) = row.key(n).filter(|k| index.distinct(k)) else { continue; };
+                let bytes = index.spec.key(key).map_err(|e| (at,e))?;
+                if let Some(lock) = tx.key_lock(index.oid,bytes) {
+                    wanted.push(lock);
+                    places.push(at);
+                }
+            }
+        }
+        let mut checked = Checked { rows, done: 0, taken: Vec::new() };
+        for index in &self.indexes {
+            checked.taken.push(BTreeSet::new());
+            found.push((index.oid,Vec::new()));
+        }
+        let mut next = 0usize;
+        loop {
+            next = tx.lock_free_keys(&wanted,next).map_err(|e| (checked.done,e))?;
+            let (Some(lock),Some(&at)) = (wanted.get(next),places.get(next)) else { break; };
+            self.check_gathered(tx,db,&mut checked,at,visible,found)?;
+            tx.lock_key(lock).map_err(|e| (at,e))?;
+            next = next.saturating_add(1);
+        }
+        self.check_gathered(tx,db,&mut checked,rows.len(),visible,found)
+    }
+
+    /// Check the rows before the `until`th, whose keys are locked.
+    fn check_gathered(&self, tx: &Txn, db: &Engine, checked: &mut Checked, until: usize, visible: &Visibility, found: &mut Vec<(u32,Keys)>)
+        -> Result<(),(usize,SqlError)> {
+        let from = checked.done;
+        if from >= until { return Ok(()); }
+        let latest = tx.constraint_view(self.oid).map_err(|e| (from,e))?;
+        let view = latest.as_ref().unwrap_or(tx);
+        for (at,row) in checked.rows.iter().enumerate().take(until).skip(from) {
+            for (n,((index,taken),(_,keys))) in self.indexes.iter().zip(checked.taken.iter_mut()).zip(found.iter_mut()).enumerate() {
+                let Some(key) = row.key(n) else { continue; };
+                if index.extra.access.is_some() {
+                    for physical in index.physical(self,key).map_err(|e| (at,e))? {
+                        keys.push((tx.encoded_key(index.oid,&physical).map_err(|e| (at,e))?,physical,at));
+                    }
+                    continue;
+                }
+                let bytes = tx.encoded_key(index.oid,key).map_err(|e| (at,e))?;
+                if index.spec.unique && index.distinct(key)
+                    && (view.has_key(index.oid,&bytes).map_err(|e| (at,e))? || !taken.insert(bytes.clone())) {
+                    return Err((at,index.duplicate(self,key,db,false,visible)));
+                }
+                keys.push((bytes,key.clone(),at));
+            }
+        }
+        checked.done = until;
+        Ok(())
+    }
+}
