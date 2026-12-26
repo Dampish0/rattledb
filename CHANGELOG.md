@@ -29,6 +29,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- `WHERE kind = 'n' AND val::int > 2` no longer fails on a row whose `kind` is NULL: like PostgreSQL, a condition stops at the first part that isn't true. The same goes for `ON`, `HAVING`, `WHEN` and policies.
 - `min` and `max` of an enum.
 - A primary key in some grouping sets but not in all of them no longer lets a query use the table's other columns ungrouped.
 

@@ -314,7 +314,7 @@ impl Engine {
                 if let Some(values)=source { row.extend(values.iter().cloned()); }
                 else { row.extend(table.columns.iter().map(|_|Value::Null)); }
             }
-            if !is_true(&eval(&Execution::new(self),b,&row,&[])?) { return Ok(None); }
+            if !holds(&Execution::new(self),b,&row,&[])? { return Ok(None); }
         }
         let ty = Type::Named(system::relations::row_type(table.oid));
         let record = |name: &str, row: Option<&Row>| {
@@ -690,7 +690,7 @@ impl Events {
                 }
                 let execution = Execution::new(db);
                 if let Some(f) = &c.filter {
-                    if !is_true(&eval(&execution,f,&input,&[])?) { return Ok(None); }
+                    if !holds(&execution,f,&input,&[])? { return Ok(None); }
                 }
                 let table = db.trigger_table(self.named)?;
                 let using = db.row_filter_as(table,"update",false,u.who)?;

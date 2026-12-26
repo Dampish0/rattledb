@@ -122,7 +122,7 @@ impl Index {
 
     pub fn key(&self,db:&Engine,row:&[Value]) -> Result<Option<Row>,SqlError> {
         if let Some((_,p)) = &self.extra.predicate {
-            if !is_true(&eval(&Execution::new(db),p,row,&[])?) { return Ok(None); }
+            if !holds(&Execution::new(db),p,row,&[])? { return Ok(None); }
         }
         let mut values = Vec::new();
         for (n,&i) in self.keys.iter().enumerate() {

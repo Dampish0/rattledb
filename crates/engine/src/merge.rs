@@ -293,7 +293,7 @@ impl Engine {
         -> Result<Option<&'a Action>,SqlError> {
         for c in plan.clauses.iter().filter(|c|c.matched == matched) {
             match &c.condition {
-                Some(b) if !is_true(&eval(&Execution::new(self),b,row,&[])?) => {}
+                Some(b) if !holds(&Execution::new(self),b,row,&[])? => {}
                 _ => return Ok(Some(&c.action)),
             }
         }
@@ -306,7 +306,7 @@ impl Engine {
     }
 
     fn merge_matches(&self, plan: &MergePlan, row: &[Value]) -> Result<bool,SqlError> {
-        Ok(is_true(&eval(&Execution::new(self),&plan.on,row,&[])?))
+        holds(&Execution::new(self),&plan.on,row,&[])
     }
 
     /// Decide what happens to target row `i`, joined with `source` (all

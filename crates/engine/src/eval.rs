@@ -78,6 +78,31 @@ fn seen<'a>(engine: &crate::Execution, b: &'a Bound, row: &'a [Value], aggregate
     }
 }
 
+/// Whether a condition holds for one row. NULL is as good as false here, so
+/// what follows a NULL in an AND isn't evaluated: `kind = 'n' AND v::int > 2`
+/// never converts the `v` of a row without a kind.
+pub(crate) fn holds(engine: &crate::Execution, b: &Bound, row: &[Value], aggregates: &[Value]) -> Result<bool, SqlError> {
+    if engine.missing.is_empty() {
+        match &b.kind {
+            Kind::And(l, r) => return Ok(holds(engine, l, row, aggregates)? && holds(engine, r, row, aggregates)?),
+            Kind::Or(l, r) => return Ok(holds(engine, l, row, aggregates)? || holds(engine, r, row, aggregates)?),
+            Kind::Not(x) => return fails(engine, x, row, aggregates),
+            _ => {}
+        }
+    }
+    Ok(crate::is_true(&eval(engine, b, row, aggregates)?))
+}
+
+/// Whether a condition is false for one row, and not NULL.
+fn fails(engine: &crate::Execution, b: &Bound, row: &[Value], aggregates: &[Value]) -> Result<bool, SqlError> {
+    match &b.kind {
+        Kind::And(l, r) => Ok(fails(engine, l, row, aggregates)? || fails(engine, r, row, aggregates)?),
+        Kind::Or(l, r) => Ok(fails(engine, l, row, aggregates)? && fails(engine, r, row, aggregates)?),
+        Kind::Not(x) => holds(engine, x, row, aggregates),
+        _ => Ok(as_bool(&eval(engine, b, row, aggregates)?) == Some(false)),
+    }
+}
+
 /// Evaluates `b` for one row. `aggregates` holds the finished aggregate values of the query.
 pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregates: &[Value]) -> Result<Value, SqlError> {
     if !engine.missing.is_empty() {
@@ -714,7 +739,7 @@ impl AggState {
         Ok(Some(match &self.value {
             Count(n) => Value::Int8(*n),
             SumInt(n) => n.map(Value::Int8).unwrap_or(Value::Null),
-            SumFloat(n) => n.map(|v| Value::Float8(if self.count == 0 { v } else { v / self.count as f64 })).unwrap_or(Value::Null),
+            SumFloat(n) => divided(n.map_or(Value::Null,Value::Float8),self.count)?,
             Extreme(v) => v.clone(),
             Fold(_,v) => divided(v.clone(),self.count)?,
             Numbers(a) => a.finish()?.map(Value::Number).unwrap_or(Value::Null),
@@ -753,7 +778,8 @@ impl AggState {
 /// aggregates count no rows.
 fn divided(value: Value, count: i64) -> Result<Value,SqlError> {
     Ok(match value {
-        Value::Float8(x) if count != 0 => Value::Float8(x / count as f64),
+        // PostgreSQL adds to 0, which makes an average of -0 a plain 0.
+        Value::Float8(x) if count != 0 => Value::Float8((x + 0.0) / count as f64),
         Value::Temporal(x) if count != 0 => Value::Temporal(x.div(count as f64)?),
         v => v,
     })

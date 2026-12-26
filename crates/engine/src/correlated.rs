@@ -124,7 +124,7 @@ impl Matches {
         let mut row = vec![Value::Null; plan.width];
         row.extend_from_slice(outer);
         for g in &self.gates {
-            if !is_true(&eval(e, g, &row, &[])?) { return Ok(self.none.clone()); }
+            if !holds(e, g, &row, &[])? { return Ok(self.none.clone()); }
         }
         let found = key(e, &self.keys, &row)?.and_then(|k| self.places.get(&k));
         Ok(found.unwrap_or(&self.none).clone())

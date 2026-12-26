@@ -288,7 +288,7 @@ impl Engine {
             if let (Some(slot),Some(Some(b))) = (row.get_mut(i),target.marked.get(field)) { *slot = eval(&Execution::new(self), b, &[], &[])?; }
         }
         if let Some(b) = &target.filter {
-            if !is_true(&eval(&Execution::new(self),b,&row,&[])?) {
+            if !holds(&Execution::new(self),b,&row,&[])? {
                 return if self.snapshot_denied() { Err(refused()) } else { Ok(false) };
             }
         }

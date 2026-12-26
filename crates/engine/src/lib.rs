@@ -205,7 +205,7 @@ use types::{codes, format_text, SqlError, Type, Value};
 use bind::{column_name, leftmost, resolve_type, Binder, Bound, Coercion, Kind};
 use join::Scope;
 use catalog::{display, ColumnDef, Row, Table};
-use eval::{eval, AggState};
+use eval::{eval, holds, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
 pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.4.0-alpha)";

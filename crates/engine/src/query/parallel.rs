@@ -227,7 +227,7 @@ impl<'p> Scan<'_,'p> {
         let passes = |row: &mut Row| -> Result<bool,SqlError> {
             let Some(f) = self.test else { return Ok(true); };
             row.extend_from_slice(self.outer);
-            Ok(is_true(&eval(engine,f,row,&[])?))
+            holds(engine,f,row,&[])
         };
         let terms = access::terms(self.test);
         let tests = if self.path.whole() && self.path.reads().0.is_none() { by_column::Tests::of(engine,self.table,&terms,self.outer) } else { None };

@@ -1511,7 +1511,7 @@ impl Step {
             if let Some(on) = &self.on {
                 let width = row.len();
                 row.extend_from_slice(outer);
-                if !is_true(&eval(engine, on, row, &[])?) { return Ok(false); }
+                if !holds(engine, on, row, &[])? { return Ok(false); }
                 row.truncate(width);
             }
         }
@@ -2204,8 +2204,8 @@ fn span(b: &Bound) -> Option<(usize,usize)> {
 /// Whether a term that is evaluated early lets `row` pass. One that fails
 /// does: a later join may drop the row, or else the whole filter reports it.
 fn may_pass(engine: &Execution, term: &Bound, row: &[Value]) -> Result<bool,SqlError> {
-    match eval(engine,term,row,&[]) {
-        Ok(v) => Ok(is_true(&v)),
+    match holds(engine,term,row,&[]) {
+        Ok(passes) => Ok(passes),
         Err(e) if correlated::final_error(&e) => Err(e),
         Err(_) => Ok(true),
     }

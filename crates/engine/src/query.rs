@@ -731,7 +731,7 @@ impl Plan {
         }
         row.extend_from_slice(outer);
         if let Some(f) = &self.filter {
-            if !is_true(&eval(e,f,&row,&[])?) { return Ok(None); }
+            if !holds(e,f,&row,&[])? { return Ok(None); }
         }
         Ok(Some(row))
     }
@@ -1094,7 +1094,7 @@ impl Plan {
             if g.extras.is_empty() { finished.resize(finished.len().saturating_add(self.extra),Value::Null); }
             else { finished.extend(g.extras); }
             if let Some(h) = &self.having {
-                if !is_true(&eval(context,h,&g.row,&finished)?) { continue; }
+                if !holds(context,h,&g.row,&finished)? { continue; }
             }
             if self.windows.is_empty() {
                 self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;

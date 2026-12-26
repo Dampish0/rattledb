@@ -195,7 +195,7 @@ impl<'p> Sink<'p> {
         let plan = self.plan;
         input.extend_from_slice(outer);
         if let Some(f) = &plan.filter {
-            if !is_true(&eval(engine, f, input, &[])?) { return Ok(true); }
+            if !holds(engine, f, input, &[])? { return Ok(true); }
         }
         if !plan.sets.is_empty() {
             self.group(engine,input)?;

@@ -97,7 +97,7 @@ impl Filter {
 
     fn judge(&self,db:&Engine,row:&Row) -> Result<Option<String>,SqlError> {
         let exec=Execution::sharing(db,self.memo.clone());
-        let test=|b:&Bound| eval(&exec,b,row,&[]).map(|v|is_true(&v));
+        let test=|b:&Bound| holds(&exec,b,row,&[]);
         let mut allowed=false;
         for b in &self.allow { if test(b)? { allowed=true; break; } }
         if !allowed { return Ok(Some(String::new())); }

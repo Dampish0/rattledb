@@ -982,7 +982,7 @@ impl Projection {
             let projected = plan.targets.iter().map(|t| eval(&exec,&t.bound,&row,&[])).collect::<Result<Row,_>>()?;
             if !writing || *check {
                 if let Some(f) = &plan.filter {
-                    if !is_true(&eval(&exec,f,&row,&[])?) {
+                    if !holds(&exec,f,&row,&[])? {
                         if !writing { return Ok(None); }
                         let t=db.trigger_table(*id)?;
                         let error=SqlError::new("44000",format!("new row violates check option for view \"{}\"",t.name));

@@ -529,7 +529,7 @@ impl Engine {
                 let mut input = target.clone();
                 input.extend(source.iter().cloned());
                 if let Some(f) = filter {
-                    if !is_true(&eval(&execution,f,&input,&[])?) { continue; }
+                    if !holds(&execution,f,&input,&[])? { continue; }
                 }
                 // Keep joined sources and subqueries at the statement cut.
                 // Only the target follows the row ID across a blocking wait.
@@ -548,7 +548,7 @@ impl Engine {
                         input = read_row(&old,part,tid)?;
                         input.extend(source.iter().cloned());
                         if let Some(f) = filter {
-                            if !is_true(&eval(&execution,f,&input,&[])?) { continue; }
+                            if !holds(&execution,f,&input,&[])? { continue; }
                         }
                     }
                 }

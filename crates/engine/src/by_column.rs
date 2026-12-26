@@ -264,13 +264,13 @@ impl<'b> Test<'b> {
                     let (Ok(word),Some(slot)) = (std::str::from_utf8(words.word(n)),row.get_mut(*at)) else { return false; };
                     *slot = Value::Text(word.to_string());
                     // An error belongs to a row that gets this far.
-                    let Ok(v) = eval(engine,b,&row,&[]) else { return false; };
-                    passes.push(is_true(&v));
+                    let Ok(passed) = holds(engine,b,&row,&[]) else { return false; };
+                    passes.push(passed);
                 }
                 // What a NULL gives can be true too.
                 if column.has_gaps() {
                     if let Some(slot) = row.get_mut(*at) { *slot = Value::Null; }
-                    if !matches!(eval(engine,b,&row,&[]),Ok(v) if !is_true(&v)) { return false; }
+                    if !matches!(holds(engine,b,&row,&[]),Ok(false)) { return false; }
                 }
                 column.keep_words(keep,&passes);
             }
