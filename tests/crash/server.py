@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -1114,6 +1115,58 @@ def bulk(root):
     print("bulk insert/update autocommit, in blocks, savepoints, RR and concurrent writers passed")
 
 
+def killed_loads(root, rounds=9):
+    """Kill while a COPY into an empty table with two indexes, a CREATE INDEX
+    or an INSERT ... SELECT commits: all of it is there or nothing, all of it
+    if it was acknowledged, and the indexes have just the rows of the table."""
+    rows = 30000
+    data = "".join(f"{n * 7 % rows}\t{n % 11}\t{'x' * (n % 90)}\n" for n in range(rows))
+    whole = [[str(rows), str(rows * (rows - 1) // 2)]]
+    keeps, waits = 0, [.05]
+    root.mkdir()
+    for r in range(rounds):
+        kind, at = ("copy", "index", "select")[r % 3], root / f"r{r}"
+        at.mkdir()
+        with server(at, buffers="300") as proc, connect(120) as c:
+            query(c, "create table src(a int, b int, c text); create table t(a int primary key, b int, c text); create index tb on t(b)")
+            query(c, "begin", "T")
+            copy_rows(c, "src", data)
+            query(c, "commit")
+            started = time.monotonic()
+            query(c, "create table try as select * from src; create index on try(c, a)")
+            waits.append(time.monotonic() - started)
+            if kind == "copy":
+                query(c, "begin", "T")
+                copy_rows(c, "t", data)
+                c._send(b"Q", b"commit\0")
+            else:
+                c._send(b"Q", {"index": b"create index si on src(c, a)\0", "select": b"insert into t select * from src\0"}[kind])
+            time.sleep(random.uniform(0, max(waits)))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = bool(received_tag(c))
+        with server(at, buffers="300"), connect(120) as c:
+            query(c, "set enable_seqscan = off")
+            assert query(c, "select count(*), sum(a) from src").rows == whole
+            made = query(c, "select count(*) from pg_class where relname = 'si'").rows == [["1"]]
+            if not made:
+                query(c, "create index si on src(c, a)")
+            assert query(c, "select count(*), sum(a) from (select a from src where c >= '' order by c, a) s").rows == whole
+            seen = query(c, "select count(*), coalesce(sum(a), 0) from t").rows
+            assert seen in ([["0", "0"]], whole), seen
+            assert query(c, "select count(*), coalesce(sum(a), 0) from t where a >= 0").rows == seen
+            assert query(c, "select count(*), coalesce(sum(a), 0) from t where b >= 0").rows == seen
+            kept = made if kind == "index" else seen == whole
+            assert kept or not done, (kind, done)
+            keeps += kept
+            if seen != whole:
+                query(c, "insert into t select * from src")
+            assert query(c, "select count(*), sum(a) from t where b >= 0").rows == whole
+            error(c, "insert into t values (5, 0, '')", "23505")
+        shutil.rmtree(at)
+    print(f"{rounds} kills during loads and index builds passed, {keeps} were kept")
+
+
 def concurrent(root):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -1704,6 +1757,7 @@ if __name__ == "__main__":
             concurrent(root)
         elif mode == "bulk":
             bulk(root)
+            killed_loads(root / "loads")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
         elif mode == "upserts":

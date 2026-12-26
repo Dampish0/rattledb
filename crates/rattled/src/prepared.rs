@@ -48,7 +48,7 @@ impl Shared {
                         if let Some(table) = space.lock().schema.exclusion_table(*index) {
                             grants.push((Resource::Table(table), locks::SHARE));
                         }
-                        Resource::Key(*index, key.clone())
+                        Resource::Key(*index, std::sync::Arc::new(key.clone()))
                     }
                     PreparedLock::Advisory(a, b, c) => Resource::Advisory(*a, *b, *c),
                     PreparedLock::Row { rel, tid, key } => {

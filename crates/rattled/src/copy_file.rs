@@ -45,6 +45,18 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
+    /// Several rows, in frames already if they go to the client.
+    pub(super) fn put_all(&mut self, data: &[u8]) -> Response {
+        match self {
+            Sink::Client(stream, out) => {
+                out.extend_from_slice(data);
+                flush_large(stream, out)?;
+                Ok(())
+            }
+            Sink::File(..) => self.put(data),
+        }
+    }
+
     /// The end of the data.
     pub(super) fn close(self) -> Response {
         match self {

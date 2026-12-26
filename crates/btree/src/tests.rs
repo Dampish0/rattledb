@@ -22,6 +22,27 @@ impl Log {
     }
 }
 
+/// Logs the pages of a new tree with a function like `Log::append`.
+struct Each<'a>(&'a mut Append<'a>);
+
+impl NewPages for Each<'_> {
+    fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { (self.0)(rel, n, op) }
+
+    fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
+        let mut pages = Vec::new();
+        for leaf in leaves {
+            let page = leaf.page()?;
+            let op = BtreeOp::InitLeaf(page.clone());
+            let mut bytes = Vec::new();
+            op.encode(&mut bytes);
+            assert!(bytes.starts_with(LEAF) && bytes.get(LEAF.len()..) == Some(page.as_slice()));
+            let lsn = (self.0)(rel, leaf.block(), &op)?;
+            pages.push((page, lsn));
+        }
+        Ok(pages)
+    }
+}
+
 impl WalFlush for Log {
     fn flush_to(&self, lsn: u64) -> Result<(), SqlError> {
         assert!(lsn > 0 && lsn <= self.0.lock().unwrap().len() as u64);
@@ -435,7 +456,7 @@ fn bottom_up_fill_and_contents() {
     normal.check().unwrap();
     for (rel, factor) in [(2, None), (3, Some(55))] {
         let bulk = Btree::create(normal.pool.clone(), rel, s.clone()).unwrap();
-        bulk.bulk_build(&entries, factor, &mut append).unwrap();
+        bulk.bulk_build(&entries, factor, &mut Each(&mut append)).unwrap();
         bulk.check().unwrap();
         for (key, _) in &entries {
             assert!(bulk.lookup(key) == normal.lookup(key));
@@ -460,9 +481,9 @@ fn bottom_up_fill_and_contents() {
         }
     }
     // The same from encoded keys.
-    let keys = entries.iter().map(|(key, tid)| (s.key(key).unwrap(), *tid)).collect();
+    let keys: Vec<(Vec<u8>, Tid)> = entries.iter().map(|(key, tid)| (s.key(key).unwrap(), *tid)).collect();
     let bulk = Btree::create(normal.pool.clone(), 4, s.clone()).unwrap();
-    bulk.rebuild(keys, &mut append).unwrap();
+    bulk.rebuild(keys.iter().map(|(k, tid)| (k.as_slice(), *tid)), &mut Each(&mut append)).unwrap();
     bulk.check().unwrap();
     assert!(scan(&bulk, Unbounded, Unbounded, Forward) == scan(&normal, Unbounded, Unbounded, Forward));
     for (n, found) in [(-1, false), (0, true), (700, true), (1249, true), (1250, false)] {

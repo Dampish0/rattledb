@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// An idle session gives back the memory that it only keeps for the next
 /// statement once its client has been silent for this long.
-const QUIET: Duration = Duration::from_secs(5);
+fn quiet_time() -> Duration { Duration::from_secs(5) }
 /// How long a write of notifications may make no progress before the client
 /// counts as not reading.
 const DELIVERY_SECONDS: u64 = 30;
@@ -769,8 +769,9 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Read everything first, on a snapshot or, if that reached a write, under
-    /// the installer lease. Then send it.
+    /// Read a query's rows first, on a snapshot or, if that reached a write,
+    /// under the installer lease. Then send them. The rows of a stored table
+    /// are sent while they are read, which can't reach a write.
     fn copy_to(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                mode: Option<&str>, spec: &sql::CopyStatement) -> Result<usize, Failure> {
         let set = copy::converts(&self.batch, spec)?;
@@ -794,7 +795,10 @@ impl<'a> Session<'a> {
                 self.batch.note_statement(stmt, stream, text, mode)?;
                 continue;
             }
-            return copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result?);
+            return match result? {
+                engine::Copied::All(result) => copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result),
+                engine::Copied::Table(rows) => copy::send_table(socket(stream)?, out, &mut self.batch, spec, set, &rows),
+            };
         }
     }
 
@@ -1172,13 +1176,13 @@ impl Session<'_> {
             }
             let left = patience.map(|(limit,..)| limit.saturating_sub(waited));
             if !listening && left.is_none() {
-                if socket(stream)?.quiet(QUIET)? { self.slim(stream, out)?; }
+                if socket(stream)?.quiet(quiet_time())? { self.slim(stream, out)?; }
                 return Ok(());
             }
             let slice = match left {
-                Some(left) if slim || left < QUIET => Some(left),
+                Some(left) if slim || left < quiet_time() => Some(left),
                 _ if slim => None,
-                _ => Some(QUIET),
+                _ => Some(quiet_time()),
             };
             if let (true, Some(lookout)) = (listening, &self.lookout) {
                 if socket(stream)?.buffered() { return Ok(()); }
@@ -1189,7 +1193,7 @@ impl Session<'_> {
                     Woken::Mail => { waited = waited.saturating_add(start.elapsed()); continue; }
                     Woken::Late => {}
                 }
-            } else if socket(stream)?.wait(slice.unwrap_or(QUIET))? { return Ok(()); }
+            } else if socket(stream)?.wait(slice.unwrap_or(quiet_time()))? { return Ok(()); }
             waited = waited.saturating_add(slice.unwrap_or_default());
             if !slim { self.slim(stream, out)?; slim = true; }
             if let Some((limit,code,message)) = patience {

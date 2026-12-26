@@ -177,7 +177,19 @@ Uncommitted private changes have no WAL or recovery state.
 At least 32 new rows of one statement and table in a row (COPY, INSERT with
 many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
 page by page, then the pairs of each index in key order, up to 16,384 under
-one hold of the state lock. Each page is logged once. The new image takes
+one hold of the state lock. Each page is logged once. Up to 512 new pages of
+a table or of a new index are made and logged at a time. The thread that
+commits and up to `max_parallel_workers_per_gather` others fill them and encode
+their log records, checksums included; the records are appended by the one
+thread, in the order that they would have without help.
+
+An index that has no pairs yet and gets at least 1,000 is built from its
+leaves up instead. First the undo records of all pairs are logged, then the new
+leaves, the levels above them, and last the metapage. Until then nothing refers
+to the new blocks, so a crash before it leaves an empty index, and undoing
+pairs that aren't there changes nothing.
+
+The new image takes
 their additions together too, so it copies a leaf once, not once per row.
 The private overlay takes them together as well (`store/src/many.rs`). COPY and
 INSERT with a SELECT, where no trigger or function could notice, gather their
@@ -195,7 +207,11 @@ A candidate root copies the leaves and twigs that it changes and shares the
 rest, so a commit costs about the same in a small and in a large table. Heap
 leaves map TIDs to IDs and encoded rows.
 Index leaves order encoded keys and TIDs using the physical tree's key
-codec and prefix rules. New and bulk-built relations enter by full scan.
+codec and prefix rules. New tables enter by full scan. An index that was built
+from sorted keys enters with those keys: the image, the private overlay and the
+build share them in parts of 64, so they are in memory once and nobody reads
+the new pages. If the same transaction drops the index again, the image lets
+go of it.
 Drops retire the entire relation. A change batch carries the transaction
 ID, decision CSN, exclusive WAL end, catalog version and ordered command
 edits. Even an empty decision has a watermark. A reset requires a complete

@@ -3,7 +3,7 @@
 //! own. When the writer is done, it says to each of them how that went, and to
 //! one whose records came too late that it writes next. So those who wake up
 //! don't all need the mutex, which whoever appends would have to wait for.
-use crate::{advance, corrupt, invalid, no_memory, Control, Kind, Lsn, Reader, Record, MAX_RECORD};
+use crate::{advance, corrupt, invalid, no_memory, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
 use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -220,7 +220,17 @@ impl Wal {
     /// The record's start and end, and the last commit time through it,
     /// sampled atomically with the append (for the checkpoint's control file).
     pub(crate) fn append_noting(&self, rec: &Record, expected: Option<Lsn>) -> Result<(Lsn, Lsn, Option<u64>), SqlError> {
-        let bytes = rec.encode()?;
+        self.add(&rec.encode()?, Some(&rec.kind), expected)
+    }
+
+    /// `append` for a page's record that is encoded already.
+    pub fn append_page(&self, frame: &PageFrame) -> Result<Lsn, SqlError> {
+        Ok(self.add(frame.bytes(), None, None)?.1)
+    }
+
+    /// Append an encoded record. `kind` may be left out if it doesn't end
+    /// a transaction.
+    fn add(&self, bytes: &[u8], kind: Option<&Kind>, expected: Option<Lsn>) -> Result<(Lsn, Lsn, Option<u64>), SqlError> {
         loop {
             let mut state = self.lock()?;
             let start = state.end;
@@ -236,10 +246,10 @@ impl Wal {
                 continue;
             }
             state.pending.try_reserve(bytes.len()).map_err(|_| no_memory())?;
-            state.lone = state.pending.is_empty() && decision(&rec.kind);
-            state.pending.extend_from_slice(&bytes);
+            state.lone = state.pending.is_empty() && kind.map_or(false, decision);
+            state.pending.extend_from_slice(bytes);
             state.end = end;
-            state.last_commit = commit_time(&rec.kind, state.last_commit);
+            if let Some(kind) = kind { state.last_commit = commit_time(kind, state.last_commit); }
             return Ok((start, end, state.last_commit));
         }
     }

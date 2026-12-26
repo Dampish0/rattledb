@@ -1,5 +1,7 @@
 //! The only transactional WAL chain consists of logical slot changes and
 //! CLRs. All physiological records are redo-only (xid zero).
+use crate::leaves::Keys;
+use crate::snapshot::Edit;
 use crate::{codec, corrupt, decode_row, encode_row, recovery, spaces::Ddl, Shared, State, Tid, SYSTEM, SHARED_SPACE};
 use std::sync::Arc;
 use storage::{apply, Heap};
@@ -80,6 +82,8 @@ pub struct Txn {
     pub(crate) known: crate::Csn,
     /// It reads only this part of each relation, of so many.
     pub(crate) part: Option<(usize,usize)>,
+    /// How many other threads may help to put a private set into the store.
+    pub helpers: usize,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -147,7 +151,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0 }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -156,7 +160,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0 }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -219,6 +223,10 @@ impl Txn {
         }
     }
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
+    /// How many edits that is. Each pair of a new index counts as one.
+    pub fn edit_count(&self) -> usize {
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(if let Edit::Fill(_, _, keys) = e { keys.len() } else { 1 }))
+    }
 
     /// Record that a reader attempted a write. Only a writer clears it,
     /// by replacing this handle.
@@ -550,30 +558,30 @@ impl Txn {
         -> Result<u32, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         check()?;
+        let keys = Keys::new(keys);
         if self.private.definitions {
             if self.created(heap) || self.alters(heap) { return self.fill_keys(heap, spec, keys, check); }
             self.deny();
         }
         let rel = self.create_relation()?;
-        self.load_index(rel, spec, keys, check)?;
+        self.load_index(rel, spec, Arc::new(keys), check)?;
         Ok(rel)
     }
 
     /// `fill_index` with keys as the tree holds them, in order. That no two
     /// of a unique index are equal has been checked.
-    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: crate::private::Keys, mut check: F)
+    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, mut check: F)
         -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
-        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
+        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec.clone())?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys, &mut |r, n, op| {
-            check()?;
-            crate::index::append(&db, &mut s, r, n, op)
-        })?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, check: &mut check })?;
         s.trees.insert(phys, tree);
+        // The next image takes the keys as they are instead of reading them.
+        self.journal.push(Edit::Fill(rel, Arc::new(spec), keys));
         Ok(())
     }
 
@@ -586,10 +594,7 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.bulk_build(rows, None, &mut |r, n, op| {
-            check()?;
-            crate::index::append(&db, &mut s, r, n, op)
-        })?;
+        tree.bulk_build(rows, None, &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, check: &mut check })?;
         s.trees.insert(phys, tree);
         Ok(())
     }

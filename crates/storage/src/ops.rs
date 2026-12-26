@@ -18,6 +18,9 @@ pub enum PageOp {
     Vacate { slots: u16, used: Vec<u16> },
 }
 
+/// What the payload of a `FullImage` has before the page.
+pub const IMAGE: &[u8] = &[6];
+
 impl PageOp {
     /// Append one payload. Lengths allow the decoder to reject even a
     /// one-byte truncation of a tuple, independently of WAL framing.

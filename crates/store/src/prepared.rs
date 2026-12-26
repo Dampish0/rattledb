@@ -252,7 +252,7 @@ pub fn export_locks(held: Vec<(Resource, u8)>, image: Option<&SnapshotGuard>,
             Resource::Table(rel) => out.push((Lock::Table(rel), mode)),
             // Nothing of that name was defined, or PREPARE had refused.
             Resource::Name(..) => {}
-            Resource::Key(index, key) => out.push((Lock::Key(index, key), mode)),
+            Resource::Key(index, key) => out.push((Lock::Key(index, Arc::unwrap_or_clone(key)), mode)),
             Resource::Advisory(a, b, c) => out.push((Lock::Advisory(a, b, c), mode)),
             // The strongest mode of a row is all that needs keeping.
             Resource::Row(rel, generation, slot) => {
@@ -379,7 +379,7 @@ impl Txn {
 
     /// Apply a prepared transaction's log to this physical writer.
     pub fn replay_log(&mut self, log: &Log) -> Result<(), SqlError> {
-        let mut moved = BTreeMap::new();
+        let mut moved = crate::run::Moved::default();
         for (command, change) in log {
             self.journal.command = *command;
             self.apply_change(&mut moved, change)?;

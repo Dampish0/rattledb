@@ -113,6 +113,28 @@ fn cross_segments() {
     assert!(ok(reader.next_record()).is_none());
 }
 
+/// A page that was encoded beforehand is the same record as one that is
+/// encoded when it's appended.
+#[test]
+fn pages_encoded_beforehand() {
+    let dir = scratch("frames");
+    let wal = ok(Wal::with_segment_size(&dir, 16384));
+    let mut expected = Vec::new();
+    for n in 0..200u32 {
+        let (head, body) = (vec![n as u8; (n % 5) as usize], vec![7; n as usize * 50]);
+        let payload = [head.as_slice(), body.as_slice()].concat();
+        let record = Record::new(0, 0, Kind::PageRedo { rel: 40, page_no: n, payload });
+        let frame = ok(PageFrame::new(40, n, &head, &body));
+        assert!(frame.bytes() == ok(record.encode()).as_slice());
+        expected.push((ok(wal.append_page(&frame)), record));
+    }
+    assert!(PageFrame::new(40, 1, &[], &vec![0; crate::record::MAX_RECORD]).is_err());
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, 16384));
+    for pair in expected { assert!(ok(reader.next_record()) == Some(pair)); }
+    assert!(ok(reader.next_record()).is_none());
+}
+
 /// Records that make room for others reach the files, but count as flushed
 /// only after a sync, which a load doesn't wait for at every batch.
 #[test]

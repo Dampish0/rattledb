@@ -133,12 +133,12 @@ impl Light {
     }
 
     /// Count another grant, which the common table keeps. Returns its place.
-    pub(super) fn counted(&self,pid:u32) -> usize {
+    pub(super) fn counted(&self,pid:u32,more:usize) -> usize {
         self.part(pid,|all| {
             let held = all.entry(pid).or_default();
             held.common = true;
             let at = held.count;
-            held.count = at.saturating_add(1);
+            held.count = at.saturating_add(more);
             at
         })
     }

@@ -20,7 +20,17 @@ impl NewPair {
         NewPair { key: key::physical(encoded, tid), alone }
     }
 
+    /// The same for a key that is used elsewhere too.
+    pub fn copied(encoded: &[u8], tid: Tid, alone: bool) -> NewPair {
+        let mut key = Vec::with_capacity(encoded.len().saturating_add(6));
+        key.extend_from_slice(encoded);
+        NewPair::new(key, tid, alone)
+    }
+
     pub fn bytes(&self) -> &[u8] { &self.key }
+
+    /// Whether no other pair may have its logical key.
+    pub(crate) fn alone(&self) -> bool { self.alone }
 
     /// The encoded key and the row's address again.
     pub fn parts(&self) -> Result<(&[u8], Tid), SqlError> { key::unpack(&self.key) }

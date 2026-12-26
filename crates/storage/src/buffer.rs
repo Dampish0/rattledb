@@ -185,7 +185,21 @@ impl BufferPool {
 
     /// On a miss reserve *both* names during I/O. Old-page readers must
     /// wait for write-out and new-page readers must not load a duplicate.
-    pub fn pin_read(&self, rel: u32, n: u32) -> Result<ReadGuard<'_>, SqlError> {
+    pub fn pin_read(&self, rel: u32, n: u32) -> Result<ReadGuard<'_>, SqlError> { self.pin(rel, n, true) }
+
+    /// Put the logged image of a page that has just been added to its file
+    /// into the pool. Nobody has written to that page yet, so the file has
+    /// nothing to say about it and isn't read.
+    pub fn put_new(&self, rel: u32, n: u32, image: Box<Page>) -> Result<(), SqlError> {
+        let mut guard = self.pin(rel, n, false)?;
+        guard.data = Some(image);
+        guard.dirty = true;
+        Ok(())
+    }
+
+    /// Without `load` a page that isn't in the pool comes without its data,
+    /// which the caller must supply before anyone else can look.
+    fn pin(&self, rel: u32, n: u32, load: bool) -> Result<ReadGuard<'_>, SqlError> {
         let key = (rel, n);
         let mut table = self.lock();
         while let Some(&i) = table.index.get(&key) {
@@ -202,7 +216,11 @@ impl BufferPool {
         table.index.insert(key, i);
         drop(table);
 
-        let loaded = self.write(&mut guard, old).and_then(|_| self.files.read_page(rel, n));
+        let loaded = match self.write(&mut guard, old) {
+            Ok(()) if load => self.files.read_page(rel, n).map(Some),
+            Ok(()) => Ok(None),
+            Err(error) => Err(error),
+        };
         let mut table = self.lock();
         match loaded {
             Err(error) => {
@@ -220,7 +238,7 @@ impl BufferPool {
                 f.dirty = None;
                 let wanted = table.waiting > 0;
                 drop(table);
-                guard.data = Some(image);
+                guard.data = image;
                 if wanted { self.available.notify_all(); }
                 Ok(guard)
             }

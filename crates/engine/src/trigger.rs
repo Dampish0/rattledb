@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 mod gather;
 pub(super) use gather::settled;
+pub use gather::ROWS as COPY_ROWS;
+mod ready;
+pub use ready::{Maker, Ready};
 
 /// What BEFORE ROW triggers and the row's checks decided.
 #[derive(Clone,Copy,PartialEq)]

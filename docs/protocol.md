@@ -162,12 +162,25 @@ drops the rows that don't match before they reach a trigger. COPY FROM
 assembles one logical record at a time across CopyData boundaries and
 inserts into the session's heap transaction under one statement mark.
 CopyFail, bad fields, constraints and disconnect roll back the load. COPY TO
-reads through the same transaction, materializes the query and emits one
-CopyData per record.
+reads through the same transaction and emits one CopyData per record. It
+materializes a query first. The rows of a stored table are sent while they are
+read, so they don't have to fit into memory: the table is cut into parts of 16
+leaves of the snapshot, the next few parts are read and written in the
+format of the COPY by up to `max_parallel_workers_per_gather` threads, and
+the session sends them in order. An error in a row comes after the rows before
+it, as in PostgreSQL. A table with a row security policy for the user, with
+children, or with a column of another type than the numbers, strings, `bytea`,
+`json`, `jsonb`, `boolean`, `uuid`, dates and times is copied as a query.
 
 As in PostgreSQL, COPY FROM adds up to 1,000 rows or 64 kB of text at a time,
 so a bad value in a later row is reported before a duplicate key in an earlier
-one of the same batch. A BEFORE ROW or INSTEAD OF trigger, a partitioned
+one of the same batch. The threads that `max_parallel_workers_per_gather`
+allows split the next few batches into fields, parse the values and encode rows and
+keys ahead of the session (`engine/src/ahead.rs`), which checks and adds one batch
+after the other. If anything about a batch is out of the ordinary, such as a bad
+value or a key that exists, the session does all of that batch itself, row by
+row, so errors, their lines and the triggers' order stay the same.
+A BEFORE ROW or INSTEAD OF trigger, a partitioned
 table, or a volatile default or WHERE makes it go row by row; `nextval` does
 not. A simple SQL function in the WHERE counts as what its body does.
 

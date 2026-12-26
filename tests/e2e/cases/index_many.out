@@ -1,0 +1,337 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema ixm;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = ixm;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t(a int, b int, c text collate "C", d numeric, e int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into t select n, (n * 7919) % 70001, 'same start ' || lpad(((n * 31) % 5000)::text, 4, '0'), (n % 1000) / 8.0, nullif(n % 40, 0) from generate_series(1, 70000) n;
+--
+tag: INSERT 0 70000
+
+=== #5 (line 6)
+create unique index t_a on t(a);
+--
+tag: CREATE INDEX
+
+=== #6 (line 7)
+create index t_b on t(b desc);
+--
+tag: CREATE INDEX
+
+=== #7 (line 8)
+create index t_c on t(c, a desc);
+--
+tag: CREATE INDEX
+
+=== #8 (line 9)
+create index t_d on t(d, c desc nulls last);
+--
+tag: CREATE INDEX
+
+=== #9 (line 10)
+create index t_e on t(e nulls first);
+--
+tag: CREATE INDEX
+
+=== #10 (line 11)
+create index t_x on t((a % 100), a);
+--
+tag: CREATE INDEX
+
+=== #11 (line 12)
+create index t_p on t(b) where a > 60000;
+--
+tag: CREATE INDEX
+
+=== #12 (line 13)
+create index t_u on t(lower(c), b) include (a);
+--
+tag: CREATE INDEX
+
+=== #13 (line 14)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #14 (line 15)
+set enable_sort = off;
+--
+tag: SET
+
+=== #15 (line 16)
+select a, b from t order by b desc limit 5;
+--
+columns: a (int4 23) | b (int4 23)
+row: 23646 | 70000
+row: 47292 | 69999
+row: 937 | 69998
+row: 24583 | 69997
+row: 48229 | 69996
+tag: SELECT 5
+
+=== #16 (line 17)
+select a, c from t order by c, a desc limit 5;
+--
+columns: a (int4 23) | c (text 25)
+row: 70000 | same start 0000
+row: 65000 | same start 0000
+row: 60000 | same start 0000
+row: 55000 | same start 0000
+row: 50000 | same start 0000
+tag: SELECT 5
+
+=== #17 (line 18)
+select a, c, d from t where d = 3.125 order by d, c desc nulls last, a limit 4;
+--
+columns: a (int4 23) | c (text 25) | d (numeric 1700)
+row: 4025 | same start 4775 | 3.1250000000000000
+row: 9025 | same start 4775 | 3.1250000000000000
+row: 14025 | same start 4775 | 3.1250000000000000
+row: 19025 | same start 4775 | 3.1250000000000000
+tag: SELECT 4
+
+=== #18 (line 19)
+select count(*), sum(a) from t where e is null;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1750 | 61285000
+tag: SELECT 1
+
+=== #19 (line 20)
+select count(*), sum(a) from t where e = 39;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1750 | 61283250
+tag: SELECT 1
+
+=== #20 (line 21)
+select count(*), min(a), max(a) from t where a % 100 = 42;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 700 | 42 | 69942
+tag: SELECT 1
+
+=== #21 (line 22)
+select count(*), sum(b) from t where b between 100 and 9000 and a > 60000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1272 | 5805231
+tag: SELECT 1
+
+=== #22 (line 23)
+select md5(string_agg(a::text, ',')) from (select a from t order by b desc) s;
+--
+columns: md5 (text 25)
+row: 7a59bdc910af48d152efe6562dbf13a2
+tag: SELECT 1
+
+=== #23 (line 24)
+select md5(string_agg(a::text, ',')) from (select a from t order by c, a desc) s;
+--
+columns: md5 (text 25)
+row: 9d20aed584570f8d54feccf4b87082d1
+tag: SELECT 1
+
+=== #24 (line 25)
+select count(*) from (select b, lag(b) over (order by b desc) as p from t) s where p < b;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #25 (line 27)
+insert into t(a, b) values (12345, -1);
+--
+ERROR 23505 duplicate key value violates unique constraint "t_a" [DETAIL: Key (a)=(12345) already exists.]
+
+=== #26 (line 28)
+create unique index on t(a);
+--
+tag: CREATE INDEX
+
+=== #27 (line 29)
+delete from t where b = -1;
+--
+tag: DELETE 0
+
+=== #28 (line 30)
+reindex index t_a;
+--
+tag: REINDEX
+
+=== #29 (line 31)
+create table v as select nullif(n, 33333) as a from generate_series(1, 66000) n;
+--
+tag: SELECT 66000
+
+=== #30 (line 32)
+alter table v add primary key (a);
+--
+ERROR 23502 column "a" of relation "v" contains null values
+
+=== #31 (line 33)
+create unique index on v(a) nulls not distinct;
+--
+tag: CREATE INDEX
+
+=== #32 (line 34)
+alter table t add primary key (a);
+--
+tag: ALTER TABLE
+
+=== #33 (line 35)
+update t set b = 69999 where a = 7;
+--
+tag: UPDATE 1
+
+=== #34 (line 36)
+create unique index on t(b);
+--
+ERROR 23505 could not create unique index "t_b_idx" [DETAIL: Key (b)=(69999) is duplicated.]
+
+=== #35 (line 37)
+insert into t(a, b) values (70001, -5), (70002, null), (70003, null);
+--
+tag: INSERT 0 3
+
+=== #36 (line 38)
+create unique index t_n on t(c, a) where b is null;
+--
+tag: CREATE INDEX
+
+=== #37 (line 39)
+create unique index on t((b is null), c) nulls not distinct where b is null;
+--
+ERROR 23505 could not create unique index "t_expr_c_idx" [DETAIL: Key ((b IS NULL), c)=(t, null) is duplicated.]
+
+=== #38 (line 41)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #39 (line 42)
+create table u as select a, c from t where a <= 65000;
+--
+tag: SELECT 65000
+transaction status: T
+
+=== #40 (line 43)
+create index u_c on u(c);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #41 (line 44)
+alter table u add primary key (a);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #42 (line 45)
+insert into u values (80000, 'new'), (80001, 'same start 0000');
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #43 (line 46)
+delete from u where a = 31;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #44 (line 47)
+create index u_gone on u(a, c);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #45 (line 48)
+drop index u_gone;
+--
+tag: DROP INDEX
+transaction status: T
+
+=== #46 (line 49)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #47 (line 50)
+create index u_two on u(c, a);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #48 (line 51)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #49 (line 52)
+create index u_two on u(c desc, a);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #50 (line 53)
+commit;
+--
+tag: COMMIT
+
+=== #51 (line 54)
+select count(*), sum(a) from u where c >= '';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 65001 | 2112692470
+tag: SELECT 1
+
+=== #52 (line 55)
+select a, c from u where a in (31, 80000, 65000) order by a;
+--
+columns: a (int4 23) | c (text 25)
+row: 65000 | same start 0000
+row: 80000 | new
+tag: SELECT 2
+
+=== #53 (line 56)
+select count(*), min(a), max(a) from u where c = 'same start 0000';
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 14 | 5000 | 80001
+tag: SELECT 1
+
+=== #54 (line 57)
+select a from u order by c desc, a limit 3;
+--
+columns: a (int4 23)
+row: 1129
+row: 6129
+row: 11129
+tag: SELECT 3
+
+=== #55 (line 58)
+insert into u values (80000, 'twice');
+--
+ERROR 23505 duplicate key value violates unique constraint "u_pkey" [DETAIL: Key (a)=(80000) already exists.]
+
+=== #56 (line 59)
+drop schema ixm cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP SCHEMA

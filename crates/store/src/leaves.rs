@@ -264,12 +264,14 @@ impl<T: Entry> Drop for Leaf<T> {
 }
 
 impl<T: Entry> Leaf<T> {
-    fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+    fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> { Leaf::of(Arc::new(items),newest,home) }
+
+    fn of(items: Arc<Vec<T>>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
         let last = items.last().ok_or_else(corrupt)?.key().clone();
         let bytes = items.iter().try_fold(0usize, |n,e| n.checked_add(e.weight())).ok_or_else(corrupt)?;
         home.meter.add(bytes.saturating_add(SHELL));
         Ok(Leaf { last, newest, bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(Arc::new(items)), place: None, columns: Vec::new(), extra: 0 }) })
+            body: Mutex::new(Body { items: Some(items), place: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// The entries. A scan leaves no mark of use, so that one pass over a
@@ -513,11 +515,12 @@ impl<T: Entry> Pages<T> {
         })
     }
 
+    pub(crate) fn leaf_count(&self) -> usize { self.twigs.iter().fold(0usize,|n,t| n.saturating_add(t.leaves.len())) }
+
     /// `scan_part` for whole leaves.
     pub(crate) fn leaves_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError>
     where F: FnMut(&Arc<Leaf<T>>) -> Result<bool,SqlError> {
-        let mut all = 0usize;
-        for twig in self.twigs.iter() { all = all.saturating_add(twig.leaves.len()); }
+        let all = self.leaf_count();
         let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
         let (from,to) = (edge(part),edge(part.saturating_add(1)));
         let mut at = 0usize;
@@ -887,6 +890,46 @@ impl<T: Entry> Cursor<'_,T> {
     }
 }
 
+/// All pairs of a new index in rising order, in parts that are a leaf of an
+/// image each. The images share them, so that nothing copies a key.
+#[derive(Default)]
+pub struct Keys {
+    parts: Vec<Arc<Vec<Pair>>>,
+    len: usize,
+    bytes: usize,
+}
+
+impl Keys {
+    pub(crate) fn new(keys: Vec<(Vec<u8>,Tid)>) -> Keys {
+        let mut all = Keys { parts: Vec::with_capacity(keys.len() / (ENTRIES / 2)), len: keys.len(), bytes: 0 };
+        let mut part = Vec::with_capacity(ENTRIES / 2);
+        for key in keys {
+            all.bytes = all.bytes.saturating_add(key.0.len());
+            // A key takes a page's third at most, so that `BYTES` isn't reached.
+            part.push((key,()));
+            if part.len() >= ENTRIES / 2 { all.parts.push(Arc::new(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 2)))); }
+        }
+        if !part.is_empty() { all.parts.push(Arc::new(part)); }
+        all
+    }
+
+    pub(crate) fn len(&self) -> usize { self.len }
+
+    /// The length of all keys together.
+    pub(crate) fn bytes(&self) -> usize { self.bytes }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
+        self.parts.iter().flat_map(|part| part.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
+    }
+
+    /// The pages of an image that has just these pairs.
+    pub(crate) fn pages(&self, home: &Home) -> Result<Pages<Pair>,SqlError> {
+        let mut builder = Builder::new();
+        for part in &self.parts { builder.share(part,home)?; }
+        builder.finish(home)
+    }
+}
+
 /// Builds the leaves of a whole relation from its entries in order, half
 /// full like those that inserts leave behind.
 pub(crate) struct Builder<T: Entry> {
@@ -917,6 +960,19 @@ impl<T: Entry> Builder<T> {
         if self.items.is_empty() { return Ok(()); }
         let leaf = Leaf::new(std::mem::take(&mut self.items),self.newest,home)?;
         self.bytes = 0;
+        self.keep(leaf,home)
+    }
+
+    /// Add a leaf with entries that others hold too.
+    fn share(&mut self, items: &Arc<Vec<T>>, home: &Home) -> Result<(),SqlError> {
+        self.flush(home)?;
+        if let (Some(twig),Some(first)) = (self.pages.twigs.last(),items.first()) {
+            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
+        }
+        self.keep(Leaf::of(items.clone(),0,home)?,home)
+    }
+
+    fn keep(&mut self, leaf: Leaf<T>, home: &Home) -> Result<(),SqlError> {
         // Nobody has read it, so it is the first to go.
         leaf.used.store(false,Ordering::Relaxed);
         self.pages.append(leaf)?;

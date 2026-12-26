@@ -9,16 +9,13 @@
 //! discards the statement and reruns it on the serialized path, which
 //! replays the earlier private changes first.
 use super::*;
-use crate::leaves::Meter;
+use crate::leaves::{Keys,Meter};
 use locks::{Client,Resource};
 use types::Value;
 use crate::Counter;
 
 /// Fewer edits than this are staged again on a new root one by one.
 const LARGE: usize = 32;
-
-/// The entries of an index, each with the address of its row.
-pub type Keys = Vec<(Vec<u8>,Tid)>;
 
 /// One logical edit: `Row(relation, address, is an insert, new row)` and
 /// `Pair(relation, index, address, key, is an addition)`. Rows are encoded,
@@ -104,7 +101,7 @@ fn weight(e:&Edit) -> usize {
         Edit::Pair(_,v,..) => v.len(),
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both copies share the keys.
-        Edit::Fill(_,_,keys) => keys.iter().fold(0usize,|n,(k,_)| n.saturating_add(k.len()).saturating_add(48)) / 2,
+        Edit::Fill(_,_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => 0,
     };
     payload.saturating_mul(2).saturating_add(160)
@@ -316,7 +313,7 @@ impl Txn {
                 before = Some(key);
             }
         }
-        self.stage_fill(heap,spec,keys.into_iter().map(|(key,tid,_)| (key,tid)).collect())
+        self.stage_fill(heap,spec,Keys::new(keys.into_iter().map(|(key,tid,_)| (key,tid)).collect()))
     }
 
     /// `fill_private` for keys as the tree holds them, in order. That no two
@@ -324,12 +321,8 @@ impl Txn {
     pub(crate) fn fill_keys<F>(&mut self,heap:u32,spec:btree::Spec,keys:Keys,mut check:F) -> Result<u32,SqlError>
     where F: FnMut() -> Result<(),SqlError> {
         let allowed = self.allowance();
-        let mut size = 0usize;
-        for (key,_) in &keys {
-            check()?;
-            size = size.saturating_add(key.len().saturating_mul(2)).saturating_add(160);
-            if size > allowed { return Err(self.fallback()); }
-        }
+        check()?;
+        if keys.bytes().saturating_mul(2).saturating_add(keys.len().saturating_mul(160)) > allowed { return Err(self.fallback()); }
         self.stage_fill(heap,spec,keys)
     }
 
@@ -742,7 +735,7 @@ impl Txn {
             if self.reserves(index) {
                 // An inserter has its ID before it can wait, as in PostgreSQL.
                 self.assign_xid()?;
-                l.acquire(Resource::Key(index,key),locks::UPDATE,locks::WAIT,"unique index")?;
+                l.acquire(Resource::Key(index,Arc::new(key)),locks::UPDATE,locks::WAIT,"unique index")?;
             }
         }
         Ok(())
@@ -755,7 +748,7 @@ impl Txn {
         if let Some(l) = &self.locks {
             if self.private.enabled && !self.temp.contains(index) {
                 let mark = l.manager.mark(l.pid);
-                l.acquire(Resource::Key(index,key),locks::SHARE,locks::WAIT,"exclusion constraint")?;
+                l.acquire(Resource::Key(index,Arc::new(key)),locks::SHARE,locks::WAIT,"exclusion constraint")?;
                 l.manager.rewind(l.pid,mark);
             }
         }
@@ -930,7 +923,7 @@ impl Txn {
     pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<(),SqlError> {
         writer.journal.limit = self.journal.limit;
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
-        let mut moved = BTreeMap::new();
+        let mut moved = crate::run::Moved::default();
         let mut marks = marks.iter_mut().peekable();
         let (log,edits) = (&self.private.log,&self.private.edits);
         let mut n = 0usize;
@@ -970,37 +963,38 @@ impl Txn {
 
     /// Apply one logical edit to this physical writer. `moved` holds the
     /// rows that are no longer at the address the log names them by.
-    pub(crate) fn apply_change(&mut self,moved:&mut BTreeMap<(u32,Tid),Tid>,change:&Change) -> Result<(),SqlError> {
+    pub(crate) fn apply_change(&mut self,moved:&mut crate::run::Moved,change:&Change) -> Result<(),SqlError> {
         match change {
             Change::Row(rel,t,insert,row) => {
-                let tid = moved.get(&(*rel,*t)).copied().unwrap_or(*t);
+                let tid = moved.find(*rel,*t).unwrap_or(*t);
                 if let Some(bytes) = row {
                     let physical = self.put_bytes(*rel,if *insert { None } else { Some(tid) },bytes)?;
-                    moved.insert((*rel,*t),physical);
+                    moved.note(*rel,*t,physical);
                 } else { self.delete(*rel,tid)?; }
             }
             Change::Rewrite(rel,t,bytes,keys) => {
-                let tid = moved.get(&(*rel,*t)).copied().unwrap_or(*t);
+                let tid = moved.find(*rel,*t).unwrap_or(*t);
                 let physical = self.put_bytes(*rel,Some(tid),bytes)?;
-                moved.insert((*rel,*t),physical);
+                moved.note(*rel,*t,physical);
                 if physical == tid { return Ok(()); }
                 for (index,key) in keys {
                     if !self.index_edit(*index,key,tid,false)? || !self.index_edit(*index,key,physical,true)? { return Err(corrupt()); }
                 }
             }
             Change::Pair(heap,index,t,key,add) => {
-                let tid = moved.get(&(*heap,*t)).copied().unwrap_or(*t);
+                let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }
             }
             Change::Create(rel) => self.create_reserved(*rel)?,
             Change::Fill(heap,index,spec,keys) => {
                 self.create_reserved(*index)?;
-                let mut keys = (**keys).clone();
-                for (_,t) in keys.iter_mut() {
-                    if let Some(now) = moved.get(&(*heap,*t)) { *t = *now; }
-                }
-                // Equal keys follow the addresses, which may have changed.
-                keys.sort_unstable();
+                let keys = if moved.any(*heap) {
+                    let mut now: Vec<(Vec<u8>,Tid)> = Vec::with_capacity(keys.len());
+                    for (key,t) in keys.iter() { now.push((key.to_vec(),moved.find(*heap,t).unwrap_or(t))); }
+                    // Equal keys follow the addresses, which may have changed.
+                    now.sort_unstable();
+                    Arc::new(Keys::new(now))
+                } else { keys.clone() };
                 self.load_index(*index,(**spec).clone(),keys,|| Ok(()))?;
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,

@@ -20,9 +20,18 @@ pub(crate) const LARGE: usize = 20_000;
 static HELPING: AtomicUsize = AtomicUsize::new(0);
 
 /// The right to run some helpers, given back at the end.
-struct Crew(usize);
+pub struct Crew(usize);
 
 impl Crew {
+    /// How many they are.
+    pub fn size(&self) -> usize { self.0 }
+
+    /// As many of `wanted` as `limit` and the processors leave over.
+    pub(crate) fn hired(wanted: usize, limit: usize) -> Crew {
+        let cores = std::thread::available_parallelism().map_or(1,|n| n.get());
+        Crew::of(wanted.min(cores.saturating_sub(1)),limit)
+    }
+
     /// As many of `wanted` as `limit` leaves over.
     fn of(wanted: usize, limit: usize) -> Crew {
         let before = HELPING.fetch_add(wanted,Memory::Relaxed);
@@ -47,7 +56,7 @@ fn worth(rows: usize) -> usize {
 }
 
 /// Whether a helper's engine knows all there is to know about the type.
-fn plain(t: Type) -> bool {
+pub(crate) fn plain(t: Type) -> bool {
     matches!(t.element().unwrap_or(t),Type::Bool | Type::Bytea | Type::Int2 | Type::Int4 | Type::Int8 | Type::Float4 | Type::Float8
         | Type::Numeric | Type::Text | Type::Varchar | Type::Bpchar | Type::Date | Type::Time | Type::Timetz | Type::Timestamp
         | Type::Timestamptz | Type::Interval | Type::Uuid | Type::Json | Type::Jsonb | Type::Unknown)
@@ -134,11 +143,16 @@ pub(crate) type Work<'a,T> = dyn Fn(&Execution,&Turn) -> (Result<(),SqlError>,T)
 /// How many threads may help to read a stored table, or `rows` rows of it.
 /// Finding one takes about as long as reading two in a row.
 pub(crate) fn helpers(engine: &Execution, table: &Table, rows: Option<usize>) -> usize {
+    allowed(engine,table,rows,"max_parallel_workers_per_gather")
+}
+
+/// `helpers` with the setting that limits them.
+fn allowed(engine: &Execution, table: &Table, rows: Option<usize>, limit: &str) -> usize {
     let db = engine.engine;
     let Some(rows) = rows.map(|n| n.saturating_mul(2)).or_else(|| db.tx().ok().and_then(|tx| tx.about(table.oid))) else { return 0; };
     if rows < LARGE || engine.work_budget.is_some() || counters::is_local(table.oid)
         || table.columns.iter().any(|c| c.ty.element().unwrap_or(c.ty) == Type::Regconfig) { return 0; }
-    db.settings.whole("max_parallel_workers_per_gather").min(match table.settings.options.iter().find(|o| o.0 == "parallel_workers") {
+    db.settings.whole(limit).min(match table.settings.options.iter().find(|o| o.0 == "parallel_workers") {
         Some((_,n)) => n.parse().unwrap_or(0),
         None => worth(rows),
     })
@@ -147,12 +161,28 @@ pub(crate) fn helpers(engine: &Execution, table: &Table, rows: Option<usize>) ->
 /// Has up to `extra` threads help to do `work` for all of the table, or for
 /// what `index` has found of it. `merge` gets what they made in the order of
 /// the parts. False if there are no threads for it, and then nothing has happened.
-pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<u32>, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>)
+pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<u32>, extra: usize, work: &Work<T>, merge: impl FnMut(T) -> Result<(),SqlError>)
     -> Result<bool,SqlError> {
+    let counters = &engine.engine.counters;
+    let mut seen = None;
+    let done = dealt(engine,table,extra,work,merge,|| counters.scan(table.oid,index,crate::settings::micros().unwrap_or(0)),&mut seen);
+    if let Some(n) = seen { counters.tuples(table.oid,index,n,0); }
+    done
+}
+
+/// `divided` for the whole table to build an index, whose caller tells the
+/// statistics about the scan.
+pub(crate) fn maintained<T: Send>(engine: &Execution, table: &Table, work: &Work<T>, merge: impl FnMut(T) -> Result<(),SqlError>) -> Result<bool,SqlError> {
+    dealt(engine,table,allowed(engine,table,None,"max_parallel_maintenance_workers"),work,merge,|| (),&mut None)
+}
+
+/// Does what `divided` says between `begin` and setting `read`, the number
+/// of rows that were read.
+fn dealt<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>,
+    begin: impl FnOnce(), read: &mut Option<i64>) -> Result<bool,SqlError> {
     if extra == 0 { return Ok(false); }
     let db = engine.engine;
-    let cores = std::thread::available_parallelism().map_or(1,|n| n.get());
-    let crew = Crew::of(extra.min(cores.saturating_sub(1)),db.settings.whole("max_parallel_workers"));
+    let crew = Crew::hired(extra,db.settings.whole("max_parallel_workers"));
     if crew.0 == 0 { return Ok(false); }
     let view = {
         let tx = db.tx()?;
@@ -160,7 +190,7 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<
         tx.seen_from()
     };
     let Some(view) = view else { return Ok(false); };
-    db.counters.scan(table.oid,index,crate::settings::micros().unwrap_or(0));
+    begin();
     let (mut seen,mut error) = (0i64,None);
     for part in each(engine,table.oid,&view,crew.0.saturating_add(1),work) {
         seen = seen.saturating_add(part.seen);
@@ -169,7 +199,7 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<
         drop(part.memory);
         if let Err(e) = part.result.and_then(|_| engine.hold(held)).and_then(|_| merge(part.made)) { error = Some(e); }
     }
-    db.counters.tuples(table.oid,index,seen,0);
+    *read = Some(seen);
     match error { Some(e) => Err(e), None => Ok(true) }
 }
 

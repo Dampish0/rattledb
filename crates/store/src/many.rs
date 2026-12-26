@@ -18,13 +18,25 @@ impl Txn {
 
     /// `insert` for each row, in order.
     pub fn insert_many(&mut self, rel: u32, rows: &[&[Value]]) -> Result<Vec<Tid>, SqlError> {
-        if !self.private.enabled { return self.insert_stored(rel, rows); }
         let xmin = self.row_xid()?;
+        let mut encoded = Vec::with_capacity(rows.len());
+        for row in rows { encoded.push(Arc::new(codec::encode_stamped(row, xmin)?)); }
+        self.insert_bytes(rel, encoded)
+    }
+
+    /// `insert_many` for rows from `unstamped_row`.
+    pub fn insert_encoded(&mut self, rel: u32, mut rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
+        let xmin = self.row_xid()?;
+        for row in rows.iter_mut() { codec::mark_writer(Arc::make_mut(row), xmin)?; }
+        self.insert_bytes(rel, rows)
+    }
+
+    fn insert_bytes(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
+        if !self.private.enabled { return self.insert_stored(rel, rows); }
         let mut tids = Vec::with_capacity(rows.len());
         let mut new = Vec::with_capacity(rows.len());
-        for row in rows {
+        for bytes in rows {
             let tid = self.new_name()?;
-            let bytes = Arc::new(codec::encode_stamped(row, xmin)?);
             new.push((Edit::Row(rel, None, Some((tid, bytes.clone()))), Change::Row(rel, tid, true, Some(bytes))));
             tids.push(tid);
         }
@@ -34,12 +46,10 @@ impl Txn {
 
     /// `insert_many` on the serialized path. A row that needs several tuples
     /// goes in by itself, in its place among the others.
-    fn insert_stored(&mut self, rel: u32, rows: &[&[Value]]) -> Result<Vec<Tid>, SqlError> {
-        let xmin = self.row_xid()?;
+    fn insert_stored(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         let mut tids = Vec::with_capacity(rows.len());
         let mut run = Vec::with_capacity(rows.len());
-        for row in rows {
-            let bytes = Arc::new(codec::encode_stamped(row, xmin)?);
+        for bytes in rows {
             if bytes.len().saturating_add(4) <= storage::heap_page::MAX_TUPLE_SIZE {
                 run.push(bytes);
                 continue;
@@ -54,14 +64,17 @@ impl Txn {
 
     /// Add these pairs of `heap`'s rows: encoded keys, their values and the
     /// addresses. The caller has checked that no unique index has them.
-    pub fn pair_many(&mut self, heap: u32, index: u32, pairs: Vec<(Vec<u8>, Vec<Value>, Tid)>) -> Result<(), SqlError> {
+    pub fn pair_many(&mut self, heap: u32, index: u32, pairs: Vec<(Vec<u8>, Arc<Vec<Value>>, Tid)>) -> Result<(), SqlError> {
         if !self.private.enabled {
-            let new: Vec<_> = pairs.into_iter().map(|(bytes, key, tid)| (bytes, tid, Arc::new(key))).collect();
+            let unique = self.tree(index)?.1.specification().unique;
+            let new: Vec<_> = pairs.into_iter().map(|(bytes, key, tid)| {
+                (btree::NewPair::new(bytes, tid, unique && !key.iter().any(|v| v.is_null())), tid, key)
+            }).collect();
             return if self.pair_run(index, new)? { Ok(()) } else { Err(corrupt()) };
         }
         let mut new = Vec::with_capacity(pairs.len());
         for (bytes, key, tid) in pairs {
-            new.push((Edit::Pair(index, bytes, tid, true), Change::Pair(heap, index, tid, Arc::new(key), true)));
+            new.push((Edit::Pair(index, bytes, tid, true), Change::Pair(heap, index, tid, key, true)));
         }
         self.append_many(new)
     }
@@ -82,8 +95,16 @@ impl Txn {
         }
     }
 
+    /// Whether an index has none of these encoded keys, which are in order.
+    pub fn lacks_keys(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool, SqlError> {
+        if let Some(view) = &self.snapshot { return view.lacks(index, keys); }
+        let tree = self.tree(index)?.1;
+        for key in keys { if tree.has(key)? { return Ok(false); } }
+        Ok(true)
+    }
+
     /// The lock of an encoded key, if a new row needs one.
-    pub fn key_lock(&self, index: u32, key: Vec<u8>) -> Option<Resource> {
+    pub fn key_lock(&self, index: u32, key: Arc<Vec<u8>>) -> Option<Resource> {
         if self.locks.is_some() && self.reserves(index) { Some(Resource::Key(index, key)) } else { None }
     }
 

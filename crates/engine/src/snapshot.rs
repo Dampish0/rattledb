@@ -4,6 +4,9 @@
 use super::*;
 use store::{SnapshotGuard, Budget, Csn};
 
+/// How many edits are worth another thread when they are installed.
+const HELPED: usize = 5000;
+
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
         if let Some(tx) = self.batch.get_mut().as_mut() {
@@ -31,6 +34,10 @@ impl Engine {
             let old = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
+            // Others wait for a large load to be over.
+            let crew = Crew::hired((old.edit_count() / HELPED).min(self.settings.whole("max_parallel_workers_per_gather")),
+                self.settings.whole("max_parallel_workers"));
+            writer.helpers = crew.size();
             if let Err(e) = old.replay(&mut writer,&mut marks) {
                 writer.abort()?;
                 return Err(e);

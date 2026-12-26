@@ -1,7 +1,7 @@
 //! A single opaque slot lets storage validate and evict index blocks.
 //! The storage flags distinguish nodes (2) and metapages (3).
 
-use storage::{heap_page, page, Page, PAGE_SIZE};
+use storage::{heap_page, page, Page, Tid, PAGE_SIZE};
 use types::SqlError;
 use crate::corrupt;
 
@@ -245,6 +245,27 @@ impl Item {
     pub fn size(&self) -> usize {
         self.key.len() + if self.child == 0 { 2 } else { 6 }
     }
+}
+
+/// A leaf with these pairs, which have to rise. The caller has seen to it
+/// that they fit.
+pub(crate) fn leaf(left: u32, right: u32, pairs: &[(&[u8], Tid)]) -> Result<Box<Page>, SqlError> {
+    let mut data = Head { level: 0, left, right, first: 0, count: 0 }.bytes(pairs.len());
+    data.reserve(CAPACITY);
+    let mut before: Option<&(&[u8], Tid)> = None;
+    for pair in pairs {
+        if before.map_or(false, |b| b >= pair) {
+            return Err(crate::invalid("bulk input must be strictly sorted by key and TID"));
+        }
+        let (key, tid) = pair;
+        let len = u16::try_from(key.len().saturating_add(6)).map_err(|_| corrupt())?;
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(key);
+        data.extend_from_slice(&tid.0.to_be_bytes());
+        data.extend_from_slice(&tid.1.to_be_bytes());
+        before = Some(pair);
+    }
+    pack(NODE, &data)
 }
 
 /// What a node says before its entries.

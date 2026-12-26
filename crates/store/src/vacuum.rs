@@ -151,10 +151,8 @@ impl Txn {
             self.journal.push(Edit::Drop(*index));
             let tree = Arc::new(btree::Btree::create(db.pool.clone(), target, spec.clone())?);
             tree.set_redo_lsn(s.horizon)?;
-            tree.rebuild(entries, &mut |r, n, op| {
-                check()?;
-                crate::index::append(&db, &mut s, r, n, op)
-            })?;
+            tree.rebuild(entries.iter().map(|(key, tid): &(Vec<u8>, Tid)| (key.as_slice(), *tid)),
+                &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, check: &mut check })?;
             if s.trees.insert(target, tree).is_some() { return Err(missing()); }
         }
         Ok(())

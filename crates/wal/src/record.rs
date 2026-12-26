@@ -42,6 +42,38 @@ fn too_large() -> SqlError {
     SqlError::new("54000", "WAL record exceeds 4 MiB".to_string())
 }
 
+/// Fill in the checksum of a record that is complete but for it.
+fn seal(mut out: Vec<u8>) -> Result<Vec<u8>, SqlError> {
+    let crc = crc32c::crc32c(&out);
+    out.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// The encoded redo record of a page, for no transaction. It doesn't say
+/// where in the log it stands, so any thread can make it beforehand.
+pub struct PageFrame(Vec<u8>);
+
+impl PageFrame {
+    /// The same bytes as `Record::new(0, 0, Kind::PageRedo { .. })` has, with
+    /// the payload in two parts.
+    pub fn new(rel: u32, page_no: u32, head: &[u8], body: &[u8]) -> Result<PageFrame, SqlError> {
+        let len = HEADER.saturating_add(8).saturating_add(head.len()).saturating_add(body.len());
+        if len > MAX_RECORD { return Err(too_large()); }
+        let mut out = Vec::new();
+        out.try_reserve(len).map_err(|_| no_memory())?;
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 1, 0]);
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&rel.to_le_bytes());
+        out.extend_from_slice(&page_no.to_le_bytes());
+        out.extend_from_slice(head);
+        out.extend_from_slice(body);
+        Ok(PageFrame(seal(out)?))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
+}
+
 impl Record {
     /// Flags are opaque and default to zero.
     pub fn new(xid: u64, prev_lsn: Lsn, kind: Kind) -> Record {
@@ -112,9 +144,7 @@ impl Record {
             Kind::Padding(_) => out.resize(len, 0),
             Kind::Commit | Kind::Abort => {}
         }
-        let crc = crc32c::crc32c(&out);
-        out.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        seal(out)
     }
 
     /// Requires an exact length and a valid checksum before copying any payload.

@@ -3,10 +3,12 @@
 //! as the tree stores them. PageRedo 43 carries the same inverse across
 //! restart until the quiescent startup checkpoint.
 use crate::{codec::Input, corrupt, decode_row, encode_row, Shared, State, Tid};
-use btree::{Btree, BtreeOp, Column, Spec};
+use crate::run::{build, Built};
+use btree::{Btree, BtreeOp, Column, Leaf, NewPages, Spec, LEAF};
+use storage::Page;
 use std::sync::Arc;
 use types::{SqlError, Type, Value};
-use wal::{Kind, Record};
+use wal::{Kind, PageFrame, Record};
 
 pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &BtreeOp)
     -> Result<u64, SqlError> {
@@ -16,6 +18,41 @@ pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &Bt
     let end = db.wal.append(&Record::new(0, 0, kind))?;
     s.dirty.entry((rel, page_no)).or_insert(end);
     Ok(end)
+}
+
+/// Logs the pages of a new index.
+pub(super) struct Building<'a> {
+    pub db: &'a Shared,
+    pub state: &'a mut State,
+    /// How many threads may help.
+    pub helpers: usize,
+    /// Says now and then whether to go on.
+    pub check: &'a mut dyn FnMut() -> Result<(), SqlError>,
+}
+
+fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
+    let image = leaf.page()?;
+    let frame = PageFrame::new(rel, leaf.block(), LEAF, image.as_slice())?;
+    Ok((image, frame))
+}
+
+impl NewPages for Building<'_> {
+    fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> {
+        (self.check)()?;
+        append(self.db, self.state, rel, n, op)
+    }
+
+    fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
+        (self.check)()?;
+        let mut pages = Vec::with_capacity(leaves.len());
+        for (new, made) in leaves.iter().zip(build(self.helpers, rel, leaves, leaf)) {
+            let (image, frame) = made?;
+            let end = self.db.wal.append_page(&frame)?;
+            self.state.dirty.entry((rel, new.block())).or_insert(end);
+            pages.push((image, end));
+        }
+        Ok(pages)
+    }
 }
 
 pub(super) fn open(db: &Shared, s: &mut State, rel: u32, spec: Spec) -> Result<Arc<Btree>, SqlError> {

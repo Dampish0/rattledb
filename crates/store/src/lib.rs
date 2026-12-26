@@ -37,7 +37,7 @@ pub use temp::{Temporary, TEMPORARY_OIDS};
 #[cfg(test)]
 mod tests;
 
-pub use codec::{decode_row, encode_row};
+pub use codec::{decode_row, encode_row, unstamped_row};
 pub use storage::Tid;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;

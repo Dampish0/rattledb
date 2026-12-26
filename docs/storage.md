@@ -76,10 +76,14 @@ let (tid, records) = heap.insert(bytes, &mut |rel, block, op| {
    `flush_to(&self, lsn: u64) -> Result<(), SqlError>`. Eviction and checkpoint
    call it before each dirty write. Commit durability is the engine's job.
 
-`heap.insert_run(rows, append)` stores many rows, none longer than a page
-takes, page by page: vacant slots first, then new ones. It calls `append`
-once per page with the page, its former slot count, the vacant slots it took
-and one FullImage, so a page of rows costs one record.
+`heap.insert_run(rows, log)` stores many rows, none longer than a page
+takes, page by page: vacant slots first, then new ones. It calls `log.filled`
+once per page that existed, with the page, its former slot count, the vacant
+slots it took and one FullImage, so a page of rows costs one record. New pages
+go to `log.added` up to 512 at a time, which makes each with
+`heap_page::filled`, logs its image and returns it. Their blocks are reserved together
+(`files.extend_by`), and `pool.put_new` takes a finished page without reading
+the file.
 
 ## Pages before the gate
 

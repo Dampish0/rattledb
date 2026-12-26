@@ -140,12 +140,15 @@ impl DataFiles {
 
     /// Reserve one zero block and return its number. Grow the backing file
     /// in 1 MiB increments. Unwritten trailing reservations vanish on restart.
-    pub fn extend(&self, rel: u32) -> Result<u32, SqlError> {
+    pub fn extend(&self, rel: u32) -> Result<u32, SqlError> { self.extend_by(rel, 1) }
+
+    /// The same for `count` blocks in a row. Returns the first.
+    pub fn extend_by(&self, rel: u32, count: u32) -> Result<u32, SqlError> {
         let mut files = self.files()?;
         let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
         let n = r.pages;
-        let next = n.checked_add(1).ok_or_else(too_large)?;
-        if offset(next) > r.allocated {
+        let next = n.checked_add(count).ok_or_else(too_large)?;
+        if count > 0 && offset(next) > r.allocated {
             let size = ((offset(next) - 1) / EXTENT + 1) * EXTENT;
             r.unsynced = true;
             r.file.set_len(size).map_err(io_error)?;

@@ -8,7 +8,7 @@ pub mod buffer;
 pub mod heap;
 mod free_space;
 
-pub use heap::{Append, Heap, LoggedOp, RunLog, Tid};
+pub use heap::{Append, Heap, LoggedOp, Part, RunLog, Tid};
 
 pub use buffer::{BufferPool, ReadGuard, WalFlush, WriteGuard};
 

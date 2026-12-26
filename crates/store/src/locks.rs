@@ -16,7 +16,8 @@ pub enum Resource {
     /// A name in a schema that an open transaction defines.
     Name(u32,String),
     Row(u32,u64,u64),
-    Key(u32,Vec<u8>),
+    /// The bytes are shared: a load locks a key for each of its rows.
+    Key(u32,Arc<Vec<u8>>),
     /// An advisory lock as pg_locks shows it: classid, objid and objsubid
     /// (1 for one bigint key, 2 for two int keys).
     Advisory(u32,u32,u8),
@@ -219,7 +220,7 @@ impl State {
         } else if noted {
             self.light.granted(pid,r,mode);
         } else if !matches!(r,Resource::Advisory(..)) || self.xact.entry(pid).or_default().insert((r.clone(),mode)) {
-            let at = self.light.counted(pid);
+            let at = self.light.counted(pid,1);
             self.history.entry(pid).or_default().push((r.clone(),mode,at));
         }
     }
@@ -551,7 +552,7 @@ impl Manager {
                 None => break,
             }
         }
-        while let Some((r,m)) = names.pop() { log.push((r,m,self.light.counted(pid))); }
+        while let Some((r,m)) = names.pop() { log.push((r,m,self.light.counted(pid,1))); }
         if !log.is_empty() { state.history.insert(pid,log); }
     }
 
@@ -688,16 +689,24 @@ impl Client {
     pub(crate) fn take_free(&self,keys:&[Resource],from:usize) -> usize {
         let mut state = self.manager.lock();
         let mut n = from;
+        let mut taken = Vec::new();
         while let Some(r) = keys.get(n) {
-            if let Some(q) = state.queues.get(r) {
-                if q.held.iter().any(|&(p,h)| p==self.pid && covers(h,UPDATE)) {
-                    n = n.saturating_add(1);
-                    continue;
-                }
+            let q = state.queues.entry(r.clone()).or_default();
+            if !q.held.iter().any(|&(p,h)| p==self.pid && covers(h,UPDATE)) {
                 if !q.held.is_empty() || !q.line.is_empty() { break; }
+                // As `hold` does for a key, but the places of all at once.
+                q.held.push((self.pid,UPDATE));
+                taken.push(r.clone());
             }
-            state.hold(self.pid,r,UPDATE,false);
             n = n.saturating_add(1);
+        }
+        if !taken.is_empty() {
+            let mut at = state.light.counted(self.pid,taken.len());
+            let log = state.history.entry(self.pid).or_default();
+            for r in taken {
+                log.push((r,UPDATE,at));
+                at = at.saturating_add(1);
+            }
         }
         n
     }
@@ -836,7 +845,7 @@ mod tests {
         let m = Arc::new(Manager::default());
         let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
         let b = Client { pid:2,..a.clone() };
-        let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,vec![n])).collect();
+        let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,Arc::new(vec![n]))).collect();
         assert!(matches!(b.acquire(keys[3].clone(),UPDATE,WAIT,"i"),Ok(true)));
         let mark = m.mark(1);
         assert!(a.take_free(&keys,0) == 3);

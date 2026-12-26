@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use store::Tid;
 
 /// As many rows as PostgreSQL's COPY gathers.
-const ROWS: usize = 1000;
+pub const ROWS: usize = 1000;
 
 #[derive(Default)]
 pub(in crate) struct Waiting {
@@ -90,13 +90,13 @@ impl Events {
 
     /// Whether `before` would only check a new row of the table: `gathers`
     /// has ruled out the triggers.
-    fn simple(&self, table: &Table) -> bool {
+    pub(super) fn simple(&self, table: &Table) -> bool {
         self.checks.is_empty() && self.router.is_none() && table.generated.is_empty()
             && !table.columns.iter().any(|c| c.domain != 0 || matches!(c.ty.element().unwrap_or(c.ty),Type::Named(_)))
     }
 
     /// Whether `follow` would only count a new row.
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         !self.keep.0 && !self.keep.1 && !self.foreign && self.projection.is_none() && !self.triggers.iter().any(|(t,_)| t.row)
     }
 
@@ -169,7 +169,7 @@ impl Events {
         let tids = tx.insert_many(table.oid,&new)?;
         for (index,keys) in found {
             let mut pairs = Vec::with_capacity(keys.len());
-            for (bytes,key,n) in keys { pairs.push((bytes,key,*tids.get(n).ok_or_else(no_transaction)?)); }
+            for (bytes,key,n) in keys { pairs.push((bytes,Arc::new(key),*tids.get(n).ok_or_else(no_transaction)?)); }
             tx.pair_many(table.oid,index,pairs)?;
         }
         db.counters.inserted_many(table.oid,i64::try_from(rows.len()).unwrap_or(0));
@@ -212,7 +212,7 @@ impl Table {
                 let Some(index) = self.indexes.get(n).filter(|x| x.unique()) else { continue; };
                 let Some(key) = row.key(n).filter(|k| index.distinct(k)) else { continue; };
                 let bytes = index.spec.key(key).map_err(|e| (at,e))?;
-                if let Some(lock) = tx.key_lock(index.oid,bytes) {
+                if let Some(lock) = tx.key_lock(index.oid,Arc::new(bytes)) {
                     wanted.push(lock);
                     places.push(at);
                 }

@@ -39,7 +39,7 @@ pub enum Edit {
     /// and the two below: the installer's image reads the store instead.
     Create(u32),
     /// A new index with all its entries, in order.
-    Fill(u32, Arc<Spec>, Arc<crate::private::Keys>),
+    Fill(u32, Arc<Spec>, Arc<crate::leaves::Keys>),
     Drop(u32),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
@@ -228,9 +228,7 @@ impl Image {
             }
             Edit::Fill(rel,spec,keys) => {
                 if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
-                let mut pairs = Builder::new();
-                for (key,tid) in keys.iter() { pairs.add(((key.clone(),*tid),()),&self.home)?; }
-                let pairs = pairs.finish(&self.home)?;
+                let pairs = keys.pages(&self.home)?;
                 let size = pairs.bytes().saturating_add(512);
                 self.indexes.insert(*rel,Index { spec: (**spec).clone(), pairs });
                 self.charge(size,limit)?;
@@ -250,11 +248,12 @@ impl Image {
 
     /// Apply edits, additions together: a leaf that gets many of them is
     /// copied once. With `known`, those of relations that the image doesn't
-    /// have are left out: it reads them from the store afterwards.
+    /// have are left out: it reads them from the store afterwards. A new
+    /// index that was filled at once needn't be read.
     fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
         if edits.len() < FEW {
             for (_,edit) in edits {
-                if !known || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+                if !known || matches!(edit,Edit::Fill(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
             }
             return Ok(());
         }
@@ -263,7 +262,7 @@ impl Image {
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
                 let rel = edit.relation();
-                if known && !self.sizes.contains_key(&rel) { continue; }
+                if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { continue; }
                 match edit {
                     Edit::Row(_,None,Some((tid,bytes))) => {
                         let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
@@ -549,6 +548,27 @@ impl SnapshotGuard {
         Ok(found)
     }
 
+    /// Whether an index has none of `keys`, which are in order. New keys
+    /// mostly lie between two old ones or after them all, so one look goes
+    /// for many.
+    pub(crate) fn lacks(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool,SqlError> {
+        let Some(index) = self.0.image.indexes.get(&index) else { return Ok(true); };
+        let mut left = keys;
+        while let Some(first) = left.first() {
+            let mut before = left.len();
+            let mut found = false;
+            index.pairs.walk(Some(&((*first).clone(),(0,0))),false,|((k,_),_)| {
+                if k < *first { return Ok(true); }
+                before = left.partition_point(|key| *key < k);
+                found = left.get(before).map_or(false,|key| *key == k);
+                Ok(false)
+            })?;
+            if found { return Ok(false); }
+            left = left.get(before.max(1)..).unwrap_or_default();
+        }
+        Ok(true)
+    }
+
     /// A new meter for one transaction's private write set.
     pub(crate) fn private_meter(&self) -> Arc<Meter> {
         Arc::new(Meter::new(0,Some(self.0.image.private.clone())))
@@ -664,6 +684,9 @@ impl SnapshotGuard {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.leaves_part(part,of,visit)
     }
 
+    /// In how many leaves the rows of the relation are.
+    pub fn leaf_count(&self, rel: u32) -> usize { self.0.image.rows.get(&rel).map_or(0, |r| r.leaf_count()) }
+
     /// About how many rows the relation has, from what they weigh.
     pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
 
@@ -729,8 +752,9 @@ impl SnapshotGuard {
 
 impl Txn {
     /// Build while holding the installer lease. Existing memberships are
-    /// updated logically. Newly created heaps and bulk-built indexes need
-    /// a complete scan. A drop removes the whole incarnation.
+    /// updated logically, and an index that was built from its keys takes
+    /// those. A newly created heap needs a complete scan. A drop removes the
+    /// whole incarnation.
     pub fn prepare_image(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
         -> Result<Option<SnapshotGuard>,SqlError> {
         if budget.limit() == 0 || self.journal.overflow { return Ok(None); }
@@ -768,6 +792,10 @@ impl Txn {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
         image.apply_all(&self.journal.edits,limit,true)?;
+        // An index may have been built and dropped again.
+        for (_,edit) in &self.journal.edits {
+            if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }
+        }
         for (rel,phys) in s.names.space(space) {
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
@@ -810,6 +838,8 @@ impl Txn {
         if !budget.cache.trim() { return Err(full()); }
         budget.meter.note_peak();
         root.changes.edits = std::mem::take(&mut self.journal.edits);
+        // Nobody needs all keys of a new index beside those in the image.
+        root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..)));
         Ok(SnapshotGuard(Arc::new(root)))
     }
 }

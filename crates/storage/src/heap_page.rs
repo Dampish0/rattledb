@@ -333,6 +333,27 @@ pub(crate) fn fill(p: &mut Page, rows: &[&[u8]]) -> Result<Vec<u16>, SqlError> {
     Ok(taken)
 }
 
+/// How many of these tuples, from the first on, a new page takes.
+pub(crate) fn fitting(rows: &[&[u8]]) -> usize {
+    let mut used = HEADER_SIZE;
+    rows.iter().take_while(|row| {
+        used = used.saturating_add(LINE).saturating_add(row.len());
+        used <= PAGE_SIZE
+    }).count()
+}
+
+/// A new page with exactly these tuples, in slots from zero on.
+pub fn filled(rows: &[&[u8]]) -> Result<Box<Page>, SqlError> {
+    let mut p = Box::new([0; PAGE_SIZE]);
+    init(&mut p);
+    for (slot, bytes) in rows.iter().enumerate() {
+        check_size(bytes.len())?;
+        let slot = u16::try_from(slot).map_err(|_| corrupt())?;
+        insert_at(&mut p, slot, bytes)?.ok_or_else(corrupt)?;
+    }
+    Ok(p)
+}
+
 /// Preserve the TID, packing on growth only. False means a page move is needed.
 pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     check_size(bytes.len())?;

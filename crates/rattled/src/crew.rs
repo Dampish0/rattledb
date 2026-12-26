@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// How many threads of a crew wait at most, and for how long. Each still has the memory that its
 /// last connection used, so it's few and not long.
 const RESTING: usize = 8;
-const REST: Duration = Duration::from_secs(2);
+const REST_SECS: u64 = 2;
 
 /// One client, on its way through both crews.
 pub struct Connection {
@@ -86,7 +86,7 @@ impl Crew {
         line.resting = line.resting.saturating_add(1);
         loop {
             let next = line.waiting.pop_front();
-            let left = REST.saturating_sub(start.elapsed());
+            let left = Duration::from_secs(REST_SECS).saturating_sub(start.elapsed());
             if next.is_some() || left.is_zero() {
                 line.resting = line.resting.saturating_sub(1);
                 return next;

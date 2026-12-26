@@ -20,9 +20,30 @@ pub fn encode_row(row: &[Value]) -> Result<Vec<u8>, SqlError> {
 /// The writer's id takes the place of the value count, so the row is no
 /// longer than in version one and the values run to its end.
 pub(crate) fn encode_stamped(row: &[Value], xmin: u32) -> Result<Vec<u8>, SqlError> {
-    let mut out = vec![2];
+    let mut out = Vec::with_capacity(room(row));
+    out.push(2);
     out.extend_from_slice(&xmin.to_le_bytes());
     encode(out,row)
+}
+
+/// About how long an encoded row gets, so that it seldom has to move while it
+/// grows.
+fn room(row: &[Value]) -> usize {
+    row.iter().fold(5usize, |n, v| n.saturating_add(match v {
+        Value::Text(s) | Value::Bpchar(s) => s.len().saturating_add(5),
+        Value::Null | Value::Bool(_) => 1,
+        _ => 9,
+    }))
+}
+
+/// A new row for `Txn::insert_encoded`, which puts the writer's id in its
+/// place. Any thread can make one: it takes no transaction.
+pub fn unstamped_row(row: &[Value]) -> Result<Vec<u8>, SqlError> { encode_stamped(row, 0) }
+
+/// Put the writer's id into a row that has been encoded without it.
+pub(crate) fn mark_writer(bytes: &mut [u8], xmin: u32) -> Result<(), SqlError> {
+    bytes.get_mut(1..5).ok_or_else(corrupt)?.copy_from_slice(&xmin.to_le_bytes());
+    Ok(())
 }
 
 /// A row of a private set for the transaction that puts it into the store.

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 /// How often it looks whether one is due.
-const PAUSE: Duration = Duration::from_millis(50);
+const PAUSE_MS: u64 = 50;
 
 pub fn start(shared: Arc<Shared>) -> io::Result<()> {
     thread::Builder::new().spawn(move || loop {
@@ -17,7 +17,7 @@ pub fn start(shared: Arc<Shared>) -> io::Result<()> {
             eprintln!("rattled: checkpoint failed: {} {}", e.code, e.message);
             thread::sleep(Duration::from_secs(1));
         }
-        thread::sleep(PAUSE);
+        thread::sleep(Duration::from_millis(PAUSE_MS));
     })?;
     Ok(())
 }

@@ -38,6 +38,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Calls of PL/pgSQL functions, row triggers and longer functions in SQL cost several times less, and so do loops, assignments and conditions in PL/pgSQL. Functions in SQL with several statements keep their plans too.
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
 - Connecting costs the server less, most of all when many clients connect at once, since the threads of ended sessions serve the next ones. A session that has been idle for 5 seconds gives back the memory that large results left behind, and an idle one that listens to a channel no longer wakes up a hundred times a second.
+- Loading and unloading use several threads: `COPY FROM` and `CREATE INDEX` take about half as long as before, and so does `COPY TO`, which sends a table's rows while it reads them instead of collecting them in memory first. `max_parallel_maintenance_workers` now limits the threads that build an index.
 
 ### Fixed
 

@@ -16,9 +16,20 @@ pub type Append<'a> = dyn FnMut(u32, u32, &PageOp) -> Result<u64, SqlError> + 'a
 /// operation is a full image. A move visits the old page, then the new one.
 pub type EditLog<'a> = dyn FnMut(Tid, &Page, &PageOp) -> Result<u64, SqlError> + 'a;
 
-/// The same for a page that a run of inserts filled: its number, how many
-/// slots it had, which of them the run took and the page's new image.
-pub type RunLog<'a> = dyn FnMut(u32, u16, &[u16], &PageOp) -> Result<u64, SqlError> + 'a;
+/// The tuples of one new page.
+pub type Part<'a> = &'a [&'a [u8]];
+
+/// Logs the pages that a run of inserts fills.
+pub trait RunLog {
+    /// A page that existed: its number, how many slots it had, which of
+    /// them the run took and the page's new image.
+    fn filled(&mut self, n: u32, slots: u16, used: &[u16], op: &PageOp) -> Result<u64, SqlError>;
+
+    /// New pages, numbered from `first` on. Makes each with
+    /// `heap_page::filled`, logs its image, and returns both in order, the
+    /// page and the end of its record.
+    fn added(&mut self, first: u32, parts: &[Part<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError>;
+}
 
 /// Receipt for a record already appended by the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +53,10 @@ const SWEEP: u32 = 64;
 /// A run of inserts takes a page with this much room or a new one. What is
 /// smaller is left to single inserts, since a run logs whole pages.
 const RUN_ROOM: usize = page::PAGE_SIZE / 4;
+
+/// How many new pages a run logs before it puts them into the pool. They
+/// are in memory twice that long.
+const ADDED: usize = 512;
 
 struct Hints {
     last: Option<u32>,
@@ -230,21 +245,22 @@ impl Heap {
     }
 
     /// A page with at least `need` bytes of room for a run, in the order in
-    /// which `place` looks. It is formatted, packed and checked.
-    fn open_page(&self, need: usize, hints: &mut Hints) -> Result<Change<'_>, SqlError> {
+    /// which `place` looks. It is formatted, packed and checked. None if the
+    /// file has to grow.
+    fn open_page(&self, need: usize, hints: &mut Hints) -> Result<Option<Change<'_>>, SqlError> {
         let files = self.pool.files();
         let end = files.num_pages(self.rel)?;
         let mut tried = None;
         for n in [hints.last, end.checked_sub(1)] {
             let Some(n) = n.filter(|&n| Some(n) != tried) else { continue; };
             tried = Some(n);
-            if let Some(c) = self.with_room(n, need, hints)? { return Ok(c); }
+            if let Some(c) = self.with_room(n, need, hints)? { return Ok(Some(c)); }
         }
         let most = u16::try_from(need).map_err(|_| internal())?;
         let mut from = 0;
         while let Some(n) = hints.free.first(most, from) {
             if n >= end { break; }
-            if let Some(c) = self.with_room(n, need, hints)? { return Ok(c); }
+            if let Some(c) = self.with_room(n, need, hints)? { return Ok(Some(c)); }
             from = n.saturating_add(1);
         }
         let mut left = SWEEP;
@@ -253,11 +269,38 @@ impl Heap {
             hints.surveyed = n.saturating_add(1);
             left -= 1;
             if self.look(n, hints)? >= need {
-                if let Some(c) = self.with_room(n, need, hints)? { return Ok(c); }
+                if let Some(c) = self.with_room(n, need, hints)? { return Ok(Some(c)); }
             }
         }
-        let n = files.extend(self.rel)?;
-        self.with_room(n, need, hints)?.ok_or_else(internal)
+        Ok(None)
+    }
+
+    /// Put the first of these tuples into new pages at the end of the file.
+    /// Returns how many, which is all but in a very long run.
+    fn add_pages(&self, rows: &[&[u8]], hints: &mut Hints, log: &mut dyn RunLog, tids: &mut Vec<Tid>)
+        -> Result<usize, SqlError> {
+        let mut parts: Vec<Part<'_>> = Vec::new();
+        let mut left = rows;
+        while !left.is_empty() && parts.len() < ADDED {
+            let (part, rest) = left.split_at_checked(heap_page::fitting(left)).ok_or_else(internal)?;
+            if part.is_empty() { return Err(internal()); }
+            parts.push(part);
+            left = rest;
+        }
+        let first = self.pool.files().extend_by(self.rel, u32::try_from(parts.len()).map_err(|_| internal())?)?;
+        let pages = log.added(first, &parts)?;
+        if pages.len() != parts.len() { return Err(internal()); }
+        let mut n = first;
+        for ((mut image, lsn), part) in pages.into_iter().zip(&parts) {
+            if lsn == 0 { return Err(internal()); }
+            page::set_lsn(&mut image, lsn);
+            hints.remember(n, heap_page::capacity(&image)?);
+            self.pool.put_new(self.rel, n, image)?;
+            hints.last = Some(n);
+            for slot in 0..part.len() { tids.push((n, u16::try_from(slot).map_err(|_| internal())?)); }
+            n = n.saturating_add(1);
+        }
+        Ok(rows.len().saturating_sub(left.len()))
     }
 
     fn with_room(&self, n: u32, need: usize, hints: &mut Hints) -> Result<Option<Change<'_>>, SqlError> {
@@ -278,20 +321,24 @@ impl Heap {
 
     /// Insert many tuples, none longer than a page takes, page by page. Each
     /// page is logged once, as an image. Where they went, in their order.
-    pub fn insert_run(&self, rows: &[&[u8]], append: &mut RunLog<'_>) -> Result<Vec<Tid>, SqlError> {
+    pub fn insert_run(&self, rows: &[&[u8]], log: &mut dyn RunLog) -> Result<Vec<Tid>, SqlError> {
         for row in rows { heap_page::check_size(row.len())?; }
         let mut hints = self.hints.lock().map_err(|_| internal())?;
         let mut tids = Vec::with_capacity(rows.len());
         let mut left = rows;
         while let Some(first) = left.first() {
-            let mut c = self.open_page(first.len().max(RUN_ROOM), &mut hints)?;
+            let Some(mut c) = self.open_page(first.len().max(RUN_ROOM), &mut hints)? else {
+                let count = self.add_pages(left, &mut hints, log, &mut tids)?;
+                left = left.get(count..).ok_or_else(internal)?;
+                continue;
+            };
             let slots = heap_page::slots(&c.next)?;
             let taken = heap_page::fill(&mut c.next, left)?;
             if taken.is_empty() { return Err(internal()); }
             let reused = taken.iter().take_while(|slot| **slot < slots).count();
             let reused = taken.get(..reused).ok_or_else(internal)?;
             let old = page::lsn(c.guard.page()?);
-            let lsn = append(c.n, slots, reused, &PageOp::FullImage(c.next.clone()))?;
+            let lsn = log.filled(c.n, slots, reused, &PageOp::FullImage(c.next.clone()))?;
             if lsn <= old {
                 return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
             }
@@ -469,6 +516,27 @@ mod tests {
         }
     }
 
+    /// Keeps the records of a run.
+    struct Noted { wal: Arc<TestWal>, all: Vec<(u32, u16, Vec<u16>, PageOp, u64)> }
+
+    impl RunLog for Noted {
+        fn filled(&mut self, n: u32, slots: u16, used: &[u16], op: &PageOp) -> Result<u64, SqlError> {
+            let lsn = self.wal.append()?;
+            self.all.push((n, slots, used.to_vec(), op.clone(), lsn));
+            Ok(lsn)
+        }
+
+        fn added(&mut self, first: u32, parts: &[Part<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
+            let mut pages = Vec::new();
+            for (n, part) in (first..).zip(parts) {
+                let image = heap_page::filled(part)?;
+                let lsn = self.filled(n, 0, &[], &PageOp::FullImage(image.clone()))?;
+                pages.push((image, lsn));
+            }
+            Ok(pages)
+        }
+    }
+
     #[test]
     fn runs_fill_pages() {
         let wal = Arc::new(TestWal(Mutex::new(0)));
@@ -480,13 +548,10 @@ mod tests {
             row
         }).collect();
         let shown: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
-        let mut log = Vec::new();
-        let tids = heap.insert_run(&shown, &mut |n, slots, used, op| {
-            assert!(used.is_empty());
-            let lsn = wal.append()?;
-            log.push((n, slots, op.clone(), lsn));
-            Ok(lsn)
-        }).unwrap();
+        let mut noted = Noted { wal: wal.clone(), all: Vec::new() };
+        let tids = heap.insert_run(&shown, &mut noted).unwrap();
+        let log = noted.all;
+        assert!(log.iter().all(|(_, _, used, _, _)| used.is_empty()));
         assert!(tids.len() == 1000 && tids.first() == Some(&(0, 1)));
         assert!(tids.windows(2).all(|w| matches!(w, [a, b] if a < b)));
         for (tid, row) in tids.iter().zip(&rows) { assert!(heap.get(*tid) == Ok(Some(row.clone()))); }
@@ -494,7 +559,7 @@ mod tests {
         let pages = heap.pool.files().num_pages(7).unwrap();
         assert!(log.len() == pages as usize);
         heap.pool.flush_all().unwrap();
-        for (n, slots, op, lsn) in &log {
+        for (n, slots, _, op, lsn) in &log {
             let mut p = [0; PAGE_SIZE];
             assert!(apply(&mut p, op, *lsn).is_ok());
             page::set_checksum(&mut p);
@@ -506,14 +571,12 @@ mod tests {
         // Room that deletes left is used again.
         for tid in tids.iter().filter(|t| t.0 == 1) { heap.delete(*tid, &mut |_, _, _| wal.append()).unwrap(); }
         let rows: Vec<&[u8]> = vec![&[5; 5000], &[6; 5000]];
-        let mut last = None;
-        let again = heap.insert_run(&rows, &mut |n, _, used, _| {
-            if n == 1 { last = Some(used.to_vec()); }
-            wal.append()
-        }).unwrap();
-        assert!(again.contains(&(1, 0)) && last == Some(vec![0]));
+        let mut noted = Noted { wal: wal.clone(), all: Vec::new() };
+        let again = heap.insert_run(&rows, &mut noted).unwrap();
+        assert!(again.contains(&(1, 0)));
+        assert!(noted.all.iter().any(|(n, _, used, _, _)| *n == 1 && *used == vec![0]));
         let long = [0; 9000];
-        assert!(heap.insert_run(&[&long[..]], &mut |_, _, _, _| wal.append()).is_err());
+        assert!(heap.insert_run(&[&long[..]], &mut noted).is_err());
     }
 
     #[test]

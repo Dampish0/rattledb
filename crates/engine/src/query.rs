@@ -1077,6 +1077,23 @@ impl Plan {
         if pending.into_iter().all(|b| mark_all(b, &mut out)) { out } else { Vec::new() }
     }
 
+    /// The table and the places of its columns in a row, if this is nothing
+    /// but some columns of all rows of a stored table.
+    pub(super) fn stored_columns<'a>(&self, engine: &Execution<'a>) -> Result<Option<(&'a Table,Vec<usize>)>, SqlError> {
+        let db = engine.engine;
+        if !self.plain() || self.filter.is_some() || self.limit.is_some() || self.with_ties || self.extra != 0 || self.lifted
+            || !self.group.is_empty() || !self.aggregates.is_empty() || self.having.is_some() || !self.group_srfs.is_empty()
+            || !self.handed.is_empty() || self.inputs.iter().any(|i| i.system_columns() != 0) { return Ok(None); }
+        let Some(slots) = self.targets.iter().map(|t| t.bound.kind.column_slot()).collect::<Option<Vec<usize>>>() else { return Ok(None); };
+        for input in &self.inputs { input.access(db)?; }
+        let Some((table,only)) = self.base(db)? else { return Ok(None); };
+        if table.oid < 16384 || counters::is_local(table.oid) || slots.iter().any(|&i| i >= table.columns.len()) { return Ok(None); }
+        let path = self.path(engine,table,only,&[])?;
+        if !path.whole() || path.reads() != (None,None) { return Ok(None); }
+        let who = self.inputs.first().and_then(|i| i.principal()).ok_or_else(no_transaction)?;
+        Ok(if db.row_filter_as(table,"select",false,who)?.is_some() { None } else { Some((table,slots)) })
+    }
+
     /// Whether it only filters and projects the rows of one table.
     fn plain(&self) -> bool {
         self.inputs.len() == 1 && self.inputs.first().map_or(false,join::Input::stored) && self.ctes.is_empty()

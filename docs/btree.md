@@ -46,6 +46,12 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
 - `rebuild(pairs, append)` is `bulk_build` from encoded keys, as `range` gives
   them. It accepts equal keys: the caller has checked them, at insertion or,
   for a new index, after sorting them.
+- `fill(pairs, pages)` does the same for a tree that has no pairs, which
+  `is_new` finds out. The caller has logged the pairs' undo.
+- These three hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
+  whose blocks are already reserved and returns each page with the end of its log
+  record, so that the caller can have several threads encode them. `append`
+  logs the levels above and the metapage, one record at a time.
 - `has(key)` says whether any pair has this encoded key.
 - `lookup(&[Value])` returns all matching `Vec<Tid>` in TID order.
   `Tid` is storage's (u32, u16). Apply visibility in the caller.

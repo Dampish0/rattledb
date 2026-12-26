@@ -48,6 +48,9 @@ fn invalid() -> SqlError {
 
 /// A pair of an index that is being built.
 struct Entry {
+    /// The first bytes of the key, zeros after its end. They settle most
+    /// comparisons without a look at the key, which is somewhere else.
+    head: u64,
     /// As the tree holds it.
     key: Vec<u8>,
     tid: Tid,
@@ -55,7 +58,56 @@ struct Entry {
     nulls: bool,
     /// The values, if a user function made one of them. The others are read
     /// again in the rare case that a message has to name them.
-    values: Row,
+    values: Option<Box<Row>>,
+}
+
+impl Entry {
+    /// The order of the tree.
+    fn order(&self, other: &Entry) -> std::cmp::Ordering {
+        self.head.cmp(&other.head).then_with(|| self.key.cmp(&other.key)).then(self.tid.cmp(&other.tid))
+    }
+
+    fn same_key(&self, other: &Entry) -> bool { self.head == other.head && self.key == other.key }
+}
+
+fn head(key: &[u8]) -> u64 {
+    let mut first = [0; 8];
+    for (to,from) in first.iter_mut().zip(key) { *to = *from; }
+    u64::from_be_bytes(first)
+}
+
+/// All entries of these lists in order, each of which is in order.
+fn merged(mut parts: Vec<Vec<Entry>>) -> Vec<Entry> {
+    parts.retain(|p| !p.is_empty());
+    let count = parts.iter().fold(0usize,|n,p| n.saturating_add(p.len()));
+    let apart = parts.windows(2).all(|w| match w {
+        [a,b] => matches!((a.last(),b.first()),(Some(a),Some(b)) if a.order(b).is_le()),
+        _ => true,
+    });
+    let mut parts = parts.into_iter();
+    // The rows of many a table are in the order of the key anyway.
+    if apart {
+        let mut all = parts.next().unwrap_or_default();
+        for part in parts { all.extend(part); }
+        return all;
+    }
+    let mut all = Vec::with_capacity(count);
+    let mut left: Vec<(Entry,std::vec::IntoIter<Entry>)> = Vec::new();
+    for part in parts {
+        let mut rest = part.into_iter();
+        if let Some(first) = rest.next() { left.push((first,rest)); }
+    }
+    loop {
+        let mut least: Option<(usize,&Entry)> = None;
+        for (n,(entry,_)) in left.iter().enumerate() {
+            if least.map_or(true,|(_,l)| entry.order(l).is_lt()) { least = Some((n,entry)); }
+        }
+        let Some(n) = least.map(|(n,_)| n) else { return all; };
+        match left.get_mut(n).and_then(|(entry,rest)| rest.next().map(|next| std::mem::replace(entry,next))) {
+            Some(entry) => all.push(entry),
+            None => all.push(left.remove(n).0),
+        }
+    }
 }
 
 impl Index {
@@ -159,34 +211,54 @@ impl Index {
     }
 
     fn new_entry(&self, tid: Tid, key: Row, routines: bool) -> Result<Entry, SqlError> {
-        Ok(Entry { key: self.spec.key(&key)?, tid, nulls: key.iter().any(Value::is_null), values: if routines { key } else { Vec::new() } })
+        let nulls = key.iter().any(Value::is_null);
+        let bytes = self.spec.key(&key)?;
+        Ok(Entry { head: head(&bytes), key: bytes, tid, nulls, values: routines.then(|| Box::new(key)) })
     }
 
     /// The values of an entry of a btree.
     fn entry_values(&self, table: &Table, db: &Engine, entry: &Entry) -> Result<Row, SqlError> {
-        if self.routines() { return Ok(entry.values.clone()); }
+        if let Some(values) = &entry.values { return Ok(values.as_ref().clone()); }
         let row = db.tx()?.get(table.oid, entry.tid)?.ok_or_else(invalid)?;
         self.key(db,&table.completed(row))?.ok_or_else(invalid)
     }
 
-    /// All pairs in the order of the tree, checked: no two of a unique index
-    /// are equal. Keeps only encoded keys and row locators during construction.
-    fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid)>, SqlError> {
+    /// The pairs of all rows that `db` reads, in the order of the tree.
+    /// Gives up once `over` says that nobody needs them.
+    fn sorted(&self, table: &Table, db: &Engine, over: &dyn Fn() -> bool) -> Result<Vec<Entry>, SqlError> {
         let routines = self.routines();
         let mut entries: Vec<Entry> = Vec::new();
         self.visit(db, table, |tid, key| {
             if self.extra.access.is_none() {
                 entries.push(self.new_entry(tid,key,routines)?);
-                return Ok(());
+                return if over() { Err(invalid()) } else { Ok(()) };
             }
             for physical in self.physical(table,&key)? { entries.push(self.new_entry(tid,physical,routines)?); }
             Ok(())
         })?;
-        entries.sort_by(|a, b| a.key.cmp(&b.key).then(a.tid.cmp(&b.tid)));
+        entries.sort_unstable_by(Entry::order);
+        Ok(entries)
+    }
+
+    /// Whether other threads can make the keys.
+    fn portable(&self, db: &Engine) -> bool {
+        self.extra.access.is_none() && self.spec.columns.iter().all(|c| query::parallel::plain(c.ty))
+            && self.extra.expressions.values().chain(&self.extra.predicate).all(|(_,b)| db.portable(b))
+    }
+
+    /// All pairs in the order of the tree, checked: no two of a unique index
+    /// are equal. Keeps only encoded keys and row locators during construction.
+    fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid)>, SqlError> {
+        let mut parts = Vec::new();
+        // Each thread sorts the pairs of the rows that it reads.
+        let shared = self.portable(db) && query::parallel::maintained(&Execution::new(db),table,&|e: &Execution,turn: &query::parallel::Turn| {
+            match self.sorted(table,e.engine,&|| turn.over()) { Ok(part) => (Ok(()),part), Err(e) => (Err(e),Vec::new()) }
+        },|part| { parts.push(part); Ok(()) })?;
+        let entries = if shared { merged(parts) } else { self.sorted(table,db,&|| false)? };
         params::check_cancel(db.cancel.as_deref())?;
         if self.unique() {
             for (prev, next) in entries.iter().zip(entries.iter().skip(1)) {
-                if prev.key == next.key && (self.extra.options.nulls_equal || !next.nulls) {
+                if prev.same_key(next) && (self.extra.options.nulls_equal || !next.nulls) {
                     let values = self.entry_values(table,db,prev)?;
                     return Err(self.duplicate(table, &values, db, true,visible));
                 }

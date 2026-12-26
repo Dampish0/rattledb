@@ -1262,13 +1262,24 @@ fn many_like_one_by_one() {
             }
             let encoded: Vec<_> = rows.iter().map(|r| ok(many.encoded_key(b.1, &key(r)))).collect();
             assert!(many.gathers(b.0));
-            let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, k.clone())).collect();
+            let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, Arc::new(k.clone()))).collect();
             assert!(ok(many.lock_free_keys(&locks, 0)) == locks.len());
+            let lacks = |tx: &Txn, keys: &[Vec<u8>]| {
+                let mut keys: Vec<&Vec<u8>> = keys.iter().collect();
+                keys.sort();
+                ok(tx.lacks_keys(b.1, &keys))
+            };
             for k in &encoded { assert!(!ok(many.has_key(b.1, k))); }
+            assert!(lacks(&many, &encoded) && lacks(&many, &[]));
             let tids = ok(many.insert_many(b.0, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
-            let pairs = encoded.iter().zip(&rows).zip(&tids).map(|((k, r), tid)| (k.clone(), key(r), *tid)).collect();
+            let pairs = encoded.iter().zip(&rows).zip(&tids).map(|((k, r), tid)| (k.clone(), Arc::new(key(r)), *tid)).collect();
             ok(many.pair_many(b.0, b.1, pairs));
-            for k in &encoded { assert!(ok(many.has_key(b.1, k))); }
+            for k in &encoded {
+                assert!(ok(many.has_key(b.1, k)));
+                // Alone, and behind keys that nobody has.
+                assert!(!lacks(&many, std::slice::from_ref(k)));
+                assert!(!lacks(&many, &[ok(many.encoded_key(b.1, &[Value::Int4(-5)])), k.clone(), ok(many.encoded_key(b.1, &[Value::Int4(-7)]))]));
+            }
         }
     };
     let same = |single: &Txn, many: &Txn| {
@@ -1322,10 +1333,10 @@ fn many_on_the_serialized_path() {
         let tids = ok(tx.insert_many(rel, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
         assert!(tids.len() == rows.len());
         for (row, tid) in rows.iter().zip(&tids) { assert!(ok(tx.get(rel, *tid)).as_ref() == Some(row)); }
-        let pairs = keys.iter().zip(from..to).zip(&tids).map(|((k, n), tid)| (k.clone(), key(n), *tid)).collect();
+        let pairs = keys.iter().zip(from..to).zip(&tids).map(|((k, n), tid)| (k.clone(), Arc::new(key(n)), *tid)).collect();
         ok(tx.pair_many(rel, one, pairs));
         let mut pairs = Vec::new();
-        for (n, tid) in (from..to).zip(&tids) { pairs.push((ok(tx.encoded_key(two, &key(n % 7))), key(n % 7), *tid)); }
+        for (n, tid) in (from..to).zip(&tids) { pairs.push((ok(tx.encoded_key(two, &key(n % 7))), Arc::new(key(n % 7)), *tid)); }
         ok(tx.pair_many(rel, two, pairs));
         for k in &keys { assert!(ok(tx.has_key(one, k))); }
     };
@@ -1447,6 +1458,218 @@ fn index_from_encoded_keys() {
         ok(tx.check_index(index));
     }
     whole(&tx, index, &keys);
+}
+
+const FILLED: i32 = 16_000;
+
+/// Keys of 300 bytes, so that the index has more leaves than are logged
+/// together.
+fn wide_key(n: i32) -> Vec<Value> { vec![Value::Text(format!("{:0300}", n))] }
+
+fn filled_spec(wide: bool) -> btree::Spec {
+    let ty = if wide { types::Type::Text } else { types::Type::Int4 };
+    btree::Spec { name: format!("filled {}", wide), unique: wide, columns: vec![btree::Column { ty, desc: false, nulls_first: false }] }
+}
+
+fn roomy(path: &str) -> Store {
+    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+}
+
+fn pairs_of(tx: &Txn, index: u32) -> Vec<(Vec<u8>, Tid)> {
+    let mut found = Vec::new();
+    ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+        |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }));
+    found
+}
+
+/// A new row with its pairs in both indexes.
+fn add_filled(tx: &mut Txn, (rel, wide, narrow): (u32, u32, u32), n: i32) -> Tid {
+    let tid = ok(tx.insert(rel, &row(n)));
+    assert!(ok(tx.membership(rel, wide, &wide_key(n), tid, true)));
+    assert!(ok(tx.membership(rel, narrow, &[Value::Int4(n % 9)], tid, true)));
+    tid
+}
+
+/// A table with two indexes, and the start of a commit that brings many rows.
+/// Returns the store, the three relations, the private transaction and the
+/// transaction that has installed it with this many helpers.
+fn filled(dir: &str, helpers: usize) -> (Store, (u32, u32, u32), SnapshotGuard, Txn, u64) {
+    let db = roomy(dir);
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let all = (rel, ok(tx.index_heap(rel, filled_spec(true), &[], || Ok(()))), ok(tx.index_heap(rel, filled_spec(false), &[], || Ok(()))));
+    let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 30), 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let mut private = definer(&db, &root);
+    private.statement(1, 1 << 30);
+    // Not in the order of the keys.
+    for n in 0..FILLED { let _ = add_filled(&mut private, all, (n * 7) % FILLED); }
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    duplicate(dir, &format!("{}-before", dir));
+    let from = ok(db.inner.wal.end_lsn());
+    let mut writer = ok(db.begin());
+    writer.helpers = helpers;
+    let start = writer.mark();
+    ok(private.replay(&mut writer, &mut []));
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let _ = fs::remove_dir_all(format!("{}-log", dir));
+    duplicate(&format!("{}/wal", dir), &format!("{}-log", dir));
+    // Taken back and done again, it's the same.
+    let whole = |tx: &Txn| {
+        assert!(ok(tx.scan(rel)).len() == FILLED as usize);
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            let pairs = pairs_of(tx, index);
+            assert!(pairs.len() == FILLED as usize && pairs.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        }
+    };
+    whole(&writer);
+    ok(writer.rollback_to(start));
+    assert!(ok(writer.scan(rel)).is_empty() && pairs_of(&writer, all.1).is_empty() && pairs_of(&writer, all.2).is_empty());
+    ok(private.replay(&mut writer, &mut []));
+    whole(&writer);
+    (db, all, root, writer, from)
+}
+
+/// The files of the log, without what comes before `from`: commits have
+/// their time in them.
+fn log_of(dir: &str, from: u64) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for item in ok(fs::read_dir(format!("{}-log", dir))) {
+        let item = ok(item);
+        let name = ok(item.file_name().into_string());
+        let mut bytes = ok(fs::read(item.path()));
+        let start = ok(u64::from_str_radix(&name, 16));
+        for b in bytes.iter_mut().take(from.saturating_sub(start) as usize) { *b = 0; }
+        out.push((name, bytes));
+    }
+    out.sort();
+    out
+}
+
+/// An index without pairs that gets many is built from its leaves up when
+/// they are installed. Threads that help don't change the log. Wherever a
+/// crash cuts it off, the index is empty again and can be filled.
+#[test]
+fn new_indexes_are_filled_at_once() {
+    let (alone, helped) = (scratch("filled_alone"), scratch("filled_helped"));
+    let (db, _, _, mut writer, first) = filled(&alone, 0);
+    ok(writer.commit());
+    drop(db);
+    let (db, all, root, mut writer, from) = filled(&helped, 3);
+    assert!(from == first && log_of(&helped, from) == log_of(&alone, from));
+    let log = log_of(&helped, 0);
+    // The next image has the same pairs as the pages.
+    let budget = Budget::new(1 << 28).shadowed();
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let stored = ok(db.begin());
+    let reader = Txn::reader(next);
+    for index in [all.1, all.2] { assert!(pairs_of(&reader, index) == pairs_of(&stored, index)); }
+    drop(reader);
+    drop(stored);
+    drop(db);
+    let db = roomy(&helped);
+    let tx = ok(db.begin());
+    ok(tx.open_index(all.1, filled_spec(true)));
+    ok(tx.open_index(all.2, filled_spec(false)));
+    for index in [all.1, all.2] {
+        ok(tx.check_index(index));
+        assert!(pairs_of(&tx, index).len() == FILLED as usize);
+    }
+    drop(tx);
+    drop(db);
+    // The log as far as it had got, from nothing of the load to all but its decision.
+    let end: usize = log.iter().map(|(name, bytes)| {
+        let used = bytes.len().saturating_sub(bytes.iter().rev().take_while(|b| **b == 0).count());
+        if used == 0 { 0 } else { ok(usize::from_str_radix(name, 16)).saturating_add(used) }
+    }).max().unwrap_or(0);
+    let from = from as usize;
+    assert!(end > from + (1 << 22));
+    let most = 24;
+    for step in 0..=most {
+        // Most cuts are near the end, where the metapages are.
+        let left = (end - from) * (most - step) * (most - step) / (most * most);
+        let cut = end - left;
+        let copy = format!("{}-cut{}", helped, step);
+        duplicate(&format!("{}-before", helped), &copy);
+        for (name, bytes) in &log {
+            let at = ok(usize::from_str_radix(name, 16));
+            let mut bytes = bytes.clone();
+            for b in bytes.iter_mut().skip(cut.saturating_sub(at)) { *b = 0; }
+            if at < cut { ok(fs::write(format!("{}/wal/{}", copy, name), bytes)); }
+        }
+        let db = roomy(&copy);
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(all.1, filled_spec(true)));
+        ok(tx.open_index(all.2, filled_spec(false)));
+        assert!(ok(tx.scan(all.0)).is_empty());
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            assert!(pairs_of(&tx, index).is_empty());
+        }
+        for n in 0..40 { let _ = add_filled(&mut tx, all, n); }
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            assert!(pairs_of(&tx, index).len() == 40);
+        }
+        ok(tx.commit());
+        drop(db);
+        ok(fs::remove_dir_all(&copy));
+    }
+}
+
+/// The image after an index was built has the pairs that the build knew,
+/// with what the transaction changed later, and not those of an index that
+/// it dropped again.
+#[test]
+fn images_share_the_keys_of_a_build() {
+    let dir = scratch("shared_keys");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut keys = Vec::new();
+    for n in 0..3000 { keys.push((ok(spec("a").key(&[Value::Int4(n % 1000)])), ok(tx.insert(rel, &row(n))))); }
+    ok(tx.commit());
+    keys.sort();
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut tx = ok(db.begin());
+    let Some(root) = ok(tx.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let build = |tx: &mut Txn| {
+        let kept = ok(tx.index_keys(rel, spec("kept"), keys.clone(), || Ok(())));
+        let gone = ok(tx.index_keys(rel, spec("gone"), keys.clone(), || Ok(())));
+        for n in 0..20 {
+            let tid = ok(tx.insert(rel, &row(n)));
+            assert!(ok(tx.membership(rel, kept, &[Value::Int4(n * 50)], tid, true)));
+        }
+        ok(tx.drop_relation(gone));
+        kept
+    };
+    // On the serialized path, and in a private transaction.
+    let mut writer = ok(db.begin());
+    writer.statement(1, 1 << 26);
+    let first = build(&mut writer);
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let mut private = definer(&db, &next);
+    private.statement(2, 1 << 26);
+    ok(alter(&private, rel));
+    let second = build(&mut private);
+    let mut writer = ok(db.begin());
+    ok(private.replay(&mut writer, &mut []));
+    let Some(last) = ok(writer.prepare_image(Some(&next), &budget, 3, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let stored = ok(db.begin());
+    let reader = Txn::reader(last);
+    for index in [first, second] {
+        ok(stored.check_index(index));
+        let pairs = pairs_of(&stored, index);
+        assert!(pairs.len() == 3020 && pairs == pairs_of(&reader, index));
+    }
 }
 
 /// A sequence made privately counts without the store's counters. A later

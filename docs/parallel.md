@@ -49,6 +49,13 @@ off. A table's `parallel_workers` storage parameter replaces the numbers above,
 but not the limits. There are never more threads than cores. If no thread is
 free, the session reads the table alone.
 
+COPY and the commit of many rows use the same settings
+([protocol.md](protocol.md), [mvcc.md](mvcc.md)). CREATE INDEX, ADD PRIMARY KEY
+and UNIQUE read the table and sort the keys in parts by the table above, but
+`max_parallel_maintenance_workers` (2) takes the place of
+`max_parallel_workers_per_gather`. An index over an expression that calls a
+function other than a built-in one is built by one thread.
+
 A query is read in parts if
 
 - the table that is divided is a stored one: not a partitioned, inherited,

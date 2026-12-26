@@ -113,6 +113,7 @@ mod snapshot;
 mod prepared;
 mod private_ddl;
 pub use private_ddl::{may_define,may_define_locally};
+mod ahead;
 mod copy;
 pub use params::{parameter_type, Description, Kept, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};
@@ -123,7 +124,10 @@ pub use exclusion::{end_exclusion, hand_over_exclusion};
 /// Exclusion constraint keys announced by transactions in progress; zero
 /// once every session has ended. Reported at shutdown for leak checks.
 pub fn exclusion_announcements() -> usize { am::registry::len() }
-pub use copy::CopyTarget;
+pub use ahead::ahead;
+pub use copy::{CopyTarget, Fields, COPY_TEXT, Copied, CopyRows};
+pub use trigger::{Maker, Ready, COPY_ROWS};
+pub use query::parallel::Crew;
 mod catalog;
 mod comments;
 mod objects;
