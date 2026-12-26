@@ -32,6 +32,12 @@ impl Btree {
         Ok(result)
     }
 
+    /// `holds` for a caller outside of the tree.
+    pub fn has(&self, key: &[u8]) -> Result<bool, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        self.holds(&self.meta()?, key)
+    }
+
     /// Whether any pair has this encoded logical key.
     pub(crate) fn holds(&self, meta: &Meta, key: &[u8]) -> Result<bool, SqlError> {
         let mut found = false;

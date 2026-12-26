@@ -923,7 +923,7 @@ fn private_definitions() {
 }
 
 /// A large private set goes on to a newer root without its edits being
-/// staged again, unless someone else changed the same relation.
+/// staged again, also where someone else changed the same relation.
 #[test]
 fn large_sets_move_on() {
     let db = open(&scratch("move_on"));
@@ -1222,6 +1222,159 @@ fn many_like_one_by_one() {
     ok(writer.check_index(index));
     assert!(ok(writer.scan(old)).len() == expected);
     ok(writer.commit());
+}
+
+/// The writer on the serialized path adds rows and pairs together too: in
+/// their order, also around long rows, and a savepoint takes them back.
+#[test]
+fn many_on_the_serialized_path() {
+    let dir = scratch("many_stored");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let one = ok(tx.index_heap(rel, spec("one"), &[], || Ok(())));
+    let two = ok(tx.index_heap(rel, spec("two"), &[], || Ok(())));
+    assert!(tx.gathers(rel));
+    let key = |n: i32| vec![Value::Int4(n)];
+    let made = |from: i32, to: i32| (from..to).map(|n| {
+        let size = if n % 250 == 3 { 30_000 } else { n as usize % 300 };
+        vec![Value::Int4(n), Value::Text("w".repeat(size))]
+    }).collect::<Vec<Vec<Value>>>();
+    let add = |tx: &mut Txn, from: i32, to: i32| {
+        let rows = made(from, to);
+        let keys: Vec<_> = (from..to).map(|n| ok(tx.encoded_key(one, &key(n)))).collect();
+        for k in &keys { assert!(!ok(tx.has_key(one, k))); }
+        let tids = ok(tx.insert_many(rel, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
+        assert!(tids.len() == rows.len());
+        for (row, tid) in rows.iter().zip(&tids) { assert!(ok(tx.get(rel, *tid)).as_ref() == Some(row)); }
+        let pairs = keys.iter().zip(from..to).zip(&tids).map(|((k, n), tid)| (k.clone(), key(n), *tid)).collect();
+        ok(tx.pair_many(rel, one, pairs));
+        let mut pairs = Vec::new();
+        for (n, tid) in (from..to).zip(&tids) { pairs.push((ok(tx.encoded_key(two, &key(n % 7))), key(n % 7), *tid)); }
+        ok(tx.pair_many(rel, two, pairs));
+        for k in &keys { assert!(ok(tx.has_key(one, k))); }
+    };
+    let same = |tx: &Txn, until: i32| {
+        let rows = ok(tx.scan(rel));
+        for index in [one, two] {
+            ok(tx.check_index(index));
+            let mut tids = Vec::new();
+            ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+                |_, tid| { tids.push(tid); Ok(true) }));
+            tids.sort_unstable();
+            let mut all: Vec<Tid> = rows.iter().map(|r| r.0).collect();
+            all.sort_unstable();
+            assert!(tids == all);
+        }
+        let mut rows: Vec<Vec<Value>> = rows.into_iter().map(|r| r.1).collect();
+        rows.sort_by_key(|r| match r.first() { Some(Value::Int4(n)) => *n, _ => 0 });
+        assert!(rows == made(0, until));
+    };
+    add(&mut tx, 0, 900);
+    same(&tx, 900);
+    let mark = tx.mark();
+    add(&mut tx, 900, 901);
+    add(&mut tx, 901, 2300);
+    same(&tx, 2300);
+    ok(tx.rollback_to(mark));
+    same(&tx, 900);
+    add(&mut tx, 900, 1500);
+    same(&tx, 1500);
+    ok(tx.commit());
+    let mut tx = ok(db.begin());
+    add(&mut tx, 1500, 1800);
+    ok(tx.abort());
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(one, spec("one")));
+    ok(tx.open_index(two, spec("two")));
+    same(&tx, 1500);
+}
+
+/// A load that will outgrow the private set is denied early, one that fits
+/// goes on.
+#[test]
+fn loads_that_do_not_fit() {
+    let db = open(&scratch("foreseen"));
+    let (rel, _) = setup(&db);
+    let root = image(&db, 1);
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 24);
+    ok(tx.insert(rel, &row(0)));
+    let before = tx.staged_bytes();
+    for n in 1..=1000 { ok(tx.insert(rel, &row(n))); }
+    ok(tx.foresee(before, 1000, 1000));
+    ok(tx.foresee(before, 1000, 2000));
+    ok(tx.foresee(before, 0, 1_000_000));
+    assert!(!tx.denied());
+    assert!(matches!(tx.foresee(before, 1000, 1_000_000), Err(e) if e.code == "53200"));
+    assert!(tx.denied());
+    // The writer on the serialized path has no such limit.
+    drop(tx);
+    let mut tx = ok(db.begin());
+    let before = tx.staged_bytes();
+    ok(tx.insert(rel, &row(1)));
+    ok(tx.foresee(before, 1, 1_000_000_000));
+    ok(tx.abort());
+}
+
+/// An index built from encoded keys, on both paths, and one that is cancelled.
+#[test]
+fn index_from_encoded_keys() {
+    let dir = scratch("encoded_keys");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = btree::Spec { name: "one".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let root = image(&db, 1);
+    let mut private = definer(&db, &root);
+    private.statement(1, 1 << 24);
+    let mut made = Vec::new();
+    let fill = |tx: &mut Txn| {
+        let rel = ok(tx.create_relation());
+        let mut keys = Vec::new();
+        for n in 0..1500 { keys.push((ok(spec.key(&[Value::Int4(n)])), ok(tx.insert(rel, &row(n))))); }
+        (rel, keys)
+    };
+    let whole = |tx: &Txn, index: u32, keys: &Vec<(Vec<u8>, Tid)>| {
+        let mut found = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }));
+        assert!(&found == keys);
+    };
+    let (rel, keys) = fill(&mut private);
+    let index = ok(private.index_keys(rel, spec.clone(), keys.clone(), || Ok(())));
+    assert!(!private.denied());
+    whole(&private, index, &keys);
+    ok(install(&db, &private, &mut []));
+    drop(private);
+    made.push(index);
+    let mut tx = ok(db.begin());
+    let (rel, keys) = fill(&mut tx);
+    let start = tx.mark();
+    let mut calls = 0;
+    let result = tx.index_keys(rel, spec.clone(), keys.clone(), || {
+        calls += 1;
+        if calls == 3 { Err(SqlError::new("57014", "cancelled".to_string())) } else { Ok(()) }
+    });
+    assert!(matches!(result, Err(e) if e.code == "57014"));
+    ok(tx.rollback_to(start));
+    let index = ok(tx.index_keys(rel, spec.clone(), keys.clone(), || Ok(())));
+    whole(&tx, index, &keys);
+    made.push(index);
+    ok(tx.commit());
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    for index in made {
+        ok(tx.open_index(index, spec.clone()));
+        ok(tx.check_index(index));
+    }
+    whole(&tx, index, &keys);
 }
 
 /// A sequence made privately counts without the store's counters. A later

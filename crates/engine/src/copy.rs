@@ -63,6 +63,10 @@ pub struct CopyTarget {
     pub invalid_field: Option<usize>,
     /// The line of the next row and its length.
     pub place: (usize,usize),
+    /// How many rows there are up to the next one, and in all of the data.
+    pub count: (usize,usize),
+    /// What the transaction had staged when the COPY began.
+    staged: usize,
     /// Whether rows are written together.
     gathers: bool,
     /// Whether an error in a key names the line without its text.
@@ -71,6 +75,9 @@ pub struct CopyTarget {
 
 /// PostgreSQL's COPY writes the rows it gathered once this much text waits.
 const TEXT: usize = 65_535;
+
+/// After so many rows a COPY knows about how much room the others take.
+const TYPICAL: usize = 1000;
 
 impl CopyTarget {
     /// Whether this field's text goes to `copy_row` as it is, because the
@@ -207,6 +214,7 @@ impl Engine {
         let domains = slots.iter().filter_map(|&i| table.columns.get(i).map(|c| c.domain)).collect();
         let written:Vec<_>=slots.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()).collect();
         let mark = self.tx()?.mark();
+        let staged = self.tx()?.staged_bytes();
         let announced = exclusion::mark(self);
         let queued = self.timing.queue_mark();
         let session = (self.temporary.signals.mark(),self.temporary.large.mark());
@@ -223,7 +231,7 @@ impl Engine {
         let settled = defaults.iter().chain(&marked).chain(std::iter::once(&filter)).flatten().all(|b| trigger::settled(b));
         let gathers = settled && events.gathers(self)?;
         let bare = gathers || events.scatters();
-        Ok(CopyTarget { place: (0,0), gathers, bare, mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), force_null, force_not_null, columns, slots, modifiers, domains,invalid_field: None })
+        Ok(CopyTarget { place: (0,0), count: (0,0), staged, gathers, bare, mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), force_null, force_not_null, columns, slots, modifiers, domains,invalid_field: None })
     }
 
     /// Roll back every frame, including writes already evicted from the pool.
@@ -288,6 +296,8 @@ impl Engine {
         let written = if target.gathers { target.events.gather(self,line,size,TEXT,row)? } else { target.events.write(self,None,None,Some(row))? };
         // A trigger may have caught the refusal.
         if self.snapshot_denied() { return Err(refused()); }
+        let (done,all) = target.count;
+        if done >= TYPICAL && !target.events.waits() { self.tx()?.foresee(target.staged,done,all)?; }
         Ok(written)
     }
 

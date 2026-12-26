@@ -24,8 +24,8 @@ impl Btree {
     }
 
     /// The same from keys as `range` gives them, for a rewrite that moves
-    /// the rows of an index that exists. Its keys were checked when they were
-    /// first inserted, so equal keys are accepted.
+    /// the rows of an index that exists, or for a new one whose keys the
+    /// caller has compared. So equal keys are accepted.
     pub fn rebuild(&self, entries: Vec<(Vec<u8>, Tid)>, append: &mut Append<'_>) -> Result<(), SqlError> {
         self.load(entries.into_iter().map(|(key, tid)| Ok((key, tid, false))), None, append)
     }

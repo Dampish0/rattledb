@@ -1,0 +1,596 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema ldt;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = ldt;
+--
+tag: SET
+
+=== #3 (line 4)
+create sequence other;
+--
+tag: CREATE SEQUENCE
+
+=== #4 (line 5)
+create table src as select n as a, 'k' || n as b, case when n % 500 = 3 then repeat('long' || n, 5000) end as c from generate_series(1, 3000) n;
+--
+tag: SELECT 3000
+
+=== #5 (line 6)
+copy src to '/tmp/rattledb_ldt.txt';
+--
+tag: COPY 3000
+
+=== #6 (line 7)
+copy (select a + 5000, b, c from src where a between 2990 and 3000 order by a) to '/tmp/rattledb_ldt_clash.txt';
+--
+tag: COPY 11
+
+=== #7 (line 8)
+copy (select a + 5000, 'n' || a, c from src where a <= 1500 order by a) to '/tmp/rattledb_ldt_more.txt';
+--
+tag: COPY 1500
+
+=== #8 (line 9)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #9 (line 10)
+alter sequence other increment by 2;
+--
+tag: ALTER SEQUENCE
+transaction status: T
+
+=== #10 (line 11)
+create table t(a int primary key, b text unique, c text);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #11 (line 12)
+truncate t;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #12 (line 13)
+copy t from '/tmp/rattledb_ldt.txt';
+--
+tag: COPY 3000
+transaction status: T
+
+=== #13 (line 14)
+select count(*), sum(a), max(b), sum(length(c)) from t;
+--
+columns: count (int8 20) | sum (int8 20) | max (text 25) | sum (int8 20)
+row: 3000 | 4501500 | k999 | 220000
+tag: SELECT 1
+transaction status: T
+
+=== #14 (line 15)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #15 (line 16)
+copy t from '/tmp/rattledb_ldt.txt';
+--
+ERROR 23505 duplicate key value violates unique constraint "t_pkey" [DETAIL: Key (a)=(1) already exists.]
+transaction status: E
+
+=== #16 (line 17)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #17 (line 18)
+copy t from '/tmp/rattledb_ldt_clash.txt';
+--
+ERROR 23505 duplicate key value violates unique constraint "t_b_key" [DETAIL: Key (b)=(k2990) already exists.]
+transaction status: E
+
+=== #18 (line 19)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #19 (line 20)
+copy t from '/tmp/rattledb_ldt_more.txt';
+--
+tag: COPY 1500
+transaction status: T
+
+=== #20 (line 21)
+select count(*), sum(a) from t;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4500 | 13127250
+tag: SELECT 1
+transaction status: T
+
+=== #21 (line 22)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #22 (line 23)
+select count(*), sum(a) from t;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 3000 | 4501500
+tag: SELECT 1
+transaction status: T
+
+=== #23 (line 24)
+copy t from '/tmp/rattledb_ldt_more.txt';
+--
+tag: COPY 1500
+transaction status: T
+
+=== #24 (line 25)
+insert into t select n, 'i' || n from generate_series(20001, 20500) n;
+--
+tag: INSERT 0 500
+transaction status: T
+
+=== #25 (line 26)
+insert into t select n, 'j' || n from generate_series(20600, 20400, -1) n;
+--
+ERROR 23505 duplicate key value violates unique constraint "t_pkey" [DETAIL: Key (a)=(20500) already exists.]
+transaction status: E
+
+=== #26 (line 27)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #27 (line 28)
+insert into t select n, 'i' || n, repeat('x', n % 300) from generate_series(20001, 20500) n;
+--
+tag: INSERT 0 500
+transaction status: T
+
+=== #28 (line 29)
+insert into t select n, 'z' || n from generate_series(30001, 30100) n on conflict do nothing;
+--
+tag: INSERT 0 100
+transaction status: T
+
+=== #29 (line 30)
+update t set b = 'new' || a where a between 20100 and 20110;
+--
+tag: UPDATE 11
+transaction status: T
+
+=== #30 (line 31)
+delete from t where a between 20200 and 20300;
+--
+tag: DELETE 101
+transaction status: T
+
+=== #31 (line 32)
+insert into t select n, 'again' || n from generate_series(20200, 20300) n;
+--
+tag: INSERT 0 101
+transaction status: T
+
+=== #32 (line 33)
+commit;
+--
+tag: COMMIT
+
+=== #33 (line 34)
+select count(*), sum(a), sum(length(b)), sum(length(c)) from t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 3600 | 17631800 | 17919 | 279500
+tag: SELECT 1
+
+=== #34 (line 35)
+select a, b from t where b in ('k77', 'i20050', 'new20105', 'again20250', 'i20250') order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 77 | k77
+row: 20050 | i20050
+row: 20105 | new20105
+row: 20250 | again20250
+tag: SELECT 4
+
+=== #35 (line 36)
+select a, length(c) from t where a in (3, 503, 20299, 20301) order by a;
+--
+columns: a (int4 23) | length (int4 23)
+row: 3 | 25000
+row: 503 | 35000
+row: 20299 | NULL
+row: 20301 | 201
+tag: SELECT 4
+
+=== #36 (line 37)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #37 (line 38)
+alter sequence other increment by 3;
+--
+tag: ALTER SEQUENCE
+transaction status: T
+
+=== #38 (line 39)
+insert into t select n, 'gone' || n from generate_series(40001, 41000) n;
+--
+tag: INSERT 0 1000
+transaction status: T
+
+=== #39 (line 40)
+rollback;
+--
+tag: ROLLBACK
+
+=== #40 (line 41)
+select count(*) from t where a > 40000;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #41 (line 43)
+create table log(n serial, m text);
+--
+tag: CREATE TABLE
+
+=== #42 (line 44)
+create function note() returns trigger language plpgsql as $$ begin insert into ldt.log(m) values (tg_op || ' ' || new.a); return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #43 (line 45)
+create table child(a int references t, b int check (b < 100));
+--
+tag: CREATE TABLE
+
+=== #44 (line 46)
+create trigger r after insert on child for each row when (new.a % 20 = 0) execute function note();
+--
+tag: CREATE TRIGGER
+
+=== #45 (line 47)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #46 (line 48)
+alter sequence other increment by 4;
+--
+tag: ALTER SEQUENCE
+transaction status: T
+
+=== #47 (line 49)
+insert into child select n, n from generate_series(1, 60) n;
+--
+tag: INSERT 0 60
+transaction status: T
+
+=== #48 (line 50)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #49 (line 51)
+insert into child select n, n from generate_series(61, 120) n;
+--
+ERROR 23514 new row for relation "child" violates check constraint "child_b_check"
+transaction status: E
+
+=== #50 (line 52)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #51 (line 53)
+insert into child select n + 2990, 1 from generate_series(1, 60) n;
+--
+ERROR 23503 insert or update on table "child" violates foreign key constraint "child_a_fkey"
+transaction status: E
+
+=== #52 (line 54)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #53 (line 55)
+commit;
+--
+tag: COMMIT
+
+=== #54 (line 56)
+select count(*), sum(b) from child;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 60 | 1830
+tag: SELECT 1
+
+=== #55 (line 57)
+select m from log order by n;
+--
+columns: m (text 25)
+row: INSERT 20
+row: INSERT 40
+row: INSERT 60
+tag: SELECT 3
+
+=== #56 (line 59)
+create table x(a int, b int, c text);
+--
+tag: CREATE TABLE
+
+=== #57 (line 60)
+insert into x select n, nullif(n % 10, 0), 'C' || n from generate_series(1, 2000) n;
+--
+tag: INSERT 0 2000
+
+=== #58 (line 61)
+alter table x add column d int default 7, add column e text;
+--
+tag: ALTER TABLE
+
+=== #59 (line 62)
+insert into x values (2001, 1, 'c2001', 8, 'e');
+--
+tag: INSERT 0 1
+
+=== #60 (line 63)
+create index x_d on x(d, a desc);
+--
+tag: CREATE INDEX
+
+=== #61 (line 64)
+create unique index x_low on x(lower(c));
+--
+tag: CREATE INDEX
+
+=== #62 (line 65)
+create unique index x_part on x(d) where d <> 7;
+--
+tag: CREATE INDEX
+
+=== #63 (line 66)
+create index x_e on x(e nulls first, b);
+--
+tag: CREATE INDEX
+
+=== #64 (line 67)
+alter table x add primary key (a);
+--
+tag: ALTER TABLE
+
+=== #65 (line 68)
+select a, d from x where d = 8;
+--
+columns: a (int4 23) | d (int4 23)
+row: 2001 | 8
+tag: SELECT 1
+
+=== #66 (line 69)
+select a from x where lower(c) = 'c1234';
+--
+columns: a (int4 23)
+row: 1234
+tag: SELECT 1
+
+=== #67 (line 70)
+select count(*) from x where a between 100 and 199;
+--
+columns: count (int8 20)
+row: 100
+tag: SELECT 1
+
+=== #68 (line 71)
+alter table x add unique (a, e);
+--
+tag: ALTER TABLE
+
+=== #69 (line 72)
+alter table x add unique nulls not distinct (e, d, a);
+--
+tag: ALTER TABLE
+
+=== #70 (line 73)
+insert into x values (2002, 1, 'C2001');
+--
+ERROR 23505 duplicate key value violates unique constraint "x_low" [DETAIL: Key (lower(c))=(c2001) already exists.]
+
+=== #71 (line 74)
+insert into x values (2000, 1, 'other');
+--
+ERROR 23505 duplicate key value violates unique constraint "x_pkey" [DETAIL: Key (a)=(2000) already exists.]
+
+=== #72 (line 75)
+create table y as select n as a, n as b, 'v' || n as c from generate_series(1, 1000) n;
+--
+tag: SELECT 1000
+
+=== #73 (line 76)
+insert into y values (500, 1001, 'V7'), (null, 1002, null), (null, 1003, null);
+--
+tag: INSERT 0 3
+
+=== #74 (line 77)
+alter table y add primary key (a);
+--
+ERROR 23505 could not create unique index "y_pkey" [DETAIL: Key (a)=(500) is duplicated.]
+
+=== #75 (line 78)
+create unique index on y(a);
+--
+ERROR 23505 could not create unique index "y_a_idx" [DETAIL: Key (a)=(500) is duplicated.]
+
+=== #76 (line 79)
+create unique index on y(lower(c));
+--
+ERROR 23505 could not create unique index "y_lower_idx" [DETAIL: Key (lower(c))=(v7) is duplicated.]
+
+=== #77 (line 80)
+delete from y where b = 1001;
+--
+tag: DELETE 1
+
+=== #78 (line 81)
+create unique index y_a on y(a);
+--
+tag: CREATE INDEX
+
+=== #79 (line 82)
+create unique index on y(a) nulls not distinct;
+--
+ERROR 23505 could not create unique index "y_a_idx" [DETAIL: Key (a)=(null) is duplicated.]
+
+=== #80 (line 83)
+alter table y add primary key (a);
+--
+ERROR 23502 column "a" of relation "y" contains null values
+
+=== #81 (line 84)
+alter table y add primary key (b, a);
+--
+ERROR 23502 column "a" of relation "y" contains null values
+
+=== #82 (line 85)
+alter table y add primary key (b);
+--
+tag: ALTER TABLE
+
+=== #83 (line 86)
+alter table y add column z int default 3;
+--
+tag: ALTER TABLE
+
+=== #84 (line 87)
+create unique index on y(z);
+--
+ERROR 23505 could not create unique index "y_z_idx" [DETAIL: Key (z)=(3) is duplicated.]
+
+=== #85 (line 88)
+reindex table y;
+--
+tag: REINDEX
+
+=== #86 (line 89)
+select count(*) from y where a is null;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #87 (line 90)
+create function twice(int) returns int language plpgsql immutable as $$ begin return $1 / 2; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #88 (line 91)
+create unique index on y(twice(b)) where b < 3;
+--
+tag: CREATE INDEX
+
+=== #89 (line 92)
+create unique index on y(twice(b)) where b in (10, 11);
+--
+ERROR 23505 could not create unique index "y_twice_idx1" [DETAIL: Key (ldt.twice(b))=(5) is duplicated.]
+
+=== #90 (line 93)
+create temp table tt as select n % 999 as a, n as b from generate_series(1, 1000) n;
+--
+tag: SELECT 1000
+
+=== #91 (line 94)
+create unique index on tt(a);
+--
+ERROR 23505 could not create unique index "tt_a_idx" [DETAIL: Key (a)=(1) is duplicated.]
+
+=== #92 (line 95)
+create unique index tt_b on tt(b);
+--
+tag: CREATE INDEX
+
+=== #93 (line 96)
+select a from tt where b = 1000;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #94 (line 97)
+insert into tt values (1, 1000);
+--
+ERROR 23505 duplicate key value violates unique constraint "tt_b" [DETAIL: Key (b)=(1000) already exists.]
+
+=== #95 (line 98)
+analyze x;
+--
+tag: ANALYZE
+
+=== #96 (line 99)
+analyze y;
+--
+tag: ANALYZE
+
+=== #97 (line 100)
+select tablename, attname, null_frac, n_distinct from pg_stats where schemaname = 'ldt' and tablename in ('x', 'y') order by tablename, attname;
+--
+columns: tablename (name 19) | attname (name 19) | null_frac (float4 700) | n_distinct (float4 700)
+row: x | a | 0 | -1
+row: x | b | 0.09995002 | 9
+row: x | c | 0 | -1
+row: x | d | 0 | 2
+row: x | e | 0.9995003 | -0.00049972534
+row: y | a | 0.001996008 | -0.998004
+row: y | b | 0 | -1
+row: y | c | 0.001996008 | -0.998004
+row: y | z | 0 | 1
+tag: SELECT 9
+
+=== #98 (line 101)
+select relname, reltuples from pg_class where relnamespace = 'ldt'::regnamespace and relname in ('x', 'y') order by relname;
+--
+columns: relname (name 19) | reltuples (float4 700)
+row: x | 2001
+row: y | 1002
+tag: SELECT 2
+
+=== #99 (line 102)
+drop table tt;
+--
+tag: DROP TABLE
+
+=== #100 (line 103)
+reset search_path;
+--
+tag: RESET
+
+=== #101 (line 104)
+set client_min_messages = warning;
+--
+tag: SET
+
+=== #102 (line 105)
+drop schema ldt cascade;
+--
+tag: DROP SCHEMA

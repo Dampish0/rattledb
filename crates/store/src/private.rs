@@ -280,7 +280,25 @@ impl Txn {
                 before = Some(key);
             }
         }
-        let keys: Arc<Keys> = Arc::new(keys.into_iter().map(|(key,tid,_)| (key,tid)).collect());
+        self.stage_fill(heap,spec,keys.into_iter().map(|(key,tid,_)| (key,tid)).collect())
+    }
+
+    /// `fill_private` for keys as the tree holds them, in order. That no two
+    /// of a unique index are equal has been checked.
+    pub(crate) fn fill_keys<F>(&mut self,heap:u32,spec:btree::Spec,keys:Keys,mut check:F) -> Result<u32,SqlError>
+    where F: FnMut() -> Result<(),SqlError> {
+        let allowed = self.allowance();
+        let mut size = 0usize;
+        for (key,_) in &keys {
+            check()?;
+            size = size.saturating_add(key.len().saturating_mul(2)).saturating_add(160);
+            if size > allowed { return Err(self.fallback()); }
+        }
+        self.stage_fill(heap,spec,keys)
+    }
+
+    fn stage_fill(&mut self,heap:u32,spec:btree::Spec,keys:Keys) -> Result<u32,SqlError> {
+        let keys = Arc::new(keys);
         let index = self.reserve_oid()?;
         let spec = Arc::new(spec);
         self.append_private(Edit::Fill(index,spec.clone(),keys.clone()),Change::Fill(heap,index,spec,keys))?;
@@ -315,6 +333,24 @@ impl Txn {
         if self.locks.as_ref().map_or(false,|l|l.repeatable) { usize::MAX } else { self.journal.limit / 4 }
     }
 
+    /// The size of the changes staged so far, without the image's copies.
+    pub fn staged_bytes(&self) -> usize { self.private.bytes }
+
+    /// Deny a load as soon as it shows that it won't fit into the private
+    /// set, not when the set is full and all of its work has to be done
+    /// again. `done` of its `all` rows are written, and `before` was staged
+    /// when it began. The image takes about as much for a new row and its
+    /// keys as the changes do. The leaves that it copies aren't counted ahead:
+    /// they stop growing once most of the table's are copied.
+    pub fn foresee(&self,before:usize,done:usize,all:usize) -> Result<(),SqlError> {
+        let allowed = self.allowance();
+        if !self.private.enabled || allowed == usize::MAX { return Ok(()); }
+        let each = self.private.bytes.saturating_sub(before).saturating_mul(2).checked_div(done).unwrap_or(0);
+        let used = self.private.meter.as_ref().map_or(0,|m| m.live());
+        if used.saturating_add(each.saturating_mul(all.saturating_sub(done))) > allowed { return Err(self.fallback()); }
+        Ok(())
+    }
+
     fn latest(&self,l:&Client) -> Result<SnapshotGuard,SqlError> {
         l.manager.latest()?.ok_or_else(||self.fallback())
     }
@@ -330,12 +366,12 @@ impl Txn {
     }
 
     /// The overlay of a newer root. A large set isn't staged once more for
-    /// each commit of others that has nothing to do with its relations.
+    /// each commit of others, unless that is less work than theirs.
     fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
         if self.private.edits.len() >= LARGE {
             if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
                 let mut image = root.fork(meter)?;
-                if image.follow_up(base,own)? { return Ok(image); }
+                if image.follow_up(base,own,self.private.edits.len())? { return Ok(image); }
             }
         }
         self.overlay(root)
@@ -873,7 +909,7 @@ impl Txn {
                 }
                 // Equal keys follow the addresses, which may have changed.
                 keys.sort_unstable();
-                self.load_index(*index,(**spec).clone(),keys)?;
+                self.load_index(*index,(**spec).clone(),keys,|| Ok(()))?;
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
             Change::Define(key,before,after) => {

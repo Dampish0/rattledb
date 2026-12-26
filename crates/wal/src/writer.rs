@@ -7,10 +7,20 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use types::SqlError;
 
+/// How much may be in the files but not synced when more records make room for
+/// themselves. A load writes far more than one batch before its commit, and a
+/// sync for each would only make it wait.
+const UNSYNCED: u64 = 16 * 1024 * 1024;
+
 struct State {
+    // The records from `written` to `end`.
     pending: Vec<u8>,
     end: Lsn,
+    // Up to here the log is on disk for good.
     flushed: Lsn,
+    // Up to here it is in the files. The part behind `flushed` can still be
+    // lost, so only `append` cares.
+    written: Lsn,
     writing: bool,
     failed: Option<SqlError>,
     calls: u64,
@@ -47,6 +57,8 @@ impl State {
             None => Ok(()),
         }
     }
+
+    fn reached(&self, durable: bool) -> Lsn { if durable { self.flushed } else { self.written } }
 }
 
 /// One per cluster. Share via Arc. Drop does no I/O, flush explicitly before shutdown.
@@ -84,7 +96,7 @@ impl Wal {
         Ok(Wal {
             segments,
             state: Mutex::new(State {
-                pending: Vec::new(), end, flushed: end, writing: false, failed: None, calls: 0,
+                pending: Vec::new(), end, flushed: end, written: end, writing: false, failed: None, calls: 0,
                 last_commit, lone: false, open: None,
             }),
             changed: Condvar::new(),
@@ -127,7 +139,7 @@ impl Wal {
         Ok(self.lock()?.lone)
     }
 
-    /// Return the exclusive end. Backpressure flushes older records if necessary.
+    /// Return the exclusive end. Backpressure writes older records if necessary.
     pub fn append(&self, rec: &Record) -> Result<Lsn, SqlError> {
         self.append_frame(rec, None)
     }
@@ -151,7 +163,7 @@ impl Wal {
             let end = advance(start, bytes.len())?;
             if !state.pending.is_empty() && state.pending.len().saturating_add(bytes.len()) > MAX_RECORD {
                 drop(state);
-                self.flush_to(start)?;
+                self.write_to(start, false)?;
                 continue;
             }
             state.pending.try_reserve(bytes.len()).map_err(|_| no_memory())?;
@@ -175,12 +187,17 @@ impl Wal {
 
     /// Durability barrier for both commit and page writeback. A failed write or
     /// sync is terminal for this handle, including callers already waiting.
-    pub fn flush_to(&self, lsn: Lsn) -> Result<(), SqlError> {
+    pub fn flush_to(&self, lsn: Lsn) -> Result<(), SqlError> { self.write_to(lsn, true) }
+
+    /// Bring the log to the files up to `lsn`, and with `durable` to disk.
+    /// Without it nobody may rely on the records yet: `flushed` stays where it
+    /// is, unless so much has come together that it is time for a sync.
+    fn write_to(&self, lsn: Lsn, durable: bool) -> Result<(), SqlError> {
         let mut state = self.lock()?;
         if lsn > state.end {
             return Err(invalid("cannot flush past WAL end"));
         }
-        while lsn > state.flushed {
+        while lsn > state.reached(durable) {
             if state.writing {
                 state = self.changed.wait(state).map_err(|_| lock_error())?;
                 state.check()?;
@@ -193,20 +210,24 @@ impl Wal {
                 std::thread::sleep(Duration::from_micros(75));
                 state = self.lock()?;
             }
-            let start = state.flushed;
+            let start = state.written;
             let target = state.end;
+            let sync = durable || target.saturating_sub(state.flushed) > UNSYNCED;
             let batch = std::mem::take(&mut state.pending);
             state.lone = false;
             let mut open = state.open.take();
             drop(state);
             let mut calls = 0;
-            let result = self.segments.write(&mut open, start, &batch, &mut calls);
+            let result = self.segments.write(&mut open, start, &batch, sync, &mut calls);
             state = self.state.lock().map_err(|_| lock_error())?;
             state.calls = state.calls.saturating_add(calls);
             state.writing = false;
             state.open = open;
             match result {
-                Ok(()) => state.flushed = target,
+                Ok(()) => {
+                    state.written = target;
+                    if sync { state.flushed = target; }
+                }
                 Err(e) => state.failed = Some(e),
             }
             self.changed.notify_all();

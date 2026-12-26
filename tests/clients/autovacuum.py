@@ -72,7 +72,7 @@ def beside_writers(root):
     try:
         a, b = connect(), connect()
         rows(a, "create table big (k int, v text, w text)")
-        rows(a, "insert into big select g, md5(g::text), repeat('x', 100) from generate_series(1, 400000) g")
+        rows(a, "insert into big select g, md5(g::text), repeat('x', 100) from generate_series(1, 1500000) g")
         rows(a, "create table small (k int primary key, v int); insert into small values (1, 1)")
 
         # A writer is done long before the ANALYZE that started first. Now and
@@ -85,7 +85,7 @@ def beside_writers(root):
                 done.append((a.query("analyze big"), time.monotonic() - began))
             worker = threading.Thread(target=analyze)
             worker.start()
-            time.sleep(.05)
+            time.sleep(.02)
             began = time.monotonic()
             rows(b, f"update small set v = {attempt}")
             took = time.monotonic() - began
@@ -98,7 +98,7 @@ def beside_writers(root):
         else:
             raise AssertionError(f"(write, ANALYZE) seconds: {times}")
         rows(b, "insert into big values (0, 'new', 'row')")
-        assert reltuples(b, "big") in ("400000", "400001")
+        assert reltuples(b, "big") in ("1500000", "1500001")
 
         # A transaction that keeps its snapshot goes on writing.
         for level in ("repeatable read", "serializable"):

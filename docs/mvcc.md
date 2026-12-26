@@ -185,7 +185,9 @@ rows, check and reserve the unique keys of all of them, then add the rows and
 the pairs of each index at once (`engine/src/trigger/gather.rs`). A load that
 has to wait for another transaction's key first takes the free keys before it
 and checks their rows, in order, as if it had added them one by one. So it
-never waits with the key of an old row, which its deleter would need.
+never waits with the key of an old row, which its deleter would need. A
+statement on the serialized path gathers its rows in the same way and writes
+them as an installed run.
 
 A relation's entries are in sorted copy-on-write leaves of up to 128
 entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).

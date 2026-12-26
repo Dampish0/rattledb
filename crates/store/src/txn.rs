@@ -432,6 +432,21 @@ impl Txn {
         })
     }
 
+    /// `visit_wanted` for a reader that takes few of the rows and doesn't have
+    /// to look at them to know which: it gets those that `pick` returns
+    /// something for, with that. The others aren't decoded.
+    pub fn visit_picked<T, P, F>(&self, rel: u32, keep: &[bool], mut pick: P, mut visit: F) -> Result<(), SqlError>
+    where P: FnMut() -> Result<Option<T>, SqlError>, F: FnMut(T, &mut Vec<Value>) -> Result<(), SqlError> {
+        let mut values = Vec::new();
+        self.visit_stored(rel, |_, row| {
+            if let Some(place) = pick()? {
+                row.values(keep, &mut values)?;
+                visit(place, &mut values)?;
+            }
+            Ok(true)
+        })
+    }
+
     /// `visit_wanted` for a reader that has no use for the rows that fail
     /// `test`, which gets the columns in `reads`. The others of a row are
     /// decoded once it passed. All of `reads` is in `keep`. Rows that pass may
@@ -527,15 +542,36 @@ impl Txn {
         self.fill_private(heap, spec, rows, check)
     }
 
+    /// `index_heap` for keys as the tree holds them, in the order of the keys
+    /// and then of the addresses. That no two of a unique index are equal has
+    /// been checked, so that nothing is encoded, sorted or compared twice.
+    pub fn index_keys<F>(&mut self, heap: u32, spec: btree::Spec, keys: Vec<(Vec<u8>, Tid)>, mut check: F)
+        -> Result<u32, SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        check()?;
+        if self.private.definitions {
+            if self.created(heap) || self.alters(heap) { return self.fill_keys(heap, spec, keys, check); }
+            self.deny();
+        }
+        let rel = self.create_relation()?;
+        self.load_index(rel, spec, keys, check)?;
+        Ok(rel)
+    }
+
     /// `fill_index` with keys as the tree holds them, in order. That no two
     /// of a unique index are equal has been checked.
-    pub(crate) fn load_index(&mut self, rel: u32, spec: btree::Spec, keys: crate::private::Keys) -> Result<(), SqlError> {
+    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: crate::private::Keys, mut check: F)
+        -> Result<(), SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))?;
+        tree.rebuild(keys, &mut |r, n, op| {
+            check()?;
+            crate::index::append(&db, &mut s, r, n, op)
+        })?;
         s.trees.insert(phys, tree);
         Ok(())
     }

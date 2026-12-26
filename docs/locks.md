@@ -207,7 +207,9 @@ triggers, defaults, unique checks and foreign keys work and wait as for
 INSERT. A COPY that the private path can't finish, for example one larger
 than the private write set may be, is applied again on the serialized
 path from the server's copy of the data, so that lock is held only while
-the server works. Data over 8 MiB waits in a file in the data directory,
+the server works. It knows how many rows are to come, so after the first 1,000
+it moves as soon as they show that the rest won't fit, not when the set is
+full. Data over 8 MiB waits in a file in the data directory,
 which has no name once it is open. COPY of a table that the statement
 alone would send to the serialized path (an effectful default, say) holds
 writer admission while the client sends, as before.

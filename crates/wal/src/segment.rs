@@ -123,8 +123,17 @@ impl Segments {
     /// Seal each touched file in order. Even a multi-segment batch has only one
     /// sync_data call per file. Publish the end only after directory sync succeeds.
     /// `open` is the segment that the last write ended in, with its start.
-    pub(crate) fn write(&self, open: &mut Option<(Lsn, File)>, mut pos: Lsn, mut data: &[u8], calls: &mut u64) -> Result<(), SqlError> {
+    ///
+    /// Without `sync` the last file isn't sealed: the next write with it does
+    /// that, also one without data. A file that is full always is, so nothing
+    /// before `open` is ever left to sync.
+    pub(crate) fn write(&self, open: &mut Option<(Lsn, File)>, mut pos: Lsn, mut data: &[u8], sync: bool, calls: &mut u64) -> Result<(), SqlError> {
         let mut created = false;
+        if data.is_empty() && sync {
+            let (_, file) = open.as_ref().ok_or_else(|| corrupt("no WAL segment to sync"))?;
+            *calls = calls.saturating_add(1);
+            file.sync_data().map_err(io_error)?;
+        }
         while !data.is_empty() {
             let offset = pos % self.size;
             let base = pos.checked_sub(offset).ok_or_else(|| corrupt("invalid WAL offset"))?;
@@ -144,8 +153,10 @@ impl Segments {
             if offset % AHEAD == 0 || offset / AHEAD != end / AHEAD {
                 fill(&mut file, end, self.size)?;
             }
-            *calls = calls.saturating_add(1);
-            file.sync_data().map_err(io_error)?;
+            if sync || end >= self.size {
+                *calls = calls.saturating_add(1);
+                file.sync_data().map_err(io_error)?;
+            }
             *open = Some((base, file));
             data = data.get(n..).ok_or_else(|| corrupt("short WAL buffer"))?;
             pos = advance(pos, n)?;

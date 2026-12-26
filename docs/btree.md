@@ -44,7 +44,9 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
 - `sweep(from, append)` frees the empty leaves below one inner page and says
   where to go on ([Pages used again](#pages-used-again)). Only VACUUM calls it.
 - `rebuild(pairs, append)` is `bulk_build` from encoded keys, as `range` gives
-  them, with new TIDs. It accepts equal keys: they were checked at insertion.
+  them. It accepts equal keys: the caller has checked them, at insertion or,
+  for a new index, after sorting them.
+- `has(key)` says whether any pair has this encoded key.
 - `lookup(&[Value])` returns all matching `Vec<Tid>` in TID order.
   `Tid` is storage's (u32, u16). Apply visibility in the caller.
 - `range(lower, upper, direction, visit)` takes `Bound::Unbounded`,

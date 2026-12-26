@@ -65,6 +65,14 @@ segment once, syncs the directory for new names, advances flushed_lsn and
 broadcasts on a condition variable. Waiters recheck their own end. Pending
 bytes and the current batch are each bounded by the record cap.
 
+An append that finds no room among the pending bytes writes them to the file,
+but doesn't wait for a sync: `flushed_lsn` stays where it was, and whoever needs
+those records on disk still calls `flush_to`, which syncs them. So a load
+isn't held up every 4 MiB. Such a write does sync once more than 16 MiB came
+together, and always when it fills a segment. So only the newest segment can
+hold bytes that aren't synced, and a crash loses at most its end, where
+recovery stops as after any torn batch.
+
 On any batch write or sync error, stop serving and investigate the storage
 failure. All further work on that handle fails, including earlier waiters.
 Never retry fsync to declare those bytes durable. Async commits can be lost.

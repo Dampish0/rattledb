@@ -100,6 +100,9 @@ impl Events {
         !self.keep.0 && !self.keep.1 && !self.foreign && self.projection.is_none() && !self.triggers.iter().any(|(t,_)| t.row)
     }
 
+    /// Whether rows wait to be written.
+    pub fn waits(&self) -> bool { !self.waiting.rows.is_empty() }
+
     /// The line of the waiting row that failed, if one did.
     pub fn failed(&self) -> Option<usize> { self.waiting.failed }
 
@@ -135,8 +138,8 @@ impl Events {
         Ok(())
     }
 
-    /// Write rows and their keys into the private set, or report the first
-    /// row whose key is taken.
+    /// Write rows and their keys together, or report the first row whose key
+    /// is taken.
     fn together(&mut self, db: &mut Engine, rows: &[(usize,Row)]) -> Result<Vec<Tid>,SqlError> {
         let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
         // Before the transaction is borrowed, as for a single row.

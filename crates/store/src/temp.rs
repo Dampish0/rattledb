@@ -116,9 +116,10 @@ impl Temporary {
         self.undo.push(Undo::Row(id,key,old,stamp));
         Ok(key)
     }
-    pub fn build(&mut self,spec: Spec,rows: &[(Row,Tid)]) -> Result<u32,SqlError> {
+    /// A new index with these entries: keys as `Spec::key` encodes them.
+    pub fn build(&mut self,spec: Spec,keys: Vec<(Vec<u8>,Tid)>) -> Result<u32,SqlError> {
         let mut pairs = Pairs::new();
-        for (row,tid) in rows { pairs.entry(spec.key(row)?).or_default().insert(*tid); }
+        for (key,tid) in keys { pairs.entry(key).or_default().insert(tid); }
         let oid = self.create()?;
         self.objects.get_mut(&oid).ok_or_else(corrupt)?.index = Some((spec,pairs));
         Ok(oid)

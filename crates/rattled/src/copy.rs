@@ -212,13 +212,11 @@ impl Input<'_, '_> {
             self.raw.extend_from_slice(&body);
             return self.tuples();
         }
-        let Some(set) = self.set else {
-            for byte in body { self.byte(byte)?; }
-            return Ok(());
-        };
+        let Some(set) = self.set else { return self.lines(&body); };
         // The rows before a byte that has no character come first.
         let rest = body.split_off(set.known(&body).min(body.len()));
-        for byte in set.to_utf8(&body)? { self.byte(byte)?; }
+        let body = set.to_utf8(&body)?;
+        self.lines(&body)?;
         if !rest.is_empty() {
             *self.context = Some(format!("COPY {}, line {}", self.name, self.spool.records.saturating_add(1)));
             set.to_utf8(&rest)?;
@@ -343,6 +341,28 @@ impl Input<'_, '_> {
         bad(message).into()
     }
 
+    /// `byte` for each of these. Most only belong to the row, and go there
+    /// together.
+    fn lines(&mut self, mut data: &[u8]) -> Response {
+        let s = self.spec;
+        while let Some(&first) = data.first() {
+            let mut plain = 0usize;
+            if !self.ended && !self.cr && !self.escaped {
+                plain = data.iter().position(|&b| matches!(b, b'\n' | b'\r')
+                    || if s.csv { b == s.quote || b == s.escape } else { b == b'\\' }).unwrap_or(data.len());
+                plain = plain.min((wire::MAX_MESSAGE_LENGTH as usize).saturating_sub(self.raw.len()));
+            }
+            if plain == 0 {
+                self.byte(first)?;
+                plain = 1;
+            } else {
+                self.raw.extend_from_slice(data.get(..plain).unwrap_or(&[]));
+            }
+            data = data.get(plain..).unwrap_or(&[]);
+        }
+        Ok(())
+    }
+
     fn byte(&mut self, b: u8) -> Response {
         if self.ended { return Ok(()); }
         if self.cr {
@@ -370,12 +390,13 @@ impl Input<'_, '_> {
     }
 
     fn record(&mut self) -> Response {
-        let raw = std::mem::take(&mut self.raw);
-        if raw.as_slice() == b"\\." {
+        if self.raw.as_slice() == b"\\." {
             self.ended = true;
+            self.raw.clear();
             return Ok(());
         }
-        self.spool.push(&raw)?;
+        self.spool.push(&self.raw)?;
+        self.raw.clear();
         Ok(())
     }
 }
@@ -408,6 +429,7 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
             line = line.saturating_add(raw.iter().filter(|&&b| b == end).count());
         }
         target.place = (line, if spec.binary { 0 } else { raw.len() });
+        target.count = (index.saturating_add(1), records);
         match row(batch, spec, name, target, (index == 0, line, clock), &raw, context)? {
             Row::Written => count = count.saturating_add(1),
             Row::Skipped => skipped = skipped.saturating_add(1),

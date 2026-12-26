@@ -459,6 +459,15 @@ fn bottom_up_fill_and_contents() {
             }
         }
     }
+    // The same from encoded keys.
+    let keys = entries.iter().map(|(key, tid)| (s.key(key).unwrap(), *tid)).collect();
+    let bulk = Btree::create(normal.pool.clone(), 4, s.clone()).unwrap();
+    bulk.rebuild(keys, &mut append).unwrap();
+    bulk.check().unwrap();
+    assert!(scan(&bulk, Unbounded, Unbounded, Forward) == scan(&normal, Unbounded, Unbounded, Forward));
+    for (n, found) in [(-1, false), (0, true), (700, true), (1249, true), (1250, false)] {
+        assert!(bulk.has(&s.key(&[Value::Int4(n)]).unwrap()).unwrap() == found);
+    }
 }
 
 fn sweep(tree: &Btree, append: &mut Append<'_>) -> u32 {

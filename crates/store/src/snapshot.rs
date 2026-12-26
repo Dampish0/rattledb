@@ -312,19 +312,21 @@ impl Image {
             }
     }
 
-    /// Take from `own` what it changed since it was `base`. That takes no
-    /// work for each edit, but is right only if nobody else has changed the
-    /// same relations: if someone has, nothing happens and the answer is no.
-    fn adopt(&mut self, base: &Image, own: &Image) -> bool {
-        if self.generation != base.generation { return false; }
+    /// Take from `own` what it changed since it was `base`, without making
+    /// each edit again. Where others have changed the same relation, their
+    /// changes go into its pages instead. That is right only if they are no
+    /// more than `most` and nobody changed the same row: otherwise the answer
+    /// is no, and this image is of no use any more.
+    fn adopt(&mut self, base: &Image, own: &Image, most: usize) -> Result<bool,SqlError> {
+        if self.generation != base.generation { return Ok(false); }
         let defined = !Arc::ptr_eq(&own.catalog,&base.catalog);
-        if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return false; }
+        if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return Ok(false); }
         let gone = base.sizes.keys().filter(|r| !own.sizes.contains_key(*r));
         let mut edited = Vec::new();
         for rel in own.sizes.keys().chain(gone) {
             if own.holds(base,*rel) { continue; }
-            if !self.holds(base,*rel) { return false; }
-            edited.push(*rel);
+            if self.holds(base,*rel) { edited.push(*rel); }
+            else if !self.blend(base,own,*rel,most)? { return Ok(false); }
         }
         for rel in edited {
             carry(&mut self.rows,&own.rows,rel);
@@ -336,7 +338,34 @@ impl Image {
         self.bytes = self.bytes.saturating_add(own.bytes).saturating_sub(base.bytes);
         // The next row or version gets a number that none of these has.
         self.next = self.next.max(own.next);
-        true
+        Ok(true)
+    }
+
+    /// Put the edits of `own` and what this image has since `base` together
+    /// in one relation that both have changed.
+    fn blend(&mut self, base: &Image, own: &Image, rel: u32, most: usize) -> Result<bool,SqlError> {
+        let (size,file) = (base.sizes.get(&rel),base.files.get(&rel));
+        if size.is_none() || own.sizes.get(&rel) != size || own.files.get(&rel) != file
+            || !self.sizes.contains_key(&rel) || self.files.get(&rel) != file { return Ok(false); }
+        match (base.rows.get(&rel),own.rows.get(&rel),self.rows.get_mut(&rel)) {
+            (Some(base),Some(own),Some(new)) => {
+                let mut pages = own.clone();
+                if !pages.blend(base,new,most,&self.home)? { return Ok(false); }
+                *new = pages;
+            }
+            (None,None,None) => {}
+            _ => return Ok(false),
+        }
+        match (base.indexes.get(&rel),own.indexes.get(&rel),self.indexes.get_mut(&rel)) {
+            (Some(base),Some(own),Some(new)) => {
+                let mut pages = own.pairs.clone();
+                if !pages.blend(&base.pairs,&new.pairs,most,&self.home)? { return Ok(false); }
+                new.pairs = pages;
+            }
+            (None,None,None) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn remove(&mut self, rel: u32) {
@@ -552,8 +581,8 @@ impl SnapshotGuard {
     }
 
     /// Take over what `own`, a fork of `base` with edits, changed. See `Image::adopt`.
-    pub(crate) fn follow_up(&mut self,base:&Self,own:&Self) -> Result<bool,SqlError> {
-        Ok(Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.adopt(&base.0.image,&own.0.image))
+    pub(crate) fn follow_up(&mut self,base:&Self,own:&Self,most:usize) -> Result<bool,SqlError> {
+        Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.adopt(&base.0.image,&own.0.image,most)
     }
 
     pub(crate) fn encoded_key(&self,rel:u32,key:&[Value]) -> Result<Vec<u8>,SqlError> {

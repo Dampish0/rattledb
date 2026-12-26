@@ -300,6 +300,51 @@ impl<T: Entry> Leaf<T> {
     }
 }
 
+/// What a directory keeps in the order of the last key under it.
+trait Ends {
+    type Key: Ord;
+    fn end(&self) -> &Self::Key;
+}
+
+impl<T: Entry> Ends for Leaf<T> {
+    type Key = T::Key;
+    fn end(&self) -> &T::Key { &self.last }
+}
+
+/// Those of `old` that `new` doesn't share, and the other way round.
+/// Few comparisons need a look at a key.
+fn apart<P: Ends>(old: &[Arc<P>], new: &[Arc<P>]) -> (Vec<Arc<P>>,Vec<Arc<P>>) {
+    let (mut gone,mut come) = (Vec::new(),Vec::new());
+    let (mut i,mut j) = (0usize,0usize);
+    loop {
+        let order = match (old.get(i),new.get(j)) {
+            (Some(a),Some(b)) => if Arc::ptr_eq(a,b) {
+                i = i.saturating_add(1);
+                j = j.saturating_add(1);
+                continue;
+            } else { a.end().cmp(b.end()) },
+            (Some(_),None) => Order::Less,
+            (None,Some(_)) => Order::Greater,
+            (None,None) => return (gone,come),
+        };
+        if order != Order::Greater {
+            if let Some(a) = old.get(i) { gone.push(a.clone()); }
+            i = i.saturating_add(1);
+        }
+        if order != Order::Less {
+            if let Some(b) = new.get(j) { come.push(b.clone()); }
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+/// The entries of some leaves in a row.
+fn entries<T: Entry>(leaves: &[Arc<Leaf<T>>]) -> Result<Vec<T>,SqlError> {
+    let mut all = Vec::new();
+    for leaf in leaves { all.extend_from_slice(&Leaf::load(leaf,true)?); }
+    Ok(all)
+}
+
 fn encode<T: Entry>(items: &[T]) -> Vec<u8> {
     let mut out = Vec::new();
     for e in items { e.write(&mut out); }
@@ -330,6 +375,11 @@ const LEAVES: usize = 128;
 
 impl<T: Entry> Drop for Twig<T> {
     fn drop(&mut self) { self.meter.sub(self.charged); }
+}
+
+impl<T: Entry> Ends for Twig<T> {
+    type Key = T::Key;
+    fn end(&self) -> &T::Key { &self.last }
 }
 
 impl<T: Entry> Twig<T> {
@@ -489,8 +539,61 @@ impl<T: Entry> Pages<T> {
     /// The entries one by one, to compare with another order of them.
     pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { twigs: self.twigs.iter(), leaves: [].iter(), items: None, next: 0 } }
 
+    /// The entries that `new` doesn't have, or has in another version, each
+    /// with the one that it has instead, and those that only `new` has. Only
+    /// leaves that they don't share are read. None if it's more than `most`.
+    fn turned(&self, new: &Self, most: usize) -> Result<Option<Vec<(Option<T>,Option<T>)>>,SqlError> {
+        let (gone,come) = apart(&self.twigs,&new.twigs);
+        let (mut old,mut now) = (Vec::new(),Vec::new());
+        for twig in &gone { old.extend_from_slice(&twig.leaves); }
+        for twig in &come { now.extend_from_slice(&twig.leaves); }
+        let (gone,come) = apart(&old,&now);
+        if gone.len().max(come.len()) > most { return Ok(None); }
+        let (old,now) = (entries(&gone)?,entries(&come)?);
+        let mut turned = Vec::new();
+        let (mut i,mut j) = (0usize,0usize);
+        loop {
+            let (a,b) = (old.get(i),now.get(j));
+            let order = match (a,b) {
+                (Some(a),Some(b)) => a.key().cmp(b.key()),
+                (Some(_),None) => Order::Less,
+                (None,Some(_)) => Order::Greater,
+                (None,None) => return Ok(Some(turned)),
+            };
+            let (a,b) = (if order == Order::Greater { None } else { a },if order == Order::Less { None } else { b });
+            if a.is_some() { i = i.saturating_add(1); }
+            if b.is_some() { j = j.saturating_add(1); }
+            if let (Some(a),Some(b)) = (a,b) { if a.version() == b.version() { continue; } }
+            if turned.len() >= most { return Ok(None); }
+            turned.push((a.cloned(),b.cloned()));
+        }
+    }
+
+    /// Change here what changed from `base` to `new`, of which these pages
+    /// were a copy. False if that is more than `most` entries or one that
+    /// was changed here too; then these pages are of no use any more.
+    pub(crate) fn blend(&mut self, base: &Self, new: &Self, most: usize, home: &Home) -> Result<bool,SqlError> {
+        let Some(turned) = base.turned(new,most)? else { return Ok(false); };
+        for (before,after) in turned {
+            let key = match (&before,&after) {
+                (Some(e),_) | (None,Some(e)) => e.key().clone(),
+                (None,None) => continue,
+            };
+            let as_before = match (&self.get(&key)?,&before) {
+                (Some(a),Some(b)) => a.version() == b.version(),
+                (None,None) => true,
+                _ => false,
+            };
+            if !as_before { return Ok(false); }
+            self.change(&key,after,home)?;
+        }
+        Ok(true)
+    }
+
     /// Replace, add or take away the entry under `key`; the one before.
     pub(crate) fn change(&mut self, key: &T::Key, value: Option<T>, home: &Home) -> Result<Option<T>,SqlError> {
+        // Nothing is ever handed out of a private set.
+        if home.cache.is_none() { self.made.clear(); }
         let Some(end) = self.twigs.len().checked_sub(1) else {
             let value = value.ok_or_else(corrupt)?;
             let version = value.version();
@@ -835,6 +938,60 @@ mod tests {
         assert!(merged.clone().merge(vec![entry(100_000)], &home).is_err());
         assert!(merged.clone().merge((0..9).map(|i| entry(100_000 + i)).collect(), &home).is_err());
         drop((merged, single));
+        assert!(meter.live() == 0);
+    }
+
+    /// A private copy follows what others publish as if its own changes had
+    /// been made on top, and says so when both changed the same entry.
+    #[test]
+    fn blended_like_made_again() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let row = |n: u32, version: u64| -> Row {
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Arc::new(vec![1, 2, 3])))
+        };
+        let all = |pages: &Pages<Row>| {
+            let mut all = Vec::new();
+            assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
+            all
+        };
+        for start in [0u32, 3, 40_000] {
+            let mut base: Pages<Row> = Pages::default();
+            for n in 0..start { assert!(base.change(&(n * 4, 1), Some(row(n * 4, 1)), &home).is_ok()); }
+            let mut own = base.clone();
+            let mut mine: Vec<(Tid, Option<Row>)> = (0..3000).map(|n| ((1_000_000 + n, 1), Some(row(1_000_000 + n, 1 << 63)))).collect();
+            for n in (0..start).step_by(1000) { mine.push(((n * 4, 1), None)); }
+            for (key, new) in &mine { assert!(own.change(key, new.clone(), &home).is_ok()); }
+            for round in 1..60u32 {
+                let mut new = base.clone();
+                // Others change a row, take one away and add some.
+                for n in 0..round {
+                    let n = n * 7919 % start.max(1) * 4;
+                    if n % 4000 == 0 { continue; }
+                    let key = (n, 1);
+                    let old = matches!(new.get(&key), Ok(Some(_)));
+                    if round % 3 == 0 && old { assert!(new.change(&key, None, &home).is_ok()); }
+                    else { assert!(new.change(&key, Some(row(n, u64::from(round) + 1)), &home).is_ok()); }
+                    assert!(new.change(&(n + 2, 1), Some(row(n + 2, u64::from(round) + 1)), &home).is_ok());
+                }
+                let mut again = new.clone();
+                for (key, new) in &mine { assert!(again.change(key, new.clone(), &home).is_ok()); }
+                let before = all(&own);
+                let mut next = own.clone();
+                assert!(matches!(next.blend(&base, &new, 1000, &home), Ok(true)));
+                assert!(all(&next) == all(&again));
+                assert!(all(&own) == before);
+                if round > 5 && start > 5 { assert!(matches!(own.clone().blend(&base, &new, 5, &home), Ok(false))); }
+                own = next;
+                base = new;
+            }
+            if start > 0 {
+                // A row that was taken away here has a new version there.
+                let mut new = base.clone();
+                assert!(new.change(&(0, 1), Some(row(0, 99)), &home).is_ok());
+                assert!(matches!(own.blend(&base, &new, 1000, &home), Ok(false)));
+            }
+        }
         assert!(meter.live() == 0);
     }
 }

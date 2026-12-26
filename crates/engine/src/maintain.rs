@@ -323,9 +323,10 @@ impl Engine {
         let mut total = 0usize;
         let mut kept: Vec<(usize, Vec<Value>)> = Vec::new();
         {
+            let keep: Vec<bool> = (0..defs.len()).map(|n| picked.contains(&n)).collect();
             let tx = self.tx()?;
-            tx.visit(relid, |_, row| {
-                let row = table.completed(row);
+            // Which rows stay doesn't depend on them, so only those are decoded.
+            tx.visit_picked(relid, &keep, || {
                 let n = total;
                 total += 1;
                 // Cancellation and statement_timeout, as in PostgreSQL's vacuum_delay_point.
@@ -333,16 +334,19 @@ impl Engine {
                     self.check_cancel()?;
                     pause()?;
                 }
-                if sample_cap == 0 { return Ok(true); }
-                if kept.len() < sample_cap {
-                    kept.push((n, picked.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect()));
-                } else {
-                    let j = usize::try_from(random.below(n as u64 + 1)).unwrap_or(usize::MAX);
-                    if let Some(slot) = kept.get_mut(j) {
-                        *slot = (n, picked.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect());
-                    }
+                if n < sample_cap { return Ok(Some((n, n))); }
+                if sample_cap == 0 { return Ok(None); }
+                let j = usize::try_from(random.below(n as u64 + 1)).unwrap_or(usize::MAX);
+                Ok(if j < sample_cap { Some((n, j)) } else { None })
+            }, |(n, at), row| {
+                table.complete(row);
+                let values = picked.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect();
+                if at >= kept.len() {
+                    kept.push((n, values));
+                } else if let Some(slot) = kept.get_mut(at) {
+                    *slot = (n, values);
                 }
-                Ok(true)
+                Ok(())
             })?;
         }
         kept.sort_by_key(|k| k.0);

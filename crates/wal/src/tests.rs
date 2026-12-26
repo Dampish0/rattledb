@@ -113,6 +113,41 @@ fn cross_segments() {
     assert!(ok(reader.next_record()).is_none());
 }
 
+/// Records that make room for others reach the files, but count as flushed
+/// only after a sync, which a load doesn't wait for at every batch.
+#[test]
+fn room_without_a_sync() {
+    let dir = scratch("room");
+    let size = 64 * 1024 * 1024;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let mut ends = Vec::new();
+    let mut last = 0;
+    for i in 0..80 {
+        last = ok(wal.append(&logical(1, last, (1 << 20) + i)));
+        ends.push(last);
+        if i == 11 { assert!(ok(wal.flushed_lsn()) == 0 && ok(wal.sync_count()) == 0); }
+    }
+    let flushed = ok(wal.flushed_lsn());
+    assert!(flushed > 0 && flushed < last);
+    // One for each 16 MiB, and one for the segment that is full.
+    let calls = ok(wal.sync_count());
+    assert!(calls > 2 && calls < 8);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.flushed_lsn()) == last && ok(wal.sync_count()) == calls + 1);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.sync_count()) == calls + 1);
+    drop(wal);
+    let reopened = ok(Wal::with_segment_size(&dir, size));
+    assert!(ok(reopened.flushed_lsn()) == last);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    let mut prev = 0;
+    for (i, end) in ends.into_iter().enumerate() {
+        assert!(ok(reader.next_record()) == Some((end, logical(1, prev, (1 << 20) + i))));
+        prev = end;
+    }
+    assert!(ok(reader.next_record()).is_none());
+}
+
 #[test]
 fn torn_tail() {
     let dir = scratch("torn");

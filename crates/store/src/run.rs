@@ -1,7 +1,8 @@
 //! Many new rows of one table at once, as COPY and INSERT … SELECT make them.
 //! A private set that holds such a run is installed page by page: the rows
 //! first, then the pairs of each index in the order of the index. Every
-//! page is logged once and carries one undo record.
+//! page is logged once and carries one undo record. A statement on the
+//! serialized path that gathers its rows writes them the same way.
 use super::*;
 use crate::private::Change;
 use crate::recovery;
@@ -19,7 +20,7 @@ const TOGETHER: usize = 16_384;
 const KEYS: usize = 1 << 20;
 
 /// A new pair: the encoded key, the row's address and the key's values.
-type Pair = (Vec<u8>, Tid, Arc<Vec<Value>>);
+pub(super) type Pair = (Vec<u8>, Tid, Arc<Vec<Value>>);
 
 /// The run of new rows, with their pairs, that starts at `n` and ends before
 /// `until`: how many rows it has, and where it ends.
@@ -82,7 +83,7 @@ impl Txn {
     }
 
     /// Put encoded rows into a table, none too long for a page.
-    fn insert_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
+    pub(super) fn insert_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut tids = Vec::with_capacity(rows.len());
         for part in rows.chunks(TOGETHER) {
@@ -118,7 +119,7 @@ impl Txn {
     }
 
     /// Add pairs to an index. False if one can't be added.
-    fn pair_run(&mut self, rel: u32, new: Vec<Pair>) -> Result<bool, SqlError> {
+    pub(super) fn pair_run(&mut self, rel: u32, new: Vec<Pair>) -> Result<bool, SqlError> {
         let (phys, tree) = self.tree(rel)?;
         let spec = tree.specification();
         let mut run: Vec<(NewPair, Arc<Vec<Value>>)> = new.into_iter().map(|(key, tid, values)| {
