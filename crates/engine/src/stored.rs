@@ -20,7 +20,7 @@ pub(super) fn volatility_error(clause:&str) -> SqlError {
 
 /// Index deletion may happen in a different session from insertion.
 /// Reject conversions that consult the current clock or time zone.
-fn mutable(b:&Bound,db:literals::Session) -> bool {
+pub(super) fn mutable(b:&Bound,db:literals::Session) -> bool {
     use Type::*;
     match &b.kind {
         Kind::Cast {operand,..} => {
@@ -49,6 +49,18 @@ fn mutable(b:&Bound,db:literals::Session) -> bool {
     }
 }
 
+/// Whether a definition may not have `b` itself. A function counts as what its
+/// body does if a call becomes that.
+fn unfit(b: &Bound, db: literals::Session) -> bool {
+    if !mutable(b,db) { return false; }
+    match (&b.kind,db.and_then(|db| db.expanded(b,b.pos))) {
+        (Kind::User(..),Some(body)) => within(&body,db),
+        _ => true,
+    }
+}
+
+fn within(b: &Bound, db: literals::Session) -> bool { mutable(b,db) || b.children().into_iter().any(|c| within(c,db)) }
+
 impl Table {
     /// The expressions that writing a row evaluates.
     pub fn expressions(&self) -> impl Iterator<Item=&sql::Expr> {
@@ -73,7 +85,7 @@ impl Table {
         if let Some(c) = column { b = binder.assign_what(b,c,"default expression")?; }
         let mut stack = vec![&b];
         while let Some(node) = stack.pop() {
-            if !matches!(clause,"transform expression"|"statistics expressions") && mutable(node,db) { return Err(volatility_error(clause)); }
+            if !matches!(clause,"transform expression"|"statistics expressions") && unfit(node,db) { return Err(volatility_error(clause)); }
             if column.is_some() {
                 if let Kind::Column(i) | Kind::WireColumn(i,_) = node.kind {
                     let source = self.columns.get(i).ok_or_else(no_transaction)?;

@@ -142,6 +142,8 @@ mod stats;
 mod alter;
 mod attach;
 mod inherit;
+mod inline;
+mod shared;
 mod inherit_ddl;
 mod maintain;
 pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget};
@@ -293,7 +295,7 @@ pub struct Engine {
     /// Whether a plan bound since this was cleared has a value in it that
     /// holds for the running statement only, like that of `now()`.
     momentary: std::cell::Cell<bool>,
-    spaces: namespace::Spaces,
+    spaces: shared::Shared<namespace::Spaces>,
     virtuals: std::sync::Arc<BTreeMap<String,Table>>,
     started: i64,
     tables: table_map::Tables,
@@ -304,7 +306,7 @@ pub struct Engine {
     counters: counters::Counters,
     reserved: BTreeSet<String>,
     batch: RefCell<Option<Txn>>,
-    objects: functions_user::Catalog,
+    objects: shared::Shared<functions_user::Catalog>,
     runtime: functions_user::Runtime,
     stack: functions_user::CallStack,
     locals: functions_user::Locals,

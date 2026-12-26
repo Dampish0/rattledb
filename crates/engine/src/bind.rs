@@ -2253,7 +2253,10 @@ impl<'a> Binder<'a> {
                         }
                         user = Some((db,oid,values,call.ty));
                     }
-                    kind => return Ok(Bound { kind, ..call }),
+                    kind => {
+                        let call = Bound { kind, ..call };
+                        return Ok(db.inlined(&call,self.clause,at).unwrap_or(call));
+                    }
                 }
             }
         }
@@ -2261,7 +2264,7 @@ impl<'a> Binder<'a> {
             if let Some(db) = self.engine {
                 if db.user_call(name,&bound,builtin)? {
                     let call = db.bind_user(self, name, args, bound, at, false)?;
-                    if !db.returns_set(&call) { return Ok(call); }
+                    if !db.returns_set(&call) { return Ok(db.inlined(&call,self.clause,at).unwrap_or(call)); }
                     let ty = call.ty;
                     let domain = db.called(&call)?.results.first().map_or(0,|d| d.domain);
                     let target = self.set_target(crate::srf::Function::user(call,at),ty,pos)?;

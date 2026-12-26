@@ -116,9 +116,26 @@ search_path, overload or rename of a schema doesn't change it, while CREATE
 OR REPLACE does take effect. Generated columns and indexes require IMMUTABLE
 functions.
 
-PostgreSQL inlines simple SQL functions before it checks that; here the
-declared volatility decides. Exclusion constraints can't call user functions
+Where the call of a simple SQL function becomes its body (see below), the body
+decides instead of the declaration. Exclusion constraints can't call user functions
 (0A000).
+
+## Simple SQL functions
+
+A call of an SQL function whose body is one `SELECT` of one expression, or
+`RETURN expression`, is replaced by that expression when the statement is
+planned, as in PostgreSQL. It then costs what the expression costs, an index on
+the expression can serve it, and several threads can evaluate it. Changing the
+function takes effect with the next statement. A call stays a call if the
+function is `SECURITY DEFINER`, returns a set, has `SET` clauses, or takes or
+gives anything but the common built-in types; if the body has a query, an
+aggregate, a volatile function or a function call that itself stays; if it is
+declared IMMUTABLE and the body isn't; or if an argument that the body uses more than once is volatile or has
+more than a few operators. An argument that it doesn't use isn't computed. `EXPLAIN` shows
+which it is. PostgreSQL also replaces bodies with volatile functions in them.
+
+A call also stays where the body leaves out an argument that reads a column:
+a grouped query still has to check that column.
 
 ## Functions that return record
 

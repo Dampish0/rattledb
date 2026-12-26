@@ -167,7 +167,7 @@ impl Engine {
             }
         }
         let mut old:Vec<_>=self.tables.values().map(|t|(t.oid,"table",t.owner.clone())).collect();
-        for (&id,n) in &self.spaces {
+        for (&id,n) in self.spaces.iter() {
             if id>=16384 || id==2200 && n.owner!="pg_database_owner" {
                 old.push((id,"schema",n.owner.clone()));
             }
@@ -640,7 +640,7 @@ impl Engine {
         for s in self.objects.extended.values() {
             if s.owner==owner { v.push((s.oid,"statistics object".to_string())); }
         }
-        for (&id,_) in &self.spaces {
+        for (&id,_) in self.spaces.iter() {
             if !matches!(id,11|99|13317) && self.owner_id(id)==owner { v.push((id,"schema".to_string())); }
         }
         v
@@ -680,7 +680,7 @@ impl Engine {
         for t in self.tables.values_mut() {
             if owned.contains(&t.oid) { t.owner=new.to_string(); t.save(tx)?; }
         }
-        for (&id,n) in &mut self.spaces {
+        for (&id,n) in self.spaces.iter_mut() {
             if owned.contains(&id) { n.owner=new.to_string(); n.save(tx,id)?; }
         }
         Ok(())

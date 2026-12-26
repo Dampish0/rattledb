@@ -433,8 +433,8 @@ impl Engine {
     pub fn merge_definitions(&mut self) -> Result<(), SqlError> {
         let (tables, spaces, objects) = definition::load(&self.tx()?, self.cancel.as_deref())?;
         self.tables = tables.into();
-        self.spaces = spaces;
-        self.objects = objects;
+        self.spaces = spaces.into();
+        self.objects = objects.into();
         self.plans = Plans::default();
         self.restore_counters();
         self.current();

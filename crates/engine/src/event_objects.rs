@@ -250,7 +250,7 @@ impl Engine {
         };
         let space = |id: u32| if id == temporary::TEMP { "pg_temp".to_string() } else { self.space_name(id).to_string() };
         let dotted = |schema: &str, name: &str| format!("{}.{}", quote(schema), quote(name));
-        for (&oid, s) in &self.spaces {
+        for (&oid, s) in self.spaces.iter() {
             if oid == 11 || oid == temporary::TEMP { continue; }
             all.insert((NAMESPACE, oid, String::new()),
                 plain("schema", None, Some(&s.name), quote(&s.name), vec![s.name.clone()]));

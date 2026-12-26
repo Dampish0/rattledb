@@ -168,9 +168,7 @@ As in PostgreSQL, COPY FROM adds up to 1,000 rows or 64 kB of text at a time,
 so a bad value in a later row is reported before a duplicate key in an earlier
 one of the same batch. A BEFORE ROW or INSTEAD OF trigger, a partitioned
 table, or a volatile default or WHERE makes it go row by row; `nextval` does
-not. PostgreSQL first expands simple SQL functions in the WHERE and may then
-find nothing volatile in it. rattleDB doesn't, so of two errors in such a load
-it can report the other one.
+not. A simple SQL function in the WHERE counts as what its body does.
 
 ### Server files
 

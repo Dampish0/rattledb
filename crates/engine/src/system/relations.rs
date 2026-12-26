@@ -14,11 +14,12 @@ pub(crate) fn row_type(relation: u32) -> u32 {
 
 /// The system relation whose row type is `oid`, or 0.
 pub(crate) fn of_row_type(oid: u32) -> u32 {
-    for line in metadata::COMPOSITES.lines() {
+    static ROWS: std::sync::OnceLock<BTreeMap<u32,u32>> = std::sync::OnceLock::new();
+    let rows = ROWS.get_or_init(|| metadata::COMPOSITES.lines().map(|line| {
         let mut f = line.split('|');
-        if int(f.next().unwrap_or("")) == oid { return int(f.nth(1).unwrap_or("")); }
-    }
-    0
+        (int(f.next().unwrap_or("")),int(f.nth(1).unwrap_or("")))
+    }).collect());
+    rows.get(&oid).copied().unwrap_or(0)
 }
 
 /// PostgreSQL implements both sides of an FK with internal triggers.

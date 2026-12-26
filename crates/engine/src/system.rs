@@ -466,7 +466,7 @@ impl Engine {
                 rows.push(&[("objoid",id(2200)),("classoid",id(2615)),("objsubid",I(0)),
                     ("privtype",text("i")),("initprivs",text(PUBLIC_ACL))]);
             }
-            "schemata"|"pg_namespace" => for (&oid,s) in &self.spaces {
+            "schemata"|"pg_namespace" => for (&oid,s) in self.spaces.iter() {
                 rows.push(&[("oid",id(oid)),("nspname",text(&s.name)),
                     ("nspacl",self.acl_value(oid,"schema","")?),("nspowner",id(self.owner_id(oid))),
                     ("catalog_name",text(db)),("schema_name",text(&s.name)),("schema_owner",text(self.sec().name(self.owner_id(oid))))]);

@@ -77,6 +77,11 @@ pub(super) struct Locals {
     pub names: Vec<String>,
     /// The block, loop or routine of each variable.
     labels: Vec<Option<Arc<String>>>,
+    /// The functions whose bodies are being bound in place of their calls,
+    /// the outermost first.
+    active: Vec<u32>,
+    /// The relations and events whose rules' actions are running.
+    pub(super) rules: Vec<(u32,u8)>,
 }
 
 impl Locals {
@@ -1297,8 +1302,6 @@ impl Engine {
         child.cancel = self.cancel.clone();
         child.memory = self.memory.clone();
         child.stack = stack;
-        // What a routine does is not part of a rule's own rewriting.
-        child.objects.rules.active.clear();
         child.event = self.event.clone();
         child.timing = self.timing.share();
         child.journal = self.journal.clone();
@@ -1738,9 +1741,19 @@ impl Engine {
         // Only the routine's parameters have a number; `found` is the first
         // variable after them.
         let numbered = vars.iter().position(|v| v.label.is_none() && v.name == "found").unwrap_or(vars.len());
-        self.locals = Locals { names: shape.iter().map(|(n,_)| n.clone()).collect(), labels: vars.iter().map(|v| v.label.clone()).collect() };
+        self.locals = Locals { names: shape.iter().map(|(n,_)| n.clone()).collect(), labels: vars.iter().map(|v| v.label.clone()).collect(), active: Vec::new(), rules: Vec::new() };
         self.params = Some(params::Parameters::new(shape.iter().map(|(_,t)| *t).collect(),values).counted(numbered));
         shape
+    }
+
+    pub(super) fn active_calls(&self) -> &[u32] { &self.locals.active }
+
+    /// Bind in the place of the function `oid`, which `caller` calls.
+    pub(super) fn enter_body(&mut self, caller: &Engine, oid: u32, vars: &[Var]) {
+        self.sql_arguments = true;
+        self.parameters(vars);
+        self.locals.active = caller.locals.active.clone();
+        self.locals.active.push(oid);
     }
 
     fn spi_select(&mut self, plan: &query::Plan) -> Result<Rows, SqlError> {

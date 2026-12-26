@@ -70,6 +70,7 @@ pub(super) const TEMP: u32 = u32::MAX;
 
 impl Engine {
     pub(super) fn restore_counters(&mut self) {
+        if !self.spaces.contains_key(&TEMP) { return; }
         for seq in self.objects.sequences.values_mut().filter(|s|s.schema==TEMP) {
             seq.local = self.temporary.counters.get(&seq.heap).cloned();
         }
@@ -123,11 +124,14 @@ impl Engine {
     }
 
     fn unmount(&mut self) {
-        if self.spaces.remove(&TEMP).is_some() {
-            for t in self.tables.values().filter(|t|t.schema==TEMP) { self.objects.security.acls.remove(&t.oid); }
+        // A look first: taking it out makes a copy of what is shared.
+        if self.spaces.contains_key(&TEMP) {
+            self.spaces.remove(&TEMP);
+            let objects: &mut functions_user::Catalog = &mut self.objects;
+            for t in self.tables.values().filter(|t|t.schema==TEMP) { objects.security.acls.remove(&t.oid); }
             self.tables.retain(|_,t| t.schema != TEMP);
-            for s in self.objects.sequences.values().filter(|s|s.schema==TEMP) { self.objects.security.acls.remove(&s.id); }
-            self.objects.sequences.retain(|_,s|s.schema!=TEMP);
+            for s in objects.sequences.values().filter(|s|s.schema==TEMP) { objects.security.acls.remove(&s.id); }
+            objects.sequences.retain(|_,s|s.schema!=TEMP);
         }
     }
 

@@ -506,7 +506,7 @@ impl Engine {
             }
         }
         if of_shared { return; }
-        for (&oid, s) in &self.spaces {
+        for (&oid, s) in self.spaces.iter() {
             if s.comment.is_empty() { continue; }
             rows.push(&[("objoid", id(oid)), ("classoid", id(NAMESPACE)), ("objsubid", number(0)), ("description", Value::Text(s.comment.clone()))]);
         }

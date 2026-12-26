@@ -624,14 +624,14 @@ impl Engine {
     /// Run one statement that a rule made, as the relation's owner.
     fn run_action(&mut self, statement: &Statement, rel: u32, event: u8, author: &Principal) -> Result<QueryResult, SqlError> {
         self.advance()?;
-        let saved = self.objects.rules.active.clone();
-        self.objects.rules.active.push((rel, event));
+        let saved = self.locals.rules.clone();
+        self.locals.rules.push((rel, event));
         let role = self.view_role.replace(Some(author.role));
         let path = self.set_path(author.path.clone());
         let result = self.run_statement(statement);
         self.set_path(path);
         self.view_role.set(role);
-        self.objects.rules.active = saved;
+        self.locals.rules = saved;
         // Its positions are in the rule's text, not the client's.
         result.map_err(|e| SqlError { position: None, ..e })
     }
@@ -703,10 +703,10 @@ impl Engine {
         }
         let event = original.event();
         let table = Target::of(self.rule_table(rel)?);
-        if self.objects.rules.active.contains(&(rel, event)) {
+        if self.locals.rules.contains(&(rel, event)) {
             return Err(SqlError::new("42P17", format!("infinite recursion detected in rules for relation \"{}\"", table.name)));
         }
-        if self.objects.rules.active.len() >= DEPTH {
+        if self.locals.rules.len() >= DEPTH {
             return Err(SqlError::new("54001", "stack depth limit exceeded".to_string()));
         }
         let replica = self.replica()?;
