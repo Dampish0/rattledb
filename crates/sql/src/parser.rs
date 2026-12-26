@@ -122,6 +122,8 @@ struct Parser<'a> {
     system_columns: u8,
     /// The columns of `PARTITION OF` are written without types.
     untyped: bool,
+    /// The user operators that a stored definition names.
+    pins: crate::lexer::OperatorPins,
 }
 
 struct IntoTarget {
@@ -256,7 +258,29 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    /// The call that an operator of a stored definition is pinned to.
+    fn pinned(&self, kind: ExprKind, position: usize) -> ExprKind {
+        let pin = match &kind {
+            ExprKind::Binary { op, .. } => self.operator_pin(op.symbol(), position),
+            ExprKind::Unary { op, .. } => self.operator_pin(op.symbol(), position),
+            _ => None,
+        };
+        let Some(name) = pin else { return kind; };
+        let args = match kind {
+            ExprKind::Binary { left, right, .. } => vec![*left, *right],
+            ExprKind::Unary { operand, .. } => vec![*operand],
+            other => return other,
+        };
+        ExprKind::Function { name, args, star: false, distinct: false, builtin: false }
+    }
+
+    fn operator_pin(&self, symbol: &str, position: usize) -> Option<String> {
+        let local = symbol.rsplit_once('.').map_or(symbol, |(_, name)| name);
+        self.pins.get(&(position, String::from(local))).cloned()
+    }
+
     fn node(&self, kind: ExprKind, position: usize) -> Result<Expr, SqlError> {
+        let kind = if self.pins.is_empty() { kind } else { self.pinned(kind, position) };
         let height = kind.child_height() + 1;
         if height > MAX_HEIGHT {
             return Err(too_deep(position));
@@ -945,8 +969,9 @@ fn located<'a>(src: &'a str, catalog: Option<&'a str>) -> Result<Vec<(usize, Sta
 }
 
 fn statements<'a>(src: &'a str, tokens: Vec<Token>, catalog: Option<&'a str>) -> Result<Vec<(usize, Statement)>, SqlError> {
+    let (tokens, pins) = crate::lexer::operator_pins(tokens);
     let eof = Token { kind: TokenKind::Eof, start: src.len(), end: src.len() };
-    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false };
+    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false, pins };
     let mut statements = Vec::new();
     loop {
         while parser.eat(&TokenKind::Semicolon) {}
@@ -972,7 +997,7 @@ pub fn parse_type(src: &str) -> Result<TypeName, SqlError> {
     let tokens = tokenize(src)?;
     check_reserved(&tokens)?;
     let eof = Token { kind: TokenKind::Eof, start: src.len(), end: src.len() };
-    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog: None, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false };
+    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog: None, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false, pins: Default::default() };
     let ty = parser.type_name()?;
     if !parser.at_eof() { return Err(parser.unexpected()); }
     Ok(ty)

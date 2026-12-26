@@ -43,7 +43,7 @@ fn definition(message: impl Into<String>) -> SqlError { SqlError::new("42P13", m
 fn sig(a: &Argument) -> u32 { signature::declared_oid(a.ty, &a.declared) }
 
 fn declared(ty: Type, declared: Declared) -> Argument {
-    Argument { name: String::new(), ty, declared, mode: "in".to_string(), default: String::new(), bindings: Vec::new() }
+    Argument { name: String::new(), ty, declared, mode: "in".to_string(), default: String::new(), default_at: 0, bindings: Vec::new() }
 }
 
 /// The built-in value type with this OID, of those the built-in support

@@ -144,6 +144,32 @@ fn read_bindings<'a>(parts:&mut impl Iterator<Item=&'a u32>) -> Result<Vec<u32>,
     Ok(ids)
 }
 
+/// `stored`, which creates `f`, with the user operators of its defaults and
+/// of its SQL-standard body pinned, which `f` then has too.
+fn pin_operators(f:&mut Routine,stored:String,defaults:&[Option<literals::Literals>],body:Option<literals::Literals>) -> Result<String,SqlError> {
+    let Utility::Create(old)=parse_utility(&stored)? else { return Err(invalid()); };
+    let mut edits=BTreeMap::new();
+    for (arg,noted) in old.args.iter().zip(defaults) {
+        let Some(noted)=noted else { continue; };
+        if let Some(text)=noted.named(&arg.default,"SELECT (".len())? {
+            edits.insert(arg.default_at,(arg.default_at.saturating_add(arg.default.len()),text));
+        }
+    }
+    if let Some(noted)=body {
+        // `RETURN x` is kept as `SELECT x`.
+        let same=stored.get(old.body_at..).map_or(false,|s| s.starts_with(old.body.as_str()));
+        let lead=if same { 0 } else { "SELECT ".len() };
+        let text=old.body.get(lead..).ok_or_else(invalid)?;
+        if let Some(new)=noted.named(text,lead)? { edits.insert(old.body_at,(old.body_at.saturating_add(text.len()),new)); }
+    }
+    if edits.is_empty() { return Ok(stored); }
+    let stored=signature::splice(&stored,edits)?;
+    let Utility::Create(new)=parse_utility(&stored)? else { return Err(invalid()); };
+    f.body=new.body;
+    for (arg,new) in f.args.iter_mut().zip(new.args) { arg.default=new.default; }
+    Ok(stored)
+}
+
 fn append_bindings(all:&mut Vec<u32>,ids:&[u32]) -> Result<(),SqlError> {
     if all.is_empty() { all.push(0); }
     all.push(u32::try_from(ids.len()).map_err(|_|invalid())?);
@@ -483,8 +509,13 @@ impl Engine {
         if f.event { check_event_function(&f)?; }
         if f.trigger && f.language == "sql" { return Err(SqlError::new("42P13","SQL functions cannot return type trigger".to_string())); }
         let mut last = None;
+        let mut defaults = Vec::new();
+        let mut noted = None;
         for arg in &mut f.args {
-            if !arg.default.is_empty() { arg.bindings=self.argument_default(&arg.default,None)?.1; }
+            if arg.default.is_empty() { defaults.push(None); continue; }
+            let ((_,ids),found)=self.noting(true,||self.argument_default(&arg.default,None))?;
+            arg.bindings=ids;
+            defaults.push(Some(found));
         }
         if f.sql_body {
             // SQL-standard RETURN / BEGIN ATOMIC bodies are parsed at
@@ -495,6 +526,7 @@ impl Engine {
             db.sql_arguments=true;
             let vars=self.argument_vars(&f);
             db.parameters(&vars);
+            db.literals.replace(Some(literals::Literals::default()));
             let mut bindings=Vec::new();
             for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
                 let saved=db.begin_bindings(None,true)?;
@@ -508,7 +540,9 @@ impl Engine {
                 bindings.push(ids);
             }
             f.body_bindings=bindings;
+            noted=db.literals.take();
         }
+        let stored = pin_operators(&mut f,stored,&defaults,noted)?;
         let tag = if f.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" };
         let schema = f.schema;
         // The places of the clauses are those of the stored statement.
@@ -746,6 +780,8 @@ impl Engine {
                 Ok(QueryResult::command("DO".to_string()))
             }
             Utility::Trigger(mut t) => {
+                let named;
+                let mut src = src;
                 let table = self.ddl_table(&qualified(&t.table))?;
                 if table.kind() == "materialized view" {
                     return Err(SqlError::new("42809",format!("relation \"{}\" cannot have triggers",table.name))
@@ -783,7 +819,14 @@ impl Engine {
                 t.function_oid = fid;
                 if !t.condition.is_empty() {
                     trigger::check_condition(table,&t)?;
-                    t.bindings=self.bind_when(table,&t,None)?.1;
+                    let ((_,ids),noted)=self.noting(true,||self.bind_when(table,&t,None))?;
+                    t.bindings=ids;
+                    if let Some(text)=noted.named(&t.condition,"SELECT (".len())? {
+                        let end=t.condition_at.saturating_add(t.condition.len());
+                        named=signature::splice(src,BTreeMap::from([(t.condition_at,(end,text.clone()))]))?;
+                        src=named.as_str();
+                        t.condition=text;
+                    }
                 }
                 let old = self.objects.triggers.iter().find(|(_, (other,_))| t.name == other.name && t.table_oid == other.table_oid)
                     .map(|(&id,(other,_))| (id,other.constraint));

@@ -38,6 +38,8 @@ pub struct Argument {
     pub declared: Declared,
     pub mode: String,
     pub default: String,
+    /// Where the default starts in the statement.
+    pub default_at: usize,
     pub bindings: Vec<u32>,
 }
 
@@ -328,8 +330,10 @@ impl Cursor<'_> {
             if mode != "out" && args.iter().any(|a: &Argument| a.mode == "variadic") {
                 return Err(err("42P13", "VARIADIC parameter must be the last input parameter"));
             }
-            let default = if self.eat("default") || self.eat("=") { self.expr(&[",",")"])? } else { String::new() };
-            args.push(Argument { name, ty, declared, mode, default, bindings:Vec::new() });
+            let given = self.eat("default") || self.eat("=");
+            let default_at = self.at(self.i);
+            let default = if given { self.expr(&[",",")"])? } else { String::new() };
+            args.push(Argument { name, ty, declared, mode, default, default_at, bindings:Vec::new() });
             if !self.eat(",") { break; }
         }
         self.need(")").map_err(|mut e| { e.position = Some(self.at(self.i)); e })?;

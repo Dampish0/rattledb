@@ -78,8 +78,9 @@ impl Engine {
         sql.push_str(&routine_options::definition_lines(f));
         // Quote independently of the delimiter in the original DDL.
         let mut tag = format!("${}$",label);
-        while f.body.contains(&tag) { tag = format!("$_{}",tag.strip_prefix('$').unwrap_or("")); }
-        sql.push_str(&format!("AS {}{}{}\n",tag,f.body,tag));
+        let body = self.printed_body(f);
+        while body.contains(&tag) { tag = format!("$_{}",tag.strip_prefix('$').unwrap_or("")); }
+        sql.push_str(&format!("AS {}{}{}\n",tag,body,tag));
         Some(sql)
     }
 

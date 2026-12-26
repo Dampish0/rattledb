@@ -32,7 +32,8 @@ import pgclient  # noqa: E402
 import run  # noqa: E402
 
 BINARY = os.environ.get("RATTLED", str(TESTS.parent / "bazel-bin/crates/rattled/rattled"))
-RELOAD = "do $$ begin raise unique_violation; exception when others then null; end $$"
+# DDL in the code keeps it off the private write path, which reloads nothing.
+RELOAD = "do $$ begin if false then truncate pg_class; end if; raise unique_violation; exception when others then null; end $$"
 # Errors of the reload that say nothing about the catalog: a read-only or
 # failed transaction, a role without rights, a timeout or a dropped setting.
 UNRELATED = ("25006", "42501", "57014", "25P02", "42704", "0A000")
@@ -119,6 +120,18 @@ class Server:
         self.process.wait()
 
 
+def reload(client):
+    """Makes the server read the catalog anew. Returns the error. The
+    transaction ends without a trace, or the server would go on with what it
+    has read, and a later comparison would find both sides alike."""
+    for sql in ("begin", RELOAD):
+        error = client.query(sql).results[-1].error
+        if error:
+            break
+    client.query("rollback")
+    return error
+
+
 def shown(client):
     """The rows of every catalog query, or its error."""
     out = []
@@ -198,7 +211,7 @@ def follow(server, statements, wrong, count):
         dirty = st.sql
         if low.startswith(DEFINES):
             count["reloads"] += 1
-            error = client.query(RELOAD).results[-1].error
+            error = reload(client)
             if error and error.get("C") not in UNRELATED:
                 wrong.append(f"RELOAD after #{st.index} {st.sql[:200]!r}: {error.get('C')} {error.get('M')}")
                 return
@@ -310,7 +323,7 @@ class Grid:
         for name in EXTENSIONS:
             self.refused(f'create extension "{name}"')
         for sql in SETUP.splitlines():
-            error = self.refused(sql) or self.refused(RELOAD)
+            error = self.refused(sql) or reload(self.client)
             if error:
                 raise SystemExit(f"FAIL setup {sql!r}: {error}")
 
@@ -331,7 +344,7 @@ class Grid:
             self.tried["refused"] += 1  # by the statement itself, which is fine
             return
         self.tried["definitions"] += 1
-        error = self.refused(RELOAD)
+        error = reload(self.client)
         if error:
             self.wrong.append(f"FAIL {kind}: {create!r}: {error}")
         lost = self.refused(drop)

@@ -502,8 +502,10 @@ fn figure_name(expr: &Expr) -> (Option<String>, u8) {
         ExprKind::Function { name, .. } if name.starts_with("#xml") => (name.strip_prefix('#').map(String::from),2),
         ExprKind::Function { name, .. } => (Some(name.split_once('\0').map_or_else(
             || name.trim_start_matches(sql::WRITTEN), |p| p.1).to_string()), 2),
-        // A bit string literal is a cast only inside the server.
-        ExprKind::Cast { operand, type_name } if type_name.name == "bit" && operand.position == expr.position => (None, 0),
+        // A bit string literal is a cast only inside the server. Stored
+        // expressions have no positions, so the operand has to be a literal.
+        ExprKind::Cast { operand, type_name } if type_name.name == "bit" && operand.position == expr.position
+            && matches!(operand.kind, ExprKind::String(_)) => (None, 0),
         ExprKind::Cast { operand, type_name } => {
             let (inner, strength) = figure_name(operand);
             if strength >= 2 {
@@ -776,10 +778,15 @@ impl<'a> Binder<'a> {
             ExprKind::Binary { op, left, right } => {
                 let l = self.bind(left)?;
                 if let (Some(cells), ExprKind::Scalar(query)) = (crate::row_compare::cells(&l), &right.kind) {
-                    return self.row_query(cells.to_vec(), op, None, query, at, pos);
+                    let found = self.row_query(cells.to_vec(), op, None, query, at, pos);
+                    if let Some(db) = self.engine { db.forget_pins(at); }
+                    return found;
                 }
                 let r = self.bind(right)?;
-                if let Some(found) = self.row_test(op.symbol(), &l, &r, at, pos)? { return Ok(found); }
+                if let Some(found) = self.row_test(op.symbol(), &l, &r, at, pos)? {
+                    if let Some(db) = self.engine { db.forget_pins(at); }
+                    return Ok(found);
+                }
                 if !matches!(op, BinaryOp::And | BinaryOp::Or) { crate::collations::conflict(left, right)?; }
                 self.binary(op, l, r, at, pos)
             }
@@ -2003,10 +2010,12 @@ impl<'a> Binder<'a> {
         }
         if let Some(pin) = self.engine.map_or_else(||crate::literals::Pin::read(name).filter(|p|p.operator != 0 && p.oid < 16384),|db|db.fitting_operator(name)) {
             let args = args.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>,_>>()?;
+            if let Some(db) = self.engine { db.operator_used(&pin,at)?; }
             return self.pinned_operator(&pin,args,at);
         }
         if let Some(pin) = self.engine.map_or_else(||crate::literals::Pin::read(name),|db|db.fitting(name)) {
             let args = args.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>,_>>()?;
+            if let (Some(db),true) = (self.engine,pin.operator != 0) { db.operator_used(&pin,at)?; }
             return self.pinned_call(&pin,args,at);
         }
         if args.iter().any(|a| crate::call_names::label(a).is_some()) && !name.contains('\0')

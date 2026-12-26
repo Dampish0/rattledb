@@ -908,6 +908,12 @@ impl Engine {
             if let Some(text)=edits.remove(&token.start) {
                 out.push_str(src.get(at..token.start).ok_or_else(invalid)?);
                 match token.kind {
+                    // The pin of an operator follows it.
+                    _ if text.starts_with(' ') => {
+                        out.push_str(src.get(token.start..token.end).ok_or_else(invalid)?);
+                        out.push_str(&text);
+                        at=token.end;
+                    }
                     // The pin of a type takes the place of its whole name.
                     _ if text.starts_with("\"#type:") => { out.push_str(&text); at=plpgsql::type_end(src,token.start)?; }
                     sql::lexer::TokenKind::String(_) => { out.push_str(&format!("'{}'",text)); at=token.end; }

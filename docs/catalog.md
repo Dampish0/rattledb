@@ -294,6 +294,16 @@ with `:ORDER` for named arguments. For a user operator the order, possibly
 empty, is followed by `:` and the operator's OID, and the function may be a
 built-in one. Older servers refuse that form. Expressions written before it
 have no operator OID and open as before.
+The flag byte after a function's name is 0 for a plain call, 1 for DISTINCT
+and 2 for a built-in one that syntax such as `OVERLAPS` stands for.
+In text, a user operator is followed by its pin,
+`"#op:SYMBOL:OID:RESULT:ARGS:PACK:ORDER:OPERATOR"`: in views, policies, rules,
+domains, defaults of arguments, SQL-standard bodies and `WHEN` of triggers. So
+the search_path of a later session or of the start doesn't change them.
+Definitions without pins open as before and look at the search_path: create
+them again to pin their operators, and for a domain drop its constraint or
+default and set it again. Servers before 0.4 can't open a definition with
+such a pin or the flag 2. `x op ANY (...)` and `ALL` have no pin.
 A prefix operator other than `+`, `-` and `NOT` is stored as code 3 and its
 symbol; servers before 0.4 refuse that code too.
 These names, and `#type:OID` for types, go past a schema's USAGE, so SQL

@@ -13,6 +13,8 @@ pub(super) struct Literals {
     text: BTreeMap<usize,(String,String)>,
     /// The pin of each user function and operator that's called.
     calls: BTreeMap<usize,String>,
+    /// The same of the operators alone, also by name: a BETWEEN has two at one place.
+    pins: BTreeMap<(usize,String),String>,
     /// The user operators that it uses, and the functions that it calls by name.
     operators: BTreeSet<u32>,
     direct: BTreeSet<u32>,
@@ -113,6 +115,11 @@ impl Pin {
     }
 }
 
+/// What follows an operator in stored text to say which user operator it is.
+fn operator_pin(symbol:&str,pin:&str) -> String {
+    format!(" \"{}{}:{}\" ",sql::lexer::OPERATOR_PIN,symbol,pin.strip_prefix(PIN).unwrap_or(pin))
+}
+
 /// The user functions that a stored expression calls.
 pub(super) fn calls(e:&sql::Expr) -> Vec<u32> {
     uses(e).into_iter().map(|u|u.0).filter(|&id|id>=16384).collect()
@@ -129,6 +136,34 @@ pub(super) fn uses(e:&sql::Expr) -> Vec<(u32,u32)> {
         views::children(e,&mut pending,&mut Vec::new());
     }
     found
+}
+
+impl Literals {
+    /// `text` with a pin after each of its user operators, or nothing if it
+    /// has none. When these were noted, `lead` bytes stood before the text.
+    pub(super) fn named(&self,text:&str,lead:usize) -> Result<Option<String>,SqlError> {
+        if self.pins.is_empty() { return Ok(None); }
+        let tokens=sql::lexer::tokenize(text)?;
+        let mut out=String::new();
+        let mut at=0usize;
+        for (i,token) in tokens.iter().enumerate() {
+            out.push_str(text.get(at..token.end).ok_or_else(no_transaction)?);
+            at=token.end;
+            self.follow(&mut out,&tokens,i,token.start.saturating_add(lead));
+        }
+        out.push_str(text.get(at..).ok_or_else(no_transaction)?);
+        Ok(Some(out).filter(|t|t!=text))
+    }
+
+    /// Write the pins of what was noted at `pos`, the token `i`, unless they
+    /// are there already.
+    fn follow(&self,out:&mut String,tokens:&[sql::lexer::Token],i:usize,pos:usize) {
+        if tokens.get(i.saturating_add(1)).map_or(false,|t|
+            matches!(&t.kind,sql::lexer::TokenKind::Word { text,quoted:true } if text.starts_with(sql::lexer::OPERATOR_PIN))) { return; }
+        for ((_,name),pin) in self.pins.range((pos,String::new())..(pos.saturating_add(1),String::new())) {
+            out.push_str(&operator_pin(name,pin));
+        }
+    }
 }
 
 impl Engine {
@@ -179,8 +214,18 @@ impl Engine {
         if let Ok(mut slot)=self.literals.try_borrow_mut() {
             if let Some(found)=slot.as_mut() {
                 found.calls.insert(pos,pin.write());
-                if pin.operator==0 { found.direct.insert(pin.oid); } else { found.operators.insert(pin.operator); }
+                if pin.operator==0 { found.direct.insert(pin.oid); return; }
+                found.operators.insert(pin.operator);
+                if let Some(o)=self.objects.operators.get(&pin.operator) { found.pins.insert((pos,o.name.clone()),pin.write()); }
             }
+        }
+    }
+
+    /// The operator at `pos` compares rows, so what was noted there are the
+    /// comparisons of their fields, which the definition doesn't name.
+    pub(super) fn forget_pins(&self,pos:usize) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.pins.retain(|k,_|k.0!=pos); }
         }
     }
 
@@ -342,27 +387,30 @@ impl Engine {
             let outer=self.defining_view.replace(true);
             let bound=self.noting(true,||bind(e,Some(self)));
             self.defining_view.set(outer);
-            let calls=bound?.1.calls;
+            let Literals { calls,pins,.. }=bound?.1;
             if calls.values().any(|c|Pin::read(c).map_or(false,|p|p.order.contains(&None))) {
                 return Err(SqlError::new("0A000",
                     "a stored expression can't skip a parameter by naming a later one".to_string()));
             }
             let mut pending=vec![&mut *e];
             while let Some(e)=pending.pop() {
-                if let Some(pin)=calls.get(&e.position) {
-                    // A user operator is stored as the call that it stands
-                    // for, which no search path reads differently. No source
-                    // is edited: text has no way to write such a call.
-                    let operands=match &e.kind {
-                        ExprKind::Binary { left,right,.. }=>Some(vec![(**left).clone(),(**right).clone()]),
-                        ExprKind::Unary { operand,.. }=>Some(vec![(**operand).clone()]),
-                        _=>None,
-                    };
-                    if let ExprKind::Function { name,.. }=&mut e.kind {
+                // A user operator is stored as the call that it stands for,
+                // which no search path reads differently.
+                let operator=match &e.kind {
+                    ExprKind::Binary { op,left,right }=>Some((op.symbol(),vec![(**left).clone(),(**right).clone()])),
+                    ExprKind::Unary { op,operand }=>Some((op.symbol(),vec![(**operand).clone()])),
+                    _=>None,
+                };
+                if let Some((symbol,args))=operator {
+                    let name=extension_schemas::operator_parts(symbol).1.to_string();
+                    if let Some(pin)=pins.get(&(e.position,name.clone())) {
+                        edits.entry(e.position).or_default().push_str(&operator_pin(&name,pin));
+                        e.kind=ExprKind::Function { name:pin.clone(),args,star:false,distinct:false,builtin:false };
+                    }
+                } else if let (Some(pin),ExprKind::Function { name,.. })=(calls.get(&e.position),&mut e.kind) {
+                    if !name.starts_with(PIN) {
                         *name=pin.clone();
                         edits.insert(e.position,pin.clone());
-                    } else if let Some(args)=operands {
-                        e.kind=ExprKind::Function { name:pin.clone(),args,star:false,distinct:false,builtin:false };
                     }
                 }
                 views::children(e,&mut pending,&mut Vec::new());
@@ -439,7 +487,7 @@ impl Engine {
     /// the whole statement, whose positions aren't those of the source.
     pub(super) fn settle_view(&self,src:&str,noted:Literals,bind:impl FnOnce(&sql::Select) -> Result<(),SqlError>)
         -> Result<String,SqlError> {
-        if noted.text.is_empty() && noted.stars.is_empty() && noted.spreads.is_empty() { return Ok(src.to_string()); }
+        if noted.text.is_empty() && noted.stars.is_empty() && noted.spreads.is_empty() && noted.pins.is_empty() { return Ok(src.to_string()); }
         let Some(Statement::Select(s))=sql::parse_stored(src)?.pop() else { return Err(no_transaction()); };
         let ((),found)=self.noting(true,||bind(&s))?;
         let tokens=sql::lexer::tokenize(src)?;
@@ -460,7 +508,10 @@ impl Engine {
             if !star || edit.is_some() { out.push_str(src.get(at..token.start).ok_or_else(no_transaction)?); }
             begins.push(out.len());
             if let Some(text)=edit { out.push_str(&text); }
-            else if !star { out.push_str(src.get(token.start..token.end).ok_or_else(no_transaction)?); }
+            else if !star {
+                out.push_str(src.get(token.start..token.end).ok_or_else(no_transaction)?);
+                found.follow(&mut out,&tokens,i,token.start);
+            }
             at=token.end;
             if src.get(token.start..token.end)==Some("*") { star=false; }
             let (Some(names),Some(first))=(found.spreads.get(&token.start),spread_base(&tokens,i)) else { continue; };

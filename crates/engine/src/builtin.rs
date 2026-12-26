@@ -474,7 +474,7 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
         "catalog_byte" => a.get(1).and_then(number).and_then(|n| s.as_bytes().get(n as usize))
             .map_or(N,|c| S(char::from(*c).to_string())),
         "pg_get_function_sqlbody" => db.objects.functions.get(&oid).filter(|f| f.sql_body)
-            .map_or(N,|f| S(format!("BEGIN ATOMIC\n {};\nEND",f.body))),
+            .map_or(N,|f| S(format!("BEGIN ATOMIC\n {};\nEND",db.printed_body(f)))),
         "vector_text" => system::vector_text(v).map_or(N,S),
         "pg_get_ruledef" => db.rule_text(oid,a.get(1)==Some(&B(true))).map_or(N,S),
         "pg_get_viewdef" => {

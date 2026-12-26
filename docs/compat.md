@@ -188,7 +188,8 @@ Known differences, kept out of those files:
 | AFTER ROW triggers of a writer in a WITH and of the query that reads its rows | fire in turns, row by row | the writer's fire first |
 | `login` event triggers | run at login | `CREATE EVENT TRIGGER ... ON login` returns `0A000` |
 | `CREATE LANGUAGE ... HANDLER` other than PL/pgSQL's own, and replacing PL/pgSQL without `TRUSTED`, `INLINE` or `VALIDATOR` | changes the languages | error `0A000` |
-| A user operator in a policy clause without a subquery | accepted | 42883 at CREATE POLICY |
+| A user operator before `ANY` or `ALL` in a stored definition | the operator found at creation | looked up in the search_path of each use |
+| `pg_type.typdefault` of a default with a user operator whose schema is not in the search_path | the text printed at creation | printed with `OPERATOR(schema.op)` |
 | Deferrable UNIQUE and exclusion constraints under `session_replication_role = replica` or `DISABLE TRIGGER ALL` | not checked, since internal triggers do it | enforced |
 | The internal triggers of foreign keys in `pg_trigger` | listed | not listed; `ENABLE` and `DISABLE TRIGGER ALL` do switch the keys |
 | `DROP TABLE a, b` in `pg_event_trigger_dropped_objects()` | lists `b` first | lists `a` first |
@@ -264,8 +265,9 @@ LOCK TABLE run privately, with the triggers and referential actions
 they cause, and so does DDL that makes
 [new objects](locks.md#new-objects), [changes a
 table](locks.md#changing-a-table), comments, grants, revokes and replaces
-functions and views, as do MERGE and COPY FROM; effectful routines and other
-DDL serialize writers (the
+functions and views, as do MERGE and COPY FROM, and DO, CALL and `SELECT f()`
+if the code only changes rows; routines that write while a query reads rows,
+that contain DDL, COMMIT or ROLLBACK, and other DDL serialize writers (the
 [full list](locks.md#what-runs-privately)), also those of other databases,
 until their transaction ends. Two transactions that have both
 written or defined something and then both need that serialized path can't

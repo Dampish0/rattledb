@@ -34,6 +34,47 @@ fn identifier(s: &str) -> String {
 fn unread(what: &str) -> SqlError { SqlError::new("22P02", format!("expected a {}", what)) }
 
 impl Engine {
+    /// The body of a routine without the pins of its user operators. One that
+    /// the search_path doesn't find is written with its schema, unless that
+    /// would change its precedence.
+    pub(super) fn printed_body(&self, f: &plpgsql::Routine) -> String {
+        if !f.sql_body || !f.body.contains(sql::lexer::OPERATOR_PIN) { return f.body.clone(); }
+        self.unpinned(&f.body).unwrap_or_else(|| f.body.clone())
+    }
+
+    fn unpinned(&self, text: &str) -> Option<String> {
+        use sql::lexer::TokenKind;
+        const FIXED: [&str; 12] = ["+", "-", "*", "/", "%", "^", "=", "<>", "<", ">", "<=", ">="];
+        let tokens = sql::lexer::tokenize(text).ok()?;
+        let (mut out, mut at) = (String::new(), 0usize);
+        let mut last: Option<usize> = None;
+        for (i, token) in tokens.iter().enumerate() {
+            let pin = match &token.kind {
+                TokenKind::Word { text, quoted: true } => text.strip_prefix(sql::lexer::OPERATOR_PIN),
+                _ => None,
+            };
+            let Some(pin) = pin else {
+                out.push_str(text.get(at..token.start)?);
+                last = Some(out.len());
+                out.push_str(text.get(token.start..token.end)?);
+                at = token.end;
+                continue;
+            };
+            // The pin has a space on either side.
+            at = token.end.saturating_add(usize::from(text.get(token.end..)?.starts_with(' ')));
+            let (symbol, call) = pin.split_once(':')?;
+            let before = i.checked_sub(1).and_then(|n| tokens.get(n)).map(|t| &t.kind);
+            if FIXED.contains(&symbol) || !matches!(before, Some(TokenKind::Op(_))) { continue; }
+            let id = literals::Pin::read(&format!("{}{}", sql::lexer::PIN, call))?.operator;
+            let o = self.objects.operators.get(&id)?;
+            if self.operators_called(None, symbol).iter().any(|f| f.0 == id) { continue; }
+            out.truncate(last?);
+            out.push_str(&format!("OPERATOR({}.{})", quote(self.space_name(o.schema)), o.name));
+        }
+        out.push_str(text.get(at..)?);
+        Some(out)
+    }
+
     /// The operators that a name can mean, the first of equal operands by the
     /// search path: OID, left and right type.
     fn operators_called(&self, schema: Option<&str>, symbol: &str) -> Vec<(u32, u32, u32)> {

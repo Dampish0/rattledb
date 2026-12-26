@@ -907,6 +907,17 @@ pub enum UnaryOp {
     Other(String),
 }
 
+impl UnaryOp {
+    pub fn symbol(&self) -> &str {
+        match self {
+            UnaryOp::Not => "NOT",
+            UnaryOp::Minus => "-",
+            UnaryOp::Plus => "+",
+            UnaryOp::Other(s) => s.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryOp {
     And,

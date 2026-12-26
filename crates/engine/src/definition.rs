@@ -601,11 +601,12 @@ impl Writer {
                 for n in &type_name.modifiers { self.0.extend_from_slice(&n.to_le_bytes()); }
                 self.expr(operand, d)?;
             }
-            Function { name, args, star, distinct, .. } => {
+            Function { name, args, star, distinct, builtin } => {
                 self.0.push(13);
                 self.text(name)?;
                 self.flag(*star);
-                self.flag(*distinct);
+                // 2 is for what syntax of its own calls, such as OVERLAPS.
+                self.0.push(if *builtin { 2 } else { u8::from(*distinct) });
                 self.short(args.len())?;
                 for arg in args { self.expr(arg, d)?; }
             }
@@ -1179,7 +1180,11 @@ impl<'a> Reader<'a> {
                 let table = self.text()?;
                 Column { table: if table.is_empty() { None } else { Some(table) }, name:self.text()? }
             }
-            13 => Function { name: self.text()?, star: self.flag()?, distinct: self.flag()?, args: self.list(d)?, builtin: false },
+            13 => {
+                let (name, star, form) = (self.text()?, self.flag()?, self.byte()?);
+                if form > 2 { return Err(invalid()); }
+                Function { name, star, distinct: form == 1, args: self.list(d)?, builtin: form == 2 }
+            }
             14 => {
                 let operand = self.optional(d)?;
                 let mut whens = Vec::new();
