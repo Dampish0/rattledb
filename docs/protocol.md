@@ -28,7 +28,8 @@ so a large query can still use memory proportional to its entire result.
 Describe, Bind and Execute answer by the transaction's current catalog. A
 dropped relation can give 42P01. A change in column count, type or type
 modifier gives 0A000 (cached plan must not change result type). SQL EXECUTE
-checks the same result contract. Transaction control prepared over the wire must be run through Bind and Execute.
+checks the same result contract. Transaction control prepared over the wire
+must be run through Bind and Execute.
 
 A prepared SELECT, INSERT, UPDATE or DELETE keeps its result columns and its
 plan for the next execution, by the protocol or by SQL EXECUTE. Both are made

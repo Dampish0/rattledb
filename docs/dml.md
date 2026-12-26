@@ -143,6 +143,8 @@ are written again for a generated or identity column, a default that calls a
 volatile function or any user-defined one, a column of a user-defined type
 with a default or of a domain, and a value of more than 2,000 bytes. DROP
 COLUMN always writes them again, and `atthasmissing` is false afterwards.
+VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
+it into the rows.
 REINDEX and type changes allocate replacement tree OIDs.
 
 ### Assigning to a part of a column

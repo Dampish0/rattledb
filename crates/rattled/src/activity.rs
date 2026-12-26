@@ -4,6 +4,12 @@ use super::*;
 use repl::{Activity, Sessions};
 use std::time::{Duration, Instant};
 
+/// Whether a SELECT keeps out of the way of DDL statements: `monitor` or `advisory`.
+/// All of the functions and views that these are about have names with `pg_`.
+pub fn aside(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"pg_")) && (monitor(text) || advisory(text))
+}
+
 /// These single-source monitoring queries need only the committed
 /// catalog. A procedure holding the DDL barrier must remain cancellable.
 /// Keep joins, routines and ordinary data reads on the normal path.

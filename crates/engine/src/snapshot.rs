@@ -272,7 +272,21 @@ pub struct Effects {
     /// reach a write: reading them is safe, but writing rows is not.
     written: BTreeSet<String>,
     global: bool,
-    cache: std::sync::Mutex<BTreeMap<String,bool>>,
+}
+
+/// How a statement can run beside others, by the words of its text.
+#[derive(Clone, Copy, Default)]
+pub struct Verdict {
+    /// On a published snapshot, as it writes nothing. The store and engine
+    /// independently deny reader writes; the session then reruns the
+    /// statement under the installer.
+    pub read: bool,
+    /// On a snapshot with a private write set. Calls and views that could do
+    /// more keep to the serialized path. Counters are cluster-wide and
+    /// non-transactional, so nextval and setval are safe here too, and so is
+    /// ON CONFLICT ... DO. A list of expressions that reads no table may call
+    /// what changes rows.
+    pub private: bool,
 }
 
 impl Schema {
@@ -373,25 +387,33 @@ impl Schema {
             let domains = t.columns.iter().filter_map(|c| db.objects.types.get(&c.domain)).any(|d| names.contains(&unqualified(&d.name)));
             if domains || t.expressions().any(|e| self.called(e).iter().any(|f| names.contains(f))) { written.insert(unqualified(&t.name)); }
         }
-        Effects { names, heavy, ending, written, global, cache: std::sync::Mutex::new(BTreeMap::new()) }
+        Effects { names, heavy, ending, written, global }
     }
 }
 
 impl Effects {
-    /// DML and locking SELECT have their own snapshot execution paths.
-    /// Keep potentially effectful calls and views on the legacy route.
-    /// Counters are cluster-wide and non-transactional, so nextval and
-    /// setval are safe on the private path too, and so is ON CONFLICT ... DO.
-    /// A list of expressions that reads no table may call what changes rows.
-    pub fn private_safe(&self,source:&str) -> bool {
-        if let Some((w,first)) = scan(source) {
-            if first == "select" && !w.contains("from") && w.iter().any(|x| self.names.contains(x)) {
-                return !self.global && !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && heavy_word(x));
-            }
-        }
-        !self.global && scan(source).map_or(false, |(w,first)| !w.is_empty() && !w.iter().any(|x|
-            self.names.contains(x) || self.written.contains(x) || ((if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do"))))
+    /// How a statement with this text can run, decided before evaluating
+    /// anything. Empty or unlexable text never runs beside others.
+    pub fn verdict(&self, source: &str) -> Verdict {
+        if self.global { return Verdict::default(); }
+        let Some((w,first)) = scan(source).filter(|(w,_)| !w.is_empty()) else { return Verdict::default(); };
+        let query = QUERIES.contains(&first.as_str());
+        let acts = |x: &String| if query { query_effect(x) } else { effect_word(x) };
+        // COPY and LOCK contain no other statement, but act themselves,
+        // except a COPY that sends rows.
+        let read = !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x| acts(x) || self.names.contains(x));
+        let private = if first == "select" && !w.contains("from") && w.iter().any(|x| self.names.contains(x)) {
+            !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && heavy_word(x))
+        } else {
+            !w.iter().any(|x| self.names.contains(x) || self.written.contains(x) || (acts(x)
+                && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do")))
+        };
+        Verdict { read, private }
     }
+
+    pub fn read_safe(&self, source: &str) -> bool { self.verdict(source).read }
+
+    pub fn private_safe(&self, source: &str) -> bool { self.verdict(source).private }
 
     /// Whether a DO or CALL can run on a snapshot with a private write set: it
     /// only changes rows and doesn't end its transaction. Like a trigger, it
@@ -402,33 +424,5 @@ impl Effects {
         let split = |names: &BTreeSet<String>| names.iter().any(|n| !n.chars().all(plain));
         !self.global && !split(&self.ending) && !ends(source)
             && !heavy_code(&all) && !all.iter().any(|w| self.heavy.contains(w) || self.ending.contains(w))
-    }
-
-    /// Decide before evaluating anything whether a statement can run on a
-    /// snapshot. Empty or unlexable text never can. The store and engine
-    /// independently deny reader writes; the session then reruns the
-    /// statement under the installer.
-    pub fn read_safe(&self, source: &str) -> bool {
-        if self.global { return false; }
-        let cacheable = source.len() <= 4096;
-        if cacheable {
-            if let Ok(cache) = self.cache.lock() {
-                if let Some(&safe) = cache.get(source) { return safe; }
-            }
-        }
-        let safe = match scan(source) {
-            // COPY and LOCK contain no other statement, but act themselves,
-            // except a COPY that sends rows.
-            Some((w,first)) => !w.is_empty() && !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x|
-                (if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) || self.names.contains(x)),
-            None => false,
-        };
-        if cacheable {
-            if let Ok(mut cache) = self.cache.lock() {
-                if cache.len() >= 1024 { cache.clear(); }
-                cache.insert(source.to_string(),safe);
-            }
-        }
-        safe
     }
 }

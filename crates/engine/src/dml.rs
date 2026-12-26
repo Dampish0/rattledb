@@ -5,6 +5,14 @@ use super::*;
 /// How much memory the rows of INSERT … SELECT take that are written together.
 const TOGETHER: usize = 1 << 20;
 
+/// The defaults of a table's columns that a statement has bound, by column.
+pub(crate) type Defaults = std::collections::BTreeMap<usize,Bound>;
+
+/// Whether `e` is a `record.*`, which stands for several values.
+fn whole_record(e: &sql::Expr) -> bool {
+    matches!(&e.kind,ExprKind::Column { table: Some(_), name } if name == sql::WHOLE_ROW)
+}
+
 /// SELECT produces typed rows before assignments, defaults and index edits.
 pub(crate) enum InsertPlan {
     Values(Vec<Vec<Bound>>),
@@ -49,7 +57,7 @@ impl Engine {
         let targets = self.output_columns(table, s)?;
         let spread;
         let source = match &s.source {
-            InsertSource::Values(rows) => {
+            InsertSource::Values(rows) if rows.iter().flatten().any(whole_record) => {
                 spread = InsertSource::Values(rows.iter().map(|r| self.spread_record(r)).collect::<Result<_,_>>()?);
                 &spread
             }
@@ -113,6 +121,8 @@ impl Engine {
             }
             InsertSource::Values(rows) => {
                 let first_len = rows.first().map_or(0, |r| r.len());
+                let mut defaults = Defaults::new();
+                bound_rows.reserve(rows.len());
                 for values in rows {
                     if values.len() != first_len {
                         let position = values.first().map_or(0, leftmost);
@@ -123,7 +133,7 @@ impl Engine {
                         ));
                     }
                     let row = self.insert_row_bounds(table, None, "VALUES", values, &targets,
-                        s.columns.as_deref(), s.overriding)?;
+                        s.columns.as_deref(), s.overriding, &mut defaults)?;
                     bound_rows.push(row);
                 }
             }
@@ -138,7 +148,7 @@ impl Engine {
         let mut out = Vec::new();
         for e in values {
             let fields = match &e.kind {
-                ExprKind::Column { table: Some(table), name } if name == sql::WHOLE_ROW =>
+                ExprKind::Column { table: Some(table), .. } if whole_record(e) =>
                     self.local_star(table)?.into_iter().map(|(name, _)| (table.clone(), name)).collect(),
                 _ => Vec::new(),
             };
@@ -177,11 +187,20 @@ impl Engine {
         Ok(targets)
     }
 
-    /// Bind one VALUES row to the whole tuple, filling defaults. `scope` is
-    /// the source that MERGE's INSERT action may refer to.
+    /// The default of the column in `slot`, bound once for all rows of a statement.
+    fn kept_default(&self, column: &ColumnDef, slot: usize, kept: &mut Defaults) -> Result<Bound,SqlError> {
+        if let Some(b) = kept.get(&slot) { return Ok(b.clone()); }
+        let b = self.column_default(column)?;
+        kept.insert(slot,b.clone());
+        Ok(b)
+    }
+
+    /// Bind one VALUES row to the whole tuple, filling defaults, which the
+    /// rows of a statement share in `defaults`. `scope` is the source that
+    /// MERGE's INSERT action may refer to.
     pub(crate) fn insert_row_bounds(&self, table: &Table, scope: Option<&Scope>, clause: &'static str,
-        values: &[sql::Expr], targets: &[usize], columns: Option<&[sql::Ident]>, overriding: Option<bool>)
-        -> Result<Vec<Bound>,SqlError> {
+        values: &[sql::Expr], targets: &[usize], columns: Option<&[sql::Ident]>, overriding: Option<bool>,
+        defaults: &mut Defaults) -> Result<Vec<Bound>,SqlError> {
         let mut binder = Binder::query(self, scope, clause);
         let mut exprs: Vec<Option<Bound>> = Vec::new();
         for (i, e) in values.iter().enumerate() {
@@ -224,18 +243,18 @@ impl Engine {
             let b = match expr {
                 Some(_) if self.override_identity(column, overriding)? => bind_default(column,None)?,
                 Some(b) => binder.assign(b, column)?,
-                None => self.column_default(column)?,
+                None => self.kept_default(column,index,defaults)?,
             };
             if let Some(slot) = given.get_mut(index) {
                 *slot = Some(b);
             }
         }
-        let mut row = Vec::new();
+        let mut row = Vec::with_capacity(given.len());
         for (index, slot) in given.into_iter().enumerate() {
             match slot {
                 Some(b) => row.push(b),
                 None => match table.columns.get(index) {
-                    Some(column) => row.push(self.column_default(column)?),
+                    Some(column) => row.push(self.kept_default(column,index,defaults)?),
                     None => {}
                 },
             }
@@ -490,6 +509,7 @@ impl Engine {
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
         let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
+        let mut key = Vec::new();
         let tables = self.members(table,target.only);
         // A row of a view is locked as the row of the table below it.
         let below: BTreeMap<u32,inherit::Member> = events.stored(self)?.into_iter().map(|t| (t.table.oid,t)).collect();
@@ -504,7 +524,7 @@ impl Engine {
             for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
             self.check_cancel()?;
             let target = read_row(&old,part,tid)?;
-            for source in lookup.of(&execution,&target)?.iter().filter_map(|&n| sources.get(n)) {
+            for source in lookup.of(&execution,&target,&mut key)?.filter_map(|n| sources.get(n)) {
                 self.check_cancel()?;
                 let mut input = target.clone();
                 input.extend(source.iter().cloned());

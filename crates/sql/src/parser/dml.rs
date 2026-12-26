@@ -14,7 +14,7 @@ impl<'a> Parser<'a> {
     fn copy_argument(&mut self) -> Result<CopyArgument, SqlError> {
         if self.is(&TokenKind::Comma) || self.is(&TokenKind::RParen) { return Ok(CopyArgument::None); }
         if self.is_op("*") {
-            self.bump();
+            self.skip();
             return Ok(CopyArgument::All);
         }
         if self.is(&TokenKind::LParen) { return Ok(CopyArgument::Names(self.name_list()?)); }
@@ -31,7 +31,7 @@ impl<'a> Parser<'a> {
             TokenKind::String(s) | TokenKind::Word { text: s, .. } | TokenKind::Number(s) => s,
             _ => return Err(self.unexpected()),
         };
-        self.bump();
+        self.skip();
         Ok(value)
     }
 
@@ -48,7 +48,7 @@ impl<'a> Parser<'a> {
         if !matches!(word.as_str(), "csv" | "binary" | "header" | "freeze" | "delimiter" | "null" | "quote" | "escape" | "encoding" | "force") {
             return Err(self.unexpected());
         }
-        self.bump();
+        self.skip();
         Ok(match word.as_str() {
             "csv" | "binary" => (String::from("format"), CopyArgument::Text(word)),
             "header" | "freeze" => (word, CopyArgument::None),
@@ -57,7 +57,7 @@ impl<'a> Parser<'a> {
                 let not = !quote && self.eat_kw("not");
                 if !quote { self.expect_kw("null")?; }
                 let names = if quote && self.is_op("*") {
-                    self.bump();
+                    self.skip();
                     CopyArgument::All
                 } else {
                     let mut names = vec![self.col_id()?];
@@ -90,11 +90,11 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn copy_statement(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let binary = self.eat_kw("binary");
         if binary && self.is(&TokenKind::LParen) { return Err(self.unexpected()); }
         let source = if self.is(&TokenKind::LParen) && self.copies_change() {
-            self.bump();
+            self.skip();
             let inner = self.statement()?;
             self.expect(&TokenKind::RParen)?;
             match inner {
@@ -127,7 +127,7 @@ impl<'a> Parser<'a> {
             loop {
                 let at = self.start();
                 let option = self.keyword().ok_or_else(|| self.unexpected())?.to_string();
-                self.bump();
+                self.skip();
                 let argument = self.copy_argument()?;
                 options.set(&option, argument, input, at)?;
                 if !self.eat(&TokenKind::Comma) { self.expect(&TokenKind::RParen)?; break; }
@@ -145,7 +145,7 @@ impl<'a> Parser<'a> {
                 return Err(if !matches!(source, CopySource::Table(..)) { self.unexpected() }
                     else { SqlError::at("42601", String::from("WHERE clause not allowed with COPY TO"), self.start()) });
             }
-            self.bump();
+            self.skip();
             filter = Some(self.expr()?);
         }
         options.statement(source, input, end, filter).map(Statement::Copy)
@@ -161,7 +161,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn value_or_default(&mut self) -> Result<Expr, SqlError> {
         if self.is_kw("default") {
-            let position = self.bump().start;
+            let position = self.passed();
             return self.node(ExprKind::Default, position);
         }
         self.expr()
@@ -258,7 +258,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn insert(&mut self) -> Result<Insert, SqlError> {
-        self.bump();
+        self.skip();
         self.expect_kw("into")?;
         let table = self.qualified_name()?;
         let alias = if self.eat_kw("as") { Some(self.col_id()?.name) } else { None };
@@ -378,7 +378,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn update(&mut self) -> Result<Update, SqlError> {
-        self.bump();
+        self.skip();
         let table = self.table_ref(true)?;
         let assignments = self.assignments(table.alias.as_ref().unwrap_or(&table.name.name))?;
         let from = self.dml_source("from")?;
@@ -401,11 +401,11 @@ impl<'a> Parser<'a> {
     fn row_values(&mut self, width: usize) -> Result<Vec<Expr>, SqlError> {
         let at = self.start();
         let mut row = self.is_kw("row") && matches!(self.peek_n(1).kind,TokenKind::LParen);
-        if row { self.bump(); }
+        if row { self.skip(); }
         let nested = !row && (matches!(self.keyword_n(1),Some("select" | "with" | "values" | "table")) || matches!(self.peek_n(1).kind,TokenKind::LParen));
         let mut values = Vec::new();
         if self.is(&TokenKind::LParen) && !nested {
-            self.bump();
+            self.skip();
             loop {
                 values.push(self.value_or_default()?);
                 if !self.eat(&TokenKind::Comma) { break; }
@@ -443,7 +443,7 @@ impl<'a> Parser<'a> {
             if self.is(&TokenKind::LParen) {
                 let (columns,places) = self.target_list(Some(target_name))?;
                 if !self.is_op("=") { return Err(self.unexpected()); }
-                self.bump();
+                self.skip();
                 let values = self.row_values(columns.len())?;
                 for ((column,place),value) in columns.into_iter().zip(places).zip(values) {
                     let value = self.placed(&column,place,value)?;
@@ -457,7 +457,7 @@ impl<'a> Parser<'a> {
             if !self.is_op("=") {
                 return Err(self.unexpected());
             }
-            self.bump();
+            self.skip();
             let value = self.value_or_default()?;
             let value = self.placed(&column,place,value)?;
             assignments.push(Assignment { column, value });
@@ -472,11 +472,11 @@ impl<'a> Parser<'a> {
         if !self.is_kw("where") {
             return Ok(None);
         }
-        self.bump();
+        self.skip();
         // The engine knows the column of this made-up table as the cursor.
         if self.is_kw("current") && self.is_kw_n(1, "of") {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             let position = self.start();
             let name = self.col_id()?.name;
             return Ok(Some(self.node(ExprKind::Column { table: Some("\0current of".to_string()), name }, position)?));
@@ -485,7 +485,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn delete(&mut self) -> Result<Delete, SqlError> {
-        self.bump();
+        self.skip();
         self.expect_kw("from")?;
         let table = self.table_ref(true)?;
         let from = self.dml_source("using")?;
@@ -495,12 +495,12 @@ impl<'a> Parser<'a> {
 
     /// `MERGE INTO [ONLY] target USING source ON condition WHEN ... [RETURNING]`.
     pub(super) fn merge(&mut self) -> Result<Merge, SqlError> {
-        self.bump();
+        self.skip();
         self.expect_kw("into")?;
         let only = self.eat_kw("only");
         let at = self.start();
         let name = self.qualified_name()?;
-        if self.is_op("*") { self.bump(); }
+        if self.is_op("*") { self.skip(); }
         let alias = if self.eat_kw("as") { Some(self.col_id()?.name) }
             else if matches!(self.peek().kind, TokenKind::Word { .. }) && !self.is_kw("using") { Some(self.col_id()?.name) }
             else { None };

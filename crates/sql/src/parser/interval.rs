@@ -8,7 +8,7 @@ const FIELDS: [(&str, i64); 6] = [("year", 4), ("month", 2), ("day", 8), ("hour"
 impl<'a> Parser<'a> {
     fn interval_field(&mut self) -> Option<usize> {
         let found = FIELDS.iter().position(|f| self.is_kw(f.0))?;
-        self.bump();
+        self.skip();
         Some(found)
     }
 
@@ -20,7 +20,7 @@ impl<'a> Parser<'a> {
         if self.is_kw("to") {
             // YEAR TO MONTH, or DAY, HOUR or MINUTE to a later field of the day.
             let ends = match first { 0 => 1..=1, 2..=4 => first.saturating_add(1)..=5, _ => return Ok(vec![-1, mask(first, first)]) };
-            self.bump();
+            self.skip();
             if !ends.clone().any(|n| FIELDS.get(n).is_some_and(|f| self.is_kw(f.0))) { return Err(self.unexpected()); }
             last = self.interval_field().ok_or_else(|| self.unexpected())?;
         }

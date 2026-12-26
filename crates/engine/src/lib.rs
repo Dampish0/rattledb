@@ -116,7 +116,7 @@ mod copy;
 pub use params::{parameter_type, Description, Kept, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};
 pub use builtins::encoding;
-pub use snapshot::Effects;
+pub use snapshot::{Effects, Verdict};
 
 pub use exclusion::{end_exclusion, hand_over_exclusion};
 /// Exclusion constraint keys announced by transactions in progress; zero

@@ -14,6 +14,7 @@ mod login;
 mod config;
 mod slots;
 mod settle;
+mod verdicts;
 mod analyzing;
 mod autovacuum;
 mod checkpointer;

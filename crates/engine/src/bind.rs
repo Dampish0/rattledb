@@ -1484,11 +1484,13 @@ impl<'a> Binder<'a> {
     }
 
     /// The type of `b` as an error names it.
-    pub(crate) fn label(&self, b: &Bound) -> String {
-        match (self.engine, b.wire()) {
+    pub(crate) fn label(&self, b: &Bound) -> String { self.label_of(b.ty, b.wire()) }
+
+    fn label_of(&self, ty: Type, wire: Option<u32>) -> String {
+        match (self.engine, wire) {
             (Some(db), Some(oid)) => db.column_label(oid),
-            (Some(db), None) => db.type_name(b.ty),
-            (None, _) => b.ty.name().to_string(),
+            (Some(db), None) => db.type_name(ty),
+            (None, _) => ty.name().to_string(),
         }
     }
 
@@ -1496,7 +1498,7 @@ impl<'a> Binder<'a> {
     pub(crate) fn assign_what(&mut self, b: Bound, column: &ColumnDef, what: &str) -> Result<Bound, SqlError> {
         let mut b = b;
         self.infer_domain(&mut b,column.domain,column.ty)?;
-        let (from, pos) = (self.label(&b), b.pos);
+        let (ty, wire, pos) = (b.ty, b.wire(), b.pos);
         let coerced = if crate::builtin_domains::is(column.domain) {
             self.builtin_coerce(b, column.domain, column.ty.element().is_some(), false)?
         } else {
@@ -1514,7 +1516,7 @@ impl<'a> Binder<'a> {
                         .or_else(|| crate::builtin_domains::full_label(column.domain, column.ty.element().is_some()))
                         .unwrap_or_else(|| column.ty.name().to_string()),
                     what,
-                    from
+                    self.label_of(ty, wire)
                 ),
                 pos,
             ).with_hint("You will need to rewrite or cast the expression.".to_string())),

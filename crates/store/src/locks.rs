@@ -288,6 +288,8 @@ pub struct Manager {
     state: Mutex<State>,
     image: Mutex<Option<SnapshotGuard>>,
     altered: Mutex<Altered>,
+    /// Whether any session has ever taken a session-level advisory lock.
+    advised: std::sync::atomic::AtomicBool,
     pub ssi: Arc<crate::ssi::Manager>,
     /// The cluster's transactions in progress.
     running: Arc<crate::running::Running>,
@@ -425,8 +427,8 @@ impl Manager {
     /// Release everything `pid` holds at the end of its transaction, whose
     /// work has been published if it was committed.
     pub fn end(&self,pid:u32,committed:bool) {
-        self.rewind(pid,0);
         let mut state = self.lock();
+        for (r,m) in state.history.remove(&pid).unwrap_or_default().iter().rev() { state.release(r,pid,*m); }
         let xid = state.xids.remove(&pid);
         state.pinned.remove(&pid);
         drop(state);
@@ -529,7 +531,12 @@ impl Manager {
     }
 
     /// The session-level advisory holds of `pid`.
-    pub fn session_holds(&self,pid:u32) -> SessionHolds { self.lock().session.get(&pid).cloned().unwrap_or_default() }
+    pub fn session_holds(&self,pid:u32) -> SessionHolds {
+        // Every statement of every session asks. One session's own holds
+        // change only in its own thread.
+        if !self.advised.load(std::sync::atomic::Ordering::Relaxed) { return SessionHolds::new(); }
+        self.lock().session.get(&pid).cloned().unwrap_or_default()
+    }
 
     /// Give `pid` the session-level holds back that it had: the statement
     /// that changed them runs again. One that somebody else took meanwhile
@@ -617,6 +624,7 @@ impl Client {
     }
 
     fn request(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
+        if session { self.manager.advised.store(true,std::sync::atomic::Ordering::Relaxed); }
         let mut state = self.manager.lock();
         let advisory = matches!(r,Resource::Advisory(..));
         if advisory {

@@ -155,7 +155,7 @@ impl<'a> Parser<'a> {
     fn two_phase(&mut self, what: TwoPhase) -> Result<Statement, SqlError> {
         let TokenKind::String(gid) = &self.peek().kind else { return Err(self.unexpected()); };
         let gid = gid.clone();
-        self.bump();
+        self.skip();
         Ok(Statement::TwoPhase(what, gid))
     }
 
@@ -169,6 +169,18 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         token
+    }
+
+    /// `bump` for a token that nobody needs, whose text isn't copied.
+    fn skip(&mut self) {
+        if self.pos < self.tokens.len() { self.pos += 1; }
+    }
+
+    /// Skips a token and says where it was.
+    fn passed(&mut self) -> usize {
+        let at = self.start();
+        self.skip();
+        at
     }
 
     fn start(&self) -> usize {
@@ -201,7 +213,7 @@ impl<'a> Parser<'a> {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
-            self.bump();
+            self.skip();
             true
         } else {
             false
@@ -218,7 +230,7 @@ impl<'a> Parser<'a> {
 
     fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.is(kind) {
-            self.bump();
+            self.skip();
             true
         } else {
             false
@@ -296,7 +308,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Word { text, quoted } if quoted || !(is_reserved(&text) || is_type_func_keyword(&text)) => {
-                self.bump();
+                self.skip();
                 Ok(Ident { name: text, position: token.start })
             }
             _ => Err(self.unexpected()),
@@ -307,7 +319,7 @@ impl<'a> Parser<'a> {
     fn label(&mut self) -> Result<String, SqlError> {
         match self.peek().kind.clone() {
             TokenKind::Word { text, .. } => {
-                self.bump();
+                self.skip();
                 Ok(text)
             }
             _ => Err(self.unexpected()),
@@ -347,7 +359,7 @@ impl<'a> Parser<'a> {
     /// `(p)` after the name of a time type: a number without a sign.
     fn time_precision(&mut self) -> Result<Vec<i64>, SqlError> {
         if self.peek().kind == TokenKind::LParen && !matches!(self.peek_n(1).kind, TokenKind::Number(_)) {
-            self.bump();
+            self.skip();
             return Err(self.unexpected());
         }
         self.type_modifiers()
@@ -361,7 +373,7 @@ impl<'a> Parser<'a> {
         loop {
             let negative = self.is_op("-");
             if negative {
-                self.bump();
+                self.skip();
             }
             let value = match &self.peek().kind {
                 TokenKind::Number(n) => n.parse::<i64>().ok(),
@@ -369,7 +381,7 @@ impl<'a> Parser<'a> {
             };
             match value {
                 Some(v) => {
-                    self.bump();
+                    self.skip();
                     modifiers.push(if negative { -v } else { v });
                 }
                 None => return Err(self.unexpected()),
@@ -388,7 +400,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word { text, quoted } => (text, quoted),
             _ => return Err(self.unexpected()),
         };
-        self.bump();
+        self.skip();
         if !quoted && text == "pg_catalog" && self.eat(&TokenKind::Dot) {
             self.enter()?;
             let ty = self.type_name()?;
@@ -467,7 +479,7 @@ impl<'a> Parser<'a> {
         let array = self.eat_kw("array");
         let mut dimensions = 0u16;
         while self.eat(&TokenKind::LBracket) {
-            if matches!(self.peek().kind,TokenKind::Number(_)) { self.bump(); }
+            if matches!(self.peek().kind,TokenKind::Number(_)) { self.skip(); }
             self.expect(&TokenKind::RBracket)?;
             dimensions = dimensions.checked_add(1).ok_or_else(|| self.unexpected())?;
         }
@@ -486,7 +498,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("begin") && self.is_kw_n(1, "atomic") || depth > 0 && self.is_kw("case") {
                 depth = depth.saturating_add(1);
             } else if depth > 0 && self.is_kw("end") { depth -= 1; }
-            self.bump();
+            self.skip();
         }
         if depth != 0 { return Err(self.unexpected()); }
         Ok(Statement::Routine(self.src.get(start..self.start()).unwrap_or("").trim().to_string()))
@@ -507,7 +519,7 @@ impl<'a> Parser<'a> {
         let at = self.language_at().ok_or_else(|| self.unexpected())?;
         if self.is_kw_n(at + 2, "handler") { return self.utility(); }
         let skip = self.is_kw_n(1, "or");
-        for _ in 0..=at { self.bump(); }
+        for _ in 0..=at { self.skip(); }
         let name = self.col_id()?.name;
         Ok(Statement::Extension { create: true, names: vec![name], skip, schema: None, cascade: false, alter: false, version: None })
     }
@@ -515,7 +527,7 @@ impl<'a> Parser<'a> {
     // ---- Statements ----
 
     fn setting_value(&mut self, name: &str) -> Result<String,SqlError> {
-        let sign = if self.is_op("-") { self.bump(); "-" } else if self.is_op("+") { self.bump(); "+" } else { "" };
+        let sign = if self.is_op("-") { self.skip(); "-" } else if self.is_op("+") { self.skip(); "+" } else { "" };
         let value = self.copy_value()?;
         // Each item of a list of names is one name, whatever it contains.
         let listed = matches!(name,"search_path"|"temp_tablespaces"|"local_preload_libraries"|"session_preload_libraries");
@@ -551,7 +563,7 @@ impl<'a> Parser<'a> {
         let dotted = matches!(self.peek_n(1).kind,TokenKind::Dot);
         if command == "set" {
             if self.is_kw("session") && self.is_kw_n(1,"characteristics") {
-                self.bump(); self.bump();
+                self.skip(); self.skip();
                 self.expect_kw("as")?;
                 self.expect_kw("transaction")?;
                 let modes = self.transaction_modes("default_")?;
@@ -560,11 +572,11 @@ impl<'a> Parser<'a> {
             if !dotted && self.eat_kw("local") { command = "set local".to_string(); }
             else if !dotted && !self.is_kw_n(1,"authorization") { self.eat_kw("session"); }
             if self.is_kw("transaction") && !dotted {
-                self.bump();
+                self.skip();
                 if self.is_kw("snapshot") {
-                    self.bump();
+                    self.skip();
                     let TokenKind::String(id) = self.peek().kind.clone() else { return Err(self.unexpected()); };
-                    self.bump();
+                    self.skip();
                     if command == "set local" {
                         return Err(SqlError::new(codes::FEATURE_NOT_SUPPORTED,"SET LOCAL TRANSACTION SNAPSHOT is not implemented".to_string()));
                     }
@@ -576,24 +588,24 @@ impl<'a> Parser<'a> {
         }
         let set = command != "show" && command != "reset";
         let mut spaced = true;
-        let name = if self.is_kw("time") && self.is_kw_n(1,"zone") { self.bump(); self.bump(); "timezone".to_string() }
-            else if self.is_kw("session") && self.is_kw_n(1,"authorization") { self.bump(); self.bump(); "session_authorization".to_string() }
-            else if self.is_kw("role") && !self.is_kw_n(1,"to") && !matches!(&self.peek_n(1).kind,TokenKind::Op(o) if o == "=") { self.bump(); "role".to_string() }
+        let name = if self.is_kw("time") && self.is_kw_n(1,"zone") { self.skip(); self.skip(); "timezone".to_string() }
+            else if self.is_kw("session") && self.is_kw_n(1,"authorization") { self.skip(); self.skip(); "session_authorization".to_string() }
+            else if self.is_kw("role") && !self.is_kw_n(1,"to") && !matches!(&self.peek_n(1).kind,TokenKind::Op(o) if o == "=") { self.skip(); "role".to_string() }
             else if set && self.is_kw("names") {
                 // `SET NAMES` alone is the default.
-                self.bump();
+                self.skip();
                 if self.is(&TokenKind::Semicolon) || self.is(&TokenKind::Eof) {
                     return Ok(Statement::Setting { command, name: "client_encoding".to_string(), value: None });
                 }
                 "client_encoding".to_string()
             } else if set && self.is_kw("xml") && self.is_kw_n(1,"option") {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 let word = self.label()?.to_ascii_lowercase();
                 if !matches!(word.as_str(),"document" | "content") { return Err(self.unexpected()); }
                 return Ok(Statement::Setting { command, name: "xmloption".to_string(), value: Some(word) });
             } else if !set && self.is_kw("transaction") {
-                self.bump();
+                self.skip();
                 self.expect_kw("isolation")?;
                 self.expect_kw("level")?;
                 "transaction_isolation".to_string()
@@ -606,7 +618,7 @@ impl<'a> Parser<'a> {
             };
         if !set { return Ok(Statement::Setting { command, name, value: None }); }
         if !spaced {
-            if self.is_op("=") { self.bump(); } else { self.expect_kw("to")?; }
+            if self.is_op("=") { self.skip(); } else { self.expect_kw("to")?; }
         }
         if self.eat_kw("default") || spaced && name == "timezone" && self.eat_kw("local") {
             return Ok(Statement::Setting { command, name, value: None });
@@ -677,7 +689,7 @@ impl<'a> Parser<'a> {
             "reindex" => self.reindex(),
             "cluster" => self.cluster(),
             "set" if self.is_kw_n(1,"constraints") => {
-                self.bump(); self.bump();
+                self.skip(); self.skip();
                 let mut ids = Vec::new();
                 if !self.eat_kw("all") {
                     loop {
@@ -698,9 +710,9 @@ impl<'a> Parser<'a> {
             "alter" if self.keyword_n(1) == Some("large") => self.utility(),
             "alter" if self.is_kw_n(1,"table") && (2..9).any(|n| self.is_kw_n(n,"row") && self.is_kw_n(n+1,"level")) => self.utility(),
             "set" | "show" | "reset" => self.setting(),
-            "call" => { self.bump(); self.expr().map(Statement::Call) }
+            "call" => { self.skip(); self.expr().map(Statement::Call) }
             "refresh" => {
-                self.bump();
+                self.skip();
                 self.expect_kw("materialized")?;
                 self.expect_kw("view")?;
                 let concurrent = self.eat_kw("concurrently");
@@ -724,12 +736,12 @@ impl<'a> Parser<'a> {
             "alter" if self.is_kw_n(1, "table") && (2..7).any(|n| matches!(self.keyword_n(n), Some("enable" | "disable"))) => self.utility(),
             "copy" => self.copy_statement(),
             "prepare" if self.keyword_n(1) == Some("transaction") && matches!(self.peek_n(2).kind, TokenKind::String(_)) => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Prepare)
             }
             "prepare" => {
-                self.bump();
+                self.skip();
                 let name = self.col_id()?.name;
                 let mut types = Vec::new();
                 if self.eat(&TokenKind::LParen) {
@@ -744,7 +756,7 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Prepare(name, types, Box::new(self.statement()?)))
             }
             "execute" => {
-                self.bump();
+                self.skip();
                 let name = self.col_id()?.name;
                 let mut args = Vec::new();
                 if self.eat(&TokenKind::LParen) {
@@ -755,12 +767,12 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Execute(name, args))
             }
             "deallocate" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("prepare");
                 Ok(Statement::Deallocate(if self.eat_kw("all") { None } else { Some(self.col_id()?.name) }))
             }
             "discard" => {
-                self.bump();
+                self.skip();
                 let what = match self.keyword() {
                     Some("all") => Discard::All,
                     Some("plans") => Discard::Plans,
@@ -768,7 +780,7 @@ impl<'a> Parser<'a> {
                     Some("temp" | "temporary") => Discard::Temp,
                     _ => return Err(self.unexpected()),
                 };
-                self.bump();
+                self.skip();
                 Ok(Statement::Discard(what))
             }
             "select" => self.select().map(Statement::Select),
@@ -784,7 +796,7 @@ impl<'a> Parser<'a> {
             "delete" => self.delete().map(Statement::Delete),
             "merge" => self.merge().map(Statement::Merge),
             "lock" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("table");
                 let mut names = Vec::new();
                 loop {
@@ -792,7 +804,7 @@ impl<'a> Parser<'a> {
                     let paren = only && self.eat(&TokenKind::LParen);
                     names.push((self.qualified_name()?, only));
                     if paren { self.expect(&TokenKind::RParen)?; }
-                    if !only && self.is_op("*") { self.bump(); }
+                    if !only && self.is_op("*") { self.skip(); }
                     if !self.eat(&TokenKind::Comma) { break; }
                 }
                 let mode = if self.eat_kw("in") {
@@ -817,7 +829,7 @@ impl<'a> Parser<'a> {
             "create" => self.create(),
             "alter" => self.alter(),
             "truncate" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("table");
                 let mut names = Vec::new();
                 let mut only = Vec::new();
@@ -826,7 +838,7 @@ impl<'a> Parser<'a> {
                     let paren = alone && self.eat(&TokenKind::LParen);
                     names.push(self.qualified_name()?);
                     if paren { self.expect(&TokenKind::RParen)?; }
-                    if !alone && self.is_op("*") { self.bump(); }
+                    if !alone && self.is_op("*") { self.skip(); }
                     only.push(alone);
                     if !self.eat(&TokenKind::Comma) { break; }
                 }
@@ -840,7 +852,7 @@ impl<'a> Parser<'a> {
             "drop" => self.drop(),
             "explain" => self.explain(),
             "begin" | "start" => {
-                self.bump();
+                self.skip();
                 if word == "start" {
                     self.expect_kw("transaction")?;
                 } else if !self.eat_kw("work") {
@@ -855,7 +867,7 @@ impl<'a> Parser<'a> {
                             _ => {}
                         }
                     }
-                    self.bump();
+                    self.skip();
                 }
                 if word == "start" {
                     return Ok(Statement::Start(match begin {
@@ -865,37 +877,37 @@ impl<'a> Parser<'a> {
                 Ok(begin)
             }
             "commit" if self.keyword_n(1) == Some("prepared") => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Commit)
             }
             "rollback" if self.keyword_n(1) == Some("prepared") => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Rollback)
             }
             "commit" | "end" => {
-                self.bump();
+                self.skip();
                 if !self.eat_kw("work") {
                     self.eat_kw("transaction");
                 }
                 Ok(if self.chain()? { Statement::Chain(true) } else { Statement::Commit })
             }
             "checkpoint" => {
-                self.bump();
+                self.skip();
                 Ok(Statement::Checkpoint)
             }
             "savepoint" => {
-                self.bump();
+                self.skip();
                 Ok(Statement::Savepoint(self.col_id()?.name))
             }
             "release" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("savepoint");
                 Ok(Statement::Release(self.col_id()?.name))
             }
             "rollback" | "abort" => {
-                self.bump();
+                self.skip();
                 if !self.eat_kw("work") {
                     self.eat_kw("transaction");
                 }

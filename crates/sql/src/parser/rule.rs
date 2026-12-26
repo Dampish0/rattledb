@@ -117,7 +117,7 @@ impl<'a> Parser<'a> {
         if missing { self.expect_kw("exists")?; }
         self.eat_kw("only");
         let table = self.qualified_name()?;
-        if self.is_op("*") { self.bump(); }
+        if self.is_op("*") { self.skip(); }
         let enable = self.eat_kw("enable");
         if !enable { self.expect_kw("disable")?; }
         let mode = if !enable { 'D' } else if self.eat_kw("replica") { 'R' } else if self.eat_kw("always") { 'A' } else { 'O' };

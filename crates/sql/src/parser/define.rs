@@ -5,9 +5,9 @@ use super::*;
 impl<'a> Parser<'a> {
     pub(super) fn signed(&mut self) -> Result<i64, SqlError> {
         let neg = self.is_op("-");
-        if neg || self.is_op("+") { self.bump(); }
+        if neg || self.is_op("+") { self.skip(); }
         let TokenKind::Number(n) = self.peek().kind.clone() else { return Err(self.unexpected()); };
-        self.bump();
+        self.skip();
         let value = if neg { format!("-{}", n) } else { n };
         value.parse().map_err(|_| SqlError::new("22003", format!("value \"{}\" is out of range for type bigint",value)))
     }
@@ -20,7 +20,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn sequence(&mut self, alter: bool) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let missing_ok = self.eat_kw("if");
         if missing_ok {
             if !alter { self.expect_kw("not")?; }
@@ -155,7 +155,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn enum_label(&mut self) -> Result<String,SqlError> {
-        if let TokenKind::String(s) = self.peek().kind.clone() { self.bump(); Ok(s) }
+        if let TokenKind::String(s) = self.peek().kind.clone() { self.skip(); Ok(s) }
         else { Err(self.unexpected()) }
     }
 
@@ -254,7 +254,7 @@ impl<'a> Parser<'a> {
             let at = self.start();
             let attribute = self.label()?;
             if !self.is_op("=") { return Err(self.unexpected()); }
-            self.bump();
+            self.skip();
             let twice = if attribute == "subtype" {
                 subtype.replace(self.type_name()?).is_some()
             } else {
@@ -296,12 +296,12 @@ impl<'a> Parser<'a> {
             }
             Domain(ty,actions)
         } else if !create && self.is_kw("rename") && matches!(&self.peek_n(1).kind,TokenKind::Word { text,.. } if text == "to") {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             Rename(self.col_id()?.name,domain)
         } else if !create && self.is_kw("set") && matches!(&self.peek_n(1).kind,TokenKind::Word { text,.. } if text == "schema") {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             SetSchema(self.col_id()?.name,domain)
         } else if domain { AlterDomain(self.domain_action(true)?) }
         else if create {
@@ -439,7 +439,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn timing(&mut self) -> Result<Option<bool>,SqlError> {
         let no = self.is_kw("not") && self.is_kw_n(1,"deferrable");
-        if no { self.bump(); }
+        if no { self.skip(); }
         let mut mode = if self.eat_kw("deferrable") && !no { Some(false) } else { None };
         if self.eat_kw("initially") {
             if self.eat_kw("deferred") {
@@ -518,12 +518,12 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Dot)?;
             }
             let op = self.op().map(str::to_string).ok_or_else(|| self.unexpected())?;
-            self.bump();
+            self.skip();
             self.expect(&TokenKind::RParen)?;
             return Ok(op);
         }
         let op = self.op().map(str::to_string).ok_or_else(|| self.unexpected())?;
-        self.bump();
+        self.skip();
         Ok(op)
     }
 
@@ -558,8 +558,8 @@ impl<'a> Parser<'a> {
     /// The `USING INDEX TABLESPACE name` of a key constraint.
     pub(super) fn index_tablespace(&mut self) -> Result<(),SqlError> {
         if self.is_kw("using") && self.is_kw_n(1,"index") && self.is_kw_n(2,"tablespace") {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             self.tablespace()?;
         }
         Ok(())
@@ -586,15 +586,15 @@ impl<'a> Parser<'a> {
             let name = self.parameter()?;
             let mut value = "true".to_string();
             if self.is_op("=") {
-                self.bump();
+                self.skip();
                 let negative = self.is_op("-");
-                if negative || self.is_op("+") { self.bump(); }
+                if negative || self.is_op("+") { self.skip(); }
                 value = match &self.peek().kind {
                     TokenKind::Number(n) | TokenKind::String(n) => n.clone(),
                     TokenKind::Word { text, .. } => text.clone(),
                     _ => return Err(self.unexpected()),
                 };
-                self.bump();
+                self.skip();
                 if negative { value = format!("-{}",value); }
             }
             options.push((name,value));
@@ -625,7 +625,7 @@ impl<'a> Parser<'a> {
 
     /// `COLLATE name`, placed at its keyword.
     pub(super) fn collate_clause(&mut self) -> Result<Ident,SqlError> {
-        let position = self.bump().start;
+        let position = self.passed();
         Ok(Ident { position, ..self.collation_name()? })
     }
 
@@ -649,7 +649,7 @@ impl<'a> Parser<'a> {
 
     /// `expr COLLATE name`, at the keyword.
     pub(super) fn collated(&mut self, expr: Expr) -> Result<Expr,SqlError> {
-        let at = self.bump().start;
+        let at = self.passed();
         let name = self.collation_name()?;
         let name = self.node(ExprKind::String(name.name), name.position)?;
         self.node(ExprKind::Function { name: "#collate".to_string(),
@@ -657,7 +657,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn create_table(&mut self) -> Result<CreateTable, SqlError> {
-        self.bump();
+        self.skip();
         let if_not_exists = if self.eat_kw("if") {
             self.expect_kw("not")?;
             self.expect_kw("exists")?;
@@ -719,7 +719,7 @@ impl<'a> Parser<'a> {
         let using = if self.eat_kw("using") { Some(self.col_id()?.name) } else { None };
         let mut parameters = Vec::new();
         if self.is_kw("without") && self.is_kw_n(1,"oids") {
-            self.bump(); self.bump();
+            self.skip(); self.skip();
         } else if self.eat_kw("with") {
             parameters = self.parameters()?;
         }
@@ -729,7 +729,7 @@ impl<'a> Parser<'a> {
 
     /// `LIKE source {INCLUDING | EXCLUDING} ...`.
     fn like(&mut self, at: usize) -> Result<Like,SqlError> {
-        self.bump();
+        self.skip();
         let source = self.qualified_name()?;
         let mut options = 0u16;
         loop {
@@ -741,7 +741,7 @@ impl<'a> Parser<'a> {
                 Some("identity") => Like::IDENTITY, Some("indexes") => Like::INDEXES, Some("statistics") => Like::STATISTICS,
                 Some("storage") => Like::STORAGE, _ => return Err(self.unexpected()),
             };
-            self.bump();
+            self.skip();
             if adds { options |= what; } else { options &= !what; }
         }
         Ok(Like { at, source, options })
@@ -768,7 +768,7 @@ impl<'a> Parser<'a> {
         }
         match self.keyword() {
             Some("primary") => {
-                self.bump();
+                self.skip();
                 self.expect_kw("key")?;
                 self.expect(&TokenKind::LParen)?;
                 let mut list = Vec::new();
@@ -819,9 +819,9 @@ impl<'a> Parser<'a> {
             TypeName { dimensions: 0, name: String::new(), modifiers: Vec::new(), position: name.position }
         } else { self.type_name()? };
         let mut storage = None;
-        if !self.untyped && self.is_kw("storage") { self.bump(); storage = Some(self.label()?); }
+        if !self.untyped && self.is_kw("storage") { self.skip(); storage = Some(self.label()?); }
         let mut compression = None;
-        if !self.untyped && self.is_kw("compression") { self.bump(); compression = Some(self.label()?); }
+        if !self.untyped && self.is_kw("compression") { self.skip(); compression = Some(self.label()?); }
         let mut not_null = false;
         let mut identity = None;
         let mut constraints = Vec::new();
@@ -841,16 +841,16 @@ impl<'a> Parser<'a> {
             let constraint = if named { Some(self.col_id()?.name) } else { None };
             match self.keyword() {
                 Some("not") => {
-                    self.bump();
+                    self.skip();
                     self.expect_kw("null")?;
                     not_null = true;
                 }
                 Some("null") => {
-                    self.bump();
+                    self.skip();
                     explicit_null = true;
                 }
                 Some("primary") => {
-                    self.bump();
+                    self.skip();
                     self.expect_kw("key")?;
                     if primary_key || pk_taken {
                         return Err(SqlError::at(
@@ -865,7 +865,7 @@ impl<'a> Parser<'a> {
                     key_name = constraint;
                 }
                 Some("unique") => {
-                    self.bump();
+                    self.skip();
                     unique = true;
                     options.nulls_equal = self.nulls_equal()?;
                     self.index_tablespace()?;
@@ -873,7 +873,7 @@ impl<'a> Parser<'a> {
                     unique_name = constraint;
                 }
                 Some("default") => {
-                    self.bump();
+                    self.skip();
                     if default.is_some() {
                         return Err(SqlError::at(
                             codes::SYNTAX_ERROR,
@@ -893,7 +893,7 @@ impl<'a> Parser<'a> {
                 Some("check" | "references") => constraints.push(self.constraint(constraint, Some(name.clone()))?),
                 Some("generated") => {
                     if self.is_kw_n(1,"always") && self.is_kw_n(2,"as") && !self.is_kw_n(3,"identity") {
-                        self.bump(); self.bump(); self.bump();
+                        self.skip(); self.skip(); self.skip();
                         self.expect(&TokenKind::LParen)?;
                         generated = Some(self.expr()?);
                         self.expect(&TokenKind::RParen)?;

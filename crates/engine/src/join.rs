@@ -2,11 +2,13 @@
 //! survive USING. A separate list describes unqualified references and star order.
 
 use super::*;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use sql::{JoinCondition, JoinKind, TableRef};
 use system::Sought;
 use query::parallel::{self, Turn};
+use lookup::{equal, Gate, Held, Met, Pairing, Rows};
+pub(crate) use lookup::Lookup;
+
+mod lookup;
 
 /// The name of a column that a stored definition doesn't know. Only the
 /// whole row of its table has it.
@@ -945,19 +947,18 @@ impl Input {
                     step.right.reading(engine,&own,step.right_width,from,theirs(step),share.is_some()).map(Some)
                 };
                 let other = stored(head,&after)?;
-                let right = || match &other {
-                    Some((table,policy)) => table.rows(engine,policy.as_ref()),
-                    None => head.right.rows_for(engine,outer,&Sought::default(),theirs(head)),
+                let gather = |step: &Step,stored: &Option<(Reading,Option<policies::Filter>)>,gate: &Gate| match stored {
+                    Some((table,policy)) => Held::read(engine,gate,table,policy.as_ref()),
+                    None => Held::all(engine,gate,step.right.rows_for(engine,outer,&Sought::default(),theirs(step))?),
                 };
+                let right = |gate: &Gate| gather(head,&other,gate);
                 let flow = Flow { left:&table,policy:policy.as_ref(),hash:head,lookups:head,first:!head.right.is_stored(),right:&right,other:other.as_ref(),
                     wanted:theirs(head),after:&after,verify:&after,skip };
                 let mut stages = Vec::new();
                 for (step,after) in later.into_iter().zip(tests) {
-                    let right = match stored(step,&after)? {
-                        Some((table,policy)) => table.rows(engine,policy.as_ref())?,
-                        None => step.right.rows_for(engine,outer,&Sought::default(),theirs(step))?,
-                    };
-                    stages.push(Stage { pairing: Pairing::new(engine,step,right)?,after,skip });
+                    let other = stored(step,&after)?;
+                    let pairing = Pairing::new(engine,step,theirs(step),&|gate| gather(step,&other,gate))?;
+                    stages.push(Stage { pairing,after,skip });
                 }
                 if done == self.steps.len() { return flow.through(engine,outer,&stages,share,emit); }
                 flow.through(engine,outer,&stages,None,&mut |row| {
@@ -989,7 +990,7 @@ struct Flow<'a> {
     lookups: &'a Step,
     /// Whether to get the right side's rows before any of the left's.
     first: bool,
-    right: &'a dyn Fn() -> Result<Vec<Row>,SqlError>,
+    right: Rows<'a>,
     /// How `right` reads a stored table.
     other: Option<&'a (Reading<'a>,Option<policies::Filter>)>,
     /// Which of the right side's columns matter.
@@ -1018,7 +1019,7 @@ fn staged(stages: &[Stage], mets: &mut [Met], engine: &Execution, outer: &[Value
     })
 }
 
-impl Flow<'_> {
+impl<'a> Flow<'a> {
     /// `run` with more joins after it. The rows come in the order that they
     /// have when each join waits for all rows of the one before.
     fn through(&self,engine:&Execution,outer:&[Value],stages:&[Stage],share:Option<Share>,emit:Emit) -> Result<(),SqlError> {
@@ -1058,14 +1059,16 @@ impl Flow<'_> {
         Ok(())
     }
 
+    fn waiting(&self,engine:&Execution) -> Result<Pairing<'a>,SqlError> { Pairing::new(engine,self.hash,self.wanted,self.right) }
+
     fn run(&self,engine:&Execution,outer:&[Value],share:Option<Share>,emit:Emit) -> Result<(),SqlError> {
         let db = engine.engine;
         let probe = if self.first { None } else { self.lookups.probe(db)? };
         if let Some(share) = share { if self.turned(engine,outer,probe.as_ref(),share,&mut *emit)? { return Ok(()); } }
-        let mut pairing = if self.first { Some(Pairing::new(engine,self.hash,(self.right)()?)?) } else { None };
+        let mut pairing = if self.first { Some(self.waiting(engine)?) } else { None };
         if let Some(share) = share {
             if self.divides(engine,probe.as_ref())? {
-                let all = match pairing.take() { Some(p) => p, None => Pairing::new(engine,self.hash,(self.right)()?)? };
+                let all = match pairing.take() { Some(p) => p, None => self.waiting(engine)? };
                 if let Some(met) = self.shared(outer,self.left,&all,share)? {
                     all.unmatched(engine,outer,&met,&mut |r| if admits(engine,self.after,self.skip,r)? { emit(r) } else { Ok(true) })?;
                     return Ok(());
@@ -1089,7 +1092,7 @@ impl Flow<'_> {
             held.push(std::mem::take(row));
             if held.len() % MANY != 0 { return Ok(true); }
             if let Some(p) = &probe { if !self.lookups.hashes(db,p,held.len())? { return Ok(true); } }
-            let p = Pairing::new(engine,self.hash,(self.right)()?)?;
+            let p = self.waiting(engine)?;
             for a in std::mem::take(&mut held) {
                 more = p.pair(engine,outer,&a,&mut met,&mut |r| emit(r,false))?;
                 if !more { break; }
@@ -1103,7 +1106,7 @@ impl Flow<'_> {
                 self.lookups.look_up(engine,outer,p,&held,self.wanted,&mut |r| emit(r,true))?;
                 return Ok(());
             }
-            _ => Pairing::new(engine,self.hash,(self.right)()?)?,
+            _ => self.waiting(engine)?,
         };
         for a in &held {
             if !more { break; }
@@ -1127,7 +1130,7 @@ impl Flow<'_> {
         let most = size / PROBE;
         let worth = if self.left.terms.is_empty() { most } else { size.saturating_mul(PROBE) };
         if size < parallel::LARGE || mine > worth { return Ok(false); }
-        let keys = Lookup::equal(self.hash.on.as_ref(),&self.hash.pairs,&self.hash.hints,self.hash.left_width,self.hash.left_width.saturating_add(self.hash.right_width));
+        let keys = equal(self.hash.on.as_ref(),&self.hash.pairs,&self.hash.hints,self.hash.left_width,self.hash.left_width.saturating_add(self.hash.right_width));
         if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(false); }
         let Some(held) = self.left.up_to(engine,self.policy,most)? else { return Ok(false); };
         if held.is_empty() { return Ok(true); }
@@ -1379,7 +1382,7 @@ impl Step {
     fn hashes(&self, db: &Engine, probe: &Probe, left: usize) -> Result<bool, SqlError> {
         let [(table,_)] = probe.parts.as_slice() else { return Ok(false); };
         if left < MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(false); }
-        let keys = Lookup::equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width));
+        let keys = equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width));
         if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(false); }
         Ok(db.tx()?.about(table.oid).map_or(false,|rows| rows <= left.saturating_mul(PROBE)))
     }
@@ -1477,7 +1480,7 @@ impl Step {
         let Some(table) = source.catalog(engine.engine)? else { return Ok(sought); };
         // With many rows most of the table is wanted anyway.
         if left.len() > MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(sought); }
-        for (a,b) in Lookup::equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width)) {
+        for (a,b) in equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width)) {
             // A value that can't be computed might not be asked for.
             if !quiet(a) { continue; }
             let Some(at) = access::column(b).and_then(|n| n.checked_sub(self.left_width)) else { continue; };
@@ -1591,11 +1594,12 @@ impl Step {
     fn paired(&self,e:&Execution,outer:&[Value],left:Tracked,right:Tracked,before:usize,out:&mut Tracked) -> Result<(),SqlError> {
         let (rights,rows): (Vec<Vec<Part>>,Vec<Row>) = right.into_iter().unzip();
         let lookup = Lookup::new(e,self.on.as_ref(),&self.pairs,&self.hints,self.left_width,self.right_width,&rows)?;
+        let mut key = Vec::new();
         let mut matched = vec![false; rows.len()];
         for (parts,row) in &left {
             e.engine.check_cancel()?;
             let mut found = false;
-            for &n in lookup.of(e,row)? {
+            for n in lookup.of(e,row,&mut key)? {
                 let (Some(b),Some(more),Some(hit)) = (rows.get(n),rights.get(n),matched.get_mut(n)) else { continue; };
                 e.engine.check_cancel()?;
                 let mut joined = row.clone();
@@ -1634,7 +1638,7 @@ impl Step {
 
     /// Join rows that are all at hand.
     fn execute(&self, engine: &Execution, outer: &[Value], left: &[Row], right: Vec<Row>, emit: Emit) -> Result<bool, SqlError> {
-        let pairing = Pairing::new(engine,self,right)?;
+        let pairing = Pairing::with(engine,self,right)?;
         let mut met = Met::default();
         for a in left { if !pairing.pair(engine,outer,a,&mut met,emit)? { return Ok(false); } }
         pairing.unmatched(engine,outer,&met,emit)
@@ -1652,88 +1656,6 @@ pub(super) type Job<'a> = dyn Fn(&Execution,&Turn,Emit) -> Result<(),SqlError> +
 /// go where those of an [`Emit`] go. False if there are no threads for it,
 /// and then nothing has happened.
 pub(super) type Share<'a> = &'a dyn Fn(&Table,&access::Path,&Job) -> Result<bool,SqlError>;
-
-/// The right side of a join, waiting for rows of the left.
-struct Pairing<'a> {
-    step: &'a Step,
-    /// What a row of the left side needs to match anything.
-    own: Vec<&'a Bound>,
-    rows: Vec<Row>,
-    lookup: Lookup<'a>,
-    /// It is the left side of an inner join, waiting for rows of the right.
-    turned: bool,
-}
-
-/// What a [`Pairing`] has done with some rows of the left side.
-#[derive(Default)]
-struct Met {
-    /// Which of the right side's rows have been joined to something, if that matters.
-    matched: Vec<bool>,
-    joined: Row,
-}
-
-impl Met {
-    fn add(&mut self,other: Met) {
-        if self.matched.is_empty() { self.matched = other.matched; return; }
-        for (mine,hit) in self.matched.iter_mut().zip(other.matched) { *mine |= hit; }
-    }
-}
-
-impl<'a> Pairing<'a> {
-    fn new(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
-        let (own,others) = step.one_sided();
-        // The other joins give back the rows of the right side without a match.
-        let rows = if matches!(step.kind,JoinKind::Left | JoinKind::Inner) { passing(engine,rows,step.left_width,&others)? } else { rows };
-        let lookup = Lookup::new(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,&rows)?;
-        Ok(Pairing { step,own,rows,lookup,turned: false })
-    }
-
-    /// For an inner join, with the `rows` of the left side.
-    fn turned(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
-        let (others,own) = step.one_sided();
-        let rows = passing(engine,rows,0,&others)?;
-        let lookup = Lookup::either(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,&rows,true)?;
-        Ok(Pairing { step,own,rows,lookup,turned: true })
-    }
-
-    /// Join one row of the left side, or the right one if it is turned.
-    fn pair(&self, engine: &Execution, outer: &[Value], left: &[Value], met: &mut Met, emit: Emit) -> Result<bool,SqlError> {
-        engine.engine.check_cancel()?;
-        let mut found = false;
-        let keeps = matches!(self.step.kind,JoinKind::Right | JoinKind::Full);
-        if keeps && met.matched.is_empty() { met.matched.resize(self.rows.len(),false); }
-        let places = if admits(engine,&self.own,self.lookup.before,left)? { self.lookup.of(engine,left)? } else { &[] };
-        for &n in places {
-            let Some(b) = self.rows.get(n) else { continue; };
-            engine.engine.check_cancel()?;
-            met.joined.clear();
-            let (first,then) = if self.turned { (b.as_slice(),left) } else { (left,b.as_slice()) };
-            met.joined.extend_from_slice(first);
-            met.joined.extend_from_slice(then);
-            if self.step.combined(engine,outer,&mut met.joined,None)? {
-                found = true;
-                if keeps { if let Some(hit) = met.matched.get_mut(n) { *hit = true; } }
-                if !emit(&mut met.joined)? { return Ok(false); }
-            }
-        }
-        if !found && matches!(self.step.kind,JoinKind::Left | JoinKind::Full) {
-            if let Some(mut row) = self.step.padded(engine,outer,left,Side::Right)? { return emit(&mut row); }
-        }
-        Ok(true)
-    }
-
-    /// After the last row of the left side, what the right one has left.
-    fn unmatched(&self, engine: &Execution, outer: &[Value], met: &Met, emit: Emit) -> Result<bool,SqlError> {
-        if matches!(self.step.kind,JoinKind::Right | JoinKind::Full) {
-            for (n,b) in self.rows.iter().enumerate() {
-                if met.matched.get(n) == Some(&true) { continue; }
-                if let Some(mut row) = self.step.padded(engine,outer,b,Side::Left)? { if !emit(&mut row)? { return Ok(false); } }
-            }
-        }
-        engine.engine.memory.sub(self.lookup.bytes);
-        Ok(true)
-    }
-}
 
 /// One source's share of a joined row: where the row is stored, unless it
 /// can't be locked, and its values. None where an outer join padded it.
@@ -2229,137 +2151,6 @@ pub(super) fn bind_from(engine: &Engine, env: &Scope, from: &[sql::FromItem], ou
     Ok((scope, inputs))
 }
 
-/// Finds the rows of the right side that can match a row of the left one,
-/// by the values that a condition says must be equal.
-pub(super) struct Lookup<'a> {
-    /// What must be equal, of a row that asks and of one of the rows here.
-    keys: Vec<(&'a Bound,&'a Bound)>,
-    /// Where in `order` the rows with these values are.
-    places: HashMap<Vec<u8>,(usize,usize)>,
-    order: Vec<usize>,
-    /// Every row, when no such values are known or computing one can fail.
-    every: Vec<usize>,
-    /// Whether computing a value can fail. The condition might never have
-    /// been tested for that row, so then every row is compared.
-    fallible: bool,
-    /// What it has counted as held.
-    pub bytes: usize,
-    /// How many columns come before those of the rows that ask.
-    before: usize,
-}
-
-impl<'a> Lookup<'a> {
-    /// `on`, `pairs` and `hints` read `left` columns followed by those of `rows`.
-    pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
-        Self::either(engine,on,pairs,hints,left,width,rows,false)
-    }
-
-    /// `new`, or if `turned`, for `rows` of the left side: then rows of the
-    /// right one ask.
-    fn either(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row],
-        turned: bool) -> Result<Lookup<'a>,SqlError> {
-        let mut lookup = Lookup { keys:Vec::new(),places:HashMap::new(),order:Vec::new(),every:Vec::new(),fallible:false,bytes:0,before:if turned { left } else { 0 } };
-        // Looking a few rows up costs more than comparing them.
-        if rows.len() > 4 && !on.map_or(false,Bound::can_call) { lookup.keys = Self::equal(on,pairs,hints,left,left.saturating_add(width)); }
-        if turned { for k in &mut lookup.keys { *k = (k.1,k.0); } }
-        let left = if turned { 0 } else { left };
-        lookup.fallible = lookup.keys.iter().any(|(a,b)| !quiet(a) || !quiet(b));
-        if lookup.keys.is_empty() || lookup.fallible {
-            lookup.bytes = rows.len().saturating_mul(std::mem::size_of::<usize>());
-            engine.hold(lookup.bytes)?;
-            lookup.every = (0..rows.len()).collect();
-        }
-        if lookup.keys.is_empty() { return Ok(lookup); }
-        // Rows with the same values are a chain first: a list for each would
-        // cost more than all the rest where most values are there once.
-        let mut next = vec![usize::MAX; rows.len()];
-        for (n,b) in rows.iter().enumerate() {
-            engine.engine.check_cancel()?;
-            let key = match Self::key(engine,lookup.keys.iter().map(|k| k.1),b,left) {
-                Err(_) if lookup.fallible => {
-                    lookup.keys.clear();
-                    lookup.places.clear();
-                    return Ok(lookup);
-                }
-                key => key?,
-            };
-            if let Some(key) = key {
-                let bytes = key.len().saturating_add(crate::query::KEY + std::mem::size_of::<usize>());
-                engine.hold(bytes)?;
-                lookup.bytes = lookup.bytes.saturating_add(bytes);
-                match lookup.places.entry(key) {
-                    Entry::Occupied(mut found) => {
-                        let (_,last) = found.get_mut();
-                        if let Some(link) = next.get_mut(*last) { *link = n; }
-                        *last = n;
-                    }
-                    Entry::Vacant(free) => { free.insert((n,n)); }
-                }
-            }
-        }
-        lookup.order.reserve(rows.len());
-        for place in lookup.places.values_mut() {
-            let start = lookup.order.len();
-            let mut at = place.0;
-            while let Some(&then) = next.get(at) {
-                // Each row is in one chain.
-                if lookup.order.len() >= rows.len() { break; }
-                lookup.order.push(at);
-                at = then;
-            }
-            *place = (start,lookup.order.len());
-        }
-        Ok(lookup)
-    }
-
-    fn equal(on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, end: usize) -> Vec<(&'a Bound,&'a Bound)> {
-        let mut all: Vec<(&'a Bound,&'a Bound)> = pairs.iter().map(|(a,b,_)| (a,b)).collect();
-        for term in access::terms(on).into_iter().chain(hints) {
-            if let Kind::Cmp(bind::CmpOp::Eq,a,b) = &term.kind { all.push((&**a,&**b)); }
-        }
-        all.into_iter().filter(|(a,b)| a.ty == b.ty && repeatable(a) && repeatable(b)).filter_map(|(a,b)| {
-            let (x,y) = (span(a)?,span(b)?);
-            if x.1 < left && y.0 >= left && y.1 < end { return Some((a,b)); }
-            if y.1 < left && x.0 >= left && x.1 < end { return Some((b,a)); }
-            None
-        }).collect()
-    }
-
-    /// `None` when a part is NULL, which equals nothing. The parts read `row`
-    /// as if it followed `skip` other columns.
-    fn key<'b>(engine: &Execution, parts: impl Iterator<Item=&'b Bound>, row: &[Value], skip: usize) -> Result<Option<Vec<u8>>,SqlError> {
-        let mut key = Vec::with_capacity(16);
-        let mut shifted = Vec::new();
-        for b in parts {
-            if let (Kind::Column(i) | Kind::WireColumn(i,_),true) = (&b.kind,engine.missing.is_empty()) {
-                if let Some(v) = i.checked_sub(skip).and_then(|i| row.get(i)) {
-                    if v.is_null() { return Ok(None); }
-                    catalog::encode_key_part(v,&mut key);
-                    continue;
-                }
-            }
-            if skip != 0 && shifted.is_empty() {
-                shifted.resize(skip,Value::Null);
-                shifted.extend_from_slice(row);
-            }
-            let v = eval(engine,b,if skip == 0 { row } else { &shifted },&[])?;
-            if v.is_null() { return Ok(None); }
-            catalog::encode_key_part(&v,&mut key);
-        }
-        Ok(Some(key))
-    }
-
-    /// The places of the rows that `row` of the other side has to be compared with.
-    pub fn of(&self, engine: &Execution, row: &[Value]) -> Result<&[usize],SqlError> {
-        if self.keys.is_empty() { return Ok(self.every.as_slice()); }
-        let key = match Self::key(engine,self.keys.iter().map(|k| k.0),row,self.before) {
-            Err(_) if self.fallible => return Ok(self.every.as_slice()),
-            key => key?,
-        };
-        Ok(key.and_then(|k| self.places.get(&k)).and_then(|&(a,b)| self.order.get(a..b)).unwrap_or_default())
-    }
-}
-
 /// Whether a call only computes a value from its arguments: the operators,
 /// and functions that joins often use.
 fn computes(name: &str) -> bool {
@@ -2667,24 +2458,29 @@ fn chained(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bou
         steps.push((*input,step,lookups,ready.terms,ready.shaky));
         left = width;
     }
-    let right = |input: &Input,step: &Step,terms: &[Placed]| {
-        let own = terms.iter().filter(|t| t.1 >= step.left_width).copied().collect();
-        let end = step.left_width.saturating_add(step.right_width);
-        input.narrowed(engine,outer,own,step.left_width,Sought::default(),wanted.get(step.left_width..end).unwrap_or_default())
+    let theirs = |step: &Step| wanted.get(step.left_width..step.left_width.saturating_add(step.right_width)).unwrap_or_default();
+    let right = |input: &Input,step: &Step,terms: &[Placed],gate: &Gate| -> Result<Held,SqlError> {
+        let own: Vec<Placed> = terms.iter().filter(|t| t.1 >= step.left_width).copied().collect();
+        if input.steps.is_empty() && input.first.is_stored() {
+            let own: Vec<&Bound> = own.iter().map(|t| t.0).collect();
+            let (table,policy) = input.first.reading(engine,&own,input.width,step.left_width,theirs(step),true)?;
+            return Held::read(engine,gate,&table,policy.as_ref());
+        }
+        Held::all(engine,gate,input.narrowed(engine,outer,own,step.left_width,Sought::default(),theirs(step))?)
     };
     let Some(((input,step,lookups,ready,shaky),later)) = steps.split_first() else { return Ok(false); };
     let mut stages = Vec::new();
     for (input,step,_,ready,shaky) in later {
-        stages.push(Stage { pairing: Pairing::new(engine,step,right(input,step,ready)?)?,after: shaky.clone(),skip: 0 });
+        let pairing = Pairing::new(engine,step,theirs(step),&|gate| right(input,step,ready,gate))?;
+        stages.push(Stage { pairing,after: shaky.clone(),skip: 0 });
     }
     let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
-    let end = step.left_width.saturating_add(step.right_width);
     let other = if input.steps.is_empty() && input.first.is_stored() {
         let own: Vec<&Bound> = ready.iter().filter(|t| t.1 >= step.left_width).map(|t| t.0).collect();
-        Some(input.first.reading(engine,&own,input.width,step.left_width,wanted.get(step.left_width..end).unwrap_or_default(),share.is_some())?)
+        Some(input.first.reading(engine,&own,input.width,step.left_width,theirs(step),share.is_some())?)
     } else { None };
     let flow = Flow { left:&table,other:other.as_ref(),policy:policy.as_ref(),hash:step,lookups:lookups.as_ref().unwrap_or(step),first:lookups.is_none(),
-        right:&|| right(input,step,ready),wanted:wanted.get(step.left_width..end).unwrap_or_default(),after:shaky,verify:&unsure,skip:0 };
+        right:&|gate| right(input,step,ready,gate),wanted:theirs(step),after:shaky,verify:&unsure,skip:0 };
     flow.through(engine,outer,&stages,share,emit)?;
     Ok(true)
 }

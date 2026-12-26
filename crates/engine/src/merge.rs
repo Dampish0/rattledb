@@ -208,7 +208,7 @@ impl Engine {
                             let given = targets.get(..values.len()).unwrap_or(&targets);
                             self.table_right(table,"insert",given)?;
                             written[0].extend(given.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()));
-                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding)?
+                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut dml::Defaults::new())?
                         }
                         None => {
                             self.table_right(table,"insert",&[])?;

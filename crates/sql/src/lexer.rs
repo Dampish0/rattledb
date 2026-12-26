@@ -79,8 +79,10 @@ pub type OperatorPins = std::collections::BTreeMap<(usize, String), String>;
 /// Takes the pins of operators out of the tokens. Several operators can be
 /// behind one token, such as BETWEEN, and all of their pins follow it.
 pub fn operator_pins(tokens: Vec<Token>) -> (Vec<Token>, OperatorPins) {
-    let mut kept: Vec<Token> = Vec::new();
     let mut pins = OperatorPins::new();
+    let pinned = |t: &Token| matches!(&t.kind, TokenKind::Word { text, quoted: true } if text.starts_with(OPERATOR_PIN));
+    if !tokens.iter().any(pinned) { return (tokens, pins); }
+    let mut kept: Vec<Token> = Vec::new();
     for token in tokens {
         let pin = match &token.kind {
             TokenKind::Word { text, quoted: true } => text.strip_prefix(OPERATOR_PIN).and_then(|t| t.split_once(':'))

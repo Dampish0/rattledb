@@ -67,6 +67,7 @@ pub struct Batch<'a> {
     pinned: Option<SnapshotGuard>,
     /// The effect summary matching the definitions of an RR cut.
     pinned_effects: Option<Arc<Effects>>,
+    verdicts: crate::verdicts::Verdicts,
     /// Active SSI transaction ID (when isolation level is SERIALIZABLE).
     sxid: Option<u64>,
     ssi_poisoned: Arc<AtomicBool>,
@@ -105,7 +106,7 @@ impl<'a> Batch<'a> {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, refresh: true, shared, space, admin, canceled_wait: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
-            ddl: false, registered: false, pinned: None, pinned_effects: None, sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
+            ddl: false, registered: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -326,7 +327,7 @@ impl<'a> Batch<'a> {
         // terminate) read only live session state, so they skip the schema
         // lock: an operator must be able to see and stop a session that a
         // queued DDL statement is waiting behind.
-        let reads = data && !crate::activity::monitor(text) && !crate::activity::advisory(text);
+        let reads = data && !(matches!(stmt,Statement::Select(_)) && crate::activity::aside(text));
         // A transaction that keeps its snapshot could not write after a
         // definition change, so it holds off all of them, not only those
         // that readers can't run beside.
@@ -342,9 +343,10 @@ impl<'a> Batch<'a> {
             let version = root.version;
             let effects = self.pinned_effects.clone().unwrap_or_else(||root.effects.clone());
             drop(root);
-            private = dml || define || coded || !effects.read_safe(text);
+            let verdict = if define || coded { engine::Verdict::default() } else { self.verdicts.of(&effects,text) };
+            private = dml || define || coded || !verdict.read;
             if private {
-                read = define || !copying && if coded { effects.code_safe(text) } else { effects.private_safe(text) };
+                read = define || !copying && if coded { effects.code_safe(text) } else { verdict.private };
                 if read {
                     admit(&client,locks::ACCESS,reads.then_some(locks::ACCESS))?;
                     // An earlier statement of the transaction took it.

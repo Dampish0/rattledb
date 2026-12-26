@@ -4,7 +4,7 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(super) fn create(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let position = self.start();
         let replace = self.eat_kw("or");
         if replace { self.expect_kw("replace")?; }
@@ -22,7 +22,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("statistics") { return self.create_statistics(); }
         match self.keyword() {
             Some("schema") => {
-                self.bump();
+                self.skip();
                 self.create_schema()
             }
             Some("sequence") => {
@@ -84,7 +84,7 @@ impl<'a> Parser<'a> {
 
     /// `CREATE UNLOGGED`: only tables, written out or `AS` a query.
     fn unlogged(&mut self, position: usize) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         if self.is_kw("view") {
             return Err(SqlError::new(codes::SYNTAX_ERROR,
                 String::from("views cannot be unlogged because they do not have storage")));
@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
 
     /// `skip` becomes true for `IF EXISTS`.
     fn alter_statement(&mut self, skip: &mut bool) -> Result<Statement, SqlError> {
-        let at = self.bump().start;
+        let at = self.passed();
         if self.is_kw("extension") { return self.alter_extension(); }
         if self.eat_kw("statistics") { return self.alter_statistics(); }
         if self.eat_kw("schema") {
@@ -145,7 +145,7 @@ impl<'a> Parser<'a> {
         if *skip { self.expect_kw("exists")?; }
         let only = self.eat_kw("only");
         let table = self.qualified_name()?;
-        if !only && self.is_op("*") { self.bump(); }
+        if !only && self.is_op("*") { self.skip(); }
         if self.eat_kw("owner") {
             self.expect_kw("to")?;
             if view { return Ok(Statement::ViewOwner(table,materialized,self.label()?)); }
@@ -190,8 +190,8 @@ impl<'a> Parser<'a> {
             let name = if self.eat_kw("constraint") { Some(self.col_id()?.name) } else { None };
             let primary = self.is_kw("primary") && self.is_kw_n(1,"key") && self.is_kw_n(2,"using") && self.is_kw_n(3,"index");
             if primary || self.is_kw("unique") && self.is_kw_n(1,"using") && self.is_kw_n(2,"index") {
-                if primary { self.bump(); }
-                self.bump(); self.bump(); self.bump();
+                if primary { self.skip(); }
+                self.skip(); self.skip(); self.skip();
                 let index = self.col_id()?;
                 Alter::UsingIndex { name, index, primary, mode: self.timing()?, position }
             } else if self.eat_kw("primary") {
@@ -248,12 +248,12 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("of") {
             Alter::Of(Some(self.qualified_name()?))
         } else if self.is_kw("not") && self.is_kw_n(1,"of") {
-            self.bump(); self.bump();
+            self.skip(); self.skip();
             Alter::Of(None)
         } else if self.eat_kw("inherit") {
             Alter::Inherit(self.qualified_name()?)
         } else if self.is_kw("no") && self.is_kw_n(1,"inherit") {
-            self.bump(); self.bump();
+            self.skip(); self.skip();
             Alter::NoInherit(self.qualified_name()?)
         } else if self.eat_kw("validate") {
             self.expect_kw("constraint")?;
@@ -337,7 +337,7 @@ impl<'a> Parser<'a> {
     /// and `ANALYZE [VERBOSE]` or `ANALYZE (options)`, then optional
     /// `table [(column, ...)]` targets.
     pub(super) fn maintenance(&mut self, vacuum: bool) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let mut spec = Maintain::default();
         if self.eat(&TokenKind::LParen) {
             loop {
@@ -346,7 +346,7 @@ impl<'a> Parser<'a> {
                 let mut value = None;
                 if !self.is(&TokenKind::Comma) && !self.is(&TokenKind::RParen) {
                     let negative = self.is_op("-");
-                    if negative { self.bump(); }
+                    if negative { self.skip(); }
                     let token = self.bump();
                     value = Some(match token.kind {
                         TokenKind::Word { text, .. } => text,
@@ -388,7 +388,7 @@ impl<'a> Parser<'a> {
     /// `CREATE EXTENSION [IF NOT EXISTS] name [WITH] [SCHEMA s] [VERSION v] [CASCADE]`
     /// and `DROP EXTENSION [IF EXISTS] name [CASCADE | RESTRICT]`.
     pub(super) fn extension(&mut self, create: bool) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let skip = self.eat_kw("if");
         if skip {
             if create { self.expect_kw("not")?; }
@@ -402,7 +402,7 @@ impl<'a> Parser<'a> {
             loop {
                 if self.eat_kw("schema") { schema = Some(self.col_id()?.name); }
                 else if self.eat_kw("version") {
-                    if matches!(self.peek().kind, TokenKind::String(_)) { self.bump(); } else { self.col_id()?; }
+                    if matches!(self.peek().kind, TokenKind::String(_)) { self.skip(); } else { self.col_id()?; }
                 }
                 else if self.eat_kw("cascade") { cascade = true; }
                 else { break; }
@@ -417,7 +417,7 @@ impl<'a> Parser<'a> {
 
     /// `ALTER EXTENSION name { SET SCHEMA s | UPDATE [TO v] }`, after `ALTER`.
     pub(super) fn alter_extension(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let names = vec![self.col_id()?.name];
         let mut schema = None;
         let mut version = None;
@@ -428,7 +428,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("update")?;
             if self.eat_kw("to") {
                 version = Some(match &self.peek().kind {
-                    TokenKind::String(v) => { let v = v.clone(); self.bump(); v }
+                    TokenKind::String(v) => { let v = v.clone(); self.skip(); v }
                     _ => self.col_id()?.name,
                 });
             }
@@ -437,7 +437,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn drop(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let position = self.start();
         if self.is_kw("extension") { return self.extension(false); }
         if self.eat_kw("statistics") { return self.drop_statistics(); }
@@ -494,7 +494,7 @@ impl<'a> Parser<'a> {
 
     /// `REINDEX [(options)] kind [CONCURRENTLY] [name]`.
     pub(super) fn reindex(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let mut concurrently = false;
         if self.eat(&TokenKind::LParen) {
             loop {
@@ -520,7 +520,7 @@ impl<'a> Parser<'a> {
             Some("system") => ReindexKind::System,
             _ => return Err(self.unexpected()),
         };
-        self.bump();
+        self.skip();
         concurrently |= self.eat_kw("concurrently");
         let whole = matches!(kind, ReindexKind::Database | ReindexKind::System);
         let name = if whole && (self.at_eof() || self.is(&TokenKind::Semicolon)) { None }
@@ -549,7 +549,7 @@ impl<'a> Parser<'a> {
 
     /// `CLUSTER [VERBOSE] [table [USING index]]`, and the older `index ON table`.
     pub(super) fn cluster(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         if self.eat(&TokenKind::LParen) {
             loop {
                 let position = self.start();
