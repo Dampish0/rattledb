@@ -64,10 +64,52 @@ fn radix(input: &str, neg: bool, s: &str, base: u32) -> Result<Numeric, SqlError
     Numeric::finite(neg, groups.len() as i32 - 1, 0, groups).checked()
 }
 
+/// An ordinary number of at most 18 digits, such as `-12.50`. Anything else
+/// goes the long way, which also makes the errors.
+fn plain(input: &str) -> Option<Numeric> {
+    let (neg, s) = match input.strip_prefix('-') { Some(rest) => (true, rest), None => (false, input) };
+    let mut value = 0u64;
+    let mut digits = 0usize;
+    let mut point = None;
+    for b in s.bytes() {
+        if b == b'.' && point.is_none() {
+            point = Some(digits);
+            continue;
+        }
+        if !b.is_ascii_digit() || digits >= 18 { return None; }
+        value = value.checked_mul(10)?.checked_add(u64::from(b.saturating_sub(b'0')))?;
+        digits = digits.saturating_add(1);
+    }
+    if digits == 0 { return None; }
+    let scale = digits.saturating_sub(point.unwrap_or(digits));
+    // Zeroes that fill the last group after the point.
+    let pad = match scale % 4 { 1 => 1000u64, 2 => 100, 3 => 10, _ => 1 };
+    let whole = if scale == 0 { value } else { value / 10u64.checked_pow(u32::try_from(scale).ok()?)? };
+    let part = if scale == 0 { 0 } else { value % 10u64.checked_pow(u32::try_from(scale).ok()?)? }.checked_mul(pad)?;
+    let mut groups = Vec::with_capacity(8);
+    let mut weight = -1i32;
+    for unit in [10_000_000_000_000_000u64, 1_000_000_000_000, 100_000_000, 10_000, 1] {
+        let group = whole / unit % 10_000;
+        if group == 0 && groups.is_empty() { continue; }
+        groups.push(group as u16);
+        weight = weight.saturating_add(1);
+    }
+    let after = scale.saturating_add(3) / 4;
+    for n in 1..=after {
+        let unit = 10_000u64.checked_pow(u32::try_from(after.saturating_sub(n)).ok()?)?;
+        groups.push((part / unit % 10_000) as u16);
+    }
+    Some(Numeric::finite(neg, weight, i32::try_from(scale).ok()?, groups))
+}
+
 impl Numeric {
     /// Parse numeric_in syntax. Keep only a bounded window after the first
     /// nonzero digit, even when the input contains arbitrarily many zeroes.
     pub fn parse(input: &str) -> Result<Self, SqlError> {
+        match plain(input) { Some(n) => Ok(n), None => Self::parse_any(input) }
+    }
+
+    pub(crate) fn parse_any(input: &str) -> Result<Self, SqlError> {
         let s = input.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'));
         if s.eq_ignore_ascii_case("nan") {
             return Ok(Self::empty(Nan));

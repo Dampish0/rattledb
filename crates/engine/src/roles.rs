@@ -749,9 +749,10 @@ impl Engine {
             }
         }
         self.objects.security.mark(&mut self.settings,user);
-        if user!=0 { self.settings.user=self.sec().name(user).to_string(); }
-        if session!=0 { self.settings.session=self.sec().name(session).to_string(); }
-        if login!=0 { self.settings.login=self.sec().name(login).to_string(); }
+        // This runs for every statement, and names hardly ever change.
+        if user!=0 && self.settings.user!=self.sec().name(user) { self.settings.user=self.sec().name(user).to_string(); }
+        if session!=0 && self.settings.session!=self.sec().name(session) { self.settings.session=self.sec().name(session).to_string(); }
+        if login!=0 && self.settings.login!=self.sec().name(login) { self.settings.login=self.sec().name(login).to_string(); }
         Ok(())
     }
 }

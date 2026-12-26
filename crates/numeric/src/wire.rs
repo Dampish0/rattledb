@@ -26,7 +26,7 @@ impl Numeric {
         };
         // PostgreSQL transmits bit 5 of dscale for either infinity.
         let scale = if matches!(self.kind, PlusInf | MinusInf) { 32 } else { self.dscale as u16 };
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(self.digits.len().saturating_add(4).saturating_mul(2));
         bytes.extend_from_slice(&(self.digits.len() as u16).to_be_bytes());
         bytes.extend_from_slice(&(self.weight as i16).to_be_bytes());
         bytes.extend_from_slice(&sign.to_be_bytes());

@@ -15,6 +15,9 @@ pub(in crate) struct Waiting {
     size: usize,
     /// The line of the row that could not be written.
     failed: Option<usize>,
+    /// Whether a new row needs no more than the checks of its table, once
+    /// known. Each flush forgets it.
+    simple: Option<bool>,
 }
 
 /// The keys of the waiting rows for one index, as it holds them: the encoded
@@ -56,12 +59,41 @@ impl Events {
     /// Check a new row and keep it until `limit` bytes wait, or enough rows.
     /// False if it is dropped.
     pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, row: Row) -> Result<bool,SqlError> {
-        let mut new = Some(row);
-        if self.before(db,&None,&mut new)? != Fate::Keep { return Ok(false); }
-        self.waiting.rows.push((line,new.ok_or_else(no_transaction)?));
+        let simple = match self.waiting.simple {
+            Some(known) => known,
+            None => {
+                let found = self.simple(db.tables.get(&self.table).ok_or_else(no_transaction)?);
+                self.waiting.simple = Some(found);
+                found
+            }
+        };
+        let row = if simple {
+            db.check_cancel()?;
+            let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+            let row = check_row(table,row,&self.visible)?;
+            db.checks(table,&row,&self.visible)?;
+            row
+        } else {
+            let mut new = Some(row);
+            if self.before(db,&None,&mut new)? != Fate::Keep { return Ok(false); }
+            new.ok_or_else(no_transaction)?
+        };
+        self.waiting.rows.push((line,row));
         self.waiting.size = self.waiting.size.saturating_add(size);
         if self.waiting.rows.len() >= ROWS || self.waiting.size >= limit { self.flush(db)?; }
         Ok(true)
+    }
+
+    /// Whether `before` would only check a new row of the table: `gathers`
+    /// has ruled out the triggers.
+    fn simple(&self, table: &Table) -> bool {
+        self.checks.is_empty() && self.router.is_none() && table.generated.is_empty()
+            && !table.columns.iter().any(|c| c.domain != 0 || matches!(c.ty.element().unwrap_or(c.ty),Type::Named(_)))
+    }
+
+    /// Whether `follow` would only count a new row.
+    fn idle(&self) -> bool {
+        !self.keep.0 && !self.keep.1 && !self.foreign && self.projection.is_none() && !self.triggers.iter().any(|(t,_)| t.row)
     }
 
     /// The line of the waiting row that failed, if one did.
@@ -71,6 +103,7 @@ impl Events {
     pub fn flush(&mut self, db: &mut Engine) -> Result<(),SqlError> {
         let rows = std::mem::take(&mut self.waiting.rows);
         self.waiting.size = 0;
+        self.waiting.simple = None;
         if rows.is_empty() { return Ok(()); }
         db.check_cancel()?;
         let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
@@ -83,6 +116,11 @@ impl Events {
             return Ok(());
         }
         let tids = self.together(db,&rows)?;
+        if self.idle() && !db.notes(oid)? {
+            self.count = self.count.saturating_add(tids.len());
+            self.at = tids.last().copied();
+            return Ok(());
+        }
         for ((line,row),tid) in rows.into_iter().zip(tids) {
             db.note_write(oid,None,Some(tid))?;
             self.waiting.failed = Some(line);

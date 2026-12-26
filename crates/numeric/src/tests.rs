@@ -260,3 +260,32 @@ fn performance() -> Result<(), SqlError> {
 fn million_sums_and_wide_product() {
     assert!(performance().is_ok());
 }
+
+/// The short way to read a number gives what the long way gives.
+#[test]
+fn short_numbers() {
+    let mut texts = Vec::new();
+    for s in ["", ".", "-", "-.", "5.", ".5", "-0", "0.000", "-0.00", "1.2.3", "+1", " 1", "1e3", "1_0", "0x1", "0001.5000", "0.00010",
+        "10000", "9999.9999", "123456789012345678", "1234567890123456789", ".123456789012345678", ".00000000000000001", "0.12345678901234567",
+        "99999999.0000", "100000000000000000", "-1", "a", "1a", "1.a"] { texts.push(String::from(s)); }
+    let mut seed = 7u64;
+    for _ in 0..3000 {
+        let mut s = String::new();
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let long = (seed >> 33) % 20;
+        let point = (seed >> 40) % 20;
+        if (seed >> 50) % 3 == 0 { s.push('-'); }
+        for n in 0..long {
+            if n == point { s.push('.'); }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let digit = if (seed >> 60) % 2 == 0 { 0 } else { (seed >> 35) % 10 };
+            s.push_str(&digit.to_string());
+        }
+        texts.push(s);
+    }
+    for s in texts {
+        let short = Numeric::parse(&s).map(|n| format!("{:?}", n)).map_err(|e| e.message);
+        let long = Numeric::parse_any(&s).map(|n| format!("{:?}", n)).map_err(|e| e.message);
+        assert!(short == long, "{}", s);
+    }
+}

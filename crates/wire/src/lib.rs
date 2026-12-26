@@ -122,11 +122,6 @@ fn split_cstring(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// The bytes as a `String`, or `22021` if they aren't valid UTF-8.
-/// Whether these bytes can be a text at all.
-pub fn valid(bytes: &[u8]) -> Result<(), WireError> {
-    types::utf8(bytes).map(|_| ()).map_err(|e| WireError::new(e.code, &e.message))
-}
-
 fn utf8(bytes: &[u8]) -> Result<String, WireError> {
     match types::utf8(bytes) {
         Ok(text) => Ok(text.to_string()),

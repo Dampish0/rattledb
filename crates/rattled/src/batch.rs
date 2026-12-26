@@ -524,6 +524,9 @@ impl<'a> Batch<'a> {
         Ok(db)
     }
 
+    /// The engine for the next row of a statement that has `acquire`d it.
+    pub fn acquired(&mut self) -> Result<&mut Engine, SqlError> { self.db.as_mut().ok_or_else(missing) }
+
     /// Hand the engine to a statement that may end its transactions. It has to
     /// come back before anything else here is used.
     pub fn lend(&mut self) -> Result<Engine, SqlError> {

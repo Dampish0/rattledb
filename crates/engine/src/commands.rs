@@ -138,6 +138,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether `note_write` notes anything for this table.
+    pub(super) fn notes(&self, table: u32) -> Result<bool,SqlError> {
+        let command = self.images.try_borrow().map_err(|_|no_transaction())?.command;
+        Ok(command != 0 && self.journal.log().wanted(table))
+    }
+
     /// Start a query that locks rows of these tables. `Journal::end` ends it.
     pub(super) fn locking_command(&self, tables: Vec<u32>) -> Result<u64,SqlError> {
         let running = self.images.try_borrow().map_err(|_|no_transaction())?.command;
