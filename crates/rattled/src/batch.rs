@@ -17,7 +17,10 @@ mod prepared;
 #[path = "importing.rs"]
 mod importing;
 
-struct Probe(Watch,engine::Settings,Arc<AtomicBool>);
+struct Probe(Watch,engine::Limits,Arc<AtomicBool>);
+
+/// The definitions and settings that a statement was described with.
+pub struct Footing { version: u64, cluster: u64, basis: engine::Basis }
 
 /// The client's connection, or a second handle of its socket while COPY has
 /// the stream to itself.
@@ -168,6 +171,27 @@ impl<'a> Batch<'a> {
         self.with_schema(|db| db.describe(stmt, types))
     }
 
+    /// What a description made now depends on. None if the session has
+    /// definitions of its own, which carry no version.
+    pub fn footing(&self) -> Option<Footing> {
+        if self.lease.is_some() || self.ddl || self.has_temporary() { return None; }
+        let (version,cluster) = if self.saved.is_some() && self.db.is_some() {
+            if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
+            (self.version,self.cluster)
+        } else {
+            let root = self.space.lock();
+            if root.offline { return None; }
+            (root.version,root.cluster)
+        };
+        Some(Footing { version, cluster, basis: self.settings.basis() })
+    }
+
+    /// Whether what was described on `old` still holds.
+    pub fn stands_on(&self, old: &Footing) -> bool {
+        self.settings.rests_on(&old.basis)
+            && self.footing().map_or(false,|now| now.version == old.version && now.cluster == old.cluster)
+    }
+
     /// The statement and parameter types that a FunctionCall of `oid` runs.
     pub fn function_target(&mut self, oid: u32) -> Result<(String, Vec<u32>), SqlError> {
         if self.saved.is_some() {
@@ -237,7 +261,7 @@ impl<'a> Batch<'a> {
             timeout:self.settings.lock_timeout, deadlock:self.settings.deadlock_timeout,
             repeatable:matches!(self.settings.isolation(),"repeatable read"|"serializable"),
             check:if self.leaving { None }
-                else { Some(Arc::new(Probe(Watch::Stream(stream.clone()),self.settings.clone(),self.cancel.clone()))) } }
+                else { Some(Arc::new(Probe(Watch::Stream(stream.clone()),self.settings.limits(),self.cancel.clone()))) } }
     }
 
     /// Take logical admission before physical ownership. In particular
@@ -601,7 +625,7 @@ impl<'a> Batch<'a> {
         let mut client = self.client(stream);
         if matches!(stmt,Statement::Copy(_)) {
             client.check = if self.leaving { None } else {
-                stream.watcher().ok().map(|s| Arc::new(Probe(Watch::Socket(s),self.settings.clone(),self.cancel.clone())) as Arc<dyn locks::Check>)
+                stream.watcher().ok().map(|s| Arc::new(Probe(Watch::Socket(s),self.settings.limits(),self.cancel.clone())) as Arc<dyn locks::Check>)
             };
         }
         self.command = advance(self.command)?;

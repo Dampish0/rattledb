@@ -70,7 +70,7 @@ impl Engine {
     fn helper(&self, view: store::SnapshotGuard, part: usize, of: usize, memory: memory::Meter) -> Engine {
         Engine { temporary: Temporary::default(),returned: RefCell::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),
             view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
-            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),
+            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
             settings: self.settings.clone(),tx_start: self.tx_start,stmt_start: self.stmt_start,
             patterns: Mutex::new(regex::Cache::new(32)),zone_memo: Mutex::new(None),
             spaces: Default::default(),virtuals: self.virtuals.clone(),started: self.started,

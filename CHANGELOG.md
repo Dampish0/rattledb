@@ -20,6 +20,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Sorting for window functions, `LIKE`, `count(DISTINCT ...)`, `GROUP BY` and sums of `numeric` are faster and need less memory.
 - `ALTER TABLE ... ADD COLUMN` with a constant or stable default no longer writes the table's rows again.
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
+- A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together.
 
 ### Fixed
@@ -47,6 +48,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- A PL/pgSQL function that compares a column with `now()`, `current_setting(...)` or a similar function in `WHERE` uses the present value in every call. Within a session it kept the one from its first call.
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
 - `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
 - A sub-query or stable function in a later row of `INSERT ... VALUES` no longer sees the rows that the same statement inserted before it.

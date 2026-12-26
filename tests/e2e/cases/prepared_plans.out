@@ -1,0 +1,713 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table pp (id int primary key, ts timestamptz default now(), owner text, n int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into pp select i, now(), case when i % 2 = 0 then 'ann' else 'bob' end, i from generate_series(1, 10) i;
+--
+tag: INSERT 0 10
+
+=== #3 (line 4)
+create view pv as select id, owner from pp where owner = current_setting('app.owner');
+--
+tag: CREATE VIEW
+
+=== #4 (line 5)
+prepare by_key(int) as select id, owner from pp where id = $1;
+--
+tag: PREPARE
+
+=== #5 (line 6)
+prepare past as select count(*) from pp where ts <= now();
+--
+tag: PREPARE
+
+=== #6 (line 7)
+prepare mine as select string_agg(id::text, ',' order by id) from pp where owner = current_setting('app.owner');
+--
+tag: PREPARE
+
+=== #7 (line 8)
+prepare viewed as select count(*) from pv;
+--
+tag: PREPARE
+
+=== #8 (line 9)
+prepare listed(int[]) as select count(*) from pp where id = any ($1);
+--
+tag: PREPARE
+
+=== #9 (line 10)
+prepare ranged(int, int) as select id from pp where id between $1 and $2 order by id limit $1;
+--
+tag: PREPARE
+
+=== #10 (line 11)
+prepare named(text) as select count(*) from pp where owner like $1;
+--
+tag: PREPARE
+
+=== #11 (line 12)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #12 (line 13)
+execute by_key(2);
+--
+columns: id (int4 23) | owner (text 25)
+row: 2 | ann
+tag: SELECT 1
+
+=== #13 (line 14)
+execute by_key(null);
+--
+columns: id (int4 23) | owner (text 25)
+tag: SELECT 0
+
+=== #14 (line 15)
+execute past;
+--
+columns: count (int8 20)
+row: 10
+tag: SELECT 1
+
+=== #15 (line 16)
+execute listed('{1,2,30}');
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #16 (line 17)
+execute listed('{1}');
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #17 (line 18)
+execute ranged(2, 5);
+--
+columns: id (int4 23)
+row: 2
+row: 3
+tag: SELECT 2
+
+=== #18 (line 19)
+execute ranged(1, 3);
+--
+columns: id (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #19 (line 20)
+execute named('a%');
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #20 (line 21)
+execute named('%');
+--
+columns: count (int8 20)
+row: 10
+tag: SELECT 1
+
+=== #21 (line 22)
+set app.owner = 'ann';
+--
+tag: SET
+
+=== #22 (line 23)
+execute mine;
+--
+columns: string_agg (text 25)
+row: 2,4,6,8,10
+tag: SELECT 1
+
+=== #23 (line 24)
+execute viewed;
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #24 (line 25)
+set app.owner = 'bob';
+--
+tag: SET
+
+=== #25 (line 26)
+execute mine;
+--
+columns: string_agg (text 25)
+row: 1,3,5,7,9
+tag: SELECT 1
+
+=== #26 (line 27)
+execute viewed;
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #27 (line 28)
+insert into pp values (11, now(), 'bob', 11);
+--
+tag: INSERT 0 1
+
+=== #28 (line 29)
+execute past;
+--
+columns: count (int8 20)
+row: 11
+tag: SELECT 1
+
+=== #29 (line 30)
+execute mine;
+--
+columns: string_agg (text 25)
+row: 1,3,5,7,9,11
+tag: SELECT 1
+
+=== #30 (line 31)
+insert into pp values (12, now() + interval '1 day', 'bob', 12);
+--
+tag: INSERT 0 1
+
+=== #31 (line 32)
+execute past;
+--
+columns: count (int8 20)
+row: 11
+tag: SELECT 1
+
+=== #32 (line 34)
+create index on pp (owner);
+--
+tag: CREATE INDEX
+
+=== #33 (line 35)
+execute named('a%');
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #34 (line 36)
+alter table pp add column extra int default 5;
+--
+tag: ALTER TABLE
+
+=== #35 (line 37)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #36 (line 38)
+drop index pp_owner_idx;
+--
+tag: DROP INDEX
+
+=== #37 (line 39)
+execute named('b%');
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #38 (line 40)
+create or replace view pv as select id, owner from pp where id < 3;
+--
+tag: CREATE VIEW
+
+=== #39 (line 41)
+execute viewed;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #40 (line 42)
+alter table pp drop constraint pp_pkey;
+--
+tag: ALTER TABLE
+
+=== #41 (line 43)
+execute by_key(3);
+--
+columns: id (int4 23) | owner (text 25)
+row: 3 | bob
+tag: SELECT 1
+
+=== #42 (line 44)
+alter table pp alter owner type varchar(10);
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #43 (line 45)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #44 (line 46)
+alter table pp alter owner type text;
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #45 (line 47)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #46 (line 48)
+alter table pp rename owner to holder;
+--
+tag: ALTER TABLE
+
+=== #47 (line 49)
+alter table pp rename holder to owner;
+--
+tag: ALTER TABLE
+
+=== #48 (line 50)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #49 (line 52)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #50 (line 53)
+alter table pp rename to pq;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #51 (line 54)
+create table pp (id int, owner text);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #52 (line 55)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+tag: SELECT 0
+transaction status: T
+
+=== #53 (line 56)
+rollback;
+--
+tag: ROLLBACK
+
+=== #54 (line 57)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #55 (line 58)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #56 (line 59)
+create or replace view pv as select id, owner from pp where id < 5;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #57 (line 60)
+execute viewed;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+transaction status: T
+
+=== #58 (line 61)
+rollback;
+--
+tag: ROLLBACK
+
+=== #59 (line 62)
+execute viewed;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #60 (line 64)
+create schema other;
+--
+tag: CREATE SCHEMA
+
+=== #61 (line 65)
+create table other.pp (id int, owner text);
+--
+tag: CREATE TABLE
+
+=== #62 (line 66)
+insert into other.pp values (1, 'other');
+--
+tag: INSERT 0 1
+
+=== #63 (line 67)
+set search_path = other, public;
+--
+tag: SET
+
+=== #64 (line 68)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | other
+tag: SELECT 1
+
+=== #65 (line 69)
+reset search_path;
+--
+tag: RESET
+
+=== #66 (line 70)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #67 (line 71)
+create temp table pp (id int, owner text);
+--
+tag: CREATE TABLE
+
+=== #68 (line 72)
+insert into pp values (1, 'temporary');
+--
+tag: INSERT 0 1
+
+=== #69 (line 73)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | temporary
+tag: SELECT 1
+
+=== #70 (line 74)
+drop table pg_temp.pp;
+--
+tag: DROP TABLE
+
+=== #71 (line 75)
+execute by_key(1);
+--
+columns: id (int4 23) | owner (text 25)
+row: 1 | bob
+tag: SELECT 1
+
+=== #72 (line 77)
+create role pp_reader;
+--
+tag: CREATE ROLE
+
+=== #73 (line 78)
+execute by_key(4);
+--
+columns: id (int4 23) | owner (text 25)
+row: 4 | ann
+tag: SELECT 1
+
+=== #74 (line 79)
+set role pp_reader;
+--
+tag: SET
+
+=== #75 (line 80)
+execute by_key(4);
+--
+ERROR 42501 permission denied for table pp
+
+=== #76 (line 81)
+reset role;
+--
+tag: RESET
+
+=== #77 (line 82)
+grant select on pp to pp_reader;
+--
+tag: GRANT
+
+=== #78 (line 83)
+set role pp_reader;
+--
+tag: SET
+
+=== #79 (line 84)
+execute by_key(4);
+--
+columns: id (int4 23) | owner (text 25)
+row: 4 | ann
+tag: SELECT 1
+
+=== #80 (line 85)
+reset role;
+--
+tag: RESET
+
+=== #81 (line 86)
+alter table pp enable row level security;
+--
+tag: ALTER TABLE
+
+=== #82 (line 87)
+create policy odd on pp using (id % 2 = 1);
+--
+tag: CREATE POLICY
+
+=== #83 (line 88)
+set role pp_reader;
+--
+tag: SET
+
+=== #84 (line 89)
+execute by_key(4);
+--
+columns: id (int4 23) | owner (text 25)
+tag: SELECT 0
+
+=== #85 (line 90)
+execute by_key(5);
+--
+columns: id (int4 23) | owner (text 25)
+row: 5 | bob
+tag: SELECT 1
+
+=== #86 (line 91)
+reset role;
+--
+tag: RESET
+
+=== #87 (line 92)
+drop policy odd on pp;
+--
+tag: DROP POLICY
+
+=== #88 (line 93)
+set role pp_reader;
+--
+tag: SET
+
+=== #89 (line 94)
+execute by_key(5);
+--
+columns: id (int4 23) | owner (text 25)
+tag: SELECT 0
+
+=== #90 (line 95)
+reset role;
+--
+tag: RESET
+
+=== #91 (line 96)
+execute by_key(5);
+--
+columns: id (int4 23) | owner (text 25)
+row: 5 | bob
+tag: SELECT 1
+
+=== #92 (line 98)
+create function twice(int) returns int language sql immutable as 'select $1 * 2';
+--
+tag: CREATE FUNCTION
+
+=== #93 (line 99)
+prepare doubled(int) as select twice($1), count(*) from pp where n = twice(3) and id > $1;
+--
+tag: PREPARE
+
+=== #94 (line 100)
+execute doubled(1);
+--
+columns: twice (int4 23) | count (int8 20)
+row: 2 | 1
+tag: SELECT 1
+
+=== #95 (line 101)
+create or replace function twice(int) returns int language sql immutable as 'select $1 * 3';
+--
+tag: CREATE FUNCTION
+
+=== #96 (line 102)
+execute doubled(1);
+--
+columns: twice (int4 23) | count (int8 20)
+row: 3 | 1
+tag: SELECT 1
+
+=== #97 (line 103)
+prepare zoned as select count(*) from pp where to_char(timestamptz '2026-01-01 00:00+00', 'HH24') = '05';
+--
+tag: PREPARE
+
+=== #98 (line 104)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #99 (line 105)
+execute zoned;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #100 (line 106)
+set timezone = 'Asia/Karachi';
+--
+tag: SET
+
+=== #101 (line 107)
+execute zoned;
+--
+columns: count (int8 20)
+row: 12
+tag: SELECT 1
+
+=== #102 (line 109)
+prepare locked(int) as select id from pp where id = $1 for update;
+--
+tag: PREPARE
+
+=== #103 (line 110)
+execute locked(1);
+--
+columns: id (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #104 (line 111)
+execute locked(2);
+--
+columns: id (int4 23)
+row: 2
+tag: SELECT 1
+
+=== #105 (line 112)
+prepare moved(int, int) as update pp set n = $2 where id = $1 returning n;
+--
+tag: PREPARE
+
+=== #106 (line 113)
+execute moved(1, 100);
+--
+columns: n (int4 23)
+row: 100
+tag: UPDATE 1
+
+=== #107 (line 114)
+execute moved(2, 200);
+--
+columns: n (int4 23)
+row: 200
+tag: UPDATE 1
+
+=== #108 (line 115)
+prepare plain as select 1 + 1, 'x'::text;
+--
+tag: PREPARE
+
+=== #109 (line 116)
+execute plain;
+--
+columns: ?column? (int4 23) | text (text 25)
+row: 2 | x
+tag: SELECT 1
+
+=== #110 (line 117)
+execute plain;
+--
+columns: ?column? (int4 23) | text (text 25)
+row: 2 | x
+tag: SELECT 1
+
+=== #111 (line 118)
+create sequence pp_seq;
+--
+tag: CREATE SEQUENCE
+
+=== #112 (line 119)
+prepare drawn as select random() is not null, nextval('pp_seq');
+--
+tag: PREPARE
+
+=== #113 (line 120)
+execute drawn;
+--
+columns: ?column? (bool 16) | nextval (int8 20)
+row: t | 1
+tag: SELECT 1
+
+=== #114 (line 121)
+execute drawn;
+--
+columns: ?column? (bool 16) | nextval (int8 20)
+row: t | 2
+tag: SELECT 1
+
+=== #115 (line 122)
+drop sequence pp_seq;
+--
+tag: DROP SEQUENCE
+
+=== #116 (line 123)
+deallocate all;
+--
+tag: DEALLOCATE ALL
+
+=== #117 (line 124)
+drop view pv;
+--
+tag: DROP VIEW
+
+=== #118 (line 125)
+drop table pp, other.pp;
+--
+tag: DROP TABLE
+
+=== #119 (line 126)
+drop schema other;
+--
+tag: DROP SCHEMA
+
+=== #120 (line 127)
+drop function twice;
+--
+tag: DROP FUNCTION
+
+=== #121 (line 128)
+drop role pp_reader;
+--
+tag: DROP ROLE

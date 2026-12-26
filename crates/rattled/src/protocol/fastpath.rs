@@ -63,7 +63,7 @@ impl Session<'_> {
             .ok_or_else(|| SqlError::new("XX000", "empty function call".to_string()))?;
         // The registry and the engine see the text; errors have no position in it.
         self.registry.running(self.batch.settings.pid, &text);
-        let result = self.run_statement(stream, out, &statement, &text, Some((&types, values))).map_err(|e| match e {
+        let result = self.run_statement(stream, out, &statement, &text, Some(Supplied { types: &types, values, of: None })).map_err(|e| match e {
             Failure::Sql(mut e) => { e.position = None; Failure::Sql(e) }
             other => other,
         })?;

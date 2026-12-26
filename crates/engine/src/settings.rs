@@ -139,6 +139,33 @@ pub struct Settings {
     queried: bool,
 }
 
+/// What names in a statement resolve by, apart from the definitions.
+#[derive(Clone)]
+pub struct Basis { values: Arc<BTreeMap<String,String>>, server: Arc<BTreeMap<String,String>>, identities: [u32;3] }
+
+/// What the client was last told about the settings.
+pub struct Reported { values: Arc<BTreeMap<String,String>>, server: Arc<BTreeMap<String,String>>, session: String, is_superuser: bool }
+
+impl Reported {
+    fn value(&self, name: &str) -> Option<&str> { effective(&self.values,&self.server,name) }
+}
+
+fn effective<'a>(values: &'a BTreeMap<String,String>, server: &'a BTreeMap<String,String>, name: &str) -> Option<&'a str> {
+    values.get(name).or_else(|| server.get(name)).map(|v| v.as_str()).or_else(|| find(name).map(|s| s.default))
+}
+
+/// When the running statement and its transaction are out of time.
+#[derive(Clone,Copy)]
+pub struct Limits { deadline: Option<i64>, ends: Option<i64> }
+
+impl Limits {
+    pub fn expired(&self) -> Result<bool,SqlError> {
+        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
+            Some(end) => end, None => return Ok(false) } };
+        Ok(micros()? >= end)
+    }
+}
+
 /// Parameters whose changes the client hears about.
 const REPORTED: [&str;8] = ["DateStyle","IntervalStyle","TimeZone","application_name","client_encoding","standard_conforming_strings",
     "default_transaction_read_only","in_hot_standby"];
@@ -340,7 +367,7 @@ impl Settings {
 
     /// The current value of a built-in parameter without a unit.
     pub fn value(&self, name: &str) -> Option<&str> {
-        self.values.get(name).or_else(|| self.server.get(name)).map(|v| v.as_str()).or_else(|| find(name).map(|s| s.default))
+        effective(&self.values,&self.server,name)
     }
 
     /// The value of a built-in parameter that counts something.
@@ -468,10 +495,30 @@ impl Settings {
         Ok(())
     }
 
-    pub fn expired(&self) -> Result<bool,SqlError> {
-        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
-            Some(end) => end, None => return Ok(false) } };
-        Ok(micros()? >= end)
+    pub fn limits(&self) -> Limits { Limits { deadline: self.deadline, ends: self.ends } }
+
+    pub fn expired(&self) -> Result<bool,SqlError> { self.limits().expired() }
+
+    pub fn basis(&self) -> Basis { Basis { values: self.values.clone(), server: self.server.clone(), identities: self.identities } }
+
+    /// Whether a statement still means what it did when `basis` was taken.
+    pub fn rests_on(&self, basis: &Basis) -> bool {
+        self.identities == basis.identities && (Arc::ptr_eq(&self.values,&basis.values) || self.values == basis.values)
+            && (Arc::ptr_eq(&self.server,&basis.server) || self.server == basis.server)
+    }
+
+    pub fn reported(&self) -> Reported {
+        Reported { values: self.values.clone(), server: self.server.clone(), session: self.session.clone(), is_superuser: self.is_superuser }
+    }
+
+    /// Whether every setting is surely what it was.
+    fn shares(&self, old: &Reported) -> bool {
+        Arc::ptr_eq(&self.values,&old.values) && Arc::ptr_eq(&self.server,&old.server)
+    }
+
+    /// Whether `changes` could find anything. Asked after every message.
+    pub fn moved(&self, old: &Reported) -> bool {
+        self.is_superuser != old.is_superuser || self.session != old.session || !self.shares(old)
     }
 
     /// Whether the transaction, not just the statement, is out of time.
@@ -485,13 +532,13 @@ impl Settings {
         types::format_in(v,self.zone)
     }
 
-    pub fn changes(&self, old: &Self) -> Vec<(&'static str, String)> {
+    pub fn changes(&self, old: &Reported) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         if self.is_superuser!=old.is_superuser {
             out.push(("is_superuser",if self.is_superuser {"on"} else {"off"}.to_string()));
         }
         if self.session!=old.session { out.push(("session_authorization",self.session.clone())); }
-        if Arc::ptr_eq(&self.values,&old.values) { return out; }
+        if self.shares(old) { return out; }
         for name in REPORTED {
             if self.value(name) != old.value(name) {
                 if let Some(v) = self.value(name) { out.push((name,v.to_string())); }

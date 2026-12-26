@@ -113,7 +113,7 @@ mod prepared;
 mod private_ddl;
 pub use private_ddl::{may_define,may_define_locally};
 mod copy;
-pub use params::{parameter_type, Description, Schema};
+pub use params::{parameter_type, Description, Kept, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};
 pub use builtins::encoding;
 pub use snapshot::Effects;
@@ -184,7 +184,7 @@ mod signature;
 mod volatility;
 mod domain_columns;
 mod srf;
-pub use settings::{Settings, TRANSACTION_TIMEOUT, micros};
+pub use settings::{Basis, Limits, Reported, Settings, TRANSACTION_TIMEOUT, micros};
 mod join;
 use query::Execution;
 use dml::InsertPlan;
@@ -290,6 +290,9 @@ pub struct Engine {
     literals: RefCell<Option<literals::Literals>>,
     reach: RefCell<query::Reach>,
     subplans: std::cell::Cell<u64>,
+    /// Whether a plan bound since this was cleared has a value in it that
+    /// holds for the running statement only, like that of `now()`.
+    momentary: std::cell::Cell<bool>,
     spaces: namespace::Spaces,
     virtuals: std::sync::Arc<BTreeMap<String,Table>>,
     started: i64,

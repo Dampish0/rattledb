@@ -278,11 +278,22 @@ impl Stream {
     }
 }
 
+/// How much plaintext one read asks for.
+const AHEAD: usize = 8192;
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.eof || buf.is_empty() { return Ok(0); }
         if self.failed { return Err(invalid()); }
-        if !self.done { return self.raw.read(buf); }
+        if !self.done && !self.ahead { return self.raw.read(buf); }
+        if self.pos >= self.input.len() && !self.done {
+            if buf.len() >= AHEAD { return self.raw.read(buf); }
+            self.pos = 0;
+            self.input.resize(AHEAD,0);
+            let got = self.raw.read(&mut self.input);
+            self.input.truncate(*got.as_ref().unwrap_or(&0));
+            if got? == 0 { return Ok(0); }
+        }
         if self.pos >= self.input.len() {
             if let Err(e) = self.application() {
                 if self.eof { return Ok(0); }

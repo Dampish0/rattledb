@@ -9,6 +9,27 @@ pub(super) struct Parameters {
     values: Vec<Value>,
     /// How many of them `$n` may name, where that's known.
     count: Option<usize>,
+    /// Where the statement's plan is, or goes. The statement that takes it is
+    /// the one that these are for, not one inside of it.
+    kept: Option<Arc<Kept>>,
+}
+
+/// The plan of a prepared statement, from one execution to the next. Its owner
+/// starts a new one when definitions, the settings or the user change.
+#[derive(Default)]
+pub struct Kept(Mutex<Holds>);
+
+#[derive(Default, Clone)]
+enum Holds {
+    #[default]
+    Empty,
+    Plan(Arc<functions_user::Prepared>),
+    /// Every execution has to bind the statement itself.
+    Unfit,
+}
+
+impl Kept {
+    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
 #[derive(Clone)]
@@ -65,13 +86,13 @@ pub(super) fn check_cancel(flag: Option<&AtomicBool>) -> Result<(), SqlError> {
 
 impl Parameters {
     pub(super) fn new(oids: Vec<u32>, values: Vec<Value>) -> Parameters {
-        Parameters { oids: Mutex::new(oids), values, count: None }
+        Parameters { oids: Mutex::new(oids), values, count: None, kept: None }
     }
 
     /// The same for another engine.
     pub(super) fn copy(&self) -> Parameters {
         let oids = self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count }
+        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count, kept: None }
     }
 
     /// Only the first `n` are for `$n`.
@@ -79,6 +100,8 @@ impl Parameters {
         self.count = Some(n);
         self
     }
+
+    fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// The type of `$i+1`.
     pub(super) fn oid(&self, i: usize) -> Option<u32> {
@@ -124,7 +147,7 @@ impl Engine {
     /// Publish at DDL commit. No row or index contents enter this snapshot.
     pub fn schema(&self) -> Schema {
         Schema(Engine { temporary: Temporary::default(),returned: RefCell::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
-            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals:RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),
+            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals:RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
             settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: Mutex::new(regex::Cache::new(32)), zone_memo: Mutex::new(None),
             spaces: self.spaces.clone(), virtuals: self.virtuals.clone(), started: self.started,
@@ -362,11 +385,45 @@ impl Engine {
         Ok(None)
     }
 
-    pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>) -> Result<QueryResult, SqlError> {
-        self.params = Some(Parameters::new(oids.to_vec(), values));
+    pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>, kept: Option<Arc<Kept>>) -> Result<QueryResult, SqlError> {
+        self.params = Some(Parameters { kept, ..Parameters::new(oids.to_vec(), values) });
         let result = self.execute(s);
         self.params = None;
         result
+    }
+
+    /// Run a prepared statement by the plan from its last execution, or by a
+    /// new one that the next may use. None if it has to be bound as usual.
+    pub(super) fn execute_kept(&mut self, s: &Statement) -> Result<Option<QueryResult>, SqlError> {
+        let Some(kept) = self.params.as_mut().and_then(|p| p.kept.take()) else { return Ok(None); };
+        let slot = kept.slot().clone();
+        let plan = match slot {
+            Holds::Plan(plan) => plan,
+            Holds::Unfit => return Ok(None),
+            Holds::Empty => {
+                let types = self.params.as_ref().map(Parameters::types);
+                self.momentary.set(false);
+                let plan = self.prepare_spi(s.clone())?;
+                // A plan with the value of `now()` in it is for this time only.
+                let lasts = !self.momentary.get() && types == self.params.as_ref().map(Parameters::types);
+                *kept.slot() = if lasts { Holds::Plan(plan.clone()) } else { Holds::Unfit };
+                plan
+            }
+        };
+        let binary = self.params.is_some();
+        Ok(Some(match &*plan {
+            functions_user::Prepared::Select(plan) => {
+                let _memory = memory::scope(&self.memory);
+                self.select_by(plan,binary)?
+            }
+            functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
+            functions_user::Prepared::Update(s,filter,values) => self.update_bound(s,filter,values)?,
+            functions_user::Prepared::Delete(s,filter) => self.delete_bound(s,filter)?,
+            functions_user::Prepared::Command(_) => {
+                *kept.slot() = Holds::Unfit;
+                return Ok(None);
+            }
+        }))
     }
 
     /// SQL EXECUTE permits expressions and uses assignment coercion.

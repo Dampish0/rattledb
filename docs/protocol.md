@@ -25,12 +25,19 @@ multiple. A later Execute completes with the number delivered in that call.
 
 The first Execute materializes the engine result. Suspension limits delivery,
 so a large query can still use memory proportional to its entire result.
-Describe and Bind refresh SELECT metadata. Execution rebinds against the
-transaction's current catalog. A dropped relation can give 42P01. A change
-in column count, type or type modifier gives 0A000 (cached plan must not
-change result type). SQL EXECUTE checks the same result contract. Transaction
-control prepared over the wire must be run through Bind and Execute.
-Plan caching and constant folding at Bind remain future work.
+Describe, Bind and Execute answer by the transaction's current catalog. A
+dropped relation can give 42P01. A change in column count, type or type
+modifier gives 0A000 (cached plan must not change result type). SQL EXECUTE
+checks the same result contract. Transaction control prepared over the wire must be run through Bind and Execute.
+
+A prepared SELECT, INSERT, UPDATE or DELETE keeps its result columns and its
+plan for the next execution, by the protocol or by SQL EXECUTE. Both are made
+anew when the version of the database's or the cluster's catalog, a setting,
+the user or the role is another one than before, when the transaction has
+definitions of its own, and in a session with temporary tables. A plan with a
+value for one statement only, such as `now()` in a comparison, isn't kept.
+Access paths and the order of joins are chosen at each execution, with the
+parameter values, so there is no generic plan that suits some values badly.
 
 ## Error and notice fields
 

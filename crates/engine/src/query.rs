@@ -1593,8 +1593,12 @@ impl Engine {
         // COPY reaches here outside of `run`.
         let _memory = memory::scope(&self.memory);
         let plan = self.plan(s, None, None)?;
+        self.select_by(&plan,binary)
+    }
+
+    pub(super) fn select_by(&self, plan: &Plan, binary: bool) -> Result<QueryResult, SqlError> {
         let values = self.beside_rows(!plan.tableless(), || plan.execute(&Execution::new(self), &[]))?;
-        let columns = self.result_columns(&plan);
+        let columns = self.result_columns(plan);
         let rows = self.text_rows(&columns, &values);
         self.memory.add(memory::text_bytes(&rows))?;
         let tag = format!("SELECT {}", rows.len());

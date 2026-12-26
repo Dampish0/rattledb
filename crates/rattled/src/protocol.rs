@@ -135,14 +135,43 @@ fn leading(text: &str, database: &str, error: SqlError) -> Result<(Vec<Statement
     Err(error)
 }
 
+/// What a prepared statement runs with.
+struct Supplied<'p> {
+    types: &'p [u32],
+    values: Vec<Value>,
+    /// The statement itself, unless it's only explained.
+    of: Option<&'p Prepared>,
+}
+
 struct Prepared {
     text: String,
     statement: Option<Statement>,
     desc: Description,
     runs: Arc<std::sync::atomic::AtomicU64>,
+    /// The columns found last, and what they depend on. Clients bind the same
+    /// statement again and again, mostly without any change in between.
+    found: Mutex<Option<(batch::Footing,Option<Vec<Column>>)>>,
+    /// The statement's plan, and what it depends on.
+    plan: Mutex<Option<(batch::Footing,Arc<engine::Kept>)>>,
 }
 
 impl Prepared {
+    fn found(&self) -> std::sync::MutexGuard<'_,Option<(batch::Footing,Option<Vec<Column>>)>> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where the plan for the statement that `batch` has begun is or goes.
+    fn kept(&self, batch: &batch::Batch) -> Option<Arc<engine::Kept>> {
+        if !matches!(self.statement,Some(Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))) { return None; }
+        let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((footing,kept)) = slot.as_ref() {
+            if batch.stands_on(footing) { return Some(kept.clone()); }
+        }
+        let kept: Arc<engine::Kept> = Default::default();
+        *slot = Some((batch.footing()?,kept.clone()));
+        Some(kept)
+    }
+
     fn check_columns(&self, columns: &Option<Vec<Column>>) -> Result<(), SqlError> {
         let same = match (&self.desc.columns, columns) {
             (None, None) => true,
@@ -386,8 +415,12 @@ impl<'a> Session<'a> {
     /// column names. A change to the promised wire types requires a new Parse.
     fn columns(&mut self, p: &Prepared) -> Result<Option<Vec<Column>>, SqlError> {
         if let Some(stmt @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_) | Statement::Explain(_))) = &p.statement {
+            if let Some((footing,columns)) = p.found().as_ref() {
+                if self.batch.stands_on(footing) { return Ok(columns.clone()); }
+            }
             let desc = self.batch.describe(stmt, &p.desc.parameters)?;
             p.check_columns(&desc.columns)?;
+            *p.found() = self.batch.footing().map(|f| (f,desc.columns.clone()));
             return Ok(desc.columns);
         }
         // The cursor as it is now; there is no promised row type to keep.
@@ -430,7 +463,7 @@ impl<'a> Session<'a> {
             prepared: engine::micros().unwrap_or(0), parameters: desc.parameters.clone(),
             results: desc.columns.as_ref().map(|c| c.iter().map(|c| c.type_oid).collect()),
             from_sql, runs: Arc::clone(&runs) });
-        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs }));
+        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
         Ok(())
     }
 
@@ -505,7 +538,7 @@ impl<'a> Session<'a> {
     /// Runs one statement and, while `pg_stat_statements` is installed, records
     /// it with its time and row count. Failed statements are not recorded.
     fn run(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement,
-           source: &str, params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+           source: &str, params: Option<Supplied>) -> Result<QueryResult, Failure> {
         let started = if self.batch.statements_on() { Some(std::time::Instant::now()) } else { None };
         let prepared = match stmt { Statement::Execute(id, _) => self.statements.get(id).map(|p| p.text.clone()), _ => None };
         let mut result = self.run_statement(stream, out, stmt, source, params);
@@ -524,7 +557,7 @@ impl<'a> Session<'a> {
     }
 
     fn run_statement(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement,
-           source: &str, params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+           source: &str, params: Option<Supplied>) -> Result<QueryResult, Failure> {
         self.check(stmt)?;
         self.batch.settings.start()?;
         let tag = match stmt {
@@ -633,7 +666,7 @@ impl<'a> Session<'a> {
                 let inner = p.statement.clone().ok_or_else(|| absent(id))?;
                 let explain = Statement::Explain(Box::new(sql::Explain { statement: inner, ..(**e).clone() }));
                 let oids = p.desc.parameters.as_slice();
-                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some((oids, Vec::new())))?;
+                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some(Supplied { types: oids, values: Vec::new(), of: None }))?;
                 return Ok(result);
             }
             Statement::Maintenance { vacuum: false, spec, .. } if analyzing::beside_writers(&self.batch) => {
@@ -647,7 +680,7 @@ impl<'a> Session<'a> {
                 if matches!(inner, Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite | Statement::Commit | Statement::Rollback | Statement::Chain(_)) {
                     return Err(SqlError::new("0A000", String::from("cannot EXECUTE transaction control")).into());
                 }
-                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some((oids.as_slice(), Vec::new())))?;
+                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some(Supplied { types: oids.as_slice(), values: Vec::new(), of: Some(&*p) }))?;
                 p.check_columns(&result.columns)?;
                 return Ok(result);
             }
@@ -760,19 +793,21 @@ impl<'a> Session<'a> {
     /// and the statement reruns once under the installer lease. Results
     /// are materialized first, so nothing from the first run was sent.
     fn execute(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
-               mode: Option<&str>, args: Option<&[sql::Expr]>, params: Option<(&[u32], Vec<Value>)>)
+               mode: Option<&str>, args: Option<&[sql::Expr]>, params: Option<Supplied>)
         -> Result<(QueryResult, bool), Failure> {
-        if args.is_none() && self.turns(stmt) && !self.batch.codes(stmt, text) { return Ok((self.run_turning(stream, out, stmt, text, params)?, false)); }
+        if args.is_none() && self.turns(stmt) && !self.batch.codes(stmt, text) { return Ok((self.run_turning(stream, out, stmt, text, params.map(|p| (p.types,p.values)))?, false)); }
         let mut retried = false;
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;
         loop {
             self.batch.note_statement(stmt, stream, text, mode)?;
-            let db = self.batch.acquire()?;
+            self.batch.acquire()?;
+            let kept = params.as_ref().and_then(|p| p.of).and_then(|p| p.kept(&self.batch));
+            let db = self.batch.acquired()?;
             let result = match (&params, args) {
-                (Some((oids, _)), Some(args)) =>
-                    db.arguments(args, oids).and_then(|values| db.execute_params(stmt, oids, values)),
-                (Some((oids, values)), None) => db.execute_params(stmt, oids, values.clone()),
+                (Some(p), Some(args)) =>
+                    db.arguments(args, p.types).and_then(|values| db.execute_params(stmt, p.types, values, kept)),
+                (Some(p), None) => db.execute_params(stmt, p.types, p.values.clone(), kept),
                 (None, _) => db.execute(stmt),
             };
             db.clear_probe();
@@ -926,7 +961,7 @@ impl<'a> Session<'a> {
                 let mut keep = true;
                 if let Some(stmt) = &prepared.statement {
                     if p.result.is_none() {
-                        let params = (prepared.desc.parameters.as_slice(), std::mem::take(&mut p.values));
+                        let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared) };
                         prepared.runs.fetch_add(1,Ordering::Relaxed);
                         self.batch.capture_portal = limit > 0;
                         let result = self.run(stream, out, stmt, &prepared.text, Some(params));
@@ -969,7 +1004,7 @@ impl<'a> Session<'a> {
 
     fn exchange(&mut self, stream: &mut Arc<TcpStream>) -> Response {
         let mut out = socket(stream)?.batch();
-        let mut reported = self.batch.settings.clone();
+        let mut reported = self.batch.settings.reported();
         self.border.done(&out);
         loop {
             if std::mem::take(&mut self.ready) { self.idle(stream)?; }
@@ -1028,10 +1063,12 @@ impl<'a> Session<'a> {
                 }
                 Err(other) => return Err(other),
             };
-            for (name, value) in self.batch.settings.changes(&reported) {
-                wire::put_parameter_status(&mut out, name, &value);
+            if self.batch.settings.moved(&reported) {
+                for (name, value) in self.batch.settings.changes(&reported) {
+                    wire::put_parameter_status(&mut out, name, &value);
+                }
+                reported = self.batch.settings.reported();
             }
-            reported = self.batch.settings.clone();
             // A setting that the client's encoding can't spell goes unreported.
             let set = encoding::charset(&self.batch.settings);
             let _ = self.border.seal(&mut out, set);
@@ -1142,6 +1179,7 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     let own = stream.local_addr()?;
     session.batch.settings.port = own.port() as i32;
     session.batch.settings.server_addr = own.ip().to_string();
+    socket(stream).map_err(|_| io::Error::from(io::ErrorKind::Other))?.read_ahead();
     // Batch::drop aborts on Terminate, EOF and short writes, even in COPY.
     let ended = session.exchange(stream);
     session.leave(stream);

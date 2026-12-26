@@ -187,6 +187,7 @@ impl Engine {
             self.settings.note_query();
         }
         if !self.objects.events.is_empty() { return self.run_watched(statement); }
+        if let Some(result) = self.execute_kept(statement)? { return Ok(result); }
         self.run_statement(statement)
     }
 

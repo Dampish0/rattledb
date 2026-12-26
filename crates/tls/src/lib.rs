@@ -95,18 +95,29 @@ pub struct Stream {
     done: bool,
     failed: bool,
     eof: bool,
+    /// Whether to read more plaintext than was asked for.
+    ahead: bool,
 }
 
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
             rx:None, tx:None, input:Vec::new(), pos:0, output:Vec::new(),
-            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false }
+            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false }
     }
 
     /// Probe a queued connection without consuming a byte or changing
     /// the blocking mode across an I/O operation. The session owns the socket.
-    pub fn disconnected(&self) -> io::Result<bool> { closed(&self.raw) }
+    pub fn disconnected(&self) -> io::Result<bool> {
+        // A client that sent more before it left still gets that done.
+        if self.ahead && !self.done && self.pos < self.input.len() { return Ok(false); }
+        closed(&self.raw)
+    }
+
+    /// Read what the client sent in one go from now on, not message by
+    /// message. Only once it's settled whether the connection is encrypted:
+    /// nothing sent before a handshake may count as part of the session.
+    pub fn read_ahead(&mut self) { self.ahead = true; }
 
     /// A second handle of the socket, only to watch with `closed` while the
     /// stream is in use elsewhere.
@@ -154,7 +165,7 @@ impl Stream {
     }
 
     pub fn accept(&mut self, id: &Identity, prefix: &[u8]) -> io::Result<()> {
-        if self.done || self.failed { return Err(invalid()); }
+        if self.done || self.failed || self.ahead { return Err(invalid()); }
         self.prefix.extend_from_slice(prefix);
         match self.server(id, !prefix.is_empty()) {
             Ok(()) => { self.done = true; self.encrypted = true; Ok(()) }

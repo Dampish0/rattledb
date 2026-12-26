@@ -1627,7 +1627,7 @@ impl Engine {
 #[derive(Clone, Default)]
 pub struct Plans(Arc<Mutex<BTreeMap<(usize,String,Vec<(String,u32)>),Arc<Prepared>>>>);
 
-enum Prepared {
+pub(super) enum Prepared {
     Select(query::Plan),
     Insert(Insert, InsertPlan),
     Update(Update, Option<Bound>, Vec<(usize,Bound)>),
@@ -1788,7 +1788,7 @@ impl Engine {
 
     /// Keep the statement and plan construction temporaries off the stack
     /// during execution. Cached recursive calls only need the shared plan.
-    fn prepare_spi(&self, stmt: Statement) -> Result<Arc<Prepared>,SqlError> {
+    pub(super) fn prepare_spi(&self, stmt: Statement) -> Result<Arc<Prepared>,SqlError> {
         Ok(Arc::new(match stmt {
             Statement::Select(s) => Prepared::Select(self.plan(&s,None,None)?),
             Statement::Insert(s) if self.ruled(&s.table,crate::rules::INSERT)?.is_some() => Prepared::Command(Statement::Insert(s)),
@@ -1830,7 +1830,10 @@ impl Engine {
                     last = self.spi_statement(&stmt)?;
                     continue;
                 }
+                self.momentary.set(false);
                 let p = self.prepare_spi(stmt)?;
+                // The next call has another time, and maybe other settings.
+                if self.momentary.get() { return self.prepared(&p); }
                 let mut plans = self.plans.0.lock().unwrap_or_else(|e| e.into_inner());
                 if plans.len() >= 512 { plans.clear(); }
                 plans.insert(key, p.clone());

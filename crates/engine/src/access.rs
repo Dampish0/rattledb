@@ -134,9 +134,24 @@ fn stable(b: &Bound) -> bool {
     b.children().iter().any(|c| stable(c))
 }
 
+/// Whether a constant operand has the same value in every later statement,
+/// whatever the clock, the settings and the session's state are then. Most
+/// functions count as if they hadn't: they only cost a new plan.
+fn lasting(b: &Bound) -> bool {
+    let timed = |b: &Bound| b.ty.element().unwrap_or(b.ty).temporal().is_some();
+    let own = match &b.kind {
+        Kind::Const(_) | Kind::NumericLiteral(_) => true,
+        Kind::Call(name,_) => name == "array" || name == "#matrix",
+        Kind::Func(f,_) => matches!(f,bind::Func::Lower | bind::Func::Upper | bind::Func::Length | bind::Func::Abs),
+        _ => !timed(b) && !b.children().into_iter().any(timed) && !volatility::stable(b),
+    };
+    own && b.children().into_iter().all(lasting)
+}
+
 fn settle(engine: &Engine,arg: &mut Bound) {
     if matches!(arg.kind,Kind::Const(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Param(_)) || !constant(arg) { return; }
     if let Ok(v) = eval(&Execution::new(engine),arg,&[],&[]) {
+        if !lasting(arg) { engine.momentary.set(true); }
         arg.kind = if stable(arg) { Kind::Stable(Box::new(arg.clone()),v) } else { Kind::Const(v) };
     }
 }

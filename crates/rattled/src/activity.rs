@@ -131,7 +131,7 @@ impl Registry {
                 b'E' => "idle in transaction (aborted)",
                 _ => "idle",
             }.to_string();
-            r.application = application.to_string();
+            if r.application != application { r.application = application.to_string(); }
             r.xid = xid;
             if status == b'I' { r.transaction = 0; }
             r.changed = now();
@@ -167,7 +167,8 @@ impl Sessions for Registry {
         if let Some(b) = self.live().get_mut(&pid) {
             let r = &mut b.row;
             r.state = "active".to_string();
-            r.query = text.chars().take(1023).collect();
+            if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
+            else if r.query != text { r.query = text.to_string(); }
             r.changed = now();
             r.query_start = r.changed;
             if r.transaction == 0 && r.backend == "client backend" { r.transaction = r.changed; }
