@@ -781,11 +781,13 @@ impl<T: Entry> Pages<T> {
         let newest = leaf.newest;
         let leaf = Arc::new(leaf);
         let twigs = Arc::make_mut(&mut self.twigs);
-        if let Some(twig) = twigs.last_mut().and_then(|t| Arc::get_mut(t)) {
-            if twig.leaves.len() < LEAVES / 2 {
-                twig.leaves.push(leaf);
-                twig.settle(newest);
-                return Ok(());
+        if let Some(slot) = twigs.last_mut() {
+            if let Some(twig) = Arc::get_mut(slot) {
+                if twig.leaves.len() < LEAVES / 2 {
+                    twig.leaves.push(leaf);
+                    twig.settle(newest);
+                    return Ok(());
+                }
             }
         }
         twigs.push(Arc::new(Twig::new(vec![leaf],&meter)?));

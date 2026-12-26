@@ -706,7 +706,11 @@ impl Txn {
         self.steps.iter().flat_map(|step| match &step.before {
             Undo::Pair(payload) => vec![crate::index::parse_pair(payload)],
             Undo::Pairs(payload, from) => match crate::index::relation(payload) {
-                Ok(rel) => from.iter().map(|(tid, key)| Ok((rel, *tid, true, (**key).clone()))).collect(),
+                Ok(rel) => {
+                    let mut pairs = Vec::with_capacity(from.len());
+                    for (tid, key) in from.iter() { pairs.push(Ok((rel, *tid, true, (**key).clone()))); }
+                    pairs
+                }
                 Err(e) => vec![Err(e)],
             },
             Undo::Heap(_) => Vec::new(),
