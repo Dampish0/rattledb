@@ -199,6 +199,9 @@ Scans release a leaf before visiting rows or following either link.
 Hash, GIN and GiST indexes are ordinary non-unique trees of derived keys
 built through the same interface; this crate knows nothing about them.
 See [indexes](indexes.md).
+Lookups and edits of one entry work on the stored bytes (`btree/src/raw.rs`):
+they walk a page's entries without copying the keys, and build the new page
+from the bytes before and behind the entry. A scan copies the leaf once.
 Do not reenter this index from visit. Concurrent ordinary leaf edits can
 be seen between pages. The caller supplies isolation. No latch upgrade,
 sibling pin pair, reverse parent acquisition or recursive pin is needed.

@@ -172,6 +172,24 @@ pub(crate) fn insert_at(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<Option<
     Ok(Some(slot))
 }
 
+/// A page with one row, given in pieces. `flags` say who owns the page.
+pub fn single(flags: u8, pieces: &[&[u8]]) -> Result<Box<Page>, SqlError> {
+    let len = pieces.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
+    check_size(len)?;
+    let mut p = Box::new([0; PAGE_SIZE]);
+    let upper = PAGE_SIZE.saturating_sub(len);
+    let mut at = upper;
+    for piece in pieces {
+        page::put(&mut p, at, piece);
+        at = at.saturating_add(piece.len());
+    }
+    set_line(&mut p, 0, upper as u16, len as u16, NORMAL);
+    page::set_header(&mut p, Header {
+        lsn: 0, page_type: HEAP, flags, lower: (HEADER_SIZE + LINE) as u16, upper: upper as u16,
+    });
+    Ok(p)
+}
+
 pub fn delete(p: &mut Page, slot: u16) -> Result<(), SqlError> {
     validate(p)?;
     get(p, slot)?.ok_or_else(corrupt)?;

@@ -3,6 +3,7 @@
 mod key;
 mod suffix;
 mod node;
+mod raw;
 mod ops;
 mod tree;
 mod scan;

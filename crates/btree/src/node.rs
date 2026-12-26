@@ -5,7 +5,7 @@ use storage::{heap_page, page, Page, PAGE_SIZE};
 use types::SqlError;
 use crate::corrupt;
 
-const NODE: u8 = 2;
+pub(crate) const NODE: u8 = 2;
 const META: u8 = 3;
 pub(crate) const MAX_HEIGHT: u8 = 32;
 pub(crate) const MAX_KEY: usize = 2700;
@@ -37,11 +37,25 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn bytes(&mut self) -> Result<Vec<u8>, SqlError> {
+        Ok(self.key()?.to_vec())
+    }
+
+    fn key(&mut self) -> Result<&'a [u8], SqlError> {
         let n = self.short()? as usize;
         if n == 0 || n > MAX_KEY {
             return Err(corrupt());
         }
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
+    }
+
+    /// One entry of a node at this level: its key and its right child.
+    pub fn entry(&mut self, level: u8) -> Result<(&'a [u8], u32), SqlError> {
+        let key = self.key()?;
+        let child = if level == 0 { 0 } else { self.number()? };
+        if (level == 0 && key.len() <= 6) || (level > 0 && child == 0) {
+            return Err(corrupt());
+        }
+        Ok((key, child))
     }
 
     pub fn end(&self) -> Result<(), SqlError> {
@@ -67,13 +81,7 @@ fn payload(p: &Page, kind: u8) -> Result<Cursor<'_>, SqlError> {
 }
 
 fn pack(kind: u8, data: &[u8]) -> Result<Box<Page>, SqlError> {
-    let mut p = Box::new([0; PAGE_SIZE]);
-    heap_page::init(&mut p);
-    if heap_page::insert(&mut p, data)? != Some(0) {
-        return Err(corrupt());
-    }
-    *p.get_mut(13).ok_or_else(corrupt)? = kind;
-    Ok(p)
+    heap_page::single(kind, &[data])
 }
 
 /// The level of a page that waits to be used again.
@@ -239,6 +247,43 @@ impl Item {
     }
 }
 
+/// What a node says before its entries.
+pub(crate) struct Head {
+    pub level: u8,
+    pub left: u32,
+    pub right: u32,
+    pub first: u32,
+    pub count: usize,
+}
+
+impl Head {
+    /// Also returns the entries.
+    pub fn read(p: &Page) -> Result<(Head, Cursor<'_>), SqlError> {
+        let mut c = payload(p, NODE)?;
+        let level = c.byte()?;
+        let left = c.number()?;
+        let right = c.number()?;
+        let first = c.number()?;
+        let count = c.short()? as usize;
+        if level >= MAX_HEIGHT || (level == 0) != (first == 0)
+            || (level > 0 && (left != 0 || right != 0)) || count > CAPACITY / 7 {
+            return Err(corrupt());
+        }
+        Ok((Head { level, left, right, first, count }, c))
+    }
+
+    /// The stored form, before `count` entries.
+    pub fn bytes(&self, count: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(15);
+        data.push(self.level);
+        for n in [self.left, self.right, self.first] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        data.extend_from_slice(&(count as u16).to_le_bytes());
+        data
+    }
+}
+
 pub(crate) struct Node {
     pub level: u8,
     pub left: u32,
@@ -253,28 +298,17 @@ impl Node {
     }
 
     pub fn read(p: &Page) -> Result<Node, SqlError> {
-        let mut c = payload(p, NODE)?;
-        let level = c.byte()?;
-        let left = c.number()?;
-        let right = c.number()?;
-        let first = c.number()?;
-        let count = c.short()? as usize;
-        if level >= MAX_HEIGHT || (level == 0) != (first == 0)
-            || (level > 0 && (left != 0 || right != 0)) || count > CAPACITY / 7 {
-            return Err(corrupt());
-        }
-        let mut items: Vec<Item> = Vec::with_capacity(count);
-        for _ in 0..count {
-            let key = c.bytes()?;
-            let child = if level == 0 { 0 } else { c.number()? };
-            if (level == 0 && key.len() <= 6) || (level > 0 && child == 0)
-                || items.last().map_or(false, |prev| prev.key >= key) {
+        let (head, mut c) = Head::read(p)?;
+        let mut items: Vec<Item> = Vec::with_capacity(head.count);
+        for _ in 0..head.count {
+            let (key, child) = c.entry(head.level)?;
+            if items.last().map_or(false, |prev| prev.key.as_slice() >= key) {
                 return Err(corrupt());
             }
-            items.push(Item { key, child });
+            items.push(Item { key: key.to_vec(), child });
         }
         c.end()?;
-        Ok(Node { level, left, right, first, items })
+        Ok(Node { level: head.level, left: head.left, right: head.right, first: head.first, items })
     }
 
     pub fn used(&self) -> usize {
@@ -282,12 +316,9 @@ impl Node {
     }
 
     pub fn image(&self) -> Result<Box<Page>, SqlError> {
-        let mut data = Vec::with_capacity(PAGE_SIZE);
-        data.push(self.level);
-        for n in [self.left, self.right, self.first] {
-            data.extend_from_slice(&n.to_le_bytes());
-        }
-        data.extend_from_slice(&(self.items.len() as u16).to_le_bytes());
+        let head = Head { level: self.level, left: self.left, right: self.right, first: self.first, count: 0 };
+        let mut data = head.bytes(self.items.len());
+        data.reserve(self.used());
         for item in &self.items {
             put(&mut data, &item.key);
             if self.level > 0 {

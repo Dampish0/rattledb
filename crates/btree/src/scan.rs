@@ -81,30 +81,31 @@ impl Btree {
         }
         let rev = direction == Direction::Backward;
         let probe = if rev { hi } else { Some(lo) };
-        let (mut n, guard, mut leaf) = self.descend(meta, probe, rev)?;
+        let (mut n, guard) = self.descend(meta, probe, rev)?;
+        let mut leaf = self.leaf(meta, n, guard.page()?)?;
         drop(guard);
         let limit = self.pool.files().num_pages(self.rel)?;
         for _ in 0..limit {
-            for i in 0..leaf.items.len() {
-                let slot = if rev { leaf.items.len() - 1 - i } else { i };
-                let k = leaf.items.get(slot).ok_or_else(corrupt)?.key.as_slice();
-                if k < lo {
-                    if rev { return Ok(()); }
-                } else if hi.map_or(false, |end| k >= end) {
-                    if !rev { return Ok(()); }
-                } else {
-                    let (key, tid) = key::unpack(k)?;
-                    if !visit(key, tid)? {
-                        return Ok(());
-                    }
+            // The keys of this leaf inside the interval.
+            let from = leaf.below(lo)?;
+            let to = match hi { Some(end) => leaf.below(end)?, None => leaf.len() };
+            for i in from..to {
+                let slot = if rev { to.saturating_sub(1).saturating_sub(i.saturating_sub(from)) } else { i };
+                let (key, tid) = key::unpack(leaf.key(slot)?)?;
+                if !visit(key, tid)? {
+                    return Ok(());
                 }
             }
+            // One outside it ends the scan.
+            let done = if rev { from > 0 } else { to < leaf.len() };
             let next = if rev { leaf.left } else { leaf.right };
-            if next == 0 {
+            if done || next == 0 {
                 return Ok(());
             }
-            leaf = self.read(meta, next)?;
-            if leaf.level != 0 || (if rev { leaf.right } else { leaf.left }) != n {
+            let guard = self.pool.pin_read(self.rel, next)?;
+            leaf = self.leaf(meta, next, guard.page()?)?;
+            drop(guard);
+            if (if rev { leaf.right } else { leaf.left }) != n {
                 return Err(corrupt());
             }
             n = next;

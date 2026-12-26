@@ -6,6 +6,7 @@ use storage::{page, BufferPool, Page, WriteGuard};
 use types::{SqlError, Value};
 use crate::{corrupt, internal, invalid, key, BtreeOp, Spec, Tid};
 use crate::node::{self, Item, Meta, Node, Plan, Split, CAPACITY, MAX_HEIGHT, MAX_KEY};
+use crate::raw::{Leaf, Raw};
 
 /// Return the strictly increasing, nonzero WAL end LSN. Never reenter the pool.
 pub type Append<'a> = dyn FnMut(u32, u32, &BtreeOp) -> Result<u64, SqlError> + 'a;
@@ -37,27 +38,29 @@ pub struct Btree {
     pub(crate) rel: u32,
     pub(crate) spec: Spec,
     pub(crate) structure: RwLock<u64>,
+    /// What the metapage has to say about `spec`.
+    signature: Vec<u8>,
 }
 
 impl Btree {
     /// Create a file or adopt a freshly allocated empty relation. Defer WAL
     /// initialization until initialize, the first insertion or bulk build.
     pub fn create(pool: Arc<BufferPool>, rel: u32, spec: Spec) -> Result<Btree, SqlError> {
-        spec.signature()?;
+        let signature = spec.signature()?;
         match pool.files().num_pages(rel) {
             Ok(0) => {}
             Err(e) if e.code == "42P01" => pool.files().create(rel)?,
             Err(e) => return Err(e),
             _ => return Err(invalid("index relation is not empty")),
         }
-        Ok(Btree { pool, rel, spec, structure: RwLock::new(0) })
+        Ok(Btree { pool, rel, spec, structure: RwLock::new(0), signature })
     }
 
     /// Open after redo. A pending split is readable even without an append callback.
     pub fn open(pool: Arc<BufferPool>, rel: u32, spec: Spec) -> Result<Btree, SqlError> {
-        spec.signature()?;
+        let signature = spec.signature()?;
         pool.files().open_relation(rel)?;
-        let tree = Btree { pool, rel, spec, structure: RwLock::new(0) };
+        let tree = Btree { pool, rel, spec, structure: RwLock::new(0), signature };
         tree.meta()?;
         Ok(tree)
     }
@@ -79,24 +82,32 @@ impl Btree {
             let p = g.page()?;
             if !p.iter().all(|b| *b == 0) {
                 let m = Meta::read(p)?;
-                if m.signature != self.spec.signature()? || m.lsn == 0 {
+                if m.signature != self.signature || m.lsn == 0 {
                     return Err(corrupt());
                 }
                 return Ok(m);
             }
         }
-        Ok(Meta { root: 0, height: 0, signature: self.spec.signature()?, pending: None, free: 0, lsn: 0 })
+        Ok(Meta { root: 0, height: 0, signature: self.signature.clone(), pending: None, free: 0, lsn: 0 })
+    }
+
+    /// The structural edit that this page still waits for.
+    fn outstanding(&self, meta: &Meta, n: u32, p: &Page) -> Option<BtreeOp> {
+        if page::lsn(p) < meta.lsn { meta.pending.as_ref().and_then(|s| s.step(n)) } else { None }
     }
 
     /// Apply outstanding structural edits in the reader's private copy.
     pub(crate) fn view(&self, meta: &Meta, n: u32, p: &Page) -> Result<Node, SqlError> {
         let mut node = Node::read(p)?;
-        if page::lsn(p) < meta.lsn {
-            if let Some(op) = meta.pending.as_ref().and_then(|s| s.step(n)) {
-                op.edit(&mut node)?;
-            }
+        if let Some(op) = self.outstanding(meta, n, p) {
+            op.edit(&mut node)?;
         }
         Ok(node)
+    }
+
+    /// The same for a scan's copy of a leaf.
+    pub(crate) fn leaf(&self, meta: &Meta, n: u32, p: &Page) -> Result<Leaf, SqlError> {
+        if self.outstanding(meta, n, p).is_some() { Leaf::of(&self.view(meta, n, p)?) } else { Leaf::read(p) }
     }
 
     pub(crate) fn read(&self, meta: &Meta, n: u32) -> Result<Node, SqlError> {
@@ -104,27 +115,16 @@ impl Btree {
         self.view(meta, n, g.page()?)
     }
 
-    /// Stop at the first key >= probe, or the last key < probe for reverse scans.
-    /// The structure latch keeps the root stable and makes every child safe
-    /// for non-splitting edits. Pin child before dropping the parent.
+    /// The leaf of the first key >= probe, or of the last key < probe for
+    /// reverse scans. The structure latch keeps the root stable and makes
+    /// every child safe for non-splitting edits. Pin child before dropping
+    /// the parent.
     pub(crate) fn descend(&self, meta: &Meta, probe: Option<&[u8]>, reverse: bool)
-        -> Result<(u32, WriteGuard<'_>, Node), SqlError> {
+        -> Result<(u32, WriteGuard<'_>), SqlError> {
         let mut n = meta.root;
         let mut g = self.pool.pin_write(self.rel, n)?;
-        for level in (0..meta.height).rev() {
-            let node = self.view(meta, n, g.page()?)?;
-            if node.level != level {
-                return Err(corrupt());
-            }
-            if level == 0 {
-                return Ok((n, g, node));
-            }
-            let slot = node.items.iter().take_while(|i| match probe {
-                None => reverse,
-                Some(k) if reverse => i.key.as_slice() < k,
-                Some(k) => i.key.as_slice() <= k,
-            }).count();
-            let child = node.child(slot)?;
+        for level in (1..meta.height).rev() {
+            let child = self.below(meta, n, g.page()?, level, probe, reverse)?;
             if child == 0 || child == n {
                 return Err(corrupt());
             }
@@ -133,7 +133,32 @@ impl Btree {
             g = next;
             n = child;
         }
-        Err(corrupt())
+        Ok((n, g))
+    }
+
+    /// The child of an inner page that leads to the probe.
+    fn below(&self, meta: &Meta, n: u32, p: &Page, level: u8, probe: Option<&[u8]>, reverse: bool)
+        -> Result<u32, SqlError> {
+        if self.outstanding(meta, n, p).is_some() {
+            let node = self.view(meta, n, p)?;
+            if node.level != level {
+                return Err(corrupt());
+            }
+            let slot = node.items.iter().take_while(|i| match probe {
+                None => reverse,
+                Some(k) if reverse => i.key.as_slice() < k,
+                Some(k) => i.key.as_slice() <= k,
+            }).count();
+            return node.child(slot);
+        }
+        let raw = Raw::read(p)?;
+        if raw.head.level != level {
+            return Err(corrupt());
+        }
+        if probe.is_none() && !reverse {
+            return Ok(raw.head.first);
+        }
+        Ok(raw.find(probe, !reverse)?.child)
     }
 
     /// Stage privately, append, then publish the stamped image before unpin.
@@ -272,17 +297,18 @@ impl Btree {
         if meta.root == 0 || meta.pending.is_some() {
             return Ok(None);
         }
-        let (n, mut g, mut leaf) = self.descend(meta, Some(key), false)?;
-        let slot = leaf.items.iter().take_while(|i| i.key.as_slice() < key).count();
-        if leaf.items.get(slot).map_or(false, |i| i.key == key) {
+        let (n, mut g) = self.descend(meta, Some(key), false)?;
+        let leaf = Raw::leaf(g.page()?)?;
+        let place = leaf.find(Some(key), false)?;
+        if place.found() {
             return Ok(Some(InsertResult::AlreadyPresent));
         }
-        if leaf.used() + key.len() + 2 > CAPACITY {
+        if !leaf.fits(key) {
             return Ok(None);
         }
-        let op = BtreeOp::Insert { slot: slot as u16, key: key.to_vec(), child: 0 };
-        op.edit(&mut leaf)?;
-        self.publish(n, &mut g, op, leaf.image()?, horizon, append)?;
+        let data = leaf.with(&place, key)?;
+        let op = BtreeOp::Insert { slot: place.slot as u16, key: key.to_vec(), child: 0 };
+        self.publish(n, &mut g, op, data, horizon, append)?;
         Ok(Some(InsertResult::Inserted))
     }
 
@@ -377,14 +403,14 @@ impl Btree {
                 self.initialize(append)?;
                 continue;
             }
-            let (n, mut g, mut leaf) = self.descend(&meta, Some(&key), false)?;
-            let slot = match leaf.items.iter().position(|i| i.key == key) {
-                Some(i) => i,
-                None => return Ok(false),
-            };
-            let op = BtreeOp::Delete { slot: slot as u16 };
-            op.edit(&mut leaf)?;
-            self.publish(n, &mut g, op, leaf.image()?, *lock, append)?;
+            let (n, mut g) = self.descend(&meta, Some(&key), false)?;
+            let leaf = Raw::leaf(g.page()?)?;
+            let place = leaf.find(Some(&key), false)?;
+            if !place.found() {
+                return Ok(false);
+            }
+            let data = leaf.without(&place)?;
+            self.publish(n, &mut g, BtreeOp::Delete { slot: place.slot as u16 }, data, *lock, append)?;
             return Ok(true);
         }
     }

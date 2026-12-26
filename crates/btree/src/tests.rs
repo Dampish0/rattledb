@@ -716,3 +716,39 @@ fn runs_keep_keys_unique() {
     assert!(tree.insert_run(&[null(1), null(2)], &mut append) == Ok(true));
     tree.check().unwrap();
 }
+
+/// An edit of the stored bytes gives the page that redo gives.
+#[test]
+fn edits_match_redo() {
+    let mut seed = 91;
+    let mut page = node::Node { level: 0, left: 7, right: 9, first: 0, items: Vec::new() }.image().unwrap();
+    let mut inserted = 0;
+    for round in 0..4000u32 {
+        let n = random(&mut seed) % 600;
+        // Of different lengths, and some the beginning of others.
+        let key = vec![(n % 5) as u8 + 1; 7 + (n / 5) as usize % 90];
+        let raw = raw::Raw::leaf(&page).unwrap();
+        let place = raw.find(Some(&key), false).unwrap();
+        let node = node::Node::read(&page).unwrap();
+        assert!(place.slot == node.items.iter().take_while(|i| i.key < key).count());
+        assert!(place.found() == node.items.iter().any(|i| i.key == key));
+        assert!(raw.find(Some(&key), true).unwrap().slot == node.items.iter().take_while(|i| i.key <= key).count());
+        let (data, op) = if place.found() {
+            (raw.without(&place).unwrap(), BtreeOp::Delete { slot: place.slot as u16 })
+        } else if raw.fits(&key) {
+            inserted += 1;
+            (raw.with(&place, &key).unwrap(), BtreeOp::Insert { slot: place.slot as u16, key: key.clone(), child: 0 })
+        } else {
+            assert!(node.used() + key.len() + 2 > node::CAPACITY && raw.with(&place, &key).is_err());
+            continue;
+        };
+        assert!(op.stage(&page).unwrap() == data, "{}", round);
+        let copy = raw::Leaf::read(&data).unwrap();
+        let node = node::Node::read(&data).unwrap();
+        assert!(copy.len() == node.items.len() && copy.left == 7 && copy.right == 9);
+        assert!(node.items.iter().enumerate().all(|(i, item)| copy.key(i).unwrap() == item.key.as_slice()));
+        assert!(copy.below(&key).unwrap() == node.items.iter().take_while(|i| i.key < key).count());
+        page = data;
+    }
+    assert!(inserted > 500);
+}
