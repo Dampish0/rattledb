@@ -16,8 +16,8 @@ impl Engine {
         match function {
             "pg_collation_is_visible" => self.collation_visible(oid).map_or(Value::Null, Value::Bool),
             "pg_operator_is_visible" => self.operator_visible(oid).map_or(Value::Null, Value::Bool),
-            // Operator classes and families are all built in or an
-            // extension's, and none shares a name and method with another.
+            // None shares its name and access method with another, so one is
+            // found when the path has its schema.
             "pg_opclass_is_visible" => self.listed("pg_opclass", oid),
             "pg_opfamily_is_visible" => self.listed("pg_opfamily", oid),
             "pg_conversion_is_visible" => if builtin_rows::has_conversion(oid) { Value::Bool(true) } else { Value::Null },
@@ -27,9 +27,13 @@ impl Engine {
 
     fn listed(&self, relation: &str, oid: u32) -> Value {
         let id = Value::Int8(i64::from(oid));
-        let found = crate::methods::catalog(relation, self.class_extensions())
-            .is_some_and(|rows| rows.iter().any(|row| row.iter().any(|(name, v)| *name == "oid" && *v == id)));
-        if found { Value::Bool(true) } else { Value::Null }
+        for row in crate::methods::catalog(relation, self.class_extensions()).unwrap_or_default() {
+            if row.iter().any(|(name, v)| *name == "oid" && *v == id) {
+                let schema = self.class_schema(relation, &row);
+                return Value::Bool(schema.map_or(true, |s| self.session_path(true).contains(&s)));
+            }
+        }
+        Value::Null
     }
 
     pub(super) fn operator_visible(&self, oid: u32) -> Option<bool> {

@@ -446,7 +446,7 @@ impl Engine {
                     for (n,b) in &table.generated {
                         if constraints::references(b).contains(&index) {
                             let name = table.columns.get(*n).ok_or_else(no_transaction)?.name.clone();
-                            drops.push(Alter::Drop(sql::Ident {name,position:0},false));
+                            drops.push(Alter::Drop(sql::Ident {name,position:0},true));
                         }
                     }
                     drops.push(action.clone());

@@ -122,6 +122,10 @@ a session ([details](backup.md#observe-sessions-and-intervene)). Counters
 start at zero after a restart. Watch the free disk space: a failed archive
 or an unused replication slot keeps WAL until it is fixed or dropped.
 
+Transaction IDs are 64-bit and nothing needs freezing, so `datfrozenxid` and
+`relfrozenxid` are NULL, and so is their `age()`. There is no wraparound to
+watch for.
+
 ## Upgrades
 
 1. Take a [base backup](backup.md#take-a-base-backup) and keep it. **There

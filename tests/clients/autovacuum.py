@@ -121,7 +121,13 @@ def beside_writers(root):
         assert error["C"] == "42P01", error
         rows(a, "set statement_timeout = 1")
         assert a.query("analyze big").results[0].error["C"] == "57014"
-        rows(a, "reset statement_timeout")
+        # RESET itself still runs under the limit of 1 ms.
+        for _ in range(100):
+            error = a.query("reset statement_timeout").results[0].error
+            if not error:
+                break
+            assert error["C"] == "57014", error
+        assert not error, error
         rows(b, "insert into small values (3, 3)")
         a.close()
         b.close()

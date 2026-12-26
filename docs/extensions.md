@@ -33,7 +33,9 @@ generated columns, check constraints, indexes, views, functions, domains or
 composite types use what the extension provides.
 
 `pg_extension`, `pg_available_extensions`, `pg_available_extension_versions`
-and, for the functions of installed extensions, `pg_proc` describe them.
+and, for the functions of installed extensions, `pg_proc` describe them. Their
+members have the `e` rows of `pg_depend`, so `pg_dump` writes `CREATE EXTENSION`
+alone and `\dx+` lists them.
 
 ## Schemas
 
@@ -54,10 +56,9 @@ comparisons and patterns and hstore's `=` and `<>` can be written as
 
 Differences from PostgreSQL: a function of your own with the same signature
 replaces the extension's instead of failing with `42723`; citext's `=` ignores
-case even when its schema isn't on the path; `pg_get_indexdef` leaves out the
-schema of an extension's operator class; `ALTER EXTENSION ... ADD` and `DROP`
-don't exist, and the extension's member objects have no `pg_depend` rows and
-can't be altered one by one (`0A000`).
+case even when its schema isn't on the path; `ALTER EXTENSION ... ADD` and
+`DROP` don't exist, and the extension's member objects can't be altered one by
+one (`0A000`).
 
 The schema of an extension outside `public` is catalog tag 159, so a server
 without it refuses such a directory. With every extension in `public` there
@@ -220,6 +221,7 @@ Where it differs:
   it cannot be told from modulo.
 - `SELECT set_limit(x), show_limit()` shows the threshold from before the call.
 - `'a' <-> 'b'`, with both sides untyped, is `42883`, not `42725`.
-- `ALTER EXTENSION ... ADD`/`DROP` and `pg_depend` rows for members are
-  absent, and `\dx+` lists nothing. Every extension belongs to the bootstrap
-  superuser, so only a superuser alters or drops one.
+- `ALTER EXTENSION ... ADD`/`DROP` is absent. Every extension belongs to the
+  bootstrap superuser, so only a superuser alters or drops one.
+- `\dx+` leaves out the operators, casts and support functions that have no
+  catalog rows here.

@@ -99,7 +99,9 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
     }
     Some(match (name,n) {
         ("cash_words",1) => (vec![Money],Text),
-        ("pg_lsn",1) => (vec![Numeric],Lsn),
+        // Of a literal or a text, the name of a type is a cast.
+        ("pg_lsn",1) if integer(t) || matches!(t,Numeric | Float4 | Float8) || args.iter().any(|a| matches!(a.kind,Kind::Param(_))) =>
+            (vec![Numeric],Lsn),
         ("pg_wal_lsn_diff",2) => (vec![Lsn,Lsn],Numeric),
         ("xid8_larger" | "xid8_smaller",2) => (vec![Xid8,Xid8],Xid8),
         ("xid8cmp",2) => (vec![Xid8,Xid8],Int4),

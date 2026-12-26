@@ -60,6 +60,33 @@ pub(super) fn tests<'f>(engine: &Execution, table: Option<&Table>, filter: Optio
     Ok(Tests { written,known,later })
 }
 
+/// The rows of a VALUES list whose queries are answered as the table is before
+/// the first of them is written. None if no row after the first has a query.
+/// What isn't the same for the whole statement stays for the row's turn.
+pub(super) fn listed(engine: &Execution, rows: &[Vec<Bound>]) -> Result<Option<Vec<Vec<Bound>>>,SqlError> {
+    if !rows.iter().skip(1).any(|r| r.iter().any(|b| asks(engine,b))) { return Ok(None); }
+    let at = Place { engine,table: None,width: 0,outer: &[] };
+    let mut rows = rows.to_vec();
+    for b in rows.iter_mut().skip(1).flatten() { at.answer(b)?; }
+    Ok(Some(rows))
+}
+
+/// Whether `b` itself is a query that reads something, or a function that sees
+/// what its caller does. `(SELECT nextval('s'))` keeps to its row's turn.
+fn inquires(engine: &Execution, b: &Bound) -> bool {
+    match &b.kind {
+        Kind::ArrayQuery(plan) | Kind::Scalar(plan) | Kind::Exists(plan) | Kind::Quantified { plan, .. } | Kind::Rows { plan: Some(plan), .. } =>
+            plan.without_table().map_or(true, |own| own.into_iter().any(|x| asks(engine,x))),
+        Kind::User(oid,_) => engine.engine.objects.functions.get(oid).is_some_and(|f| f.volatility == "stable"),
+        _ => false,
+    }
+}
+
+fn asks(engine: &Execution, b: &Bound) -> bool {
+    if matches!(b.kind,Kind::Const(_) | Kind::NumericLiteral(_) | Kind::Param(_)) { return false; }
+    inquires(engine,b) || b.children().into_iter().any(|c| asks(engine,c))
+}
+
 /// The operands of a term, each with the one that it's compared with.
 fn sides(b: &Bound) -> Vec<(&Bound,&Bound)> {
     match &b.kind {
@@ -128,6 +155,19 @@ impl Place<'_,'_> {
             if all == State::Varies { break; }
         }
         all
+    }
+
+    /// Puts the answers of the queries within `b` in their places.
+    fn answer(&self, b: &mut Bound) -> Result<(),SqlError> {
+        if inquires(self.engine,b) {
+            let now = match &b.kind {
+                Kind::Rows { left, plan: Some(plan), .. } => plan.alone() && left.iter().all(|x| self.state(x) == State::Now),
+                _ => self.state(b) == State::Now,
+            };
+            if now { return self.settle(b).map(|_| ()); }
+        }
+        for x in inherit::inner(b) { self.answer(x)?; }
+        Ok(())
     }
 
     /// Puts the value in the place of `b`. True if there is none yet. An

@@ -371,6 +371,7 @@ impl Engine {
             24 => system::proc_line(oid).and_then(|l| l.split('|').nth(1)).or_else(|| methods::handler_name(oid)).or_else(|| crate::search_triggers::name(oid))
                 .or_else(|| system::text_search_function(oid)).map(quote)
                 .or_else(|| self.extension_routine(oid).map(|f| self.extension_shown(f.0,f.1)))
+                .or_else(|| extension_members::plpgsql_function(oid).map(|f| f.0.to_string()))
                 .or_else(|| self.objects.functions.get(&oid).map(|f|
                     if self.function_visible(oid) { quote(&f.name) }
                     else { format!("{}.{}",quote(self.space_name(f.schema)),quote(&f.name)) })),
@@ -388,6 +389,7 @@ impl Engine {
             let types: Vec<String> = args.iter().map(|&t| self.reg_name(2206,t)).collect();
             return Some(format!("{}({})",self.extension_shown(ext,name),types.join(",")));
         }
+        if let Some((name,args)) = extension_members::plpgsql_function(oid) { return Some(format!("{}({})",name,args)); }
         let (name,args,..) = aggregates::builtin_line(oid)?;
         let types: Vec<String> = args.iter().map(|&t| self.reg_name(2206,t)).collect();
         Some(format!("{}({})",quote(name),types.join(",")))

@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use types::search::{name_parts, reg_value};
 
 pub(super) const TAG: u8 = 190;
+/// The template of the dictionary `unaccent`.
+pub(super) const UNACCENT_TEMPLATE: u32 = 16301;
 const VERSION: u8 = 1;
 /// pg_ts_config and pg_ts_dict.
 pub(super) const CLASS: u32 = 3602;
@@ -299,18 +301,39 @@ impl Engine {
             return Ok(self.regconfig(oid));
         }
         if text == "-" || text.parse::<u32>().is_ok() {
-            return Ok(types::search::reg_parse(ty, text)?);
+            return Ok(self.regdictionary(text.parse().unwrap_or(0)));
         }
-        Ok(reg_value(ty, self.dictionary_named(input)?.oid()))
+        Ok(self.regdictionary(self.dictionary_named(input)?.oid()))
+    }
+
+    /// The dictionary that a stored expression names. `unaccent` stays the
+    /// extension's wherever that has moved and whatever the session's path.
+    pub(super) fn kept_dictionary(&self, input: &str) -> Res<Value> {
+        let kept = match name_parts(input).as_slice() {
+            [name] => name == "unaccent",
+            [schema, name] => schema != "pg_catalog" && name == "unaccent",
+            _ => false,
+        };
+        if kept && self.extension_installed("unaccent") { return Ok(self.regdictionary(fts::config::UNACCENT_OID)); }
+        self.search_object(Type::Regdictionary, input)
+    }
+
+    /// A `regdictionary`, which prints the schema of `unaccent` where the
+    /// session's path does not reach that.
+    pub(super) fn regdictionary(&self, oid: u32) -> Value {
+        if oid == fts::config::UNACCENT_OID && self.extension_installed("unaccent") {
+            return Value::Enum(Type::Regdictionary.oid(), oid, self.extension_shown("unaccent", "unaccent"));
+        }
+        reg_value(Type::Regdictionary, oid)
     }
 
     /// The dictionary of a written name; `unaccent` needs its extension.
     pub(crate) fn dictionary_named(&self, input: &str) -> Res<Dictionary> {
         let parts = name_parts(input);
         let found = match parts.as_slice() {
-            [name] if name == "unaccent" => self.extension_installed("unaccent").then_some(Dictionary::Unaccent),
-            [schema, name] if schema == "public" && name == "unaccent" =>
-                self.extension_installed("unaccent").then_some(Dictionary::Unaccent),
+            [name] if name == "unaccent" => self.extension_reached("unaccent", None).then_some(Dictionary::Unaccent),
+            [schema, name] if schema != "pg_catalog" && name == "unaccent" =>
+                self.extension_reached("unaccent", Some(schema)).then_some(Dictionary::Unaccent),
             [name] => Dictionary::named(name),
             [schema, name] if schema == "pg_catalog" => Dictionary::named(name),
             _ => None,
@@ -616,10 +639,10 @@ impl Engine {
                 }
             },
             "pg_ts_dict" if unaccent => rows.push(&[("oid", id(fts::config::UNACCENT_OID)),
-                ("dictname", text("unaccent")), ("dictnamespace", id(2200)), ("dictowner", id(10)),
-                ("dicttemplate", id(16301)), ("dictinitoption", text("rules = 'unaccent'"))]),
-            "pg_ts_template" if unaccent => rows.push(&[("oid", id(16301)), ("tmplname", text("unaccent")),
-                ("tmplnamespace", id(2200)), ("tmplinit", id(16302)), ("tmpllexize", id(16303))]),
+                ("dictname", text("unaccent")), ("dictnamespace", id(self.extension_schema("unaccent"))), ("dictowner", id(10)),
+                ("dicttemplate", id(UNACCENT_TEMPLATE)), ("dictinitoption", text("rules = 'unaccent'"))]),
+            "pg_ts_template" if unaccent => rows.push(&[("oid", id(UNACCENT_TEMPLATE)), ("tmplname", text("unaccent")),
+                ("tmplnamespace", id(self.extension_schema("unaccent"))), ("tmplinit", id(16302)), ("tmpllexize", id(16303))]),
             _ => {}
         }
     }

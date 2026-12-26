@@ -141,6 +141,7 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         }
         ("date_add" | "date_subtract",2..=3) => optional(vec![Timestamptz,Interval,Text],Timestamptz),
         ("date_bin",3) => { let t = stamp(ty(1)); (vec![Interval,t,t],t) }
+        ("age",1) if ty(0) == Xid => (vec![Xid],Int4),
         ("age",1..=2) => (vec![stamp(ty(0));n],Interval),
         ("make_date",3) => (vec![Int4;3],Date),
         ("make_time",3) => (vec![Int4,Int4,Float8],Time),
@@ -315,6 +316,8 @@ fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
         ("date_trunc",[Text(_),Temporal(x),..]) if !x.isfinite() => *x,
         ("timezone",[Text(zone),Temporal(x)]) => x.timezone(named_zone(db,zone)?)?,
         ("timezone",[Temporal(step),Temporal(x)]) => x.timezone(step.displacement()?)?,
+        // An ID below 3 is older than any other.
+        ("age",[Xid(x)]) => return Ok(Int4(if *x < 3 { i32::MAX } else { (db.tx()?.newest_xid()? as u32).wrapping_sub(*x) as i32 })),
         ("age",[Temporal(x)]) => db.clock()?.age(*x)?,
         ("age",[Temporal(x),Temporal(y)]) => x.age(*y,z)?,
         ("date_bin",[Temporal(step),Temporal(x),Temporal(origin)]) => x.date_bin(*step,*origin)?,

@@ -238,7 +238,7 @@ written columns. A duplicate key requires read access to every key column.
 
 - Policy expressions can call user functions and hold subqueries. A
   subquery reads its tables as the querying role, through those tables' own
-  policies; a policy that needs itself fails with 42P17. A policy depends on
+  policies; a policy that needs itself to read its table fails with 42P17. A policy depends on
   the tables, columns, views and functions it uses and follows their
   renames. `pg_policies` shows the expression as it was written, where
   PostgreSQL prints it anew. MERGE into a table whose INSERT policy needs

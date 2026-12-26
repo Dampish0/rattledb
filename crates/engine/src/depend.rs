@@ -19,6 +19,7 @@ const RULE: u32 = 2618;
 const NAMESPACE: u32 = 2615;
 const TRIGGER: u32 = 2620;
 const POLICY: u32 = 3256;
+const EXTENSION: u32 = 3079;
 const STATISTICS: u32 = 3381;
 const COLLATION: u32 = 3456;
 const PLPGSQL: u32 = 13671;
@@ -35,6 +36,8 @@ const INTERNAL: &str = "i";
 /// A partition's part of its parent's object, and of its own table.
 const PARENT: &str = "P";
 const HOLDER: &str = "S";
+/// A member of an extension.
+const MEMBER: &str = "e";
 
 struct Edges<'a> {
     db: &'a Engine,
@@ -45,7 +48,8 @@ struct Edges<'a> {
 
 impl Edges<'_> {
     fn add(&mut self, from: Object, to: Object, kind: &'static str) {
-        let user = to.1 >= 16384 || to.0 == NAMESPACE && to.1 == 2200 || to.0 == LANGUAGE && to.1 == PLPGSQL;
+        let user = to.1 >= 16384 || to.0 == NAMESPACE && to.1 == 2200 || to.0 == LANGUAGE && to.1 == PLPGSQL
+            || to.0 == EXTENSION;
         if user { self.found.insert((from, to, kind)); }
     }
 
@@ -311,6 +315,15 @@ impl Edges<'_> {
         }
     }
 
+    /// The members of extensions, and the schema that an extension is in.
+    fn extensions(&mut self) {
+        let db = self.db;
+        for (class, oid, ext) in db.extension_members() { self.add((class, oid, 0), (EXTENSION, ext, 0), MEMBER); }
+        for (name, e) in db.objects.statistics.extensions.iter() {
+            self.add((EXTENSION, e.0, 0), (NAMESPACE, db.extension_schema(name), 0), NORMAL);
+        }
+    }
+
     /// Triggers, policies and statistics objects: they belong to a table.
     fn attached(&mut self) -> Result<(), SqlError> {
         let db = self.db;
@@ -377,6 +390,7 @@ impl Engine {
         edges.routines();
         edges.attached()?;
         edges.rules();
+        edges.extensions();
         for ((class, object, sub), (to, other, column), kind) in edges.found.into_iter().chain(edges.again) {
             rows.push(&[("classid", id(class)), ("objid", id(object)), ("objsubid", num(sub)), ("refclassid", id(to)),
                 ("refobjid", id(other)), ("refobjsubid", num(column)), ("deptype", text(kind))]);

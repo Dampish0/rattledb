@@ -249,7 +249,12 @@ impl Engine {
             }
             "pg_am"|"pg_opclass"|"pg_opfamily"|"pg_amop"|"pg_amproc" => {
                 if name == "pg_am" { self.access_method_rows(&mut rows); }
-                for row in methods::catalog(name,self.class_extensions()).unwrap_or_default() {
+                for mut row in methods::catalog(name,self.class_extensions()).unwrap_or_default() {
+                    if let Some(schema) = self.class_schema(name,&row) {
+                        for (column,v) in row.iter_mut() {
+                            if matches!(*column,"opcnamespace"|"opfnamespace") { *v = id(schema); }
+                        }
+                    }
                     rows.push(&row);
                 }
             }

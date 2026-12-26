@@ -345,6 +345,27 @@ no slot and have no limit of their own (`max_wal_senders`), `reserved_connection
 is not there, and a socket that has not logged in is turned away when newer
 ones need its place.
 
+## PostgreSQL's command-line tools
+
+`psql`, `createdb`, `dropdb`, `createuser`, `dropuser`, `pg_dump` in every
+format, `pg_dumpall`, `pg_restore`, `pgbench`, `vacuumdb`, `reindexdb`,
+`clusterdb`, `vacuumlo`, `oid2name`, `pg_basebackup` and `pg_receivewal` of
+PostgreSQL 17 work. These don't:
+
+| Tool | Why |
+|---|---|
+| `pg_recvlogical` | there is no logical replication |
+| `pg_amcheck` | there is no `amcheck` extension |
+| `pg_waldump`, `pg_controldata`, `pg_checksums`, `pg_resetwal`, `pg_rewind`, `pg_upgrade` | they read PostgreSQL's own files; the data directory here has another format |
+| `pg_dump --quote-all-identifiers` | the setting `quote_all_identifiers` can't be turned on |
+
+Monitoring queries on `pg_stat_*`, `pg_locks` and `pg_settings` work. The
+views `pg_shmem_allocations` and `pg_backend_memory_contexts` and the
+functions `pg_control_*()`, `pg_walfile_name_offset()`,
+`pg_stat_reset_shared()` without an argument, `pg_stat_get_db_*()`,
+`pg_is_wal_replay_paused()`, `pg_promote()`, `pg_xact_commit_timestamp()`,
+`pg_filenode_relation()` and `pg_safe_snapshot_blocking_pids()` are missing.
+
 ## Migration and tool statements
 
 SELECT INTO, unlogged tables, index maintenance, CLUSTER and the

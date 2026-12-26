@@ -44,7 +44,7 @@ rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing driver
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
 ```sh
-base=https://github.com/Dampish0/rattledb/releases/download/v0.3.0-alpha
+base=https://github.com/Dampish0/rattledb/releases/download/v0.4.0-alpha
 curl -fLO "$base/rattled" -fLO "$base/rdb" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 chmod +x rattled rdb
@@ -61,7 +61,7 @@ psql -h 127.0.0.1 -U postgres
 
 The server creates a new cluster in an empty or missing data directory and recovers an existing one. Stop it with Ctrl+C, and it writes a checkpoint before it exits.
 
-On Windows, set `PGCLIENTENCODING=UTF8` before you start `psql`. This version speaks only [UTF8, LATIN1 and SQL_ASCII](docs/protocol.md#client-encoding).
+On Windows, `psql` asks for the encoding of its console. The server speaks UTF8 and [every encoding with one byte per character](docs/protocol.md#client-encoding). For any other, set `PGCLIENTENCODING=UTF8` before you start `psql`.
 
 <details>
 <summary><b>See a session</b>: JSON, a GIN index, window functions and EXPLAIN from <code>psql</code></summary>
@@ -128,8 +128,6 @@ SQLAlchemy and Django ran on 0.2.0-alpha, Rails and Prisma on 0.3.0-alpha.
 | Wire protocol transcripts | 524 of 524 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
-
-**Known problem in 0.3.0-alpha:** `pg_dump` can stop with a serialization error (`40001`) while other sessions write. Take dumps while nothing writes, or use `pg_basebackup`.
 
 ## Features
 

@@ -138,6 +138,23 @@ fn numbered() -> impl Iterator<Item = (u32, Routine)> {
     (FIRST_OID..).zip(routines()).chain((crate::ltree_ext::FIRST_OID..).zip(crate::ltree_ext::routines()))
 }
 
+/// Every OID that a function of an extension has, with the extension.
+pub(crate) fn member_routines() -> Vec<(u32, &'static str)> {
+    let mut out: Vec<(u32, &'static str)> = numbered().map(|(oid, f)| (oid, f.ext)).collect();
+    out.extend((crate::tablefunc::FIRST_OID..).zip(crate::tablefunc::routines()).map(|(oid, _)| (oid, crate::tablefunc::NAME)));
+    out.extend(system::type_io::extension_functions().into_iter().map(|f| (f.oid, f.ext)));
+    out
+}
+
+/// The base types that extensions add: the extension, the type, its name,
+/// category and collation.
+pub(crate) const TYPES: [(&str, Type, &str, &str, u32); 5] = [
+    (CITEXT, Type::Citext, "citext", "S", 100),
+    (HSTORE, Type::Hstore, "hstore", "U", 0),
+    (crate::ltree_ext::NAME, Type::Ltree, "ltree", "U", 0),
+    (crate::ltree_ext::NAME, Type::Lquery, "lquery", "U", 0),
+    (crate::ltree_ext::NAME, Type::Ltxtquery, "ltxtquery", "U", 0)];
+
 /// Whether a bound call gives a new answer each time.
 pub(crate) fn volatile(call: &str) -> bool {
     call.strip_prefix(PREFIX).and_then(routine).map_or(false, |f| f.volatility == "v")
@@ -174,7 +191,12 @@ pub(crate) fn call(binder: &mut Binder, name: &str, args: &mut Vec<Bound>, at: u
     }
     // PostgreSQL resolves the dictionary's name while it parses the call.
     if let Some(a) = args.first().filter(|_| name == "unaccent" && args.len() == 2 && installed(UNACCENT)) {
-        if let Kind::Const(Value::Text(d)) = &a.kind { dictionary(d).map_err(|e| SqlError::at("42704", e.message, a.pos))?; }
+        if let Kind::Const(Value::Text(d)) = &a.kind {
+            match binder.engine {
+                Some(db) => db.dictionary_named(d).map(|_| ()),
+                None => dictionary(d),
+            }.map_err(|e| e.or_at(a.pos))?;
+        }
     }
     let citext = args.first().is_some_and(|a| a.ty == Type::Citext);
     if citext { fold_patterns(name, args); }
@@ -259,9 +281,10 @@ fn translate(text: &str, from: &str, to: &str) -> String {
     }).collect()
 }
 
-/// The only text search dictionary there is.
+/// Whether a name that was looked up when the call was written is the only
+/// dictionary of this kind.
 fn dictionary(name: &str) -> Result<(), SqlError> {
-    if matches!(name, "unaccent" | "public.unaccent") { return Ok(()); }
+    if name == "unaccent" || name.ends_with(".unaccent") { return Ok(()); }
     Err(SqlError::new("42704", format!("text search dictionary \"{}\" does not exist", name)))
 }
 
@@ -840,13 +863,7 @@ impl Engine {
     /// pg_type rows of installed extensions' types, which live in `public`.
     pub(super) fn extension_type_rows(&self, rows: &mut system::Rows) {
         use Value::{Bool as B, Null as N};
-        const LTREE: &str = crate::ltree_ext::NAME;
-        for (ext, base, type_name, category, collation) in [
-            (CITEXT, Type::Citext, "citext", "S", 100),
-            (HSTORE, Type::Hstore, "hstore", "U", 0),
-            (LTREE, Type::Ltree, "ltree", "U", 0),
-            (LTREE, Type::Lquery, "lquery", "U", 0),
-            (LTREE, Type::Ltxtquery, "ltxtquery", "U", 0)] {
+        for (ext, base, type_name, category, collation) in TYPES {
         if !self.extension_installed(ext) { continue; }
         let (ty, array) = (base.oid(), base.array().oid());
         let plural = format!("_{}", type_name);

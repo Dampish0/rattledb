@@ -189,6 +189,12 @@ hides the statement's own writes from them. Functions follow their
 volatility, except that a STABLE function called in RETURNING sees the
 statement's rows, where PostgreSQL's doesn't.
 
+The sub-queries and STABLE functions of a VALUES list are answered before the
+first row is written; an error among them comes at the turn of its row. So a
+`nextval` in a sub-query that reads a table comes before those of earlier
+rows, where PostgreSQL takes them in the order of the rows. A sub-query over
+no table keeps that order.
+
 INSERT, UPDATE and DELETE support RETURNING expressions, including binary
 portals and PL/pgSQL INTO. UPDATE FROM and DELETE USING materialize the
 source using the SELECT join executor. Each target row uses the first
