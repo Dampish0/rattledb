@@ -388,6 +388,10 @@ impl<'a> Path<'a> {
         self.sifted(engine, table, calls, None, |t, tid, row| visit(t, tid, std::mem::take(row)))
     }
 
+    /// Whether it reads all of one stored table, and its rows as they are, so
+    /// that several threads can read a part each.
+    pub fn whole(&self) -> bool { self.index.is_none() && self.parts.is_empty() && !self.nothing && self.lens.is_none() }
+
     /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
     /// It may get them all the same. The next row goes where the last one was,
     /// so it takes out what it wants to hold on to.

@@ -1,10 +1,17 @@
-# Parallel scans
+# Parallel scans and joins
 
 A query over one large table reads it with several threads
 (`crates/engine/src/query/parallel.rs`). Each thread takes a part of the
 table and does all that the query does with a row: it tests it, adds it to a
 group, or makes a row of the result. The results are then put together
 (`query/sink.rs`).
+
+A hash join is divided by its left table: the right one becomes a hash table
+that all threads share, itself read by several threads if it is large, and
+each thread finds the matches of its part of the left one. With
+more tables, a thread takes each row of the first one through all the joins.
+That needs hash tables for all of them, so it isn't done where looking the
+rows up in an index is less work.
 
 ## Results
 
@@ -31,12 +38,13 @@ free, the session reads the table alone.
 
 A query is read in parts if
 
-- it reads one stored table, sequentially: no join, partitioned, inherited,
-  temporary or system table, and no index;
+- the table that is divided is a stored one that is read sequentially: not a
+  partitioned, inherited, temporary or system table, and not through an index;
 - it can't stop early: a LIMIT needs an ORDER BY or a group;
 - its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`,
   `every`, `any_value`, the variances, standard deviations and regression
-  functions, or `bit_and`, `bit_or` and `bit_xor`, without DISTINCT or ORDER BY;
+  functions, or `bit_and`, `bit_or` and `bit_xor`, without ORDER BY, and with DISTINCT
+  only `count`, `min`, `max`, `bool_and`, `bool_or` and `every`;
 - the expressions evaluated per row use operators and common functions on
   numbers, texts, dates, times, UUIDs, JSON and arrays of them. A sub-query, a
   user-defined function or type, and a volatile function keep it on one thread.
@@ -54,5 +62,5 @@ with a sequential scan. Cancelling the query or a timeout stops all of them.
 The [memory limit](query.md#memory) of a statement is for all its threads
 together.
 
-`EXPLAIN` doesn't show the threads. The scan counts once in
+`EXPLAIN` doesn't show the threads. Each scan counts once in
 `pg_stat_user_tables`.

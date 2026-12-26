@@ -4,7 +4,7 @@ use super::*;
 use bind::AggSpec;
 use std::sync::{Arc, Mutex};
 
-mod parallel;
+pub(super) mod parallel;
 mod sink;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
@@ -998,9 +998,10 @@ impl Plan {
         let shape = sink::Shape { late,enough,sort,
             top: (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
                 && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit)) };
-        let mut sink = sink::Sink::new(self,shape,outer);
+        let sink = RefCell::new(sink::Sink::new(self,shape,outer));
+        let mut take = |row: &mut Row| sink.try_borrow_mut().map_err(|_| no_transaction())?.take(engine,outer,row);
         if let Some(rows) = kept {
-            for row in rows.iter() { if !sink.take(engine,outer,&mut row.clone())? { break; } }
+            for row in rows.iter() { if !take(&mut row.clone())? { break; } }
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
             if table.oid < 16384 {
@@ -1009,7 +1010,7 @@ impl Plan {
                     else { system::Sought::of_terms(engine,table,&access::terms(self.filter.as_ref()),outer) };
                 let mut rows = engine.engine.catalog_rows(table,&sought)?;
                 if system != 0 { system_columns::computed(table,&mut rows); }
-                for mut row in rows { if !sink.take(engine,outer,&mut row)? { break; } }
+                for mut row in rows { if !take(&mut row)? { break; } }
             } else {
                 let calls = self.may_write(engine.engine);
                 let who=self.inputs.first().and_then(|i|i.principal()).ok_or_else(no_transaction)?;
@@ -1021,18 +1022,17 @@ impl Plan {
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && repeatable(f) && !f.can_call()
                     && mark_columns(f,&mut reads));
                 let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
-                let extra = if calls || policy.is_some() || system != 0 { 0 } else { scan.helpers(engine) };
-                if !scan.shared(engine,extra,&mut sink)? {
+                if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
                     scan.read(engine,calls,|part,tid,row| {
                         if let Some(f)=&policy { if !f.passes(engine.engine,row)? { return Ok(true); } }
                         if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,row)?; }
-                        sink.take(engine,outer,row)
+                        take(row)
                     })?;
                 }
             }
         } else if let Some(f) = self.series() {
             if let Some(mut series) = f.series(engine,outer,&[])? {
-                while let Some(v) = series.next(engine.engine)? { if !sink.take(engine,outer,&mut vec![v])? { break; } }
+                while let Some(v) = series.next(engine.engine)? { if !take(&mut vec![v])? { break; } }
             }
         } else {
             let demand = if early && self.filter.is_none() && self.srfs.is_empty() && self.inputs.len() == 1 {
@@ -1041,8 +1041,9 @@ impl Plan {
             let source = match &self.set {
                 Some(set) => set.execute(engine, outer)?,
                 None if demand.is_none() && !self.may_write(engine.engine) => {
-                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),
-                        &mut |row| sink.take(engine,outer,row))?;
+                    let share = |table: &Table,job: &join::Job| parallel::spread(engine,self,shape,outer,table,job,&sink);
+                    let share: Option<join::Share> = if parallel::divides(self,shape,engine.engine) { Some(&share) } else { None };
+                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,&mut take)?;
                     Vec::new()
                 }
                 None => match demand.and_then(|id| engine.ctes.get(&id)) {
@@ -1053,9 +1054,9 @@ impl Plan {
                     _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0, self.columns_read(self.width))?,
                 },
             };
-            for mut row in source { if !sink.take(engine,outer,&mut row)? { break; } }
+            for mut row in source { if !take(&mut row)? { break; } }
         }
-        let sink::Sink { groups,mut pending,mut output,.. } = sink;
+        let sink::Sink { groups,mut pending,mut output,.. } = sink.into_inner();
         // Their order is the one that people see who don't ask for another.
         let mut ordered = Vec::new();
         for (id,found) in groups.into_iter().enumerate() {
@@ -1511,18 +1512,23 @@ impl Engine {
         }
         if !aggregates.is_empty() || !sets.is_empty() || having.is_some() {
             if sets.is_empty() { sets.push(Vec::new()); }
+            // A primary key says what a table's other columns are only where
+            // every grouping set has it. Older versions let views through.
+            let keys: Vec<&Bound> = group.iter().enumerate().filter(|(n,_)| sets.iter().all(|s| s.contains(n))).map(|(_,b)| b).collect();
+            let identified;
+            let namespace = if sets.len() < 2 || self.rebinding() { &namespace } else { identified = namespace.identified(&keys); &identified };
             for w in &windows {
-                for b in w.expressions() { check_group(b,&group,&namespace,width,None)?; }
+                for b in w.expressions() { check_group(b,&group,namespace,width,None)?; }
             }
             for (_,f) in &srfs {
-                for b in f.arguments() { check_group(b,&group,&namespace,width,None)?; }
+                for b in f.arguments() { check_group(b,&group,namespace,width,None)?; }
             }
             for a in &aggregates {
-                if let Some(b) = &a.direct { check_group(b,&group,&namespace,width,None)?; }
+                if let Some(b) = &a.direct { check_group(b,&group,namespace,width,None)?; }
             }
-            for t in &targets { check_group(&t.bound, &group, &namespace, width, None)?; }
-            for k in &sort { check_group(&k.bound, &group, &namespace, width, None)?; }
-            if let Some(h) = &having { check_group(h, &group, &namespace, width, None)?; }
+            for t in &targets { check_group(&t.bound, &group, namespace, width, None)?; }
+            for k in &sort { check_group(&k.bound, &group, namespace, width, None)?; }
+            if let Some(h) = &having { check_group(h, &group, namespace, width, None)?; }
         }
         let mut filter = filter;
         if let Some(b) = &mut filter { access::fold(self,b); }

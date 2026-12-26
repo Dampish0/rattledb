@@ -491,17 +491,78 @@ fn function(func: Func, mut values: Vec<Value>, settings: &crate::Settings) -> R
     }
 }
 
+/// The values that an aggregate with DISTINCT has had. They are all of one
+/// type, so one of the two sets stays empty.
+#[derive(Default)]
+struct Known {
+    whole: std::collections::HashSet<i64>,
+    others: std::collections::HashSet<Vec<u8>>,
+    /// The last value's key, to use its memory again.
+    key: Vec<u8>,
+}
+
+/// The bytes that a whole number takes in a set.
+const WHOLE: usize = 24;
+
+impl Known {
+    /// The bytes that the pair takes if it is new.
+    fn add(&mut self, value: &Value, sep: &Value) -> Option<usize> {
+        let whole = match value {
+            Value::Int2(n) => Some(i64::from(*n)),
+            Value::Int4(n) => Some(i64::from(*n)),
+            Value::Int8(n) => Some(*n),
+            _ => None,
+        };
+        if let (Some(n),true) = (whole,sep.is_null()) { return self.whole.insert(n).then_some(WHOLE); }
+        self.key.clear();
+        crate::catalog::encode_key_part(value,&mut self.key);
+        crate::catalog::encode_key_part(sep,&mut self.key);
+        if self.others.contains(&self.key) { return None; }
+        self.others.insert(self.key.clone());
+        Some(self.key.len().saturating_add(crate::query::KEY))
+    }
+
+    /// Adds another's values. Returns the bytes that those take which both had.
+    fn join(&mut self, mut rhs: Known) -> usize {
+        if self.whole.len() < rhs.whole.len() { std::mem::swap(&mut self.whole,&mut rhs.whole); }
+        if self.others.len() < rhs.others.len() { std::mem::swap(&mut self.others,&mut rhs.others); }
+        let mut both = 0usize;
+        for n in rhs.whole {
+            if !self.whole.insert(n) { both = both.saturating_add(WHOLE); }
+        }
+        for key in rhs.others {
+            let bytes = key.len().saturating_add(crate::query::KEY);
+            if !self.others.insert(key) { both = both.saturating_add(bytes); }
+        }
+        both
+    }
+
+    fn len(&self) -> i64 { i64::try_from(self.whole.len().saturating_add(self.others.len())).unwrap_or(i64::MAX) }
+}
+
+/// Whether DISTINCT makes a difference.
+fn unique(spec: &AggSpec) -> bool {
+    spec.distinct && !matches!(spec.func,AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr)
+}
+
+/// Whether [`AggState::unite`] can put two halves of it together.
+pub(crate) fn merges(a: &AggSpec) -> bool {
+    a.user.is_none() && a.order.is_empty() && a.direct.is_none() && (!unique(a) || a.func == AggFunc::Count)
+        && matches!(a.func,AggFunc::CountStar | AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
+            | AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Any | AggFunc::Stats(_) | AggFunc::FloatStats(_) | AggFunc::Bits(_))
+}
+
 /// The running state of one aggregate.
 pub(crate) struct AggState {
     value: Accumulator,
     count: i64,
-    seen: std::collections::HashSet<Vec<u8>>,
+    seen: Option<Box<Known>>,
     ordered: Vec<crate::stats::Item>,
 }
 
 impl AggState {
     pub fn new(spec: &AggSpec) -> AggState {
-        AggState { value: Accumulator::new(spec), count: 0, ordered: Vec::new(), seen: std::collections::HashSet::new() }
+        AggState { value: Accumulator::new(spec), count: 0, ordered: Vec::new(), seen: None }
     }
 
     pub fn step(&mut self, engine: &crate::Execution, spec: &AggSpec, row: &[Value], finished: &[Value]) -> Result<(), SqlError> {
@@ -519,13 +580,11 @@ impl AggState {
             Some(arg) => eval(engine, arg, row, finished)?,
             None => Value::Null,
         };
-        if spec.distinct {
-            let mut key = Vec::new();
-            crate::catalog::encode_key_part(&value, &mut key);
-            crate::catalog::encode_key_part(&sep, &mut key);
-            let bytes = key.len().saturating_add(crate::query::KEY);
-            if !self.seen.insert(key) { return Ok(()); }
-            engine.hold(bytes)?;
+        if unique(spec) {
+            match self.seen.get_or_insert_with(Default::default).add(&value,&sep) {
+                Some(bytes) => engine.hold(bytes)?,
+                None => return Ok(()),
+            }
         }
         if !spec.order.is_empty() {
             let mut keys = Vec::new();
@@ -609,6 +668,17 @@ impl AggState {
             _ => return Err(crate::scalar::bad()),
         }
         Ok(())
+    }
+
+    /// The same for counts of distinct values too. Returns the bytes that are
+    /// free again.
+    pub fn unite(&mut self, spec: &AggSpec, rhs: &mut AggState) -> Result<usize,SqlError> {
+        if !unique(spec) { return self.merge(spec,rhs).map(|()| 0); }
+        let Some(theirs) = rhs.seen.take() else { return Ok(0); };
+        let seen = self.seen.get_or_insert_with(Default::default);
+        let both = seen.join(*theirs);
+        self.value = Accumulator::Count(seen.len());
+        Ok(both)
     }
 
     /// Read a running prefix without consuming its transition state.

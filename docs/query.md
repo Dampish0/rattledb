@@ -48,7 +48,7 @@ The scan first decodes the columns of the WHERE clause alone and tests it, and
 the rest only for rows that pass (`Txn::sift`). It stops doing so when more
 than a quarter of the first 64 rows pass. A clause with a volatile or
 user-defined function is tested on the whole row, once.
-[Several threads](parallel.md) read a large table.
+[Several threads](parallel.md) read large tables and join them.
 
 ORDER BY with a LIMIT keeps at most twice the rows asked for, plus a few
 (`sorting.rs` `Top`): a row whose keys come after those of the last row kept is
@@ -175,13 +175,16 @@ table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows the index either way.
 
 Rows of the last join go straight on to grouping, sorting or the output, and a
-LIMIT without ORDER BY ends it early (`join.rs` `Pairing`, `Emit`). When that
-join has a table on the left and nothing before it, the table's rows aren't
-collected either: the right side is hashed after the first 1,000 of them, and
-the rest is joined as it is read (`Flow`). A query that calls a user-defined
-function or writes large objects collects the joined rows first, because such
-a function may write while the tables are still being read. Joins before the
-last one collect their rows, and so do UPDATE … FROM, DELETE … USING and MERGE.
+LIMIT without ORDER BY ends it early (`join.rs` `Pairing`, `Emit`). When the
+first table is a stored one, its rows aren't collected either: the right side
+is hashed after the first 1,000 of them, and the rest is joined as it is read
+(`Flow`). Further joins take each row from the one before (`Stage`), as long
+as hashing suits them by the rule above, for the size of the first table. In a
+FROM list that has to be so for all of them; otherwise, and before a join that
+looks its rows up, the joined rows are collected. A query that calls a
+user-defined function or writes large objects collects them before going on,
+because such a function may write while the tables are still being read.
+UPDATE … FROM, DELETE … USING and MERGE always collect.
 Terms of ON that read one side only leave out its rows before any are paired
 (`Step::one_sided`), on the right side only for inner and LEFT joins.
 

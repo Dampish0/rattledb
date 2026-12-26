@@ -55,7 +55,7 @@ fn plain(t: Type) -> bool {
 
 impl Engine {
     /// Whether a helper can evaluate `b`.
-    fn portable(&self, b: &Bound) -> bool { join::repeatable(b) && self.self_contained(b) }
+    pub(crate) fn portable(&self, b: &Bound) -> bool { join::repeatable(b) && self.self_contained(b) }
 
     fn self_contained(&self, b: &Bound) -> bool {
         plain(b.ty) && match &b.kind {
@@ -83,13 +83,6 @@ impl Engine {
     }
 }
 
-/// Whether [`AggState::merge`] can put two halves of it together.
-fn merges(a: &AggSpec) -> bool {
-    a.user.is_none() && !a.distinct && a.order.is_empty() && a.direct.is_none()
-        && matches!(a.func,AggFunc::CountStar | AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-            | AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Any | AggFunc::Stats(_) | AggFunc::FloatStats(_) | AggFunc::Bits(_))
-}
-
 /// The scan of a stored table that is all of a query's FROM list.
 pub(super) struct Scan<'s,'p> {
     pub plan: &'p Plan,
@@ -104,13 +97,127 @@ pub(super) struct Scan<'s,'p> {
 }
 
 /// What a thread did.
-struct Done<'p> {
+struct Done<T> {
     result: Result<(),SqlError>,
-    sink: Sink<'p>,
+    made: T,
     /// The rows that it read.
     seen: i64,
-    /// Counts the bytes that `sink` holds.
+    /// Counts the bytes that `made` holds.
     memory: Arc<memory::Meter>,
+}
+
+/// Which part a thread reads.
+pub(crate) struct Turn<'a> {
+    part: usize,
+    /// The first part that failed. Its error is the one that one thread would
+    /// have come to, so the parts after it needn't go on.
+    failed: &'a AtomicUsize,
+}
+
+impl Turn<'_> {
+    /// Whether nobody needs its rows any more.
+    pub fn over(&self) -> bool { self.failed.load(Memory::Relaxed) < self.part }
+
+    fn take<T>(&self, db: Engine, table: u32, work: &Work<T>) -> Done<T> {
+        let (result,made) = work(&Execution::new(&db),self);
+        if result.is_err() { self.failed.fetch_min(self.part,Memory::Relaxed); }
+        Done { result,made,seen: db.counters.read_by_scans(table),memory: db.memory.clone() }
+    }
+}
+
+/// What a thread does with the part of the table that its engine reads.
+pub(crate) type Work<'a,T> = dyn Fn(&Execution,&Turn) -> (Result<(),SqlError>,T) + Sync + 'a;
+
+/// How many threads may help to read a stored table.
+pub(crate) fn helpers(engine: &Execution, table: &Table) -> usize {
+    let db = engine.engine;
+    let Some(rows) = db.tx().ok().and_then(|tx| tx.about(table.oid)) else { return 0; };
+    if rows < LARGE || engine.work_budget.is_some() || counters::is_local(table.oid)
+        || table.columns.iter().any(|c| c.ty.element().unwrap_or(c.ty) == Type::Regconfig) { return 0; }
+    db.settings.whole("max_parallel_workers_per_gather").min(match table.settings.options.iter().find(|o| o.0 == "parallel_workers") {
+        Some((_,n)) => n.parse().unwrap_or(0),
+        None => worth(rows),
+    })
+}
+
+/// Has up to `extra` threads help to do `work` for all of the table. `merge`
+/// gets what they made in the order of the parts. False if there are no
+/// threads for it, and then nothing has happened.
+pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T>, mut merge: impl FnMut(T) -> Result<(),SqlError>)
+    -> Result<bool,SqlError> {
+    if extra == 0 { return Ok(false); }
+    let db = engine.engine;
+    let cores = std::thread::available_parallelism().map_or(1,|n| n.get());
+    let crew = Crew::of(extra.min(cores.saturating_sub(1)),db.settings.whole("max_parallel_workers"));
+    if crew.0 == 0 { return Ok(false); }
+    let view = {
+        let tx = db.tx()?;
+        tx.read_relation(table.oid)?;
+        tx.seen_from()
+    };
+    let Some(view) = view else { return Ok(false); };
+    db.counters.scan(table.oid,None,crate::settings::micros().unwrap_or(0));
+    let (mut seen,mut error) = (0i64,None);
+    for part in each(db,table.oid,&view,crew.0.saturating_add(1),work) {
+        seen = seen.saturating_add(part.seen);
+        if error.is_some() { continue; }
+        let held = part.memory.total();
+        drop(part.memory);
+        if let Err(e) = part.result.and_then(|_| engine.hold(held)).and_then(|_| merge(part.made)) { error = Some(e); }
+    }
+    db.counters.tuples(table.oid,None,seen,seen);
+    match error { Some(e) => Err(e), None => Ok(true) }
+}
+
+/// Does `work` for each part in a thread of its own, the first one in this.
+fn each<T: Send>(db: &Engine, table: u32, view: &store::SnapshotGuard, parts: usize, work: &Work<T>) -> Vec<Done<T>> {
+    let mut done = Vec::new();
+    let failed = AtomicUsize::new(usize::MAX);
+    let failed = &failed;
+    std::thread::scope(|s| {
+        let mut started = Vec::new();
+        let mut meters = db.memory.divide(parts);
+        for part in 1..parts {
+            let helper = db.helper(view.clone(),part,parts,meters.pop().unwrap_or_default());
+            started.push(std::thread::Builder::new().stack_size(functions_user::SESSION_STACK)
+                .spawn_scoped(s,move || Turn { part,failed }.take(helper,table,work)).ok());
+        }
+        done.push(Turn { part: 0,failed }.take(db.helper(view.clone(),0,parts,meters.pop().unwrap_or_default()),table,work));
+        let mut part = 0usize;
+        for thread in started {
+            part = part.saturating_add(1);
+            // Without a thread of its own, the part is read here.
+            done.push(match thread.and_then(|t| t.join().ok()) {
+                Some(d) => d,
+                None => Turn { part,failed }.take(db.helper(view.clone(),part,parts,Default::default()),table,work),
+            });
+        }
+    });
+    done
+}
+
+/// Whether helpers can do all that a query does with a row of its FROM list.
+pub(super) fn divides(p: &Plan, shape: Shape, db: &Engine) -> bool {
+    if shape.enough != usize::MAX || !p.srfs.is_empty() || !p.group_srfs.is_empty() || p.lifted
+        || !p.filter.iter().chain(&p.group).all(|b| db.portable(b)) { return false; }
+    if !p.sets.is_empty() {
+        return p.aggregates.iter().all(|a| eval::merges(a) && plain(a.ty)
+            && a.arg.iter().chain(&a.separator).chain(&a.filter).all(|b| db.portable(b)));
+    }
+    !p.windows.is_empty() || p.sort.iter().all(|k| db.portable(&k.bound))
+        && (shape.late || p.targets.iter().all(|t| db.portable(&t.bound)))
+}
+
+/// Has several threads do `job` for the table, with a sink for each whose
+/// rows `sink` gets in the end.
+pub(super) fn spread<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], table: &Table, job: &join::Job, sink: &RefCell<Sink<'p>>)
+    -> Result<bool,SqlError> {
+    divided(engine,table,helpers(engine,table),&|e: &Execution,turn: &Turn| {
+        let mut own = Sink::new(plan,shape,outer);
+        let result = job(e,turn,&mut |row| own.take(e,outer,row));
+        if result.is_ok() { own.arrange(e); }
+        (result,own)
+    },|own| sink.try_borrow_mut().map_err(|_| no_transaction())?.merge(engine,own))
 }
 
 impl<'p> Scan<'_,'p> {
@@ -125,98 +232,14 @@ impl<'p> Scan<'_,'p> {
         self.path.sifted(engine.engine,self.table,calls,self.test.map(|_| &sieve),visit)
     }
 
-    /// How many threads may help with it.
-    pub fn helpers(&self, engine: &Execution) -> usize {
-        let db = engine.engine;
-        let Some(rows) = db.tx().ok().and_then(|tx| tx.about(self.table.oid)) else { return 0; };
-        let wanted = db.settings.whole("max_parallel_workers_per_gather").min(match self.table.settings.options.iter().find(|o| o.0 == "parallel_workers") {
-            Some((_,n)) => n.parse().unwrap_or(0),
-            None => worth(rows),
-        });
-        if wanted == 0 || rows < LARGE || counters::is_local(self.table.oid) || !self.divides(engine) { return 0; }
-        wanted
-    }
-
-    /// Whether parts of the table can be read on their own, by helpers.
-    fn divides(&self, engine: &Execution) -> bool {
-        let (p,path,db) = (self.plan,self.path,engine.engine);
-        if path.index.is_some() || !path.parts.is_empty() || path.nothing || path.lens.is_some() || self.shape.enough != usize::MAX
-            || engine.work_budget.is_some() || !p.srfs.is_empty() || !p.group_srfs.is_empty() || p.lifted
-            || self.table.columns.iter().any(|c| c.ty.element().unwrap_or(c.ty) == Type::Regconfig) { return false; }
-        if !p.filter.iter().chain(&p.group).all(|b| db.portable(b)) { return false; }
-        if !p.sets.is_empty() {
-            return p.aggregates.iter().all(|a| merges(a) && plain(a.ty)
-                && a.arg.iter().chain(&a.separator).chain(&a.filter).all(|b| db.portable(b)));
-        }
-        !p.windows.is_empty() || p.sort.iter().all(|k| db.portable(&k.bound))
-            && (self.shape.late || p.targets.iter().all(|t| db.portable(&t.bound)))
-    }
-
-    /// Reads the table with the help of up to `extra` threads. False if it
-    /// is left to do because there are none.
-    pub fn shared(&self, engine: &Execution, extra: usize, sink: &mut Sink<'p>) -> Result<bool,SqlError> {
-        if extra == 0 { return Ok(false); }
-        let db = engine.engine;
-        let cores = std::thread::available_parallelism().map_or(1,|n| n.get());
-        let crew = Crew::of(extra.min(cores.saturating_sub(1)),db.settings.whole("max_parallel_workers"));
-        if crew.0 == 0 { return Ok(false); }
-        let view = {
-            let tx = db.tx()?;
-            tx.read_relation(self.table.oid)?;
-            tx.seen_from()
-        };
-        let Some(view) = view else { return Ok(false); };
-        db.counters.scan(self.table.oid,None,crate::settings::micros().unwrap_or(0));
-        let parts = crew.0.saturating_add(1);
-        // The first part that failed. Its error is the one that one thread
-        // would have come to, so the parts after it needn't go on.
-        let failed = AtomicUsize::new(usize::MAX);
-        let done = self.each(db,&view,parts,&failed);
-        let (mut seen,mut error) = (0i64,None);
-        for part in done {
-            seen = seen.saturating_add(part.seen);
-            if error.is_some() { continue; }
-            let held = part.memory.total();
-            drop(part.memory);
-            if let Err(e) = part.result.and_then(|_| engine.hold(held)).and_then(|_| sink.merge(engine,part.sink)) { error = Some(e); }
-        }
-        db.counters.tuples(self.table.oid,None,seen,seen);
-        match error { Some(e) => Err(e), None => Ok(true) }
-    }
-
-    fn each(&self, db: &Engine, view: &store::SnapshotGuard, parts: usize, failed: &AtomicUsize) -> Vec<Done<'p>> {
-        let mut done = Vec::new();
-        std::thread::scope(|s| {
-            let mut started = Vec::new();
-            let mut meters = db.memory.divide(parts);
-            for n in 1..parts {
-                let helper = db.helper(view.clone(),n,parts,meters.pop().unwrap_or_default());
-                started.push(std::thread::Builder::new().stack_size(functions_user::SESSION_STACK)
-                    .spawn_scoped(s,move || self.part(helper,n,failed)).ok());
-            }
-            done.push(self.part(db.helper(view.clone(),0,parts,meters.pop().unwrap_or_default()),0,failed));
-            let mut n = 0usize;
-            for thread in started {
-                n = n.saturating_add(1);
-                // Without a thread of its own, the part is read here.
-                done.push(match thread.and_then(|t| t.join().ok()) {
-                    Some(d) => d,
-                    None => self.part(db.helper(view.clone(),n,parts,Default::default()),n,failed),
-                });
-            }
-        });
-        done
-    }
-
-    fn part(&self, db: Engine, n: usize, failed: &AtomicUsize) -> Done<'p> {
-        let engine = Execution::new(&db);
-        let mut sink = Sink::new(self.plan,self.shape,self.outer);
-        let result = self.read(&engine,false,|_,_,row| {
-            if failed.load(Memory::Relaxed) < n { return Ok(false); }
-            sink.take(&engine,self.outer,row)
-        });
-        if result.is_err() { failed.fetch_min(n,Memory::Relaxed); } else { sink.arrange(&engine); }
-        Done { result,sink,seen: db.counters.read_by_scans(self.table.oid),memory: db.memory.clone() }
+    /// Reads the table with the help of other threads. False if it is left to
+    /// do because there are none.
+    pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
+        if !self.path.whole() || !divides(self.plan,self.shape,engine.engine) { return Ok(false); }
+        spread(engine,self.plan,self.shape,self.outer,self.table,&|e: &Execution,turn: &Turn,emit: join::Emit| self.read(e,false,|_,_,row| {
+            if turn.over() { return Ok(false); }
+            emit(row)
+        }),sink)
     }
 }
 

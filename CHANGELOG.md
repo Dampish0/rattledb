@@ -8,7 +8,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Added
 
-- Several threads read a large table for one query, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
+- Several threads read large tables for one query, find the matches of a hash join and count distinct values, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
 
 ### Changed
 
@@ -24,6 +24,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Fixed
 
 - `min` and `max` of an enum.
+- A primary key in some grouping sets but not in all of them no longer lets a query use the table's other columns ungrouped.
 
 ## [0.4.0-alpha] - unreleased
 

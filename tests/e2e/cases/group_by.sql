@@ -27,3 +27,14 @@ SELECT avg(s) FROM gb_data;
 SELECT bool_and(k) FROM gb_data;
 SELECT k FROM gb_data GROUP BY k HAVING 1;
 DROP TABLE gb_data;
+-- A primary key stands for its table's columns only where every grouping set has it.
+CREATE TABLE gb_key(id int PRIMARY KEY,a int);
+INSERT INTO gb_key VALUES(1,10),(2,20);
+SELECT a FROM gb_key GROUP BY GROUPING SETS((id),(id)) ORDER BY 1;
+SELECT a FROM gb_key GROUP BY GROUPING SETS((id),());
+SELECT a FROM gb_key GROUP BY ROLLUP(id);
+SELECT id,a FROM gb_key GROUP BY id,ROLLUP(a) ORDER BY 1,2;
+SELECT id,count(*) FROM gb_key GROUP BY CUBE(id) ORDER BY a;
+SELECT id,a FROM gb_key GROUP BY CUBE(id,a) ORDER BY 1,2;
+SELECT id FROM gb_key GROUP BY GROUPING SETS((id),(a)) HAVING a>1 ORDER BY 1;
+DROP TABLE gb_key;

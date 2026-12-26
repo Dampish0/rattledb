@@ -184,10 +184,12 @@ impl<'p> Sink<'p> {
     pub fn merge(&mut self, engine: &Execution, other: Sink) -> Result<(),SqlError> {
         for (mine,found) in self.groups.iter_mut().zip(other.groups) {
             if mine.is_empty() { *mine = found; continue; }
-            for (key,g) in found {
+            for (key,mut g) in found {
                 engine.engine.check_cancel()?;
                 let Some(held) = mine.get_mut(&key) else { mine.insert(key,g); continue; };
-                for ((spec,a),b) in self.plan.aggregates.iter().zip(held.states.iter_mut()).zip(&g.states) { a.merge(spec,b)?; }
+                for ((spec,a),b) in self.plan.aggregates.iter().zip(held.states.iter_mut()).zip(g.states.iter_mut()) {
+                    engine.engine.memory.sub(a.unite(spec,b)?);
+                }
                 if !key.is_empty() { engine.engine.memory.sub(weight(&key,&g.row,g.states.len())); }
             }
         }
