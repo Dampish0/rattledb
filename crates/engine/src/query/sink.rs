@@ -107,6 +107,18 @@ impl Groups {
         self.put(hash,place);
     }
 
+    /// Adds the group, or what it has to the one with the same key.
+    fn unite(&mut self, engine: &Execution, specs: &[AggSpec], key: Vec<u8>, mut group: Group) -> Result<(),SqlError> {
+        engine.engine.check_cancel()?;
+        let hash = self.hash(&key);
+        let Some(held) = self.held(hash,&key) else { self.add(hash,key,group); return Ok(()); };
+        for ((spec,a),b) in specs.iter().zip(held.states.iter_mut()).zip(group.states.iter_mut()) {
+            engine.engine.memory.sub(a.unite(spec,b)?);
+        }
+        if !key.is_empty() { engine.engine.memory.sub(weight(&key,&group.row,group.states.len())); }
+        Ok(())
+    }
+
     fn put(&mut self, hash: u64, place: usize) {
         let mask = self.slots.len().saturating_sub(1);
         let mut at = hash as usize & mask;
@@ -120,7 +132,7 @@ impl Groups {
 }
 
 /// The bytes that a group takes.
-fn weight(key: &[u8], row: &[Value], states: usize) -> usize {
+pub(super) fn weight(key: &[u8], row: &[Value], states: usize) -> usize {
     memory::row_bytes(row).saturating_add(key.len()).saturating_add(states.saturating_mul(std::mem::size_of::<AggState>())).saturating_add(KEY)
 }
 
@@ -295,20 +307,19 @@ impl<'p> Sink<'p> {
         Ok(())
     }
 
+    /// Adds what a group of the only grouping set got from the rows that come
+    /// next. `engine` already counts its memory.
+    pub fn adopt(&mut self, engine: &Execution, key: Vec<u8>, group: Group) -> Result<(),SqlError> {
+        let mine = self.groups.get_mut(0).ok_or_else(scalar::bad)?;
+        mine.unite(engine,&self.plan.aggregates,key,group)
+    }
+
     /// Adds what `other` got from the rows that come next. `engine` already
     /// counts the memory of both.
     pub fn merge(&mut self, engine: &Execution, other: Sink) -> Result<(),SqlError> {
         for (mine,found) in self.groups.iter_mut().zip(other.groups) {
             if mine.list.is_empty() { *mine = found; continue; }
-            for (key,mut g) in found.list {
-                engine.engine.check_cancel()?;
-                let hash = mine.hash(&key);
-                let Some(held) = mine.held(hash,&key) else { mine.add(hash,key,g); continue; };
-                for ((spec,a),b) in self.plan.aggregates.iter().zip(held.states.iter_mut()).zip(g.states.iter_mut()) {
-                    engine.engine.memory.sub(a.unite(spec,b)?);
-                }
-                if !key.is_empty() { engine.engine.memory.sub(weight(&key,&g.row,g.states.len())); }
-            }
+            for (key,g) in found.list { mine.unite(engine,&self.plan.aggregates,key,g)?; }
         }
         if self.pending.is_empty() { self.pending = other.pending; } else { self.pending.extend(other.pending); }
         if self.output.is_empty() { self.output = other.output; } else { self.output.extend(other.output); }

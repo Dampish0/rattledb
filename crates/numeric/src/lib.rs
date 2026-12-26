@@ -13,6 +13,7 @@ mod fixtures;
 mod tests;
 mod template;
 mod text;
+mod units;
 mod wire;
 
 use std::cmp::Ordering;

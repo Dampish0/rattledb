@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) mod parallel;
 mod sink;
+mod vector;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.

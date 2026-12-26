@@ -799,7 +799,14 @@ impl Reading<'_> {
             for t in &self.terms { if !may_pass(engine,t,row)? { return Ok(false); } }
             Ok(true)
         };
-        let sieve = access::Sieve { reads: self.early.clone().unwrap_or_default(),passes: &passes };
+        let tests = self.early.as_ref().filter(|_| self.path.whole() && self.path.reads().0.is_none())
+            .and_then(|_| by_column::Tests::of(engine,self.table,&self.terms.iter().collect::<Vec<_>>(),&[]));
+        let kept = |batch: &mut store::Batch| match &tests {
+            Some(t) => t.kept(engine,batch),
+            None => Err(no_transaction()),
+        };
+        let sieve = access::Sieve { reads: self.early.clone().unwrap_or_default(),passes: &passes,
+            kept: tests.is_some().then_some(&kept) };
         self.path.sifted(db,self.table,!db.objects.functions.is_empty(),self.early.as_ref().map(|_| &sieve),|part,tid,row| {
             db.check_cancel()?;
             if let Some(f) = policy { if !f.passes(db,row)? { return Ok(true); } }

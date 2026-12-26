@@ -658,6 +658,12 @@ impl SnapshotGuard {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes))
     }
 
+    /// The leaves with the rows of one part. See [`crate::leaves::Pages::scan_part`].
+    pub(crate) fn leaves<F>(&self, rel: u32, part: usize, of: usize, visit: F) -> Result<(),SqlError>
+    where F: FnMut(&Arc<crate::leaves::Leaf<crate::leaves::Row>>) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.leaves_part(part,of,visit)
+    }
+
     /// About how many rows the relation has, from what they weigh.
     pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
 

@@ -13,6 +13,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Changed
 
 - Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
+- Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
 - Scans decode only the columns that a query reads, and test the filter before the rest of a row.
 - `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.
 - Joins of many rows hash the keys instead of looking up each one in the index, and pass their rows on without collecting them. Of the side that waits, which is the smaller one of an inner join, they keep only the columns that matter, and several threads read it.

@@ -79,7 +79,7 @@ pub struct Txn {
     /// The commit whose definitions the running statement uses.
     pub(crate) known: crate::Csn,
     /// It reads only this part of each relation, of so many.
-    part: Option<(usize,usize)>,
+    pub(crate) part: Option<(usize,usize)>,
 }
 
 pub(crate) fn missing() -> SqlError {

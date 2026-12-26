@@ -298,7 +298,7 @@ pub(crate) fn decode_into(bytes: &[u8], keep: &[bool], row: &mut Vec<Value>) -> 
 /// Step over a value that starts with `tag`. False for one that has to be
 /// decoded to find its end.
 #[inline]
-fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
+pub(crate) fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
     let size = match tag {
         0..=2 => 0,
         3 | 33 => 4,

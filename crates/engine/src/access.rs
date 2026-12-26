@@ -38,6 +38,9 @@ pub(super) struct Sieve<'a> {
     /// It gets a row in which only those have to be right. It has to say the
     /// same whenever it is asked, and must not write.
     pub passes: &'a dyn Fn(&mut Row) -> Result<bool, SqlError>,
+    /// What `passes` tests, as far as arrays of the columns can tell.
+    /// See [`by_column::Tests::kept`].
+    pub kept: Option<&'a dyn Fn(&mut store::Batch) -> Result<(Vec<bool>, bool), SqlError>>,
 }
 
 /// What `reads` says about the columns of `table`, if it does for all.
@@ -414,6 +417,9 @@ impl<'a> Path<'a> {
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
 
+    /// The columns of a row that are wanted, for the store. Empty for all.
+    pub fn named(&self, table: &Table) -> &[bool] { named(table,&self.wanted) }
+
     /// Makes up its mind about a long range of an index, for a query that
     /// needs all the rows whatever their order and tests the whole condition
     /// itself. Reading a good part of a table by an index takes longer than
@@ -450,7 +456,7 @@ impl<'a> Path<'a> {
     where F: FnMut(&Table, Tid, &mut Row) -> Result<bool, SqlError> {
         if self.nothing { return Ok(()); }
         let sieve = sieve.filter(|s| !calls && self.parts.is_empty() && self.index.is_none() && !named(table,&s.reads).is_empty()
-            && s.reads != self.wanted);
+            && (s.kept.is_some() || s.reads != self.wanted));
         let own = [(table,self)];
         let parts: Vec<(&Table,&Path)> = if self.parts.is_empty() { own.to_vec() } else { self.parts.iter().map(|(t,p)| (*t,p)).collect() };
         // An invoked function can write through this transaction. Release
@@ -543,13 +549,42 @@ impl<'a> Path<'a> {
         let index = match self.index {
             None => return match sieve {
                 None => tx.visit_wanted(table.oid, wanted, &mut visit),
-                Some(sieve) => tx.sift(table.oid, named(table, &sieve.reads), wanted, |row| {
-                    engine.check_cancel()?;
-                    complete(row);
-                    let passes = (sieve.passes)(row)?;
-                    if !passes { *dropped = dropped.saturating_add(1); }
-                    Ok(passes)
-                }, &mut visit),
+                Some(sieve) => {
+                    let mut passes = |row: &mut Row| {
+                        engine.check_cancel()?;
+                        complete(row);
+                        let passes = (sieve.passes)(row)?;
+                        if !passes { *dropped = dropped.saturating_add(1); }
+                        Ok(passes)
+                    };
+                    let reads = named(table, &sieve.reads);
+                    if let Some(kept) = sieve.kept {
+                        let (mut others, mut tested, mut passed) = (0i64, 0usize, 0usize);
+                        let mut row = Vec::new();
+                        let found = tx.batches(table.oid, |batch| {
+                            engine.check_cancel()?;
+                            let (keep, sure) = kept(batch)?;
+                            for (n, keep) in keep.into_iter().enumerate() {
+                                if !keep { others = others.saturating_add(1); continue; }
+                                // Where most rows pass, reading them twice is the slower way.
+                                if !sure && passed <= tested / 4 {
+                                    tested = tested.saturating_add(1);
+                                    batch.row(n, reads, &mut row)?;
+                                    if !passes(&mut row)? { continue; }
+                                    passed = passed.saturating_add(1);
+                                }
+                                let tid = batch.row(n, wanted, &mut row)?;
+                                if !visit(tid, &mut row)? { return Ok(false); }
+                            }
+                            Ok(true)
+                        })?;
+                        if found {
+                            *dropped = dropped.saturating_add(others);
+                            return Ok(());
+                        }
+                    }
+                    tx.sift(table.oid, reads, wanted, &mut passes, &mut visit)
+                }
             },
             Some(index) => index,
         };

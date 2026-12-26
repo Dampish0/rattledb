@@ -1,5 +1,7 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
+mod batch;
+pub use batch::Batch;
 mod codec;
 mod index;
 mod recovery;

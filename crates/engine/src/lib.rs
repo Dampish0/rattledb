@@ -173,6 +173,7 @@ mod hstore_ext;
 mod ltree_ext;
 mod extras;
 mod arrays;
+mod by_column;
 mod settings;
 mod call_names;
 mod polymorphic;

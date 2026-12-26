@@ -48,6 +48,8 @@ The scan first decodes the columns of the WHERE clause alone and tests it, and
 the rest only for rows that pass (`Txn::sift`). It stops doing so when more
 than a quarter of the first 64 rows pass. A clause with a volatile or
 user-defined function is tested on the whole row, once.
+Many conditions, groups and aggregates are computed on [arrays of a column's
+values](columns.md) instead of row by row.
 [Several threads](parallel.md) read large tables and join them.
 
 ORDER BY with a LIMIT keeps at most twice the rows asked for, plus a few

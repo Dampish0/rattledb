@@ -6,6 +6,7 @@
 use crate::scratch::{Place, Scratch};
 use crate::{corrupt, RowId, SqlError, Tid};
 use crate::codec::Input;
+use columns::Column;
 use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -232,7 +233,14 @@ pub(crate) struct Home {
 struct Body<T> {
     items: Option<Arc<Vec<T>>>,
     place: Option<Place>,
+    /// Columns that were made from the entries, by number. None for one that
+    /// no array holds. They go when the entries go.
+    columns: Vec<(usize,Made)>,
+    /// What the columns weigh.
+    extra: usize,
 }
+
+pub(crate) type Made = Option<Arc<Column>>;
 
 pub(crate) struct Leaf<T: Entry> {
     last: T::Key,
@@ -248,7 +256,7 @@ pub(crate) struct Leaf<T: Entry> {
 impl<T: Entry> Drop for Leaf<T> {
     fn drop(&mut self) {
         let body = self.body.get_mut().unwrap_or_else(|e| e.into_inner());
-        let bytes = if body.items.is_some() { self.bytes } else { 0 };
+        let bytes = if body.items.is_some() { self.bytes.saturating_add(body.extra) } else { 0 };
         self.home.meter.sub(bytes.saturating_add(SHELL));
         let scratch = self.home.cache.as_ref().and_then(|c| c.scratch.as_ref());
         if let (Some(place),Some(scratch)) = (body.place,scratch) { scratch.free(place); }
@@ -261,12 +269,12 @@ impl<T: Entry> Leaf<T> {
         let bytes = items.iter().try_fold(0usize, |n,e| n.checked_add(e.weight())).ok_or_else(corrupt)?;
         home.meter.add(bytes.saturating_add(SHELL));
         Ok(Leaf { last, newest, bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(Arc::new(items)), place: None }) })
+            body: Mutex::new(Body { items: Some(Arc::new(items)), place: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// The entries. A scan leaves no mark of use, so that one pass over a
     /// large table doesn't push out what others read again and again.
-    fn load(this: &Arc<Self>, scan: bool) -> Result<Arc<Vec<T>>,SqlError> {
+    pub(crate) fn load(this: &Arc<Self>, scan: bool) -> Result<Arc<Vec<T>>,SqlError> {
         if !scan && !this.used.load(Ordering::Relaxed) { this.used.store(true,Ordering::Relaxed); }
         let mut body = lock(&this.body);
         if let Some(items) = &body.items { return Ok(items.clone()); }
@@ -294,9 +302,37 @@ impl<T: Entry> Leaf<T> {
             body.place = Some(place);
         }
         body.items = None;
+        body.columns = Vec::new();
+        let extra = std::mem::take(&mut body.extra);
         drop(body);
-        self.home.meter.sub(self.bytes);
+        self.home.meter.sub(self.bytes.saturating_add(extra));
         Turn::Out
+    }
+
+    /// The columns with these numbers, if all of them were made before.
+    pub(crate) fn columns(&self, wanted: &[usize]) -> Option<Vec<Made>> {
+        let body = lock(&self.body);
+        if body.columns.is_empty() { return None; }
+        let mut out = Vec::with_capacity(wanted.len());
+        for w in wanted { out.push(body.columns.iter().find(|c| c.0 == *w)?.1.clone()); }
+        Some(out)
+    }
+
+    /// Keeps columns made from the entries for the next one who asks, as long
+    /// as memory isn't short. Only a leaf that nobody changes any more can.
+    pub(crate) fn keep(&self, wanted: &[usize], made: &[Made]) {
+        let Some(cache) = self.home.cache.as_ref().filter(|c| c.scratch.is_some()) else { return; };
+        if !self.entered.load(Ordering::Acquire) || cache.over(cache.share.load(Ordering::Relaxed) / 4) { return; }
+        let mut body = lock(&self.body);
+        if body.items.is_none() { return; }
+        let mut extra = 0usize;
+        for (w,c) in wanted.iter().zip(made) {
+            if body.columns.iter().any(|c| c.0 == *w) { continue; }
+            extra = extra.saturating_add(c.as_ref().map_or(0,|c| c.weight())).saturating_add(std::mem::size_of::<(usize,Made)>());
+            body.columns.push((*w,c.clone()));
+        }
+        body.extra = body.extra.saturating_add(extra);
+        self.home.meter.add(extra);
     }
 }
 
@@ -471,6 +507,15 @@ impl<T: Entry> Pages<T> {
     /// The same for the entries in part `part` of `of`, numbered from 0. The
     /// parts together have every entry once, those of the first come first.
     pub(crate) fn scan_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
+        self.leaves_part(part,of,|leaf| {
+            for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(false); } }
+            Ok(true)
+        })
+    }
+
+    /// `scan_part` for whole leaves.
+    pub(crate) fn leaves_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError>
+    where F: FnMut(&Arc<Leaf<T>>) -> Result<bool,SqlError> {
         let mut all = 0usize;
         for twig in self.twigs.iter() { all = all.saturating_add(twig.leaves.len()); }
         let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
@@ -480,9 +525,7 @@ impl<T: Entry> Pages<T> {
             let next = at.saturating_add(twig.leaves.len());
             if next > from {
                 let mine = twig.leaves.get(from.saturating_sub(at)..to.saturating_sub(at).min(twig.leaves.len())).unwrap_or(&[]);
-                for leaf in mine {
-                    for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(()); } }
-                }
+                for leaf in mine { if !each(leaf)? { return Ok(()); } }
             }
             if next >= to { break; }
             at = next;

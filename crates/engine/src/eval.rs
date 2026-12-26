@@ -1,5 +1,7 @@
 //! Evaluating bound expressions against a row, and computing aggregates.
 
+pub(crate) mod totals;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 

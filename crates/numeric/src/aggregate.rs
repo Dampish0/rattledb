@@ -107,6 +107,14 @@ impl Accumulator {
         self.add(&Numeric::from_i64(value))
     }
 
+    /// Adds `count` numbers of the given scale whose sum in units of their
+    /// last place is `sum`. Only for Sum and Avg.
+    pub fn add_sum(&mut self, sum: i128, scale: u32, count: i64) -> Result<(), SqlError> {
+        self.count = self.count.checked_add(count).ok_or_else(overflow)?;
+        self.sum = self.sum.sum(&Numeric::of_units(sum, scale));
+        Ok(())
+    }
+
     /// Combine partial states without consuming either partition.
     pub fn merge(&mut self, rhs: &Self) -> Result<(), SqlError> {
         if self.op != rhs.op {

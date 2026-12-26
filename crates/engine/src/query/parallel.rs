@@ -229,13 +229,28 @@ impl<'p> Scan<'_,'p> {
             row.extend_from_slice(self.outer);
             Ok(is_true(&eval(engine,f,row,&[])?))
         };
-        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes };
+        let terms = access::terms(self.test);
+        let tests = if self.path.whole() && self.path.reads().0.is_none() { by_column::Tests::of(engine,self.table,&terms,self.outer) } else { None };
+        let kept = |batch: &mut store::Batch| match &tests {
+            Some(t) => t.kept(engine,batch),
+            None => Err(no_transaction()),
+        };
+        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes,kept: tests.is_some().then_some(&kept) };
         self.path.sifted(engine.engine,self.table,calls,self.test.map(|_| &sieve),visit)
     }
 
-    /// Reads the table with the help of other threads. False if it is left to
-    /// do because there are none.
+    /// Reads the table by columns or with the help of other threads. False if
+    /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
+        if let Some(v) = super::vector::Vector::of(engine,self) {
+            if divides(self.plan,self.shape,engine.engine) && divided(engine,self.table,None,helpers(engine,self.table,None),&|e: &Execution,turn: &Turn| {
+                let mut own = Sink::new(self.plan,self.shape,self.outer);
+                let result = v.run(e,&mut own,&|| turn.over()).and_then(|read| if read { Ok(()) } else { Err(no_transaction()) });
+                (result,own)
+            },|own| sink.try_borrow_mut().map_err(|_| no_transaction())?.merge(engine,own))? { return Ok(true); }
+            let mut own = sink.try_borrow_mut().map_err(|_| no_transaction())?;
+            if v.run(engine,&mut own,&|| false)? { return Ok(true); }
+        }
         if !self.path.whole() || !divides(self.plan,self.shape,engine.engine) { return Ok(false); }
         spread(engine,self.plan,self.shape,self.outer,self.table,self.path,&|e: &Execution,turn: &Turn,emit: join::Emit| self.read(e,false,|_,_,row| {
             if turn.over() { return Ok(false); }
