@@ -2,7 +2,11 @@
 //! edges while holding the queue mutex so cancellations, conversions
 //! and new blockers cannot leave a stale cycle.
 use super::*;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
+
+mod light;
+use light::{heavy,light,Light};
 
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Resource {
@@ -118,8 +122,10 @@ pub type SessionHolds = BTreeMap<(Resource,u8),u64>;
 
 #[derive(Default)]
 struct State {
+    /// The locks of all sessions, but for light ones that nobody opposes.
     queues: BTreeMap<Resource,Queue>,
-    history: BTreeMap<u32,Vec<(Resource,u8)>>,
+    /// The transaction's grants with their places, but for the light ones.
+    history: BTreeMap<u32,Vec<(Resource,u8,usize)>>,
     /// Advisory locks held until released, with how often each was taken.
     /// A grant stays in `held` while this or `history` still has it.
     session: BTreeMap<u32,SessionHolds>,
@@ -129,6 +135,7 @@ struct State {
     /// Transaction IDs of sessions that have one, for pg_locks.
     xids: BTreeMap<u32,u64>,
     pinned: BTreeMap<u32,Vec<Pinned>>,
+    light: Arc<Light>,
 }
 
 impl State {
@@ -197,14 +204,44 @@ impl State {
 
     /// Record a grant to `pid`, or a further advisory hold of one it has.
     fn hold(&mut self,pid:u32,r:&Resource,mode:u8,session:bool) {
+        let noted = light(r,mode);
+        if noted && self.light.has_noted(pid,r,mode) { return; }
         let q = self.queues.entry(r.clone()).or_default();
-        if !q.held.contains(&(pid,mode)) { q.held.push((pid,mode)); }
+        if !q.held.contains(&(pid,mode)) {
+            q.held.push((pid,mode));
+            if heavy(r,mode) { self.light.oppose(r); }
+        }
         if session {
             let count = self.session.entry(pid).or_default().entry((r.clone(),mode)).or_insert(0);
             *count = count.saturating_add(1);
+        } else if noted {
+            self.light.granted(pid,r,mode);
         } else if !matches!(r,Resource::Advisory(..)) || self.xact.entry(pid).or_default().insert((r.clone(),mode)) {
-            self.history.entry(pid).or_default().push((r.clone(),mode));
+            let at = self.light.counted(pid);
+            self.history.entry(pid).or_default().push((r.clone(),mode,at));
         }
+    }
+
+    /// Take over the light locks on `r`, which somebody opposes by now.
+    fn gather(&mut self,r:&Resource) {
+        let found = self.light.hand(r);
+        if found.is_empty() { return; }
+        let q = self.queues.entry(r.clone()).or_default();
+        for grant in found { if !q.held.contains(&grant) { q.held.push(grant); } }
+    }
+
+    /// Release the grants of `pid` from the `mark`th on.
+    fn back(&mut self,pid:u32,mark:usize) {
+        let Some(mut log) = self.history.remove(&pid) else { return };
+        while log.last().map_or(false,|entry| entry.2 >= mark) {
+            if let Some((r,m,_)) = log.pop() { self.release(&r,pid,m); }
+        }
+        if !log.is_empty() { self.history.insert(pid,log); }
+    }
+
+    /// Release those of these light locks that are in the queues.
+    fn release_noted(&mut self,pid:u32,gone:&[light::Noted]) {
+        for n in gone { if n.moved { self.remove(&n.resource,pid,Some(n.mode)); } }
     }
 
     /// Give up one transaction grant, unless the session holds it too.
@@ -228,9 +265,12 @@ impl State {
 
     /// Grant without asking, once: the grant was compatible when it was made.
     fn grant(&mut self,owner:u32,r:&Resource,mode:u8) {
-        if !self.queues.get(r).map_or(false,|q|q.held.contains(&(owner,mode))) {
-            self.hold(owner,r,mode,false);
-        }
+        if self.queues.get(r).map_or(false,|q|q.held.contains(&(owner,mode))) { return; }
+        if !heavy(r,mode) { self.hold(owner,r,mode,false); return; }
+        self.light.oppose(r);
+        self.gather(r);
+        self.hold(owner,r,mode,false);
+        self.light.relent(r);
     }
 
     /// Lock the pinned rows under the identities `image` gives them.
@@ -256,7 +296,11 @@ impl State {
     fn remove(&mut self,r:&Resource,pid:u32,held:Option<u8>) {
         if let Some(q) = self.queues.get_mut(r) {
             match held {
-                Some(m) => q.held.retain(|pair| *pair != (pid,m)),
+                Some(m) => {
+                    let before = q.held.len();
+                    q.held.retain(|pair| *pair != (pid,m));
+                    if heavy(r,m) && q.held.len() != before { self.light.relent(r); }
+                }
                 None => q.line.retain(|&(p,_)| p != pid),
             }
             // Wake only newly eligible requests on this resource. A hot
@@ -283,16 +327,34 @@ struct Altered {
     floor: Csn,
 }
 
-#[derive(Default)]
 pub struct Manager {
     state: Mutex<State>,
+    light: Arc<Light>,
     image: Mutex<Option<SnapshotGuard>>,
     altered: Mutex<Altered>,
+    /// The last commit in `altered`. Most statements need no more than this.
+    last_altered: AtomicU64,
     /// Whether any session has ever taken a session-level advisory lock.
     advised: std::sync::atomic::AtomicBool,
     pub ssi: Arc<crate::ssi::Manager>,
     /// The cluster's transactions in progress.
     running: Arc<crate::running::Running>,
+}
+
+impl Default for Manager {
+    fn default() -> Manager {
+        let light: Arc<Light> = Arc::default();
+        Manager {
+            state: Mutex::new(State { light: light.clone(), ..State::default() }),
+            light,
+            image: Mutex::default(),
+            altered: Mutex::default(),
+            last_altered: AtomicU64::new(0),
+            advised: std::sync::atomic::AtomicBool::new(false),
+            ssi: Arc::default(),
+            running: Arc::default(),
+        }
+    }
 }
 
 impl Manager {
@@ -313,7 +375,9 @@ impl Manager {
 
     /// Commit `csn` changed these tables. Call this before their locks go.
     pub fn alter(&self,tables:&BTreeSet<u32>,csn:Csn) {
+        if tables.is_empty() { return; }
         let mut all = self.altered.lock().unwrap_or_else(|e|e.into_inner());
+        self.last_altered.fetch_max(csn,Ordering::SeqCst);
         if all.tables.len().saturating_add(tables.len()) > ALTERED {
             all.tables.clear();
             all.floor = csn;
@@ -324,6 +388,7 @@ impl Manager {
 
     /// Whether a commit after `csn` changed the table.
     pub fn altered_since(&self,oid:u32,csn:Csn) -> bool {
+        if self.last_altered.load(Ordering::SeqCst) <= csn { return false; }
         let all = self.altered.lock().unwrap_or_else(|e|e.into_inner());
         all.floor > csn || all.tables.get(&oid).map_or(false,|at| *at > csn)
     }
@@ -361,13 +426,13 @@ impl Manager {
         all
     }
 
-    pub fn mark(&self,pid:u32) -> usize {
-        self.lock().history.get(&pid).map_or(0,Vec::len)
-    }
+    /// How many grants the transaction of `pid` has had, to come back to.
+    pub fn mark(&self,pid:u32) -> usize { self.light.count(pid) }
 
     /// Record `pid`'s transaction ID until `end`.
     pub fn own(&self,pid:u32,xid:u64) {
         self.running.open(xid);
+        self.light.known(pid);
         let old = self.lock().xids.insert(pid,xid);
         // The statement started over in a new transaction.
         if let Some(old) = old.filter(|old| *old != xid) { self.running.close(old,false); }
@@ -375,8 +440,12 @@ impl Manager {
 
     /// The transaction-level grants of `pid`.
     pub fn held(&self,pid:u32) -> Vec<(Resource,u8)> {
-        self.lock().history.get(&pid).map_or_else(Vec::new,|log|
-            log.iter().filter(|(r,_)|*r != Resource::Table(0)).cloned().collect())
+        let state = self.lock();
+        let mut all = self.light.noted_of(pid);
+        for (r,m,at) in state.history.get(&pid).into_iter().flatten() { all.push((*at,(r.clone(),*m))); }
+        drop(state);
+        all.sort_by_key(|(at,_)| *at);
+        all.into_iter().map(|(_,grant)| grant).collect()
     }
 
     /// Whether `pid` holds an advisory lock on one object both for its
@@ -391,7 +460,9 @@ impl Manager {
     /// grant doesn't queue behind a change that waits for `holder`.
     pub fn share_schema(&self,holder:u32,pid:u32) {
         let mut state = self.lock();
-        if state.queues.get(&Resource::Schema).map_or(false,|q| q.held.iter().any(|h| h.0 == holder)) {
+        // Nobody can get a lock against readers while the queues are locked.
+        if self.light.touches(holder,&Resource::Schema)
+            || state.queues.get(&Resource::Schema).map_or(false,|q| q.held.iter().any(|h| h.0 == holder)) {
             state.grant(pid,&Resource::Schema,ACCESS);
         }
     }
@@ -401,12 +472,21 @@ impl Manager {
     pub fn hand_over(&self,pid:u32,owner:u32) {
         let mut state = self.lock();
         let log = state.history.remove(&pid).unwrap_or_default();
-        for (r,m) in &log {
+        for (r,m,_) in &log {
             if let Some(q) = state.queues.get_mut(r) {
                 for held in &mut q.held { if *held == (pid,*m) { held.0 = owner; } }
             }
         }
         state.history.insert(owner,log);
+        let mut held = self.light.leave(pid).unwrap_or_default();
+        held.common = true;
+        for n in &mut held.noted {
+            let q = state.queues.entry(n.resource.clone()).or_default();
+            if n.moved { q.held.retain(|grant| *grant != (pid,n.mode)); }
+            q.held.push((owner,n.mode));
+            n.moved = true;
+        }
+        self.light.stand(owner,held);
         if let Some(set) = state.xact.remove(&pid) { state.xact.insert(owner,set); }
         if let Some(xid) = state.xids.remove(&pid) { state.xids.insert(owner,xid); }
     }
@@ -418,6 +498,7 @@ impl Manager {
         let mut state = self.lock();
         for (r,mode) in locks { state.grant(owner,&r,mode); }
         self.running.open(xid);
+        self.light.known(owner);
         state.xids.insert(owner,xid);
         state.pinned.insert(owner,rows);
         if let Some(image) = image { state.repin(&image); }
@@ -427,8 +508,11 @@ impl Manager {
     /// Release everything `pid` holds at the end of its transaction, whose
     /// work has been published if it was committed.
     pub fn end(&self,pid:u32,committed:bool) {
+        let Some(held) = self.light.leave(pid) else { return };
+        if !held.is_common() { return; }
         let mut state = self.lock();
-        for (r,m) in state.history.remove(&pid).unwrap_or_default().iter().rev() { state.release(r,pid,*m); }
+        state.back(pid,0);
+        state.release_noted(pid,&held.noted);
         let xid = state.xids.remove(&pid);
         state.pinned.remove(&pid);
         drop(state);
@@ -440,51 +524,49 @@ impl Manager {
         self.lock().xids.iter().map(|(&p,&x)| (p,x)).collect()
     }
 
+    /// Undo the grants after `mark`.
     pub fn rewind(&self,pid:u32,mark:usize) {
+        let (gone,common) = self.light.back(pid,mark);
+        if !common && !gone.iter().any(|n| n.moved) { return; }
         let mut state = self.lock();
-        if let Some(mut log) = state.history.remove(&pid) {
-            while log.len() > mark {
-                if let Some((r,m)) = log.pop() { state.release(&r,pid,m); }
-            }
-            if !log.is_empty() { state.history.insert(pid,log); }
-        }
+        state.release_noted(pid,&gone);
+        state.back(pid,mark);
     }
 
     /// Undo the grants after `mark` except those on names and on tables that
     /// the statement changes. It runs again, and has waited for them.
     pub fn rewind_to_names(&self,pid:u32,mark:usize) {
+        let (gone,common) = self.light.back(pid,mark);
+        if !common && !gone.iter().any(|n| n.moved) { return; }
         let mut state = self.lock();
+        state.release_noted(pid,&gone);
         let Some(mut log) = state.history.remove(&pid) else { return };
         let mut names = Vec::new();
-        while log.len() > mark {
+        while log.last().map_or(false,|entry| entry.2 >= mark) {
             match log.pop() {
-                Some((r,m)) if matches!(r,Resource::Name(..)) || m >= MAINTAIN && matches!(r,Resource::Table(1..)) => names.push((r,m)),
-                Some((r,m)) => state.release(&r,pid,m),
+                Some((r,m,_)) if matches!(r,Resource::Name(..)) || m >= MAINTAIN && matches!(r,Resource::Table(_)) => names.push((r,m)),
+                Some((r,m,_)) => state.release(&r,pid,m),
                 None => break,
             }
         }
-        while let Some(entry) = names.pop() { log.push(entry); }
+        while let Some((r,m)) = names.pop() { log.push((r,m,self.light.counted(pid))); }
         if !log.is_empty() { state.history.insert(pid,log); }
     }
 
     /// Whether `pid` has `r` in exactly this mode.
     pub fn holds(&self,pid:u32,r:&Resource,mode:u8) -> bool {
+        if light(r,mode) { return self.light.has_noted(pid,r,mode); }
         self.lock().queues.get(r).map_or(false,|q| q.held.contains(&(pid,mode)))
     }
 
-    /// Give up `pid`'s grants on `r` before its transaction ends. The log
-    /// keeps its length, since savepoints remember positions in it.
+    /// Give up `pid`'s grants on `r` before its transaction ends.
     pub fn forget(&self,pid:u32,r:&Resource) {
+        let gone = self.light.drop_noted(pid,r);
         let mut state = self.lock();
+        state.release_noted(pid,&gone);
         let mut modes = Vec::new();
         if let Some(log) = state.history.get_mut(&pid) {
-            for entry in log.iter_mut() {
-                if entry.0 == *r {
-                    modes.push(entry.1);
-                    // No relation has OID 0, so releasing this does nothing.
-                    *entry = (Resource::Table(0),ACCESS);
-                }
-            }
+            log.retain(|entry| { if entry.0 == *r { modes.push(entry.1); } entry.0 != *r });
         }
         for mode in modes { state.release(r,pid,mode); }
     }
@@ -495,9 +577,9 @@ impl Manager {
         let mut state = self.lock();
         if let Some(mut log) = state.history.remove(&pid) {
             let mut kept = Vec::new();
-            while log.len() > mark {
+            while log.last().map_or(false,|entry| entry.2 >= mark) {
                 match log.pop() {
-                    Some((r,m)) if matches!(r,Resource::Advisory(..)) => state.release(&r,pid,m),
+                    Some((r,m,_)) if matches!(r,Resource::Advisory(..)) => state.release(&r,pid,m),
                     Some(other) => kept.push(other),
                     None => break,
                 }
@@ -560,8 +642,9 @@ impl Manager {
     }
 
     pub fn report(&self) -> Vec<(Resource,u32,u8,bool)> {
-        let mut rows = Vec::new();
-        for (r,q) in &self.lock().queues {
+        let state = self.lock();
+        let mut rows = self.light.apart();
+        for (r,q) in &state.queues {
             for &(pid,m) in &q.held { rows.push((r.clone(),pid,m,true)); }
             for &(pid,m) in &q.line { rows.push((r.clone(),pid,m,false)); }
         }
@@ -624,8 +707,19 @@ impl Client {
     }
 
     fn request(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
-        if session { self.manager.advised.store(true,std::sync::atomic::Ordering::Relaxed); }
+        if session { self.manager.advised.store(true,Ordering::Relaxed); }
+        if light(&r,mode) && self.manager.light.take(self.pid,&r,mode) { return Ok(true); }
+        if !heavy(&r,mode) { return self.ask(r,mode,how,table,session); }
+        self.manager.light.oppose(&r);
+        let result = self.ask(r.clone(),mode,how,table,session);
+        self.manager.light.relent(&r);
+        result
+    }
+
+    /// Request a lock from the common table. `r` is opposed if it has to be.
+    fn ask(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
         let mut state = self.manager.lock();
+        if heavy(&r,mode) { state.gather(&r); }
         let advisory = matches!(r,Resource::Advisory(..));
         if advisory {
             let held = if session { state.session.get(&self.pid).map_or(0,BTreeMap::len) }
@@ -886,6 +980,70 @@ mod tests {
         assert!(matches!(b.acquire(Resource::Table(9),EXCLUSIVE,SKIP,""),Ok(false)));
         m.end(1,true);
         assert!(matches!(b.acquire(Resource::Table(9),EXCLUSIVE,SKIP,""),Ok(true)));
+    }
+
+    #[test]
+    fn light_locks_meet_heavy_ones() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let b = Client { pid:2,..a.clone() };
+        let c = Client { pid:3,..a.clone() };
+        let t = Resource::Table(20000);
+        assert!(matches!(a.acquire(t.clone(),ROW_EXCLUSIVE,WAIT,"t"),Ok(true)));
+        let mark = m.mark(1);
+        assert!(matches!(a.acquire(t.clone(),ACCESS,WAIT,"t"),Ok(true)));
+        assert!(m.lock().queues.is_empty() && m.report().len() == 2);
+        assert!(m.holds(1,&t,ACCESS) && !m.holds(1,&t,ROW_SHARE) && !m.holds(2,&t,ACCESS));
+        // It doesn't conflict with either, and whoever comes next still sees both.
+        assert!(matches!(b.acquire(t.clone(),MAINTAIN,SKIP,"t"),Ok(true)));
+        assert!(matches!(c.acquire(t.clone(),SHARE,SKIP,"t"),Ok(false)));
+        assert!(m.report().len() == 3);
+        m.end(2,true);
+        // The failed request left nothing behind that keeps others out.
+        assert!(matches!(b.acquire(t.clone(),ROW_SHARE,SKIP,"t"),Ok(true)));
+        assert!(m.lock().queues.get(&t).map_or(false,|q| q.held.len() == 2));
+        m.end(2,true);
+        assert!(matches!(c.acquire(t.clone(),EXCLUSIVE,SKIP,"t"),Ok(false)));
+        m.rewind(1,mark);
+        assert!(m.holds(1,&t,ROW_EXCLUSIVE) && !m.holds(1,&t,ACCESS));
+        m.end(1,true);
+        assert!(matches!(c.acquire(t.clone(),EXCLUSIVE,SKIP,"t"),Ok(true)));
+        assert!(matches!(a.acquire(t.clone(),ACCESS,SKIP,"t"),Ok(false)));
+        m.end(3,true);
+        assert!(matches!(a.acquire(t.clone(),ACCESS,SKIP,"t"),Ok(true)));
+        assert!(m.lock().queues.is_empty());
+        // A prepared transaction keeps what its session had.
+        m.hand_over(1,STAND_IN);
+        assert!(m.held(1).is_empty() && m.held(STAND_IN) == vec![(t.clone(),ACCESS)]);
+        assert!(matches!(b.acquire(t.clone(),EXCLUSIVE,SKIP,"t"),Ok(false)));
+        m.end(STAND_IN,true);
+        assert!(matches!(b.acquire(t,EXCLUSIVE,SKIP,"t"),Ok(true)));
+    }
+
+    #[test]
+    fn light_locks_under_load() {
+        // Readers and one that excludes them: nobody may be inside together.
+        let m = Arc::new(Manager::default());
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut all = Vec::new();
+        for pid in 1..5u32 {
+            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None };
+            let inside = inside.clone();
+            all.push(std::thread::Builder::new().spawn(move || {
+                let mut good = true;
+                for _ in 0..2000 {
+                    let (mode,weight) = if pid == 1 { (EXCLUSIVE,1000) } else { (ACCESS,1) };
+                    good &= matches!(c.acquire(Resource::Writers,mode,WAIT,"w"),Ok(true));
+                    let before = inside.fetch_add(weight,Ordering::SeqCst);
+                    good &= if pid == 1 { before == 0 } else { before < 1000 };
+                    inside.fetch_sub(weight,Ordering::SeqCst);
+                    c.manager.end(pid,true);
+                }
+                good
+            }));
+        }
+        for t in all { assert!(matches!(t.map(|t| t.join()),Ok(Ok(true)))); }
+        assert!(m.lock().queues.is_empty());
     }
 
     #[test]

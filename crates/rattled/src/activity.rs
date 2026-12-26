@@ -1,4 +1,4 @@
-//! One entry per authenticated backend. Never hold the registry lock
+//! One entry per authenticated backend. Never hold a registry lock
 //! over a socket operation, engine admission or a termination wait.
 use super::*;
 use repl::{Activity, Sessions};
@@ -75,34 +75,71 @@ struct Backend {
     socket: std::net::TcpStream,
 }
 
-/// Live backends, each database's lock table for pg_locks, and the files
-/// that pg_reload_conf() loads again.
+/// Every statement writes its session's entry, so the entries are divided over
+/// this many mutexes.
+const PARTS: usize = 64;
+
 #[derive(Default)]
-pub struct Registry(Mutex<BTreeMap<u32, Backend>>, Mutex<Vec<(u32, std::sync::Weak<store::locks::Manager>)>>,
-    std::sync::OnceLock<Arc<config::Config>>);
+struct Part {
+    live: Mutex<BTreeMap<u32, Backend>>,
+    /// Two sessions on different processors don't share a cache line.
+    _apart: [u64; 5],
+}
+
+pub struct Registry {
+    parts: Vec<Part>,
+    /// Held while a session is let in, so that the limits are exact.
+    door: Mutex<()>,
+    /// Each database's lock table, for pg_locks.
+    tables: Mutex<Vec<(u32, std::sync::Weak<store::locks::Manager>)>>,
+    /// The files that pg_reload_conf() loads again.
+    config: std::sync::OnceLock<Arc<config::Config>>,
+}
+
+impl Default for Registry {
+    fn default() -> Registry {
+        Registry { parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
+            config: std::sync::OnceLock::new() }
+    }
+}
 
 fn now() -> u64 { engine::micros().unwrap_or(0).max(0) as u64 }
 
 impl Registry {
-    fn live(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Backend>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    /// The entries that `pid`'s is among.
+    fn live(&self, pid: u32) -> Option<std::sync::MutexGuard<'_, BTreeMap<u32, Backend>>> {
+        self.parts.get(pid as usize % PARTS).map(|p| p.live.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Change the entry of `pid` if it has one.
+    fn entry(&self, pid: u32, f: impl FnOnce(&mut Backend)) {
+        if let Some(mut live) = self.live(pid) { if let Some(b) = live.get_mut(&pid) { f(b); } }
+    }
+
+    /// How many entries satisfy `f`.
+    fn number(&self, f: impl Fn(&Backend) -> bool) -> usize {
+        let mut n = 0usize;
+        for part in &self.parts {
+            n = n.saturating_add(part.live.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|b| f(b)).count());
+        }
+        n
     }
 
     /// Said once, before the first session.
-    pub fn configure(&self, config: &Arc<config::Config>) { let _ = self.2.set(Arc::clone(config)); }
+    pub fn configure(&self, config: &Arc<config::Config>) { let _ = self.config.set(Arc::clone(config)); }
 
     /// Refuse a session over its role's or database's connection limit
     /// (superusers are exempt), naming which limit was reached.
     pub fn register(&self, mut row: Activity, role: &engine::Admission, database_limit: i32, secret: u32,
         cancel: Arc<AtomicBool>, stopped: Arc<AtomicBool>, socket: std::net::TcpStream) -> Result<(), &'static str> {
-        let mut live = self.live();
+        let _door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         let client = row.backend == "client backend";
-        if live.contains_key(&row.pid) || (!role.admin && role.limit >= 0 && client
-            && live.values().filter(|b| b.row.role == role.oid && b.row.backend == "client backend").count() >= role.limit as usize) {
+        if self.registered(row.pid) || (!role.admin && role.limit >= 0 && client
+            && self.number(|b| b.row.role == role.oid && b.row.backend == "client backend") >= role.limit as usize) {
             return Err("role");
         }
         if !role.admin && database_limit >= 0 && row.datid != 0
-            && live.values().filter(|b| b.row.datid == row.datid).count() >= database_limit as usize {
+            && self.number(|b| b.row.datid == row.datid) >= database_limit as usize {
             return Err("database");
         }
         row.role = role.oid;
@@ -110,27 +147,26 @@ impl Registry {
         row.changed = row.start;
         row.state = "idle".to_string();
         row.wait = Some(("Client".to_string(), "ClientRead".to_string()));
+        let mut live = self.live(row.pid).ok_or("role")?;
         live.insert(row.pid, Backend { row, secret, admin: role.admin, cancel, stopped, socket });
         Ok(())
     }
 
-    pub fn remove(&self, pid: u32) { self.live().remove(&pid); }
+    fn registered(&self, pid: u32) -> bool { self.live(pid).map_or(false, |live| live.contains_key(&pid)) }
+
+    pub fn remove(&self, pid: u32) { if let Some(mut live) = self.live(pid) { live.remove(&pid); } }
 
     pub fn cancel(&self, pid: u32, key: u32) {
-        if let Some(b) = self.live().get(&pid) {
-            if b.secret == key { b.cancel.store(true, Ordering::Relaxed); }
-        }
+        self.entry(pid, |b| if b.secret == key { b.cancel.store(true, Ordering::Relaxed); });
     }
 
     /// The lock manager can report a wait without exposing lock objects.
     pub fn wait(&self, pid: u32, wait: Option<(&str, &str)>) {
-        if let Some(b) = self.live().get_mut(&pid) {
-            b.row.wait = wait.map(|(kind, name)| (kind.to_string(), name.to_string()));
-        }
+        self.entry(pid, |b| b.row.wait = wait.map(|(kind, name)| (kind.to_string(), name.to_string())));
     }
 
     pub fn idle(&self, pid: u32, status: u8, xid: Option<u64>, application: &str) {
-        if let Some(b) = self.live().get_mut(&pid) {
+        self.entry(pid, |b| {
             let r = &mut b.row;
             r.state = match status {
                 b'T' => "idle in transaction",
@@ -142,35 +178,42 @@ impl Registry {
             if status == b'I' { r.transaction = 0; }
             r.changed = now();
             r.wait = Some(("Client".to_string(), "ClientRead".to_string()));
-        }
+        });
     }
 }
 
 impl Registry {
     /// List a database's lock table in pg_locks while it is alive.
     pub fn track_locks(&self, database: u32, manager: &Arc<store::locks::Manager>) {
-        let mut all = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|(_, m)| m.strong_count() > 0);
         all.push((database, Arc::downgrade(manager)));
     }
 }
 
 impl Sessions for Registry {
-    fn reload(&self) -> bool { self.2.get().map_or(false, |c| c.reload()) }
+    fn reload(&self) -> bool { self.config.get().map_or(false, |c| c.reload()) }
 
-    fn loaded(&self) -> Option<i64> { self.2.get().map(|c| c.loaded()) }
+    fn loaded(&self) -> Option<i64> { self.config.get().map(|c| c.loaded()) }
 
-    fn access_rules(&self) -> Option<String> { self.2.get().and_then(|c| c.access_rules()) }
+    fn access_rules(&self) -> Option<String> { self.config.get().and_then(|c| c.access_rules()) }
 
-    fn list(&self) -> Vec<Activity> { self.live().values().map(|b| b.row.clone()).collect() }
+    fn list(&self) -> Vec<Activity> {
+        let mut all = Vec::new();
+        for part in &self.parts {
+            all.extend(part.live.lock().unwrap_or_else(|e| e.into_inner()).values().map(|b| b.row.clone()));
+        }
+        all.sort_by_key(|row| row.pid);
+        all
+    }
 
     fn lock_tables(&self) -> Vec<(u32, Arc<store::locks::Manager>)> {
-        self.1.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        self.tables.lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter_map(|(d, m)| m.upgrade().map(|m| (*d, m))).collect()
     }
 
     fn running(&self, pid: u32, text: &str) {
-        if let Some(b) = self.live().get_mut(&pid) {
+        self.entry(pid, |b| {
             let r = &mut b.row;
             r.state = "active".to_string();
             if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
@@ -179,12 +222,12 @@ impl Sessions for Registry {
             r.query_start = r.changed;
             if r.transaction == 0 && r.backend == "client backend" { r.transaction = r.changed; }
             r.wait = None;
-        }
+        });
     }
 
     fn signal(&self, pid: u32, terminate: bool, timeout: u64, allow: &dyn Fn(u32, bool) -> bool)
         -> Result<bool, SqlError> {
-        let live = self.live();
+        let Some(live) = self.live(pid) else { return Ok(false); };
         let Some(b) = live.get(&pid) else { return Ok(false); };
         if !allow(b.row.role, b.admin) {
             let action = if terminate { "terminate process" } else { "cancel query" };
@@ -199,7 +242,7 @@ impl Sessions for Registry {
         let _ = socket.shutdown(std::net::Shutdown::Read);
         if timeout == 0 { return Ok(true); }
         let start = Instant::now();
-        while self.live().contains_key(&pid) {
+        while self.registered(pid) {
             if start.elapsed() >= Duration::from_millis(timeout) { return Ok(false); }
             thread::sleep(Duration::from_millis(1));
         }
