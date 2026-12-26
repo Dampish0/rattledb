@@ -8,6 +8,10 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Added
 
+- In READ COMMITTED, `CREATE TABLE ... PARTITION OF`, `ATTACH PARTITION`, `DETACH PARTITION` and `DROP TABLE` of a partition no longer hold up every other writer until the transaction ends, only those who use the same partitioned table.
+- In READ COMMITTED, `REFRESH MATERIALIZED VIEW` no longer holds up every other writer until the transaction ends. With `CONCURRENTLY` it also lets readers of the view go on, and writes only the rows that changed.
+- A query or the input of an `INSERT` that calls a function for its rows, such as `SELECT note(id) FROM t`, no longer holds up every other writer if the function only changes rows. Sub-queries of such a query don't see the function's changes any more, as in PostgreSQL.
+- `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `CREATE INDEX` on larger tables with wide rows no longer hold up writers of other tables.
 - Several threads read large tables for one query, find the matches of a hash join and count distinct values, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
 
 ### Changed

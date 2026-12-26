@@ -359,6 +359,9 @@ impl Router {
         if !self.admits(db,row)? { return Err(db.outside(db.trigger_table(self.start)?,row,visible)); }
         let (at,lost) = self.descend(db,row)?;
         let Some(node) = lost else { return Ok(at); };
+        // One that another transaction is adding counts, if it commits.
+        let last = db.trigger_table(at)?;
+        db.tx()?.relation(at,locks::ROW_EXCLUSIVE,locks::WAIT,&last.name)?;
         let shown = visible.key(&node.key.columns().into_iter().collect::<Vec<_>>());
         Err(node.homeless(db,db.trigger_table(at)?,row,shown)?)
     }
@@ -533,6 +536,24 @@ impl Engine {
             all.push(parent);
         }
         all
+    }
+
+    /// Lock the partitions whose rows a statement on `t` is about to look
+    /// for and change, with the partitioned tables between. Rows can only
+    /// move to a table that this statement doesn't know with a change of the
+    /// partition they were in. Then it starts over, instead of finding them
+    /// deleted.
+    pub(super) fn lock_parts<'a>(&'a self, t: &Table, parts: impl Iterator<Item=&'a Table>) -> Result<(),SqlError> {
+        let mut locked = BTreeSet::new();
+        for part in parts {
+            let mut way: Vec<&Table> = self.above(part).into_iter().take_while(|p| p.oid != t.oid).collect();
+            way.reverse();
+            way.push(part);
+            for p in way {
+                if p.oid != t.oid && locked.insert(p.oid) { self.tx()?.relation(p.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&p.name)?; }
+            }
+        }
+        Ok(())
     }
 
     /// The parent of a partition or of a partition's index.

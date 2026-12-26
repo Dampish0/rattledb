@@ -282,6 +282,7 @@ impl Engine {
         self.check_cancel()?;
         let mut child = self.callee(stack);
         child.reading.nested = true;
+        child.reading.apart = false;
         let mut slot = self.batch.try_borrow_mut().map_err(|_| no_transaction())?;
         *child.batch.get_mut() = slot.take();
         let result = child.refresh().and_then(|_| child.read_statements(text));

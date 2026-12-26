@@ -161,6 +161,9 @@ const ROWS: &[&str] = &["insert","update","delete","merge","share","lock","do","
 /// data-modifying ones in a WITH list.
 const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","copy to","lock","declare"];
 
+/// Those of them that keep a view of their own while they call a routine.
+const CALLERS: &[&str] = &["select","with","values","table","insert"];
+
 fn words(text: &str) -> Option<BTreeSet<String>> { scan(text).map(|(words,_)| words) }
 
 /// Every word of a text, and the one that its statement begins with.
@@ -409,8 +412,14 @@ impl Effects {
         // COPY and LOCK contain no other statement, but act themselves,
         // except a COPY that sends rows.
         let read = !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x| acts(x) || self.names.contains(x));
-        let private = if first == "select" && !w.contains("from") && w.iter().any(|x| self.names.contains(x)) {
-            !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && heavy_word(x))
+        let private = if CALLERS.contains(&first.as_str()) && w.iter().any(|x| self.names.contains(x)) {
+            // What such a query calls for its rows may change rows, but the
+            // query can't change or lock any itself, except those that an
+            // INSERT adds once it has its input.
+            let reads = first == "select" && !w.contains("from");
+            !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && (heavy_word(x)
+                || !reads && matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"share") && *x != first)
+                || first == "insert" && self.written.contains(x))
         } else {
             !w.iter().any(|x| self.names.contains(x) || self.written.contains(x) || (acts(x)
                 && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do")))

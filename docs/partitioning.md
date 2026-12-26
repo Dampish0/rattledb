@@ -63,6 +63,11 @@ table and of the default partition. `DETACH PARTITION` leaves an ordinary
 table with its indexes. Indexes of one partition can be attached with
 `ALTER INDEX ... ATTACH PARTITION`.
 
+In READ COMMITTED, new partitions, `ATTACH PARTITION`, `DETACH PARTITION` and
+`DROP TABLE` of a partition keep out only those who use the partitioned table,
+and `ATTACH PARTITION` only those who use the new or the default partition
+([locks](locks.md#changing-a-table)).
+
 | Catalog | Shows |
 |---|---|
 | `pg_partitioned_table` | strategy, key columns, default partition |

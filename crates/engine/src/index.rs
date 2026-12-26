@@ -641,7 +641,7 @@ impl Engine {
     pub fn create_index(&mut self, s: &sql::CreateIndex) -> Result<QueryResult, SqlError> {
         let mut table = self.ddl_table(&s.table)?.clone();
         self.require_owner(table.oid,"table",&table.name)?;
-        self.change_table(&table,locks::SHARE,true)?;
+        self.index_table(&table)?;
         self.guard_events(&table,"CREATE INDEX")?;
         if table.kind() == "view" {
             return Err(SqlError::new("42809",format!("cannot create index on relation \"{}\"",table.name))

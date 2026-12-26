@@ -138,12 +138,15 @@ impl Engine {
         let whole = |n: usize| s.names.get(n).and_then(|n| self.tables.get(&namespace::key(self.resolve_schema(n),&n.name)))
             .map_or(false,|t| t.part.key.is_some());
         let s = &DropTable { names: self.with_heirs(&self.with_partitions(&s.names,|n| !whole(n)),s.cascade,&mut others), ..s.clone() };
+        let mut locked = Vec::new();
         for name in &s.names {
             let Some(t) = self.tables.get(&namespace::key(self.resolve_schema(name),&name.name)) else { continue; };
             // Without the right to drop it, it isn't locked either.
             let owner = |oid| self.sec().has(self.uid(),self.owner_id(oid),"usage");
-            if t.kind() == kind && (owner(t.oid) || owner(t.schema)) { self.change_table(t,locks::EXCLUSIVE,false)?; }
+            if t.kind() != kind || !owner(t.oid) && !owner(t.schema) { continue; }
+            locked.extend(self.parent(t).into_iter().chain(std::iter::once(t)).map(|t| (t,locks::EXCLUSIVE)));
         }
+        self.change_partitions(&locked)?;
         // What a dropped table owns goes too; report what else depends on
         // those sequences, then on views, then on foreign keys.
         let mut gone = sequence::Gone::default();

@@ -54,6 +54,9 @@ pub(crate) struct Writes {
     /// Relations that others may be using and that this changes, each with
     /// the lock mode and the table that was locked for it.
     altered: std::cell::RefCell<BTreeMap<u32,(u8,u32)>>,
+    /// Those of them that others may write meanwhile, but whose definition
+    /// a statement has to read again afterwards.
+    reshaped: std::cell::RefCell<BTreeSet<u32>>,
     /// Tables locked after commits that the running statement doesn't see.
     late: std::cell::RefCell<BTreeSet<u32>>,
     /// The statement gave up its place among all others to wait.
@@ -64,6 +67,10 @@ pub(crate) struct Writes {
     /// to a savepoint doesn't take them back.
     counters: std::cell::RefCell<BTreeMap<u32,Counter>>,
     base: Option<SnapshotGuard>,
+    /// The image with all edits, while a query goes on reading the view that
+    /// it began with. Otherwise the transaction's snapshot is that image.
+    ahead: Option<SnapshotGuard>,
+    held: Held,
     pub edits: Vec<(CommandId,Edit)>,
     pub(crate) log: Vec<Change>,
     /// Estimated bytes of each `edits`/`log` pair, charged to `meter`.
@@ -77,6 +84,11 @@ pub(crate) struct Writes {
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
     checked: std::cell::Cell<Option<Box<(Csn,usize,SnapshotGuard)>>>,
 }
+
+/// Whether a query that is still reading needs the current view, and that
+/// view once the routine that it called has moved on to another.
+#[derive(Default)]
+pub struct Held { on: bool, view: Option<SnapshotGuard> }
 
 impl Drop for Writes {
     fn drop(&mut self) {
@@ -401,6 +413,37 @@ impl Txn {
         self.overlay(root)
     }
 
+    /// A query calls a routine and keeps its view meanwhile, whatever the
+    /// routine reads and writes. `release_view` takes the answer.
+    pub fn hold_view(&mut self) -> Held { std::mem::replace(&mut self.private.held,Held { on:true,view:None }) }
+
+    /// The routine has ended: give the query its view back.
+    pub fn release_view(&mut self,before:Held) {
+        let held = std::mem::replace(&mut self.private.held,before);
+        if let Some(view) = held.view { self.private.ahead = self.snapshot.replace(view); }
+    }
+
+    /// The query has read all of its rows. What follows sees what the
+    /// routines did that it called.
+    pub fn join_view(&mut self) {
+        if self.private.held.on { return; }
+        if let Some(image) = self.private.ahead.take() { self.snapshot = Some(image); }
+    }
+
+    /// Leave a view that a query still reads for the image with all edits.
+    fn onward(&mut self) -> Result<(),SqlError> {
+        if !self.private.held.on { return Ok(()); }
+        let view = self.view()?.clone();
+        let next = match self.private.ahead.take() {
+            Some(image) => image,
+            None if self.pending() => view.fork(self.private.meter.as_ref().ok_or_else(corrupt)?)?,
+            None => view.clone(),
+        };
+        self.snapshot = Some(next);
+        self.private.held = Held { on:false,view:Some(view) };
+        Ok(())
+    }
+
     pub(crate) fn rebase(&mut self,root:SnapshotGuard) -> Result<(),SqlError> {
         if self.view()?.changes().csn == root.changes().csn { return Ok(()); }
         // The constraint overlay of an older root would only pin it.
@@ -426,7 +469,9 @@ impl Txn {
             }
         }
         let root = self.private.base.clone().ok_or_else(corrupt)?;
-        self.snapshot = Some(self.overlay(root)?);
+        let image = Some(self.overlay(root)?);
+        // A query that still reads goes on with its own view.
+        if self.private.ahead.is_some() { self.private.ahead = image; } else { self.snapshot = image; }
         if n == 0 { self.private.base = None; }
         Ok(())
     }
@@ -486,6 +531,9 @@ impl Txn {
 
     /// Before the first edit: a view of its own.
     fn fork_private(&mut self) -> Result<(),SqlError> {
+        self.onward()?;
+        // A query that writes by itself, as `lo_put` does for each row.
+        if self.private.ahead.is_some() { return Err(self.fallback()); }
         if !self.pending() {
             self.assign_xid()?;
             let root = self.view()?.clone();
@@ -614,6 +662,16 @@ impl Txn {
         Ok(())
     }
 
+    /// Note that a table which `alter_lock` covers has other partitions after
+    /// COMMIT, so that statements on it start over even where the lock let
+    /// them go on.
+    pub fn reshape(&self,oid:u32) -> Result<(),SqlError> {
+        if self.private.definitions && !self.temp.contains(oid) {
+            self.private.reshaped.try_borrow_mut().map_err(|_|corrupt())?.insert(oid);
+        }
+        Ok(())
+    }
+
     /// Before the running statement makes something that refers to a table
     /// that others may have: the table stays as it is until COMMIT.
     pub fn refer(&self,oid:u32,name:&str) -> Result<(),SqlError> {
@@ -631,21 +689,29 @@ impl Txn {
         Ok(size.saturating_mul(4) <= self.allowance())
     }
 
+    /// Whether an index of the table probably fits. It takes room for the
+    /// keys, however wide the rows are; `fill_keys` counts what they need.
+    pub fn roomy_keys(&self,oid:u32) -> Result<bool,SqlError> {
+        if self.roomy(oid)? { return Ok(true); }
+        Ok(self.about(oid).map_or(false,|rows| rows.saturating_mul(256) <= self.allowance()))
+    }
+
     /// Whether `alter_lock` covers the relation.
     pub fn alters(&self,rel:u32) -> bool {
         self.private.altered.try_borrow().map_or(false,|all| all.contains_key(&rel))
     }
 
-    /// Whether nobody else can use the relation until this transaction ends.
+    /// Whether nobody else can change the relation or lock its rows until
+    /// this transaction ends.
     fn alone(&self,rel:u32) -> bool {
-        self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 == locks::EXCLUSIVE))
+        self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 >= locks::READABLE))
     }
 
     /// The relations of others that this transaction may have changed in a
     /// way that a statement on them has to know of. A comment isn't one.
     pub fn altered(&self) -> BTreeSet<u32> {
-        self.private.altered.try_borrow().map_or_else(|_| BTreeSet::new(),
-            |all| all.iter().filter(|(_,a)| a.0 > locks::MAINTAIN).map(|(oid,_)| *oid).collect())
+        let (Ok(all),Ok(reshaped)) = (self.private.altered.try_borrow(),self.private.reshaped.try_borrow()) else { return BTreeSet::new(); };
+        all.iter().filter(|(oid,a)| a.0 > locks::MAINTAIN || reshaped.contains(oid)).map(|(oid,_)| *oid).collect()
     }
 
     /// A rolled back savepoint gave up locks: what they covered goes too.
@@ -657,6 +723,7 @@ impl Txn {
     /// Take over what `old` altered, which this transaction installs.
     pub fn inherit_altered(&mut self,old:&mut Txn) {
         *self.private.altered.get_mut() = std::mem::take(old.private.altered.get_mut());
+        *self.private.reshaped.get_mut() = std::mem::take(old.private.reshaped.get_mut());
         self.private.revised.set(old.revises());
     }
 
@@ -734,6 +801,7 @@ impl Txn {
 
     pub fn refresh_write(&mut self) -> Result<(),SqlError> {
         if self.private.enabled {
+            self.onward()?;
             let l = self.locks.clone().ok_or_else(corrupt)?;
             if !l.repeatable {
                 let root = self.latest(&l)?;

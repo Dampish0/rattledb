@@ -291,7 +291,7 @@ impl Engine {
         *self.returned.get_mut() = None;
         if !self.engine_checks.get_mut().is_empty() { self.engine_checks.get_mut().clear(); }
         self.edits = from.edits;
-        self.reading = advance::Reading { nested: from.reading.nested, ..Default::default() };
+        self.reading = advance::Reading { nested: from.reading.nested, apart: from.reading.apart, ..Default::default() };
         self.view_depth.set(0);
         *self.tallies.get_mut() = None;
         self.view_role.set(None);

@@ -272,6 +272,9 @@ impl<'a> Path<'a> {
         Ok(Path { parts, ..Path::default() })
     }
 
+    /// The tables that it reads in place of the one that the statement names.
+    pub fn divided(&self) -> impl Iterator<Item=&'a Table> + '_ { self.parts.iter().map(|(t,_)| *t) }
+
     /// Whether it looks up one key that one of the terms `asked` gives.
     pub fn looks_up(&self, asked: &BTreeSet<usize>) -> bool {
         if !self.parts.is_empty() { return self.parts.iter().all(|(_,p)| p.looks_up(asked)); }

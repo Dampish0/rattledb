@@ -452,6 +452,7 @@ impl Engine {
                 }
             }
         }
+        if table.view.is_none() { self.lock_parts(table,self.below(table,s.table.only).into_iter())?; }
         let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0,Vec::new())?;
         let probe = self.merge_probe(&plan,s.table.only);
         if probe.is_none() {

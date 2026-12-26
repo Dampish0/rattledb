@@ -35,6 +35,8 @@ pub const ROW_EXCLUSIVE: u8 = 2;
 pub const MAINTAIN: u8 = 3;
 /// Definition changes that readers can run beside.
 pub const DEFINE: u8 = 5;
+/// PostgreSQL's EXCLUSIVE: others can still read the table.
+pub const READABLE: u8 = 6;
 pub const EXCLUSIVE: u8 = 7;
 pub const KEY_SHARE: u8 = 1;
 pub const SHARE: u8 = 4;

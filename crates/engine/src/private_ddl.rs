@@ -2,8 +2,8 @@
 //! new objects, change ones that the same transaction made, or change what no
 //! running statement has to know of before COMMIT: comments, privileges and
 //! the replacement of functions and views. A READ COMMITTED transaction also
-//! changes a table that others may be using, once it has the table's lock as
-//! PostgreSQL has. Other sessions go on reading, writing and defining
+//! changes a table or refreshes a materialized view that others may be using,
+//! once it has the lock that PostgreSQL takes. Other sessions go on reading, writing and defining
 //! meanwhile. Everything else takes the installer lease.
 use super::*;
 use plpgsql::{Alteration, Cursor, ObjectCommand, Target, Utility, parse_utility};
@@ -17,6 +17,10 @@ struct Names<'a> {
     own: Named<'a>,
     /// One of those, or a table that a lock is enough for.
     table: Named<'a>,
+    /// One of those, or a table that locks on its partitions are enough for.
+    family: Named<'a>,
+    /// A materialized view that a lock is enough for.
+    stored: Named<'a>,
     /// The same for what is dropped, or nothing.
     dropped: Named<'a>,
     /// The same for the table of an index that is dropped.
@@ -31,13 +35,13 @@ fn makes(statement: &Statement, names: &Names<'_>) -> bool {
     let (own, table, permanent) = (names.own, names.table, names.permanent);
     match statement {
         Statement::Existing(inner) => match &**inner {
-            Statement::Alter(name, action) => table(name) && alters(action, names, 0),
+            Statement::Alter(name, action) => changes(name, action, names),
             _ => false,
         },
         Statement::CreateTable(s) => permanent(&s.name) && refers(s, names),
         Statement::TableAs(s, None, ..) => permanent(&s.name),
-        Statement::CreateIndex(s) => !s.concurrently && table(&s.table),
-        Statement::DropIndex(s, false) => s.names.iter().all(names.index),
+        Statement::CreateIndex(s) => table(&s.table),
+        Statement::DropIndex(s, _) => s.names.iter().all(names.index),
         Statement::CreateSchema(..) => true,
         Statement::View(v) => !v.temporary && permanent(&v.name),
         Statement::Routine(src) | Statement::Comment(src) => kept(src, names),
@@ -46,8 +50,9 @@ fn makes(statement: &Statement, names: &Names<'_>) -> bool {
             && options.owner.iter().flatten().all(|(t, _)| own(t)),
         Statement::TypeDdl(name, action, _) => permanent(name) && matches!(action,
             TypeAction::Enum(_) | TypeAction::Composite(_) | TypeAction::Range(_) | TypeAction::Domain(..)),
-        Statement::Alter(name, action) => table(name) && alters(action, names, 0),
+        Statement::Alter(name, action) => changes(name, action, names),
         Statement::DropTable(s) => s.names.iter().all(names.dropped),
+        Statement::Refresh(name, ..) => (names.stored)(name),
         // RESTART changes sequences, which a lock on the table doesn't cover.
         Statement::Truncate(all, restart, ..) => all.iter().all(if *restart { own } else { table }),
         _ => false,
@@ -121,7 +126,7 @@ struct Local<'a> {
 /// Whether a statement only makes, changes or drops temporary objects.
 fn locally(statement: &Statement, own: &Local<'_>) -> bool {
     let table = own.table;
-    let names = Names { own: table, table, dropped: table, index: own.index, permanent: &|_| false };
+    let names = Names { own: table, table, family: table, stored: &|_| false, dropped: table, index: own.index, permanent: &|_| false };
     match statement {
         Statement::Temporary(s, _) => return refers(s, &names),
         Statement::TableAs(_, action, ..) => return action.is_some(),
@@ -165,9 +170,10 @@ pub fn may_define_locally(statement: &Statement, session: &Temporary) -> bool {
 }
 
 /// A foreign key also changes what writers of the other table have to do, so
-/// that one is locked. A parent has to be one that nobody else writes.
+/// that one is locked. A parent by INHERITS has to be one that nobody else
+/// writes.
 fn refers(s: &CreateTable, names: &Names<'_>) -> bool {
-    s.parent.iter().all(|p| (names.own)(&p.0)) && s.inherits.iter().all(names.own)
+    s.parent.iter().all(|p| (names.family)(&p.0)) && s.inherits.iter().all(names.own)
         && s.constraints.iter().chain(s.columns.iter().flat_map(|c| c.constraints.iter()))
             .all(|c| references(c, names.table, Some(&s.name)))
 }
@@ -176,6 +182,14 @@ fn references(constraint: &Constraint, table: Named<'_>, new: Option<&QualifiedN
     match constraint {
         Constraint::Check(..) => true,
         Constraint::Foreign { parent, .. } => new == Some(parent) || table(parent),
+    }
+}
+
+/// Whether an ALTER TABLE can stay private.
+fn changes(name: &QualifiedName, action: &Alter, names: &Names<'_>) -> bool {
+    match action {
+        Alter::Attach(p, _) | Alter::Detach(p, _) => (names.family)(name) && (names.family)(p),
+        _ => (names.table)(name) && alters(action, names, 0),
     }
 }
 
@@ -199,6 +213,19 @@ fn lockable(t: &Table) -> bool {
     t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.plain()
 }
 
+/// Whether locks cover a change of the partitions that a table has, or of
+/// the table that it is a partition of. Whoever writes a row of a partitioned
+/// table locks the partition that the row is in.
+fn divisible(t: &Table) -> bool {
+    t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.inherits.is_empty() && !t.part.heirs
+}
+
+/// Whether a lock covers a change of the rows of a materialized view, which
+/// only REFRESH writes.
+fn stored(t: &Table) -> bool {
+    t.oid >= 16384 && t.schema != temporary::TEMP && t.view.as_ref().map_or(false, |v| v.materialized)
+}
+
 pub(super) fn not_private(tx: &Txn) -> SqlError {
     tx.deny();
     SqlError::new("25006", "cannot execute the statement on private definitions".to_string())
@@ -208,7 +235,7 @@ pub(super) fn not_private(tx: &Txn) -> SqlError {
 /// as its text tells. `older` says whether it may change older tables.
 pub fn may_define(statement: &Statement, older: bool) -> bool {
     let any = |_: &QualifiedName| older;
-    makes(statement, &Names { own: &|_| false, table: &any, dropped: &any, index: &any,
+    makes(statement, &Names { own: &|_| false, table: &any, family: &any, stored: &any, dropped: &any, index: &any,
         permanent: &|n| n.schema.as_deref().map_or(true, |s| !s.starts_with("pg_temp")) })
 }
 
@@ -267,18 +294,23 @@ impl Engine {
         }
         makes(statement, &Names {
             own: &|n| self.owns_table(n),
-            table: &|n| self.changeable(n, older) == Some(true),
-            dropped: &|n| self.changeable(n, older).unwrap_or(older),
+            table: &|n| self.changeable(n, older && self.known(n).map_or(false, lockable)) == Some(true),
+            family: &|n| self.changeable(n, older && self.known(n).map_or(false, divisible)) == Some(true),
+            stored: &|n| self.changeable(n, older && self.known(n).map_or(false, stored)) == Some(true),
+            dropped: &|n| self.changeable(n, older && self.known(n).map_or(false, divisible)).unwrap_or(older),
             index: &|n| self.owns_index(n, older),
             permanent: &|n| self.permanent(n),
         })
     }
 
+    fn known(&self, name: &QualifiedName) -> Option<&Table> {
+        self.tables.get(&namespace::key(self.resolve_schema(name), &name.name))
+    }
+
     /// Whether a private statement can change the table of this name, if
-    /// there is one.
-    fn changeable(&self, name: &QualifiedName, older: bool) -> Option<bool> {
-        let key = namespace::key(self.resolve_schema(name), &name.name);
-        self.tables.get(&key).map(|t| self.made(t) || self.private_to_session(t) || older && lockable(t))
+    /// there is one. `covered` says so for a table that others may be using.
+    fn changeable(&self, name: &QualifiedName, covered: bool) -> Option<bool> {
+        self.known(name).map(|t| self.made(t) || self.private_to_session(t) || covered)
     }
 
     /// Lock a table that others may be using before changing it. One that a
@@ -287,13 +319,72 @@ impl Engine {
     pub(super) fn change_table(&self, t: &Table, mode: u8, rewrites: bool) -> Result<(), SqlError> {
         let tx = self.tx()?;
         if !tx.defining() || t.schema == temporary::TEMP || tx.owns_definition(t.oid) { return Ok(()); }
-        let mut parts = Vec::new();
-        if mode > locks::MAINTAIN {
-            if !lockable(t) || rewrites && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
-            parts.extend(t.indexes.iter().map(|x| x.oid));
-            for s in self.owned_sequences(&t.key(), None) { parts.extend([s.id, s.heap]); }
+        if mode <= locks::MAINTAIN { return tx.alter_lock(t.oid, &[], mode, &t.name); }
+        if !lockable(t) || rewrites && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
+        tx.alter_lock(t.oid, &self.parts(t), mode, &t.name)
+    }
+
+    /// `change_table` for a new index: nobody may write the table meanwhile,
+    /// and only the keys need room.
+    pub(super) fn index_table(&self, t: &Table) -> Result<(), SqlError> {
+        let tx = self.tx()?;
+        if tx.defining() && t.schema != temporary::TEMP && !tx.owns_definition(t.oid) && !tx.roomy_keys(t.oid)? { return Err(not_private(&tx)); }
+        drop(tx);
+        self.change_table(t, locks::SHARE, false)
+    }
+
+    /// `change_table` for the rows of a materialized view. CONCURRENTLY lets
+    /// those who read it go on, and writes only what is different, which is
+    /// known too late to ask whether it fits.
+    pub(super) fn change_stored(&self, t: &Table, concurrently: bool) -> Result<(), SqlError> {
+        let tx = self.tx()?;
+        if !tx.defining() || tx.owns_definition(t.oid) { return Ok(()); }
+        // Any other kind of table is refused, which needs no lock.
+        if t.view.as_ref().map_or(true, |v| !v.materialized) { return Ok(()); }
+        if !stored(t) || !concurrently && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
+        tx.alter_lock(t.oid, &self.parts(t), if concurrently { locks::READABLE } else { locks::EXCLUSIVE }, &t.name)
+    }
+
+    /// What goes with a table: its indexes and the sequences that it owns.
+    fn parts(&self, t: &Table) -> Vec<u32> {
+        let mut parts: Vec<u32> = t.indexes.iter().map(|x| x.oid).collect();
+        for s in self.owned_sequences(&t.key(), None) { parts.extend([s.id, s.heap]); }
+        parts
+    }
+
+    /// `change_table` for tables that get or lose a partition, or become or
+    /// stop being one, each with its mode. Statements that others run on them
+    /// start over once this commits, also where the lock lets them go on.
+    pub(super) fn change_partitions(&self, all: &[(&Table, u8)]) -> Result<(), SqlError> {
+        let tx = self.tx()?;
+        if !tx.defining() { return Ok(()); }
+        let others: Vec<(&Table, u8)> = all.iter().copied()
+            .filter(|(t, _)| t.schema != temporary::TEMP && !tx.owns_definition(t.oid)).collect();
+        if others.iter().any(|(t, _)| !divisible(t)) { return Err(not_private(&tx)); }
+        // All of them first: a lock can make the statement start over, and
+        // this way it does so once.
+        for (t, mode) in &others { tx.relation(t.oid, *mode, locks::WAIT, &t.name)?; }
+        for (t, mode) in others {
+            tx.alter_lock(t.oid, &self.parts(t), mode, &t.name)?;
+            tx.reshape(t.oid)?;
         }
-        tx.alter_lock(t.oid, &parts, mode, &t.name)
+        Ok(())
+    }
+
+    /// What a new partition of `parent` concerns, and the lock that
+    /// PostgreSQL takes: the table itself in `mode`, its default partition,
+    /// which can't hold some rows any more, and the tables that its foreign
+    /// keys refer to, whose writers then have more rows to look for.
+    pub(super) fn beside_partition<'a>(&'a self, parent: &'a Table, mode: u8) -> Vec<(&'a Table, u8)> {
+        let mut all = vec![(parent, mode)];
+        for c in self.partitions(parent) {
+            if attach::is_default(c) { all.extend(self.tree(c).into_iter().map(|t| (t, locks::EXCLUSIVE))); }
+        }
+        for rule in &parent.rules {
+            let constraints::Test::Foreign(f) = &rule.test else { continue };
+            if let Some(p) = self.tables.get(&f.parent) { all.extend(self.tree(p).into_iter().map(|t| (t, locks::DEFINE))); }
+        }
+        all
     }
 
     /// `change_table` for a table by its OID, without a change of its rows.

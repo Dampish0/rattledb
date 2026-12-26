@@ -2,6 +2,9 @@
 //! expansion so heap/index selection uses the transaction's current catalog.
 use super::*;
 
+/// About what a map entry takes beside the row in it.
+const SAME_ROW: usize = 128;
+
 #[derive(Clone)]
 pub(crate) struct Definition {
     pub materialized: bool,
@@ -535,6 +538,10 @@ impl Engine {
 
     pub(super) fn populate(&mut self, table: &Table, plan: &query::Plan) -> Result<usize,SqlError> {
         let rows = plan.execute(&Execution::new(self),&[])?;
+        self.fill_view(table,rows)
+    }
+
+    fn fill_view(&self, table: &Table, rows: Vec<Row>) -> Result<usize,SqlError> {
         let count = rows.len();
         for row in rows {
             self.check_cancel()?;
@@ -547,6 +554,7 @@ impl Engine {
     pub(super) fn refresh_view(&mut self, name: &QualifiedName, concurrent: bool, data: bool) -> Result<QueryResult,SqlError> {
         let table = self.ddl_table(name)?.clone();
         self.require_maintain(table.oid,table.kind(),&table.name)?;
+        self.change_stored(&table,concurrent)?;
         let owner=self.owner_id(table.oid);
         if owner==0 { return Err(roles::denied("materialized view owner is unavailable".to_string())); }
         let saved=self.settings.clone();
@@ -574,18 +582,86 @@ impl Engine {
         if concurrent && !table.indexes.iter().any(|x| x.spec.unique && x.eligible()) {
             return Err(SqlError::new("55000",format!("cannot refresh materialized view \"{}.{}\" concurrently",self.space_name(table.schema),table.name)));
         }
-        v.populated = data;
+        let was = std::mem::replace(&mut v.populated,data);
         let plan = if data { Some(self.expand(table.oid,v)?) } else { None };
-        let old = table.scan(&self.tx()?,self.cancel.as_deref())?;
-        for (tid,row) in old {
-            self.check_cancel()?;
-            let row = table.keyed(self,&row)?;
-            table.delete(self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut().ok_or_else(no_transaction)?,self,tid,&row)?;
+        let done = QueryResult::command("REFRESH MATERIALIZED VIEW".to_string());
+        if let (true,Some(plan)) = (concurrent,&plan) {
+            self.refresh_changed(&table,plan)?;
+            return Ok(done);
         }
+        let old = table.scan(&self.tx()?,self.cancel.as_deref())?;
+        for (tid,row) in old { self.discard_row(&table,tid,&row)?; }
         if let Some(plan)=plan { self.populate(&table,&plan)?; }
-        table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
-        self.tables.insert(table.key(),table);
-        Ok(QueryResult::command("REFRESH MATERIALIZED VIEW".to_string()))
+        // Most refreshes leave the definition as it is.
+        if was != data {
+            table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
+            self.tables.insert(table.key(),table);
+        }
+        Ok(done)
+    }
+
+    /// Refuse to read a materialized view that has no rows yet, after waiting
+    /// for a REFRESH that may be giving it some.
+    pub(super) fn has_rows(&self, t:&Table) -> Result<(),SqlError> {
+        if t.view.as_ref().map_or(true,|v| v.populated) { return Ok(()); }
+        self.tx()?.relation(t.oid,locks::ACCESS,locks::WAIT,&t.name)?;
+        Err(SqlError::new("55000",format!("materialized view \"{}\" has not been populated",t.name)))
+    }
+
+    fn discard_row(&self, table:&Table, tid:btree::Tid, row:&[Value]) -> Result<(),SqlError> {
+        self.check_cancel()?;
+        let row = table.keyed(self,row)?;
+        table.delete(self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut().ok_or_else(no_transaction)?,self,tid,&row)
+    }
+
+    /// Give a materialized view the rows of its query, but leave alone those
+    /// that it has already, as REFRESH ... CONCURRENTLY does. Rows are the
+    /// same if their stored bytes are. One with a NULL in a unique column is
+    /// always written anew, as PostgreSQL can't tell which one it was.
+    fn refresh_changed(&mut self, table:&Table, plan:&query::Plan) -> Result<(),SqlError> {
+        let unique: BTreeSet<usize> = table.indexes.iter().filter(|x| x.spec.unique && x.eligible())
+            .flat_map(|x| x.keys.iter().copied()).collect();
+        let known = |row:&[Value]| unique.iter().all(|&i| row.get(i).map_or(false,|v| !v.is_null()));
+        let mut old = BTreeMap::new();
+        let mut gone = Vec::new();
+        let before = table.scan(&self.tx()?,self.cancel.as_deref())?;
+        for (tid,row) in before {
+            self.check_cancel()?;
+            if known(&row) {
+                let bytes = store::encode_row(&row)?;
+                self.memory.add(bytes.len().saturating_add(SAME_ROW))?;
+                old.insert(bytes,(tid,row,false));
+            } else { gone.push((tid,row)); }
+        }
+        let mut new = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in plan.execute(&Execution::new(self),&[])? {
+            self.check_cancel()?;
+            let bytes = store::encode_row(&row)?;
+            let mut twice = false;
+            match old.get_mut(&bytes) {
+                Some((_,_,kept)) if known(&row) => {
+                    twice = *kept;
+                    *kept = true;
+                    if !twice { continue; }
+                }
+                _ => {}
+            }
+            if !row.iter().any(Value::is_null) {
+                self.memory.add(bytes.len().saturating_add(SAME_ROW))?;
+                if !seen.insert(bytes) || twice {
+                    let fields = row.iter().map(|v| (types::type_of(v),v.clone())).collect();
+                    return Err(SqlError::new("21000",format!(
+                        "new data for materialized view \"{}\" contains duplicate rows without any null columns",table.name))
+                        .with_detail(format!("Row: {}",display(&Value::record(2249,fields,None)))));
+                }
+            }
+            new.push(row);
+        }
+        gone.extend(old.into_values().filter(|(_,_,kept)| !*kept).map(|(tid,row,_)| (tid,row)));
+        for (tid,row) in gone { self.discard_row(table,tid,&row)?; }
+        self.fill_view(table,new)?;
+        Ok(())
     }
 
     pub(super) fn alter_view(&mut self, n: &QualifiedName, a: &sql::Alter, materialized: bool) -> Result<QueryResult,SqlError> {
@@ -1001,6 +1077,8 @@ impl Projection {
 impl Route {
     pub fn rows(&self, db: &Engine) -> Result<Vec<(Option<partitions::Spot>,Row)>,SqlError> {
         let mut rows = Vec::new();
+        let base = db.trigger_table(self.oid)?;
+        db.lock_parts(base,db.below(base,self.only).into_iter())?;
         for part in self.stored(db)? {
             for (tid,row) in part.scan(&db.tx()?,db.cancel.as_deref())? {
                 if let Some(r) = self.shown(db,row)? { rows.push((Some((part.table.oid,tid)),r)); }

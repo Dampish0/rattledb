@@ -367,7 +367,35 @@ def converge():
                          "create trigger inc before insert on archive.items for each row execute function archive.inc(); "
                          "insert into archive.items values(86,3); alter schema archive rename to history")
                 query(p, "select nextval('history.tickets')")
+                # Partitions come and go in transactions that leave others alone.
+                with connect(0) as beside:
+                    query(p, "create table split(k int primary key, v int) partition by range(k); "
+                             "create table split_1 partition of split for values from (0) to (10); "
+                             "create table split_2 partition of split for values from (10) to (20); "
+                             "create table split_rest partition of split default; "
+                             "create table split_4(k int primary key, v int); insert into split_4 values(31,3); "
+                             "insert into split values(1,1),(11,1),(99,9)")
+                    query(p, "begin; create table split_3 partition of split for values from (20) to (30); insert into split values(21,2)", "T")
+                    query(beside, "insert into ext values(700)")
+                    query(p, "alter table split attach partition split_4 for values from (30) to (40)", "T")
+                    query(p, "alter table split detach partition split_1; drop table split_2", "T")
+                    query(beside, "delete from ext where i=700")
+                    query(p, "commit; insert into split values(35,3),(5,5)")
+                    # So do materialized views.
+                    query(p, "create materialized view split_seen as select * from split; create unique index on split_seen(k); "
+                             "create materialized view split_empty as select * from split with no data; "
+                             "update split set v=6 where k=5; delete from split where k=99")
+                    query(p, "begin; refresh materialized view concurrently split_seen; refresh materialized view split_empty", "T")
+                    query(beside, "insert into ext values(701); delete from ext where i=701")
+                    query(p, "commit")
                 caught_up(p, r)
+                parts = "select tableoid::regclass::text, k, v from split order by k"
+                assert query(r, parts).rows == query(p, parts).rows == [
+                    ["split_rest", "5", "6"], ["split_3", "21", "2"], ["split_4", "31", "3"], ["split_4", "35", "3"]]
+                for name in ("split_seen", "split_empty"):
+                    assert query(r, f"select k, v from {name} order by k").rows == [["5", "6"], ["21", "2"], ["31", "3"], ["35", "3"]], name
+                assert query(r, "select * from split_1").rows == [["1", "1"]]
+                error(r, "select * from split_2", "42P01")
                 # A standby sees the row the primary logged ahead (10 + 32),
                 # as PostgreSQL's SEQ_LOG_VALS does.
                 assert scalar(r, "last_value from history.tickets") == "42"

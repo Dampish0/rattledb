@@ -367,6 +367,6 @@ and set `pg_index.indisclustered`; heap order does not change.
 | `CREATE UNIQUE INDEX CONCURRENTLY` with duplicates | the error follows the commit of the invalid index | the same, after waiting for other transactions |
 | ON CONFLICT DO NOTHING with a hash/GiST exclusion constraint | `23P01` (`42704` for ON CONSTRAINT) | row skipped |
 | ALTER COLUMN TYPE under a hash/GIN/GiST index whose class rejects the new type | `0A000` | rebuilds with the new type's default class |
-| CONCURRENTLY (create, drop, reindex) | ordinary locks, which block writers | writers continue |
+| CONCURRENTLY (create, drop, reindex) | ordinary locks, which block writers of the table | writers continue |
 | CLUSTER | records the index, rows do not move, no INFO | rewrites the table |
 | GiST ranges with unbounded or infinite bounds | one class, scanned whole by each probe | R-tree pages |

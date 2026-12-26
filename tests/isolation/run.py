@@ -310,6 +310,10 @@ def schedules():
     yield from definitions()
     yield from open_definitions()
     yield from open_alterations()
+    yield from open_partitions()
+    yield from open_refreshes()
+    yield from open_callers()
+    yield from open_indexes()
     yield from serializable()
 
 
@@ -583,6 +587,281 @@ def open_alterations():
         ("w", "set deadlock_timeout='100ms'"), ("w", "begin"), ("r", "begin"), ("w", changes["add"]),
         ("r", "alter table iso_new2 add column w int"), ("r", "@wait select * from iso_new"), ("w", "select * from iso_new2"),
         ("w", "rollback"), ("r", "@drain"), ("r", "commit"), ("s", gone), ("r", "reset deadlock_timeout"), ("w", "reset deadlock_timeout")]
+
+
+def open_partitions():
+    """Partitions come and go: only those wait who need that partition or the table above it."""
+    quiet = "set client_min_messages=error"
+    write_b, fix_b = "update iso_b set v=v+1 where k=1", "update iso_b set v=v-1 where k=1"
+    fresh = ("create table iso_new(k int primary key, v int) partition by range (k); "
+             "create table iso_new_a partition of iso_new for values from (0) to (10); "
+             "create table iso_new_b partition of iso_new for values from (10) to (20); "
+             "insert into iso_new values(1,10),(11,110)")
+    default = "create table iso_new_d partition of iso_new default; insert into iso_new values(100,1)"
+    other = "create table iso_new2(k int primary key, v int); insert into iso_new2 values(21,210)"
+    gone = "drop table if exists iso_new, iso_new2, iso_new3 cascade; drop table if exists iso_new_b"
+    changes = {
+        "create": "create table iso_new2 partition of iso_new for values from (20) to (30)",
+        "attach": "alter table iso_new attach partition iso_new2 for values from (20) to (30)",
+        "detach": "alter table iso_new detach partition iso_new_b",
+        "drop": "drop table iso_new_b",
+    }
+    read = "select tableoid::regclass, k, v from iso_new order by 2"
+    parts = "select inhrelid::regclass::text from pg_inherits where inhparent='iso_new'::regclass order by 1"
+    writes = {
+        "old": "insert into iso_new values(2,20)", "new": "insert into iso_new values(25,250)",
+        "gone": "insert into iso_new values(12,120)", "update": "update iso_new set v=v+1 where k=11 returning *",
+        "move": "update iso_new set k=k+11 where k=1 returning *", "leaf": "insert into iso_new_a values(3,30)",
+    }
+    def start(name, more=()):
+        yield from [("s", quiet), ("s", gone), ("s", fresh)] + [("s", x) for x in more] + ([("s", other)] if name == "attach" else [])
+        # PostgreSQL looks up a partition's bounds above it once.
+        yield "r", "insert into iso_new_a values(9,90)"
+    for name, change in changes.items():
+        for decision in ("commit", "rollback"):
+            for kind, write in writes.items():
+                # ATTACH lets those go on who don't need the new partition.
+                free = kind == "leaf" or name == "attach"
+                yield f"partition/{name}/{decision}/{kind}", [*start(name), ("w", "begin"), ("w", change), ("s", write_b),
+                    ("r", write if free else "@wait " + write), ("s", fix_b), ("w", decision)] + (
+                    [] if free else [("r", "@drain")]) + [("s", read), ("s", parts), ("s", gone)]
+            yield f"partition/{name}/{decision}/read", [*start(name), ("w", "begin"), ("w", change), ("s", write_b),
+                ("r", read if name == "attach" else "@wait " + read), ("s", fix_b), ("w", decision)] + (
+                [] if name == "attach" else [("r", "@drain")]) + [("s", read), ("s", gone)]
+        # The writer was first: its row has to be where it belongs.
+        for end in ("commit", "rollback"):
+            write = {"create": "new", "attach": "new", "detach": "gone", "drop": "gone"}[name]
+            for how, more in (("default", [default]), ("plain", [])):
+                if not more and write == "new":
+                    continue
+                yield f"partition/{name}/after_writer/{how}/{end}", [*start(name, more), ("r", "begin"), ("r", writes[write]),
+                    ("w", "@wait " + change), ("s", write_b), ("s", fix_b), ("r", end), ("w", "@drain"), ("s", read), ("s", parts), ("s", gone)]
+        yield f"partition/{name}/after_reader", [*start(name), ("r", "begin"), ("r", read),
+            ("w", change if name == "attach" else "@wait " + change), ("s", write_b), ("s", fix_b), ("r", "commit")] + (
+            [] if name == "attach" else [("w", "@drain")]) + [("s", read), ("s", gone)]
+        yield f"partition/{name}/savepoint", [*start(name), ("w", "begin"), ("w", "savepoint x"), ("w", change),
+            ("w", "rollback to x"), ("r", writes["gone"]), ("s", read), ("w", change), ("w", "commit"), ("s", read), ("s", gone)]
+        yield f"partition/{name}/own_rows", [*start(name), ("w", "begin"), ("w", writes["old"]), ("w", change),
+            ("w", writes["new"] if name in ("create", "attach") else read), ("s", write_b), ("w", read), ("w", "commit"), ("s", read), ("s", fix_b), ("s", gone)]
+        yield f"partition/{name}/lock_timeout", [*start(name), ("r", "begin"), ("r", writes["gone"]), ("w", "set lock_timeout='50ms'"),
+            ("w", change), ("w", "reset lock_timeout"), ("r", "commit"), ("s", parts), ("s", gone)]
+    # Two changes of the same table: the second goes on from the first.
+    third = {"create": "create table iso_new3 partition of iso_new for values from ({}) to ({})", "detach": changes["detach"], "drop": changes["drop"],
+             "attach": "alter table iso_new attach partition iso_new3 for values from ({}) to ({})"}
+    for decision in ("commit", "rollback"):
+        for first in changes:
+            for second, text in third.items():
+                for at in (("apart", 30, 40), ("same", 25, 40)) if "{" in text else (("", 0, 0),):
+                    more = ["create table iso_new3(k int primary key, v int)"] if second == "attach" else []
+                    yield f"partition/two/{first}_{second}{at[0]}/{decision}", [*start(first, more), ("w", "begin"), ("w", changes[first]),
+                        ("r", "@wait " + text.format(*at[1:])), ("s", write_b), ("s", fix_b), ("w", decision), ("r", "@drain"),
+                        ("s", parts), ("s", read), ("s", gone)]
+    # Rows in the default partition that the new one would take.
+    for name in ("create", "attach"):
+        yield f"partition/{name}/taken", [*start(name, [default, writes["new"]]), ("w", "begin"), ("w", change := changes[name]), ("s", write_b),
+            ("w", "rollback"), ("r", "delete from iso_new where k=25"), ("w", change), ("s", read), ("s", fix_b), ("s", gone)]
+        # Others of the default partition's rows wait.
+        yield f"partition/{name}/default_row", [*start(name, [default]), ("w", "begin"), ("w", changes[name]), ("s", write_b),
+            ("r", "@wait update iso_new_d set v=v+1 returning *"), ("w", "commit"), ("r", "@drain"), ("s", read), ("s", fix_b), ("s", gone)]
+    # A partitioned table in between: only what goes there waits.
+    deep = ("create table iso_new_c partition of iso_new for values from (30) to (90) partition by range (k); "
+            "create table iso_new_c1 partition of iso_new_c for values from (30) to (40); insert into iso_new values(31,310)")
+    low = "create table iso_new2 partition of iso_new_c for values from (40) to (50)"
+    yield "partition/deep/beside", [*start("", [deep]), ("w", "begin"), ("w", low), ("r", writes["old"]), ("s", "@wait insert into iso_new values(32,320)"),
+        ("w", "commit"), ("s", "@drain"), ("s", read), ("s", gone)]
+    yield "partition/deep/new", [*start("", [deep]), ("w", "begin"), ("w", low), ("r", "@wait insert into iso_new values(42,420)"), ("s", write_b),
+        ("w", "commit"), ("r", "@drain"), ("s", read), ("s", fix_b), ("s", gone)]
+    yield "partition/deep/rollback", [*start("", [deep]), ("w", "begin"), ("w", low), ("r", "@wait insert into iso_new values(42,420)"), ("s", write_b),
+        ("w", "rollback"), ("r", "@drain"), ("s", read), ("s", fix_b), ("s", gone)]
+    # Foreign keys from and to the table.
+    refer = "alter table iso_new add foreign key (v) references iso_new3"
+    keys = "create table iso_new3(k int primary key); insert into iso_new3 select g from generate_series(10,250) g"
+    for name in ("create", "attach"):
+        yield f"partition/{name}/foreign_key", [*start(name, [keys, refer]), ("w", "begin"), ("w", changes[name]), ("w", "insert into iso_new values(22,210)"),
+            ("s", write_b), ("r", "@wait delete from iso_new3 where k=210"), ("w", "commit"), ("r", "@drain"), ("s", read), ("s", fix_b), ("s", gone)]
+    yield "partition/attach/foreign_key_missing", [*start("attach", [keys, refer]), ("r", "begin"), ("r", "delete from iso_new3 where k=210"),
+        ("w", "@wait " + changes["attach"]), ("r", "commit"), ("w", "@drain"), ("s", parts), ("s", gone)]
+    referring = "create table iso_new3(k int references iso_new); insert into iso_new3 values(1)"
+    for name in ("detach", "drop"):
+        yield f"partition/{name}/referred", [*start(name, [referring]), ("r", "begin"), ("r", "insert into iso_new3 values(11)"),
+            ("w", "@wait " + changes[name]), ("s", write_b), ("r", "commit"), ("w", "@drain"), ("s", parts), ("s", fix_b), ("s", gone)]
+    yield "partition/detach/referring", [*start("detach", [referring]), ("w", "begin"), ("w", changes["detach"]), ("s", write_b),
+        ("r", "@wait insert into iso_new3 values(11)"), ("w", "commit"), ("r", "@drain"), ("s", "select * from iso_new3 order by 1"), ("s", fix_b), ("s", gone)]
+    # Prepared statements and procedures find the new partition.
+    yield "partition/prepared", [*start("create"), ("r", "prepare iso_p(int) as insert into iso_new values($1,0)"), ("r", "execute iso_p(3)"),
+        ("w", "begin"), ("w", changes["create"]), ("r", "@wait execute iso_p(26)"), ("w", "commit"), ("r", "@drain"), ("s", read), ("r", "deallocate iso_p"), ("s", gone)]
+    yield "partition/copy", [*start("create"), ("w", "begin"), ("w", changes["create"]), ("r", "@wait @copy copy iso_new from stdin\n7\t1\n27\t2\n"),
+        ("s", write_b), ("w", "commit"), ("r", "@drain"), ("s", read), ("s", fix_b), ("s", gone)]
+
+
+def open_indexes():
+    """An index that is built or dropped CONCURRENTLY waits for those who write its table, and keeps nobody else waiting."""
+    quiet, gone = "set client_min_messages=error", "drop table if exists iso_new, iso_new2 cascade"
+    fresh = "create table iso_new(k int, v int); insert into iso_new values(1,10),(2,20); create index iso_new_old on iso_new(k)"
+    start = [("s", quiet), ("s", gone), ("s", fresh)]
+    write_b, fix_b = "update iso_b set v=v+1 where k=1", "update iso_b set v=v-1 where k=1"
+    shown = ("select c.relname, i.indisunique, i.indisvalid from pg_index i join pg_class c on c.oid=i.indexrelid "
+             "join pg_class t on t.oid=i.indrelid where t.relname='iso_new' order by 1")
+    read = "select * from iso_new where v>0 order by k, v"
+    create, unique = "create index concurrently iso_new_i on iso_new(v)", "create unique index concurrently iso_new_i on iso_new(v)"
+    drop = "drop index concurrently iso_new_old"
+    for name, change in (("create", create), ("unique", unique), ("drop", drop)):
+        for end in ("commit", "rollback"):
+            for what, write in (("insert", "insert into iso_new values(3,20)"), ("update", "update iso_new set v=20 where k=1"),
+                                ("delete", "delete from iso_new where k=2")):
+                yield f"indexes/{name}/{what}/{end}", [*start, ("r", "begin"), ("r", write), ("w", "@wait " + change), ("s", write_b), ("s", fix_b),
+                    ("r", end), ("w", "@drain"), ("s", shown), ("s", read), ("s", "insert into iso_new values(4,10)"), ("s", read), ("s", gone)]
+            yield f"indexes/{name}/table/{end}", [*start, ("r", "begin"), ("r", "drop table iso_new"), ("w", "@wait " + change), ("s", write_b), ("s", fix_b),
+                ("r", end), ("w", "@drain"), ("s", shown), ("s", gone)]
+        yield f"indexes/{name}/block", [*start, ("w", "begin"), ("w", change), ("w", "rollback"), ("s", shown), ("s", gone)]
+        yield f"indexes/{name}/twice", [*start, ("w", change), ("w", change), ("s", shown), ("s", gone)]
+        yield f"indexes/{name}/lock_timeout", [*start, ("r", "begin"), ("r", "insert into iso_new values(3,30)"), ("w", "set lock_timeout='50ms'"),
+            ("w", change), ("w", "reset lock_timeout"), ("r", "commit"), ("s", read), ("s", gone)]
+
+
+def open_callers():
+    """A query calls a function that writes, once for each row. The query keeps its view, the function reads the newest one."""
+    quiet = "set client_min_messages=error"
+    gone = ("drop table if exists iso_new, iso_new2, iso_new3 cascade; drop function if exists iso_call(int), iso_key(int), iso_up(int), "
+            "iso_try(int), iso_deep(int), iso_still(int)")
+    # It stops at the second row as long as somebody has the lock.
+    fresh = ("create table iso_new(k int primary key, v int); insert into iso_new values(1,10),(2,20),(3,30); "
+             "create table iso_new2(k int, c int, s int); create table iso_new3(k int primary key, v int); "
+             "create function iso_call(n int) returns int language plpgsql as $$ begin if n%10=2 then perform pg_advisory_xact_lock(77); end if; "
+             "insert into iso_new2 values(n, (select count(*) from iso_new), (select sum(v) from iso_new)); return (select count(*) from iso_new2); end $$; "
+             "create function iso_key(n int) returns int language plpgsql as $$ begin insert into iso_new3 values(n,n); return n; end $$; "
+             "create function iso_up(n int) returns int language plpgsql as $$ begin update iso_new set v=v+1 where k=n; return (select v from iso_new where k=n); end $$; "
+             "create function iso_try(n int) returns int language plpgsql as $$ begin insert into iso_new2 values(n,0,0); begin perform iso_up(n); "
+             "insert into iso_new3 values(n,n); exception when unique_violation then return -n; end; return n; end $$; "
+             "create function iso_deep(n int) returns int language plpgsql as $$ begin return (select sum(iso_call(k+n*10)) from iso_new); end $$; "
+             "create function iso_still(n int) returns int language plpgsql stable as $$ begin return (select count(iso_call(k+n*10)) from iso_new)*100+(select count(*) from iso_new2); end $$")
+    start = [("s", quiet), ("s", gone), ("s", fresh)]
+    rows, calls, keys = "select * from iso_new order by k", "select * from iso_new2 order by k, c, s", "select * from iso_new3 order by k"
+    write_b, fix_b = "update iso_b set v=v+1 where k=1", "update iso_b set v=v-1 where k=1"
+    held = [("r", "begin"), ("r", "select pg_advisory_xact_lock(77)")]
+    queries = {
+        "target": "select k, v, iso_call(k), (select sum(v) from iso_new) from iso_new order by k",
+        "correlated": "select k, iso_call(k), (select v from iso_new x where x.k=t.k) from iso_new t order by k",
+        "filter": "select k, v from iso_new where iso_call(k)>0 order by k",
+        "sum": "select count(iso_call(k)), sum(v) from iso_new",
+        "cte": "with x as (select k, iso_call(k) as c from iso_new) select count(c), (select sum(v) from iso_new) from x",
+        "source": "select t.k, t.v, c from iso_new t, lateral iso_call(t.k) c order by 1",
+        "insert": "insert into iso_new3 select k, iso_call(k) from iso_new order by k",
+        "values": "insert into iso_new3 values(1,iso_call(1)),(2,iso_call(2)),(3,(select count(*) from iso_new)) returning *",
+        "deep": "select k, v, iso_deep(k) from iso_new order by k",
+        "still": "select k, v, iso_still(k) from iso_new order by k",
+    }
+    for level, begin in (("rc", "begin"), ("rr", "begin isolation level repeatable read")):
+        for name, query in queries.items():
+            for end in ("commit", "rollback"):
+                yield f"callers/{level}/{name}/{end}/beside", [*start, ("w", begin), ("w", query), ("s", write_b), ("r", "insert into iso_new values(4,40)"),
+                    ("r", calls), ("w", calls), ("w", rows), ("w", end), ("s", calls), ("s", keys), ("s", fix_b), ("s", gone)]
+            # Others commit while the query is at its second row.
+            yield f"callers/{level}/{name}/between", [*start, *held, ("w", begin), ("w", "@wait " + query), ("s", "insert into iso_new values(4,40)"),
+                ("s", "update iso_new set v=v+100 where k<>2"), ("r", "commit"), ("w", "@drain"), ("w", rows), ("w", "commit"), ("s", calls), ("s", keys), ("s", gone)]
+            yield f"callers/{level}/{name}/undone", [*start, ("w", begin), ("w", "insert into iso_new values(5,50)"), ("w", "savepoint x"), ("w", query),
+                ("w", "rollback to x"), ("w", calls), ("s", write_b), ("w", query), ("w", "commit"), ("s", calls), ("s", keys), ("s", rows), ("s", fix_b), ("s", gone)]
+        for end in ("commit", "rollback"):
+            # A key that somebody else has just added, and a row that he changes.
+            yield f"callers/{level}/key/{end}", [*start, ("r", "begin"), ("r", "insert into iso_new3 values(2,0)"), ("w", begin),
+                ("w", "@wait select iso_key(k) from iso_new order by k"), ("s", write_b), ("r", end), ("w", "@drain"), ("w", "commit"), ("s", keys), ("s", fix_b), ("s", gone)]
+            for name, query in {"target": "select k, v, iso_up(k) from iso_new order by k", "filter": "select k, v from iso_new where iso_up(k)>0 order by k",
+                                "insert": "insert into iso_new3 select k, iso_up(k) from iso_new order by k"}.items():
+                yield f"callers/{level}/row/{name}/{end}", [*start, ("r", "begin"), ("r", "update iso_new set v=v+100 where k=2"), ("w", begin),
+                    ("w", "@wait " + query), ("s", write_b), ("r", end), ("w", "@drain"), ("w", rows), ("w", "commit"), ("s", rows), ("s", keys), ("s", fix_b), ("s", gone)]
+            # An error that the function catches takes back only what it did since.
+            yield f"callers/{level}/caught/{end}", [*start, ("r", "begin"), ("r", "insert into iso_new3 values(2,0)"), ("w", begin),
+                ("w", "@wait select k, v, iso_try(k) from iso_new order by k"), ("r", end), ("w", "@drain"), ("w", rows), ("w", "commit"), ("s", rows), ("s", calls),
+                ("s", keys), ("s", gone)]
+        yield f"callers/{level}/twice", [*start, ("w", begin), ("w", "select iso_up(k) from iso_new order by k"),
+            ("r", "@wait select k, v, iso_up(k) from iso_new order by k"), ("s", write_b), ("w", "commit"), ("r", "@drain"), ("s", rows), ("s", fix_b), ("s", gone)]
+    # The table that the function writes gets another shape meanwhile. A kept snapshot can't write there any more (docs/locks.md).
+    for end in ("commit", "rollback"):
+        yield f"callers/reshaped/{end}", [*start, ("r", "begin"), ("r", "alter table iso_new3 add column x int default 7"), ("w", "begin"),
+            ("w", "@wait select iso_key(k) from iso_new order by k"), ("s", write_b), ("r", end), ("w", "@drain"), ("w", "commit"), ("s", keys), ("s", fix_b), ("s", gone)]
+
+
+def open_refreshes():
+    """REFRESH keeps those waiting who want the materialized view, or with CONCURRENTLY only those who change it."""
+    quiet = "set client_min_messages=error"
+    write_b, fix_b = "update iso_b set v=v+1 where k=1", "update iso_b set v=v-1 where k=1"
+    gone = "drop table if exists iso_new, iso_new2, iso_new3 cascade"
+    fresh = ("create table iso_new(k int primary key, v int); insert into iso_new values(1,10),(2,20); "
+             "create materialized view iso_new_m as select k, v from iso_new; create unique index on iso_new_m(k); "
+             "insert into iso_new values(3,30); update iso_new set v=11 where k=1")
+    read, add = "select * from iso_new_m order by k", "insert into iso_new values(4,40)"
+    kept = "select relispopulated from pg_class where relname='iso_new_m'"
+    refreshes = {"plain": "refresh materialized view iso_new_m", "concurrently": "refresh materialized view concurrently iso_new_m"}
+    start = [("s", quiet), ("s", gone), ("s", fresh)]
+    for name, refresh in refreshes.items():
+        plain = name == "plain"
+        for end in ("commit", "rollback"):
+            # Everybody else goes on, those who write the table below it too.
+            yield f"refresh/{name}/{end}/beside", [*start, ("w", "begin"), ("w", refresh), ("s", write_b), ("r", add), ("w", read),
+                ("r", ("@wait " if plain else "") + read), ("w", end)] + ([("r", "@drain")] if plain else []) + [
+                ("s", read), ("s", refresh), ("s", read), ("s", fix_b), ("s", gone)]
+            # A row that isn't committed isn't in it.
+            yield f"refresh/{name}/{end}/open_row", [*start, ("r", "begin"), ("r", add), ("w", refresh), ("r", end), ("s", read),
+                ("w", refresh), ("s", read), ("s", gone)]
+            for second in refreshes:
+                yield f"refresh/{name}/{end}/then_{second}", [*start, ("w", "begin"), ("w", refresh), ("r", "@wait " + refreshes[second]),
+                    ("s", write_b), ("s", fix_b), ("w", end), ("r", "@drain"), ("s", read), ("s", gone)]
+            # The table below it changes, before and after.
+            for what, change in (("alter", "alter table iso_new add column x int default 5"), ("truncate", "truncate iso_new"),
+                                 ("rename", "alter table iso_new rename column v to y")):
+                yield f"refresh/{name}/{end}/after_{what}", [*start, ("r", "begin"), ("r", change), ("w", "@wait " + refresh), ("r", end),
+                    ("w", "@drain"), ("s", read), ("s", gone)]
+                yield f"refresh/{name}/{end}/before_{what}", [*start, ("w", "begin"), ("w", refresh), ("r", "@wait " + change), ("w", end),
+                    ("r", "@drain"), ("s", refresh), ("s", read), ("s", gone)]
+            # So does the view itself.
+            for what, change in (("drop", "drop materialized view iso_new_m"), ("rename_it", "alter materialized view iso_new_m rename to iso_new_n"),
+                                 ("index", "create index on iso_new_m(v)")):
+                yield f"refresh/{name}/{end}/after_{what}", [*start, ("r", "begin"), ("r", change), ("w", "@wait " + refresh), ("r", end),
+                    ("w", "@drain"), ("s", read), ("s", gone)]
+                yield f"refresh/{name}/{end}/before_{what}", [*start, ("w", "begin"), ("w", refresh), ("r", "@wait " + change), ("w", end),
+                    ("r", "@drain"), ("s", read), ("s", gone)]
+        yield f"refresh/{name}/after_reader", [*start, ("r", "begin"), ("r", read), ("w", ("@wait " if plain else "") + refresh), ("s", write_b),
+            ("s", fix_b), ("r", read), ("r", "commit")] + ([("w", "@drain")] if plain else []) + [("s", read), ("s", gone)]
+        yield f"refresh/{name}/savepoint", [*start, ("w", "begin"), ("w", "savepoint x"), ("w", refresh), ("w", "rollback to x"), ("r", read),
+            ("w", read), ("w", refresh), ("w", "commit"), ("s", read), ("s", gone)]
+        yield f"refresh/{name}/own_rows", [*start, ("w", "begin"), ("w", add), ("w", refresh), ("w", "delete from iso_new where k=2"), ("w", refresh),
+            ("s", write_b), ("w", read), ("w", "commit"), ("s", read), ("s", fix_b), ("s", gone)]
+        yield f"refresh/{name}/lock_timeout", [*start, ("r", "begin"), ("r", "lock table iso_new"), ("w", "set lock_timeout='50ms'"), ("w", refresh),
+            ("w", "reset lock_timeout"), ("r", "commit"), ("s", read), ("s", gone)]
+        yield f"refresh/{name}/nothing_new", [*start, ("s", refresh), ("w", "begin"), ("w", refresh), ("s", write_b), ("w", "commit"), ("s", read),
+            ("s", fix_b), ("s", gone)]
+        # The query fails, and nobody is worse off.
+        bad = "create materialized view iso_new_n as select k, 1/(v-40) as v from iso_new; create unique index on iso_new_n(k)"
+        yield f"refresh/{name}/fails", [*start, ("s", bad), ("s", add), ("w", "begin"), ("w", refresh.replace("_m", "_n")), ("s", write_b),
+            ("w", "commit"), ("s", "select * from iso_new_n order by k"), ("s", fix_b), ("s", gone)]
+        # Rows that a unique index refuses.
+        twice = "create table iso_new2(a int, b int); create materialized view iso_new_n as select * from iso_new2; create unique index on iso_new_n(a)"
+        for rows in ("(1,1),(1,1)", "(1,1),(1,2)", "(1,null),(1,null)", "(null,1),(null,1)", "(null,null),(null,null),(1,1)"):
+            yield f"refresh/{name}/twice/{rows}", [*start, ("s", twice), ("s", f"insert into iso_new2 values{rows}"), ("w", refresh.replace("_m", "_n")),
+                ("s", "select * from iso_new_n order by 1,2"), ("w", refresh.replace("_m", "_n")), ("s", "select * from iso_new_n order by 1,2"), ("s", gone)]
+        # Through a routine, and through a view on top.
+        yield f"refresh/{name}/routine", [*start, ("w", "begin"), ("w", f"do $$ begin insert into iso_new values(5,50); {refresh}; end $$"),
+            ("w", read), ("w", "commit"), ("s", read), ("s", gone)]
+        yield f"refresh/{name}/view_above", [*start, ("s", "create view iso_new_v as select sum(v) from iso_new_m"), ("w", "begin"), ("w", refresh),
+            ("r", ("@wait " if plain else "") + "select * from iso_new_v"), ("w", "commit")] + ([("r", "@drain")] if plain else []) + [
+            ("s", "select * from iso_new_v"), ("s", gone)]
+    # Without data it can't be read, and with it again.
+    for end in ("commit", "rollback"):
+        yield f"refresh/no_data/{end}", [*start, ("w", "begin"), ("w", refreshes["plain"] + " with no data"), ("s", write_b), ("r", "@wait " + read),
+            ("w", end), ("r", "@drain"), ("s", kept), ("w", "begin"), ("w", refreshes["plain"]), ("s", fix_b), ("r", "@wait " + read), ("w", "commit"),
+            ("r", "@drain"), ("s", kept), ("s", gone)]
+        yield f"refresh/no_data/{end}/then_concurrently", [*start, ("w", "begin"), ("w", refreshes["plain"] + " with no data"),
+            ("r", "@wait " + refreshes["concurrently"]), ("w", end), ("r", "@drain"), ("s", kept), ("s", gone)]
+    # Only CONCURRENTLY needs a unique index.
+    yield "refresh/concurrently/no_index", [*start, ("w", "begin"), ("w", "drop index iso_new_m_k_idx"), ("r", "@wait " + refreshes["concurrently"]),
+        ("w", "commit"), ("r", "@drain"), ("s", read), ("s", gone)]
+    # A kept snapshot keeps the rows that it had.
+    yield "refresh/concurrently/snapshot", [*start, ("r", "begin isolation level repeatable read"), ("r", read), ("w", refreshes["concurrently"]),
+        ("r", read), ("r", "commit"), ("r", read), ("s", gone)]
+    # Two that wait for each other.
+    pair = "create materialized view iso_new_n as select k from iso_new; create unique index on iso_new_n(k)"
+    yield "refresh/apart", [*start, ("s", pair), ("w", "begin"), ("r", "begin"), ("w", refreshes["plain"]), ("r", "refresh materialized view iso_new_n"),
+        ("s", write_b), ("r", "commit"), ("w", "commit"), ("s", read), ("s", "select * from iso_new_n order by k"), ("s", fix_b), ("s", gone)]
 
 
 def serializable():
@@ -1348,7 +1627,7 @@ def run(conn, sql):
             assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23503", "40P01",
                                     "21000", "55000", "25006", "25P02", "23P01", "57014",
                                     "42501", "XX000", "42601", "42703", "42P01", "42701", "42P07", "23514",
-                                    "2BP01", "0A000", "42704"), (sql, r.error)
+                                    "2BP01", "0A000", "42704", "42P17", "25001"), (sql, r.error)
             rows.append(r.error["C"])
         else:
             rows.append(r.rows if r.columns else r.tag)
@@ -1382,7 +1661,7 @@ def sender(conn, pid):
 
 
 LEFTOVERS = ("drop view if exists iso_new_v, iso_new", "drop table if exists iso_new, iso_new2 cascade",
-             "drop function if exists iso_new_f() cascade", "drop function if exists iso_new_f(int)")
+             "drop table if exists iso_new_b, iso_new3", "drop function if exists iso_new_f() cascade", "drop function if exists iso_new_f(int)")
 
 
 def play(connect, admin, steps, expected):

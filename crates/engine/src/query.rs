@@ -932,7 +932,8 @@ impl Plan {
             tables.extend(db.below(db.input_table(mark.oid)?,mark.only).iter().map(|t| t.oid));
         }
         let command = db.locking_command(tables)?;
-        let result = self.lock_found(e,outer,offset,limit,Some(command));
+        // The rows are locked and read again in the newest view.
+        let result = db.in_one_view(|| self.lock_found(e,outer,offset,limit,Some(command)));
         db.journal.end();
         result
     }

@@ -153,6 +153,7 @@ impl Engine {
         let parent = self.ddl_table(&of.0)?.clone();
         self.require_owner(parent.oid,"table",&parent.name)?;
         if parent.part.key.is_none() { return Err(SqlError::new("42P17",format!("\"{}\" is not partitioned",parent.name))); }
+        self.change_partitions(&self.beside_partition(&parent,locks::EXCLUSIVE))?;
         if (schema == temporary::TEMP) != (parent.schema == temporary::TEMP) {
             return Err(SqlError::new("42809",if schema == temporary::TEMP {
                 format!("cannot create a temporary relation as partition of permanent relation \"{}\"",parent.name)
@@ -257,6 +258,11 @@ impl Engine {
             return Err(SqlError::new("42809",format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{}\"",child.name))
                 .with_detail(format!("This operation is not supported for {}s.",child.kind())));
         }
+        // Rows of other partitions can be written meanwhile. One for the new
+        // partition finds none, or waits for the default one.
+        let mut concerned = self.beside_partition(parent,locks::MAINTAIN);
+        concerned.extend(self.tree(&child).into_iter().map(|t| (t,locks::EXCLUSIVE)));
+        self.change_partitions(&concerned)?;
         if child.part.parent.is_some() { return Err(SqlError::new("42809",format!("\"{}\" is already a partition",child.name))); }
         if !child.part.inherits.is_empty() { return Err(SqlError::new("42809","cannot attach inheritance child as partition".to_string())); }
         if !self.heirs(&child).is_empty() { return Err(SqlError::new("42809","cannot attach inheritance parent as partition".to_string())); }
@@ -305,6 +311,7 @@ impl Engine {
         if child.part.parent.as_ref().map(|p| p.0) != Some(parent.oid) {
             return Err(SqlError::new("42P01",format!("relation \"{}\" is not a partition of relation \"{}\"",child.name,parent.name)));
         }
+        self.change_partitions(&[(parent,locks::EXCLUSIVE),(&child,locks::EXCLUSIVE)])?;
         if concurrently {
             self.standalone("ALTER TABLE ... DETACH CONCURRENTLY")?;
             if self.partitions(parent).iter().any(|c| matches!(c.part.parent,Some((_,Span::Default)))) {

@@ -1275,12 +1275,16 @@ impl Engine {
         self.check_cancel()?;
         let mut child = self.frame(id,stack);
         child.transitions = transitions;
-        child.reading.nested |= within;
+        let apart = within && self.reading.open.get();
+        if within { child.reading.nested = true; child.reading.apart = apart; }
         if trigger { child.settings.trigger_depth = child.settings.trigger_depth.saturating_add(1); }
         let mut slot = self.batch.try_borrow_mut().map_err(|_| no_transaction())?;
-        *child.batch.get_mut() = slot.take();
+        let mut tx = slot.take();
+        let held = if apart { tx.as_mut().map(|t| t.hold_view()) } else { None };
+        *child.batch.get_mut() = tx;
         let result = child.refresh().and_then(|_| child.invoke_inner(id,values,types,extra,None,Default::default(),columns));
         *slot = child.batch.get_mut().take();
+        if let (Some(held),Some(tx)) = (held,slot.as_mut()) { tx.release_view(held); }
         if result.is_ok() {
             child.settings.settle();
             self.take_back(&child);
@@ -1320,6 +1324,7 @@ impl Engine {
         child.runtime = self.runtime.clone();
         child.edits = self.edits;
         child.reading.nested = self.reading.nested;
+        child.reading.apart = self.reading.apart;
         child.plans = self.plans.clone();
         child.temporary.cursors = self.temporary.cursors.clone();
         child.temporary.signals = self.temporary.signals.clone();

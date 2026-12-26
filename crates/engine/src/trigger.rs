@@ -248,6 +248,9 @@ impl Engine {
     /// What a statement that names a table above the partition `oid` does in it.
     fn leaf_events(&self, root:&Events, oid:u32, op:&'static str) -> Result<Events,SqlError> {
         let table = self.trigger_table(oid)?;
+        // As in PostgreSQL, the partitioned tables on the way are in use too.
+        let between: Vec<&Table> = self.above(table).into_iter().take_while(|t| oid != root.named && t.oid != root.named).collect();
+        for t in between.into_iter().rev() { self.tx()?.relation(t.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&t.name)?; }
         let (triggers,handed) = self.firing(table,op,&root.cols)?;
         let moved = op == "DELETE" && root.op != op;
         let lens = inherit::lens(self.trigger_table(root.named)?,table);

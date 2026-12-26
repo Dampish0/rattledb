@@ -89,11 +89,11 @@ A second change of the same object waits for the first transaction:
 Two transactions that make two views refer to each other this way both commit,
 as in PostgreSQL. Queries of them raise `54001`, not `42P17`.
 
-They need the serialized path after all when they refer to an older table as
-a partition's parent, by INHERITS or by OWNED BY, when the database has event
+They need the serialized path after all when they refer to an older table
+by INHERITS or by OWNED BY, when the database has event
 triggers, in SERIALIZABLE, and for replaced objects other than functions and
-views. In REPEATABLE READ so does a foreign key to an older
-table.
+views. In REPEATABLE READ so do a foreign key to an older
+table and a partition of one.
 
 A name that another open transaction is defining makes the second one wait,
 in the usual ways (`lock_timeout`, deadlock detection). A function's name
@@ -127,9 +127,19 @@ ends or rolls back to a savepoint before it:
 
 | Statement | Lock |
 |---|---|
-| ALTER TABLE, DROP TABLE, TRUNCATE, DROP INDEX, policies, rules, DROP and RENAME TRIGGER | ACCESS EXCLUSIVE |
+| ALTER TABLE, DROP TABLE, TRUNCATE, DROP INDEX (with CONCURRENTLY too), policies, rules, DROP and RENAME TRIGGER | ACCESS EXCLUSIVE |
 | CREATE TRIGGER, ENABLE and DISABLE TRIGGER, the table that a new foreign key refers to | SHARE ROW EXCLUSIVE |
-| CREATE INDEX | SHARE |
+| CREATE INDEX, with CONCURRENTLY too | SHARE |
+| CREATE TABLE ... PARTITION OF, DETACH PARTITION, DROP TABLE of a partition | ACCESS EXCLUSIVE on the partitioned table, and on the partition that goes |
+| REFRESH MATERIALIZED VIEW | ACCESS EXCLUSIVE on the materialized view, with CONCURRENTLY EXCLUSIVE |
+| ATTACH PARTITION | SHARE UPDATE EXCLUSIVE on the partitioned table, ACCESS EXCLUSIVE on the new partition and those below it |
+
+A new partition also locks the default partition (ACCESS EXCLUSIVE), whose
+rows it checks, and the tables that the partitioned table's foreign keys refer
+to (SHARE ROW EXCLUSIVE). Statements that change rows of a partitioned table
+lock the partitions where such rows can be (ROW EXCLUSIVE), and INSERT the one
+that the row belongs to. So beside an open ATTACH PARTITION all of them go on,
+unless they need the default partition.
 
 Everybody else reads, writes and migrates other tables meanwhile. A statement
 that waited for the table runs again on the new definition, a COPY too.
@@ -138,17 +148,30 @@ Differences from PostgreSQL:
 - some forms of ALTER TABLE take a weaker lock there (SET STATISTICS,
   VALIDATE CONSTRAINT, ADD FOREIGN KEY), and there two sessions can create
   indexes on one table at once, which happens one after the other here;
+- CREATE INDEX CONCURRENTLY and DROP INDEX CONCURRENTLY let others go on writing
+  the table there, and wait for older snapshots. Here they take the lock of the
+  plain form, so writers of that table wait until the index is there;
+- a statement that waited for a change of the partitions starts over with the
+  new ones. PostgreSQL's keeps those that it began with after an ATTACH
+  PARTITION: an INSERT that waited for the default partition raises `23514`,
+  and an UPDATE misses the rows that came with the new partition or moved to it;
+- a REFRESH that waited for another change of the materialized view reads what
+  has been committed by the time it goes on, where PostgreSQL's reads what had
+  been when it began to wait;
+- a query locks all partitions, where PostgreSQL leaves out those that the
+  condition excludes. So it waits for a transaction that attached a partition
+  to a table with a default partition;
 - GRANT and COMMENT ON a table wait for an open change of it;
 - a REPEATABLE READ transaction that writes to a table which was changed since
   its snapshot gets `40001`. It can go on reading the table as it was, and
   writing others.
 
 These changes still need the serialized path: in REPEATABLE READ and
-SERIALIZABLE; of partitioned tables, partitions, parents and children of
-INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
-SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; CREATE INDEX CONCURRENTLY and
-REINDEX; a rewrite or an index of a table too big for the private write set
-(see below); DROP ... CASCADE and other changes that reach further objects;
+SERIALIZABLE; of partitioned tables and partitions, other than which partitions
+there are; of parents and children of INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
+SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX; a rewrite of a table too
+big for the private write set (see below), or an index whose keys are; DROP ... CASCADE and other changes that reach further objects;
+a REFRESH without CONCURRENTLY of a materialized view that is too big for it;
 and any change in a database with event triggers. Triggers, policies and rules
 on such tables, ALTER and DROP of other objects, ALTER ... OWNER of older
 objects, default privileges, grants on databases and large objects, grants of
@@ -171,27 +194,35 @@ and unique checks on those statements. The same holds when they write a
 partitioned table or go through an updatable view, which locks the row of
 the table below, when they fire triggers, and for the referential actions
 (CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
-that write](#code-that-writes). Every other write runs on the
+that write](#code-that-writes), also if a query calls them for its rows. Every other write runs on the
 serialized path, holding exclusive writer admission through transaction end.
 It also holds the installer, which all databases of the cluster share: a
 serialized statement or a commit in another database waits for that
-transaction. That includes functions that write while a query reads rows, row
-security policies that call them and DDL other than what [New
+transaction. That includes an UPDATE, DELETE or MERGE, a query with a locking
+clause and a WITH list that changes rows, if they call a function that writes;
+row security policies that call one; and DDL other than what [New
 objects](#new-objects) and [Changing a table](#changing-a-table) list. The
 classifier errs toward serializing.
 
 ### Code that writes
 
-DO, CALL and a SELECT of expressions without FROM, such as `SELECT
-transfer(1, 2, 50)`, run privately if the code only changes rows. In READ
+DO, CALL, queries and the input of an INSERT, such as `SELECT transfer(1, 2,
+50)` or `SELECT note(id) FROM t`, run privately if the code only changes rows. In READ
 COMMITTED each statement of a VOLATILE routine sees the newest commits.
 Every function that the text names counts, and what those name in turn, by
 their words: one that mentions DDL, TRUNCATE, COPY, `lo_import` or the like,
 also in a string or a comment, keeps the statement on the serialized path.
 So does a COMMIT or ROLLBACK in DO or a procedure.
 
-Dynamic SQL and functions that a query of the code calls for its rows show
-only at run time. If they need the serialized path, the statement is rolled
+A query that calls a function for its rows reads what it began with to its end,
+also in its sub-queries, and doesn't see what the function writes. The function sees
+its own changes and, in READ COMMITTED, what others have committed by then.
+What follows the query sees both. On the serialized path, and for temporary
+tables, sub-queries of the query see the function's changes at once, which
+PostgreSQL's don't.
+
+Dynamic SQL and what the code calls while it changes or locks rows show only at
+run time. If they need the serialized path, the statement is rolled
 back and runs again there, so its work until then is done twice. Session-level
 advisory locks return to what they were, and notices of the first run aren't
 sent. Sequence values that it took are skipped.

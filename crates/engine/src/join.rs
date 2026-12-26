@@ -535,9 +535,7 @@ impl Source {
             if t.view.as_ref().map_or(false, |v| !v.materialized) { return not_sampled(); }
             let who = if engine.defining_view.get() { engine.uid() } else {
                 engine.table_right(t,"select",&[])?;
-                if t.view.as_ref().map_or(false, |v| !v.populated) {
-                    return Err(SqlError::new("55000",format!("materialized view \"{}\" has not been populated",t.name)));
-                }
+                engine.has_rows(t)?;
                 engine.relation_role()
             };
             let sample = engine.bind_sample(hidden,r,t,clause,who,system)?;
@@ -554,7 +552,7 @@ impl Source {
                 if !locks.is_empty() { engine.table_right(t,"update",&[])?; }
                 return Ok((scope,Source::Derived(Box::new(engine.expand_locked(t.oid,v,locks)?))));
             }
-            if !v.populated { return Err(SqlError::new("55000",format!("materialized view \"{}\" has not been populated",t.name))); }
+            engine.has_rows(t)?;
         }
         // A partitioned table has no rows of its own.
         let empty = r.only && t.part.key.is_some();

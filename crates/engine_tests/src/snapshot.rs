@@ -81,8 +81,10 @@ fn effects_follow_routines_views_and_domains() {
         assert!(!effects.read_safe(private));
         assert!(effects.private_safe(private));
     }
-    // Expressions that read no table may call what changes rows.
-    for private in ["select g(1) as comment", "select two(), three()", "select outer_call()"] {
+    // Expressions, queries and the input of an INSERT may call what changes rows.
+    for private in ["select g(1) as comment", "select two(), three()", "select outer_call()", "select two() from t",
+        "select i from t where outer_call()", "with x as (select i from t) select three() from x", "values (two())",
+        "insert into t(i) select two() from t", "insert into t(i) values (two())"] {
         assert!(!effects.read_safe(private));
         assert!(effects.private_safe(private));
     }
@@ -98,7 +100,9 @@ fn effects_follow_routines_views_and_domains() {
         "do $$ begin create temp table x(i int); grant select on x to public; end $$"] {
         assert!(!effects.code_safe(alone));
     }
-    for serialized in ["select made()", "select making()", "select two(), pg_switch_wal()", "select two() from t", "select 1::d", "insert into t(comment) select 1::d", "explain analyze execute p"] {
+    for serialized in ["select made()", "select making()", "select two(), pg_switch_wal()", "select made() from t", "select two() from t for update",
+        "update t set i = two()", "with x as (delete from t returning comment) select two() from x",
+        "insert into t(i) values (1) on conflict (i) do update set i = two()", "select 1::d", "insert into t(comment) select 1::d", "explain analyze execute p"] {
         assert!(!effects.private_safe(serialized));
     }
     for unsafe_text in ["", " ", "select g(1)", "select outer_call()", "select 1::d", "select * from v",

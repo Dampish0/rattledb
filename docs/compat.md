@@ -273,7 +273,7 @@ that contain DDL, COMMIT or ROLLBACK, and other DDL serialize writers (the
 until their transaction ends. Two transactions that have both
 written or defined something and then both need that serialized path can't
 both go on: one gets `40P01`, also where PostgreSQL has no conflict, as
-between two migrations that each alter partitioned tables or drop functions. A REPEATABLE
+between two migrations that each add a column to a partitioned table or drop functions. A REPEATABLE
 READ transaction that writes after another committed a private GRANT,
 COMMENT or replacement gets `40001`, where PostgreSQL goes on. Two transactions that create the
 same name get `42P07` or `42710` where PostgreSQL raises `23505`. Upserts wait for

@@ -53,8 +53,13 @@ Security barriers and rewrite rules are unsupported.
 
 A heap and ordinary indexes store the snapshot. An unpopulated view
 rejects reads until a refresh with data. CONCURRENTLY requires a populated
-view and a unique index. Refresh replaces rows and maintains indexes
-under the single writer reservation. Readers wait during the refresh.
+view and a unique index. A refresh keeps those waiting who read the view, and
+CONCURRENTLY only those who change it, until its transaction ends; everybody
+else goes on (see [locks](locks.md#changing-a-table)). CONCURRENTLY writes only
+the rows that are different, and fails with `21000` if the query gives a row
+without a NULL twice. In PostgreSQL a refresh that waited for another one has
+the rows of the time when it began to wait; here it has those of the time when
+it goes on.
 
 ## CREATE TABLE AS
 

@@ -304,11 +304,12 @@ impl Engine {
             InsertPlan::Values(rows) => rows.len() > 1 && events.gathers_selected(self,rows)?,
             InsertPlan::Select(_,bound) => events.gathers_selected(self,std::slice::from_ref(bound))?,
         };
+        // What a query or an expression calls before a row is written may write.
         if together {
             match plan {
                 InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[])?; },
                 InsertPlan::Select(plan,bound) => {
-                    for input in plan.execute(&Execution::new(self),&[])? { self.insert_waiting(&mut events,bound,&input)?; }
+                    for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input)?; }
                 }
             }
             events.flush(self)?;
@@ -319,27 +320,31 @@ impl Engine {
         // per candidate, so a failed insert consumes only values it reached.
         let mut insert = |db: &mut Engine, bound: &[Bound], input: &[Value]| -> Result<(),SqlError> {
             db.check_cancel()?;
-            let execution = Execution::new(db);
-            let row = bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()?;
+            let row = db.new_row(bound,input)?;
             events.insert(db,row,conflict.as_ref(),update.as_mut(),&mut affected)
         };
         match plan {
             InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { insert(self,row,&[])?; },
             InsertPlan::Select(plan,bound) => {
-                for input in plan.execute(&Execution::new(self),&[])? { insert(self,bound,&input)?; }
+                for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { insert(self,bound,&input)?; }
             }
         }
         events.finish_insert(self,update)
     }
 
-    /// Make a row that waits to be written together with others.
-    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
-        self.check_cancel()?;
-        let row = {
+    /// The values of a row to insert.
+    fn new_row(&self, bound: &[Bound], input: &[Value]) -> Result<Row,SqlError> {
+        let make = || {
             let execution = Execution::new(self);
             bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()
         };
-        let done = match row {
+        if bound.iter().any(Bound::can_call) { self.beside_rows(true,make) } else { make() }
+    }
+
+    /// Make a row that waits to be written together with others.
+    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
+        self.check_cancel()?;
+        let done = match self.new_row(bound,input) {
             Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
             Err(e) => Err(e),
         };
@@ -482,6 +487,7 @@ impl Engine {
         let (_,inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
         let plan = access::Path::over(&execution,table,filter.as_ref(),&[],target.only)?;
+        self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
             assignments.map_or(false, |a| a.iter().any(|(_,b)| b.can_call()));
         let policy = self.row_filter_as(table,op,false,self.relation_role())?;

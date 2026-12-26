@@ -243,6 +243,7 @@ impl Txn {
         if self.snapshot.is_none() { return Err(invalid()); }
         let known = root.changes().csn;
         if !self.locks.as_ref().map_or(false, |l| l.repeatable) { *self.seen.get_mut() = None; }
+        self.join_view();
         self.rebase(root)?;
         self.known = known;
         self.refreshed();
