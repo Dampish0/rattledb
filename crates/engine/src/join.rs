@@ -705,8 +705,8 @@ impl Source {
         }
     }
 
-    /// The rows for which every one of `terms` is true, which are `quiet` and
-    /// read them as if they followed `skip` other columns. An index can find
+    /// The rows for which every one of `terms` can be true, which are
+    /// `repeatable` and read them as if they followed `skip` other columns. An index can find
     /// the rows of a table.
     fn narrowed(&self,engine:&Execution,outer:&[Value],terms:&[&Bound],width:usize,skip:usize,mut sought:Sought) -> Result<Vec<Row>,SqlError> {
         if terms.is_empty() { return self.rows_for(engine,outer,&sought); }
@@ -732,7 +732,7 @@ impl Source {
             db.check_cancel()?;
             if let Some(f) = &policy { if !f.passes(db,&row)? { return Ok(true); } }
             system_columns::extend(&db.tx()?,part,*system,tid,&mut row)?;
-            for t in &tests { if !is_true(&eval(engine,t,&row,&[])?) { return Ok(true); } }
+            for t in &tests { if !may_pass(engine,t,&row)? { return Ok(true); } }
             engine.charge(&row)?;
             rows.push(row);
             Ok(true)
@@ -1773,10 +1773,11 @@ fn computes(name: &str) -> bool {
 fn repeatable(b: &Bound) -> bool {
     let fits = match &b.kind {
         Kind::NumericLiteral(_) | Kind::Arith(..) | Kind::Neg(_) | Kind::Concat(..) | Kind::Case { .. } | Kind::Coalesce(_)
-        | Kind::NullIf { .. } | Kind::Extreme { .. }
+        | Kind::NullIf { .. } | Kind::Extreme { .. } | Kind::Like { .. } | Kind::Cmp(..) | Kind::Distinct { .. } | Kind::And(..) | Kind::Or(..)
+        | Kind::Not(_) | Kind::IsNull { .. } | Kind::IsBool { .. } | Kind::InList { .. }
         | Kind::Func(bind::Func::Lower | bind::Func::Upper | bind::Func::Length | bind::Func::Abs | bind::Func::Builtin(_),_) => true,
         Kind::Cast { operand, .. } => !matches!(operand.ty,Type::Named(_)) && !matches!(b.ty,Type::Named(_)),
-        Kind::Call(name,_) if computes(name) => true,
+        Kind::Call(name,_) if computes(name) || name == crate::in_list::ANY => true,
         _ => return quiet(b),
     };
     fits && b.children().into_iter().all(repeatable)
@@ -1803,7 +1804,17 @@ fn span(b: &Bound) -> Option<(usize,usize)> {
     b.children().into_iter().filter_map(span).reduce(|x,y| (x.0.min(y.0),x.1.max(y.1)))
 }
 
-/// The rows for which every term is true, each read as if it followed
+/// Whether a term that is evaluated early lets `row` pass. One that fails
+/// does: a later join may drop the row, or else the whole filter reports it.
+fn may_pass(engine: &Execution, term: &Bound, row: &[Value]) -> Result<bool,SqlError> {
+    match eval(engine,term,row,&[]) {
+        Ok(v) => Ok(is_true(&v)),
+        Err(e) if correlated::final_error(&e) => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
+/// The rows for which every term can be true, each read as if it followed
 /// `skip` other columns.
 fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) -> Result<Vec<Row>,SqlError> {
     if terms.is_empty() { return Ok(rows); }
@@ -1817,7 +1828,7 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
         };
         let mut pass = true;
         for t in terms {
-            if !is_true(&eval(engine,t,shifted.as_ref().unwrap_or(&row),&[])?) { pass = false; break; }
+            if !may_pass(engine,t,shifted.as_ref().unwrap_or(&row))? { pass = false; break; }
         }
         if pass { kept.push(row); }
     }
@@ -1830,8 +1841,10 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
     let tests = given::tests(engine,None,filter,total,outer)?;
+    // For a single table, the caller's own test of the filter comes right after.
+    let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let terms: Vec<&Bound> = tests.all().into_iter()
-        .filter(|t| (quiet(t) || hint(t)) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
+        .filter(|t| (if alone { quiet(t) } else { repeatable(t) }) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
     let written: Vec<&Input> = inputs.iter().collect();
     let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead); };
     // Where each column is meanwhile.
@@ -1906,32 +1919,24 @@ fn hint(b: &Bound) -> bool {
     }
 }
 
-/// Make a `quiet` or `repeatable` expression read its columns at their new
-/// places. False if it can't.
+/// Make a `repeatable` expression read its columns at their new places.
+/// False if it can't.
 fn relocate(b: &mut Bound, places: &[usize]) -> bool {
     match &mut b.kind {
-        Kind::Const(_) | Kind::Param(_) | Kind::Stable(..) | Kind::NumericLiteral(_) => true,
+        Kind::Stable(..) => true,
         Kind::Column(i) | Kind::WireColumn(i,_) => match places.get(*i) {
             Some(&place) => { *i = place; true }
             None => false,
         },
-        Kind::Cmp(_,x,y) | Kind::And(x,y) | Kind::Or(x,y) | Kind::Distinct { left: x, right: y, .. } | Kind::Arith(_,x,y) | Kind::Concat(x,y) =>
-            relocate(x,places) && relocate(y,places),
-        Kind::Not(x) | Kind::Neg(x) | Kind::IsNull { operand: x, .. } | Kind::IsBool { operand: x, .. } | Kind::Cast { operand: x, .. } => relocate(x,places),
-        Kind::Call(name,tests) if name == crate::in_list::ANY || computes(name) => {
-            for t in tests { if !relocate(t,places) { return false; } }
+        _ => {
+            for x in inherit::inner(b) { if !relocate(x,places) { return false; } }
             true
         }
-        Kind::InList { tests, .. } | Kind::Func(_,tests) | Kind::Coalesce(tests) => {
-            for t in tests { if !relocate(t,places) { return false; } }
-            true
-        }
-        _ => false,
     }
 }
 
-/// `scan` in the order given, with the `terms` that are `quiet` or a `hint`
-/// and read only columns of `inputs`.
+/// `scan` in the order given, with the `terms` that are `repeatable` and read
+/// only columns of `inputs`.
 fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize) -> Result<Vec<Row>, SqlError> {
     let mut hints: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
     let mut terms: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| !hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
@@ -1939,8 +1944,11 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
     let mut left = ahead;
     for (i, input) in inputs.iter().enumerate() {
         let width = left.saturating_add(input.width);
-        let ready: Vec<_> = terms.iter().filter(|t| t.2 < width).copied().collect();
+        let mut ready: Vec<_> = terms.iter().filter(|t| t.2 < width).copied().collect();
         terms.retain(|t| t.2 >= width);
+        ready.extend(hints.iter().filter(|t| t.1 >= left && t.2 < width).copied());
+        // A join condition must not fail for rows that a later term drops.
+        let shaky: Vec<&Bound> = ready.iter().filter(|t| t.1 < left && !quiet(t.0)).map(|t| t.0).collect();
         let guides: Vec<Bound> = hints.iter().filter(|t| t.1 < left && t.2 < width).map(|t| t.0.clone()).collect();
         hints.retain(|t| t.2 >= width);
         // Functions on the right of a comma can reference earlier inputs.
@@ -1962,12 +1970,12 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
                     product.push(row);
                 }
             }
-            let all: Vec<_> = ready.iter().map(|t| t.0).collect();
+            let all: Vec<&Bound> = ready.iter().map(|t| t.0).chain(&guides).collect();
             rows = passing(engine,product,0,&all)?;
             left = width;
             continue;
         }
-        let conjunction = |own: bool| ready.iter().filter(|t| own || t.1 < left).map(|t| t.0.clone())
+        let conjunction = |own: bool| ready.iter().filter(|t| (own || t.1 < left) && quiet(t.0)).map(|t| t.0.clone())
             .reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
         let mut step = Step { kind:JoinKind::Inner,right:Source::Cte(0),left_width:left,right_width:input.width,
             on:None,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new() };
@@ -1976,7 +1984,8 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
                 step.right = Source::Table(*id,*who,*system,*only);
                 step.on = conjunction(true);
                 if step.probe(engine.engine)?.is_some() {
-                    rows = step.join(engine,outer,&rows)?;
+                    let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
+                    rows = passing(engine,step.join(engine,outer,&rows)?,0,&unsure)?;
                     left = width;
                     continue;
                 }
@@ -1991,7 +2000,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         if left == 0 {
             rows = part;
         } else {
-            rows = step.execute(engine,outer,&rows,&part)?;
+            rows = passing(engine,step.execute(engine,outer,&rows,&part)?,0,&shaky)?;
         }
         left = width;
     }

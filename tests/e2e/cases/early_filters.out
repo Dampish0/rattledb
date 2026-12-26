@@ -1,0 +1,222 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table ef_a (id int, t text, n int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into ef_a select g, 'r' || g % 10, g % 7 from generate_series(1, 60) g;
+--
+tag: INSERT 0 60
+
+=== #3 (line 4)
+create table ef_b (id int, a int, t text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into ef_b select g, g % 60, 'R' || g % 12 from generate_series(1, 90) g;
+--
+tag: INSERT 0 90
+
+=== #5 (line 6)
+insert into ef_b values (91, null, null);
+--
+tag: INSERT 0 1
+
+=== #6 (line 7)
+select a.id, l.id from ef_a a, lateral (select b.id from ef_b b where b.a = a.id order by b.id limit 1) l where lower(upper(a.t)) = 'r' || 3 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 3 | 3
+row: 13 | 13
+row: 23 | 23
+row: 33 | 33
+row: 43 | 43
+row: 53 | 53
+tag: SELECT 6
+
+=== #7 (line 8)
+select a.id, l.id from ef_a a, lateral (select b.id from ef_b b where b.a <= a.id order by b.id desc limit 2) l where a.t like '%4' and l.id - a.id > 40 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 4 | 63
+row: 4 | 64
+row: 14 | 73
+row: 14 | 74
+row: 24 | 83
+row: 24 | 84
+row: 34 | 89
+row: 34 | 90
+row: 44 | 89
+row: 44 | 90
+tag: SELECT 10
+
+=== #8 (line 9)
+select a.id, b.id from ef_a a, ef_b b where upper(a.t) = b.t and a.id + 1 = b.a order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #9 (line 10)
+select a.id, b.id from ef_a a, ef_b b where a.id * 2 < b.id - 80 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 83
+row: 1 | 84
+row: 1 | 85
+row: 1 | 86
+row: 1 | 87
+row: 1 | 88
+row: 1 | 89
+row: 1 | 90
+row: 1 | 91
+row: 2 | 85
+row: 2 | 86
+row: 2 | 87
+row: 2 | 88
+row: 2 | 89
+row: 2 | 90
+row: 2 | 91
+row: 3 | 87
+row: 3 | 88
+row: 3 | 89
+row: 3 | 90
+row: 3 | 91
+row: 4 | 89
+row: 4 | 90
+row: 4 | 91
+row: 5 | 91
+tag: SELECT 25
+
+=== #10 (line 11)
+select a.id, b.id from ef_a a join ef_b b on b.a = a.id where a.t || b.t like 'r3R%' order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 3 | 3
+row: 3 | 63
+row: 13 | 13
+row: 13 | 73
+row: 23 | 23
+row: 23 | 83
+row: 33 | 33
+row: 43 | 43
+row: 53 | 53
+tag: SELECT 9
+
+=== #11 (line 13)
+select a.id, b.id from ef_a a, ef_b b where b.a = a.id and a.n <> 0 and 6 / a.n = 6 order by 1, 2 limit 4;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 61
+row: 8 | 8
+row: 8 | 68
+tag: SELECT 4
+
+=== #12 (line 14)
+select count(*) from ef_a a, ef_b b where b.a = a.id and b.id > 1000 and 6 / a.n = 6;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #13 (line 15)
+select a.id, b.id from ef_a a, ef_b b where b.a = a.id and a.n in (1, 2) and 12 / a.n > 6 and b.id < 9 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 8 | 8
+tag: SELECT 2
+
+=== #14 (line 17)
+select a.id, b.id from ef_a a, ef_b b where b.a = a.id and 6 / a.n = 6 order by 1, 2;
+--
+ERROR 22012 division by zero
+
+=== #15 (line 18)
+select a.id, b.id from ef_a a, ef_b b where b.a = a.id and substr(b.t, 1, a.n - 3) = 'R' order by 1, 2;
+--
+ERROR 22011 negative substring length not allowed
+
+=== #16 (line 20)
+select a.id, b.id from ef_a a left join ef_b b on b.a = a.id + 40 where a.id % 10 = 5 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 5 | 45
+row: 15 | 55
+row: 25 | NULL
+row: 35 | NULL
+row: 45 | NULL
+row: 55 | NULL
+tag: SELECT 6
+
+=== #17 (line 21)
+select a.id, b.id from ef_a a left join ef_b b on b.a = a.id + 40 where coalesce(b.id, 0) % 10 = 0 and length(a.t) = 2 order by 1, 2 limit 5;
+--
+columns: id (int4 23) | id (int4 23)
+row: 10 | 50
+row: 20 | NULL
+row: 21 | NULL
+row: 22 | NULL
+row: 23 | NULL
+tag: SELECT 5
+
+=== #18 (line 22)
+select a.id, b.id from ef_a a right join ef_b b on b.a = a.id where coalesce(a.id, 7) = 7 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 7 | 7
+row: 7 | 67
+row: NULL | 60
+row: NULL | 91
+tag: SELECT 4
+
+=== #19 (line 23)
+select a.id, b.id from ef_a a full join ef_b b on b.a = a.id + 85 where coalesce(a.id, 0) + coalesce(b.id, 0) in (3, 91) order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 3 | NULL
+row: NULL | 3
+row: NULL | 91
+tag: SELECT 3
+
+=== #20 (line 24)
+select a.id, b.id, c.id from ef_a a, ef_b b, ef_a c where a.id = c.id and c.n = b.a and lower(b.t) = a.t and abs(a.id - 30) < 5 order by 1, 2, 3;
+--
+columns: id (int4 23) | id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #21 (line 25)
+prepare ef (text, int) as select a.id, b.id from ef_a a, ef_b b where lower(b.t) = $1 || 'r5' and a.id = b.a and a.n + $2 > 5 order by 1, 2;
+--
+tag: PREPARE
+
+=== #22 (line 26)
+execute ef ('', 2);
+--
+columns: id (int4 23) | id (int4 23)
+row: 5 | 5
+row: 5 | 65
+row: 41 | 41
+row: 53 | 53
+tag: SELECT 4
+
+=== #23 (line 27)
+execute ef ('x', 2);
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #24 (line 28)
+execute ef (null, 2);
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #25 (line 29)
+drop table ef_a, ef_b;
+--
+tag: DROP TABLE

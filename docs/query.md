@@ -126,9 +126,10 @@ WITH ORDINALITY numbers the zipped result from one.
 
 A subquery that reads no outer column runs once per statement. One that
 equates a column of its own with an outer value, as in `EXISTS (SELECT 1
-FROM b WHERE b.aid = a.id)`, reads its tables twice at most: from the second
-outer row on, the rows that pass its own conditions are kept by the equated
-values, and the subquery runs over those that match. This covers EXISTS, IN,
+FROM b WHERE b.aid = a.id)`, uses an index on that column for up to 1,000 outer
+rows. Without an index, or after that, it reads its tables once more: the rows
+that pass its own conditions are kept by the equated values, and the subquery
+runs over those that match. This covers EXISTS, IN,
 scalar, ARRAY and LATERAL subqueries over tables, views and CTEs. A subquery
 whose WHERE calls a volatile or user-defined function, that locks rows, or
 whose rows need more than 128 MB is still read for every outer row.
@@ -148,11 +149,12 @@ that an equality in WHERE links to those already joined. `FROM a, b, c WHERE
 a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`. Explicit JOINs
 keep their order, no statistics are used, and EXPLAIN shows the written order.
 
-Conditions in WHERE that cannot fail and always give the same value are applied
-as soon as their columns are there (`join.rs` `narrowed`): for `a LEFT JOIN b …
-WHERE a.id = 5` before the join, with an index of `a` if one fits. A later RIGHT
-or FULL JOIN puts them off, since it can turn the columns to NULL. The whole
-WHERE is still applied at the end.
+Conditions in WHERE that always give the same value are applied as soon as their
+columns are there (`join.rs` `narrowed`). A row for which one fails is kept: a
+later join may still drop it, and otherwise the whole WHERE reports the error.
+For `a LEFT JOIN b … WHERE a.id = 5` that is before the join, with an index of
+`a` if one fits. A later RIGHT or FULL JOIN puts them off, since it can turn the
+columns to NULL. The whole WHERE is still applied at the end.
 
 ## SELECT INTO
 

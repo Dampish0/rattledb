@@ -49,3 +49,5 @@ arms have no times.
   `CREATE MATERIALIZED VIEW` fails with 0A000, and so does `EXPLAIN` of a
   query with a data-changing `WITH`.
 - Scans show the table's name without the query's alias.
+- A WHERE whose top level holds a constant false or NULL shows `Result` with
+  `One-Time Filter: false`, as PostgreSQL does. No subquery runs to print a plan.
