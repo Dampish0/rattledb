@@ -5,6 +5,7 @@ mod index;
 mod recovery;
 mod many;
 mod run;
+mod checkpoint;
 mod replication;
 mod txn;
 mod spaces;
@@ -42,6 +43,7 @@ use codec::Input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use storage::{BufferPool, DataFiles, Heap, WalFlush};
@@ -112,6 +114,8 @@ struct State {
     /// Set when the clean-shutdown checkpoint settles the counters: no
     /// counter may move after its exact value was written.
     settled: bool,
+    /// A checkpoint waits for the writer to finish; no other begins first.
+    tending: bool,
     /// Where the system heap's rows are, once something asked.
     entries: Option<entries::Entries>,
 }
@@ -125,6 +129,8 @@ struct Shared {
     state: Mutex<State>,
     available: Condvar,
     checkpointer: Mutex<()>,
+    /// Someone calls `Store::tend`, so writers needn't stop for checkpoints.
+    attended: AtomicBool,
     /// The directory was initialized by this open.
     created: bool,
     prepared: Mutex<prepared::Registry>,
@@ -149,63 +155,6 @@ impl Shared {
     fn unlink(&self, rel: u32) -> Result<(), SqlError> {
         self.pool.discard_relation(rel)?;
         self.pool.files().drop_relation(rel)
-    }
-
-    fn snapshot(&self, s: &mut State) -> Result<(u64, Kind), SqlError> {
-        let at = self.wal.end_lsn()?;
-        self.pool.set_redo_lsn(at);
-        s.horizon = at;
-        for tree in s.trees.values() { tree.set_redo_lsn(at)?; }
-        if s.active.is_none() {
-            self.pool.flush_all()?;
-            self.pool.sync_files(&|rel| s.heaps.contains_key(&rel))?;
-            s.base = at;
-            s.dirty.clear();
-        }
-        for (key, end) in self.pool.dirty_pages() {
-            s.dirty.entry(key).or_insert(end);
-        }
-        let dirty_pages = s.dirty.iter().map(|(&(r, n), &end)| (r, n, end)).collect();
-        let active_xids = s.active.iter().copied().collect();
-        Ok((at, Kind::Checkpoint { redo_lsn: s.base, dirty_pages, active_xids,
-            next_xid: s.next_xid, next_rel: s.next_rel }))
-    }
-
-    fn checkpoint(&self, close: bool) -> Result<(), SqlError> {
-        let _serial = self.checkpointer.lock().map_err(|_| offline())?;
-        loop {
-            let mut s = self.lock()?;
-            if close && s.active.is_some() {
-                return Err(SqlError::new("25001", "transaction still active".to_string()));
-            }
-            if s.replica { return Ok(()); }
-            if close { sequence::settle(self, &mut s)?; }
-            let (at, snapshot) = match self.snapshot(&mut s) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    s.failed = true;
-                    return Err(e);
-                }
-            };
-            // The WAL append compares the observed end. A concurrent edit
-            // can win here, and can continue throughout checkpoint sync.
-            drop(s);
-            let result = if self.managed {
-                wal::checkpoint(&self.wal, at, snapshot)
-            } else {
-                wal::checkpoint_and_prune(&self.wal, at, snapshot)
-            };
-            match result {
-                Err(e) if e.code == "40001" => continue,
-                Err(e) => return Err(e),
-                Ok(end) => self.lock()?.checkpoint = end,
-            }
-            if close {
-                let commit_time = self.wal.last_commit()?;
-                Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: true, commit_time }.write(&self.dir)?;
-            }
-            return Ok(());
-        }
     }
 }
 
@@ -294,10 +243,10 @@ impl Store {
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
         let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, next_xid: report.next_xid, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, entries: None };
+            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
-            available: Condvar::new(), checkpointer: Mutex::new(()), created: control.is_none(),
+            available: Condvar::new(), checkpointer: Mutex::new(()), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
         }), space: DEFAULT_SPACE };
@@ -322,7 +271,8 @@ impl Store {
         Ok(store)
     }
 
-    /// Wait for exclusive access. Automatic checkpointing runs between batches.
+    /// Wait for exclusive access. Unless someone calls `tend` often enough,
+    /// automatic checkpointing runs between batches.
     pub fn begin(&self) -> Result<Txn, SqlError> { self.begin_as(0) }
 
     /// Begin the physical writer under a transaction ID that a private
@@ -335,12 +285,11 @@ impl Store {
             if s.failed {
                 return Err(offline());
             }
-            if s.active.is_some() {
+            if s.active.is_some() || s.tending {
                 s = self.inner.available.wait(s).map_err(|_| offline())?;
                 continue;
             }
-            let limit = self.inner.options.checkpoint_bytes;
-            if !s.replica && limit != 0 && self.inner.wal.end_lsn()?.saturating_sub(s.checkpoint) >= limit {
+            if !s.replica && self.inner.overdue(&s)? {
                 drop(s);
                 self.checkpoint()?;
                 s = self.inner.lock()?;
@@ -377,11 +326,6 @@ impl Store {
 
     /// Whether this open created the cluster directory.
     pub fn created(&self) -> bool { self.inner.created }
-
-    /// Publish a fuzzy checkpoint, including any active undo chain.
-    pub fn checkpoint(&self) -> Result<(), SqlError> {
-        self.inner.checkpoint(false)
-    }
 
     /// Quiesce first. Force data and WAL and publish a clean control file.
     pub fn close(self) -> Result<(), SqlError> {

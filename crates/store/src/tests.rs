@@ -325,6 +325,55 @@ fn checkpoint_then_more_work_and_torn_page() {
 }
 
 #[test]
+fn checkpoints_beside_writers() {
+    let dir = scratch("tended");
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true };
+    let db = ok(Store::open(&dir, options));
+    assert!(!ok(db.tend()));
+    let (rel, tid) = setup(&db);
+    let done = Arc::new(AtomicBool::new(false));
+    let (other, stop) = (db.clone(), done.clone());
+    let worker = std::thread::spawn(move || {
+        let mut made = 0;
+        while !stop.load(Ordering::Acquire) {
+            if ok(other.tend()) { made += 1; }
+        }
+        made
+    });
+    let mut rows = vec![(tid, row(1))];
+    for n in 0..400 {
+        let mut tx = ok(db.begin());
+        let spare = ok(tx.create_relation());
+        for _ in 0..20 { ok(tx.insert(spare, &row(n))); }
+        rows.push((ok(tx.insert(rel, &row(n))), row(n)));
+        ok(tx.commit());
+        let mut tx = ok(db.begin());
+        ok(tx.drop_relation(spare));
+        ok(tx.commit());
+        let mut tx = ok(db.begin());
+        ok(tx.insert(rel, &row(-1)));
+        ok(tx.delete(rel, tid));
+        ok(tx.abort());
+    }
+    done.store(true, Ordering::Release);
+    assert!(ok(worker.join().map_err(|_| "worker")) > 2);
+    let control = ok(Control::read(&dir));
+    assert!(control.map_or(false, |c| !c.clean_shutdown && c.redo_lsn == c.checkpoint_lsn));
+    // One that is left open when the server is killed.
+    let mut tx = ok(db.begin());
+    ok(tx.delete(rel, tid));
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(tx);
+    drop(db);
+    let db = ok(Store::open(&dir, options));
+    let mut tx = ok(db.begin());
+    rows.sort_by_key(|r| r.0);
+    assert!(ok(tx.scan(rel)) == rows);
+    ok(tx.abort());
+    ok(db.close());
+}
+
+#[test]
 fn pin_move_reuse_and_rewind() {
     let db = open(&scratch("pin_move"));
     let (rel, tid) = setup(&db);

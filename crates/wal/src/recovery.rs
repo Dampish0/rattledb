@@ -45,20 +45,34 @@ pub struct RecoveryReport {
 /// Publish a consistent snapshot at the observed WAL end. Retry with a fresh
 /// snapshot on 40001. Serialize checkpointers, but allow writes during sync.
 pub fn checkpoint(wal: &Wal, at: Lsn, snapshot: Kind) -> Result<Lsn, SqlError> {
-    publish(wal, at, snapshot, false)
+    let begun = begin_checkpoint(wal, at, snapshot, false)?;
+    finish_checkpoint(wal, begun)
 }
 
-/// Publish a checkpoint whose redo boundary also covers all active chains
-/// and CLR references. Only then may whole earlier segments be removed.
-pub fn checkpoint_and_prune(wal: &Wal, at: Lsn, snapshot: Kind) -> Result<Lsn, SqlError> {
-    publish(wal, at, snapshot, true)
+/// A checkpoint whose record is in the WAL, but which recovery doesn't use yet.
+pub struct Begun {
+    at: Lsn,
+    redo: Lsn,
+    end: Lsn,
+    commit_time: Option<u64>,
+    prune: bool,
 }
 
-fn publish(wal: &Wal, at: Lsn, snapshot: Kind, prune: bool) -> Result<Lsn, SqlError> {
+/// The first half of `checkpoint`, which waits for no disk: a caller can
+/// keep writers out so that none gets in after the snapshot. With `prune` the
+/// redo boundary must also cover all active chains and CLR references. Only
+/// then may whole earlier segments be removed.
+pub fn begin_checkpoint(wal: &Wal, at: Lsn, snapshot: Kind, prune: bool) -> Result<Begun, SqlError> {
     let redo = validate(&snapshot, at)?;
     let mut record = Record::new(0, 0, snapshot);
     record.flags = prune as u8;
     let (end, commit_time) = wal.append_noting(&record, Some(at))?;
+    Ok(Begun { at, redo, end, commit_time, prune })
+}
+
+/// Make it durable and let recovery start there.
+pub fn finish_checkpoint(wal: &Wal, begun: Begun) -> Result<Lsn, SqlError> {
+    let Begun { at, redo, end, commit_time, prune } = begun;
     wal.flush_to(end)?;
     wal.publish(&Control { checkpoint_lsn: at, redo_lsn: redo, clean_shutdown: false, commit_time })?;
     if prune {

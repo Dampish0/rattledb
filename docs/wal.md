@@ -82,11 +82,13 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    Include every append through at. Choose a redo **start boundary** at or
    before the oldest dirty record's start and all unsynced logical changes
    and inverses. With none outstanding, use at. Zero is conservative.
-3. Release the lock. Serialize checkpoint attempts. Call
-   `checkpoint(&wal, at, Kind::Checkpoint { ... })`. Retry from a new
-   snapshot on 40001. Writers can continue during the flush. Only after it
-   succeeds does the checkpoint replace krait.control via a synced temporary
-   file, rename and directory fsync. Unpublished checkpoints are ignored.
+3. Serialize checkpoint attempts. `begin_checkpoint(&wal, at,
+   Kind::Checkpoint { ... }, prune)` appends the record under that lock, so
+   that no writer gets in between; it waits for no disk. Retry from a new
+   snapshot on 40001. Release the lock and call `finish_checkpoint`. Writers
+   can continue meanwhile. Only after its flush succeeds does the checkpoint
+   replace krait.control via a synced temporary file, rename and directory
+   fsync. Unpublished checkpoints are ignored.
 4. Control stores magic, version, both start pointers, a clean flag and CRC32C.
    Missing means scan from zero. Version 2 (37 bytes) adds the commit
    time of the last commit through the checkpoint, so archive recovery can
@@ -94,6 +96,12 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    that value and the records after it. The flag is advisory. Only set it via
    `Control::write` after quiescing and syncing everything. Clear before
    accepting writes. Recovery always checks WAL regardless of the flag.
+
+The server has a thread for checkpoints, one for each 16 MiB of WAL
+(`Store::tend`). It writes back and syncs the dirty pages twice beside the
+writers, then waits until no writer is active and keeps the next one out only
+for the pages changed since. A writer makes a checkpoint itself only when
+64 MiB have come together.
 
 ### Control file versions
 

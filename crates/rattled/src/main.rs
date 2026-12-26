@@ -16,6 +16,7 @@ mod slots;
 mod settle;
 mod analyzing;
 mod autovacuum;
+mod checkpointer;
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -332,6 +333,10 @@ fn main() {
     if let Some(n) = prepared { server.push(("max_prepared_transactions", n.to_string())); }
     let server = Arc::new(server);
 
+    if let Err(e) = checkpointer::start(engine.clone()) {
+        eprintln!("rattled: cannot start checkpointer: {}", e);
+        std::process::exit(1);
+    }
     if autovacuum_on {
         if let Err(e) = autovacuum::start(engine.clone(), std::time::Duration::from_secs(u64::from(naptime))) {
             eprintln!("rattled: cannot start autovacuum: {}", e);
