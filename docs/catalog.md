@@ -286,6 +286,8 @@ with `:ORDER` for named arguments. For a user operator the order, possibly
 empty, is followed by `:` and the operator's OID, and the function may be a
 built-in one. Older servers refuse that form. Expressions written before it
 have no operator OID and open as before.
+A prefix operator other than `+`, `-` and `NOT` is stored as code 3 and its
+symbol; servers before 0.4 refuse that code too.
 These names, and `#type:OID` for types, go past a schema's USAGE, so SQL
 that a user writes can't hold them (42939): `sql::parse` refuses them, and
 only `sql::parse_stored`, for the source of a definition, reads them.
@@ -516,8 +518,10 @@ directory that does (XX001).
 under its OIDs, for the types that rattleDB has, and `pg_proc` lists the
 functions behind them
 ([`builtin_objects.rs`](../crates/syscat/src/builtin_objects.rs), taken from a
-reference server). The rows are for tools to read: nothing resolves or runs
-through them, so a listed function can't always be called by name.
+reference server). A call that no other function takes is looked up here: `date(t)`
+runs as `t::date` and `int4pl(1, 2)` as `1 + 2`
+([`catalog_names.rs`](../crates/engine/src/catalog_names.rs)). A listed function
+that is behind neither a cast nor an operator still may not be callable.
 
 `pg_type` names each type's functions (`typinput`, `typreceive`, `typsend`,
 `typmodin`, `typanalyze`, `typsubscript` and the rest) as PostgreSQL does, also

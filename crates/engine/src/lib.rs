@@ -158,6 +158,8 @@ mod settings;
 mod call_names;
 mod polymorphic;
 mod routine_alter;
+mod catalog_names;
+mod overlaps;
 mod routine_check;
 mod routine_options;
 mod signature;
@@ -280,7 +282,7 @@ pub struct Engine {
     objects: functions_user::Catalog,
     runtime: functions_user::Runtime,
     stack: functions_user::CallStack,
-    locals: Vec<String>,
+    locals: functions_user::Locals,
     sql_arguments: bool,
     plans: Plans,
     explicit: bool,

@@ -82,6 +82,11 @@ impl Numeric {
         if !(-1000..=1000).contains(&s) {
             return Err(SqlError::new("22023", format!("NUMERIC scale {} must be between -1000 and 1000", s)));
         }
+        self.fit(p, s)
+    }
+
+    /// Round to `s` decimals and refuse more than `p` digits in all.
+    pub(super) fn fit(&self, p: i32, s: i32) -> Result<Self, SqlError> {
         let x = self.quantize(s, true);
         if x.is_nan() || x.is_zero() || (x.is_finite() && x.exponent() < p - s) {
             return Ok(x);

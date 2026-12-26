@@ -183,10 +183,14 @@ pub(crate) fn recordset(function: &str, doc: &json::Json) -> Result<Vec<json::Js
 impl Engine {
     /// The columns of the row type `oid`, as JSON fills them.
     pub(super) fn row_columns(&self, oid: u32) -> Option<Vec<Field>> {
-        let table = self.tables.values().find(|t| oid != 0 && system::relations::row_type(t.oid) == oid);
-        if let Some(t) = table {
-            return Some(t.columns.iter().map(|c|
-                Field { name: c.name.clone(), ty: c.ty, modifier: c.max_length, domain: c.domain }).collect());
+        if let Some(t) = self.row_relation(oid) {
+            // A system relation's columns have their types in its layout.
+            let domain = |i: usize, c: &ColumnDef| if c.domain != 0 || t.oid >= 16384 { c.domain } else {
+                let n = i16::try_from(i.saturating_add(1)).unwrap_or(0);
+                system::wire(t.oid, n).and_then(|w| builtin_domains::of_wire(w.0)).map_or(0, |w| w.0)
+            };
+            return Some(t.columns.iter().enumerate().map(|(i, c)|
+                Field { name: c.name.clone(), ty: c.ty, modifier: c.max_length, domain: domain(i, c) }).collect());
         }
         let domains = self.objects.types.get(&oid).map(|t| t.domains.as_slice()).unwrap_or_default();
         let modifiers = self.objects.types.get(&oid).map(|t| t.modifiers.as_slice()).unwrap_or_default();

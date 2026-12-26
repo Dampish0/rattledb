@@ -371,10 +371,19 @@ impl Engine {
             else { self.as_stored(|| bind_default(c,Some(self))) })
     }
 
+    /// The relation whose row type is `oid`.
+    pub(super) fn row_relation(&self,oid: u32) -> Option<&Table> {
+        if oid == 0 { return None; }
+        if oid >= 16384 { return self.tables.of(oid); }
+        let relation = system::relations::of_row_type(oid);
+        if relation == 0 { return None; }
+        self.virtuals.values().find(|t| t.oid == relation)
+    }
+
     /// The fields of a composite type or of a relation's row type.
     pub(super) fn row_fields(&self,oid: u32) -> Option<Vec<(String,Type)>> {
         if let Some(Named { kind:Data::Composite(fields),.. }) = self.objects.types.get(&oid) { return Some(fields.clone()); }
-        let table = self.tables.values().find(|t| oid != 0 && system::relations::row_type(t.oid) == oid)?;
+        let table = self.row_relation(oid)?;
         Some(table.columns.iter().map(|c| (c.name.clone(),c.ty)).collect())
     }
 

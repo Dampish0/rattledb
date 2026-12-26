@@ -147,7 +147,8 @@ impl<S: Spi> Frame<'_, S> {
             e
         })?;
         if let Some(record) = names.first() {
-            let v = self.spi.declare(record, "record")?;
+            let mut v = self.spi.declare(record, "record")?;
+            v.label = labelled(label);
             self.vars.push(v);
         }
         self.spi.pin(&portal, true);

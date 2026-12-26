@@ -25,6 +25,7 @@ pub use ddl::{Alteration, polymorphic_name, parse_utility, Utility, Routine, Arg
 pub use parser::{Cursor, parse, parse_checked, Program, Returns, Subject, Typed};
 pub use run::execute;
 
+use std::sync::Arc;
 use types::{SqlError, Type, Value};
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -46,11 +47,13 @@ pub struct Var {
     pub required: bool,
     /// The variable that this is another name for, counted from 1, or 0.
     pub alias: usize,
+    /// The block, loop or routine that it belongs to, if that has a name.
+    pub label: Option<Arc<String>>,
 }
 
 impl Var {
     pub fn new(name: &str, ty: Type, value: Value) -> Var {
-        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false, alias: 0 }
+        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false, alias: 0, label: None }
     }
 
     pub fn modified(mut self, modifier: Option<usize>) -> Self {

@@ -143,7 +143,7 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
         ("hashint8extended",2) => (vec![Int8,Int8],Int8),
         ("substring" | "substr",2 | 3) if t == Bytea => optional(vec![Bytea,Int4,Int4],Bytea),
         ("position",2) if t == Bytea => (vec![Bytea,Bytea],Int4),
-        ("btrim",2) if t == Bytea => (vec![Bytea,Bytea],Bytea),
+        ("btrim" | "ltrim" | "rtrim",2) if t == Bytea => (vec![Bytea,Bytea],Bytea),
         ("overlay",3 | 4) => { let x = if t == Bytea { Bytea } else { Text }; optional(vec![x,x,Int4,Int4],x) }
         ("pi",0) => (vec![],Float8),
         ("atan2" | "atan2d",2) => (vec![Float8;2],Float8),
@@ -191,6 +191,7 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
     if name.starts_with("#getj") || name.starts_with("#setj") { return crate::row_compare::json_apply(name.starts_with("#set"),a); }
     if name.starts_with("array_") || name.starts_with('#') && name != "#" ||
         matches!(name,"cardinality" | "trim_array" | "string_to_array") ||
+        name == "width_bucket" && a.len() == 2 ||
         matches!(a.first(),Some(Array(..))) && matches!(name,"&&" | "@>" | "<@") {
         return arrays::apply(name,a,ty);
     }
@@ -263,7 +264,7 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
         ("hashint8extended",[Int8(n),Int8(seed)]) => Int8(hash::lookup3_seeded(&hash::fold(*n),*seed as u64) as i64),
         ("substring" | "substr",[Bytea(x),Int4(n),..]) => Bytea(bytea::substring(x,*n,count(2))?),
         ("position",[Bytea(x),Bytea(y)]) => Int4(bytea::position(x,y)),
-        ("btrim",[Bytea(x),Bytea(y)]) => Bytea(bytea::trim(x,y,true,true)),
+        ("btrim" | "ltrim" | "rtrim",[Bytea(x),Bytea(y)]) => Bytea(bytea::trim(x,y,name != "rtrim",name != "ltrim")),
         ("overlay",[Bytea(x),Bytea(y),Int4(n),..]) => Bytea(bytea::overlay(x,y,*n,count(3))?),
         ("overlay",[Text(x),Text(y),Int4(n),..]) => Text(text::overlay(x,y,*n,count(3))?),
         ("octet_length",[Text(s) | Bpchar(s)]) => Int4(text::octet_length(s)),

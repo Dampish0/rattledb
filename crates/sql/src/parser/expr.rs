@@ -84,7 +84,10 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("distinct") {
                     self.expect_kw("from")?;
                     let right = self.comparison()?;
-                    ExprKind::IsDistinctFrom { left: operand, right: Box::new(right), negated }
+                    // The tests don't associate where an operand ends them.
+                    if matches!(self.keyword(), Some("is" | "isnull" | "notnull")) { return Err(self.unexpected()); }
+                    left = self.node(ExprKind::IsDistinctFrom { left: operand, right: Box::new(right), negated }, position)?;
+                    continue;
                 } else if self.eat_kw("json") {
                     let test = self.is_json(*operand, position)?;
                     left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
@@ -105,6 +108,8 @@ impl<'a> Parser<'a> {
             } else {
                 return Ok(left);
             }
+            // `x IS NULL = y` compares the test's result.
+            left = self.compared(left)?;
         }
     }
 
@@ -123,14 +128,18 @@ impl<'a> Parser<'a> {
     /// Comparisons don't associate: `a < b < c` is a syntax error, as in PostgreSQL.
     pub(super) fn comparison(&mut self) -> Result<Expr, SqlError> {
         let left = self.like_expr()?;
-        let op = match self.comparison_op() {
-            Some(op) => op,
-            None => return Ok(left),
+        self.compared(left)
+    }
+
+    /// `left` with the comparison that follows it, if one does.
+    fn compared(&mut self, mut left: Expr) -> Result<Expr, SqlError> {
+        let (op, position) = loop {
+            let Some(op) = self.comparison_op() else { return Ok(left); };
+            let position = self.bump().start;
+            if !matches!(self.keyword(), Some("any" | "some" | "all")) { break (op, position); }
+            // Its parenthesis ends a quantified comparison, so another may follow.
+            left = self.quantified(left, op, position)?;
         };
-        let position = self.bump().start;
-        if matches!(self.keyword(), Some("any" | "some" | "all")) {
-            return self.quantified(left, op, position);
-        }
         let right = self.like_expr()?;
         if self.comparison_op().is_some() {
             return Err(self.unexpected());
@@ -345,7 +354,10 @@ impl<'a> Parser<'a> {
         let position = self.bump().start;
         let position = if written { self.expect(&TokenKind::RParen)?; start } else { position };
         self.enter()?;
-        let operand = self.unary();
+        // A sign holds only what follows it. Any other prefix operator, and
+        // one written as OPERATOR(), takes all arithmetic: `@ a - b` is `@ (a - b)`.
+        let loose = written || matches!(op, UnaryOp::Other(_));
+        let operand = if loose { self.additive() } else { self.unary() };
         self.leave();
         let operand = operand?;
         // PostgreSQL folds a minus into a numeric literal, so `-2147483648` is an integer.
@@ -401,7 +413,9 @@ impl<'a> Parser<'a> {
         // Only a name, a parameter or something in parentheses takes a
         // subscript or a field.
         let open = self.is(&TokenKind::LParen);
+        let start = self.start();
         let mut expr = self.primary()?;
+        if self.is_kw("overlaps") && row_at(&expr, start) { expr = self.overlaps(expr)?; }
         let mut parts = open || matches!(expr.kind, ExprKind::Column { .. } | ExprKind::Param(_));
         loop {
             if !parts && (self.is(&TokenKind::LBracket) || self.is(&TokenKind::Dot)) { return Ok(expr); }
@@ -433,6 +447,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `row OVERLAPS row`, at the keyword.
+    fn overlaps(&mut self, left: Expr) -> Result<Expr, SqlError> {
+        let position = self.bump().start;
+        let start = self.start();
+        if !self.is(&TokenKind::LParen) && !self.is_kw("row") { return Err(self.unexpected()); }
+        let right = self.primary()?;
+        if !row_at(&right, start) { return Err(self.unexpected()); }
+        let mut all = Vec::new();
+        for (row, side) in [(left, "left"), (right, "right")] {
+            let ExprKind::Function { args, .. } = row.kind else { return Err(self.unexpected()); };
+            if args.len() != 2 {
+                return Err(SqlError::at("42601", format!("wrong number of parameters on {} side of OVERLAPS expression", side), row.position));
+            }
+            all.extend(args);
+        }
+        self.node(ExprKind::Function { name: "overlaps".to_string(), args: all, star: false, distinct: false, builtin: true }, position)
+    }
+
     /// Normalize SQL's keyword forms into ordinary calls. POSITION takes
     /// the haystack first internally, just like strpos.
     pub(super) fn special_call(&mut self, name: &str, position: usize) -> Result<Expr, SqlError> {
@@ -446,11 +478,17 @@ impl<'a> Parser<'a> {
             args.push(self.expr()?);
         } else if name == "overlay" {
             args.push(self.expr()?);
-            self.expect_kw("placing")?;
-            args.push(self.expr()?);
-            self.expect_kw("from")?;
-            args.push(self.expr()?);
-            if self.eat_kw("for") { args.push(self.expr()?); }
+            if self.eat(&TokenKind::Comma) {
+                // The call of a function of that name.
+                args.push(self.expr()?);
+                while self.eat(&TokenKind::Comma) { args.push(self.expr()?); }
+            } else {
+                self.expect_kw("placing")?;
+                args.push(self.expr()?);
+                self.expect_kw("from")?;
+                args.push(self.expr()?);
+                if self.eat_kw("for") { args.push(self.expr()?); }
+            }
         } else if name == "position" {
             let needle = self.other_expr()?;
             self.expect_kw("in")?;
@@ -890,4 +928,9 @@ pub(super) fn written_builtin(call: &mut Expr) {
         ExprKind::Modified(inner, _) => if let ExprKind::Function { builtin, .. } = &mut inner.kind { *builtin = true; },
         _ => {}
     }
+}
+
+/// Whether this is a row written out from here on, not one in further parentheses.
+fn row_at(e: &Expr, start: usize) -> bool {
+    e.position == start && matches!(&e.kind, ExprKind::Function { name, .. } if name == "row")
 }

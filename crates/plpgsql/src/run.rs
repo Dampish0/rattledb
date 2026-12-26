@@ -26,6 +26,11 @@ pub(super) struct Frame<'a, S: Spi> {
     aliased: bool,
 }
 
+/// The label of the variables of a block, a loop or a routine.
+fn labelled(name: &str) -> Option<Arc<String>> {
+    if name.is_empty() { None } else { Some(Arc::new(name.to_string())) }
+}
+
 pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routine: &Routine,
                        signature: &str) -> Result<Vec<Vec<Value>>> {
     vars.push(Var::new("found", Type::Bool, Value::Bool(false)));
@@ -85,6 +90,20 @@ impl<S: Spi> Frame<'_, S> {
                 v.value = value;
                 v.fields = fields;
             }
+        }
+    }
+
+    /// Where the variable `name` of the block, loop or routine `label` is.
+    fn place_in(vars: &[Var], label: &str, name: &str) -> Option<usize> {
+        let i = vars.iter().rposition(|v| v.name == name && v.label.as_ref().map_or(false, |l| l.as_str() == label))?;
+        Some(vars.get(i)?.alias.checked_sub(1).unwrap_or(i))
+    }
+
+    /// A field that's assigned makes the row be there.
+    fn filled(&mut self, name: &str) {
+        let Some((row, _)) = name.split_once('.') else { return; };
+        if let Ok(v) = Self::var(&mut self.vars, row) {
+            if v.fields.is_some() { v.present(true); }
         }
     }
 
@@ -154,6 +173,11 @@ impl<S: Spi> Frame<'_, S> {
 
     /// Assign to a part of a variable, or of a field when it has fields.
     fn assign_part(&mut self, names: &[String], path: &str, text: &str) -> Result<()> {
+        let names = match names {
+            [label, name, ..] if Self::place_of(&self.vars, label).is_none() && Self::place_in(&self.vars, label, name).is_some() =>
+                names.get(1..).unwrap_or_default(),
+            _ => names,
+        };
         let [first, rest @ ..] = names else { return Ok(()); };
         let whole = names.join(".");
         let unknown = || err("42601", &format!("\"{}\" is not a known variable", whole));
@@ -163,6 +187,12 @@ impl<S: Spi> Frame<'_, S> {
             (true, [field, rest @ ..]) => (format!("{}.{}", first, field), rest),
             _ => (first.clone(), rest),
         };
+        if rest.is_empty() && path.is_empty() {
+            let x = self.expr(text)?;
+            assign(self.spi, Self::var(&mut self.vars, &base)?, x.ty, &x.value)?;
+            self.filled(&base);
+            return Ok(());
+        }
         let mut full = String::new();
         for name in rest { full.push_str(&format!(".\"{}\"", name.replace('"', "\"\""))); }
         full.push_str(path);
@@ -172,7 +202,7 @@ impl<S: Spi> Frame<'_, S> {
         let ty = found.columns.first().map_or(Type::Unknown, |c| c.1);
         let value = found.rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
         assign(self.spi, Self::var(&mut self.vars, &base)?, ty, &value)?;
-        if base.contains('.') { Self::var(&mut self.vars, first)?.present(true); }
+        self.filled(&base);
         Ok(())
     }
 
@@ -180,6 +210,9 @@ impl<S: Spi> Frame<'_, S> {
         let mut path = name.splitn(2, '.');
         let base = path.next().unwrap_or("");
         let place = Self::place_of(vars, base);
+        if let (None, Some((label, own))) = (place, name.split_once('.')) {
+            if let Some(v) = Self::place_in(vars, label, own).and_then(|i| vars.get_mut(i)) { return Ok(v); }
+        }
         let v = place.and_then(|i| vars.get_mut(i)).ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", base)))?;
         if let Some(field) = path.next() {
             if v.ty.oid() == 2249 && v.fields.as_ref().map_or(false, Vec::is_empty) {
@@ -365,21 +398,20 @@ impl<S: Spi> Frame<'_, S> {
 
     /// `name type`, where the type may be that of a variable: `v%TYPE`.
     fn declare(&self, name: &str, spec: &str) -> Result<Var> {
-        let lower = spec.to_ascii_lowercase();
-        if let Some(at) = lower.rfind("%type") {
-            let (of, suffix) = (lower.get(..at).unwrap_or("").trim(), lower.get(at.saturating_add(5)..).unwrap_or("").trim());
-            let mut path = of.splitn(2, '.');
-            let base = path.next().unwrap_or("");
-            let found = self.vars.iter().rev().find(|v| v.name == base).and_then(|v| match path.next() {
-                Some(field) => v.fields.as_ref().and_then(|f| f.iter().find(|f| f.name == field)),
-                None => Some(v),
-            });
+        if let Some((base, field, array)) = parser::same_type(spec) {
+            let found = match (self.vars.iter().rev().find(|v| v.name == base), field) {
+                (Some(v), Some(field)) => v.fields.as_ref().and_then(|f| f.iter().find(|f| f.name == field)),
+                (None, Some(field)) => Self::place_in(&self.vars, &base, &field).and_then(|i| self.vars.get(i)),
+                (v, None) => v,
+            };
             if let Some(v) = found {
                 let mut copy = v.clone();
                 copy.name = name.to_string();
+                copy.alias = 0;
+                copy.label = None;
                 copy.constant = false;
                 copy.required = false;
-                if !suffix.is_empty() {
+                if array {
                     copy.ty = copy.ty.array();
                     copy.fields = None;
                 } else if let Some(fields) = &mut copy.fields {
@@ -401,7 +433,8 @@ impl<S: Spi> Frame<'_, S> {
         Ok(Flow::Next)
     }
 
-    fn block(&mut self, decls: &[Decl], body: &Body, handlers: &[(Vec<String>, Body)]) -> Result<Flow> {
+    fn block(&mut self, label: &str, decls: &[Decl], body: &Body, handlers: &[(Vec<String>, Body)]) -> Result<Flow> {
+        let label = labelled(label);
         for decl in decls {
             if !decl.alias.is_empty() {
                 let of = Self::place_of(&self.vars, &decl.alias);
@@ -411,6 +444,7 @@ impl<S: Spi> Frame<'_, S> {
                 let mut v = original.clone();
                 v.name = decl.name.clone();
                 v.alias = i.saturating_add(1);
+                v.label = label.clone();
                 self.vars.push(v);
                 self.aliased = true;
                 continue;
@@ -424,6 +458,7 @@ impl<S: Spi> Frame<'_, S> {
                 return Err(err("23502", &format!("variable \"{}\" must have a default value, since it's declared NOT NULL", v.name)));
             }
             v.constant = decl.constant;
+            v.label = label.clone();
             if let Some(cursor) = &decl.cursor { self.bound.push((self.vars.len(), cursor.clone())); }
             self.vars.push(v);
         }
@@ -467,7 +502,7 @@ impl<S: Spi> Frame<'_, S> {
         let Some(row) = rows.rows.first() else { return Ok(()); };
         for ((name, value), column) in names.iter().zip(row).zip(&rows.columns) {
             assign(self.spi, Self::var(&mut self.vars, name)?, column.1, value)?;
-            if let Some((record, _)) = name.split_once('.') { Self::var(&mut self.vars, record)?.present(true); }
+            self.filled(name);
         }
         Ok(())
     }
@@ -597,7 +632,9 @@ impl<S: Spi> Frame<'_, S> {
                 let end = self.integer(b, "upper bound")?;
                 let step = self.integer(by, "BY value")?;
                 if step <= 0 { return Err(err("22023", "BY value of FOR loop must be greater than zero")); }
-                self.vars.push(Var::new(name, Type::Int4, Value::Null));
+                let mut v = Var::new(name, Type::Int4, Value::Null);
+                v.label = labelled(label);
+                self.vars.push(v);
                 range = Some((Some(start), end, if *reverse { -step } else { step }));
             }
             Iter::Query(names, q) => {
@@ -679,16 +716,16 @@ impl<S: Spi> Frame<'_, S> {
             Op::Open(name, open) => self.open(name, open)?,
             Op::Fetch(name, direction, into) => self.fetch(name, direction, into)?,
             Op::Close(name) => self.close(name)?,
+            Op::Assign(_, _, s) | Op::Place(_, _, s) if s.is_empty() => return Err(err("42601", "assignment source returned 0 columns")),
             Op::Assign(n, subs, s) if !subs.is_empty() => self.assign_array(n,subs,s)?,
             Op::Assign(n, _, s) => {
                 let x = self.expr(s)?;
                 assign(self.spi, Self::var(&mut self.vars, n)?, x.ty, &x.value)?;
-                // A field that's assigned makes the row be there.
-                if let Some((row, _)) = n.split_once('.') { Self::var(&mut self.vars, row)?.present(true); }
+                self.filled(n);
             }
             Op::Place(names, path, s) => self.assign_part(names, path, s)?,
             Op::Block(label, decls, body, handlers) => {
-                return match self.block(decls, body, handlers)? {
+                return match self.block(label, decls, body, handlers)? {
                     Flow::Jump(true, l) if !l.is_empty() && *label == l => Ok(Flow::Next),
                     flow => Ok(flow),
                 };

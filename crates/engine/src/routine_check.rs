@@ -4,7 +4,7 @@
 //! `check_function_bodies = off` turns it off for the former.
 use super::*;
 use bind::{Bound, Coercion, Kind};
-use plpgsql::{Declared, Returns, Subject};
+use plpgsql::{Declared, Returns, Subject, Var};
 use sql::Statement;
 
 /// What the last statement of a body gives.
@@ -117,7 +117,7 @@ impl Engine {
         if self.settings.current("check_function_bodies")?.as_deref() == Some("off") { return Ok(()); }
         if f.language == "plpgsql" {
             let settings = self.settings.clone();
-            let found = match self.enter_config(&f.config) {
+            let found = match self.options_config(f) {
                 Ok(()) => self.checked_program(&f.name, &f.body, src, f.body_at, returns(f), variables(f)).map(drop),
                 Err(e) => Err(e),
             };
@@ -145,17 +145,35 @@ impl Engine {
         self.check_final(f, last).map_err(|e| within(e, &f.name))
     }
 
+    /// Give this session the settings that the new routine `f` runs with.
+    fn options_config(&mut self, f: &plpgsql::Routine) -> Result<(), SqlError> {
+        let mut config = f.config.clone();
+        routine_options::merge(&mut config, &f.options)?;
+        self.enter_config(&config)
+    }
+
+    /// The input arguments of `f` as variables that are NULL.
+    pub(super) fn argument_vars(&self, f: &plpgsql::Routine) -> Vec<Var> {
+        let label = std::sync::Arc::new(f.name.clone());
+        f.args.iter().filter(|a| a.mode != "out").map(|a| {
+            let mut v = self.typed_var(&a.name, a.ty, a.declared.domain, Value::Null);
+            v.label = Some(label.clone());
+            v
+        }).collect()
+    }
+
     /// Plan every statement of an SQL body without running any.
     fn plan_statements(&mut self, f: &plpgsql::Routine, statements: &[Statement]) -> Result<Final, SqlError> {
-        self.enter_config(&f.config)?;
+        self.options_config(f)?;
         self.sql_arguments = true;
-        let vars = f.args.iter().filter(|a| a.mode != "out")
-            .map(|a| self.typed_var(&a.name, a.ty, a.declared.domain, Value::Null)).collect::<Vec<_>>();
+        let vars = self.argument_vars(f);
         self.parameters(&vars);
         let mut last = Final::Nothing;
         for stmt in statements {
             last = match self.plan_statement(stmt) {
                 Err(e) if e.code == "0A000" => Final::Unknown,
+                // Who may do it only matters when it runs.
+                Err(e) if e.code == "42501" => if silent(stmt) { Final::Nothing } else { Final::Unknown },
                 found => found?,
             };
         }
@@ -169,6 +187,10 @@ impl Engine {
             Statement::Merge(s) => Some(&s.from),
             Statement::Select(_) | Statement::Insert(_) | Statement::With(..) | Statement::Call(_)
                 | Statement::Explain(_) | Statement::DeclareCursor(_) => None,
+            Statement::TableAs(_, _, _, query, _) => {
+                self.plan(query, None, None)?;
+                return Ok(Final::Nothing);
+            }
             _ => return Ok(Final::Nothing),
         };
         let columns = self.analyze(stmt)?;
@@ -252,6 +274,17 @@ pub(super) fn final_of(stmt: &Statement, columns: Option<Vec<Column>>) -> Final 
     let query = matches!(stmt, Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
         | Statement::Merge(_) | Statement::With(..));
     match columns { Some(columns) if query => Final::Rows(columns), _ => Final::Nothing }
+}
+
+/// Whether `stmt` changes rows without giving any.
+fn silent(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Insert(s) => s.returning.is_empty(),
+        Statement::Update(s) => s.returning.is_empty(),
+        Statement::Delete(s) => s.returning.is_empty(),
+        Statement::Merge(s) => s.returning.is_empty(),
+        _ => false,
+    }
 }
 
 fn within(mut e: SqlError, name: &str) -> SqlError {

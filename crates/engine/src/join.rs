@@ -510,7 +510,10 @@ impl Source {
             return Ok((scope,Source::Sequence(seq.id)));
         }
         let t = engine.lookup(&r.name)?;
-        let scope = Scope::table(t,r)?;
+        let mut scope = Scope::table(t,r)?;
+        for (slot,c) in scope.columns.iter_mut().zip(&t.columns) {
+            if slot.wire.is_none() { slot.wire = engine.domain_wire(c.domain,c.ty); }
+        }
         let system = if system_columns::carried(t,r.system_columns) { r.system_columns } else { 0 };
         if let Some(clause) = &r.sample {
             if t.view.as_ref().map_or(false, |v| !v.materialized) { return not_sampled(); }
@@ -803,6 +806,9 @@ struct Step {
     pairs: Vec<(Bound, Bound, bool)>,
     /// The sides that have a presence slot, in the order [`Scope::mark`] added them.
     marks: Vec<Side>,
+    /// What else has to hold for a row to be of use, but isn't tested here:
+    /// computing it can fail. It only leads to the rows worth comparing.
+    hints: Vec<Bound>,
 }
 
 /// An input of a join.
@@ -818,7 +824,7 @@ impl Step {
     fn bind(engine: &Engine, scope: &mut Scope, outer: Option<&Scope>, rhs: Scope, right: Source, join: &sql::Join) -> Result<Step, SqlError> {
         let mut step = Step {
             kind: join.kind, right, left_width: scope.columns.len(),
-            right_width: rhs.columns.len(), on: None, pairs: Vec::new(), marks: Vec::new(),
+            right_width: rhs.columns.len(), on: None, pairs: Vec::new(), marks: Vec::new(), hints: Vec::new(),
         };
         let left = scope.visible.clone();
         let right: Vec<usize> = rhs.visible.iter().map(|i| i.saturating_add(step.left_width)).collect();
@@ -988,7 +994,9 @@ impl Step {
         let Some(table) = source.catalog(engine.engine)? else { return Ok(sought); };
         // With many rows most of the table is wanted anyway.
         if left.len() > MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(sought); }
-        for (a,b) in Lookup::equal(self.on.as_ref(),&self.pairs,self.left_width,self.left_width.saturating_add(self.right_width)) {
+        for (a,b) in Lookup::equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width)) {
+            // A value that can't be computed might not be asked for.
+            if !quiet(a) { continue; }
             let Some(at) = access::column(b).and_then(|n| n.checked_sub(self.left_width)) else { continue; };
             if !table.columns.get(at).map_or(false,|c| c.ty == b.ty) { continue; }
             let mut values = Vec::with_capacity(left.len());
@@ -1093,7 +1101,7 @@ impl Step {
 
     fn paired(&self,e:&Execution,outer:&[Value],left:Tracked,right:Tracked,before:usize,out:&mut Tracked) -> Result<(),SqlError> {
         let (rights,rows): (Vec<Vec<Part>>,Vec<Row>) = right.into_iter().unzip();
-        let lookup = Lookup::new(e,self.on.as_ref(),&self.pairs,self.left_width,self.right_width,&rows)?;
+        let lookup = Lookup::new(e,self.on.as_ref(),&self.pairs,&self.hints,self.left_width,self.right_width,&rows)?;
         let mut matched = vec![false; rows.len()];
         for (parts,row) in &left {
             e.engine.check_cancel()?;
@@ -1138,7 +1146,7 @@ impl Step {
     fn execute(&self, engine: &Execution, outer: &[Value], left: &[Row], right: &[Row]) -> Result<Vec<Row>, SqlError> {
         let mut output = Vec::new();
         let mut matched = vec![false; right.len()];
-        let lookup = Lookup::new(engine,self.on.as_ref(),&self.pairs,self.left_width,self.right_width,right)?;
+        let lookup = Lookup::new(engine,self.on.as_ref(),&self.pairs,&self.hints,self.left_width,self.right_width,right)?;
         for a in left {
             engine.engine.check_cancel()?;
             let mut found = false;
@@ -1665,29 +1673,41 @@ pub(super) struct Lookup<'a> {
     /// What must be equal, of the left and of the right side.
     keys: Vec<(&'a Bound,&'a Bound)>,
     places: BTreeMap<Vec<u8>,Vec<usize>>,
-    /// Every row, when no such values are known.
+    /// Every row, when no such values are known or computing one can fail.
     every: Vec<usize>,
+    /// Whether computing a value can fail. The condition might never have
+    /// been tested for that row, so then every row is compared.
+    fallible: bool,
     /// What it has counted as held.
     pub bytes: usize,
 }
 
 impl<'a> Lookup<'a> {
-    /// `on` and `pairs` read `left` columns followed by those of `rows`.
-    pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
-        let mut lookup = Lookup { keys:Vec::new(),places:BTreeMap::new(),every:Vec::new(),bytes:0 };
+    /// `on`, `pairs` and `hints` read `left` columns followed by those of `rows`.
+    pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
+        let mut lookup = Lookup { keys:Vec::new(),places:BTreeMap::new(),every:Vec::new(),fallible:false,bytes:0 };
         // Looking a few rows up costs more than comparing them.
-        if rows.len() > 4 && !on.map_or(false,Bound::can_call) { lookup.keys = Self::equal(on,pairs,left,left.saturating_add(width)); }
-        if lookup.keys.is_empty() {
+        if rows.len() > 4 && !on.map_or(false,Bound::can_call) { lookup.keys = Self::equal(on,pairs,hints,left,left.saturating_add(width)); }
+        lookup.fallible = lookup.keys.iter().any(|(a,b)| !quiet(a) || !quiet(b));
+        if lookup.keys.is_empty() || lookup.fallible {
             lookup.bytes = rows.len().saturating_mul(std::mem::size_of::<usize>());
             engine.hold(lookup.bytes)?;
             lookup.every = (0..rows.len()).collect();
-            return Ok(lookup);
         }
+        if lookup.keys.is_empty() { return Ok(lookup); }
         for (n,b) in rows.iter().enumerate() {
             engine.engine.check_cancel()?;
             let mut row = vec![Value::Null; left];
             row.extend_from_slice(b);
-            if let Some(key) = Self::key(engine,lookup.keys.iter().map(|k| k.1),&row)? {
+            let key = match Self::key(engine,lookup.keys.iter().map(|k| k.1),&row) {
+                Err(_) if lookup.fallible => {
+                    lookup.keys.clear();
+                    lookup.places.clear();
+                    return Ok(lookup);
+                }
+                key => key?,
+            };
+            if let Some(key) = key {
                 let bytes = key.len().saturating_add(crate::query::KEY + std::mem::size_of::<usize>());
                 engine.hold(bytes)?;
                 lookup.bytes = lookup.bytes.saturating_add(bytes);
@@ -1697,12 +1717,12 @@ impl<'a> Lookup<'a> {
         Ok(lookup)
     }
 
-    fn equal(on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], left: usize, end: usize) -> Vec<(&'a Bound,&'a Bound)> {
+    fn equal(on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, end: usize) -> Vec<(&'a Bound,&'a Bound)> {
         let mut all: Vec<(&'a Bound,&'a Bound)> = pairs.iter().map(|(a,b,_)| (a,b)).collect();
-        for term in access::terms(on) {
+        for term in access::terms(on).into_iter().chain(hints) {
             if let Kind::Cmp(bind::CmpOp::Eq,a,b) = &term.kind { all.push((&**a,&**b)); }
         }
-        all.into_iter().filter(|(a,b)| a.ty == b.ty && quiet(a) && quiet(b)).filter_map(|(a,b)| {
+        all.into_iter().filter(|(a,b)| a.ty == b.ty && repeatable(a) && repeatable(b)).filter_map(|(a,b)| {
             let (x,y) = (span(a)?,span(b)?);
             if x.1 < left && y.0 >= left && y.1 < end { return Some((a,b)); }
             if y.1 < left && x.0 >= left && x.1 < end { return Some((b,a)); }
@@ -1724,9 +1744,33 @@ impl<'a> Lookup<'a> {
     /// The places of the rows that `row` of the left side has to be compared with.
     pub fn of(&self, engine: &Execution, row: &[Value]) -> Result<&[usize],SqlError> {
         if self.keys.is_empty() { return Ok(self.every.as_slice()); }
-        let key = Self::key(engine,self.keys.iter().map(|k| k.0),row)?;
+        let key = match Self::key(engine,self.keys.iter().map(|k| k.0),row) {
+            Err(_) if self.fallible => return Ok(self.every.as_slice()),
+            key => key?,
+        };
         Ok(key.and_then(|k| self.places.get(&k)).map_or(&[][..],Vec::as_slice))
     }
+}
+
+/// Whether a call only computes a value from its arguments: the operators,
+/// and functions that joins often use.
+fn computes(name: &str) -> bool {
+    !name.starts_with('#') && !name.chars().any(|c| c.is_alphanumeric() || c == '_')
+        || matches!(name,"abs" | "btrim" | "ceil" | "date_part" | "date_trunc" | "extract" | "floor" | "left" | "ltrim" | "md5" | "mod"
+            | "replace" | "right" | "round" | "rtrim" | "split_part" | "substr" | "substring" | "trunc")
+}
+
+/// Whether `b` always gives the same value for the same row. Computing it can fail.
+fn repeatable(b: &Bound) -> bool {
+    let fits = match &b.kind {
+        Kind::NumericLiteral(_) | Kind::Arith(..) | Kind::Neg(_) | Kind::Concat(..) | Kind::Case { .. } | Kind::Coalesce(_)
+        | Kind::NullIf { .. } | Kind::Extreme { .. }
+        | Kind::Func(bind::Func::Lower | bind::Func::Upper | bind::Func::Length | bind::Func::Abs | bind::Func::Builtin(_),_) => true,
+        Kind::Cast { operand, .. } => !matches!(operand.ty,Type::Named(_)) && !matches!(b.ty,Type::Named(_)),
+        Kind::Call(name,_) if computes(name) => true,
+        _ => return quiet(b),
+    };
+    fits && b.children().into_iter().all(repeatable)
 }
 
 /// Whether `b` can be evaluated early, on rows the statement would otherwise
@@ -1777,7 +1821,7 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
     let terms: Vec<&Bound> = access::terms(filter).into_iter()
-        .filter(|t| quiet(t) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
+        .filter(|t| (quiet(t) || hint(t)) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
     let written: Vec<&Input> = inputs.iter().collect();
     let Some(order) = linked(inputs,&terms,ahead) else { return joined(engine,&written,outer,&terms,ahead); };
     // Where each column is meanwhile.
@@ -1844,23 +1888,31 @@ fn linked(inputs: &[Input], terms: &[&Bound], ahead: usize) -> Option<Vec<usize>
     if order.iter().enumerate().all(|(i,&n)| i == n) { None } else { Some(order) }
 }
 
-/// Make a `quiet` expression read its columns at their new places. False
-/// if it can't.
+/// Whether `b` says that two values are equal and computing them can fail.
+fn hint(b: &Bound) -> bool {
+    match &b.kind {
+        Kind::Cmp(bind::CmpOp::Eq,x,y) => !quiet(b) && repeatable(x) && repeatable(y),
+        _ => false,
+    }
+}
+
+/// Make a `quiet` or `repeatable` expression read its columns at their new
+/// places. False if it can't.
 fn relocate(b: &mut Bound, places: &[usize]) -> bool {
     match &mut b.kind {
-        Kind::Const(_) | Kind::Param(_) | Kind::Stable(..) => true,
+        Kind::Const(_) | Kind::Param(_) | Kind::Stable(..) | Kind::NumericLiteral(_) => true,
         Kind::Column(i) | Kind::WireColumn(i,_) => match places.get(*i) {
             Some(&place) => { *i = place; true }
             None => false,
         },
-        Kind::Cmp(_,x,y) | Kind::And(x,y) | Kind::Or(x,y) | Kind::Distinct { left: x, right: y, .. } =>
+        Kind::Cmp(_,x,y) | Kind::And(x,y) | Kind::Or(x,y) | Kind::Distinct { left: x, right: y, .. } | Kind::Arith(_,x,y) | Kind::Concat(x,y) =>
             relocate(x,places) && relocate(y,places),
-        Kind::Not(x) | Kind::IsNull { operand: x, .. } | Kind::IsBool { operand: x, .. } | Kind::Cast { operand: x, .. } => relocate(x,places),
-        Kind::Call(name,tests) if name == crate::in_list::ANY => {
+        Kind::Not(x) | Kind::Neg(x) | Kind::IsNull { operand: x, .. } | Kind::IsBool { operand: x, .. } | Kind::Cast { operand: x, .. } => relocate(x,places),
+        Kind::Call(name,tests) if name == crate::in_list::ANY || computes(name) => {
             for t in tests { if !relocate(t,places) { return false; } }
             true
         }
-        Kind::InList { tests, .. } => {
+        Kind::InList { tests, .. } | Kind::Func(_,tests) | Kind::Coalesce(tests) => {
             for t in tests { if !relocate(t,places) { return false; } }
             true
         }
@@ -1868,16 +1920,19 @@ fn relocate(b: &mut Bound, places: &[usize]) -> bool {
     }
 }
 
-/// `scan` in the order given, with the `terms` that are `quiet` and read
-/// only columns of `inputs`.
+/// `scan` in the order given, with the `terms` that are `quiet` or a `hint`
+/// and read only columns of `inputs`.
 fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize) -> Result<Vec<Row>, SqlError> {
-    let mut terms: Vec<(&Bound,usize,usize)> = terms.iter().filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
+    let mut hints: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
+    let mut terms: Vec<(&Bound,usize,usize)> = terms.iter().filter(|t| !hint(t)).filter_map(|t| span(t).map(|(a,b)| (*t,a,b))).collect();
     let mut rows = vec![vec![Value::Null; ahead]];
     let mut left = ahead;
     for (i, input) in inputs.iter().enumerate() {
         let width = left.saturating_add(input.width);
         let ready: Vec<_> = terms.iter().filter(|t| t.2 < width).copied().collect();
         terms.retain(|t| t.2 >= width);
+        let guides: Vec<Bound> = hints.iter().filter(|t| t.1 < left && t.2 < width).map(|t| t.0.clone()).collect();
+        hints.retain(|t| t.2 >= width);
         // Functions on the right of a comma can reference earlier inputs.
         if input.first.lateral() && (i > 0 || !outer.is_empty()) {
             let mut product = Vec::new();
@@ -1905,7 +1960,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         let conjunction = |own: bool| ready.iter().filter(|t| own || t.1 < left).map(|t| t.0.clone())
             .reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
         let mut step = Step { kind:JoinKind::Inner,right:Source::Cte(0),left_width:left,right_width:input.width,
-            on:None,pairs:Vec::new(),marks:Vec::new() };
+            on:None,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new() };
         if i > 0 && input.steps.is_empty() {
             if let Source::Table(id,who,system,only) = &input.first {
                 step.right = Source::Table(*id,*who,*system,*only);
@@ -1919,6 +1974,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         }
         let own: Vec<_> = ready.iter().filter(|t| t.1 >= left).copied().collect();
         if left > 0 { step.on = conjunction(false); }
+        step.hints = guides;
         let chosen = left > 0 && input.steps.iter().all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let sought = if chosen { step.sought(engine,&rows,&input.first)? } else { Sought::default() };
         let part = input.narrowed(engine,outer,own,left,sought)?;

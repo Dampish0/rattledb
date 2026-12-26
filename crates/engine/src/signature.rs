@@ -278,7 +278,7 @@ impl Engine {
     pub(super) fn local_star(&self, table: &str) -> Result<Vec<(String, Bound)>, SqlError> {
         let prefix = format!("{}.", table);
         let mut out = Vec::new();
-        for (i, key) in self.locals.iter().enumerate() {
+        for (i, key) in self.locals.names.iter().enumerate() {
             if let Some(field) = key.strip_prefix(&prefix) {
                 out.push((field.to_string(), self.parameter(i.saturating_add(1), 0)?));
             }

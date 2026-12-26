@@ -18,6 +18,14 @@ pub(super) fn bind(binder: &mut Binder, name: &str, args: Vec<Bound>, at: usize)
     let n = args.len();
     let first = args.first().map_or(Unknown, |a| a.ty);
     let second = args.get(1).map_or(Unknown, |a| a.ty);
+    if name == "array_fill" && matches!(n, 2 | 3) {
+        if first == Unknown {
+            return Err(SqlError::new("42804", "could not determine polymorphic type because input has type unknown".to_string()));
+        }
+        if first.element().is_some() {
+            return Err(SqlError::new("42704", format!("could not find array type for data type {}", first.name())));
+        }
+    }
     if let (Some(a), "to_json" | "to_jsonb" | "row_to_json" | "array_to_json") = (args.first(), name) {
         if a.ty == Unknown {
             return Err(if name == "row_to_json" && matches!(a.kind, Kind::Const(Value::Text(_))) {
@@ -37,6 +45,12 @@ pub(super) fn bind(binder: &mut Binder, name: &str, args: Vec<Bound>, at: usize)
         let json = if name.starts_with("jsonb") { Jsonb } else { Json };
         let params = [Unknown, json, Bool].into_iter().take(n).collect();
         return scalar::bind(binder, name, args, params, first, at);
+    }
+    if name == "to_char" && n == 2 && first == Unknown {
+        let mut e = not_exist_function(name, &args, at);
+        e.code = codes::AMBIGUOUS_FUNCTION;
+        e.message = e.message.replace("does not exist", "is not unique");
+        return Err(e.with_hint("Could not choose a best candidate function. You might need to add explicit type casts.".to_string()));
     }
     if let Some((params,ty)) = scalar::signature(name, &args) {
         return scalar::bind(binder, name, args, params, ty, at);

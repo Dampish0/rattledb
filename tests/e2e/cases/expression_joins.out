@@ -1,0 +1,298 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table ej_a(id int, small smallint, big bigint, name text, n numeric, f float8, d date);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create table ej_b(id int, small smallint, big bigint, name text, n numeric, f float8, d date);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into ej_a select g, g % 50, g * 3, 'Name' || g, g / 4.0, g / 8.0, date '2026-01-01' + g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #4 (line 5)
+insert into ej_b select g, g % 50, g * 2, 'nAME' || g, g / 2.0, g / 4.0, date '2026-01-03' + g from generate_series(1, 2000) g;
+--
+tag: INSERT 0 2000
+
+=== #5 (line 6)
+insert into ej_a values (null, null, null, null, null, null, null), (0, 0, 0, '', 0, '-0', null);
+--
+tag: INSERT 0 2
+
+=== #6 (line 7)
+insert into ej_b values (null, null, null, null, null, null, null), (0, 0, 0, '', 0.000, 0, null), (-1, 1, 1, 'x', 'NaN', 'NaN', 'infinity');
+--
+tag: INSERT 0 3
+
+=== #7 (line 8)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on b.id = a.id + 1;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2000 | 1999000 | 2001000
+tag: SELECT 1
+
+=== #8 (line 9)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.id - 1 = b.id * 2;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 1000 | 1000000 | 499500
+tag: SELECT 1
+
+=== #9 (line 10)
+select count(*), sum(a.id), sum(b.id) from ej_a a, ej_b b where a.big + 1 = b.big - 1 and a.id <> b.id;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 667 | 444222 | 667000
+tag: SELECT 1
+
+=== #10 (line 11)
+select count(*), sum(a.id) from ej_a a join ej_b b on lower(a.name) = lower(b.name);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2001 | 2001000
+tag: SELECT 1
+
+=== #11 (line 12)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.n * 2 = b.n;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2001 | 2001000 | 2001000
+tag: SELECT 1
+
+=== #12 (line 13)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.f * 2 = b.f;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2001 | 2001000 | 2001000
+tag: SELECT 1
+
+=== #13 (line 14)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.d = b.d - 2;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2000 | 2001000 | 2001000
+tag: SELECT 1
+
+=== #14 (line 15)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.id::text = b.big::text;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 1002 | 1001001 | 500499
+tag: SELECT 1
+
+=== #15 (line 16)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on coalesce(a.id, 7) = coalesce(b.id, 8) + 1;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2003 | 2001009 | 1999005
+tag: SELECT 1
+
+=== #16 (line 17)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on case when a.id > 1000 then a.id else -a.id end = b.id and a.small = b.small;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 1002 | 1500501 | 1500499
+tag: SELECT 1
+
+=== #17 (line 18)
+select count(*), sum(a.id), sum(b.id) from ej_a a join ej_b b on a.id + b.id = 9 where a.id < 20;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 11 | 55 | 44
+tag: SELECT 1
+
+=== #18 (line 20)
+select count(*), count(a.id), count(b.id) from ej_a a left join ej_b b on b.id = a.id + 500;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 2002 | 2001 | 1501
+tag: SELECT 1
+
+=== #19 (line 21)
+select count(*), count(a.id), count(b.id) from ej_a a right join ej_b b on b.id = a.id + 500;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 2003 | 1501 | 2002
+tag: SELECT 1
+
+=== #20 (line 22)
+select count(*), count(a.id), count(b.id) from ej_a a full join ej_b b on b.id = a.id + 500;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 2504 | 2001 | 2002
+tag: SELECT 1
+
+=== #21 (line 23)
+select a.id, b.id from ej_a a left join ej_b b on b.id = a.id * 1000 where a.id < 4 order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 0 | 0
+row: 1 | 1000
+row: 2 | 2000
+row: 3 | NULL
+tag: SELECT 4
+
+=== #22 (line 25)
+select count(*), sum(c.id) from ej_a a join ej_b b on b.id = a.id + 1 join ej_a c on c.id = b.id * 2 - 1;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1000 | 1000000
+tag: SELECT 1
+
+=== #23 (line 26)
+select count(*) from ej_a a join (select id * 2 as twice from ej_b) b on b.twice = a.id + 1;
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #24 (line 28)
+select count(*), sum(a.id), sum(b.id) from ej_a a, ej_b b where b.id = a.id + 1;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2000 | 1999000 | 2001000
+tag: SELECT 1
+
+=== #25 (line 29)
+select count(*), sum(a.id), sum(b.id) from ej_a a, ej_b b where lower(a.name) = lower(b.name) and a.id % 7 = 3;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 286 | 286143 | 286143
+tag: SELECT 1
+
+=== #26 (line 30)
+select count(*), sum(c.id) from ej_a a, ej_b b, ej_a c where c.id = a.id + 5 and b.id = c.id * 2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 996 | 500490
+tag: SELECT 1
+
+=== #27 (line 31)
+select count(*), sum(b.id) from ej_a a, ej_b b, ej_a c where lower(a.name) = lower(c.name) and b.id = c.id - 1;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2001 | 1998999
+tag: SELECT 1
+
+=== #28 (line 32)
+select count(*) from ej_a a, ej_b b where b.id = a.id + 1 and 10 / a.id = 5;
+--
+ERROR 22012 division by zero
+
+=== #29 (line 33)
+select count(*) from ej_a a, ej_b b where b.id = 10 / a.id and a.id > 0 and b.id > 2;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #30 (line 34)
+select count(*) from ej_a a where exists (select 1 from ej_b b, ej_a c where b.id = c.id + 1 and c.id = a.id and a.id < 5);
+--
+columns: count (int8 20)
+row: 5
+tag: SELECT 1
+
+=== #31 (line 36)
+insert into ej_a(id) values (2147483647);
+--
+tag: INSERT 0 1
+
+=== #32 (line 37)
+select count(*) from ej_a a join ej_b b on b.id = a.id + 1;
+--
+ERROR 22003 integer out of range
+
+=== #33 (line 38)
+select count(*) from ej_a a join ej_b b on b.id = a.id + 1 where a.id < 2147483647;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #34 (line 39)
+select count(*) from ej_a a, ej_b b where b.id = a.id + 1;
+--
+ERROR 22003 integer out of range
+
+=== #35 (line 40)
+select count(*) from ej_a a, ej_b b where b.id = a.id + 1 and a.id < 2147483647;
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #36 (line 41)
+select count(*) from (select * from ej_a where id < 1000) a join ej_b b on b.id = a.id + 1;
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #37 (line 42)
+insert into ej_b(id) values (-2147483648);
+--
+tag: INSERT 0 1
+
+=== #38 (line 43)
+select count(*) from ej_a a join ej_b b on b.id - 1 = a.id;
+--
+ERROR 22003 integer out of range
+
+=== #39 (line 45)
+delete from ej_a where id = 2147483647;
+--
+tag: DELETE 1
+
+=== #40 (line 46)
+delete from ej_b where id = -2147483648;
+--
+tag: DELETE 1
+
+=== #41 (line 47)
+update ej_a set small = b.small + 100 from ej_b b where b.id = ej_a.id + 1990;
+--
+tag: UPDATE 11
+
+=== #42 (line 48)
+select count(*), sum(small) from ej_a where small >= 100;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 11 | 1545
+tag: SELECT 1
+
+=== #43 (line 49)
+delete from ej_a using ej_b b where b.id * 2 = ej_a.id;
+--
+tag: DELETE 1001
+
+=== #44 (line 50)
+select count(*), sum(id) from ej_a;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1001 | 1000000
+tag: SELECT 1
+
+=== #45 (line 51)
+merge into ej_a t using ej_b s on t.id = s.id + 1 when matched then update set small = -1 when not matched then do nothing;
+--
+tag: MERGE 1000
+
+=== #46 (line 52)
+select count(*) from ej_a where small = -1;
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #47 (line 53)
+drop table ej_a, ej_b;
+--
+tag: DROP TABLE

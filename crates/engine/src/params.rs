@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 pub(super) struct Parameters {
     oids: Mutex<Vec<u32>>,
     values: Vec<Value>,
+    /// How many of them `$n` may name, where that's known.
+    count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -63,7 +65,13 @@ pub(super) fn check_cancel(flag: Option<&AtomicBool>) -> Result<(), SqlError> {
 
 impl Parameters {
     pub(super) fn new(oids: Vec<u32>, values: Vec<Value>) -> Parameters {
-        Parameters { oids: Mutex::new(oids), values }
+        Parameters { oids: Mutex::new(oids), values, count: None }
+    }
+
+    /// Only the first `n` are for `$n`.
+    pub(super) fn counted(mut self, n: usize) -> Parameters {
+        self.count = Some(n);
+        self
     }
 
     /// The type of `$i+1`.
@@ -115,7 +123,7 @@ impl Engine {
             patterns: Mutex::new(regex::Cache::new(32)), zone_memo: Mutex::new(None),
             spaces: self.spaces.clone(), virtuals: self.virtuals.clone(), started: self.started,
             tables: self.tables.clone(), objects: self.objects.clone(), store: None, replication: None, reserved:self.reserved.clone(), admin: false, changed_catalog:false, counters: self.counters.share(), batch: RefCell::new(None), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false,
-            runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(), locals: Vec::new(), sql_arguments: false, plans: Plans::default(),
+            runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(), locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(),
             stale: false, dirty: false, params: None, cancel: None, memory: Default::default(),
         })
     }
@@ -152,6 +160,12 @@ impl Engine {
             }
         }
         (b.ty.oid(), b.ty.size())
+    }
+
+    /// The parameter that a statement writes as `$n`.
+    pub(super) fn numbered_parameter(&self, n: usize, pos: usize) -> Result<Bound, SqlError> {
+        if self.params.as_ref().and_then(|p| p.count).is_some_and(|count| n > count) { return Err(missing(n,pos)); }
+        self.parameter(n,pos)
     }
 
     pub(super) fn parameter(&self, n: usize, pos: usize) -> Result<Bound, SqlError> {

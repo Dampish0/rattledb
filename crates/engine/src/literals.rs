@@ -26,6 +26,8 @@ pub(super) struct Literals {
     reads: BTreeSet<(u32,i16)>,
     /// The OIDs of the types that its casts and literals have.
     has: BTreeSet<u32>,
+    /// What a call that only the catalog names stands for, over ready parts from the number on.
+    meanings: BTreeMap<usize,(usize,sql::Expr)>,
 }
 
 impl Literals {
@@ -182,6 +184,29 @@ impl Engine {
         Ok(found)
     }
 
+    /// Note what a call that only the catalog names stands for.
+    pub(super) fn note_meaning(&self,pos:usize,first:usize,e:&sql::Expr) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.meanings.insert(pos,(first,e.clone())); }
+        }
+    }
+
+    /// Replace the calls that only the catalog names with what they stand for,
+    /// as a stored expression has to bind without it.
+    fn pin_meanings(&self,e:&mut sql::Expr,bind:&impl Fn(&sql::Expr,Session) -> Result<Bound,SqlError>) {
+        if bind(e,None).is_ok() { return; }
+        let Ok((_,found))=self.noting(true,||bind(e,Some(self))) else { return; };
+        if found.meanings.is_empty() { return; }
+        let mut pending=vec![e];
+        while let Some(e)=pending.pop() {
+            if let Some((first,meaning))=found.meanings.get(&e.position) {
+                let args=match &mut e.kind { ExprKind::Function { args,.. }=>Some(std::mem::take(args)),_=>None };
+                if let Some(args)=args { *e=catalog_names::filled(meaning,*first,&args); }
+            }
+            views::children(e,&mut pending,&mut Vec::new());
+        }
+    }
+
     /// Note the columns of a function in FROM.
     pub(super) fn note_function(&self,pos:usize,columns:&[join::Slot]) {
         if let Ok(mut slot)=self.literals.try_borrow_mut() {
@@ -279,6 +304,7 @@ impl Engine {
     pub(super) fn settle_expr(&self,e:&mut sql::Expr,bind:impl Fn(&sql::Expr,Session) -> Result<Bound,SqlError>)
         -> Result<BTreeMap<usize,String>,SqlError> {
         let mut edits=self.pin_casts(e);
+        self.pin_meanings(e,&bind);
         if self.calls_user(e)? {
             let outer=self.defining_view.replace(true);
             let bound=self.noting(true,||bind(e,Some(self)));

@@ -743,7 +743,7 @@ impl<'a> Binder<'a> {
             ExprKind::Param(_) if self.clause=="trigger WHEN condition" =>
                 Err(SqlError::at("42P02","there is no parameter in a trigger WHEN condition".to_string(),at)),
             ExprKind::Param(n) => match self.engine {
-                Some(engine) => engine.parameter(*n, pos),
+                Some(engine) => engine.numbered_parameter(*n, pos),
                 None => Err(crate::params::missing(*n, pos)),
             },
             ExprKind::Null => Ok(Bound::new(Kind::Const(Value::Null), Type::Unknown, pos)),
@@ -863,7 +863,7 @@ impl<'a> Binder<'a> {
                 if let (ExprKind::Param(n), Some(engine)) = (&operand.kind, self.engine) {
                     let declared = engine.declared_oid(*n);
                     if let Some(oid) = crate::params::wire_alias(&type_name.name).filter(|&oid| matches!(declared,0|705) || declared == oid) {
-                        let b = engine.parameter(*n, pos)?;
+                        let b = engine.numbered_parameter(*n, pos)?;
                         if b.ty == Type::Unknown { engine.infer(*n, oid, pos)?; }
                         return self.cast(Bound { ty: engine.parameter(*n, pos)?.ty, ..b },
                             crate::parameter_type(oid)?, None, at, pos);
@@ -890,8 +890,10 @@ impl<'a> Binder<'a> {
                 if domain != 0 {
                     let mut b = self.bind(operand)?;
                     self.infer_domain(&mut b,domain,ty)?;
+                    let b = self.based(b,domain,ty,true)?;
                     let value = self.cast(b,ty,max_length,at,pos)?;
-                    return Ok(Bound::new(Kind::Call(format!("#domain{}",domain),vec![value]),ty,pos));
+                    let value = Bound::new(Kind::Call(format!("#domain{}",domain),vec![value]),ty,pos);
+                    return Ok(match self.engine { Some(db) => db.shown_in(value,domain), None => value });
                 }
                 if let (Some(t),ExprKind::Function { name,args,.. }) = (ty.element(),&operand.kind) {
                     if name == "array" {
@@ -939,14 +941,17 @@ impl<'a> Binder<'a> {
                 self.cast(b, ty, Some(n), at, pos)
             }
             ExprKind::Function { name, .. } if name.starts_with(crate::record_call::READY) => self.ready_part(name),
-            ExprKind::Function { name, args, star, distinct, builtin } =>
+            ExprKind::Function { name, args, star, distinct, builtin } => {
+                let before = self.call_mark();
                 self.function(name, args, *star, *distinct, *builtin, at, pos, &sql::Options::default()).map(crate::in_list::quantified).or_else(|e| {
+                    // Not for an error of a call inside an argument.
+                    if e.code != "42883" || e.position != Some(at) || *star || *distinct { return Err(e); }
                     match args.as_slice() {
-                        // Not for an error of a call inside the argument.
-                        [arg] if e.code == "42883" && e.position == Some(at) && !*star && !*distinct => self.call_field(name,arg,at,e),
+                        [arg] => self.call_field(name,arg,at,e),
                         _ => Err(e),
-                    }
-                }),
+                    }.or_else(|e| self.catalog_call(name,args,before,at,e))
+                })
+            }
             ExprKind::Case { operand, whens, else_result } => {
                 let old = self.srfs.len();
                 let mut values = Vec::new();
@@ -1140,12 +1145,14 @@ impl<'a> Binder<'a> {
             // Several OUT parameters make an unnamed row type.
             Kind::User(..) => self.engine.and_then(|db| db.output_fields(row)),
             Kind::Extra(slot) if row.ty.oid() == 2249 => self.srfs.iter().find(|(s,_)| s == slot)
-                .map(|(_,f)| f.record.iter().map(|c| (c.name.clone(),c.ty)).collect()),
+                .map(|(_,f)| f.record.clone()),
             _ => None,
         };
-        match declared.or_else(|| self.engine.and_then(|db| db.row_fields(row.ty.oid()))) {
-            Some(fields) => Ok(fields.into_iter().enumerate().map(|(i, (name, ty))|
-                (name, Bound::new(Kind::Call(format!("#attr{}", i), vec![row.clone()]), ty, row.pos))).collect()),
+        match declared.or_else(|| self.engine.and_then(|db| db.row_columns(row.ty.oid()))) {
+            Some(fields) => Ok(fields.into_iter().enumerate().map(|(i, f)| {
+                let b = Bound::new(Kind::Call(format!("#attr{}", i), vec![row.clone()]), f.ty, row.pos);
+                (f.name, self.engine.map_or_else(|| b.clone(), |db| db.shown_in(b.clone(), f.domain)))
+            }).collect()),
             // A `record` that a function returns has no fields outside FROM.
             None if matches!(row.kind,Kind::User(..)) && row.ty.oid() == 2249 =>
                 Err(SqlError::new("42809", "record type has not been registered".to_string())),
@@ -1438,6 +1445,7 @@ impl<'a> Binder<'a> {
         let coerced = if crate::builtin_domains::is(column.domain) {
             self.builtin_coerce(b, column.domain, column.ty.element().is_some(), false)?
         } else {
+            let b = self.based(b,column.domain,column.ty,false)?;
             self.try_coerce(b, column.ty, column.max_length, Coercion::Assignment, pos)?
         };
         match coerced {
@@ -1531,6 +1539,20 @@ impl<'a> Binder<'a> {
         if let Some(found) = crate::ltree_ext::operator(self, op.symbol(), &l, &r, at)? { return Ok(found); }
         if let symbol @ ("~~" | "!~~" | "~~*" | "!~~*") = op.symbol() {
             return self.like(l, r, None, symbol.starts_with('!'), symbol.ends_with('*'), at, pos);
+        }
+        if l.ty.is_text() && r.ty.is_text() {
+            // The operators of the pattern classes compare bytes, as the ordinary ones do here.
+            let c = match op.symbol() {
+                "~<~" => Some(CmpOp::Lt),
+                "~<=~" => Some(CmpOp::LtEq),
+                "~>~" => Some(CmpOp::Gt),
+                "~>=~" => Some(CmpOp::GtEq),
+                _ => None,
+            };
+            if let Some(c) = c { return self.compare(c, op.symbol(), l, r, at); }
+            if op.symbol() == "^@" {
+                return crate::scalar::bind(self, "#extstarts_with", vec![l, r], vec![Type::Text; 2], Type::Bool, at);
+            }
         }
         let db = self.engine;
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));
@@ -2129,7 +2151,9 @@ impl<'a> Binder<'a> {
                     let call = db.bind_user(self, name, args, bound, at, false)?;
                     if !db.returns_set(&call) { return Ok(call); }
                     let ty = call.ty;
-                    return self.set_target(crate::srf::Function::user(call,at),ty,pos);
+                    let domain = db.called(&call)?.results.first().map_or(0,|d| d.domain);
+                    let target = self.set_target(crate::srf::Function::user(call,at),ty,pos)?;
+                    return Ok(db.shown_in(target,domain));
                 }
             }
         }
@@ -2440,6 +2464,9 @@ impl<'a> Binder<'a> {
                 let ty = l.ty;
                 Ok(Bound::new(Kind::NullIf { value: Box::new(l), other: Box::new(r) }, ty, pos))
             }
+            ("num_nulls" | "num_nonnulls", 1..) =>
+                Ok(Bound::new(Kind::Call(name.to_string(), bound), Type::Int4, pos)),
+            ("overlaps", _) => crate::overlaps::bind(self, bound, builtin, at),
             _ => crate::functions::bind(self, name, bound, at),
         }
     }

@@ -347,6 +347,10 @@ fn bind_distinct(
     let mismatch = |e: &sql::Expr| SqlError::at(codes::INVALID_COLUMN_REFERENCE,
         String::from("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"), leftmost(e));
     for (i, k) in sort.iter().enumerate() {
+        // Sorting by the same value once more changes nothing.
+        if sort.iter().take(i).any(|earlier| earlier.bound == k.bound) {
+            continue;
+        }
         match keys.iter().zip(expressions.iter()).find(|(b, _)| **b == k.bound) {
             Some((_, e)) if skipped => return Err(mismatch(e)),
             Some(_) => indices.push(i),
@@ -1367,7 +1371,8 @@ impl Engine {
                         if name == "#field*" {
                             let row = binder.bind(args.first().ok_or_else(no_transaction)?)?;
                             for (name, bound) in binder.fields(&row)? {
-                                targets.push(Target { bound, name, origin:None, wire:None, collation: 100 });
+                                let wire = builtin::wire(&bound).or_else(|| column_wire(&bound));
+                                targets.push(Target { bound, name, origin:None, wire, collation: 100 });
                             }
                             continue;
                         }

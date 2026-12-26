@@ -11,8 +11,11 @@ pub fn character_position(text: &str, offset: usize) -> u32 {
 /// Some statements are parsed without the semicolon that ends them, which is
 /// where PostgreSQL places the error when they stop too early.
 pub fn ended_early(message: &str, text: &str, position: Option<usize>) -> Option<&'static str> {
-    let rest = text.get(position?..)?;
-    if message == "syntax error at end of input" && rest.starts_with(';') { Some("syntax error at or near \";\"") } else { None }
+    let at = position?;
+    if message != "syntax error at end of input" || !text.get(at..)?.starts_with(';') { return None; }
+    // One in a string, such as the body of a function, ends no statement.
+    let own = sql::lexer::tokenize(text).ok()?.iter().any(|t| t.start == at && matches!(t.kind, sql::lexer::TokenKind::Semicolon));
+    if own { Some("syntax error at or near \";\"") } else { None }
 }
 
 pub fn supports_encoding(value: &str) -> bool {
@@ -66,6 +69,7 @@ mod tests {
         assert!(ended_early(end, "DO", Some(2)).is_none());
         assert!(ended_early(end, "DO", Some(9)).is_none());
         assert!(ended_early(end, "DO;", None).is_none());
+        assert!(ended_early(end, "DO 'a;';", Some(5)).is_none());
         assert!(ended_early("other", "DO;", Some(2)).is_none());
     }
 

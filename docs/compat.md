@@ -193,13 +193,12 @@ Known differences, kept out of those files:
 | `default_table_access_method` naming such a method, as `pg_dump` writes for its tables | accepted | refused; only `heap` |
 | `ALTER TABLE ... SET ACCESS METHOD` | rewrites the table | records the method: every table method stores rows the same way |
 | Column default of an interval type, printed back | `'...'::interval day to second` | the text as written, `::interval` |
-| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a composite field of these types; a domain over them; `RAISE` of a `reg*` variable | `42883`; own type; own type and input rules; prints the name | accepted; `bigint` or `text`; `bigint` or `text`; prints the number |
-| A `CHECK`, default, generated column or index expression with a prefix operator other than `+`, `-` and `NOT`, as in `CHECK (@ x < 5)` or `CHECK (~i < 0)` | accepted | the statement is refused with `XX001` |
+| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a `reg*` field in the text of a whole row; an untyped literal for a `reg*` field in `ROW(...)::t`; `pg_typeof` of a domain over them; `RAISE` of a `reg*` variable | `42883`; prints the name; read by its input rules; names the domain; prints the name | accepted; prints the number; `22P02`; names the base type; prints the number |
 | `CREATE CAST` from `oid`, `name` or a `reg*` type | makes the cast | warns that the source is a domain and ignores the cast |
-| `CALL p(x)` in PL/pgSQL with an `oid`, `name` or `reg*` variable for an `INOUT` parameter | sets the variable | `42601`, not writable |
-| `DROP EXTENSION pg_trgm` while a table definition uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that constraint or index too |
+| `DROP EXTENSION pg_trgm` while a view uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that view too |
 | Row type of a relation as an array column (`orm_mv[]`) | accepted | 42704; the array type is only listed in `pg_type` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |
+| An index or constraint over `date(x)`, `int4pl(a, b)` and other functions behind a cast or operator, printed back | the call | the cast or operator, such as `(x)::date` |
 | `char(n) ~ 'x$'` | matches against the padded value | strips the padding first (`LIKE` keeps it) |
 | The notice of `DROP EXTENSION ... CASCADE` | every object dropped | those that use the extension itself |
 | `TABLESAMPLE` | its own row choice | another; the same seed still repeats |

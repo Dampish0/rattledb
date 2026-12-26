@@ -61,6 +61,39 @@ impl Numeric {
         factors.pop().ok_or_else(overflow)
     }
 
+    /// `width_bucket` of `double precision`, calculated in it.
+    pub fn float8_bucket(x: f64, low: f64, high: f64, count: i32) -> Result<i32, SqlError> {
+        if count <= 0 {
+            return Err(error("2201G", "count must be greater than zero"));
+        }
+        if x.is_nan() || low.is_nan() || high.is_nan() {
+            return Err(error("2201G", "operand, lower bound, and upper bound cannot be NaN"));
+        }
+        if low.is_infinite() || high.is_infinite() {
+            return Err(error("2201G", "lower and upper bounds must be finite"));
+        }
+        if low == high {
+            return Err(error("2201G", "lower bound cannot equal upper bound"));
+        }
+        let up = low < high;
+        if if up { x < low } else { x > low } {
+            return Ok(0);
+        }
+        if if up { x >= high } else { x <= high } {
+            return count.checked_add(1).ok_or_else(|| error("22003", "integer out of range"));
+        }
+        let (part, whole) = if up { (x - low, high - low) } else { (low - x, low - high) };
+        // The distance of two very large bounds has no value; that of their halves has.
+        let share = if whole.is_infinite() {
+            let whole = high / 2.0 - low / 2.0;
+            (x / 2.0 - low / 2.0) / whole
+        } else {
+            part / whole
+        };
+        let index = (count as f64 * share) as i32;
+        Ok(index.min(count.saturating_sub(1)).saturating_add(1))
+    }
+
     /// SQL width_bucket with either direction of bounds. Use exact integer
     /// division so a value just below a boundary stays in the lower bucket.
     pub fn width_bucket(&self, low: &Self, high: &Self, count: i32) -> Result<i32, SqlError> {

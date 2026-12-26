@@ -440,7 +440,7 @@ impl Engine {
         let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead)?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
-        let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],ahead,width,&sources)?;
+        let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
         let tables = self.members(table,target.only);
         // A row of a view is locked as the row of the table below it.
         let below: BTreeMap<u32,inherit::Member> = events.stored(self)?.into_iter().map(|t| (t.table.oid,t)).collect();

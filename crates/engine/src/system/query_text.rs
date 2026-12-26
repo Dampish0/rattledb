@@ -728,6 +728,10 @@ impl<'a> Printer<'a> {
                 self.part(a,false,Around::Other)?;
                 self.put(")");
             }
+            Shape::Overlaps => {
+                for (e,word) in args.iter().zip(["((",", ",") OVERLAPS (",", "]) { self.put(word); self.expr(e,false)?; }
+                self.put("))");
+            }
             Shape::Extract => {
                 let Form::Const(field) = &a.kind else { return None; };
                 self.put(&format!("EXTRACT({} FROM ",field));

@@ -61,7 +61,8 @@ SELECT list; the set-returning forms may not.
   borrow slices. Other row sets are vectors. Preserve their order.
 * Jsonb has `contains` (@>, reverse for <@), `exists`, `exists_any`,
   `exists_all`, `concat`, `delete(&[&str])` (one or many names),
-  `delete_index`, `delete_path` and `strip_nulls`. Omit NULL entries
+  `delete_index`, `delete_path` and `strip_nulls`
+  (`Json::without_nulls` for `json`, which keeps numbers as written). Omit NULL entries
   in existence and name-deletion lists.
 * `set(path, value, create)`, `insert(path, value, after)`,
   `set_lax(path, optional_value, create, optional_treatment)` and

@@ -1,0 +1,98 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select extract(hour from timetz '10:11:12.5+02'), extract(minute from timetz '10:11:12.5+02'), extract(second from timetz '10:11:12.5+02');
+--
+columns: extract (numeric 1700) | extract (numeric 1700) | extract (numeric 1700)
+row: 10 | 11 | 12.500000
+tag: SELECT 1
+
+=== #2 (line 3)
+select extract(epoch from timetz '10:11:12.5+02'), date_part('epoch', timetz '00:00:00+05'), extract(msec from timetz '10:11:12.5+02'), extract(us from timetz '10:11:12.5+02');
+--
+columns: extract (numeric 1700) | date_part (float8 701) | extract (numeric 1700) | extract (numeric 1700)
+row: 29472.500000 | -18000 | 12500.000 | 12500000
+tag: SELECT 1
+
+=== #3 (line 4)
+select extract(timezone from timetz '10:11:12-03:30'), extract(timezone_hour from timetz '10:11:12-03:30'), extract(timezone_minute from timetz '10:11:12-03:30');
+--
+columns: extract (numeric 1700) | extract (numeric 1700) | extract (numeric 1700)
+row: -12600 | -3 | -30
+tag: SELECT 1
+
+=== #4 (line 5)
+select pg_typeof(date_part('hour', timetz '10:11:12+02')), pg_typeof(extract(hour from timetz '10:11:12+02')), date_part(null, timetz '10:11:12+02');
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | date_part (float8 701)
+row: double precision | numeric | NULL
+tag: SELECT 1
+
+=== #5 (line 6)
+select extract(day from timetz '10:11:12+02');
+--
+ERROR 0A000 unit "day" not supported for type time with time zone
+
+=== #6 (line 7)
+select extract(julian from timetz '10:11:12+02');
+--
+ERROR 0A000 unit "julian" not supported for type time with time zone
+
+=== #7 (line 8)
+select extract(bogus from timetz '10:11:12+02');
+--
+ERROR 22023 unit "bogus" not recognized for type time with time zone
+
+=== #8 (line 9)
+select extract(hour from time '10:11:12'), extract(timezone from timestamptz '2026-01-01 00:00+00') = extract(timezone from timestamptz '2026-01-01 00:00+00');
+--
+columns: extract (numeric 1700) | ?column? (bool 16)
+row: 10 | t
+tag: SELECT 1
+
+=== #9 (line 10)
+select extract(timezone from time '10:11:12');
+--
+ERROR 0A000 unit "timezone" not supported for type time without time zone
+
+=== #10 (line 11)
+select extract(qtr from date '2026-04-02'), date_trunc('qtr', timestamp '2026-05-02');
+--
+columns: extract (numeric 1700) | date_trunc (timestamp 1114)
+row: 2 | 2026-04-01 00:00:00
+tag: SELECT 1
+
+=== #11 (line 12)
+create table shifts(id int, starts timetz);
+--
+tag: CREATE TABLE
+
+=== #12 (line 13)
+insert into shifts values (1, '08:30+02'), (2, '22:15:30-05'), (3, null);
+--
+tag: INSERT 0 3
+
+=== #13 (line 14)
+select id, extract(hour from starts), date_part('minute', starts) from shifts order by id;
+--
+columns: id (int4 23) | extract (numeric 1700) | date_part (float8 701)
+row: 1 | 8 | 30
+row: 2 | 22 | 15
+row: 3 | NULL | NULL
+tag: SELECT 3
+
+=== #14 (line 15)
+create index shifts_hour on shifts(extract(hour from starts));
+--
+tag: CREATE INDEX
+
+=== #15 (line 16)
+drop table shifts;
+--
+tag: DROP TABLE
+
+=== #16 (line 17)
+select extract(quarters from date '2026-04-02');
+--
+ERROR 22023 unit "quarters" not recognized for type date

@@ -12,6 +12,15 @@ pub(crate) fn row_type(relation: u32) -> u32 {
     0
 }
 
+/// The system relation whose row type is `oid`, or 0.
+pub(crate) fn of_row_type(oid: u32) -> u32 {
+    for line in metadata::COMPOSITES.lines() {
+        let mut f = line.split('|');
+        if int(f.next().unwrap_or("")) == oid { return int(f.nth(1).unwrap_or("")); }
+    }
+    0
+}
+
 /// PostgreSQL implements both sides of an FK with internal triggers.
 /// psql and pg_dump use this flag to decide whether to query constraints.
 pub(crate) fn has_triggers(db:&Engine,t:&Table) -> bool {

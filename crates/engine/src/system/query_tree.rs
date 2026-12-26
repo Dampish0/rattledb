@@ -17,7 +17,7 @@ pub(crate) enum Link { Scalar, Exists, Array, Any(String), All(String) }
 
 /// The calls that PostgreSQL prints in SQL's own syntax.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Shape { CollationFor, Zone, Extract, Trim(&'static str), Position, Substring, Similar, Overlay }
+pub(crate) enum Shape { CollationFor, Zone, Extract, Trim(&'static str), Position, Substring, Similar, Overlay, Overlaps }
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Form {
@@ -678,6 +678,8 @@ impl<'a> Reader<'a> {
                 let found = make(Form::Query { link,test,row,query },16);
                 if not { make(Form::Not(Box::new(found)),16) } else { found }
             }
+            // Without its source, a call of the built-in function is taken for the operator.
+            ExprKind::Function { name,args,builtin: true,.. } if name == "overlaps" && self.tokens.is_empty() => self.shaped(Shape::Overlaps,name,args)?,
             ExprKind::Function { name,args,star,distinct,.. } => match self.function(name,args,*star,*distinct,at,None) {
                 Some(node) => node,
                 // `column(row)` for `row.column`.
@@ -881,7 +883,7 @@ impl<'a> Reader<'a> {
                 let ty = match name { "current_date" => 1082, "current_time" => 1266, "current_timestamp" => 1184, "localtime" => 1083, "localtimestamp" => 1114, _ => 19 };
                 return Some(make(Form::Keyword(name.to_ascii_uppercase()),ty));
             }
-            "merge_action" | "make_interval" | "overlaps" | "normalize" | "is_normalized" => return None,
+            "merge_action" | "make_interval" | "normalize" | "is_normalized" => return None,
             "similar" | "!similar" => {
                 let mut args = self.list(args)?.into_iter();
                 let left = args.next()?;
@@ -891,6 +893,9 @@ impl<'a> Reader<'a> {
             "timezone" if here == "at" && args.len() == 2 => return self.shaped(Shape::Zone,name,args),
             "extract" => return self.shaped(Shape::Extract,name,args),
             "position" => return self.shaped(Shape::Position,name,args),
+            // The operator follows a row; a call by name never follows a parenthesis.
+            "overlaps" if here == "overlaps" && self.token(at).and_then(|n| n.checked_sub(1)).and_then(|n| self.tokens.get(n)).is_some_and(|t| t.kind == TokenKind::RParen) =>
+                return self.shaped(Shape::Overlaps,name,args),
             "btrim" | "ltrim" | "rtrim" if here == "trim" => {
                 return self.shaped(Shape::Trim(match name { "btrim" => "BOTH", "ltrim" => "LEADING", _ => "TRAILING" }),name,args);
             }

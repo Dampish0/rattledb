@@ -86,7 +86,7 @@ fn turn_over(db: &mut Engine, turn: &mut dyn Turn, commit: bool, chain: bool) ->
 struct Kept {
     stack: functions_user::CallStack,
     stmt_start: i64,
-    locals: Vec<String>,
+    locals: functions_user::Locals,
     params: Option<params::Parameters>,
     runtime: Runtime,
     plans: Plans,
@@ -182,7 +182,8 @@ impl Engine {
             });
             let source = named.or_else(|| sources.get(i));
             // A variable of another type would need a cast, and isn't a target.
-            let target = source.and_then(|s| self.variable(s)).filter(|(_,ty)| a.declared.poly != 0 || ty.map_or(true,|oid| oid == a.ty.oid()));
+            let declared = self.domain_wire(a.declared.domain,a.ty).unwrap_or_else(|| a.ty.oid());
+            let target = source.and_then(|s| self.variable(s)).filter(|(_,ty)| a.declared.poly != 0 || ty.map_or(true,|oid| oid == declared));
             targets.push(target.map(|(name,_)| name).ok_or_else(|| {
                 let label = if a.name.is_empty() { i.saturating_add(1).to_string() } else { format!("\"{}\"", a.name) };
                 SqlError::new("42601", format!("procedure parameter {} is an output parameter but corresponding argument is not writable", label))
@@ -203,7 +204,7 @@ impl Engine {
         };
         let place = match &e.kind {
             ExprKind::Param(n) => Some((*n as usize).checked_sub(1)?),
-            _ => Some(self.locals.iter().position(|l| l == &name)?),
+            _ => Some(self.locals.names.iter().position(|l| l == &name)?),
         };
         let ty = place.and_then(|i| self.params.as_ref()?.oid(i));
         Some((name,ty))

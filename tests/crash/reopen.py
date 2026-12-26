@@ -73,12 +73,27 @@ class Server:
 
     def __init__(self, data):
         self.data, self.log = data, f"{data}.log"
+        for _ in range(5):
+            self.start()
+            if self.listens():
+                return
+
+    def start(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         with open(self.log, "w") as out:
-            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", data],
+            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data],
                                             stdout=out, stderr=subprocess.STDOUT)
+
+    def listens(self):
+        """False if another server took the port first, which would answer in its place."""
+        until = time.time() + 20
+        while time.time() < until and self.process.poll() is None:
+            if "listening on" in Path(self.log).read_text(errors="replace"):
+                return True
+            time.sleep(0.02)
+        return self.process.poll() is None or "in use" not in self.said()
 
     def connect(self, database="rattledb", user="rattledb"):
         until, last = time.time() + 20, "no answer"

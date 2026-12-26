@@ -608,7 +608,8 @@ impl Engine {
                 }
                 Data::Multirange(_) => ("m","R",0,-1,false,N),
                 Data::Domain(d) => {
-                    let over = if d.parent != 0 { d.parent } else { d.ty.oid() };
+                    let over = if builtin_domains::is(d.parent) { builtin_domains::wire_oid(d.parent,d.ty.element().is_some()) }
+                        else if d.parent != 0 { d.parent } else { d.ty.oid() };
                     let default = d.default.as_ref().and_then(|e|stored(self,Place::Value(over),e,false)).map_or(N,|s|Value::Text(s.0));
                     if name == "domains" {
                         rows.push(&[("domain_catalog",text(&self.settings.database)),("domain_schema",text(self.space_name(t.schema))),

@@ -151,6 +151,8 @@ EXISTS`. None can be dropped. `COMMENT ON LANGUAGE` is kept.
 
 * DECLARE with defaults, CONSTANT, NOT NULL, table.column%TYPE,
   table%ROWTYPE, var%TYPE (also with `[]`), RECORD and every user type.
+  A variable can be named with its block's label or its routine's name:
+  `outer_block.n`, `f.x`.
   Use := or = for assignment. `name ALIAS FOR $1` gives a variable another name.
 * A variable of a composite or row type, NEW, OLD and a record work both
   field by field and as a whole value: `to_jsonb(NEW)`, `f(r)`,

@@ -540,10 +540,12 @@ impl Writer {
             String(s) => { self.0.push(3); self.text(s)?; }
             Unary { op, operand } => {
                 self.0.push(4);
-                self.0.push(match op {
-                    UnaryOp::Not => 0, UnaryOp::Minus => 1, UnaryOp::Plus => 2,
-                    UnaryOp::Other(_) => return Err(invalid()),
-                });
+                match op {
+                    UnaryOp::Not => self.0.push(0),
+                    UnaryOp::Minus => self.0.push(1),
+                    UnaryOp::Plus => self.0.push(2),
+                    UnaryOp::Other(symbol) => { self.0.push(3); self.text(symbol)?; }
+                }
                 self.expr(operand, d)?;
             }
             Binary { op, left, right } => {
@@ -1138,6 +1140,11 @@ impl<'a> Reader<'a> {
             4 => {
                 let op = match self.byte()? {
                     0 => UnaryOp::Not, 1 => UnaryOp::Minus, 2 => UnaryOp::Plus,
+                    3 => match self.binary()? {
+                        BinaryOp::Other(symbol) => UnaryOp::Other(symbol),
+                        // A symbol that also stands between two operands.
+                        known => UnaryOp::Other(known.symbol().to_string()),
+                    },
                     _ => return Err(invalid()),
                 };
                 Unary { op, operand: self.boxed(d)? }

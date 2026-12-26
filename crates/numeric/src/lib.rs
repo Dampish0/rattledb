@@ -5,11 +5,13 @@ mod arithmetic;
 pub use aggregate::{Accumulator, Aggregate};
 mod functions;
 mod format;
+mod format_input;
 mod math;
 #[cfg(test)]
 mod fixtures;
 #[cfg(test)]
 mod tests;
+mod template;
 mod text;
 mod wire;
 

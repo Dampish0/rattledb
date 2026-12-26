@@ -153,7 +153,8 @@ The C-locale keyword set comes from pg_get_keywords() excluding category U.
 Keep engine concat, concat_ws, left, right, repeat, reverse, initcap, lpad, rpad, split_part, md5(text),
 substring, position, trim, replace, length, lower, upper, abs, power, mod, sign, round, trunc, ceil, floor,
 sqrt and div. Keep existing int4/int8 arithmetic. The shared input parser covers all integer widths.
-Optional erf and erfc are omitted because std lacks them. The diagnostic comparison covers primary messages
+The engine maps `ltrim`/`rtrim(bytea,bytea)`, `array_fill` (`array::Array::fill`), `width_bucket(value, thresholds)`
+and `json_strip_nulls` itself. Optional erf and erfc are omitted because std lacks them. The diagnostic comparison covers primary messages
 and SQLSTATE. Run `python crates/builtins/record.py` against rattledb-ref-lib to rebuild the embedded fixtures.
 The recorded set has 5,245 cases (913 errors). Digest vectors and random round-trips run separately.
 

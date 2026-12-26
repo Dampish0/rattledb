@@ -1,0 +1,252 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table t1 (a int, n int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into t1 values (1, 10), (2, 20);
+--
+tag: INSERT 0 2
+
+=== #3 (line 4)
+create function one(n int) returns int language plpgsql as $$ <<o>> declare n int := 5; begin <<i>> declare n int := 7; begin o.n := o.n + 1; i.n := i.n + one.n; return o.n * 1000 + i.n * 10 + n; end; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 5)
+select one(3);
+--
+columns: one (int4 23)
+row: 6110
+tag: SELECT 1
+
+=== #5 (line 6)
+create function two(n int) returns int language plpgsql as $$ <<i>> declare n int := 5; begin <<o>> declare n int := 7; begin o.n := o.n + 1; i.n := i.n + two.n; return o.n * 1000 + i.n * 10 + n; end; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 7)
+select two(3), one(3);
+--
+columns: two (int4 23) | one (int4 23)
+row: 8088 | 6110
+tag: SELECT 1
+
+=== #7 (line 8)
+create function three(n int) returns int language plpgsql as $$ <<l>> begin for n in 1..2 loop three.n := three.n + n; end loop; return three.n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+select three(10);
+--
+columns: three (int4 23)
+row: 13
+tag: SELECT 1
+
+=== #9 (line 10)
+create function four() returns text language plpgsql as $$ declare s text := ''; begin <<l>> for i in 1..3 loop s := s || l.i; end loop; return four.s; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 11)
+select four();
+--
+ERROR 42P01 missing FROM-clause entry for table "four"
+
+=== #11 (line 12)
+create function five(a int) returns setof int language sql as $$ select n from t1 where t1.a = five.a $$;
+--
+tag: CREATE FUNCTION
+
+=== #12 (line 13)
+select five(2);
+--
+columns: five (int4 23)
+row: 20
+tag: SELECT 1
+
+=== #13 (line 14)
+create function six(a int) returns int language sql return six.a + 1;
+--
+tag: CREATE FUNCTION
+
+=== #14 (line 15)
+select six(2);
+--
+columns: six (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #15 (line 16)
+create function seven(out x int, out y text) language plpgsql as $$ begin seven.x := 4; seven.y := 'y' || seven.x; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #16 (line 17)
+select * from seven();
+--
+columns: x (int4 23) | y (text 25)
+row: 4 | y4
+tag: SELECT 1
+
+=== #17 (line 18)
+create function eight() returns int language plpgsql as $$ <<o>> declare r record; begin select 1 as v, 2 as w into r; o.r.v := 5; return r.v + r.w; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #18 (line 19)
+select eight();
+--
+columns: eight (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #19 (line 20)
+create function nine() returns int[] language plpgsql as $$ <<o>> declare a int[] := '{1,2}'; begin o.a[2] := 7; return o.a; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #20 (line 21)
+select nine();
+--
+columns: nine (? 1007)
+row: {1,7}
+tag: SELECT 1
+
+=== #21 (line 22)
+create function ten() returns int language plpgsql as $$ <<o>> declare n int; begin select 4 into o.n; get diagnostics o.n = row_count; return o.n; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #22 (line 23)
+select ten();
+--
+columns: ten (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #23 (line 24)
+create function bad1() returns int language plpgsql as $$ <<o>> declare n int; begin o.m := 1; return 1; end $$;
+--
+ERROR 42601 "o.m" is not a known variable [position 86]
+
+=== #24 (line 25)
+create function bad2() returns int language plpgsql as $$ <<o>> declare n constant int := 1; begin o.n := 1; return 1; end $$;
+--
+ERROR 22005 variable "n" is declared CONSTANT [position 100]
+
+=== #25 (line 26)
+create function bad3() returns int language plpgsql as $$ <<o>> declare n int; begin return o.m; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #26 (line 27)
+select bad3();
+--
+ERROR 42P01 missing FROM-clause entry for table "o"
+
+=== #27 (line 28)
+create function bad4() returns int language plpgsql as $$ begin return $1; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #28 (line 29)
+select bad4();
+--
+ERROR 42P02 there is no parameter $1
+
+=== #29 (line 30)
+create function typed() returns text language plpgsql as $$ <<o>> declare "A b" numeric(4,1) := 2.25; c "A b"%type := 3.35; d o.c%type := 4.45; begin return "A b" || ' ' || c || ' ' || d; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #30 (line 31)
+select typed();
+--
+columns: typed (text 25)
+row: 2.3 3.4 4.5
+tag: SELECT 1
+
+=== #31 (line 32)
+do $$ declare x int := 1; begin x := ; end $$;
+--
+ERROR 42601 assignment source returned 0 columns
+
+=== #32 (line 33)
+do $$ declare x int := 1; begin if false then x := ; end if; raise notice '%', x; end $$;
+--
+notice: NOTICE 00000 1
+tag: DO
+
+=== #33 (line 34)
+do $$ declare x int[]; begin x[1] := ; end $$;
+--
+ERROR 42601 assignment source returned 0 columns
+
+=== #34 (line 35)
+do $$ declare x int; begin x := case when true then 1 else 2 end; raise notice '%', x; end $$;
+--
+notice: NOTICE 00000 1
+tag: DO
+
+=== #35 (line 36)
+create function classes() returns setof pg_class language sql as $$ select * from pg_class where relname = 'pg_type' $$;
+--
+tag: CREATE FUNCTION
+
+=== #36 (line 37)
+select relname from classes();
+--
+columns: relname (name 19)
+row: pg_type
+tag: SELECT 1
+
+=== #37 (line 38)
+create function space(n pg_namespace) returns text language sql as $$ select n.nspname::text $$;
+--
+tag: CREATE FUNCTION
+
+=== #38 (line 39)
+select space(s) from pg_namespace s where nspname = 'pg_catalog';
+--
+columns: space (text 25)
+row: pg_catalog
+tag: SELECT 1
+
+=== #39 (line 40)
+create function named() returns text language plpgsql as $$ declare c pg_class; begin select * into c from pg_class where relname = 'pg_proc'; return c.relname || c.relkind::text; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #40 (line 41)
+select named();
+--
+columns: named (text 25)
+row: pg_procr
+tag: SELECT 1
+
+=== #41 (line 42)
+select pg_typeof(c) from pg_class c limit 1;
+--
+columns: pg_typeof (? 2206)
+row: pg_class
+tag: SELECT 1
+
+=== #42 (line 43)
+execute nothing(1);
+--
+ERROR 26000 prepared statement "nothing" does not exist
+
+=== #43 (line 44)
+drop function one, two, three, four, five, six, seven, eight, nine, ten, bad3, bad4, typed, classes, space, named;
+--
+tag: DROP FUNCTION
+
+=== #44 (line 45)
+drop table t1;
+--
+tag: DROP TABLE

@@ -1,0 +1,94 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select '1y2mon3d'::interval, '1y2mon3d4h5m6s'::interval, '2d12:30'::interval, '1y2'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: 1 year 2 mons 3 days | 1 year 2 mons 3 days 04:05:06 | 2 days 12:30:00 | 1 year 00:00:02
+tag: SELECT 1
+
+=== #2 (line 3)
+select '3h30m'::interval, '-1d2h'::interval, '1.5h20s'::interval, '1d2h ago'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: 03:30:00 | -1 days +02:00:00 | 01:30:20 | -1 days -02:00:00
+tag: SELECT 1
+
+=== #3 (line 4)
+select '1h2h'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "1h2h" [position 8]
+
+=== #4 (line 5)
+select '1y2x'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "1y2x" [position 8]
+
+=== #5 (line 6)
+select '1d2x3'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "1d2x3" [position 8]
+
+=== #6 (line 7)
+select 'y1'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "y1" [position 8]
+
+=== #7 (line 8)
+select interval '1d2h3m' hour, interval '1y2mon' year;
+--
+columns: interval (? 1186) | interval (? 1186)
+row: 1 day 02:00:00 | 1 year
+tag: SELECT 1
+
+=== #8 (line 9)
+select 'P1Y2M'::interval, 'P1DT2H3M'::interval, 'PT5M'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: 1 year 2 mons | 1 day 02:03:00 | 00:05:00
+tag: SELECT 1
+
+=== #9 (line 10)
+select '10ms5us'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "10ms5us" [position 8]
+
+=== #10 (line 11)
+select '10ms 5us'::interval, '1s5us'::interval, '1dec2y'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: 00:00:00.010005 | 00:00:01.000005 | 12 years
+tag: SELECT 1
+
+=== #11 (line 13)
+select '0x1F'::oid, '0X1f'::oid, '010'::oid, '-010'::oid, '-1'::oid, '+7'::oid, ' 12 '::oid, '0'::oid;
+--
+columns: oid (oid 26) | oid (oid 26) | oid (oid 26) | oid (oid 26) | oid (oid 26) | oid (oid 26) | oid (oid 26) | oid (oid 26)
+row: 31 | 31 | 8 | 4294967288 | 4294967295 | 7 | 12 | 0
+tag: SELECT 1
+
+=== #12 (line 14)
+select '08'::oid;
+--
+ERROR 22P02 invalid input syntax for type oid: "08" [position 8]
+
+=== #13 (line 15)
+select '0x'::oid;
+--
+ERROR 22P02 invalid input syntax for type oid: "0x" [position 8]
+
+=== #14 (line 16)
+select '0o17'::oid;
+--
+ERROR 22P02 invalid input syntax for type oid: "0o17" [position 8]
+
+=== #15 (line 17)
+select '0x1FFFFFFFF'::oid;
+--
+ERROR 22003 value "0x1FFFFFFFF" is out of range for type oid [position 8]
+
+=== #16 (line 18)
+select '-2147483649'::oid;
+--
+ERROR 22003 value "-2147483649" is out of range for type oid [position 8]

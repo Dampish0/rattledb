@@ -304,7 +304,8 @@ operator can stop a session that queued DDL is waiting behind.
 ## Limits
 
 Locking SELECT materializes the joined candidates before locking.
-Joins without an index probe are nested loops. Locks reach through outer
+Joins without an index probe look up equal values, or else compare every
+pair of rows. Locks reach through outer
 joins, parenthesized joins, subqueries in FROM and views, and a
 conflicting commit makes the whole join run again on the new row. WITH
 TIES in a locking query raises `0A000`, which PostgreSQL accepts with a

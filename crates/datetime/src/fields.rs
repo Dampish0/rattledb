@@ -71,6 +71,29 @@ fn supported(k: Kind, f: &str) -> Option<bool> {
     })
 }
 
+fn zoned_error(name: &str, unsupported: bool) -> SqlError {
+    let mut e = field_error(Time,name,unsupported);
+    e.message = e.message.replace("without","with");
+    e
+}
+
+/// The fields that a time of day and its zone have.
+fn clock_part(f: &str, t: i64, zone: Zone) -> Option<Part> {
+    let sec = t%MINUTE;
+    let east = zone.0 as i64;
+    Some(match f {
+        "hour" => int(t/HOUR),
+        "minute" => int(t/MINUTE%60),
+        "second" => decimal(sec as i128,6),
+        "milliseconds" => decimal(sec as i128,3),
+        "microseconds" => int(sec),
+        "timezone" => int(east),
+        "timezone_hour" => int(east/3600),
+        "timezone_minute" => int(east/60%60),
+        _ => return None,
+    })
+}
+
 impl Temporal {
     /// SQL extract as (decimal text including trailing zeros, scale).
     /// Infinity has scale zero. None denotes SQL NULL.
@@ -81,6 +104,21 @@ impl Temporal {
     /// SQL date_part, with the same NULL behavior as extract.
     pub fn date_part(self, field: &str, zone: Zone) -> Res<Option<f64>> {
         Ok(self.part(field,zone)?.map(|p| p.float))
+    }
+
+    /// The fields of a time in its own zone, as `extract` and `date_part` have them.
+    pub fn zoned_part(self, field: &str, zone: Zone) -> Res<(String,f64)> {
+        let T(t) = self.0 else { return Err(err("42883","expected a time")); };
+        let lower = field.to_ascii_lowercase();
+        let f = unit(&lower);
+        let part = if f == "epoch" {
+            decimal(t as i128 - zone.0 as i128*SECOND as i128,6)
+        } else if time_unit(f).is_some() || matches!(f,"timezone" | "timezone_hour" | "timezone_minute") {
+            clock_part(f,t,zone).ok_or_else(|| zoned_error(&lower,true))?
+        } else {
+            return Err(zoned_error(&lower,supported(Date,f).is_some()));
+        };
+        Ok((part.text,part.float))
     }
 
     fn epoch(self) -> Part {
@@ -129,16 +167,8 @@ impl Temporal {
         if f == "epoch" { return Ok(Some(self.epoch())); }
         let (n,t) = match self.0 { T(v) => (0,v), _ => self.local(zone) };
         let fixed = match self.0 { Tz(us) => zone.at(us), _ => zone };
-        let sec = t%MINUTE;
+        if let Some(part) = clock_part(f,t,fixed) { return Ok(Some(part)); }
         let result = match f {
-            "hour" => int(t/HOUR),
-            "minute" => int(t/MINUTE%60),
-            "second" => decimal(sec as i128,6),
-            "milliseconds" => decimal(sec as i128,3),
-            "microseconds" => int(sec),
-            "timezone" => int(fixed.0 as i64),
-            "timezone_hour" => int(fixed.0 as i64/3600),
-            "timezone_minute" => int(fixed.0 as i64/60%60),
             "julian" if k == Date => int(n+JULIAN),
             "julian" => julian(n,t),
             _ => {

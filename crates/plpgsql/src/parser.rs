@@ -114,16 +114,19 @@ impl<'a> Cursor<'a> {
         Err(self.bad())
     }
 
-    /// Ignore delimiters within SQL CASE and nested expressions.
+    /// Ignore delimiters within nested expressions and, but for a semicolon,
+    /// SQL CASE.
     pub fn until(&mut self, stops: &[&str]) -> String {
         let start = self.i;
-        let mut depth = 0usize;
+        let (mut depth, mut cases) = (0usize, 0usize);
         while self.word(0) != "" {
             let w = self.word(0);
-            if depth == 0 && stops.contains(&w) { break; }
+            if depth == 0 && (cases == 0 || w == ";") && stops.contains(&w) { break; }
             match w {
-                "(" | "[" | "case" => depth = depth.saturating_add(1),
-                ")" | "]" | "end" => depth = depth.saturating_sub(1),
+                "(" | "[" => depth = depth.saturating_add(1),
+                ")" | "]" => depth = depth.saturating_sub(1),
+                "case" => cases = cases.saturating_add(1),
+                "end" => cases = cases.saturating_sub(1),
                 _ => {}
             }
             self.bump();
@@ -156,6 +159,17 @@ impl<'a> Cursor<'a> {
         while self.eat(",") { v.push(self.qualified()?); }
         Ok(v)
     }
+}
+
+/// The variable whose type `spec`, as `v%TYPE`, copies: its name, a field or
+/// the name in the block of that name, and whether it's an array of them.
+pub(super) fn same_type(spec: &str) -> Option<(String, Option<String>, bool)> {
+    if !spec.contains('%') { return None; }
+    let mut p = Cursor::new(spec).ok()?;
+    let base = p.id().ok()?;
+    let field = if p.eat(".") { Some(p.id().ok()?) } else { None };
+    if !(p.eat("%") && p.eat("type")) { return None; }
+    Some((base, field, !p.word(0).is_empty()))
 }
 
 pub struct Program(pub(super) Stmt);
@@ -325,9 +339,9 @@ impl Cursor<'_> {
         Ok(Op::Block(label, decls, body, handlers))
     }
 
-    /// The value of an assignment.
+    /// The value of an assignment. That there is none only shows when it runs.
     fn assigned(&mut self) -> Result<String> {
-        if self.word(0) == ";" { return Err(self.bad()); }
+        if self.word(0) == ";" { return Ok(String::new()); }
         self.sql_expr(&[";"])
     }
 

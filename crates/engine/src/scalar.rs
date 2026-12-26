@@ -100,6 +100,9 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("factorial",1) => (vec![Int8],Numeric),
         ("scale" | "min_scale",1) => (vec![Numeric],Int4),
         ("trim_scale",1) => (vec![Numeric],Numeric),
+        // Whole numbers fit both forms, of which `float8` is preferred.
+        ("width_bucket",4) if args.iter().take(3).any(|a| matches!(a.ty,Float4 | Float8)) || args.iter().take(3).all(|a| a.ty != Numeric) =>
+            (vec![Float8,Float8,Float8,Int4],Int4),
         ("width_bucket",4) => (vec![Numeric,Numeric,Numeric,Int4],Int4),
         ("pg_sleep",1) => (vec![Float8],Text),
         ("random",0) => (vec![],Float8),
@@ -117,8 +120,16 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("current_date",0) => (vec![],Date),
         ("localtime",0) => (vec![],Time),
         ("current_time",0) => (vec![],Timetz),
+        // The session's zone.
+        ("timezone",1) => match ty(0) {
+            Time | Timetz => (vec![Timetz],Timetz),
+            Timestamp => (vec![Timestamp],Timestamptz),
+            _ => (vec![Timestamptz],Timestamp),
+        },
         ("timezone",2) if matches!(ty(1),Time | Timetz) => (vec![if ty(0) == Interval { Interval } else { Text },Timetz],Timetz),
         ("timezone",2) => (vec![if ty(0) == Interval { Interval } else { Text },stamp(ty(1))],if ty(1) == Timestamp { Timestamptz } else { Timestamp }),
+        // Only `extract` knows which fields a date has.
+        ("date_part",2) if ty(1) == Date => (vec![Text,Timestamp],Float8),
         ("extract" | "date_part",2) => (vec![Text,ty(1)], if name == "extract" { Numeric } else { Float8 }),
         // A `time` is cast to `interval`; there is no three-argument form.
         ("date_trunc",2) if ty(1) == Time => (vec![Text,Interval],Interval),
@@ -126,6 +137,7 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
             let t = if ty(1) == Interval { Interval } else { stamp(ty(1)) };
             optional(vec![Text,t,Text],t)
         }
+        ("date_add" | "date_subtract",2..=3) => optional(vec![Timestamptz,Interval,Text],Timestamptz),
         ("date_bin",3) => { let t = stamp(ty(1)); (vec![Interval,t,t],t) }
         ("age",1..=2) => (vec![stamp(ty(0));n],Interval),
         ("make_date",3) => (vec![Int4;3],Date),
@@ -136,7 +148,14 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("to_timestamp",1) => (vec![Float8],Timestamptz),
         ("to_timestamp",2) => (vec![Text,Text],Timestamptz),
         ("to_date",2) => (vec![Text,Text],Date),
-        ("to_char",2) => (vec![match ty(0) { Date => Timestamptz, Int4 | Int8 => Numeric, t => t },Text],Text),
+        ("to_char",2) => (vec![match ty(0) {
+            Date => Timestamptz,
+            Int2 => Float8,
+            Time => Interval,
+            t @ (Int4 | Int8 | Numeric | Float4 | Float8 | Timestamp | Timestamptz | Interval) => t,
+            _ => return None,
+        },Text],Text),
+        ("to_number",2) => (vec![Text,Text],Numeric),
         ("justify_interval" | "justify_hours" | "justify_days",1) => (vec![Interval],Interval),
         ("isfinite",1) if ty(0).temporal().is_some() => (vec![ty(0)],Bool),
         ("row_to_json",1 | 2) if matches!(ty(0),Named(_)) => (optional(vec![Unknown,Bool],Json)),
@@ -148,6 +167,7 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("json_typeof",1) => (vec![Json],Text),
         ("jsonb_array_length",1) => (vec![Jsonb],Int4),
         ("json_array_length",1) => (vec![Json],Int4),
+        ("json_strip_nulls",1) => (vec![Json],Json),
         ("jsonb_strip_nulls",1) => (vec![Jsonb],Jsonb),
         ("jsonb_set" | "jsonb_insert",3..=4) | ("jsonb_set_lax",3..=5) =>
             optional(vec![Jsonb,Array(25),Jsonb,Bool,Text],Jsonb),
@@ -191,6 +211,11 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
             _ => Jsonb(json::Jsonb::build_object(&items)?),
         });
     }
+    if matches!(name,"num_nulls" | "num_nonnulls") {
+        let nulls = name == "num_nulls";
+        return Ok(Int4(i32::try_from(a.iter().filter(|v| v.is_null() == nulls).count()).unwrap_or(i32::MAX)));
+    }
+    if name == "overlaps" { return crate::overlaps::apply(db,a); }
     if crate::signals::volatile(name) { return db.signal_function(name,a); }
     if a.iter().enumerate().any(|(i,v)| v.is_null() && !(name == "jsonb_set_lax" && i == 2)) { return Ok(Null); }
     if crate::lo_functions::is_function(name) { return db.large_object_function(name,a); }
@@ -208,6 +233,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
             Ok(Text(String::new()))
         }
         ("factorial",[Int8(x)]) => Ok(Number(types::Numeric::factorial(*x)?)),
+        ("width_bucket",[Float8(x),Float8(lo),Float8(hi),Int4(n)]) => Ok(Int4(numeric::Numeric::float8_bucket(*x,*lo,*hi,*n)?)),
         ("width_bucket",[Number(x),Number(lo),Number(hi),Int4(n)]) => Ok(Int4(x.width_bucket(lo,hi,*n)?)),
         ("scale",[Number(x)]) => Ok(x.scale().map(Int4).unwrap_or(Null)),
         ("min_scale",[Number(x)]) => Ok(x.min_scale().map(Int4).unwrap_or(Null)),
@@ -221,7 +247,11 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
                 return Err(SqlError::new("2201E", if *x == 0.0 { "cannot take logarithm of zero" }
                     else { "cannot take logarithm of a negative number" }.to_string()));
             }
-            Ok(Float8(match name { "exp" => x.exp(), "ln" => x.ln(), _ => x.log10() }))
+            let y = match name { "exp" => x.exp(), "ln" => x.ln(), _ => x.log10() };
+            if name == "exp" && x.is_finite() && (y.is_infinite() || y == 0.0) {
+                return Err(SqlError::new("22003",format!("value out of range: {}",if y == 0.0 { "underflow" } else { "overflow" })));
+            }
+            Ok(Float8(y))
         }
         ("gcd" | "lcm",[x,y]) => {
             let l = types::cast(x,ty,Type::Numeric)?;
@@ -232,6 +262,11 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
             } else { Err(bad()) }
         }
         ("to_char",[Number(x),Text(fmt)]) => Ok(Text(x.to_char(fmt)?)),
+        ("to_char",[Int4(x),Text(fmt)]) => Ok(Text(numeric::Numeric::int4_to_char(*x,fmt)?)),
+        ("to_char",[Int8(x),Text(fmt)]) => Ok(Text(numeric::Numeric::int8_to_char(*x,fmt)?)),
+        ("to_char",[Float4(x),Text(fmt)]) => Ok(Text(numeric::Numeric::float4_to_char(*x,fmt)?)),
+        ("to_char",[Float8(x),Text(fmt)]) => Ok(Text(numeric::Numeric::float8_to_char(*x,fmt)?)),
+        ("to_number",[Text(x),Text(fmt)]) => Ok(numeric::Numeric::to_number(x,fmt)?.map(Number).unwrap_or(Null)),
         ("~" | "~*" | "!~" | "!~*" | "similar" | "!similar" | "substring",_) => pattern(db,name,a),
         _ if name.starts_with("regexp_") => pattern(db,name,a),
         _ if name.starts_with("json") || name.starts_with("to_json") || matches!(name,"row_to_json" | "array_to_json")
@@ -273,14 +308,30 @@ fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
             let (x,zone) = x.timetz_in(*from,zone,db.clock()?)?;
             return Ok(Timetz(x,zone));
         }
+        ("timezone",[Timetz(x,from)]) => {
+            let (x,zone) = x.timetz_in(*from,z,db.clock()?)?;
+            return Ok(Timetz(x,zone));
+        }
+        ("timezone",[Temporal(x)]) => x.timezone(z)?,
+        // Neither a zone nor a field changes infinity, so PostgreSQL does not read them.
+        ("timezone",[_,Temporal(x)]) if !x.isfinite() => x.timezone(types::Zone::UTC)?,
+        ("date_trunc",[Text(_),Temporal(x),..]) if !x.isfinite() => *x,
         ("timezone",[Text(zone),Temporal(x)]) => x.timezone(named_zone(db,zone)?)?,
         ("timezone",[Temporal(step),Temporal(x)]) => x.timezone(step.displacement()?)?,
         ("age",[Temporal(x)]) => db.clock()?.age(*x)?,
         ("age",[Temporal(x),Temporal(y)]) => x.age(*y,z)?,
         ("date_bin",[Temporal(step),Temporal(x),Temporal(origin)]) => x.date_bin(*step,*origin)?,
+        ("date_add" | "date_subtract",[Temporal(x),Temporal(step),rest @ ..]) => {
+            let zone = match rest { [Text(zone)] => named_zone(db,zone)?, _ => z };
+            if name == "date_add" { x.add(*step,zone)? } else { x.sub(*step,zone)? }
+        }
         ("date_trunc",[Text(field),Temporal(x)]) => x.date_trunc(field,z)?,
         ("date_trunc",[Text(field),Temporal(x),Text(zone)]) => x.date_trunc(field,named_zone(db,zone)?)?,
         ("date_part",[Text(field),Temporal(x)]) => return Ok(x.date_part(field,z)?.map(Float8).unwrap_or(Null)),
+        ("extract" | "date_part",[Text(field),Timetz(t,zone)]) => {
+            let (text,float) = t.zoned_part(field,*zone)?;
+            return Ok(if name == "extract" { Number(types::Numeric::parse(&text)?) } else { Float8(float) });
+        }
         ("extract",[Text(field),Temporal(x)]) => return Ok(match x.extract(field,z)? {
             Some((v,_)) => Number(types::Numeric::parse(&v)?), None => Null,
         }),
@@ -370,6 +421,7 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
         ("jsonb_pretty",[Jsonb(j)]) => Text(j.pretty()),
         ("jsonb_array_length",[Jsonb(j)]) => Int4(i32::try_from(j.array_length()?).map_err(|_| bad())?),
         ("json_array_length",[Json(j)]) => Int4(i32::try_from(j.array_length()?).map_err(|_| bad())?),
+        ("json_strip_nulls",[Json(j)]) => Json(j.without_nulls()?),
         ("jsonb_strip_nulls",[Jsonb(j)]) => Jsonb(j.strip_nulls()),
         ("jsonb_set",[Jsonb(j),_,Jsonb(v),..]) => Jsonb(j.set(&path,v,option(3,true))?),
         ("jsonb_insert",[Jsonb(j),_,Jsonb(v),..]) => Jsonb(j.insert(&path,v,option(3,false))?),

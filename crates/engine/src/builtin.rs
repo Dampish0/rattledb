@@ -330,6 +330,7 @@ impl Engine {
                     else { format!("{}.{}",quote(self.space_name(t.schema)),quote(&t.name)) });
             }
         }
+        else if let Some(t) = self.row_relation(oid) { return Some(quote(&t.name)); }
         let (id,ty,suffix) = match self.objects.types.get(&oid) {
             Some(t) => (oid,t,""),
             None => { let id = types::element_oid(oid); (id,self.objects.types.get(&id)?,"[]") }

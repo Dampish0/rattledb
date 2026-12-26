@@ -186,14 +186,21 @@ fn truncated(s: &str) -> String {
 
 fn out_of_range() -> SqlError { SqlError::new("22003","OID out of range".to_string()) }
 
-/// `oidin`: decimal digits with an optional sign, a negative number meaning
-/// the bits of a signed 32-bit one. `None` if the text isn't a number.
+/// `oidin`: a number with an optional sign, a negative one meaning the bits
+/// of a signed 32-bit one. As in C, 0x starts a hexadecimal and 0 an octal
+/// number. `None` if the text isn't a number.
 fn oid_input(s: &str) -> Option<Result<u32,SqlError>> {
     let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
     let digits = t.strip_prefix(|c| c == '-' || c == '+').unwrap_or(t);
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    let (digits,base) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        Some(hex) => (hex,16),
+        None if digits.len() > 1 && digits.starts_with('0') => (digits,8),
+        None => (digits,10),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) { return None; }
     let range = || SqlError::new("22003",format!("value \"{}\" is out of range for type oid",s));
-    Some(t.parse::<i64>().ok()
+    let sign = if t.starts_with('-') { -1 } else { 1 };
+    Some(i64::from_str_radix(digits,base).ok().and_then(|n| n.checked_mul(sign))
         .and_then(|n| u32::try_from(n).ok().or_else(|| i32::try_from(n).ok().map(|n| n as u32)))
         .ok_or_else(range))
 }
@@ -206,6 +213,22 @@ pub(crate) fn gin_input(domain: u32,ty: Type) -> Option<(u32,&'static str)> {
 }
 
 impl Engine {
+    /// The wire type of a column or field declared with the type `domain`: a
+    /// user's domain over one of these types shows as the type itself.
+    pub(crate) fn domain_wire(&self,domain: u32,ty: Type) -> Option<u32> {
+        if domain == 0 || is(domain) { return column_wire(domain,ty); }
+        let chain = self.domain_chain(domain);
+        let (_,_,base) = chain.first()?;
+        let array = base.ty.element().is_some();
+        // An array of the domain has a type of its own.
+        (is(base.parent) && array == ty.element().is_some()).then(|| wire_oid(base.parent,array))
+    }
+
+    /// `b`, which has the type `domain`, so that it shows as one.
+    pub(crate) fn shown_in(&self,b: Bound,domain: u32) -> Bound {
+        match self.domain_wire(domain,b.ty) { Some(oid) => shown_as(b,oid), None => b }
+    }
+
     fn builtin_scalar(&self,id: u32,v: &Value) -> Result<Value,SqlError> {
         if v.is_null() { return Ok(Value::Null); }
         if id == 19 {
@@ -393,6 +416,14 @@ impl Binder<'_> {
         };
         if left == Some(Member::Domain(id,false)) { return Ok(l); }
         Ok(self.builtin_coerce(l.clone(),id,false,false)?.unwrap_or(l))
+    }
+
+    /// `b` as the built-in type under the user's domain `domain`, if it has one.
+    pub(crate) fn based(&mut self,b: Bound,domain: u32,ty: Type,explicit: bool) -> Result<Bound,SqlError> {
+        if domain == 0 { return Ok(b); }
+        let Some((id,array)) = self.engine.and_then(|db| db.domain_wire(domain,ty)).and_then(of_wire) else { return Ok(b); };
+        let same = b.clone();
+        Ok(self.builtin_coerce(b,id,array,explicit)?.unwrap_or(same))
     }
 
     /// `b` as a value of the built-in type `id`; `None` if there is no such

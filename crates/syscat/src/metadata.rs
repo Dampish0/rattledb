@@ -478,7 +478,20 @@ pub const PROCS: &str = "78|char|23|18|f|i|t|f|i4tochar
 958|lo_tell|23|23|f|v|t|f|be_lo_tell
 964|lo_unlink|26|23|f|v|t|f|be_lo_unlink
 1004|lo_truncate|23 23|23|f|v|t|f|be_lo_truncate
+1271|overlaps|1266 1266 1266 1266|16|f|i|f|f|overlaps_timetz
+1304|overlaps|1184 1184 1184 1184|16|f|i|f|f|overlaps_timestamp
+1305|overlaps|1184 1186 1184 1186|16|f|s|f|f|
+1306|overlaps|1184 1184 1184 1186|16|f|s|f|f|
+1307|overlaps|1184 1186 1184 1184|16|f|s|f|f|
+1308|overlaps|1083 1083 1083 1083|16|f|i|f|f|overlaps_time
+1309|overlaps|1083 1186 1083 1186|16|f|i|f|f|
+1310|overlaps|1083 1083 1083 1186|16|f|i|f|f|
+1311|overlaps|1083 1186 1083 1083|16|f|i|f|f|
 1662|pg_get_triggerdef|26|25|f|s|t|f|pg_get_triggerdef
+2041|overlaps|1114 1114 1114 1114|16|f|i|f|f|overlaps_timestamp
+2042|overlaps|1114 1186 1114 1186|16|f|i|f|f|
+2043|overlaps|1114 1114 1114 1186|16|f|i|f|f|
+2044|overlaps|1114 1186 1114 1114|16|f|i|f|f|
 2098|pg_get_functiondef|26|25|f|s|t|f|pg_get_functiondef
 2162|pg_get_function_arguments|26|25|f|s|t|f|pg_get_function_arguments
 2165|pg_get_function_result|26|25|f|s|t|f|pg_get_function_result
@@ -618,6 +631,7 @@ pub const PROCS: &str = "78|char|23|18|f|i|t|f|i4tochar
 1774|to_char|20 25|25|f|s|t|f|int8_to_char
 1775|to_char|700 25|25|f|s|t|f|float4_to_char
 1776|to_char|701 25|25|f|s|t|f|float8_to_char
+1777|to_number|25 25|1700|f|s|t|f|numeric_to_number
 1778|to_timestamp|25 25|1184|f|s|t|f|to_timestamp
 1780|to_date|25 25|1082|f|s|t|f|to_date
 1922|has_table_privilege|19 25 25|16|f|s|t|f|has_table_privilege_name_name

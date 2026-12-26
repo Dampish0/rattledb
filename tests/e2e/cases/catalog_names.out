@@ -1,0 +1,432 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #2 (line 3)
+select date(timestamptz '2026-03-04 05:06:07+00'), date(timestamp '2026-03-04 05:06:07'), date('2026-03-04');
+--
+columns: date (date 1082) | date (date 1082) | date (date 1082)
+row: 2026-03-04 | 2026-03-04 | 2026-03-04
+tag: SELECT 1
+
+=== #3 (line 4)
+select pg_catalog.date(timestamp '2026-03-04 05:06:07');
+--
+columns: date (date 1082)
+row: 2026-03-04
+tag: SELECT 1
+
+=== #4 (line 5)
+select * from date(timestamptz '2026-03-04 05:06:07+00');
+--
+columns: date (date 1082)
+row: 2026-03-04
+tag: SELECT 1
+
+=== #5 (line 6)
+select int4(2.5), int4(3.5::float8), int8(3), int2(7), float8('1.5'), float4(2);
+--
+columns: int4 (int4 23) | int4 (int4 23) | int8 (int8 20) | int2 (int2 21) | float8 (float8 701) | float4 (float4 700)
+row: 3 | 4 | 3 | 7 | 1.5 | 2
+tag: SELECT 1
+
+=== #6 (line 7)
+select "numeric"(3), "numeric"('4.50'), text(true), text(5), text('a'::char(3)), bpchar('x'), "varchar"('v');
+--
+columns: numeric (numeric 1700) | numeric (numeric 1700) | text (text 25) | text (text 25) | text (text 25) | bpchar (bpchar 1042) | varchar (varchar 1043)
+row: 3 | 4.50 | true | 5 | a | x | v
+tag: SELECT 1
+
+=== #7 (line 8)
+select "time"(timestamp '2026-03-04 05:06:07'), "timestamp"(date '2026-03-04'), timestamptz(date '2026-03-04');
+--
+columns: time (time 1083) | timestamp (timestamp 1114) | timestamptz (timestamptz 1184)
+row: 05:06:07 | 2026-03-04 00:00:00 | 2026-03-04 00:00:00+00
+tag: SELECT 1
+
+=== #8 (line 9)
+select timestamptz(date '2026-03-04', time '10:00'), "timestamp"(date '2026-03-04', time '10:00');
+--
+columns: timestamptz (timestamptz 1184) | timestamp (timestamp 1114)
+row: 2026-03-04 10:00:00+00 | 2026-03-04 10:00:00
+tag: SELECT 1
+
+=== #9 (line 10)
+select "interval"(time '01:02:03'), timetz(time '01:02:03'), date('2026-03-04 11:00'::text);
+--
+columns: interval (? 1186) | timetz (? 1266) | date (date 1082)
+row: 01:02:03 | 01:02:03+00 | 2026-03-04
+tag: SELECT 1
+
+=== #10 (line 11)
+select int4(true), bool(1), money(12), macaddr8(macaddr '08:00:2b:01:02:03');
+--
+columns: int4 (int4 23) | bool (bool 16) | money (? 790) | macaddr8 (? 774)
+row: 1 | t | $12.00 | 08:00:2b:ff:fe:01:02:03
+tag: SELECT 1
+
+=== #11 (line 12)
+select int4('x');
+--
+ERROR 22P02 invalid input syntax for type integer: "x" [position 13]
+
+=== #12 (line 13)
+select int4(date '2026-03-04');
+--
+ERROR 42883 function int4(date) does not exist [position 8]
+
+=== #13 (line 14)
+select date(5);
+--
+ERROR 42883 function date(integer) does not exist [position 8]
+
+=== #14 (line 15)
+select date(1, 2);
+--
+ERROR 42883 function date(integer, integer) does not exist [position 8]
+
+=== #15 (line 16)
+select nothing_like_it(5);
+--
+ERROR 42883 function nothing_like_it(integer) does not exist [position 8]
+
+=== #16 (line 17)
+select int4pl(1, 2), int4mi(5, 7), int48mul(3, 4::int8), int4div(7, 2), int4mod(7, 2), int4eq(1, 1), int8lt(1, 2);
+--
+columns: int4pl (int4 23) | int4mi (int4 23) | int48mul (int8 20) | int4div (int4 23) | int4mod (int4 23) | int4eq (bool 16) | int8lt (bool 16)
+row: 3 | -2 | 12 | 3 | 1 | t | t
+tag: SELECT 1
+
+=== #17 (line 18)
+select int4um(5), int4abs(-5), int4not(5), int4shl(1, 4), int4and(6, 3), int4xor(6, 3);
+--
+columns: int4um (int4 23) | int4abs (int4 23) | int4not (int4 23) | int4shl (int4 23) | int4and (int4 23) | int4xor (int4 23)
+row: -5 | 5 | -6 | 16 | 2 | 5
+tag: SELECT 1
+
+=== #18 (line 19)
+select texteq('a', 'b'), text_lt('a', 'b'), textcat('a', 'b'), textlike('abc', 'a%'), texticlike('ABC', 'a%'), textregexeq('abc', '^a');
+--
+columns: texteq (bool 16) | text_lt (bool 16) | textcat (text 25) | textlike (bool 16) | texticlike (bool 16) | textregexeq (bool 16)
+row: f | t | ab | t | t | t
+tag: SELECT 1
+
+=== #19 (line 20)
+select numeric_add(1.5, 2), numeric_mul(1.5, 2), numeric_sqrt(4), numeric_power(2, 10), pow(2, 10), dpow(2, 0.5);
+--
+columns: numeric_add (numeric 1700) | numeric_mul (numeric 1700) | numeric_sqrt (numeric 1700) | numeric_power (numeric 1700) | pow (float8 701) | dpow (float8 701)
+row: 3.5 | 3.0 | 2.000000000000000 | 1024.0000000000000 | 1024 | 1.4142135623730951
+tag: SELECT 1
+
+=== #20 (line 21)
+select interval_pl(interval '1 day', interval '2 hours'), date_pli(date '2026-03-04', 3), date_mi(date '2026-03-04', date '2026-03-01');
+--
+columns: interval_pl (? 1186) | date_pli (date 1082) | date_mi (int4 23)
+row: 1 day 02:00:00 | 2026-03-07 | 3
+tag: SELECT 1
+
+=== #21 (line 22)
+select timestamp_mi(timestamp '2026-03-04', timestamp '2026-03-01'), interval_mul(interval '1 day', 2.5);
+--
+columns: timestamp_mi (? 1186) | interval_mul (? 1186)
+row: 3 days | 2 days 12:00:00
+tag: SELECT 1
+
+=== #22 (line 23)
+select jsonb_exists('{"a": 1}', 'a'), jsonb_contains('{"a": 1}', '{}'), jsonb_object_field('{"a": 1}', 'a'), jsonb_object_field_text('{"a": "x"}', 'a');
+--
+columns: jsonb_exists (bool 16) | jsonb_contains (bool 16) | jsonb_object_field (? 3802) | jsonb_object_field_text (text 25)
+row: t | t | 1 | x
+tag: SELECT 1
+
+=== #23 (line 24)
+select arrayoverlap(array[1, 2], array[2, 3]), arraycontains(array[1, 2], array[2]), array_eq(array[1], array[2]);
+--
+columns: arrayoverlap (bool 16) | arraycontains (bool 16) | array_eq (bool 16)
+row: t | t | f
+tag: SELECT 1
+
+=== #24 (line 25)
+select range_overlaps(int4range(1, 5), int4range(4, 8)), range_contains_elem(int4range(1, 5), 3);
+--
+columns: range_overlaps (bool 16) | range_contains_elem (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #25 (line 26)
+select uuid_eq('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), byteaeq('\x01', '\x02');
+--
+columns: uuid_eq (bool 16) | byteaeq (bool 16)
+row: t | f
+tag: SELECT 1
+
+=== #26 (line 27)
+select int4pl(1);
+--
+ERROR 42883 function int4pl(integer) does not exist [position 8]
+
+=== #27 (line 28)
+select int4pl(1, null) is null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #28 (line 29)
+select int4pl(2147483647, 1);
+--
+ERROR 22003 integer out of range
+
+=== #29 (line 31)
+create table named_calls(id int primary key, at timestamp, v numeric);
+--
+tag: CREATE TABLE
+
+=== #30 (line 32)
+insert into named_calls select g, timestamp '2026-01-01' + g * interval '7 hours', g * 1.25 from generate_series(1, 10) g;
+--
+tag: INSERT 0 10
+
+=== #31 (line 33)
+select date(at), count(*), sum(int4(v)) from named_calls group by date(at) order by date(at);
+--
+columns: date (date 1082) | count (int8 20) | sum (int8 20)
+row: 2026-01-01 | 3 | 8
+row: 2026-01-02 | 3 | 19
+row: 2026-01-03 | 4 | 43
+tag: SELECT 3
+
+=== #32 (line 34)
+select date(max(at)), date(min(at)) from named_calls;
+--
+columns: date (date 1082) | date (date 1082)
+row: 2026-01-03 | 2026-01-01
+tag: SELECT 1
+
+=== #33 (line 35)
+select date(generate_series(timestamp '2026-01-01', timestamp '2026-01-03', interval '1 day'));
+--
+columns: date (date 1082)
+row: 2026-01-01
+row: 2026-01-02
+row: 2026-01-03
+tag: SELECT 3
+
+=== #34 (line 36)
+select id, date(lag(at) over (order by id)) from named_calls order by id limit 3;
+--
+columns: id (int4 23) | date (date 1082)
+row: 1 | NULL
+row: 2 | 2026-01-01
+row: 3 | 2026-01-01
+tag: SELECT 3
+
+=== #35 (line 37)
+create index named_calls_day on named_calls(date(at));
+--
+tag: CREATE INDEX
+
+=== #36 (line 38)
+create index named_calls_zone on named_calls(date(at::timestamptz));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #37 (line 39)
+select count(*) from named_calls where date(at) = date '2026-01-02';
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #38 (line 40)
+create table named_checks(at timestamp default "timestamp"(date '2026-01-01', time '10:00'), n numeric, r numeric generated always as (numeric_sqrt(n)) stored, check (date(at) > date '2025-12-31'), check (int4(n) < 100));
+--
+tag: CREATE TABLE
+
+=== #39 (line 41)
+insert into named_checks(n) values (4), (9);
+--
+tag: INSERT 0 2
+
+=== #40 (line 42)
+insert into named_checks(n) values (400);
+--
+ERROR 23514 new row for relation "named_checks" violates check constraint "named_checks_n_check"
+
+=== #41 (line 43)
+insert into named_checks(at, n) values ('2025-01-01', 4);
+--
+ERROR 23514 new row for relation "named_checks" violates check constraint "named_checks_at_check"
+
+=== #42 (line 44)
+select at, n, round(r, 3) from named_checks order by n;
+--
+columns: at (timestamp 1114) | n (numeric 1700) | round (numeric 1700)
+row: 2026-01-01 10:00:00 | 4 | 2.000
+row: 2026-01-01 10:00:00 | 9 | 3.000
+tag: SELECT 2
+
+=== #43 (line 45)
+alter table named_checks add column day date generated always as (date(at)) stored;
+--
+tag: ALTER TABLE
+
+=== #44 (line 46)
+select day, count(*) from named_checks group by day;
+--
+columns: day (date 1082) | count (int8 20)
+row: 2026-01-01 | 2
+tag: SELECT 1
+
+=== #45 (line 47)
+drop table named_checks;
+--
+tag: DROP TABLE
+
+=== #46 (line 48)
+create view named_view as select date(at) as day, int4pl(id, 1) as next from named_calls;
+--
+tag: CREATE VIEW
+
+=== #47 (line 49)
+select * from named_view order by next limit 2;
+--
+columns: day (date 1082) | next (int4 23)
+row: 2026-01-01 | 2
+row: 2026-01-01 | 3
+tag: SELECT 2
+
+=== #48 (line 50)
+drop view named_view;
+--
+tag: DROP VIEW
+
+=== #49 (line 52)
+create function date(named_calls) returns text language sql as $$ select 'row' $$;
+--
+tag: CREATE FUNCTION
+
+=== #50 (line 53)
+select date(n) from named_calls n limit 1;
+--
+columns: date (text 25)
+row: row
+tag: SELECT 1
+
+=== #51 (line 54)
+select date(at) from named_calls order by id limit 1;
+--
+columns: date (date 1082)
+row: 2026-01-01
+tag: SELECT 1
+
+=== #52 (line 55)
+drop function date(named_calls);
+--
+tag: DROP FUNCTION
+
+=== #53 (line 56)
+drop table named_calls;
+--
+tag: DROP TABLE
+
+=== #54 (line 58)
+select num_nulls(1, null, 'a', null), num_nonnulls(1, null, 'a', null), num_nulls(null), num_nonnulls(1);
+--
+columns: num_nulls (int4 23) | num_nonnulls (int4 23) | num_nulls (int4 23) | num_nonnulls (int4 23)
+row: 2 | 2 | 1 | 1
+tag: SELECT 1
+
+=== #55 (line 59)
+select num_nulls();
+--
+ERROR 42883 function num_nulls() does not exist [position 8]
+
+=== #56 (line 60)
+create table one_of(a int, b text, check (num_nonnulls(a, b) = 1));
+--
+tag: CREATE TABLE
+
+=== #57 (line 61)
+insert into one_of values (1, null), (null, 'x');
+--
+tag: INSERT 0 2
+
+=== #58 (line 62)
+insert into one_of values (1, 'x');
+--
+ERROR 23514 new row for relation "one_of" violates check constraint "one_of_check"
+
+=== #59 (line 63)
+insert into one_of values (null, null);
+--
+ERROR 23514 new row for relation "one_of" violates check constraint "one_of_check"
+
+=== #60 (line 64)
+select num_nulls(a, b) from one_of;
+--
+columns: num_nulls (int4 23)
+row: 1
+row: 1
+tag: SELECT 2
+
+=== #61 (line 65)
+drop table one_of;
+--
+tag: DROP TABLE
+
+=== #62 (line 67)
+select date_add(timestamptz '2026-03-28 12:00+00', interval '1 day', 'Europe/Stockholm');
+--
+columns: date_add (timestamptz 1184)
+row: 2026-03-29 11:00:00+00
+tag: SELECT 1
+
+=== #63 (line 68)
+select date_subtract(timestamptz '2026-03-29 12:00+00', interval '1 day', 'Europe/Stockholm');
+--
+columns: date_subtract (timestamptz 1184)
+row: 2026-03-28 13:00:00+00
+tag: SELECT 1
+
+=== #64 (line 69)
+select date_add(timestamptz '2026-03-28 12:00+00', interval '1 day'), date_subtract('2026-03-28 12:00+00', '1 month');
+--
+columns: date_add (timestamptz 1184) | date_subtract (timestamptz 1184)
+row: 2026-03-29 12:00:00+00 | 2026-02-28 12:00:00+00
+tag: SELECT 1
+
+=== #65 (line 70)
+select date_add(timestamptz '2026-03-28 12:00+00', interval '1 day', 'Nowhere');
+--
+ERROR 22023 time zone "Nowhere" not recognized
+
+=== #66 (line 71)
+select overlay('abcdef', 'xx', 2), overlay('abcdef', 'xx', 2, 4), overlay('abcdef' placing 'xx' from 2);
+--
+columns: overlay (text 25) | overlay (text 25) | overlay (text 25)
+row: axxdef | axxf | axxdef
+tag: SELECT 1
+
+=== #67 (line 72)
+select oid, proname from pg_proc where proname in ('num_nulls', 'num_nonnulls', 'date_add', 'date_subtract', 'pow') order by oid;
+--
+columns: oid (oid 26) | proname (name 19)
+row: 438 | num_nulls
+row: 440 | num_nonnulls
+row: 1346 | pow
+row: 1738 | pow
+row: 6221 | date_add
+row: 6222 | date_add
+row: 6223 | date_subtract
+row: 6273 | date_subtract
+tag: SELECT 8
+
+=== #68 (line 73)
+reset timezone;
+--
+tag: RESET

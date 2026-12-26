@@ -36,9 +36,9 @@ fn mutable(b:&Bound,db:literals::Session) -> bool {
             "clock_timestamp"|"#extgen_random_uuid"|"set_config"|"nextval"|"setval"|"currval"|"lastval"|
             "current_user"|"session_user"|"current_schema"|"current_setting"|"random"|"random_normal"|"setseed") || crate::signals::volatile(name) || crate::lo_functions::is_function(name) ||
             crate::extensions::mutable(name) || crate::search::mutable(name) ||
-            matches!(name.as_str(),"to_char"|"to_date"|"make_timestamptz"|"to_json"|"to_jsonb"|"row_to_json"|"array_to_json") ||
-            name=="age" && args.len()==1 || name=="to_timestamp" && args.len()==2 ||
-            matches!(name.as_str(),"+"|"-"|"age"|"date_part"|"extract"|"date_trunc") && args.len()==2
+            matches!(name.as_str(),"to_char"|"to_number"|"to_date"|"make_timestamptz"|"to_json"|"to_jsonb"|"row_to_json"|"array_to_json") ||
+            matches!(name.as_str(),"age"|"timezone") && args.len()==1 || name=="to_timestamp" && args.len()==2 ||
+            matches!(name.as_str(),"+"|"-"|"age"|"date_part"|"extract"|"date_trunc"|"date_add"|"date_subtract") && args.len()==2
                 && args.iter().any(|a|a.ty==Timestamptz) ||
             builtin::signature(name,args.len()).is_some(),
         // Checked when the definition is written, as PostgreSQL does.

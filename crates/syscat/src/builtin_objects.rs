@@ -1894,7 +1894,29 @@ const PROCS_3: &str = "3510|enum_lt|3500 3500|16|f|i|t|f|enum_lt
 5085|xid8ne|5069 5069|16|f|i|t|f|xid8ne";
 
 /// Functions that are listed for their parameter names.
-const NAMED: &str = "1268|parse_ident|25 16|1009|f|i|t|f|parse_ident
+const NAMED: &str = "438|num_nulls|2276|23|f|i|f|f|pg_num_nulls
+440|num_nonnulls|2276|23|f|i|f|f|pg_num_nonnulls
+228|dround|701|701|f|i|t|f|dround
+229|dtrunc|701|701|f|i|t|f|dtrunc
+233|dexp|701|701|f|i|t|f|dexp
+234|dlog1|701|701|f|i|t|f|dlog1
+1176|timestamptz|1082 1083|1184|f|s|t|f|
+1257|textlen|25|23|f|i|t|f|textlen
+1339|dlog10|701|701|f|i|t|f|dlog10
+1359|timestamptz|1082 1266|1184|f|i|t|f|datetimetz_timestamptz
+1731|numeric_sqrt|1700|1700|f|i|t|f|numeric_sqrt
+1733|numeric_exp|1700|1700|f|i|t|f|numeric_exp
+1735|numeric_ln|1700|1700|f|i|t|f|numeric_ln
+1737|numeric_log|1700 1700|1700|f|i|t|f|numeric_log
+1980|numeric_div_trunc|1700 1700|1700|f|i|t|f|numeric_div_trunc
+2025|timestamp|1082 1083|1114|f|i|t|f|datetime_timestamp
+1346|pow|701 701|701|f|i|t|f|dpow
+1738|pow|1700 1700|1700|f|i|t|f|numeric_power
+6221|date_add|1184 1186|1184|f|s|t|f|timestamptz_pl_interval
+6222|date_add|1184 1186 25|1184|f|i|t|f|timestamptz_pl_interval_at_zone
+6223|date_subtract|1184 1186|1184|f|s|t|f|timestamptz_mi_interval
+6273|date_subtract|1184 1186 25|1184|f|i|t|f|timestamptz_mi_interval_at_zone
+1268|parse_ident|25 16|1009|f|i|t|f|parse_ident
 1689|aclexplode|1034|2249|f|s|t|t|aclexplode
 3960|json_populate_record|2283 114 16|2283|f|s|f|f|json_populate_record
 3961|json_populate_recordset|2283 114 16|2283|f|s|f|t|json_populate_recordset";

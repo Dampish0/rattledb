@@ -34,6 +34,7 @@ Binary methods take the left operand as receiver. Use `add`, `sub`, `mul`,
 `log10` and `exp` are unary. Pass zero for omitted rounding places.
 `base.log(&argument)` implements two-argument log. Also available are
 `gcd`, `lcm`, `Numeric::factorial(i64)` and `x.width_bucket(&lo, &hi, count)`.
+`Numeric::float8_bucket` is the `double precision` form, which whole numbers use too.
 
 `Accumulator::new(Aggregate::Sum)` or `Avg` accepts `add(&Numeric)` or
 `add_i64(i64)`. For `VarPop`, `VarSamp`, `StddevPop` and `StddevSamp`, state
@@ -78,8 +79,11 @@ key. Handle NULL ordering separately. Store display scale in the row.
   includes guard digits, estimated integral growth and cancellation near
   one. Very wide operations can be expensive. Elementary series use finite
   guards, so last-digit parity on all rounding boundaries is unverified.
-* `to_char(pattern)` supports common C-locale pictures with 9, 0, decimal
-  point, grouping commas, FM, leading or trailing S, PR, leading L and
-  scientific EEEE. Patterns are limited to 16383 bytes. Literal text,
-  locale changes, unusual token placement and other templates are outside
-  the supported subset.
+* `to_char(number, template)` takes every template pattern of PostgreSQL, for
+  every number type: digits, `.`/`D`, `,`/`G`, `S`, `MI`, `PL`, `SG`, `PR`,
+  `RN`, `TH`, `V`, `L`, `EEEE`, `FM` and quoted or other text. `L`, `D` and `G`
+  are those of the C locale. `EEEE` rounds exact halves of an `integer` or a
+  float to the even digit and those of other types away from zero, as
+  PostgreSQL does. `to_number(text, template)` reads a number back.
+  Templates are limited to 16383 bytes. If `V` moves an `integer` out of its
+  range the answer is `22003`; PostgreSQL then prints the wrapped number.

@@ -179,13 +179,23 @@ impl Cursor<'_> {
     /// The type `spec` of a variable, written at the token `i`. One that's
     /// taken from another variable needs no lookup.
     pub(super) fn typed(&mut self, spec: &str, i: usize) {
-        if self.is_variable(&self.name_at(i)) && spec.contains('%') { return; }
+        if spec.contains('%') {
+            if self.is_variable(&self.name_at(i)) { return; }
+            if let Some((label, Some(name), _)) = super::same_type(spec) {
+                if self.is_labelled(&label, &name) { return; }
+            }
+        }
         let (at, line) = (self.at(i), self.line_of(i));
         if let Some(check) = &mut self.check { check.typed.push(Typed { at, line, spec: spec.to_string() }); }
     }
 
     fn is_variable(&self, name: &str) -> bool {
         self.check.as_ref().map_or(false, |c| c.scopes.iter().any(|s| s.names.iter().any(|(n, _)| n == name)))
+    }
+
+    /// Whether the block or routine `label` declares `name`.
+    fn is_labelled(&self, label: &str, name: &str) -> bool {
+        self.check.as_ref().map_or(false, |c| c.scopes.iter().any(|s| s.label == label && s.names.iter().any(|(n, _)| n == name)))
     }
 
     /// Refuse to give another name to a variable that doesn't exist.
@@ -198,14 +208,19 @@ impl Cursor<'_> {
     /// change. The name was written at the token `i`.
     pub(super) fn check_target(&self, name: &str, i: usize) -> Result<()> {
         let Some(check) = &self.check else { return Ok(()); };
-        let base = name.split('.').next().unwrap_or("");
+        let mut path = name.split('.');
+        let (base, field) = (path.next().unwrap_or(""), path.next());
         for scope in check.scopes.iter().rev() {
             for (known, constant) in scope.names.iter().rev() {
                 if known != base { continue; }
                 if *constant { return Err(self.refused("22005", &format!("variable \"{}\" is declared CONSTANT", name), i)); }
                 return Ok(());
             }
-            if name.len() > base.len() && scope.label == base { return Ok(()); }
+            if field.is_none() || scope.label != base { continue; }
+            if let Some((own, constant)) = scope.names.iter().rev().find(|(n, _)| Some(n.as_str()) == field) {
+                if *constant { return Err(self.refused("22005", &format!("variable \"{}\" is declared CONSTANT", own), i)); }
+                return Ok(());
+            }
         }
         Err(self.refused("42601", &format!("\"{}\" is not a known variable", name), i))
     }

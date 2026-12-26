@@ -68,9 +68,13 @@ fn is_type_func_keyword(w: &str) -> bool {
 
 /// Words that may not be a column alias without `AS`.
 fn is_bare_label_excluded(w: &str) -> bool {
-    is_reserved(w)
-        || is_type_func_keyword(w)
-        || matches!(w, "over" | "filter" | "within" | "varying" | "without" | "day" | "hour" | "minute" | "month" | "second" | "year")
+    matches!(
+        w,
+        "array" | "as" | "char" | "character" | "create" | "day" | "except" | "fetch" | "filter" | "for" | "from"
+            | "grant" | "group" | "having" | "hour" | "intersect" | "into" | "isnull" | "limit" | "minute" | "month"
+            | "not" | "notnull" | "offset" | "on" | "order" | "over" | "overlaps" | "precision" | "returning"
+            | "second" | "to" | "union" | "varying" | "where" | "window" | "with" | "within" | "without" | "year"
+    )
 }
 
 /// Statements that PostgreSQL has and rattleDB doesn't yet.
@@ -1056,6 +1060,9 @@ mod tests {
         assert!(show(&expr("1 - 2 - 3")) == "((1 - 2) - 3)");
         assert!(show(&expr("-2 ^ 2")) == "(-2 ^ 2)");
         assert!(show(&expr("- x ^ 2")) == "((-x) ^ 2)");
+        assert!(show(&expr("@ a - b * 2 | c")) == "((@(a - (b * 2))) | c)");
+        assert!(show(&expr("a * ~ b + 1 = c")) == "((a * (~(b + 1))) = c)");
+        assert!(show(&expr("- @ a + 1")) == "(-(@(a + 1)))");
         assert!(show(&expr("a OR b AND NOT c = d")) == "(a OR (b AND (NOT (c = d))))");
         assert!(show(&expr("a || b = c")) == "((a || b) = c)");
         assert!(show(&expr("a + 1 IS NOT NULL")) == "((a + 1) IS NOT NULL)");

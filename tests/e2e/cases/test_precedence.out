@@ -1,0 +1,84 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+SELECT null IS NULL = true, 1 NOTNULL = true, null ISNULL <> false, 1 IS NULL IS NULL, 1 = 1 IS DISTINCT FROM false;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t | f | t
+tag: SELECT 1
+
+=== #2 (line 4)
+SELECT 1 = ANY (ARRAY[1]) = true, 1 = ALL (ARRAY[1, 2]) = false, true IS TRUE = ANY (ARRAY[true]) = false;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | f
+tag: SELECT 1
+
+=== #3 (line 5)
+SELECT 1 = ANY (SELECT 1) = true, 1 IN (1, 2) = true, NOT 1 IS NULL = false;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | f
+tag: SELECT 1
+
+=== #4 (line 6)
+SELECT x IS NULL = y IS NULL FROM (VALUES (1, true), (null, false), (null, null)) AS t(x, y);
+--
+columns: ?column? (bool 16)
+row: f
+row: f
+row: t
+tag: SELECT 3
+
+=== #5 (line 7)
+SELECT 1 IS DISTINCT FROM 2 IS TRUE;
+--
+ERROR 42601 syntax error at or near "IS" [position 29]
+
+=== #6 (line 8)
+SELECT 1 IS NOT DISTINCT FROM 2 ISNULL;
+--
+ERROR 42601 syntax error at or near "ISNULL" [position 33]
+
+=== #7 (line 9)
+SELECT 1 = 2 = ANY (ARRAY[true]);
+--
+ERROR 42601 syntax error at or near "=" [position 14]
+
+=== #8 (line 10)
+SELECT 1 = ANY (ARRAY[1]) = 1 = 1;
+--
+ERROR 42601 syntax error at or near "=" [position 31]
+
+=== #9 (line 11)
+SELECT null ISNULL = 1 IS NULL;
+--
+ERROR 42883 operator does not exist: boolean = integer [position 20]
+
+=== #10 (line 12)
+SELECT 1 IS DISTINCT FROM 2 = true;
+--
+ERROR 42883 operator does not exist: integer = boolean [position 29]
+
+=== #11 (line 14)
+SELECT DISTINCT ON (a) a, b, a AS again FROM (VALUES (1, 2), (1, 1), (2, 5)) t(a, b) ORDER BY a, b, a;
+--
+columns: a (int4 23) | b (int4 23) | again (int4 23)
+row: 1 | 1 | 1
+row: 2 | 5 | 2
+tag: SELECT 2
+
+=== #12 (line 15)
+SELECT DISTINCT ON (a, b) a, b FROM (VALUES (1, 2), (1, 1), (2, 5)) t(a, b) ORDER BY b, b, a;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 1
+row: 1 | 2
+row: 2 | 5
+tag: SELECT 3
+
+=== #13 (line 16)
+SELECT DISTINCT ON (a) a, b FROM (VALUES (1, 2), (1, 1), (2, 5)) t(a, b) ORDER BY b, a;
+--
+ERROR 42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions [position 21]

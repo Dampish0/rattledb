@@ -43,7 +43,7 @@ pub(super) fn unit(s: &str) -> &str {
         "millisecond" | "ms" | "msec" | "msecs" => "milliseconds",
         "microsecond" | "us" | "usec" | "usecs" => "microseconds",
         "j" | "jd" => "julian",
-        "quarters" => "quarter",
+        "qtr" => "quarter",
         _ => s,
     }
 }
@@ -183,13 +183,26 @@ impl Parts<'_> {
     }
 }
 
+/// `1y2mon` with a space where the next number starts. Only after the units
+/// that are also words of a date: `10ms5us` stays wrong, as in PostgreSQL.
+fn apart(s: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() && matches!(word.as_str(),"d" | "h" | "m" | "s" | "y" | "mon" | "dec") { out.push(' '); }
+        if c.is_ascii_alphabetic() { word.push(c); } else { word.clear(); }
+        out.push(c);
+    }
+    out
+}
+
 /// Parse an interval with a SQL field qualifier such as "day" or "hour to second".
 /// An empty qualifier selects the full interval range.
 pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> {
     if src.len() > 128 || qualifier.len() > 32 { return Err(syntax(Interval,src)); }
     // Only the ISO 8601 form is read as it stands.
     let lower = src.trim().to_ascii_lowercase();
-    let text = if lower.starts_with('p') { lower } else { parse::spaced(&lower) };
+    let text = if lower.starts_with('p') { lower } else { apart(&parse::spaced(&lower)) };
     let q = qualifier.trim().to_ascii_lowercase();
     let mut p = Parts { src,months:0,days:0,time:0,seen:0 };
     let s = text.as_str();

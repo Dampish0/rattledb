@@ -172,6 +172,41 @@ impl Jsonb {
 }
 
 impl Json {
+    /// json_strip_nulls: without white space, the numbers as they were written.
+    pub fn without_nulls(&self) -> Res<Self> {
+        let mut text = String::new();
+        self.write_kept(&self.tree()?, &mut text);
+        Ok(Self { text, kind: self.kind })
+    }
+
+    fn write_kept(&self, v: &Jsonb, out: &mut String) {
+        match &v.v {
+            Str(s) => quote(out, s),
+            Arr(a) => {
+                out.push('[');
+                for (i, item) in a.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    self.write_kept(item, out);
+                }
+                out.push(']');
+            }
+            Obj(o) => {
+                out.push('{');
+                let mut first = true;
+                for (k, item) in o {
+                    if matches!(item.v, Null) { continue; }
+                    if !first { out.push(','); }
+                    first = false;
+                    quote(out, k);
+                    out.push(':');
+                    self.write_kept(item, out);
+                }
+                out.push('}');
+            }
+            _ => out.push_str(self.text.get(v.span.0..v.span.1).unwrap_or_default()),
+        }
+    }
+
     fn original(&self, v: &Jsonb) -> Self {
         let text = self.text.get(v.span.0..v.span.1).unwrap_or_default().to_string();
         Self { text, kind: v.kind() }

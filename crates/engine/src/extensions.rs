@@ -517,8 +517,18 @@ fn type_names(ext: &str) -> &'static [&'static str] {
     }
 }
 
-/// The first thing from `ext` that a stored expression uses.
-fn used(ext: &str, e: &sql::Expr) -> Option<String> {
+/// Whether an operand in a definition of the table `t` is surely no text.
+/// `<->` is also the distance of two shapes and joins two text queries.
+fn not_text(t: &Table, e: &sql::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Column { name, .. } => t.columns.iter().find(|c| c.name == *name).is_some_and(|c| !c.ty.is_text()),
+        ExprKind::Cast { type_name, .. } => types::lookup_type(&type_name.name).is_ok_and(|ty| ty.is_some_and(|ty| !ty.is_text())),
+        _ => false,
+    }
+}
+
+/// The first thing from `ext` that an expression in the definition of `t` uses.
+fn used(ext: &str, t: &Table, e: &sql::Expr) -> Option<String> {
     let mut e = e.clone();
     let mut pending = vec![&mut e];
     while let Some(e) = pending.pop() {
@@ -536,7 +546,7 @@ fn used(ext: &str, e: &sql::Expr) -> Option<String> {
                 // `%` is also modulo: only beside a string literal is it surely ours.
                 let literal = matches!(left.kind, ExprKind::String(_)) || matches!(right.kind, ExprKind::String(_));
                 let symbol = op.symbol();
-                if OPERATORS.contains(&symbol) && (symbol != "%" || literal) {
+                if OPERATORS.contains(&symbol) && (symbol != "%" || literal) && !not_text(t, left) && !not_text(t, right) {
                     return Some(format!("operator {}(text,text)", symbol));
                 }
             }
@@ -635,12 +645,12 @@ impl Engine {
                     out.push((t.oid, found_in(line, column.clone(), 3)));
                 }
                 // What goes with a column that is dropped is not reported.
-                if let Some(what) = c.default.as_ref().filter(|_| !provides(ext, c.ty)).and_then(|e| used(ext, e)) {
+                if let Some(what) = c.default.as_ref().filter(|_| !provides(ext, c.ty)).and_then(|e| used(ext, t, e)) {
                     let line = format!("default value for column {} of table {} depends on {}", c.name, shown, what);
                     let drop = format!("ALTER TABLE IF EXISTS {} ALTER COLUMN {} DROP DEFAULT", table, quote(&c.name));
                     out.push((t.oid, found_in(line, drop, 2)));
                 }
-                if let Some(what) = c.generated.as_ref().and_then(|e| used(ext, e)) {
+                if let Some(what) = c.generated.as_ref().and_then(|e| used(ext, t, e)) {
                     let line = format!("column {} of table {} depends on {}", c.name, shown, what);
                     out.push((t.oid, found_in(line, column, 3)));
                 }
@@ -649,7 +659,7 @@ impl Engine {
                 if let constraints::Test::Check(e) = &rule.test {
                     let goes = self.bound_check(t, e).is_ok_and(|b| constraints::references(&b).iter()
                         .any(|&n| t.columns.get(n).is_some_and(|c| provides(ext, c.ty))));
-                    if let Some(what) = used(ext, e).filter(|_| !goes) {
+                    if let Some(what) = used(ext, t, e).filter(|_| !goes) {
                         let line = format!("constraint {} on table {} depends on {}", rule.name, shown, what);
                         let drop = format!("ALTER TABLE IF EXISTS {} DROP CONSTRAINT IF EXISTS {} CASCADE",
                             table, quote(&rule.name));
@@ -664,7 +674,7 @@ impl Engine {
                 }
                 let what = match x.extra.access.as_deref().and_then(|a| methods::extension_class(ext, a)) {
                     Some((class, method)) => Some(format!("operator class {} for access method {}", class, method)),
-                    None => x.extra.expressions.values().chain(&x.extra.predicate).find_map(|(e, _)| used(ext, e)),
+                    None => x.extra.expressions.values().chain(&x.extra.predicate).find_map(|(e, _)| used(ext, t, e)),
                 };
                 if let Some(what) = what {
                     let object = if x.extra.options.exclude { format!("constraint {} on table {}", x.spec.name, shown) }

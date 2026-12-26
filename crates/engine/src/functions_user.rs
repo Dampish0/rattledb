@@ -69,6 +69,26 @@ impl CallStack {
     }
 }
 
+/// The names that a routine's statements may use for its variables, in the
+/// order of the parameters that hold them.
+#[derive(Default)]
+pub(super) struct Locals {
+    /// `name` for each variable, and then `name.field` for their fields.
+    pub names: Vec<String>,
+    /// The block, loop or routine of each variable.
+    labels: Vec<Option<Arc<String>>>,
+}
+
+impl Locals {
+    /// Where the variable `name` of the block, loop or routine `label` is.
+    fn within(&self, label: &str, name: &str) -> Option<usize> {
+        for (i, l) in self.labels.iter().enumerate().rev() {
+            if l.as_ref().map_or(false, |l| l.as_str() == label) && self.names.get(i).map_or(false, |n| n == name) { return Some(i); }
+        }
+        None
+    }
+}
+
 impl Engine {
     /// Only sessions running on an explicitly sized thread opt in.
     pub fn session_stack(&mut self) { self.stack.budget = SESSION_STACK - 16 * 1024 * 1024; }
@@ -428,7 +448,7 @@ impl Engine {
             db.stack=self.stack;
             db.settings=self.settings.clone();
             db.sql_arguments=true;
-            let vars=f.args.iter().filter(|a|a.mode!="out").map(|a|self.typed_var(&a.name,a.ty,a.declared.domain,Value::Null)).collect::<Vec<_>>();
+            let vars=self.argument_vars(&f);
             db.parameters(&vars);
             let mut bindings=Vec::new();
             for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
@@ -962,11 +982,14 @@ impl Engine {
 
     pub(super) fn local(&self, scope: Option<&Scope>, table: Option<&str>, name: &str, pos: usize)
         -> Result<Option<Bound>, SqlError> {
-        if self.locals.is_empty() { return Ok(None); }
+        if self.locals.names.is_empty() { return Ok(None); }
         let key = table.map_or_else(|| name.to_string(), |t| format!("{}.{}",t,name));
         // `record.*` where a value is wanted is the record itself.
         let key = match table { Some(t) if name == sql::WHOLE_ROW => t.to_string(), _ => key };
-        let index = self.locals.iter().rposition(|s| *s == key);
+        let index = match (self.locals.names.iter().rposition(|s| *s == key), table) {
+            (None, Some(t)) if scope.map_or(Ok(None),|s| s.entry(None,t,pos))?.is_none() => self.locals.within(t,name),
+            (index, _) => index,
+        };
         if let Some(i) = index {
             if table.is_none() {
                 if let Some(s) = scope {
@@ -982,11 +1005,11 @@ impl Engine {
         // A field that a record variable doesn't have, unless a FROM item of
         // that name has it.
         if let Some(t) = table {
-            if let Some(i) = self.locals.iter().rposition(|s| s == t) {
+            if let Some(i) = self.locals.names.iter().rposition(|s| s == t) {
                 if self.parameter(i.saturating_add(1),pos)?.ty == Type::Named(2249)
                     && scope.map_or(Ok(None),|s| s.entry(None,t,pos))?.is_none() {
                     let prefix = format!("{}.",t);
-                    return Err(if self.locals.iter().any(|s| s.starts_with(&prefix)) {
+                    return Err(if self.locals.names.iter().any(|s| s.starts_with(&prefix)) {
                         SqlError::at("42703",format!("record \"{}\" has no field \"{}\"",t,name),pos)
                     } else {
                         SqlError::new("55000",format!("record \"{}\" is not assigned yet",t))
@@ -1021,10 +1044,11 @@ impl Engine {
     pub(super) fn function_columns(&self, b: &Bound, alias: &str) -> Result<Vec<join::Slot>,SqlError> {
         let record = self.function_record(b);
         if !record.is_empty() {
-            return Ok(record.iter().map(|f| join::Slot { wire: builtin_domains::column_wire(f.domain,f.ty),
+            return Ok(record.iter().map(|f| join::Slot { wire: self.domain_wire(f.domain,f.ty),
                 name: f.name.clone(), table: alias.to_string(), ty: f.ty, typmod: -1, origin: None }).collect());
         }
-        Ok(self.called(b)?.outputs.iter().map(|(n,ty)| join::Slot { wire: None,
+        let f = self.called(b)?;
+        Ok(f.outputs.iter().enumerate().map(|(i,(n,ty))| join::Slot { wire: self.output_wire(&f,i),
             name: if n.is_empty() { alias.to_string() } else { n.clone() },
             table: alias.to_string(), ty: *ty, typmod: -1, origin: None,
         }).collect())
@@ -1035,17 +1059,26 @@ impl Engine {
         let f = self.called(&b)?;
         let outputs = &f.outputs;
         if outputs.is_empty() { return Ok(None); }
-        Ok(Some(outputs.iter().map(|(name,ty)| Column {
-            name: name.clone(), type_oid: ty.oid(), type_size: ty.size(), type_modifier: -1, table_oid: 0, column_number: 0,
+        Ok(Some(outputs.iter().enumerate().map(|(i,(name,ty))| {
+            let (type_oid,type_size) = self.output_wire(&f,i).map_or((ty.oid(),ty.size()),|w| (w,builtin_domains::size(w)));
+            Column { name: name.clone(), type_oid, type_size, type_modifier: -1, table_oid: 0, column_number: 0 }
         }).collect()))
     }
 
+    /// The type that clients see for the output `i` of `f`, if it's another
+    /// than its values'.
+    fn output_wire(&self, f: &plpgsql::Routine, i: usize) -> Option<u32> {
+        let ((_,ty),d) = (f.outputs.get(i)?,f.results.get(i)?);
+        self.domain_wire(d.domain,*ty)
+    }
+
     /// The fields of the row that a call with several OUT parameters gives.
-    pub(super) fn output_fields(&self, b: &Bound) -> Option<Vec<(String,Type)>> {
+    pub(super) fn output_fields(&self, b: &Bound) -> Option<Vec<rows::Field>> {
         let f = self.called(b).ok()?;
         if f.outputs.len() < 2 || f.procedure { return None; }
-        Some(f.outputs.iter().enumerate().map(|(i,(n,t))|
-            (if n.is_empty() { format!("column{}",i.saturating_add(1)) } else { n.clone() },*t)).collect())
+        Some(f.outputs.iter().enumerate().map(|(i,(n,t))| rows::Field {
+            name: if n.is_empty() { format!("column{}",i.saturating_add(1)) } else { n.clone() },
+            ty: *t, modifier: None, domain: f.results.get(i).map_or(0,|d| d.domain) }).collect())
     }
 
     pub(super) fn call(&mut self, e: &sql::Expr) -> Result<QueryResult, SqlError> {
@@ -1074,7 +1107,7 @@ impl Engine {
         }
         if let Some(fields) = self.output_fields(b) {
             let Some(row) = rows.into_iter().next() else { return Ok(Value::Null); };
-            let (names, types): (Vec<String>, Vec<Type>) = fields.into_iter().unzip();
+            let (names, types): (Vec<String>, Vec<Type>) = fields.into_iter().map(|f| (f.name,f.ty)).unzip();
             return Ok(Value::Record(2249, types.into_iter().zip(row).collect(), Some(names.into())));
         }
         Ok(rows.first().and_then(|r| r.first()).cloned().unwrap_or(Value::Null))
@@ -1286,7 +1319,9 @@ impl Engine {
     fn invoke_sql(&mut self,f:&Routine,args:Vec<Var>) -> Result<Vec<Row>,SqlError> {
         self.sql_arguments = true;
         let mut last = Rows::default();
-        let statements = if f.sql_body { sql::parse_stored(&f.body)? } else { sql::parse_in(&f.body,Some(&self.settings.database))? };
+        let statements = if f.sql_body { sql::parse_stored(&f.body)? } else {
+            sql::parse_in(&f.body,Some(&self.settings.database)).map_err(|mut e| { e.position=None; e })?
+        };
         for (i,mut stmt) in statements.into_iter().enumerate() {
             self.parameters(&args);
             if let Some(ids)=f.body_bindings.get(i) {
@@ -1338,6 +1373,7 @@ impl Engine {
         if !columns.is_empty() { Arc::make_mut(&mut f).columns = columns; }
         self.reading.steady = f.volatility != "volatile";
         let mut args = Vec::new();
+        let label = Arc::new(f.name.clone());
         let mut vals = values.into_iter();
         for a in &f.args {
             if a.mode == "out" {
@@ -1352,7 +1388,9 @@ impl Engine {
             if f.strict && value.is_null() {
                 return Ok(if f.set { Vec::new() } else { vec![vec![Value::Null; f.outputs.len()]] });
             }
-            args.push(self.typed_var(&a.name, a.ty, a.declared.domain, value));
+            let mut v = self.typed_var(&a.name, a.ty, a.declared.domain, value);
+            v.label = Some(label.clone());
+            args.push(v);
         }
         let elevated=f.definer && self.uid()!=self.owner_id(id);
         if f.definer {
@@ -1375,7 +1413,10 @@ impl Engine {
             return Ok(rows);
         }
         for ((n,t),d) in f.outputs.iter().zip(&f.results) {
-            if !n.is_empty() && !args.iter().any(|a| a.name == *n) { args.push(self.typed_var(n,*t,d.domain,Value::Null)); }
+            if n.is_empty() || args.iter().any(|a| a.name == *n) { continue; }
+            let mut v = self.typed_var(n,*t,d.domain,Value::Null);
+            v.label = Some(label.clone());
+            args.push(v);
         }
         args.append(&mut extra);
         let program = match self.objects.programs.get(&id) {
@@ -1505,8 +1546,11 @@ impl Engine {
                 values.push(f.value.clone());
             }
         }
-        self.locals = shape.iter().map(|(n,_)| n.clone()).collect();
-        self.params = Some(params::Parameters::new(shape.iter().map(|(_,t)| *t).collect(),values));
+        // Only the routine's parameters have a number; `found` is the first
+        // variable after them.
+        let numbered = vars.iter().position(|v| v.label.is_none() && v.name == "found").unwrap_or(vars.len());
+        self.locals = Locals { names: shape.iter().map(|(n,_)| n.clone()).collect(), labels: vars.iter().map(|v| v.label.clone()).collect() };
+        self.params = Some(params::Parameters::new(shape.iter().map(|(_,t)| *t).collect(),values).counted(numbered));
         shape
     }
 
@@ -1580,7 +1624,9 @@ impl Engine {
     fn spi_query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> {
         let _memory = crate::memory::scope(&self.memory);
         let shape = self.parameters(vars);
-        let key = (self.runtime.generation.load(Order::Relaxed),format!("{}:{:?}:{}\0{}",self.uid(),self.path_ids(true),self.transitions.shape(),text),shape);
+        // Only a name with a dot may use the labels.
+        let labels = if text.contains('.') { format!("{:?}",self.locals.labels) } else { String::new() };
+        let key = (self.runtime.generation.load(Order::Relaxed),format!("{}:{:?}:{}{}\0{}",self.uid(),self.path_ids(true),self.transitions.shape(),labels,text),shape);
         let cached = if dynamic { None } else {
             self.plans.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
         };
