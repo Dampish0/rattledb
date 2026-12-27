@@ -1,5 +1,5 @@
 //! The thread that makes checkpoints, so that no statement has to wait for
-//! one. A server that shuts down makes the last one itself. Also the command
+//! one, and the thread that prepares the log's next segment. A server that shuts down makes the last one itself. Also the command
 //! CHECKPOINT, which runs beside the writers and so can come between two.
 
 use crate::analyzing::{reading, step};
@@ -15,7 +15,21 @@ use types::SqlError;
 /// How often it looks whether one is due.
 const PAUSE_MS: u64 = 50;
 
+/// How often the other one looks how far the log has come.
+const LOG_PAUSE_MS: u64 = 10;
+
 pub fn start(shared: Arc<Shared>) -> io::Result<()> {
+    let log = shared.clone();
+    thread::Builder::new().spawn(move || loop {
+        let pause = match log.store.reserve_log() {
+            Ok(true) => continue,
+            Ok(false) => LOG_PAUSE_MS,
+            // A full disk, or a log that takes no more. Commits find out
+            // for themselves whether they have the room they need.
+            Err(_) => 1000,
+        };
+        thread::sleep(Duration::from_millis(pause));
+    })?;
     thread::Builder::new().spawn(move || loop {
         if let Err(e) = shared.store.tend() {
             // The store takes no more writers after most of these.

@@ -120,6 +120,8 @@ struct State {
     // references. Since then retain first dirties even across eviction.
     base: u64,
     dirty: BTreeMap<(u32, u32), u64>,
+    /// The checkpoint that is being written beside the writers.
+    written: Option<checkpoint::Written>,
     /// Live sequence counters (crate::sequence); never durable themselves.
     counters: BTreeMap<u32, sequence::Cell>,
     /// Set when the clean-shutdown checkpoint settles the counters: no
@@ -262,7 +264,7 @@ impl Store {
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
         let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
+            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),

@@ -141,8 +141,8 @@ next segment has been pruned also needs a fresh backup. Pruning removes
 whole 64 MiB segments only below both the checkpoint redo horizon and
 every remaining pin. A commit looks for such segments only once one of the two
 has moved past the end of a segment. The server makes a checkpoint for each
-256 MiB of WAL, so expect up to that much and more in `wal/` even without
-standbys. Active connections and backups can still retain WAL.
+256 MiB of WAL and needs most of the time until the next to write it out, so
+expect up to twice that much and more in `wal/` even without standbys. Active connections and backups can still retain WAL.
 Slots are local to the primary. Recreate them after promotion.
 
 ## Promotion and fencing

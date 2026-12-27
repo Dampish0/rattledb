@@ -444,3 +444,32 @@ fn recovery_time() {
     assert!(counter.0 == 100000 && report.analyzed == 100000);
     println!("100000 records recovered in {} us", report.elapsed.as_micros());
 }
+
+/// Segments that were prepared beforehand hold the same log, and what is left
+/// of one that wasn't used is never taken for a segment.
+#[test]
+fn prepared_segments() {
+    let dir = scratch("prepared");
+    let size = 16u64 << 20;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let has = |name: &str| fs::symlink_metadata(format!("{}/wal/{}", dir, name)).is_ok();
+    assert!(!ok(wal.reserve()));
+    let record = page(0, 0);
+    let mut written = 0u64;
+    let mut made = 0;
+    while ok(wal.end_lsn()) < 5 * size / 2 {
+        for _ in 0..2000 { ok(wal.append(&record)); written += 1; }
+        ok(wal.flush_to(ok(wal.end_lsn())));
+        // The second one is left to the commits.
+        if ok(wal.end_lsn()) / size != 1 { while ok(wal.reserve()) { made += 1; } }
+        assert!(made <= 16 || has("0000000001000000"));
+    }
+    assert!(made > 16 && has("spare.tmp") && !has("spare"));
+    // One that was in use when the system stopped may have records in it.
+    ok(fs::write(format!("{}/wal/spare", dir), b"junk"));
+    drop(wal);
+    let mut counter = Count(0);
+    let report = ok(recover_with_segment_size(&dir, size, &mut counter));
+    assert!(counter.0 == written && report.analyzed == written);
+    assert!(!has("spare") && !has("spare.tmp"));
+}

@@ -8,6 +8,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
+- A checkpoint no longer holds up all writers while it writes and syncs the pages. It spreads that work over the time until the next one, and `CHECKPOINT` holds up nobody either.
+- A thread prepares the disk space of the log, which commits had to do before. They write about half as much.
 - An `UPDATE`, `DELETE` or `INSERT` of one row that a session sends again and again with other constants is no longer parsed and planned each time, as was so for `SELECT` already.
 - Short statements cost the server less processor time, prepared or not, above all by leaving out work for cursors, notifications, deferred checks and other things that the session doesn't use.
 - `COPY FROM` takes about half the processor time, and loads into a table with a primary key or another unique index no longer look up each key by itself: 2,000,000 rows take 2 s instead of 30 s in our measurements.

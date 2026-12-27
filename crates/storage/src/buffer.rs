@@ -10,8 +10,8 @@ use crate::{internal, page, DataFiles, Page};
 
 pub type PageId = (u32, u32);
 
-/// The smallest pool that `flush_ahead` takes a frame from.
-const AHEAD: usize = 64;
+/// How often `flush_pages` lets others go on with a page whose WAL it flushes.
+const TURNS: u32 = 3;
 
 /// An adapter for the engine's WAL. Success promises durability through lsn.
 pub trait WalFlush: Send + Sync {
@@ -33,7 +33,7 @@ struct Table {
     index: BTreeMap<PageId, usize>,
     hand: usize,
     redo: u64,
-    /// Frames that `flush_ahead` writes out right now.
+    /// Frames that `flush_pages` writes out right now.
     flushing: BTreeSet<usize>,
     /// How many threads wait for a page. Nobody is woken without need: that
     /// is a system call, and nearly every page is given back unwanted.
@@ -308,34 +308,41 @@ impl BufferPool {
         Ok(())
     }
 
-    /// Write back the dirty pages whose WAL is durable through `upto`, beside
-    /// others that use the pool, so that a checkpoint finds few of them left.
-    /// Pages in use are left out. A small pool keeps its frames for the others.
-    pub fn flush_ahead(&self, upto: u64) -> Result<(), SqlError> {
-        let mut dirty = Vec::new();
-        {
-            let table = self.lock();
-            if table.frames.len() < AHEAD { return Ok(()); }
-            for (i, f) in table.frames.iter().enumerate() {
-                if let (Some(key), Some(lsn)) = (f.key, f.dirty) {
-                    if lsn <= upto { dirty.push((key, i)); }
+    /// Write back those of these pages that are still dirty, beside others that
+    /// use the pool. Once it returns, each has been written since the call or
+    /// before. A page in use is waited for. One whose WAL isn't on disk yet is
+    /// left to its users while that is flushed, unless it is changed again and
+    /// again.
+    pub fn flush_pages(&self, pages: &[PageId]) -> Result<(), SqlError> {
+        for &key in pages {
+            let mut durable = 0u64;
+            let mut turns = 0u32;
+            loop {
+                let mut table = self.lock();
+                // Whoever took the frame for another page wrote this one.
+                let Some(&i) = table.index.get(&key) else { break };
+                let f = table.frames.get(i).ok_or_else(internal)?;
+                if f.pinned {
+                    drop(self.wait(table)?);
+                    continue;
                 }
+                let Some(lsn) = f.dirty else { break };
+                if lsn > durable && turns < TURNS {
+                    drop(table);
+                    self.wal.flush_to(lsn)?;
+                    durable = lsn;
+                    turns = turns.saturating_add(1);
+                    continue;
+                }
+                let mut guard = self.take(&mut table, i)?;
+                table.flushing.insert(i);
+                drop(table);
+                let written = self.write(&mut guard, Some(key));
+                drop(guard);
+                self.lock().flushing.remove(&i);
+                written?;
+                break;
             }
-        }
-        // In the order of the files.
-        dirty.sort();
-        for (_, i) in dirty {
-            let mut table = self.lock();
-            let f = table.frames.get(i).ok_or_else(internal)?;
-            if f.pinned || f.dirty.map_or(true, |lsn| lsn > upto) { continue; }
-            let key = f.key;
-            let mut guard = self.take(&mut table, i)?;
-            table.flushing.insert(i);
-            drop(table);
-            let written = self.write(&mut guard, key);
-            drop(guard);
-            self.lock().flushing.remove(&i);
-            written?;
         }
         Ok(())
     }
@@ -343,7 +350,7 @@ impl BufferPool {
     /// Forget a dropped relation under the engine's exclusive DDL lock.
     pub fn discard_relation(&self, rel: u32) -> Result<(), SqlError> {
         let mut table = self.lock();
-        // Only `flush_ahead` may still have a page of it, and not for long.
+        // Only `flush_pages` may still have a page of it, and not for long.
         while table.flushing.iter().any(|&i| table.frames.get(i)
             .map_or(false, |f| f.pinned && f.key.map_or(false, |k| k.0 == rel))) {
             table = self.wait(table)?;
@@ -492,34 +499,41 @@ mod tests {
     }
 
     #[test]
-    fn flushed_ahead() {
-        for frames in [AHEAD - 1, AHEAD] {
-            let files = Arc::new(DataFiles::open(&crate::scratch(&format!("ahead{}", frames))).unwrap());
-            files.create(1).unwrap();
-            let pool = BufferPool::new(files.clone(), frames, Arc::new(Durable)).unwrap();
-            for n in 0..10 {
-                assert!(files.extend(1) == Ok(n));
-                let mut guard = pool.pin_write(1, n).unwrap();
-                let p = guard.page_mut().unwrap();
-                heap_page::init(p);
-                page::set_lsn(p, n as u64 + 1);
-            }
-            let used = pool.pin_read(1, 2).unwrap();
-            pool.flush_ahead(6).unwrap();
-            drop(used);
-            let left: Vec<u32> = pool.dirty_pages().iter().map(|e| (e.0).1).collect();
-            // Not the one in use, nor those with newer WAL.
-            assert!(left == if frames < AHEAD { (0..10).collect::<Vec<u32>>() } else { vec![2, 6, 7, 8, 9] });
-            assert!(pool.lock().flushing.is_empty());
-            pool.discard_relation(1).unwrap();
-            assert!(pool.dirty_pages().is_empty());
+    fn flushed_beside_others() {
+        let files = Arc::new(DataFiles::open(&crate::scratch("beside")).unwrap());
+        files.create(1).unwrap();
+        let pool = Arc::new(BufferPool::new(files.clone(), 8, Arc::new(Durable)).unwrap());
+        for n in 0..12 {
+            assert!(files.extend(1) == Ok(n));
+            let mut guard = pool.pin_write(1, n).unwrap();
+            let p = guard.page_mut().unwrap();
+            heap_page::init(p);
+            page::set_lsn(p, n as u64 + 1);
         }
+        // The first four gave their frames to others, and were written then.
+        let mut used = pool.pin_write(1, 5).unwrap();
+        let other = pool.clone();
+        let pages: Vec<PageId> = (0..10).map(|n| (1, n)).collect();
+        let worker = std::thread::spawn(move || other.flush_pages(&pages).is_ok());
+        while pool.dirty_pages().iter().any(|e| (e.0).1 == 4) { std::thread::yield_now(); }
+        assert!(!worker.is_finished());
+        page::set_lsn(used.page_mut().unwrap(), 50);
+        drop(used);
+        assert!(worker.join().unwrap());
+        let left: Vec<u32> = pool.dirty_pages().iter().map(|e| (e.0).1).collect();
+        assert!(left == vec![10, 11]);
+        for n in 0..10u32 {
+            assert!(page::lsn(&files.read_page(1, n).unwrap()) == if n == 5 { 50 } else { n as u64 + 1 });
+        }
+        assert!(pool.lock().flushing.is_empty() && pool.lock().waiting == 0);
+        pool.discard_relation(1).unwrap();
+        assert!(pool.dirty_pages().is_empty());
     }
 
     #[test]
-    fn dropped_while_flushed_ahead() {
+    fn dropped_while_flushed() {
         let files = Arc::new(DataFiles::open(&crate::scratch("dropped")).unwrap());
-        let pool = Arc::new(BufferPool::new(files.clone(), AHEAD, Arc::new(Durable)).unwrap());
+        let pool = Arc::new(BufferPool::new(files.clone(), 64, Arc::new(Durable)).unwrap());
         for rel in 1..40u32 {
             files.create(rel).unwrap();
             for n in 0..20 {
@@ -530,7 +544,8 @@ mod tests {
                 page::set_lsn(p, 1);
             }
             let other = pool.clone();
-            let worker = std::thread::spawn(move || other.flush_ahead(1).is_ok());
+            let pages: Vec<PageId> = (0..20).map(|n| (rel, n)).collect();
+            let worker = std::thread::spawn(move || other.flush_pages(&pages).is_ok());
             pool.discard_relation(rel).unwrap();
             files.drop_relation(rel).unwrap();
             assert!(worker.join().unwrap());

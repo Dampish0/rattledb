@@ -2442,3 +2442,47 @@ fn first_images_beside_commits() {
     assert!(!ok(first.follow(tx.take_changes())));
     ok(tx.abort());
 }
+
+fn begin(db: &Store) -> crate::checkpoint::Started {
+    let mut s = ok(db.inner.lock());
+    ok(db.inner.started(&mut s))
+}
+
+/// Recovery starts at a checkpoint only once the pages from before it are on
+/// disk. One that is given up leaves everything as it was.
+#[test]
+fn a_checkpoint_counts_when_it_is_written() {
+    let dir = scratch("written");
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, tid) = setup(&db);
+    let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    let add = |n: i32| { let mut tx = ok(db.begin()); for _ in 0..50 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
+    ok(db.checkpoint());
+    let first = redo();
+    add(1);
+    let started = begin(&db);
+    let at = started.at;
+    add(2);
+    assert!(redo() == first);
+    assert!(ok(db.inner.write_out(started, true)));
+    assert!(redo() == at && at > first);
+    add(3);
+    // Another one takes its place, beside an open transaction.
+    let started = begin(&db);
+    let mut tx = ok(db.begin());
+    ok(tx.insert(rel, &row(4)));
+    ok(db.checkpoint());
+    ok(tx.commit());
+    assert!(!ok(db.inner.write_out(started, false)));
+    assert!(redo() == at);
+    // The server is killed while one is being written.
+    let started = begin(&db);
+    add(5);
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(started);
+    drop(db);
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 202);
+}
