@@ -64,7 +64,7 @@ impl Prebuilt {
 /// Where a load of `size` bytes would start, once the pages not yet known are
 /// looked at. A writer may need every buffer but the one that a look takes, so
 /// they take turns.
-fn tail(db: &Shared, phys: u32, table: &Heap, size: usize) -> Result<Option<u32>, SqlError> {
+pub(crate) fn tail(db: &Shared, phys: u32, table: &Heap, size: usize) -> Result<Option<u32>, SqlError> {
     for _ in 0..LOOKS {
         let turn = db.lock()?;
         if !turn.heaps.contains_key(&phys) { return Ok(None); }

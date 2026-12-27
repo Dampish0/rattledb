@@ -54,8 +54,8 @@ pub enum Edit {
     Clear(u32),
     /// These entries, in order, in place of all that an index had.
     Refill(u32, Arc<crate::leaves::Keys>),
-    /// Many new rows of a heap at once, with the pairs of its indexes. Only
-    /// the installer's journal holds this.
+    /// Many new rows of a heap at once, with the pairs of its indexes, or many
+    /// new pairs of this index. Only the installer's journal holds this.
     Load(u32, Box<crate::leaves::Fresh>),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
@@ -104,6 +104,17 @@ impl Journal {
         self.bytes = self.bytes.saturating_add(96).saturating_add(bytes);
         if self.bytes > self.limit { self.overflow = true; return; }
         self.edits.push((self.command,edit));
+    }
+
+    /// Push new rows of a heap or new pairs of an index that are cut into
+    /// leaves. They count as if each had been pushed: `count` of them with
+    /// `bytes` in all.
+    pub fn load(&mut self, rel: u32, fresh: crate::leaves::Fresh, count: usize, bytes: usize) {
+        if self.limit == 0 || self.overflow { return; }
+        let bytes = count.saturating_mul(96).saturating_add(bytes);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.limit { self.overflow = true; return; }
+        self.edits.push((self.command,Edit::Load(rel,Box::new(fresh))));
     }
 
     pub fn mark(&self) -> (usize,usize,bool) { (self.edits.len(),self.bytes,self.overflow) }
@@ -301,7 +312,7 @@ impl Image {
 
     /// Take in new rows with their pairs, as `apply_all` does with `known`.
     fn lay(&mut self, rel: u32, fresh: &mut crate::leaves::Fresh, limit: usize) -> Result<(),SqlError> {
-        if self.sizes.contains_key(&rel) {
+        if !fresh.rows.is_empty() && self.sizes.contains_key(&rel) {
             for part in &mut fresh.rows {
                 for row in Arc::make_mut(&mut part.items) {
                     row.1.0 = self.number()?;
@@ -366,6 +377,19 @@ impl Image {
             self.take(&mut gone)?;
         }
         Ok(())
+    }
+
+    /// `apply_all` with `known` for edits with loads among them.
+    fn apply_loads(&mut self, edits: &mut [(CommandId,Edit)], limit: usize) -> Result<(),SqlError> {
+        let mut edits = edits;
+        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..))) {
+            let (some,rest) = edits.split_at_mut_checked(n).ok_or_else(corrupt)?;
+            self.apply_all(some,limit,true)?;
+            let Some(((_,load),rest)) = rest.split_first_mut() else { return Err(corrupt()); };
+            if let Edit::Load(rel,fresh) = load { self.lay(*rel,fresh,limit)?; }
+            edits = rest;
+        }
+        self.apply_all(edits,limit,true)
     }
 
     /// Take out what `gone` holds.
@@ -939,15 +963,7 @@ impl Txn {
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
-        let mut edits = self.journal.edits.as_mut_slice();
-        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..))) {
-            let (some,rest) = edits.split_at_mut_checked(n).ok_or_else(corrupt)?;
-            image.apply_all(some,limit,true)?;
-            let Some(((_,load),rest)) = rest.split_first_mut() else { return Err(corrupt()); };
-            if let Edit::Load(rel,fresh) = load { image.lay(*rel,fresh,limit)?; }
-            edits = rest;
-        }
-        image.apply_all(edits,limit,true)?;
+        image.apply_loads(&mut self.journal.edits,limit)?;
         // An index may have been built and dropped again.
         for (_,edit) in &self.journal.edits {
             if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }
@@ -1026,9 +1042,9 @@ impl Draft {
 
     /// Take in the changes of the next commit. If this fails, the draft is of
     /// no use any more.
-    pub fn add(&mut self, changes: Changes) -> Result<(),SqlError> {
+    pub fn add(&mut self, mut changes: Changes) -> Result<(),SqlError> {
         if !changes.whole || changes.edits.iter().any(|(_,e)| !self.image.sizes.contains_key(&e.relation())) { return Err(corrupt()); }
-        self.image.apply_all(&changes.edits,self.budget.limit(),true)?;
+        self.image.apply_loads(&mut changes.edits,self.budget.limit())?;
         self.count = self.count.saturating_add(changes.edits.len());
         Ok(())
     }

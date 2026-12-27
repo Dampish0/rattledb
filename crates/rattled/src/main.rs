@@ -9,6 +9,7 @@ mod session;
 mod encoding;
 mod protocol;
 mod copy;
+mod copy_early;
 mod copy_file;
 mod login;
 mod config;

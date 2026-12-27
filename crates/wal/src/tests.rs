@@ -135,6 +135,50 @@ fn pages_encoded_beforehand() {
     assert!(ok(reader.next_record()).is_none());
 }
 
+/// A page that gets its number later is the same record as with it from the start.
+#[test]
+fn pages_numbered_later() {
+    let image: Vec<u8> = (0..8192u32).map(|n| (n % 251) as u8).collect();
+    let mut frame = ok(PageFrame::new(7, 0, &[2], &image));
+    for n in [0u32, 1, 5, 4095, 65_536, 0x8000_0001, u32::MAX, 3] {
+        ok(frame.renumber(n));
+        assert!(frame.bytes() == ok(PageFrame::new(7, n, &[2], &image)).bytes());
+    }
+    // One of another length has no table for it.
+    let mut short = ok(PageFrame::new(7, 9, &[2], &image[..100]));
+    ok(short.renumber(77));
+    assert!(short.bytes() == ok(PageFrame::new(7, 77, &[2], &image[..100])).bytes());
+}
+
+/// With a thread that syncs the log behind a load, everything still gets to
+/// the disk, and what counts as flushed is never ahead of what is written.
+#[test]
+fn a_thread_syncs_behind_a_load() {
+    let dir = scratch("followed");
+    let size = 32 * 1024 * 1024;
+    let wal = std::sync::Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let behind = wal.clone();
+    std::thread::spawn(move || loop { if behind.follow().is_err() { return; } });
+    let mut last = 0;
+    let mut ends = Vec::new();
+    for i in 0..100 {
+        last = ok(wal.append(&logical(1, last, (1 << 20) + i)));
+        ends.push(last);
+        assert!(ok(wal.flushed_lsn()) <= last);
+    }
+    // Nobody asked for a sync, but it comes.
+    for _ in 0..6000 {
+        if last - ok(wal.flushed_lsn()) < 24 << 20 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(last - ok(wal.flushed_lsn()) < 24 << 20);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.flushed_lsn()) == last);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    for end in ends { assert!(ok(reader.next_record()).map(|r| r.0) == Some(end)); }
+    assert!(ok(reader.next_record()).is_none());
+}
+
 /// Records that make room for others reach the files, but count as flushed
 /// only after a sync, which a load doesn't wait for at every batch.
 #[test]

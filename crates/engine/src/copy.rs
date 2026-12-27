@@ -81,6 +81,17 @@ pub struct Fields {
     marked: Vec<bool>,
 }
 
+/// What rows are made with, in any thread.
+pub struct Plan {
+    pub fields: Arc<Fields>,
+    pub maker: crate::Maker,
+}
+
+impl Plan {
+    /// Whether these would have made the same rows.
+    pub fn same(&self, fields: &Fields, maker: &crate::Maker) -> bool { self.fields.same(fields) && self.maker.same(maker) }
+}
+
 /// PostgreSQL's COPY writes the rows it gathered once this much text waits.
 pub const COPY_TEXT: usize = 65_535;
 
@@ -91,6 +102,25 @@ const PIECES: usize = 6;
 const TYPICAL: usize = 1000;
 
 impl Fields {
+    fn of(table: &Table, slots: &[usize], force: (Vec<bool>,Vec<bool>), marked: Vec<bool>) -> Fields {
+        let columns = || slots.iter().filter_map(|&i| table.columns.get(i));
+        Fields {
+            columns: columns().map(|c| (c.name.clone(),c.ty)).collect(),
+            force_null: force.0,
+            force_not_null: force.1,
+            modifiers: columns().map(|c| c.max_length).collect(),
+            domains: columns().map(|c| c.domain).collect(),
+            marked,
+        }
+    }
+
+    /// Whether both make the same of the data. A field may have another name.
+    fn same(&self, other: &Fields) -> bool {
+        self.columns.iter().map(|c| c.1).eq(other.columns.iter().map(|c| c.1)) && self.force_null == other.force_null
+            && self.force_not_null == other.force_not_null && self.modifiers == other.modifiers && self.domains == other.domains
+            && !self.marked.contains(&true) && !other.marked.contains(&true)
+    }
+
     /// Whether this field's text goes to `copy_row` as it is, because the
     /// type's input function needs the catalog (`oid`, `regclass`).
     pub fn unparsed(&self,field: usize) -> bool {
@@ -280,9 +310,7 @@ impl Engine {
         for (i,c) in table.columns.iter().enumerate() {
             defaults.push(if slots.contains(&i) { None } else { Some(self.column_default(c)?) });
         }
-        let columns = slots.iter().filter_map(|&i| table.columns.get(i)).map(|c| (c.name.clone(),c.ty)).collect();
-        let modifiers = slots.iter().filter_map(|&i| table.columns.get(i)).map(|c| c.max_length).collect();
-        let domains = slots.iter().filter_map(|&i| table.columns.get(i).map(|c| c.domain)).collect();
+        let fields = Fields::of(table,&slots,(force_null,force_not_null),marked.iter().map(|d| d.is_some()).collect());
         let written:Vec<_>=slots.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()).collect();
         let mark = self.tx()?.mark();
         let staged = self.tx()?.staged_bytes();
@@ -302,7 +330,7 @@ impl Engine {
         let settled = defaults.iter().chain(&marked).chain(std::iter::once(&filter)).flatten().all(|b| trigger::settled(b));
         let gathers = settled && events.gathers(self)?;
         let bare = gathers || events.scatters();
-        let fields = std::sync::Arc::new(Fields { columns, force_null, force_not_null, modifiers, domains, marked: marked.iter().map(|d| d.is_some()).collect() });
+        let fields = std::sync::Arc::new(fields);
         Ok(CopyTarget { place: (0,0), count: (0,0), staged, gathers, bare, mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), fields, slots,invalid_field: None })
     }
 
@@ -311,6 +339,31 @@ impl Engine {
     pub fn copy_maker(&self, target: &CopyTarget) -> Result<Option<crate::Maker>, SqlError> {
         if !target.gathers || target.filter.is_some() || !target.fields.direct() || target.fields.marked.contains(&true) { return Ok(None); }
         target.events.maker(self,&target.slots,&target.defaults)
+    }
+
+    /// How rows of a COPY FROM can be made ready while its data still comes,
+    /// and what they are. It only looks. Whether the rows can be used shows
+    /// when the COPY has its table: see `Plan::same`.
+    pub fn copy_early(&self, name: &QualifiedName, list: &Option<Vec<sql::Ident>>, spec: &sql::CopyStatement)
+        -> Result<Option<Plan>, SqlError> {
+        if spec.ignore || spec.filter.is_some() || spec.default.is_some() { return Ok(None); }
+        let (table,slots) = self.copy_slots(name,list)?;
+        if table.view.is_some() || self.objects.triggers.values().any(|(t,_)| t.table_oid == table.oid && t.row) { return Ok(None); }
+        let mut defaults = Vec::new();
+        for (i,c) in table.columns.iter().enumerate() {
+            defaults.push(if slots.contains(&i) { None } else { Some(self.column_default(c)?) });
+        }
+        let fields = Fields::of(table,&slots,(forced(table,&slots,&spec.force_null,"FORCE_NULL")?,
+            forced(table,&slots,&spec.force_not_null,"FORCE_NOT_NULL")?),Vec::new());
+        if !fields.direct() { return Ok(None); }
+        Ok(crate::Maker::of(table,&slots,&defaults)?.map(|maker| Plan { fields: Arc::new(fields),maker }))
+    }
+
+    /// Has a COPY FROM of about `size` bytes write whole pages, if the table
+    /// and the transaction allow it.
+    pub fn copy_layer(&self, target: &CopyTarget, maker: &mut crate::Maker, size: usize) -> Result<(), SqlError> {
+        maker.lay_by(target.events.layer(self,size)?);
+        Ok(())
     }
 
     /// The threads that may help a COPY FROM of so many pieces. They make the
