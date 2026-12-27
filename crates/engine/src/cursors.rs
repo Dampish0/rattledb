@@ -9,7 +9,7 @@ use sql::{DeclareCursor, FetchDirection, Select};
 
 /// A handle shared by the session, its engine and the frames of its routines.
 #[derive(Clone, Default)]
-pub struct Cursors(Arc<Mutex<State>>);
+pub struct Cursors(Arc<crate::seldom::Seldom<State>>);
 
 impl Cursors {
     pub(super) fn follow(&mut self, from: &Cursors) { crate::shared::follow(&mut self.0,&from.0); }
@@ -169,7 +169,7 @@ fn unknown(name: &str) -> SqlError {
 impl Cursors {
     fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    pub fn contains(&self, name: &str) -> bool { self.lock().open.contains_key(name) }
+    pub fn contains(&self, name: &str) -> bool { !self.0.unused() && self.lock().open.contains_key(name) }
 
     pub fn columns(&self, name: &str) -> Option<Vec<Column>> {
         self.lock().open.get(name).map(|c| c.answer.columns.clone())
@@ -269,16 +269,17 @@ impl Cursors {
         }
     }
 
-    pub(super) fn mark(&self) -> u64 { self.lock().made }
+    pub(super) fn mark(&self) -> u64 { if self.0.unused() { 0 } else { self.lock().made } }
 
     /// Drop what was opened after `mark`.
-    pub(super) fn rewind(&self, mark: u64) { self.lock().open.retain(|_, c| c.made <= mark); }
+    pub(super) fn rewind(&self, mark: u64) { if !self.0.unused() { self.lock().open.retain(|_, c| c.made <= mark); } }
 
     /// Whether the transaction in progress declared a cursor WITH HOLD.
-    pub(super) fn holding_current(&self) -> bool { self.lock().open.values().any(|c| c.hold && c.current) }
+    pub(super) fn holding_current(&self) -> bool { !self.0.unused() && self.lock().open.values().any(|c| c.hold && c.current) }
 
     /// The transaction is over.
     pub(super) fn end(&self, commit: bool) {
+        if self.0.unused() { return; }
         self.lock().open.retain(|_, c| {
             let keep = c.pinned || if commit { c.hold } else { !c.current };
             c.current = false;
@@ -288,6 +289,7 @@ impl Cursors {
 
     /// The whole state, if any cursor is open, for a statement that may rerun.
     pub(super) fn save(&self) -> Option<State> {
+        if self.0.unused() { return None; }
         let state = self.lock();
         if state.open.is_empty() { None } else { Some(state.clone()) }
     }

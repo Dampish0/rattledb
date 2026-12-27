@@ -624,9 +624,10 @@ impl Txn {
         if self.temp.contains(oid) { self.temp.touch(); return Ok(()); }
         // Nobody defines privately beside a writer on the serialized path.
         if self.snapshot.is_none() { l.acquire(Resource::Table(oid),mode,how,name)?; return Ok(()); }
-        let had = l.manager.holds(l.pid,&Resource::Table(oid),mode);
+        // Reading a table that has changed since needs no note.
+        let had = mode < locks::MAINTAIN || l.manager.holds(l.pid,&Resource::Table(oid),mode);
         self.table_lock(l,oid,mode,how,name)?;
-        if !had && mode >= locks::MAINTAIN { self.note_late(l,oid)?; }
+        if !had { self.note_late(l,oid)?; }
         if !l.manager.altered_since(oid,self.known) { return Ok(()); }
         if !l.repeatable { return Err(self.run_again()); }
         // An old snapshot goes with the old definition, but not a new row.
@@ -727,6 +728,7 @@ impl Txn {
     /// way that a statement on them has to know of. A comment isn't one.
     pub fn altered(&self) -> BTreeSet<u32> {
         let (Ok(all),Ok(reshaped)) = (self.private.altered.try_borrow(),self.private.reshaped.try_borrow()) else { return BTreeSet::new(); };
+        if all.is_empty() { return BTreeSet::new(); }
         all.iter().filter(|(oid,a)| a.0 > locks::MAINTAIN || reshaped.contains(oid)).map(|(oid,_)| *oid).collect()
     }
 

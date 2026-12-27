@@ -237,13 +237,13 @@ pub(super) struct State {
 
 /// The open descriptors of the session's transaction.
 #[derive(Default)]
-pub(super) struct Descriptors { state: Mutex<State> }
+pub(super) struct Descriptors { state: crate::seldom::Seldom<State> }
 
 impl Descriptors {
     fn lock(&self) -> MutexGuard<'_,State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Descriptors opened from here on are closed by `rewind`.
-    pub(super) fn mark(&self) -> u64 { self.lock().opened }
+    pub(super) fn mark(&self) -> u64 { if self.state.unused() { 0 } else { self.lock().opened } }
 
     pub(super) fn rewind(&self, mark: u64) {
         for slot in self.lock().slots.iter_mut() {
@@ -251,10 +251,11 @@ impl Descriptors {
         }
     }
 
-    pub(super) fn close_all(&self) { self.lock().slots.clear(); }
+    pub(super) fn close_all(&self) { if !self.state.unused() { self.lock().slots.clear(); } }
 
     /// Positions, for a statement that runs again under the installer.
     pub(super) fn offsets(&self) -> Vec<(u64,u64)> {
+        if self.state.unused() { return Vec::new(); }
         self.lock().slots.iter().flatten().map(|o| (o.seq,o.offset)).collect()
     }
 

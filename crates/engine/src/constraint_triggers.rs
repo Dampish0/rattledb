@@ -44,7 +44,7 @@ pub(super) struct Queue {
 }
 
 /// How long the lists of a `Queue` were.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct QueueMark(usize, usize, usize, usize);
 
 impl Queue {

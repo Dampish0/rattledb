@@ -1763,7 +1763,7 @@ pub(super) struct Runtime {
     /// Counts the changes of definitions, whichever frame makes them.
     edits: Arc<AtomicUsize>,
     changed: Arc<std::sync::atomic::AtomicBool>,
-    notices: Arc<Mutex<Vec<Notice>>>,
+    notices: Arc<crate::seldom::Seldom<Vec<Notice>>>,
 }
 
 impl Runtime {
@@ -1776,6 +1776,7 @@ impl Runtime {
 
     pub fn changed(&self) -> bool { self.changed.swap(false, Order::Relaxed) }
     pub fn take_notices(&self) -> Vec<Notice> {
+        if self.notices.unused() { return Vec::new(); }
         std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }

@@ -45,9 +45,13 @@ same way from its second time on (`crates/rattled/src/repeated.rs`): neither
 parsed nor planned, with its constants as parameters. That is so for a SELECT
 of one table or view, up to 960 bytes long, without a locking clause, whose
 constants are whole numbers without a sign, or strings, that `=`, `<>`, `<`,
-`<=`, `>` or `>=` compares with a column in WHERE. A string has to be a `text`,
-`varchar` or `uuid` there. Constants in other places are part of the text, and
-have to be the same. A query with a comment, an `E''` or `$$` string, a cast of
+`<=`, `>` or `>=` compares with a column in WHERE. It is also so for an `UPDATE`
+or `DELETE` that names no other table, and for an `INSERT` of one row of `VALUES`
+without `ON CONFLICT`. Their constants can also be what a column is set to, and
+whole numbers that are added to a column or taken from it (`SET n = n + 5`), and
+the whole numbers can have a sign. A string has to be a `text`, `varchar` or
+`uuid`. Constants in other places are part of the text, and have to be the
+same. A query with a comment, an `E''` or `$$` string, a cast of
 such a constant or a name that begins with `pg_` always runs as usual, and so
 does each one while the session has temporary tables. A session keeps up to
 128 of them, until it has been idle for five seconds. Views and messages show

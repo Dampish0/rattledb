@@ -89,7 +89,7 @@ impl Engine {
             patterns: Mutex::new(regex::Cache::new(32)),zone_memo: Mutex::new(None),
             spaces: Default::default(),virtuals: self.virtuals.clone(),started: self.started,
             tables: Default::default(),objects: Default::default(),store: None,replication: None,reserved: BTreeSet::new(),admin: false,changed_catalog: false,
-            counters: counters::Counters::default(),batch: RefCell::new(Some(Txn::part_reader(view,part,of))),changes: RefCell::new(changes::Changes::default()),
+            counters: counters::Counters::default(),sequencer: None, manager: None, batch: RefCell::new(Some(Txn::part_reader(view,part,of))),changes: RefCell::new(changes::Changes::default()),
             images: RefCell::default(),journal: Default::default(),transitions: Default::default(),event: None,timing: constraints::Timing::default(),savepoints: Vec::new(),
             explicit: false,implicit_block: false,runtime: functions_user::Runtime::default(),stack: functions_user::CallStack::default(),
             locals: functions_user::Locals::default(),sql_arguments: false,plans: Plans::default(),stale: false,dirty: false,

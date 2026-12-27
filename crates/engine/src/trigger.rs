@@ -155,14 +155,19 @@ impl Engine {
     pub(super) fn projected_events(&mut self, name: &QualifiedName, op: &'static str, cols: &[String], projection: Option<query::Plan>,
         reads: Vec<&Bound>, conflict: Option<&conflict::Conflict>)
         -> Result<Events,SqlError> {
-        let table = self.writable(name)?.clone();
+        let table = self.writable(name)?;
         let mut selected=BTreeSet::new();
         for b in reads { b.read_columns(table.columns.len(),&mut selected); }
         if let Some(p)=&projection {
             for t in &p.targets { t.bound.read_columns(table.columns.len(),&mut selected); }
         }
         if let Some(c) = conflict { selected.extend(c.selected.iter().copied()); }
-        self.table_events(&table,op,cols,projection,self.relation_role(),selected)
+        if table.view.is_some() {
+            let table = table.clone();
+            return self.table_events(&table,op,cols,projection,self.relation_role(),selected);
+        }
+        let e = self.queued(table,op,cols,projection,self.relation_role(),!selected.is_empty(),false)?;
+        self.begun(e)
     }
 
     /// The relation principal selects policies. Triggers and error detail
@@ -180,7 +185,14 @@ impl Engine {
 
     fn queue(&mut self, table:&Table, op:&'static str, cols:&[String],
         projection:Option<query::Plan>, who:u32, selected:BTreeSet<usize>, ri:bool) -> Result<Events,SqlError> {
-        let reads=!selected.is_empty();
+        let mut e = self.queued(table,op,cols,projection,who,!selected.is_empty(),ri)?;
+        if !e.instead && table.view.is_some() { e.route = Some(self.route(table.clone(),op,cols,selected)?); }
+        self.begun(e)
+    }
+
+    /// What writing `table` needs, but for the way through a view.
+    fn queued(&self, table:&Table, op:&'static str, cols:&[String],
+        projection:Option<query::Plan>, who:u32, reads:bool, ri:bool) -> Result<Events,SqlError> {
         let (triggers,handed) = self.firing(table,op,cols)?;
         let foreign = self.checked_keys(table,op)?;
         let mut result = QueryResult::command(String::new());
@@ -202,17 +214,19 @@ impl Engine {
         let instead = self.objects.triggers.values().any(|(t,_)| t.instead && t.table_oid == table.oid
             && t.enabled != b'D' && t.events.iter().any(|e| e == op));
         let key = table.key();
-        let route = if !instead && table.view.is_some() {
-            Some(self.route(table.clone(),op,cols,selected)?)
-        } else { None };
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route:None,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
+        Ok(e)
+    }
+
+    /// All that the statement reads as it was before has been bound.
+    fn begun(&mut self, e:Events) -> Result<Events,SqlError> {
         self.take_images()?;
-        if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(table.oid)?); }
+        if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(e.named)?); }
         // The statements of one WITH fire these triggers once.
-        if self.changes.get_mut().begins(table.oid,op) { self.statement_triggers(op,&e.triggers,true,&e.captured)?; }
+        if self.changes.get_mut().begins(e.named,e.op) { self.statement_triggers(e.op,&e.triggers,true,&e.captured)?; }
         Ok(e)
     }
 

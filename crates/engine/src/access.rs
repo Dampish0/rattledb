@@ -275,6 +275,11 @@ impl<'a> Path<'a> {
         if terms(filter).iter().any(|b| matches!(b.kind, Kind::Const(Value::Bool(false) | Value::Null))) {
             return Ok(Path { nothing: true, ..Path::default() });
         }
+        if table.part.key.is_none() && (only || !table.part.heirs) && sort.is_empty() {
+            if let [term] = terms(filter).as_slice() {
+                if let Some(path) = Path::single(engine,table,term) { return Ok(path); }
+            }
+        }
         let tests = given::tests(engine,Some(table),filter,width,outer)?;
         let known = tests.all();
         if !only && table.part.heirs {
@@ -303,6 +308,36 @@ impl<'a> Path<'a> {
     pub fn looks_up(&self, asked: &BTreeSet<usize>) -> bool {
         if !self.parts.is_empty() { return self.parts.iter().all(|(_,p)| p.looks_up(asked)); }
         self.index.is_some() && self.probe.is_none() && !self.gathers() && self.used.iter().any(|n| asked.contains(n))
+    }
+
+    /// What `choose` finds where `term`, the whole filter, makes the first
+    /// column of an index equal to a value, as in `WHERE id = $1`. None if it
+    /// takes more to tell.
+    fn single(engine: &Execution, table: &'a Table, term: &Bound) -> Option<Path<'a>> {
+        if !matches!(term.kind, Kind::Cmp(CmpOp::Eq,..)) { return None; }
+        for index in &table.indexes {
+            if index.extra.invalid || index.extra.access.is_some() { continue; }
+            if index.extra.predicate.is_some() { return None; }
+            let first = index.spec.columns.first()?;
+            let Some((_, value)) = comparison(engine,term,index,0,first.ty) else {
+                // Another kind of value may still give the index a range.
+                if nearby(engine,term,index,0,first.ty).is_some() { return None; }
+                continue;
+            };
+            let key = [value];
+            return Some(Path { index: Some(index), used: vec![0],
+                spans: vec![(Endpoint::new(&key,None),Endpoint::new(&key,None))], ..Path::default() });
+        }
+        None
+    }
+
+    /// Whether at most one row can have the key of `span` in `index`, for one
+    /// who reads what is committed. A transaction's own changes may repeat a
+    /// key until they are checked.
+    fn alone(tx: &Txn, index: &Index, (lo,hi): &(Endpoint,Endpoint)) -> bool {
+        index.unique() && !index.extra.invalid && !tx.private_writer() && tx.read_view()
+            && lo.inclusive && hi.inclusive && lo.key.len() == index.spec.columns.len() && lo.key == hi.key
+            && !lo.key.iter().any(Value::is_null)
     }
 
     /// `written` are the terms as the statement has them, `tests` the same
@@ -644,12 +679,14 @@ impl<'a> Path<'a> {
             }
             return Ok(());
         }
-        for (lo, hi) in &self.spans {
+        for span in &self.spans {
             engine.check_cancel()?;
+            let (lo, hi) = span;
+            let alone = Self::alone(&tx, index, span);
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
                 more = visit(tid)?;
-                Ok(more)
+                Ok(more && !alone)
             })?;
             if !more { break; }
         }

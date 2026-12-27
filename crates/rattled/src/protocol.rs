@@ -44,25 +44,35 @@ pub(super) type Response = Result<(), Failure>;
 const TAGS: &[u8] = b"QXSHBPDECdcfF";
 
 /// The first message in `bytes`, if it's a valid one that is all there.
-fn whole(bytes: &[u8]) -> Option<(u8, Vec<u8>)> {
+fn whole(bytes: &[u8]) -> Option<(u8, &[u8])> {
     let header: [u8; 5] = bytes.get(..5)?.try_into().ok()?;
     let (tag, length) = wire::message_header(header).ok()?;
     if !TAGS.contains(&tag) { return None; }
-    Some((tag, bytes.get(5..length.checked_add(5)?)?.to_vec()))
+    Some((tag, bytes.get(5..length.checked_add(5)?)?))
 }
 
 /// Validate lengths before allocating. Grow only as bytes arrive.
 pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
-    // Nearly always the whole message has arrived with one read.
+    taken(stream, |tag, body| (tag, body.to_vec()))?.map_or_else(|| pieced(stream), Ok)
+}
+
+/// What `f` makes of the next message, if all of it has arrived. It nearly
+/// always has, with one read.
+fn taken<R>(stream: &mut TcpStream, f: impl FnOnce(u8, &[u8]) -> R) -> Result<Option<R>, Failure> {
     let arrived = match stream.arrived() {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::Interrupted => &[],
         Err(e) => return Err(e.into()),
     };
-    if let Some((tag, body)) = whole(arrived) {
-        stream.consume(body.len().saturating_add(5));
-        return Ok((tag, body));
-    }
+    let Some((tag, body)) = whole(arrived) else { return Ok(None); };
+    let length = body.len().saturating_add(5);
+    let made = f(tag, body);
+    stream.consume(length);
+    Ok(Some(made))
+}
+
+/// The next message with its body, however it arrives.
+fn pieced(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let (tag, length) = match wire::message_header(header) {
@@ -237,6 +247,35 @@ struct Portal {
     next: usize,
 }
 
+/// The open portals by name. Nearly every client only ever has the one without
+/// a name, which so needs no place in the map.
+#[derive(Default)]
+struct Portals {
+    unnamed: Option<Portal>,
+    named: BTreeMap<String, Portal>,
+}
+
+impl Portals {
+    fn contains_key(&self, name: &str) -> bool { self.get(name).is_some() }
+
+    fn get(&self, name: &str) -> Option<&Portal> {
+        if name.is_empty() { self.unnamed.as_ref() } else { self.named.get(name) }
+    }
+
+    fn insert(&mut self, name: String, portal: Portal) {
+        if name.is_empty() { self.unnamed = Some(portal); } else { self.named.insert(name, portal); }
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Portal> {
+        if name.is_empty() { self.unnamed.take() } else { self.named.remove(name) }
+    }
+
+    fn clear(&mut self) {
+        self.unnamed = None;
+        if !self.named.is_empty() { self.named.clear(); }
+    }
+}
+
 struct Session<'a> {
     registry: &'a Registry,
     stopped: Arc<AtomicBool>,
@@ -245,7 +284,7 @@ struct Session<'a> {
     /// The client was told ReadyForQuery and has sent nothing since.
     ready: bool,
     statements: BTreeMap<String, Arc<Prepared>>,
-    portals: BTreeMap<String, Portal>,
+    portals: Portals,
     /// The characteristics that the block has from the one that it chained.
     chained: Option<(String,bool,bool)>,
     text: String,
@@ -1129,19 +1168,22 @@ impl<'a> Session<'a> {
         self.border.done(&out);
         loop {
             if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
-            let (tag, body) = frame(socket(stream)?)?;
-            if self.skip && tag != b'S' && tag != b'X' { continue; }
+            let set = self.charset();
+            let skip = self.skip;
+            // None if the message is skipped until the next Sync.
+            let decode = |tag: u8, body: &[u8]| (tag, if skip && tag != b'S' && tag != b'X' { None } else { Some(match set {
+                None => wire::decode(tag, body).map_err(Failure::from),
+                Some(set) => encoding::request(set, tag, body.to_vec()).map_err(Failure::from)
+                    .and_then(|body| wire::decode(tag, &body).map_err(Failure::from)),
+            }) });
+            let (tag, decoded) = match taken(socket(stream)?, decode)? {
+                Some(message) => message,
+                None => { let (tag, body) = pieced(socket(stream)?)?; decode(tag, &body) }
+            };
+            let Some(decoded) = decoded else { continue; };
             self.batch.cancel.store(false, Ordering::Relaxed);
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             self.context = None;
-            let body = match self.charset() {
-                Some(set) => encoding::request(set, tag, body),
-                None => Ok(body),
-            };
-            let decoded = match body {
-                Ok(body) => wire::decode(tag, &body).map_err(Failure::from),
-                Err(e) => Err(Failure::from(e)),
-            };
             let result = match decoded {
                 Ok(msg) => self.dispatch(stream, &mut out, msg),
                 Err(e) => Err(e),
@@ -1324,7 +1366,7 @@ fn command(tag: String) -> QueryResult {
 pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<spaces::Space>, cancel: Arc<AtomicBool>, admin: bool, settings: engine::Settings, database: &str, pid: u32, registry: &Registry, stopped: Arc<AtomicBool>) -> io::Result<()> {
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
-        portals: BTreeMap::new(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
+        portals: Portals::default(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
         border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), lookout: None,
     };
     session.batch.settings = settings;

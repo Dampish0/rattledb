@@ -150,6 +150,7 @@ mod attach;
 mod inherit;
 mod inline;
 mod shared;
+mod seldom;
 mod frames;
 mod inherit_ddl;
 mod maintain;
@@ -315,6 +316,11 @@ pub struct Engine {
     counters: counters::Counters,
     reserved: BTreeSet<String>,
     batch: RefCell<Option<Txn>>,
+    /// Handles that the last transaction had and the next one uses again. All
+    /// sessions share what they lead to, and counting each use of it there
+    /// would keep the processors waiting for each other.
+    sequencer: Option<store::Sequencer>,
+    manager: Option<std::sync::Arc<store::locks::Manager>>,
     objects: shared::Shared<functions_user::Catalog>,
     runtime: functions_user::Runtime,
     stack: functions_user::CallStack,

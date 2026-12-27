@@ -4,6 +4,13 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## Unreleased
+
+### Changed
+
+- An `UPDATE`, `DELETE` or `INSERT` of one row that a session sends again and again with other constants is no longer parsed and planned each time, as was so for `SELECT` already.
+- Short statements cost the server less processor time, prepared or not, above all by leaving out work for cursors, notifications, deferred checks and other things that the session doesn't use.
+
 ## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.

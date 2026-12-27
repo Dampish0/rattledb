@@ -206,6 +206,7 @@ impl Engine {
     /// batch that no standby has acknowledged yet). Zero when none, or
     /// when the session state is poisoned (its counter calls fail too).
     pub fn take_sequence_lsn(&self) -> u64 {
+        if self.settings.counters.unused() { return 0; }
         self.settings.counters.lock().map_or(0,|mut session| std::mem::take(&mut session.covered))
     }
 

@@ -816,7 +816,7 @@ struct Pending {
 /// statement calls share with it.
 #[derive(Default)]
 pub(super) struct Timing {
-    state:std::sync::Arc<std::sync::Mutex<Pending>>,
+    state:std::sync::Arc<crate::seldom::Seldom<Pending>>,
     /// This transaction's exclusion constraint token, once it has one.
     pub exclusion:std::cell::Cell<Option<u64>>,
 }
@@ -838,6 +838,15 @@ impl Timing {
         self.exclusion.set(None);
     }
 
+    /// For the next transaction.
+    pub fn restart(&mut self) {
+        self.exclusion.set(None);
+        match std::sync::Arc::get_mut(&mut self.state) {
+            Some(state) => state.reset(),
+            None => self.state = Default::default(),
+        }
+    }
+
     /// For the engine of a called routine.
     pub fn share(&self) -> Timing { Timing { state:self.state.clone(),exclusion:Default::default() } }
 
@@ -854,15 +863,17 @@ impl Timing {
     }
 
     /// For a statement that fails, which leaves the modes as they were.
-    pub fn queue_mark(&self) -> constraint_triggers::QueueMark { self.state().queue.mark() }
+    pub fn queue_mark(&self) -> constraint_triggers::QueueMark {
+        if self.state.unused() { Default::default() } else { self.state().queue.mark() }
+    }
 
-    pub fn rewind_queue(&self,to:constraint_triggers::QueueMark) { self.state().queue.rewind(to); }
+    pub fn rewind_queue(&self,to:constraint_triggers::QueueMark) { if !self.state.unused() { self.state().queue.rewind(to); } }
 
-    pub fn queued(&self) -> usize { self.state().queue.len() }
+    pub fn queued(&self) -> usize { if self.state.unused() { return 0; } self.state().queue.len() }
 
-    pub fn waiting(&self) -> bool { self.state().queue.waiting() }
+    pub fn waiting(&self) -> bool { !self.state.unused() && self.state().queue.waiting() }
 
-    pub fn holds(&self,table:u32) -> bool { self.state().queue.holds(table) }
+    pub fn holds(&self,table:u32) -> bool { !self.state.unused() && self.state().queue.holds(table) }
 
     /// Queue an event of a trigger that is deferred now. Gives the variables
     /// back when it is not.
@@ -893,6 +904,7 @@ impl Timing {
 
     /// After the checks that were due have passed.
     fn checked(&self) {
+        if self.state.unused() { return; }
         let mut state = self.state();
         let Pending { modes,queue,.. } = &mut *state;
         queue.checked(|id,initial| !modes.deferred(id,initial));
@@ -902,6 +914,7 @@ impl Timing {
 
     /// The constraints to check now, or all of them for a commit.
     fn due(&self,commit:bool) -> Vec<u32> {
+        if self.state.unused() { return Vec::new(); }
         let state = self.state();
         state.constraints.iter().filter(|(&id,&initial)| commit || !state.modes.deferred(id,initial)).map(|(&id,_)| id).collect()
     }
@@ -918,6 +931,7 @@ impl Timing {
     }
 
     fn clear(&self) {
+        if self.state.unused() { return; }
         let mut state = self.state();
         state.constraints.clear();
         state.foreign.clear();

@@ -14,7 +14,8 @@ impl Engine {
         } else {
             self.tx_start = micros()?;
             let mut tx = Txn::reader(root);
-            tx.attach_sequencer(self.store().ok().map(|s| s.sequencer()));
+            let kept = self.sequencer.take();
+            tx.attach_sequencer(self.store().ok().map(|s| match kept { Some(q) if q.serves(s) => q, _ => s.sequencer() }));
             *self.batch.get_mut() = Some(tx);
         }
         Ok(())
@@ -104,6 +105,9 @@ impl Engine {
     pub fn ssi_write_set(&self, prior: Option<&SnapshotGuard>) -> store::ssi::WriteSet {
         self.tx().map_or_else(|_| store::ssi::WriteSet::everything(), |t| t.write_set(prior))
     }
+
+    /// The lock manager that the last transaction used, for the next one.
+    pub fn take_manager(&mut self) -> Option<std::sync::Arc<locks::Manager>> { self.manager.take() }
 
     pub fn clear_probe(&mut self) {
         if let Some(tx) = self.batch.get_mut() {

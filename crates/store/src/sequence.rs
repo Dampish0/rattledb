@@ -150,6 +150,8 @@ impl Store {
 }
 
 impl Sequencer {
+    /// Whether it is what `store.sequencer()` gives.
+    pub fn serves(&self, store: &Store) -> bool { Arc::ptr_eq(&self.0,&store.inner) && self.1 == store.space }
     pub(crate) fn shared(&self) -> &Arc<Shared> { &self.0 }
     pub(crate) fn of(shared: Arc<Shared>, space: u32) -> Sequencer { Sequencer(shared, space) }
 
@@ -256,6 +258,9 @@ impl crate::Txn {
             None => Err(SqlError::new("25006", "sequence state is not available".to_string())),
         }
     }
+
+    /// Take back what `attach_sequencer` gave.
+    pub fn detach_sequencer(&mut self) -> Option<Sequencer> { self.sequencer.take() }
 
     pub fn attach_sequencer(&mut self, sequencer: Option<Sequencer>) { self.sequencer = sequencer; }
 

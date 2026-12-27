@@ -18,7 +18,7 @@ const MAX_PENDING: usize = 64 << 20;
 
 /// A handle shared by the session, its engine and the frames of its routines.
 #[derive(Clone, Default)]
-pub struct Signals(Arc<Mutex<State>>);
+pub struct Signals(Arc<crate::seldom::Seldom<State>>);
 
 impl Signals {
     pub(super) fn follow(&mut self, from: &Signals) { crate::shared::follow(&mut self.0,&from.0); }
@@ -62,7 +62,7 @@ pub struct Mark {
 impl Signals {
     /// Whether the transaction has LISTEN, UNLISTEN or NOTIFY to carry out.
     pub fn pending_actions(&self) -> bool {
-        !self.0.lock().unwrap_or_else(|e| e.into_inner()).actions.is_empty()
+        !self.0.unused() && !self.lock().actions.is_empty()
     }
 }
 
@@ -108,6 +108,7 @@ impl Signals {
     /// The channels, if they changed, and the notifications committed since
     /// the last call.
     pub fn take(&self) -> (Option<Vec<String>>, Vec<(String, String)>) {
+        if self.0.unused() { return (None, Vec::new()); }
         let mut state = self.lock();
         let channels = std::mem::take(&mut state.relisted).then(|| state.channels.clone());
         state.outbox_bytes = 0;
@@ -117,6 +118,7 @@ impl Signals {
     pub(super) fn channels(&self) -> Vec<String> { self.lock().channels.clone() }
 
     pub(crate) fn mark(&self) -> Mark {
+        if self.0.unused() { return Mark { actions: 0, journal: 0 }; }
         let state = self.lock();
         Mark { actions: state.actions.len(), journal: state.journal.len() }
     }
@@ -124,6 +126,7 @@ impl Signals {
     /// Drop what was done since `mark`, as ROLLBACK TO does. Session locks
     /// stay: they aren't transactional.
     pub(super) fn rewind(&self, mark: Mark) {
+        if self.0.unused() { return; }
         let mut state = self.lock();
         while state.actions.len() > mark.actions {
             if let Some(Action::Notify(channel, payload)) = state.actions.pop() {
@@ -151,6 +154,7 @@ impl Signals {
 
     /// The transaction is over.
     pub(super) fn end(&self, commit: bool) {
+        if self.0.unused() { return; }
         let mut state = self.lock();
         let actions = std::mem::take(&mut state.actions);
         state.raised.clear();

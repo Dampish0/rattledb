@@ -235,6 +235,8 @@ impl Stream {
     fn glimpse(&mut self) -> io::Result<bool> {
         if crowded() { return Ok(false); }
         if self.skips > 0 { self.skips = self.skips.saturating_sub(1); return Ok(false); }
+        // Most find that enough do, and needn't write what all of them share.
+        if LOOKING.load(Ordering::Relaxed) >= lookers() { return Ok(false); }
         if LOOKING.fetch_add(1,Ordering::Relaxed) >= lookers() {
             LOOKING.fetch_sub(1,Ordering::Relaxed);
             return Ok(false);

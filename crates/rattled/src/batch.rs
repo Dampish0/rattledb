@@ -285,11 +285,16 @@ impl<'a> Batch<'a> {
         if let Some(id) = self.sxid.take() {
             self.space.locks.ssi.abort(id);
         }
-        self.ssi_poisoned = Arc::new(AtomicBool::new(false));
+        // Usually nobody else has had it.
+        match Arc::get_mut(&mut self.ssi_poisoned) {
+            Some(own) => *own.get_mut() = false,
+            None => self.ssi_poisoned = Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    fn client(&self,stream:&Arc<TcpStream>) -> Client {
-        Client { manager:self.space.locks.clone(), pid:self.settings.pid,
+    fn client(&mut self,stream:&Arc<TcpStream>) -> Client {
+        let used = self.db.as_mut().and_then(Engine::take_manager).filter(|m| Arc::ptr_eq(m,&self.space.locks));
+        Client { manager:used.unwrap_or_else(|| self.space.locks.clone()), pid:self.settings.pid,
             timeout:self.settings.lock_timeout, deadlock:self.settings.deadlock_timeout,
             repeatable:matches!(self.settings.isolation(),"repeatable read"|"serializable"),
             check:if self.leaving { None }
@@ -714,7 +719,7 @@ impl<'a> Batch<'a> {
     fn decide(&mut self, commit: bool, stream:Option<&Arc<TcpStream>>) -> Result<(u64,u64),SqlError> {
         // A transaction that only read has nothing to wait for.
         let waits = commit && self.db.as_ref().map_or(false,|db| db.pending() || db.deferred_events());
-        let client = stream.filter(|_| waits).map(|s| self.client(s));
+        let client = match stream.filter(|_| waits) { Some(s) => Some(self.client(s)), None => None };
         let late = client.clone();
         let serializable = self.settings.isolation() == "serializable";
         if let Some(gid) = self.two_phase.preparing.take().filter(|_| commit) {
@@ -732,6 +737,13 @@ impl<'a> Batch<'a> {
             // Temporary definitions are no change for others.
             db.catalog_published();
             self.ddl |= db.shares_definitions();
+        }
+        // It only read. Nothing below concerns it but its conflicts with others.
+        if commit && own_only && self.sxid.is_none() && resolving.is_none() && !db.pending()
+            && !self.ssi_poisoned.load(Ordering::Relaxed) {
+            let covered = db.take_sequence_lsn();
+            db.end_batch(true)?;
+            return Ok((0,covered));
         }
         let altered = db.altered_tables();
         // It only wrote rows, and nobody but the readers has to hear of it:
