@@ -177,9 +177,24 @@ then scans to the valid end. Redo repeats history, including losers. It
 scans from redo_lsn for logical actions and CLRs and delivers page changes
 starting at the minimum rec_lsn. Check the page LSN and skip changes already
 applied. The store keeps the pages that redo changes in memory, as many as its
-pool has frames, and writes them back when it needs the room and at the end:
-small commits change the same pages again and again, in no order. A crash
-meanwhile does no harm, since the next recovery starts at the same checkpoint.
+pool has frames but at least 1024, and writes them back when it needs the room
+and at the end: small commits change the same pages again and again, in no
+order. A crash meanwhile does no harm, since the next recovery starts at the
+same checkpoint.
+
+Both happen in one scan, record by record: redo needs neither the losers nor
+the end of the log. The checkpoint's own record is read first, and what lies
+between redo_lsn and its end is only repeated. Before the scan the log is
+synced from redo_lsn on, since a killed server may have written more than it
+synced, and pages may only reach their files after the log that changed them.
+`recover_and_open` hands over the writer that logged the undo, which knows the
+end of the log and the last commit time, so that nobody reads the log again.
+
+`redo` gets a `View`, whose payload stays in the reader's buffer. A change of
+one index entry is done in the page (`btree::redo`), as is a change of one row
+(`storage::redo`), and gives the same bytes as `apply`. A record with the whole
+page needs nothing from the file, so the old page isn't read.
+
 Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
@@ -190,7 +205,8 @@ chains (single writer). The handler decides which records have row inverses.
 A normal Abort means rollback has already been logged by the caller.
 
 Before applying an inverse, append and flush a redo-only compensation log
-record (CLR) referencing the original and its predecessor. On restart redo
+record (CLR) referencing the original and its predecessor. A handler that takes
+batches gets up to 1024 inverses, of up to 1 MiB of log, for one flush. On restart redo
 replays the inverse even for aborted transactions. Undo skips the compensated
 step by following undo_next_lsn. The default `compensate` calls
 `undo(original_end, &original)`. Override it for page updates to check and

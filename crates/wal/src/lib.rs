@@ -11,8 +11,8 @@ mod writer;
 
 pub use control::Control;
 pub use reader::Reader;
-pub use record::{Kind, PageFrame, Record, MAX_RECORD};
-pub use recovery::{replay_range, begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_with_segment_size, RecoveryHandler, RecoveryReport};
+pub use record::{Body, Kind, PageFrame, Record, View, MAX_RECORD};
+pub use recovery::{replay_range, begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_and_open, recover_with_segment_size, RecoveryHandler, RecoveryReport};
 pub use segment::DEFAULT_SEGMENT_SIZE;
 pub use writer::Wal;
 

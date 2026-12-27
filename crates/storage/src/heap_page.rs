@@ -229,8 +229,53 @@ pub fn single(flags: u8, pieces: &[&[u8]]) -> Result<Box<Page>, SqlError> {
 
 pub fn delete(p: &mut Page, slot: u16) -> Result<(), SqlError> {
     validate(p)?;
+    remove(p, slot)
+}
+
+/// The same on a page whose layout has been checked.
+pub(crate) fn remove(p: &mut Page, slot: u16) -> Result<(), SqlError> {
     get(p, slot)?.ok_or_else(corrupt)?;
     set_line(p, slot, 0, 0, DEAD);
+    Ok(())
+}
+
+/// Exchange `gone` bytes at `at` of the only row of a page, as `single` makes
+/// them, for `new`. The rest of the row moves, and nothing is left of it where
+/// the row doesn't reach any more, so the page is what `single` would make of
+/// the new row.
+pub fn splice(p: &mut Page, at: usize, gone: usize, new: &[&[u8]]) -> Result<(), SqlError> {
+    let mut h = layout(p)?;
+    let (off, len, kind) = line(p, 0);
+    let (start, len) = (off as usize, len as usize);
+    if count(h) != 1 || kind != NORMAL || off != h.upper || start.saturating_add(len) != PAGE_SIZE {
+        return Err(corrupt());
+    }
+    let left = at.checked_add(gone).and_then(|end| len.checked_sub(end)).ok_or_else(corrupt)?;
+    let more = new.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
+    let size = at.saturating_add(left).saturating_add(more);
+    check_size(size)?;
+    let first = PAGE_SIZE.saturating_sub(size);
+    // Only what is before the place moves: rows end where the page ends.
+    p.copy_within(start..start.saturating_add(at), first);
+    if let Some(rest) = p.get_mut(start..first) { rest.fill(0); }
+    let mut place = first.saturating_add(at);
+    for piece in new {
+        page::put(p, place, piece);
+        place = place.saturating_add(piece.len());
+    }
+    h.upper = first as u16;
+    set_line(p, 0, h.upper, size as u16, NORMAL);
+    page::set_header(p, h);
+    Ok(())
+}
+
+/// Write over bytes of a row without changing its length.
+pub fn patch(p: &mut Page, slot: u16, at: usize, bytes: &[u8]) -> Result<(), SqlError> {
+    let h = layout(p)?;
+    if slot >= count(h) || state(p, slot) != NORMAL { return Err(corrupt()); }
+    let row = bounds(p, slot, h)?;
+    if at.saturating_add(bytes.len()) > row.len() { return Err(corrupt()); }
+    page::put(p, row.start.saturating_add(at), bytes);
     Ok(())
 }
 
@@ -369,6 +414,11 @@ pub fn filled(rows: &[&[u8]]) -> Result<Box<Page>, SqlError> {
 pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     check_size(bytes.len())?;
     validate(p)?;
+    replace(p, slot, bytes)
+}
+
+/// The same on a page whose layout has been checked.
+pub(crate) fn replace(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     let len = get(p, slot)?.ok_or_else(corrupt)?.len();
     if bytes.len() > len {
         return pack(p, Some((slot, bytes)));
@@ -382,6 +432,35 @@ pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, Sq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row changed at any place gives the page that has the new row from the
+    /// start.
+    #[test]
+    fn splices_like_a_new_page() {
+        let row: Vec<u8> = (0..200u8).collect();
+        for (at, gone, new) in [(0, 0, vec![1u8, 2]), (200, 0, vec![7; 90]), (15, 30, vec![]), (15, 3, vec![9; 40]),
+            (60, 40, vec![5; 7]), (0, 200, vec![3]), (100, 5, vec![4; 5])] {
+            let mut p = single(2, &[&row]).unwrap();
+            splice(&mut p, at, gone, &[new.get(..new.len() / 2).unwrap(), new.get(new.len() / 2..).unwrap()]).unwrap();
+            let expected = single(2, &[row.get(..at).unwrap(), &new, row.get(at + gone..).unwrap()]).unwrap();
+            assert!(p == expected && validate(&p) == Ok(()));
+        }
+        let mut p = single(2, &[&row]).unwrap();
+        let before = p.clone();
+        for (at, gone, new) in [(201, 0, 0), (190, 11, 0), (usize::MAX, 2, 0), (0, 0, MAX_TUPLE_SIZE - 199)] {
+            assert!(splice(&mut p, at, gone, &[&vec![1; new]]).is_err() && p == before);
+        }
+        splice(&mut p, 200, 0, &[&vec![1; MAX_TUPLE_SIZE - 200]]).unwrap();
+        assert!(validate(&p) == Ok(()) && free_space(&p) == Ok(0));
+        assert!(patch(&mut p, 0, MAX_TUPLE_SIZE - 1, &[8, 8]).is_err() && patch(&mut p, 1, 0, &[8]).is_err());
+        assert!(patch(&mut p, 0, 199, &[8, 8]) == Ok(()));
+        assert!(get(&p, 0).unwrap().unwrap().get(198..202) == Some(&[198, 8, 8, 1][..]));
+        // Two rows, or none.
+        let mut p = filled(&[b"a", b"b"]).unwrap();
+        assert!(splice(&mut p, 0, 0, &[]).is_err());
+        init(&mut p);
+        assert!(splice(&mut p, 0, 0, &[]).is_err());
+    }
 
     #[test]
     fn claims_each_byte_once() {

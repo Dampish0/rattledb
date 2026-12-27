@@ -5,7 +5,7 @@
 use crate::{codec::Input, corrupt, decode_row, encode_row, Shared, State, Tid};
 use crate::run::{build, Built};
 use btree::{Btree, BtreeOp, Column, Leaf, NewPages, Spec, LEAF};
-use storage::Page;
+use storage::{BufferPool, Page};
 use std::sync::Arc;
 use types::{SqlError, Type, Value};
 use wal::{Kind, PageFrame, Record};
@@ -158,6 +158,18 @@ pub(super) fn relation(bytes: &[u8]) -> Result<u32, SqlError> {
     Ok(rel)
 }
 
+/// The order of the index that an undo payload is about.
+fn specification(bytes: &[u8], rel: u32) -> Result<Spec, SqlError> {
+    let mut input = Input(bytes);
+    let tag = input.byte()?;
+    input.word()?;
+    if tag != 6 {
+        input.word()?;
+        input.short()?;
+    }
+    get_spec(&mut input, rel)
+}
+
 pub(super) fn inverse(db: &Shared, s: &mut State, bytes: &[u8]) -> Result<(), SqlError> {
     let mut input = Input(bytes);
     let tag = input.byte()?;
@@ -189,13 +201,30 @@ pub(super) fn inverse(db: &Shared, s: &mut State, bytes: &[u8]) -> Result<(), Sq
 /// The WAL handler allows one redo record per CLR. Finish these logical
 /// records with the regular writer so even split completion is WAL logged.
 /// Repeating the entire inverse sequence sets each pair to the same state.
+///
+/// A page that leaves a pool needs the log on disk up to its last change. In a
+/// small pool that is one of the changes just made, so nearly every one would
+/// wait for a sync. With enough frames a sync covers many.
 pub(super) fn restore(db: &Shared, inverses: Vec<Vec<u8>>) -> Result<(), SqlError> {
     let mut s = db.lock()?;
+    let pool = if db.pool.frames() >= crate::RESTORED { db.pool.clone() } else {
+        // The store's own pool has no page of an index yet.
+        let files = db.pool.files().clone();
+        let own = BufferPool::new(files, crate::RESTORED, Arc::new(crate::Barrier(db.wal.clone())))?;
+        own.set_redo_lsn(s.horizon);
+        Arc::new(own)
+    };
     for bytes in inverses {
-        if s.heaps.contains_key(&relation(&bytes)?) {
-            inverse(db, &mut s, &bytes)?;
+        let rel = relation(&bytes)?;
+        if !s.heaps.contains_key(&rel) { continue; }
+        if !s.trees.contains_key(&rel) {
+            let tree = Btree::open(pool.clone(), rel, specification(&bytes, rel)?)?;
+            tree.set_redo_lsn(s.horizon)?;
+            s.trees.insert(rel, Arc::new(tree));
         }
+        inverse(db, &mut s, &bytes)?;
     }
+    pool.flush_all()?;
     // Reopen with catalog names for diagnostics.
     s.trees.clear();
     Ok(())

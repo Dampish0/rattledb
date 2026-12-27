@@ -302,7 +302,14 @@ fn replay(records: &[Record], pages: &mut BTreeMap<u32, Box<Page>>) {
         op.encode(&mut encoded);
         assert!(encoded == *bytes);
         let p = pages.entry(*n).or_insert_with(|| Box::new([0; PAGE_SIZE]));
+        // Both ways, also of what doesn't fit the page any more.
+        let mut short = p.clone();
+        redo(&mut short, bytes, i as u64 + 1).unwrap();
         apply(p, &op, i as u64 + 1).unwrap();
+        assert!(short == *p && is_image(bytes) == op.is_image());
+        let (mut long, mut short) = (p.clone(), p.clone());
+        let same = apply(&mut long, &op, u64::MAX).is_ok();
+        assert!(redo(&mut short, bytes, u64::MAX).is_ok() == same && short == long);
     }
 }
 

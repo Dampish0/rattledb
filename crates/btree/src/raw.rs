@@ -104,6 +104,67 @@ impl<'a> Raw<'a> {
     }
 }
 
+/// How long `Head::bytes` is, and where in it the number of entries stands.
+const HEAD: usize = 15;
+const COUNT: usize = 13;
+
+impl<'a> Raw<'a> {
+    /// The key before the entry in this slot, and where the entry starts.
+    fn seek(&self, slot: usize) -> Result<(&'a [u8], usize), SqlError> {
+        let tail = if self.head.level == 0 { 0 } else { 4 };
+        let mut last: &[u8] = &[];
+        let mut left = self.body;
+        // Replay does this for each record: no more checks than needed.
+        for _ in 0..slot {
+            let (size, rest) = left.split_first_chunk::<2>().ok_or_else(corrupt)?;
+            let size = u16::from_le_bytes(*size) as usize;
+            last = rest.get(..size).ok_or_else(corrupt)?;
+            left = rest.get(size.saturating_add(tail)..).ok_or_else(corrupt)?;
+        }
+        Ok((last, self.body.len().saturating_sub(left.len())))
+    }
+
+    /// The entry that starts here, with its size.
+    fn entry(&self, at: usize) -> Result<(&'a [u8], usize), SqlError> {
+        let mut c = Cursor(self.body.get(at..).ok_or_else(corrupt)?);
+        let all = c.0.len();
+        let (key, _) = c.entry(self.head.level)?;
+        Ok((key, all.saturating_sub(c.0.len())))
+    }
+}
+
+/// Redo of one more entry: `Node::insert`, but in the page itself.
+pub(crate) fn insert(p: &mut Page, slot: usize, key: &[u8], child: u32) -> Result<(), SqlError> {
+    let raw = Raw::read(p)?;
+    let count = raw.head.count;
+    let inner = raw.head.level > 0;
+    let size = key.len().saturating_add(if inner { 6 } else { 2 });
+    if slot > count || inner != (child != 0) || (!inner && key.len() <= 6) || key.len() > MAX_KEY
+        || raw.body.len().saturating_add(size) > CAPACITY {
+        return Err(corrupt());
+    }
+    let (before, at) = raw.seek(slot)?;
+    if before >= key || (slot < count && raw.entry(at)?.0 <= key) {
+        return Err(corrupt());
+    }
+    let len = (key.len() as u16).to_le_bytes();
+    let link = child.to_le_bytes();
+    let link: &[u8] = if inner { &link } else { &[] };
+    heap_page::splice(p, HEAD.saturating_add(at), 0, &[&len, key, link])?;
+    heap_page::patch(p, 0, COUNT, &(count.saturating_add(1) as u16).to_le_bytes())
+}
+
+/// Redo of one entry less.
+pub(crate) fn remove(p: &mut Page, slot: usize) -> Result<(), SqlError> {
+    let raw = Raw::read(p)?;
+    let count = raw.head.count;
+    if slot >= count { return Err(corrupt()); }
+    let (_, at) = raw.seek(slot)?;
+    let (_, size) = raw.entry(at)?;
+    heap_page::splice(p, HEAD.saturating_add(at), size, &[])?;
+    heap_page::patch(p, 0, COUNT, &(count.saturating_sub(1) as u16).to_le_bytes())
+}
+
 /// A scan's own copy of a leaf, which it reads without a pin.
 pub(crate) struct Leaf {
     pub left: u32,

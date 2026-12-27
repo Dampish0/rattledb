@@ -135,7 +135,7 @@ impl BufferPool {
         Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new() })
     }
 
-    pub fn files(&self) -> &DataFiles {
+    pub fn files(&self) -> &Arc<DataFiles> {
         &self.files
     }
 

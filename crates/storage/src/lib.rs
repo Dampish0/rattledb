@@ -18,7 +18,7 @@ pub use buffer::{BufferPool, ReadGuard, WalFlush, WriteGuard};
 pub use file::DataFiles;
 
 pub use page::{Page, PAGE_SIZE};
-pub use ops::{PageOp, apply};
+pub use ops::{PageOp, apply, is_image, redo};
 use types::SqlError;
 
 fn corrupt() -> SqlError {

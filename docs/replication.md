@@ -197,7 +197,9 @@ The receiver validates and appends records, forces WAL, then persists the
 receive end before changing pages. Restart truncates any unpublished
 suffix and runs normal recovery. Incremental and startup replay share
 the WAL redo loop and the store Restart handler, including compensation,
-allocation, heap and B+tree records. Primary restart finishes deferred
+allocation, heap and B+tree records. The records are logged as they came, up to
+1 MiB at a time, except for those that end a transaction. Replay of a range
+keeps up to 4096 pages (32 MiB) in memory beside the pool. Primary restart finishes deferred
 index inverses and logs their physical changes before publishing. The
 standby never generates its own checkpoint or compensation WAL.
 A checkpoint that the primary took while a transaction was open, as

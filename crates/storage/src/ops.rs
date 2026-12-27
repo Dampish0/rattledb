@@ -158,6 +158,41 @@ pub fn apply(p: &mut Page, op: &PageOp, lsn: u64) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// Whether an encoded record has the whole page, so that nobody needs the old one.
+pub fn is_image(payload: &[u8]) -> bool { payload.first().is_some_and(|tag| IMAGE.contains(tag)) }
+
+/// What `decode` and `apply` do, without a copy of the payload. The page has
+/// to come from `DataFiles::read_page` or an earlier `redo`: either has
+/// checked every line pointer, and no operation leaves one that is wrong, so
+/// they aren't all looked at again for each row.
+pub fn redo(p: &mut Page, payload: &[u8], lsn: u64) -> Result<(), SqlError> {
+    if page::lsn(p) >= lsn {
+        return Ok(());
+    }
+    match payload {
+        [tag, a, b, c, d, tuple @ ..] if *tag == 2 || *tag == 4 => {
+            let slot = u16::from_le_bytes([*a, *b]);
+            if tuple.len() != u16::from_le_bytes([*c, *d]) as usize || tuple.len() > heap_page::MAX_TUPLE_SIZE {
+                return Err(corrupt());
+            }
+            if *tag == 2 {
+                heap_page::insert_at(p, slot, tuple)?.ok_or_else(corrupt)?;
+            } else if !heap_page::replace(p, slot, tuple)? {
+                return Err(corrupt());
+            }
+        }
+        [3, a, b] => heap_page::remove(p, u16::from_le_bytes([*a, *b]))?,
+        [6, data @ ..] => {
+            let image: &Page = data.try_into().map_err(|_| corrupt())?;
+            validate(image)?;
+            p.copy_from_slice(image);
+        }
+        _ => return apply(p, &PageOp::decode(payload)?, lsn),
+    }
+    page::set_lsn(p, lsn);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,9 +233,18 @@ mod tests {
             PageOp::Compact,
         ];
         let mut p = [0; PAGE_SIZE];
-        for op in &ops {
+        let mut encoded = [0; PAGE_SIZE];
+        for (i, op) in ops.iter().enumerate() {
             round_trip(op);
+            let mut bytes = Vec::new();
+            op.encode(&mut bytes);
+            assert!(!is_image(&bytes));
+            for _ in 0..2 { assert!(redo(&mut encoded, &bytes, i as u64 + 1).is_ok()); }
+            // A slot that isn't there, or a tuple cut short.
+            bytes.pop();
+            assert!(redo(&mut encoded.clone(), &bytes, 9).is_err());
         }
+        assert!(encoded == original);
         for _ in 0..2 {
             for (i, op) in ops.iter().enumerate() {
                 assert!(apply(&mut p, op, i as u64 + 1).is_ok());
@@ -212,6 +256,14 @@ mod tests {
         let mut repaired = [0; PAGE_SIZE];
         assert!(apply(&mut repaired, &image, 6).is_ok());
         assert!(repaired == original);
+        let mut bytes = Vec::new();
+        image.encode(&mut bytes);
+        assert!(is_image(&bytes));
+        repaired = [0; PAGE_SIZE];
+        assert!(redo(&mut repaired, &bytes, 6).is_ok());
+        assert!(repaired == original);
+        if let Some(line) = bytes.get_mut(1 + 24) { *line ^= 1; }
+        assert!(redo(&mut repaired, &bytes, 7).is_err());
     }
 
     #[test]
