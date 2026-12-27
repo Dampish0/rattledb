@@ -32,6 +32,31 @@ There is none for other types, and none for a `numeric` column in a leaf that
 has a value with more than 16 places behind the point, or one that doesn't fit
 into 64 bits without the point.
 
+## Packed arrays
+
+128 leaves that follow each other are a twig. Once a query has the arrays of
+all leaves of a twig, it packs them into one for each column
+(`crates/columns/src/packed.rs`, `crates/store/src/leaves/strips.rs`), and the
+leaves let go of theirs:
+
+- Numbers become their distance from the least one in the twig, in one, two or four bytes, or stay as they are if that takes more.
+- Texts become places in a list of the different ones, which all twigs share as long as few new texts come up. If more than half of the rows (and more than 64) have a text of their own, the leaves keep their arrays.
+- Each block of up to 32 leaves, about 3000 to 4000 rows, has its least and greatest number. A condition that these answer looks at no row of the block.
+
+A query then takes a block at a time. Conditions compare up to 64 packed numbers
+at once and leave one bit for each row (`crates/columns/src/bits.rs`). A
+condition on a text is answered once for each text of the list. Only for the rows
+that are left, if they are at most a third, or else for all, are the numbers
+that the rest of the query needs unpacked. If a block has something
+that arrays can't tell, its leaves are looked at one by one, and only the rows
+of the leaf that has it are read as rows.
+
+A packed array knows which leaves it was made from. A changed leaf is another
+one, so it no longer takes part, and the query makes that leaf's own
+arrays. After 16 changed leaves the packed array goes, and the twig is
+packed anew when queries have read it a few more times.
+Packed arrays count as part of the image, too, and are dropped like the others.
+
 ## Conditions
 
 `crates/engine/src/by_column.rs` tests these on arrays, for scans and for the
@@ -114,9 +139,15 @@ and `IN` and `NOT IN` with a subquery that selects one, look the number up in a 
 those that the subquery's table has. If its conditions are in the list above, the set is made from arrays,
 by [several threads](parallel.md) where they are allowed (`crates/engine/src/query/gathered.rs`).
 
+An `EXISTS` or `NOT EXISTS` of this kind that comes first in the `WHERE` of a query on a table of
+at least about 1000 rows is itself a condition on an array: the set is made before the first
+row is read, and the numbers of the outer rows are looked up block by block. This needs
+the conditions after it, but for the last, to be plain comparisons of a column. After
+one that can fail, such as `100 / a > 1`, another could remove the row before the error comes.
+
 ## The first rows
 
-`ORDER BY ... LIMIT` on one table compares the first sort key's array with the
+`ORDER BY ... LIMIT` on one table compares the sort keys' arrays with the
 last row that is among the first so far, and makes only the rows that come
 before it (`crates/engine/src/query/first.rs`).
 

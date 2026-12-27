@@ -24,6 +24,8 @@ const HUGE: usize = 1 << 22;
 const COLUMNS: usize = 4;
 /// The most branches of a `CASE`.
 const WHENS: usize = 32;
+/// For so many tests and lists of texts together the answers are remembered.
+const LISTS: usize = 64;
 
 /// One value as an array takes it.
 #[derive(Clone)]
@@ -59,7 +61,25 @@ impl Cell {
 
 /// The answers that one thread has found so far.
 #[derive(Default)]
-pub(crate) struct Learned(Vec<Known>);
+pub(crate) struct Learned(Vec<Known>,Vec<Passed>);
+
+/// Whether a lesser, an equal and a greater text than this one pass.
+type Than = ((bool,bool,bool),Vec<u8>);
+
+/// What a test said of the texts in a list that many rows share.
+pub(crate) struct Passed {
+    /// Where the test is, and which list it is, with its longer forms.
+    of: usize,
+    line: columns::Line,
+    /// The comparison with a text that it was then. The bound of the first
+    /// rows changes, and a new one can be at the same address.
+    than: Option<Than>,
+    pub all: Vec<bool>,
+    /// The same for a test that is asked only about texts that rows have.
+    pub each: Vec<Option<bool>>,
+    /// Whether a NULL doesn't pass for certain.
+    pub null: Option<bool>,
+}
 
 struct Known {
     /// Where the expression is, which tells it from the others.
@@ -138,6 +158,21 @@ impl Names {
 }
 
 impl Learned {
+    /// For the test at this address, which must stay there unless it is a
+    /// comparison with a text, `than`.
+    pub fn passed(&mut self, of: usize, line: &columns::Line, than: Option<((bool,bool,bool),&[u8])>) -> Option<&mut Passed> {
+        let at = self.1.iter().position(|p| p.of == of && Arc::ptr_eq(&p.line,line));
+        // A table whose lists are all of their own needs no more than the last ones.
+        if at.is_none() && self.1.len() >= LISTS { self.1.clear(); }
+        let at = at.unwrap_or(self.1.len());
+        if at >= self.1.len() { self.1.push(Passed { of,line: line.clone(),than: None,all: Vec::new(),each: Vec::new(),null: None }); }
+        let found = self.1.get_mut(at)?;
+        if found.than.as_ref().map(|t| (t.0,t.1.as_slice())) != than {
+            *found = Passed { of,line: line.clone(),than: than.map(|t| (t.0,t.1.to_vec())),all: Vec::new(),each: Vec::new(),null: None };
+        }
+        Some(found)
+    }
+
     fn known(&mut self, b: &Bound, width: usize) -> Option<&mut Known> {
         let of = std::ptr::from_ref(b).addr();
         let at = match self.0.iter().position(|k| k.of == of) {
@@ -347,7 +382,7 @@ impl<'b> Input<'b> {
     /// The values in the rows of `keep`. What the other rows have means nothing.
     pub fn values(&self, engine: &Execution, from: &Loaded, keep: &[bool]) -> Option<Arc<Column>> {
         Some(match self {
-            Input::Slot(n) => from.get(*n)?.clone(),
+            Input::Slot(n) => from.get(*n)?,
             Input::Same(ty,scale,n) => Arc::new(Column::repeated(*ty,*scale,*n,from.rows)),
             Input::Always(cell) => {
                 let mut maker = Maker::new();
@@ -376,7 +411,7 @@ impl<'b> Input<'b> {
                 let mut parts = Vec::with_capacity(list.len());
                 for b in list {
                     let mut own = left.clone();
-                    if !every(&b.tests,engine,from,&mut own) { return None; }
+                    if !sifted(&b.tests,engine,from,&mut own) { return None; }
                     for (l,o) in left.iter_mut().zip(&own) { *l &= !*o; }
                     if own.iter().any(|k| *k) { parts.push((b.value.values(engine,from,&own)?,own)); }
                 }
@@ -401,10 +436,10 @@ impl<'b> Input<'b> {
                 let (last,before) = tests.split_last()?;
                 for t in before {
                     let mut own = left.clone();
-                    if !every(t,engine,from,&mut own) { return None; }
+                    if !sifted(t,engine,from,&mut own) { return None; }
                     for (l,o) in left.iter_mut().zip(&own) { *l &= !*o; }
                 }
-                if !every(last,engine,from,&mut left) { return None; }
+                if !sifted(last,engine,from,&mut left) { return None; }
                 if !left.iter().any(|k| *k) { return Some(Arc::new(Column::nothing(from.rows))); }
                 Arc::new(x.values(engine,from,&left)?.only(&left))
             }
@@ -446,8 +481,9 @@ pub(crate) fn read(b: &Bound, outer: &[Value], width: usize) -> Option<(Vec<usiz
 
 /// `each` for an expression over the columns `list`.
 fn several(engine: &Execution, from: &Loaded, keep: &[bool], list: &[usize], b: &Bound, width: usize) -> Option<Column> {
-    let mut columns: Vec<&Column> = Vec::with_capacity(list.len());
-    for n in list { columns.push(&**from.get(*n)?); }
+    let mut held = Vec::with_capacity(list.len());
+    for n in list { held.push(from.get(*n)?); }
+    let columns: Vec<&Column> = held.iter().map(|c| &**c).collect();
     if columns.iter().any(|c| c.ty != Type::Unknown && match &c.data { Data::Words(_) => c.ty != Type::Text, Data::Whole(_) => false, _ => true }) { return None; }
     let mut learned = from.learned.try_borrow_mut().ok()?;
     let known = learned.known(b,width)?;
@@ -520,10 +556,11 @@ fn told(b: &Bound, n: usize) -> bool {
 }
 
 fn each(engine: &Execution, from: &Loaded, keep: &[bool], n: usize, b: &Bound, width: usize) -> Option<Column> {
-    let column = from.get(n)?;
+    let held = from.get(n)?;
+    let column: &Column = &held;
     let mut learned = from.learned.try_borrow_mut().ok()?;
     let known = learned.known(b,width)?;
-    known.scaled(&[&**column]);
+    known.scaled(&[column]);
     if known.null.is_none() && (column.has_gaps() || column.ty == Type::Unknown) { known.null = Some(known.asked(engine,b,n,Value::Null)?); }
     if let (Data::Whole(v),false,false) = (&column.data,column.has_gaps() || column.ty == Type::Unknown,known.quick.off) {
         if let Some(made) = known.quickly(engine,b,n,column,v,keep) { return Some(made); }

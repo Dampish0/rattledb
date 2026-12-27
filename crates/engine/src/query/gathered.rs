@@ -3,7 +3,7 @@
 //! [`by_column`]) without making its rows.
 use super::*;
 use by_column::{Arrays, Input, Test};
-use columns::Numbers;
+use columns::{Bits, Numbers};
 use std::collections::BTreeSet;
 
 /// How deeply an expression may nest.
@@ -34,14 +34,15 @@ impl Gatherer<'_> {
         let mut found = Gathered { numbers: Numbers::large(),null: false };
         let learned = RefCell::default();
         let (mut seen,mut sure) = (0i64,true);
-        let read = db.tx()?.batches(self.table.oid,|batch| {
+        let read = db.tx()?.batches(self.table.oid,self.arrays.wanted(),|batch| {
             db.check_cancel()?;
             if over() { return Ok(false); }
-            let from = self.arrays.load(batch,&learned)?;
-            let mut keep = vec![true; from.rows];
+            let mut from = self.arrays.load(batch,&learned)?;
+            let mut bits = Bits::all(from.rows);
             seen = seen.saturating_add(i64::try_from(from.rows).unwrap_or(i64::MAX));
-            sure = by_column::every(&self.tests,e,&from,&mut keep);
-            if !sure || !keep.iter().any(|k| *k) { return Ok(sure); }
+            sure = by_column::every(&self.tests,e,&from,&mut bits);
+            if !sure || !bits.any() { return Ok(sure); }
+            let keep = from.pick(&bits);
             let before = found.numbers.len();
             sure = self.input.values(e,&from,&keep).map_or(false,|c| {
                 if c.ty == Type::Unknown { found.null = true; return true; }

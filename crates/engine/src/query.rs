@@ -1283,11 +1283,18 @@ impl Plan {
                 let queries = traits.map_or_else(|| self.filter.as_ref().map_or(false,|f| f.queries()),|t| t.queries);
                 let known = queries && !calls && policy.is_none() && system == 0 && by_column::worth(engine,table)
                     && self.filter.as_ref().map_or(Ok(false),|f| correlated::settled(engine,f))?;
-                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if known { mark_known(f,&mut reads) }
+                let every = queries && !calls && shape.enough == usize::MAX && path.whole() && path.reads() == (None,None)
+                    && engine.engine.tx()?.about(table.oid).map_or(false,|n| n >= correlated::LOOKUPS);
+                let foretold = every && !known && policy.is_none() && system == 0 && table.columns.len() == self.width && by_column::worth(engine,table) && {
+                    let mut own = reads.clone();
+                    let told = self.filter.as_ref().map_or(Ok(false),|f| correlated::foretold(engine,f,outer,self.width,&mut own))?;
+                    if told { reads = own; }
+                    told
+                };
+                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if foretold { true } else if known { mark_known(f,&mut reads) }
                     else if let Some(t) = traits { if let Some(own) = &t.tested { reads.clone_from(own); } t.tested.is_some() }
                     else { repeatable(f) && !f.can_call() && mark_columns(f,&mut reads) });
-                if queries && !calls && shape.enough == usize::MAX && path.whole() && path.reads() == (None,None)
-                    && engine.engine.tx()?.about(table.oid).map_or(false,|n| n >= correlated::LOOKUPS) { correlated::expected(engine,self.filter.as_ref())?; }
+                if every && !foretold { correlated::expected(engine,self.filter.as_ref())?; }
                 let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
                 if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
                     scan.read(engine,calls,|part,tid,row| {

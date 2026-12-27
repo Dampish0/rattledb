@@ -22,6 +22,8 @@ mod snapshot;
 #[cfg(test)]
 mod sql_text;
 #[cfg(test)]
+mod strips;
+#[cfg(test)]
 mod upgrade;
 #[cfg(test)]
 mod xml;

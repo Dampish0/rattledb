@@ -10,8 +10,13 @@
 //! This crate knows neither rows nor queries: `store` fills the arrays from
 //! rows, `engine` decides which loops give a query's answer. Whatever doesn't
 //! fit an array is refused as a whole, and then the rows answer the query.
+mod bits;
+pub use bits::Bits;
 mod groups;
 pub use groups::{Numbers, Seed, Slots};
+mod packed;
+pub use packed::{Dictionary, Line, Packed, Part, Slice};
+use std::sync::Arc;
 use types::{Type, Value};
 
 /// Marks a row that has no value here: its value is NULL.
@@ -30,25 +35,34 @@ pub struct Words {
     /// Where each word ends in `bytes`; it starts where the one before ends.
     ends: Vec<usize>,
     bytes: Vec<u8>,
+    /// A list that many columns share, in place of the two above.
+    shared: Option<Arc<Dictionary>>,
 }
 
 impl Words {
-    /// How many words there are. Two of them can be equal.
-    pub fn len(&self) -> usize { self.ends.len() }
+    fn list(&self) -> &Words { self.shared.as_ref().map_or(self,|d| d.words()) }
 
-    pub fn is_empty(&self) -> bool { self.ends.is_empty() }
+    /// The list that it shares with others. It can have many words that no
+    /// row here has.
+    pub fn shared(&self) -> Option<&Arc<Dictionary>> { self.shared.as_ref() }
+
+    /// How many words there are. Two of them can be equal.
+    pub fn len(&self) -> usize { self.list().ends.len() }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     /// How many bytes the words have together.
-    pub fn size(&self) -> usize { self.bytes.len() }
+    pub fn size(&self) -> usize { self.list().bytes.len() }
 
     pub fn word(&self, n: usize) -> &[u8] {
-        let from = n.checked_sub(1).and_then(|p| self.ends.get(p)).copied().unwrap_or(0);
-        let to = self.ends.get(n).copied().unwrap_or(from);
-        self.bytes.get(from..to).unwrap_or_default()
+        let list = self.list();
+        let from = n.checked_sub(1).and_then(|p| list.ends.get(p)).copied().unwrap_or(0);
+        let to = list.ends.get(n).copied().unwrap_or(from);
+        list.bytes.get(from..to).unwrap_or_default()
     }
 
     /// All words one behind the other, and where each ends.
-    pub fn all(&self) -> (&[u8],&[usize]) { (&self.bytes,&self.ends) }
+    pub fn all(&self) -> (&[u8],&[usize]) { let list = self.list(); (&list.bytes,&list.ends) }
 
     /// Which word each row has. It means nothing for a row without a value.
     pub fn places(&self) -> &[u32] { &self.places }
@@ -67,6 +81,10 @@ impl Words {
 
     /// Adds a word that no row has yet and returns its place.
     pub fn push(&mut self, word: &[u8]) -> usize {
+        if let Some(list) = self.shared.take() {
+            self.ends = list.words().ends.clone();
+            self.bytes = list.words().bytes.clone();
+        }
         self.bytes.extend_from_slice(word);
         self.ends.push(self.bytes.len());
         self.ends.len().saturating_sub(1)
@@ -485,6 +503,21 @@ impl Column {
         Column { ty: Type::Unknown,scale: 0,data: Data::Whole(vec![0; rows]),gaps: vec![NULL; rows],absent: false }
     }
 
+    /// The rows with these numbers.
+    pub fn picked(&self, rows: &[u32]) -> Column {
+        let numbers = |v: &[i64]| -> Vec<i64> { rows.iter().map(|n| v.get(*n as usize).copied().unwrap_or(0)).collect() };
+        let bytes = |v: &[u8]| -> Vec<u8> { rows.iter().map(|n| v.get(*n as usize).copied().unwrap_or(0)).collect() };
+        let data = match &self.data {
+            Data::Whole(v) => Data::Whole(numbers(v)),
+            Data::Float(v) => Data::Float(rows.iter().map(|n| v.get(*n as usize).copied().unwrap_or(0.0)).collect()),
+            Data::Loose(v,shown) => Data::Loose(numbers(v),bytes(shown)),
+            Data::Words(w) => Data::Words(Words { places: rows.iter().map(|n| w.places.get(*n as usize).copied().unwrap_or(0)).collect(),
+                ends: w.ends.clone(),bytes: w.bytes.clone(),shared: w.shared.clone() }),
+        };
+        let gaps = if self.gaps.is_empty() { Vec::new() } else { bytes(&self.gaps) };
+        Column { ty: self.ty,scale: self.scale,data,gaps,absent: self.absent }
+    }
+
     /// The column with values only in the rows of `keep`.
     pub fn only(&self, keep: &[bool]) -> Column {
         let mut out = self.clone();
@@ -525,8 +558,13 @@ impl Column {
                     for ((x,y),k) in all.iter_mut().zip(shown).zip(&taken) { if *k { *x = *y; } }
                 }
                 (Data::Words(to),Data::Words(v)) => {
-                    let first = u32::try_from(to.len()).ok()?;
-                    for n in 0..v.len() { to.push(v.word(n)); }
+                    let mut first = 0;
+                    if to.is_empty() {
+                        *to = Words { places: std::mem::take(&mut to.places),ends: v.ends.clone(),bytes: v.bytes.clone(),shared: v.shared.clone() };
+                    } else if !matches!((&to.shared,&v.shared),(Some(a),Some(b)) if Arc::ptr_eq(a,b)) {
+                        first = u32::try_from(to.len()).ok()?;
+                        for n in 0..v.len() { to.push(v.word(n)); }
+                    }
                     for ((x,y),k) in to.places.iter_mut().zip(&v.places).zip(&taken) { if *k { *x = y.checked_add(first)?; } }
                 }
                 _ => return None,

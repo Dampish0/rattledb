@@ -305,7 +305,7 @@ impl<'p> Scan<'_,'p> {
             Some(t) => t.kept(engine,batch),
             None => Err(no_transaction()),
         };
-        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes,kept: tests.is_some().then_some(&kept) };
+        let sieve = access::Sieve { reads: self.reads.to_vec(),passes: &passes,kept: tests.as_ref().map(|t| (t.wanted(),&kept as &dyn Fn(&mut store::Batch) -> Result<(Vec<bool>,bool),SqlError>)) };
         self.path.sifted(engine.engine,self.table,calls,self.test.map(|_| &sieve),visit)
     }
 

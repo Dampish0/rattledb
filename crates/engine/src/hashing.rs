@@ -106,6 +106,11 @@ impl Set {
         self.whole.len().saturating_mul(crate::eval::WHOLE)
     }
 
+    /// Whether it has nothing but whole numbers.
+    pub fn numbers_only(&self) -> bool { self.others.is_empty() }
+
+    pub fn has_number(&self, n: i64) -> bool { self.whole.contains(n) }
+
     pub fn has(&self, v: &Value) -> bool {
         if let Some(n) = whole(v) { return self.whole.contains(n); }
         let mut key = Vec::new();

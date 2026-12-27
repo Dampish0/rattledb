@@ -40,7 +40,7 @@ pub(super) struct Sieve<'a> {
     pub passes: &'a dyn Fn(&mut Row) -> Result<bool, SqlError>,
     /// What `passes` tests, as far as arrays of the columns can tell.
     /// See [`by_column::Tests::kept`].
-    pub kept: Option<&'a dyn Fn(&mut store::Batch) -> Result<(Vec<bool>, bool), SqlError>>,
+    pub kept: Option<(&'a [usize], &'a dyn Fn(&mut store::Batch) -> Result<(Vec<bool>, bool), SqlError>)>,
 }
 
 /// What `reads` says about the columns of `table`, if it does for all.
@@ -623,10 +623,10 @@ impl<'a> Path<'a> {
                         Ok(passes)
                     };
                     let reads = named(table, &sieve.reads);
-                    if let Some(kept) = sieve.kept {
+                    if let Some((columns, kept)) = sieve.kept {
                         let (mut others, mut tested, mut passed) = (0i64, 0usize, 0usize);
                         let mut row = Vec::new();
-                        let found = tx.batches(table.oid, |batch| {
+                        let found = tx.batches(table.oid, columns, |batch| {
                             engine.check_cancel()?;
                             let (keep, sure) = kept(batch)?;
                             for (n, keep) in keep.into_iter().enumerate() {

@@ -240,7 +240,7 @@ impl<'s> Mates<'s> {
             let Some(column) = maker.done() else { return false; };
             from.with(*slot,column);
         }
-        by_column::every(&self.later,engine,from,keep)
+        by_column::sifted(&self.later,engine,from,keep)
     }
 
     fn kind(&self, engine: &Execution, mate: u32, width: usize, outer: &[Value], kinds: &mut Kinds) -> Option<u32> {
