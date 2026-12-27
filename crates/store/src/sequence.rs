@@ -180,11 +180,8 @@ impl Sequencer {
     /// and after a crash an unlogged ID may be handed out again, exactly
     /// as in PostgreSQL. `tracked` if a lock table will say when it ends.
     pub(crate) fn assign_xid(&self, tracked: bool) -> Result<u64, SqlError> {
-        let mut s = self.0.lock()?;
-        if s.replica { return Err(SqlError::new("XX000", "cannot assign TransactionIds during recovery".to_string())); }
-        let xid = crate::assign(&mut s)?;
-        if tracked { self.0.running.open(xid); }
-        Ok(xid)
+        // Without the state lock: a commit holds that while it is installed.
+        self.0.running.begin(tracked)
     }
 
     /// Apply one allocation under the state lock, which also orders it

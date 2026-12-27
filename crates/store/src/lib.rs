@@ -112,7 +112,6 @@ struct State {
     heaps: BTreeMap<u32, Arc<Heap>>,
     names: Names,
     next_rel: u32,
-    next_xid: u64,
     active: Option<(u64, u64)>,
     failed: bool,
     replica: bool,
@@ -128,6 +127,9 @@ struct State {
     settled: bool,
     /// A checkpoint waits for the writer to finish; no other begins first.
     tending: bool,
+    /// How many wait for `Shared::available`. Waking nobody takes a system
+    /// call too, and every commit would make one with the state locked.
+    stalled: usize,
     /// Where the system heap's rows are, once something asked.
     entries: Option<entries::Entries>,
 }
@@ -259,14 +261,16 @@ impl Store {
         let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
-        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, next_xid: report.next_xid, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, entries: None };
+        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
+            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
         }), space: DEFAULT_SPACE };
+        store.inner.running.reach(report.next_xid);
+        store.inner.running.follow(received.is_some());
         store.inner.running.forget(report.next_xid);
         store.inner.sync_base()?;
         // Never admit a new writer until every deferred pair has been installed
@@ -303,7 +307,9 @@ impl Store {
                 return Err(offline());
             }
             if s.active.is_some() || s.tending {
+                s.stalled = s.stalled.saturating_add(1);
                 s = self.inner.available.wait(s).map_err(|_| offline())?;
+                s.stalled = s.stalled.saturating_sub(1);
                 continue;
             }
             if !s.replica && self.inner.overdue(&s)? {
@@ -312,8 +318,8 @@ impl Store {
                 s = self.inner.lock()?;
                 continue;
             }
-            let reuse = early != 0 && early < s.next_xid;
-            let xid = if reuse { early } else { assign(&mut s)? };
+            let reuse = early != 0 && early < self.inner.running.next();
+            let xid = if reuse { early } else { self.inner.running.draw()? };
             s.active = Some((xid, 0));
             self.inner.running.install(xid);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
@@ -348,14 +354,6 @@ impl Store {
     pub fn close(self) -> Result<(), SqlError> {
         self.inner.checkpoint(true)
     }
-}
-
-/// The next transaction ID. A standby's physical writer (replay, local
-/// bookkeeping) still draws them; only sessions are refused early IDs.
-fn assign(s: &mut State) -> Result<u64, SqlError> {
-    let xid = s.next_xid;
-    s.next_xid = xid.checked_add(1).ok_or_else(|| SqlError::new("54000", "xid exhausted".to_string()))?;
-    Ok(xid)
 }
 
 /// Reconstruct both relation membership and fresh heap handles from the

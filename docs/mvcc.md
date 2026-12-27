@@ -206,6 +206,17 @@ entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).
 A candidate root copies the leaves and twigs that it changes and shares the
 rest, so a commit costs about the same in a small and in a large table. Heap
 leaves map TIDs to IDs and encoded rows.
+
+Even the copy of a leaf or of a list is put off. Everything in it counts its
+references, and with many sessions on many processors that counting is what
+costs. So a changed leaf shares the entries of the old one and notes up to 16
+changes beside them. A longer list of leaves or twigs is shared as a whole too,
+with up to 32 replaced parts beside it. Whoever needs all entries of a leaf in
+order, such as a scan, puts the notes in their places first. A look by address
+or key doesn't. What such a list keeps in memory of the leaves that were
+replaced stays charged, and is limited to an eighth of its own parts and to as
+many changes as it has parts.
+
 Index leaves order encoded keys and TIDs using the physical tree's key
 codec and prefix rules. New tables enter by full scan. An index that was built
 from sorted keys enters with those keys: the image, the private overlay and the
@@ -292,8 +303,9 @@ TransactionIds during recovery"; backend_xmin
 is not available. See [system columns](query.md#system-columns) for xmin.
 
 pg_current_snapshot() tells which transactions count as finished
-(`store/src/running.rs`). The cluster keeps the set of IDs in progress: one
-enters when it is drawn and leaves when its session has published or dropped
+(`store/src/running.rs`). The cluster keeps the next ID and the set of IDs in
+progress under a lock of their own, so nobody waits for the installer to get
+an ID. One enters when it is drawn and leaves when its session has published or dropped
 its work, and the installer's when its commit is published. Each image also carries
 that set as it was when the image was published. A transaction reading the
 newest image takes the set as it is now; one reading an older image takes that

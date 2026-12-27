@@ -23,10 +23,14 @@ struct Line {
 }
 
 impl Line {
+    /// The bell of whoever may go in now, to be rung once the line is free.
+    fn next_bell(&self) -> Option<Arc<Condvar>> {
+        if self.busy { return None; }
+        self.queue.iter().next().map(|(_, bell)| bell.clone())
+    }
+
     fn wake(&self) {
-        if !self.busy {
-            if let Some((_, next)) = self.queue.iter().next() { next.notify_one(); }
-        }
+        if let Some(bell) = self.next_bell() { bell.notify_one(); }
     }
 
     /// Whether somebody who isn't queued may go in now.
@@ -102,7 +106,9 @@ impl Drop for Lease<'_> {
         self.0.1.installed();
         let mut line = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
         line.busy = false;
-        line.wake();
+        let bell = line.next_bell();
+        drop(line);
+        if let Some(bell) = bell { bell.notify_one(); }
     }
 }
 

@@ -180,7 +180,7 @@ impl First {
         if budget.limit() == 0 || budget.hopeless(store.volume()?) { return Ok(None); }
         // What failed before this has nothing to do with it.
         budget.cache.failed();
-        let image = Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: BTreeMap::new(), files: BTreeMap::new(), catalog: Arc::default(),
+        let image = Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: Arc::default(), files: Arc::default(), catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
             home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() };
         Ok(Some(First { image, budget: budget.clone() }))
@@ -213,10 +213,10 @@ impl First {
         let image = &mut self.image;
         let size = match what {
             Leaves::Begin(phys,spec) => {
-                if image.sizes.insert(rel,0).is_some() { return Err(corrupt()); }
-                image.files.insert(rel,phys);
+                if Arc::make_mut(&mut image.sizes).insert(rel,0).is_some() { return Err(corrupt()); }
+                Arc::make_mut(&mut image.files).insert(rel,phys);
                 match spec {
-                    Some(spec) => { image.indexes.insert(rel,Index { spec, pairs: Pages::default() }); }
+                    Some(spec) => { image.indexes.insert(rel,Index { spec: Arc::new(spec), pairs: Pages::default() }); }
                     None => { image.rows.insert(rel,Pages::default()); }
                 }
                 512
@@ -303,7 +303,7 @@ impl First {
         let First { mut image, budget } = self;
         let db = &store.inner;
         let s = db.lock()?;
-        for (rel,phys) in image.files.clone() {
+        for (&rel,&phys) in image.files.clone().iter() {
             if s.names.phys(store.space(),rel) != Some(phys) { image.forget(rel); }
         }
         // No commit has this version, so nothing of it is kept.

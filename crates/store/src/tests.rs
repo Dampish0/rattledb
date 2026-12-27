@@ -580,7 +580,7 @@ fn shared_leaves_are_charged_once() {
 /// file, and every root still reads exactly its own rows.
 #[test]
 fn images_outgrow_the_budget() {
-    let db = open(&scratch("outgrown"));
+    let db = roomy(&scratch("outgrown"));
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     ok(tx.catalog_put(rel, b"table"));
@@ -1146,7 +1146,7 @@ fn private_index() {
 #[test]
 fn runs_of_new_rows() {
     let dir = scratch("runs_of_rows");
-    let db = open(&dir);
+    let db = roomy(&dir);
     let (old, _) = setup(&db);
     let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
@@ -1217,7 +1217,7 @@ fn runs_of_new_rows() {
     ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
     let copy = format!("{}-cut", dir);
     duplicate(&dir, &copy);
-    let other = open(&copy);
+    let other = roomy(&copy);
     let reader = ok(other.begin());
     ok(reader.open_index(one, spec("one", true)));
     ok(reader.open_index(many, spec("many", false)));
@@ -1237,7 +1237,7 @@ fn runs_of_new_rows() {
     ok(late.abort());
     drop(tx);
     drop(db);
-    let db = open(&dir);
+    let db = roomy(&dir);
     let tx = ok(db.begin());
     ok(tx.open_index(one, spec("one", true)));
     ok(tx.open_index(many, spec("many", false)));
@@ -1250,7 +1250,7 @@ fn runs_of_new_rows() {
 #[test]
 fn runs_of_removed_rows() {
     let dir = scratch("runs_removed");
-    let db = open(&dir);
+    let db = roomy(&dir);
     let _ = setup(&db);
     let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
@@ -1326,7 +1326,7 @@ fn runs_of_removed_rows() {
     ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
     let copy = format!("{}-cut", dir);
     duplicate(&dir, &copy);
-    let other = open(&copy);
+    let other = roomy(&copy);
     let reader = ok(other.begin());
     ok(reader.open_index(one, spec("one", true)));
     ok(reader.open_index(many, spec("many", false)));
@@ -1342,7 +1342,7 @@ fn runs_of_removed_rows() {
     assert!(content(&Txn::reader(next)) == expected);
     drop(tx);
     drop(db);
-    let db = open(&dir);
+    let db = roomy(&dir);
     let tx = ok(db.begin());
     ok(tx.open_index(one, spec("one", true)));
     ok(tx.open_index(many, spec("many", false)));
@@ -1689,6 +1689,8 @@ fn filled_spec(wide: bool) -> btree::Spec {
     btree::Spec { name: format!("filled {}", wide), unique: wide, columns: vec![btree::Column { ty, desc: false, nulls_first: false }] }
 }
 
+/// For many rows. With `open`, about each page and each few records of the
+/// log wait for the disk.
 fn roomy(path: &str) -> Store {
     ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
 }
@@ -2338,7 +2340,7 @@ fn rewrite_compacts_or_leaves_all() {
 /// move, come and go, long ones, and tables made, emptied and dropped.
 #[test]
 fn first_images_beside_commits() {
-    let db = open(&scratch("first_images"));
+    let db = roomy(&scratch("first_images"));
     let spec = btree::Spec { name: "one".to_string(), unique: false,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
     let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];

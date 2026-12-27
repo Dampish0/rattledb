@@ -20,8 +20,8 @@ impl Store {
     /// and the next transaction ID. At a replica's received position no
     /// transaction is open, so every lower ID was decided before it.
     pub fn consistent(&self) -> Result<(Option<u64>, u64), SqlError> {
-        let s = self.inner.lock()?;
-        Ok((self.inner.wal.last_commit()?, s.next_xid))
+        let _state = self.inner.lock()?;
+        Ok((self.inner.wal.last_commit()?, self.inner.running.next()))
     }
 
     /// The caller holds the installer. Preserve contiguous record framing
@@ -102,7 +102,8 @@ impl Store {
     pub fn promote(&self) -> Result<(), SqlError> {
         let mut s = self.inner.lock()?;
         s.replica = false;
-        self.inner.running.forget(s.next_xid);
+        self.inner.running.follow(false);
+        self.inner.running.forget(self.inner.running.next());
         Ok(())
     }
 
@@ -127,7 +128,7 @@ impl Store {
             input.read_exact(bytes.get_mut(4..).ok_or_else(corrupt)?).map_err(io)?;
             let rec = wal::Record::decode(&bytes)?;
             if rec.xid != 0 {
-                s.next_xid = s.next_xid.max(rec.xid.checked_add(1).ok_or_else(corrupt)?);
+                self.inner.running.reach(rec.xid.checked_add(1).ok_or_else(corrupt)?);
                 if active.is_some() && active != Some(rec.xid) { return Err(corrupt()); }
                 active = Some(rec.xid);
             }
@@ -137,7 +138,7 @@ impl Store {
                     // One taken while a transaction was open needs the log from
                     // before it. The replica goes on from its last one then.
                     if active_xids.is_empty() && *redo_lsn == at { checkpoint = Some(at); }
-                    s.next_xid = s.next_xid.max(*next_xid);
+                    self.inner.running.reach(*next_xid);
                     s.next_rel = s.next_rel.max(*next_rel);
                 }
                 _ => {}

@@ -29,7 +29,8 @@ fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_st
 
 #[derive(Clone)]
 struct Index {
-    spec: Spec,
+    /// Shared, as each commit copies the list of the indexes.
+    spec: Arc<Spec>,
     pairs: Pages<Pair>,
 }
 
@@ -135,9 +136,11 @@ struct Image {
     cut: u64,
     rows: BTreeMap<u32,Pages<Row>>,
     indexes: BTreeMap<u32,Index>,
-    sizes: BTreeMap<u32,i64>,
+    /// Every statement that writes forks the image, and hardly any commit
+    /// changes these two.
+    sizes: Arc<BTreeMap<u32,i64>>,
     /// The physical file that each committed relation was read from.
-    files: BTreeMap<u32,u32>,
+    files: Arc<BTreeMap<u32,u32>>,
     /// The catalog entries of this database and the cluster's.
     catalog: Arc<Definitions>,
     /// Logical size of the complete image, shared leaves included.
@@ -214,6 +217,15 @@ impl Image {
 
     fn apply(&mut self, edit: &Edit, limit: usize) -> Result<(),SqlError> {
         match edit {
+            // A new version in the old one's place changes its leaf once.
+            Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
+                let old = self.rows.get(rel).ok_or_else(corrupt)?.get(tid)?.ok_or_else(corrupt)?;
+                let row = (*tid,(old.1.0,self.number()?,bytes.clone()));
+                let weight = row.weight();
+                self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
+                self.bytes = self.bytes.checked_sub(old.weight()).ok_or_else(corrupt)?;
+                self.charge(weight,limit)?;
+            }
             Edit::Row(rel,old,new) => {
                 let id = if let Some(tid) = old {
                     let row = self.rows.get_mut(rel).ok_or_else(corrupt)?
@@ -242,22 +254,22 @@ impl Image {
                 else { self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?; }
             }
             Edit::Create(rel) => {
-                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
+                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
                 self.rows.insert(*rel,Pages::default());
                 self.charge(512,limit)?;
             }
             Edit::Fill(rel,spec,keys) => {
-                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
+                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
                 let pairs = keys.pages(&self.home)?;
                 let size = pairs.bytes().saturating_add(512);
-                self.indexes.insert(*rel,Index { spec: (**spec).clone(), pairs });
+                self.indexes.insert(*rel,Index { spec: spec.clone(), pairs });
                 self.charge(size,limit)?;
             }
             Edit::Drop(rel) => self.remove(*rel),
             Edit::Clear(rel) => {
                 let rows = std::mem::take(self.rows.get_mut(rel).ok_or_else(corrupt)?);
                 self.bytes = self.bytes.saturating_sub(rows.bytes());
-                self.sizes.insert(*rel,0);
+                Arc::make_mut(&mut self.sizes).insert(*rel,0);
             }
             Edit::Refill(rel,keys) => {
                 let pairs = keys.pages(&self.home)?;
@@ -265,7 +277,7 @@ impl Image {
                 let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;
                 let old = std::mem::replace(&mut index.pairs,pairs);
                 self.bytes = self.bytes.saturating_sub(old.bytes());
-                self.sizes.insert(*rel,0);
+                Arc::make_mut(&mut self.sizes).insert(*rel,0);
                 self.charge(size,limit)?;
             }
             Edit::Define(key,before,after) => {
@@ -416,8 +428,8 @@ impl Image {
         for rel in edited {
             carry(&mut self.rows,&own.rows,rel);
             carry(&mut self.indexes,&own.indexes,rel);
-            carry(&mut self.sizes,&own.sizes,rel);
-            carry(&mut self.files,&own.files,rel);
+            carry(Arc::make_mut(&mut self.sizes),&own.sizes,rel);
+            carry(Arc::make_mut(&mut self.files),&own.files,rel);
         }
         if defined { self.catalog = own.catalog.clone(); }
         self.bytes = self.bytes.saturating_add(own.bytes).saturating_sub(base.bytes);
@@ -453,9 +465,19 @@ impl Image {
         Ok(true)
     }
 
+    /// Note where a relation is and how much space it takes. False if it
+    /// wasn't here before.
+    fn locate(&mut self, rel: u32, phys: u32, size: i64) -> bool {
+        if self.files.get(&rel) != Some(&phys) { Arc::make_mut(&mut self.files).insert(rel,phys); }
+        match self.sizes.get(&rel) {
+            Some(old) if *old == size => true,
+            _ => Arc::make_mut(&mut self.sizes).insert(rel,size).is_some(),
+        }
+    }
+
     fn remove(&mut self, rel: u32) {
-        self.sizes.remove(&rel);
-        self.files.remove(&rel);
+        Arc::make_mut(&mut self.sizes).remove(&rel);
+        Arc::make_mut(&mut self.files).remove(&rel);
         if let Some(rows) = self.rows.remove(&rel) {
             self.bytes = self.bytes.saturating_sub(rows.bytes());
         }
@@ -721,8 +743,10 @@ impl SnapshotGuard {
     /// Every version has its own number, even one that a no-op UPDATE
     /// made. A move keeps the ID.
     pub(crate) fn follow(&self, prior:&Self,rel:u32,tid:Tid) -> Result<Option<(Tid,bool)>,SqlError> {
-        let old = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)?.ok_or_else(corrupt)?.1;
+        let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
+        let old = before.get(&tid)?.ok_or_else(corrupt)?.1;
         let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
+        if rows.same(before) { return Ok(Some((tid,false))); }
         if let Some((_,now)) = rows.get(&tid)? {
             if now.0 == old.0 { return Ok(Some((tid,now.1 != old.1))); }
         }
@@ -880,7 +904,7 @@ impl Txn {
         let live = |rel: &u32| s.names.phys(space,*rel).is_some();
         let mut image = match prior {
             Some(root) => root.0.image.clone(),
-            None => Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: BTreeMap::new(), files: BTreeMap::new(), catalog: Arc::default(),
+            None => Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: Arc::default(), files: Arc::default(), catalog: Arc::default(),
                 generation: csn, next: 0, cut: 0, bytes: 0,
                 home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() },
         };
@@ -890,8 +914,8 @@ impl Txn {
             if budget.hopeless(size) { return Err(full()); }
         }
         let reset = prior.map_or(true, |r| r.changes().schema != schema);
-        for (rel,_) in image.sizes.clone() {
-            if !live(&rel) { image.remove(rel); }
+        for rel in image.sizes.clone().keys() {
+            if !live(rel) { image.remove(*rel); }
         }
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
@@ -912,11 +936,10 @@ impl Txn {
         for (rel,phys) in s.names.space(space) {
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
-            image.files.insert(rel,phys);
-            if image.sizes.insert(rel,size).is_some() { continue; }
+            if image.locate(rel,phys,size) { continue; }
             image.charge(512,limit)?;
             if let Some(tree) = s.trees.get(&phys) {
-                let spec = tree.specification().clone();
+                let spec = Arc::new(tree.specification().clone());
                 let mut pairs = Builder::new();
                 tree.range_isolated(Bound::Unbounded,Bound::Unbounded,Direction::Forward,|key,tid| {
                     pairs.add(((key.to_vec(),tid),()),&image.home)?;
@@ -1003,8 +1026,7 @@ impl Draft {
         let s = db.lock()?;
         for (rel,phys) in s.names.space(store.space()) {
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
-            image.files.insert(rel,phys);
-            if image.sizes.insert(rel,size).is_none() { return Err(corrupt()); }
+            if !image.locate(rel,phys,size) { return Err(corrupt()); }
         }
         let changes = ChangeBatch { xid, csn, end, schema, reset: false, edits };
         Ok(SnapshotGuard(Arc::new(Root::new(image,changes,bytes,&budget,db,&s,store.space())?)))

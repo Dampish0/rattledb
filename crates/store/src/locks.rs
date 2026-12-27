@@ -139,6 +139,10 @@ struct State {
     xids: BTreeMap<u32,u64>,
     pinned: BTreeMap<u32,Vec<Pinned>>,
     light: Arc<Light>,
+    /// Whom to wake once the state is free, if that is left to the caller.
+    /// Someone who is woken before that only waits again, for the state, and
+    /// so does everybody else for as long as waking them takes.
+    later: Option<Vec<Arc<Condvar>>>,
 }
 
 impl State {
@@ -310,7 +314,11 @@ impl State {
             // tuple must not wake an entire server of unrelated waiters.
             for &(p,m) in &q.line {
                 if q.blockers(p,m).is_empty() {
-                    if let Some((_,_,bell)) = self.waiting.get(&p) { bell.notify_one(); }
+                    let Some((_,_,bell)) = self.waiting.get(&p) else { continue };
+                    match &mut self.later {
+                        Some(later) => later.push(bell.clone()),
+                        None => bell.notify_one(),
+                    }
                 }
             }
             if q.held.is_empty() && q.line.is_empty() { self.queues.remove(r); }
@@ -373,7 +381,11 @@ impl Manager {
             let mut state = self.lock();
             if !state.pinned.is_empty() { state.repin(image); }
         }
-        *self.image.lock().unwrap_or_else(|e|e.into_inner()) = image;
+        let mut newest = self.image.lock().unwrap_or_else(|e|e.into_inner());
+        let old = std::mem::replace(&mut *newest,image);
+        // What only the old one held is freed after others can go on.
+        drop(newest);
+        drop(old);
     }
 
     /// Commit `csn` changed these tables. Call this before their locks go.
@@ -514,11 +526,14 @@ impl Manager {
         let Some(held) = self.light.leave(pid) else { return };
         if !held.is_common() { return; }
         let mut state = self.lock();
+        state.later = Some(Vec::new());
         state.back(pid,0);
         state.release_noted(pid,&held.noted);
         let xid = state.xids.remove(&pid);
         state.pinned.remove(&pid);
+        let bells = state.later.take().unwrap_or_default();
         drop(state);
+        for bell in bells { bell.notify_one(); }
         if let Some(xid) = xid { self.running.close(xid,committed); }
     }
 

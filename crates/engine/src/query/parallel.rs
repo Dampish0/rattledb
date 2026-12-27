@@ -28,7 +28,9 @@ impl Crew {
 
     /// As many of `wanted` as `limit` and the processors leave over.
     pub(crate) fn hired(wanted: usize, limit: usize) -> Crew {
-        let cores = std::thread::available_parallelism().map_or(1,|n| n.get());
+        // Every statement with a plan asks, and the system takes a while to say.
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1,|n| n.get()));
         Crew::of(wanted.min(cores.saturating_sub(1)),limit)
     }
 

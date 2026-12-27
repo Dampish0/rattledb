@@ -3,6 +3,8 @@
 //! hashes without knowing the numbers that were drawn for it.
 use std::collections::{HashSet, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use types::Value;
 
 #[derive(Clone,Copy)]
@@ -13,8 +15,9 @@ pub(crate) struct Seed {
 }
 
 /// A number that nobody can foresee.
-fn drawn(from: &RandomState, n: u8) -> u64 {
+fn drawn(from: &RandomState, count: u64, n: u8) -> u64 {
     let mut hasher = from.build_hasher();
+    hasher.write_u64(count);
     hasher.write(&[n]);
     hasher.finish()
 }
@@ -27,9 +30,14 @@ fn mixed(a: u64, b: u64) -> u64 {
 }
 
 impl Seed {
+    /// Another one each time. The system is asked for random numbers only
+    /// once: a statement that changes one row draws several seeds.
     pub fn draw() -> Seed {
-        let random = RandomState::new();
-        Seed { first: drawn(&random,1),factor: drawn(&random,2) | 1 }
+        static RANDOM: OnceLock<RandomState> = OnceLock::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let random = RANDOM.get_or_init(RandomState::new);
+        let count = COUNT.fetch_add(1,Ordering::Relaxed);
+        Seed { first: drawn(random,count,1),factor: drawn(random,count,2) | 1 }
     }
 
     pub fn bytes(&self, key: &[u8]) -> u64 {

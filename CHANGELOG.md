@@ -25,6 +25,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 ### Changed
 
 - Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other. One session installs the changes of several that wait, and on disks that do several writes at once as fast as one, a commit no longer waits for the end of the previous write.
+- Updates and inserts of single rows in large tables cost the server less processor time, above all with many clients at once.
 - Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
 - That includes expressions: arithmetic, `CASE`, `COALESCE`, `date_trunc`, `extract`, functions of one column with few different values, `FILTER`, and the variance and deviation of `double precision`. A sub-query that doesn't depend on the row counts as a constant.
 - So are `ORDER BY ... LIMIT`, percentiles, sums of `numeric` columns without a declared scale, `length`, expressions of several columns, `row_number()`, `rank()` and `dense_rank()` as the only window function of a query on one table, and groups over a join of two tables on a unique whole number: 2 to 30 times faster in our measurements. A query that asks for `r <= 3` around `row_number()` gets no more rows than that of each partition.
@@ -68,6 +69,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 - `CHECKPOINT` shortens recovery. It counted itself as an open transaction, so recovery still started where it did before, while the next automatic checkpoint came later. It also no longer waits for other sessions' open transactions.
 - A standby follows checkpoints that the primary takes while a transaction is open. One `CHECKPOINT` on the primary, or an automatic one at such a moment, stopped a streaming standby with `invalid store data`, and it didn't recover.
 - A PL/pgSQL function that compares a column with `now()`, `current_setting(...)` or a similar function in `WHERE` uses the present value in every call. Within a session it kept the one from its first call.
+- Schema changes get their turn beside many writers. `ALTER TABLE` and similar commands could wait for 30 seconds and longer while other sessions kept writing.
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
 - `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
 - A sub-query or stable function in a later row of `INSERT ... VALUES` no longer sees the rows that the same statement inserted before it.

@@ -51,13 +51,18 @@ impl Shared {
         s.tending = true;
         while s.active.is_some() && !s.failed {
             s = match patience {
-                None => self.available.wait(s).map_err(|_| offline())?,
+                None => {
+                    s.stalled = s.stalled.saturating_add(1);
+                    self.available.wait(s).map_err(|_| offline())?
+                }
                 Some(most) => {
                     let left = most.saturating_sub(start.elapsed());
                     if left.is_zero() { break; }
+                    s.stalled = s.stalled.saturating_add(1);
                     self.available.wait_timeout(s, left).map_err(|_| offline())?.0
                 }
             };
+            s.stalled = s.stalled.saturating_sub(1);
         }
         s.tending = false;
         // They see it once this one lets go of the state.
@@ -82,7 +87,7 @@ impl Shared {
         let dirty_pages = s.dirty.iter().map(|(&(r, n), &end)| (r, n, end)).collect();
         let active_xids = s.active.iter().copied().collect();
         Ok((at, Kind::Checkpoint { redo_lsn: s.base, dirty_pages, active_xids,
-            next_xid: s.next_xid, next_rel: s.next_rel }))
+            next_xid: self.running.next(), next_rel: s.next_rel }))
     }
 
     pub(crate) fn checkpoint(&self, close: bool) -> Result<(), SqlError> {

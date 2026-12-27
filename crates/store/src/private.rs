@@ -152,14 +152,14 @@ impl Store {
         let db = &self.inner;
         let most = db.pool.frames() / SHARE;
         let mut pages = BTreeSet::new();
-        {
-            let Ok(s) = db.lock() else { return };
-            for (_,edit) in &tx.private.edits {
-                let Edit::Row(rel,Some(tid),_) = edit else { continue };
-                if synthetic(*tid) { continue; }
-                if let Some(phys) = s.names.phys(self.space,*rel) { pages.insert((phys,tid.0)); }
-                if pages.len() >= most { break; }
-            }
+        for (_,edit) in &tx.private.edits {
+            let Edit::Row(rel,Some(tid),_) = edit else { continue };
+            if synthetic(*tid) { continue; }
+            // The snapshot knows the files. The state would too, but whoever
+            // installs a commit has it for as long as that takes. If the file
+            // isn't there any more, there is just nothing to load.
+            if let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) { pages.insert((phys,tid.0)); }
+            if pages.len() >= most { break; }
         }
         for (rel,n) in pages { db.pool.warm(rel,n); }
     }

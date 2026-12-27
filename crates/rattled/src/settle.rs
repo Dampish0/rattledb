@@ -42,13 +42,16 @@ impl Published {
 impl Space {
     /// Publish the commits up to `lsn`, which are on disk.
     fn reveal(&self, lsn: u64) {
+        // An old image may be the last to hold what the new ones replaced.
+        // Whoever begins a transaction needn't wait until that is freed.
+        let mut old = Vec::new();
         let mut root = self.lock();
         while root.tail.front().map_or(false, |next| next.lsn <= lsn) {
-            let Some(next) = root.tail.pop_front() else { return; };
+            let Some(next) = root.tail.pop_front() else { break; };
             // Each one: row locks follow their rows from image to image.
             self.locks.publish(next.image.clone());
             root.csn = next.csn;
-            root.image = next.image;
+            old.push(std::mem::replace(&mut root.image,next.image));
             for commit in next.commits {
                 // Under the same lock as the new CSN: a transaction that begins
                 // now either sees this commit or finds it still tracked.
@@ -56,6 +59,8 @@ impl Space {
                 self.store.running().reveal(commit.xid);
             }
         }
+        drop(root);
+        drop(old);
     }
 
     pub(super) fn unsettled(&self) -> Option<u64> { self.lock().tail.back().map(|last| last.lsn) }

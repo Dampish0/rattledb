@@ -13,6 +13,10 @@ const ABORTED: usize = 1 << 16;
 
 #[derive(Default)]
 struct Ids {
+    /// The next one to be drawn.
+    next: u64,
+    /// On a standby only the physical writer draws them.
+    standby: bool,
     open: BTreeSet<u64>,
     /// The installer's, or 0.
     writer: u64,
@@ -29,6 +33,33 @@ pub struct Running(Mutex<Ids>);
 impl Running {
     fn lock(&self) -> MutexGuard<'_, Ids> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// The next transaction ID.
+    pub(crate) fn next(&self) -> u64 { self.lock().next }
+
+    /// IDs below `next` are taken.
+    pub(crate) fn reach(&self, next: u64) {
+        let mut ids = self.lock();
+        ids.next = ids.next.max(next);
+    }
+
+    /// Whether this is a standby.
+    pub(crate) fn follow(&self, standby: bool) { self.lock().standby = standby; }
+
+    /// An ID for the physical writer, also a standby's (replay, local
+    /// bookkeeping). It holds the state lock until it calls `install`.
+    pub(crate) fn draw(&self) -> Result<u64, SqlError> { self.lock().draw() }
+
+    /// An ID for a private write set. It is in progress at once if it is
+    /// `tracked`, so that no snapshot finds it neither running nor to come.
+    pub(crate) fn begin(&self, tracked: bool) -> Result<u64, SqlError> {
+        let mut ids = self.lock();
+        if ids.standby { return Err(SqlError::new("XX000", "cannot assign TransactionIds during recovery".to_string())); }
+        let xid = ids.draw()?;
+        if tracked { ids.open.insert(xid); }
+        Ok(xid)
+    }
+
+    /// This ID, drawn before, belongs to a transaction of a lock table.
     pub(crate) fn open(&self, xid: u64) { self.lock().open.insert(xid); }
 
     pub(crate) fn close(&self, xid: u64, committed: bool) {
@@ -62,33 +93,43 @@ impl Running {
         ids.floor = ids.floor.max(before);
     }
 
-    /// All in progress, but for the unpublished commits of `space`.
-    fn ids(&self, space: Option<u32>) -> Vec<u64> {
+    /// The next ID and all in progress, but for the unpublished commits of
+    /// `space`, at one moment.
+    fn ids(&self, space: Option<u32>) -> (u64, Vec<u64>) {
         let ids = self.lock();
         let mut all: Vec<u64> = ids.open.iter().copied().chain(Some(ids.writer).filter(|x| *x != 0)).collect();
         for (xid, home) in &ids.later {
             if space != Some(*home) { all.push(*xid); }
         }
-        all
+        (ids.next, all)
+    }
+}
+
+impl Ids {
+    fn draw(&mut self) -> Result<u64, SqlError> {
+        let xid = self.next;
+        self.next = xid.checked_add(1).ok_or_else(|| SqlError::new("54000", "xid exhausted".to_string()))?;
+        Ok(xid)
     }
 }
 
 /// What ran at one moment: the next ID and the IDs in progress. The state
-/// lock is held, so no ID is drawn in between.
+/// lock is held, as the writer draws its ID before it is known as such.
 #[derive(Clone, Default)]
 pub(crate) struct Moment { next: u64, running: Vec<u64> }
 
 impl Moment {
-    pub(crate) fn now(db: &Shared, s: &State) -> Moment {
-        Moment { next: s.next_xid, running: db.running.ids(None) }
+    pub(crate) fn now(db: &Shared, _state: &State) -> Moment {
+        let (next, running) = db.running.ids(None);
+        Moment { next, running }
     }
 
     /// As the image that `publisher` made for its database will show it. That
     /// has the commits before it, also those that wait for their sync.
-    pub(crate) fn of(db: &Shared, s: &State, publisher: u64, space: u32) -> Moment {
-        let mut running = db.running.ids(Some(space));
+    pub(crate) fn of(db: &Shared, _state: &State, publisher: u64, space: u32) -> Moment {
+        let (next, mut running) = db.running.ids(Some(space));
         running.retain(|x| *x != publisher);
-        Moment { next: s.next_xid, running }
+        Moment { next, running }
     }
 }
 
@@ -107,7 +148,7 @@ impl Txn {
     /// What `age(xid)` counts from: this transaction's ID, or else the next one.
     pub fn newest_xid(&self) -> Result<u64, SqlError> {
         if let Some(own) = self.xid_if_assigned() { return Ok(own); }
-        Ok(self.cluster()?.lock()?.next_xid)
+        Ok(self.cluster()?.running.next())
     }
 
     /// The transactions that this one's snapshot counts as finished. Within a
@@ -147,13 +188,13 @@ impl Txn {
     pub fn status_of(&self, xid: u64) -> Result<Option<&'static str>, SqlError> {
         let db = self.cluster()?;
         let s = db.lock()?;
-        if xid >= s.next_xid {
+        if xid >= db.running.next() {
             return Err(SqlError::new("22023", format!("transaction ID {} is in the future", xid)));
         }
         if s.replica || xid == 0 { return Ok(None); }
         // PostgreSQL's bootstrap and frozen IDs.
         if xid < 3 { return Ok(Some("committed")); }
-        if db.running.ids(None).contains(&xid) { return Ok(Some("in progress")); }
+        if db.running.ids(None).1.contains(&xid) { return Ok(Some("in progress")); }
         let ids = db.running.lock();
         if xid < ids.floor { return Ok(None); }
         Ok(Some(if ids.aborted.contains(&xid) { "aborted" } else { "committed" }))
@@ -169,7 +210,7 @@ mod tests {
     #[test]
     fn deferred_commits_are_in_progress() {
         let ids = Running::default();
-        let seen = |space| { let mut all = ids.ids(space); all.sort_unstable(); all };
+        let seen = |space| { let mut all = ids.ids(space).1; all.sort_unstable(); all };
         ids.open(5);
         ids.open(6);
         ids.install(5);

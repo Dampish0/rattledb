@@ -63,6 +63,8 @@ impl Table {
 }
 
 pub struct BufferPool {
+    /// The number of frames, which never changes.
+    size: usize,
     files: Arc<DataFiles>,
     wal: Arc<dyn WalFlush>,
     table: Mutex<Table>,
@@ -130,7 +132,7 @@ impl BufferPool {
                 key: None, data: None, pinned: false, recent: false, dirty: None,
             });
         }
-        Ok(BufferPool { files, wal, table: Mutex::new(table), available: Condvar::new() })
+        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new() })
     }
 
     pub fn files(&self) -> &DataFiles {
@@ -270,7 +272,8 @@ impl BufferPool {
         self.lock().index.range((rel, first)..(rel, end)).map(|(key, _)| key.1).collect()
     }
 
-    pub fn frames(&self) -> usize { self.lock().frames.len() }
+    /// How many pages the pool has room for.
+    pub fn frames(&self) -> usize { self.size }
 
     pub fn pin_write(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {
         Ok(WriteGuard(self.pin_read(rel, n)?))
@@ -291,7 +294,7 @@ impl BufferPool {
     /// Visit each frame once. Call without any guards. Pages changed after
     /// their turn can remain dirty. The checkpoint must sync relation files.
     pub fn flush_all(&self) -> Result<(), SqlError> {
-        let count = self.lock().frames.len();
+        let count = self.size;
         for i in 0..count {
             let mut table = self.lock();
             while table.frames.get(i).ok_or_else(internal)?.pinned {

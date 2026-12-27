@@ -837,7 +837,7 @@ impl Txn {
         self.owner = None;
         self.steps.clear();
         s.active = None;
-        db.available.notify_all();
+        if s.stalled > 0 { db.available.notify_all(); }
     }
 
     /// A drop forces synchronous commit even for an async writer. Cleanup
