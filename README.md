@@ -123,9 +123,9 @@ All four ran on a build of 0.5.0-alpha.
 | rattleDB's own suite, recorded from PostgreSQL | Result on `main` |
 |---|---:|
 | [Compatibility corpus](docs/compat.md) | 3,911 of 3,919 statements match |
-| [End-to-end SQL](tests/e2e), documented deviations included | 23,829 of 23,829 statements |
-| [Concurrent schedules](tests/isolation) | 781 of 781 |
-| Wire protocol transcripts | 524 of 524 |
+| [End-to-end SQL](tests/e2e), documented deviations included | 31,180 of 31,180 statements |
+| [Concurrent schedules](tests/isolation) | 1,413 of 1,413 |
+| Wire protocol transcripts | 632 of 632 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
 
