@@ -179,3 +179,9 @@ whose boxes are checked out. A miss with no victim gives 53000. During
 replacement, both page names point to the reserved frame so contenders
 wait on a condition variable while I/O runs outside the table mutex.
 Release pins before repinning the same page or calling flush_all.
+
+A frame gets its memory with its first page and keeps it: a page that is read
+or handed over is copied into it. The memory comes for 16 frames at first, then
+for as many again as have some, up to 2,048 at a time. One by one, the frames
+would lie between the rows of the load that fills them, and what the load frees
+around them could not go back to the system.

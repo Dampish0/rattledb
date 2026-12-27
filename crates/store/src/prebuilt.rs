@@ -166,8 +166,7 @@ impl Txn {
             indexes.push(entries);
         }
         let mut new: Vec<Row> = Vec::with_capacity(rows.len());
-        let nobody = RowId { incarnation: rel, generation: 0, slot: 0 };
-        for (tid, row) in run.tids.iter().zip(&rows) { new.push((*tid, (nobody, 0, row.clone()))); }
+        for (tid, row) in run.tids.iter().zip(&rows) { new.push((*tid, (0, 0, row.clone()))); }
         fresh.rows = cut(new);
         Ok(Some(Load { end, rel, phys, xmin, names: run.names, rows, tids: run.tids, first, counts, pages, indexes, fresh }))
     }

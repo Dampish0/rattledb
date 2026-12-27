@@ -1,18 +1,26 @@
 //! CLOCK buffer pool. A guard takes the frame's box and marks the frame as
 //! its own until it is dropped. No page-table lock survives a file or WAL
 //! call. A frame gets its memory with the first page it holds, so a server
-//! that reads little uses little.
+//! that reads little uses little. From then on it keeps that memory, and
+//! pages are copied into it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use types::SqlError;
-use crate::{internal, page, DataFiles, Page};
+use crate::{internal, page, DataFiles, Page, PAGE_SIZE};
 
 pub type PageId = (u32, u32);
 
 /// How often `flush_pages` lets others go on with a page whose WAL it flushes.
 const TURNS: u32 = 3;
+
+/// Frames get their memory together: first for so many, then for as many again
+/// as have some, up to the second number. Frames are never given up, and one
+/// by one they would lie among what a load has in memory only for a while.
+/// The space between them would then be of little use to others.
+const FIRST: usize = 16;
+const MOST: usize = 2048;
 
 /// An adapter for the engine's WAL. Success promises durability through lsn.
 pub trait WalFlush: Send + Sync {
@@ -62,6 +70,13 @@ impl Table {
     }
 }
 
+/// Memory for frames that have none yet.
+struct Spare {
+    /// How many pages there were, with those that frames have now.
+    made: usize,
+    pages: Vec<Box<Page>>,
+}
+
 pub struct BufferPool {
     /// The number of frames, which never changes.
     size: usize,
@@ -71,6 +86,7 @@ pub struct BufferPool {
     available: Condvar,
     /// The checkpoint horizon.
     redo: AtomicU64,
+    spare: Mutex<Spare>,
 }
 
 /// Readers also pin exclusively in M2. Drop before pinning the same page again.
@@ -140,7 +156,8 @@ impl BufferPool {
                 key: None, data: None, pinned: false, recent: false, dirty: None,
             });
         }
-        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0) })
+        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0),
+            spare: Mutex::new(Spare { made: 0, pages: Vec::new() }) })
     }
 
     pub fn files(&self) -> &Arc<DataFiles> {
@@ -155,6 +172,26 @@ impl BufferPool {
     // Rattle aborts on panic, so the dialect's poison branch is unreachable.
     fn lock(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The memory of a frame that had none.
+    fn room(&self) -> Box<Page> {
+        let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.pages.is_empty() {
+            let count = spare.made.clamp(FIRST, MOST).min(self.size.saturating_sub(spare.made));
+            for _ in 0..count { spare.pages.push(Box::new([0; PAGE_SIZE])); }
+            spare.made = spare.made.saturating_add(count);
+        }
+        let page = spare.pages.pop();
+        drop(spare);
+        match page { Some(page) => page, None => Box::new([0; PAGE_SIZE]) }
+    }
+
+    /// Have a page in the memory of a frame.
+    fn fill(&self, data: &mut Option<Box<Page>>, image: &Page) {
+        let mut own = match data.take() { Some(own) => own, None => self.room() };
+        *own = *image;
+        *data = Some(own);
     }
 
     /// Wait until a page is given back or loaded.
@@ -223,13 +260,13 @@ impl BufferPool {
     /// nothing to say about it and isn't read.
     pub fn put_new(&self, rel: u32, n: u32, image: Box<Page>) -> Result<(), SqlError> {
         let mut guard = self.pin(rel, n, false)?;
-        guard.data = Some(image);
+        self.fill(&mut guard.data, &image);
         guard.dirty = true;
         Ok(())
     }
 
-    /// Without `load` a page that isn't in the pool comes without its data,
-    /// which the caller must supply before anyone else can look.
+    /// Without `load` a page that isn't in the pool comes with whatever the
+    /// frame had. The caller must fill it before anyone else can look.
     fn pin(&self, rel: u32, n: u32, load: bool) -> Result<ReadGuard<'_>, SqlError> {
         let key = (rel, n);
         let mut table = self.lock();
@@ -269,7 +306,7 @@ impl BufferPool {
                 f.dirty = None;
                 let wanted = table.waiting > 0;
                 drop(table);
-                guard.data = image;
+                if let Some(image) = image { self.fill(&mut guard.data, &image); }
                 if wanted { self.available.notify_all(); }
                 Ok(guard)
             }
@@ -473,6 +510,44 @@ mod tests {
         for (i, &lsn) in calls.iter().enumerate() {
             assert!(lsn == i as u64 + 1);
         }
+    }
+
+    /// A frame keeps its memory whatever page it gets, however it gets it, and
+    /// there is no more of it than for all frames.
+    #[test]
+    fn frames_keep_their_memory() {
+        let files = Arc::new(DataFiles::open(&crate::scratch("keep")).unwrap());
+        files.create(1).unwrap();
+        let mut image = [0; page::PAGE_SIZE];
+        heap_page::init(&mut image);
+        for n in 0..200 {
+            assert!(files.extend(1) == Ok(n));
+            page::set_lsn(&mut image, n as u64 + 1);
+            files.write_page(1, n, &image).unwrap();
+        }
+        let places = |pool: &BufferPool| -> Vec<Option<usize>> {
+            pool.lock().frames.iter().map(|f| f.data.as_ref().map(|p| p.as_ptr() as usize)).collect()
+        };
+        let pool = BufferPool::new(files.clone(), 50, Arc::new(Durable)).unwrap();
+        for n in 0..50 { drop(pool.pin_read(1, n).unwrap()); }
+        let had = places(&pool);
+        assert!(had.iter().all(|p| p.is_some()) && had.iter().collect::<BTreeSet<_>>().len() == 50);
+        let spare = pool.spare.lock().unwrap();
+        assert!(spare.made == 50 && spare.pages.is_empty());
+        drop(spare);
+        for n in 50..200u32 {
+            if n % 3 == 0 {
+                page::set_lsn(&mut image, 1000);
+                pool.put_new(1, n, Box::new(image)).unwrap();
+            }
+            let lsn = page::lsn(pool.pin_read(1, n).unwrap().page().unwrap());
+            assert!(lsn == if n % 3 == 0 { 1000 } else { n as u64 + 1 });
+        }
+        assert!(places(&pool) == had && pool.spare.lock().unwrap().made == 50);
+        // A page that isn't there takes nothing from the one that is.
+        assert!(pool.pin_read(1, 200).is_err());
+        assert!(page::lsn(pool.pin_read(1, 199).unwrap().page().unwrap()) == 200);
+        assert!(places(&pool) == had);
     }
 
     #[test]
