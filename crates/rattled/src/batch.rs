@@ -322,7 +322,8 @@ impl<'a> Batch<'a> {
         }
         let first = self.saved.is_none();
         // One with session locks could be what the image waits for.
-        if first && self.holds.is_empty() && matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite) {
+        if first && self.holds.is_empty() && (ddl && engine::may_define(stmt,true)
+            || matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite)) {
             self.shared.await_first(&self.space,|| self.wait_check(stream))?;
         }
         if first {

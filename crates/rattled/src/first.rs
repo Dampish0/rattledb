@@ -205,7 +205,9 @@ impl Shared {
 
     /// Let a transaction block begin when the image is there. Without one it
     /// would keep everyone else out until it ends, however long its client
-    /// takes for that. Single statements don't wait.
+    /// takes for that. So does a change of definitions that is private with an
+    /// image: without one it locks them all, and behind it everybody would
+    /// wait for the blocks that have read by then. Other statements don't wait.
     pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, check: F) -> Result<(), SqlError> {
         for _ in 0..PATIENCE_MS {
             if space.lock().making.is_none() { break; }
