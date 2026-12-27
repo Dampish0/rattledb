@@ -30,6 +30,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number, and `<>` no longer leaves out large negative ones.
 - Sub-queries and `STABLE` functions in `RETURNING`, `ON CONFLICT DO UPDATE`, `MERGE` actions and policy checks no longer see rows that a `BEFORE` trigger of the same statement wrote to another table, and an `UPDATE`, `DELETE` or `MERGE` no longer finds rows that its `BEFORE STATEMENT` trigger wrote.
 - A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
 - A column of a sub-query in `FROM`, a view or a `WITH` query that nothing reads is no longer computed. It raised errors that PostgreSQL doesn't, and cost time.

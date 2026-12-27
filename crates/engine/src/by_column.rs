@@ -219,7 +219,8 @@ pub(crate) enum Test<'b> {
     /// There is a value, or, if true, there is none.
     There(usize,bool),
     Number(usize,CmpOp,Type,u32,i64),
-    /// The same for numbers that have no more places than this scale.
+    /// The same with a number between these units and the next, for columns
+    /// that have no more places than this scale. Others can have that number.
     Coarse(usize,CmpOp,u32,i64),
     /// One of the numbers, in order, or, if true, none of them.
     Among(usize,Type,u32,Vec<i64>,bool),
@@ -303,12 +304,7 @@ impl<'b> Test<'b> {
                     let (scale,n_,exact) = below(&v).filter(|_| number(ty))?;
                     if exact { return Some(Test::Number(n,op,Type::Numeric,scale,n_)); }
                     // The constant lies between this unit and the next.
-                    return Some(match op {
-                        CmpOp::Eq => Test::Never,
-                        CmpOp::NotEq => Test::Coarse(n,CmpOp::GtEq,scale,i64::MIN),
-                        CmpOp::Lt | CmpOp::LtEq => Test::Coarse(n,CmpOp::LtEq,scale,n_),
-                        CmpOp::Gt | CmpOp::GtEq => Test::Coarse(n,CmpOp::Gt,scale,n_),
-                    });
+                    return Some(Test::Coarse(n,op,scale,n_));
                 };
                 if kind != ty && !(number(kind) && number(ty)) { return None; }
                 Test::Number(n,op,kind,scale,number_)
@@ -428,7 +424,7 @@ impl<'b> Test<'b> {
             }
             Test::Coarse(_,op,scale,n) => {
                 if !fits(Type::Numeric) || s.scale() > *scale { return Some(false); }
-                match span(*op,*scale,*n,s.scale()) {
+                match beyond(*op,*scale,*n,s.scale()) {
                     Span::Between(low,high) => s.keep_between(keep,low,high),
                     Span::But(n) => s.keep_but(keep,n),
                     Span::All => s.keep_there(keep,false),
@@ -582,11 +578,11 @@ impl<'b> Test<'b> {
         match self {
             Test::Number(_,op,ty,scale,n) => {
                 if column.units().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
-                limited(column,keep,*op,*scale,*n);
+                limited(column,keep,span(*op,*scale,*n,column.scale));
             }
             Test::Coarse(_,op,scale,n) => {
                 if column.units().is_none() || !number(column.ty) || column.scale > *scale { return false; }
-                limited(column,keep,*op,*scale,*n);
+                limited(column,keep,beyond(*op,*scale,*n,column.scale));
             }
             Test::Among(_,ty,scale,values,not) => {
                 if column.units().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
@@ -738,8 +734,19 @@ fn span(op: CmpOp, scale: u32, n: i64, own: u32) -> Span {
     }
 }
 
-fn limited(column: &Column, keep: &mut [bool], op: CmpOp, scale: u32, n: i64) {
-    match span(op,scale,n,column.scale) {
+/// The same for a number between `n` units and the next one, where `own` is
+/// no more than `scale`.
+fn beyond(op: CmpOp, scale: u32, n: i64, own: u32) -> Span {
+    match op {
+        CmpOp::Eq => Span::Between(1,0),
+        CmpOp::NotEq => Span::All,
+        CmpOp::Lt | CmpOp::LtEq => span(CmpOp::LtEq,scale,n,own),
+        CmpOp::Gt | CmpOp::GtEq => span(CmpOp::Gt,scale,n,own),
+    }
+}
+
+fn limited(column: &Column, keep: &mut [bool], span: Span) {
+    match span {
         Span::Between(low,high) => column.keep_between(keep,low,high),
         Span::But(n) => column.keep_but(keep,n),
         Span::All => column.keep_there(keep,false),
@@ -817,7 +824,7 @@ mod tests {
         let Some(c) = maker.done() else { panic!("refused"); };
         let kept = |op: CmpOp, scale: u32, n: i64| {
             let mut keep = [true; 6];
-            limited(&c,&mut keep,op,scale,n);
+            limited(&c,&mut keep,span(op,scale,n,c.scale));
             keep.iter().map(|k| if *k { 'x' } else { '.' }).collect::<String>()
         };
         // -0.5, 1.0 and numbers that no unit reaches.
@@ -834,13 +841,19 @@ mod tests {
         assert!(kept(CmpOp::Lt,0,i64::MIN) == "......");
         assert!(kept(CmpOp::Gt,0,i64::MAX) == "......");
         assert!(kept(CmpOp::LtEq,0,i64::MAX) == "xxxxx.");
+        // Something between -0.5 and -0.4, which no number of the column is.
+        for (op,rows) in [(CmpOp::Lt,"xx...."),(CmpOp::LtEq,"xx...."),(CmpOp::Gt,"..xxx."),(CmpOp::GtEq,"..xxx."),(CmpOp::Eq,"......"),(CmpOp::NotEq,"xxxxx.")] {
+            let mut keep = [true; 6];
+            limited(&c,&mut keep,beyond(op,1,-5,c.scale));
+            assert!(keep.iter().map(|k| if *k { 'x' } else { '.' }).collect::<String>() == rows);
+        }
         let mut fine = Maker::new();
         for n in [i64::MIN,-5,5,i64::MAX] { fine.whole(Type::Numeric,16,n); }
         let Some(f) = fine.done() else { panic!("refused"); };
         let mut keep = [true; 4];
-        limited(&f,&mut keep,CmpOp::Lt,0,i64::MAX);
+        limited(&f,&mut keep,span(CmpOp::Lt,0,i64::MAX,f.scale));
         assert!(keep == [true; 4]);
-        limited(&f,&mut keep,CmpOp::Eq,0,i64::MAX);
+        limited(&f,&mut keep,span(CmpOp::Eq,0,i64::MAX,f.scale));
         assert!(keep == [false; 4]);
     }
 }
