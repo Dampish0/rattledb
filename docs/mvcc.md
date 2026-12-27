@@ -375,7 +375,10 @@ does one with prepared transactions. The image of a larger one is made in the
 background, one database after the other. Until it is there, single statements
 take the way of a database without an image: one after the other, under the
 installer lease. `BEGIN` waits for the image, up to a minute, because a block
-would keep everyone else out until it ends. A database that `CREATE DATABASE`
+would keep everyone else out until it ends. So does a change of definitions
+that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
+without one it locks all definitions, and if an open block has read by then,
+everyone would wait behind it for that block. A database that `CREATE DATABASE`
 copied from a large one gets its image in the same way, and so do all large
 ones after a promotion.
 
