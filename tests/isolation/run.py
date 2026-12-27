@@ -1081,6 +1081,11 @@ def upserts():
             ("w", "insert into iso_pair values(5,9,'w')"), ("s", nothing), ("s", "rollback"),
             ("s", level), ("s", PAIR), ("w", "update iso_pair set v=v+1 where k=1"), ("s", old),
             ("s", "rollback"), ("w", PAIR)]
+    # Only an update of a key column keeps others from referring to the row.
+    refer = "insert into iso_child values(1)"
+    yield "upsert/refer", [("r", "begin"), ("r", old), ("s", refer), ("r", "rollback"),
+        ("r", "begin"), ("r", "insert into iso_pair values(1,1,'u') on conflict(k) do update set k=excluded.k,v=2"),
+        ("s", "@wait " + refer), ("r", "commit"), ("s", "@drain"), ("w", "select * from iso_child"), ("w", PAIR)]
     yield "upsert/twice", [("r", "insert into iso_pair values(5,1,'a'),(5,2,'b') on conflict(k) do update set v=excluded.v"),
         ("r", "insert into iso_pair values(5,1,'a'),(5,2,'b') on conflict do nothing returning k,v"),
         ("r", PAIR)]

@@ -312,6 +312,8 @@ def cases():
     yield from binary_copy()
     yield from copy_options()
     yield from copy_together()
+    yield from copy_end()
+    yield from copy_skip()
 
 
 def latin1():
@@ -588,6 +590,39 @@ def binary_copy():
     yield 'binary latin1 out', simple('copy (select a, b, array[b] from proto_bin where a in (4, 8) order by a) to stdout binary')
     yield 'binary latin1 untranslatable', simple('copy (select chr(8364)) to stdout binary')
     yield 'binary cleanup', simple('reset client_encoding; drop table proto_bin, proto_kinds; drop type proto_pair, proto_mood; drop domain proto_even')
+
+
+def copy_end():
+    """What ends the data of COPY FROM besides CopyDone: a line of `\\.`, and in
+    text format also one behind the last value of a row."""
+    yield 'end table', simple('create table proto_end(a text, b text); create table proto_line(a text)')
+    for name, data, tail in (
+            ('csv', b'1,2\n\\.\n3,4\n', 'csv'), ('csv alone', b'\\.\n', 'csv'), ('csv crlf', b'1,2\r\n\\.\r\n3,4\r\n', 'csv'),
+            ('csv header', b'a,b\n1,2\n\\.\n3,4\n', '(format csv, header)'), ('csv open header', b'a,"b\n1,2\n', '(format csv, header)'), ('csv open names', b'a,"b\n1,2\n', '(format csv, header match)'), ('csv quoted', b'"\\.",2\n\\.,3\n\\.x,4\n', 'csv'),
+            ('text', b'1\t2\n\\.\n3\t4\n', ''), ('text behind a value', b'1\tab\\.\n3\t4\n', ''), ('text empty value', b'1\t\\.\n3\t4\n', ''),
+            ('text inside', b'1\tab\\.c\n3\t4\n', ''), ('text escaped', b'1\t\\\\.\n3\t4\n', '')):
+        yield 'end ' + name, simple('truncate proto_end; copy proto_end from stdin ' + tail), (b'd', data), done
+        yield 'end %s rows' % name, simple('select * from proto_end order by a')
+    yield 'end one column', simple('copy proto_line from stdin csv'), (b'd', b'x\n\\.\ny\n'), done
+    yield 'end one column rows', simple('select * from proto_line order by a; drop table proto_end, proto_line')
+
+
+def copy_skip():
+    """The rows that ON_ERROR ignore leaves out for a value of a type that
+    CREATE TYPE made, and the marker of DEFAULT, which is looked at first."""
+    yield 'skip types', simple("create type skip_pair as (a int, b text); create type skip_mood as enum ('ok'); "
+                               'create domain skip_pos as int check (value > 0); create type skip_both as (p skip_pair, n skip_pos)')
+    ignore = '(on_error ignore, log_verbosity verbose)'
+    for kind, values in (('skip_pair', (b'(1)', b'(1,2,3)', b'x', b'(x,1)', b'(1,2)')), ('skip_pair[]', (b'{x}', b'{"(1)"}', b'{', b'{"(1,2)"}')),
+                         ('skip_both', (b'(,-1)', b'("(1)",1)', b'("(1,2)",x)', b'("(1,2)",3)')), ('skip_mood', (b'bad', b'ok')), ('skip_mood[]', (b'{ok,bad}', b'{ok}'))):
+        lines = b''.join(b'%d\t%s\n' % (n, v) for n, v in enumerate(values))
+        yield 'skip %s table' % kind, simple('create table proto_skip(a int, v %s, c int default 7, d int)' % kind)
+        yield 'skip ' + kind, simple('copy proto_skip(a, v) from stdin ' + ignore), (b'd', lines), done
+        yield 'skip %s stop' % kind, simple('copy proto_skip(a, v) from stdin'), (b'd', lines), done
+        yield 'skip %s rows' % kind, simple('select a, v::text, c, d from proto_skip order by a; drop table proto_skip')
+    yield 'skip marker table', simple('create table proto_skip(a int, c int default 7, d int)')
+    yield 'skip marker', simple("copy proto_skip from stdin (on_error ignore, default 'D')"), (b'd', b'x\tD\tD\n'), done
+    yield 'skip marker rows', simple('select * from proto_skip; drop table proto_skip; drop type skip_both, skip_pair, skip_mood; drop domain skip_pos')
 
 
 def copy_together():

@@ -917,7 +917,7 @@ impl Input {
     /// its columns whether the query around it needs the value. False if that
     /// can't be told.
     fn reads(&self,wanted:&mut [bool]) -> bool {
-        if self.first.lateral() || self.steps.iter().any(|s| s.right.lateral()) { return false; }
+        if self.first.lateral() || self.steps.iter().any(|s| s.lateral()) { return false; }
         self.steps.iter().all(|s| {
             // What follows are columns of the queries around.
             let width = s.left_width.saturating_add(s.right_width);
@@ -1305,6 +1305,9 @@ struct Step {
     /// What else has to hold for a row to be of use, but isn't tested here:
     /// computing it can fail. It only leads to the rows worth comparing.
     hints: Vec<Bound>,
+    /// Whether `right` was bound without the left side, as that of a RIGHT or
+    /// FULL JOIN is, whatever `kind` is simplified to.
+    alone: bool,
 }
 
 /// An input of a join.
@@ -1321,6 +1324,7 @@ impl Step {
         let mut step = Step {
             kind: join.kind, right, left_width: scope.columns.len(),
             right_width: rhs.columns.len(), on: None, pairs: Vec::new(), marks: Vec::new(), hints: Vec::new(),
+            alone: matches!(join.kind, JoinKind::Right | JoinKind::Full),
         };
         let left = scope.visible.clone();
         let right: Vec<usize> = rhs.visible.iter().map(|i| i.saturating_add(step.left_width)).collect();
@@ -1337,6 +1341,9 @@ impl Step {
         }
         Ok(step)
     }
+
+    /// Whether the right side has rows of its own for each row on the left.
+    fn lateral(&self) -> bool { !self.alone && self.right.lateral() }
 
     /// Bind the join condition and, for USING, the columns it merges.
     fn merge(&mut self, engine: &Engine, scope: &mut Scope, outer: Option<&Scope>, left: &[usize], right: &[usize],
@@ -1395,12 +1402,25 @@ impl Step {
             let y = binder.column_at(b, join.table.name.position)?;
             engine.unreach(reach)?;
             let ty = bind::common_type(&[x.clone(), y.clone()], "JOIN/USING")?;
+            // The column of one side stands for both if it has their type: with
+            // the other's, a length of its own no longer holds.
+            let same = x.ty == y.ty;
             let slot = match join.kind {
                 JoinKind::Full => None,
-                JoinKind::Right if y.ty == ty => Some(b),
-                JoinKind::Inner | JoinKind::Left if x.ty == ty => Some(a),
+                JoinKind::Right if y.ty == ty && (same || y.typmod == -1) => Some(b),
+                JoinKind::Inner | JoinKind::Left if x.ty == ty && (same || x.typmod == -1) => Some(a),
                 _ => None,
             };
+            // The merged column can be a `char`, which ignores blanks at its
+            // end. But `=` compares a `char` and a `text` as `text`.
+            if ty == Type::Bpchar && !same {
+                let (l,r) = binder.comparison_operands(x.clone(),y.clone(),"=",join.table.name.position)?;
+                let equals = Bound::new(Kind::Cmp(bind::CmpOp::Eq,Box::new(l),Box::new(r)),Type::Bool,0);
+                step.on = Some(match step.on.take() {
+                    Some(on) => Bound::new(Kind::And(Box::new(on),Box::new(equals)),Type::Bool,0),
+                    None => equals,
+                });
+            }
             step.pairs.push((binder.coerce_implicit(x, ty)?, binder.coerce_implicit(y, ty)?, slot.is_none()));
             match slot {
                 Some(i) => visible.push(i),
@@ -1479,7 +1499,7 @@ impl Step {
     /// `join` with the rows one at a time.
     fn pass_on(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
         // A lateral function sees each left row before the join filter runs.
-        if self.right.lateral() {
+        if self.lateral() {
             for row in left {
                 let mut context = row.clone();
                 context.extend_from_slice(outer);
@@ -1505,7 +1525,7 @@ impl Step {
     /// Whether a stored left side can be read while the joined rows go on.
     /// The rows wanted of a catalog depend on all of the left side.
     fn streams(&self, db: &Engine) -> Result<bool, SqlError> {
-        Ok(!self.right.lateral() && self.right.catalog(db)?.is_none() && !self.on.as_ref().map_or(false,Bound::writes_large))
+        Ok(!self.lateral() && self.right.catalog(db)?.is_none() && !self.on.as_ref().map_or(false,Bound::writes_large))
     }
 
     /// The terms of the condition that read one side only: those of the left
@@ -1628,7 +1648,7 @@ impl Step {
     fn tracked(&self,e:&Execution,outer:&[Value],left:Tracked,before:usize,at:usize,load:Load,keep:Keep) -> Result<Tracked,SqlError> {
         let db = e.engine;
         let mut out = Vec::new();
-        if self.right.lateral() {
+        if self.lateral() {
             for one in left {
                 let mut context = one.1.clone();
                 context.extend_from_slice(outer);
@@ -1878,6 +1898,12 @@ pub(super) struct Input {
 }
 
 impl Input {
+    /// The rows of a query, which reads nothing around it.
+    pub(super) fn derived(plan: query::Plan) -> Input {
+        let width = plan.targets.len();
+        Input { first: Source::Derived(Box::new(plan)),steps: Vec::new(),width,lateral: false }
+    }
+
     /// Whether this is one table and nothing joined to it.
     pub(super) fn stored(&self) -> bool { self.steps.is_empty() && matches!(self.first,Source::Table(..)) }
 
@@ -1917,7 +1943,7 @@ impl Input {
             let n = step.right.leaves();
             let now = rest.get(..n).ok_or_else(no_transaction)?;
             rest = rest.get(n..).ok_or_else(no_transaction)?;
-            let right = if step.right.lateral() {
+            let right = if step.lateral() {
                 let mut context = row.clone().unwrap_or_else(|| vec![Value::Null; step.left_width]);
                 context.extend_from_slice(outer);
                 step.right.again(e,&context,now)?
@@ -2124,8 +2150,8 @@ impl Input {
         self.steps.iter().all(|s| {
             let all = s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints).collect();
             query::unread::mark_beyond(all,s.left_width.saturating_add(s.right_width),around)
-        }) && std::iter::once((before,&self.first)).chain(self.steps.iter().map(|s| (s.left_width,&s.right))).all(|(left,s)| {
-            if !s.lateral() { return s.reads_around(around); }
+        }) && std::iter::once((before,self.first.lateral(),&self.first)).chain(self.steps.iter().map(|s| (s.left_width,s.lateral(),&s.right))).all(|(left,lateral,s)| {
+            if !lateral { return s.reads_around(around); }
             let mut all = vec![false; left];
             all.extend_from_slice(around);
             if !s.reads_around(&mut all) { return false; }
@@ -2143,7 +2169,7 @@ impl Input {
             let plain = s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints)
                 .all(|b| query::unread::mark_deep(b,read.get_mut(..end).unwrap_or_default()));
             if !plain { read.fill(true); }
-            if !s.right.lateral() { continue; }
+            if !s.lateral() { continue; }
             if let Some(left) = read.get_mut(..s.left_width) { if !s.right.reads_around(left) { left.fill(true); } }
         }
         let first = self.steps.first().map_or(self.width,|s| s.left_width);
@@ -2346,6 +2372,8 @@ pub(super) fn bind_from(engine: &Engine, env: &Scope, from: &[sql::FromItem], ou
     scope.ctes = env.ctes.clone();
     let mut inputs = Vec::new();
     for item in from {
+        // Each item copies the names before it, so thousands take a while.
+        engine.check_cancel()?;
         // A LATERAL item of a join sees the FROM items before the join too. Bound
         // as one parenthesized join, it runs for each of their rows.
         let wrapped;
@@ -2366,6 +2394,7 @@ pub(super) fn bind_from(engine: &Engine, env: &Scope, from: &[sql::FromItem], ou
         for name in scope.names.keys() { local.hidden.insert(name.clone(), (name.clone(), false)); }
         let mut steps = Vec::new();
         for join in &item.joins {
+            engine.check_cancel()?;
             let mut context = local.clone();
             context.enclose(outer,None);
             context.locks = env.locks.clone();
@@ -2621,7 +2650,7 @@ fn within_one(inputs: &[Input], b: &Bound) -> bool {
 /// `FROM a, b, c WHERE a.x = c.x AND c.y = b.y`. `None` for the written one.
 fn linked(inputs: &[Input], terms: &[&Bound], ahead: usize) -> Option<Vec<usize>> {
     // What is lateral reads the inputs before it, at their places.
-    if inputs.len() < 3 || inputs.iter().any(|i| i.first.lateral() || i.steps.iter().any(|s| s.right.lateral())) { return None; }
+    if inputs.len() < 3 || inputs.iter().any(|i| i.first.lateral() || i.steps.iter().any(|s| s.lateral())) { return None; }
     let input_of = |b: &Bound| -> Option<usize> {
         let (low,high) = span(b)?;
         let mut end = ahead;
@@ -2720,7 +2749,7 @@ impl Input {
     fn inner(&self,terms:&[Placed],right:Source,left:usize,own:bool) -> Step {
         let on = terms.iter().filter(|t| (own || t.1 < left) && quiet(t.0)).map(|t| t.0.clone())
             .reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
-        Step { kind:JoinKind::Inner,right,left_width:left,right_width:self.width,on,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new() }
+        Step { kind:JoinKind::Inner,right,left_width:left,right_width:self.width,on,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new(),alone:false }
     }
 
     /// The join of the `left` columns before it to this input, whose rows the

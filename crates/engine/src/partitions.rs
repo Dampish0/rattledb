@@ -885,7 +885,9 @@ impl Engine {
         let Some(default) = self.partitions(t).into_iter().find(|c| matches!(c.part.parent,Some((_,Span::Default)))) else { return Ok(()); };
         let node = Node { name:t.name.clone(),key:key.clone(),parts:vec![(1,shape(key,span)?)] };
         for leaf in self.leaves(default) {
-            for (_,row) in leaf.scan(&*self.tx()?,self.cancel.as_deref())? {
+            // A key's function may read a table through the transaction.
+            let found = leaf.scan(&*self.tx()?,self.cancel.as_deref())?;
+            for (_,row) in found {
                 self.check_cancel()?;
                 if node.find(self,&row)?.is_some() {
                     return Err(SqlError::new("23514",format!(

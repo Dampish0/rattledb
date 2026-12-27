@@ -291,7 +291,9 @@ impl Engine {
         let child = self.tables.get(&key).ok_or_else(no_transaction)?;
         let fences = self.fences(child)?;
         for leaf in self.leaves(child) {
-            for (_,row) in leaf.scan(&*self.tx()?,self.cancel.as_deref())? {
+            // A key's function may read a table through the transaction.
+            let found = leaf.scan(&*self.tx()?,self.cancel.as_deref())?;
+            for (_,row) in found {
                 self.check_cancel()?;
                 for (node,part) in &fences {
                     if node.find(self,&row)? != Some(*part) {
