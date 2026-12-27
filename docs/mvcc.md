@@ -493,7 +493,7 @@ There it does (`pgbench -N`, scale 5, 8 s each, on the disk of an 8-core
 cloud machine, one after the other on 2026-12-26, TPS; the build with group
 commit is a test build without proofs):
 
-| Clients | 0.4.0 | Group commit | PostgreSQL 17.12 |
+| Clients | Before | Group commit | PostgreSQL 17.12 |
 |---|---|---|---|
 | 1 | 108 | 162 | 230 |
 | 4 | 125 | 600 | 738 |
