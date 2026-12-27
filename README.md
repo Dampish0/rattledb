@@ -113,12 +113,12 @@ PostgreSQL 17.11 is the reference. A suite's total counts what PostgreSQL itself
 
 | Application test suite | Tests that also pass on rattleDB | Share |
 |---|---:|---:|
-| [SQLAlchemy 2.1.10](docs/compat.md#orm-test-suites): PostgreSQL dialect, SQL, ORM and engine | 33,107 of 33,110 | 99.99% |
-| [Django 6.1.4](docs/compat.md#orm-test-suites): full suite | 14,280 of 14,293 | 99.91% |
-| [Rails 8.1.4.1 Active Record](docs/compat.md#orm-test-suites): PostgreSQL tests | 10,148 of 10,158 | 99.90% |
-| [Prisma 7.10.1](docs/compat.md#orm-test-suites): PostgreSQL tests | 1,281 of 1,338 | 95.74% |
+| [SQLAlchemy 2.1.10](docs/compat.md#orm-test-suites): PostgreSQL dialect, SQL, ORM and engine | 33,108 of 33,110 | 99.99% |
+| [Django 6.1.4](docs/compat.md#orm-test-suites): full suite | 14,285 of 14,294 | 99.94% |
+| [Rails 8.1.4.1 Active Record](docs/compat.md#orm-test-suites): PostgreSQL tests | 10,150 of 10,158 | 99.92% |
+| [Prisma 7.10.1](docs/compat.md#orm-test-suites): PostgreSQL tests | 1,337 of 1,338 | 99.93% |
 
-SQLAlchemy and Django ran on 0.2.0-alpha, Rails and Prisma on 0.3.0-alpha.
+All four ran on a build of 0.5.0-alpha.
 
 | rattleDB's own suite, recorded from PostgreSQL | Result on `main` |
 |---|---:|
