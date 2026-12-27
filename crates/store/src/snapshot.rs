@@ -10,6 +10,9 @@ use crate::scratch::Scratch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use types::Value;
 
+#[path = "by_key.rs"]
+mod by_key;
+pub use by_key::Found;
 #[path = "first.rs"]
 mod first;
 pub use first::{First, Made, Piece, Reader};

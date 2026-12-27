@@ -225,6 +225,22 @@ impl<'a> Batch<'a> {
             && self.generation().map_or(false,|now| now == (old.version,old.cluster))
     }
 
+    /// The newest image, for a statement that reads one table and nothing else
+    /// between two transactions, in READ COMMITTED like most. None if what was
+    /// described on `old` no longer holds, or if the statement could have to
+    /// wait or to fail.
+    pub fn newest(&self, old: &Footing, table: u32) -> Option<SnapshotGuard> {
+        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary() || self.standby()
+            || !self.settings.ordinary() || !self.settings.rests_on(&old.basis)
+            || self.space.dropped.load(Ordering::Acquire) || !self.space.locks.readable(table) { return None; }
+        let (pid,of) = (self.settings.pid,(old.version,old.cluster));
+        if let Some(image) = self.space.views.image(pid,self.space.now(),of) { return Some(image); }
+        let root = self.space.lock();
+        if root.offline || (root.version,root.cluster) != of { return None; }
+        self.space.views.keep(pid,&root);
+        root.image.clone()
+    }
+
     /// The statement and parameter types that a FunctionCall of `oid` runs.
     pub fn function_target(&mut self, oid: u32) -> Result<(String, Vec<u32>), SqlError> {
         if self.saved.is_some() {

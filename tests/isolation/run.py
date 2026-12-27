@@ -14,7 +14,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "e2e"))
 import pgclient
-from protocol import parse, bind, execute, sync, transcript
+from protocol import parse, bind, execute, portal, sync, together, transcript
 
 PAIR = "select k,v from iso_pair order by k"
 TOTAL = "select sum(v) from iso_pair"
@@ -315,6 +315,38 @@ def schedules():
     yield from open_callers()
     yield from open_indexes()
     yield from serializable()
+    yield from keyed()
+
+
+def keyed():
+    """A session reads by key with a prepared statement, while others change
+    the row, the table and the rights. Its next execution shows each change."""
+    keep, key = ("r", "@keep select v from iso_a where k=$1"), ("r", "@key 1")
+    yield "keyed/rows", [keep, key, key, ("w", "begin"), ("w", "update iso_a set v=41 where k=1"), key, ("w", "commit"), key,
+        ("w", "begin"), ("w", "delete from iso_a where k=1"), key, ("w", "rollback"), key, ("w", "delete from iso_a where k=1"), key,
+        ("w", "insert into iso_a values (1,43)"), key, ("w", "update iso_a set k=2 where k=1"), key, ("r", "@key 2"),
+        ("r", RR), key, ("w", "update iso_a set k=1,v=44"), key, ("r", "commit"), key]
+    yield "keyed/rights", [("s", "grant select on iso_a to iso_reader"), ("r", "set role iso_reader"), keep, key, key,
+        ("s", "revoke select on iso_a from iso_reader"), key, key, ("s", "grant select on iso_a to iso_reader"), key, key,
+        ("s", "begin"), ("s", "revoke select on iso_a from iso_reader"), ("s", "commit"), key, ("r", "reset role"), key, key]
+    yield "keyed/policy", [("s", "grant select on iso_a to iso_reader"), ("r", "set role iso_reader"), keep, key, key,
+        ("s", "alter table iso_a enable row level security"), key, ("s", "create policy iso_some on iso_a using (v>40)"), key,
+        ("s", "update iso_a set v=41 where k=1"), key, ("s", "drop policy iso_some on iso_a"), key,
+        ("s", "alter table iso_a disable row level security"), key, key, ("s", "revoke select on iso_a from iso_reader"), key]
+    yield "keyed/type", [keep, key, key, ("s", "alter table iso_a alter column v type bigint"), key, key,
+        ("s", "alter table iso_a alter column v type int"), key, key]
+    yield "keyed/index", [("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,1)"),
+        ("r", "@keep select v from iso_new where k=$1"), key, key, ("s", "alter table iso_new drop constraint iso_new_pkey"),
+        ("s", "insert into iso_new values (1,1)"), key, key, ("s", "drop table iso_new"), key,
+        ("s", "create table iso_new(k int primary key, v int)"), key, ("s", "insert into iso_new values (1,7)"), key, key, ("s", "drop table iso_new")]
+    yield "keyed/swap", [("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,1)"),
+        ("r", "@keep select v from iso_new where k=$1"), key, key, ("s", "begin"), ("s", "alter table iso_new rename to iso_new2"),
+        ("s", "create table iso_new(k int primary key, v int)"), ("s", "insert into iso_new values (1,2)"), ("s", "commit"), key, key,
+        ("s", "drop table iso_new"), ("s", "drop table iso_new2")]
+    for name, change in {"lock": "lock table iso_a in access exclusive mode", "truncate": "truncate iso_a",
+                         "column": "alter table iso_a add column more int"}.items():
+        yield "keyed/" + name, [keep, key, key, ("w", "begin"), ("w", change), ("r", "@wait @key 1"), ("w", "rollback"), ("r", "@drain"), key]
+    yield "keyed/shared", [keep, key, key, ("w", "begin"), ("w", "lock table iso_a in exclusive mode"), key, ("w", "commit"), key]
 
 
 def definitions():
@@ -1589,6 +1621,11 @@ exported = {"id": "00000001-00000001-1"}
 
 
 def run(conn, sql):
+    if sql.startswith("@keep "):
+        return list(transcript(conn, [parse(sql[6:], "kept"), sync]))
+    if sql.startswith("@key "):
+        # In one piece, since only that gets the shorter way through the server.
+        return list(transcript(conn, [together(bind([sql[5:].encode()], "kept"), portal, execute(), sync)]))
     if sql.startswith("@copy-begin "):
         copy_in(conn, sql[12:])
         return "copying"

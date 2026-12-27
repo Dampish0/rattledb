@@ -309,6 +309,12 @@ impl Settings {
         self.begun.as_deref().filter(|b| Arc::ptr_eq(&b.values,&self.values) && Arc::ptr_eq(&b.server,&self.server))
     }
 
+    /// Whether the next transaction is of the usual kind as far as is known,
+    /// READ COMMITTED and not to be ended after some time.
+    pub fn ordinary(&self) -> bool {
+        self.noted().is_some_and(|b| !b.standby && b.limits.first() == Some(&0)) && self.isolation() == "read committed"
+    }
+
     /// Give the transaction its characteristics, and return the timeouts.
     fn prepare_begin(&mut self, standby: bool) -> [u64;3] {
         let isolation = self.value("default_transaction_isolation").unwrap_or("read committed").to_string();

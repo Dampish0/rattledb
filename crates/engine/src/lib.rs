@@ -129,6 +129,7 @@ pub use ahead::ahead;
 pub use copy::{CopyTarget, Fields, COPY_TEXT, Copied, CopyRows};
 pub use trigger::{Maker, Ready, COPY_ROWS};
 pub use query::parallel::Crew;
+pub use query::point::{Hit, Point};
 mod catalog;
 mod comments;
 mod objects;

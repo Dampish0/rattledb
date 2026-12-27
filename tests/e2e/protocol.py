@@ -34,6 +34,11 @@ def simple(sql):
     return b'Q', z(sql)
 
 
+def together(*messages):
+    """These messages in one piece, as drivers send the execution of a prepared statement."""
+    return None, b''.join(kind + pack('!I', len(body) + 4) + body for kind, body in messages)
+
+
 sync = b'S', b''
 describe = b'D', b'S\0'
 portal = b'D', b'P\0'
@@ -746,7 +751,10 @@ def copy_options():
 
 def transcript(conn, messages):
     for kind, body in messages:
-        conn._send(kind, body)
+        if kind is None:
+            conn.sock.sendall(body)
+        else:
+            conn._send(kind, body)
     while True:
         kind, r = conn._read_message()
         if kind in ('E', 'N'):
@@ -772,6 +780,97 @@ def transcript(conn, messages):
             yield (kind + ' ' + r.body.hex()).rstrip()
         if kind == 'Z':
             break
+
+
+def keyed():
+    """Prepared reads of one row by its key. Each statement runs more than once,
+    since the server can answer the later executions in a shorter way."""
+    def read(*values, stmt='key', formats=(), results=(), described=True):
+        return together(bind(values, stmt, formats=formats, results=results), *([portal] if described else []), execute(), sync)
+
+    def keep(sql, stmt='key', types=()):
+        return (b'C', b'S' + z(stmt)), parse(sql, stmt, types), (b'D', b'S' + z(stmt)), sync
+
+    columns = ('id, big, small, name, code, fixed, ok, price, day, at, tz, u, j, js, body, r, f')
+    yield 'keyed tables', simple("create table proto_key(id int primary key, big int8 unique, small int2, name text, code varchar(5), fixed char(4), "
+        "ok bool, price numeric(8,2), day date, at timestamp, tz timestamptz, u uuid unique, j jsonb, js json, body bytea, r float8, f float4); "
+        "insert into proto_key values (1, 9000000000, -3, 'one', 'a', 'ab', true, 12.50, '2024-02-29', '2024-02-29 12:30:01.25', "
+        "'2024-02-29 12:30:00+00', '12345678-9abc-4def-9123-456789abcdef', '{\"b\": [1, null]}', '{\"b\":1}', '\\x00ff5c', 0.1, 1.5), "
+        "(2, -9000000000, 32767, '', '', '', false, -0.01, '0044-03-15 BC', 'infinity', '-infinity', "
+        "'00000000-0000-0000-0000-000000000000', '\"x\"', 'null', '', 'NaN', '-Infinity'); insert into proto_key(id) values (-7); "
+        "create table proto_two(a int8, b text, n int, primary key (a, b)); insert into proto_two values (1,'x',10),(1,'y',11),(2,'x',null)")
+    yield 'keyed keep', *keep(f'select {columns} from proto_key where id = $1')
+    for value in (b'1', b'1', b'2', b'-7', b'3', b'0', b'-0', b'007', b' 1 ', b'+1', b'0x1', b'1_0', b'2147483648', b'99999999999999999999', b'1.0', b'', b'x', b'1'):
+        yield 'keyed text %r' % value, read(value)
+    for results in ([1], [0], [1, 0] * 8 + [1], [1, 1]):
+        for value in (b'1', b'2', b'-7'):
+            yield 'keyed results %r %r' % (results, value), read(value, results=results)
+    for value, formats in ((pack('!i', 1), [1]), (pack('!i', -7), [1]), (pack('!i', 5), [1]), (b'\0\1', [1]), (pack('!q', 1), [1]), (b'1', [0]), (b'1', [0, 0]), (b'1', [3])):
+        yield 'keyed formats %r %r' % (formats, value), read(value, formats=formats)
+    yield 'keyed null', read(None)
+    yield 'keyed too few', read()
+    yield 'keyed too many', read(b'1', b'2')
+    yield 'keyed no such statement', read(b'1', stmt='nokey')
+    yield 'keyed undescribed', read(b'1', described=False)
+    yield 'keyed twice', together(bind([b'1'], 'key'), execute(), sync, bind([b'2'], 'key'), execute(), sync)
+    yield 'keyed second', together()
+    yield 'keyed rows at a time', together(bind([b'1'], 'key'), execute(limit=1), sync)
+    yield 'keyed parts', bind([b'1'], 'key'), together(portal, execute(), sync)
+
+    yield 'keyed two', *keep('select n, b, a, n from proto_two where b = $2 and a = $1', 'two')
+    for a, b in ((b'1', b'x'), (b'1', b'x'), (b'1', b'y'), (b'2', b'x'), (b'2', b'y'), (b'1', b''), (b'1', None), (None, None), (b'1', b'\xff')):
+        yield 'keyed two %r %r' % (a, b), read(a, b, stmt='two')
+    yield 'keyed two binary', read(pack('!q', 1), b'y', stmt='two', formats=[1], results=[1])
+    yield 'keyed two mixed', read(pack('!q', 1), b'y', stmt='two', formats=[1, 0], results=[1, 0, 1, 0])
+    yield 'keyed constant', *keep("select n from proto_two where a = 1 and b = $1", 'fixed')
+    yield 'keyed constant first', read(b'x', stmt='fixed')
+    yield 'keyed constant again', read(b'y', stmt='fixed')
+    yield 'keyed uuid', *keep('select id, u from proto_key where u = $1', 'uuid')
+    yield 'keyed uuid first', read(b'12345678-9abc-4def-9123-456789abcdef', stmt='uuid')
+    for value in (b'{12345678-9ABC-4DEF-9123-456789ABCDEF}', b'00000000000000000000000000000000', b'nothing'):
+        yield 'keyed uuid %r' % value, read(value, stmt='uuid')
+    yield 'keyed uuid binary', read(bytes(16), stmt='uuid', formats=[1], results=[1])
+    yield 'keyed wide', *keep('select id from proto_key where id = $1', 'wide', [20])
+    for value in (b'1', b'1', b'4294967297', b'-7'):
+        yield 'keyed wide %r' % value, read(value, stmt='wide')
+    yield 'keyed limit', *keep('select name from proto_key where id = $1 limit $2', 'some')
+    for value in (b'1', b'1', b'0', None, b'-1', b'5'):
+        yield 'keyed limit %r' % value, read(b'1', value, stmt='some')
+    yield 'keyed unnamed', parse('select name from proto_key where id = $1'), read(b'1', stmt='')
+    yield 'keyed unnamed again', read(b'2', stmt='')
+
+    small = 'select id, name, day, at, tz, body, r from proto_key where id = $1'
+    yield 'keyed settings', *keep(small)
+    yield 'keyed settings first', read(b'1')
+    for change in ("set datestyle = 'German, DMY'", "set timezone = 'Asia/Tokyo'", "set bytea_output = 'escape'", 'set extra_float_digits = 0',
+                   "set default_transaction_isolation = 'serializable'", 'set default_transaction_read_only = on', "set statement_timeout = '1h'",
+                   "set transaction_timeout = '1h'", 'set enable_indexscan = off', "set client_encoding = 'latin1'", 'reset client_encoding', 'reset default_transaction_read_only',
+                   'reset default_transaction_isolation', 'reset transaction_timeout', 'reset enable_indexscan'):
+        yield 'keyed ' + change, simple(change)
+        yield 'keyed after ' + change, read(b'1')
+        yield 'keyed again after ' + change, read(b'1')
+    for change in ("update proto_key set name = 'uno' where id = 1", 'begin', "update proto_key set name = 'eins' where id = 1", 'savepoint s',
+                   'delete from proto_key where id = 1', 'rollback to s', 'rollback', 'delete from proto_key where id = 1', 'begin; select 1/0', 'rollback',
+                   "insert into proto_key(id, name) values (1, repeat('long ', 3000))", "update proto_key set name = 'x' where id = 1",
+                   'create role proto_reader', 'set role proto_reader', 'reset role', 'grant select (id, name) on proto_key to proto_reader', 'set role proto_reader',
+                   'reset role', 'grant select on proto_key to proto_reader', 'set role proto_reader', 'reset role',
+                   'alter table proto_key enable row level security', 'set role proto_reader', 'reset role',
+                   'create policy proto_some on proto_key using (id > 1)', 'set role proto_reader', 'reset role',
+                   'alter table proto_key disable row level security', "alter table proto_key add column more int default 5", 'alter table proto_key drop column more',
+                   'alter table proto_key drop constraint proto_key_pkey', "insert into proto_key(id, name) values (1, 'again')",
+                   "delete from proto_key where name = 'again'", 'alter table proto_key add primary key (id)',
+                   'alter table proto_key alter column name type varchar(9)', 'alter table proto_key alter column name type text',
+                   'alter table proto_key rename to proto_other', 'alter table proto_other rename to proto_key', 'truncate proto_key'):
+        yield 'keyed ' + change, simple(change)
+        yield 'keyed after ' + change, read(b'1')
+        yield 'keyed again after ' + change, read(b'1')
+    yield 'keyed anew', simple("drop table proto_key; create table proto_key(id int primary key, name text)")
+    yield 'keyed star', *keep('select * from proto_key where id = $1')
+    yield 'keyed star first', read(b'1')
+    yield 'keyed star again', read(b'1')
+    yield 'keyed star column', simple('alter table proto_key add column more int default 5')
+    yield 'keyed star changed', read(b'1')
+    yield 'keyed end', simple('drop table proto_key, proto_two; drop role proto_reader; deallocate all')
 
 
 def disconnect(port):
@@ -847,13 +946,19 @@ def main():
                 lines.extend(startup_settings(args.port))
             else:
                 lines.extend(transcript(c, messages))
+    # A session of its own, since one that has had temporary tables runs all in the usual way.
+    with pgclient.connect('127.0.0.1', args.port) as c:
+        c.query('drop table if exists proto_key, proto_two; drop role if exists proto_reader')
+        for label, *messages in keyed():
+            lines.append('-- ' + label)
+            lines.extend(transcript(c, messages))
     actual = '\n'.join(lines) + '\n'
     if args.record:
         path.write_text(actual, encoding='utf8', newline='\n')
     elif actual != path.read_text(encoding='utf8'):
         print('\n'.join(difflib.unified_diff(path.read_text().splitlines(), lines, lineterm='')))
         raise SystemExit(1)
-    print(sum(1 for _ in cases()), 'transcripts', 'recorded' if args.record else 'passed')
+    print(sum(1 for _ in (*cases(), *keyed())), 'transcripts', 'recorded' if args.record else 'passed')
 
 
 if __name__ == '__main__':

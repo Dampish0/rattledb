@@ -11,6 +11,7 @@ mod first;
 mod mates;
 mod ranked;
 mod gathered;
+pub(crate) mod point;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.

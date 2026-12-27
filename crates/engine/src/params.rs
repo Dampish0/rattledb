@@ -19,7 +19,11 @@ pub(super) struct Parameters {
 /// The plan of a prepared statement, from one execution to the next. Its owner
 /// starts a new one when definitions, the settings or the user change.
 #[derive(Default)]
-pub struct Kept(Mutex<Holds>);
+pub struct Kept {
+    holds: Mutex<Holds>,
+    /// Whether the plan is the read of one row by its key, once it has run.
+    point: std::sync::OnceLock<Option<crate::query::point::Point>>,
+}
 
 #[derive(Default, Clone)]
 enum Holds {
@@ -34,7 +38,23 @@ impl Kept {
     /// Whether the plan can serve again, as far as is known.
     pub fn lasts(&self) -> bool { !matches!(*self.slot(),Holds::Unfit) }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.holds.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Find out once whether the plan, which has just run, reads one row.
+    fn note(&self, engine: &Engine) {
+        if self.point.get().is_some() { return; }
+        let Holds::Plan(plan) = self.slot().clone() else { return; };
+        self.point.get_or_init(|| match &*plan {
+            functions_user::Prepared::Select(plan) => crate::query::point::Point::of(engine,plan),
+            _ => None,
+        });
+    }
+
+    /// Give up what the next execution finds out again.
+    pub fn slim(&mut self) { self.point = Default::default(); }
+
+    /// The plan as the read of one row, if it has run and is that.
+    pub fn point(&self) -> Option<&crate::query::point::Point> { self.point.get().and_then(Option::as_ref) }
 }
 
 #[derive(Clone)]
@@ -114,7 +134,7 @@ impl Parameters {
         if let Some(v) = self.values.get_mut(i) { *v = value; }
     }
 
-    fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    pub(super) fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// The type of `$i+1`.
     pub(super) fn oid(&self, i: usize) -> Option<u32> {
@@ -400,8 +420,10 @@ impl Engine {
     }
 
     pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>, kept: Option<Arc<Kept>>) -> Result<QueryResult, SqlError> {
+        let plan = kept.clone();
         self.params = Some(Parameters { kept, ..Parameters::new(oids.to_vec(), values) });
         let result = self.execute(s);
+        if let (Ok(_),Some(plan)) = (&result,plan) { plan.note(self); }
         self.params = None;
         result
     }
