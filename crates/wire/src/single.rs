@@ -8,7 +8,7 @@
 use super::*;
 
 /// Format codes, all of them 0 or 1.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Codes<'a>(&'a [u8]);
 
 impl Codes<'_> {

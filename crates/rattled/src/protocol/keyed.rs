@@ -8,9 +8,12 @@
 //! from the beginning. That way also makes the plan, so a statement comes here
 //! from its second execution on, and again after each change of a definition, a
 //! right or a setting (`Prepared::plan`).
+//!
+//! A simple query that the session has sent before with another key
+//! (`repeated`) is such an execution too, and comes the same way.
 use super::*;
 use engine::{Hit, Point, Settings};
-use wire::Single;
+use wire::{Codes, Single};
 
 /// Digits as nearly every client writes them. Anything else that an integer
 /// may look like goes the usual way.
@@ -77,10 +80,18 @@ fn put_value(out: &mut Vec<u8>, value: &Value, oid: u32, binary: bool, settings:
     Some(())
 }
 
-/// Append the answer to all messages but Sync.
-fn answer(out: &mut Vec<u8>, asked: &Single<'_>, point: &Point, row: Option<&[Value]>, settings: &Settings) -> Option<()> {
+/// How the answer is to look.
+struct Asked<'a> {
+    /// Whether it begins with the answer to a Bind.
+    bound: bool,
+    describe: bool,
+    results: Codes<'a>,
+}
+
+/// Append the answer to all messages but Sync, or to a simple query.
+fn answer(out: &mut Vec<u8>, asked: &Asked<'_>, point: &Point, row: Option<&[Value]>, settings: &Settings) -> Option<()> {
     let columns = point.columns().as_ref()?;
-    wire::put_empty(out, b'2');
+    if asked.bound { wire::put_empty(out, b'2'); }
     if asked.describe { describe(out, point.columns(), &asked.results.list()); }
     if let Some(row) = row {
         let start = wire::start_row(out, columns.len());
@@ -133,16 +144,47 @@ impl Session<'_> {
             values.push(given(oid, bytes?, asked.formats.binary(i), settings)?);
         }
         p.check_columns(point.columns()).ok()?;
+        let how = Asked { bound: true, describe: asked.describe, results: asked.results };
+        self.pointed(footing, point, &values, &how, out)?;
+        self.registry.running(settings.pid, &p.text);
+        p.runs.fetch_add(1, Ordering::Relaxed);
+        Some(())
+    }
+
+    /// Answer a simple query whose form `p` is and whose constants are
+    /// `values`. False if that takes the usual way; then nothing has happened.
+    #[inline(never)]
+    pub(super) fn simply(&mut self, stream: &Arc<TcpStream>, p: &Prepared, values: &[Value], out: &mut Vec<u8>) -> Result<bool, Failure> {
+        if self.batch.status != b'I' || self.batch.implicit_block || self.charset().is_some() { return Ok(false); }
+        let written = out.len();
+        let found = {
+            let slot = p.plan.lock().unwrap_or_else(|e| e.into_inner());
+            let how = Asked { bound: false, describe: true, results: Codes::default() };
+            match slot.as_ref().and_then(|(footing, kept)| Some((footing, kept.point()?))) {
+                Some((footing, point)) => self.pointed(footing, point, values, &how, out),
+                None => None,
+            }
+        };
+        if found.is_some() {
+            if let Err(e) = self.finish(stream, true, out) {
+                out.truncate(written);
+                return Err(e.into());
+            }
+        } else { out.truncate(written); }
+        Ok(found.is_some())
+    }
+
+    /// Read `point` and append the answer.
+    fn pointed(&self, footing: &batch::Footing, point: &Point, values: &[Value], how: &Asked<'_>, out: &mut Vec<u8>) -> Option<()> {
+        let settings = &self.batch.settings;
         let image = self.batch.newest(footing, point.table())?;
-        let row = match point.read(&image, &values) {
+        let row = match point.read(&image, values) {
             Hit::Unsure => return None,
             Hit::Nothing => None,
             Hit::Row(row) => Some(row),
         };
         drop(image);
-        answer(out, asked, point, row.as_deref(), settings)?;
-        self.registry.running(settings.pid, &p.text);
-        p.runs.fetch_add(1, Ordering::Relaxed);
+        answer(out, how, point, row.as_deref(), settings)?;
         if let Some(db) = self.batch.engine() { db.count_point(point, row.is_some()); }
         Some(())
     }

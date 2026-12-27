@@ -307,7 +307,8 @@ struct Session<'a> {
 }
 
 fn absent(name: &str) -> SqlError {
-    SqlError::new("26000", format!("prepared statement \"{}\" does not exist", name))
+    let which = if name.is_empty() { "unnamed prepared statement".to_string() } else { format!("prepared statement \"{}\"", name) };
+    SqlError::new("26000", format!("{} does not exist", which))
 }
 
 fn no_portal(name: &str) -> SqlError {
@@ -1025,6 +1026,7 @@ impl<'a> Session<'a> {
         let types = p.desc.parameters.as_slice();
         let clock = self.batch.settings.clock()?;
         let Some(values) = form.values(types, clock) else { return Ok(false); };
+        if self.simply(stream, &p, &values, out)? { return Ok(true); }
         self.batch.implicit_block = false;
         let result = self.run(stream, out, stmt, form.query(), Some(Supplied { types, values, of: Some(&*p), form: Some(&form) }));
         match p.standing(&self.batch) {

@@ -783,13 +783,19 @@ def transcript(conn, messages):
 
 
 def keyed():
-    """Prepared reads of one row by its key. Each statement runs more than once,
-    since the server can answer the later executions in a shorter way."""
+    """Reads of one row by its key, prepared and as simple queries. Each statement
+    runs more than once, since the server can answer the later executions in a
+    shorter way."""
     def read(*values, stmt='key', formats=(), results=(), described=True):
         return together(bind(values, stmt, formats=formats, results=results), *([portal] if described else []), execute(), sync)
 
     def keep(sql, stmt='key', types=()):
         return (b'C', b'S' + z(stmt)), parse(sql, stmt, types), (b'D', b'S' + z(stmt)), sync
+
+    def asked(label, sql, *values):
+        """The same simple query with each of the values, and first a few times to make it known."""
+        for i, value in enumerate(values[:1] * 3 + values):
+            yield '%s %d %r' % (label, i, value), simple(sql % value)
 
     columns = ('id, big, small, name, code, fixed, ok, price, day, at, tz, u, j, js, body, r, f')
     yield 'keyed tables', simple("create table proto_key(id int primary key, big int8 unique, small int2, name text, code varchar(5), fixed char(4), "
@@ -839,7 +845,23 @@ def keyed():
     yield 'keyed unnamed', parse('select name from proto_key where id = $1'), read(b'1', stmt='')
     yield 'keyed unnamed again', read(b'2', stmt='')
 
+    yield from asked('asked', f'select {columns} from proto_key where id = %s', 1, 2, -7, 3, 0, 2147483648, '1.0', "'1'", 'null', '1 or id = 2', '1;', '1; select 2', 2)
+    yield from asked('asked wide', 'select id, id from proto_key where big = %s', 9000000000, -9000000000, 5, 9000000000)
+    yield from asked('asked uuid', "select id, u from proto_key where u = '%s'", '12345678-9abc-4def-9123-456789abcdef', '{12345678-9ABC-4DEF-9123-456789ABCDEF}',
+                     '00000000000000000000000000000000', 'nothing', '')
+    yield from asked('asked two', "select n, b, a, n from proto_two where b = '%s' and a = 1", 'x', 'y', '', "it''s", '\u00e9', 'x')
+    yield from asked('asked limit', 'select name from proto_key where id = 1 limit %s', 1, 0, 2, 'all')
+    yield from asked('asked nothing', 'select from proto_key where id = %s', 1, 3)
+    yield 'asked parse', parse('select 1'), sync
+    yield 'asked closes', simple(f'select {columns} from proto_key where id = 1')
+    yield 'asked closed', bind([]), execute(), sync
+    yield 'asked in a pipeline', parse('select 1'), bind([]), execute(), simple(f'select {columns} from proto_key where id = 1')
+    yield 'asked after it', sync
+    yield 'asked twice', together(simple(f'select {columns} from proto_key where id = 1'), simple(f'select {columns} from proto_key where id = 2'))
+    yield 'asked second', together()
+
     small = 'select id, name, day, at, tz, body, r from proto_key where id = $1'
+    plain = small.replace('$1', '%s')
     yield 'keyed settings', *keep(small)
     yield 'keyed settings first', read(b'1')
     for change in ("set datestyle = 'German, DMY'", "set timezone = 'Asia/Tokyo'", "set bytea_output = 'escape'", 'set extra_float_digits = 0',
@@ -849,6 +871,7 @@ def keyed():
         yield 'keyed ' + change, simple(change)
         yield 'keyed after ' + change, read(b'1')
         yield 'keyed again after ' + change, read(b'1')
+        yield from asked('asked after ' + change, plain, 1, 2)
     for change in ("update proto_key set name = 'uno' where id = 1", 'begin', "update proto_key set name = 'eins' where id = 1", 'savepoint s',
                    'delete from proto_key where id = 1', 'rollback to s', 'rollback', 'delete from proto_key where id = 1', 'begin; select 1/0', 'rollback',
                    "insert into proto_key(id, name) values (1, repeat('long ', 3000))", "update proto_key set name = 'x' where id = 1",
@@ -864,6 +887,7 @@ def keyed():
         yield 'keyed ' + change, simple(change)
         yield 'keyed after ' + change, read(b'1')
         yield 'keyed again after ' + change, read(b'1')
+        yield from asked('asked after ' + change, plain, 1, 2)
     yield 'keyed anew', simple("drop table proto_key; create table proto_key(id int primary key, name text)")
     yield 'keyed star', *keep('select * from proto_key where id = $1')
     yield 'keyed star first', read(b'1')
