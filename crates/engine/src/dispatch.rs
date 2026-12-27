@@ -302,7 +302,11 @@ impl Engine {
                 Ok(result)
             }
             Statement::Commit | Statement::Rollback | Statement::Chain(_) | Statement::TwoPhase(..) | Statement::Existing(_) => Err(no_transaction()),
-            Statement::Checkpoint => self.checkpoint(),
+            Statement::Checkpoint => {
+                let done = self.may_checkpoint()?;
+                if let Some(store) = &self.store { store.checkpoint()?; }
+                Ok(done)
+            }
         }?;
         if settles { self.settle_comments(anchors)?; }
         Ok(result)
@@ -310,14 +314,12 @@ impl Engine {
 }
 
 impl Engine {
-    /// `CHECKPOINT`: what the store does by itself as the log grows. It is
-    /// fuzzy, so writers go on while it flushes.
-    fn checkpoint(&mut self) -> Result<QueryResult,SqlError> {
+    /// What CHECKPOINT answers, if the user may run it.
+    pub fn may_checkpoint(&self) -> Result<QueryResult,SqlError> {
         if !self.sec().has(self.uid(),roles::CHECKPOINT,"usage") {
             return Err(roles::denied("permission denied to execute CHECKPOINT command".to_string())
                 .with_detail("Only roles with privileges of the \"pg_checkpoint\" role may execute this command.".to_string()));
         }
-        if let Some(store) = &self.store { store.checkpoint()?; }
         Ok(QueryResult::command("CHECKPOINT".to_string()))
     }
 }

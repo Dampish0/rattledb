@@ -1,6 +1,6 @@
 //! Each connection owns its statements, portals and store batch. Only
 //! materialized values and metadata survive suspension, never a heap pin.
-use crate::analyzing;
+use crate::{analyzing, checkpointer};
 use crate::batch::vacuuming;
 use crate::encoding;
 use crate::repeated::{self, Form, Known, Repeated};
@@ -730,6 +730,9 @@ impl<'a> Session<'a> {
             }
             Statement::Maintenance { vacuum: true, spec, .. } if vacuuming::plain(&self.batch, spec) => {
                 return Ok(vacuuming::command(&mut self.batch, stream, stmt, spec)?);
+            }
+            Statement::Checkpoint if analyzing::beside_writers(&self.batch) => {
+                return Ok(checkpointer::command(&mut self.batch, stream)?);
             }
             Statement::Execute(id, args) => {
                 let (p, sql) = self.executed(id, args, source)?;

@@ -2,6 +2,7 @@
 //! changed meanwhile are written while nobody may begin (docs/wal.md).
 
 use super::*;
+use std::time::{Duration, Instant};
 
 /// Writers of an attended store make a checkpoint themselves once this many
 /// times the usual amount of WAL has come together.
@@ -15,7 +16,9 @@ impl Shared {
     }
 
     fn due(&self, s: &State, limit: u64) -> Result<bool, SqlError> {
-        Ok(limit != 0 && self.wal.end_lsn()?.saturating_sub(s.checkpoint) >= limit)
+        // Not since the last checkpoint: one made while a writer was active
+        // left the start of recovery where it was.
+        Ok(limit != 0 && self.wal.end_lsn()?.saturating_sub(s.base.min(s.checkpoint)) >= limit)
     }
 
     /// Write back and sync what is dirty now, beside the writers. The second
@@ -29,6 +32,37 @@ impl Shared {
             self.pool.sync_files(&|rel| known.contains(&rel))?;
         }
         Ok(())
+    }
+
+    /// `ahead`, after whose failure nobody knows what the disk has.
+    fn prepare(&self) -> Result<(), SqlError> {
+        if let Err(e) = self.ahead() {
+            self.state.lock().map_err(|_| offline())?.failed = true;
+            self.available.notify_all();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Wait until no writer is active, and let none begin meanwhile. With a
+    /// `patience`, give up then.
+    fn quiet<'a>(&'a self, mut s: MutexGuard<'a, State>, patience: Option<Duration>) -> Result<MutexGuard<'a, State>, SqlError> {
+        let start = Instant::now();
+        s.tending = true;
+        while s.active.is_some() && !s.failed {
+            s = match patience {
+                None => self.available.wait(s).map_err(|_| offline())?,
+                Some(most) => {
+                    let left = most.saturating_sub(start.elapsed());
+                    if left.is_zero() { break; }
+                    self.available.wait_timeout(s, left).map_err(|_| offline())?.0
+                }
+            };
+        }
+        s.tending = false;
+        // They see it once this one lets go of the state.
+        self.available.notify_all();
+        Ok(s)
     }
 
     fn snapshot(&self, s: &mut State) -> Result<(u64, Kind), SqlError> {
@@ -105,6 +139,19 @@ impl Store {
         self.inner.checkpoint(false)
     }
 
+    /// `CHECKPOINT`: between two writers if that comes within a second, since
+    /// only such a one lets recovery start later. A transaction that is
+    /// active for longer gets a fuzzy one.
+    pub fn checkpoint_soon(&self) -> Result<(), SqlError> {
+        let db = &self.inner;
+        if db.lock()?.replica { return Ok(()); }
+        db.prepare()?;
+        let _serial = db.checkpointer.lock().map_err(|_| offline())?;
+        let s = db.quiet(db.lock()?, Some(Duration::from_millis(1000)))?;
+        if s.failed { return Err(offline()); }
+        db.record(s, false)
+    }
+
     /// Make a checkpoint if one is due, and return whether it was. For a
     /// thread that calls this again and again: writers then rarely stop for one.
     pub fn tend(&self) -> Result<bool, SqlError> {
@@ -115,22 +162,10 @@ impl Store {
             let s = db.state.lock().map_err(|_| offline())?;
             if s.failed || s.replica || s.settled || !db.due(&s, db.options.checkpoint_bytes)? { return Ok(false); }
         }
-        if let Err(e) = db.ahead() {
-            // After a failed sync nobody knows what the disk has.
-            db.state.lock().map_err(|_| offline())?.failed = true;
-            db.available.notify_all();
-            return Err(e);
-        }
+        db.prepare()?;
         // Between two writers, or recovery would still have to start before
         // the older one.
-        let mut s = db.lock()?;
-        s.tending = true;
-        while s.active.is_some() && !s.failed {
-            s = db.available.wait(s).map_err(|_| offline())?;
-        }
-        s.tending = false;
-        // They see it once this one lets go of the state.
-        db.available.notify_all();
+        let s = db.quiet(db.lock()?, None)?;
         if s.failed || s.replica || s.settled { return Ok(false); }
         // Whoever has it, a CHECKPOINT, does the same work, and may wait for
         // the state.

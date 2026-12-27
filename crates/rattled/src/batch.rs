@@ -282,6 +282,9 @@ impl<'a> Batch<'a> {
                 else { Some(Arc::new(Probe(Watch::Stream(stream.clone()),self.settings.limits(),self.cancel.clone()))) } }
     }
 
+    /// A checkpoint between two writers, for a session that isn't one.
+    pub fn checkpoint(&self) -> Result<(),SqlError> { self.space.store.checkpoint_soon() }
+
     /// Take logical admission before physical ownership. In particular
     /// a DDL waiter must leave the installer free for existing writers.
     /// Returns whether the new objects of the statement stay private, and what

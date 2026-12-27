@@ -195,13 +195,14 @@ def standby(rounds=3, seconds=6, seed=None):
         with server.connect() as conn:
             for t in tables:
                 t.create(conn)
+            ask(conn, "select pg_create_physical_replication_slot('copy')")
         from_ = ["--from", f"127.0.0.1:{server.port}", "--data", folder + "/copy"]
         subprocess.run([reopen.BINARY, "basebackup", *from_], check=True, capture_output=True, timeout=60)
         upstream = server.port
 
         class Second(reopen.Server):
             def options(self):
-                return ["--standby-of", f"127.0.0.1:{upstream}"]
+                return ["--standby-of", f"127.0.0.1:{upstream}", "--slot", "copy"]
 
         second = Second(folder + "/copy")
         for i in range(rounds):

@@ -62,6 +62,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 ### Fixed
 
+- `CHECKPOINT` shortens recovery. It counted itself as an open transaction, so recovery still started where it did before, while the next automatic checkpoint came later. It also no longer waits for other sessions' open transactions.
 - A standby follows checkpoints that the primary takes while a transaction is open. One `CHECKPOINT` on the primary, or an automatic one at such a moment, stopped a streaming standby with `invalid store data`, and it didn't recover.
 - A PL/pgSQL function that compares a column with `now()`, `current_setting(...)` or a similar function in `WHERE` uses the present value in every call. Within a session it kept the one from its first call.
 - Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.

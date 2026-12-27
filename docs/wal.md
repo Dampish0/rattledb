@@ -127,7 +127,10 @@ The server has a thread for checkpoints, one for each 256 MiB of WAL
 (`Store::tend`). It writes back and syncs the dirty pages twice beside the
 writers, then waits until no writer is active and keeps the next one out only
 for the pages changed since. A writer makes a checkpoint itself only when
-1 GiB has come together.
+1 GiB has come together. Both count from where recovery would start.
+`CHECKPOINT` works the same way (`Store::checkpoint_soon`), but waits for at
+most a second. While one transaction stays active longer, and in a transaction
+block, the checkpoint is fuzzy, and recovery still starts at the one before.
 
 That distance decides how much a small commit logs. The first change of a page
 after a checkpoint carries the whole page, so with 16 MiB between checkpoints

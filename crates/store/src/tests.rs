@@ -395,6 +395,29 @@ fn prune_waits_for_the_checkpoint() {
     assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 401);
 }
 
+/// A checkpoint beside an open transaction leaves the start of recovery where
+/// it was, so it may not put off the next one that moves it.
+#[test]
+fn a_fuzzy_checkpoint_puts_nothing_off() {
+    let dir = scratch("put-off");
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, _) = setup(&db);
+    while ok(db.tend()) {}
+    let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    let start = redo();
+    let mut tx = ok(db.begin());
+    for n in 0..400 { ok(tx.insert(rel, &row(n))); }
+    ok(db.checkpoint_soon());
+    assert!(redo() == start);
+    ok(tx.commit());
+    assert!(ok(db.tend()));
+    let next = redo();
+    assert!(next > start && !ok(db.tend()));
+    ok(db.checkpoint_soon());
+    assert!(redo() > next);
+}
+
 #[test]
 fn prune_and_undo_across_checkpoint() {
     let dir = scratch("retention");
