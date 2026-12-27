@@ -7,6 +7,7 @@ use btree::{Bound, Direction, Spec};
 use crate::bytes::{Bytes, Key};
 use crate::leaves::{Builder, Cache, Entry, Home, Meter, Pages, PairEntry, RowEntry};
 use crate::scratch::Scratch;
+use crate::shelf::Shelf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use types::Value;
 
@@ -150,13 +151,17 @@ struct Image {
     next: u64,
     /// `next` when the image was published: later versions are not in it.
     cut: u64,
-    rows: BTreeMap<u32,Pages<RowEntry>>,
-    indexes: BTreeMap<u32,Index>,
-    /// Every statement that writes forks the image, and hardly any commit
-    /// changes these two.
-    sizes: Arc<BTreeMap<u32,i64>>,
+    rows: Shelf<Pages<RowEntry>>,
+    indexes: Shelf<Index>,
+    sizes: Shelf<i64>,
     /// The physical file that each committed relation was read from.
-    files: Arc<BTreeMap<u32,u32>>,
+    files: Shelf<u32>,
+    /// The relations that changed since the image was published or copied
+    /// from one that was, or that it lacks, with how many twigs each had. A
+    /// commit looks at these only, not at all that the database has.
+    touched: BTreeMap<u32,usize>,
+    /// The twigs of all relations, as many as there were before that.
+    listed: usize,
     /// The catalog entries of this database and the cluster's.
     catalog: Arc<Definitions>,
     /// Logical size of the complete image, shared leaves included.
@@ -171,8 +176,8 @@ impl Image {
     /// No SQL, volatile expression or policy is evaluated a second time.
     fn check(&self, state: &State, space: u32) -> Result<(),SqlError> {
         let phys = |rel: &u32| state.names.phys(space,*rel).ok_or_else(corrupt);
-        for (rel,pages) in &self.rows {
-            let file = phys(rel)?;
+        for (rel,pages) in self.rows.each() {
+            let file = phys(&rel)?;
             // A sequence moves on without a commit, and is never read here.
             if state.counters.contains_key(&file) { continue; }
             let mut rows = pages.cursor();
@@ -183,9 +188,9 @@ impl Image {
             })?;
             if rows.next()?.is_some() { return Err(corrupt()); }
         }
-        for (rel,index) in &self.indexes {
+        for (rel,index) in self.indexes.each() {
             let mut pairs = index.pairs.cursor();
-            state.trees.get(&phys(rel)?).ok_or_else(corrupt)?.range_isolated(
+            state.trees.get(&phys(&rel)?).ok_or_else(corrupt)?.range_isolated(
                 Bound::Unbounded,Bound::Unbounded,Direction::Forward,|key,tid| {
                     let ((k,t),_) = pairs.next()?.ok_or_else(corrupt)?;
                     if k.as_slice() != key || t != tid { return Err(corrupt()); }
@@ -222,8 +227,22 @@ impl Image {
     /// Let the leaves that this image made leave memory.
     fn publish(&mut self) {
         let Some(cache) = &self.home.cache else { return; };
-        for pages in self.rows.values_mut() { pages.publish(cache); }
-        for index in self.indexes.values_mut() { index.pairs.publish(cache); }
+        for rel in self.touched.keys() {
+            if let Some(pages) = self.rows.get_mut(rel) { pages.publish(cache); }
+            if let Some(index) = self.indexes.get_mut(rel) { index.pairs.publish(cache); }
+        }
+    }
+
+    /// The twigs of a relation.
+    fn twigs(&self, rel: u32) -> usize {
+        self.rows.get(&rel).map_or(0, |p| p.len()).saturating_add(self.indexes.get(&rel).map_or(0, |i| i.pairs.len()))
+    }
+
+    /// `rel` is about to change.
+    fn touch(&mut self, rel: u32) {
+        if self.touched.contains_key(&rel) { return; }
+        let twigs = self.twigs(rel);
+        self.touched.insert(rel,twigs);
     }
 
     fn number(&mut self) -> Result<u64,SqlError> {
@@ -232,6 +251,7 @@ impl Image {
     }
 
     fn apply(&mut self, edit: &Edit, limit: usize) -> Result<(),SqlError> {
+        if !matches!(edit,Edit::Define(..)) { self.touch(edit.relation()); }
         match edit {
             // A new version in the old one's place changes its leaf once.
             Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
@@ -270,12 +290,12 @@ impl Image {
                 else { self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?; }
             }
             Edit::Create(rel) => {
-                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
+                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
                 self.rows.insert(*rel,Pages::default());
                 self.charge(512,limit)?;
             }
             Edit::Fill(rel,spec,keys) => {
-                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
+                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
                 let pairs = keys.pages(&self.home)?;
                 let size = pairs.bytes().saturating_add(512);
                 self.indexes.insert(*rel,Index { spec: spec.clone(), pairs });
@@ -285,7 +305,7 @@ impl Image {
             Edit::Clear(rel) => {
                 let rows = std::mem::take(self.rows.get_mut(rel).ok_or_else(corrupt)?);
                 self.bytes = self.bytes.saturating_sub(rows.bytes());
-                Arc::make_mut(&mut self.sizes).insert(*rel,0);
+                self.sizes.insert(*rel,0);
             }
             Edit::Refill(rel,keys) => {
                 let pairs = keys.pages(&self.home)?;
@@ -293,7 +313,7 @@ impl Image {
                 let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;
                 let old = std::mem::replace(&mut index.pairs,pairs);
                 self.bytes = self.bytes.saturating_sub(old.bytes());
-                Arc::make_mut(&mut self.sizes).insert(*rel,0);
+                self.sizes.insert(*rel,0);
                 self.charge(size,limit)?;
             }
             Edit::Define(key,before,after) => {
@@ -312,6 +332,7 @@ impl Image {
 
     /// Take in new rows with their pairs, as `apply_all` does with `known`.
     fn lay(&mut self, rel: u32, fresh: &mut crate::leaves::Fresh, limit: usize) -> Result<(),SqlError> {
+        self.touch(rel);
         if !fresh.rows.is_empty() && self.sizes.contains_key(&rel) {
             for part in &mut fresh.rows {
                 for row in Arc::make_mut(&mut part.items) {
@@ -323,6 +344,7 @@ impl Image {
             self.charge(weight,limit)?;
         }
         for (index,parts) in &fresh.pairs {
+            self.touch(*index);
             if !self.sizes.contains_key(index) { continue; }
             let weight = self.indexes.get_mut(index).ok_or_else(corrupt)?.pairs.lay(parts,0,&self.home)?;
             self.charge(weight,limit)?;
@@ -338,6 +360,7 @@ impl Image {
         if edits.len() < FEW {
             for (_,edit) in edits {
                 if !known || matches!(edit,Edit::Fill(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+                else { self.touch(edit.relation()); }
             }
             return Ok(());
         }
@@ -347,7 +370,7 @@ impl Image {
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
                 let rel = edit.relation();
-                if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { continue; }
+                if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { self.touch(rel); continue; }
                 match edit {
                     Edit::Row(_,Some(tid),None) => {
                         self.add(&mut rows,&mut pairs,limit)?;
@@ -396,11 +419,13 @@ impl Image {
     fn take(&mut self, gone: &mut Gone) -> Result<(),SqlError> {
         for (rel,mut tids) in std::mem::take(&mut gone.rows) {
             tids.sort_unstable();
+            self.touch(rel);
             let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.cut(&tids,&self.home)?;
             self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
         for (rel,mut keys) in std::mem::take(&mut gone.pairs) {
             keys.sort_unstable();
+            self.touch(rel);
             let weight = self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.cut(&keys,&self.home)?;
             self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
@@ -411,12 +436,14 @@ impl Image {
         for (rel,mut new) in std::mem::take(rows) {
             new.sort_by(|a,b| a.0.cmp(&b.0));
             let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.touch(rel);
             self.rows.get_mut(&rel).ok_or_else(corrupt)?.merge(new,&self.home)?;
             self.charge(weight,limit)?;
         }
         for (rel,mut new) in std::mem::take(pairs) {
             new.sort_by(|a,b| a.0.cmp(&b.0));
             let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.touch(rel);
             self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.merge(new,&self.home)?;
             self.charge(weight,limit)?;
         }
@@ -447,18 +474,23 @@ impl Image {
         if self.generation != base.generation { return Ok(false); }
         let defined = !Arc::ptr_eq(&own.catalog,&base.catalog);
         if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return Ok(false); }
-        let gone = base.sizes.keys().filter(|r| !own.sizes.contains_key(*r));
+        let mut apart = BTreeSet::new();
+        own.sizes.apart(&base.sizes,&mut apart);
+        own.files.apart(&base.files,&mut apart);
+        own.rows.apart(&base.rows,&mut apart);
+        own.indexes.apart(&base.indexes,&mut apart);
         let mut edited = Vec::new();
-        for rel in own.sizes.keys().chain(gone) {
-            if own.holds(base,*rel) { continue; }
-            if self.holds(base,*rel) { edited.push(*rel); }
-            else if !self.blend(base,own,*rel,most)? { return Ok(false); }
+        for rel in apart {
+            if own.holds(base,rel) { continue; }
+            if self.holds(base,rel) { edited.push(rel); }
+            else if !self.blend(base,own,rel,most)? { return Ok(false); }
         }
         for rel in edited {
+            self.touch(rel);
             carry(&mut self.rows,&own.rows,rel);
             carry(&mut self.indexes,&own.indexes,rel);
-            carry(Arc::make_mut(&mut self.sizes),&own.sizes,rel);
-            carry(Arc::make_mut(&mut self.files),&own.files,rel);
+            carry(&mut self.sizes,&own.sizes,rel);
+            carry(&mut self.files,&own.files,rel);
         }
         if defined { self.catalog = own.catalog.clone(); }
         self.bytes = self.bytes.saturating_add(own.bytes).saturating_sub(base.bytes);
@@ -473,6 +505,7 @@ impl Image {
         let (size,file) = (base.sizes.get(&rel),base.files.get(&rel));
         if size.is_none() || own.sizes.get(&rel) != size || own.files.get(&rel) != file
             || !self.sizes.contains_key(&rel) || self.files.get(&rel) != file { return Ok(false); }
+        self.touch(rel);
         match (base.rows.get(&rel),own.rows.get(&rel),self.rows.get_mut(&rel)) {
             (Some(base),Some(own),Some(new)) => {
                 let mut pages = own.clone();
@@ -497,16 +530,17 @@ impl Image {
     /// Note where a relation is and how much space it takes. False if it
     /// wasn't here before.
     fn locate(&mut self, rel: u32, phys: u32, size: i64) -> bool {
-        if self.files.get(&rel) != Some(&phys) { Arc::make_mut(&mut self.files).insert(rel,phys); }
+        if self.files.get(&rel) != Some(&phys) { self.files.insert(rel,phys); }
         match self.sizes.get(&rel) {
             Some(old) if *old == size => true,
-            _ => Arc::make_mut(&mut self.sizes).insert(rel,size).is_some(),
+            _ => self.sizes.insert(rel,size).is_some(),
         }
     }
 
     fn remove(&mut self, rel: u32) {
-        Arc::make_mut(&mut self.sizes).remove(&rel);
-        Arc::make_mut(&mut self.files).remove(&rel);
+        self.touch(rel);
+        self.sizes.remove(&rel);
+        self.files.remove(&rel);
         if let Some(rows) = self.rows.remove(&rel) {
             self.bytes = self.bytes.saturating_sub(rows.bytes());
         }
@@ -519,15 +553,28 @@ impl Image {
     /// What each root has for itself. Leaves and twigs are charged once
     /// however many roots share them.
     fn directory(&self) -> usize {
-        let pages = self.rows.values().map(|p| p.len())
-            .chain(self.indexes.values().map(|i| i.pairs.len()))
-            .fold(0usize, |n,p| n.saturating_add(p));
-        pages.saturating_mul(16).saturating_add(self.sizes.len().saturating_mul(512))
+        self.all_twigs().saturating_mul(16).saturating_add(self.sizes.len().saturating_mul(512))
+    }
+
+    fn all_twigs(&self) -> usize {
+        self.touched.iter().fold(self.listed, |n,(rel,old)| n.saturating_sub(*old).saturating_add(self.twigs(*rel)))
+    }
+
+    /// Note how large the files of the relations are that changed. False if
+    /// one of them has another file, or none, so that all have to be looked at.
+    fn measure(&mut self, db: &Shared, s: &State, space: u32) -> Result<bool,SqlError> {
+        for rel in self.touched.keys() {
+            let Some(phys) = s.names.phys(space,*rel) else { return Ok(false); };
+            if self.files.get(rel) != Some(&phys) { return Ok(false); }
+            let size = i64::from(db.pool.files().num_pages(phys)?).saturating_mul(8192);
+            if self.sizes.get(rel) != Some(&size) { self.sizes.insert(*rel,size); }
+        }
+        Ok(true)
     }
 }
 
 /// Make the entry of `rel` in `to` the one in `from`.
-fn carry<T: Clone>(to: &mut BTreeMap<u32,T>, from: &BTreeMap<u32,T>, rel: u32) {
+fn carry<T: Clone>(to: &mut Shelf<T>, from: &Shelf<T>, rel: u32) {
     match from.get(&rel) {
         Some(v) => { to.insert(rel,v.clone()); }
         None => { to.remove(&rel); }
@@ -636,6 +683,8 @@ impl Root {
     fn new(mut image: Image, changes: ChangeBatch, budget: &Budget, db: &Shared, s: &State, space: u32) -> Result<Root,SqlError> {
         image.publish();
         image.cut = image.next;
+        image.listed = image.all_twigs();
+        image.touched.clear();
         if budget.shadow { image.check(s,space)?; }
         let charge = image.directory();
         let logical = image.bytes;
@@ -947,7 +996,7 @@ impl Txn {
         let live = |rel: &u32| s.names.phys(space,*rel).is_some();
         let mut image = match prior {
             Some(root) => root.0.image.clone(),
-            None => Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: Arc::default(), files: Arc::default(), catalog: Arc::default(),
+            None => Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
                 generation: csn, next: 0, cut: 0, bytes: 0,
                 home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() },
         };
@@ -957,10 +1006,12 @@ impl Txn {
             if budget.hopeless(size) { return Err(full()); }
         }
         let reset = prior.map_or(true, |r| r.changes().schema != schema);
-        for rel in image.sizes.clone().keys() {
-            if !live(rel) { image.remove(*rel); }
-        }
-        if reset || self.local_write || self.shared_write {
+        // With new or other relations, all have to be looked at.
+        let defined = reset || self.local_write || self.shared_write;
+        if defined {
+            for rel in image.sizes.keys() {
+                if !live(&rel) { image.remove(rel); }
+            }
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
         image.apply_loads(&mut self.journal.edits,limit)?;
@@ -968,10 +1019,13 @@ impl Txn {
         for (_,edit) in &self.journal.edits {
             if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }
         }
+        let known = !defined && image.measure(db,&s,space)?;
         for (rel,phys) in s.names.space(space) {
+            if known { break; }
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
             if image.locate(rel,phys,size) { continue; }
+            image.touch(rel);
             image.charge(512,limit)?;
             if let Some(tree) = s.trees.get(&phys) {
                 let spec = Arc::new(tree.specification().clone());
@@ -1056,10 +1110,8 @@ impl Draft {
         let Draft { mut image, budget, count } = self;
         let db = &store.inner;
         let s = db.lock()?;
-        for (rel,phys) in s.names.space(store.space()) {
-            let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
-            if !image.locate(rel,phys,size) { return Err(corrupt()); }
-        }
+        // None of them defined anything, so each relation has the file it had.
+        if !image.measure(db,&s,store.space())? { return Err(corrupt()); }
         let changes = ChangeBatch { xid, csn, end, schema, reset: false, count };
         Ok(SnapshotGuard(Arc::new(Root::new(image,changes,&budget,db,&s,store.space())?)))
     }

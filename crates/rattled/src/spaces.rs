@@ -262,6 +262,18 @@ impl Shared {
     /// shares converge and a database that never commits cannot keep
     /// more than its share. Runs under the installer lease.
     pub(super) fn divide(&self, space: &Space) {
+        // While the others have at most half, this one may use the rest: as
+        // soon as one of them holds an image, an equal share is no more than
+        // that. Each commit asks, so this neither lists nor locks them.
+        let whole = space.budget.total();
+        let mut held = if self.root.oid == space.oid { 0 } else { self.root.budget.live() };
+        for (oid, other) in self.spaces().iter() {
+            if *oid != space.oid && *oid != self.root.oid { held = held.saturating_add(other.budget.live()); }
+        }
+        if held <= whole / 2 {
+            space.budget.set_share(whole.saturating_sub(held));
+            return;
+        }
         let others: Vec<Arc<Space>> = self.all().into_iter().filter(|s| s.oid != space.oid).collect();
         let holding = others.iter().filter(|s| s.lock().image.is_some()).count();
         let mut used = others.iter().fold(0usize, |n, s| n.saturating_add(s.budget.live()));

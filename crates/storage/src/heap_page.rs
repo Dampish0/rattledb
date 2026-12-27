@@ -164,6 +164,11 @@ fn candidate(p: &Page, h: Header) -> u16 {
 
 /// Capacity after packing. None means there isn't even room for an empty row.
 pub(crate) fn capacity(p: &Page) -> Result<Option<usize>, SqlError> {
+    Ok(survey(p)?.0)
+}
+
+/// The capacity of a page and, if all of its slots have a row, their number.
+pub(crate) fn survey(p: &Page) -> Result<(Option<usize>, Option<u16>), SqlError> {
     let h = layout(p)?;
     let mut lower = h.lower as usize;
     let mut full = true;
@@ -179,7 +184,7 @@ pub(crate) fn capacity(p: &Page) -> Result<Option<usize>, SqlError> {
     if full {
         lower += LINE;
     }
-    Ok(PAGE_SIZE.checked_sub(lower + total))
+    Ok((PAGE_SIZE.checked_sub(lower + total), if full { Some(count(h)) } else { None }))
 }
 
 /// Insert at the lowest available slot. A fragmented page may need Compact first.
@@ -217,6 +222,17 @@ pub(crate) fn vacancy(p: &Page, len: usize) -> Result<Option<u16>, SqlError> {
     let lower = (h.lower as usize).saturating_add(line);
     Ok(if lower.saturating_add(len) <= h.upper as usize { Some(slot) } else { None })
 }
+
+/// The slot after the last one, if the page has just `slots` and a row of
+/// `len` bytes fits without packing.
+pub(crate) fn tail(p: &Page, slots: u16, len: usize) -> Result<Option<u16>, SqlError> {
+    let h = layout(p)?;
+    let lower = (h.lower as usize).saturating_add(LINE);
+    Ok(if count(h) == slots && lower.saturating_add(len) <= h.upper as usize { Some(slots) } else { None })
+}
+
+/// What a page has room for once a row of `len` bytes has taken a new slot.
+pub(crate) fn after(room: usize, len: usize) -> Option<usize> { room.checked_sub(len)?.checked_sub(LINE) }
 
 /// A page with one row, given in pieces. `flags` say who owns the page.
 pub fn single(flags: u8, pieces: &[&[u8]]) -> Result<Box<Page>, SqlError> {

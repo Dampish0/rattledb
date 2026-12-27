@@ -189,6 +189,16 @@ it has written anything. A table with triggers, foreign keys on either side, pol
 generated columns, partitions, children or columns of a domain never takes it,
 nor does an update that changes an indexed column, has `RETURNING` or `FROM`,
 or calls a function.
+
+So does a repeated `INSERT` of one row of `VALUES`, in a transaction or alone.
+It computes the row, defaults, sequence numbers and identity columns included,
+and takes the locks, tests the constraints and looks up the keys as usual and
+in the usual order, with the same errors. It doesn't go this way with
+`ON CONFLICT`, a sub-query or a function that isn't built in, nor into a view,
+a partitioned or temporary table, or one with triggers, rules, foreign keys,
+policies, generated columns, columns of a domain or composite type, or an index
+on a condition, on an expression or with a deferrable constraint.
+
 Uncommitted private changes have no WAL or recovery state.
 At least 32 new rows of one statement and table in a row (COPY, INSERT with
 many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
@@ -220,7 +230,12 @@ them as an installed run.
 A relation's entries are in sorted copy-on-write leaves of up to 128
 entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).
 A candidate root copies the leaves and twigs that it changes and shares the
-rest, so a commit costs about the same in a small and in a large table. Heap
+rest, so a commit costs about the same in a small and in a large table. It also
+costs about the same in a database with many tables: what an image has of each
+relation is in a directory (`store/src/shelf.rs`) of about as many parts as the
+square root of their number, of which a candidate copies those that it changes,
+and it notes which relations these are, so only their pages are charged and
+their files measured. After a change of definitions it looks at all of them. Heap
 leaves map TIDs to IDs and encoded rows. An entry holds only the part of the ID
 that differs from row to row, since all rows of a relation in an image have the
 rest in common.

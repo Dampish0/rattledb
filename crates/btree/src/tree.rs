@@ -6,7 +6,7 @@ use storage::{page, BufferPool, Page, WriteGuard};
 use types::{SqlError, Value};
 use crate::{corrupt, internal, invalid, key, BtreeOp, Spec, Tid};
 use crate::node::{self, Divide, Item, Meta, Node, Plan, Split, CAPACITY, MAX_HEIGHT, MAX_KEY};
-use crate::raw::{Leaf, Raw};
+use crate::raw::{self, Leaf, Place, Raw};
 
 /// Return the strictly increasing, nonzero WAL end LSN. Never reenter the pool.
 pub type Append<'a> = dyn FnMut(u32, u32, &BtreeOp) -> Result<u64, SqlError> + 'a;
@@ -291,8 +291,34 @@ impl Btree {
         self.complete(meta, horizon, append)
     }
 
-    /// Try a single-leaf edit. None asks the caller to restart exclusively.
-    fn try_insert(&self, meta: &Meta, key: &[u8], horizon: u64, append: &mut Append<'_>)
+    /// `publish` of a leaf with one more key, or without the one that was
+    /// found. That is done in the page itself, after the log has it: nothing
+    /// is wrong with a page that was searched.
+    fn publish_key(&self, n: u32, g: &mut WriteGuard<'_>, place: &Place, key: Option<&[u8]>,
+        horizon: u64, append: &mut Append<'_>) -> Result<(), SqlError> {
+        let slot = place.slot as u16;
+        let op = match key {
+            Some(key) => BtreeOp::Insert { slot, key: key.to_vec(), child: 0 },
+            None => BtreeOp::Delete { slot },
+        };
+        let old = page::lsn(g.page()?);
+        if old <= horizon {
+            let leaf = Raw::leaf(g.page()?)?;
+            let data = match key { Some(key) => leaf.with(place, key)?, None => leaf.without(place)? };
+            return self.publish(n, g, op, data, horizon, append).map(|_| ());
+        }
+        let lsn = append(self.rel, n, &op)?;
+        if lsn <= old { return Err(SqlError::new("XX000", "WAL position did not advance".to_string())); }
+        let p = g.page_mut()?;
+        match key { Some(key) => raw::put_at(p, place, key)?, None => raw::take_at(p, place)? }
+        page::set_lsn(p, lsn);
+        Ok(())
+    }
+
+    /// Try a single-leaf edit. None asks the caller to restart exclusively,
+    /// also if another pair may have the encoded key `lone`, which has to be
+    /// the only one of its kind.
+    fn try_insert(&self, meta: &Meta, key: &[u8], lone: Option<&[u8]>, horizon: u64, append: &mut Append<'_>)
         -> Result<Option<InsertResult>, SqlError> {
         if meta.root == 0 || meta.pending.is_some() {
             return Ok(None);
@@ -306,9 +332,10 @@ impl Btree {
         if !leaf.fits(key) {
             return Ok(None);
         }
-        let data = leaf.with(&place, key)?;
-        let op = BtreeOp::Insert { slot: place.slot as u16, key: key.to_vec(), child: 0 };
-        self.publish(n, &mut g, op, data, horizon, append)?;
+        if let Some(prefix) = lone {
+            if !leaf.lone(&place, prefix)? { return Ok(None); }
+        }
+        self.publish_key(n, &mut g, &place, Some(key), horizon, append)?;
         Ok(Some(InsertResult::Inserted))
     }
 
@@ -365,12 +392,19 @@ impl Btree {
 
     fn add(&self, values: &[Value], tid: Tid, force: bool, append: &mut Append<'_>)
         -> Result<InsertResult, SqlError> {
-        let key = key::physical(self.spec.key(values)?, tid);
+        let logical = self.spec.key(values)?;
+        let size = logical.len();
+        let key = key::physical(logical, tid);
         let check = self.spec.unique && !force && !values.iter().any(|v| v.is_null());
-        if !check {
+        {
+            // Nearly always the leaf itself shows that a unique key is new.
+            let lone = if check { key.get(..size) } else { None };
             let lock = self.structure.read().map_err(|_| internal())?;
-            if let Some(result) = self.try_insert(&self.meta()?, &key, *lock, append)? {
-                return Ok(result);
+            match self.try_insert(&self.meta()?, &key, lone, *lock, append)? {
+                // The pair itself is a conflict too, which the scan below reports.
+                Some(InsertResult::AlreadyPresent) if check => {}
+                Some(result) => return Ok(result),
+                None => {}
             }
         }
         let lock = self.structure.write().map_err(|_| internal())?;
@@ -381,11 +415,11 @@ impl Btree {
                 return Ok(InsertResult::Conflict(tids));
             }
         }
-        if let Some(result) = self.try_insert(&meta, &key, *lock, append)? {
+        if let Some(result) = self.try_insert(&meta, &key, None, *lock, append)? {
             return Ok(result);
         }
         self.make_room(&mut meta, &key, false, *lock, append)?;
-        self.try_insert(&meta, &key, *lock, append)?.ok_or_else(internal)
+        self.try_insert(&meta, &key, None, *lock, append)?.ok_or_else(internal)
     }
 
     /// Remove one physical pair. A missing pair is a successful no-op.
@@ -409,8 +443,7 @@ impl Btree {
             if !place.found() {
                 return Ok(false);
             }
-            let data = leaf.without(&place)?;
-            self.publish(n, &mut g, BtreeOp::Delete { slot: place.slot as u16 }, data, *lock, append)?;
+            self.publish_key(n, &mut g, &place, None, *lock, append)?;
             return Ok(true);
         }
     }

@@ -19,6 +19,8 @@ pub(crate) struct Place {
     /// Where the entry starts, and its size if it is the searched one, else 0.
     at: usize,
     size: usize,
+    /// Where the entry before it starts.
+    last: Option<usize>,
     /// The child whose keys are below the entry.
     pub child: u32,
 }
@@ -41,25 +43,58 @@ impl<'a> Raw<'a> {
         if raw.head.level == 0 { Ok(raw) } else { Err(corrupt()) }
     }
 
+    /// Where each entry starts. An insert at the end of a full leaf passes
+    /// hundreds of entries, so this looks at nothing but their sizes.
+    fn starts(&self) -> Result<Starts, SqlError> {
+        let inner = self.head.level > 0;
+        let (least, tail) = if inner { (1, 4) } else { (7, 0) };
+        let mut starts: Starts = [0; MOST];
+        if self.head.count > MOST { return Err(corrupt()); }
+        let mut left = self.body;
+        for start in starts.iter_mut().take(self.head.count) {
+            *start = self.body.len().saturating_sub(left.len()) as u16;
+            let (size, rest) = left.split_first_chunk::<2>().ok_or_else(corrupt)?;
+            let size = u16::from_le_bytes(*size) as usize;
+            if size < least || size > MAX_KEY { return Err(corrupt()); }
+            left = rest.get(size.saturating_add(tail)..).ok_or_else(corrupt)?;
+        }
+        if left.is_empty() { Ok(starts) } else { Err(corrupt()) }
+    }
+
     /// The first entry at or behind `key`, or only behind it with `past`.
     /// Without a key, the end.
     pub fn find(&self, key: Option<&[u8]>, past: bool) -> Result<Place, SqlError> {
-        let mut c = Cursor(self.body);
-        let mut child = self.head.first;
-        for slot in 0..self.head.count {
-            let at = self.body.len().saturating_sub(c.0.len());
-            let (k, next) = c.entry(self.head.level)?;
-            if let Some(key) = key {
-                let same = k == key;
-                if (same && !past) || (!same && k > key) {
-                    let end = self.body.len().saturating_sub(c.0.len());
-                    return Ok(Place { slot, at, child, size: if same { end.saturating_sub(at) } else { 0 } });
-                }
+        let starts = self.starts()?;
+        let at = |slot: usize| starts.get(slot).map(|&at| at as usize).ok_or_else(corrupt);
+        let count = self.head.count;
+        let mut low = count;
+        if let Some(key) = key {
+            low = 0;
+            let mut high = count;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let (k, _, _) = self.entry(at(mid)?)?;
+                if k < key || (past && k == key) { low = mid + 1; } else { high = mid; }
             }
-            child = next;
         }
-        c.end()?;
-        Ok(Place { slot: self.head.count, at: self.body.len(), child, size: 0 })
+        let last = low.checked_sub(1).map(at).transpose()?;
+        let child = match last {
+            Some(last) => self.entry(last)?.2,
+            None => self.head.first,
+        };
+        if low >= count { return Ok(Place { slot: count, at: self.body.len(), child, last, size: 0 }); }
+        let at = at(low)?;
+        let (k, size, _) = self.entry(at)?;
+        Ok(Place { slot: low, at, child, last, size: if key == Some(k) { size } else { 0 } })
+    }
+
+    /// Whether the entries on both sides of the place where a key belongs show
+    /// that no key of the index begins with `prefix`, as that one does. Beside
+    /// a place at the edge of the leaf there may be one in the next leaf.
+    pub fn lone(&self, place: &Place, prefix: &[u8]) -> Result<bool, SqlError> {
+        let other = |at: usize| Ok::<bool, SqlError>(!self.entry(at)?.0.starts_with(prefix));
+        let before = match place.last { Some(at) => other(at)?, None => self.head.left == 0 };
+        Ok(before && if place.slot < self.head.count { other(place.at)? } else { self.head.right == 0 })
     }
 
     /// Whether these are the neighbours and the pairs, and nothing else.
@@ -107,6 +142,9 @@ impl<'a> Raw<'a> {
 /// How long `Head::bytes` is, and where in it the number of entries stands.
 const HEAD: usize = 15;
 const COUNT: usize = 13;
+/// The most entries that `Head::read` lets a node have.
+const MOST: usize = CAPACITY / 7;
+type Starts = [u16; MOST];
 
 impl<'a> Raw<'a> {
     /// The key before the entry in this slot, and where the entry starts.
@@ -124,13 +162,31 @@ impl<'a> Raw<'a> {
         Ok((last, self.body.len().saturating_sub(left.len())))
     }
 
-    /// The entry that starts here, with its size.
-    fn entry(&self, at: usize) -> Result<(&'a [u8], usize), SqlError> {
+    /// The key that starts here, the size of its entry, and its right child.
+    fn entry(&self, at: usize) -> Result<(&'a [u8], usize, u32), SqlError> {
         let mut c = Cursor(self.body.get(at..).ok_or_else(corrupt)?);
         let all = c.0.len();
-        let (key, _) = c.entry(self.head.level)?;
-        Ok((key, all.saturating_sub(c.0.len())))
+        let (key, child) = c.entry(self.head.level)?;
+        Ok((key, all.saturating_sub(c.0.len()), child))
     }
+}
+
+/// `Raw::with` in the page itself, which has not changed since `find`.
+pub(crate) fn put_at(p: &mut Page, place: &Place, key: &[u8]) -> Result<(), SqlError> {
+    let raw = Raw::leaf(p)?;
+    let count = raw.head.count.saturating_add(1) as u16;
+    if place.found() || key.len() <= 6 || key.len() > MAX_KEY || !raw.fits(key) { return Err(corrupt()); }
+    let len = (key.len() as u16).to_le_bytes();
+    heap_page::splice(p, HEAD.saturating_add(place.at), 0, &[&len, key])?;
+    heap_page::patch(p, 0, COUNT, &count.to_le_bytes())
+}
+
+/// `Raw::without` in the same way.
+pub(crate) fn take_at(p: &mut Page, place: &Place) -> Result<(), SqlError> {
+    let count = Raw::leaf(p)?.head.count.checked_sub(1).ok_or_else(corrupt)? as u16;
+    if !place.found() { return Err(corrupt()); }
+    heap_page::splice(p, HEAD.saturating_add(place.at), place.size, &[])?;
+    heap_page::patch(p, 0, COUNT, &count.to_le_bytes())
 }
 
 /// Redo of one more entry: `Node::insert`, but in the page itself.
@@ -160,7 +216,7 @@ pub(crate) fn remove(p: &mut Page, slot: usize) -> Result<(), SqlError> {
     let count = raw.head.count;
     if slot >= count { return Err(corrupt()); }
     let (_, at) = raw.seek(slot)?;
-    let (_, size) = raw.entry(at)?;
+    let (_, size, _) = raw.entry(at)?;
     heap_page::splice(p, HEAD.saturating_add(at), size, &[])?;
     heap_page::patch(p, 0, COUNT, &(count.saturating_sub(1) as u16).to_le_bytes())
 }

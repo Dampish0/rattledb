@@ -9,6 +9,10 @@
 //! What it sets is computed without a function or a subquery, so computing it
 //! twice does no harm. That is why whatever is out of the ordinary, an error
 //! among it, sends the statement the usual way, which says the rest.
+//!
+//! An `Insert` is the same for `INSERT INTO t VALUES (...)` with one row. Its
+//! defaults may take a number from a sequence, so nothing is computed twice:
+//! once it has begun, it finishes the statement or fails with its error.
 use super::*;
 use bind::{Bound,Kind};
 use query::point::{Hit,Key,Point};
@@ -70,6 +74,70 @@ impl Update {
             if matches!(eval(&execution,b,&new,&[]),Err(_) | Ok(Value::Bool(false))) { return None; }
         }
         Some(new)
+    }
+}
+
+/// Whether a new row of `table` needs only what `Table::insert` does.
+fn plain(engine: &Engine, table: &Table) -> Option<()> {
+    if table.oid < 16384 || counters::is_local(table.oid) || table.view.is_some() || !table.generated.is_empty()
+        || table.part.key.is_some() || table.part.parent.is_some() { return None; }
+    if engine.objects.triggers.values().any(|(t,_)| t.table_oid == table.oid) || !engine.above(table).is_empty()
+        || engine.checked_keys(table,"INSERT").ok()? || engine.protected_as(table,engine.relation_role()) { return None; }
+    let odd = |x: &index::Index| x.extra.invalid || x.extra.options.exclude || x.extra.options.mode.is_some()
+        || x.extra.predicate.is_some() || !x.extra.expressions.is_empty();
+    if table.indexes.iter().any(odd) { None } else { Some(()) }
+}
+
+/// What a kept INSERT of one row needs besides its values.
+pub(crate) struct Insert {
+    table: u32,
+    /// The table's CHECK constraints, by name.
+    checks: Vec<(String,Bound)>,
+    /// The columns of an enum type, whose values are looked up.
+    enums: Vec<usize>,
+    /// What its errors may show.
+    visible: Visibility,
+    /// What RETURNING computes, and how the result describes it.
+    returning: Option<(Vec<Bound>,Vec<Column>)>,
+}
+
+impl Insert {
+    /// The short form of an insert of `row` that has just run, if it has one.
+    #[inline(never)]
+    pub(crate) fn of(engine: &Engine, s: &sql::Insert, row: &[Bound]) -> Option<Insert> {
+        if s.conflict.is_some() || !s.handed.is_empty() || s.system_columns != 0 || engine.statements_active() { return None; }
+        let table = engine.lookup(&s.table).ok()?;
+        plain(engine,table)?;
+        if row.len() != table.columns.len() || row.iter().any(Bound::can_call) { return None; }
+        let mut enums = Vec::new();
+        for (i,c) in table.columns.iter().enumerate() {
+            if c.domain != 0 { return None; }
+            if let Type::Named(id) = c.ty.element().unwrap_or(c.ty) {
+                if !matches!(engine.objects.types.get(&id).map(|n| &n.kind),Some(named::Data::Enum(_))) { return None; }
+                enums.push(i);
+            }
+        }
+        let mut checks = Vec::new();
+        for rule in &table.rules {
+            if let constraints::Test::Check(expr) = &rule.test {
+                checks.push((rule.name.clone(),engine.row_check(rule.oid,table,expr).ok().filter(|b| !b.can_call())?));
+            }
+        }
+        let written: Vec<String> = match (&s.columns,&s.source) {
+            (Some(list),_) => list.iter().map(|c| c.name.clone()).collect(),
+            (None,InsertSource::Values(rows)) => table.columns.iter().take(rows.first().map_or(0,Vec::len)).map(|c| c.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let returning = if s.returning.is_empty() { None } else {
+            let mut list = Select::default();
+            list.items = s.returning.clone();
+            list.from.push(sql::FromItem { first: conflict::target(s), joins: Vec::new() });
+            let plan = engine.target_plan(&list,table,false).ok()?;
+            if plan.system_columns() != 0 || plan.targets.iter().any(|t| t.bound.can_call()) { return None; }
+            let columns = engine.result_columns(&plan);
+            Some((plan.targets.into_iter().map(|t| t.bound).collect(),columns))
+        };
+        Some(Insert { table: table.oid,checks,enums,visible: engine.visibility(table,&written),returning })
     }
 }
 
@@ -153,6 +221,48 @@ impl Engine {
             }
         };
         Ok(Some(QueryResult::command(format!("UPDATE {}",count))))
+    }
+
+    /// Run a kept INSERT of one row the short way, with the locks, checks and
+    /// errors of the usual one and in its order. None if it has to go that
+    /// one, before anything has been computed.
+    pub(crate) fn insert_one(&mut self, step: &Insert, values: &[Bound]) -> Result<Option<QueryResult>,SqlError> {
+        let Some(table) = self.tables.of(step.table) else { return Ok(None); };
+        {
+            let tx = self.tx()?;
+            if !tx.private_writer() { return Ok(None); }
+            tx.relation(table.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&table.name)?;
+        }
+        self.check_cancel()?;
+        let execution = Execution::new(self);
+        let mut row = Row::with_capacity(values.len());
+        for b in values { row.push(eval(&execution,b,&[],&[])?); }
+        for &i in &step.enums {
+            let (Some(v),Some(c)) = (row.get_mut(i),table.columns.get(i)) else { return Err(no_transaction()); };
+            *v = self.named_value(c.ty,v)?;
+        }
+        let row = check_row(table,row,&step.visible)?;
+        for (name,b) in &step.checks {
+            if matches!(eval(&execution,b,&row,&[])?,Value::Bool(false)) { return Err(self.breaks(table,name,&row,&step.visible)); }
+        }
+        let keyed = table.keyed(self,&row)?;
+        {
+            let mut slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+            let tx = slot.as_mut().ok_or_else(no_transaction)?;
+            table.reserve_keys(tx,self,None,Some(&keyed))?;
+            table.insert(tx,self,&keyed,&step.visible)?;
+        }
+        let mut result = QueryResult::command("INSERT 0 1".to_string());
+        if let Some((list,columns)) = &step.returning {
+            let mut given = Row::with_capacity(list.len());
+            for b in list { given.push(eval(&execution,b,&row,&[])?); }
+            let text = self.text_rows(columns,std::slice::from_ref(&given));
+            self.memory.add(crate::memory::row_bytes(&given).saturating_add(crate::memory::text_bytes(&text)))?;
+            result.columns = Some(columns.clone());
+            result.rows = text;
+            result.typed_rows.push(given);
+        }
+        Ok(Some(result))
     }
 
     /// Read the row of `point`, which `plan` is, in a transaction that has

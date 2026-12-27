@@ -116,6 +116,11 @@ after a restart it is learned again: an insert that finds no room reads up to
 `heap.survey(check)` reads them all. A page whose room came back by a rollback
 is found by the next survey or restart.
 
+A new row takes the lowest slot without one, and what a page has room for
+depends on all of its rows. While each slot of the page that got the last row
+has one, the heap keeps their number and that room (`Tip`), so the next insert
+needn't go over them. That holds as long as the page has the same LSN.
+
 ## Checkpoints and recovery
 
 Set `pool.set_redo_lsn(checkpoint_lsn)` at startup and at checkpoint start

@@ -203,16 +203,18 @@ reports encoded size including the six-byte TID, maximum 2700 bytes.
 Take the structure latch before any pin. Shared users descend top down,
 pinning a child before releasing its parent. A safe leaf can be edited
 independently. On overflow release all pins and the shared latch, then
-restart exclusively. Unique probes, structural edits, builds and checks
-also take exclusive access. Split work needs just one pin at a time.
+restart exclusively. So does an insert of a unique key unless the entries
+beside its place in the leaf show that no other row has the key. Structural
+edits, builds and checks also take exclusive access. Split work needs just one pin at a time.
 Scans release a leaf before visiting rows or following either link.
 
 Hash, GIN and GiST indexes are ordinary non-unique trees of derived keys
 built through the same interface; this crate knows nothing about them.
 See [indexes](indexes.md).
 Lookups and edits of one entry work on the stored bytes (`btree/src/raw.rs`):
-they walk a page's entries without copying the keys, and build the new page
-from the bytes before and behind the entry. A scan copies the leaf once.
+they find an entry by halving the page's entries, without copying the keys, and
+add it or take it away in the page itself once that is logged. Only where the
+log needs the whole page is a new one built first. A scan copies the leaf once.
 Do not reenter this index from visit. Concurrent ordinary leaf edits can
 be seen between pages. The caller supplies isolation. No latch upgrade,
 sibling pin pair, reverse parent acquisition or recursive pin is needed.

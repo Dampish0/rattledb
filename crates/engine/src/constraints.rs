@@ -266,12 +266,17 @@ impl Engine {
         for rule in &t.rules {
             if let Test::Check(expr) = &rule.test {
                 if matches!(eval(&Execution::new(self),&*known.get(self,t,rule.oid,expr)?,row,&[])?,Value::Bool(false)) {
-                    return Err(visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule.name))
-                        .with_constraint(self.space_name(t.schema),&t.name,&rule.name),t,row));
+                    return Err(self.breaks(t,&rule.name,row,visible));
                 }
             }
         }
         Ok(())
+    }
+
+    /// The error of a new row that fails the check named `rule`.
+    pub(super) fn breaks(&self, t: &Table, rule: &str, row: &[Value], visible: &Visibility) -> SqlError {
+        visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule))
+            .with_constraint(self.space_name(t.schema),&t.name,rule),t,row)
     }
 
     /// Existence, RESTRICT and NO ACTION are raw key probes. They run no

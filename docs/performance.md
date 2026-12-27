@@ -59,6 +59,25 @@ These figures need tables that fit into the memory for row images. A database th
 | 256 | Default (TPC-B) | 5,032 | 2,501 |
 | 256 | Default (TPC-B), prepared | 5,852 | 2,870 |
 
+## Processor time of small statements
+
+What one statement costs the server, in microseconds of user and system time together, before and after the short way for `INSERT` and the directory of tables ([mvcc.md](mvcc.md)). Median of three to five rounds, in which both builds, made with the same optimiser settings, took turns. The data was in memory, so a sync cost nothing, on a PC (8 of its processors, WSL) that others used at the same time: only differences above about 20 % mean something. These figures can't be compared with those of the machine above.
+
+| Statement, prepared, each its own transaction | Clients | Before | After |
+|---|---:|---:|---:|
+| `SELECT` by primary key | 1 | 46 | 40 |
+| `SELECT` by primary key | 16 | 9 | 9 |
+| `UPDATE` by primary key | 1 | 107 | 90 |
+| `UPDATE` by primary key | 16 | 66 | 70 |
+| `INSERT`, no index | 1 | 97 | 90 |
+| `INSERT`, no index | 16 | 57 | 49 |
+| `INSERT`, `bigserial` primary key | 1 | 120 | 106 |
+| `INSERT`, `bigserial` primary key | 16 | 96 | 86 |
+| `INSERT`, no index, 400 other tables | 1 | 213 | 95 |
+| `UPDATE` by primary key, 400 other tables | 1 | 213 | 114 |
+
+With one client, a third or more of the time is the session looking for the client's next message instead of sleeping at once. With 16, most of it is waiting for that and for other commits. An `INSERT` with 1,000 rows of `VALUES`, an `INSERT ... SELECT` of 1,000,000 rows and an `UPDATE` or `DELETE` of 100,000 rows cost as much as before.
+
 ## Connections and loads
 
 | | PostgreSQL | rattleDB |

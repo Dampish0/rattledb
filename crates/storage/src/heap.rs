@@ -98,6 +98,20 @@ struct Hints {
     /// The pages below this were looked at since the heap was opened. Those
     /// that an edit changed are known whether below it or not.
     surveyed: u32,
+    tip: Option<Tip>,
+}
+
+/// The page that got the last row, if all of its slots have one. The next
+/// row goes after them, and what then is left follows from what there was,
+/// so that nobody has to go over all rows of the page for each new one. This
+/// holds while the page has the LSN, as every change gives it another one.
+#[derive(Clone, Copy)]
+struct Tip {
+    n: u32,
+    lsn: u64,
+    slots: u16,
+    /// What `heap_page::capacity` says.
+    room: usize,
 }
 
 impl Hints {
@@ -148,6 +162,8 @@ struct Change<'a> {
     lsn: u64,
     /// The page's room may be another one afterwards.
     resized: bool,
+    /// What the page was, if `ops` is one row after its last.
+    tip: Option<Tip>,
 }
 
 impl Change<'_> {
@@ -213,8 +229,21 @@ impl Change<'_> {
         let p = self.guard.page_mut()?;
         for op in &self.ops { act(p, op)?; }
         page::set_lsn(p, self.lsn);
+        if !self.resized { return Ok(()); }
+        let [PageOp::Insert { slot, tuple }] = self.ops.as_slice() else {
+            hints.remember(self.n, heap_page::capacity(p)?);
+            return Ok(());
+        };
         // Adding up what the rows take is most of the work here.
-        if self.resized { hints.remember(self.n, heap_page::capacity(p)?); }
+        let (space, slots) = match self.tip {
+            Some(tip) => (heap_page::after(tip.room, tuple.len()), slot.checked_add(1)),
+            None => heap_page::survey(p)?,
+        };
+        hints.remember(self.n, space);
+        hints.tip = match (space, slots) {
+            (Some(room), Some(slots)) => Some(Tip { n: self.n, lsn: self.lsn, slots, room }),
+            _ => None,
+        };
         Ok(())
     }
 }
@@ -226,12 +255,12 @@ fn absent() -> SqlError {
 impl Heap {
     /// The relation must already have been created or opened in pool.files().
     pub fn new(pool: Arc<BufferPool>, rel: u32) -> Heap {
-        Heap { pool, rel, hints: Mutex::new(Hints { last: None, free: FreeSpace::new(), surveyed: 0 }) }
+        Heap { pool, rel, hints: Mutex::new(Hints { last: None, free: FreeSpace::new(), surveyed: 0, tip: None }) }
     }
 
     fn change(&self, n: u32) -> Result<Change<'_>, SqlError> {
         let guard = self.pool.pin_write(self.rel, n)?;
-        Ok(Change { guard, n, next: None, ops: Vec::new(), lsn: 0, resized: true })
+        Ok(Change { guard, n, next: None, ops: Vec::new(), lsn: 0, resized: true, tip: None })
     }
 
     fn existing(&self, tid: Tid) -> Result<Change<'_>, SqlError> {
@@ -251,6 +280,15 @@ impl Heap {
     fn try_insert(&self, n: u32, bytes: &[u8], hints: &mut Hints)
         -> Result<Option<(Change<'_>, u16)>, SqlError> {
         let mut c = self.change(n)?;
+        if let Some(tip) = hints.tip {
+            if tip.n == n && tip.lsn == page::lsn(c.page()?) {
+                if let Some(slot) = heap_page::tail(c.page()?, tip.slots, bytes.len())? {
+                    c.plan(PageOp::Insert { slot, tuple: bytes.to_vec() })?;
+                    c.tip = Some(tip);
+                    return Ok(Some((c, slot)));
+                }
+            }
+        }
         if page::header(c.page()?)?.page_type == page::FREE {
             c.copy()?;
             c.plan(PageOp::Init { page_type: page::HEAP })?;
@@ -667,6 +705,49 @@ mod tests {
             files.open_relation(7).unwrap();
         }
         Heap::new(Arc::new(BufferPool::new(files, 4, wal).unwrap()), 7)
+    }
+
+    /// What is known of the last page is what a look at all of its rows says,
+    /// and a row takes the lowest slot that is free, whatever came before.
+    #[test]
+    fn tip_as_surveyed() {
+        let wal = Arc::new(TestWal(Mutex::new(0)));
+        let heap = open(&crate::scratch("tip"), true, wal.clone());
+        let mut log = |_: u32, _: u32, _: &PageOp| wal.append();
+        let mut rows: std::collections::BTreeMap<Tid, Vec<u8>> = Default::default();
+        let (mut n, mut tips) = (11u32, 0);
+        for i in 0..6000u32 {
+            n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let (what, len) = ((n >> 16) % 20, (n >> 20) as usize % 60 + if i % 500 == 0 { 3000 } else { 1 });
+            let bytes = vec![i as u8; len];
+            let at = rows.keys().nth((n >> 18) as usize % rows.len().max(1)).copied();
+            match at {
+                // Long runs of inserts, then some of everything.
+                Some(tid) if i / 300 % 2 == 1 && what < 6 => {
+                    heap.delete(tid, &mut log).unwrap();
+                    rows.remove(&tid);
+                }
+                Some(tid) if i / 300 % 2 == 1 && what < 12 => {
+                    let (to, _) = heap.update(tid, &bytes, &mut log).unwrap();
+                    rows.remove(&tid);
+                    assert!(rows.insert(to, bytes).is_none());
+                }
+                _ => {
+                    let (tid, _) = heap.insert(&bytes, &mut log).unwrap();
+                    assert!((0..tid.1).all(|slot| rows.contains_key(&(tid.0, slot))));
+                    assert!(rows.insert(tid, bytes).is_none());
+                }
+            }
+            if i % 1000 == 999 { heap.pool.set_redo_lsn(*wal.0.lock().unwrap()); }
+            let Some(tip) = heap.hints.lock().unwrap().tip else { continue };
+            let guard = heap.pool.pin_read(7, tip.n).unwrap();
+            let p = guard.page().unwrap();
+            if page::lsn(p) != tip.lsn { continue; }
+            tips += 1;
+            assert!(heap_page::survey(p) == Ok((Some(tip.room), Some(tip.slots))));
+        }
+        assert!(tips > 1000);
+        for (tid, bytes) in &rows { assert!(heap.get(*tid) == Ok(Some(bytes.clone()))); }
     }
 
     #[test]

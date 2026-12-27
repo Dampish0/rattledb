@@ -182,7 +182,7 @@ impl First {
         if budget.limit() == 0 || budget.hopeless(store.volume()?) { return Ok(None); }
         // What failed before this has nothing to do with it.
         budget.cache.failed();
-        let image = Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: Arc::default(), files: Arc::default(), catalog: Arc::default(),
+        let image = Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
             home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() };
         Ok(Some(First { image, budget: budget.clone() }))
@@ -213,10 +213,11 @@ impl First {
     pub fn take(&mut self, made: Made) -> Result<(),SqlError> {
         let Made { rel, what } = made;
         let image = &mut self.image;
+        image.touch(rel);
         let size = match what {
             Leaves::Begin(phys,spec) => {
-                if Arc::make_mut(&mut image.sizes).insert(rel,0).is_some() { return Err(corrupt()); }
-                Arc::make_mut(&mut image.files).insert(rel,phys);
+                if image.sizes.insert(rel,0).is_some() { return Err(corrupt()); }
+                image.files.insert(rel,phys);
                 match spec {
                     Some(spec) => { image.indexes.insert(rel,Index { spec: Arc::new(spec), pairs: Pages::default() }); }
                     None => { image.rows.insert(rel,Pages::default()); }
@@ -265,6 +266,7 @@ impl First {
         let image = &mut self.image;
         let fresh = image.number()?;
         let version = image.number()?;
+        image.touch(rel);
         let Some(rows) = image.rows.get_mut(&rel) else { return Ok(()); };
         let mut id = None;
         if let Some(tid) = old {
@@ -288,6 +290,7 @@ impl First {
     /// Have or not have an index entry.
     fn pair(&mut self, rel: u32, pair: PairEntry, add: bool) -> Result<(),SqlError> {
         let image = &mut self.image;
+        image.touch(rel);
         let Some(index) = image.indexes.get_mut(&rel) else { return Ok(()); };
         if index.pairs.get(&pair.0)?.is_some() == add { return Ok(()); }
         let weight = pair.weight();
@@ -305,8 +308,8 @@ impl First {
         let First { mut image, budget } = self;
         let db = &store.inner;
         let s = db.lock()?;
-        for (&rel,&phys) in image.files.clone().iter() {
-            if s.names.phys(store.space(),rel) != Some(phys) { image.forget(rel); }
+        for rel in image.files.keys() {
+            if s.names.phys(store.space(),rel) != image.files.get(&rel).copied() { image.forget(rel); }
         }
         // No commit has this version, so nothing of it is kept.
         let changes = ChangeBatch { xid: 0, csn: 0, end: 0, schema: u64::MAX, reset: true, count: 0 };

@@ -893,6 +893,32 @@ fn edits_match_redo() {
     assert!(inserted > 500);
 }
 
+/// A look into an inner page finds the child that its keys lead to, at each
+/// key, before it and behind it.
+#[test]
+fn inner_pages_lead_on() {
+    for count in [0u8, 1, 2, 3, 90] {
+        let mut node = node::Node { level: 1, left: 0, right: 0, first: 1000, items: Vec::new() };
+        for i in 0..count {
+            node.items.push(node::Item { key: vec![i * 2 + 1; 1 + i as usize % 4], child: 1 + i as u32 });
+        }
+        let page = node.image().unwrap();
+        let raw = raw::Raw::read(&page).unwrap();
+        for b in 0..=u8::MAX {
+            for key in [vec![b], vec![b; 4]] {
+                for past in [false, true] {
+                    let slot = node.items.iter().take_while(|i| i.key < key || (past && i.key == key)).count();
+                    let place = raw.find(Some(&key), past).unwrap();
+                    assert!(place.slot == slot && place.child == node.child(slot).unwrap());
+                    assert!(place.found() == (!past && node.items.iter().any(|i| i.key == key)));
+                }
+            }
+        }
+        let end = raw.find(None, false).unwrap();
+        assert!(end.slot == count as usize && end.child == node.child(count as usize).unwrap() && !end.found());
+    }
+}
+
 /// Parts of an index follow each other from key to key, whatever was changed
 /// between them. With the changes made to them again they hold what it holds.
 #[test]

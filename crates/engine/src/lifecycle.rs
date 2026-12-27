@@ -85,8 +85,8 @@ impl Engine {
     }
 
     pub(crate) fn tx(&self) -> Result<Ref<'_, Txn>, SqlError> {
-        let slot = self.batch.try_borrow().map_err(|_| no_transaction())?;
-        Ref::filter_map(slot, |s| s.as_ref()).map_err(|_| no_transaction())
+        let Ok(slot) = self.batch.try_borrow() else { return Err(no_transaction()); };
+        match Ref::filter_map(slot, |s| s.as_ref()) { Ok(tx) => Ok(tx), Err(_) => Err(no_transaction()) }
     }
 
     pub(crate) fn reload_transaction(&mut self) -> Result<(), SqlError> {
