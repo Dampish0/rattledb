@@ -545,7 +545,7 @@ fn pin_move_reuse_and_rewind() {
     let budget = Budget::new(1 << 20);
     assert!(ok(tx.prepare_image(None,&Budget::new(1),1,1)).is_none());
     let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
-    assert!(base.changes().iter().next().is_none());
+    assert!(base.changes().count() == 0);
     let id = ok(base.row_id(rel,tid));
     assert!(id.is_some());
     tx.statement(1,budget.limit());
@@ -556,7 +556,7 @@ fn pin_move_reuse_and_rewind() {
     let Some(mut next) = ok(tx.prepare_image(Some(&base),&budget,2,1)) else { panic!("no image"); };
     ok(tx.commit());
     ok(next.seal(ok(db.durable())));
-    assert!(next.changes().iter().count() == 1);
+    assert!(next.changes().count() == 1);
     assert!(ok(next.row_id(rel,moved)) == id);
     let mut tx = ok(db.begin());
     tx.statement(1,budget.limit());

@@ -142,9 +142,9 @@ impl Getter<'_> {
             *row = found;
             return Ok(true);
         };
-        let Some((_, (id, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
+        let Some((_, (slot, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
         if tid.1 != u16::MAX {
-            if let Some(s) = &self.tx.ssi { s.read_tuple(self.rel, *id)?; }
+            if let (Some(s), Some(view)) = (&self.tx.ssi, &self.tx.snapshot) { s.read_tuple(self.rel, view.identity(self.rel, *slot))?; }
         }
         codec::decode_into(bytes.as_slice(), keep, row)?;
         Ok(true)

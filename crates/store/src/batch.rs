@@ -157,14 +157,13 @@ fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RowId;
     use crate::bytes::Bytes;
 
     fn rows(values: &[Vec<Value>]) -> Vec<RowEntry> {
         let mut out = Vec::new();
         for v in values {
             let Ok(bytes) = crate::encode_row(v) else { panic!("not encoded"); };
-            out.push(((1,out.len() as u16),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Bytes::whole(Arc::new(bytes)))));
+            out.push(((1,out.len() as u16),(0,0,Bytes::whole(Arc::new(bytes)))));
         }
         out
     }
@@ -199,6 +198,6 @@ mod tests {
         let Ok(made) = gather(&rows(&all),&[0,1,2]) else { panic!("corrupt"); };
         let there: Vec<bool> = made.iter().map(|c| c.is_some()).collect();
         assert!(there == [true,false,false]);
-        assert!(gather(&[((1,1),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Bytes::whole(Arc::new(vec![7]))))],&[0]).is_err());
+        assert!(gather(&[((1,1),(0,0,Bytes::whole(Arc::new(vec![7]))))],&[0]).is_err());
     }
 }

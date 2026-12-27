@@ -122,13 +122,14 @@ pub struct ChangeBatch {
     pub end: u64,
     pub schema: u64,
     pub reset: bool,
-    edits: Vec<(CommandId,Edit)>,
+    count: usize,
 }
 
 impl ChangeBatch {
-    /// An empty iterator still has a decision watermark. A reset requires
-    /// consuming the accompanying complete image instead of applying deltas.
-    pub fn iter(&self) -> impl Iterator<Item=&(CommandId,Edit)> { self.edits.iter() }
+    /// How many rows, index entries and definitions the commits changed. The
+    /// changes themselves are in the image, and nothing keeps them beside it:
+    /// after a load they would take more than its rows do.
+    pub fn count(&self) -> usize { self.count }
 }
 
 #[derive(Clone)]
@@ -224,10 +225,13 @@ impl Image {
             // A new version in the old one's place changes its leaf once.
             Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
                 let old = self.rows.get(rel).ok_or_else(corrupt)?.get(tid)?.ok_or_else(corrupt)?;
-                let row = (*tid,(old.1.0,self.number()?,Bytes::whole(bytes.clone())));
+                let (slot,gone) = (old.1.0,old.weight());
+                // The leaf can only be packed in its place if nobody has a row of it.
+                drop(old);
+                let row = (*tid,(slot,self.number()?,Bytes::whole(bytes.clone())));
                 let weight = row.weight();
                 self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
-                self.bytes = self.bytes.checked_sub(old.weight()).ok_or_else(corrupt)?;
+                self.bytes = self.bytes.checked_sub(gone).ok_or_else(corrupt)?;
                 self.charge(weight,limit)?;
             }
             Edit::Row(rel,old,new) => {
@@ -237,7 +241,7 @@ impl Image {
                     self.bytes = self.bytes.checked_sub(row.weight()).ok_or_else(corrupt)?;
                     row.1.0
                 } else {
-                    RowId { incarnation: *rel, generation: self.generation, slot: self.number()? }
+                    self.number()?
                 };
                 if let Some((tid,bytes)) = new {
                     let row = (*tid,(id,self.number()?,Bytes::whole(bytes.clone())));
@@ -303,7 +307,7 @@ impl Image {
         if self.sizes.contains_key(&rel) {
             for part in &mut fresh.rows {
                 for row in Arc::make_mut(&mut part.items) {
-                    row.1.0 = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                    row.1.0 = self.number()?;
                     row.1.1 = self.number()?;
                 }
             }
@@ -351,7 +355,7 @@ impl Image {
                 }
                 match edit {
                     Edit::Row(_,None,Some((tid,bytes))) => {
-                        let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                        let id = self.number()?;
                         rows.entry(rel).or_default().push((*tid,(id,self.number()?,Bytes::whole(bytes.clone()))));
                     }
                     Edit::Pair(_,key,tid,true) => pairs.entry(rel).or_default().push(((Key::of(key),*tid),())),
@@ -510,8 +514,8 @@ fn carry<T: Clone>(to: &mut BTreeMap<u32,T>, from: &BTreeMap<u32,T>, rel: u32) {
 }
 
 /// A root is retained exactly while it is published or borrowed. The
-/// meter charges each leaf and twig once, plus every root's own maps and
-/// change list, so retention stays bounded even when every connected
+/// meter charges each leaf and twig once, plus every root's own maps,
+/// so retention stays bounded even when every connected
 /// client pins a different cut.
 #[derive(Clone)]
 pub struct Budget {
@@ -598,7 +602,7 @@ impl Budget {
 
 struct Root {
     image: Image,
-    /// Unshared memory: directory and change list.
+    /// Unshared memory: the directory.
     charge: usize,
     logical: usize,
     changes: ChangeBatch,
@@ -607,13 +611,13 @@ struct Root {
 }
 
 impl Root {
-    /// The finished image with its list of changes, which takes `listed` bytes.
-    fn new(mut image: Image, changes: ChangeBatch, listed: usize, budget: &Budget, db: &Shared, s: &State, space: u32) -> Result<Root,SqlError> {
+    /// The finished image with what is known of the commit.
+    fn new(mut image: Image, changes: ChangeBatch, budget: &Budget, db: &Shared, s: &State, space: u32) -> Result<Root,SqlError> {
         image.publish();
         image.cut = image.next;
         if budget.shadow { image.check(s,space)?; }
-        let charge = image.directory().checked_add(listed).ok_or_else(full)?;
-        let logical = image.bytes.checked_add(listed).ok_or_else(full)?;
+        let charge = image.directory();
+        let logical = image.bytes;
         let moment = crate::running::Moment::of(db,s,changes.xid,space);
         // From here the root's drop returns its own charge.
         budget.meter.add(charge);
@@ -641,16 +645,23 @@ impl SnapshotGuard {
     pub(crate) fn file(&self, rel: u32) -> Option<u32> { self.0.image.files.get(&rel).copied() }
     pub fn row_id(&self, rel: u32, tid: Tid) -> Result<Option<RowId>,SqlError> {
         let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(None); };
-        Ok(rows.get(&tid)?.map(|r| r.1.0))
+        Ok(rows.get(&tid)?.map(|r| self.identity(rel,r.1.0)))
+    }
+
+    /// The identity of the row of `rel` with this slot. All rows of a relation
+    /// have the rest of it in common, so the image has it only once.
+    pub(crate) fn identity(&self, rel: u32, slot: u64) -> RowId {
+        RowId { incarnation: rel, generation: self.0.image.generation, slot }
     }
 
     /// The addresses of the rows of `rel` whose identities, as (generation,
     /// slot), are in `wanted`, each with the value given there.
     pub(crate) fn places(&self, rel: u32, wanted: &BTreeMap<(u64,u64),u8>) -> Result<Vec<(Tid,u8)>,SqlError> {
         let mut found = Vec::new();
+        let generation = self.0.image.generation;
         let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(found); };
         rows.scan(|(tid,row)| {
-            if let Some(m) = wanted.get(&(row.0.generation,row.0.slot)) { found.push((*tid,*m)); }
+            if let Some(m) = wanted.get(&(generation,row.0)) { found.push((*tid,*m)); }
             Ok(found.len() < wanted.len())
         })?;
         Ok(found)
@@ -716,7 +727,7 @@ impl SnapshotGuard {
         let charge = image.directory();
         let prior = self.changes();
         let changes = ChangeBatch { xid:0, csn:prior.csn, end:prior.end, schema:prior.schema,
-            reset:false, edits:Vec::new() };
+            reset:false, count:0 };
         image.home.meter.add(charge);
         Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone() })))
     }
@@ -748,6 +759,8 @@ impl SnapshotGuard {
     /// Every version has its own number, even one that a no-op UPDATE
     /// made. A move keeps the ID.
     pub(crate) fn follow(&self, prior:&Self,rel:u32,tid:Tid) -> Result<Option<(Tid,bool)>,SqlError> {
+        // No row of one has its identity in the other.
+        if !self.related(prior) { return Ok(None); }
         let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
         let old = before.get(&tid)?.ok_or_else(corrupt)?.1;
         let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
@@ -768,7 +781,7 @@ impl SnapshotGuard {
     pub(crate) fn same_version(&self, other:&Self, rel:u32, tid:Tid) -> Result<bool,SqlError> {
         let of = |root: &Self| match root.0.image.rows.get(&rel) { Some(p) => p.get(&tid), None => Ok(None) };
         Ok(match (of(self)?,of(other)?) {
-            (Some((_,a)),Some((_,b))) => a.0 == b.0 && a.1 == b.1,
+            (Some((_,a)),Some((_,b))) => self.related(other) && a.0 == b.0 && a.1 == b.1,
             _ => false,
         })
     }
@@ -961,20 +974,18 @@ impl Txn {
                 let mut rows = Builder::new();
                 crate::spill::scan(h, |tid,row| {
                     let slot = image.number()?;
-                    let id = RowId { incarnation: rel, generation: image.generation, slot };
-                    rows.add_row(tid,id,slot,row,&image.home)
+                    rows.add_row(tid,slot,slot,row,&image.home)
                 })?;
                 let rows = rows.finish(&image.home)?;
                 image.bytes = image.bytes.checked_add(rows.bytes()).ok_or_else(full)?;
                 image.rows.insert(rel,rows);
             }
         }
-        let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
-        let mut root = Root::new(image,changes,self.journal.bytes,budget,db,&s,space)?;
-        root.changes.edits = std::mem::take(&mut self.journal.edits);
-        // Nobody needs all keys of a new index, or all rows of a load, beside
-        // those in the image.
-        root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..) | Edit::Refill(..) | Edit::Load(..)));
+        let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, count: self.journal.edits.len() };
+        let root = Root::new(image,changes,budget,db,&s,space)?;
+        // Others needn't wait while the changes of a load go.
+        drop(s);
+        self.journal.edits = Vec::new();
         Ok(SnapshotGuard(Arc::new(root)))
     }
 }
@@ -1005,24 +1016,23 @@ impl Txn {
 pub struct Draft {
     image: Image,
     budget: Budget,
-    edits: Vec<(CommandId,Edit)>,
-    bytes: usize,
+    /// How many changes it has taken in.
+    count: usize,
 }
 
 impl Draft {
     /// Begin with what `prior` shows, if that can be read.
     pub fn new(prior: &SnapshotGuard, budget: &Budget) -> Option<Draft> {
         if budget.limit() == 0 || budget.cache.failed() { return None; }
-        Some(Draft { image: prior.0.image.clone(), budget: budget.clone(), edits: Vec::new(), bytes: 0 })
+        Some(Draft { image: prior.0.image.clone(), budget: budget.clone(), count: 0 })
     }
 
     /// Take in the changes of the next commit. If this fails, the draft is of
     /// no use any more.
-    pub fn add(&mut self, mut changes: Changes) -> Result<(),SqlError> {
+    pub fn add(&mut self, changes: Changes) -> Result<(),SqlError> {
         if !changes.whole || changes.edits.iter().any(|(_,e)| !self.image.sizes.contains_key(&e.relation())) { return Err(corrupt()); }
         self.image.apply_all(&changes.edits,self.budget.limit(),true)?;
-        self.bytes = self.bytes.checked_add(changes.bytes).ok_or_else(full)?;
-        self.edits.append(&mut changes.edits);
+        self.count = self.count.saturating_add(changes.edits.len());
         Ok(())
     }
 
@@ -1030,14 +1040,14 @@ impl Draft {
     /// whose record ends at `end`. The caller holds the installer lease, and
     /// the store has these commits and no others that `prior` hadn't.
     pub fn finish(self, store: &Store, xid: TransactionId, csn: Csn, schema: u64, end: u64) -> Result<SnapshotGuard,SqlError> {
-        let Draft { mut image, budget, edits, bytes } = self;
+        let Draft { mut image, budget, count } = self;
         let db = &store.inner;
         let s = db.lock()?;
         for (rel,phys) in s.names.space(store.space()) {
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
             if !image.locate(rel,phys,size) { return Err(corrupt()); }
         }
-        let changes = ChangeBatch { xid, csn, end, schema, reset: false, edits };
-        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,bytes,&budget,db,&s,store.space())?)))
+        let changes = ChangeBatch { xid, csn, end, schema, reset: false, count };
+        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,&budget,db,&s,store.space())?)))
     }
 }

@@ -86,7 +86,7 @@ impl Piece {
                             whole.as_slice()
                         } else { tuple };
                         last = start.saturating_add(u64::from(slot)).saturating_add(1);
-                        rows.add_row((n,slot),RowId { incarnation: rel, generation, slot: last },last,row,&home)
+                        rows.add_row((n,slot),last,last,row,&home)
                     })
                 })?;
                 Leaves::Rows(rows.finish(&home)?,last)
@@ -263,7 +263,7 @@ impl First {
     /// Have a row at its new address and nowhere else.
     fn row(&mut self, rel: u32, old: Option<Tid>, new: Option<(Tid,Arc<Vec<u8>>)>) -> Result<(),SqlError> {
         let image = &mut self.image;
-        let fresh = RowId { incarnation: rel, generation: image.generation, slot: image.number()? };
+        let fresh = image.number()?;
         let version = image.number()?;
         let Some(rows) = image.rows.get_mut(&rel) else { return Ok(()); };
         let mut id = None;
@@ -309,8 +309,8 @@ impl First {
             if s.names.phys(store.space(),rel) != Some(phys) { image.forget(rel); }
         }
         // No commit has this version, so nothing of it is kept.
-        let changes = ChangeBatch { xid: 0, csn: 0, end: 0, schema: u64::MAX, reset: true, edits: Vec::new() };
-        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,0,&budget,db,&s,store.space())?)))
+        let changes = ChangeBatch { xid: 0, csn: 0, end: 0, schema: u64::MAX, reset: true, count: 0 };
+        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,&budget,db,&s,store.space())?)))
     }
 }
 

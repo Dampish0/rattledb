@@ -5,7 +5,7 @@
 //! its budget only has to forget the leaves that nobody has read lately.
 use crate::bytes::{block, Bytes, Key, CHUNK, LONG, OWNER};
 use crate::scratch::{Place, Scratch};
-use crate::{corrupt, RowId, SqlError, Tid};
+use crate::{corrupt, SqlError, Tid};
 use crate::codec::Input;
 use columns::Column;
 use std::cmp::Ordering as Order;
@@ -29,6 +29,8 @@ const ENTRIES: usize = 128;
 const BYTES: usize = 256 * 1024;
 /// A leaf notes this many changes beside its entries before it copies them.
 const NOTES: usize = 16;
+/// With so many, they go in their places if that takes no copy.
+const SOME: usize = 8;
 /// Nor do the entries that such changes replaced keep more than this in memory.
 const STALE: usize = 16 * 1024;
 /// What a leaf takes when its entries are in the scratch file only, with its
@@ -105,19 +107,20 @@ pub(crate) trait Loose {
     fn entry(self) -> Self::Entry;
 }
 
-/// A row's identity, the number of the change that made this version of it,
-/// and its encoded values.
-pub(crate) type Row = (Tid,(RowId,u64,Arc<Vec<u8>>));
+/// The slot of a row's identity, the number of the change that made this
+/// version of it, and its encoded values. The rest of the identity is the same
+/// for all rows of a relation in an image (`SnapshotGuard::identity`), so none has it.
+pub(crate) type Row = (Tid,(u64,u64,Arc<Vec<u8>>));
 pub(crate) type Pair = ((Vec<u8>,Tid),());
 /// The same as leaves have them.
-pub(crate) type RowEntry = (Tid,(RowId,u64,Bytes));
+pub(crate) type RowEntry = (Tid,(u64,u64,Bytes));
 pub(crate) type PairEntry = ((Key,Tid),());
 
 impl Loose for Row {
     type Entry = RowEntry;
     fn entry(self) -> RowEntry {
-        let (tid,(id,version,bytes)) = self;
-        (tid,(id,version,Bytes::whole(bytes)))
+        let (tid,(slot,version,bytes)) = self;
+        (tid,(slot,version,Bytes::whole(bytes)))
     }
 }
 
@@ -148,25 +151,22 @@ fn take_tid(from: &mut Input) -> Result<Tid,SqlError> { Ok((from.word()?,from.sh
 impl Entry for RowEntry {
     type Key = Tid;
     fn key(&self) -> &Tid { &self.0 }
-    fn weight(&self) -> usize { self.1.2.len().saturating_add(64) }
+    fn weight(&self) -> usize { self.1.2.len().saturating_add(48) }
     fn version(&self) -> u64 { self.1.1 }
     fn bytes(&self) -> Option<&Bytes> { Some(&self.1.2) }
     fn put(&mut self, bytes: Bytes) { self.1.2 = bytes; }
     fn write(&self, out: &mut Vec<u8>) {
-        let (id,version,bytes) = &self.1;
+        let (slot,version,bytes) = &self.1;
         put_tid(out,self.0);
-        out.extend_from_slice(&id.incarnation.to_le_bytes());
-        out.extend_from_slice(&id.generation.to_le_bytes());
-        out.extend_from_slice(&id.slot.to_le_bytes());
+        out.extend_from_slice(&slot.to_le_bytes());
         out.extend_from_slice(&version.to_le_bytes());
         put_bytes(out,bytes.as_slice());
     }
     fn read(from: &mut Input, all: &Arc<Vec<u8>>) -> Result<RowEntry,SqlError> {
         let tid = take_tid(from)?;
-        let id = RowId { incarnation: from.word()?, generation: from.long()?, slot: from.long()? };
-        let version = from.long()?;
+        let (slot,version) = (from.long()?,from.long()?);
         let (at,bytes) = take_bytes(from,all)?;
-        Ok((tid,(id,version,Bytes::part(all.clone(),at,bytes.len()))))
+        Ok((tid,(slot,version,Bytes::part(all.clone(),at,bytes.len()))))
     }
     fn hold(leaf: &Arc<Leaf<RowEntry>>) -> Held { Held::Rows(Arc::downgrade(leaf)) }
 }
@@ -219,16 +219,43 @@ fn measure<T: Entry>(items: &Vec<T>) -> (usize,usize) {
     (held,spare)
 }
 
-/// Put short bytes one after the other into new buffers, and give up room
-/// that the vectors have to spare.
-fn pack<T: Entry>(items: &mut Vec<T>) {
+/// Put short bytes one after the other into few buffers, and give up what the
+/// vector has beyond `room` more entries.
+fn pack<T: Entry>(items: &mut Vec<T>, room: usize) {
     // `shrink_to_fit` may leave them in the block that they have.
-    let size = std::mem::size_of::<T>();
-    if vector(items) != block(items.len().saturating_mul(size)) {
+    if vector(items) > block(items.len().saturating_add(room).saturating_mul(std::mem::size_of::<T>())) {
         let mut exact = Vec::with_capacity(items.len());
         exact.append(items);
         *items = exact;
     }
+    // Take the bytes out first: then the buffers that they were in are free to
+    // take them again, unless others hold them too.
+    let mut size = 0usize;
+    for e in items.iter() {
+        let len = e.bytes().map_or(0,|b| b.len());
+        if len <= LONG { size = size.saturating_add(len); }
+    }
+    let mut all: Vec<u8> = Vec::with_capacity(size);
+    let mut old: Vec<Arc<Vec<u8>>> = Vec::new();
+    let none = Arc::new(Vec::new());
+    for e in items.iter_mut() {
+        let Some(b) = e.bytes() else { continue; };
+        let len = b.len();
+        if len > LONG {
+            if b.shared().is_some() || b.own() > block(len).saturating_add(OWNER) {
+                let own = Bytes::whole(Arc::new(b.as_slice().to_vec()));
+                e.put(own);
+            }
+            continue;
+        }
+        all.extend_from_slice(b.as_slice());
+        // Those that share a buffer are neighbors.
+        if let Some(of) = b.shared() {
+            if !old.last().is_some_and(|o| Arc::ptr_eq(o,of)) { old.push(of.clone()); }
+        }
+        e.put(Bytes::part(none.clone(),0,len));
+    }
+    let mut left = all.as_slice();
     let mut rest = items.as_mut_slice();
     loop {
         let (mut count,mut size) = (0usize,0usize);
@@ -243,32 +270,52 @@ fn pack<T: Entry>(items: &mut Vec<T>) {
         let Some((some,more)) = std::mem::take(&mut rest).split_at_mut_checked(count) else { return; };
         if some.is_empty() { return; }
         rest = more;
-        let mut all: Vec<u8> = Vec::with_capacity(size);
-        for e in some.iter() {
-            let Some(b) = e.bytes() else { continue; };
-            if b.len() <= LONG { all.extend_from_slice(b.as_slice()); }
-        }
-        let all = Arc::new(all);
+        let Some((these,others)) = left.split_at_checked(size) else { return; };
+        left = others;
+        let of = if size == 0 { none.clone() } else { refill(&mut old,these) };
         let mut from = 0usize;
         for e in some {
-            let Some(b) = e.bytes() else { continue; };
-            let len = b.len();
-            if len <= LONG {
-                e.put(Bytes::part(all.clone(),from,len));
-                from = from.saturating_add(len);
-            } else if b.shared().is_some() || b.own() > block(len).saturating_add(OWNER) {
-                let own = Bytes::whole(Arc::new(b.as_slice().to_vec()));
-                e.put(own);
-            }
+            let len = match e.bytes() { Some(b) if b.len() <= LONG => b.len(), _ => continue };
+            e.put(Bytes::part(of.clone(),from,len));
+            from = from.saturating_add(len);
         }
     }
+}
+
+/// `bytes` in a buffer of `old` that nobody else holds and that is about as
+/// large, or in a new one. A leaf that is changed again and again so keeps its
+/// memory: new blocks each time would leave the old ones as holes between
+/// those of other leaves, where nothing else fits.
+fn refill(old: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<Vec<u8>> {
+    let takes = block(bytes.len());
+    for of in old.iter_mut() {
+        let has = block(of.capacity());
+        if of.capacity() < bytes.len() || has.saturating_sub(takes) > has / 8 { continue; }
+        let Some(buffer) = Arc::get_mut(of) else { continue; };
+        buffer.clear();
+        buffer.extend_from_slice(bytes);
+        return of.clone();
+    }
+    // All of the block, so that they fit again when they get a little longer.
+    let mut new = Vec::with_capacity(takes);
+    new.extend_from_slice(bytes);
+    Arc::new(new)
 }
 
 /// Pack entries if that saves an eighth or more. Returns what they take.
 fn tidy<T: Entry>(items: &mut Vec<T>) -> usize {
     let (held,spare) = measure(items);
     if spare <= held / 8 { return held; }
-    pack(items);
+    pack(items,0);
+    measure(items).0
+}
+
+/// The same for entries that stay in their vector. They go into the buffers
+/// that they were in, so it is worth it for less.
+fn tidy_here<T: Entry>(items: &mut Vec<T>) -> usize {
+    let (held,spare) = measure(items);
+    if spare <= held / 16 { return held; }
+    pack(items,NOTES);
     measure(items).0
 }
 
@@ -401,18 +448,40 @@ type Note<T> = (<T as Entry>::Key,Option<T>);
 
 pub(crate) type Made = Option<Arc<Column>>;
 
-/// `items` after the changes in `notes`.
-fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
-    // Room for just as many, so that the vector takes the place of one like it.
-    // A leaf that grows has room for more.
+/// How many entries there are after the changes in `notes`.
+fn grown<T: Entry>(items: &[T], notes: &[Note<T>]) -> usize {
     let mut len = items.len();
-    for (key,value) in &notes {
+    for (key,value) in notes {
         match (items.binary_search_by(|e| e.key().cmp(key)),value) {
             (Ok(_),None) => len = len.saturating_sub(1),
             (Err(_),Some(_)) => len = len.saturating_add(1),
             _ => {}
         }
     }
+    len
+}
+
+/// Make the changes in `notes` in the vector, as long as it has room for them.
+fn place<T: Entry>(items: &mut Vec<T>, notes: Vec<Note<T>>) {
+    if grown(items,&notes) > items.capacity() {
+        *items = noted(items,notes);
+        return;
+    }
+    for (key,value) in notes {
+        match (items.binary_search_by(|e| e.key().cmp(&key)),value) {
+            (Ok(n),Some(v)) => if let Some(e) = items.get_mut(n) { *e = v; },
+            (Ok(n),None) if n < items.len() => { items.remove(n); }
+            (Err(n),Some(v)) if n <= items.len() => items.insert(n,v),
+            _ => {}
+        }
+    }
+}
+
+/// `items` after the changes in `notes`.
+fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
+    // Room for just as many, so that the vector takes the place of one like it.
+    // A leaf that grows has room for more.
+    let len = grown(items,&notes);
     let mut all = Vec::with_capacity(if len > items.len() { len.saturating_add(NOTES) } else { len });
     let mut rest = items;
     for (key,value) in notes {
@@ -426,16 +495,34 @@ fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
 }
 
 impl<T: Entry> Body<T> {
-    /// Put the notes in their places.
+    /// Put the notes in their places: in the vector itself if nobody else
+    /// holds it, in a copy otherwise.
     fn settle(&mut self, meter: &Meter) {
         if self.notes.is_empty() { return; }
         let notes = std::mem::take(&mut self.notes);
         self.stale = 0;
-        let Some(items) = self.items.take() else { return; };
-        let mut items = noted(&items,notes);
-        let held = tidy(&mut items);
-        self.items = Some(Arc::new(items));
+        let Some(mut items) = self.items.take() else { return; };
+        let held = match Arc::get_mut(&mut items) {
+            Some(all) => {
+                place(all,notes);
+                tidy_here(all)
+            }
+            None => {
+                let mut all = noted(&items,notes);
+                let held = tidy(&mut all);
+                items = Arc::new(all);
+                held
+            }
+        };
+        self.items = Some(items);
         self.charge(meter,held);
+    }
+
+    /// Settle if there are some notes and nobody else holds the entries. Later
+    /// somebody may, and then it takes a copy.
+    fn ripen(&mut self, meter: &Meter) {
+        if self.notes.len() < SOME && self.stale <= STALE / 2 { return; }
+        if self.items.as_mut().is_some_and(|v| Arc::get_mut(v).is_some()) { self.settle(meter); }
     }
 
     /// Have the meter count `held` bytes for the entries.
@@ -499,7 +586,9 @@ impl<T: Entry> Leaf<T> {
     /// A copy to change. It shares the entries until it has too many notes,
     /// but is charged as if it didn't.
     fn follow(this: &Arc<Self>, home: &Home) -> Result<Leaf<T>,SqlError> {
-        let body = lock(&this.body);
+        let mut body = lock(&this.body);
+        // The copy and its own copies share the entries from here on.
+        body.ripen(&this.home.meter);
         let shared = body.items.as_ref().map(|items| {
             let notes = body.notes.clone();
             let held = body.held.saturating_sub(vector(&body.notes)).saturating_add(vector(&notes));
@@ -813,7 +902,7 @@ fn decode<T: Entry>(bytes: Vec<u8>) -> Result<(Vec<T>,usize),SqlError> {
     let mut items = Vec::with_capacity(ENTRIES);
     while !from.0.is_empty() { items.push(T::read(&mut from,&all)?); }
     // Free of what is between them.
-    pack(&mut items);
+    pack(&mut items,0);
     let held = measure(&items).0;
     Ok((items,held))
 }
@@ -1745,10 +1834,10 @@ pub(crate) struct Builder<T: Entry> {
 impl Builder<RowEntry> {
     /// Add a row whose bytes the caller keeps. They are copied to their leaf
     /// without an allocation for each.
-    pub(crate) fn add_row(&mut self, tid: Tid, id: RowId, version: u64, bytes: &[u8], home: &Home) -> Result<(),SqlError> {
+    pub(crate) fn add_row(&mut self, tid: Tid, slot: u64, version: u64, bytes: &[u8], home: &Home) -> Result<(),SqlError> {
         let at = self.room.len();
         self.room.extend_from_slice(bytes);
-        self.add((tid,(id,version,Bytes::part(self.pending.clone(),at,bytes.len()))),home)
+        self.add((tid,(slot,version,Bytes::part(self.pending.clone(),at,bytes.len()))),home)
     }
 }
 
@@ -1780,7 +1869,7 @@ impl<T: Entry> Builder<T> {
                 let there = e.bytes().filter(|b| b.shared().is_some_and(|of| Arc::ptr_eq(of,&self.pending))).map(|b| b.within(all.clone()));
                 if let Some(b) = there { e.put(b); }
             }
-            pack(&mut items);
+            pack(&mut items,0);
             // The next leaf can have the buffer, unless a long row was in it.
             if let Ok(mut room) = Arc::try_unwrap(all) {
                 if room.capacity() <= BYTES.saturating_mul(2) { room.clear(); self.room = room; }
@@ -1890,7 +1979,7 @@ mod tests {
         let meter = Arc::new(Meter::new(1 << 30, None));
         let home = Home { meter: meter.clone(), cache: None };
         let row = |n: u32, version: u64| -> RowEntry {
-            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Bytes::whole(Arc::new(vec![1, 2, 3]))))
+            ((n, 1), (u64::from(n), version, Bytes::whole(Arc::new(vec![1, 2, 3]))))
         };
         let all = |pages: &Pages<RowEntry>| {
             let mut all = Vec::new();
@@ -1945,7 +2034,7 @@ mod tests {
         let home = Home { meter: meter.clone(), cache: None };
         let row = |n: u32, version: u64| -> RowEntry {
             let bytes = vec![1; usize::try_from(version % 700).unwrap()];
-            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Bytes::whole(Arc::new(bytes))))
+            ((n, 1), (u64::from(n), version, Bytes::whole(Arc::new(bytes))))
         };
         let mut model: BTreeMap<Tid, RowEntry> = BTreeMap::new();
         let mut pages: Pages<RowEntry> = Pages::default();
@@ -2002,6 +2091,70 @@ mod tests {
         assert!(meter.live() == 0);
     }
 
+    /// A leaf whose rows are changed again and again keeps its vector and its
+    /// buffers as long as nobody reads an older one, and whoever does sees what
+    /// was there.
+    #[test]
+    fn changed_in_their_places() {
+        assert!(std::mem::size_of::<RowEntry>() == 40);
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let row = |n: u32, round: u32| -> RowEntry {
+            ((n, 1), (u64::from(n), u64::from(round), Bytes::whole(Arc::new(vec![round as u8; 90 + n as usize % 9]))))
+        };
+        let all = |pages: &Pages<RowEntry>| {
+            let mut all = Vec::new();
+            assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
+            all
+        };
+        // Where the entries and their buffers are.
+        let places = |pages: &Pages<RowEntry>| -> Vec<(usize, Vec<usize>)> {
+            pages.twigs.all().iter().flat_map(|t| t.leaves.all()).map(|leaf| {
+                let body = lock(&leaf.body);
+                let Some(items) = &body.items else { panic!("no entries"); };
+                let mut buffers: Vec<usize> = items.iter().filter_map(|e| e.1.2.shared()).map(|b| b.as_ptr() as usize).collect();
+                buffers.sort_unstable();
+                buffers.dedup();
+                (items.as_ptr() as usize, buffers)
+            }).collect()
+        };
+        let mut builder = Builder::new();
+        for n in 0..128u32 { assert!(builder.add_row((n, 1), u64::from(n), 0, &vec![0; 90 + n as usize % 9], &home).is_ok()); }
+        let Ok(mut pages) = builder.finish(&home) else { panic!("not built"); };
+        let mut model: Vec<RowEntry> = (0..128).map(|n| row(n, 0)).collect();
+        let had = places(&pages);
+        assert!(had.len() == 2);
+        let first = meter.live();
+        let mut change = |pages: &mut Pages<RowEntry>, round: u32, most: usize| {
+            let n = round * 7919 % 128;
+            let mut next = pages.clone();
+            let old = next.change(&(n, 1), Some(row(n, round)), &home);
+            assert!(matches!(old, Ok(Some(e)) if model.get(n as usize) == Some(&e)));
+            if let Some(e) = model.get_mut(n as usize) { *e = row(n, round); }
+            *pages = next;
+            // Without a look at all of them, which puts the notes in their places.
+            if round % 50 == 0 { assert!(all(pages) == model); }
+            assert!(meter.live() < most, "{} after {}, {} at first", meter.live(), round, first);
+        };
+        // Beside them there are only the notes and their rows.
+        for round in 1..3000 { change(&mut pages, round, first * 5 / 4); }
+        assert!(places(&pages) == had);
+        let pinned = pages.clone();
+        let seen = all(&pinned);
+        // Two of each leaf, and up to 16 notes in the new one.
+        for round in 3000..4000 { change(&mut pages, round, first * 5 / 2); }
+        assert!(all(&pinned) == seen && places(&pinned) == had);
+        assert!(places(&pages).iter().zip(&had).all(|(a, b)| a.0 != b.0 && a.1 != b.1));
+        // Rows come and go.
+        drop(pinned);
+        for n in 0..60u32 { assert!(matches!(pages.change(&(n, 1), None, &home), Ok(Some(_)))); }
+        for n in 0..60u32 { assert!(matches!(pages.change(&(n, 1), Some(row(n, 9)), &home), Ok(None))); }
+        let now = all(&pages);
+        assert!(now.len() == 128 && now.iter().take(60).cloned().eq((0..60).map(|n| row(n, 9))));
+        drop((pages, now, seen));
+        assert!(meter.live() == 0);
+    }
+
     /// Every leaf is charged what its vectors and buffers take, however it came
     /// to be, and little of that is waste.
     #[test]
@@ -2028,7 +2181,7 @@ mod tests {
         }
         let meter = Arc::new(Meter::new(1 << 30, None));
         let home = Home { meter: meter.clone(), cache: None };
-        let id = RowId { incarnation: 1, generation: 1, slot: 1 };
+        let id = 1;
         for len in [20usize, 120, 1000, 3000] {
             let mut builder = Builder::new();
             for n in 0..5000 { assert!(builder.add_row((n, 1), id, 1, &vec![7; len + n as usize % 9], &home).is_ok()); }
@@ -2071,7 +2224,7 @@ mod tests {
     /// What goes to the scratch file and comes back is the same.
     #[test]
     fn written_and_read_back() {
-        let id = RowId { incarnation: 1, generation: 2, slot: 3 };
+        let id = 3;
         let rows: Vec<RowEntry> = [0usize, 5, 1024, 1025, 9000, 40].iter().zip(1u32..)
             .map(|(len, n)| ((n, 1), (id, u64::from(n), Bytes::whole(Arc::new(vec![n as u8; *len]))))).collect();
         assert!(matches!(decode::<RowEntry>(encode(&rows)), Ok((all, held)) if all == rows && held == measure(&all).0));
