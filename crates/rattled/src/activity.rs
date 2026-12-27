@@ -277,7 +277,11 @@ impl Sessions for Registry {
             b.reading = false;
             let r = &mut b.row;
             if text.len() > 1023 { r.query = text.chars().take(1023).collect(); }
-            else if r.query != text { r.query = text.to_string(); }
+            else if r.query != text {
+                // In the memory of the one before it.
+                r.query.clear();
+                r.query.push_str(text);
+            }
             r.changed = now();
             r.query_start = r.changed;
             if r.transaction == 0 && r.backend == "client backend" { r.transaction = r.changed; }

@@ -1060,7 +1060,9 @@ fn most(len: usize) -> usize { (len / 8).clamp(8,32) }
 /// The parts of a list, and the heads of their last keys (`Entry::head`) side
 /// by side once a reader has asked for them. A search in these takes one or two
 /// looks into the memory instead of one for each part that it compares with.
-/// Any change of the parts forgets them.
+/// They always are those of `all`: where a part changes in a list that has them,
+/// it stands beside the list (`List::slot`) until `List::fold` puts both in.
+/// Whatever else changes the list forgets them (`List::whole`).
 struct Parts<P> {
     all: Vec<Arc<P>>,
     heads: OnceLock<Vec<u64>>,
@@ -1135,25 +1137,6 @@ impl<P> List<P> {
         let i = i.min(parts.len());
         parts.split_off(i)
     }
-
-    /// The place of one part, to put another there or, if nobody shares it,
-    /// to change it.
-    fn slot(&mut self, i: usize) -> Option<&mut Arc<P>> {
-        self.turns = self.turns.saturating_add(1);
-        let known = self.fresh.binary_search_by(|f| f.0.cmp(&i));
-        let long = self.len() > SHORT && self.turns <= self.len() && (known.is_ok() || self.fresh.len() < most(self.len()));
-        if !long || Arc::get_mut(&mut self.parts).is_some() { return self.whole().get_mut(i); }
-        let n = match known {
-            Ok(n) => n,
-            Err(n) => {
-                let part = self.parts.all.get(i)?.clone();
-                if n > self.fresh.len() { return None; }
-                self.fresh.insert(n,(i,part));
-                n
-            }
-        };
-        self.fresh.get_mut(n).map(|f| &mut f.1)
-    }
 }
 
 /// A list part by part, without a search for each.
@@ -1221,6 +1204,48 @@ impl<P: Ends> List<P> {
                 now.step();
             }
         }
+    }
+
+    /// The place of one part, to put another there or, if nobody shares it,
+    /// to change it.
+    fn slot(&mut self, i: usize) -> Option<&mut Arc<P>> {
+        self.turns = self.turns.saturating_add(1);
+        let mut known = self.fresh.binary_search_by(|f| f.0.cmp(&i));
+        // Where readers search, a part that changes stands beside the list also
+        // if nobody shares that, so that the heads stay true.
+        let read = self.parts.heads.get().is_some();
+        let full = self.turns > self.len() || known.is_err() && self.fresh.len() >= most(self.len());
+        if self.len() <= SHORT || !read && (full || Arc::get_mut(&mut self.parts).is_some()) { return self.whole().get_mut(i); }
+        if full {
+            self.fold();
+            self.turns = 1;
+            known = Err(0);
+        }
+        let n = match known {
+            Ok(n) => n,
+            Err(n) => {
+                let part = self.parts.all.get(i)?.clone();
+                if n > self.fresh.len() { return None; }
+                self.fresh.insert(n,(i,part));
+                n
+            }
+        };
+        self.fresh.get_mut(n).map(|f| &mut f.1)
+    }
+
+    /// Put the fresh parts into the list. The heads stay, with those of these
+    /// parts: to make them anew looks at every part, and the parts lie anywhere
+    /// in the memory.
+    fn fold(&mut self) {
+        let mut heads = self.parts.heads.get().cloned();
+        let fresh = std::mem::take(&mut self.fresh);
+        if let Some(heads) = &mut heads {
+            for (i,p) in &fresh { if let Some(head) = heads.get_mut(*i) { *head = p.head(); } }
+        }
+        let parts = Arc::make_mut(&mut self.parts);
+        for (i,p) in fresh { if let Some(slot) = parts.all.get_mut(i) { *slot = p; } }
+        parts.heads = OnceLock::new();
+        if let Some(heads) = heads { let _ = parts.heads.set(heads); }
     }
 
     /// The heads of the parts, without those that stand in for some of them.
@@ -1603,6 +1628,16 @@ impl<T: Entry> Pages<T> {
 
     /// The entries one by one, to compare with another order of them.
     pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { leaves: self.leaves(), items: None, next: 0 } }
+
+    /// A cursor whose next entry is the first that isn't below `key`.
+    pub(crate) fn cursor_from(&self, key: &T::Key) -> Result<Cursor<'_,T>,SqlError> {
+        let at = self.twig(key);
+        let within = self.twigs.at(at).map_or(0, |twig| twig.leaf(key));
+        let mut leaves = Leaves { twigs: &self.twigs, at, within };
+        let items = match leaves.next() { Some(leaf) => Some(Leaf::load(leaf,true)?), None => None };
+        let next = items.as_ref().map_or(0, |v| v.partition_point(|e| e.key() < key));
+        Ok(Cursor { leaves, items, next })
+    }
 
     /// The entries that `new` doesn't have, or has in another version, each
     /// with the one that it has instead, and those that only `new` has. Only
@@ -2720,23 +2755,63 @@ mod tests {
 
     #[test]
     fn lists_share_what_stays() {
-        let mut list = List::of((0..200).map(|n| Arc::new(n)).collect::<Vec<Arc<i32>>>());
+        struct One(i32);
+        impl Ends for One {
+            type Key = i32;
+            fn end(&self) -> &i32 { &self.0 }
+            fn head(&self) -> u64 { 0 }
+        }
+        let mut list = List::of((0..200).map(|n| Arc::new(One(n))).collect::<Vec<Arc<One>>>());
         let mut model: Vec<i32> = (0..200).collect();
         for n in 0..1000usize {
             let old = list.clone();
             let before = model.clone();
             let i = n * 37 % 200;
-            *list.slot(i).unwrap() = Arc::new(-1);
+            *list.slot(i).unwrap() = Arc::new(One(-1));
             model[i] = -1;
             assert!(list.fresh.len() <= most(200) && list.turns <= 200);
-            assert!(old.all().iter().map(|p| **p).eq(before));
-            assert!((0..200).all(|i| **list.at(i).unwrap() == model[i]));
-            assert!(list.at(200).is_none() && **list.end().unwrap() == model[199]);
+            assert!(old.all().iter().map(|p| p.0).eq(before));
+            assert!((0..200).all(|i| list.at(i).unwrap().0 == model[i]));
+            assert!(list.at(200).is_none() && list.end().unwrap().0 == model[199]);
             drop(old);
-            if n % 50 == 0 { list.cut(i); list.put(i, Arc::new(5)); model[i] = 5; }
+            if n % 50 == 0 { list.cut(i); list.put(i, Arc::new(One(5))); model[i] = 5; }
         }
         let rest = list.split(150);
-        assert!(rest.len() == 50 && list.len() == 150 && list.all().iter().map(|p| **p).eq(model[..150].iter().copied()));
+        assert!(rest.len() == 50 && list.len() == 150 && list.all().iter().map(|p| p.0).eq(model[..150].iter().copied()));
+    }
+
+    /// The heads that a reader has asked for stay true while parts are replaced
+    /// or change where they are, and go when parts come or leave.
+    #[test]
+    fn heads_stay_true() {
+        struct End(u64);
+        impl Ends for End {
+            type Key = u64;
+            fn end(&self) -> &u64 { &self.0 }
+            fn head(&self) -> u64 { self.0 }
+        }
+        let truly = |list: &List<End>| list.parts.heads.get().map(|heads| heads.iter().copied().eq(list.parts.all.iter().map(|p| p.0)));
+        for shared in [false, true] {
+            let mut list = List::of((0..200u64).map(|n| Arc::new(End(n * 100))).collect());
+            *list.slot(3).unwrap() = Arc::new(End(301));
+            assert!(truly(&list).is_none() && list.heads().len() == 200);
+            let mut model: Vec<u64> = list.all().iter().map(|p| p.0).collect();
+            let mut kept = Vec::new();
+            for n in 0..1000usize {
+                if shared { kept = vec![list.clone()]; }
+                let i = n * 37 % 200;
+                let end = i as u64 * 100 + n as u64 % 100;
+                let slot = list.slot(i).unwrap();
+                match Arc::get_mut(slot) { Some(part) if n % 3 > 0 => part.0 = end, _ => *slot = Arc::new(End(end)) }
+                model[i] = end;
+                assert!(truly(&list) == Some(true) && kept.iter().all(|old| truly(old) == Some(true)));
+                assert!(list.fresh.len() <= most(200) && list.turns <= 200);
+                assert!((0..200).all(|i| list.at(i).unwrap().0 == model[i]));
+            }
+            assert!(list.all().iter().map(|p| p.0).eq(model.iter().copied()));
+            list.cut(7);
+            assert!(truly(&list).is_none() && list.heads().len() == 199 && truly(&list) == Some(true));
+        }
     }
 
     /// A row that takes another one's place keeps its number, whether the

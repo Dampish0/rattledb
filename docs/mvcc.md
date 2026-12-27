@@ -167,7 +167,10 @@ the new root. A rollback to a savepoint truncates the edits and
 reconstructs the surviving overlay. A set of up to 32 changed rows and index
 keys waits (`crates/store/src/late.rs`): the transaction reads the committed
 root itself, and the overlay is made once a statement reads a table that the
-set changes. So a short transaction that changes a row here and a row there
+set changes. A short `SELECT` or `UPDATE` of one row by a unique key doesn't
+need it either while all changes of that table kept their rows' keys and
+places (`Txn::seen_by_key`): the root says where the row is, and the last change what it
+holds. So a short transaction that changes a row here and a row there
 never makes one, though others commit between its statements. Definitions, new
 relations and larger sets are staged at once. When a refresh finds at least 32 edits,
 the changes that others made since are added to the overlay instead, unless
@@ -464,9 +467,25 @@ installer lease.
 RC adopts the latest installed state at the next statement. RR validates
 the CSN before switching to serialized execution. A stale RR snapshot
 never reads the live heap.
-Standbys keep serialized read transactions and replay whole WAL prefixes
-under the lease. Reload invalidates the schema generation. Promotion
-bootstraps a new primary image. No old reader crosses replay or promotion.
+
+## Images on a standby
+
+A standby repeats whole WAL prefixes under the lease, and its images follow
+them, so its readers need no lease either. `Restart` notes for each relation
+what a range changed (`store/src/touched.rs`): of a heap the numbers of the
+pages, of an index the entries that the undo records name. Then
+`First::repeat` (`store/src/follow.rs`) compares the rows of those pages with the
+image's, and looks up the entries. What differs becomes edits of the next
+image, which gets one CSN however many commits the range had. Past 64 MiB of
+notes a relation is read again as a whole. A new or replaced file is, too.
+
+Definitions are read again after a range that changed the catalog; the schema
+generation then changes. Promotion does that as well and keeps the images, and
+transactions that began before it stay read-only to their end.
+`rattled/src/following.rs` decides when: after each range, but while the standby
+is behind at most once a second and for a fifth of the time. Who takes the
+lease in between has the images follow first, as the store itself is ahead of
+them. A database without an image takes the serialized path.
 
 ## The first image
 
@@ -481,7 +500,8 @@ that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
 without one it locks all definitions, and if an open block has read by then,
 everyone would wait behind it for that block. A database that `CREATE DATABASE`
 copied from a large one gets its image in the same way, and so do all large
-ones after a promotion.
+ones after a promotion that have none. On a standby it waits until all log of the
+primary is there, but at most 10 seconds.
 
 The background thread copies pages in runs of 1 MB, for at most 5 ms or 4 MB
 at a time, under the installer lease, and gives way to commits in between. If

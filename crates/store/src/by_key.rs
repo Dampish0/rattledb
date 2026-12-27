@@ -37,6 +37,26 @@ impl Sight {
     }
 }
 
+/// The version of a row that a statement found by a key.
+pub struct Seen {
+    pub tid: Tid,
+    /// The slot of the row's identity and the number of this version, if they
+    /// are those of the transaction's snapshot.
+    pub(crate) mark: Option<(u64,u64)>,
+    pub(crate) bytes: Bytes,
+}
+
+impl Seen {
+    /// The whole row.
+    pub fn row(&self) -> Result<Vec<Value>,SqlError> { crate::codec::decode_wanted(self.bytes.as_slice(),&[]) }
+
+    /// What `SnapshotGuard::by_key` gives for it.
+    pub fn found(&self, keep: &[bool], longest: usize) -> Result<Found,SqlError> {
+        if self.bytes.len() > longest { return Ok(Found::Long); }
+        crate::codec::decode_wanted(self.bytes.as_slice(),keep).map(Found::Row)
+    }
+}
+
 impl SnapshotGuard {
     /// The row of `table` with `key` in its unique btree `index`, or the first
     /// one if the key only has the leading columns. `keep` says which values
@@ -95,6 +115,9 @@ impl SnapshotGuard {
         let index = self.0.image.indexes.get(&index).ok_or_else(corrupt)?;
         let key = btree::encode(&index.spec.columns,key)?;
         let from = (Key::of(&key),(0,0));
+        // A whole key that is there is mostly found at once.
+        let near = index.pairs.glance(&from,false,|((k,tid),_)| if k.as_slice() == key.as_slice() { Some(*tid) } else { None });
+        if near.is_some() { return Ok(near); }
         let mut at = None;
         index.pairs.walk(Some(&from),false,|((k,tid),_)| {
             if k.as_slice().starts_with(&key) { at = Some(*tid); }
@@ -128,11 +151,16 @@ impl SnapshotGuard {
         rows.spots(&wanted,true).into_iter().zip(tids).map(|(spot,tid)| Sight { spot,tid: *tid }).collect()
     }
 
-    /// The whole row, as it is stored, and where it is.
-    pub fn row_by_key(&self, table: u32, index: u32, key: &[Value]) -> Result<Option<(Tid,Vec<Value>)>,SqlError> {
+    /// The row with that key, and what tells this version of it from others.
+    pub(crate) fn seen_by_key(&self, table: u32, index: u32, key: &[Value]) -> Result<Option<Seen>,SqlError> {
         let Some(tid) = self.sought(index,key)? else { return Ok(None); };
-        match self.get(table,tid,&[])? {
-            Some(row) => Ok(Some((tid,row))),
+        let rows = self.0.image.rows.get(&table).ok_or_else(corrupt)?;
+        let near = rows.glance(&tid,true,|(at,(slot,version,bytes))| {
+            if *at == tid { Some(Seen { tid,mark: Some((*slot,*version)),bytes: bytes.clone() }) } else { None }
+        });
+        if near.is_some() { return Ok(near); }
+        match rows.get(&tid)? {
+            Some((_,(slot,version,bytes))) => Ok(Some(Seen { tid,mark: Some((slot,version)),bytes })),
             None => Err(corrupt()),
         }
     }

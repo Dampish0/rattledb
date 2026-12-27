@@ -137,8 +137,11 @@ impl Past {
     fn held(&self, start: Lsn) -> Option<(usize, usize)> {
         let at = usize::try_from(start.checked_sub(self.base)?).ok()?;
         let (prefix, _) = self.bytes.get(at..)?.split_first_chunk::<4>()?;
-        let end = at.checked_add(u32::from_le_bytes(*prefix) as usize)?;
-        if end <= self.bytes.len() { Some((at, end)) } else { None }
+        let len = u32::from_le_bytes(*prefix) as usize;
+        let end = at.checked_add(len)?;
+        // A standby reads here while the log is still being written. What
+        // wasn't yet is zeros.
+        if len >= HEADER && end <= self.bytes.len() { Some((at, end)) } else { None }
     }
 
     fn load(&mut self, start: Lsn) -> Result<(), SqlError> {

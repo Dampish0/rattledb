@@ -16,7 +16,7 @@
 use super::*;
 use bind::{Bound,Kind};
 use query::point::{Hit,Key,Point};
-use store::{SnapshotGuard,locks};
+use store::{Seen,locks};
 
 pub(crate) struct Update {
     table: u32,
@@ -153,12 +153,12 @@ enum Next {
 }
 
 impl Engine {
-    /// The image that the running statement reads a row of `table` from by a
-    /// key of `index`, if a look into it is all that takes.
-    fn beside(tx: &Txn, table: &Table, index: u32, mode: u8) -> Result<Option<SnapshotGuard>,SqlError> {
-        if !tx.looks_up() { return Ok(None); }
+    /// Whether a look into its image is all that the running statement needs
+    /// to read a row of `table` by a key. The table is locked in `mode` then.
+    fn beside(tx: &Txn, table: &Table, mode: u8) -> Result<bool,SqlError> {
+        if !tx.looks_up() { return Ok(false); }
         tx.relation(table.oid,mode,locks::WAIT,&table.name)?;
-        tx.image_of(&[table.oid,index])
+        Ok(true)
     }
 
     fn sought(&self, index: u32, table: u32, found: bool) {
@@ -171,19 +171,19 @@ impl Engine {
         let Some(key) = step.key.given(params.values()) else { return Ok(Next::Usual); };
         let tx = self.tx()?;
         if !tx.private_writer() { return Ok(Next::Usual); }
-        let Some(image) = Self::beside(&tx,table,step.index,locks::ROW_EXCLUSIVE)? else { return Ok(Next::Usual); };
-        let Some((tid,row)) = image.row_by_key(table.oid,step.index,&key)? else {
+        if !Self::beside(&tx,table,locks::ROW_EXCLUSIVE)? { return Ok(Next::Usual); }
+        let Some(seen) = tx.seen_by_key(table.oid,step.index,&key)? else { return Ok(Next::Usual); };
+        let Some(seen): Option<Seen> = seen else {
             self.sought(step.index,table.oid,false);
             return Ok(Next::None);
         };
-        drop(image);
         self.check_cancel()?;
         // As the usual way does for an update that keeps all keys.
-        let locked = tx.lock_row(table.oid,tid,locks::NO_KEY,locks::WAIT,&table.name)?;
+        let locked = tx.lock_seen(table.oid,&seen,locks::NO_KEY,locks::WAIT,&table.name)?;
         let (changed,place,old) = match locked {
             Some((id,Some(row))) => (true,Some(id),table.completed(row)),
-            Some((id,None)) => (false,Some(id),table.completed(row)),
-            None => (true,None,row),
+            Some((id,None)) => (false,Some(id),table.completed(seen.row()?)),
+            None => (true,None,Row::new()),
         };
         let kept = match (place,filter) {
             (None,_) => false,
@@ -272,8 +272,8 @@ impl Engine {
         let row = {
             let tx = self.tx()?;
             if !tx.private_writer() { return Ok(None); }
-            let Some(image) = Self::beside(&tx,table,point.index(),locks::ACCESS)? else { return Ok(None); };
-            match point.read(&image,params.values()) {
+            if !Self::beside(&tx,table,locks::ACCESS)? { return Ok(None); }
+            match point.read_own(&tx,params.values()) {
                 Hit::Unsure => return Ok(None),
                 Hit::Nothing => None,
                 Hit::Row(row) => Some(row),

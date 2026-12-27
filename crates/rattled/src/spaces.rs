@@ -45,6 +45,8 @@ pub(super) struct Published {
     /// The first image is being made beside others (`first`). Until it is
     /// published, each commit leaves its changes here.
     pub(super) making: Option<crate::first::Making>,
+    /// On a standby: it waits for that to begin.
+    pub(super) queued: bool,
 }
 
 impl Published {
@@ -149,7 +151,7 @@ impl Space {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None };
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false };
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
@@ -179,6 +181,8 @@ pub struct Shared {
     pub(super) autovacuum: crate::autovacuum::Control,
     /// The databases that get their first image in the background.
     pub(super) making: crate::first::Queue,
+    /// On a standby, log that was repeated and isn't shown yet.
+    pub(super) hidden: crate::following::Hidden,
 }
 
 pub(super) fn advance(n: u64) -> Result<u64, SqlError> {
@@ -220,7 +224,8 @@ impl Shared {
             #[cfg(test)]
             hold: Default::default(),
             gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
-            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default() };
+            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default(),
+            hidden: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();
         // The definitions of every database are loaded at start, so a login
@@ -321,7 +326,7 @@ impl Shared {
             db.end_batch(true)?;
         }
         let budget = self.budget.space();
-        let attempt = !self.node.standby() && budget.total() != 0;
+        let attempt = budget.total() != 0;
         let space = Space::new(&db, store, budget);
         self.registry.track_locks(space.oid, &space.locks);
         if attempt { self.first_image(&space)?; }
@@ -362,13 +367,14 @@ impl Shared {
                 space.locks.publish(None);
             }
         }
+        self.take_notes()?;
         failed.map_or(Ok(()), Err)
     }
 
     /// The image of `postgres`, built once at start in place.
     pub(super) fn reload_root(&self) -> Result<Arc<Space>,SqlError> {
         let space = self.root.clone();
-        if !self.node.standby() && self.budget.total() != 0 { self.first_image(&space)?; }
+        if self.budget.total() != 0 { self.first_image(&space)?; }
         Ok(space)
     }
 
@@ -401,46 +407,9 @@ impl Shared {
     pub fn promote(&self) -> Result<(), SqlError> {
         let _lease = self.enter(|| Ok(()))?;
         self.node.promote(&self.store)?;
-        self.rebuild()
-    }
-
-    /// Replay and promotion run under the lease, so every execution
-    /// waits for them; Parse and Describe keep the previous definitions
-    /// meanwhile. Never let a failed reload expose old handles on a new
-    /// timeline: that fences the server.
-    pub(super) fn rebuild(&self) -> Result<(),SqlError> {
-        for space in self.all() {
-            self.rebuild_space(&space)?;
-        }
-        let list = self.root.lock().schema.databases();
-        self.sync(&list, false)?;
-        self.restore_prepared()
-    }
-
-    pub(super) fn rebuild_space(&self, space: &Space) -> Result<(),SqlError> {
-        let (version,csn,mut db) = {
-            let root = space.lock();
-            (advance(root.version)?,advance(root.csn)?,root.schema.session(space.store.clone(),self.node.clone()))
-        };
-        let attempt = !self.node.standby() && space.budget.total() != 0;
-        if let Err(e) = db.reload() { space.lock().offline = true; return Err(e); }
-        let schema = db.schema();
-        let effects = Arc::new(schema.effects());
-        let mut root = space.lock();
-        root.version = version;
-        root.breaks = version;
-        root.csn = csn;
-        root.schema = schema;
-        root.effects = effects;
-        root.making = None;
-        root.image = None;
-        space.locks.publish(None);
-        root.offline = false;
-        drop(root);
-        // The lease keeps everyone out until this is decided.
-        let image = if attempt { self.first_image(space) } else { Ok(()) };
-        if image.is_err() { space.lock().offline = true; }
-        image
+        // The definitions are those of a primary now, and nobody who began
+        // on the standby may write by them. The images go on.
+        self.follow_all(true)
     }
 
     /// Close under the installer lease, as the single writer did before:
@@ -486,11 +455,11 @@ impl repl::Host for Shared {
         Ok((stop, self.store.consistent()?.0))
     }
 
-    fn install(&self, history: &repl::History, input: &mut std::fs::File, start: u64, end: u64)
-        -> Result<(), SqlError> {
-        let _lease = self.enter(|| Ok(()))?;
-        self.node.install(&self.store, history, input, start, end)?;
-        if start != end { self.rebuild()?; }
-        Ok(())
+    fn install(&self, history: &repl::History, range: &mut ::store::Range, behind: bool) -> Result<(), SqlError> {
+        // Not `enter`: what isn't shown yet may wait for this range.
+        let _lease = self.gate.enter(|| Ok(()))?;
+        let empty = range.start() == range.end();
+        let installed = self.node.install(&self.store, history, range, behind)?;
+        if empty { Ok(()) } else { self.repeated(installed.defined, behind) }
     }
 }

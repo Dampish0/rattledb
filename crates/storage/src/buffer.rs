@@ -77,6 +77,21 @@ struct Spare {
     pages: Vec<Box<Page>>,
 }
 
+/// Says without a lock that a page is in the pool and was logged up to `lsn`.
+/// Two pages may have the same one, and the last to come has it. So it is only a
+/// hint: whoever goes by it must be as right without it.
+#[derive(Default)]
+struct Hint {
+    /// The page, or 0. No relation has the number 0.
+    page: AtomicU64,
+    lsn: AtomicU64,
+}
+
+/// There is a hint for so many frames. It takes 16 bytes.
+const PER_HINT: usize = 4;
+
+fn packed((rel, n): PageId) -> u64 { u64::from(rel) << 32 | u64::from(n) }
+
 pub struct BufferPool {
     /// The number of frames, which never changes.
     size: usize,
@@ -87,6 +102,7 @@ pub struct BufferPool {
     /// The checkpoint horizon.
     redo: AtomicU64,
     spare: Mutex<Spare>,
+    hints: Vec<Hint>,
 }
 
 /// Readers also pin exclusively in M2. Drop before pinning the same page again.
@@ -105,6 +121,7 @@ impl ReadGuard<'_> {
 
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
+        let mut logged = None;
         let mut table = self.pool.lock();
         if let Some(frame) = table.frames.get_mut(self.index) {
             frame.data = self.data.take();
@@ -114,9 +131,11 @@ impl Drop for ReadGuard<'_> {
             } else {
                 None
             };
+            logged = frame.key.zip(frame.dirty);
         }
         let wanted = table.waiting > 0;
         drop(table);
+        if let Some((key, lsn)) = logged { self.pool.hint(key, lsn); }
         if wanted { self.pool.available.notify_all(); }
     }
 }
@@ -156,8 +175,39 @@ impl BufferPool {
                 key: None, data: None, pinned: false, recent: false, dirty: None,
             });
         }
+        let mut hints = Vec::new();
+        let count = (frames / PER_HINT).max(1);
+        hints.try_reserve_exact(count).map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
+        hints.resize_with(count, Hint::default);
         Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0),
-            spare: Mutex::new(Spare { made: 0, pages: Vec::new() }) })
+            spare: Mutex::new(Spare { made: 0, pages: Vec::new() }), hints })
+    }
+
+    /// Where the hint of a page is. Pages next to each other have their own.
+    fn hint_of(&self, (rel, n): PageId) -> Option<&Hint> {
+        let place = u64::from(rel).wrapping_mul(0x9E37_79B9).wrapping_add(u64::from(n));
+        self.hints.get((place as usize).checked_rem(self.hints.len())?)
+    }
+
+    fn hint(&self, key: PageId, lsn: u64) {
+        if let Some(hint) = self.hint_of(key) {
+            hint.lsn.store(lsn, Ordering::Relaxed);
+            hint.page.store(packed(key), Ordering::Relaxed);
+        }
+    }
+
+    /// The pool gives up a page.
+    fn unhint(&self, key: PageId) {
+        if let Some(hint) = self.hint_of(key).filter(|h| h.page.load(Ordering::Relaxed) == packed(key)) {
+            hint.page.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a hint says that the page is here and that its next change
+    /// needn't log all of it.
+    fn hinted(&self, key: PageId) -> bool {
+        self.hint_of(key).map_or(false, |h| h.page.load(Ordering::Relaxed) == packed(key)
+            && h.lsn.load(Ordering::Relaxed) > self.redo.load(Ordering::Acquire))
     }
 
     pub fn files(&self) -> &Arc<DataFiles> {
@@ -265,6 +315,15 @@ impl BufferPool {
         Ok(())
     }
 
+    /// A page whose next change replaces all of it. So it comes empty, and its
+    /// file isn't read. The caller makes that change before anyone may look.
+    pub fn pin_blank(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {
+        let mut guard = self.pin(rel, n, false)?;
+        self.fill(&mut guard.data, &[0; PAGE_SIZE]);
+        guard.dirty = true;
+        Ok(WriteGuard(guard))
+    }
+
     /// Without `load` a page that isn't in the pool comes with whatever the
     /// frame had. The caller must fill it before anyone else can look.
     fn pin(&self, rel: u32, n: u32, load: bool) -> Result<ReadGuard<'_>, SqlError> {
@@ -299,6 +358,7 @@ impl BufferPool {
             Ok(image) => {
                 if let Some(previous) = old {
                     table.index.remove(&previous);
+                    self.unhint(previous);
                 }
                 let f = table.frames.get_mut(i).ok_or_else(internal)?;
                 f.key = Some(key);
@@ -331,6 +391,26 @@ impl BufferPool {
         }
         let mut table = self.lock();
         table.warming = table.warming.saturating_sub(1);
+    }
+
+    /// Those of `pages` that aren't in memory, or of which `unlogged` may make
+    /// a copy. That is none for most commits, and as a rule the hints say so.
+    /// If one is wrong, the page is loaded or copied when it is changed.
+    /// Somebody is about to change all of them, as with `warm`.
+    pub fn unready(&self, pages: &BTreeSet<PageId>) -> Vec<PageId> {
+        let mut rest = Vec::new();
+        for key in pages { if !self.hinted(*key) { rest.push(*key); } }
+        if rest.is_empty() { return rest; }
+        let pages = std::mem::take(&mut rest);
+        let mut table = self.lock();
+        for key in &pages {
+            let f = match table.index.get(key).copied() { Some(i) => table.frames.get_mut(i), None => None };
+            let Some(f) = f else { rest.push(*key); continue; };
+            f.recent = true;
+            if f.pinned || f.key != Some(*key) { continue; }
+            if f.data.as_deref().map_or(false, |p| page::lsn(p) != 0 && self.needs_image(p)) { rest.push(*key); }
+        }
+        rest
     }
 
     /// Which of these pages of a relation the pool has, or is writing out.
@@ -674,19 +754,32 @@ mod tests {
             page::set_lsn(p, 5);
         }
         assert!(pool.unlogged(1, 0).is_none());
+        let all: BTreeSet<PageId> = [(1, 0), (1, 1), (1, 2), (1, 3), (2, 0)].into_iter().collect();
+        assert!(pool.unready(&all) == vec![(1, 3), (2, 0)]);
         pool.set_redo_lsn(5);
+        assert!(pool.unready(&all) == vec![(1, 0), (1, 1), (1, 2), (1, 3), (2, 0)]);
         let copy = pool.unlogged(1, 0).unwrap();
         assert!(*copy == *pool.pin_read(1, 0).unwrap().page().unwrap());
         // It lets go of the page, and waits for nobody who has it.
         let guard = pool.pin_write(1, 1).unwrap();
-        assert!(pool.unlogged(1, 1).is_none());
+        assert!(pool.unlogged(1, 1).is_none() && pool.unready(&all).first() == Some(&(1, 0)) && !pool.unready(&all).contains(&(1, 1)));
         drop(guard);
         assert!(pool.unlogged(1, 1).is_some() && pool.unlogged(1, 1).is_some());
         // Not a page of rows, not in memory, and never written.
         assert!(pool.unlogged(1, 2).is_none() && pool.unlogged(1, 3).is_none() && pool.unlogged(2, 0).is_none());
         drop(pool.pin_read(1, 3));
         assert!(pool.unlogged(1, 3).is_none());
+        assert!(!pool.hinted((1, 0)) && pool.unready(&all).contains(&(1, 0)));
         page::set_lsn(pool.pin_write(1, 0).unwrap().page_mut().unwrap(), 6);
         assert!(pool.unlogged(1, 0).is_none());
+        assert!(pool.hinted((1, 0)) && !pool.unready(&all).contains(&(1, 0)));
+        // A hint goes with the next checkpoint, and with its page.
+        pool.set_redo_lsn(6);
+        assert!(!pool.hinted((1, 0)));
+        pool.set_redo_lsn(5);
+        assert!(pool.hinted((1, 0)));
+        for _ in 4..9 { files.extend(1).unwrap(); }
+        for n in 4..9 { drop(pool.pin_read(1, n).unwrap()); }
+        assert!(!pool.hinted((1, 0)) && pool.unready(&all).contains(&(1, 0)));
     }
 }

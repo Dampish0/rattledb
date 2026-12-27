@@ -13,10 +13,12 @@ use types::Value;
 
 #[path = "by_key.rs"]
 mod by_key;
-pub use by_key::{Found, Sight};
+pub use by_key::{Found, Seen, Sight};
 #[path = "first.rs"]
 mod first;
 pub use first::{First, Made, Piece, Reader};
+#[path = "follow.rs"]
+mod follow;
 
 pub type TransactionId = u64;
 pub type CommandId = u64;
@@ -761,6 +763,15 @@ impl Drop for Root {
     fn drop(&mut self) { self.image.home.meter.sub(self.charge); }
 }
 
+/// What became of a row in a newer image.
+pub(crate) enum Fate {
+    /// It is the same version in the same place.
+    Same,
+    /// It is this version now, at this address.
+    Newer(Tid,Bytes),
+    Gone,
+}
+
 #[derive(Clone)]
 pub struct SnapshotGuard(Arc<Root>);
 
@@ -884,25 +895,49 @@ impl SnapshotGuard {
     /// ones when an image is built from the store.
     pub(crate) fn related(&self, other: &Self) -> bool { self.0.image.generation == other.0.image.generation }
 
-    /// Every version has its own number, even one that a no-op UPDATE
-    /// made. A move keeps the ID.
+    /// The slot of the identity of the row at `tid`, and the number of its version.
+    pub(crate) fn mark(&self, rel: u32, tid: Tid) -> Result<Option<(u64,u64)>,SqlError> {
+        let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(None); };
+        Ok(rows.get(&tid)?.map(|r| (r.1.0,r.1.1)))
+    }
+
+    /// What became of the row that `prior` has at `tid` and that had the `mark`
+    /// `old` there. Every version has its own number, even one that a no-op
+    /// UPDATE made. A move keeps the slot.
+    pub(crate) fn pursue(&self, prior:&Self,rel:u32,tid:Tid,old:(u64,u64)) -> Result<Fate,SqlError> {
+        // No row of one has its identity in the other.
+        if !self.related(prior) { return Ok(Fate::Gone); }
+        if Arc::ptr_eq(&self.0,&prior.0) { return Ok(Fate::Same); }
+        let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
+        let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
+        if rows.same(before) { return Ok(Fate::Same); }
+        let of = |(at,(slot,version,bytes)): &RowEntry| {
+            if *at != tid || *slot != old.0 { return None; }
+            Some(if *version == old.1 { Fate::Same } else { Fate::Newer(tid,bytes.clone()) })
+        };
+        if let Some(fate) = rows.glance(&tid,true,&of) { return Ok(fate); }
+        if let Some(now) = rows.get(&tid)? { if let Some(fate) = of(&now) { return Ok(fate); } }
+        // It moved after `prior`, so its version is a later one.
+        let mut found = Fate::Gone;
+        rows.since(prior.0.image.cut,|(t,(slot,_,bytes))| {
+            if *slot != old.0 { return Ok(true); }
+            found = Fate::Newer(*t,bytes.clone());
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    /// `pursue` for a row that hasn't been looked at: where it is now, and
+    /// whether as another version. A move keeps the ID.
     pub(crate) fn follow(&self, prior:&Self,rel:u32,tid:Tid) -> Result<Option<(Tid,bool)>,SqlError> {
         // No row of one has its identity in the other.
         if !self.related(prior) { return Ok(None); }
-        let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
-        let old = before.get(&tid)?.ok_or_else(corrupt)?.1;
-        let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
-        if rows.same(before) { return Ok(Some((tid,false))); }
-        if let Some((_,now)) = rows.get(&tid)? {
-            if now.0 == old.0 { return Ok(Some((tid,now.1 != old.1))); }
-        }
-        // It moved after `prior`, so its version is a later one.
-        let mut found = None;
-        rows.since(prior.0.image.cut,|(t,now)| {
-            if now.0 == old.0 { found = Some((*t,true)); }
-            Ok(found.is_none())
-        })?;
-        Ok(found)
+        let old = prior.mark(rel,tid)?.ok_or_else(corrupt)?;
+        Ok(match self.pursue(prior,rel,tid,old)? {
+            Fate::Same => Some((tid,false)),
+            Fate::Newer(t,_) => Some((t,true)),
+            Fate::Gone => None,
+        })
     }
 
     /// Whether `other` holds exactly this root's version of the row at `tid`.
