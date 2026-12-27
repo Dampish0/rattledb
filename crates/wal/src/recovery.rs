@@ -117,6 +117,9 @@ struct Analysis {
     next_rel: u32,
     analyzed: u64,
     undo_from: Lsn,
+    /// Whether a transaction may have begun before `undo_from`: this
+    /// checkpoint doesn't say that none did. That part of the log may be gone.
+    earlier: bool,
 }
 
 impl Analysis {
@@ -148,7 +151,8 @@ impl Analysis {
             for (xid, last) in active_xids {
                 self.txn(xid, Txn::Active(last))?;
                 if last != 0 {
-                    self.undo_from = if record.flags & 1 != 0 { control.redo_lsn } else { 0 };
+                    self.undo_from = control.redo_lsn;
+                    self.earlier = record.flags & 1 == 0;
                 }
             }
         }
@@ -159,7 +163,7 @@ impl Analysis {
     fn scan(reader: &mut Reader, control: Option<Control>) -> Result<Analysis, SqlError> {
         let mut table = Analysis {
             txns: HashMap::new(), dirty: HashMap::new(), next_xid: 1, next_rel: 1,
-            analyzed: 0, undo_from: reader.position(),
+            analyzed: 0, undo_from: reader.position(), earlier: false,
         };
         if let Some(c) = control {
             table.seed(reader, c)?;
@@ -296,13 +300,11 @@ fn apply_group<H: RecoveryHandler>(
 }
 
 /// End pointers have no length trailer. Index only losers' record boundaries,
-/// never their payloads. A chain can reach behind the checkpoint.
-fn undo<H: RecoveryHandler>(
-    dir: &str, size: u64, wal: &Wal, table: &Analysis, handler: &mut H, report: &mut RecoveryReport,
-) -> Result<(), SqlError> {
+/// never their payloads.
+fn boundaries(dir: &str, size: u64, from: Lsn, table: &Analysis, until: Lsn) -> Result<HashMap<Lsn, Lsn>, SqlError> {
     let mut starts = HashMap::new();
-    let mut scan = Reader::with_segment_size(dir, table.undo_from, size)?;
-    while scan.position() < report.end_lsn {
+    let mut scan = Reader::with_segment_size(dir, from, size)?;
+    while scan.position() < until {
         let start = scan.position();
         let (end, rec) = scan.next_record()?.ok_or_else(|| corrupt("gap in WAL undo range"))?;
         if matches!(table.txns.get(&rec.xid), Some(Txn::Active(_))) {
@@ -310,11 +312,24 @@ fn undo<H: RecoveryHandler>(
             starts.insert(end, start);
         }
     }
+    Ok(starts)
+}
+
+/// Take back what the losers did. A chain can reach behind the checkpoint.
+fn undo<H: RecoveryHandler>(
+    dir: &str, size: u64, wal: &Wal, table: &Analysis, handler: &mut H, report: &mut RecoveryReport,
+) -> Result<(), SqlError> {
+    let mut starts = boundaries(dir, size, table.undo_from, table, report.end_lsn)?;
+    let mut earlier = table.earlier;
     for (&xid, &txn) in &table.txns {
         if let Txn::Active(mut cursor) = txn {
             let mut last = cursor;
             let mut pending = Vec::new();
             while cursor != 0 {
+                if earlier && !starts.contains_key(&cursor) {
+                    earlier = false;
+                    starts = boundaries(dir, size, 0, table, report.end_lsn)?;
+                }
                 let start = *starts.get(&cursor).ok_or_else(|| corrupt("missing WAL predecessor"))?;
                 let (end, rec) = fetch(dir, size, start, xid)?;
                 if end != cursor || rec.prev_lsn > start {

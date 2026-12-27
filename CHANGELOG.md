@@ -10,6 +10,7 @@ This release corrects wrong results of 0.5.0.
 
 ### Fixed
 
+- A server that stopped during a long commit, after a `CHECKPOINT` or the start of a base backup beside that commit, starts again. It ended with "gap in WAL undo range" if the log had ever been longer than 64 MB. This version also opens a data directory that an older one no longer does for this reason, with all commits in it.
 - `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number. `<>` with such a number no longer leaves out large negative ones.
 - A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
 - `MERGE` through a view over a table with row-level policies, for users to whom these policies apply: together with an `INSERT` action it saw and changed rows that the policies hide. It now follows the policies of the table, as `UPDATE` and `DELETE` through a view did already. `MERGE` with `DO NOTHING` that reads no column follows the policies for `SELECT`.

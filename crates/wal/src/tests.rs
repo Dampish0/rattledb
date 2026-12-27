@@ -400,6 +400,36 @@ fn recover_twice() {
     assert!(handler.live == vec![c] && handler.events == calls);
 }
 
+/// A checkpoint beside a transaction, once the log before it is gone.
+#[test]
+fn undo_without_the_beginning_of_the_log() {
+    let dir = scratch("undo_pruned");
+    let wal = ok(Wal::with_segment_size(&dir, 1024));
+    for _ in 0..40 { ok(wal.append(&logical(3, 0, 100))); }
+    let redo = ok(wal.commit(3, 0, true));
+    let a = ok(wal.append(&logical(5, 0, 100)));
+    let active = Kind::Checkpoint { redo_lsn: redo, dirty_pages: vec![], active_xids: vec![(5, a)], next_xid: 6, next_rel: 8 };
+    ok(checkpoint(&wal, a, active));
+    let b = ok(wal.append(&logical(5, a, 100)));
+    ok(wal.flush_to(b));
+    ok(wal.prune(redo));
+    assert!(!fs::exists(segment::path(&dir, 0)).unwrap_or(true));
+    drop(wal);
+    let mut handler = Mock { events: Vec::new(), live: Vec::new(), fail: false };
+    let report = ok(recover_with_segment_size(&dir, 1024, &mut handler));
+    assert!(report.undone == 2 && report.in_flight == 1 && handler.live.is_empty());
+    // One that began before the redo boundary is found while the log is whole.
+    let dir = scratch("undo_earlier");
+    let wal = ok(Wal::with_segment_size(&dir, 1024));
+    let a = ok(wal.append(&logical(5, 0, 100)));
+    let active = Kind::Checkpoint { redo_lsn: a, dirty_pages: vec![], active_xids: vec![(5, a)], next_xid: 6, next_rel: 8 };
+    ok(checkpoint(&wal, a, active));
+    drop(wal);
+    let mut handler = Mock { events: Vec::new(), live: vec![a], fail: false };
+    let report = ok(recover_with_segment_size(&dir, 1024, &mut handler));
+    assert!(report.undone == 1 && handler.live.is_empty());
+}
+
 #[test]
 fn interrupted_undo() {
     let dir = scratch("interrupted");
