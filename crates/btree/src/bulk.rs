@@ -21,23 +21,47 @@ pub struct Leaf<'a> {
     block: u32,
     left: u32,
     right: u32,
-    pairs: &'a [(&'a [u8], Tid)],
+    body: Body<'a>,
+}
+
+/// What a new leaf gets.
+enum Body<'a> {
+    Pairs(&'a [(&'a [u8], Tid)]),
+    /// So many pairs, as it stores them.
+    Stored(usize, &'a [u8]),
+}
+
+impl<'a> Leaf<'a> {
+    pub(crate) fn of(block: u32, (left, right): (u32, u32), pairs: &'a [(&'a [u8], Tid)]) -> Leaf<'a> {
+        Leaf { block, left, right, body: Body::Pairs(pairs) }
+    }
+
+    pub(crate) fn stored(block: u32, (left, right): (u32, u32), count: usize, entries: &'a [u8]) -> Leaf<'a> {
+        Leaf { block, left, right, body: Body::Stored(count, entries) }
+    }
 }
 
 impl Leaf<'_> {
     pub fn block(&self) -> u32 { self.block }
 
     /// The page. Needs nothing but the pairs, so any thread can make it.
-    pub fn page(&self) -> Result<Box<Page>, SqlError> { node::leaf(self.left, self.right, self.pairs) }
+    pub fn page(&self) -> Result<Box<Page>, SqlError> {
+        match self.body {
+            Body::Pairs(pairs) => node::leaf(self.left, self.right, pairs),
+            Body::Stored(count, entries) => node::stored(self.left, self.right, count, entries),
+        }
+    }
 
     /// Whether this is the page.
     pub fn is(&self, page: &Page) -> bool {
-        Raw::leaf(page).map_or(false, |raw| raw.holds(self.left, self.right, self.pairs))
+        let Body::Pairs(pairs) = self.body else { return false; };
+        Raw::leaf(page).map_or(false, |raw| raw.holds(self.left, self.right, pairs))
     }
 
     fn edge(&self) -> Result<Edge, SqlError> {
+        let Body::Pairs(pairs) = self.body else { return Err(internal()); };
         let end = |pair: Option<&(&[u8], Tid)>| pair.map(|(k, tid)| key::physical(k.to_vec(), *tid)).unwrap_or_default();
-        Ok(Edge { block: self.block, low: end(self.pairs.first()), high: end(self.pairs.last()) })
+        Ok(Edge { block: self.block, low: end(pairs.first()), high: end(pairs.last()) })
     }
 }
 
@@ -103,13 +127,13 @@ pub fn outline<'a>(pairs: &'a [(&'a [u8], Tid)], first: u32) -> Vec<Leaf<'a>> {
         let size = k.len().saturating_add(8);
         if used > 0 && used.saturating_add(size) > target {
             let right = block.saturating_add(1);
-            leaves.push(Leaf { block, left, right, pairs: pairs.get(from..n).unwrap_or_default() });
+            leaves.push(Leaf::of(block, (left, right), pairs.get(from..n).unwrap_or_default()));
             (left, block) = (block, right);
             (from, used) = (n, 0);
         }
         used = used.saturating_add(size);
     }
-    leaves.push(Leaf { block, left, right: 0, pairs: pairs.get(from..).unwrap_or_default() });
+    leaves.push(Leaf::of(block, (left, 0), pairs.get(from..).unwrap_or_default()));
     leaves
 }
 
@@ -265,7 +289,7 @@ impl Btree {
         let mut leaves = Vec::with_capacity(cuts.len());
         let mut from = 0;
         for cut in cuts {
-            leaves.push(Leaf { block: cut.block, left: cut.left, right: cut.right, pairs: pairs.get(from..cut.end).ok_or_else(internal)? });
+            leaves.push(Leaf::of(cut.block, (cut.left, cut.right), pairs.get(from..cut.end).ok_or_else(internal)?));
             from = cut.end;
         }
         let made = pages.leaves(self.rel, &leaves)?;

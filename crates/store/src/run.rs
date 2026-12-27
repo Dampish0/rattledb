@@ -6,7 +6,7 @@
 use super::*;
 use crate::private::Change;
 use crate::recovery;
-use crate::txn::{heap, Step};
+use crate::txn::{heap, KeySource, Step};
 use btree::NewPair;
 use storage::{heap_page, ops, Page, PageOp, Part, RunLog};
 use types::Value;
@@ -284,7 +284,7 @@ impl Txn {
             let prev = self.last;
             let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
             self.last = end;
-            self.steps.push(Step::pairs(start, prev, undo, from));
+            self.steps.push(Step::pairs(start, prev, Arc::new(undo), KeySource::Each(from)));
             s.active = Some((self.xid, self.last));
             if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
         }

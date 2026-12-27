@@ -281,8 +281,9 @@ ahead.
 
 On the serialized path the threads also lay the rows of a table into whole
 pages with their log records, and into leaves of the image
-(`store/src/slab.rs`, `store/src/noted.rs`). The session only numbers the
-pages and appends them, 128 at a time. That needs 1,000 rows or more that
+(`store/src/slab.rs`, `store/src/noted.rs`), and sort the keys of its indexes
+(`store/src/slab_pairs.rs`). The session only numbers the
+pages and appends them, 128 at a time, with the pairs of each index. That needs 1,000 rows or more that
 each fit on a page; others go in as before. A thread syncs the log behind
 the load, so the session itself seldom waits for the disk. Other writers
 wait while such a load is applied, but not while its client sends.

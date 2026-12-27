@@ -213,8 +213,18 @@ commits and up to `max_parallel_workers_per_gather` others fill them and encode
 their log records, checksums included; the records are appended by the one
 thread, in the order that they would have without help.
 
-An index that has no pairs yet and gets at least 1,000 is built from its
-leaves up instead. First the undo records of all pairs are logged, then the new
+A `COPY` on the serialized path of at least 1,000 rows at a time brings its
+pairs with it (`store/src/slab_pairs.rs`): the threads that lay the rows into
+pages also sort the keys of each index, and make the undo records and the
+leaves of the image. The session fills in the numbers of the pages, logs the
+undo and adds the pairs, behind all others with `Btree::extend` if their keys
+are larger, else as a run. It first asks whether a unique key is there twice or
+already, and if so writes the rows one by one, which finds the error. Such an
+undo record keeps no values of its keys; a transaction that is prepared for a
+two-phase commit reads them from its rows.
+
+An index that has no pairs yet and gets at least 1,000 in another way is built
+from its leaves up instead. First the undo records of all pairs are logged, then the new
 leaves, the levels above them, and last the metapage. Until then nothing refers
 to the new blocks, so a crash before it leaves an empty index, and undoing
 pairs that aren't there changes nothing.

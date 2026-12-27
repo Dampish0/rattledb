@@ -314,6 +314,7 @@ def cases():
     yield from copy_together()
     yield from copy_end()
     yield from copy_skip()
+    yield from copy_large()
 
 
 def latin1():
@@ -623,6 +624,58 @@ def copy_skip():
     yield 'skip marker table', simple('create table proto_skip(a int, c int default 7, d int)')
     yield 'skip marker', simple("copy proto_skip from stdin (on_error ignore, default 'D')"), (b'd', b'x\tD\tD\n'), done
     yield 'skip marker rows', simple('select * from proto_skip; drop table proto_skip; drop type skip_both, skip_pair, skip_mood; drop domain skip_pos')
+
+
+def copy_large():
+    """More than 4 MB at once, which threads make into pages of the table and
+    leaves of its indexes. The keys come in every order, behind those there
+    are and between them, and some of them twice."""
+    def load(name, rows, tail='', into='proto_large'):
+        data = b''.join(b'%s\t%d\t%s\n' % (b'\\N' if a is None else b'%d' % a if isinstance(a, int) else a, b, b't%07d' % (b * 7919 % 1000003) + b'x' * 70)
+                        for a, b in rows)
+        frames = tuple((b'd', data[at:at + 60000]) for at in range(0, len(data), 60000))
+        return ('large ' + name, simple('copy %s from stdin %s' % (into, tail)), *frames, done)
+
+    def look(name, table='proto_large'):
+        # By way of the table, and of each index.
+        return 'large %s rows' % name, simple(
+            f'select count(*), sum(a::bigint), sum(b::bigint), min(t), max(t), count(distinct t) from {table}; '
+            f'set enable_seqscan = off; set enable_bitmapscan = off; select count(*), sum(b) from {table} where a between 1000 and 90000; '
+            f'select a, b from {table} where a > 59990 order by a limit 3; select a, b from {table} order by a desc nulls last limit 2; '
+            f'select b, t from {table} order by t desc, b limit 3; select b, t from {table} where t like \'t05%\' order by t desc, b limit 3; '
+            f'select a, b from {table} where b % 1000 = 7 order by b % 1000, a limit 3; reset enable_seqscan; reset enable_bitmapscan')
+
+    count = 52000
+    mixed = [(n * 7919) % count for n in range(count)]
+    yield 'large setup', simple('create table proto_large(a int primary key, b int not null, t text); create index on proto_large(t desc, b); '
+                                'create index on proto_large(b)')
+    yield load('rising', ((n * 2, n) for n in range(count)))
+    yield look('rising')
+    yield load('between', ((n * 2 + 1, n) for n in mixed))
+    yield look('between')
+    yield load('falling', ((300000 - n, n) for n in range(count)))
+    yield look('falling')
+    # The first bad line is the one that is told.
+    yield load('twice', ((400000 + (n if n != 51000 else 17), n) for n in range(count)))
+    yield load('there already', ((400000 + n if n != 30000 else 5, n) for n in range(count)))
+    yield load('twice before a bad value', ((b'x' if n == 40001 else 400000 + (n if n != 40000 else 17), n) for n in range(count)))
+    yield load('bad value before twice', ((b'x' if n == 40000 else 400000 + (n if n != 40001 else 17), n) for n in range(count)))
+    yield load('null', ((None if n == 45000 else 400000 + n, n) for n in range(count)))
+    yield load('ignored', ((b'x' if n % 25000 == 3 else 400000 + n, n) for n in range(count)), '(on_error ignore)')
+    yield look('ignored')
+    yield 'large begin', simple('begin; delete from proto_large where a >= 200000; savepoint s')
+    yield load('undone', ((500000 + n, n) for n in range(count)))
+    yield 'large back', simple('rollback to s')
+    yield load('again', ((500000 + n, n) for n in mixed))
+    yield 'large commit', simple('update proto_large set a = a + 1000000 where a between 500000 and 500010; commit')
+    yield look('again')
+    yield 'large nulls setup', simple('create table proto_large_null(a int unique, b int unique nulls not distinct, t text)')
+    yield load('nulls', ((None if n % 3 == 0 else n, n) for n in mixed), into='proto_large_null')
+    yield look('nulls', 'proto_large_null')
+    yield load('nulls and twice', ((None, count + n % 51999) for n in range(count)), into='proto_large_null')
+    yield load('nulls again', ((None, count + n) for n in mixed), into='proto_large_null')
+    yield look('nulls again', 'proto_large_null')
+    yield 'large cleanup', simple('drop table proto_large, proto_large_null')
 
 
 def copy_together():

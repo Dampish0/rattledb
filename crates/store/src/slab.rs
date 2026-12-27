@@ -6,6 +6,7 @@ use super::*;
 use crate::bytes::Bytes;
 use crate::leaves::{cut, Cut, Fresh, Loose, RowEntry};
 use crate::run::Records;
+use crate::slab_pairs::{FlatKeys, Order, Pairs};
 use crate::txn::heap;
 use storage::{heap_page, ops, Page};
 use types::Value;
@@ -57,11 +58,12 @@ impl Flat {
 }
 
 /// How the writer on the serialized path wants slabs for a table.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Layer {
     rel: u32,
     phys: u32,
     xmin: u32,
+    indexes: Arc<Vec<Order>>,
 }
 
 /// New rows of a table, ready to go in.
@@ -71,6 +73,7 @@ pub struct Slab {
     counts: Vec<usize>,
     pages: Vec<(Box<Page>, PageFrame)>,
     leaves: Vec<Cut<RowEntry>>,
+    pairs: Vec<Pairs>,
     count: usize,
     size: usize,
 }
@@ -84,27 +87,35 @@ impl Loose for Whole {
 }
 
 impl Layer {
-    /// Make a slab of these rows, or give them back if they have to go in
+    /// Make a slab of these rows and their keys for each index, in the order
+    /// that the layer was asked for. They come back if they have to go in
     /// another way.
-    pub fn lay(&self, mut rows: Flat) -> Result<Slab, Flat> {
-        if rows.count() < LEAST { return Err(rows); }
-        let (counts, pages) = match self.pages(&mut rows) { Ok(Some(made)) => made, _ => return Err(rows) };
+    pub fn lay(&self, mut rows: Flat, keys: Vec<FlatKeys>) -> Result<Slab, (Flat, Vec<FlatKeys>)> {
+        if rows.count() < LEAST || keys.len() != self.indexes.len() { return Err((rows, keys)); }
+        let (counts, pages) = match self.pages(&mut rows) { Ok(Some(made)) => made, _ => return Err((rows, keys)) };
+        let mut places: Vec<Tid> = Vec::with_capacity(rows.count());
+        for (n, held) in (0u32..).zip(&counts) {
+            for slot in (0u16..).take(*held) { places.push((n, slot)); }
+        }
+        let mut pairs = Vec::with_capacity(keys.len());
+        for (order, keys) in self.indexes.iter().zip(&keys) {
+            if let Ok(made) = order.pairs(keys, &places) { pairs.push(made); }
+        }
+        if pairs.len() != keys.len() { return Err((rows, keys)); }
+        drop(keys);
         let Flat { bytes, ends } = rows;
         let (count, size) = (ends.len(), bytes.len());
         // The leaves copy their rows from here, so that they share no memory.
         let all = Arc::new(bytes);
         let mut new = Vec::with_capacity(count);
-        let mut ends = ends.into_iter();
         let mut from = 0usize;
-        for (n, held) in (0u32..).zip(&counts) {
-            for (slot, end) in (0u16..).zip(ends.by_ref().take(*held)) {
-                let part = Bytes::part(all.clone(), from, end.saturating_sub(from));
-                // The image numbers it.
-                new.push(Whole(((n, slot), (0, 0, part))));
-                from = end;
-            }
+        for (place, end) in places.into_iter().zip(ends) {
+            let part = Bytes::part(all.clone(), from, end.saturating_sub(from));
+            // The image numbers it.
+            new.push(Whole((place, (0, 0, part))));
+            from = end;
         }
-        Ok(Slab { layer: *self, counts, pages, leaves: cut(new), count, size })
+        Ok(Slab { layer: self.clone(), counts, pages, leaves: cut(new), pairs, count, size })
     }
 
     /// The pages, with how many rows each has. None if one is too long.
@@ -139,9 +150,10 @@ impl Slab {
 }
 
 impl Txn {
-    /// How to make slabs for a load of about `size` bytes into this table.
-    /// None on the private path, and if its pages have room for much of it.
-    pub fn layer(&self, rel: u32, size: usize) -> Result<Option<Layer>, SqlError> {
+    /// How to make slabs for a load of about `size` bytes into this table and
+    /// its indexes, each with the columns of its keys. None on the private
+    /// path, and if the table's pages have room for much of it.
+    pub fn layer(&self, rel: u32, size: usize, indexes: &[(u32, Vec<usize>)]) -> Result<Option<Layer>, SqlError> {
         if self.private.enabled || self.snapshot.is_some() || self.owner.is_none() || !self.gathers(rel) { return Ok(None); }
         let db = self.shared()?;
         let (phys, table) = {
@@ -151,12 +163,26 @@ impl Txn {
             (phys, heap(&s, phys)?)
         };
         if crate::prebuilt::tail(&db, phys, &table, size)?.is_none() { return Ok(None); }
-        Ok(Some(Layer { rel, phys, xmin: self.row_xid()? }))
+        let mut orders = Vec::with_capacity(indexes.len());
+        for (index, columns) in indexes {
+            let (phys, tree) = self.tree(*index)?;
+            orders.push(Order::new(*index, phys, tree.specification().clone(), columns.clone()));
+        }
+        Ok(Some(Layer { rel, phys, xmin: self.row_xid()?, indexes: Arc::new(orders) }))
     }
 
-    /// Put a slab into its table. Where its rows went, in their order.
+    /// Whether no index has one of the slab's keys that it may not have twice.
+    pub fn slab_fits(&self, slab: &Slab) -> Result<bool, SqlError> {
+        for pairs in &slab.pairs {
+            if !self.pairs_fit(pairs)? { return Ok(false); }
+        }
+        Ok(true)
+    }
+
+    /// Put a slab that fits into its table and the indexes. Where its rows
+    /// went, in their order.
     pub fn append_slab(&mut self, slab: Slab) -> Result<Vec<Tid>, SqlError> {
-        let Slab { layer, counts, pages, mut leaves, count, size } = slab;
+        let Slab { layer, counts, pages, mut leaves, pairs, count, size } = slab;
         if layer.xmin != self.row_xid()? { return Err(corrupt()); }
         let db = self.shared()?;
         // The number that each page gets.
@@ -191,8 +217,8 @@ impl Txn {
         for row in leaves.iter_mut().flat_map(|part| Arc::make_mut(&mut part.items)) {
             row.0.0 = *places.get(row.0.0 as usize).ok_or_else(corrupt)?;
         }
-        if self.journal.limit == 0 { return Ok(tids); }
-        self.journal.load(layer.rel, Fresh { rows: leaves, pairs: Vec::new() }, count, size);
+        if self.journal.limit != 0 { self.journal.load(layer.rel, Fresh { rows: leaves, pairs: Vec::new() }, count, size); }
+        for made in pairs { self.append_pairs(&places, made)?; }
         Ok(tids)
     }
 }

@@ -50,7 +50,10 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
   that has at most `most`, two levels and no free pages, which `room_to_fill`
   finds out. The old tree's blocks become free pages. The caller has logged the
   new pairs' undo.
-- These three hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
+- `extend(strip, pages)` adds pairs that come behind all others, also to an
+  empty tree, and `ends_before(key)` says whether they would ([Pairs behind all
+  others](#pairs-behind-all-others)). The caller has logged their undo.
+- These four hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
   whose blocks are already reserved and returns each page with the end of its log
   record, so that the caller can have several threads encode them. `append`
   logs the levels above and the metapage, one record at a time.
@@ -122,6 +125,28 @@ instead of once per pair. Each leaf is logged as Insert records, or as one
 image when that is shorter. When keys arrive in rising order, the leaf at the
 right edge splits at 90 %, not in the middle, so such an index stays dense.
 `delete_run` is its inverse; a pair that isn't there is no error.
+
+## Pairs behind all others
+
+`extend` (`right.rs`) takes a `Strip`: sorted pairs in the bytes that a leaf
+stores. An undo record of the store holds a run in the same bytes, so a load
+makes them once for both. Pairs of the key that the tree ends with come behind
+it by their addresses, except in a unique index. The last leaf is filled up to
+90 %. For the rest:
+
+1. New leaves are made, each from a part of the strip, logged whole and put
+   into the pool. Their blocks follow each other in the file.
+2. The inner pages that lead to the last leaf are written again, to new blocks,
+   with the pivots of all new leaves but the first. Nothing refers to them yet.
+3. The last leaf also gets the first pair of the new leaves. A split record on
+   block zero then says that this leaf splits there, with the first new leaf as
+   its right half and the new inner pages as the tree.
+4. The split is completed like any other, and the old inner pages become free.
+
+So a leaf is logged once, not three times, and no record is of a new kind.
+After a crash before step 3 the tree has what it had and maybe some of the new
+pairs, which their undo removes. The new blocks are then lost until the index
+is built again, as after other interrupted splits.
 
 ## Incomplete splits
 
