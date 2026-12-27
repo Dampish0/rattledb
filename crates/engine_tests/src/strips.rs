@@ -28,9 +28,15 @@ fn asked(db: &mut Engine, budget: &Budget, queries: &[String]) -> Vec<Result<Vec
 }
 
 #[test]
-fn packed_arrays_answer_like_rows() {
+fn packed_arrays_answer_like_rows() { compared("ample",1 << 28); }
+
+/// There is memory for a small part of the rows.
+#[test]
+fn packed_arrays_without_their_rows_answer_like_rows() { compared("scarce",1 << 20); }
+
+fn compared(name: &str, memory: usize) {
     let dir = match std::env::var("TEST_TMPDIR") {
-        Ok(d) => format!("{}/packed_arrays", d),
+        Ok(d) => format!("{}/packed_{}", d, name),
         Err(_) => panic!("missing TEST_TMPDIR"),
     };
     let mut db = match Engine::open(&dir, Options { frames: 64, ..Options::default() }) {
@@ -38,8 +44,7 @@ fn packed_arrays_answer_like_rows() {
         Err(e) => panic!("open failed: {:?}", e),
     };
     // Without a file to put rows in, an image keeps no arrays.
-    // The second one has memory for a small part of the rows.
-    let budgets = [1usize << 28,1 << 20].map(|bytes| match Budget::new(bytes).with_scratch(&format!("{}/scratch{}",dir,bytes),1 << 28) { Ok(b) => b, Err(e) => panic!("{:?}",e) });
+    let budget = match Budget::new(memory).with_scratch(&format!("{}/scratch",dir),1 << 28) { Ok(b) => b, Err(e) => panic!("{:?}",e) };
     // In the middle there are only NULLs, and each part has texts of its own.
     let made = run(&mut db, "create table t(id int, a int, n numeric(12,2), x text, f float8, e int); \
         insert into t select g, case when g between 9000 and 14000 then null else g*37%911 end, \
@@ -102,20 +107,17 @@ fn packed_arrays_answer_like_rows() {
     for change in ["", "update t set x = 'new'||id%70, a = a + 1 where id between 3000 and 3400", "update t set x = 'other'||id%90 where id between 17000 and 19000",
         "delete from t where id%450 = 0", "update t set a = null, x = null, n = 1 where id between 20000 and 24500", "alter table t add z int default 4"] {
         if !change.is_empty() { if let Err(e) = run(&mut db,change) { panic!("{:?}",e); } }
-        for budget in &budgets {
-            for (at,pair) in asked(&mut db,budget,&both).chunks(2).enumerate() {
-                let [arrays,rows] = pair else { panic!("a query alone") };
-                assert!(arrays == rows,"{} after {}: {:?} for {:?}",queries[at % queries.len()],change,arrays,rows);
-            }
-            assert!(budget.live() <= budget.limit());
+        for (at,pair) in asked(&mut db,&budget,&both).chunks(2).enumerate() {
+            let [arrays,rows] = pair else { panic!("a query alone") };
+            assert!(arrays == rows,"{} after {}: {:?} for {:?}",queries[at % queries.len()],change,arrays,rows);
         }
+        assert!(budget.live() <= budget.limit());
     }
     // The division is asked before the dearer condition lets go of its row, and
     // after the cheaper one has, however they are written.
     let known = "select count(*) from t where not exists (select 1 from k where k.a = t.a and k.g = 2)";
     let early = format!("{} and a * 0 + 0 + 0 = 5 and 100 / (a - 300) > 1",known);
-    let [budget,_] = &budgets;
-    for found in asked(&mut db,budget,&[early]) { assert!(found == Err("22012"),"{:?}",found); }
+    for found in asked(&mut db,&budget,&[early]) { assert!(found == Err("22012"),"{:?}",found); }
     let late = format!("{} and 100 / (a - 300) > 1 and n = 0.005",known);
-    for found in asked(&mut db,budget,&[late]) { assert!(found == Ok(vec![vec![Some("0".to_string())]]),"{:?}",found); }
+    for found in asked(&mut db,&budget,&[late]) { assert!(found == Ok(vec![vec![Some("0".to_string())]]),"{:?}",found); }
 }

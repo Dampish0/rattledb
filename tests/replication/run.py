@@ -702,7 +702,7 @@ def images():
                     query(c, f"begin; update r set n = -5 where k between {k} and {k+99}; rollback")
                 elif kind == 5:
                     query(c, f"begin; savepoint x; delete from r where k between {k} and {k+9}; rollback to x; "
-                             f"insert into s values({base+i},'{i}'); commit")
+                             f"insert into s values({base+5000+i},'{i}'); commit")
                 elif kind == 6:
                     query(c, f"begin; update r set v = v || 'p' where k = {k}; prepare transaction 'g{base}_{i}'")
                     query(c, f"{rng.choice(['commit', 'rollback'])} prepared 'g{base}_{i}'")

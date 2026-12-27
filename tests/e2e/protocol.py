@@ -2,6 +2,7 @@
 import argparse
 import difflib
 import os
+import sys
 from pathlib import Path
 from struct import pack
 import pgclient
@@ -1175,6 +1176,16 @@ def own_types():
     yield 'portal cleanup', simple('drop table proto_run')
 
 
+def told(conn, messages, lines):
+    """Adds the transcript to `lines`, and says how far it came if the server stops answering."""
+    try:
+        for line in transcript(conn, messages):
+            lines.append(line)
+    except (OSError, pgclient.ProtocolError):
+        print('no more after:', *lines[-6:], sep='\n  ', file=sys.stderr)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=os.environ.get('RATTLEDB_PORT', '47351'),
@@ -1183,7 +1194,7 @@ def main():
     args = parser.parse_args()
     path = Path(__file__).with_suffix('.out')
     lines = []
-    with pgclient.connect('127.0.0.1', args.port) as c:
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         if args.record and 'rattleDB' in c.parameters['server_version']:
             parser.error('record only against PostgreSQL')
         c.query('drop table if exists proto_data')
@@ -1196,18 +1207,18 @@ def main():
             elif messages == ['startup settings']:
                 lines.extend(startup_settings(args.port))
             else:
-                lines.extend(transcript(c, messages))
+                told(c, messages, lines)
     # A session of its own, since one that has had temporary tables runs all in the usual way.
-    with pgclient.connect('127.0.0.1', args.port) as c:
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         c.query('drop table if exists proto_key, proto_two; drop role if exists proto_reader')
         for label, *messages in keyed():
             lines.append('-- ' + label)
-            lines.extend(transcript(c, messages))
-    with pgclient.connect('127.0.0.1', args.port) as c:
+            told(c, messages, lines)
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         c.query('drop table if exists proto_many, proto_log')
         for label, *messages in pipelined():
             lines.append('-- ' + label)
-            lines.extend(transcript(c, messages))
+            told(c, messages, lines)
     actual = '\n'.join(lines) + '\n'
     if args.record:
         path.write_text(actual, encoding='utf8', newline='\n')

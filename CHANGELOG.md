@@ -57,6 +57,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- `pg_current_snapshot()` no longer names a transaction as running when the same statement already sees its rows. That could happen for a moment while the transaction committed.
 - A server whose write-ahead log lost its end, by a failing disk or a deleted file, no longer goes on with a mixture of old and new rows. A page that was changed after the end of the log is an error with SQLSTATE `XX001`, and the server says so once in its log. Its hint is to restore a backup. See [the log](docs/wal.md#a-log-that-lost-its-end).
 - `CREATE TABLE AS` or `CREATE VIEW` with a column of type `record`, such as `CREATE TABLE t AS SELECT row(1, 2) AS r`, is refused as in PostgreSQL (42P16). In 0.5.0 it left a data directory that the server couldn't open again, with all its databases. This version opens such a directory.
 - A `tsvector` with many words, a word over 2,046 bytes, a circle with a negative radius and a very long `tsquery` can be read again after they were stored. Every query of the row failed with `invalid store data`, in 0.5.0 already for a long document with more than 131,072 different words. Rows that 0.5.0 stored are readable again, and PostgreSQL's limits are checked where such values are made.

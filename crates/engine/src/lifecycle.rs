@@ -159,6 +159,11 @@ impl Engine {
         self.batch.get_mut().as_mut().map_or(0, |tx| tx.commit_later())
     }
 
+    /// The ID that the transaction in hand installs its work with, or 0.
+    pub fn installing(&mut self) -> u64 {
+        self.batch.get_mut().as_mut().map_or(0, |tx| tx.writing())
+    }
+
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<(), SqlError> {
         if commit {
             if let Err(e) = self.recheck(true) {

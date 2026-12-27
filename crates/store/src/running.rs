@@ -83,8 +83,9 @@ impl Running {
     /// The lease ends: what the installer wrote is published or gone.
     pub fn installed(&self) { self.lock().writer = 0; }
 
-    /// The installer's commit waits for its sync.
-    pub(crate) fn defer(&self, xid: u64, space: u32) {
+    /// The installer's commit waits for its sync, or is about to be published.
+    /// Until `reveal` only those who read an image with it count it as finished.
+    pub fn defer(&self, xid: u64, space: u32) {
         let mut ids = self.lock();
         ids.open.remove(&xid);
         if ids.writer == xid { ids.writer = 0; }
