@@ -1128,3 +1128,19 @@ fn interrupted_extensions() {
         }
     }
 }
+
+/// `whole` gives what `encode` does, or nothing.
+#[test]
+fn whole_numbers_encode_alike() {
+    for (ty, make) in [(Type::Int2, (|n: i64| i16::try_from(n).ok().map(Value::Int2)) as fn(i64) -> Option<Value>),
+        (Type::Int4, |n| i32::try_from(n).ok().map(Value::Int4)), (Type::Int8, |n| Some(Value::Int8(n)))] {
+        let column = Column { ty, desc: false, nulls_first: false };
+        for n in [0i64, 1, -1, 255, 256, -32768, 32767, 32768, i32::MIN as i64, i32::MAX as i64, 1 << 31, i64::MIN, i64::MAX] {
+            let short = whole(&column, n).map(|(key, size)| key.get(..size).unwrap_or(&[]).to_vec());
+            let usual = make(n).and_then(|v| encode(&[column], &[v]).ok());
+            assert!(short == usual, "{}", n);
+        }
+        assert!(whole(&Column { ty, desc: true, nulls_first: false }, 1).is_none());
+    }
+    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false }, 1).is_none());
+}

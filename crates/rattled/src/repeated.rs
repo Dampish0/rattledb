@@ -201,6 +201,16 @@ impl Form {
         Some(out)
     }
 
+    /// What surrounds the only constant in `text`, which this is the form of, if
+    /// that is a number without a sign, and whether it is a `bigint`. Any other
+    /// number of the same type between the two makes a query of the same form.
+    pub fn around(&self, text: &str) -> Option<(String, String, bool)> {
+        let [p] = self.places.as_slice() else { return None; };
+        let wide = match p.constant { Constant::Integer(_) => false, Constant::Bigint(_) => true, Constant::Text(_) => return None };
+        if !text.get(p.from..p.to)?.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        Some((text.get(..p.from)?.to_string(), text.get(p.to..)?.to_string(), wide))
+    }
+
     /// An error of the form's query with its place in the client's text.
     pub fn placed(&self, mut e: SqlError) -> SqlError {
         if let Some(at) = e.position {
@@ -312,6 +322,16 @@ mod tests {
     use super::*;
 
     fn query(text: &str) -> Option<String> { form(text).map(|f| f.query().to_string()) }
+
+    #[test]
+    fn the_only_number_has_surroundings() {
+        let around = |text: &str| form(text).and_then(|f| f.around(text));
+        assert!(around("select a from t where b = 17;") == Some(("select a from t where b = ".to_string(), ";".to_string(), false)));
+        assert!(around("select a from t where b=3000000000") == Some(("select a from t where b=".to_string(), String::new(), true)));
+        assert!(around("select a from t where b = 'x'").is_none());
+        assert!(around("select a from t where b = 1 and c = 2").is_none());
+        assert!(around("delete from t where b = -1").is_none());
+    }
 
     #[test]
     fn constants_become_parameters() {

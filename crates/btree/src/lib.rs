@@ -18,7 +18,7 @@ mod verify;
 mod tests;
 
 pub use bulk::{distinct, outline, Leaf, NewPages};
-pub use key::{Column, Spec, encode};
+pub use key::{Column, Spec, encode, whole};
 pub use ops::{BtreeOp, apply, is_image, redo, LEAF};
 pub use part::Part;
 pub use run::NewPair;

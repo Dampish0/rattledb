@@ -29,6 +29,11 @@ struct Probe(Watch,engine::Limits,Arc<AtomicBool>);
 /// The definitions and settings that a statement was described with.
 pub struct Footing { version: u64, cluster: u64, basis: engine::Basis }
 
+impl Footing {
+    /// The generations of the definitions. See `Batch::generation`.
+    pub fn definitions(&self) -> (u64,u64) { (self.version,self.cluster) }
+}
+
 /// The client's connection, or a second handle of its socket while COPY has
 /// the stream to itself.
 enum Watch { Stream(Arc<TcpStream>), Socket(std::net::TcpStream) }
@@ -230,7 +235,7 @@ impl<'a> Batch<'a> {
     }
 
     /// The generations of the definitions that a description made now uses.
-    fn generation(&self) -> Option<(u64,u64)> {
+    pub fn generation(&self) -> Option<(u64,u64)> {
         if self.lease.is_some() || self.ddl || self.has_temporary() { return None; }
         if self.saved.is_some() && self.db.is_some() {
             if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
@@ -260,7 +265,7 @@ impl<'a> Batch<'a> {
     /// between two transactions, in READ COMMITTED like most. None if what was
     /// described on `old` no longer holds, or if the statement could have to
     /// wait or to fail.
-    pub fn newest(&self, old: &Footing, table: u32) -> Option<SnapshotGuard> {
+    pub fn newest(&self, old: &Footing, table: u32) -> Option<Arc<SnapshotGuard>> {
         if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary() || self.standby()
             || !self.settings.ordinary() || !self.settings.rests_on(&old.basis)
             || self.space.dropped.load(Ordering::Acquire) || !self.space.locks.readable(table) { return None; }
@@ -269,7 +274,7 @@ impl<'a> Batch<'a> {
         let root = self.space.lock();
         if root.offline || (root.version,root.cluster) != of { return None; }
         self.space.views.keep(pid,&root);
-        root.image.clone()
+        root.image.clone().map(Arc::new)
     }
 
     /// The statement and parameter types that a FunctionCall of `oid` runs.
@@ -469,7 +474,7 @@ impl<'a> Batch<'a> {
             }
             let (turn,of) = (self.space.now(),(self.version,self.cluster));
             let image = if data { self.space.views.find(client.pid,turn,of,&self.verdicts) }
-                else { self.space.views.image(client.pid,turn,of) };
+                else { self.space.views.image(client.pid,turn,of).map(|image| SnapshotGuard::clone(&image)) };
             if let Some(image) = image {
                 let view = newer(Some(image),self.floor());
                 return self.enter(client,view,first,Entry { read: true, private: writer, merge: false, data, define });

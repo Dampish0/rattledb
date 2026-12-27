@@ -45,7 +45,7 @@ mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
 mod snapshot;
-pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, SnapshotGuard, TransactionId};
+pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Sight, SnapshotGuard, TransactionId};
 mod temp;
 mod vacuum;
 pub use vacuum::Emptied;
@@ -58,7 +58,7 @@ mod load_tests;
 #[cfg(test)]
 mod relay_tests;
 
-pub use codec::{decode_row, encode_row, unstamped_row};
+pub use codec::{decode_row, encode_row, unstamped_row, Field};
 pub use storage::Tid;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;

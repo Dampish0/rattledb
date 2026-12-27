@@ -45,8 +45,8 @@ or unique index, as `SELECT name FROM t WHERE id = $1` does, is answered from
 its second execution on without a transaction being set up for it
 (`crates/rattled/src/protocol/keyed.rs`): with one look into the newest committed
 snapshot. That is so in READ COMMITTED and outside a transaction block, when
-Bind, Describe if there is one, Execute without a row limit and Sync arrive
-together, as most drivers send them. The key has to be compared with parameters
+Bind, Describe if there is one, Execute without a row limit and Sync, or the
+Bind of the next execution, arrive together, as most drivers send them. The key has to be compared with parameters
 or constants, whole numbers, `text`, `varchar` or `uuid`, and the result has to
 consist of columns of the table. It isn't so for a view or a partitioned table,
 under a row-level security policy, with `pg_stat_statements` in use, in a
@@ -55,7 +55,19 @@ that is NULL or not valid, or while another session has or wants a lock that
 keeps readers out of the table: the statement then runs as usual, with the same
 result, error or wait. Such a read never waits, so it doesn't look at
 `statement_timeout`. It counts in `pg_stat_user_tables`, `pg_stat_activity` and
-`pg_prepared_statements` like every other.
+`pg_prepared_statements` like every other. As long as a session does nothing
+but such reads, the counters of the tables get them once a second, and at the
+latest after it has been idle for five seconds.
+
+A client that sends many of these reads at a time, as `pgbench` does with
+`\startpipeline` and drivers do in pipeline or batch mode, gets their answers
+at a time as well: one system call takes up to 8 KB of messages, and one sends
+all the answers. Up to 64 reads of one statement also look for their rows
+together, step by step, so that the processor fetches the parts of the index
+and the table that they need at the same time (`Pages::spots` in
+`crates/store/src/leaves.rs`). It doesn't matter whether each read has its own
+Sync or all share one, and simple queries sent in one piece gain in the same
+way. What comes between them, or fails, is handled as usual, in order.
 
 A simple Query that a session has sent before with other constants runs the
 same way from its second time on (`crates/rattled/src/repeated.rs`): neither

@@ -66,6 +66,21 @@ impl Spec {
 /// Encode a leading tuple (possibly all columns), without the TID suffix.
 pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> { encode_onto(Vec::new(), columns, values) }
 
+/// What `encode` gives for one whole number in a rising column, and how many of
+/// these bytes it is. None for other columns, and if it doesn't fit.
+#[inline]
+pub fn whole(column: &Column, n: i64) -> Option<([u8; 9], usize)> {
+    if column.desc { return None; }
+    let (bits, size) = match column.ty {
+        Type::Int2 => ((i16::try_from(n).ok()? ^ i16::MIN) as u16 as u64, 2u32),
+        Type::Int4 => ((i32::try_from(n).ok()? ^ i32::MIN) as u32 as u64, 4),
+        Type::Int8 => ((n ^ i64::MIN) as u64, 8),
+        _ => return None,
+    };
+    let [a, b, c, d, e, f, g, h] = bits.wrapping_shl(64u32.wrapping_sub(size.wrapping_mul(8))).to_be_bytes();
+    Some(([1, a, b, c, d, e, f, g, h], size.wrapping_add(1) as usize))
+}
+
 /// The same behind what `out` has.
 fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> {
     if values.len() > columns.len() {

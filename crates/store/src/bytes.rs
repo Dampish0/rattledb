@@ -114,6 +114,20 @@ impl Key {
         }
     }
 
+    /// A number that never falls from one key to a later one: the first bytes
+    /// behind the mark that says whether the first column is NULL.
+    #[inline]
+    pub(crate) fn head(&self) -> u64 {
+        if let Key::Here(len, [mark, a, b, c, d, e, f, g, h, ..]) = self {
+            // Without a branch, as a search asks for this at each step.
+            let unused = 72u32.saturating_sub(u32::from(*len).wrapping_mul(8)).min(64);
+            let head = u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) & u64::MAX.checked_shl(unused).unwrap_or(0);
+            return match (len, mark) { (0, _) | (_, 0) => 0, (_, 1) => head, _ => u64::MAX };
+        }
+        let Some((mark, rest)) = self.as_slice().split_first() else { return 0; };
+        match mark { 0 => 0, 1 => rest.first_chunk::<8>().map_or(0, |first| u64::from_be_bytes(*first)), _ => u64::MAX }
+    }
+
     pub(crate) fn bytes(&self) -> Option<&Bytes> { match self { Key::Here(..) => None, Key::There(b) => Some(b) } }
 }
 
@@ -134,6 +148,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn heads_never_fall() {
+        let mut keys: Vec<Vec<u8>> = vec![Vec::new()];
+        for mark in [0u8,1,2,254,255] {
+            for len in [0usize,1,2,7,8,9,21,22,40] {
+                for (first,last) in [(0u8,0u8),(0,1),(1,0),(127,255),(255,255)] {
+                    let mut key = vec![first; len];
+                    if let Some(b) = key.last_mut() { *b = last; }
+                    key.insert(0,mark);
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort();
+        for pair in keys.windows(2) {
+            if let [a,b] = pair { assert!(Key::of(a).head() <= Key::of(b).head()); }
+        }
+        assert!(Key::of(&[1,0,0,0,7]).head() == 7 << 32 && Key::of(&[1; 40]).head() == Key::of(&[1; 12]).head());
+    }
+
+    #[test]
     fn keys_order_like_their_bytes() {
         assert!(std::mem::size_of::<Bytes>() == 16 && std::mem::size_of::<Key>() == 24);
         let mut keys: Vec<Vec<u8>> = Vec::new();
@@ -149,6 +183,7 @@ mod tests {
             assert!(Key::of(a).bytes().is_some() == (a.len() > HERE));
             for b in &keys {
                 assert!(Key::of(a).cmp(&Key::of(b)) == a.cmp(b));
+                assert!(a > b || Key::of(a).head() <= Key::of(b).head());
                 assert!((Key::of(a) == Key::of(b)) == (a == b));
             }
         }
