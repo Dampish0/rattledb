@@ -515,7 +515,11 @@ impl<T: Entry> Pages<T> {
         })
     }
 
-    pub(crate) fn leaf_count(&self) -> usize { self.twigs.iter().fold(0usize,|n,t| n.saturating_add(t.leaves.len())) }
+    pub(crate) fn leaf_count(&self) -> usize {
+        let mut count = 0usize;
+        for twig in self.twigs.iter() { count = count.saturating_add(twig.leaves.len()); }
+        count
+    }
 
     /// `scan_part` for whole leaves.
     pub(crate) fn leaves_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError>
