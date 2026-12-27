@@ -237,7 +237,8 @@ Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
 Only if losers remain, index their record boundaries for backwards lookup,
-scanning from zero if active chains could cross the checkpoint. Follow each
+scanning from the redo boundary, and again from zero if a chain leads behind it
+and the checkpoint had no `prune` flag. The store's boundary covers all chains. Follow each
 prev_lsn strictly backwards within its xid. M2 assumes independent loser
 chains (single writer). The handler decides which records have row inverses.
 A normal Abort means rollback has already been logged by the caller.
