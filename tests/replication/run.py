@@ -1022,6 +1022,62 @@ def reuse():
     print(f"{end} rows went through a queue whose index grew to {before + grown} bytes: 4 standby kills, a backup during {turns} VACUUM, promotion")
 
 
+def eager():
+    """Clients that write as soon as the server is a primary: the only error they ever see says that it isn't one yet."""
+    rounds, writers, early = 8, 6, 0
+    for n in range(rounds):
+        with cluster() as (a, b, _):
+            a.start()
+            with connect(0) as p:
+                # More definitions to read make the promotion longer.
+                query(p, "".join(f"create table d{i}(i int primary key, v text default 'x');" for i in range(150)))
+                query(p, "create table t(w int, i int, primary key(w, i))")
+            b.backup()
+            b.start(0)
+            with connect(0) as p, connect(1) as r:
+                caught_up(p, r)
+            a.stop(True)
+            done, wrong, refused = threading.Event(), [], [0] * writers
+
+            def write(w):
+                kept = []
+                with connect(1) as r:
+                    i = 0
+                    while not done.is_set() or not kept:
+                        i += 1
+                        result = r.query(f"insert into t values({w}, {i})").results[-1]
+                        if not result.error:
+                            kept.append(i)
+                        elif result.error["C"] == "25006" and not kept:
+                            refused[w] += 1
+                        else:
+                            wrong.append((w, i, len(kept), result.error))
+                            break
+                return kept
+
+            with ThreadPoolExecutor(writers) as pool:
+                all_ = [pool.submit(write, w) for w in range(writers)]
+                try:
+                    time.sleep(.1)
+                    if n % 2:
+                        with connect(1) as r:
+                            assert scalar(r, "pg_promote()") == "t"
+                    else:
+                        b.proc.send_signal(signal.SIGUSR1)
+                    time.sleep(.5)
+                finally:
+                    done.set()
+                kept = [f.result() for f in all_]
+            assert not wrong, (n, wrong)
+            assert all(refused), refused
+            early += sum(refused)
+            with connect(1) as r:
+                rows = [[str(w), str(i)] for w in range(writers) for i in kept[w]]
+                assert query(r, "select w, i from t order by w, i").rows == rows
+            b.stop()
+    print(f"{writers} clients wrote through {rounds} promotions: {early} refusals before, no other error")
+
+
 def failover():
     total = races = 0
     promoted = []
@@ -1401,7 +1457,7 @@ def databases():
 
 
 if __name__ == "__main__":
-    cases = (baseline, wire, converge, restarts, images, beside, promises, longrows, reuse, failover, slots, checkpoints, databases, measure)
+    cases = (baseline, wire, converge, restarts, images, beside, promises, eager, longrows, reuse, failover, slots, checkpoints, databases, measure)
     chosen = sys.argv[1:] or [f.__name__ for f in cases]
     for name in chosen:
         next(f for f in cases if f.__name__ == name)()
