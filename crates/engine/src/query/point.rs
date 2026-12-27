@@ -156,11 +156,29 @@ impl Point {
 
     /// Look for the row in `image`. `given` are the values of the parameters.
     pub fn read(&self, image: &SnapshotGuard, given: &[Value]) -> Hit {
-        if let Some(n) = self.limit {
-            if !matches!(given.get(n),Some(Value::Int8(1..))) { return Hit::Unsure; }
+        let Some(key) = self.keyed(given) else { return Hit::Unsure; };
+        Point::hit(image.by_key(self.table,self.index,&key,&self.wanted,LONGEST))
+    }
+
+    /// Look for the row as `tx` sees it, which may have changed it.
+    pub(crate) fn read_own(&self, tx: &store::Txn, given: &[Value]) -> Hit {
+        let Some(key) = self.keyed(given) else { return Hit::Unsure; };
+        match tx.seen_by_key(self.table,self.index,&key) {
+            Ok(Some(Some(seen))) => Point::hit(seen.found(&self.wanted,LONGEST)),
+            Ok(Some(None)) => Hit::Nothing,
+            Ok(None) | Err(_) => Hit::Unsure,
         }
-        let Some(key) = self.key.given(given) else { return Hit::Unsure; };
-        match image.by_key(self.table,self.index,&key,&self.wanted,LONGEST) {
+    }
+
+    fn keyed(&self, given: &[Value]) -> Option<Vec<Value>> {
+        if let Some(n) = self.limit {
+            if !matches!(given.get(n),Some(Value::Int8(1..))) { return None; }
+        }
+        self.key.given(given)
+    }
+
+    fn hit(found: Result<Found,SqlError>) -> Hit {
+        match found {
             Ok(Found::Nothing) => Hit::Nothing,
             Ok(Found::Row(row)) => Hit::Row(row),
             // The usual way finds the same error, and says what it is about.

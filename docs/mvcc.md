@@ -167,7 +167,10 @@ the new root. A rollback to a savepoint truncates the edits and
 reconstructs the surviving overlay. A set of up to 32 changed rows and index
 keys waits (`crates/store/src/late.rs`): the transaction reads the committed
 root itself, and the overlay is made once a statement reads a table that the
-set changes. So a short transaction that changes a row here and a row there
+set changes. A short `SELECT` or `UPDATE` of one row by a unique key doesn't
+need it either while all changes of that table kept their rows' keys and
+places (`Txn::seen_by_key`): the root says where the row is, and the last change what it
+holds. So a short transaction that changes a row here and a row there
 never makes one, though others commit between its statements. Definitions, new
 relations and larger sets are staged at once. When a refresh finds at least 32 edits,
 the changes that others made since are added to the overlay instead, unless

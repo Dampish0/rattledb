@@ -973,6 +973,77 @@ pub(crate) fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     tx
 }
 
+/// A row by its key, as the transaction that changes it sees it.
+#[test]
+fn own_rows_by_key() {
+    let db = open(&scratch("own_rows"));
+    let (rel, first) = setup(&db);
+    let spec = btree::Spec {
+        name: "own".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+    };
+    let mut tx = ok(db.begin());
+    let second = ok(tx.insert(rel, &row(2)));
+    let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], first), (vec![Value::Int4(2)], second)]));
+    ok(tx.commit());
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    // Where the row is, what is in it, and whether its version is the snapshot's.
+    let look = |tx: &Txn, n: i32| match ok(tx.seen_by_key(rel, index, &[Value::Int4(n)])) {
+        Some(Some(seen)) => Some((seen.tid, ok(seen.row()), seen.mark.is_some())),
+        Some(None) => None,
+        None => panic!("no image"),
+    };
+    let lock = |tx: &Txn, n: i32| match ok(tx.seen_by_key(rel, index, &[Value::Int4(n)])) {
+        Some(Some(seen)) => ok(tx.lock_seen(rel, &seen, locks::NO_KEY, locks::WAIT, "t")),
+        _ => panic!("no row"),
+    };
+    let mut tx = definer(&db, &base);
+    assert!(look(&tx,1) == Some((first,row(1),true)) && look(&tx,3).is_none());
+    // Its own versions, the last one first, without an image of them.
+    assert!(lock(&tx,1) == Some((first,None)));
+    for n in [5,6] {
+        assert!(ok(tx.rewrite(rel, first, &row(n), vec![(index, vec![Value::Int4(1)])])) == first);
+        assert!(look(&tx,1) == Some((first,row(n),true)) && look(&tx,2) == Some((second,row(2),true)) && look(&tx,3).is_none());
+        assert!(tx.is_late() && lock(&tx,1) == Some((first,None)));
+    }
+    let mark = tx.mark();
+    ok(tx.rewrite(rel, first, &row(7), Vec::new()));
+    ok(tx.rollback_to(mark));
+    assert!(look(&tx,1) == Some((first,row(6),true)));
+    // A new row and one that is gone are only in the image with all edits.
+    let new = ok(tx.insert(rel, &row(3)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(3)], new, true)));
+    assert!(look(&tx,3) == Some((new,row(3),false)) && look(&tx,1).map(|r| r.1) == Some(row(6)));
+    assert!(lock(&tx,3) == Some((new,None)) && lock(&tx,1) == Some((first,None)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(2)], second, false)));
+    ok(tx.delete(rel, second));
+    assert!(look(&tx,2).is_none() && look(&tx,3).map(|r| r.1) == Some(row(3)));
+    drop(tx);
+    // Someone else changes one row and takes the other away.
+    let mut them = ok(db.begin());
+    ok(them.open_index(index, spec.clone()));
+    them.statement(1, budget.limit());
+    let moved = ok(them.update(rel, first, &row(9)));
+    if moved != first {
+        ok(them.index_edit(index, &[Value::Int4(1)], first, false));
+        ok(them.index_edit(index, &[Value::Int4(1)], moved, true));
+    }
+    ok(them.index_edit(index, &[Value::Int4(2)], second, false));
+    ok(them.delete(rel, second));
+    let Some(root) = ok(them.prepare_image(Some(&base),&budget,2,1)) else { panic!("no root"); };
+    ok(them.commit());
+    let tx = definer(&db, &base);
+    if let Some(l) = &tx.locks { l.manager.publish(Some(root)); }
+    assert!(look(&tx,1) == Some((first,row(1),true)));
+    assert!(lock(&tx,1) == Some((moved,Some(row(9)))) && lock(&tx,2).is_none());
+    assert!(ok(tx.lock_row(rel, first, locks::NO_KEY, locks::WAIT, "t")) == Some((moved,Some(row(9)))));
+    assert!(ok(tx.lock_row(rel, second, locks::NO_KEY, locks::WAIT, "t")).is_none());
+}
+
 /// Lock an older table as a statement does before it changes it.
 fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 

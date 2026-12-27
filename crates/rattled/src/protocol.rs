@@ -127,8 +127,12 @@ fn words(text: &str) -> Result<Vec<String>,SqlError> {
     }).collect())
 }
 
+/// The length of `begin deferrable`, the shortest text that sets a level or
+/// deferral. Nearly every BEGIN is shorter.
+const SHORTEST: usize = 16;
+
 fn isolation(stmt: &Statement, text: &str) -> Result<Option<&'static str>,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(None); }
     let terms = words(text)?;
     for (i,t) in terms.iter().enumerate() {
@@ -161,7 +165,7 @@ fn modes(stmt: &Statement, text: &str) -> Result<Option<Statement>,SqlError> {
 
 /// Whether `BEGIN` or `START TRANSACTION` says `DEFERRABLE`.
 fn deferrable(stmt: &Statement, text: &str) -> Result<bool,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(false); }
     let terms = words(text)?;
     Ok(terms.iter().enumerate().any(|(i,t)| t == "deferrable"

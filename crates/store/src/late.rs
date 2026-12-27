@@ -72,11 +72,40 @@ impl Txn {
         self.snapshot.is_some() && self.ssi.is_none() && self.part.is_none() && self.alone_in_view()
     }
 
-    /// The image to read all of these relations and indexes from.
-    pub fn image_of(&self, rels: &[u32]) -> Result<Option<SnapshotGuard>, SqlError> {
-        if rels.iter().any(|rel| self.temp.contains(*rel)) { return Ok(None); }
-        for rel in rels { if self.concerns(*rel) { return Ok(self.all_seen()?.cloned()); } }
-        Ok(self.snapshot.clone())
+    /// Whether all edits of `table` give a row new content where it is, and
+    /// `index` has none. Then the root knows which row has a key.
+    fn only_rewrites(&self, table: u32, index: u32) -> bool {
+        self.private.edits.iter().all(|(_,e)| match e {
+            Edit::Row(rel,Some(old),Some((new,_))) if *rel == table => old == new && !crate::private::synthetic(*new),
+            _ => e.relation() != table && e.relation() != index,
+        })
+    }
+
+    /// The row of `table` with `key` in its unique btree `index` as the running
+    /// statement sees it, or that there is none. The outer None is for what
+    /// isn't read from an image. Only where `looks_up` says so.
+    ///
+    /// A transaction often reads the row that it has just updated. With only
+    /// such edits it finds the row in the root and the content in its last edit
+    /// of it, and no image of them all is made for that.
+    pub fn seen_by_key(&self, table: u32, index: u32, key: &[types::Value]) -> Result<Option<Option<crate::Seen>>, SqlError> {
+        if self.temp.contains(table) || self.temp.contains(index) { return Ok(None); }
+        let Some(root) = &self.snapshot else { return Ok(None); };
+        if !self.concerns(table) && !self.concerns(index) { return root.seen_by_key(table,index,key).map(Some); }
+        if !self.only_rewrites(table,index) {
+            let mut seen = self.whole()?.seen_by_key(table,index,key)?;
+            // The numbers of its versions aren't those of the snapshot.
+            if let Some(s) = &mut seen { s.mark = None; }
+            return Ok(Some(seen));
+        }
+        let mut seen = root.seen_by_key(table,index,key)?;
+        if let Some(s) = &mut seen {
+            for (_,e) in self.private.edits.iter().rev() {
+                let Edit::Row(rel,_,Some((at,bytes))) = e else { continue; };
+                if *rel == table && *at == s.tid { s.bytes = crate::bytes::Bytes::whole(bytes.clone()); break; }
+            }
+        }
+        Ok(Some(seen))
     }
 
     /// Have the snapshot hold all edits.

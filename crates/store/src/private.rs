@@ -14,6 +14,7 @@ use locks::{Client,Resource};
 use types::Value;
 use crate::Counter;
 use crate::txn::Ready;
+use crate::snapshot::Fate;
 
 /// Fewer edits than this are staged again on a new root one by one.
 const LARGE: usize = 32;
@@ -187,7 +188,7 @@ impl Store {
             if let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) { pages.insert((phys,tid.0)); }
             if pages.len() >= most { break; }
         }
-        for (rel,n) in pages {
+        for (rel,n) in db.pool.unready(&pages) {
             db.pool.warm(rel,n);
             if tx.images.len() >= IMAGES { continue; }
             let Some(p) = db.pool.unlogged(rel,n) else { continue; };
@@ -982,12 +983,22 @@ impl Txn {
     /// a non-key update followed by a delete or key change must convert
     /// NO KEY UPDATE to UPDATE, which waits for foreign key probes.
     pub fn lock_row(&self,rel:u32,tid:Tid,mode:u8,how:u8,name:&str)
+        -> Result<Option<(Tid,Option<Vec<Value>>)>,SqlError> { self.lock_version(rel,tid,None,mode,how,name) }
+
+    /// `lock_row` for a row that `seen_by_key` has found, which needs no other
+    /// look into the statement's own image.
+    pub fn lock_seen(&self,rel:u32,seen:&crate::Seen,mode:u8,how:u8,name:&str)
+        -> Result<Option<(Tid,Option<Vec<Value>>)>,SqlError> { self.lock_version(rel,seen.tid,seen.mark,mode,how,name) }
+
+    /// `mark` is what `SnapshotGuard::mark` gives for the row, if it is known.
+    fn lock_version(&self,rel:u32,tid:Tid,mark:Option<(u64,u64)>,mode:u8,how:u8,name:&str)
         -> Result<Option<(Tid,Option<Vec<Value>>)>,SqlError> {
         let same = Some((tid,None));
         let Some(l) = &self.locks else { return Ok(same); };
         if self.temp.contains(rel) || synthetic(tid) || self.alone(rel) { return Ok(same); }
         let Some(view) = &self.snapshot else { return Ok(same); };
-        let id = view.row_id(rel,tid)?.ok_or_else(corrupt)?;
+        let mark = match mark { Some(mark) => mark, None => view.mark(rel,tid)?.ok_or_else(corrupt)? };
+        let id = view.identity(rel,mark.0);
         if let Some(s) = &self.ssi { s.read_tuple(rel, id)?; }
         if self.private.enabled || self.owner.is_some() { self.assign_xid()?; }
         if !l.acquire(Resource::Row(rel,id.generation,id.slot),mode,how,name)? { return Ok(None); }
@@ -996,12 +1007,12 @@ impl Txn {
         let latest = self.latest(l)?;
         // The row can't be found by an identity that it no longer has.
         if !latest.related(view) { return Err(if l.repeatable { locks::stale() } else { self.fallback() }); }
-        match latest.follow(view,rel,tid)? {
-            Some((_,false)) => Ok(same),
-            None if l.repeatable => Err(locks::deleted()),
+        match latest.pursue(view,rel,tid,mark)? {
+            Fate::Same => Ok(same),
+            Fate::Gone if l.repeatable => Err(locks::deleted()),
             _ if l.repeatable => Err(locks::stale()),
-            None => Ok(None),
-            Some((t,true)) => Ok(Some((t,Some(latest.get(rel,t,&[])?.ok_or_else(corrupt)?)))),
+            Fate::Gone => Ok(None),
+            Fate::Newer(t,bytes) => Ok(Some((t,Some(crate::codec::decode_wanted(bytes.as_slice(),&[])?)))),
         }
     }
 
