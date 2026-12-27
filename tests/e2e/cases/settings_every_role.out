@@ -407,48 +407,73 @@ row: user | SELECT
 tag: SELECT 2
 
 === #74 (line 85)
+SET ROLE "user";
+--
+tag: SET
+
+=== #75 (line 86)
+SELECT grantee, privilege_type FROM information_schema.role_table_grants WHERE table_name = 'every_role_t' ORDER BY grantee;
+--
+columns: grantee (name 19) | privilege_type (varchar 1043)
+row: user | SELECT
+tag: SELECT 1
+
+=== #76 (line 87)
+SELECT grantee, privilege_type FROM information_schema.table_privileges WHERE table_name = 'every_role_t' ORDER BY grantee;
+--
+columns: grantee (name 19) | privilege_type (varchar 1043)
+row: PUBLIC | SELECT
+row: user | SELECT
+tag: SELECT 2
+
+=== #77 (line 88)
+RESET ROLE;
+--
+tag: RESET
+
+=== #78 (line 89)
 REVOKE SELECT ON every_role_t FROM GROUP "user", public;
 --
 tag: REVOKE
 
-=== #75 (line 86)
+=== #79 (line 90)
 SELECT count(*) FROM information_schema.role_table_grants WHERE table_name = 'every_role_t' AND grantee IN ('user', 'PUBLIC');
 --
 columns: count (int8 20)
 row: 0
 tag: SELECT 1
 
-=== #76 (line 87)
+=== #80 (line 91)
 ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP "user";
 --
 tag: ALTER DEFAULT PRIVILEGES
 
-=== #77 (line 88)
+=== #81 (line 92)
 ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP "user";
 --
 tag: ALTER DEFAULT PRIVILEGES
 
-=== #78 (line 89)
+=== #82 (line 93)
 GRANT SELECT ON every_role_t TO GROUP;
 --
 ERROR 42601 syntax error at or near ";" [position 38]
 
-=== #79 (line 90)
+=== #83 (line 94)
 GRANT "user" TO GROUP current_user;
 --
 ERROR 42601 syntax error at or near "GROUP" [position 17]
 
-=== #80 (line 91)
+=== #84 (line 95)
 DROP TABLE every_role_t;
 --
 tag: DROP TABLE
 
-=== #81 (line 92)
+=== #85 (line 96)
 DROP ROLE user;
 --
 ERROR 42601 syntax error at or near "user" [position 11]
 
-=== #82 (line 93)
+=== #86 (line 97)
 DROP ROLE "user";
 --
 tag: DROP ROLE

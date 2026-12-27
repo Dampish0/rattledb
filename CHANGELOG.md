@@ -73,6 +73,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `new.x` in a trigger function, where the table has no column `x`, fails with 42703 as in PostgreSQL.
 - `ALTER ROLE ALL SET` and `RESET`, also with `IN DATABASE`, give all roles a setting. See [databases](docs/databases.md).
 - A reserved word such as `user` or `table` names a role only in quotes, as in PostgreSQL. `GRANT ... ON ... TO GROUP role` works.
+- `information_schema.role_table_grants` shows what `PUBLIC` has to the roles that granted it.
 
 ## [0.5.1-alpha] - 2026-12-27
 

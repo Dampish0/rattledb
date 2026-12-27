@@ -317,8 +317,8 @@ pub(crate) fn information(db: &Engine,rows: &mut Rows,t: &Table) {
             let a=db.acl(t.oid,"table");
             let mut seen=BTreeSet::new();
             for g in &a.items {
-                if name=="role_table_grants" && g.to==0 { continue; }
-                if g.to!=0 && !db.sec().has(db.uid(),g.to,"usage") && !db.sec().has(db.uid(),g.by,"usage") { continue; }
+                // The roles' own view shows what PUBLIC has only to who granted it.
+                if (g.to!=0 || name=="role_table_grants") && !(g.to!=0 && db.sec().has(db.uid(),g.to,"usage")) && !db.sec().has(db.uid(),g.by,"usage") { continue; }
                 if g.right=="maintain" { continue; }
                 let mut fields=base.to_vec();
                 fields.extend([("grantor",text(db.sec().name(g.by))),("grantee",text(db.sec().name(g.to))),
