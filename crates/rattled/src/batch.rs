@@ -1040,7 +1040,7 @@ impl<'a> Batch<'a> {
             Err(e) => { db.end_batch(false)?; return Err(e); }
         };
         later &= image.is_some();
-        let xid = if later { db.commit_later() } else { 0 };
+        let xid = if later { db.commit_later() } else if decided { db.installing() } else { 0 };
         db.end_batch(commit)?;
         self.two_phase.resolved = commit && resolving.is_some();
         db.detach_into(&mut self.local);
@@ -1088,6 +1088,8 @@ impl<'a> Batch<'a> {
                 Some((schema,effects))
             } else { None };
             let mut root = space.lock();
+            // Whoever reads its rows from here on must not find it running.
+            if xid != 0 { space.store.running().defer(xid,space.oid); }
             root.csn = csn;
             if let Some(making) = &mut root.making { making.follow(csn,told,limit / 4); }
             if attempt { root.attempted(&image,csn,fresh,limit); }
@@ -1118,6 +1120,7 @@ impl<'a> Batch<'a> {
             // Still under the lease: other databases see cluster-wide
             // changes before any later statement runs.
             if let Some((list, committed)) = committed { shared.refresh(space.oid, &committed, &list); }
+            space.store.running().reveal(xid);
         }
         self.spent = spent;
         Ok((end,covered))

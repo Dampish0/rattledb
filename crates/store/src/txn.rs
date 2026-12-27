@@ -1029,6 +1029,9 @@ impl Txn {
         self.xid
     }
 
+    /// The ID that this transaction writes with, or 0 if it only reads.
+    pub fn writing(&self) -> u64 { if self.owner.is_some() { self.xid } else { 0 } }
+
     /// Restore the original TIDs, logging all inverses before Abort.
     pub fn abort(&mut self) -> Result<(), SqlError> {
         if self.snapshot.take().is_some() { return Ok(()); }
