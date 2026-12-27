@@ -165,8 +165,8 @@ a commit that updates one random row of a large table logged about 8 kB, and
 500 bytes with 256 MiB. With 1 GiB instead of 256 MiB, TPC-B at scale 50 made
 13 to 25 % more transactions per second from 16 clients up. In return recovery
 has more to read. Killed in the middle of that load, the server was ready again
-after 2 seconds with 256 MiB, 5 to 6 with 512 MiB and 7.5 with 1 GiB, and
-PostgreSQL with `max_wal_size` at 1 GB after 5.4. After a crash during step 2
+after 2 seconds with 256 MiB, 5 to 6 with 512 MiB and 5 to 7.5 with 1 GiB, and
+PostgreSQL with `max_wal_size` at 1 GB after 5. After a crash during step 2
 recovery reads up to nearly twice the distance, as in PostgreSQL.
 
 ### Control file versions

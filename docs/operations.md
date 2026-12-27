@@ -56,7 +56,7 @@ sets another amount in MB, from 16 to 1048576. A longer distance makes small
 writing transactions faster. A shorter one makes the server ready sooner after
 a crash and takes less disk: `wal/` holds up to about twice the distance, and
 three times at most, besides what standbys and long transactions keep. After a
-crash under a full load of small transactions, reading 1 GB of it took 7.5 seconds.
+crash under a full load of small transactions, the server was ready after 5 to 7.5 seconds with 1 GB.
 A clean stop leaves nothing to recover.
 
 ## Memory
