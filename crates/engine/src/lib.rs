@@ -64,6 +64,7 @@ mod record_call;
 mod regtype;
 mod convalidated;
 mod statements;
+mod step;
 pub use prepared_list::{PreparedList, PreparedRow};
 mod vectors;
 pub use convalidated::sets_convalidated;

@@ -169,7 +169,17 @@ impl Registry {
     pub fn remove(&self, pid: u32) { if let Some(mut live) = self.live(pid) { live.remove(&pid); } }
 
     pub fn cancel(&self, pid: u32, key: u32) {
-        self.entry(pid, |b| if b.secret == key { b.cancel.store(true, Ordering::Relaxed); });
+        let mut known = false;
+        self.entry(pid, |b| if b.secret == key {
+            b.cancel.store(true, Ordering::Relaxed);
+            known = true;
+        });
+        if known { self.rouse(pid); }
+    }
+
+    /// A session that waits for a lock looks at once whether it has to stop.
+    fn rouse(&self, pid: u32) {
+        for (_, locks) in self.lock_tables() { locks.rouse(pid); }
     }
 
     /// The lock manager can report a wait without exposing lock objects.
@@ -252,9 +262,12 @@ impl Sessions for Registry {
         }
         if terminate { b.stopped.store(true, Ordering::Release); }
         b.cancel.store(true, Ordering::Relaxed);
-        if !terminate { return Ok(true); }
-        let socket = b.socket.try_clone().map_err(|_| SqlError::new("58030", "cannot signal backend".to_string()))?;
+        let socket = if terminate {
+            Some(b.socket.try_clone().map_err(|_| SqlError::new("58030", "cannot signal backend".to_string()))?)
+        } else { None };
         drop(live);
+        self.rouse(pid);
+        let Some(socket) = socket else { return Ok(true); };
         // Wake an idle reader, retaining the write side for FATAL 57P01.
         let _ = socket.shutdown(std::net::Shutdown::Read);
         if timeout == 0 { return Ok(true); }

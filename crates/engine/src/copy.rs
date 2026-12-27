@@ -478,7 +478,7 @@ impl Engine {
         let view = {
             let tx = self.tx()?;
             tx.read_relation(table.oid)?;
-            tx.seen_from()
+            tx.seen_from()?
         };
         let Some(view) = view else { return Ok(None); };
         let keep = (0..table.columns.len()).map(|n| slots.contains(&n)).collect();

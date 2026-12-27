@@ -20,6 +20,7 @@ pub mod locks;
 pub mod machine;
 pub mod ssi;
 mod private;
+mod late;
 mod prepared;
 mod prepared_codec;
 pub use prepared::{export_locks, Claim, Info as PreparedInfo, Lock as PreparedLock, Log as PreparedLog, Record as PreparedRecord, Reservation};

@@ -304,6 +304,44 @@ fn a_block_goes_on_and_its_end_waits() {
     }
 }
 
+/// An update by key, which goes a short way once it has run, waits for the row
+/// and builds on what the other transaction made of it.
+#[test]
+fn short_updates_take_the_newer_row() {
+    let rig = Rig::new("early-short");
+    let (mut a, mut b) = (rig.session(), rig.session());
+    for s in [&mut a, &mut b] {
+        s.ask("create temp table mine(i int)");
+        s.ask("drop table mine");
+        s.ask("prepare add(int) as update hot set v=v+$1 where k=1; prepare see as select v from hot where k=1");
+        for _ in 0..3 { assert!(s.ask("begin; execute add(0); execute see; commit") == ["BEGIN", "UPDATE 1", "10", "SELECT 1", "COMMIT"]); }
+    }
+    assert!(a.ask("begin; execute add(5); execute see") == ["BEGIN", "UPDATE 1", "15", "SELECT 1"]);
+    b.send("begin; execute add(100); execute see; commit");
+    assert!(b.silent());
+    assert!(a.ask("execute add(1); commit") == ["UPDATE 1", "COMMIT"]);
+    assert!(b.answer() == ["BEGIN", "UPDATE 1", "116", "SELECT 1", "COMMIT"]);
+    // A row that is gone, or has another key now, isn't updated.
+    for change in ["update hot set k=9 where k=1", "delete from hot where k=1"] {
+        assert!(a.ask(&format!("begin; {}", change)) == ["BEGIN", if change.starts_with("update") { "UPDATE 1" } else { "DELETE 1" }]);
+        b.send("begin; execute add(100); execute see; commit");
+        assert!(b.silent());
+        a.ask("commit");
+        assert!(b.answer() == ["BEGIN", "UPDATE 0", "SELECT 0", "COMMIT"]);
+        a.ask("insert into hot values (1,10)");
+    }
+    // An older snapshot can't go on, and a wait has its limit.
+    b.ask("begin isolation level repeatable read; select v from hot where k=2");
+    a.ask("execute add(1)");
+    assert!(b.ask("execute add(1)") == ["E 40001"]);
+    b.ask("rollback");
+    a.ask("begin; execute add(1)");
+    assert!(b.ask("begin; set local lock_timeout='20ms'; execute add(1)") == ["BEGIN", "SET", "E 55P03"]);
+    assert!(b.ask("rollback; begin; set local statement_timeout='20ms'; execute add(1)") == ["ROLLBACK", "BEGIN", "SET", "E 57014"]);
+    b.ask("rollback");
+    assert!(a.ask("rollback; execute see") == ["ROLLBACK", "11", "SELECT 1"]);
+}
+
 /// A snapshot that is kept gets 40001. Where that ends the transaction it waits
 /// for the commit that caused it. Behind a savepoint the ROLLBACK does.
 #[test]

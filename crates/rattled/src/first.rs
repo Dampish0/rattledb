@@ -210,7 +210,7 @@ impl Shared {
     /// wait for the blocks that have read by then. Other statements don't wait.
     pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, check: F) -> Result<(), SqlError> {
         for _ in 0..PATIENCE_MS {
-            if space.lock().making.is_none() { break; }
+            if !space.is_unready() { break; }
             check()?;
             self.making.check()?;
             thread::sleep(Duration::from_millis(1));

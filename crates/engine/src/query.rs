@@ -1930,6 +1930,11 @@ impl Engine {
 
     pub(super) fn select_by(&self, plan: &Plan, binary: bool) -> Result<QueryResult, SqlError> {
         let values = self.beside_rows(!plan.tableless(), || plan.execute(&Execution::new(self), &[]))?;
+        self.answer_with(plan,values,binary)
+    }
+
+    /// The result of `plan` with these rows.
+    pub(super) fn answer_with(&self, plan: &Plan, values: Vec<Row>, binary: bool) -> Result<QueryResult, SqlError> {
         let columns = self.result_columns(plan);
         let rows = self.text_rows(&columns, &values);
         self.memory.add(memory::text_bytes(&rows))?;

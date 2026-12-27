@@ -23,6 +23,8 @@ pub struct Kept {
     holds: Mutex<Holds>,
     /// Whether the plan is the read of one row by its key, once it has run.
     point: std::sync::OnceLock<Option<crate::query::point::Point>>,
+    /// Whether it is an update of one row by its key, once it has run.
+    update: std::sync::OnceLock<Option<crate::step::Update>>,
 }
 
 #[derive(Default, Clone)]
@@ -44,6 +46,9 @@ impl Kept {
     fn note(&self, engine: &Engine) {
         if self.point.get().is_some() { return; }
         let Holds::Plan(plan) = self.slot().clone() else { return; };
+        if let functions_user::Prepared::Update(s,filter,values) = &*plan {
+            self.update.get_or_init(|| crate::step::Update::of(engine,s,filter.as_ref(),values));
+        }
         self.point.get_or_init(|| match &*plan {
             functions_user::Prepared::Select(plan) => crate::query::point::Point::of(engine,plan),
             _ => None,
@@ -51,10 +56,16 @@ impl Kept {
     }
 
     /// Give up what the next execution finds out again.
-    pub fn slim(&mut self) { self.point = Default::default(); }
+    pub fn slim(&mut self) {
+        self.point = Default::default();
+        self.update = Default::default();
+    }
 
     /// The plan as the read of one row, if it has run and is that.
     pub fn point(&self) -> Option<&crate::query::point::Point> { self.point.get().and_then(Option::as_ref) }
+
+    /// Whether it has run and is the update of one row by its key.
+    pub fn updates_one(&self) -> bool { matches!(self.update.get(),Some(Some(_))) }
 }
 
 #[derive(Clone)]
@@ -133,6 +144,8 @@ impl Parameters {
     pub(super) fn set(&mut self, i: usize, value: Value) {
         if let Some(v) = self.values.get_mut(i) { *v = value; }
     }
+
+    pub(super) fn values(&self) -> &[Value] { &self.values }
 
     pub(super) fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -450,10 +463,14 @@ impl Engine {
         Ok(Some(match &*plan {
             functions_user::Prepared::Select(plan) => {
                 let _memory = memory::scope(&self.memory);
-                self.select_by(plan,binary)?
+                let short = match kept.point() { Some(point) => self.select_one(plan,point)?, None => None };
+                match short { Some(result) => result, None => self.select_by(plan,binary)? }
             }
             functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
-            functions_user::Prepared::Update(s,filter,values) => self.update_bound(s,filter,values)?,
+            functions_user::Prepared::Update(s,filter,values) => {
+                let short = match kept.update.get() { Some(Some(step)) => self.update_one(step,filter.as_ref(),values)?, _ => None };
+                match short { Some(result) => result, None => self.update_bound(s,filter,values)? }
+            }
             functions_user::Prepared::Delete(s,filter) => self.delete_bound(s,filter)?,
             functions_user::Prepared::Command(_) | functions_user::Prepared::Body(_) => {
                 *kept.slot() = Holds::Unfit;

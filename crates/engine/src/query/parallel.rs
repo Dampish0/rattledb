@@ -196,7 +196,7 @@ fn dealt<T: Send>(engine: &Execution, table: &Table, extra: usize, work: &Work<T
     let view = {
         let tx = db.tx()?;
         tx.read_relation(table.oid)?;
-        tx.seen_from()
+        tx.seen_from()?
     };
     let Some(view) = view else { return Ok(false); };
     begin();
