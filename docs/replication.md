@@ -122,7 +122,8 @@ A standby can still answer queries when disconnected. Check freshness.
 Connected senders pin WAL through the last reported flush. An online
 backup pins from its checkpoint. Both pins disappear on disconnect. An active archiver adds its own durable retention requirement.
 A slot reserves the current published position at creation, then persists
-its advancing flush position in the primary's `krait.replication`. Use a
+its advancing flush position in the primary's `krait.replication`, twice a
+second at most. Log goes only when the saved position is past it. Use a
 dedicated slot per standby. Names are 1–63 lowercase ASCII letters, digits
 or underscores. Create before the backup. Drop after disconnect with
 `SELECT pg_drop_replication_slot('east')`. Both SQL functions return the
@@ -152,11 +153,11 @@ Slots are local to the primary. Recreate them after promotion.
    fence an independent live writer.
 2. On the chosen standby run `SELECT pg_promote()` as postgres or send
    SIGUSR1 to the running server PID. Wait for recovery to become false.
-   An active read transaction can delay promotion. A partial network
-   range has no durability acknowledgment and is discarded.
-   A database of more than 32 MB is then read into memory in the
-   background. Single statements run meanwhile, transaction blocks wait
-   for it, about 0.5 s for 750 MB on eight CPUs.
+   A partial network range has no durability acknowledgment and is
+   discarded. The images that the standby reads from go on, so transaction
+   blocks run at once. Only a database of more than 32 MB whose first image
+   isn't ready yet makes them wait for it, about 0.5 s for 750 MB on eight
+   CPUs; single statements run meanwhile.
 3. Redirect clients to the new primary. Its own `--sync-standbys` setting
    applies. Provision enough standbys before expecting commits to return.
 4. Restart other replicas with the new upstream. Matching system IDs,
@@ -190,23 +191,28 @@ uses CopyBoth and standard big-endian w headers with start, sampled end
 and send time. Each chunk carries up to 64 KiB of [rattleDB WAL](wal.md).
 The sampled end stays fixed for a range. Send an r status per chunk and
 on requested k keepalives. The sender accepts h feedback but has no MVCC
-horizon to adjust. An incomplete range lives in `krait.receive` and is
-replaced on reconnect. A backlog goes out in ranges of about 16 MB, or one
-transaction if that is longer, and the standby answers queries between them.
+horizon to adjust. It has up to 32 chunks under way,
+one at first and one more with each answer, so a round trip of some
+milliseconds doesn't hold it up. An incomplete range stays in memory and is
+asked for again on reconnect. Past 64 MiB, which only a long transaction needs,
+it goes to an unnamed file in the data directory. A backlog goes out in ranges
+of about 16 MB, or one transaction if that is longer.
 A standby that is behind receives the next range while it installs one: if a
-range of that size came at once after another, a thread installs it. They are
+range of that size came at once after another, a thread installs it. What
+arrives meanwhile is installed as one range, up to 48 MB. They are
 still installed one by one, in order. Its feedback then names the last range
 that is installed, so the primary hears of the newest one with a later status.
 Budget scratch space for the log of the two longest transactions.
 
 A complete range takes the same exclusive reservation as a SQL batch.
-The receiver validates and appends records, forces WAL, then persists the
-receive end before changing pages. Restart truncates any unpublished
-suffix and runs normal recovery. Incremental and startup replay share
+Every record is checked as it arrives. Then two threads work at once: one
+appends the range to the log, forces it and persists the receive end; the other
+repeats it in the buffer pool. The pool writes no page before the receive end
+covers its last change, and the range is acknowledged when both are done.
+Restart truncates any suffix behind the receive end and runs normal recovery
+from the last restart point. Incremental and startup replay share
 the WAL redo loop and the store Restart handler, including compensation,
-allocation, heap and B+tree records. The records are logged as they came, up to
-1 MiB at a time, except for those that end a transaction. Replay of a range
-keeps up to 4096 pages (32 MiB) in memory beside the pool, and changes them with
+allocation, heap and B+tree records, and changes pages with
 several threads as [recovery](wal.md#recovery) does. Primary restart finishes deferred
 index inverses and logs their physical changes before publishing. The
 standby never generates its own checkpoint or compensation WAL.
@@ -214,11 +220,28 @@ A checkpoint that the primary took while a transaction was open, as
 `CHECKPOINT` in a transaction block does, is no restart point for the standby.
 It keeps the one before, and the log since then.
 
-Replay discards cached frames, refreshes the system registry and reloads
-definitions and tree handles before releasing readers. A streamed
-checkpoint advances local control only after data sync. A reader holds
-the reservation across its entire batch or explicit transaction. Thus
-no reader sees a torn page or half a transfer. Long readers delay replay.
+Changed pages stay in the pool. At a checkpoint of the primary that can be a
+restart point they are written and synced, and then local control moves there.
+While the standby is behind, it does so only after three checkpoint distances
+of log, so `wal/` can take that much more meanwhile.
+
+### Reading on a standby
+
+Statements on a standby read from [images](mvcc.md) as on a primary: beside each
+other and beside replay, and a block sees what was committed when it or its
+statement began. Neither do long readers delay replay, nor does replay cancel
+them. The store notes which pages of tables and which index entries a range
+changed, and the image takes them in as one step. While the standby is
+behind that happens about once a second, else after each range.
+`pg_last_wal_replay_lsn()` moves with it, so whoever finds a position there
+finds its rows too. Definitions are read again only after a range that changed
+some. A range that ends between transactions, and nothing smaller, is what
+readers get to see.
+
+After a start, a database of more than 32 MB gets its first image in the
+background, once the standby has caught up or after 10 seconds. Until then, and
+always if the image doesn't fit into `RATTLEDB_SNAPSHOT_BYTES`, its readers take
+turns with replay, and a long one delays it.
 DDL, DML, COPY FROM and sequence mutations fail with 25006. BEGIN READ WRITE
 fails with 0A000. SHOW transaction_read_only reports on
 during recovery even if default_transaction_read_only is off. SET, SHOW

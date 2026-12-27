@@ -6,7 +6,7 @@ use crate::corrupt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{Builder, JoinHandle};
-use storage::{page, DataFiles, Lane, Page, PAGE_SIZE};
+use storage::{page, BufferPool, DataFiles, Lane, Page, WriteGuard, PAGE_SIZE};
 use types::SqlError;
 
 /// The most threads that change pages.
@@ -50,7 +50,7 @@ pub(crate) struct Change {
     pub block: u32,
 }
 
-fn is_index(payload: &[u8]) -> bool { matches!(payload.first(), Some(32..=42 | 44..=47)) }
+pub(crate) fn is_index(payload: &[u8]) -> bool { matches!(payload.first(), Some(32..=42 | 44..=47)) }
 
 /// Whether a change replaces the whole page.
 pub(crate) fn is_image(payload: &[u8]) -> bool {
@@ -65,12 +65,19 @@ pub(crate) struct Pages {
     /// How many pages may be in memory.
     most: usize,
     clock: u64,
+    /// A running standby has its pages here instead, where readers find them.
+    pool: Option<Arc<BufferPool>>,
 }
 
 impl Pages {
-    pub fn new(files: Arc<DataFiles>, most: usize) -> Pages { Pages { files: Lane::new(files), held: HashMap::new(), most, clock: 0 } }
+    pub fn new(files: Arc<DataFiles>, most: usize) -> Pages { Pages { files: Lane::new(files), held: HashMap::new(), most, clock: 0, pool: None } }
 
-    /// Bring every page to its file, and forget them all.
+    /// Change the pages of a buffer pool, which writes them when it wants to.
+    pub fn pooled(pool: Arc<BufferPool>) -> Pages {
+        Pages { files: Lane::new(pool.files().clone()), held: HashMap::new(), most: 1, clock: 0, pool: Some(pool) }
+    }
+
+    /// Bring every page to its file, and forget them all. A pool keeps its own.
     pub fn flush(&mut self) -> Result<(), SqlError> { self.retire(u64::MAX) }
 
     /// Do that with the pages that nobody asked for since `until`, in the
@@ -128,12 +135,22 @@ impl Pages {
 
     /// Make a change, unless the page has it already.
     pub fn apply(&mut self, c: Change, payload: &[u8]) -> Result<(), SqlError> {
-        let page = self.page(c.rel, c.block, is_image(payload))?;
-        if is_index(payload) { btree::redo(page, payload, c.lsn) } else { storage::redo(page, payload, c.lsn) }
+        if let Some(pool) = &self.pool { return change(pin(pool, c, payload)?.page_mut()?, c, payload); }
+        change(self.page(c.rel, c.block, is_image(payload))?, c, payload)
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize { self.held.len() }
+}
+
+fn change(page: &mut Page, c: Change, payload: &[u8]) -> Result<(), SqlError> {
+    if is_index(payload) { btree::redo(page, payload, c.lsn) } else { storage::redo(page, payload, c.lsn) }
+}
+
+/// The page that a change is for. What the pool has is never newer than the
+/// change, as the log is repeated once and in its order.
+fn pin<'a>(pool: &'a BufferPool, c: Change, payload: &[u8]) -> Result<WriteGuard<'a>, SqlError> {
+    if is_image(payload) { pool.pin_blank(c.rel, c.block) } else { pool.pin_write(c.rel, c.block) }
 }
 
 /// Changes in the order of the log, each with the end of its payload in
@@ -148,6 +165,7 @@ struct Batch {
 impl Batch {
     /// The first change that failed is named by its LSN.
     fn apply(&self, pages: &mut Pages) -> Result<(), (u64, SqlError)> {
+        if let Some(pool) = &pages.pool { return self.apply_pooled(pool); }
         let mut from = 0;
         for (change, end) in &self.changes {
             let payload = self.bytes.get(from..*end).ok_or_else(|| (change.lsn, corrupt()))?;
@@ -155,6 +173,33 @@ impl Batch {
             from = *end;
         }
         if self.flush { pages.flush().map_err(|e| (u64::MAX, e))?; }
+        Ok(())
+    }
+
+    /// The same in a pool, which all threads share: page by page, so that each
+    /// one is asked for once. Which of several errors comes first is all the
+    /// same there.
+    fn apply_pooled(&self, pool: &BufferPool) -> Result<(), (u64, SqlError)> {
+        let mut order = Vec::with_capacity(self.changes.len());
+        let mut from = 0;
+        for (change, end) in &self.changes {
+            // The start of the payload keeps the order of the log.
+            order.push((change.rel, change.block, from, *end, change.lsn));
+            from = *end;
+        }
+        order.sort_unstable();
+        let mut held: Option<((u32, u32), WriteGuard<'_>)> = None;
+        for (rel, block, from, end, lsn) in order {
+            let fail = |e| (lsn, e);
+            let c = Change { lsn, rel, block };
+            let payload = self.bytes.get(from..end).ok_or_else(|| fail(corrupt()))?;
+            if held.as_ref().map_or(true, |(key, _)| *key != (rel, block)) {
+                held = None;
+                held = Some(((rel, block), pin(pool, c, payload).map_err(fail)?));
+            }
+            let (_, guard) = held.as_mut().ok_or_else(|| fail(corrupt()))?;
+            guard.page_mut().and_then(|page| change(page, c, payload)).map_err(fail)?;
+        }
         Ok(())
     }
 
@@ -260,7 +305,11 @@ impl Crew {
     pub fn new(pages: Pages, count: usize) -> Result<Crew, Pages> {
         let mut crew = Crew { desks: Vec::new(), threads: Vec::new(), idle: true, alone: false };
         for _ in 0..count {
-            let desk = Arc::new(Desk::new(Pages::new(pages.files.files().clone(), 1)));
+            let own = match &pages.pool {
+                Some(pool) => Pages::pooled(pool.clone()),
+                None => Pages::new(pages.files.files().clone(), 1),
+            };
+            let desk = Arc::new(Desk::new(own));
             let shared = desk.clone();
             let Ok(thread) = Builder::new().spawn(move || shared.work()) else { break };
             crew.threads.push(thread);

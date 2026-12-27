@@ -8,6 +8,9 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
+- Statements on a standby run beside each other and beside the replay of the log, as on a primary. Before, they took turns, a long one held up the replay, and none ran while log was replayed. For that a standby holds its rows in memory as a primary does, within `RATTLEDB_SNAPSHOT_BYTES`.
+- A standby that is far behind catches up in about half the time, with less than half the processor time and a quarter of the writes: 807 MB of log took 3.5 s instead of 7.1 s on a disk in our measurements. The sender no longer waits for an answer to each 64 kB, which had held it up most on slower networks.
+- After `pg_promote()` a transaction block runs at once, since the server goes on with the images that the standby had. Before, it waited until all rows had been read into memory, 0.5 s to 1 s with 900 MB.
 - Conditions joined by `AND` are tested from the cheapest to the dearest, as in PostgreSQL, instead of as written. `WHERE 100 / i > 1 AND j = 5` no longer fails for a row with `i = 0` that has another `j`, and a function with a high `COST` is called only for the rows that the other conditions leave.
 - A checkpoint no longer holds up all writers while it writes and syncs the pages. It spreads that work over the time until the next one, and `CHECKPOINT` holds up nobody either.
 - Checkpoints come after 1 GB of log instead of 256 MB, which makes small writing transactions 13 to 25 % faster from 16 clients up. A restart after a crash takes longer in return, and `wal/` more disk. The new option `--checkpoint-distance` sets another amount. See [operations](docs/operations.md#checkpoints).

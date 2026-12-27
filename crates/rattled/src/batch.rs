@@ -261,7 +261,7 @@ impl<'a> Batch<'a> {
     /// described on `old` no longer holds, or if the statement could have to
     /// wait or to fail.
     pub fn newest(&self, old: &Footing, table: u32) -> Option<SnapshotGuard> {
-        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary() || self.standby()
+        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary()
             || !self.settings.ordinary() || !self.settings.rests_on(&old.basis)
             || self.space.dropped.load(Ordering::Acquire) || !self.space.locks.readable(table) { return None; }
         let (pid,of) = (self.settings.pid,(old.version,old.cluster));
@@ -653,7 +653,7 @@ impl<'a> Batch<'a> {
     /// Whether `stmt` is a DO or CALL that only changes rows, so that it can
     /// run beside other writers. It can't end its transaction then.
     pub fn codes(&self, stmt: &Statement, text: &str) -> bool {
-        if self.turning || self.force || self.lease.is_some() || self.standby() || !Engine::turns(stmt) { return false; }
+        if self.turning || self.force || self.lease.is_some() || !Engine::turns(stmt) { return false; }
         let (effects,image) = {
             let root = self.space.lock();
             (self.pinned_effects.clone().unwrap_or_else(|| root.effects.clone()),root.image.is_some())
@@ -966,7 +966,8 @@ impl<'a> Batch<'a> {
         // `pg_promote()` in this statement: `first_images` comes after it.
         let promoted = self.was_standby && !shared.node.standby();
         let changed = self.ddl || db.catalog_changed();
-        let decided = commit && (changed || self.vacuum || self.was_standby || db.wrote());
+        // On a standby nobody changes anything. Its images follow the log.
+        let decided = commit && !shared.node.standby() && (changed || self.vacuum || promoted || db.wrote());
         let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
         // Any other commit follows only what is published.
         if !later {

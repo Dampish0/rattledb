@@ -37,10 +37,14 @@ pub fn start(shared: Arc<Shared>) -> io::Result<()> {
         thread::sleep(Duration::from_millis(pause));
     })?;
     thread::Builder::new().spawn(move || loop {
-        if let Err(e) = shared.store.tend() {
+        let tended = shared.store.tend().and_then(|done| if done { shared.node.tidy(&shared.store) } else { Ok(()) });
+        if let Err(e) = tended {
             // The store takes no more writers after most of these.
             eprintln!("rattled: checkpoint failed: {} {}", e.code, e.message);
             thread::sleep(Duration::from_secs(1));
+        }
+        if let Err(e) = shared.show_late() {
+            eprintln!("rattled: log not shown: {} {}", e.code, e.message);
         }
         thread::sleep(Duration::from_millis(PAUSE_MS));
     })?;

@@ -89,6 +89,8 @@ impl Shared {
     pub(super) fn enter(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> {
         let lease = self.gate.enter(check)?;
         self.drain()?;
+        // On a standby: whoever has the lease may go by the store itself.
+        self.show_log()?;
         Ok(lease)
     }
 

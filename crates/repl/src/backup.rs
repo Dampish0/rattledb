@@ -13,7 +13,11 @@ pub struct Snapshot {
 impl Node {
     pub fn snapshot(&self, store: &Store, pid: u32) -> Result<Snapshot, SqlError> {
         let start = if self.standby() {
-            wal::Control::read(&self.dir)?.ok_or_else(invalid)?.checkpoint_lsn
+            // `tidy` leaves the log from here on, once it is registered.
+            let mut s = self.lock()?;
+            let at = store.restarts_at();
+            s.backups.insert(pid, at);
+            at
         } else {
             let at = store.position()?;
             store.checkpoint()?;

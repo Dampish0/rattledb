@@ -5,7 +5,7 @@ use crate::{codec::Input, corrupt, FIRST_REL};
 use crate::redo::{self, Change, Crew, Pages};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use storage::{heap_page, DataFiles, Page, PageOp, Tid};
+use storage::{heap_page, BufferPool, DataFiles, Page, PageOp, Tid};
 use types::SqlError;
 use wal::{Body, Kind, Record, RecoveryHandler, View};
 
@@ -133,13 +133,29 @@ pub(crate) struct Restart<'a> {
     seen: usize,
     pub inverses: Vec<Vec<u8>>,
     pub next_rel: u32,
+    /// Whether the system heap changed or a relation was allocated.
+    pub defined: bool,
+    /// What it changes is noted here, if images follow.
+    pub touched: Option<crate::touched::Touched>,
 }
+
+/// A pool with fewer frames has none to spare for several threads.
+const SMALL: usize = 64;
 
 impl<'a> Restart<'a> {
     /// `most` pages may be in memory, whoever has them.
     pub fn new(files: &'a Arc<DataFiles>, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
         Restart { files, present, replica: false, pages: Some(Pages::new(files.clone(), most)), crew: None,
-            workers: redo::workers(), short: redo::SHORT, seen: 0, inverses: Vec::new(), next_rel: FIRST_REL }
+            workers: redo::workers(), short: redo::SHORT, seen: 0, inverses: Vec::new(), next_rel: FIRST_REL, defined: false, touched: None }
+    }
+
+    /// For a standby that is running: the pages stay in its pool.
+    pub fn following(pool: &'a Arc<BufferPool>, present: &'a mut BTreeSet<u32>) -> Restart<'a> {
+        let mut own = Restart::new(pool.files(), present, 1);
+        own.replica = true;
+        own.pages = Some(Pages::pooled(pool.clone()));
+        if pool.frames() < SMALL { own.workers = 0; }
+        own
     }
 
     /// Bring every page to its file, and forget them all.
@@ -160,6 +176,10 @@ impl<'a> Restart<'a> {
     /// Files grow here, in the order of the log, and not where the pages are
     /// changed: whether a page exists doesn't depend on how far others are.
     fn change(&mut self, change: Change, payload: &[u8]) -> Result<(), SqlError> {
+        if change.rel == crate::SYSTEM { self.defined = true; }
+        else if let Some(touched) = &mut self.touched {
+            if !redo::is_index(payload) { touched.page(change.rel, change.block); }
+        }
         if redo::is_image(payload) && change.block >= self.files.num_pages(change.rel)? {
             // Builds reserve block zero and publish it last. Splits can
             // also leave unreachable, unwritten allocations behind.
@@ -193,11 +213,15 @@ impl RecoveryHandler for Restart<'_> {
                 if let Some((&43, bytes)) = payload.split_first() {
                     if crate::index::relation(bytes)? != *rel { return Err(corrupt()); }
                     if !self.replica { self.inverses.push(bytes.to_vec()); }
+                    if let Some(touched) = &mut self.touched { touched.pairs(bytes, true)?; }
                     return Ok(());
                 }
                 return self.change(Change { lsn, rel: *rel, block: *page_no }, payload);
             }
-            Body::Logical { payload } if record.xid == 0 => {
+            Body::Logical { payload } if record.xid != 0 => {
+                if let (Some(touched), Some(3 | 4 | 6)) = (&mut self.touched, payload.first()) { touched.pairs(payload, false)?; }
+            }
+            Body::Logical { payload } => {
                 let mut input = Input(payload);
                 if input.byte()? != 0 || input.0.len() != 4 {
                     return Err(corrupt());
@@ -205,6 +229,7 @@ impl RecoveryHandler for Restart<'_> {
                 let rel = input.word()?;
                 if rel < FIRST_REL { return Err(corrupt()); }
                 self.next_rel = self.next_rel.max(rel.checked_add(1).ok_or_else(corrupt)?);
+                self.defined = true;
                 // A primary creates files outside WAL after forcing the reservation.
                 // A standby may only have that reservation on disk after a crash.
                 if self.replica && self.present.insert(rel) {
@@ -249,7 +274,10 @@ impl RecoveryHandler for Restart<'_> {
 
     fn compensate(&mut self, clr: u64, _: u64, record: &Record) -> Result<(), SqlError> {
         if let Kind::Logical { payload } = &record.kind {
-            if matches!(payload.first(), Some(3 | 4 | 6)) { return Ok(()); }
+            if matches!(payload.first(), Some(3 | 4 | 6)) {
+                if let Some(touched) = &mut self.touched { touched.pairs(payload, true)?; }
+                return Ok(());
+            }
         }
         let b = Before::decode(record)?;
         // It may name a page that never came to be.
