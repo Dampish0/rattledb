@@ -21,6 +21,7 @@ mod repeated;
 mod analyzing;
 mod autovacuum;
 mod checkpointer;
+mod first;
 mod crew;
 mod lookout;
 
@@ -339,6 +340,10 @@ fn main() {
     if let Some(n) = frames { server.push(("shared_buffers", n.to_string())); }
     if let Some(n) = prepared { server.push(("max_prepared_transactions", n.to_string())); }
 
+    if let Err(e) = first::start(engine.clone()) {
+        eprintln!("rattled: cannot start the thread for first images: {}", e);
+        std::process::exit(1);
+    }
     if let Err(e) = checkpointer::start(engine.clone()) {
         eprintln!("rattled: cannot start checkpointer: {}", e);
         std::process::exit(1);

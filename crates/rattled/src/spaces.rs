@@ -42,6 +42,9 @@ pub(super) struct Published {
     pub(super) want: usize,
     /// Commits in the order of the log that wait for their sync.
     pub(super) tail: VecDeque<Installed>,
+    /// The first image is being made beside others (`first`). Until it is
+    /// published, each commit leaves its changes here.
+    pub(super) making: Option<crate::first::Making>,
 }
 
 impl Published {
@@ -123,17 +126,13 @@ impl Space {
     /// The present turn of what is published.
     pub(super) fn now(&self) -> u64 { self.turn.load(Ordering::Acquire) }
 
-    pub(super) fn new(db: &Engine, store: store::Store, budget: Budget, image: Option<SnapshotGuard>, csn: Csn, version: u64,
-        attempt: bool) -> Arc<Space> {
+    /// The database as `db` has read its definitions, without an image.
+    pub(super) fn new(db: &Engine, store: store::Store, budget: Budget) -> Arc<Space> {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
-        let limit = budget.limit();
-        let mut root = Published { schema, effects, version, breaks: version, revised: 0, cluster: 1, image: None, csn,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new() };
-        if attempt { root.attempted(&image,csn,true,limit); }
-        root.image = image;
+        let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None };
         let locks = Arc::new(locks::Manager::with(store.running()));
-        locks.publish(root.image.clone());
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
             published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(), line: Default::default(), dropped: AtomicBool::new(false) })
     }
@@ -155,6 +154,8 @@ pub struct Shared {
     /// Lists every database's lock table in pg_locks.
     pub(super) registry: Arc<crate::activity::Registry>,
     pub(super) autovacuum: crate::autovacuum::Control,
+    /// The databases that get their first image in the background.
+    pub(super) making: crate::first::Queue,
 }
 
 pub(super) fn advance(n: u64) -> Result<u64, SqlError> {
@@ -189,15 +190,16 @@ impl Shared {
             .unwrap_or_else(|| store::machine::image_budget(store::machine::memory()));
         let budget = scratch(Budget::new(limit), dir);
         let store = engine.store()?.clone();
-        let root = Space::new(&engine, store.clone(), budget.space(), None, 1, 1, false);
+        let root = Space::new(&engine, store.clone(), budget.space());
         registry.track_locks(root.oid, &root.locks);
         let running = store.running();
         let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
-            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default() };
+            spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();
-        // Every database is loaded at start, so a login never waits for
-        // the installer to read a catalog.
+        // The definitions of every database are loaded at start, so a login
+        // never waits for the installer to read a catalog. The images of large
+        // ones follow in the background.
         shared.sync(&list, true)?;
         shared.restore_prepared()?;
         // What was written so far had no lease.
@@ -269,8 +271,8 @@ impl Shared {
         space.budget.set_share(fair);
     }
 
-    /// Load a database's definitions and first image. Runs under the
-    /// installer lease (or before the server accepts connections).
+    /// Load a database's definitions, and see to its first image. Runs under
+    /// the installer lease (or before the server accepts connections).
     pub(super) fn load(&self, oid: u32) -> Result<Arc<Space>,SqlError> {
         let store = self.store.in_space(oid);
         let mut db = self.root.lock().schema.session(store.clone(), self.node.clone());
@@ -282,19 +284,9 @@ impl Shared {
         }
         let budget = self.budget.space();
         let attempt = !self.node.standby() && budget.total() != 0;
-        let space = Space::new(&db, store, budget, None, 1, 1, false);
+        let space = Space::new(&db, store, budget);
         self.registry.track_locks(space.oid, &space.locks);
-        if attempt {
-            self.divide(&space);
-            db.begin_batch()?;
-            let mut image = image_or_none(db.candidate(None,&space.budget,1,1));
-            db.end_batch(true)?;
-            if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }
-            let mut root = space.lock();
-            root.attempted(&image,1,true,space.budget.limit());
-            root.image = image;
-            space.locks.publish(root.image.clone());
-        }
+        if attempt { self.first_image(&space)?; }
         Ok(space)
     }
 
@@ -314,7 +306,7 @@ impl Shared {
                 Err(e) => {
                     eprintln!("rattled: database {} offline: {} {}", oid, e.code, e.message);
                     let db = self.root.lock().schema.session(self.store.in_space(*oid), self.node.clone());
-                    let space = Space::new(&db, self.store.in_space(*oid), self.budget.space(), None, 1, 1, false);
+                    let space = Space::new(&db, self.store.in_space(*oid), self.budget.space());
                     space.lock().offline = true;
                     failed.get_or_insert(e);
                     space
@@ -328,6 +320,7 @@ impl Shared {
                 space.dropped.store(true, Ordering::Release);
                 let mut root = space.lock();
                 root.image = None;
+                root.making = None;
                 space.locks.publish(None);
             }
         }
@@ -337,18 +330,7 @@ impl Shared {
     /// The image of `postgres`, built once at start in place.
     pub(super) fn reload_root(&self) -> Result<Arc<Space>,SqlError> {
         let space = self.root.clone();
-        if self.node.standby() || self.budget.total() == 0 { return Ok(space); }
-        let mut db = space.lock().schema.session(space.store.clone(), self.node.clone());
-        self.divide(&space);
-        db.begin_batch()?;
-        let mut image = image_or_none(db.candidate(None,&space.budget,1,1));
-        db.end_batch(true)?;
-        if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }
-        let mut root = space.lock();
-        root.attempted(&image,1,true,space.budget.limit());
-        root.image = image;
-        space.locks.publish(root.image.clone());
-        drop(root);
+        if !self.node.standby() && self.budget.total() != 0 { self.first_image(&space)?; }
         Ok(space)
     }
 
@@ -403,20 +385,7 @@ impl Shared {
             (advance(root.version)?,advance(root.csn)?,root.schema.session(space.store.clone(),self.node.clone()))
         };
         let attempt = !self.node.standby() && space.budget.total() != 0;
-        let built = (|| -> Result<Option<SnapshotGuard>,SqlError> {
-            db.reload()?;
-            if !attempt { return Ok(None); }
-            self.divide(space);
-            db.begin_batch()?;
-            let mut image = image_or_none(db.candidate(None,&space.budget,csn,version));
-            db.end_batch(true)?;
-            if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }
-            Ok(image)
-        })();
-        let image = match built {
-            Ok(image) => image,
-            Err(e) => { space.lock().offline = true; return Err(e); }
-        };
+        if let Err(e) = db.reload() { space.lock().offline = true; return Err(e); }
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let mut root = space.lock();
@@ -425,11 +394,15 @@ impl Shared {
         root.csn = csn;
         root.schema = schema;
         root.effects = effects;
-        if attempt { root.attempted(&image,csn,true,space.budget.limit()); }
-        root.image = image;
-        space.locks.publish(root.image.clone());
+        root.making = None;
+        root.image = None;
+        space.locks.publish(None);
         root.offline = false;
-        Ok(())
+        drop(root);
+        // The lease keeps everyone out until this is decided.
+        let image = if attempt { self.first_image(space) } else { Ok(()) };
+        if image.is_err() { space.lock().offline = true; }
+        image
     }
 
     /// Close under the installer lease, as the single writer did before:
@@ -438,6 +411,7 @@ impl Shared {
     /// client keeps the lease; give up after ten seconds, as before.
     pub fn close(&self) -> Result<(), SqlError> {
         let clock = |_| SqlError::new("58000", "clock unavailable".to_string());
+        self.making.stop();
         self.autovacuum.stop();
         let start = std::time::Instant::try_now().map_err(clock)?;
         let _lease = self.enter(|| {

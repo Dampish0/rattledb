@@ -856,3 +856,43 @@ fn edits_match_redo() {
     }
     assert!(inserted > 500);
 }
+
+/// Parts of an index follow each other from key to key, whatever was changed
+/// between them. With the changes made to them again they hold what it holds.
+#[test]
+fn parts_beside_changes() {
+    for (i, most) in [1usize, 3, 64].into_iter().enumerate() {
+        for busy in [false, true] {
+            let (tree, log) = start(&format!("parts{}{}", i, busy), 8, spec(Type::Text, false));
+            let tree = Arc::new(tree);
+            assert!(Part::read(&tree, Vec::new(), most).unwrap().is_none());
+            let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+            let mut seed = 17 + most as u64;
+            for i in 0..700 { tree.insert(&wide(i * 2), (i, 1), &mut append).unwrap(); }
+            for i in 0..700 { if i % 7 == 0 { tree.insert(&wide(i * 2), (i, 0), &mut append).unwrap(); } }
+            let mut found = std::collections::BTreeSet::new();
+            let mut changes = Vec::new();
+            let mut low = Some(Vec::new());
+            let mut parts = 0;
+            while let Some(from) = low {
+                let part = Part::read(&tree, from, most).unwrap().unwrap();
+                low = part.next();
+                parts += 1;
+                part.pairs(|key, tid| { assert!(found.insert((key.to_vec(), tid))); Ok(()) }).unwrap();
+                for _ in 0..if busy { 3 } else { 0 } {
+                    let n = (random(&mut seed) % 1400) as u32;
+                    let (key, tid) = (wide(n), (n / 2, if n % 2 == 0 { 1 } else { 5 }));
+                    let there = tree.lookup(&key).unwrap().contains(&tid);
+                    if there { assert!(tree.delete(&key, tid, &mut append).unwrap()); }
+                    else { tree.insert(&key, tid, &mut append).unwrap(); }
+                    changes.push(((tree.specification().key(&key).unwrap(), tid), !there));
+                }
+            }
+            assert!(parts > if most == 64 { 3 } else { 50 });
+            for (pair, add) in changes { if add { found.insert(pair); } else { found.remove(&pair); } }
+            let mut held = Vec::new();
+            tree.range_isolated(Unbounded, Unbounded, Forward, |key, tid| { held.push((key.to_vec(), tid)); Ok(true) }).unwrap();
+            assert!(held.len() > 600 && found.into_iter().collect::<Vec<_>>() == held);
+        }
+    }
+}

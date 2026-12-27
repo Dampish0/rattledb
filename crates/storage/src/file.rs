@@ -173,6 +173,21 @@ impl DataFiles {
         Ok(p)
     }
 
+    /// The bytes of `count` pages from `first` on, as the file has them. The
+    /// caller checks each page.
+    pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32) -> Result<Vec<u8>, SqlError> {
+        let mut files = self.files()?;
+        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
+        let end = first.checked_add(count).filter(|end| *end <= r.pages).ok_or_else(|| invalid(rel, first))?;
+        let size = usize::try_from(offset(end).saturating_sub(offset(first))).map_err(|_| too_large())?;
+        let mut bytes = vec![0; size];
+        r.file.seek(SeekFrom::Start(offset(first))).map_err(io_error)?;
+        r.file.read_exact(&mut bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, first) } else { io_error(e) }
+        })?;
+        Ok(bytes)
+    }
+
     /// Write a checksummed copy. The buffer pool enforces WAL ordering.
     pub fn write_page(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
         let mut image = *p;

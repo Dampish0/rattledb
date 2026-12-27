@@ -2333,3 +2333,110 @@ fn rewrite_compacts_or_leaves_all() {
     let (after, smaller) = rows(&db);
     assert!(after == before && smaller < size);
 }
+
+/// An image that is made while others commit ends as the store is: rows that
+/// move, come and go, long ones, and tables made, emptied and dropped.
+#[test]
+fn first_images_beside_commits() {
+    let db = open(&scratch("first_images"));
+    let spec = btree::Spec { name: "one".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
+    let mut tx = ok(db.begin());
+    let mut tables = Vec::new();
+    for _ in 0..4 {
+        let rel = ok(tx.create_relation());
+        ok(tx.catalog_put(rel, b"table"));
+        let rows: Vec<(i32, Tid)> = (0..2000).map(|n| (n, ok(tx.insert(rel, &wide(n))))).collect();
+        let keys: Vec<_> = rows.iter().map(|(n, tid)| (vec![Value::Int4(*n)], *tid)).collect();
+        let index = ok(tx.build_index(spec.clone(), &keys));
+        tables.push((rel, index, rows));
+    }
+    ok(tx.commit());
+    let budget = Budget::new(1 << 28).shadowed();
+    let mut seed = 5u64;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % below
+    };
+    for round in 0..4u64 {
+        let Some(mut first) = ok(First::new(&db, &budget, round * 1000 + 1)) else { panic!("no room"); };
+        let mut reads = 0;
+        loop {
+            let mut reader = ok(first.reader(&db));
+            let mut pieces = Vec::new();
+            let mut changes = Vec::new();
+            while let Some(piece) = ok(reader.read()) {
+                pieces.push(piece);
+                reads += 1;
+                if round == 0 || reads > 120 { continue; }
+                let mut tx = ok(db.begin());
+                tx.statement(1, budget.limit());
+                let at = random(tables.len());
+                let whole = random(12);
+                let Some((rel, index, rows)) = tables.get_mut(at) else { panic!("no table"); };
+                if round == 3 && whole == 0 {
+                    assert!(ok(tx.clear_table(*rel, &[*index])));
+                    rows.clear();
+                }
+                for _ in 0..random(20) {
+                    let n = random(5000) as i32;
+                    let key = |n: i32| vec![Value::Int4(n)];
+                    if rows.is_empty() || random(3) == 0 {
+                        let tid = ok(tx.insert(*rel, &wide(n)));
+                        assert!(ok(tx.index_edit(*index, &key(n), tid, true)));
+                        rows.push((n, tid));
+                        continue;
+                    }
+                    let (old, tid) = rows.swap_remove(random(rows.len()));
+                    assert!(ok(tx.index_edit(*index, &key(old), tid, false)));
+                    if random(2) == 0 { ok(tx.delete(*rel, tid)); continue; }
+                    let to = ok(tx.update(*rel, tid, &wide(n)));
+                    assert!(ok(tx.index_edit(*index, &key(n), to, true)));
+                    rows.push((n, to));
+                }
+                // Undone changes are in no list and in no page.
+                if random(5) == 0 {
+                    let mark = tx.mark();
+                    for n in 0..5 { ok(tx.insert(*rel, &wide(n))); }
+                    ok(tx.rollback_to(mark));
+                }
+                if round == 3 && random(15) == 0 {
+                    let rel = ok(tx.create_relation());
+                    ok(tx.catalog_put(rel, b"table"));
+                    for n in 0..10 { ok(tx.insert(rel, &wide(n))); }
+                }
+                changes.push(tx.take_changes());
+                ok(tx.commit());
+            }
+            for piece in pieces { ok(first.take(ok(piece.make()))); }
+            for one in changes { assert!(ok(first.follow(one))); }
+            if ok(first.left(&db)) == 0 { break; }
+        }
+        let guard = ok(first.finish(&db));
+        // This compares it with the store.
+        let mut tx = ok(db.begin());
+        let Some(root) = ok(tx.prepare_image(Some(&guard), &budget, round * 1000 + 2, 1)) else { panic!("no image"); };
+        ok(tx.commit());
+        drop(guard);
+        let reader = Txn::reader(root.clone());
+        for (rel, _, rows) in &tables {
+            let mut ids = std::collections::BTreeSet::new();
+            let mut held = ok(reader.scan(*rel));
+            for (tid, _) in &held { assert!(ids.insert(format!("{:?}", ok(root.row_id(*rel, *tid)).unwrap()))); }
+            held.sort_by_key(|row| row.0);
+            let mut want: Vec<_> = rows.iter().map(|(n, tid)| (*tid, wide(*n))).collect();
+            want.sort_by_key(|row| row.0);
+            assert!(held == want);
+        }
+        assert!(ok(reader.catalog_scan()) == ok(ok(db.begin()).catalog_scan()));
+    }
+    assert!(budget.live() == 0);
+    // Changes that don't fit their list are noticed.
+    let Some(mut first) = ok(First::new(&db, &budget, 9999)) else { panic!("no room"); };
+    let mut tx = ok(db.begin());
+    tx.statement(1, 100);
+    for (rel, _, _) in &tables { ok(tx.insert(*rel, &wide(3))); }
+    assert!(!ok(first.follow(tx.take_changes())));
+    ok(tx.abort());
+}

@@ -887,6 +887,16 @@ impl<T: Entry> Pages<T> {
         Ok(())
     }
 
+    /// Add what another thread built from the entries behind all of these.
+    pub(crate) fn join(&mut self, behind: Pages<T>) -> Result<(),SqlError> {
+        if let (Some(last),Some(next)) = (self.twigs.last(),behind.twigs.first()) {
+            if last.last.cmp(&next.last) != Order::Less { return Err(corrupt()); }
+        }
+        Arc::make_mut(&mut self.twigs).extend(behind.twigs.iter().cloned());
+        self.made.extend(behind.made);
+        Ok(())
+    }
+
     /// Let the leaves made since the last call leave memory. One that is
     /// changed after this is copied first, like any that others may read.
     pub(crate) fn publish(&mut self, cache: &Cache) {

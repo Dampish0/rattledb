@@ -316,6 +316,10 @@ impl<'a> Batch<'a> {
             return Err(SqlError::new("3D000", format!("database with OID {} does not exist", self.space.oid)));
         }
         let first = self.saved.is_none();
+        // One with session locks could be what the image waits for.
+        if first && self.holds.is_empty() && matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite) {
+            self.shared.await_first(&self.space,|| self.wait_check(stream))?;
+        }
         if first {
             self.was_standby = self.standby();
             self.settings.begin(self.was_standby);
@@ -843,7 +847,8 @@ impl<'a> Batch<'a> {
             let csn = if decided { advance(base_csn)? } else { base_csn };
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
-            let full = prior.is_none() && (changed || self.was_standby || self.vacuum ||
+            let making = root.making.is_some();
+            let full = prior.is_none() && !making && (changed || self.was_standby || self.vacuum ||
                 (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
             let waiting = !root.tail.is_empty();
             drop(root);
@@ -882,9 +887,11 @@ impl<'a> Batch<'a> {
             let image = if first.is_some() { first } else if attempt {
                 image_or_none(db.candidate(prior.as_ref(),&space.budget,csn,version))
             } else { None };
-            Ok((version,csn,image,attempt,prior.is_none()))
+            // The first image is made beside this, and has to hear of it.
+            let told = if making && decided { Some(db.take_changes()?) } else { None };
+            Ok((version,csn,image,attempt,prior.is_none(),told))
         })();
-        let (version,csn,mut image,attempt,fresh) = match prepared {
+        let (version,csn,mut image,attempt,fresh,told) = match prepared {
             Ok(p) => p,
             Err(e) => { db.end_batch(false)?; return Err(e); }
         };
@@ -936,6 +943,7 @@ impl<'a> Batch<'a> {
             } else { None };
             let mut root = space.lock();
             root.csn = csn;
+            if let Some(making) = &mut root.making { making.follow(csn,told,limit / 4); }
             if attempt { root.attempted(&image,csn,fresh,limit); }
             root.image = image;
             space.locks.publish(root.image.clone());

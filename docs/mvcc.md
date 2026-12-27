@@ -355,6 +355,38 @@ Standbys keep serialized read transactions and replay whole WAL prefixes
 under the lease. Reload invalidates the schema generation. Promotion
 bootstraps a new primary image. No old reader crosses replay or promotion.
 
+## The first image
+
+The server listens as soon as the definitions of all databases are read. A
+database whose relations take up to 32 MB gets its image before that, and so
+does one with prepared transactions. The image of a larger one is made in the
+background, one database after the other. Until it is there, single statements
+take the way of a database without an image: one after the other, under the
+installer lease. `BEGIN` waits for the image, up to a minute, because a block
+would keep everyone else out until it ends. A database that `CREATE DATABASE`
+copied from a large one gets its image in the same way, and so do all large
+ones after a promotion.
+
+The background thread copies pages in runs of 1 MB, for at most 5 ms or 4 MB
+at a time, under the installer lease, and gives way to commits in between. Up
+to eight threads check the pages and build leaves from them, without the
+lease. What is committed from the first copy on is kept as a list of changed
+rows and index entries. The image takes them in, in the order of the commits,
+after all pages are read, and for the last time under the lease under which it
+is published. Each entry of the list says what an address or an index key
+holds after the commit, so it doesn't matter whether the copy of that page
+shows it already. Three things make the thread read again:
+
+- A relation that was created, emptied, filled or replaced meanwhile is read
+  again as a whole.
+- If a commit can't list its changes, or the lists take more than a quarter of
+  the budget, the image begins anew. The fourth time it keeps the lease until
+  it is done.
+- If the budget and the scratch file have no room, the database goes on
+  without an image, and commits retry as described below.
+
+A stop doesn't wait for an image.
+
 ## Budget and reclamation
 
 `RATTLEDB_SNAPSHOT_BYTES` defaults to an eighth of the machine's memory,

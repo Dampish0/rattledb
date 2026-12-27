@@ -59,6 +59,8 @@ impl Shared {
                 grants.push((resource, *mode));
             }
             space.locks.stand_in(holder, record.xid, grants, rows)?;
+            // Without an image every statement would wait for its locks.
+            self.image_now(&space)?;
         }
         Ok(())
     }

@@ -265,6 +265,11 @@ impl BufferPool {
         table.warming = table.warming.saturating_sub(1);
     }
 
+    /// Which of these pages of a relation the pool has, or is writing out.
+    pub(crate) fn present(&self, rel: u32, first: u32, end: u32) -> Vec<u32> {
+        self.lock().index.range((rel, first)..(rel, end)).map(|(key, _)| key.1).collect()
+    }
+
     pub fn frames(&self) -> usize { self.lock().frames.len() }
 
     pub fn pin_write(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {

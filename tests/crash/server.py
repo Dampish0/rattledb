@@ -979,6 +979,120 @@ def readers(root):
     print("old readers, partial writer, restart and index passed")
 
 
+def first_images(root, rounds=8):
+    """A database of 70 MB answers at once after a start, while its image is made in the background. Sessions log
+    in, change rows and definitions meanwhile, and the server is stopped or killed at any time of it. Each image
+    is compared with the store."""
+    import threading
+    root.mkdir()
+    n = 150000
+    held = {}  # the rows of `big` that differ from the first ones: id -> v, or None if it's gone
+    with server(root, buffers="4000"), connect(120) as c:
+        query(c, f"create table big(id int primary key, v int, pad text); "
+                 f"insert into big select g, 0, repeat('p', 300) from generate_series(1,{n}) g; create index on big(v, id); "
+                 "create table long(id int primary key, body text); "
+                 "insert into long select g, repeat(md5(g::text), 1500) from generate_series(1,60) g; "
+                 "create table log(k serial, what text); create view seen as select count(*) from log")
+    def work(seed, seconds, lock, done):
+        rng, end = random.Random(seed), time.monotonic() + seconds
+        try:
+            while time.monotonic() < end:
+                with connect(60) as w:
+                    for _ in range(rng.randrange(1, 12)):
+                        # Each session has ids of its own.
+                        i = rng.randrange(1, n // 4) * 4 + seed % 4
+                        v = rng.randrange(1, 1 << 30)
+                        what = rng.randrange(12)
+                        if what < 6:
+                            sql, new = f"update big set v = {v}, pad = pad || 'u' where id = {i}", v
+                            if held.get(i, 0) is None:
+                                sql = f"insert into big values({i},{v},'new')"
+                        elif what < 9:
+                            sql, new = f"delete from big where id = {i}", None
+                        elif what == 9:
+                            query(w, f"begin; delete from big where id between {i} and {i + 50}", "T")
+                            query(w, "rollback")
+                            continue
+                        elif what == 10 and seed % 3 == 0:
+                            query(w, "vacuum big")
+                            continue
+                        elif what == 10:
+                            t = f"side{seed}"
+                            query(w, f"drop table if exists {t}; create table {t}(id int primary key, b text); "
+                                     f"insert into {t} select g, 'x' from generate_series(1,500) g; create index on {t}(b)")
+                            query(w, f"truncate {t}; insert into {t} values(1,'after')")
+                            assert query(w, f"select * from {t}").rows == [["1", "after"]]
+                            continue
+                        else:
+                            query(w, f"insert into log(what) values('{seed}'); update long set body = body || 'z' where id = {seed % 60 + 1}")
+                            assert query(w, "select count(*) > 0 from log").rows == [["t"]]
+                            continue
+                        with lock:
+                            unsure[i] = (held.get(i, 0), new)
+                        query(w, sql)
+                        with lock:
+                            held[i] = new
+                            unsure.pop(i)
+                        if new is not None:
+                            assert query(w, f"select v from big where id = {i}").rows == [[str(new)]], i
+            done.append(seed)
+        except (OSError, pgclient.ProtocolError):
+            pass  # the server is gone
+        except BaseException as e:
+            done.append(repr(e))
+    unsure = {}
+    for turn in range(rounds):
+        env = {"RATTLEDB_SNAPSHOT_CHECK": "1"} if turn % 3 != 2 else None
+        with server(root, buffers="4000", env=env) as proc:
+            with connect(60) as c:
+                assert query(c, "select 1").rows == [["1"]]
+                # What is unsure since the kill is one or the other.
+                for i, both in list(unsure.items()):
+                    rows = query(c, f"select v from big where id = {i}").rows
+                    now = int(rows[0][0]) if rows else None
+                    assert now in both, (i, now, both)
+                    held[i] = now
+                unsure.clear()
+            lock, done = threading.Lock(), []
+            stops = turn % 2 == 0
+            seconds = random.uniform(.5, 2.5) if stops else 60
+            threads = [threading.Thread(target=work, args=(turn * 4 + s, seconds, lock, done)) for s in range(4)]
+            for t in threads:
+                t.start()
+            if stops:
+                # A block doesn't keep others out, whatever its client does. It waits for the image, so the
+                # sessions above have to be at work by now.
+                with connect(60) as c, connect(20) as o:
+                    query(c, "begin; select 1", "T")
+                    query(o, f"update big set v = v where id = {n}")
+                    query(c, "commit")
+            else:
+                time.sleep(random.uniform(.05, 2.5))
+                proc.kill()
+                assert proc.wait(30) == -signal.SIGKILL
+            for t in threads:
+                t.join(120)
+            assert (len(done) == 4 if stops else True) and all(isinstance(d, int) for d in done), done
+            if stops:
+                with connect(60) as c:
+                    query(c, "set enable_seqscan = off")
+                    gone = sum(v is None for v in held.values())
+                    want = [[str(n - gone), str(sum(v or 0 for v in held.values()))]]
+                    assert query(c, "select count(*), sum(v) from big").rows == want
+                    assert query(c, "select count(*) from (select v, id from big where v >= 0 order by v, id) q").rows == [want[0][:1]]
+                    query(c, "vacuum big")
+            log = (root / "log").read_text()
+            assert "disabled" not in log and "offline" not in log and "panicked" not in log, log
+    # Stopped before the image is there.
+    for _ in range(3):
+        with server(root, buffers="4000"):
+            with connect() as c:
+                query(c, "select 1")
+            stop = time.monotonic()
+        assert time.monotonic() - stop < 3, "the stop waits for the image"
+    print("first images beside commits, definitions, stops and kills passed,", len(held), "rows changed")
+
+
 def copy_rows(conn, table, data):
     """COPY FROM inside a block."""
     conn._send(b"Q", f"copy {table} from stdin\0".encode())
@@ -1746,6 +1860,7 @@ if __name__ == "__main__":
         elif mode == "restart":
             restart(root)
             search_names(root / "names")
+            first_images(root / "first")
         elif mode == "dml":
             dml(root, int(sys.argv[2]) if len(sys.argv) > 2 else 30)
         elif mode == "analyze":

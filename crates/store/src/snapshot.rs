@@ -9,6 +9,10 @@ use crate::scratch::Scratch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use types::Value;
 
+#[path = "first.rs"]
+mod first;
+pub use first::{First, Made, Piece, Reader};
+
 pub type TransactionId = u64;
 pub type CommandId = u64;
 pub type Csn = u64;
@@ -950,13 +954,16 @@ pub struct Changes {
     bytes: usize,
     /// Whether that is all it changed.
     whole: bool,
+    /// Whether it changed more rows than it could list.
+    lost: bool,
 }
 
 impl Txn {
     /// Take the changes along before the commit ends this transaction.
     pub fn take_changes(&mut self) -> Changes {
         let whole = !self.journal.overflow && !self.local_write && !self.shared_write;
-        Changes { edits: std::mem::take(&mut self.journal.edits), bytes: self.journal.bytes, whole }
+        let lost = self.journal.overflow || self.journal.limit == 0;
+        Changes { edits: std::mem::take(&mut self.journal.edits), bytes: self.journal.bytes, whole, lost }
     }
 }
 
