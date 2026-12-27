@@ -262,6 +262,9 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
 /// How many rows `Path::stored_order` gathers at most.
 const SHORT_READ: usize = 256;
 
+/// How many rows a LIMIT asks for, as `Path::fewer` guesses.
+const SOONER: usize = 16;
+
 impl<'a> Path<'a> {
     /// How to read `table`, with its partitions unless `only`. The rows of
     /// several partitions come in no order.
@@ -349,6 +352,9 @@ impl<'a> Path<'a> {
         let mut best = Path::default();
         // Whether the best btree path has an equality or IN prefix.
         let mut best_eq = false;
+        // The path that uses the most terms of those that give no order.
+        let mut narrow = Path::default();
+        let mut narrow_eq = false;
         for index in &table.indexes {
             if index.extra.invalid || index.extra.access.is_some() || !index.implied(written) { continue; }
             let mut path = Path { index: Some(index), ..Path::default() };
@@ -450,10 +456,18 @@ impl<'a> Path<'a> {
                 path.backward = back;
                 if back { path.spans.reverse(); }
             }
+            if !sort.is_empty() && !path.ordered {
+                if path.used.len() > narrow.used.len() { narrow = path; narrow_eq = eq; }
+                continue;
+            }
             if (path.ordered, path.used.len()) > (best.ordered, best.used.len()) {
                 best = path;
                 best_eq = eq;
             }
+        }
+        if !narrow.used.is_empty() && (!best.ordered || narrow.fewer(engine,table,&best)) {
+            best = narrow;
+            best_eq = narrow_eq;
         }
         // Like PostgreSQL, an access method index serving a term beats a
         // btree path that only bounds a range and provides no order.
@@ -464,6 +478,33 @@ impl<'a> Path<'a> {
             }
         }
         best
+    }
+
+    /// Whether to read these rows and sort them rather than to follow
+    /// `ordered`, whose order lets a LIMIT stop early. If `m` of `n` rows
+    /// match, the first match is about `n / m` rows away, or at the far end if
+    /// chance has it. So few matches are better read all.
+    fn fewer(&self, engine: &Execution, table: &Table, ordered: &Path) -> bool {
+        let Ok(tx) = engine.engine.tx() else { return false; };
+        // What a serializable transaction only counts would count as read.
+        if tx.ssi_session().is_some() { return false; }
+        let most = tx.about(table.oid).map_or(0,|n| n.saturating_mul(SOONER).isqrt()).max(SHORT_READ);
+        let Some(rows) = self.entries(&tx,most) else { return false; };
+        ordered.entries(&tx,rows).is_none()
+    }
+
+    /// How many entries of the index it reads, if they are `most` at most.
+    fn entries(&self, tx: &Txn, most: usize) -> Option<usize> {
+        let index = self.index?;
+        let mut count = 0usize;
+        for (lo, hi) in &self.spans {
+            tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, _| {
+                count = count.saturating_add(1);
+                Ok(count <= most)
+            }).ok()?;
+            if count > most { return None; }
+        }
+        Some(count)
     }
 
     /// `visit` also gets the table that the row is stored in. `calls` says

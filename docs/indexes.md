@@ -34,8 +34,11 @@ matches PostgreSQL; their page layout does not.
 A probe only discards impossible rows. The executor always rechecks the
 whole WHERE clause, so an index scan returns exactly what a sequential
 scan returns. The planner uses a btree path whenever one serves a term or
-an ORDER BY. Otherwise it takes the access method index that serves the
-most WHERE terms. A partial index must have every predicate conjunct among
+an ORDER BY. With a LIMIT, an index that gives the order lets the scan stop
+early; the planner still reads the index that serves the WHERE terms, and
+sorts, if that has few entries for them: up to 256, or `4 * sqrt(rows)`. It
+counts them, up to that number. Otherwise it takes the access method index
+that serves the most WHERE terms. A partial index must have every predicate conjunct among
 the WHERE terms, where the value of a parameter counts as if it were written.
 
 The rows of opclasses, opfamilies, operators and procedures come from a

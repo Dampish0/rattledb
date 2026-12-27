@@ -1,0 +1,332 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE obo (id int PRIMARY KEY, cust int, at int, kind text, note text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+INSERT INTO obo SELECT g, g % 200, (g * 7919) % 30011, CASE WHEN g % 3 = 0 THEN 'big' ELSE 'k' || g % 1500 END, 'n' || g FROM generate_series(1, 30000) g;
+--
+tag: INSERT 0 30000
+
+=== #3 (line 4)
+CREATE INDEX obo_cust ON obo (cust);
+--
+tag: CREATE INDEX
+
+=== #4 (line 5)
+CREATE INDEX obo_at ON obo (at DESC, id);
+--
+tag: CREATE INDEX
+
+=== #5 (line 6)
+CREATE INDEX obo_kind ON obo (kind, id);
+--
+tag: CREATE INDEX
+
+=== #6 (line 7)
+CREATE INDEX obo_part ON obo (note) WHERE cust = 5;
+--
+tag: CREATE INDEX
+
+=== #7 (line 8)
+ANALYZE obo;
+--
+tag: ANALYZE
+
+=== #8 (line 10)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at DESC, id LIMIT 5;
+--
+columns: id (int4 23) | at (int4 23)
+row: 28677 | 29937
+row: 5677 | 29696
+row: 11877 | 29500
+row: 18077 | 29304
+row: 24277 | 29108
+tag: SELECT 5
+
+=== #9 (line 11)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at DESC, id LIMIT 5 OFFSET 148;
+--
+columns: id (int4 23) | at (int4 23)
+row: 16277 | 318
+row: 22477 | 122
+tag: SELECT 2
+
+=== #10 (line 12)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at, id DESC LIMIT 3;
+--
+columns: id (int4 23) | at (int4 23)
+row: 22477 | 122
+row: 16277 | 318
+row: 10077 | 514
+tag: SELECT 3
+
+=== #11 (line 13)
+SELECT id, at FROM obo WHERE cust = 77 AND at < 9000 ORDER BY at DESC LIMIT 3;
+--
+columns: id (int4 23) | at (int4 23)
+row: 18677 | 8955
+row: 24877 | 8759
+row: 1877 | 8518
+tag: SELECT 3
+
+=== #12 (line 14)
+SELECT id, at FROM obo WHERE cust IN (3, 4, 5) ORDER BY at DESC LIMIT 6;
+--
+columns: id (int4 23) | at (int4 23)
+row: 28605 | 29978
+row: 18403 | 29952
+row: 26604 | 29867
+row: 24603 | 29756
+row: 5605 | 29737
+row: 3604 | 29626
+tag: SELECT 6
+
+=== #13 (line 15)
+SELECT id, at FROM obo WHERE cust < 2 ORDER BY at DESC LIMIT 4;
+--
+columns: id (int4 23) | at (int4 23)
+row: 8201 | 29926
+row: 6200 | 29815
+row: 14401 | 29730
+row: 12400 | 29619
+tag: SELECT 4
+
+=== #14 (line 16)
+SELECT id, at FROM obo WHERE cust = 1000 ORDER BY at DESC LIMIT 4;
+--
+columns: id (int4 23) | at (int4 23)
+tag: SELECT 0
+
+=== #15 (line 17)
+SELECT id, note FROM obo WHERE cust = 5 AND note > 'n9' ORDER BY id LIMIT 4;
+--
+columns: id (int4 23) | note (text 25)
+row: 9005 | n9005
+row: 9205 | n9205
+row: 9405 | n9405
+row: 9605 | n9605
+tag: SELECT 4
+
+=== #16 (line 18)
+SELECT id FROM obo WHERE cust = 77 ORDER BY id LIMIT 3;
+--
+columns: id (int4 23)
+row: 77
+row: 277
+row: 477
+tag: SELECT 3
+
+=== #17 (line 19)
+SELECT id FROM obo WHERE id = 4077 AND cust = 77 ORDER BY id LIMIT 3;
+--
+columns: id (int4 23)
+row: 4077
+tag: SELECT 1
+
+=== #18 (line 21)
+SELECT id, at FROM obo WHERE kind = 'big' ORDER BY at DESC LIMIT 5;
+--
+columns: id (int4 23) | at (int4 23)
+row: 15375 | 30009
+row: 8796 | 30004
+row: 24171 | 30002
+row: 2217 | 29999
+row: 17592 | 29997
+tag: SELECT 5
+
+=== #19 (line 22)
+SELECT id FROM obo WHERE kind = 'big' ORDER BY id DESC LIMIT 5;
+--
+columns: id (int4 23)
+row: 30000
+row: 29997
+row: 29994
+row: 29991
+row: 29988
+tag: SELECT 5
+
+=== #20 (line 23)
+SELECT id, at FROM obo WHERE kind > 'c' ORDER BY at DESC LIMIT 5;
+--
+columns: id (int4 23) | at (int4 23)
+row: 22693 | 30010
+row: 8057 | 30008
+row: 739 | 30007
+row: 23432 | 30006
+row: 16114 | 30005
+tag: SELECT 5
+
+=== #21 (line 25)
+SELECT cust, kind FROM obo WHERE cust = 9 ORDER BY kind FETCH FIRST 1 ROW WITH TIES;
+--
+columns: cust (int4 23) | kind (text 25)
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+row: 9 | big
+tag: SELECT 50
+
+=== #22 (line 27)
+SELECT c, (SELECT id FROM obo WHERE cust = c ORDER BY at DESC LIMIT 1) FROM generate_series(0, 4) c ORDER BY c;
+--
+columns: c (int4 23) | id (int4 23)
+row: 0 | 6200
+row: 1 | 8201
+row: 2 | 16402
+row: 3 | 18403
+row: 4 | 26604
+tag: SELECT 5
+
+=== #23 (line 28)
+SELECT c, x.id, x.at FROM generate_series(10, 12) c, LATERAL (SELECT id, at FROM obo WHERE cust = c ORDER BY at DESC LIMIT 2) x ORDER BY c, x.at DESC;
+--
+columns: c (int4 23) | id (int4 23) | at (int4 23)
+row: 10 | 28010 | 29900
+row: 10 | 5010 | 29659
+row: 11 | 811 | 29966
+row: 11 | 7011 | 29770
+row: 12 | 9012 | 29881
+row: 12 | 15212 | 29685
+tag: SELECT 6
+
+=== #24 (line 29)
+PREPARE obo_p(int, int) AS SELECT id, at FROM obo WHERE cust = $1 ORDER BY at DESC LIMIT $2;
+--
+tag: PREPARE
+
+=== #25 (line 30)
+EXECUTE obo_p(12, 2);
+--
+columns: id (int4 23) | at (int4 23)
+row: 9012 | 29881
+row: 15212 | 29685
+tag: SELECT 2
+
+=== #26 (line 31)
+EXECUTE obo_p(NULL, 2);
+--
+columns: id (int4 23) | at (int4 23)
+tag: SELECT 0
+
+=== #27 (line 33)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 34)
+UPDATE obo SET at = 40000 + id WHERE id IN (77, 277);
+--
+tag: UPDATE 2
+transaction status: T
+
+=== #29 (line 35)
+INSERT INTO obo VALUES (50000, 77, 50000, 'new', NULL);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #30 (line 36)
+DELETE FROM obo WHERE cust = 77 AND id = 277;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #31 (line 37)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at DESC LIMIT 3;
+--
+columns: id (int4 23) | at (int4 23)
+row: 50000 | 50000
+row: 77 | 40077
+row: 28677 | 29937
+tag: SELECT 3
+transaction status: T
+
+=== #32 (line 38)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at DESC LIMIT 2 FOR UPDATE;
+--
+columns: id (int4 23) | at (int4 23)
+row: 50000 | 50000
+row: 77 | 40077
+tag: SELECT 2
+transaction status: T
+
+=== #33 (line 39)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #34 (line 40)
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+--
+tag: BEGIN
+transaction status: T
+
+=== #35 (line 41)
+SELECT id, at FROM obo WHERE cust = 77 ORDER BY at DESC LIMIT 2;
+--
+columns: id (int4 23) | at (int4 23)
+row: 28677 | 29937
+row: 5677 | 29696
+tag: SELECT 2
+transaction status: T
+
+=== #36 (line 42)
+COMMIT;
+--
+tag: COMMIT
+
+=== #37 (line 43)
+DROP TABLE obo;
+--
+tag: DROP TABLE
