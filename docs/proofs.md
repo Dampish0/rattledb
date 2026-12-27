@@ -11,9 +11,13 @@ panic and they end.
 
 * Definition: `specs/Lib.antt` (`extend`, `byte_step`, `bit_step`).
 * Contracts: `src/castagnoli.rt`: `result ≡ specs.extend crc data.now` and `result ≡ specs.extend 0 data.now`.
-* `proofs/Castagnoli.antt`: `table` says that all 256 entries of the code's table are their index after eight bit
-  steps. `check_value` says that the definition gives the published value `0xe3069283` for `123456789`.
-* `proofs/Words.antt`: `eight_steps`, why one table lookup and one shift equal eight bit steps.
+* The code reads eight bytes at a time, with a table for each, and the rest one by one. `eight` returns what the
+  definition gives for the eight.
+* `proofs/Castagnoli.antt`: `table` says that all 256 entries of the first table are their index after eight bit
+  steps, and `after_1` to `after_7` that each later table goes on by eight more. `check_value` says that the
+  definition gives the published value `0xe3069283` for `123456789`.
+* `proofs/Words.antt`: `eight_steps`, why one table lookup and one shift equal eight bit steps; `peel`, why
+  each of several bytes can be looked up by itself.
 
 ## The row's place in a B-tree key (`crates/btree`)
 

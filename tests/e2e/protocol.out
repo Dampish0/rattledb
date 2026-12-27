@@ -3105,6 +3105,18 @@ Z 49
 G 000003000000000000
 E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(500) already exists.', 'W': 'COPY proto_many, line 1492', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
 Z 49
+-- together far apart
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(10) already exists.', 'W': 'COPY proto_many, line 2992', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together far apart value
+G 000003000000000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_many, line 5992, column a: "x"'}
+Z 49
+-- together far apart text
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(20) already exists.', 'W': 'COPY proto_many, line 3992', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
 -- together many
 G 000003000000000000
 C 434f5059203235303000

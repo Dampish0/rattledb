@@ -313,10 +313,13 @@ impl Engine {
         target.events.maker(self,&target.slots,&target.defaults)
     }
 
-    /// The threads that may help a COPY FROM of so many pieces.
-    pub fn copy_helpers(&self, target: &CopyTarget, pieces: usize) -> crate::Crew {
+    /// The threads that may help a COPY FROM of so many pieces. They make the
+    /// pages of rows that are ready, too.
+    pub fn copy_helpers(&mut self, target: &CopyTarget, pieces: usize) -> Result<crate::Crew, SqlError> {
         let worth = if target.fields.portable() { pieces / PIECES } else { 0 };
-        crate::Crew::hired(worth.min(self.settings.whole("max_parallel_workers_per_gather")),self.settings.whole("max_parallel_workers"))
+        let crew = crate::Crew::hired(worth.min(self.settings.whole("max_parallel_workers_per_gather")),self.settings.whole("max_parallel_workers"));
+        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.helpers = crew.size();
+        Ok(crew)
     }
 
     /// Writes rows that are ready. False if they have to go one by one, and
@@ -397,6 +400,7 @@ impl Engine {
 
     pub fn copy_finish(&mut self, target: &mut CopyTarget) -> Result<(),SqlError> {
         target.events.flush(self)?;
+        if let Some(tx) = self.batch.get_mut() { tx.helpers = 0; }
         target.events.fire(self)?;
         if self.snapshot_denied() { return Err(refused()); }
         self.memory.clear();

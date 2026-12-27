@@ -193,10 +193,13 @@ As in PostgreSQL, COPY FROM adds up to 1,000 rows or 64 kB of text at a time,
 so a bad value in a later row is reported before a duplicate key in an earlier
 one of the same batch. The threads that `max_parallel_workers_per_gather`
 allows split the next few batches into fields, parse the values and encode rows and
-keys ahead of the session (`engine/src/ahead.rs`), which checks and adds one batch
-after the other. If anything about a batch is out of the ordinary, such as a bad
-value or a key that exists, the session does all of that batch itself, row by
-row, so errors, their lines and the triggers' order stay the same.
+keys ahead of the session (`engine/src/ahead.rs`). After the first 1,000 rows, the
+session checks and adds batches with up to 4 MiB of text together, so that it
+writes full pages and reads each leaf of a unique index once for all of their
+keys. If anything about a batch is out of the ordinary, such as a bad value, the
+session adds those before it and does that batch itself, row by row. If a key
+exists, it does so for each batch that it took together. So errors, their lines
+and the triggers' order stay the same.
 A BEFORE ROW or INSTEAD OF trigger, a partitioned
 table, or a volatile default or WHERE makes it go row by row; `nextval` does
 not. A simple SQL function in the WHERE counts as what its body does.

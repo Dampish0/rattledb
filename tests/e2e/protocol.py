@@ -614,6 +614,10 @@ def copy_together():
     yield load('long rows', rows(10, 11) + rows(10, 90, 1000) + b'x\n')
     yield load('fewer long rows', rows(10, 11) + rows(10, 60, 1000) + b'x\n')
     yield load('across', rows(10, 1500) + rows(500, 500))
+    # Several of those are ready before the first is written.
+    yield load('far apart', rows(10, 3000) + b'10\ta\t1\n' + rows(3001, 6000) + b'x\n')
+    yield load('far apart value', rows(10, 6000) + b'x\n' + rows(10, 10))
+    yield load('far apart text', rows(10, 4000) + rows(20, 20) + rows(4001, 6000))
     yield load('many', rows(10, 2509))
     yield 'together many left', simple('select count(*), min(a), max(a), sum(a) from proto_many; select b, c from proto_many where a = 1777; '
                                        "select a from proto_many where lower(b) = 'k2509'")

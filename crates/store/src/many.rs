@@ -125,9 +125,7 @@ impl Txn {
     /// Whether an index has none of these encoded keys, which are in order.
     pub fn lacks_keys(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool, SqlError> {
         if let Some(view) = &self.snapshot { return view.lacks(index, keys); }
-        let tree = self.tree(index)?.1;
-        for key in keys { if tree.has(key)? { return Ok(false); } }
-        Ok(true)
+        self.tree(index)?.1.lacks(keys)
     }
 
     /// The lock of an encoded key, if a new row needs one.
