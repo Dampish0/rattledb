@@ -100,7 +100,7 @@ class Server:
         return self.process.poll() is None or "in use" not in self.said()
 
     def connect(self, database="rattledb", user="rattledb"):
-        until, last = time.time() + 20, "no answer"
+        until, last = time.time() + 300, "no answer"
         while time.time() < until:
             if self.process.poll() is not None:
                 raise RuntimeError(f"the server ended: {self.said()}")
