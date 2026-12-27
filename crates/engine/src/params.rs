@@ -215,6 +215,29 @@ impl Engine {
 
     pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) { self.cancel = flag; }
 
+    /// Fail if reading `s` as a value of type `ty` would take more memory than
+    /// the statement may have. The readers work in one go, so ask before.
+    pub(super) fn weigh_text(&self, ty: Type, s: &str) -> Result<(), SqlError> {
+        self.room(memory::read_bytes(ty, s))
+    }
+
+    /// The same for a function that splits a text.
+    pub(super) fn weigh_call(&self, name: &str, a: &[Value]) -> Result<(), SqlError> {
+        self.room(memory::split_bytes(name, a))
+    }
+
+    fn room(&self, bytes: usize) -> Result<(), SqlError> {
+        if bytes == 0 { return Ok(()); }
+        self.check_cancel()?;
+        let mark = self.memory.mark();
+        self.memory.add(bytes)?;
+        self.memory.release(mark);
+        Ok(())
+    }
+
+    /// The same for the tree of a JSON text.
+    pub(super) fn weigh_json(&self, s: &str) -> Result<(), SqlError> { self.weigh_text(Type::Jsonb, s) }
+
     pub fn check_cancel(&self) -> Result<(), SqlError> {
         if self.settings.expired()? {
             if let Some(flag) = &self.cancel { flag.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -340,7 +363,10 @@ impl Engine {
                 self.named_value(ty,&Value::Text(s.to_string()))?
             }
             Value::Text(_) if matches!(ty.element().unwrap_or(ty),Type::Named(_)) => self.named_value(ty,value)?,
-            Value::Text(s) if ty != Type::Text => types::parse_in(ty,s,self.clock()?)?,
+            Value::Text(s) if ty != Type::Text => {
+                self.weigh_text(ty, s)?;
+                types::parse_in(ty,s,self.clock()?)?
+            }
             // A client's binary value of a domain is one of its base type.
             Value::Bytea(bytes) if domain != 0 && ty != Type::Bytea => types::receive(ty,bytes)?,
             _ => value.clone(),

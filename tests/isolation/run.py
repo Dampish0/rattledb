@@ -198,6 +198,22 @@ def schedules():
                   ("r", PAIR), ("s", "delete from iso_pair"), ("r", PAIR), ("r", "commit")]
     yield "error_mark", [("r", RR), ("r", "savepoint x"), ("r", PAIR), ("r", "select 1/0"),
                          ("r", "rollback to x"), ("w", "delete from iso_pair"), ("r", PAIR), ("r", "commit")]
+    # An error gives up what was locked since the last savepoint, before the client says anything.
+    for level, begin in [("rc", "begin"), ("rr", RR)]:
+        for kind, take, probe in [
+                ("row", "update iso_pair set v=77 where k=1", "update iso_pair set v=v+1 where k=1"),
+                ("alter", "alter table iso_a add more int", "insert into iso_a values (71,1)"),
+                ("index", "create index iso_a_v on iso_a(v)", "insert into iso_a values (72,1)"),
+                ("table", "lock table iso_a in access exclusive mode", "select count(*) from iso_a where k>70"),
+                ("missing", "drop view iso_none", "select count(*) from iso_a where k>70")]:
+            fail = [] if kind == "missing" else [("r", "select 1/0")]
+            yield f"error_frees/{level}/{kind}", [("r", begin), ("r", "savepoint x"), ("r", take), *fail, ("w", probe),
+                ("r", "select 1"), ("r", "rollback to x"), ("r", "select k from iso_pair where k=2 for update"), ("r", "commit"),
+                ("s", PAIR), ("s", "select k from iso_a where k>70"), ("s", "delete from iso_a where k>70")]
+        nowait = "select k from iso_pair where k=%d for update nowait"
+        yield f"error_frees/{level}/nested", [("r", begin), ("r", "savepoint x"), ("r", "update iso_pair set v=77 where k=1"),
+            ("r", "savepoint y"), ("r", "update iso_pair set v=78 where k=2"), ("r", "select 1/0"), ("w", nowait % 1),
+            ("w", nowait % 2), ("r", "rollback to x"), ("w", nowait % 1), ("r", PAIR), ("r", "commit"), ("s", PAIR)]
 
 
     row = "select k from iso_pair where k=1 for "

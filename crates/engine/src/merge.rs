@@ -89,6 +89,8 @@ struct Edit {
     new: Option<Row>,
     /// The source columns and the action's name, for RETURNING.
     extra: Row,
+    /// See [`trigger::Viewed`].
+    under: Option<Row>,
 }
 
 /// How to find the target rows that a source row may match: by an index on
@@ -106,6 +108,8 @@ struct Lookup {
 struct State {
     /// Target rows seen so far.
     targets: Vec<(Option<Spot>,Row)>,
+    /// For those that have one: the row of a view below. See [`trigger::Viewed`].
+    under: BTreeMap<usize,Row>,
     /// Targets an action already changes.
     touched: BTreeSet<usize>,
     /// Targets that had their action after they left the join.
@@ -211,11 +215,14 @@ impl Engine {
                             let given = targets.get(..values.len()).unwrap_or(&targets);
                             self.table_right(table,"insert",given)?;
                             written[0].extend(given.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()));
-                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut dml::Defaults::new())?
+                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut self.defaults(table)?)?
                         }
                         None => {
                             self.table_right(table,"insert",&[])?;
-                            table.columns.iter().map(|c|self.column_default(c)).collect::<Result<_,_>>()?
+                            {
+                                let stored = self.leads(table,"INSERT")?;
+                                table.columns.iter().enumerate().map(|(i,c)|self.default_below(&stored,i,c)).collect::<Result<_,_>>()?
+                            }
                         }
                     };
                     Action::Insert(row)
@@ -415,7 +422,8 @@ impl Engine {
             let mut extra = source.to_vec();
             extra.push(Value::Text(name.to_string()));
             state.touched.insert(i);
-            state.edits.push(Edit { kind, tid, old: Some(old), new, extra });
+            let under = state.under.remove(&i);
+            state.edits.push(Edit { kind, tid, old: Some(old), new, extra, under });
             return Ok(true);
         }
     }
@@ -508,6 +516,7 @@ impl Engine {
         for edit in state.edits {
             self.check_cancel()?;
             let mut events = actions.get_mut(edit.kind).and_then(Option::take).ok_or_else(no_transaction)?;
+            events.under(edit.under);
             events.joined(self,edit.tid,edit.old,edit.new,&edit.extra)?;
             if let Some(Some(first)) = actions.get_mut(main) { first.absorb(&mut events); }
             *actions.get_mut(edit.kind).ok_or_else(no_transaction)? = Some(events);
@@ -526,18 +535,19 @@ impl Engine {
                 match actions.iter().flatten().next() {
                     Some(events) => events.view_rows(self)?,
                     None => self.expand(table.oid,view)?.execute(&Execution::new(self),&[])?
-                        .into_iter().map(|r|(None,r)).collect(),
+                        .into_iter().map(|r|(None,r,None)).collect(),
                 }
             } else {
                 let mut rows = Vec::new();
                 for part in self.members(table,only) {
-                    rows.extend(part.scan(&self.tx()?,self.cancel.as_deref())?.into_iter().map(|(t,r)|(Some((part.table.oid,t)),r)));
+                    rows.extend(part.scan(&self.tx()?,self.cancel.as_deref())?.into_iter().map(|(t,r)|(Some((part.table.oid,t)),r,None)));
                 }
                 rows
             };
-            for (tid,row) in rows {
+            for (tid,row,under) in rows {
                 if self.unseen(tid)? { continue; }
                 if let Some(f) = &state.select { if !f.passes(self,&row)? { continue; } }
+                if let Some(under) = under { state.under.insert(state.targets.len(),under); }
                 state.targets.push((tid,row));
             }
         }
@@ -589,7 +599,7 @@ impl Engine {
                 let new = self.merge_values(values,&row)?;
                 let mut extra = source.clone();
                 extra.push(Value::Text("INSERT".to_string()));
-                state.edits.push(Edit { kind: INSERT, tid: None, old: None, new: Some(new), extra });
+                state.edits.push(Edit { kind: INSERT, tid: None, old: None, new: Some(new), extra, under: None });
             }
         }
         if plan.has_source_clause() {

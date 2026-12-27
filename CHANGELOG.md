@@ -59,6 +59,15 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `INSERT ... ON CONFLICT DO UPDATE` that assigns no key column no longer holds up others who insert rows that refer to the row.
 - `ORDER BY ... LIMIT` and aggregates with thousands of expressions keep to the memory limit, and a cancel gets through while a list of thousands of tables is planned.
 - An `INSERT` with a `serial` column and `RETURNING ctid` takes one number per row from the sequence. It took two, as the statement ran a second time.
+- A write through a view on another view that has an `INSTEAD OF` trigger runs that trigger. It changed the table below directly, past a trigger that may be there to refuse it.
+- A long text that is read as `jsonb`, an array, a multirange, a path, a polygon or a `tsvector` is refused with `53200` if its parts would take more memory than a statement may have, in a cast, a parameter or `COPY FROM`; so is a long `json` value or text that a function takes apart. 180 MB of JSON in one `SELECT` could end the server, and so could `to_tsvector` of 40 MB of text.
+- `to_tsvector` indexes all words of a document. Those after the first million were left out without a word. A document whose words and positions take more than 1 MB is refused (54000) as in PostgreSQL.
+- An error in a transaction block with a savepoint gives up the locks taken since the last savepoint at once. Other sessions waited until the client sent `ROLLBACK TO`.
+- An `INSERT` of several rows through a view gives a column the default of the view or the table for `DEFAULT`, not `NULL`, and identity and generated columns can no longer be written through a view, by `INSERT`, `UPDATE`, `MERGE` or `ON CONFLICT`. `ON CONFLICT` with a target on a view with an `INSTEAD OF` trigger is refused (42P10).
+- `ROLLBACK` of a `CREATE TABLE AS` or another transaction that wrote very many rows logs what it takes back instead of a whole page for each row. 300,000 rows wrote 2.4 GB of log and could fill the disk.
+- `@>`, `<@` and `&&` on arrays, and `@>` and `<@` on `jsonb` arrays, no longer compare each element with each other one. Two arrays of 100,000 numbers took up to 20 s, whatever `statement_timeout` said; now 0.1 s.
+- A query with tens of thousands of different aggregates obeys a cancel and `statement_timeout` while it is planned.
+- `new.x` in a trigger function, where the table has no column `x`, fails with 42703 as in PostgreSQL.
 
 ## [0.5.1-alpha] - 2026-12-27
 

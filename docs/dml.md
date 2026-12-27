@@ -340,7 +340,9 @@ SAVEPOINT records a store mark, settings and constraint state. The newest matchi
 wins. RELEASE removes that mark and all newer marks. ROLLBACK TO undoes
 newer work, restores settings, reloads catalog and index definitions and
 retains the target mark. Failed blocks with a savepoint retain the outer transaction
-so ROLLBACK TO can recover them. Existing compensation records cover
+so ROLLBACK TO can recover them. The error itself already undoes what was done
+since the last savepoint and gives up its locks, so nobody waits for them until
+the client answers. A block that has the store to itself keeps it. Existing compensation records cover
 heap, index, registry and catalog undo before the final commit.
 
 ## Exercising recovery and concurrency

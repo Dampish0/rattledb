@@ -64,13 +64,16 @@ impl Part {
 struct Seats {
     closed: bool,
     running: usize,
+    /// Goes before the task is over. A transaction can change its rows only
+    /// once nobody else has a hold on them, and a thread may let go of the
+    /// task itself long after that.
+    twigs: Option<Arc<Twigs>>,
     meters: Vec<memory::Meter>,
     parts: Vec<Part>,
 }
 
 pub(super) struct Task {
     sweep: Sweep,
-    twigs: Twigs,
     wanted: Vec<usize>,
     next: AtomicUsize,
     declined: AtomicUsize,
@@ -96,16 +99,16 @@ impl Task {
     fn seats(&self) -> MutexGuard<'_,Seats> { self.seats.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Sweeps one twig after the other. None if it was in vain.
-    fn work(&self, meter: memory::Meter, check: &dyn Fn() -> Result<(),SqlError>) -> Result<Option<Part>,SqlError> {
+    fn work(&self, twigs: &Twigs, meter: memory::Meter, check: &dyn Fn() -> Result<(),SqlError>) -> Result<Option<Part>,SqlError> {
         let mut part = Part { swept: self.sweep.begin(),left: Vec::new(),rows: 0,meter };
         let (mut hints,mut held) = (Hints::default(),0usize);
-        let all = self.twigs.len();
+        let all = twigs.len();
         loop {
             check()?;
             if self.over.load(Ordering::Relaxed) { return Ok(None); }
             let n = self.next.fetch_add(1,Ordering::Relaxed);
             if n >= all { return Ok(Some(part)); }
-            let whole = self.twigs.whole(n,&self.wanted,&mut hints);
+            let whole = twigs.whole(n,&self.wanted,&mut hints);
             let Some((whole,needs)) = whole.and_then(|w| self.sweep.needs(&part.swept,&w.columns).map(|n| (w,n))) else {
                 part.left.push(n);
                 let before = self.declined.fetch_add(1,Ordering::Relaxed);
@@ -128,15 +131,18 @@ impl Shared for Task {
 
     /// What a helper does, unless the others are done already.
     fn help(&self) {
-        let meter = {
+        let (twigs,meter) = {
             let mut seats = self.seats();
             if seats.closed { return; }
+            let Some(twigs) = seats.twigs.clone() else { return; };
             let Some(meter) = seats.meters.pop() else { return; };
             seats.running = seats.running.saturating_add(1);
-            meter
+            (twigs,meter)
         };
         let seat = Seat(self);
-        match self.work(meter,&|| Ok(())) {
+        let found = self.work(&twigs,meter,&|| Ok(()));
+        drop(twigs);
+        match found {
             Ok(Some(part)) => self.seats().parts.push(part),
             _ => self.over.store(true,Ordering::Relaxed),
         }
@@ -151,11 +157,12 @@ pub(super) fn all(engine: &Execution, sweep: Sweep, twigs: Twigs, wanted: &[usiz
     let mut meters = db.memory.divide(helpers.saturating_add(1));
     let own = meters.pop().unwrap_or_default();
     let count = twigs.len();
-    let task = Arc::new(Task { sweep,twigs,wanted: wanted.to_vec(),next: AtomicUsize::new(0),declined: AtomicUsize::new(0),over: AtomicBool::new(false),
-        seats: Mutex::new(Seats { meters,..Seats::default() }),done: Condvar::new() });
+    let twigs = Arc::new(twigs);
+    let task = Arc::new(Task { sweep,wanted: wanted.to_vec(),next: AtomicUsize::new(0),declined: AtomicUsize::new(0),over: AtomicBool::new(false),
+        seats: Mutex::new(Seats { meters,twigs: Some(twigs.clone()),..Seats::default() }),done: Condvar::new() });
     let helpers = helpers.min(count.saturating_sub(1));
     if helpers != 0 { call(&task,helpers); }
-    let mine = task.work(own,&|| db.check_cancel());
+    let mine = task.work(&twigs,own,&|| db.check_cancel());
     if !matches!(mine,Ok(Some(_))) { task.over.store(true,Ordering::Relaxed); }
     if helpers != 0 {
         let place = task.place();
@@ -165,6 +172,7 @@ pub(super) fn all(engine: &Execution, sweep: Sweep, twigs: Twigs, wanted: &[usiz
     seats.closed = true;
     while seats.running != 0 { seats = task.done.wait(seats).unwrap_or_else(|e| e.into_inner()); }
     let mut parts = std::mem::take(&mut seats.parts);
+    seats.twigs = None;
     drop(seats);
     let Some(mine) = mine? else { return Ok(None); };
     if task.over.load(Ordering::Relaxed) { return Ok(None); }

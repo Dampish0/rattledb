@@ -15,6 +15,8 @@ impl array::Element for Value {
     fn compare(&self, rhs: &Self) -> Ordering {
         compare(self,rhs).ok().flatten().unwrap_or_else(|| self.output().cmp(&rhs.output()))
     }
+    // Shapes are equal within a tolerance, and a record holds any value.
+    fn sortable(&self) -> bool { !matches!(self, Value::Geo(_) | Value::Record(..)) }
     fn extra(&self) -> usize {
         match self {
             Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) | Value::Xml(s) => s.len(),

@@ -887,6 +887,22 @@ pub(super) struct Route {
     pub mapping: Vec<Option<usize>>,
     written: BTreeSet<usize>,
     defaults: Vec<Bound>,
+    /// The next row to change, as a view below shows it whose INSTEAD OF
+    /// triggers write it: such a row has no address.
+    pub under: Option<Row>,
+}
+
+/// Where a view's column leads to.
+pub(super) struct Stored {
+    /// The column whose default counts: that of the first view with one.
+    pub default: ColumnDef,
+    /// The column that is written.
+    pub column: ColumnDef,
+}
+
+/// The column that is written for column `i`, which is `column` itself in a table.
+pub(super) fn stored_in<'a>(stored: &'a [Option<Stored>], i: usize, column: &'a ColumnDef) -> &'a ColumnDef {
+    stored.get(i).and_then(|s| s.as_ref()).map_or(column,|s| &s.column)
 }
 
 /// Validate and return the actual row after BEFORE triggers and RLS.
@@ -896,12 +912,45 @@ pub(super) struct Projection {
 }
 
 impl Engine {
+    /// Where the columns of a view lead to that `op` writes through. Nothing
+    /// for a table, and for a view with INSTEAD OF triggers.
+    pub(super) fn leads<'a>(&'a self, mut table: &'a Table, op: &str) -> Result<Vec<Option<Stored>>,SqlError> {
+        let mut found: Vec<(Option<usize>,Option<ColumnDef>)> = (0..table.columns.len()).map(|i| (Some(i),None)).collect();
+        let mut depth = 0usize;
+        while let Some(v) = &table.view {
+            if self.instead_of(table.oid,op) { break; }
+            let s = v.query(self)?;
+            let Some(id) = v.dependencies.first().filter(|_| depth < 16 && !v.materialized && simple(&s)) else { return Ok(Vec::new()); };
+            let input = self.trigger_table(*id)?;
+            let who = self.view_principal(table.oid,v)?;
+            let plan = self.view_plan(&s,Some(who),Some(&v.calls),Some(input))?.0;
+            for (slot,default) in &mut found {
+                let Some(i) = *slot else { continue; };
+                if default.is_none() { *default = table.columns.get(i).filter(|c| self.has_default(c)).cloned(); }
+                *slot = plan.targets.get(i).and_then(|t| t.bound.kind.column_slot());
+            }
+            table = input;
+            depth = depth.saturating_add(1);
+        }
+        if depth == 0 { return Ok(Vec::new()); }
+        Ok(found.into_iter().map(|(slot,default)| {
+            let column = table.columns.get(slot?)?.clone();
+            Some(Stored { default: default.unwrap_or_else(|| column.clone()),column })
+        }).collect())
+    }
+
+    /// The default of column `i`, which may be that of a view or table below.
+    pub(super) fn default_below(&self, stored: &[Option<Stored>], i: usize, column: &ColumnDef) -> Result<Bound,SqlError> {
+        self.column_default(stored.get(i).and_then(|s| s.as_ref()).map_or(column,|s| &s.default))
+    }
+
     /// Map an inference target without starting a trigger queue during
     /// Parse/Describe. The write route checks the principal at each layer.
     pub(super) fn arbiters<'a>(&'a self, mut table:&'a Table, mut keys:BTreeSet<usize>)
         -> Result<(&'a Table,BTreeSet<usize>),SqlError> {
         for _ in 0..16 {
             let Some(v)=&table.view else { break; };
+            if self.instead_of(table.oid,"INSERT") { break; }
             let Some(id)=v.dependencies.first() else { break; };
             let s=v.query(self)?;
             if !simple(&s) { break; }
@@ -964,12 +1013,18 @@ impl Engine {
         let mut cascade = false;
         let mut mapping: Vec<_> = (0..table.columns.len()).map(Some).collect();
         let mut written: BTreeSet<_> = cols.iter().filter_map(|n|table.column_index(n)).collect();
-        // A default of the view goes before the one of its base table.
-        if op == "INSERT" { written.extend(table.columns.iter().enumerate().filter(|(_,c)| c.default.is_some()).map(|(i,_)| i)); }
+        // Defaults of the views below the first, which may hide the column.
+        let mut inner: Vec<(Option<usize>,ColumnDef)> = Vec::new();
         let mut changed = cols.to_vec();
         let mut who=self.relation_role();
         let mut only=false;
         while let Some(v) = &table.view {
+            if !layers.is_empty() {
+                if self.instead_of(table.oid,op) { break; }
+                for (i,c) in table.columns.iter().enumerate().filter(|(_,c)| op == "INSERT" && self.has_default(c)) {
+                    if !inner.iter().any(|(slot,_)| *slot == Some(i)) { inner.push((Some(i),c.clone())); }
+                }
+            }
             if v.materialized {
                 return Err(SqlError::new("42809",format!("cannot change materialized view \"{}\"",table.name)));
             }
@@ -1000,7 +1055,7 @@ impl Engine {
             };
             if plan.system_columns() > 0 { return Err(reject("Views that refer to system columns are not updatable in rattleDB.")); }
             let slot = |i: usize| plan.targets.get(i).and_then(|t| t.bound.kind.column_slot());
-            for i in &mut mapping { *i = i.and_then(slot); }
+            for i in mapping.iter_mut().chain(inner.iter_mut().map(|(i,_)| i)) { *i = i.and_then(slot); }
             let visible=self.visibility(&table,&changed);
             for c in &mut changed {
                 let Some(i) = slot(table.column_index(c).ok_or_else(invalid)?) else {
@@ -1032,7 +1087,8 @@ impl Engine {
             layers.push((table.oid,plan,cascade || v.check == "LOCAL",visible));
             table = base;
         }
-        let defaults = table.columns.iter().map(|c| self.column_default(c)).collect::<Result<Vec<_>,_>>()?;
+        let defaults = table.columns.iter().enumerate()
+            .map(|(i,c)| self.column_default(inner.iter().find(|(slot,_)| *slot == Some(i)).map_or(c,|(_,c)| c))).collect::<Result<Vec<_>,_>>()?;
         let reads=!selected.is_empty();
         let mut policies=Vec::new();
         if op!="INSERT" {
@@ -1044,7 +1100,7 @@ impl Engine {
         let protected=self.protected_as(&table,who) || self.protected(&table);
         let base = Box::new(self.table_events(&table,op,&changed,None,who,selected)?);
         let projection=Projection { layers,protected };
-        Ok(Route { base,oid: table.oid,only,projection,mapping,defaults,policies,refusing: None,who,op,written })
+        Ok(Route { base,oid: table.oid,only,projection,mapping,defaults,policies,refusing: None,who,op,written,under: None })
     }
 
 }
@@ -1084,16 +1140,22 @@ impl Projection {
 }
 
 impl Route {
-    pub fn rows(&self, db: &Engine) -> Result<Vec<(Option<partitions::Spot>,Row)>,SqlError> {
+    pub fn rows(&self, db: &Engine) -> Result<Vec<trigger::Viewed>,SqlError> {
         let mut rows = Vec::new();
         let base = db.trigger_table(self.oid)?;
+        if base.view.is_some() {
+            for (_,row,_) in self.base.view_rows(db)? {
+                if let Some(r) = self.shown(db,row.clone())? { rows.push((None,r,Some(row))); }
+            }
+            return Ok(rows);
+        }
         db.lock_parts(base,db.below(base,self.only).into_iter())?;
         for part in self.stored(db)? {
             // The view's conditions may call functions that read tables, so
             // the transaction isn't held while they run.
             let found = part.scan(&db.tx()?,db.cancel.as_deref())?;
             for (tid,row) in found {
-                if let Some(r) = self.shown(db,row)? { rows.push((Some((part.table.oid,tid)),r)); }
+                if let Some(r) = self.shown(db,row)? { rows.push((Some((part.table.oid,tid)),r,None)); }
             }
         }
         Ok(rows)
@@ -1122,7 +1184,8 @@ impl Route {
     /// The tables that store the view's rows: one, or its partitions, or
     /// also those that inherit from it.
     pub fn stored<'a>(&self, db: &'a Engine) -> Result<Vec<inherit::Member<'a>>,SqlError> {
-        Ok(db.members(db.trigger_table(self.oid)?,self.only))
+        let base = db.trigger_table(self.oid)?;
+        Ok(if base.view.is_some() { Vec::new() } else { db.members(base,self.only) })
     }
 
     /// The view's row for a stored one, unless the view leaves it out.
@@ -1131,14 +1194,16 @@ impl Route {
         self.projection.project(db,row,false)
     }
 
-    /// Only omitted columns consume defaults. An omitted projected
-    /// column may itself be backed by a serial or identity sequence.
+    /// The view's row has the defaults of the columns that it shows. Only
+    /// the hidden ones consume theirs here. A column that the statement
+    /// names goes before another one for the same column of the table.
     pub fn candidate(&self, db:&Engine, input:&[Value]) -> Result<Row,SqlError> {
         let mut row=Vec::new();
         for (i,b) in self.defaults.iter().enumerate() {
-            let at=self.mapping.iter().enumerate().find(|(j,k)| **k==Some(i) && self.written.contains(j));
+            let shows=|j: usize| self.mapping.get(j).copied().flatten()==Some(i);
+            let at=self.written.iter().copied().find(|&j| shows(j)).or_else(|| (0..self.mapping.len()).find(|&j| shows(j)));
             row.push(match at {
-                Some((j,_))=>input.get(j).ok_or_else(invalid)?.clone(),
+                Some(j)=>input.get(j).ok_or_else(invalid)?.clone(),
                 None=>eval(&Execution::new(db),b,&[],&[])?,
             });
         }
@@ -1150,7 +1215,7 @@ impl Route {
                 let part = db.trigger_table(oid)?;
                 let row = db.tx()?.get(oid,id)?.map(|r| part.completed(r));
                 match row { Some(row) => Some(db.seen(self.oid,oid,row)?), None => None }
-            }, None => None };
+            }, None => self.under.take() };
         let mut replacement = None;
         if let Some(values) = new.as_ref() {
             let mut row = match &old {

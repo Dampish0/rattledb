@@ -33,6 +33,10 @@ pub(super) struct Edit {
     pub fresh: bool,
 }
 
+/// A row that a view shows: where it is stored, or else the row of a view
+/// below that INSTEAD OF triggers write.
+pub(super) type Viewed = (Option<Spot>,Row,Option<Row>);
+
 pub(super) struct Events {
     table: String,
     route: Option<views::Route>,
@@ -201,6 +205,12 @@ impl Engine {
         self.begun(e)
     }
 
+    /// Whether a view is written through INSTEAD OF triggers alone, even when
+    /// session_replication_role keeps them from firing.
+    pub(super) fn instead_of(&self, view:u32, op:&str) -> bool {
+        self.objects.triggers.values().any(|(t,_)| t.instead && t.table_oid == view && t.enabled != b'D' && t.events.iter().any(|e| e == op))
+    }
+
     /// What writing `table` needs, but for the way through a view.
     fn queued(&self, table:&Table, op:&'static str, cols:&[String],
         projection:Option<query::Plan>, who:u32, reads:bool, ri:bool) -> Result<Events,SqlError> {
@@ -224,10 +234,7 @@ impl Engine {
             self.will_look()?;
         }
         let visible = if self.protected_as(table,who) { Visibility::default() } else { self.visibility(table,cols) };
-        // A view with INSTEAD OF triggers is written through them alone, even
-        // when session_replication_role keeps them from firing.
-        let instead = self.objects.triggers.values().any(|(t,_)| t.instead && t.table_oid == table.oid
-            && t.enabled != b'D' && t.events.iter().any(|e| e == op));
+        let instead = self.instead_of(table.oid,op);
         let key = table.key();
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
@@ -381,11 +388,16 @@ impl Engine {
 }
 
 impl Events {
-    pub fn view_rows(&self, db: &Engine) -> Result<Vec<(Option<Spot>,Row)>,SqlError> {
+    pub fn view_rows(&self, db: &Engine) -> Result<Vec<Viewed>,SqlError> {
         if let Some(route) = &self.route { return route.rows(db); }
         let table=db.tables.get(&self.table).ok_or_else(no_transaction)?;
         let v=table.view.as_ref().ok_or_else(no_transaction)?;
-        Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r)).collect())
+        Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r,None)).collect())
+    }
+
+    /// The row to write next is this one of a view below. See [`Viewed`].
+    pub fn under(&mut self, row: Option<Row>) {
+        if let Some(route) = &mut self.route { route.under = row; }
     }
 
     /// See [`views::Route::merging`]. Nothing for a table.
@@ -645,7 +657,7 @@ impl Events {
 
     pub fn insert(&mut self, db: &mut Engine, row: Row, conflict: Option<&conflict::Conflict>,
         update: Option<&mut Events>, affected: &mut BTreeSet<Spot>) -> Result<(),SqlError> {
-        if self.instead {
+        if self.instead || self.route.as_ref().map_or(false,|r| r.base.instead) {
             self.write(db,None,None,Some(row))?;
         } else if let Some(route)=&mut self.route {
             let candidate=route.candidate(db,&row)?;

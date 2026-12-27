@@ -427,7 +427,9 @@ pub(super) fn parameter(oid: u32, bytes: &[u8], format: i16, clock: types::Clock
         _ => return Err(SqlError::new("22023", format!("unsupported format code: {}", format)).into()),
     };
     let ty = engine::parameter_type(oid)?;
+    let room = engine::memory::reading(ty, &text)?;
     let mut value = types::parse_in(ty, &text, clock)?;
+    drop(room);
     match &mut value {
         Value::Int8(n) if oid == 26 => {
             if *n < i32::MIN as i64 || *n > u32::MAX as i64 {
@@ -1249,7 +1251,7 @@ impl<'a> Session<'a> {
                     if error.code == "57014" && self.batch.settings.expired().unwrap_or(false) {
                         error.message = "canceling statement due to statement timeout".to_string();
                     }
-                    let mut error = if self.batch.recoverable() { error } else {
+                    let mut error = if self.batch.recoverable() { self.batch.retreat(); error } else {
                         self.finish(stream,false, &mut out).err().unwrap_or(error)
                     };
                     // COPY says where it was after what the error itself says.

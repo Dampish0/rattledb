@@ -24,7 +24,13 @@ and returned but not written (0A000). The base tuple locator is preserved. Each 
 checks the current filter and any underlying explicit checks. CASCADED
 also checks the underlying filters. A matching row-level INSTEAD OF
 trigger takes precedence over automatic rewriting. Returning NULL skips
-that row. DROP checks transitive dependencies on recorded FROM entries.
+that row. That holds for a view further down too: a write through a view on a
+view with such a trigger hands its rows to the trigger. ON CONFLICT with a
+target finds no unique index there (42P10).
+
+A column that an INSERT leaves out or sets to DEFAULT gets the default of the
+outermost view that has one for it, else the table's. An identity or generated
+column of the table keeps its rules when it is written through a view. DROP checks transitive dependencies on recorded FROM entries.
 
 `*` and `t.*` are stored as the columns they stand for, so a column added
 later doesn't join in. When an input column is renamed, the view keeps its

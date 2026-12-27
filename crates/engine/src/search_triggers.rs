@@ -130,6 +130,7 @@ pub(crate) fn run(db: &Engine, function: u32, vars: &[Var]) -> Result<Vec<Row>, 
     let mut notices = Vec::new();
     let vector = fts::config::columns_to_tsvector(config, &strings, &mut notices);
     crate::search::report(db, notices);
+    vector.check_size()?;
     let mut out: Row = row.iter().map(|v| v.value.clone()).collect();
     if let Some(slot) = out.get_mut(at) {
         *slot = Value::TsVector(Box::new(vector));

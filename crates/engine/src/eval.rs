@@ -224,6 +224,11 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::Cast { operand, truncate } => {
             let v = eval(engine, operand, row, aggregates)?;
             if b.ty.is_text() && matches!(v, Value::Record(..) | Value::Array(..)) { types::printable(&v)?; }
+            match &v {
+                Value::Text(s) | Value::Bpchar(s) => engine.engine.weigh_text(b.ty, s)?,
+                Value::Json(j) if b.ty == Type::Jsonb => engine.engine.weigh_json(j.as_str())?,
+                _ => {}
+            }
             let v = if operand.wire().is_some() && b.ty.is_text() {
                 engine.engine.settings.format(&v).map(Value::Text).unwrap_or(Value::Null)
             } else { types::cast_in(&v, operand.ty, b.ty, engine.engine.clock()?)? };

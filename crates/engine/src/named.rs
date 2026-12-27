@@ -425,6 +425,11 @@ impl Engine {
         chain
     }
 
+    /// Whether the column has a default, or its domain does.
+    pub(super) fn has_default(&self,c: &ColumnDef) -> bool {
+        c.default.is_some() || c.domain != 0 && self.domain_chain(c.domain).iter().any(|(_,_,d)| d.default.is_some())
+    }
+
     pub(super) fn column_default(&self,c: &ColumnDef) -> Result<Bound,SqlError> {
         if c.default.is_none() && c.domain != 0 {
             // The nearest domain that has one gives the default.

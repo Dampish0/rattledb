@@ -158,6 +158,15 @@ impl<'a> Batch<'a> {
         !self.invalid && self.saved.is_some() && self.db.as_ref().map_or(false, Engine::has_savepoints)
     }
 
+    /// After an error behind a savepoint: give up the locks taken since then,
+    /// as PostgreSQL does. With the installer lease the block keeps the store
+    /// to itself until it ends anyway.
+    pub fn retreat(&mut self) {
+        if self.lease.is_some() || self.status != b'T' { return; }
+        // ROLLBACK TO does it again, and says so if it can't.
+        if let Some(db) = &mut self.db { let _ = db.retreat(); }
+    }
+
     /// A private write set has its ID from its first write on, before
     /// it installs; the physical writer once it has logged.
     pub fn writer_xid(&self) -> Option<u64> {

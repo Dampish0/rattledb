@@ -2458,6 +2458,8 @@ impl<'a> Binder<'a> {
                     at,
                 ));
             }
+            // Each new one is compared with all before it.
+            if self.aggregates.len() > 100 { if let Some(db) = self.engine { db.check_cancel()?; } }
             let index = match self.aggregates.iter().position(|a| a == &spec) {
                 Some(i) => i,
                 None => {

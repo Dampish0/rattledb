@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use types::{SqlError, Value};
+use types::{SqlError, Type, Value};
 
 /// A statement that holds less than this goes on when the server is full.
 const SMALL: usize = 16 * 1024 * 1024;
@@ -70,6 +70,74 @@ impl Default for Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         self.pool.used.fetch_sub(self.granted.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+/// About how many bytes the value of type `ty` takes that reading `s` makes,
+/// for the types whose reader builds much more than the text before anyone
+/// can count it: many small parts. 0 for the others, and for a short text.
+pub(crate) fn read_bytes(ty: Type, s: &str) -> usize {
+    // Even the worst text of this length makes a small value.
+    if s.len() < 65536 { return 0; }
+    match ty.element() {
+        Some(Type::Jsonb) => json::weight(s, true),
+        None if ty == Type::Jsonb => json::weight(s, false),
+        // int2vector has blanks between its elements, and no braces.
+        Some(_) => count(s, if s.starts_with(['{', '[']) { b',' } else { b' ' }).saturating_mul(ELEMENT),
+        None => match ty {
+            Type::Int4Multi | Type::Int8Multi | Type::NumMulti | Type::DateMulti | Type::TsMulti | Type::TstzMulti | Type::Path
+                | Type::Polygon | Type::TsVector | Type::Hstore | Type::Snapshot | Type::TxidSnapshot => s.len().saturating_mul(12),
+            _ => 0,
+        },
+    }
+}
+
+/// What an element of an array takes while its text is split.
+const ELEMENT: usize = 120;
+
+fn count(s: &str, byte: u8) -> usize { s.bytes().filter(|b| *b == byte).count() }
+
+/// The same for a function that splits its text argument into many parts at
+/// once. 0 for the others.
+pub(crate) fn split_bytes(name: &str, a: &[Value]) -> usize {
+    let long = |v: &Value| matches!(v, Value::Text(s) | Value::Xml(s) if s.len() >= 65536);
+    if !a.iter().any(long) { return 0; }
+    match (name, a) {
+        ("string_to_array" | "string_to_table", [Value::Text(s), by, ..]) => match by {
+            Value::Text(by) if by.is_empty() => 0,
+            Value::Text(by) => s.matches(by.as_str()).count().saturating_mul(ELEMENT),
+            _ => s.len().saturating_mul(ELEMENT),
+        },
+        // Each tag makes a node, and the text around it another one.
+        ("xpath" | "xpath_exists", [_, Value::Xml(s), ..]) => count(s, b'<').saturating_mul(256),
+        ("plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" | "to_tsquery" | "ts_headline" | "ts_debug" | "ts_parse", _) => {
+            let mut parts = 0usize;
+            for v in a {
+                let Value::Text(s) = v else { continue };
+                let mut word = false;
+                for b in s.bytes() {
+                    let now = b.is_ascii_alphanumeric() || !b.is_ascii();
+                    if now != word || matches!(b, b'<' | b'-' | b'+' | b'&' | b'/' | b'.') { parts = parts.saturating_add(1); }
+                    word = now;
+                }
+            }
+            // A token, what the dictionary makes of it, and both texts.
+            parts.saturating_mul(192)
+        }
+        _ => 0,
+    }
+}
+
+/// Fail if there is no room to read `s` as a value of type `ty`; for input
+/// that is read outside of a statement. The room is taken while the meter lives.
+pub fn reading(ty: Type, s: &str) -> Result<Option<Meter>, SqlError> {
+    match read_bytes(ty, s) {
+        0 => Ok(None),
+        bytes => {
+            let meter = Meter::default();
+            meter.add(bytes)?;
+            Ok(Some(meter))
+        }
     }
 }
 
