@@ -154,6 +154,9 @@ Slots are local to the primary. Recreate them after promotion.
    SIGUSR1 to the running server PID. Wait for recovery to become false.
    An active read transaction can delay promotion. A partial network
    range has no durability acknowledgment and is discarded.
+   A database of more than 32 MB is then read into memory in the
+   background. Single statements run meanwhile, transaction blocks wait
+   for it, about 0.5 s for 750 MB on eight CPUs.
 3. Redirect clients to the new primary. Its own `--sync-standbys` setting
    applies. Provision enough standbys before expecting commits to return.
 4. Restart other replicas with the new upstream. Matching system IDs,

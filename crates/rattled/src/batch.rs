@@ -963,6 +963,8 @@ impl<'a> Batch<'a> {
         let cluster_only = wrote_shared && !db.wrote_local();
         shared.divide(&space);
         let limit = space.budget.limit();
+        // `pg_promote()` in this statement: `first_images` comes after it.
+        let promoted = self.was_standby && !shared.node.standby();
         let changed = self.ddl || db.catalog_changed();
         let decided = commit && (changed || self.vacuum || self.was_standby || db.wrote());
         let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
@@ -978,7 +980,7 @@ impl<'a> Batch<'a> {
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
             let making = root.making.is_some();
-            let full = prior.is_none() && !making && (changed || self.was_standby || self.vacuum ||
+            let full = prior.is_none() && !making && !promoted && (changed || self.vacuum ||
                 (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
             let waiting = !root.tail.is_empty();
             drop(root);
@@ -1197,6 +1199,7 @@ impl<'a> Batch<'a> {
         // `pg_promote()` in this statement: prepared transactions get their
         // locks while writer admission is still ours.
         if self.was_standby && !self.standby() {
+            self.shared.first_images();
             if let Err(e) = self.shared.restore_prepared() {
                 eprintln!("rattled: prepared transactions not locked: {} {}", e.code, e.message);
                 self.space.lock().offline = true;

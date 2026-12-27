@@ -149,6 +149,22 @@ impl Shared {
         Ok(())
     }
 
+    /// Give every database its first image after `pg_promote()`: a standby has
+    /// none. A large one doesn't keep the client that promotes waiting, nor
+    /// the first that writes to another database. Runs under the lease.
+    pub(super) fn first_images(&self) {
+        for space in self.all() {
+            let root = space.lock();
+            let has = root.image.is_some() || root.making.is_some() || root.offline;
+            drop(root);
+            if has || space.budget.total() == 0 { continue; }
+            if let Err(e) = self.first_image(&space) {
+                eprintln!("rattled: database {} offline: {} {}", space.oid, e.code, e.message);
+                space.lock().offline = true;
+            }
+        }
+    }
+
     /// Finish the image of a database now if it waits for one. Runs under the
     /// installer lease.
     pub(super) fn image_now(&self, space: &Space) -> Result<(), SqlError> {
