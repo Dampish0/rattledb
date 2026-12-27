@@ -1,5 +1,6 @@
 //! The thread that makes checkpoints, so that no statement has to wait for
-//! one, and the thread that prepares the log's next segment. A server that shuts down makes the last one itself. Also the command
+//! one, and those that prepare the log's next segment and sync it behind a
+//! load. A server that shuts down makes the last one itself. Also the command
 //! CHECKPOINT, which runs beside the writers and so can come between two.
 
 use crate::analyzing::{reading, step};
@@ -19,6 +20,11 @@ const PAUSE_MS: u64 = 50;
 const LOG_PAUSE_MS: u64 = 10;
 
 pub fn start(shared: Arc<Shared>) -> io::Result<()> {
+    let synced = shared.clone();
+    thread::Builder::new().spawn(move || loop {
+        // Commits find out for themselves if the log takes no more.
+        if synced.store.follow_log().is_err() { thread::sleep(Duration::from_secs(1)); }
+    })?;
     let log = shared.clone();
     thread::Builder::new().spawn(move || loop {
         let pause = match log.store.reserve_log() {

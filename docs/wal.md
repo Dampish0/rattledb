@@ -100,6 +100,11 @@ together, and always when it fills a segment. So only the newest segment can
 hold bytes that aren't synced, and a crash loses at most its end, where
 recovery stops as after any torn batch.
 
+A thread of the server (`Store::follow_log`) syncs the log behind such a load
+as soon as the files have 4 MiB more than the syncs at work cover. While it
+runs, the load only syncs by itself once more than 48 MiB aren't on disk, or
+when it fills a segment.
+
 On any batch write or sync error, stop serving and investigate the storage
 failure. All further work on that handle fails, including earlier waiters.
 Never retry fsync to declare those bytes durable. Async commits can be lost.

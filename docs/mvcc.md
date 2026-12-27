@@ -205,12 +205,18 @@ A relation's entries are in sorted copy-on-write leaves of up to 128
 entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).
 A candidate root copies the leaves and twigs that it changes and shares the
 rest, so a commit costs about the same in a small and in a large table. Heap
-leaves map TIDs to IDs and encoded rows.
+leaves map TIDs to IDs and encoded rows. An entry holds only the part of the ID
+that differs from row to row, since all rows of a relation in an image have the
+rest in common.
 
 Even the copy of a leaf or of a list is put off. Everything in it counts its
 references, and with many sessions on many processors that counting is what
 costs. So a changed leaf shares the entries of the old one and notes up to 16
-changes beside them. A longer list of leaves or twigs is shared as a whole too,
+changes beside them. Once a leaf has 8 of them and nobody else holds its
+entries, the next one who changes it puts them in their places in the old
+leaf's own vector first, and packs the bytes of the rows into the buffers that
+they were in. So a leaf that is changed again and again stays where it is in
+memory. Otherwise all entries are copied at the 16th change. A longer list of leaves or twigs is shared as a whole too,
 with up to 32 replaced parts beside it. Whoever needs all entries of a leaf in
 order, such as a scan, puts the notes in their places first. A look by address
 or key doesn't. What such a list keeps in memory of the leaves that were
@@ -224,10 +230,11 @@ build share them in parts of 64, so they are in memory once and nobody reads
 the new pages. If the same transaction drops the index again, the image lets
 go of it.
 Drops retire the entire relation. A change batch carries the transaction
-ID, decision CSN, exclusive WAL end, catalog version and ordered command
+ID, decision CSN, exclusive WAL end, catalog version and the number of
 edits. Even an empty decision has a watermark. A reset requires a complete
-image. This is a per-decision stream for installation, with no persistent
-change feed or replay cursor.
+image. The edits themselves are freed once they are in the image: those of a
+load would take more memory than its rows. There is no change feed or replay
+cursor.
 
 The engine prepares these changes before commit. The installer forces
 the WAL through the existing replication publication path, seals the
@@ -475,32 +482,30 @@ the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
 readers wait for writers, and an open REPEATABLE READ transaction holds up
 every writer until it ends.
 
-The cap charges what the leaves take in memory and the installation journal.
+The cap charges what the leaves take in memory and each root's own maps.
 A leaf keeps the bytes of its rows of up to 1 KiB one after the other in
 buffers of up to 8 KiB, and index keys of up to 22 bytes in its list of
-entries. Longer ones have an allocation each. So have changed rows until 16
+entries. Longer ones have an allocation each. So have changed rows until 8 to 16
 changes have come together in their leaf, or more if packing it again
-would save less than an eighth. When a leaf is built, packed or read back, the
+would save less than a sixteenth, or an eighth where that takes a copy. When a leaf is built, packed or read back, the
 sizes of its vectors and buffers are added up, as the allocator rounds them,
 and each change adjusts the sum. Columns kept for queries are charged to their
 leaf, too. An eighth is added to the sum, because the allocator's own pages are
-never quite full. So a short row is charged 80 to 100 bytes beside its values,
+never quite full. So a short row is charged 60 to 80 bytes beside its values,
 and an entry in an index with a short key about 45. Private SQL values, replay logs and lock tables
 are outside this estimate. Private write sets have their own pool and
 per-transaction allowance (see [locking](locks.md#what-runs-privately));
 exceeding it moves the transaction to the serialized path rather than
 failing. Each leaf and twig charges a shared meter once while any root
-references it, and each root charges its own maps and journal. A new root
+references it, and each root charges its own maps. A new root
 that shares most leaves with a pinned old one costs only the changed
 ones. For tables of 1,000,000 to 4,000,000 rows the resident memory was between 8 %
 below and 17 % above the charge after a start, and after 100,000 to 200,000
 updates.
-It can be well above it in two cases. A bulk load into a new table leaves
-freed memory with the threads that built its leaves. And while single-row
-updates replace most leaves of a table one by one, the allocator's pages
-become half empty before they are used again: after 800,000 updates of a table
-with 500,000 rows, 246 MB were resident for a charge of 154 MB. Candidate construction and
-temporary SQL memory are separate. If coverage exceeds the budget and the
+The buffer pool comes on top of that. A bulk load or a new index can leave up to
+some 150 MB of freed memory, which the allocator uses again but cannot give back,
+because live leaves lie in the same segments. A dropped table leaves more of it.
+Candidate construction and temporary SQL memory are separate. If coverage exceeds the budget and the
 scratch file, the new decision disables the snapshot route. Previously pinned readers keep
 their images. Any other failure to build an image also disables the
 route; the server is not fenced.

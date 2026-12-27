@@ -348,7 +348,7 @@ mod tests {
         let number = if n % 7 == 0 { Value::Null } else { Value::Int4(n as i32 - 5000) };
         // The last column is one that nobody can pack.
         let Ok(bytes) = crate::encode_row(&[number,Value::Text(text.to_string()),Value::Text(format!("{}-{}",n,version))]) else { panic!("not encoded"); };
-        ((n,1),(RowId { incarnation: 1,generation: 1,slot: u64::from(n) },version,Bytes::whole(Arc::new(bytes))))
+        ((n,1),(u64::from(n),version,Bytes::whole(Arc::new(bytes))))
     }
 
     /// All rows as the runs show them, and the most leaves that one had.

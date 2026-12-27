@@ -6,6 +6,9 @@ mod codec;
 mod index;
 mod recovery;
 mod many;
+mod noted;
+mod slab;
+pub use slab::{Flat, Layer, Slab};
 mod renew;
 mod run;
 mod prebuilt;
@@ -41,6 +44,8 @@ pub use temp::{Temporary, TEMPORARY_OIDS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod load_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row};
 pub use storage::Tid;

@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "wal",
     visibility = ["//visibility:public"],
+    const_eval = True,
     deps = [
         "//crates/crc32c",
         "//crates/types",

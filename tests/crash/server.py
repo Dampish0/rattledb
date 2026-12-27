@@ -34,10 +34,10 @@ def connect(timeout=30):
 
 
 @contextmanager
-def server(root, stop=signal.SIGTERM, env=None, buffers="2"):
+def server(root, stop=signal.SIGTERM, env=None, buffers="2", options=()):
     log = root / "log"
     with log.open("wb") as out:
-        cmd = [*CMD[:-3], "--buffers", buffers, "--data"]
+        cmd = [*CMD[:-3], *options, "--buffers", buffers, "--data"]
         archive = ["--wal-archive", root / "archive"] if os.getenv("RATTLEDB_TEST_ARCHIVE") else []
         proc = subprocess.Popen([*cmd, root / "db", *archive], stdout=out, stderr=out,
                                 env=None if env is None else {**os.environ, **env})
@@ -1284,6 +1284,109 @@ def killed_loads(root, rounds=9):
     print(f"{rounds} kills during loads and index builds passed, {keeps} were kept")
 
 
+def killed_copies(root, rounds=9):
+    """Kill during a COPY of 8 MB and more by itself: while the data arrives, while
+    rows go to the table and at its commit. The table had a row before."""
+    rows = 150000
+    data = "".join(f"{n}\t{n % 11}\t{'x' * (n % 90)}\n" for n in range(1, rows + 1)).encode()
+    whole = [[str(rows + 1), str(rows * (rows + 1) // 2)]]
+    env = {"RATTLEDB_SNAPSHOT_BYTES": "64000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    keeps, wait = 0, .5
+    root.mkdir()
+    for r in range(rounds):
+        at = root / f"r{r}"
+        at.mkdir()
+
+        def load(c, name):
+            c._send(b"Q", f"copy {name} from stdin\0".encode())
+            assert c._read_message()[0] == "G"
+            for i in range(0, len(data), 1 << 16):
+                c._send(b"d", data[i:i + (1 << 16)])
+            c._send(b"c", b"")
+
+        with server(at, buffers="3000", env=env) as proc, connect(120) as c:
+            for name in ("t", "u"):
+                query(c, f"create table {name}(a int, b int, c text); insert into {name} values (0, 0, '')")
+            if r % 3 == 2:
+                query(c, "create index on t(a)")
+            started = time.monotonic()
+            load(c, "u")
+            assert received_tag(c) == f"COPY {rows}"
+            assert c._read_message()[0] == "Z"
+            wait = time.monotonic() - started
+            load(c, "t")
+            # Every other one near its end, before or after the commit.
+            time.sleep(random.uniform(0, wait) if r % 2 else wait * random.uniform(.7, 1.6))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = bool(received_tag(c))
+        with server(at, buffers="3000", env=env), connect(120) as c:
+            assert query(c, "select count(*), sum(a) from u").rows == whole
+            seen = query(c, "select count(*), sum(a) from t").rows
+            assert seen in ([["1", "0"]], whole), seen
+            assert seen == whole or not done
+            keeps += seen == whole
+            if seen != whole:
+                load(c, "t")
+                assert received_tag(c) == f"COPY {rows}"
+                assert c._read_message()[0] == "Z"
+            assert query(c, "select count(*), sum(a) from t").rows == whole
+            query(c, "set enable_seqscan = off")
+            assert query(c, "select count(*), sum(b) from t where a between 11 and 21").rows == [["11", "55"]]
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long COPYs passed, {keeps} were kept")
+
+
+def prepared_copies(root):
+    """PREPARE TRANSACTION after a long COPY, on both paths, outlives a kill. One that
+    ran on the serialized path keeps other writers out until it is decided."""
+    rows = 150000
+    data = "".join(f"{n}\t{n % 11}\t{'x' * (n % 90)}\n" for n in range(1, rows + 1)).encode()
+    whole = [[str(rows), str(rows * (rows + 1) // 2)]]
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    root.mkdir()
+    for name, env, end in [(f"{path}-{end}", env, end) for path, env in (("private", {}), ("serialized", small)) for end in ("commit", "rollback")]:
+        at = root / name
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            query(c, "create table t(a int primary key, b int, c text)")
+            query(c, "begin", "T")
+            c._send(b"Q", b"copy t from stdin\0")
+            assert c._read_message()[0] == "G"
+            for i in range(0, len(data), 1 << 16):
+                c._send(b"d", data[i:i + (1 << 16)])
+            c._send(b"c", b"")
+            assert received_tag(c) == f"COPY {rows}"
+            assert c._read_message()[0] == "Z"
+            query(c, "prepare transaction 'long'")
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, "select gid from pg_prepared_xacts").rows == [["long"]]
+            assert query(c, "select count(*) from t").rows == [["0"]]
+            query(c, f"{end} prepared 'long'")
+            assert query(c, "select count(*), sum(a) from t").rows == (whole if end == "commit" else [["0", None]])
+            query(c, "set enable_seqscan = off")
+            found = query(c, "select b, length(c) from t where a = 77777").rows
+            assert found == ([[str(77777 % 11), str(77777 % 90)]] if end == "commit" else [])
+            query(c, "insert into t values (0, 0, '')")
+    print("long COPYs in prepared transactions passed")
+
+
+def long_loads(root):
+    """The scenarios of tests/isolation/long_loads.py on a server as it comes, and on one
+    where each load is larger than its private set may be and the image is compared
+    with the pages."""
+    root.mkdir()
+    script = Path(__file__).resolve().parents[1] / "isolation" / "long_loads.py"
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "160000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    for name, env in ("private", {}), ("serialized", small):
+        (root / name).mkdir()
+        with server(root / name, buffers="20000", env=env):
+            subprocess.run([sys.executable, "-B", script, str(PORT)], check=True, timeout=600)
+
+
 def concurrent(root):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -1876,6 +1979,9 @@ if __name__ == "__main__":
         elif mode == "bulk":
             bulk(root)
             killed_loads(root / "loads")
+            killed_copies(root / "copies")
+            prepared_copies(root / "prepared")
+            long_loads(root / "long")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
         elif mode == "upserts":

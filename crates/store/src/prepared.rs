@@ -336,7 +336,8 @@ impl Txn {
         let mut names: BTreeMap<(u32, Tid), Tid> = BTreeMap::new();
         let mut inserted = 0u32;
         let mut log = Vec::new();
-        for (command, edit) in &self.journal.edits {
+        for (command, edit) in self.single_edits() {
+            let (command, edit) = (&command, &edit);
             let change = match edit {
                 Edit::Row(rel, old, new) => {
                     let name = match old {
@@ -376,6 +377,26 @@ impl Txn {
             log.push((*command, change));
         }
         Ok(Some(log))
+    }
+
+    /// The journal with each row and pair of its loads by itself.
+    fn single_edits(&self) -> Vec<(CommandId, Edit)> {
+        let mut all = Vec::with_capacity(self.journal.edits.len());
+        for (command, edit) in &self.journal.edits {
+            let Edit::Load(rel, fresh) = edit else {
+                all.push((*command, edit.clone()));
+                continue;
+            };
+            for row in fresh.rows.iter().flat_map(|p| p.items.iter()) {
+                all.push((*command, Edit::Row(*rel, None, Some((row.0, Arc::new(row.1.2.as_slice().to_vec()))))));
+            }
+            for (index, parts) in &fresh.pairs {
+                for pair in parts.iter().flat_map(|p| p.items.iter()) {
+                    all.push((*command, Edit::Pair(*index, pair.0.0.as_slice().to_vec(), pair.0.1, true)));
+                }
+            }
+        }
+        all
     }
 
     /// Apply a prepared transaction's log to this physical writer.

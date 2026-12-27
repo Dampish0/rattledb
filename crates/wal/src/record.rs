@@ -53,6 +53,26 @@ fn seal(record: &mut [u8]) -> Result<(), SqlError> {
 /// where in the log it stands, so any thread can make it beforehand.
 pub struct PageFrame(Vec<u8>);
 
+/// Where the number of the page is.
+const NUMBER: std::ops::Range<usize> = 30..34;
+
+/// The length of the frames that have been renumbered, all page images, and
+/// what each bit of the number changes in their checksum.
+static SHIFTS: std::sync::OnceLock<(usize, [u32; 32])> = std::sync::OnceLock::new();
+
+/// A CRC is linear: two records of one length whose bytes differ by `d` have
+/// checksums that differ by those of `d` and of zeros.
+fn shifts(len: usize) -> [u32; 32] {
+    let mut record = vec![0u8; len];
+    let none = crc32c::crc32c(&record);
+    let mut out = [0u32; 32];
+    for (bit, shift) in (0u32..).zip(out.iter_mut()) {
+        if let Some(to) = record.get_mut(NUMBER) { to.copy_from_slice(&1u32.wrapping_shl(bit).to_le_bytes()); }
+        *shift = crc32c::crc32c(&record) ^ none;
+    }
+    out
+}
+
 impl PageFrame {
     /// The same bytes as `Record::new(0, 0, Kind::PageRedo { .. })` has, with
     /// the payload in two parts.
@@ -70,6 +90,27 @@ impl PageFrame {
         out.extend_from_slice(body);
         seal(&mut out)?;
         Ok(PageFrame(out))
+    }
+
+    /// The same page under another number. Nothing but the number and the
+    /// checksum is touched.
+    pub fn renumber(&mut self, page_no: u32) -> Result<(), SqlError> {
+        let len = self.0.len();
+        let number = self.0.get_mut(NUMBER).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
+        let changed = u32::from_le_bytes(*number) ^ page_no;
+        *number = page_no.to_le_bytes();
+        let (of, shifts) = SHIFTS.get_or_init(|| (len, shifts(len)));
+        let sum = self.0.get_mut(4..8).and_then(|b| b.first_chunk_mut::<4>()).ok_or_else(bad_record)?;
+        if *of != len {
+            *sum = [0; 4];
+            return seal(&mut self.0);
+        }
+        let mut crc = u32::from_le_bytes(*sum);
+        for (bit, shift) in (0u32..).zip(shifts) {
+            if changed.wrapping_shr(bit) & 1 == 1 { crc ^= *shift; }
+        }
+        *sum = crc.to_le_bytes();
+        Ok(())
     }
 
     /// Whole records, one after another, that `View::decode` has accepted and

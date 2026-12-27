@@ -205,7 +205,7 @@ impl Txn {
                 _ => return Err(corrupt()),
             }
         }
-        let tids = self.insert_run(table, &rows)?;
+        let tids = self.insert_run(table, rows)?;
         if tids.len() != names.len() { return Err(corrupt()); }
         let run = Together { rel: table, names, tids };
         for (index, keys) in pairs {
@@ -222,30 +222,34 @@ impl Txn {
     }
 
     /// Put encoded rows into a table, none too long for a page.
-    pub(super) fn insert_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
+    pub(super) fn insert_run(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut tids = Vec::with_capacity(rows.len());
-        for part in rows.chunks(TOGETHER) {
-            let mut new = Vec::with_capacity(part.len());
-            for row in part { new.push(codec::restamp(row, xmin)?); }
-            let bytes: Vec<&[u8]> = new.iter().map(|r| r.as_slice()).collect();
-            let db = self.shared()?;
-            let mut s = db.lock()?;
-            let phys = self.resolve(&s, rel)?;
-            if phys == SYSTEM { return Err(corrupt()); }
-            let table = heap(&s, phys)?;
-            let mut log = Records { tx: self, db: &db, state: &mut s, phys, logged: false };
-            let result = table.insert_run(&bytes, &mut log);
-            let logged = log.logged;
-            s.active = Some((self.xid, self.last));
-            if result.is_err() && logged { self.failed = true; }
-            let found = result?;
-            if self.journal.limit != 0 {
-                for (tid, row) in found.iter().zip(new) { self.journal.push(Edit::Row(rel, None, Some((*tid, row)))); }
-            }
+        let mut left = rows.into_iter();
+        loop {
+            let mut new = Vec::with_capacity(left.len().min(TOGETHER));
+            for row in left.by_ref().take(TOGETHER) { new.push(codec::restamp(&row, xmin)?); }
+            if new.is_empty() { return Ok(tids); }
+            let found = self.put_run(rel, &new)?;
+            self.note_rows(rel, &found, new);
             tids.extend(found);
         }
-        Ok(tids)
+    }
+
+    /// The part of it that the store does.
+    fn put_run(&mut self, rel: u32, rows: &[Arc<Vec<u8>>]) -> Result<Vec<Tid>, SqlError> {
+        let bytes: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        if phys == SYSTEM { return Err(corrupt()); }
+        let table = heap(&s, phys)?;
+        let mut log = Records { tx: self, db: &db, state: &mut s, phys, logged: false };
+        let result = table.insert_run(&bytes, &mut log);
+        let logged = log.logged;
+        s.active = Some((self.xid, self.last));
+        if result.is_err() && logged { self.failed = true; }
+        result
     }
 
     /// Add pairs to an index. False if one can't be added.
@@ -281,13 +285,8 @@ impl Txn {
             self.steps.push(Step::pairs(start, prev, undo, from));
             s.active = Some((self.xid, self.last));
             if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
-            if journal && self.journal.limit != 0 {
-                for p in pairs {
-                    let (key, tid) = p.parts()?;
-                    self.journal.push(Edit::Pair(rel, key.to_vec(), tid, true));
-                }
-            }
         }
+        if journal { self.note_pairs(rel, &run.pairs)?; }
         if whole {
             let mut s = db.lock()?;
             let helpers = self.helpers;

@@ -402,8 +402,17 @@ impl Heap {
         let first = self.pool.files().extend_by(self.rel, u32::try_from(parts.len()).map_err(|_| internal())?)?;
         let pages = log.added(first, parts)?;
         if pages.len() != parts.len() { return Err(internal()); }
+        self.put_made(first, pages, hints)?;
+        for (n, part) in (first..).zip(parts) {
+            for slot in 0..part.len() { tids.push((n, u16::try_from(slot).map_err(|_| internal())?)); }
+        }
+        Ok(())
+    }
+
+    /// Hand new pages, logged up to where each says, to the pool.
+    fn put_made(&self, first: u32, pages: Vec<(Box<Page>, u64)>, hints: &mut Hints) -> Result<(), SqlError> {
         let mut n = first;
-        for ((mut image, lsn), part) in pages.into_iter().zip(parts) {
+        for (mut image, lsn) in pages {
             if lsn == 0 { return Err(internal()); }
             page::set_lsn(&mut image, lsn);
             hints.remember(n, heap_page::capacity(&image)?);
@@ -412,7 +421,6 @@ impl Heap {
             // to read it again.
             if hints.surveyed == n { hints.surveyed = n.saturating_add(1); }
             hints.last = Some(n);
-            for slot in 0..part.len() { tids.push((n, u16::try_from(slot).map_err(|_| internal())?)); }
             n = n.saturating_add(1);
         }
         Ok(())
@@ -443,6 +451,18 @@ impl Heap {
         let mut tids = Vec::new();
         self.add_parts(parts, &mut hints, log, &mut tids)?;
         Ok(tids)
+    }
+
+    /// Put `count` pages at the end of the file that somebody has made and
+    /// `log` logs, once it hears the number of the first. Returns that.
+    pub fn append_made(&self, count: usize, log: &mut dyn FnMut(u32) -> Result<Vec<(Box<Page>, u64)>, SqlError>)
+        -> Result<u32, SqlError> {
+        let mut hints = self.hints.lock().map_err(|_| internal())?;
+        let first = self.pool.files().extend_by(self.rel, u32::try_from(count).map_err(|_| internal())?)?;
+        let pages = log(first)?;
+        if pages.len() != count { return Err(internal()); }
+        self.put_made(first, pages, &mut hints)?;
+        Ok(first)
     }
 
     fn with_room(&self, n: u32, need: usize, hints: &mut Hints) -> Result<Option<Change<'_>>, SqlError> {

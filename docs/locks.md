@@ -246,6 +246,23 @@ which has no name once it is open. COPY of a table that the statement
 alone would send to the serialized path (an effectful default, say) holds
 writer admission while the client sends, as before.
 
+From 4 MiB on, threads read the values and make the rows while the client
+still sends (`rattled/src/copy_early.rs`, `engine/src/early.rs`). They write
+nothing and take no lock, and the server keeps the text, so a statement that
+runs again has every row. What they made is used only if the table's columns
+and the options are still the same when the rows go in; otherwise, and for
+values that depend on the clock such as `now`, the rows are made from the
+text then. At most 128 MB of one COPY's text and 256 MB of all are prepared
+ahead.
+
+On the serialized path the threads also lay the rows of a table into whole
+pages with their log records, and into leaves of the image
+(`store/src/slab.rs`, `store/src/noted.rs`). The session only numbers the
+pages and appends them, 128 at a time. That needs 1,000 rows or more that
+each fit on a page; others go in as before. A thread syncs the log behind
+the load, so the session itself seldom waits for the disk. Other writers
+wait while such a load is applied, but not while its client sends.
+
 PostgreSQL writes each row as it arrives. rattleDB therefore reports a bad
 row only after the client has sent all of the data, and a row that
 conflicts with one that another transaction committed during the transfer

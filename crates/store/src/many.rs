@@ -54,11 +54,10 @@ impl Txn {
                 run.push(bytes);
                 continue;
             }
-            if !run.is_empty() { tids.extend(self.insert_run(rel, &run)?); }
-            run.clear();
+            if !run.is_empty() { tids.extend(self.insert_run(rel, std::mem::take(&mut run))?); }
             tids.push(self.put_bytes(rel, None, &bytes)?);
         }
-        if !run.is_empty() { tids.extend(self.insert_run(rel, &run)?); }
+        if !run.is_empty() { tids.extend(self.insert_run(rel, run)?); }
         Ok(tids)
     }
 

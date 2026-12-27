@@ -276,6 +276,10 @@ impl Store {
     /// due. For a thread that calls this again and again.
     pub fn reserve_log(&self) -> Result<bool, SqlError> { self.inner.wal.reserve() }
 
+    /// Sync the log once a load has written much of it, so that the load needn't
+    /// wait for the disk. For a thread that calls this again and again.
+    pub fn follow_log(&self) -> Result<(), SqlError> { self.inner.wal.follow() }
+
     /// Make a checkpoint if one is due, and return whether it was. For a
     /// thread that calls this again and again: writers then rarely stop for one.
     pub fn tend(&self) -> Result<bool, SqlError> {

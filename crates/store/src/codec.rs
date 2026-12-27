@@ -40,6 +40,12 @@ fn room(row: &[Value]) -> usize {
 /// place. Any thread can make one: it takes no transaction.
 pub fn unstamped_row(row: &[Value]) -> Result<Vec<u8>, SqlError> { encode_stamped(row, 0) }
 
+/// The same after other rows in `out`.
+pub(crate) fn add_unstamped(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
+    out.extend_from_slice(&[2, 0, 0, 0, 0]);
+    encode(out,row)
+}
+
 /// Put the writer's id into a row that has been encoded without it.
 pub(crate) fn mark_writer(bytes: &mut [u8], xmin: u32) -> Result<(), SqlError> {
     bytes.get_mut(1..5).ok_or_else(corrupt)?.copy_from_slice(&xmin.to_le_bytes());

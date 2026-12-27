@@ -9,8 +9,10 @@ use sql::{CopySource, CopyStatement};
 use engine::encoding::{Charset, Encoding};
 use sql::CopyHeader;
 use std::borrow::Cow;
+use copy_early::{Forerun, Prepared, JOB};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 use types::Value;
 
 /// What a part of a table takes, about, while it waits to be sent.
@@ -39,16 +41,17 @@ pub(super) fn receive(stream: &mut TcpStream, out: &mut Vec<u8>, batch: &mut Bat
         spec, batch, context, name: &table.name, raw: Vec::new(),
         // One name for each session that the process serves.
         spool: Spool { memory: Vec::new(), file: None, records: 0, path, crlf: false,
-            pieces: Vec::new(), open: (0, 0, 0), titled: spec.header != CopyHeader::No && !spec.binary, sized: !spec.binary },
+            pieces: Vec::new(), open: (0, 0, 0), begun: 0, whole: true, early: None, rows: None, titled: spec.header != CopyHeader::No && !spec.binary, sized: !spec.binary },
         set,
         quoted: false, escaped: false, cr: false, ended: false,
-        columns, started: false, skip: 0,
+        columns, started: false, skip: 0, looked: false,
     };
     match file {
         Some(file) => input.read_file(file)?,
         None => input.read(stream)?,
     }
     input.spool.close();
+    input.spool.finish()?;
     Ok(input.spool)
 }
 
@@ -73,7 +76,7 @@ fn shown(text: &str) -> String {
     format!("{}...", text.get(..end).unwrap_or(""))
 }
 
-fn source(spec: &CopyStatement) -> Result<(&sql::QualifiedName,&Option<Vec<sql::Ident>>), SqlError> {
+pub(super) fn source(spec: &CopyStatement) -> Result<(&sql::QualifiedName,&Option<Vec<sql::Ident>>), SqlError> {
     match &spec.source {
         CopySource::Table(t, l) => Ok((t, l)),
         _ => Err(SqlError::new("0A000", String::from("COPY FROM requires a table"))),
@@ -111,6 +114,13 @@ pub(super) struct Spool {
     pieces: Vec<usize>,
     /// The bytes here, the rows and the text of the piece that is not full.
     open: (usize, usize, usize),
+    /// How many pieces began before `memory` did, and whether it begins with
+    /// a new one.
+    begun: usize,
+    whole: bool,
+    /// The threads that make rows of what goes to the file, and then the rows.
+    early: Option<Forerun>,
+    rows: Option<copy_early::Rows>,
     /// Whether the first record is a header.
     titled: bool,
     /// Whether the size of the data counts, as for text.
@@ -135,7 +145,9 @@ impl Spool {
             if self.sized { text.saturating_add(record.len()) } else { 0 });
         if self.open.1 >= engine::COPY_ROWS || self.open.2 >= engine::COPY_TEXT || self.titled && self.records == 0 { self.close(); }
         self.records = self.records.saturating_add(1);
-        if self.memory.len() >= MEMORY { self.spill()?; }
+        let full = if self.early.is_some() && self.file.is_some() { JOB } else { MEMORY };
+        // Whole pieces can be prepared, but one may be large.
+        if self.memory.len() >= full && self.open.1 == 0 || self.memory.len() >= MEMORY.saturating_mul(2) { self.spill()?; }
         Ok(())
     }
 
@@ -154,20 +166,46 @@ impl Spool {
         }
         let file = self.file.as_mut().ok_or_else(|| spool_error(io::Error::from(io::ErrorKind::Other)))?;
         file.write_all(&self.memory).map_err(spool_error)?;
-        self.memory.clear();
+        let data = Arc::new(std::mem::take(&mut self.memory));
+        if let (Some(early), true, Some(sizes)) = (&mut self.early, self.whole, self.pieces.get(self.begun..)) {
+            early.put(&data, self.begun, sizes, self.crlf);
+        }
+        self.begun = self.pieces.len();
+        self.whole = self.open.1 == 0;
+        if let Ok(mut memory) = Arc::try_unwrap(data) {
+            memory.clear();
+            self.memory = memory;
+        }
         Ok(())
     }
 
-    /// The records from the first.
-    fn reader(&mut self) -> Result<Box<dyn Read + '_>, SqlError> {
+    /// All of the data is here.
+    fn finish(&mut self) -> Result<(), SqlError> {
         if self.file.is_some() { self.spill()?; }
-        match &mut self.file {
-            Some(file) => {
-                file.seek(SeekFrom::Start(0)).map_err(spool_error)?;
-                Ok(Box::new(file))
-            }
-            None => Ok(Box::new(self.memory.as_slice())),
-        }
+        self.rows = self.early.take().map(Forerun::finish);
+        Ok(())
+    }
+
+    fn source(&self) -> Source<'_> { Source { memory: &self.memory, file: self.file.as_ref() } }
+}
+
+/// Where the text of the records is.
+#[derive(Clone, Copy, Default)]
+struct Source<'a> {
+    memory: &'a [u8],
+    file: Option<&'a File>,
+}
+
+impl Source<'_> {
+    fn read(&self, at: usize, size: usize) -> Result<Vec<u8>, SqlError> {
+        let Some(mut file) = self.file else {
+            let part = at.checked_add(size).and_then(|end| self.memory.get(at..end));
+            return part.map(<[u8]>::to_vec).ok_or_else(|| spool_error(io::ErrorKind::UnexpectedEof.into()));
+        };
+        file.seek(SeekFrom::Start(u64::try_from(at).unwrap_or(u64::MAX))).map_err(spool_error)?;
+        let mut raw = vec![0; size];
+        file.read_exact(&mut raw).map_err(spool_error)?;
+        Ok(raw)
     }
 }
 
@@ -188,6 +226,8 @@ struct Input<'a, 'b> {
     /// its extension is still to come.
     started: bool,
     skip: usize,
+    /// Whether it is known if rows can be made while others arrive.
+    looked: bool,
 }
 
 /// What a binary file starts with. Four bytes of flags and the length of the
@@ -288,6 +328,12 @@ impl Input<'_, '_> {
             self.batch.check_cancel()?;
             if tag == b'f' {
                 if let Some(set) = encoding::charset(&self.batch.settings) { body = encoding::request(set, tag, body)?; }
+            }
+            // A COPY that stays in memory is done soon enough.
+            if !self.looked && self.spool.memory.len() >= MEMORY / 2 {
+                self.looked = true;
+                // An error shows when the rows are written.
+                self.spool.early = Forerun::new(self.batch, self.spec, self.spool.crlf).ok().flatten();
             }
             match tag {
                 b'd' => self.data(body)?,
@@ -456,8 +502,14 @@ impl Input<'_, '_> {
 }
 
 /// Some records of the data that are written together.
-struct Piece {
+pub(super) struct Piece {
+    /// Empty as long as only `made` is needed.
     raw: Vec<u8>,
+    /// Where it is in the spool, and its size.
+    at: usize,
+    size: usize,
+    /// The rows, if they are prepared.
+    made: Option<Arc<Prepared>>,
     /// Whether the data starts with it.
     first: bool,
 }
@@ -493,15 +545,17 @@ impl<'a> Iterator for Records<'a> {
 }
 
 /// What it takes to make rows of the data, in any thread.
-struct Shape<'a> {
-    spec: &'a CopyStatement,
-    fields: std::sync::Arc<engine::Fields>,
-    maker: Option<engine::Maker>,
-    set: Option<Charset>,
+pub(super) struct Shape<'a> {
+    pub spec: &'a CopyStatement,
+    pub fields: Arc<engine::Fields>,
+    pub maker: Option<&'a engine::Maker>,
+    pub set: Option<Charset>,
     /// As `now` in a value: when the transaction started.
-    clock: types::Clock,
+    pub clock: types::Clock,
     /// What ends a line.
-    end: u8,
+    pub end: u8,
+    /// Whether the transaction may start later, so that `clock` is wrong.
+    pub early: bool,
 }
 
 impl Shape<'_> {
@@ -525,20 +579,30 @@ impl Shape<'_> {
         parsed(self, text).ok()
     }
 
-    fn make(&self, piece: Piece) -> Made {
+    /// The rows of these records as the store wants them, and how many lines
+    /// they take. `None` if something is wrong with one.
+    pub fn ready(&self, maker: &engine::Maker, raw: &[u8], first: bool) -> Option<(engine::Ready, usize)> {
+        let mut ready = maker.start();
+        let mut lines = 0usize;
+        for (n, raw) in Records(raw).enumerate() {
+            lines = lines.saturating_add(self.lines(raw, first && n == 0));
+            if !maker.add(&mut ready, self.given(raw)?) { return None; }
+        }
+        Some((ready, lines))
+    }
+
+    fn make(&self, mut piece: Piece) -> Made {
         if piece.first && self.spec.header != CopyHeader::No && !self.spec.binary {
             return Made { piece, ready: None, lines: 0, rows: Vec::new() };
         }
-        if let Some(maker) = &self.maker {
-            let mut ready = maker.start();
-            let mut lines = 0usize;
-            let mut whole = true;
-            for (n, raw) in Records(&piece.raw).enumerate() {
-                lines = lines.saturating_add(self.lines(raw, piece.first && n == 0));
-                whole = match self.given(raw) { Some(given) => maker.add(&mut ready, given), None => false };
-                if !whole { break; }
-            }
-            return Made { ready: if whole { Some(ready) } else { None }, piece, lines, rows: Vec::new() };
+        if let Some(maker) = self.maker {
+            let made = match piece.made.take().map(Arc::try_unwrap) {
+                Some(Ok(made)) => Some((maker.finish(made.ready), made.lines)),
+                Some(Err(kept)) => maker.finished(&kept.ready).map(|ready| (ready, kept.lines)),
+                None => self.ready(maker, &piece.raw, piece.first).map(|(ready, lines)| (maker.finish(ready), lines)),
+            };
+            let (ready, lines) = made.map_or((None, 0), |(ready, lines)| (Some(ready), lines));
+            return Made { piece, ready, lines, rows: Vec::new() };
         }
         let mut rows = Vec::new();
         for raw in Records(&piece.raw) { rows.push(self.given(raw)); }
@@ -554,27 +618,46 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
     let set = encoding::charset(&batch.settings);
     let engine = batch.acquire()?;
     // A row that ON_ERROR leaves out moves the bounds between pieces.
-    let maker = if spec.ignore { None } else { engine.copy_maker(target)? };
-    let shape = Shape { spec, fields: target.fields.clone(), maker, set, clock: engine.clock()?, end };
+    let mut maker = if spec.ignore { None } else { engine.copy_maker(target)? };
+    let spooled = spool.file.is_some();
+    if let Some(maker) = maker.as_mut().filter(|_| spooled) {
+        engine.copy_layer(target, maker, spool.pieces.iter().fold(0usize, |n, size| n.saturating_add(*size)))?;
+    }
+    let shape = Shape { spec, fields: target.fields.clone(), maker: maker.as_ref(), set, clock: engine.clock()?, end, early: false };
+    if !spool.rows.as_ref().is_some_and(|rows| rows.fit(&shape)) { spool.rows = None; }
+    // Rows of a private set may have to be written again.
+    let keep = maker.as_ref().is_some_and(engine::Maker::copies);
     let crew = engine.copy_helpers(target, spool.pieces.len())?;
     if records == 0 && spec.header == CopyHeader::Match {
         *context = Some(format!("COPY {}, line 1: \"\"", name));
         names(spec, "", target)?;
     }
-    let pieces = std::mem::take(&mut spool.pieces);
-    let result = {
-        let mut reader = spool.reader()?;
-        let mut sizes = pieces.iter().enumerate();
-        engine::ahead(crew.size(), &mut || {
-            let Some((n, &size)) = sizes.next() else { return Ok(None) };
-            let mut raw = vec![0; size];
-            reader.read_exact(&mut raw).map_err(spool_error)?;
-            Ok(Some((Piece { raw, first: n == 0 }, size)))
-        }, &|piece| shape.make(piece), &mut |made| write(batch, name, target, &shape, made, records, &mut counts, context))
-    };
-    // The rows may have to be written again.
-    spool.pieces = pieces;
-    result?;
+    let mut early = spool.rows.take();
+    let source = spool.source();
+    counts.source = source;
+    let (mut n, mut at) = (0usize, 0usize);
+    let result = engine::ahead(crew.size(), &mut || {
+        let left = spool.pieces.get(n..).unwrap_or(&[]);
+        if left.is_empty() { return Ok(None) }
+        let made = early.as_mut().and_then(|rows| if keep { rows.at(n).cloned() } else { rows.take(n) });
+        let (pieces, size) = match &made {
+            Some(made) => (made.pieces, left.iter().take(made.pieces).fold(0usize, |n, size| n.saturating_add(*size))),
+            // Large jobs become whole pages. They end where others begin.
+            None if spooled && shape.maker.is_some() => copy_early::group(left, n),
+            None => (1, left.first().copied().unwrap_or(0)),
+        };
+        let raw = if made.is_some() { Vec::new() } else { source.read(at, size)? };
+        let piece = Piece { raw, at, size, made, first: n == 0 };
+        n = n.saturating_add(pieces.max(1));
+        at = at.saturating_add(size);
+        Ok(Some((piece, size)))
+    }, &|piece| shape.make(piece), &mut |made| write(batch, name, target, &shape, made, records, &mut counts, context));
+    if result.is_err() {
+        drop(counts);
+        // The rows may have to be written again.
+        spool.rows = early;
+        return result.map(|()| 0);
+    }
     store(batch, name, target, &shape, records, &mut counts, context)?;
     drop(crew);
     *context = None;
@@ -592,7 +675,8 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
 
 /// How far a COPY has come.
 #[derive(Default)]
-struct Counts {
+struct Counts<'a> {
+    source: Source<'a>,
     /// Records and lines of the data that are done.
     records: usize,
     lines: usize,
@@ -619,10 +703,15 @@ fn write(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: 
     let Made { piece, ready, lines, rows } = made;
     if let Some(ready) = ready {
         batch.check_cancel()?;
-        counts.size = counts.size.saturating_add(piece.raw.len());
+        let apart = match &mut counts.ready { Some(before) => before.append(ready), None => Some(ready) };
+        if let Some(ready) = apart {
+            store(batch, name, target, shape, records, counts, context)?;
+            counts.ready = Some(ready);
+        }
+        counts.size = counts.size.saturating_add(piece.size);
         counts.pieces.push((piece, lines));
-        match &mut counts.ready { Some(before) => before.append(ready), None => counts.ready = Some(ready) }
-        if counts.records >= TYPICAL && counts.size < TOGETHER { return Ok(()); }
+        let whole = counts.ready.as_ref().is_some_and(engine::Ready::whole);
+        if !whole && counts.records >= TYPICAL && counts.size < TOGETHER { return Ok(()); }
         return store(batch, name, target, shape, records, counts, context);
     }
     store(batch, name, target, shape, records, counts, context)?;
@@ -659,9 +748,10 @@ fn store(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: 
 
 /// Writes the rows of a piece one by one, with their values as far as a thread
 /// has made them.
-fn write_rows(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: &Shape, (piece, rows): (Piece, Vec<Option<Given>>),
+fn write_rows(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: &Shape, (mut piece, rows): (Piece, Vec<Option<Given>>),
          records: usize, counts: &mut Counts, context: &mut Option<String>) -> Response {
     let mut rows = rows.into_iter();
+    if piece.raw.is_empty() { piece.raw = counts.source.read(piece.at, piece.size)?; }
     for raw in Records(&piece.raw) {
         if let Err(e) = batch.check_cancel() {
             if shape.spec.binary && counts.lines != 0 { *context = Some(format!("COPY {}, line {}", name, counts.lines)); }
@@ -820,6 +910,7 @@ fn parsed(shape: &Shape, raw: &str) -> Result<Given, Wrong> {
         row.push(Some(match text(shape, i, field) {
             None => Value::Null,
             Some(value) if shape.fields.unparsed(i) => Value::Text(value.into_owned()),
+            Some(value) if shape.early && !copy_early::timeless(*ty, &value) => return Err(Failure::from(bad("")).into()),
             Some(value) => match types::parse_in(*ty, &value, shape.clock).and_then(|v| shape.fields.fit(i, v)) {
                 Ok(v) => v,
                 Err(e) => return Err(Wrong { error: e.into(), value: Some((i, value.into_owned())) }),
