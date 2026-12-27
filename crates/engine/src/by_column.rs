@@ -9,6 +9,7 @@
 use super::*;
 use bind::CmpOp;
 use columns::{Bits, Column, Data, Maker, Packed, Part, Slice};
+use columns::sweep::Check;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 mod input;
@@ -72,6 +73,11 @@ impl Arrays {
     pub fn after(start: usize, table: &Table, slots: &BTreeSet<usize>) -> Arrays {
         let own = slots.iter().filter_map(|n| n.checked_sub(start)).filter(|n| *n < table.columns.len()).collect();
         Arrays { start,..Arrays::new(table,own) }
+    }
+
+    /// Rows of which nothing is known but one column.
+    pub fn alone<'a>(&'a self, slot: usize, column: Column, learned: &'a RefCell<Learned>) -> Loaded<'a> {
+        Loaded { rows: column.len(),slots: &self.slots,columns: Vec::new(),picked: None,start: self.start,others: vec![(slot,Arc::new(column))],learned }
     }
 
     pub fn load<'a>(&'a self, batch: &mut store::Batch, learned: &'a RefCell<Learned>) -> Result<Loaded<'a>,SqlError> {
@@ -437,6 +443,36 @@ impl<'b> Test<'b> {
             _ => return None,
         }
         Some(true)
+    }
+
+    /// The same test for a [`columns::sweep::Sweep`] over columns that all have the
+    /// type and the scale of those that `column` gives, with their places. None if it
+    /// is about something else than numbers.
+    pub fn check<'p>(&self, column: &dyn Fn(usize) -> Option<(usize,&'p Packed)>) -> Option<Check> {
+        let of = |n: usize,ty: Type| column(n).filter(|(_,p)| p.numbers() && p.ty() != Type::Unknown && (p.ty() == ty || number(p.ty()) && number(ty)));
+        let spanned = |at: usize,span: Span| match span {
+            Span::Between(low,high) => if low <= high { Check::Between(at,low,high) } else { Check::Never },
+            Span::But(n) => Check::But(at,n),
+            Span::All => Check::There(at,false),
+        };
+        Some(match self {
+            Test::Never => Check::Never,
+            Test::There(n,without) => Check::There(column(*n)?.0,*without),
+            Test::Number(n,op,ty,scale,x) => { let (at,p) = of(*n,*ty)?; spanned(at,span(*op,*scale,*x,p.scale())) }
+            Test::Coarse(n,op,scale,x) => { let (at,p) = of(*n,Type::Numeric).filter(|(_,p)| p.scale() <= *scale)?; spanned(at,beyond(*op,*scale,*x,p.scale())) }
+            Test::Among(n,ty,scale,values,not) => {
+                let (at,p) = of(*n,*ty)?;
+                Check::Among(at,if p.scale() == *scale { values.clone() } else { scaled(values,*scale,p.scale()) },*not)
+            }
+            Test::Either(x,y) => Check::Either(Test::checks(x,column)?,Test::checks(y,column)?),
+            _ => return None,
+        })
+    }
+
+    pub fn checks<'p>(tests: &[Test], column: &dyn Fn(usize) -> Option<(usize,&'p Packed)>) -> Option<Vec<Check>> {
+        let mut list = Vec::with_capacity(tests.len());
+        for t in tests { list.push(t.check(column)?); }
+        Some(list)
     }
 
     /// Whether the numbers of a packed column are such that no row passes.

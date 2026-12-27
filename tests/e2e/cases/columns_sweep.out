@@ -1,0 +1,925 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema columns_sweep;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = columns_sweep;
+--
+tag: SET
+
+=== #3 (line 4)
+create table f (id int, day date, cust int, k int, price numeric(10,2), qty int, deep numeric(12,4), far bigint, none int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table d (id int, region text collate "C", rate numeric(6,3));
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into f select g, date '2024-01-01' + g % 700, g::bigint * 7919 % 5003, case when g % 11 = 0 then null else g % 37 end, (g::bigint * 104729 % 100000)::numeric / 100, g % 50, case when g % 5 = 0 then null else (g::bigint * 15485863 % 90000000 - 45000000)::numeric / 10000 end, case when g % 3 = 0 then 9000000000000000000 else g end, null from generate_series(1, 120000) g;
+--
+tag: INSERT 0 120000
+
+=== #6 (line 7)
+insert into d select g, case when g % 6 = 5 then null else 'r' || g % 6 end, (g % 1000)::numeric / 1000 from generate_series(0, 4000) g;
+--
+tag: INSERT 0 4001
+
+=== #7 (line 8)
+analyze f;
+--
+tag: ANALYZE
+
+=== #8 (line 9)
+analyze d;
+--
+tag: ANALYZE
+
+=== #9 (line 11)
+select count(*), sum(price), sum(deep), sum(qty), max(day), max(cust), max(k), max(far), max(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (numeric 1700) | sum (int8 20) | max (date 1082) | max (int4 23) | max (int4 23) | max (int8 20) | max (int4 23)
+row: 119995 | 59999690.65 | 2514.1370 | 2939985 | 2025-11-30 | 5002 | 36 | 9000000000000000000 | NULL
+tag: SELECT 1
+
+=== #10 (line 12)
+select count(*), sum(price), sum(deep), sum(qty), max(day), max(cust), max(k), max(far), max(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (numeric 1700) | sum (int8 20) | max (date 1082) | max (int4 23) | max (int4 23) | max (int8 20) | max (int4 23)
+row: 119995 | 59999690.65 | 2514.1370 | 2939985 | 2025-11-30 | 5002 | 36 | 9000000000000000000 | NULL
+tag: SELECT 1
+
+=== #11 (line 13)
+select count(*), sum(price), sum(deep), sum(qty), max(day), max(cust), max(k), max(far), max(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (numeric 1700) | sum (int8 20) | max (date 1082) | max (int4 23) | max (int4 23) | max (int8 20) | max (int4 23)
+row: 119995 | 59999690.65 | 2514.1370 | 2939985 | 2025-11-30 | 5002 | 36 | 9000000000000000000 | NULL
+tag: SELECT 1
+
+=== #12 (line 15)
+select count(*) from f where price > 500 and qty < 10;
+--
+columns: count (int8 20)
+row: 12000
+tag: SELECT 1
+
+=== #13 (line 16)
+select count(*), count(deep), count(k), count(none) from f where price > 990.005;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20)
+row: 1203 | 964 | 1075 | 0
+tag: SELECT 1
+
+=== #14 (line 17)
+select count(*) from f where price > 999.99 or qty = 3;
+--
+columns: count (int8 20)
+row: 2400
+tag: SELECT 1
+
+=== #15 (line 18)
+select count(*) from f where price = 47.291;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #16 (line 19)
+select count(*) from f where price < -1;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #17 (line 20)
+select count(*), min(id), max(id) from f where price in (1.00, 47.29, 47.291, 999.99, null);
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 5 | 1 | 104631
+tag: SELECT 1
+
+=== #18 (line 21)
+select count(*), sum(qty) from f where price not in (1.00, 2.00);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 119998 | 2940000
+tag: SELECT 1
+
+=== #19 (line 22)
+select count(*), sum(qty) from f where price not in (1.00, null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 0 | NULL
+tag: SELECT 1
+
+=== #20 (line 23)
+select count(*), min(price), max(price), sum(deep) from f where cust in (7, 9, 5000, 6000);
+--
+columns: count (int8 20) | min (numeric 1700) | max (numeric 1700) | sum (numeric 1700)
+row: 72 | 15.42 | 985.03 | -996.2617
+tag: SELECT 1
+
+=== #21 (line 24)
+select count(*), min(deep), max(deep) from f where deep is null or deep > 4499.9;
+--
+columns: count (int8 20) | min (numeric 1700) | max (numeric 1700)
+row: 24002 | 4499.9171 | 4499.9914
+tag: SELECT 1
+
+=== #22 (line 25)
+select count(*), min(day), max(day) from f where day between '2024-02-01' and '2024-02-10' and k is not null;
+--
+columns: count (int8 20) | min (date 1082) | max (date 1082)
+row: 1564 | 2024-02-01 | 2024-02-10
+tag: SELECT 1
+
+=== #23 (line 26)
+select sum(k), avg(k), min(k), max(k), count(*) from f where id = -4;
+--
+columns: sum (int8 20) | avg (numeric 1700) | min (int4 23) | max (int4 23) | count (int8 20)
+row: NULL | NULL | NULL | NULL | 0
+tag: SELECT 1
+
+=== #24 (line 28)
+select k, count(*), sum(price), avg(price), min(price), max(price) from f group by k order by k;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 0 | 2949 | 1500804.63 | 508.9198474059003052 | 0.21 | 999.71
+row: 1 | 2949 | 1481900.04 | 502.5093387589013225 | 0.27 | 999.98
+row: 2 | 2949 | 1460869.30 | 495.3778569006442862 | 0.04 | 999.54
+row: 3 | 2949 | 1454838.56 | 493.3328450322143099 | 0.10 | 999.31
+row: 4 | 2950 | 1475247.25 | 500.0838135593220339 | 0.16 | 999.58
+row: 5 | 2949 | 1494903.23 | 506.9186944727026111 | 0.43 | 999.64
+row: 6 | 2949 | 1485872.49 | 503.8563886063072228 | 0.20 | 999.70
+row: 7 | 2949 | 1467841.75 | 497.7422007460155985 | 0.26 | 999.97
+row: 8 | 2949 | 1448937.16 | 491.3316920990166158 | 0.03 | 999.53
+row: 9 | 2949 | 1468906.42 | 498.1032282129535436 | 0.09 | 999.30
+row: 10 | 2948 | 1488028.39 | 504.7586126187245590 | 0.15 | 999.57
+row: 11 | 2948 | 1490950.36 | 505.7497829036635007 | 0.21 | 999.63
+row: 12 | 2948 | 1470998.48 | 498.9818453188602442 | 0.19 | 999.69
+row: 13 | 2948 | 1451920.45 | 492.5103290366350068 | 0.25 | 999.96
+row: 14 | 2948 | 1462842.42 | 496.2152035278154681 | 0.02 | 999.52
+row: 15 | 2949 | 1483724.01 | 503.1278433367243133 | 0.08 | 999.29
+row: 16 | 2948 | 1497812.51 | 508.0775135685210312 | 0.14 | 999.56
+row: 17 | 2948 | 1477734.48 | 501.2667842605156038 | 0.20 | 999.62
+row: 18 | 2948 | 1457656.45 | 494.4560549525101764 | 0.18 | 999.68
+row: 19 | 2949 | 1457977.47 | 494.3972431332655137 | 0.24 | 999.74
+row: 20 | 2948 | 1477626.54 | 501.2301696065128901 | 0.01 | 999.51
+row: 21 | 2948 | 1497548.51 | 507.9879613297150611 | 0.07 | 999.28
+row: 22 | 2948 | 1483470.48 | 503.2125101763907734 | 0.13 | 999.55
+row: 23 | 2948 | 1463518.60 | 496.4445725915875170 | 0.19 | 999.61
+row: 24 | 2948 | 1451440.57 | 492.3475474898236092 | 0.46 | 999.67
+row: 25 | 2948 | 1471362.54 | 499.1053392130257802 | 0.23 | 999.73
+row: 26 | 2949 | 1491764.32 | 505.8542963716514073 | 0.00 | 999.50
+row: 27 | 2948 | 1488332.63 | 504.8618147896879240 | 0.06 | 999.56
+row: 28 | 2948 | 1468254.60 | 498.0510854816824966 | 0.12 | 999.54
+row: 29 | 2948 | 1449176.57 | 491.5795691994572592 | 0.18 | 999.60
+row: 30 | 2949 | 1466017.78 | 497.1236961681926077 | 0.45 | 999.66
+row: 31 | 2948 | 1485146.66 | 503.7810922659430122 | 0.22 | 999.72
+row: 32 | 2948 | 1495068.63 | 507.1467537313432836 | 0.28 | 999.99
+row: 33 | 2948 | 1473990.60 | 499.9968113975576662 | 0.05 | 999.55
+row: 34 | 2948 | 1454038.72 | 493.2288738127544098 | 0.11 | 999.53
+row: 35 | 2948 | 1459960.69 | 495.2376831750339213 | 0.17 | 999.59
+row: 36 | 2948 | 1479882.66 | 501.9954748982360923 | 0.44 | 999.65
+row: NULL | 10909 | 5464033.05 | 500.8738701989183243 | 2.12 | 999.99
+tag: SELECT 38
+
+=== #25 (line 29)
+select k, count(k), count(deep), sum(deep), min(deep), max(deep), sum(none), max(none) from f group by k order by k nulls first;
+--
+columns: k (int4 23) | count (int8 20) | count (int8 20) | sum (numeric 1700) | min (numeric 1700) | max (numeric 1700) | sum (int8 20) | max (int4 23)
+row: NULL | 0 | 8728 | -2109.8680 | -4499.5112 | 4496.1553 | NULL | NULL
+row: 0 | 2949 | 2359 | 15432.7936 | -4483.6866 | 4497.7961 | NULL | NULL
+row: 1 | 2949 | 2359 | -14091.0537 | -4498.2106 | 4497.3816 | NULL | NULL
+row: 2 | 2949 | 2360 | 14698.6880 | -4497.3073 | 4498.2849 | NULL | NULL
+row: 3 | 2949 | 2359 | -10124.6388 | -4499.9257 | 4497.8704 | NULL | NULL
+row: 4 | 2950 | 2360 | 12748.1660 | -4494.6146 | 4498.7737 | NULL | NULL
+row: 5 | 2949 | 2359 | -15172.3334 | -4499.4369 | 4498.3592 | NULL | NULL
+row: 6 | 2949 | 2359 | 9303.8193 | -4496.3297 | 4497.0586 | NULL | NULL
+row: 7 | 2949 | 2360 | -26163.5075 | -4498.9481 | 4480.3307 | NULL | NULL
+row: 8 | 2949 | 2359 | 13256.1247 | -4495.8409 | 4499.7513 | NULL | NULL
+row: 9 | 2949 | 2359 | 1732.2774 | -4491.8476 | 4489.6351 | NULL | NULL
+row: 10 | 2948 | 2358 | -5182.0467 | -4499.7599 | 4498.0362 | NULL | NULL
+row: 11 | 2948 | 2358 | 8745.5197 | -4489.1549 | 4494.5317 | NULL | NULL
+row: 12 | 2948 | 2359 | -2541.5714 | -4499.2711 | 4496.3211 | NULL | NULL
+row: 13 | 2948 | 2358 | 18600.6525 | -4498.3678 | 4499.4283 | NULL | NULL
+row: 14 | 2948 | 2359 | -1872.8496 | -4498.7823 | 4499.0138 | NULL | NULL
+row: 15 | 2949 | 2359 | 16900.9962 | -4495.6751 | 4499.9171 | NULL | NULL
+row: 16 | 2948 | 2358 | 6383.3517 | -4493.8857 | 4499.5026 | NULL | NULL
+row: 17 | 2948 | 2359 | 2853.3016 | -4499.5941 | 4495.9981 | NULL | NULL
+row: 18 | 2948 | 2358 | -10747.4060 | -4497.8047 | 4499.9914 | NULL | NULL
+row: 19 | 2949 | 2359 | 3522.0234 | -4499.1053 | 4498.6908 | NULL | NULL
+row: 20 | 2948 | 2358 | -9878.1637 | -4497.3159 | 4486.3707 | NULL | NULL
+row: 21 | 2948 | 2358 | 4049.4027 | -4496.4126 | 4499.1796 | NULL | NULL
+row: 22 | 2948 | 2359 | -737.7159 | -4492.4193 | 4489.0634 | NULL | NULL
+row: 23 | 2948 | 2358 | 4904.5355 | -4498.1277 | 4499.6684 | NULL | NULL
+row: 24 | 2948 | 2359 | -83.1036 | -4487.5227 | 4496.1639 | NULL | NULL
+row: 25 | 2948 | 2358 | -12226.2222 | -4499.8428 | 4497.9533 | NULL | NULL
+row: 26 | 2949 | 2359 | 16166.8949 | -4496.7356 | 4498.8566 | NULL | NULL
+row: 27 | 2948 | 2359 | -13356.9524 | -4497.1501 | 4498.4421 | NULL | NULL
+row: 28 | 2948 | 2358 | 11556.4770 | -4498.4507 | 4499.3454 | NULL | NULL
+row: 29 | 2948 | 2359 | -12688.2306 | -4498.8652 | 4498.9309 | NULL | NULL
+row: 30 | 2949 | 2359 | 11787.9221 | -4497.9619 | 4499.8342 | NULL | NULL
+row: 31 | 2948 | 2358 | -18660.8238 | -4498.3764 | 4499.4197 | NULL | NULL
+row: 32 | 2948 | 2359 | 1037.9206 | -4497.4731 | 4498.1191 | NULL | NULL
+row: 33 | 2948 | 2358 | -8791.5815 | -4495.6837 | 4488.0029 | NULL | NULL
+row: 34 | 2948 | 2359 | -7307.4671 | -4499.1882 | 4498.6079 | NULL | NULL
+row: 35 | 2948 | 2358 | 1063.5513 | -4490.7871 | 4490.6956 | NULL | NULL
+row: 36 | 2948 | 2358 | -3008.8823 | -4498.6994 | 4499.0967 | NULL | NULL
+tag: SELECT 38
+
+=== #26 (line 30)
+select day, sum(price * qty) from f where day between '2025-01-01' and '2025-01-20' group by day order by day;
+--
+columns: day (date 1082) | sum (numeric 1700)
+row: 2025-01-01 | 1372751.04
+row: 2025-01-02 | 1460020.01
+row: 2025-01-03 | 1565462.16
+row: 2025-01-04 | 1654077.49
+row: 2025-01-05 | 1722866.00
+row: 2025-01-06 | 1810827.69
+row: 2025-01-07 | 1898962.56
+row: 2025-01-08 | 1987270.61
+row: 2025-01-09 | 2075751.84
+row: 2025-01-10 | 2139406.25
+row: 2025-01-11 | 2227233.84
+row: 2025-01-12 | 2315234.61
+row: 2025-01-13 | 2403408.56
+row: 2025-01-14 | 2462755.69
+row: 2025-01-15 | 2520276.00
+row: 2025-01-16 | 2606969.49
+row: 2025-01-17 | 2725836.16
+row: 2025-01-18 | 2780876.01
+row: 2025-01-19 | 2868089.04
+row: 2025-01-20 | 2990475.25
+tag: SELECT 20
+
+=== #27 (line 31)
+select k, sum(price) filter (where qty < 10), count(*) filter (where qty = 60), avg(deep) filter (where deep > 0) from f group by k order by k limit 12;
+--
+columns: k (int4 23) | sum (numeric 1700) | count (int8 20) | avg (numeric 1700)
+row: 0 | 291664.87 | 0 | 2254.0714329381879763
+row: 1 | 301119.08 | 0 | 2250.4761835884353741
+row: 2 | 293631.98 | 0 | 2250.4842084530853762
+row: 3 | 287305.24 | 0 | 2250.1104570093457944
+row: 4 | 293291.08 | 0 | 2249.7024211327134404
+row: 5 | 301918.95 | 0 | 2249.2701301614273577
+row: 6 | 296522.63 | 0 | 2249.5575983079526227
+row: 7 | 288931.45 | 0 | 2246.5536636904761905
+row: 8 | 294701.19 | 0 | 2249.9815429780033841
+row: 9 | 298356.82 | 0 | 2251.4110844783715013
+row: 10 | 298175.19 | 0 | 2247.3326703986429177
+row: 11 | 292800.03 | 0 | 2254.1708865988125530
+tag: SELECT 12
+
+=== #28 (line 32)
+select date_trunc('month', day) m, sum(case when qty > 25 then price else 0 end), sum(case when k = 3 then 1 end), count(*) from f group by 1 order by 1;
+--
+columns: m (timestamptz 1184) | sum (numeric 1700) | sum (int8 20) | count (int8 20)
+row: 2024-01-01 00:00:00+00 | 433333.20 | 132 | 5331
+row: 2024-02-01 00:00:00+00 | 1634390.80 | 122 | 4988
+row: 2024-03-01 00:00:00+00 | 1285450.60 | 130 | 5332
+row: 2024-04-01 00:00:00+00 | 779929.40 | 126 | 5160
+row: 2024-05-01 00:00:00+00 | 2061036.00 | 131 | 5332
+row: 2024-06-01 00:00:00+00 | 518693.48 | 126 | 5160
+row: 2024-07-01 00:00:00+00 | 1545998.52 | 132 | 5332
+row: 2024-08-01 00:00:00+00 | 1544031.48 | 131 | 5332
+row: 2024-09-01 00:00:00+00 | 517316.52 | 129 | 5160
+row: 2024-10-01 00:00:00+00 | 2058004.00 | 131 | 5328
+row: 2024-11-01 00:00:00+00 | 773117.30 | 124 | 5130
+row: 2024-12-01 00:00:00+00 | 1278781.70 | 131 | 5301
+row: 2025-01-01 00:00:00+00 | 1794103.54 | 130 | 5301
+row: 2025-02-01 00:00:00+00 | 254703.46 | 116 | 4788
+row: 2025-03-01 00:00:00+00 | 2049715.00 | 132 | 5301
+row: 2025-04-01 00:00:00+00 | 858114.95 | 126 | 5130
+row: 2025-05-01 00:00:00+00 | 1196508.05 | 132 | 5301
+row: 2025-06-01 00:00:00+00 | 1798862.04 | 125 | 5130
+row: 2025-07-01 00:00:00+00 | 425717.23 | 130 | 5301
+row: 2025-08-01 00:00:00+00 | 1884390.73 | 129 | 5301
+row: 2025-09-01 00:00:00+00 | 1107788.44 | 125 | 5130
+row: 2025-10-01 00:00:00+00 | 948558.56 | 130 | 5301
+row: 2025-11-01 00:00:00+00 | 2052255.00 | 129 | 5130
+tag: SELECT 23
+
+=== #29 (line 33)
+select qty % 7, count(*), sum(k) from f group by 1 order by 1;
+--
+columns: ?column? (int4 23) | count (int8 20) | sum (int8 20)
+row: 0 | 19200 | 314210
+row: 1 | 16800 | 274889
+row: 2 | 16800 | 274840
+row: 3 | 16800 | 274884
+row: 4 | 16800 | 275020
+row: 5 | 16800 | 274797
+row: 6 | 16800 | 274867
+tag: SELECT 7
+
+=== #30 (line 34)
+select k, round(stddev(price::float8)::numeric, 6), round(var_pop(id::float8)::numeric, 2) from f where k < 5 group by k order by k;
+--
+columns: k (int4 23) | round (numeric 1700) | round (numeric 1700)
+row: 0 | 288.578279 | 1200484216.36
+row: 1 | 289.638570 | 1200485421.53
+row: 2 | 289.396362 | 1200487229.27
+row: 3 | 288.188502 | 1200486325.40
+row: 4 | 287.716258 | 1201297842.25
+tag: SELECT 5
+
+=== #31 (line 35)
+select count(distinct cust), count(distinct k), count(distinct price) from f where qty < 25;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 5003 | 37 | 50000
+tag: SELECT 1
+
+=== #32 (line 37)
+select cust, sum(price) from f group by cust order by 2 desc, 1 limit 10;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+row: 4765 | 12930.28
+row: 661 | 12930.04
+row: 4386 | 12925.00
+row: 2189 | 12920.04
+row: 4007 | 12919.72
+row: 1810 | 12914.76
+row: 2729 | 12914.68
+tag: SELECT 10
+
+=== #33 (line 38)
+select cust, sum(price) from f group by cust order by 2, 1 limit 10;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 3774 | 10567.09
+row: 4661 | 10638.35
+row: 545 | 10709.61
+row: 2574 | 10726.02
+row: 3461 | 10797.28
+row: 2516 | 10830.10
+row: 1374 | 10884.95
+row: 3403 | 10901.36
+row: 429 | 10917.77
+row: 4290 | 10972.62
+tag: SELECT 10
+
+=== #34 (line 39)
+select cust, count(*) from f group by cust order by 2 desc, cust desc limit 10;
+--
+columns: cust (int4 23) | count (int8 20)
+row: 5002 | 24
+row: 5001 | 24
+row: 5000 | 24
+row: 4999 | 24
+row: 4998 | 24
+row: 4997 | 24
+row: 4996 | 24
+row: 4995 | 24
+row: 4994 | 24
+row: 4993 | 24
+tag: SELECT 10
+
+=== #35 (line 40)
+select cust, count(*), sum(price) from f where id < 5010 group by cust order by 2 desc, 3, 1 offset 3 limit 5;
+--
+columns: cust (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 1658 | 2 | 970.19
+row: 4574 | 2 | 1064.77
+row: 2487 | 2 | 1159.35
+row: 1278 | 1 | 0.21
+row: 1657 | 1 | 0.43
+tag: SELECT 5
+
+=== #36 (line 41)
+select cust, sum(deep) from f where id < 6000 group by cust order by 2 desc, 1 limit 5;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 1 | NULL
+row: 7 | NULL
+row: 13 | NULL
+row: 19 | NULL
+row: 25 | NULL
+tag: SELECT 5
+
+=== #37 (line 42)
+select cust, sum(deep) from f where id < 6000 group by cust order by 2 desc nulls last, 1 limit 5;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 3617 | 7543.4715
+row: 2591 | 7506.4197
+row: 1205 | 7472.6323
+row: 179 | 7435.5805
+row: 4156 | 7398.5287
+tag: SELECT 5
+
+=== #38 (line 43)
+select k, sum(price) from f group by k order by 2 desc limit 3;
+--
+columns: k (int4 23) | sum (numeric 1700)
+row: NULL | 5464033.05
+row: 0 | 1500804.63
+row: 16 | 1497812.51
+tag: SELECT 3
+
+=== #39 (line 44)
+select cust, sum(none) from f group by cust order by 2 desc, 1 limit 3;
+--
+columns: cust (int4 23) | sum (int8 20)
+row: 0 | NULL
+row: 1 | NULL
+row: 2 | NULL
+tag: SELECT 3
+
+=== #40 (line 46)
+select d.region, count(*), sum(f.price) from f join d on f.cust = d.id group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: r0 | 15998 | 8002390.09
+row: r1 | 15998 | 7995271.21
+row: r2 | 15998 | 7998547.45
+row: r3 | 15998 | 7998823.69
+row: r4 | 15998 | 8001299.93
+row: NULL | 15974 | 7988062.85
+tag: SELECT 6
+
+=== #41 (line 47)
+select d.region, count(*), sum(f.price), max(f.day) from f left join d on f.cust = d.id group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700) | max (date 1082)
+row: r0 | 15998 | 8002390.09 | 2025-11-23
+row: r1 | 15998 | 7995271.21 | 2025-11-25
+row: r2 | 15998 | 7998547.45 | 2025-11-26
+row: r3 | 15998 | 7998823.69 | 2025-11-28
+row: r4 | 15998 | 8001299.93 | 2025-11-30
+row: NULL | 40010 | 20004067.63 | 2025-11-30
+tag: SELECT 6
+
+=== #42 (line 48)
+select d.region, count(*), sum(f.price) from f join d on f.cust = d.id where f.qty < 9 and d.id > 70 group by d.region order by 3 desc;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: r3 | 2833 | 1418750.10
+row: NULL | 2829 | 1413702.58
+row: r1 | 2825 | 1413005.14
+row: r0 | 2823 | 1411979.22
+row: r2 | 2817 | 1408793.22
+row: r4 | 2818 | 1407382.51
+tag: SELECT 6
+
+=== #43 (line 49)
+select d.region, count(*) from f left join d on f.cust = d.id and d.rate > 0.5 group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20)
+row: r0 | 7963
+row: r1 | 7989
+row: r2 | 7964
+row: r3 | 8012
+row: r4 | 7962
+row: NULL | 80110
+tag: SELECT 6
+
+=== #44 (line 50)
+select count(*), sum(f.qty) from f join d on f.cust = d.id where d.region = 'r2';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 15998 | 392405
+tag: SELECT 1
+
+=== #45 (line 52)
+alter table d add column more int default 7, add column code char(5) default 'ab', add column big bigint;
+--
+tag: ALTER TABLE
+
+=== #46 (line 53)
+insert into d values (null, 'none', 1.5, 8, 'c', 1), (-3, null, null, null, null, null);
+--
+tag: INSERT 0 2
+
+=== #47 (line 54)
+update d set big = id * 3000000000, rate = null where id % 100 = 1;
+--
+tag: UPDATE 40
+
+=== #48 (line 55)
+select f.id, d.region, d.rate, d.more, d.big from f join d on d.id = f.cust where f.id between 100 and 60000 and f.k = 5 and f.qty = 3 order by f.id limit 12;
+--
+columns: id (int4 23) | region (text 25) | rate (numeric 1700) | more (int4 23) | big (int8 20)
+row: 153 | NULL | 0.881 | 7 | NULL
+row: 2003 | r3 | 0.247 | 7 | NULL
+row: 3853 | r1 | 0.613 | 7 | NULL
+row: 7553 | r4 | 0.342 | 7 | NULL
+row: 9403 | r2 | 0.708 | 7 | NULL
+row: 13103 | NULL | 0.437 | 7 | NULL
+row: 14953 | r3 | 0.803 | 7 | NULL
+row: 16803 | r1 | 0.169 | 7 | NULL
+row: 20503 | r4 | 0.898 | 7 | NULL
+row: 22353 | r2 | 0.264 | 7 | NULL
+row: 24203 | r0 | 0.630 | 7 | NULL
+row: 27903 | r3 | 0.359 | 7 | NULL
+tag: SELECT 12
+
+=== #49 (line 56)
+select f.id, d.region, d.code || '|', d.more, length(d.code) from f join d on d.id = f.cust where f.id < 2000 and f.qty = 3 order by f.id desc limit 5;
+--
+columns: id (int4 23) | region (text 25) | ?column? (text 25) | more (int4 23) | length (int4 23)
+row: 1953 | r4 | "ab|" | 7 | 2
+row: 1903 | NULL | "ab|" | 7 | 2
+row: 1853 | r0 | "ab|" | 7 | 2
+row: 1753 | r1 | "ab|" | 7 | 2
+row: 1703 | r2 | "ab|" | 7 | 2
+tag: SELECT 5
+
+=== #50 (line 57)
+select f.id, d.id, d.rate from f left join d on d.id = f.cust where f.id % 10007 = 1 order by f.id;
+--
+columns: id (int4 23) | id (int4 23) | rate (numeric 1700)
+row: 1 | 2916 | 0.916
+row: 10008 | 829 | 0.829
+row: 20015 | 3745 | 0.745
+row: 30022 | 1658 | 0.658
+row: 40029 | NULL | NULL
+row: 50036 | 2487 | 0.487
+row: 60043 | 400 | 0.400
+row: 70050 | 3316 | 0.316
+row: 80057 | 1229 | 0.229
+row: 90064 | NULL | NULL
+row: 100071 | 2058 | 0.058
+row: 110078 | NULL | NULL
+tag: SELECT 12
+
+=== #51 (line 58)
+select d.more, count(*), sum(f.qty) from f join d on d.id = f.cust group by d.more order by 1;
+--
+columns: more (int4 23) | count (int8 20) | sum (int8 20)
+row: 7 | 95964 | 2351918
+tag: SELECT 1
+
+=== #52 (line 59)
+select d.big, count(*) from f join d on d.id = f.cust group by d.big order by 1 desc limit 5;
+--
+columns: big (int8 20) | count (int8 20)
+row: NULL | 95004
+row: 11703000000000 | 24
+row: 11403000000000 | 24
+row: 11103000000000 | 24
+row: 10803000000000 | 24
+tag: SELECT 5
+
+=== #53 (line 60)
+select d.id % 3 m, d.region, count(*) from f join d on d.id = f.cust group by 1, 2 order by 1, 2;
+--
+columns: m (int4 23) | region (text 25) | count (int8 20)
+row: 0 | r0 | 15998
+row: 0 | r3 | 15998
+row: 1 | r1 | 15998
+row: 1 | r4 | 15998
+row: 2 | r2 | 15998
+row: 2 | NULL | 15974
+tag: SELECT 6
+
+=== #54 (line 61)
+select d.id, sum(f.price) from f join d on d.id = f.cust group by d.id order by 2 desc, 1 limit 4;
+--
+columns: id (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+row: 661 | 12930.04
+tag: SELECT 4
+
+=== #55 (line 62)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #56 (line 63)
+update d set region = 'mine' where id between 10 and 20;
+--
+tag: UPDATE 11
+transaction status: T
+
+=== #57 (line 64)
+delete from d where id between 30 and 2000;
+--
+tag: DELETE 1971
+transaction status: T
+
+=== #58 (line 65)
+select d.region, count(*), sum(f.price) from f join d on d.id = f.cust group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: mine | 264 | 132254.04
+row: r0 | 8058 | 4027161.07
+row: r1 | 8059 | 4025940.07
+row: r2 | 8059 | 4031314.19
+row: r3 | 8107 | 4053973.59
+row: r4 | 8083 | 4043521.27
+row: NULL | 8058 | 4031454.67
+tag: SELECT 7
+transaction status: T
+
+=== #59 (line 66)
+rollback;
+--
+tag: ROLLBACK
+
+=== #60 (line 67)
+select d.region, count(*), sum(f.price) from f join d on d.id = f.cust group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: r0 | 15998 | 8002390.09
+row: r1 | 15998 | 7995271.21
+row: r2 | 15998 | 7998547.45
+row: r3 | 15998 | 7998823.69
+row: r4 | 15998 | 8001299.93
+row: NULL | 15974 | 7988062.85
+tag: SELECT 6
+
+=== #61 (line 69)
+select sum(far), avg(far) from f where id < 40000;
+--
+columns: sum (numeric 1700) | avg (numeric 1700)
+row: 119997000000000533306667 | 3000000000000013333
+tag: SELECT 1
+
+=== #62 (line 70)
+select qty, sum(far) from f group by qty order by qty limit 4;
+--
+columns: qty (int4 23) | sum (numeric 1700)
+row: 0 | 7200000000000096000000
+row: 1 | 7200000000000095961600
+row: 2 | 7200000000000095923200
+row: 3 | 7200000000000096004800
+tag: SELECT 4
+
+=== #63 (line 71)
+select sum(far * 4) from f;
+--
+ERROR 22003 bigint out of range
+
+=== #64 (line 72)
+select sum(qty * 100000000) from f;
+--
+ERROR 22003 integer out of range
+
+=== #65 (line 73)
+select sum(1000 / (qty - 7)) from f where qty <> 7;
+--
+columns: sum (int8 20)
+row: 4125600
+tag: SELECT 1
+
+=== #66 (line 74)
+select sum(1000 / (qty - 7)) from f;
+--
+ERROR 22012 division by zero
+
+=== #67 (line 76)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #68 (line 77)
+update f set price = price + 1 where id between 60000 and 60020;
+--
+tag: UPDATE 21
+transaction status: T
+
+=== #69 (line 78)
+delete from f where id % 30000 = 1;
+--
+tag: DELETE 4
+transaction status: T
+
+=== #70 (line 79)
+insert into f values (200000, '2030-01-01', 9999, 99, 12345.67, 1, null, null, 5);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #71 (line 80)
+select count(*), sum(price), max(day), sum(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (date 1082) | sum (int8 20)
+row: 119993 | 60010714.45 | 2030-01-01 | 5
+tag: SELECT 1
+transaction status: T
+
+=== #72 (line 81)
+select k, count(*), sum(price) from f group by k order by k desc nulls last limit 3;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 99 | 1 | 12345.67
+row: 36 | 2948 | 1479883.66
+row: 35 | 2948 | 1459961.69
+tag: SELECT 3
+transaction status: T
+
+=== #73 (line 82)
+select cust, sum(price) from f group by cust order by 2 desc, 1 limit 3;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+tag: SELECT 3
+transaction status: T
+
+=== #74 (line 83)
+rollback;
+--
+tag: ROLLBACK
+
+=== #75 (line 84)
+select count(*), sum(price), max(day), sum(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (date 1082) | sum (int8 20)
+row: 119995 | 59999690.65 | 2025-11-30 | NULL
+tag: SELECT 1
+
+=== #76 (line 85)
+update f set price = price + 1 where id between 60000 and 60020;
+--
+tag: UPDATE 21
+
+=== #77 (line 86)
+delete from f where id % 30000 = 1;
+--
+tag: DELETE 4
+
+=== #78 (line 87)
+select count(*), sum(price), max(day), sum(none) from f where id > 5;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (date 1082) | sum (int8 20)
+row: 119992 | 59998368.78 | 2025-11-30 | NULL
+tag: SELECT 1
+
+=== #79 (line 88)
+select k, count(*), sum(price) from f group by k order by k desc nulls last limit 3;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 36 | 2948 | 1479883.66
+row: 35 | 2948 | 1459961.69
+row: 34 | 2948 | 1454039.72
+tag: SELECT 3
+
+=== #80 (line 89)
+select cust, sum(price) from f group by cust order by 2 desc, 1 limit 3;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+tag: SELECT 3
+
+=== #81 (line 91)
+set max_parallel_workers_per_gather = 0;
+--
+tag: SET
+
+=== #82 (line 92)
+select k, count(*), sum(price), sum(deep) from f group by k order by k limit 5;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | sum (numeric 1700)
+row: 0 | 2949 | 1500805.63 | 15432.7936
+row: 1 | 2948 | 1481853.75 | -11139.6400
+row: 2 | 2949 | 1460869.30 | 14698.6880
+row: 3 | 2949 | 1454839.56 | -10124.6388
+row: 4 | 2950 | 1475248.25 | 12748.1660
+tag: SELECT 5
+
+=== #83 (line 93)
+select cust, sum(price) from f group by cust order by 2 desc, 1 limit 3;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+tag: SELECT 3
+
+=== #84 (line 94)
+select d.region, count(*), sum(f.price) from f join d on f.cust = d.id group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: r0 | 15997 | 8002344.80
+row: r1 | 15998 | 7995274.21
+row: r2 | 15997 | 7997803.16
+row: r3 | 15997 | 7998378.40
+row: r4 | 15998 | 8001303.93
+row: NULL | 15973 | 7987918.56
+tag: SELECT 6
+
+=== #85 (line 95)
+set max_parallel_workers_per_gather = 7;
+--
+tag: SET
+
+=== #86 (line 96)
+select k, count(*), sum(price), sum(deep) from f group by k order by k limit 5;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | sum (numeric 1700)
+row: 0 | 2949 | 1500805.63 | 15432.7936
+row: 1 | 2948 | 1481853.75 | -11139.6400
+row: 2 | 2949 | 1460869.30 | 14698.6880
+row: 3 | 2949 | 1454839.56 | -10124.6388
+row: 4 | 2950 | 1475248.25 | 12748.1660
+tag: SELECT 5
+
+=== #87 (line 97)
+select cust, sum(price) from f group by cust order by 2 desc, 1 limit 3;
+--
+columns: cust (int4 23) | sum (numeric 1700)
+row: 2697 | 12945.64
+row: 1419 | 12940.60
+row: 1040 | 12935.32
+tag: SELECT 3
+
+=== #88 (line 98)
+select d.region, count(*), sum(f.price) from f join d on f.cust = d.id group by d.region order by d.region;
+--
+columns: region (text 25) | count (int8 20) | sum (numeric 1700)
+row: r0 | 15997 | 8002344.80
+row: r1 | 15998 | 7995274.21
+row: r2 | 15997 | 7997803.16
+row: r3 | 15997 | 7998378.40
+row: r4 | 15998 | 8001303.93
+row: NULL | 15973 | 7987918.56
+tag: SELECT 6
+
+=== #89 (line 100)
+create role columns_sweep_reader;
+--
+tag: CREATE ROLE
+
+=== #90 (line 101)
+grant usage on schema columns_sweep to columns_sweep_reader;
+--
+tag: GRANT
+
+=== #91 (line 102)
+grant select on f to columns_sweep_reader;
+--
+tag: GRANT
+
+=== #92 (line 103)
+alter table f enable row level security;
+--
+tag: ALTER TABLE
+
+=== #93 (line 104)
+create policy few on f for select to columns_sweep_reader using (qty < 5);
+--
+tag: CREATE POLICY
+
+=== #94 (line 105)
+select count(*), sum(price) from f;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 119996 | 59999030.84
+tag: SELECT 1
+
+=== #95 (line 106)
+set role columns_sweep_reader;
+--
+tag: SET
+
+=== #96 (line 107)
+select count(*), sum(price) from f;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 11996 | 5994374.84
+tag: SELECT 1
+
+=== #97 (line 108)
+select k, count(*) from f group by k order by k limit 3;
+--
+columns: k (int4 23) | count (int8 20)
+row: 0 | 294
+row: 1 | 293
+row: 2 | 295
+tag: SELECT 3
+
+=== #98 (line 109)
+reset role;
+--
+tag: RESET
+
+=== #99 (line 110)
+drop schema columns_sweep cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA
+
+=== #100 (line 111)
+drop role columns_sweep_reader;
+--
+tag: DROP ROLE

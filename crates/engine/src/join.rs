@@ -1801,6 +1801,13 @@ impl Meeting<'_> {
     /// The number of a row that waits. None if it is NULL.
     pub fn number(&self, n: usize) -> Option<i64> { self.waiting.number(n) }
 
+    /// Where these rows have the column `slot` of the joined one.
+    pub fn place(&self, slot: usize) -> Option<usize> { self.waiting.place(slot.checked_sub(self.theirs)?) }
+
+    /// The value at such a place of a row that waits.
+    #[inline]
+    pub fn cell(&self, n: usize, place: usize) -> Option<&Value> { self.waiting.cell(n,place) }
+
     /// Writes a row that waits into a joined row.
     pub fn put(&self, n: usize, out: &mut Row) { self.waiting.write(n,out,self.theirs); }
 }

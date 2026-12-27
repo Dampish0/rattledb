@@ -24,6 +24,7 @@ macro_rules! coded {
         match &$slice.all.codes {
             Codes::One(all) => { let ($v,$low) = (all.get($slice.from..$slice.to).unwrap_or_default(),$slice.range().0); $do }
             Codes::Two(all) => { let ($v,$low) = (all.get($slice.from..$slice.to).unwrap_or_default(),$slice.range().0); $do }
+            Codes::Three(all) => { let all = all.some($slice.from,$slice.to); let ($v,$low) = (all.as_slice(),$slice.range().0); $do }
             Codes::Four(all) => { let ($v,$low) = (all.get($slice.from..$slice.to).unwrap_or_default(),$slice.range().0); $do }
             Codes::Eight(all) => { let ($v,$low) = (all.get($slice.from..$slice.to).unwrap_or_default(),0i64); $do }
             Codes::Float(_) => $other,
@@ -53,6 +54,9 @@ fn most(values: &[i64]) -> u64 {
 }
 
 impl Sums {
+    /// These sums, none of which has numbers that come to more than `used`.
+    pub(crate) fn known(near: Vec<(i64,i64)>, used: u64) -> Sums { Sums { near,far: Vec::new(),wide: false,used } }
+
     /// Adds a group.
     pub fn grow(&mut self) { if self.wide { self.far.push((0,0)); } else { self.near.push((0,0)); } }
 
@@ -214,6 +218,14 @@ impl Slice {
     /// Writes the numbers of the rows from `at` on, or of those in `rows`,
     /// from the beginning of `out`.
     fn put(&self, at: usize, rows: Option<&[u32]>, out: &mut [i64; LOT]) {
+        if let Codes::Three(_) = &self.all.codes {
+            let low = self.range().0;
+            for (n,o) in out.iter_mut().enumerate() {
+                let row = match rows { Some(rows) => rows.get(n).map(|r| *r as usize),None => at.checked_add(n) };
+                *o = row.and_then(|r| self.code(r)).map_or(0,|x| low.wrapping_add(x));
+            }
+            return;
+        }
         coded!(self,v,low => match rows {
             None => for (o,x) in out.iter_mut().zip(v.get(at..).unwrap_or_default()) { *o = low.wrapping_add(i64::from(*x)); },
             Some(rows) => for (o,n) in out.iter_mut().zip(rows) { *o = v.get(*n as usize).map_or(0,|x| low.wrapping_add(i64::from(*x))); },
@@ -223,7 +235,8 @@ impl Slice {
     /// The number of row `n`, or the place of its text. None without a value.
     pub fn number(&self, n: usize) -> Option<i64> {
         if self.gaps().get(n).map_or(false,|g| *g != 0) { return None; }
-        coded!(self,v,low => v.get(n).map(|x| low.wrapping_add(i64::from(*x))),None)
+        let code = self.code(n)?;
+        Some(if matches!(self.all.codes,Codes::Eight(_)) { code } else { self.range().0.wrapping_add(code) })
     }
 
     /// Finds the groups of the rows, or of those in `rows`: `table` has them
@@ -322,7 +335,7 @@ mod tests {
 
     fn all(s: &Sums) -> Vec<(i128,i64)> { (0..s.len()).map(|n| s.get(n)).collect() }
 
-    const RANGES: [(i64,u64); 7] = [(0,0),(-7,200),(1000,60_000),(-5,1_048_576),(-1_099_511_627_776,2_199_023_255_552),(i64::MIN,u64::MAX),(9_223_372_036_854_775_798,9)];
+    const RANGES: [(i64,u64); 8] = [(0,0),(-7,200),(1000,60_000),(0,99_999),(-5,1_048_576),(-1_099_511_627_776,2_199_023_255_552),(i64::MIN,u64::MAX),(9_223_372_036_854_775_798,9)];
 
     #[test]
     fn sums_like_a_plain_loop() {

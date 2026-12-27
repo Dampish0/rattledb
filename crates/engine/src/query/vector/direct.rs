@@ -248,7 +248,7 @@ impl<'s> Vector<'s> {
             if had.map_or(false,|s| s != key.scale) { return Ok(false); }
             if let Some(scale) = reader.found.scales.first_mut() { *scale = Some(key.scale); }
         }
-        self.places(engine,batch,&some,&[key],&keep,reader)?;
+        self.places(engine,&mut |n,row| batch.row(n,self.wanted,row).map(|_| ()),&some,&[key],&keep,reader)?;
         let Some(direct) = reader.found.direct.get_mut(at) else { return Ok(false); };
         for (row,g) in some.picked().unwrap_or_default().iter().zip(&reader.ids) { direct.learn(s.number(*row as usize),*g); }
         Ok(true)
@@ -278,7 +278,7 @@ impl<'s> Vector<'s> {
     /// too much of the table; then nothing has happened.
     pub fn glance(&self, engine: &Execution, sink: &mut Sink) -> Result<bool,SqlError> {
         let mark = engine.engine.memory.mark();
-        if self.read(engine,sink,&|| false,Some(PATIENCE))? { return Ok(true); }
+        if self.read(engine,sink,&|| false,Some(PATIENCE),None)? { return Ok(true); }
         engine.engine.memory.release(mark);
         Ok(false)
     }

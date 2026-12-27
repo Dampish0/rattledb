@@ -126,6 +126,9 @@ impl Bits {
         out
     }
 
+    /// Keeps only rows that `other` has too.
+    pub fn only(&mut self, other: &Bits) { for (m,o) in self.masks.iter_mut().zip(&other.masks) { *m &= *o; } }
+
     /// Writes what `list` gives over rows that are there already.
     pub fn write(&self, keep: &mut [bool]) {
         let list = self.list();
@@ -170,7 +173,12 @@ mod tests {
             all.clear();
             assert!(!all.any());
             let mut rest = Bits::all(rows);
+            let mut both = Bits::of(&list);
+            both.only(&rest);
+            assert!(both == Bits::of(&list));
             rest.without(&Bits::of(&list));
+            both.only(&rest);
+            assert!(!both.any());
             assert!(rest.list() == list.iter().map(|k| !*k).collect::<Vec<bool>>());
             let ids: Vec<u32> = (0..rows as u32).map(|n| u32::MAX - n).collect();
             let mut some = vec![7];

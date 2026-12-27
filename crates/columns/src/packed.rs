@@ -121,11 +121,116 @@ impl Texts {
     }
 }
 
-/// The numbers of the rows in the narrowest type that holds them.
+/// Numbers of 17 to 24 bits: the first eight bits of each, and apart from them
+/// the rest. A comparison mostly needs only the first ones, so that it reads
+/// one byte for a row and not four.
+#[derive(Clone, Debug)]
+pub(crate) struct Split {
+    high: Vec<u8>,
+    low: Vec<u16>,
+    /// How many bits are in `low`.
+    shift: u32,
+}
+
+impl Split {
+    /// The numbers of `all` less `from`, which are no more than `span`.
+    fn of(all: &[i64], from: i64, span: u64) -> Split {
+        let shift = 64u32.saturating_sub(span.leading_zeros()).saturating_sub(8);
+        let rest = 1u64.wrapping_shl(shift).wrapping_sub(1);
+        Split {
+            high: all.iter().map(|x| (x.wrapping_sub(from) as u64).wrapping_shr(shift) as u8).collect(),
+            low: all.iter().map(|x| (x.wrapping_sub(from) as u64 & rest) as u16).collect(),
+            shift,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize { self.high.len() }
+
+    fn get(&self, n: usize) -> Option<u32> {
+        Some(u32::from(*self.high.get(n)?).wrapping_shl(self.shift) | u32::from(*self.low.get(n)?))
+    }
+
+    /// Both parts of a number of the column.
+    fn parts(&self, code: i64) -> (u8,u16) {
+        let code = code as u64;
+        (code.wrapping_shr(self.shift) as u8,(code & 1u64.wrapping_shl(self.shift).wrapping_sub(1)) as u16)
+    }
+
+    /// The numbers of some neighbouring rows.
+    pub(crate) fn some(&self, from: usize, to: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(to.saturating_sub(from));
+        let shift = self.shift;
+        let (high,low) = (self.high.get(from..to).unwrap_or_default(),self.low.get(from..to).unwrap_or_default());
+        out.extend(high.iter().zip(low).map(|(h,l)| u32::from(*h).wrapping_shl(shift) | u32::from(*l)));
+        out
+    }
+
+    /// Writes the numbers of some rows, each moved up by `up` bits and with
+    /// one of 16 numbers added in turn.
+    pub(crate) fn lay(&self, from: usize, to: usize, up: u32, more: [u32; 16], out: &mut [u32]) {
+        let (high,low) = (self.high.get(from..to).unwrap_or_default(),self.low.get(from..to).unwrap_or_default());
+        let shift = self.shift.wrapping_add(up);
+        for ((out,high),low) in out.chunks_mut(16).zip(high.chunks(16)).zip(low.chunks(16)) {
+            for (((o,h),l),m) in out.iter_mut().zip(high).zip(low).zip(&more) {
+                *o = (u32::from(*h).wrapping_shl(shift) | u32::from(*l).wrapping_shl(up)).wrapping_add(*m);
+            }
+        }
+    }
+
+    /// Keeps the rows `from` to before `to` whose number is one of `first` to `last`.
+    fn between(&self, keep: &mut Bits, from: usize, to: usize, first: i64, last: i64) {
+        let ((first,least),(last,most)) = (self.parts(first),self.parts(last));
+        let full = 1u32.wrapping_shl(self.shift).wrapping_sub(1) as u16;
+        let (start,span) = (Simd::splat(first),Simd::splat(last.wrapping_sub(first)));
+        // The rows with these first bits need a look at the others.
+        let (one,two) = (Simd::splat(if least != 0 { first } else { last }),Simd::splat(if most != full { last } else { first }));
+        let sure = least == 0 && most == full;
+        let (high,low) = (self.high.get(from..to).unwrap_or_default(),self.low.get(from..to).unwrap_or_default());
+        for ((mask,high),low) in keep.masks().iter_mut().zip(high.chunks(64)).zip(low.chunks(64)) {
+            if *mask == 0 { continue; }
+            let x = Simd::<u8,64>::load_or(high,Simd::splat(0));
+            *mask &= (x - start).simd_le(span).to_bitmask();
+            if sure { continue; }
+            let mut left = *mask & (x.simd_eq(one) | x.simd_eq(two)).to_bitmask();
+            while left != 0 {
+                let n = left.trailing_zeros() as usize;
+                let bit = left & left.wrapping_neg();
+                left ^= bit;
+                let (Some(x),Some(y)) = (high.get(n),low.get(n)) else { break; };
+                if *x == first && *y < least || *x == last && *y > most { *mask &= !bit; }
+            }
+        }
+    }
+
+    /// Keeps those whose number is one of `values`, or, if `not`, none of them.
+    fn among(&self, keep: &mut Bits, from: usize, to: usize, values: [i64; FEW], not: bool) {
+        let values = values.map(|v| self.parts(v));
+        let (high,low) = (self.high.get(from..to).unwrap_or_default(),self.low.get(from..to).unwrap_or_default());
+        for ((mask,high),low) in keep.masks().iter_mut().zip(high.chunks(64)).zip(low.chunks(64)) {
+            if *mask == 0 { continue; }
+            let mut found = 0u64;
+            let x = Simd::<u8,64>::load_or(high,Simd::splat(0));
+            for (first,rest) in values {
+                let mut near = *mask & x.simd_eq(Simd::splat(first)).to_bitmask();
+                while near != 0 {
+                    let n = near.trailing_zeros();
+                    let bit = near & near.wrapping_neg();
+                    near ^= bit;
+                    if low.get(n as usize) == Some(&rest) { found |= bit; }
+                }
+            }
+            *mask &= if not { !found } else { found };
+        }
+    }
+}
+
+/// The numbers of the rows in the narrowest form that holds them.
 #[derive(Clone, Debug)]
 pub(crate) enum Codes {
     One(Vec<u8>),
     Two(Vec<u16>),
+    /// Three bytes for each.
+    Three(Split),
     Four(Vec<u32>),
     /// The numbers themselves.
     Eight(Vec<i64>),
@@ -245,6 +350,7 @@ impl Packed {
         // one that is too long.
         self.codes = if span <= u64::from(u8::MAX) { Codes::One(all.iter().map(|x| x.wrapping_sub(low) as u8).collect()) }
             else if span <= u64::from(u16::MAX) { Codes::Two(all.iter().map(|x| x.wrapping_sub(low) as u16).collect()) }
+            else if span < 1 << 24 { Codes::Three(Split::of(&all,low,span)) }
             else { Codes::Four(all.iter().map(|x| x.wrapping_sub(low) as u32).collect()) };
     }
 
@@ -286,7 +392,7 @@ impl Packed {
     }
 
     pub fn len(&self) -> usize {
-        match &self.codes { Codes::One(v) => v.len(), Codes::Two(v) => v.len(), Codes::Four(v) => v.len(), Codes::Eight(v) => v.len(), Codes::Float(v) => v.len() }
+        match &self.codes { Codes::One(v) => v.len(), Codes::Two(v) => v.len(), Codes::Three(v) => v.len(), Codes::Four(v) => v.len(), Codes::Eight(v) => v.len(), Codes::Float(v) => v.len() }
     }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
@@ -300,6 +406,9 @@ impl Packed {
     pub fn absent(&self) -> bool { self.absent }
     /// Whether it has numbers in units of its scale.
     pub fn numbers(&self) -> bool { self.words.is_none() && !matches!(self.codes,Codes::Float(_)) }
+    /// The first row of each block. Only numbers have blocks.
+    pub(crate) fn edges(&self) -> Vec<usize> { self.zones.iter().map(|z| z.from).collect() }
+
     /// How many rows have a value.
     pub fn there(&self) -> usize { self.there }
     /// The least number and the greatest. The first is more than the second if there is none.
@@ -318,7 +427,7 @@ impl Packed {
 
     /// About how many bytes it takes without the list of its texts.
     pub fn weight(&self) -> usize {
-        let each = match &self.codes { Codes::One(_) => 1, Codes::Two(_) => 2, Codes::Four(_) => 4, _ => 8 };
+        let each = match &self.codes { Codes::One(_) => 1, Codes::Two(_) => 2, Codes::Three(_) => 3, Codes::Four(_) => 4, _ => 8 };
         self.len().saturating_mul(each).saturating_add(self.gaps.len()).saturating_add(self.zones.len().saturating_mul(std::mem::size_of::<Zone>()))
             .saturating_add(self.often.len().saturating_mul(2))
             .saturating_add(std::mem::size_of::<Packed>())
@@ -344,23 +453,40 @@ macro_rules! narrow {
         match &$slice.all.codes {
             Codes::One(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
             Codes::Two(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
+            Codes::Three(all) => { let all = all.some($slice.from,$slice.to); let $v = all.as_slice(); $do }
             Codes::Four(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
             _ => $other,
         }
     };
 }
 
+/// The first values of an array, with zeros for those that aren't there. The
+/// loops over many rows leave their ends to it.
+fn padded<T: Copy + Default, const N: usize>(values: &[T]) -> [T; N] {
+    let mut out = [T::default(); N];
+    for (o,v) in out.iter_mut().zip(values) { *o = *v; }
+    out
+}
+
 /// Compares 64 values at a time, `$lanes` side by side, and keeps the rows
 /// for which that says so.
 macro_rules! lanes {
     ($keep:expr, $values:expr, $ty:ty, $lanes:literal, $x:ident => $passes:expr) => {
-        for (mask,some) in $keep.masks().iter_mut().zip($values.chunks(64)) {
+        let mut rest = $values;
+        for mask in $keep.masks().iter_mut() {
+            if rest.is_empty() { break; }
+            let padding;
+            let some = match rest.split_first_chunk::<64>() {
+                Some((some,more)) => { rest = more; some }
+                None => { padding = padded::<$ty,64>(rest); rest = &[]; &padding }
+            };
             if *mask == 0 { continue; }
-            let (mut found,mut at) = (0u64,0u32);
-            for part in some.chunks($lanes) {
-                let $x = Simd::<$ty,$lanes>::load_or(part,Simd::splat(0));
+            let (mut found,mut at,mut part) = (0u64,0u32,some.as_slice());
+            while let Some((x,more)) = part.split_first_chunk::<$lanes>() {
+                let $x = Simd::from_array(*x);
                 found |= ($passes).to_bitmask().wrapping_shl(at);
                 at = at.wrapping_add($lanes);
+                part = more;
             }
             *mask &= found;
         }
@@ -435,17 +561,30 @@ impl Slice {
         self.finished(data,gaps)
     }
 
+    /// The code of row `n`, or its number if that is what is kept.
+    pub(crate) fn code(&self, n: usize) -> Option<i64> {
+        let at = self.from.checked_add(n).filter(|at| *at < self.to)?;
+        match &self.all.codes {
+            Codes::One(v) => v.get(at).map(|c| i64::from(*c)),
+            Codes::Two(v) => v.get(at).map(|c| i64::from(*c)),
+            Codes::Three(v) => v.get(at).map(i64::from),
+            Codes::Four(v) => v.get(at).map(|c| i64::from(*c)),
+            Codes::Eight(v) => v.get(at).copied(),
+            Codes::Float(_) => None,
+        }
+    }
+
     /// The value of one row, as [`Column::value_at`] has it.
     pub fn value_at(&self, n: usize) -> Option<types::Value> {
         if self.gaps().get(n).map_or(false,|g| *g != 0) || self.all.ty == Type::Unknown { return Some(types::Value::Null); }
         if let Codes::Float(v) = &self.all.codes { return Some(types::Value::Float8(*v.get(self.from..self.to)?.get(n)?)); }
         if let Some(words) = &self.all.words {
-            let word = String::from_utf8(words.words.word(narrow!(self,v => *v.get(n)? as usize,return None)).to_vec()).ok()?;
+            let word = String::from_utf8(words.words.word(usize::try_from(self.code(n)?).ok()?).to_vec()).ok()?;
             return Some(types::Value::Text(word));
         }
         let number = match &self.all.codes {
-            Codes::Eight(v) => *v.get(self.from..self.to)?.get(n)?,
-            _ => self.all.low.wrapping_add(narrow!(self,v => i64::from(*v.get(n)?),return None)),
+            Codes::Eight(_) => self.code(n)?,
+            _ => self.all.low.wrapping_add(self.code(n)?),
         };
         super::value(self.all.ty,self.all.scale,number)
     }
@@ -520,7 +659,7 @@ impl Slice {
             return;
         }
         let zero = Simd::splat(0u8);
-        if without { lanes!(keep,gaps,u8,64,x => x.simd_ne(zero)); } else { lanes!(keep,gaps,u8,64,x => x.simd_eq(zero)); }
+        if without { lanes!(keep,gaps,u8,16,x => x.simd_ne(zero)); } else { lanes!(keep,gaps,u8,16,x => x.simd_eq(zero)); }
     }
 
     /// Keeps only rows whose number is one of `low` to `high`.
@@ -535,15 +674,16 @@ impl Slice {
             match &self.all.codes {
                 Codes::One(v) => {
                     let (first,span) = (Simd::splat(first as u8),Simd::splat(span as u8));
-                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u8,64,x => (x - first).simd_le(span));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u8,16,x => (x - first).simd_le(span));
                 }
                 Codes::Two(v) => {
                     let (first,span) = (Simd::splat(first as u16),Simd::splat(span as u16));
-                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u16,32,x => (x - first).simd_le(span));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u16,16,x => (x - first).simd_le(span));
                 }
+                Codes::Three(v) => v.between(keep,self.from,self.to,first,high.wrapping_sub(self.all.low)),
                 Codes::Four(v) => {
                     let (first,span) = (Simd::splat(first as u32),Simd::splat(span as u32));
-                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u32,16,x => (x - first).simd_le(span));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u32,8,x => (x - first).simd_le(span));
                 }
                 Codes::Eight(v) => singly!(keep,v.get(self.from..self.to).unwrap_or_default(),x => x.wrapping_sub(low) as u64 <= span),
                 Codes::Float(_) => {}
@@ -581,9 +721,10 @@ impl Slice {
                 }};
             }
             match &self.all.codes {
-                Codes::One(v) => any_of!(v,u8,64),
-                Codes::Two(v) => any_of!(v,u16,32),
-                Codes::Four(v) => any_of!(v,u32,16),
+                Codes::One(v) => any_of!(v,u8,16),
+                Codes::Two(v) => any_of!(v,u16,8),
+                Codes::Three(v) => v.among(keep,self.from,self.to,four,not),
+                Codes::Four(v) => any_of!(v,u32,4),
                 _ => {}
             }
         } else if span < NEAR {
@@ -710,7 +851,7 @@ mod tests {
     #[test]
     fn numbers_of_every_width() {
         let mut dice = Dice(7);
-        for (low,span) in [(0,1),(-3,200),(1_000_000,256),(-70_000,65_535),(i64::MIN,65_536),(5,1 << 32),(-9,(1 << 32) - 1),(i64::MIN,u64::MAX - 5)] {
+        for (low,span) in [(0,1),(-3,200),(1_000_000,256),(-70_000,65_535),(i64::MIN,65_536),(-9,65_538),(0,100_000),(i64::MAX - 1_500_000,1_500_000),(-5,1 << 24),(7,(1 << 24) + 99),(5,1 << 32),(-9,(1 << 32) - 1),(i64::MIN,u64::MAX - 5)] {
             let (all,edges) = parts(&mut dice,4,&mut |dice,maker| maker.whole(Type::Int8,0,low.wrapping_add(dice.next(span) as i64)));
             let Some(packed) = Packed::of(&all,&edges,&mut None) else { panic!("not packed"); };
             check(&all,&Arc::new(packed),&edges,&mut dice,low,span);
@@ -725,6 +866,36 @@ mod tests {
         let all: Vec<Arc<Column>> = maker.done().into_iter().map(Arc::new).collect();
         let Some(packed) = Packed::of(&all,&[0],&mut None) else { panic!("not packed"); };
         check(&all,&Arc::new(packed),&[0],&mut dice,i64::MAX - 2,3);
+    }
+
+    #[test]
+    fn split_numbers_near_the_ends() {
+        // Every first byte, and what is left at both ends of it.
+        for bits in 17..=24u32 {
+            let (step,top) = (1i64 << (bits - 8),(1i64 << bits) - 1);
+            let mut maker = Maker::new();
+            let mut values = Vec::new();
+            for n in 0..256i64 { for x in [n * step,n * step + 1,n * step + step - 1] { values.push(x - 5); } }
+            for x in &values { maker.whole(Type::Int8,0,*x); }
+            let all: Vec<Arc<Column>> = maker.done().into_iter().map(Arc::new).collect();
+            let Some(packed) = Packed::of(&all,&[0],&mut None) else { panic!("not packed"); };
+            assert!(matches!(packed.codes,Codes::Three(_)) && packed.weight() < values.len() * 3 + 400);
+            let slice = Slice::new(&Arc::new(packed),0,values.len(),0);
+            let ends = [0,1,step - 1,step,step + 1,7 * step,7 * step + 1,8 * step - 1,top - step,top - step + 1,top - 1,top];
+            for a in ends {
+                for b in ends {
+                    let (a,b) = (a - 5,b - 5);
+                    let mut keep = Bits::all(values.len());
+                    slice.keep_between(&mut keep,a,b);
+                    assert!(keep.list() == values.iter().map(|v| *v >= a && *v <= b).collect::<Vec<bool>>());
+                    for not in [false,true] {
+                        let mut keep = Bits::all(values.len());
+                        slice.keep_among(&mut keep,&[a.min(b),a.max(b)],not);
+                        assert!(keep.list() == values.iter().map(|v| (*v == a || *v == b) != not).collect::<Vec<bool>>());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
