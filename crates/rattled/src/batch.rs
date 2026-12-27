@@ -111,6 +111,20 @@ pub struct Batch<'a> {
     two_phase: prepared::State,
 }
 
+/// How `Batch::begin` lets a statement in.
+struct Entry {
+    /// It runs on an image, not with the store to itself.
+    read: bool,
+    /// Its changes stay private until COMMIT.
+    private: bool,
+    /// The transaction has definitions of its own to add to the published ones.
+    merge: bool,
+    /// It reads or changes rows.
+    data: bool,
+    /// Its new objects stay private.
+    define: bool,
+}
+
 impl<'a> Batch<'a> {
     pub fn new(shared: &'a Shared, space: Arc<Space>, cancel: Arc<AtomicBool>, admin: bool) -> Batch<'a> {
         Batch {
@@ -358,20 +372,29 @@ impl<'a> Batch<'a> {
         if reads { client.acquire(Resource::Schema,reading,locks::WAIT,"schema")?; }
         let force = std::mem::take(&mut self.force);
         let eligible = !force && (control || data);
+        // Every statement of the database takes the lock below, so whatever
+        // doesn't need it comes before it.
+        if !again { self.entry = client.manager.mark(client.pid); }
+        let queries = data && !dml && !define && !coded;
+        let mut reader = queries && self.verdicts.kept(text).map_or(false,|v| v.read);
+        // A query that reads what is newest may find that without the lock.
+        let newest = queries && !repeatable && self.pinned.is_none();
+        if newest && reader && eligible {
+            if let Some(image) = self.space.views.find(client.pid,self.space.now(),(self.version,self.cluster),&self.verdicts) {
+                return self.enter(client,Some(image),first,Entry { read: true, private: false, merge: false, data, define });
+            }
+        }
         let mut root = self.space.lock();
         let mut read = eligible && (root.image.is_some() || self.pinned.is_some());
         let mut private = false;
-        if !again { self.entry = client.manager.mark(client.pid); }
         while read && data {
             // Most statements only read, as the session knows from before.
-            if !dml && !define && !coded {
-                let effects = self.pinned_effects.as_ref().unwrap_or(&root.effects);
-                if self.verdicts.known(effects,text).map_or(false,|v| v.read) { break; }
-            }
+            if reader && self.verdicts.by(self.pinned_effects.as_ref().unwrap_or(&root.effects)) { break; }
             let version = root.version;
             let effects = self.pinned_effects.clone().unwrap_or_else(||root.effects.clone());
             drop(root);
             let verdict = if define || coded { engine::Verdict::default() } else { self.verdicts.of(&effects,text) };
+            reader = queries && self.verdicts.kept(text).map_or(false,|v| v.read);
             private = dml || define || coded || !verdict.read;
             if private {
                 read = define || !copying && if coded { effects.code_safe(text) } else { verdict.private };
@@ -441,7 +464,15 @@ impl<'a> Batch<'a> {
         } else if !read && !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none() {
             self.sxid = Some(self.space.locks.ssi.begin(self.settings.pid, root.csn, self.settings.read_only()));
         }
+        if newest && read && !private { self.space.views.keep(client.pid,&root); }
         drop(root);
+        self.enter(client,view,first,Entry { read, private, merge, data, define })
+    }
+
+    /// The last part of `begin`: give the engine the image `view` and tell it
+    /// what the statement may do.
+    fn enter(&mut self, client: Client, view: Option<SnapshotGuard>, first: bool, entry: Entry) -> Result<(bool,Client),SqlError> {
+        let Entry { read, private, merge, data, define } = entry;
         let db = self.db.as_mut().ok_or_else(missing)?;
         if first {
             db.set_admin(self.admin);
@@ -452,7 +483,10 @@ impl<'a> Batch<'a> {
         }
         let began = if read {
             if let Some(image) = view { db.pin(image)?; }
-            db.participate(Client { check:None, manager:client.manager.clone(), ..client },private)
+            // `note_statement` does it for a query, before anything needs it.
+            if private || merge || !data {
+                db.participate(Client { check:None, manager:client.manager.clone(), ..client },private)
+            } else { Ok(()) }
         } else {
             // The new writer doesn't know what the former one defined.
             self.ddl |= db.shares_definitions();
@@ -663,7 +697,7 @@ impl<'a> Batch<'a> {
         db.participate(client,false)?;
         db.define_privately(define)?;
         db.command(self.command,self.space.budget.limit())?;
-        db.exports_to(self.shared.exports.clone(),(self.version,self.cluster));
+        db.exports_to(&self.shared.exports,(self.version,self.cluster));
         self.refresh = true;
         self.vacuum |= matches!(stmt, Statement::Maintenance { vacuum: true, .. });
         Ok(())

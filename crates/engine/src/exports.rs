@@ -78,7 +78,14 @@ impl Exports {
 
 impl Engine {
     /// Where this session's exports go, and which generation of the definitions it has.
-    pub fn exports_to(&mut self, exports: Arc<Exports>, generation: (u64,u64)) { self.exports = Some((exports,generation)); }
+    /// Every statement says so, and all sessions share the list, so its count
+    /// of references is left alone if the session has it already.
+    pub fn exports_to(&mut self, exports: &Arc<Exports>, generation: (u64,u64)) {
+        match &mut self.exports {
+            Some((kept,of)) if Arc::ptr_eq(kept,exports) => *of = generation,
+            other => *other = Some((exports.clone(),generation)),
+        }
+    }
 
     /// `pg_export_snapshot()`
     pub(super) fn export_snapshot(&self) -> Result<Value,SqlError> {

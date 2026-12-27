@@ -16,6 +16,7 @@ mod slots;
 mod settle;
 mod group;
 mod verdicts;
+mod views;
 mod repeated;
 mod analyzing;
 mod autovacuum;

@@ -21,11 +21,13 @@ pub struct Verdicts {
 fn place(effects: &Effects) -> usize { std::ptr::from_ref(effects).addr() }
 
 impl Verdicts {
-    /// What was decided before by the same definitions.
-    pub fn known(&self, effects: &Arc<Effects>, text: &str) -> Option<Verdict> {
-        if self.place != place(effects) { return None; }
-        self.known.get(text).copied()
-    }
+    /// What was decided before, which counts only if it was decided `by` the
+    /// present definitions. The two are apart because the search takes longer
+    /// than the lock should be held that says which ones those are.
+    pub fn kept(&self, text: &str) -> Option<Verdict> { self.known.get(text).copied() }
+
+    /// Whether what is kept was decided by these definitions.
+    pub fn by(&self, effects: &Arc<Effects>) -> bool { self.place == place(effects) }
 
     pub fn of(&mut self, effects: &Arc<Effects>, text: &str) -> Verdict {
         if text.len() > LONGEST { return effects.verdict(text); }

@@ -283,6 +283,7 @@ FATAL error and closes. It first looks for the message for up to 50
 microseconds without sleeping, since many clients answer sooner than a
 sleeping thread is back (`Stream::glimpse` in `crates/tls`). At most a quarter
 of the processors do so at a time, other threads go first, and a session whose
-client takes longer soon tries it only once in a thousand statements.
+client takes longer soon tries it only once in a thousand statements. While
+more than about four clients for each processor keep sending, none does.
 
 See [client checks](../tests/clients/README.md) for reproduction commands.

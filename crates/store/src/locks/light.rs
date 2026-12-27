@@ -63,11 +63,12 @@ impl Held {
     pub(super) fn is_common(&self) -> bool { self.common || self.noted.iter().any(|n| n.moved) }
 }
 
-/// Two sessions that run on different processors don't share a cache line.
+/// Two sessions that run on different processors don't share a cache line, nor
+/// two lines next to each other, which processors fetch together.
 #[derive(Default)]
 struct Part {
     held: Mutex<BTreeMap<u32,Held>>,
-    _apart: [u64;5],
+    _apart: [u64;13],
 }
 
 pub(super) struct Light {

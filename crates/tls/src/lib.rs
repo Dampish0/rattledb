@@ -109,10 +109,30 @@ pub struct Stream {
     /// still left out because of that.
     missed: u32,
     skips: u32,
+    /// Counts the stream while its peer keeps sending.
+    lively: Option<Lively>,
 }
 
 /// How many streams look for their next message without sleeping.
 static LOOKING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many streams have had a message lately. It changes only as one falls
+/// silent or speaks up again, so all can read it for every message.
+static LIVELY: AtomicUsize = AtomicUsize::new(0);
+
+/// A stream that is counted in `LIVELY` for as long as this exists.
+struct Lively;
+
+impl Lively {
+    fn new() -> Lively {
+        LIVELY.fetch_add(1,Ordering::Relaxed);
+        Lively
+    }
+}
+
+impl Drop for Lively {
+    fn drop(&mut self) { LIVELY.fetch_sub(1,Ordering::Relaxed); }
+}
 
 /// For how long one looks at most, in microseconds. To sleep and wake up again
 /// takes about as long.
@@ -125,11 +145,18 @@ fn lookers() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).checked_div(4).unwrap_or(1).max(1))
 }
 
+/// Whether more than about four clients for each processor keep sending. Then
+/// a processor has better things to do than to look for the next message: what
+/// one stream saves by not sleeping, the others wait for. With fewer clients
+/// looking pays, even where they are more than the processors: on eight, it
+/// did at 32 clients and no longer at 64.
+fn crowded() -> bool { LIVELY.load(Ordering::Relaxed) > lookers().saturating_mul(16) }
+
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
             rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
-            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None, missed:0, skips:0 }
+            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None, missed:0, skips:0, lively:None }
     }
 
     /// Probe a queued connection without consuming a byte or changing
@@ -184,9 +211,13 @@ impl Stream {
         loop {
             let result = if self.done { self.raw.peek(&mut [0u8]).map(|_| true) } else { self.gather() };
             match result {
-                Ok(_) => return Ok(false),
+                Ok(_) => {
+                    if self.lively.is_none() { self.lively = Some(Lively::new()); }
+                    return Ok(false);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    self.lively = None;
                     self.set_read_timeout(None)?;
                     return Ok(true);
                 }
@@ -202,6 +233,7 @@ impl Stream {
     /// virtual machine. Only a few streams do so at a time, they let other
     /// threads go first, and one whose client takes its time soon stops trying.
     fn glimpse(&mut self) -> io::Result<bool> {
+        if crowded() { return Ok(false); }
         if self.skips > 0 { self.skips = self.skips.saturating_sub(1); return Ok(false); }
         if LOOKING.fetch_add(1,Ordering::Relaxed) >= lookers() {
             LOOKING.fetch_sub(1,Ordering::Relaxed);

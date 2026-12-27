@@ -1198,7 +1198,9 @@ impl<'a> Session<'a> {
                 // Outside a transaction block, what has arrived goes out
                 // before the client hears that the session is ready.
                 if self.batch.status == b'I' { delivering = self.deliver(stream, &mut out)?; }
-                self.registry.idle(self.batch.settings.pid, self.batch.status, self.batch.writer_xid(),
+                // Without a transaction there is no ID to look for.
+                let xid = if self.batch.status == b'I' { None } else { self.batch.writer_xid() };
+                self.registry.idle(self.batch.settings.pid, self.batch.status, xid,
                     self.batch.settings.application_name());
                 wire::put_ready_for_query(&mut out, self.batch.status);
                 self.ready = true;

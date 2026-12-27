@@ -73,6 +73,8 @@ pub struct Space {
     /// released. What a session read there holds until this moves, so it
     /// needn't queue for the lock to find that out.
     turn: AtomicU64,
+    /// Copies for queries, which then don't take the lock.
+    pub(super) views: crate::views::Views,
     /// Sessions whose commits are installed together.
     pub(super) line: crate::group::Line,
     /// Set once DROP DATABASE committed; the space is never reused.
@@ -83,6 +85,7 @@ pub struct Space {
 pub(super) struct Root<'a> {
     published: MutexGuard<'a, Published>,
     turn: &'a AtomicU64,
+    views: &'a crate::views::Views,
     changed: bool,
 }
 
@@ -105,13 +108,16 @@ impl DerefMut for Root<'_> {
 
 impl Drop for Root<'_> {
     fn drop(&mut self) {
-        if self.changed { self.turn.fetch_add(1, Ordering::AcqRel); }
+        if self.changed {
+            self.turn.fetch_add(1, Ordering::AcqRel);
+            self.views.clear();
+        }
     }
 }
 
 impl Space {
     pub(super) fn lock(&self) -> Root<'_> {
-        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, changed: false }
+        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views, changed: false }
     }
 
     /// The present turn of what is published.
@@ -129,7 +135,7 @@ impl Space {
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.publish(root.image.clone());
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
-            published: Mutex::new(root), turn: AtomicU64::new(1), line: Default::default(), dropped: AtomicBool::new(false) })
+            published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(), line: Default::default(), dropped: AtomicBool::new(false) })
     }
 }
 

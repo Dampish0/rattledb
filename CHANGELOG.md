@@ -38,6 +38,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
 - A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
 - Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
+- Many clients that read at the same time no longer wait for each other: a query finds the newest committed state without the one lock that all statements of a database took.
 - A simple query that a session repeats with other constants, such as `SELECT name FROM users WHERE id = 17`, keeps its plan like a prepared statement and costs the server about half. Clients that send their next statement at once are answered faster, and sessions that only read no longer wait for each other's locks.
 - A partial index also serves a prepared statement whose parameter has the value that its predicate asks for.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.

@@ -95,8 +95,9 @@ const PARTS: usize = 64;
 #[derive(Default)]
 struct Part {
     live: Mutex<BTreeMap<u32, Backend>>,
-    /// Two sessions on different processors don't share a cache line.
-    _apart: [u64; 5],
+    /// Two sessions on different processors don't share a cache line, nor
+    /// two lines next to each other, which processors fetch together.
+    _apart: [u64; 13],
 }
 
 pub struct Registry {
