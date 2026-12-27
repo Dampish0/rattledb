@@ -322,8 +322,10 @@ fn indexed_join_and_target_plans() {
     let mut e = database("paths");
     assert!(run(&mut e, "CREATE TABLE a(i int); CREATE TABLE b(i int PRIMARY KEY,j int);
         INSERT INTO a VALUES (1),(NULL),(4); INSERT INTO b VALUES(1,8),(2,9)").is_ok());
-    let plan = rows(&mut e, "EXPLAIN SELECT * FROM a JOIN b ON a.i=b.i");
-    assert!(plan.contains(&vec![s("  ->  Index Scan using b_pkey on b")]));
+    assert!(lines(&mut e, "EXPLAIN SELECT * FROM a JOIN b ON a.i=b.i") == "Nested Loop
+  ->  Seq Scan on a
+  ->  Index Scan using b_pkey on b
+        Index Cond: (i = a.i)");
     assert!(rows(&mut e, "SELECT j FROM a LEFT JOIN b USING(i) ORDER BY j")
         == vec![vec![s("8")], vec![None], vec![None]]);
     assert!(rows(&mut e, "EXPLAIN UPDATE b SET i=i+10 WHERE i>=1")
@@ -337,6 +339,71 @@ fn indexed_join_and_target_plans() {
         == vec![vec![s("11")], vec![s("12")]]);
     assert!(rows(&mut e, "SELECT i FROM b WHERE i>=1 AND EXISTS (SELECT j FROM b x WHERE x.i=11) ORDER BY i LIMIT 1")
         == vec![vec![s("11")]]);
+}
+
+fn lines(e: &mut Engine, text: &str) -> String {
+    rows(e, text).into_iter().map(|mut r| r.pop().flatten().unwrap_or_default()).collect::<Vec<_>>().join("\n")
+}
+
+fn shows(e: &mut Engine, text: &str, plan: &str) {
+    let found = lines(e, text);
+    assert!(found == plan, "{}\n{}", text, found);
+}
+
+/// EXPLAIN asks the functions that a run asks, so it follows the number of rows.
+#[test]
+fn join_plans() {
+    let mut e = database("join_plans");
+    assert!(run(&mut e, "CREATE TABLE few(k int, v text); CREATE TABLE many(id int PRIMARY KEY, k int, v text);
+        CREATE INDEX many_k ON many(k); CREATE TABLE copy(id int, v text);
+        INSERT INTO few SELECT i,'v'||i FROM generate_series(1,5) i;
+        INSERT INTO many SELECT i,i%500,'m'||i FROM generate_series(1,3000) i;
+        INSERT INTO copy SELECT id,v FROM many; ANALYZE few; ANALYZE many; ANALYZE copy").is_ok());
+    // Few rows ask an index, and what the right side alone has to pass is tested there.
+    shows(&mut e, "EXPLAIN SELECT * FROM few f LEFT JOIN many m ON m.id = f.k AND m.v <> 'm2' WHERE m.id IS NULL", "Nested Loop Left Join
+  Filter: (m.id IS NULL)
+  ->  Seq Scan on few f
+  ->  Index Scan using many_pkey on many m
+        Index Cond: (id = f.k)
+        Filter: (v <> 'm2'::text)");
+    // Without an index the table is hashed.
+    shows(&mut e, "EXPLAIN SELECT * FROM many m JOIN copy c ON m.id = c.id AND length(c.v) < m.k WHERE m.k > 497", "Hash Join
+  Hash Cond: (m.id = c.id)
+  Join Filter: (length(c.v) < m.k)
+  ->  Index Scan using many_k on many m
+        Index Cond: (k > 497)
+  ->  Hash
+        ->  Seq Scan on copy c");
+    shows(&mut e, "EXPLAIN SELECT f.v FROM few f, many m, copy c WHERE m.id = f.k AND c.id = m.k AND f.k + c.id > 2", "Hash Join
+  Hash Cond: (m.k = c.id)
+  Join Filter: ((f.k + c.id) > 2)
+  ->  Nested Loop
+        ->  Seq Scan on few f
+        ->  Index Scan using many_pkey on many m
+              Index Cond: (id = f.k)
+  ->  Hash
+        ->  Seq Scan on copy c");
+    shows(&mut e, "EXPLAIN SELECT * FROM few f, LATERAL (SELECT * FROM many m WHERE m.k = f.k ORDER BY m.v LIMIT 1) x", "Nested Loop
+  ->  Seq Scan on few f
+  ->  Limit
+        ->  Sort
+              Sort Key: m.v
+              ->  Index Scan using many_k on many m
+                    Index Cond: (k = f.k)");
+    // A condition on an aggregate is tested by the join, which has the row by then.
+    shows(&mut e, "EXPLAIN SELECT * FROM few f JOIN (SELECT id, max(v) w FROM copy GROUP BY id) x ON x.id = f.k WHERE x.w > 'm1'", "Hash Join
+  Hash Cond: (f.k = x.id)
+  Join Filter: (x.w > 'm1'::text)
+  ->  Seq Scan on few f
+  ->  Hash
+        ->  HashAggregate
+              ->  Seq Scan on copy");
+    let json = lines(&mut e, "EXPLAIN (FORMAT JSON) SELECT * FROM many m LEFT JOIN copy c ON m.id = c.id");
+    for part in ["\"Node Type\": \"Hash Join\"", "\"Join Type\": \"Left\"", "\"Hash Cond\": \"(m.id = c.id)\"",
+        "\"Node Type\": \"Hash\"", "\"Relation Name\": \"copy\"", "\"Alias\": \"c\""] {
+        assert!(json.contains(part), "{}", json);
+    }
+    assert!(rows(&mut e, &format!("SELECT ('{}'::json)#>>'{{0,Plan,Plans,1,Plans,0,Alias}}'", json.replace('\'', "''"))) == vec![vec![s("c")]]);
 }
 
 #[test]

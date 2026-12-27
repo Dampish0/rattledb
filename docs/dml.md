@@ -247,7 +247,8 @@ and existing target rows locked, before any is written.
 The source drives a nested loop. An ON equality between the first key
 column of a plain index and a source column probes that index, unless a
 NOT MATCHED BY SOURCE clause needs every target row. There are no other
-join strategies, so EXPLAIN shows nested loops where PostgreSQL may hash.
+join strategies, so EXPLAIN shows a nested loop, with the `Index Cond` or
+`Join Filter`, where PostgreSQL may hash.
 
 MERGE runs beside other writers, in a
 [private write set](locks.md#what-runs-privately). A target row that a

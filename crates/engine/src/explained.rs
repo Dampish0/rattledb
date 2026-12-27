@@ -110,9 +110,9 @@ impl Engine {
     }
 
     fn query_lines(&self, lines: &mut Vec<String>, s: &Select) -> Result<(), SqlError> {
-        let plan = self.plan(s, None, None)?;
+        let plan = self.named_plan(s)?;
         if listed(s) { lines.push(VALUES.to_string()); return Ok(()); }
-        plan.explain(self, lines)
+        plan.explain(self, lines, false)
     }
 
     fn explain_insert(&self, lines: &mut Vec<String>, s: &sql::Insert) -> Result<(), SqlError> {

@@ -713,6 +713,8 @@ impl Txn {
 
     /// Refuse to show a row's address while it can still move: a private
     /// write gets its place at commit, so the statement reruns serialized.
+    /// Who only remembers it for later in this transaction needn't ask, but
+    /// has to look in what `replay` returns.
     pub fn locator(&self,rel:u32,tid:Tid) -> Result<(),SqlError> {
         if self.private.enabled && !self.temp.contains(rel)
             && self.own(rel,tid) {
@@ -1071,7 +1073,8 @@ impl Txn {
 
     /// Translate private savepoints before replaying their next change.
     /// No lock acquisition or user expression is allowed under installation.
-    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<(),SqlError> {
+    /// Returns where the rows are now that this set wrote.
+    pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<crate::run::Moved,SqlError> {
         writer.journal.limit = self.journal.limit;
         writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
@@ -1120,7 +1123,7 @@ impl Txn {
         for (&rel,c) in self.private.counters.try_borrow().map_err(|_|corrupt())?.iter() {
             if self.created(rel) { writer.update(rel,(0,0),&[Value::Int8(c.value),Value::Bool(c.called)])?; }
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// Apply one logical edit to this physical writer. `moved` holds the

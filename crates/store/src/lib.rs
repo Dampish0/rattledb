@@ -13,6 +13,7 @@ pub use slab::{Flat, Layer, Slab};
 mod renew;
 mod renewing;
 mod run;
+pub use run::Moved;
 mod prebuilt;
 mod removals;
 mod checkpoint;

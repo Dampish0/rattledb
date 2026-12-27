@@ -105,20 +105,31 @@ impl Conflict {
         self.indexes.iter().map(|x|x.spec.name.as_str()).collect()
     }
 
-    /// The row's key in each arbiter, made before the transaction is borrowed.
-    pub fn keys(&self,db:&Engine,row:&[Value]) -> Result<Vec<Option<Row>>,SqlError> {
-        self.indexes.iter().map(|x|x.key(db,row)).collect()
+    /// The arbiters in which the row could clash with another, each with the
+    /// row's key, made before the transaction is borrowed.
+    pub fn keys(&self,db:&Engine,row:&[Value]) -> Result<Vec<(&index::Index,Row)>,SqlError> {
+        let mut all = Vec::with_capacity(self.indexes.len());
+        for x in &self.indexes {
+            let Some(key) = x.key(db,row)? else { continue; };
+            if x.extra.options.nulls_equal || !key.iter().any(Value::is_null) { all.push((x,key)); }
+        }
+        Ok(all)
+    }
+}
+
+impl index::Index {
+    /// Wait for whoever is about to insert or delete a row with this key, and
+    /// keep others from it, as `reserve_keys` does for all of a row's keys.
+    pub(super) fn reserve(&self,tx:&Txn,key:&[Value]) -> Result<(),SqlError> {
+        if tx.private_writer() { tx.reserve(self.oid,self.spec.key(key)?)?; }
+        Ok(())
     }
 
-    pub fn find(&self,tx: &Txn, keys: &[Option<Row>]) -> Result<Option<store::Tid>,SqlError> {
-        for (x,key) in self.indexes.iter().zip(keys) {
-            let Some(key) = key else { continue; };
-            if !x.extra.options.nulls_equal && key.iter().any(Value::is_null) { continue; }
-            let mut found = None;
-            tx.range(x.oid,btree::Bound::Included(key),btree::Bound::Included(key),
-                btree::Direction::Forward,|_,tid| { found = Some(tid); Ok(false) })?;
-            if found.is_some() { return Ok(found); }
-        }
-        Ok(None)
+    /// The row with this key of a unique index.
+    pub(super) fn row_of(&self,tx:&Txn,key:&[Value]) -> Result<Option<store::Tid>,SqlError> {
+        let mut found = None;
+        tx.range(self.oid,btree::Bound::Included(key),btree::Bound::Included(key),
+            btree::Direction::Forward,|_,tid| { found = Some(tid); Ok(false) })?;
+        Ok(found)
     }
 }

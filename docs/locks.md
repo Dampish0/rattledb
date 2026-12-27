@@ -308,11 +308,13 @@ privately before keeps both, so two such transactions that each need the
 serialized path cannot both go on: one gets `40P01`, without waiting for
 `deadlock_timeout`.
 
-An upsert follows PostgreSQL's speculative insertion. It reserves the
-arbiter keys (waiting for an in-progress inserter), probes the latest
-committed state plus its own edits, and if it finds a conflicting row
-drops the reservation and takes UPDATE on that row, waiting for any
-holder. If the row changed or vanished meanwhile it probes again, so
+An upsert follows PostgreSQL's speculative insertion. It takes the arbiters
+one by one: it reserves the row's key there (waiting for an in-progress
+inserter) and probes the latest committed state plus its own edits. If it
+finds a conflicting row it drops the reservations and takes UPDATE on that
+row, waiting for any holder. The keys of other unique indexes are only
+reserved for a row that is inserted, so `ON CONFLICT (id)` doesn't wait for
+who holds another key of a row whose `id` exists. If the row changed or vanished meanwhile it probes again, so
 READ COMMITTED updates the newest version or inserts. REPEATABLE READ
 raises `40001` ("could not serialize access due to concurrent update")
 when the conflicting row is not the version its snapshot sees, for DO

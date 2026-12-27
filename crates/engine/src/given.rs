@@ -25,6 +25,9 @@ pub(super) struct Tests<'f> {
 }
 
 impl<'f> Tests<'f> {
+    /// Whether the value of term `n` is there.
+    pub fn sure(&self, n: usize) -> bool { !self.later.contains(&n) }
+
     pub fn all(&self) -> Vec<&Bound> { self.known.iter().map(|b| &**b).collect() }
 
     /// Those that say which rows there can be.
