@@ -8,6 +8,10 @@ system heap. Tables become partitions of one that is there all the time, and
 partitions tables. A materialized view is refreshed whenever the rows of that
 table change. After each kill every schema must be exactly as the last
 answered COMMIT left it, or as a COMMIT that got no answer would have.
+
+Beside them one session makes and drops an index with CONCURRENTLY while two
+others change the rows of its table. After each kill that index is whole or
+absent, and holds exactly the table's rows.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -22,6 +26,7 @@ from server import connect, pgclient, query, server
 
 CLIENTS = 4
 OBJECTS = 6
+ROWS = 3000
 SIZES = [10, 500, 7900, 8100, 8200, 16500, 70000, 90000]
 LOST = (OSError, pgclient.ProtocolError)
 
@@ -126,6 +131,60 @@ def session(n, state, stamps, seed):
         return allowed, done
 
 
+def indexer(there):
+    """Make and drop indexes beside writers until the server is gone. Returns the names that may be there."""
+    allowed = [there]
+    try:
+        with connect() as c:
+            query(c, "set search_path = busy")
+            while True:
+                if allowed[0]:
+                    allowed.append(set())
+                    query(c, f"drop index concurrently {min(allowed[0])}")
+                    allowed = [set()]
+                name = random.choice(["i_v", "i_u"])
+                allowed.append({name})
+                query(c, f"create {'unique ' if name == 'i_u' else ''}index concurrently {name} on t({'u' if name == 'i_u' else 'v, id'})")
+                allowed = [{name}]
+    except LOST:
+        return allowed
+
+
+def writer(n):
+    """Change rows of the indexed table until the server is gone. Returns how often."""
+    rng, done = random.Random(), 0
+    try:
+        with connect() as c:
+            query(c, "set search_path = busy")
+            while True:
+                k = rng.randrange(ROWS) // 2 * 2 + n
+                query(c, rng.choice([f"update t set v = v + 1, u = -u where id = {k}", f"delete from t where id = {k}",
+                                     f"insert into t values({k}, {k % 97}, {k + 1}) on conflict (id) do update set v = 0"]))
+                done += 1
+    except LOST:
+        return done
+
+
+def indexes(c):
+    """The indexes that are there, after comparing each with its table."""
+    query(c, "set search_path = busy")
+    names = query(c, "select c.relname, i.indisvalid from pg_index i join pg_class c on c.oid = i.indexrelid"
+                     " where i.indrelid = 'busy.t'::regclass and not i.indisprimary").rows
+    assert all(valid == "t" for _, valid in names), names
+    for name, _ in names:
+        ask = "select v, id from t where v >= 0 order by v, id" if name == "i_v" else "select u, id from t where u > -1000000 order by u"
+        seen = []
+        for scan in ("on", "off"):
+            query(c, f"set enable_seqscan={scan}; set enable_indexscan={'off' if scan == 'on' else 'on'}; "
+                     f"set enable_indexonlyscan={'off' if scan == 'on' else 'on'}")
+            seen.append(query(c, ask).rows)
+        plan = query(c, "explain " + ask).rows
+        assert any(name in row[0] for row in plan), (name, plan)
+        assert seen[0] == seen[1], (name, len(seen[0]), len(seen[1]))
+        query(c, "reset enable_seqscan; reset enable_indexscan; reset enable_indexonlyscan")
+    return {name for name, _ in names}
+
+
 def found(c, n):
     """What the schema holds, with each value read through its object."""
     query(c, f"set search_path = s{n}")
@@ -181,17 +240,25 @@ def run(root, rounds):
         for n in range(CLIENTS):
             query(c, f"create schema s{n}; create table s{n}.base(id int not null, a text) partition by range(id); "
                      f"create materialized view s{n}.seen as select id from s{n}.base; create unique index on s{n}.seen(id)")
-    with ThreadPoolExecutor(CLIENTS) as pool:
+        query(c, f"create schema busy; create table busy.t(id int primary key, v int, u int); "
+                 f"insert into busy.t select g, g % 97, g + 1 from generate_series(0, {ROWS} - 1) g")
+    made, changes = set(), 0
+    with ThreadPoolExecutor(CLIENTS + 3) as pool:
         for _ in range(rounds):
             with server(root) as proc:
                 work = [pool.submit(session, n, states[n], stamps, rng.random()) for n in range(CLIENTS)]
+                making = pool.submit(indexer, made)
+                writers = [pool.submit(writer, n) for n in range(2)]
                 time.sleep(rng.uniform(.1, 1.2))
-                early = [w for w in work if w.done()]
+                early = [w for w in [*work, making, *writers] if w.done()]
                 proc.send_signal(signal.SIGKILL)
                 proc.wait()
                 results = [w.result() for w in work]
-                assert not early, "a session ended before the kill"
+                assert not early, ("a session ended before the kill", [w.exception() for w in early])
+                changes += sum(w.result() for w in writers)
             with server(root), connect() as c:
+                before, made = making.result(), indexes(c)
+                assert made in before, (made, before)
                 for n, (allowed, done) in enumerate(results):
                     total += done
                     now = found(c, n)
@@ -200,7 +267,7 @@ def run(root, rounds):
                         unanswered += 1
                         kept += now == allowed[1]
                     states[n] = now
-    print(f"{rounds} kills, {total} schema transactions, {unanswered} commits without an answer, {kept} of them kept")
+    print(f"{rounds} kills, {total} schema transactions, {unanswered} commits without an answer, {kept} of them kept, {changes} changes of an indexed table")
     assert total > rounds
 
 

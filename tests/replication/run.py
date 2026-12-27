@@ -388,7 +388,18 @@ def converge():
                     query(p, "begin; refresh materialized view concurrently split_seen; refresh materialized view split_empty", "T")
                     query(beside, "insert into ext values(701); delete from ext where i=701")
                     query(p, "commit")
+                    # And an index that is built beside a writer.
+                    query(p, "create table marks(id int primary key, v int); insert into marks select g, g % 50 from generate_series(1,3000) g")
+                    query(beside, "begin; insert into ext values(702)", "T")
+                    query(p, "create index concurrently marks_v on marks(v, id)")
+                    query(beside, "rollback")
+                    query(p, "delete from marks where v = 7; insert into marks values(4000, 7)")
                 caught_up(p, r)
+                query(r, "set enable_seqscan = off")
+                assert "marks_v" in str(query(r, "explain select id from marks where v = 7").rows)
+                assert query(r, "select id from marks where v = 7").rows == [["4000"]]
+                assert query(r, "select count(*) from marks where v between 6 and 8").rows == [["121"]]
+                query(r, "reset enable_seqscan")
                 parts = "select tableoid::regclass::text, k, v from split order by k"
                 assert query(r, parts).rows == query(p, parts).rows == [
                     ["split_rest", "5", "6"], ["split_3", "21", "2"], ["split_4", "31", "3"], ["split_4", "35", "3"]]
