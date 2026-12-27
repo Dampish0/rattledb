@@ -15,6 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_,T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+/// The same for the only one who has it.
+fn inside<T>(m: &mut Mutex<T>) -> &mut T {
+    match m.get_mut() { Ok(x) => x, Err(e) => e.into_inner() }
+}
+
 /// A leaf is split beyond this many entries or bytes.
 const ENTRIES: usize = 128;
 const BYTES: usize = 256 * 1024;
@@ -304,7 +309,7 @@ pub(crate) struct Leaf<T: Entry> {
 
 impl<T: Entry> Drop for Leaf<T> {
     fn drop(&mut self) {
-        let body = self.body.get_mut().unwrap_or_else(|e| e.into_inner());
+        let body = inside(&mut self.body);
         let bytes = if body.items.is_some() { self.bytes.saturating_add(body.extra) } else { 0 };
         self.home.meter.sub(bytes.saturating_add(SHELL));
         let scratch = self.home.cache.as_ref().and_then(|c| c.scratch.as_ref());
@@ -366,7 +371,7 @@ impl<T: Entry> Leaf<T> {
         let (gain,version) = value.as_ref().map_or((0,0), |e| (e.weight(),e.version()));
         let (come,behind) = (value.is_some(),*key > self.last);
         let ends = !come && *key == self.last;
-        let body = self.body.get_mut().unwrap_or_else(|e| e.into_inner());
+        let body = inside(&mut self.body);
         let sole = body.items.as_mut().is_some_and(|v| Arc::get_mut(v).is_some());
         let old = if sole || ends || body.notes.len() >= NOTES || body.stale > STALE {
             body.settle();
@@ -1332,7 +1337,7 @@ fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<L
 /// The two halves of a leaf that has become too large.
 fn halves<T: Entry>(leaf: &mut Leaf<T>) -> Result<(Leaf<T>,Leaf<T>),SqlError> {
     let (newest,home) = (leaf.newest,leaf.home.clone());
-    let body = leaf.body.get_mut().unwrap_or_else(|e| e.into_inner());
+    let body = inside(&mut leaf.body);
     body.settle();
     let items = body.items.as_ref().ok_or_else(corrupt)?;
     let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
