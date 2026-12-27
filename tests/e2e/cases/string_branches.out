@@ -1,0 +1,178 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create table sb(k int primary key, c char(4), v varchar(5), t text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+insert into sb values (1,'a','a','a'),(2,'b ','b ','b '),(3,'c','c','c  ');
+--
+tag: INSERT 0 3
+
+=== #3 (line 5)
+select c from sb union select t from sb order by 1;
+--
+columns: c (bpchar 1042)
+row: "a   "
+row: "b   "
+row: "c   "
+tag: SELECT 3
+
+=== #4 (line 6)
+select t from sb union select c from sb order by 1;
+--
+columns: t (text 25)
+row: a
+row: b
+row: "b "
+row: c
+row: "c  "
+tag: SELECT 5
+
+=== #5 (line 7)
+select v from sb union select t from sb order by 1;
+--
+columns: v (varchar 1043)
+row: a
+row: "b "
+row: c
+row: "c  "
+tag: SELECT 4
+
+=== #6 (line 8)
+select c from sb intersect select t from sb order by 1;
+--
+columns: c (bpchar 1042)
+row: "a   "
+row: "b   "
+row: "c   "
+tag: SELECT 3
+
+=== #7 (line 9)
+select t from sb intersect select c from sb order by 1;
+--
+columns: t (text 25)
+row: a
+tag: SELECT 1
+
+=== #8 (line 10)
+select c from sb except select t from sb order by 1;
+--
+columns: c (bpchar 1042)
+tag: SELECT 0
+
+=== #9 (line 11)
+select t from sb except select c from sb order by 1;
+--
+columns: t (text 25)
+row: "b "
+row: "c  "
+tag: SELECT 2
+
+=== #10 (line 12)
+select c||'|', count(*) from (select c from sb union all select t from sb) q group by c order by 1;
+--
+columns: ?column? (text 25) | count (int8 20)
+row: "a|" | 2
+row: "b|" | 2
+row: "c|" | 2
+tag: SELECT 3
+
+=== #11 (line 13)
+select count(distinct x), max(x)||'|' from (select c x from sb union all select t from sb) q;
+--
+columns: count (int8 20) | ?column? (text 25)
+row: 3 | "c|"
+tag: SELECT 1
+
+=== #12 (line 14)
+select pg_typeof(coalesce(c,t)), pg_typeof(coalesce(t,c)), pg_typeof(coalesce(v,t)), pg_typeof(greatest(c,v)), pg_typeof(least(v,c)) from sb where k=1;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: character | text | character varying | character | character varying
+tag: SELECT 1
+
+=== #13 (line 15)
+select pg_typeof(case when true then v else t end), pg_typeof(case when true then t else v end) from sb where k=1;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206)
+row: text | character varying
+tag: SELECT 1
+
+=== #14 (line 16)
+select pg_typeof(array[v,t]), pg_typeof(array[c,t]), pg_typeof(array[t,c]) from sb where k=1;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: character varying[] | character[] | text[]
+tag: SELECT 1
+
+=== #15 (line 17)
+select k, coalesce(c,t), greatest(c,t)||'|', array[c,t], array[t,c] from sb order by k;
+--
+columns: k (int4 23) | coalesce (bpchar 1042) | ?column? (text 25) | array (? 1014) | array (? 1009)
+row: 1 | "a   " | "a|" | "{\"a   \",a}" | {a,a}
+row: 2 | "b   " | "b|" | "{\"b   \",\"b \"}" | "{\"b \",b}"
+row: 3 | "c   " | "c|" | "{\"c   \",\"c  \"}" | "{\"c  \",c}"
+tag: SELECT 3
+
+=== #16 (line 18)
+select pg_typeof(column1), column1||'|' from (values ('a '::char(3)),('b '::text)) q order by 2;
+--
+columns: pg_typeof (? 2206) | ?column? (text 25)
+row: character | "a|"
+row: character | "b|"
+tag: SELECT 2
+
+=== #17 (line 19)
+select c||'|', pg_typeof(c) from sb a join (select t c from sb) b using (c) order by 1;
+--
+columns: ?column? (text 25) | pg_typeof (? 2206)
+row: "a|" | character
+tag: SELECT 1
+
+=== #18 (line 20)
+select c||'|', pg_typeof(c) from sb a full join (select t c from sb) b using (c) order by 1;
+--
+columns: ?column? (text 25) | pg_typeof (? 2206)
+row: "a|" | character
+row: "b|" | character
+row: "b|" | character
+row: "c|" | character
+row: "c|" | character
+tag: SELECT 5
+
+=== #19 (line 21)
+select c||'|', pg_typeof(c) from (select t c from sb) b left join sb a using (c) order by 1;
+--
+columns: ?column? (text 25) | pg_typeof (? 2206)
+row: "a|" | text
+row: "b |" | text
+row: "c  |" | text
+tag: SELECT 3
+
+=== #20 (line 22)
+create view sb_all as select k, v x from sb union all select k, t from sb;
+--
+tag: CREATE VIEW
+
+=== #21 (line 23)
+select attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid='sb_all'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: k | integer
+row: x | character varying
+tag: SELECT 2
+
+=== #22 (line 24)
+select * from sb_all order by 1,2;
+--
+columns: k (int4 23) | x (varchar 1043)
+row: 1 | a
+row: 1 | a
+row: 2 | "b "
+row: 2 | "b "
+row: 3 | c
+row: 3 | "c  "
+tag: SELECT 6

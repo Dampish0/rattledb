@@ -3306,6 +3306,262 @@ Z 49
 C 44524f50205441424c4500
 C 44524f502046554e4354494f4e00
 Z 49
+-- end table
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+Z 49
+-- end csv
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end csv rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 000200000001310000000132
+C 53454c454354203100
+Z 49
+-- end csv alone
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203000
+Z 49
+-- end csv alone rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+C 53454c454354203000
+Z 49
+-- end csv crlf
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end csv crlf rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 000200000001310000000132
+C 53454c454354203100
+Z 49
+-- end csv header
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end csv header rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 000200000001310000000132
+C 53454c454354203100
+Z 49
+-- end csv open header
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203000
+Z 49
+-- end csv open header rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+C 53454c454354203000
+Z 49
+-- end csv open names
+C 5452554e43415445205441424c4500
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P04', 'M': 'unterminated CSV quoted field', 'W': 'COPY proto_end, line 1: "a,"b\n1,2\n"'}
+Z 49
+-- end csv open names rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+C 53454c454354203000
+Z 49
+-- end csv quoted
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203300
+Z 49
+-- end csv quoted rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 0002000000025c2e0000000132
+D 0002000000025c2e0000000133
+D 0002000000035c2e780000000134
+C 53454c454354203300
+Z 49
+-- end text
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end text rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 000200000001310000000132
+C 53454c454354203100
+Z 49
+-- end text behind a value
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end text behind a value rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 00020000000131000000026162
+C 53454c454354203100
+Z 49
+-- end text empty value
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203100
+Z 49
+-- end text empty value rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 0002000000013100000000
+C 53454c454354203100
+Z 49
+-- end text inside
+C 5452554e43415445205441424c4500
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P04', 'M': 'end-of-copy marker corrupt', 'W': 'COPY proto_end, line 1'}
+Z 49
+-- end text inside rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 0002000000013100000000
+C 53454c454354203100
+Z 49
+-- end text escaped
+C 5452554e43415445205441424c4500
+G 00000200000000
+C 434f5059203200
+Z 49
+-- end text escaped rows
+T [('a', True, 1, 25, -1, -1, 0), ('b', True, 2, 25, -1, -1, 0)]
+D 00020000000131000000025c2e
+D 000200000001330000000134
+C 53454c454354203200
+Z 49
+-- end one column
+G 0000010000
+C 434f5059203100
+Z 49
+-- end one column rows
+T [('a', True, 1, 25, -1, -1, 0)]
+D 00010000000178
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip types
+C 435245415445205459504500
+C 435245415445205459504500
+C 43524541544520444f4d41494e00
+C 435245415445205459504500
+Z 49
+-- skip skip_pair table
+C 435245415445205441424c4500
+Z 49
+-- skip skip_pair
+G 00000200000000
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 1 for column "v": "(1)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 2 for column "v": "(1,2,3)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 3 for column "v": "x"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 4 for column "v": "(x,1)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': '4 rows were skipped due to data type incompatibility'}
+C 434f5059203100
+Z 49
+-- skip skip_pair stop
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'malformed record literal: "(1)"', 'D': 'Too few columns.', 'W': 'COPY proto_skip, line 1, column v: "(1)"'}
+Z 49
+-- skip skip_pair rows
+T [('a', True, 1, 23, 4, -1, 0), ('v', False, 0, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0), ('d', True, 4, 23, 4, -1, 0)]
+D 000400000001340000000528312c32290000000137ffffffff
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip skip_pair[] table
+C 435245415445205441424c4500
+Z 49
+-- skip skip_pair[]
+G 00000200000000
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 1 for column "v": "{x}"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 2 for column "v": "{"(1)"}"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 3 for column "v": "{"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': '3 rows were skipped due to data type incompatibility'}
+C 434f5059203100
+Z 49
+-- skip skip_pair[] stop
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'malformed record literal: "x"', 'D': 'Missing left parenthesis.', 'W': 'COPY proto_skip, line 1, column v: "{x}"'}
+Z 49
+-- skip skip_pair[] rows
+T [('a', True, 1, 23, 4, -1, 0), ('v', False, 0, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0), ('d', True, 4, 23, 4, -1, 0)]
+D 00040000000133000000097b2228312c3229227d0000000137ffffffff
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip skip_both table
+C 435245415445205441424c4500
+Z 49
+-- skip skip_both
+G 00000200000000
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 1 for column "v": "(,-1)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 2 for column "v": "("(1)",1)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 3 for column "v": "("(1,2)",x)"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': '3 rows were skipped due to data type incompatibility'}
+C 434f5059203100
+Z 49
+-- skip skip_both stop
+G 00000200000000
+E {'S': 'ERROR', 'C': '23514', 'M': 'value for domain skip_pos violates check constraint "skip_pos_check"', 'W': 'COPY proto_skip, line 1, column v: "(,-1)"', 's': 'public', 'd': 'skip_pos', 'n': 'skip_pos_check'}
+Z 49
+-- skip skip_both rows
+T [('a', True, 1, 23, 4, -1, 0), ('v', False, 0, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0), ('d', True, 4, 23, 4, -1, 0)]
+D 000400000001330000000b282228312c3229222c33290000000137ffffffff
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip skip_mood table
+C 435245415445205441424c4500
+Z 49
+-- skip skip_mood
+G 00000200000000
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 1 for column "v": "bad"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': '1 row was skipped due to data type incompatibility'}
+C 434f5059203100
+Z 49
+-- skip skip_mood stop
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input value for enum skip_mood: "bad"', 'W': 'COPY proto_skip, line 1, column v: "bad"'}
+Z 49
+-- skip skip_mood rows
+T [('a', True, 1, 23, 4, -1, 0), ('v', False, 0, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0), ('d', True, 4, 23, 4, -1, 0)]
+D 00040000000131000000026f6b0000000137ffffffff
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip skip_mood[] table
+C 435245415445205441424c4500
+Z 49
+-- skip skip_mood[]
+G 00000200000000
+N {'S': 'NOTICE', 'C': '00000', 'M': 'skipping row due to data type incompatibility at line 1 for column "v": "{ok,bad}"', 'W': 'COPY proto_skip'}
+N {'S': 'NOTICE', 'C': '00000', 'M': '1 row was skipped due to data type incompatibility'}
+C 434f5059203100
+Z 49
+-- skip skip_mood[] stop
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input value for enum skip_mood: "bad"', 'W': 'COPY proto_skip, line 1, column v: "{ok,bad}"'}
+Z 49
+-- skip skip_mood[] rows
+T [('a', True, 1, 23, 4, -1, 0), ('v', False, 0, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0), ('d', True, 4, 23, 4, -1, 0)]
+D 00040000000131000000047b6f6b7d0000000137ffffffff
+C 53454c454354203100
+C 44524f50205441424c4500
+Z 49
+-- skip marker table
+C 435245415445205441424c4500
+Z 49
+-- skip marker
+G 000003000000000000
+E {'S': 'ERROR', 'C': '22P04', 'M': 'unexpected default marker in COPY data', 'D': 'Column "d" has no default value.', 'W': 'COPY proto_skip, line 1: "x\tD\tD"'}
+Z 49
+-- skip marker rows
+T [('a', True, 1, 23, 4, -1, 0), ('c', True, 2, 23, 4, -1, 0), ('d', True, 3, 23, 4, -1, 0)]
+C 53454c454354203000
+C 44524f50205441424c4500
+C 44524f50205459504500
+C 44524f5020444f4d41494e00
+Z 49
 -- keyed tables
 C 435245415445205441424c4500
 C 494e534552542030203200

@@ -15,6 +15,10 @@ use std::collections::BTreeSet;
 /// How deeply an expression may nest.
 const DEEP: usize = 8;
 
+/// With more keys than this their arrays for one batch of rows, which nobody
+/// counts, are too much memory.
+pub(super) const WIDE: usize = 256;
+
 /// So many failures are no reason to stop trying.
 const MISSES: usize = 8;
 
@@ -43,6 +47,7 @@ impl<'s> First<'s> {
         // A row that isn't decoded can't fail either.
         let bare = sink.try_borrow().map_err(|_| no_transaction())?.bare;
         if !bare && !plan.targets.iter().all(|t| join::quiet(&t.bound)) { return Ok(None); }
+        if plan.sort.len() > WIDE { return Ok(None); }
         let mut keys = Vec::with_capacity(plan.sort.len());
         for k in &plan.sort {
             match Input::of(engine,&k.bound,outer,width,DEEP) { Some(input) => keys.push((input,k)), None => return Ok(None) }

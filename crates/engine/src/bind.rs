@@ -670,6 +670,15 @@ pub(super) fn unify(a: Type, b: Type) -> Option<Type> {
 }
 
 impl<'a> Binder<'a> {
+    /// The type of an expression with these branches. The keys of an index and
+    /// of partitions are stored as they were computed once, when strings of
+    /// several types were `text`, so they stay so. A query whose expression has
+    /// another type doesn't take it for the key of such an index.
+    fn branches(&self, bounds: &[Bound], context: &str) -> Result<Type, SqlError> {
+        shared_type(bounds,context,!matches!(self.clause,
+            "index expression" | "index predicate" | "partition key expression" | "transform expression"))
+    }
+
     pub fn query(engine: &'a crate::Engine, scope: Option<&'a Scope>, clause: &'static str) -> Binder<'a> {
         let mut b = Self::new(scope, clause);
         b.engine = Some(engine);
@@ -1036,7 +1045,7 @@ impl<'a> Binder<'a> {
                 if else_result.is_some() { if let Some(last) = order.pop() { order.insert(0,last); } }
                 self.common_domain(&mut results,&order,"CASE")?;
                 let ordered: Vec<Bound> = order.iter().filter_map(|&i| results.get(i).cloned()).collect();
-                let ty = common_type(&ordered,"CASE")?;
+                let ty = self.branches(&ordered,"CASE")?;
                 let mut coerced = Vec::new();
                 for r in results {
                     coerced.push(self.coerce_implicit(r, ty)?);
@@ -1957,7 +1966,7 @@ impl<'a> Binder<'a> {
             self.common_domain(&mut values,&order,"ARRAY")?;
         }
         let ty = match target {
-            None => common_type(&values,"ARRAY")?,
+            None => self.branches(&values,"ARRAY")?,
             Some(t) if nested => t.array(),
             Some(t) => t,
         };
@@ -2634,7 +2643,7 @@ impl<'a> Binder<'a> {
                 };
                 let order: Vec<usize> = (0..bound.len()).collect();
                 self.common_domain(&mut bound,&order,context)?;
-                let ty = common_type(&bound, context)?;
+                let ty = self.branches(&bound, context)?;
                 let of = ty.element().unwrap_or(ty);
                 if name != "coalesce" && of.unordered() {
                     return Err(SqlError::new("42883", format!("could not identify a comparison function for type {}", ty.name())));
@@ -2857,8 +2866,24 @@ fn number_literal(text: &str, pos: usize) -> Bound {
     Bound::new(Kind::NumericLiteral(text.replace('_', "")), Type::Numeric, pos)
 }
 
+/// The type that stays when `next` comes after `first` among the branches of
+/// an expression or of a set operation, if both are strings: `varchar` and
+/// `char` convert to `text` and back, so the first of them stays. Which one it
+/// is matters: a `char` ignores blanks at its end when it is compared.
+fn lasting(first: Type, next: Type) -> Option<Type> {
+    match (first,next) {
+        (Type::Varchar | Type::Bpchar, Type::Text | Type::Varchar | Type::Bpchar | Type::Citext) => Some(first),
+        (Type::Citext, Type::Varchar) => Some(next),
+        (Type::Citext, Type::Bpchar) => Some(first),
+        _ => None,
+    }
+}
+
 /// The type a set of expressions share, as PostgreSQL's `select_common_type` finds it.
-pub(crate) fn common_type(bounds: &[Bound], context: &str) -> Result<Type, SqlError> {
+pub(crate) fn common_type(bounds: &[Bound], context: &str) -> Result<Type, SqlError> { shared_type(bounds,context,true) }
+
+/// `common_type`, or with `first` off `text` for strings of several types.
+fn shared_type(bounds: &[Bound], context: &str, first: bool) -> Result<Type, SqlError> {
     let mut result: Option<Type> = None;
     for b in bounds {
         if b.ty == Type::Unknown {
@@ -2866,7 +2891,7 @@ pub(crate) fn common_type(bounds: &[Bound], context: &str) -> Result<Type, SqlEr
         }
         result = match result {
             None => Some(b.ty),
-            Some(t) => match unify(t, b.ty) {
+            Some(t) => match (if first { lasting(t, b.ty) } else { None }).or_else(|| unify(t, b.ty)) {
                 Some(u) => Some(u),
                 None => {
                     return Err(SqlError::at(

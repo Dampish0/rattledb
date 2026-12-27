@@ -144,7 +144,7 @@ Known differences, kept out of those files:
 | `XMLTABLE`, `XMLSERIALIZE ... INDENT`, the `table_to_xml` family, XPath's `namespace` axis and `id()` ([XML](xml.md#xpath)) | supported | 0A000, or 42883 for the family |
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
-| `COALESCE`, `CASE`, `ARRAY[...]` or `UNION` over different string types (`varchar` and `text`, `char` and `varchar`) | the first type unless only it converts to the other | `text`; `char` loses its padding |
+| A recursive query whose arms are `varchar(n)` or `char(n)` and another string type | 42804, for the lengths differ | runs, without a length |
 | An error in the text of an enum, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
 | `coalesce(name_column, "char_column")` | 42804 | the `name` value |
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |

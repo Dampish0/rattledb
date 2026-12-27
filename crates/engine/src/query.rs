@@ -356,6 +356,27 @@ impl Plan {
             windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new(),within:Vec::new() }
     }
 
+    /// Give the rows of a view the types of its columns. The query of one that
+    /// an older version stored can have another string type by now.
+    pub(super) fn declared(mut self, engine: &Engine, columns: &[ColumnDef]) -> Result<Plan,SqlError> {
+        let string = |ty: Type| matches!(ty.element().unwrap_or(ty),Type::Text | Type::Varchar | Type::Bpchar);
+        let differs = |t: &Target, c: &ColumnDef| t.bound.ty != c.ty && string(t.bound.ty) && string(c.ty);
+        if !self.targets.iter().zip(columns).any(|(t,c)| differs(t,c)) { return Ok(self); }
+        if self.set.is_some() || self.distinct.is_some() {
+            let targets = self.targets.iter().enumerate().map(|(i,t)| Target {
+                bound: Bound { kind: Kind::Column(i), ..t.bound.clone() }, ..t.clone()
+            }).collect();
+            let fixed = std::mem::replace(&mut self.fixed,Fixed(None,1));
+            let width = self.targets.len();
+            self = Plan { fixed, ..Plan::reading(vec![join::Input::derived(self)],width,None,targets) };
+        }
+        let mut binder = Binder::query(engine,None,"SELECT");
+        for (t,c) in self.targets.iter_mut().zip(columns) {
+            if differs(t,c) { t.bound = binder.coerce_implicit(t.bound.clone(),c.ty)?; }
+        }
+        Ok(self)
+    }
+
     /// What the first source carries of the system columns, as a DML
     /// statement's RETURNING plan has its target first.
     pub(crate) fn system_columns(&self) -> u8 { self.inputs.first().map_or(0,join::Input::system_columns) }

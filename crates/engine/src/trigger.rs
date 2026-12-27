@@ -388,6 +388,16 @@ impl Events {
         Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r)).collect())
     }
 
+    /// See [`views::Route::merging`]. Nothing for a table.
+    pub fn merging(&mut self, db: &Engine, reads: bool) -> Result<(),SqlError> {
+        match &mut self.route { Some(r) => r.merging(db,reads), None => Ok(()) }
+    }
+
+    /// See [`views::Route::refuse`]. Nothing for a table.
+    pub fn refuse(&self, db: &Engine, spot: Spot) -> Result<(),SqlError> {
+        match &self.route { Some(r) => r.refuse(db,spot), None => Ok(()) }
+    }
+
     /// The tables that store a view's rows. None for a table, and for a view
     /// written by its INSTEAD OF triggers.
     pub fn stored<'a>(&self, db: &'a Engine) -> Result<Vec<inherit::Member<'a>>,SqlError> {
@@ -720,9 +730,15 @@ impl Events {
             // Found in a root newer than our refreshed snapshot (a
             // serialized writer moved it meanwhile): refresh and probe again.
             if !db.tx()?.knows_row(oid,id)? { continue; }
+            // An update of no key column lets others refer to the row.
+            let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+            let slot = |i: usize| view.map_or(Some(i),|(_,map)| map.get(i).copied().flatten());
+            let key_change = table.indexes.iter().any(|ix| ix.unique() && ix.eligible()
+                && c.assignments.iter().any(|(i,_)| slot(*i).map_or(true,|i| ix.keys.contains(&i))));
+            let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
             // Changed or deleted while we waited: probe again, as
             // PostgreSQL rechecks the arbiter after waiting on the holder.
-            let id = match db.tx()?.lock_row(oid,id,locks::UPDATE,locks::WAIT,&self.table)? {
+            let id = match db.tx()?.lock_row(oid,id,mode,locks::WAIT,&self.table)? {
                 Some((id,None)) => id,
                 _ => continue,
             };

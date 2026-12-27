@@ -501,7 +501,7 @@ impl<'s> Vector<'s> {
         let (width,mut mates) = (plan.width,mates);
         let [set] = plan.sets.as_slice() else { return None; };
         if shape.enough != usize::MAX || !plan.group_srfs.is_empty() || engine.work_budget.is_some() || !engine.missing.is_empty()
-            || set.len() > KEYS || !by_column::worth(engine,table) { return None; }
+            || set.len() > KEYS || plan.aggregates.len() > first::WIDE || !by_column::worth(engine,table) { return None; }
         let mut keys = Vec::new();
         for i in set {
             let b = plan.group.get(*i)?;

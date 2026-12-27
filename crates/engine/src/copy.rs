@@ -122,9 +122,15 @@ impl Fields {
     }
 
     /// Whether this field's text goes to `copy_row` as it is, because the
-    /// type's input function needs the catalog (`oid`, `regclass`).
+    /// type's input function needs the catalog (`oid`, `regclass`, an enum, a
+    /// composite type).
     pub fn unparsed(&self,field: usize) -> bool {
-        self.domains.get(field).map_or(false,|&id| builtin_domains::is(id))
+        self.named(field).is_some() || self.domains.get(field).map_or(false,|&id| builtin_domains::is(id))
+    }
+
+    /// The field's type if CREATE TYPE made it, or if it is an array of such.
+    fn named(&self,field: usize) -> Option<Type> {
+        self.columns.get(field).map(|c| c.1).filter(|ty| matches!(ty.element().unwrap_or(*ty),Type::Named(_)))
     }
 
     /// A field's value with its column's length or precision applied.
@@ -415,6 +421,11 @@ impl Engine {
                 open.push((field,i));
                 continue;
             };
+            if let Some(ty) = target.fields.named(field) {
+                target.invalid_field = Some(field);
+                value = self.named_value(ty,&value)?;
+                target.invalid_field = None;
+            }
             if let Some(&id) = target.fields.domains.get(field) {
                 if id != 0 {
                     target.invalid_field = Some(field);

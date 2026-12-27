@@ -1,0 +1,169 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #2 (line 3)
+begin isolation level serializable, read only;
+--
+notice: WARNING 25001 there is already a transaction in progress
+tag: BEGIN
+transaction status: T
+
+=== #3 (line 4)
+show transaction_isolation;
+--
+columns: transaction_isolation (text 25)
+row: serializable
+tag: SHOW
+transaction status: T
+
+=== #4 (line 5)
+show transaction_read_only;
+--
+columns: transaction_read_only (text 25)
+row: on
+tag: SHOW
+transaction status: T
+
+=== #5 (line 6)
+rollback;
+--
+tag: ROLLBACK
+
+=== #6 (line 7)
+create table ba(a int);
+--
+tag: CREATE TABLE
+
+=== #7 (line 8)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #8 (line 9)
+select count(*) from ba;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #9 (line 10)
+start transaction read only;
+--
+notice: WARNING 25001 there is already a transaction in progress
+tag: START TRANSACTION
+transaction status: T
+
+=== #10 (line 11)
+insert into ba values (1);
+--
+ERROR 25006 cannot execute INSERT in a read-only transaction
+transaction status: E
+
+=== #11 (line 12)
+rollback;
+--
+tag: ROLLBACK
+
+=== #12 (line 13)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #13 (line 14)
+select count(*) from ba;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #14 (line 15)
+begin isolation level repeatable read;
+--
+notice: WARNING 25001 there is already a transaction in progress
+ERROR 25001 SET TRANSACTION ISOLATION LEVEL must be called before any query
+transaction status: E
+
+=== #15 (line 16)
+select 1;
+--
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+transaction status: E
+
+=== #16 (line 17)
+rollback;
+--
+tag: ROLLBACK
+
+=== #17 (line 18)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #18 (line 19)
+select count(*) from ba;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #19 (line 20)
+begin read write;
+--
+notice: WARNING 25001 there is already a transaction in progress
+ERROR 25001 transaction read-write mode must be set before any query
+transaction status: E
+
+=== #20 (line 21)
+rollback;
+--
+tag: ROLLBACK
+
+=== #21 (line 22)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #22 (line 23)
+begin work;
+--
+notice: WARNING 25001 there is already a transaction in progress
+tag: BEGIN
+transaction status: T
+
+=== #23 (line 24)
+insert into ba values (2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #24 (line 25)
+commit;
+--
+tag: COMMIT
+
+=== #25 (line 26)
+select * from ba;
+--
+columns: a (int4 23)
+row: 2
+tag: SELECT 1
+
+=== #26 (line 27)
+show transaction_read_only;
+--
+columns: transaction_read_only (text 25)
+row: off
+tag: SHOW

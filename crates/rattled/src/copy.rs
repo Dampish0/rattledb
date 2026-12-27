@@ -453,7 +453,10 @@ impl Input<'_, '_> {
                 plain = 1;
             } else if self.raw.is_empty() && !self.quoted && data.get(plain) == Some(&b'\n') {
                 // A whole row needs no copy of its own.
-                self.spool.push(data.get(..plain).unwrap_or(&[]))?;
+                match data.get(..plain).unwrap_or(&[]) {
+                    b"\\." => self.ended = true,
+                    row => self.spool.push(row)?,
+                }
                 plain = plain.saturating_add(1);
             } else {
                 self.raw.extend_from_slice(data.get(..plain).unwrap_or(&[]));
@@ -494,6 +497,14 @@ impl Input<'_, '_> {
             self.ended = true;
             self.raw.clear();
             return Ok(());
+        }
+        // In the text format the marker also ends a line with data before it.
+        if !self.spec.csv && self.raw.ends_with(b"\\.") {
+            let marks = self.raw.iter().rev().skip(1).take_while(|b| **b == b'\\').count();
+            if marks % 2 == 1 {
+                self.ended = true;
+                self.raw.truncate(self.raw.len().saturating_sub(2));
+            }
         }
         self.spool.push(&self.raw)?;
         self.raw.clear();
@@ -787,11 +798,7 @@ impl Row {
 /// Whether ON_ERROR ignore covers an error in a value: the type refuses it,
 /// or a domain's constraint does.
 fn soft(e: &SqlError, checked: bool) -> bool {
-    match e.code.get(..2) {
-        _ if checked => matches!(e.code, "23502" | "23514"),
-        Some("22" | "42") => true,
-        _ => false,
-    }
+    matches!(e.code, "23502" | "23514") || !checked && matches!(e.code.get(..2), Some("22" | "42"))
 }
 
 /// Reports the value that ON_ERROR ignore skips a row for.
@@ -897,13 +904,17 @@ fn parsed(shape: &Shape, raw: &str) -> Result<Given, Wrong> {
     let values = fields(shape.spec, raw, columns.len())?;
     // The fields before a missing one are read first.
     let missing = columns.get(values.len());
+    // PostgreSQL looks for the marker while it splits the line, so this error
+    // comes before one of any value, which ON_ERROR might pass over.
+    for (i, field) in values.iter().enumerate() {
+        if matches!(field, Field::Default) && !shape.fields.defaulted(i) {
+            return Err(Failure::from(bad("unexpected default marker in COPY data")
+                .with_detail(format!("Column \"{}\" has no default value.", columns.get(i).map_or("", |c| c.0.as_str())))).into());
+        }
+    }
     let mut row = Vec::with_capacity(values.len());
-    for (i, ((column, ty), field)) in columns.iter().zip(values).enumerate() {
+    for (i, ((_, ty), field)) in columns.iter().zip(values).enumerate() {
         if matches!(field, Field::Default) {
-            if !shape.fields.defaulted(i) {
-                return Err(Failure::from(bad("unexpected default marker in COPY data")
-                    .with_detail(format!("Column \"{}\" has no default value.", column))).into());
-            }
             row.push(None);
             continue;
         }
@@ -932,16 +943,22 @@ fn record(batch: &mut Batch, shape: &Shape, name: &str, target: &mut engine::Cop
     let row = match given {
         Some(row) => row,
         None => {
+            // Nobody splits a header that isn't compared.
+            if first && spec.header == CopyHeader::Yes { return Ok(Row::Dropped); }
             // An unfinished quoted field runs to the end of the data.
             if spec.csv && unterminated(spec, raw.as_bytes()) { return Err(bad("unterminated CSV quoted field").into()); }
-            if first && spec.header != CopyHeader::No {
-                if spec.header == CopyHeader::Match { names(spec, raw, target)?; }
+            if first && spec.header == CopyHeader::Match {
+                names(spec, raw, target)?;
                 return Ok(Row::Dropped);
             }
             match parsed(shape, raw) {
                 Ok(row) => row,
                 Err(wrong) => {
-                    let Some((i, value)) = wrong.value else { return Err(wrong.error); };
+                    let Some((i, value)) = wrong.value else {
+                        // PostgreSQL finds this before it has the whole line.
+                        if matches!(&wrong.error, Failure::Sql(e) if e.message == CORRUPT) { *context = Some(prefix()); }
+                        return Err(wrong.error);
+                    };
                     let column = columns.get(i).map_or("", |c| c.0.as_str());
                     if spec.ignore && matches!(&wrong.error, Failure::Sql(e) if soft(e, false)) {
                         return skip(batch, spec, name, number, column, Some(&value));
@@ -1107,11 +1124,14 @@ fn fields<'a>(s: &CopyStatement, text: &'a str, width: usize) -> Result<Vec<Fiel
     Ok(result)
 }
 
+const CORRUPT: &str = "end-of-copy marker corrupt";
+
 fn unescape(raw: &[u8], pos: &mut usize) -> Result<u8, SqlError> {
-    let b = *raw.get(*pos).ok_or_else(|| bad("end-of-copy marker corrupt"))?;
+    let b = *raw.get(*pos).ok_or_else(|| bad(CORRUPT))?;
     *pos = pos.saturating_add(1);
     Ok(match b {
         b'b' => 8, b'f' => 12, b'n' => 10, b'r' => 13, b't' => 9, b'v' => 11,
+        b'.' => return Err(bad(CORRUPT)),
         b'x' | b'0'..=b'7' => {
             let base = if b == b'x' { 16 } else { 8 };
             let mut value = if b == b'x' { 0u8 } else { b - b'0' };

@@ -151,6 +151,11 @@ impl Filter {
     }
 }
 
+/// MERGE found the row, but the policies `name` of its action refuse it.
+pub(super) fn target_refused(name:&str,table:&str) -> SqlError {
+    roles::denied(format!("target row violates row-level security policy {}(USING expression) for table \"{}\"",name,table))
+}
+
 /// The table's columns under the name that it had when the clause was written.
 fn scope(t:&Table,alias:&str,own:&[String]) -> Result<Scope,SqlError> {
     let name=if alias.is_empty() { &t.name } else { alias };
@@ -458,6 +463,9 @@ impl Engine {
             self.policy_cycle(t.oid,op,who,&mut Vec::new(),&mut BTreeSet::new())?;
             f.queries=true;
         }
+        // Without a permissive policy no row passes, whatever the restrictive
+        // ones say: PostgreSQL leaves them out, with the rights they need.
+        if !applicable.iter().any(|p|p.permissive && !(p.using.is_empty() && (!check || p.check.is_empty()))) { return Ok(Some(f)); }
         for p in applicable {
             let src=if check && !p.check.is_empty() { &p.check } else { &p.using };
             // An absent clause contributes no qualification. In particular,
