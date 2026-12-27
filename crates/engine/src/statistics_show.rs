@@ -40,8 +40,11 @@ impl Engine {
                         let n = t.required_column(name)?;
                         Bound::new(Kind::Column(n), t.columns.get(n).ok_or_else(invalid)?.ty, 0)
                     }
-                    Item::Expression(source) => self.settled(&t, &policies::stored_expression(source)?,
-                        "statistics expressions")?.1,
+                    Item::Expression(source) => {
+                        let mut e = policies::stored_expression(source)?;
+                        self.pin_kept_configurations(&mut e);
+                        self.settled(&t, &e, "statistics expressions")?.1
+                    }
                 });
             }
             let mut rows = Vec::new();

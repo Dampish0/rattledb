@@ -48,7 +48,8 @@ impl Engine {
     /// The edits of the transaction. A private write set is its own log, and
     /// the server has already validated it. A physical writer runs its
     /// deferred checks here, and its journal is read back; definition changes
-    /// have no logical form.
+    /// have no logical form. Nor have large objects, nor an UPDATE: see
+    /// `journal_log`.
     pub fn prepared_log(&mut self, physical: bool) -> Result<PreparedLog, SqlError> {
         if !physical { return self.tx()?.private_log(); }
         self.recheck(true)?;
@@ -56,7 +57,7 @@ impl Engine {
         let heaps: BTreeMap<u32, u32> = self.tables.values()
             .flat_map(|t| t.indexes.iter().map(move |x| (x.oid, t.oid))).collect();
         let log = if changed { None } else { self.tx()?.journal_log(&|index| heaps.get(&index).copied())? };
-        log.ok_or_else(|| SqlError::new("0A000",
+        log.filter(|l| !store::Txn::log_updates(l)).ok_or_else(|| SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions or cannot be logged".to_string()))
     }
 
@@ -81,6 +82,8 @@ impl Engine {
 
     /// Apply the log and delete the record in the open transaction.
     pub fn apply_prepared(&mut self, log: &PreparedLog, keys: &[u32]) -> Result<(), SqlError> {
+        // Nobody opens the indexes of large objects until they are used.
+        if store::Txn::log_strays(log, &|rel| self.tables.values().any(|t| t.oid == rel)) { self.large_layout()?; }
         let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
         tx.replay_log(log)?;
         tx.delete_prepared(keys)

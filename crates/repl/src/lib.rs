@@ -182,6 +182,9 @@ pub struct Node {
     /// Set once this was found to be no standby. It never becomes one again,
     /// so the statements that ask from then on needn't take the lock.
     primary: AtomicBool,
+    /// Set by a promotion, whose thread may not have published the definitions
+    /// of a primary yet. See `turned`.
+    turning: AtomicBool,
     /// Whether a standby has caught up.
     level: AtomicBool,
     pub sessions: std::sync::Arc<dyn Sessions>,
@@ -208,7 +211,7 @@ impl Node {
         let archived = archive::begin(dir, archive, end)?;
         let state = State { meta, end, pruned: 0, archived, stats: Stats::default(), receiver: None,
             peers: BTreeMap::new(), backups: BTreeMap::new(), temporary: BTreeMap::new(), transfer: None, serial: 0 };
-        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false), level: AtomicBool::new(false) };
+        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false), turning: AtomicBool::new(false), level: AtomicBool::new(false) };
         if promote {
             node.promote(&store)?;
             standard::retire(dir)?;
@@ -267,6 +270,13 @@ impl Node {
         if !standby { self.primary.store(true, Ordering::Release); }
         standby
     }
+
+    /// Whether this became a primary just now. Asked after `standby` said no.
+    pub fn turning(&self) -> bool { self.turning.load(Ordering::Acquire) }
+
+    /// The caller has had the installer lease since `turning`, and whoever
+    /// promotes keeps it until the definitions are published.
+    pub fn turned(&self) { self.turning.store(false,Ordering::Release); }
 
     /// The state, but nothing if it is locked and `busy` says that a range is
     /// being installed, which takes long.
@@ -389,6 +399,7 @@ impl Node {
         meta.received = None;
         meta.write(&self.dir)?;
         store.promote()?;
+        self.turning.store(true,Ordering::Release);
         s.meta = meta;
         eprintln!("promoted to timeline {} at {}", s.meta.history.timeline(), lsn(s.end));
         Ok(())

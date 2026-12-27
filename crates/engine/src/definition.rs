@@ -428,6 +428,11 @@ impl Table {
             }
             if more & FILLED != 0 { w.row(&self.settings.filled)?; }
         }
+        // One definition that can't be read would keep the whole database from
+        // opening, so it fails here, where only this statement does.
+        if Reader(&w.0).table(self.oid).is_err() {
+            return Err(SqlError::new("XX000",format!("the definition of \"{}\" can't be read back",self.name)));
+        }
         tx.catalog_put(self.oid, &w.0)
     }
 }
@@ -807,8 +812,9 @@ impl<'a> Reader<'a> {
             let (domain,id) = types.get(columns.len()).copied().unwrap_or((0,0));
             let ty = match (id,ty) {
                 (0,t) => t,
-                (n,Type::Text) if n >= 16384 || crate::tablefunc::member_type(n) => Type::Named(n),
-                (n,Type::Array(25)) if n >= 16384 || crate::tablefunc::member_type(n) => Type::Array(n),
+                // 0.5.0 and older let a column be a `record`. It opens, so that it can be dropped.
+                (n,Type::Text) if n >= 16384 || n == 2249 || crate::tablefunc::member_type(n) => Type::Named(n),
+                (n,Type::Array(25)) if n >= 16384 || n == 2249 || crate::tablefunc::member_type(n) => Type::Array(n),
                 _ => return Err(invalid()),
             };
             let generated = if extended && self.flag()? { Some(self.expr(sql::MAX_HEIGHT)?) } else { None };

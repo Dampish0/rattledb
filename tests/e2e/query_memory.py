@@ -108,6 +108,15 @@ def test(c, other):
         ("delete returning", "delete from t returning *"),
         ("data-modifying cte", "with d as (delete from t returning *) select count(*) from d"),
         ("merge", "merge into made m using t on m.a = t.a when not matched then insert values (t.a, t.s)"),
+        ("arguments together", "select concat(" + ", ".join(["repeat('x', 10000000)"] * 60) + ") is null"),
+        ("row of large values", "select " + ", ".join(["repeat('x', 10000000)"] * 60)),
+        ("array_fill", "select array_fill(repeat('x', 1000), array[1000000]) is null"),
+        ("lpad", "select length(lpad('a', 900000000))"),
+        ("regexp_split_to_array", "select cardinality(regexp_split_to_array(repeat('a,', 10000000), ','))"),
+        ("unnest", "select count(*) from unnest(array_fill(1, array[20000000]))"),
+        ("values", "values " + "(1)," * 1000000 + "(1)"),
+        ("long list", "select 1 in (" + "1," * 1000000 + "2)"),
+        ("notices", "do $$ begin loop raise notice '%', repeat('x', 1000); end loop; end $$"),
         ("for loop", "do $$ declare r record; begin for r in select * from t loop null; end loop; end $$"),
     ]:
         refused(c, other, name, sql)

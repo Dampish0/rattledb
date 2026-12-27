@@ -309,7 +309,19 @@ pub(super) fn words(source: &str) -> Option<BTreeSet<String>> {
     Some(found)
 }
 
-pub(super) fn columns(plan: &query::Plan, names: &[sql::Ident]) -> Result<Vec<ColumnDef>,SqlError> {
+/// The name of a type that no column can have. Nothing says what is in a
+/// `record`, so a stored one could not be read back.
+fn pseudo(ty: Type, shown: u32) -> Option<&'static str> {
+    match (ty,shown) {
+        (Type::Named(2249),_) => Some("record"),
+        (Type::Array(2249),_) => Some("record[]"),
+        (_,2277) => Some("anyarray"),
+        (_,2278) => Some("void"),
+        _ => None,
+    }
+}
+
+pub(super) fn columns(engine: &Engine, plan: &query::Plan, names: &[sql::Ident]) -> Result<Vec<ColumnDef>,SqlError> {
     if names.len() > plan.targets.len() {
         return Err(SqlError::new("42601","CREATE VIEW specifies more column names than columns".to_string()));
     }
@@ -320,6 +332,9 @@ pub(super) fn columns(plan: &query::Plan, names: &[sql::Ident]) -> Result<Vec<Co
         let name = names.get(i).map_or_else(|| t.name.clone(),|n| n.name.clone());
         if !seen.insert(name.clone()) { return Err(SqlError::new("42701",format!("column \"{}\" specified more than once",name))); }
         let ty = t.bound.ty;
+        if let Some(pseudo) = pseudo(ty,t.wire.map_or_else(|| engine.result_type(&t.bound).0,|w| w.0)) {
+            return Err(SqlError::new("42P16",format!("column \"{name}\" has pseudo-type {pseudo}")));
+        }
         // A column that shows as `oid` or another built-in type keeps it.
         let domain = t.seen().and_then(builtin_domains::of_wire).filter(|_| t.domain == 0)
             .filter(|&(id,array)| builtin_domains::base(id,array) == ty).map_or(t.domain,|(id,_)| id);
@@ -463,7 +478,7 @@ impl Engine {
         let bound=self.noting(true,||self.view_plan(&v.query,None,None,None));
         self.defining_view.set(false);
         let ((plan,mut calls),literals)=bound?;
-        let mut cols = columns(&plan,&v.columns)?;
+        let mut cols = columns(self,&plan,&v.columns)?;
         self.domain_sizes(&mut cols);
         for c in &cols { self.type_usage(c.ty,c.domain)?; }
         if !check.is_empty() {

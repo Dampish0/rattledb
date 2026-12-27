@@ -7,7 +7,7 @@
 use crate::{ColumnStat, Slot};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use types::{compare, format_text, SqlError, Type, Value};
+use types::{compare, format_text, Geo, SqlError, Type, Value};
 
 /// Values wider than this (detoasted, with a 4-byte header) are counted for
 /// width but left out of the distinct, MCV and histogram statistics.
@@ -62,6 +62,17 @@ pub fn stored_width(ty: Type, v: &Value) -> usize {
             varlena(format_text(v).map_or(0, |s| s.len())),
         Value::Inet(_) | Value::Cidr(_) => varlena(if format_text(v).map_or(false, |s| s.contains(':')) { 18 } else { 6 }),
         Value::Enum(..) => 4,
+        Value::Geo(g) => match &**g {
+            Geo::Path { points, .. } => varlena(points.len().saturating_mul(16).saturating_add(12)),
+            Geo::Polygon(points) => varlena(points.len().saturating_mul(16).saturating_add(36)),
+            _ => usize::try_from(ty.size()).unwrap_or(0),
+        },
+        Value::TsVector(v) => varlena(v.size().saturating_add(v.words.len().saturating_mul(4)).saturating_add(4)),
+        // Always with the long header.
+        Value::TsQuery(q) => q.items.iter().fold(8usize, |n, item| n.saturating_add(12).saturating_add(match item {
+            types::fts::Item::Val { word, .. } => word.len().saturating_add(1),
+            _ => 0,
+        })),
         Value::Array(e, a) => {
             let nd = a.shape().len();
             let nulls = a.unnest().any(|x| x.is_none());
@@ -88,6 +99,11 @@ fn is_variable(ty: Type) -> bool { ty.size() < 0 }
 fn raw_size(ty: Type, v: &Value) -> usize {
     let w = stored_width(ty, v);
     if w <= 127 && is_variable(ty) { w.saturating_add(3) } else { w }
+}
+
+/// Types without a default `=`, whose values can't be counted.
+fn bare(ty: Type) -> bool {
+    matches!(ty, Type::Xml | Type::Snapshot | Type::TxidSnapshot | Type::Json | Type::JsonPath) || ty.geo().is_some()
 }
 
 pub struct Params {
@@ -132,7 +148,6 @@ fn scalar(p: &Params, sample: &[Value]) -> Result<ColumnStat, SqlError> {
     }
     out.width = (total_width as f64 / nonnull_cnt as f64) as i32;
     // Without equality there is nothing to count.
-    let bare = |t: Type| matches!(t, Type::Xml | Type::Snapshot | Type::TxidSnapshot);
     if bare(p.ty) || p.ty.element().map_or(false, bare) { return Ok(out); }
     let values_cnt = values.len();
     let totalrows = p.totalrows;
@@ -369,7 +384,7 @@ fn elements(p: &Params, element: Type, elem_eq: u32, sample: &[Value], out: &mut
 /// Statistics for one column from its sampled values.
 pub fn column(p: &Params, sample: &[Value]) -> Result<ColumnStat, SqlError> {
     let mut stat = scalar(p, sample)?;
-    if let Some(e) = p.ty.element() {
+    if let Some(e) = p.ty.element().filter(|e| !bare(*e)) {
         let elem_eq = eq_operator(e);
         elements(p, e, elem_eq, sample, &mut stat);
     }

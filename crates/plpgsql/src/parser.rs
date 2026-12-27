@@ -172,7 +172,8 @@ pub(super) fn same_type(spec: &str) -> Option<(String, Option<String>, bool)> {
     Some((base, field, !p.word(0).is_empty()))
 }
 
-pub struct Program(pub(super) Stmt);
+/// The outermost block, and what the options before it say about names.
+pub struct Program(pub(super) Stmt, pub(super) Clash);
 pub(super) type Body = Vec<Stmt>;
 pub(super) struct Stmt(pub usize, pub Op);
 
@@ -245,11 +246,32 @@ const ROWS: &str = "loop variable of loop over rows must be a record variable or
 impl Cursor<'_> {
     fn program(&mut self) -> Result<Program> {
         sql::lexer::check_reserved(&self.tokens)?;
+        let clash = self.compiler_options()?;
         let root = self.statement(0)?;
         if !matches!(root.1, Op::Block(..)) { return Err(self.bad()); }
         self.eat(";");
         self.need("")?;
-        Ok(Program(root))
+        Ok(Program(root, clash))
+    }
+
+    /// `#variable_conflict use_column` and the like before the outermost
+    /// block. The last one of a kind counts. `#option dump` and
+    /// `#print_strict_params` only change what is said to a developer.
+    fn compiler_options(&mut self) -> Result<Clash> {
+        let mut clash = Clash::Unsaid;
+        while self.eat("#") {
+            if self.eat("option") {
+                self.need("dump")?;
+            } else if self.eat("print_strict_params") {
+                if !self.eat("on") { self.need("off")?; }
+            } else if self.eat("variable_conflict") {
+                clash = if self.eat("use_variable") { Clash::Variable } else if self.eat("use_column") { Clash::Column }
+                    else { self.need("error")?; Clash::Error };
+            } else {
+                return Err(self.bad());
+            }
+        }
+        Ok(clash)
     }
 
     fn body(&mut self, depth: usize) -> Result<Body> {

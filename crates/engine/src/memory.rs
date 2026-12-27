@@ -95,6 +95,190 @@ pub(crate) fn read_bytes(ty: Type, s: &str) -> usize {
 /// What an element of an array takes while its text is split.
 const ELEMENT: usize = 120;
 
+/// From how many bytes on a temporary value counts.
+const LARGE: usize = 65536;
+
+/// No text or bytea is longer, so what would be one fails by itself.
+const LONGEST: usize = 1 << 30;
+
+/// About what a temporary value takes if that is much, without a look at all
+/// its parts: an expression asks for each argument of each call.
+#[inline]
+pub(crate) fn bulk(value: &Value) -> usize {
+    use Value::*;
+    let bytes = match value {
+        Text(s) | Bpchar(s) | Citext(s) | Xml(s) => s.len(),
+        Bytea(b) => b.len(),
+        Json(j) => j.as_str().len(),
+        Array(_, a) => {
+            let n = usize::try_from(a.cardinality()).unwrap_or(0);
+            // The others are taken to be like the first one.
+            n.saturating_mul(std::mem::size_of::<Option<Value>>().saturating_add(a.unnest().next().map_or(0, |v| v.as_ref().map_or(0, |v| value_bytes(v, 1)))))
+        }
+        _ => return 0,
+    };
+    if bytes < LARGE { 0 } else { bytes }
+}
+
+/// The large arguments that a call holds together, counted until it is over.
+pub(crate) struct Arguments<'a> {
+    meter: &'a Meter,
+    bytes: usize,
+}
+
+impl<'a> Arguments<'a> {
+    #[inline]
+    pub(crate) fn new(meter: &'a Meter) -> Arguments<'a> { Arguments { meter, bytes: 0 } }
+
+    #[inline]
+    pub(crate) fn hold(&mut self, value: &Value) -> Result<(), SqlError> {
+        match bulk(value) {
+            0 => Ok(()),
+            bytes => {
+                self.meter.add(bytes)?;
+                self.bytes = self.bytes.saturating_add(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize { self.bytes }
+}
+
+impl<'a> Drop for Arguments<'a> {
+    #[inline]
+    fn drop(&mut self) { if self.bytes != 0 { self.meter.sub(self.bytes); } }
+}
+
+/// What the call `name(a)` makes, as far as its arguments tell: for functions
+/// that make much out of little, and with large arguments (`held` bytes) for
+/// all whose result (`ty`) isn't of a fixed size.
+pub(crate) fn made_bytes(name: &str, a: &[Value], ty: Type, held: usize) -> usize {
+    use Value::*;
+    let size = |n: i32| usize::try_from(n).unwrap_or(0);
+    let name = name.strip_prefix("#ext").or_else(|| name.strip_prefix("#x:")).unwrap_or(name);
+    let bytes = match (name, a) {
+        ("repeat", [Text(s) | Bpchar(s), Int4(n)]) => s.len().saturating_mul(size(*n)),
+        ("lpad" | "rpad", [_, Int4(n), ..]) => size(*n),
+        ("array_fill", [item, Array(_, sizes), ..]) => {
+            let mut n = 1usize;
+            for d in sizes.unnest() { if let Some(Int4(d)) = d { n = n.saturating_mul(size(*d)); } }
+            // More elements than an array may have fail by themselves.
+            if n > LONGEST / 8 { return 0; }
+            return n.saturating_mul(std::mem::size_of::<Option<Value>>().saturating_add(value_bytes(item, 1)));
+        }
+        ("format", [Text(f), ..]) => widths(f).saturating_add(if held == 0 { 0 } else { count(f, b'%').saturating_mul(held) }),
+        _ if held == 0 => return 0,
+        ("replace", [Text(s), Text(from), Text(to)]) if !from.is_empty() && to.len() > from.len() =>
+            s.len().saturating_add(s.matches(from.as_str()).count().saturating_mul(to.len())),
+        // One character can become 18, which are four bytes each on the way.
+        ("normalize", [Text(s), ..]) if !s.is_ascii() => return s.len().saturating_mul(8)
+            .saturating_add(s.matches('\u{fdfa}').count().saturating_mul(144)),
+        ("hstore", [Array(_, keys), ..]) => return size(keys.cardinality()).saturating_mul(2 * ELEMENT),
+        ("array_shuffle" | "array_sample", _) => return held.saturating_mul(2),
+        ("array_to_string", [Array(_, items), Text(by), ..]) => held.saturating_add(size(items.cardinality()).saturating_mul(by.len())),
+        _ if ty.element().is_some() || ty.is_text() || matches!(ty, Type::Bytea | Type::Json | Type::Jsonb | Type::Xml) => return held,
+        _ => 0,
+    };
+    if bytes < LARGE || bytes > LONGEST { 0 } else { bytes }
+}
+
+/// The widths that a format of `format` asks for, all together.
+fn widths(format: &str) -> usize {
+    let (mut all, mut n, mut inside) = (0usize, 0usize, false);
+    for b in format.bytes() {
+        match b {
+            b'%' => { inside = !inside; n = 0; }
+            b'0'..=b'9' if inside => n = n.saturating_mul(10).saturating_add(usize::from(b - b'0')),
+            // It was the number of an argument.
+            b'$' => n = 0,
+            b'-' => {}
+            _ => { if inside { all = all.saturating_add(n); } inside = false; n = 0; }
+        }
+    }
+    all
+}
+
+/// The rows that a function over a large array or document makes at once.
+pub(crate) fn listed_bytes(name: &str, a: &[Value]) -> usize {
+    let row = ROW.saturating_add(SLOTS.saturating_mul(std::mem::size_of::<Value>()));
+    let entries = match (name, a) {
+        ("unnest" | "generate_subscripts", _) => {
+            let mut most = 0usize;
+            for v in a { if let Value::Array(_, x) = v { most = most.max(usize::try_from(x.cardinality()).unwrap_or(0)); } }
+            most
+        }
+        (_, [Value::Json(j)]) if j.as_str().len() >= LARGE => count(j.as_str(), b','),
+        _ => 0,
+    };
+    if entries < 1024 { 0 } else { entries.saturating_mul(row) }
+}
+
+/// What the characters of a text take that a regular expression looks at.
+pub(crate) fn scan_bytes(s: &str) -> usize { if s.len() < LARGE { 0 } else { s.len().saturating_mul(6) } }
+
+/// About how many bytes the statements of a long text take once they are read
+/// and planned: an item of a list, its comma included, needs much more than
+/// its two characters. 0 for texts of less than a megabyte.
+pub(crate) fn statement_bytes(text: &str) -> usize {
+    if text.len() < STEP { return 0; }
+    let first = text.trim_start().get(..6).unwrap_or_default();
+    let insert = first.eq_ignore_ascii_case("insert");
+    let row = std::mem::size_of::<sql::Select>();
+    let (mut quote, mut depth, mut closed, mut bytes) = (None, 0usize, false, 0usize);
+    for b in text.bytes() {
+        if let Some(q) = quote { if b == q { quote = None; } continue; }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth = depth.saturating_add(1),
+            b')' => { depth = depth.saturating_sub(1); closed = true; continue; }
+            // The rows of an INSERT need no query of their own, and its
+            // values are mostly small.
+            b',' if insert && depth <= 1 => bytes = bytes.saturating_add(ELEMENT),
+            b',' if closed => bytes = bytes.saturating_add(row).saturating_add(2 * ELEMENT),
+            b',' => bytes = bytes.saturating_add(2 * ELEMENT),
+            _ if b.is_ascii_whitespace() => continue,
+            _ => {}
+        }
+        closed = false;
+    }
+    bytes
+}
+
+/// Fail if there is no room to read the statements in `text`.
+pub fn stating(text: &str) -> Result<Option<Meter>, SqlError> { taken(statement_bytes(text)) }
+
+/// The same as `reading` for the binary form of a value.
+pub fn receiving(ty: Type, bytes: &[u8]) -> Result<Option<Meter>, SqlError> { taken(received_bytes(ty, bytes)) }
+
+pub(crate) fn received_bytes(ty: Type, bytes: &[u8]) -> usize {
+    if bytes.len() < LARGE { return 0; }
+    let number = |at: usize| bytes.get(at..at.saturating_add(4)).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, |b| u32::from_be_bytes(b) as usize);
+    if let Some(element) = ty.element() {
+        let mut n = 1usize;
+        for d in 0..number(0).min(6) { n = n.saturating_mul(number(d.saturating_mul(8).saturating_add(12))); }
+        // Each element has its length before it.
+        n = n.min(bytes.len() / 4);
+        let slot = std::mem::size_of::<Option<Value>>();
+        return match element {
+            Type::Bool | Type::Int2 | Type::Int4 | Type::Int8 | Type::Float4 | Type::Float8 => n.saturating_mul(slot),
+            Type::Jsonb => json::weight_of(bytes, true).saturating_add(n.saturating_mul(slot)),
+            _ if element.temporal().is_some() || element == Type::Uuid => n.saturating_mul(slot),
+            _ if element.is_text() || matches!(element, Type::Bytea | Type::Numeric | Type::Json) =>
+                n.saturating_mul(slot.saturating_add(32)).saturating_add(bytes.len()),
+            _ => n.saturating_mul(slot.saturating_add(256)).saturating_add(bytes.len()),
+        };
+    }
+    match ty {
+        Type::Jsonb => json::weight_of(bytes, false),
+        Type::Hstore => number(0).min(bytes.len() / 8).saturating_mul(2 * ELEMENT).saturating_add(bytes.len()),
+        Type::Int4Multi | Type::Int8Multi | Type::NumMulti | Type::DateMulti | Type::TsMulti | Type::TstzMulti =>
+            number(0).min(bytes.len() / 5).saturating_mul(2 * ELEMENT),
+        Type::TsVector => number(0).min(bytes.len() / 3).saturating_mul(ELEMENT).saturating_add(bytes.len()),
+        _ => 0,
+    }
+}
+
 fn count(s: &str, byte: u8) -> usize { s.bytes().filter(|b| *b == byte).count() }
 
 /// The same for a function that splits its text argument into many parts at
@@ -131,7 +315,12 @@ pub(crate) fn split_bytes(name: &str, a: &[Value]) -> usize {
 /// Fail if there is no room to read `s` as a value of type `ty`; for input
 /// that is read outside of a statement. The room is taken while the meter lives.
 pub fn reading(ty: Type, s: &str) -> Result<Option<Meter>, SqlError> {
-    match read_bytes(ty, s) {
+    taken(read_bytes(ty, s))
+}
+
+/// Room for `bytes` outside of a statement, taken while the meter lives.
+fn taken(bytes: usize) -> Result<Option<Meter>, SqlError> {
+    match bytes {
         0 => Ok(None),
         bytes => {
             let meter = Meter::default();
@@ -197,6 +386,13 @@ impl Meter {
         Ok(())
     }
 
+    /// How much more the statement may take, and the error for taking more.
+    pub(crate) fn left(&self) -> (usize, SqlError) {
+        let limit = self.pool.limit();
+        let most = limit.saturating_sub(limit / 4);
+        (most.saturating_sub(self.total()), too_much(most))
+    }
+
     /// Give back `bytes` that a step added and has dropped.
     pub fn sub(&self, bytes: usize) {
         self.held.store(self.mark().saturating_sub(bytes), Ordering::Relaxed);
@@ -219,6 +415,12 @@ impl Meter {
         if total > self.granted.load(Ordering::Relaxed) { self.grow(total)?; }
         self.kept.store(self.kept.load(Ordering::Relaxed).saturating_add(bytes), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Count bytes that the statement holds already, even if that is too much:
+    /// the next `add` fails then, also one of 0 bytes.
+    pub(crate) fn owe(&self, bytes: usize) {
+        if self.keep(bytes).is_err() { self.kept.store(self.kept.load(Ordering::Relaxed).saturating_add(bytes), Ordering::Relaxed); }
     }
 
     /// The statement ended.
@@ -253,9 +455,7 @@ impl Meter {
         let granted = self.granted.load(Ordering::Relaxed);
         let others = self.statement.as_ref().map_or(0, |all| all.load(Ordering::Relaxed).saturating_sub(granted));
         if total.saturating_add(others) > most {
-            return Err(refused(format!(
-                "The statement needs more than {} bytes of memory, the most for one statement: three quarters of RATTLEDB_QUERY_MEMORY.",
-                most)));
+            return Err(too_much(most));
         }
         let mut want = total.saturating_add(STEP - 1) / STEP * STEP;
         want = want.min(most).max(total);
@@ -271,6 +471,10 @@ impl Meter {
         self.granted.store(want, Ordering::Relaxed);
         Ok(())
     }
+}
+
+fn too_much(most: usize) -> SqlError {
+    refused(format!("The statement needs more than {} bytes of memory, the most for one statement: three quarters of RATTLEDB_QUERY_MEMORY.", most))
 }
 
 fn refused(detail: String) -> SqlError {

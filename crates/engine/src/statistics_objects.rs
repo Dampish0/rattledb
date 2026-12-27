@@ -169,7 +169,7 @@ impl StatisticsObject {
 pub(super) fn text_array(items: &[String], ty: Type) -> Value {
     let n = i32::try_from(items.len()).unwrap_or(0);
     types::Array::new(vec![(n, 1)], items.iter().map(|s| Some(Value::Text(s.clone()))).collect())
-        .map_or(Value::Null, |a| Value::Array(ty, Box::new(a)))
+        .map_or(Value::Null, |a| Value::Array(ty, std::sync::Arc::new(a)))
 }
 
 impl Engine {

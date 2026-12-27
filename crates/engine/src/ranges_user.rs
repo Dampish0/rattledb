@@ -113,17 +113,11 @@ impl Engine {
     }
 
     /// Binary input of a user's range or multirange.
-    pub(super) fn range_receive(&self,ty: Type,bytes: &[u8]) -> Result<Value,SqlError> {
+    pub(super) fn range_receive(&self,ty: Type,bytes: &[u8],depth: u32) -> Result<Value,SqlError> {
         let (id,r,multi) = self.range_entry(ty).ok_or_else(no_type)?;
         let family = (Type::Named(id),Type::Named(multi_oid(id)),r.subtype);
         types::spans::receive_user(family,multi,bytes,&|data| {
-            let value = match r.subtype {
-                Type::Named(_) => {
-                    let s = std::str::from_utf8(data).map_err(|_| no_type())?;
-                    self.value_at(r.subtype,&Value::Text(s.to_string()),false,1)?
-                }
-                _ => types::receive(r.subtype,data)?,
-            };
+            let value = self.own_binary(r.subtype,data,depth)?;
             self.check_typed(r.domain,r.subtype,&value)?;
             Ok(value)
         })

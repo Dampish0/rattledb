@@ -1,0 +1,740 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE SCHEMA one;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+CREATE SCHEMA two;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 5)
+SET search_path = one;
+--
+tag: SET
+
+=== #4 (line 6)
+CREATE TEXT SEARCH CONFIGURATION tc1 (COPY = pg_catalog.english);
+--
+tag: CREATE TEXT SEARCH CONFIGURATION
+
+=== #5 (line 7)
+CREATE TEXT SEARCH CONFIGURATION two.tc1 (COPY = pg_catalog.simple);
+--
+tag: CREATE TEXT SEARCH CONFIGURATION
+
+=== #6 (line 8)
+CREATE SEQUENCE sq1;
+--
+tag: CREATE SEQUENCE
+
+=== #7 (line 9)
+CREATE SEQUENCE two.sq1 START 100;
+--
+tag: CREATE SEQUENCE
+
+=== #8 (line 10)
+CREATE TYPE ty1 AS (a int);
+--
+tag: CREATE TYPE
+
+=== #9 (line 11)
+CREATE TABLE td1 (id int, body text, v tsvector GENERATED ALWAYS AS (to_tsvector('tc1', body)) STORED, r regconfig DEFAULT 'tc1');
+--
+tag: CREATE TABLE
+
+=== #10 (line 12)
+INSERT INTO td1(id, body) VALUES (1, 'big houses') RETURNING *;
+--
+columns: id (int4 23) | body (text 25) | v (? 3614) | r (? 3734)
+row: 1 | big houses | 'big':1 'hous':2 | tc1
+tag: INSERT 0 1
+
+=== #11 (line 13)
+INSERT INTO td1(id, body) SELECT g, 'word' || g FROM generate_series(100, 3000) g;
+--
+tag: INSERT 0 2901
+
+=== #12 (line 14)
+CREATE INDEX td1i ON td1 USING gin (to_tsvector('tc1', body));
+--
+tag: CREATE INDEX
+
+=== #13 (line 15)
+CREATE INDEX td1j ON td1 (length(to_tsvector('tc1'::regconfig, body)));
+--
+tag: CREATE INDEX
+
+=== #14 (line 16)
+ALTER TABLE td1 ADD CONSTRAINT td1c CHECK (to_tsvector('tc1', body) @@ 'hous' OR id > 1);
+--
+tag: ALTER TABLE
+
+=== #15 (line 17)
+CREATE VIEW tv1 AS SELECT id, to_tsvector('tc1', body) AS x, 'tc1'::regconfig AS c FROM td1 WHERE id < 100;
+--
+tag: CREATE VIEW
+
+=== #16 (line 18)
+CREATE MATERIALIZED VIEW tm1 AS SELECT id, to_tsvector('tc1', body) AS x FROM td1 WHERE id < 100;
+--
+tag: SELECT 1
+
+=== #17 (line 19)
+CREATE DOMAIN dc1 AS text CHECK (to_tsvector('tc1', VALUE) @@ 'hous');
+--
+tag: CREATE DOMAIN
+
+=== #18 (line 20)
+CREATE TABLE ts1 (i int, c text DEFAULT 'sq1'::regclass::text, d regclass DEFAULT 'sq1', t regtype DEFAULT 'ty1', n regnamespace DEFAULT 'one', p regproc DEFAULT 'now');
+--
+tag: CREATE TABLE
+
+=== #19 (line 21)
+CREATE VIEW tv2 AS SELECT 'sq1'::regclass::oid = d::oid AS same, i FROM ts1;
+--
+tag: CREATE VIEW
+
+=== #20 (line 22)
+INSERT INTO ts1 VALUES (1);
+--
+tag: INSERT 0 1
+
+=== #21 (line 23)
+ANALYZE td1;
+--
+tag: ANALYZE
+
+=== #22 (line 24)
+REINDEX TABLE td1;
+--
+tag: REINDEX
+
+=== #23 (line 25)
+VACUUM FULL td1;
+--
+tag: VACUUM
+
+=== #24 (line 26)
+CLUSTER td1 USING td1j;
+--
+tag: CLUSTER
+
+=== #25 (line 27)
+SET search_path = two;
+--
+tag: SET
+
+=== #26 (line 28)
+INSERT INTO one.td1(id, body) VALUES (2, 'houses') RETURNING *;
+--
+columns: id (int4 23) | body (text 25) | v (? 3614) | r (? 3734)
+row: 2 | houses | 'hous':1 | one.tc1
+tag: INSERT 0 1
+
+=== #27 (line 29)
+INSERT INTO one.td1(id, body) VALUES (1, 'houses the');
+--
+tag: INSERT 0 1
+
+=== #28 (line 30)
+INSERT INTO one.ts1 VALUES (2) RETURNING *;
+--
+columns: i (int4 23) | c (text 25) | d (? 2205) | t (? 2206) | n (? 4089) | p (? 24)
+row: 2 | one.sq1 | one.sq1 | one.ty1 | one | now
+tag: INSERT 0 1
+
+=== #29 (line 31)
+SELECT id, v, r FROM one.td1 WHERE id < 100 ORDER BY id, body;
+--
+columns: id (int4 23) | v (? 3614) | r (? 3734)
+row: 1 | 'big':1 'hous':2 | one.tc1
+row: 1 | 'hous':1 | one.tc1
+row: 2 | 'hous':1 | one.tc1
+tag: SELECT 3
+
+=== #30 (line 32)
+SELECT * FROM one.tv1 ORDER BY id, x::text;
+--
+columns: id (int4 23) | x (? 3614) | c (? 3734)
+row: 1 | 'big':1 'hous':2 | one.tc1
+row: 1 | 'hous':1 | one.tc1
+row: 2 | 'hous':1 | one.tc1
+tag: SELECT 3
+
+=== #31 (line 33)
+REFRESH MATERIALIZED VIEW one.tm1;
+--
+tag: REFRESH MATERIALIZED VIEW
+
+=== #32 (line 34)
+SELECT * FROM one.tm1 ORDER BY id, x::text;
+--
+columns: id (int4 23) | x (? 3614)
+row: 1 | 'big':1 'hous':2
+row: 1 | 'hous':1
+row: 2 | 'hous':1
+tag: SELECT 3
+
+=== #33 (line 35)
+SELECT 'houses'::one.dc1;
+--
+columns: dc1 (text 25)
+row: houses
+tag: SELECT 1
+
+=== #34 (line 36)
+SELECT * FROM one.tv2 ORDER BY i;
+--
+columns: same (bool 16) | i (int4 23)
+row: t | 1
+row: t | 2
+tag: SELECT 2
+
+=== #35 (line 37)
+SELECT * FROM one.ts1 ORDER BY i;
+--
+columns: i (int4 23) | c (text 25) | d (? 2205) | t (? 2206) | n (? 4089) | p (? 24)
+row: 1 | sq1 | one.sq1 | one.ty1 | one | now
+row: 2 | one.sq1 | one.sq1 | one.ty1 | one | now
+tag: SELECT 2
+
+=== #36 (line 38)
+UPDATE one.td1 SET body = 'more houses' WHERE id = 2 RETURNING v;
+--
+columns: v (? 3614)
+row: 'hous':2
+tag: UPDATE 1
+
+=== #37 (line 39)
+EXPLAIN (COSTS OFF) SELECT id FROM one.td1 WHERE to_tsvector('one.tc1', body) @@ 'word77';
+--
+columns: "QUERY PLAN" (text 25)
+row: Bitmap Heap Scan on td1
+row: "  Recheck Cond: (to_tsvector('one.tc1'::regconfig, body) @@ '''word77'''::tsquery)"
+row: "  ->  Bitmap Index Scan on td1i"
+row: "        Index Cond: (to_tsvector('one.tc1'::regconfig, body) @@ '''word77'''::tsquery)"
+tag: EXPLAIN
+
+=== #38 (line 40)
+SELECT id FROM one.td1 WHERE to_tsvector('one.tc1', body) @@ 'hous' ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 2
+tag: SELECT 3
+
+=== #39 (line 41)
+SELECT id FROM one.td1 WHERE to_tsvector('tc1', body) @@ 'houses' ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 2
+tag: SELECT 3
+
+=== #40 (line 42)
+REINDEX TABLE one.td1;
+--
+tag: REINDEX
+
+=== #41 (line 43)
+SET search_path = pg_catalog;
+--
+tag: SET
+
+=== #42 (line 44)
+INSERT INTO one.td1(id, body) VALUES (3, 'houses');
+--
+tag: INSERT 0 1
+
+=== #43 (line 45)
+ALTER TABLE one.td1 DROP COLUMN v;
+--
+tag: ALTER TABLE
+
+=== #44 (line 46)
+ALTER TABLE one.td1 ALTER body TYPE varchar;
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #45 (line 47)
+CREATE TABLE one.td2 (LIKE one.td1 INCLUDING ALL);
+--
+tag: CREATE TABLE
+
+=== #46 (line 48)
+SELECT pg_get_indexdef('one.td1i'::regclass);
+--
+columns: pg_get_indexdef (text 25)
+row: CREATE INDEX td1i ON one.td1 USING gin (to_tsvector('one.tc1'::regconfig, body))
+tag: SELECT 1
+
+=== #47 (line 49)
+SELECT pg_get_indexdef('one.td1j'::regclass);
+--
+columns: pg_get_indexdef (text 25)
+row: CREATE INDEX td1j ON one.td1 USING btree (length(to_tsvector('one.tc1'::regconfig, body)))
+tag: SELECT 1
+
+=== #48 (line 50)
+SELECT pg_get_viewdef('one.tv1'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id,\n    to_tsvector('one.tc1'::regconfig, body) AS x,\n    'one.tc1'::regconfig AS c\n   FROM one.td1\n  WHERE (id < 100);"
+tag: SELECT 1
+
+=== #49 (line 51)
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'td1c' AND conrelid = 'one.td1'::regclass;
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK (((to_tsvector('one.tc1'::regconfig, body) @@ '''hous'''::tsquery) OR (id > 1)))
+tag: SELECT 1
+
+=== #50 (line 52)
+SELECT attrelid::regclass::text, attname, pg_get_expr(adbin, adrelid) FROM pg_attrdef JOIN pg_attribute ON attrelid = adrelid AND attnum = adnum WHERE adrelid IN ('one.td1'::regclass, 'one.td2'::regclass, 'one.ts1'::regclass) ORDER BY 1, attnum;
+--
+columns: attrelid (text 25) | attname (name 19) | pg_get_expr (text 25)
+row: one.td1 | r | 'one.tc1'::regconfig
+row: one.td2 | r | 'one.tc1'::regconfig
+row: one.ts1 | c | "('one.sq1'::regclass)::text"
+row: one.ts1 | d | 'one.sq1'::regclass
+row: one.ts1 | t | 'one.ty1'::regtype
+row: one.ts1 | n | 'one'::regnamespace
+row: one.ts1 | p | 'now'::regproc
+tag: SELECT 7
+
+=== #51 (line 54)
+ALTER TEXT SEARCH CONFIGURATION one.tc1 RENAME TO "New One";
+--
+tag: ALTER TEXT SEARCH CONFIGURATION
+
+=== #52 (line 55)
+ALTER SCHEMA one RENAME TO three;
+--
+tag: ALTER SCHEMA
+
+=== #53 (line 56)
+ALTER TEXT SEARCH CONFIGURATION three."New One" SET SCHEMA two;
+--
+tag: ALTER TEXT SEARCH CONFIGURATION
+
+=== #54 (line 57)
+ALTER SEQUENCE three.sq1 RENAME TO sq9;
+--
+tag: ALTER SEQUENCE
+
+=== #55 (line 58)
+INSERT INTO three.td1(id, body) VALUES (4, 'houses') RETURNING *;
+--
+columns: id (int4 23) | body (text 25) | r (? 3734)
+row: 4 | houses | "two.\"New One\""
+tag: INSERT 0 1
+
+=== #56 (line 59)
+INSERT INTO three.ts1 VALUES (3) RETURNING *;
+--
+columns: i (int4 23) | c (text 25) | d (? 2205) | t (? 2206) | n (? 4089) | p (? 24)
+row: 3 | three.sq9 | three.sq9 | three.ty1 | three | now
+tag: INSERT 0 1
+
+=== #57 (line 60)
+SELECT id FROM three.td1 WHERE to_tsvector('two."New One"', body) @@ 'hous' ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 5
+
+=== #58 (line 61)
+SELECT x, c FROM three.tv1 ORDER BY id, x::text;
+--
+columns: x (? 3614) | c (? 3734)
+row: 'big':1 'hous':2 | "two.\"New One\""
+row: 'hous':1 | "two.\"New One\""
+row: 'hous':2 | "two.\"New One\""
+row: 'hous':1 | "two.\"New One\""
+row: 'hous':1 | "two.\"New One\""
+tag: SELECT 5
+
+=== #59 (line 62)
+SELECT pg_get_indexdef('three.td1i'::regclass);
+--
+columns: pg_get_indexdef (text 25)
+row: "CREATE INDEX td1i ON three.td1 USING gin (to_tsvector('two.\"New One\"'::regconfig, body))"
+tag: SELECT 1
+
+=== #60 (line 63)
+DROP SEQUENCE three.sq9;
+--
+ERROR 2BP01 cannot drop sequence three.sq9 because other objects depend on it
+
+=== #61 (line 64)
+DROP TEXT SEARCH CONFIGURATION two."New One";
+--
+ERROR 2BP01 cannot drop text search configuration two."New One" because other objects depend on it
+
+=== #62 (line 65)
+DROP TABLE three.td2;
+--
+tag: DROP TABLE
+
+=== #63 (line 66)
+DROP SCHEMA three CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 8 other objects
+tag: DROP SCHEMA
+
+=== #64 (line 67)
+DROP TEXT SEARCH CONFIGURATION two."New One";
+--
+tag: DROP TEXT SEARCH CONFIGURATION
+
+=== #65 (line 68)
+DROP SCHEMA two CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA
+
+=== #66 (line 70)
+CREATE SCHEMA one;
+--
+tag: CREATE SCHEMA
+
+=== #67 (line 71)
+CREATE SCHEMA two;
+--
+tag: CREATE SCHEMA
+
+=== #68 (line 72)
+SET search_path = one;
+--
+tag: SET
+
+=== #69 (line 73)
+CREATE TEXT SEARCH CONFIGURATION tc1 (COPY = pg_catalog.english);
+--
+tag: CREATE TEXT SEARCH CONFIGURATION
+
+=== #70 (line 74)
+CREATE TEXT SEARCH CONFIGURATION two.tc1 (COPY = pg_catalog.simple);
+--
+tag: CREATE TEXT SEARCH CONFIGURATION
+
+=== #71 (line 75)
+CREATE FUNCTION f1(t text, c regconfig DEFAULT 'tc1') RETURNS tsvector LANGUAGE sql STABLE AS $$ SELECT to_tsvector(c, t) $$;
+--
+tag: CREATE FUNCTION
+
+=== #72 (line 76)
+CREATE FUNCTION f2(t text) RETURNS tsvector LANGUAGE sql STABLE BEGIN ATOMIC SELECT to_tsvector('tc1', t); END;
+--
+tag: CREATE FUNCTION
+
+=== #73 (line 77)
+CREATE FUNCTION f3(t text) RETURNS tsvector LANGUAGE sql STABLE RETURN to_tsvector('tc1'::regconfig, t);
+--
+tag: CREATE FUNCTION
+
+=== #74 (line 78)
+CREATE TABLE p1 (a text);
+--
+tag: CREATE TABLE
+
+=== #75 (line 79)
+INSERT INTO p1 VALUES ('houses'), ('houses big');
+--
+tag: INSERT 0 2
+
+=== #76 (line 80)
+CREATE POLICY po ON p1 USING (to_tsvector('tc1', a) @@ 'hous');
+--
+tag: CREATE POLICY
+
+=== #77 (line 81)
+CREATE RULE ru AS ON INSERT TO p1 WHERE to_tsvector('tc1', new.a) @@ 'cat' DO INSTEAD NOTHING;
+--
+tag: CREATE RULE
+
+=== #78 (line 82)
+CREATE FUNCTION trf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'fired %', new.a; RETURN new; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #79 (line 83)
+CREATE TRIGGER tr BEFORE INSERT ON p1 FOR EACH ROW WHEN (to_tsvector('tc1', new.a) @@ 'dog') EXECUTE FUNCTION trf();
+--
+tag: CREATE TRIGGER
+
+=== #80 (line 84)
+CREATE STATISTICS st ON (to_tsvector('tc1', a)::text), a FROM p1;
+--
+tag: CREATE STATISTICS
+
+=== #81 (line 85)
+CREATE TABLE pp (a text) PARTITION BY HASH ((to_tsvector('tc1', a)::text));
+--
+tag: CREATE TABLE
+
+=== #82 (line 86)
+CREATE TABLE pp1 PARTITION OF pp FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+--
+tag: CREATE TABLE
+
+=== #83 (line 87)
+CREATE TABLE pp2 PARTITION OF pp FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+--
+tag: CREATE TABLE
+
+=== #84 (line 88)
+SET search_path = two;
+--
+tag: SET
+
+=== #85 (line 89)
+SELECT one.f1('houses'), one.f2('houses'), one.f3('houses');
+--
+columns: f1 (? 3614) | f2 (? 3614) | f3 (? 3614)
+row: 'hous':1 | 'hous':1 | 'hous':1
+tag: SELECT 1
+
+=== #86 (line 90)
+INSERT INTO one.p1 VALUES ('cats'), ('dogs'), ('x');
+--
+notice: NOTICE 00000 fired dogs
+tag: INSERT 0 2
+
+=== #87 (line 91)
+SELECT * FROM one.p1 ORDER BY a;
+--
+columns: a (text 25)
+row: dogs
+row: houses
+row: houses big
+row: x
+tag: SELECT 4
+
+=== #88 (line 92)
+INSERT INTO one.pp VALUES ('houses');
+--
+tag: INSERT 0 1
+
+=== #89 (line 93)
+SELECT count(*) FROM one.pp WHERE to_tsvector('one.tc1', a)::text = '''hous'':1';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #90 (line 94)
+ANALYZE one.p1;
+--
+tag: ANALYZE
+
+=== #91 (line 95)
+SELECT pg_get_function_arguments('one.f1'::regproc);
+--
+columns: pg_get_function_arguments (text 25)
+row: t text, c regconfig DEFAULT 'one.tc1'::regconfig
+tag: SELECT 1
+
+=== #92 (line 96)
+SELECT pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'po';
+--
+columns: pg_get_expr (text 25)
+row: "(to_tsvector('one.tc1'::regconfig, a) @@ '''hous'''::tsquery)"
+tag: SELECT 1
+
+=== #93 (line 97)
+SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'ru';
+--
+columns: pg_get_ruledef (text 25)
+row: "CREATE RULE ru AS\n    ON INSERT TO one.p1\n   WHERE (to_tsvector('one.tc1'::regconfig, new.a) @@ '''cat'''::tsquery) DO INSTEAD NOTHING;"
+tag: SELECT 1
+
+=== #94 (line 98)
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr';
+--
+columns: pg_get_triggerdef (text 25)
+row: CREATE TRIGGER tr BEFORE INSERT ON one.p1 FOR EACH ROW WHEN ((to_tsvector('one.tc1'::regconfig, new.a) @@ '''dog'''::tsquery)) EXECUTE FUNCTION one.trf()
+tag: SELECT 1
+
+=== #95 (line 99)
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname = 'st';
+--
+columns: pg_get_statisticsobjdef (text 25)
+row: CREATE STATISTICS one.st ON a, (to_tsvector('one.tc1'::regconfig, a)::text) FROM one.p1
+tag: SELECT 1
+
+=== #96 (line 100)
+SELECT pg_get_partkeydef('one.pp'::regclass);
+--
+columns: pg_get_partkeydef (text 25)
+row: HASH (((to_tsvector('one.tc1'::regconfig, a))::text))
+tag: SELECT 1
+
+=== #97 (line 101)
+ALTER TABLE one.p1 RENAME a TO b;
+--
+tag: ALTER TABLE
+
+=== #98 (line 102)
+ALTER TEXT SEARCH CONFIGURATION one.tc1 RENAME TO tc2;
+--
+tag: ALTER TEXT SEARCH CONFIGURATION
+
+=== #99 (line 103)
+SELECT one.f1('houses'), one.f2('houses'), one.f3('houses');
+--
+columns: f1 (? 3614) | f2 (? 3614) | f3 (? 3614)
+row: 'hous':1 | 'hous':1 | 'hous':1
+tag: SELECT 1
+
+=== #100 (line 104)
+INSERT INTO one.p1 VALUES ('cats'), ('dogs'), ('x');
+--
+ERROR 42703 record "new" has no field "a"
+
+=== #101 (line 105)
+INSERT INTO one.pp VALUES ('houses');
+--
+tag: INSERT 0 1
+
+=== #102 (line 106)
+ANALYZE one.p1;
+--
+tag: ANALYZE
+
+=== #103 (line 107)
+SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname = 'st';
+--
+columns: pg_get_statisticsobjdef (text 25)
+row: CREATE STATISTICS one.st ON b, (to_tsvector('one.tc2'::regconfig, b)::text) FROM one.p1
+tag: SELECT 1
+
+=== #104 (line 108)
+RESET search_path;
+--
+tag: RESET
+
+=== #105 (line 109)
+DROP SCHEMA one, two CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 8 other objects
+tag: DROP SCHEMA
+
+=== #106 (line 111)
+CREATE SCHEMA one;
+--
+tag: CREATE SCHEMA
+
+=== #107 (line 112)
+CREATE SCHEMA two;
+--
+tag: CREATE SCHEMA
+
+=== #108 (line 113)
+SET search_path = one;
+--
+tag: SET
+
+=== #109 (line 114)
+CREATE COLLATION co1 (PROVIDER = libc, LOCALE = 'C');
+--
+tag: CREATE COLLATION
+
+=== #110 (line 115)
+CREATE DOMAIN dd AS text COLLATE co1;
+--
+tag: CREATE DOMAIN
+
+=== #111 (line 116)
+CREATE TABLE c1 (a dd, b text, CONSTRAINT cc CHECK (b COLLATE co1 > 'A' OR b IS NULL));
+--
+tag: CREATE TABLE
+
+=== #112 (line 117)
+CREATE VIEW cv AS SELECT b COLLATE co1 AS b FROM c1 ORDER BY b COLLATE co1;
+--
+tag: CREATE VIEW
+
+=== #113 (line 118)
+SET search_path = two;
+--
+tag: SET
+
+=== #114 (line 119)
+CREATE TABLE c2 (a one.dd);
+--
+tag: CREATE TABLE
+
+=== #115 (line 120)
+ALTER TABLE one.c1 ADD c one.dd;
+--
+tag: ALTER TABLE
+
+=== #116 (line 121)
+INSERT INTO one.c1(b) VALUES ('b');
+--
+tag: INSERT 0 1
+
+=== #117 (line 122)
+SELECT * FROM one.cv;
+--
+columns: b (text 25)
+row: b
+tag: SELECT 1
+
+=== #118 (line 123)
+SELECT attrelid::regclass::text, attname, collname FROM pg_attribute JOIN pg_collation c ON c.oid = attcollation WHERE attrelid IN ('c2'::regclass, 'one.c1'::regclass) AND attnum > 0 ORDER BY 1, attnum;
+--
+columns: attrelid (text 25) | attname (name 19) | collname (name 19)
+row: c2 | a | co1
+row: one.c1 | a | co1
+row: one.c1 | b | default
+row: one.c1 | c | co1
+tag: SELECT 4
+
+=== #119 (line 124)
+SELECT collname FROM pg_type JOIN pg_collation c ON c.oid = typcollation WHERE typname = 'dd';
+--
+columns: collname (name 19)
+row: co1
+tag: SELECT 1
+
+=== #120 (line 125)
+SELECT pg_get_viewdef('one.cv'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT (b COLLATE one.co1) AS b\n   FROM one.c1\n  ORDER BY (b COLLATE one.co1);"
+tag: SELECT 1
+
+=== #121 (line 126)
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'cc';
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK ((((b COLLATE one.co1) > 'A'::text) OR (b IS NULL)))
+tag: SELECT 1
+
+=== #122 (line 127)
+DROP TABLE c2;
+--
+tag: DROP TABLE
+
+=== #123 (line 128)
+RESET search_path;
+--
+tag: RESET
+
+=== #124 (line 129)
+DROP SCHEMA one, two CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA

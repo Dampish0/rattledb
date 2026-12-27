@@ -200,14 +200,14 @@ pub(crate) fn heap(s: &State, rel: u32) -> Result<Arc<Heap>, SqlError> {
 const SAMPLE: usize = 64;
 
 /// A row as a scan finds it.
-enum Stored<'a> {
+pub(crate) enum Stored<'a> {
     /// Of a temporary table.
     Row(&'a [Value]),
     Bytes(&'a [u8]),
 }
 
 impl Stored<'_> {
-    fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
+    pub(crate) fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
         match self {
             Stored::Row(values) => {
                 row.clear();
@@ -340,7 +340,7 @@ impl Txn {
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
     /// How many edits that is. Each pair of a new index counts as one.
     pub fn edit_count(&self) -> usize {
-        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), Edit::Renew(_, new) => new.count(), _ => 1 }))
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), Edit::Renew(_, new) => new.count(), Edit::Block(_, new) => new.count(), _ => 1 }))
     }
 
     /// Whether a table got a new file, which `edit_count` doesn't show.
@@ -618,7 +618,7 @@ impl Txn {
         }
     }
 
-    fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
+    pub(crate) fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Stored) -> Result<bool, SqlError> {
         if let Some(rows) = self.temp.rows(rel) {
             for (&tid,row) in rows { if !visit(tid,Stored::Row(row))? { break; } }

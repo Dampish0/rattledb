@@ -65,7 +65,7 @@ fn order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// Every parameter, sorted by lower-case name.
 pub fn all() -> &'static [Setting] { &SETTINGS }
 
-static SETTINGS: [Setting; 230] = [
+static SETTINGS: [Setting; 232] = [
     row("allow_in_place_tablespaces", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
         "Allows tablespaces directly inside pg_tblspc, for testing.", "", Fixed),
     row("allow_system_table_mods", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
@@ -386,6 +386,10 @@ static SETTINGS: [Setting; 230] = [
         "Sets the threshold used by the <% operator.", "Valid range is 0.0 .. 1.0.", Used),
     row("plan_cache_mode", Enum, "user", "", "auto", ("", ""), "auto,force_generic_plan,force_custom_plan", "Query Tuning / Other Planner Options",
         "Controls the planner's selection of custom or generic plan.", "Prepared statements can have custom and generic plans, and the planner will attempt to choose which is better.  This can be set to override the default behavior.", Free),
+    row("plpgsql.check_asserts", Bool, "user", "", "on", ("", ""), "", "Customized Options",
+        "Perform checks given in ASSERT statements.", "", Used),
+    row("plpgsql.variable_conflict", Enum, "superuser", "", "error", ("", ""), "error,use_variable,use_column", "Customized Options",
+        "Sets handling of conflicts between PL/pgSQL variable names and table column names.", "", Used),
     row("port", Int, "postmaster", "", "5432", ("1", "65535"), "", "Connections and Authentication / Connection Settings",
         "Sets the TCP port the server listens on.", "", Server),
     row("quote_all_identifiers", Bool, "user", "", "off", ("", ""), "", "Version and Platform Compatibility / Previous PostgreSQL Versions",

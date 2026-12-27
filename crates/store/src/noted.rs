@@ -9,25 +9,25 @@ use btree::NewPair;
 /// Fewer rows or pairs than this are noted one by one.
 const LEAST: usize = 1000;
 /// How many are worth another thread.
-const SHARE: usize = 2048;
+pub(crate) const SHARE: usize = 2048;
 /// How many a leaf gets that is cut from a long run. A share is a multiple of
 /// it, so that only the last leaf of a run is a small one.
 const LEAF: usize = 96;
 
 /// What a thread does to its share of the work.
-struct Part<J,M> {
+pub(crate) struct Part<J,M> {
     job: Option<J>,
-    made: Option<M>,
+    pub made: Option<M>,
 }
 
 impl<J,M> Part<J,M> {
-    fn of(job: J) -> Part<J,M> { Part { job: Some(job), made: None } }
+    pub(crate) fn of(job: J) -> Part<J,M> { Part { job: Some(job), made: None } }
 
     fn run(&mut self, make: fn(J) -> M) { if let Some(job) = self.job.take() { self.made = Some(make(job)); } }
 }
 
 /// `make` for each of these, all but one in a thread of its own.
-fn spread<J: Send, M: Send>(parts: &mut [Part<J,M>], make: fn(J) -> M) {
+pub(crate) fn spread<J: Send, M: Send>(parts: &mut [Part<J,M>], make: fn(J) -> M) {
     std::thread::scope(|s| {
         let mut rest = parts.iter_mut();
         let own = rest.next();

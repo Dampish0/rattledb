@@ -133,13 +133,17 @@ holds their row locks. The records are read and their locks taken before
 the server accepts connections, and again when a standby is promoted.
 
 A transaction on the private path keeps its log as it is. One that went
-to the serialized path (`DO`, a very large write) has its
-physical changes undone at PREPARE and keeps the same logical log, built
-from its command journal. It holds exclusive writer admission until it
-is finished, so every other writer of the database waits. It also gets a
-new transaction ID at COMMIT PREPARED: the rows' `xmin` differs from
-`pg_prepared_xacts.transaction`. A transaction that changed definitions
-cannot be prepared (`0A000`).
+to the serialized path (a very large write) has its physical changes undone
+at PREPARE and keeps the same logical log, built from its command journal.
+It holds exclusive writer admission until it is finished, so every other
+writer of the database waits. It also gets a new transaction ID at COMMIT
+PREPARED: the rows' `xmin` differs from `pg_prepared_xacts.transaction`.
+
+A transaction cannot be prepared (`0A000`, and it rolls back) if it changed
+definitions, or made, removed or extended a large object by a page, or if it
+ran an UPDATE on the serialized path. The command journal doesn't name the
+index entries that an update kept because its row stayed in place, and a
+replay may have to move that row.
 
 Serializable predicate locks are kept in memory. After a restart a
 prepared serializable transaction keeps its row and table locks, but new

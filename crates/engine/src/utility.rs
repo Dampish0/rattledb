@@ -374,10 +374,10 @@ impl Engine {
 
     /// The elements of `a` along its first dimension, in a random order, and at most `count` of them.
     fn shuffled(&self, ty: Type, a: &array::Array<Value>, count: Option<usize>) -> Res<Value> {
-        let Some(&(length,low)) = a.shape().first() else { return Ok(Value::Array(ty,Box::new(a.clone()))); };
+        let Some(&(length,low)) = a.shape().first() else { return Ok(Value::Array(ty,std::sync::Arc::new(a.clone()))); };
         let length = usize::try_from(length).unwrap_or(0);
         let wanted = count.unwrap_or(length).min(length);
-        if wanted == 0 { return Ok(Value::Array(ty,Box::new(array::Array::empty()))); }
+        if wanted == 0 { return Ok(Value::Array(ty,std::sync::Arc::new(array::Array::empty()))); }
         let size = a.unnest().len().checked_div(length).unwrap_or(0);
         let items: Vec<&Option<Value>> = a.unnest().collect();
         let mut data = Vec::new();
@@ -387,7 +387,7 @@ impl Engine {
         }
         let mut dims = a.shape().to_vec();
         if let Some(d) = dims.first_mut() { *d = (i32::try_from(wanted).unwrap_or(i32::MAX),if count.is_some() { 1 } else { low }); }
-        Ok(Value::Array(ty,Box::new(array::Array::new(dims,data)?)))
+        Ok(Value::Array(ty,std::sync::Arc::new(array::Array::new(dims,data)?)))
     }
 
     /// The functions of this module. The arguments aren't NULL, but for `similar_escape`.

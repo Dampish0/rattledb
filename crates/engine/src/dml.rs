@@ -112,7 +112,11 @@ impl Engine {
                         // type. Other coercions must happen after DISTINCT and LIMIT.
                         let b = &mut target.bound;
                         if b.ty == Type::Unknown { *b = binder.assign(b.clone(), column)?; }
-                        projection.push(binder.assign(Bound::new(Kind::Column(n), b.ty, b.pos), column)?);
+                        // A `regclass` goes into a string as its name, a vector as its text.
+                        let wire = b.wire().or_else(|| target.wire.map(|w| w.0)).or_else(|| builtin::wire(b).map(|w| w.0))
+                            .filter(|&oid| matches!(oid,22 | 30) || builtin_domains::is_wire(oid));
+                        let kind = match wire { Some(oid) => Kind::WireColumn(n,oid), None => Kind::Column(n) };
+                        projection.push(binder.assign(Bound::new(kind, b.ty, b.pos), column)?);
                     } else {
                         projection.push(self.default_below(&stored,i,column)?);
                     }
@@ -360,7 +364,7 @@ impl Engine {
     fn new_row(&self, bound: &[Bound], input: &[Value]) -> Result<Row,SqlError> {
         let make = || {
             let execution = Execution::new(self);
-            bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()
+            crate::eval::each(&execution,bound.iter(),input,&[])
         };
         if bound.iter().any(Bound::can_call) { self.beside_rows(true,make) } else { make() }
     }

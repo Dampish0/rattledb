@@ -1,0 +1,1245 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 5)
+-- setup
+drop table if exists anr, anr_big, anr_child, anr_long, anr_few cascade;
+--
+(setup: output not checked)
+
+=== #2 (line 6)
+create table anr (id int primary key, a int, b int, t text, pad varchar(60), e int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 7)
+insert into anr select i, i % 50, i * 37 % 3001, 'row ' || i, repeat('p', i % 50), i from generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #4 (line 8)
+create table anr_big (id int primary key, a int, b int, t text, pad text, c int, e int);
+--
+tag: CREATE TABLE
+
+=== #5 (line 9)
+insert into anr_big select i, i % 1000, i * 37 % 40009, 'row ' || i, repeat('x', 50), i, i from generate_series(1, 40000) i;
+--
+tag: INSERT 0 40000
+
+=== #6 (line 10)
+create index anr_b on anr (b desc, id) include (a);
+--
+tag: CREATE INDEX
+
+=== #7 (line 11)
+create unique index anr_t on anr (lower(t));
+--
+tag: CREATE INDEX
+
+=== #8 (line 12)
+create index anr_part on anr (e) where a = 3;
+--
+tag: CREATE INDEX
+
+=== #9 (line 13)
+create index anr_big_b on anr_big (b);
+--
+tag: CREATE INDEX
+
+=== #10 (line 14)
+create index anr_big_t on anr_big (t text_pattern_ops);
+--
+tag: CREATE INDEX
+
+=== #11 (line 15)
+delete from anr where id % 10 = 4;
+--
+tag: DELETE 300
+
+=== #12 (line 16)
+delete from anr_big where id between 1000 and 1999 or id % 7 = 0;
+--
+tag: DELETE 6571
+
+=== #13 (line 18)
+create function anr_same(which text) returns text language plpgsql as $$
+declare plain text; found text; --
+begin
+  set local enable_indexscan = off; set local enable_bitmapscan = off; set local enable_indexonlyscan = off; set local enable_seqscan = on; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where b between 100 and 2500' into plain; --
+  set local enable_indexscan = on; set local enable_bitmapscan = on; set local enable_indexonlyscan = on; set local enable_seqscan = off; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where b between 100 and 2500' into found; --
+  if plain is distinct from found then return 'different'; end if; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where id > 0' into found; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where id + 0 > 0' into plain; --
+  return case when plain = found then 'same' else 'different' end; --
+end $$;
+--
+tag: CREATE FUNCTION
+
+=== #14 (line 30)
+select anr_same('anr'), anr_same('anr_big');
+--
+columns: anr_same (text 25) | anr_same (text 25)
+row: same | same
+tag: SELECT 1
+
+=== #15 (line 33)
+alter table anr add column r float8 default random();
+--
+tag: ALTER TABLE
+
+=== #16 (line 34)
+alter table anr add column u uuid default gen_random_uuid();
+--
+tag: ALTER TABLE
+
+=== #17 (line 35)
+alter table anr add column g int generated always as (a + 1) stored;
+--
+tag: ALTER TABLE
+
+=== #18 (line 36)
+alter table anr alter column e type bigint;
+--
+tag: ALTER TABLE
+
+=== #19 (line 37)
+alter table anr_big add column r float8 default random();
+--
+tag: ALTER TABLE
+
+=== #20 (line 38)
+alter table anr_big add column u uuid default gen_random_uuid();
+--
+tag: ALTER TABLE
+
+=== #21 (line 39)
+alter table anr_big add column g int generated always as (a + 1) stored;
+--
+tag: ALTER TABLE
+
+=== #22 (line 40)
+alter table anr_big alter column e type bigint;
+--
+tag: ALTER TABLE
+
+=== #23 (line 41)
+select count(*), count(distinct r) > 2600, min(r) >= 0, max(r) < 1, count(distinct u), sum(g - a), sum(e - id), pg_typeof(min(e)) from anr;
+--
+columns: count (int8 20) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | count (int8 20) | sum (int8 20) | sum (numeric 1700) | pg_typeof (? 2206)
+row: 2700 | t | t | t | 2700 | 2700 | 0 | bigint
+tag: SELECT 1
+
+=== #24 (line 42)
+select count(*), count(distinct r) > 33000, min(r) >= 0, max(r) < 1, count(distinct u), sum(g - a), sum(e - id), pg_typeof(min(e)) from anr_big;
+--
+columns: count (int8 20) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | count (int8 20) | sum (int8 20) | sum (numeric 1700) | pg_typeof (? 2206)
+row: 33429 | t | t | t | 33429 | 33429 | 0 | bigint
+tag: SELECT 1
+
+=== #25 (line 43)
+select id, a, b, t, pad, e, g from anr where id in (1, 2, 1500, 3000) order by id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23) | t (text 25) | pad (varchar 1043) | e (int8 20) | g (int4 23)
+row: 1 | 1 | 37 | row 1 | p | 1 | 2
+row: 2 | 2 | 74 | row 2 | pp | 2 | 3
+row: 1500 | 0 | 1482 | row 1500 | "" | 1500 | 1
+row: 3000 | 0 | 2964 | row 3000 | "" | 3000 | 1
+tag: SELECT 4
+
+=== #26 (line 44)
+select id, a, b, t, e, g from anr_big where b in (1, 2, 40008) order by id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23) | t (text 25) | e (int8 20) | g (int4 23)
+row: 3244 | 244 | 1 | row 3244 | 3244 | 245
+row: 6488 | 488 | 2 | row 6488 | 6488 | 489
+row: 36765 | 765 | 40008 | row 36765 | 36765 | 766
+tag: SELECT 3
+
+=== #27 (line 45)
+select anr_same('anr'), anr_same('anr_big');
+--
+columns: anr_same (text 25) | anr_same (text 25)
+row: same | same
+tag: SELECT 1
+
+=== #28 (line 46)
+select count(*) from anr where lower(t) = 'row 77';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #29 (line 47)
+select count(*) from anr where a = 3 and e > 100;
+--
+columns: count (int8 20)
+row: 58
+tag: SELECT 1
+
+=== #30 (line 48)
+select count(*), sum(id) from anr_big where t like 'row 123%';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 87 | 1062152
+tag: SELECT 1
+
+=== #31 (line 51)
+alter table anr add column k1 int default 7, add column k2 text default 'kept';
+--
+tag: ALTER TABLE
+
+=== #32 (line 52)
+alter table anr add column n1 numeric(8, 2) default random() * 1000, add column n2 int generated always as (k1 * 2 + b) stored, drop column pad;
+--
+tag: ALTER TABLE
+
+=== #33 (line 53)
+select count(*), count(n1), min(scale(n1)), max(scale(n1)), sum(n2 - b), min(k2), sum(k1) from anr;
+--
+columns: count (int8 20) | count (int8 20) | min (int4 23) | max (int4 23) | sum (int8 20) | min (text 25) | sum (int8 20)
+row: 2700 | 2700 | 2 | 2 | 37800 | kept | 18900
+tag: SELECT 1
+
+=== #34 (line 54)
+alter table anr alter column k1 type text using 'k' || k1 || t, alter column b type numeric;
+--
+ERROR 0A000 cannot alter type of a column used by a generated column
+
+=== #35 (line 55)
+alter table anr drop column n2;
+--
+tag: ALTER TABLE
+
+=== #36 (line 56)
+alter table anr alter column b type numeric, alter column k1 type varchar(40) using k1 || '!';
+--
+tag: ALTER TABLE
+
+=== #37 (line 57)
+select k1, k2, b, t from anr where b between 5 and 8 order by b;
+--
+columns: k1 (varchar 1043) | k2 (text 25) | b (numeric 1700) | t (text 25)
+row: 7! | kept | 5 | row 649
+row: 7! | kept | 6 | row 1379
+row: 7! | kept | 7 | row 2109
+row: 7! | kept | 8 | row 2839
+tag: SELECT 4
+
+=== #38 (line 58)
+select anr_same('anr');
+--
+columns: anr_same (text 25)
+row: same
+tag: SELECT 1
+
+=== #39 (line 59)
+alter table anr_big drop column pad, alter column c type text using c || 'c', add column o oid default (random() * 100)::int;
+--
+tag: ALTER TABLE
+
+=== #40 (line 60)
+select count(*), min(c), max(c), max(o) <= 100 from anr_big;
+--
+columns: count (int8 20) | min (text 25) | max (text 25) | ?column? (bool 16)
+row: 33429 | 10000c | 9c | t
+tag: SELECT 1
+
+=== #41 (line 61)
+alter table anr_big alter column b type bigint;
+--
+tag: ALTER TABLE
+
+=== #42 (line 62)
+alter table anr_big drop column a cascade;
+--
+notice: NOTICE 00000 drop cascades to column g of table anr_big
+tag: ALTER TABLE
+
+=== #43 (line 63)
+select count(*), sum(b) from anr_big where b < 5000;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 4168 | 10415985
+tag: SELECT 1
+
+=== #44 (line 64)
+select anr_same('anr_big');
+--
+columns: anr_same (text 25)
+row: same
+tag: SELECT 1
+
+=== #45 (line 67)
+create table anr_few as select i as id, 0 as b from generate_series(1, 30000) i;
+--
+tag: SELECT 30000
+
+=== #46 (line 68)
+select setseed(0.25);
+--
+columns: setseed (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #47 (line 69)
+alter table anr_few add column r float8 default random();
+--
+tag: ALTER TABLE
+
+=== #48 (line 70)
+alter table anr_few add column n int default random(1, 100);
+--
+tag: ALTER TABLE
+
+=== #49 (line 71)
+select r, n from anr_few where id in (1, 2, 29999, 30000) order by id;
+--
+columns: r (float8 701) | n (int4 23)
+row: 0.19726358498438978 | 35
+row: 0.21053219395365486 | 44
+row: 0.18282589188299192 | 58
+row: 0.02805045220246316 | 4
+tag: SELECT 4
+
+=== #50 (line 72)
+select round(sum(r * id)::numeric, 2), sum(n * id) from anr_few;
+--
+columns: round (numeric 1700) | sum (int8 20)
+row: 225458038.25 | 22745174503
+tag: SELECT 1
+
+=== #51 (line 75)
+alter table anr_few add column s serial, add column i int generated by default as identity (start 5 increment 2);
+--
+tag: ALTER TABLE
+
+=== #52 (line 76)
+select count(*), sum(s - id), sum(i - 2 * id) from anr_few;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 30000 | 0 | 90000
+tag: SELECT 1
+
+=== #53 (line 77)
+insert into anr_few (id, b) values (30001, 1) returning s, i;
+--
+columns: s (int4 23) | i (int4 23)
+row: 30001 | 60005
+tag: INSERT 0 1
+
+=== #54 (line 78)
+create function anr_next(int) returns int language plpgsql volatile as $$ begin return $1 + (select count(*) from anr_child); end $$;
+--
+tag: CREATE FUNCTION
+
+=== #55 (line 79)
+create table anr_child (id int);
+--
+tag: CREATE TABLE
+
+=== #56 (line 80)
+insert into anr_child values (1), (2);
+--
+tag: INSERT 0 2
+
+=== #57 (line 81)
+alter table anr_few add column f int default anr_next(10);
+--
+tag: ALTER TABLE
+
+=== #58 (line 82)
+alter table anr_few alter column b type text using anr_next(id) || 'b';
+--
+tag: ALTER TABLE
+
+=== #59 (line 83)
+select f, b from anr_few where id in (1, 30000) order by id;
+--
+columns: f (int4 23) | b (text 25)
+row: 12 | 3b
+row: 12 | 30002b
+tag: SELECT 2
+
+=== #60 (line 84)
+create domain anr_pos as int check (value > 0);
+--
+tag: CREATE DOMAIN
+
+=== #61 (line 85)
+create domain anr_set as int not null check (value < 20000);
+--
+tag: CREATE DOMAIN
+
+=== #62 (line 86)
+alter table anr_few add column p anr_pos default 1 + (random() * 5)::int;
+--
+tag: ALTER TABLE
+
+=== #63 (line 87)
+select min(p) > 0, count(p) from anr_few;
+--
+columns: ?column? (bool 16) | count (int8 20)
+row: t | 30001
+tag: SELECT 1
+
+=== #64 (line 88)
+alter table anr_few add column p2 anr_pos default 0 - (random() * 0)::int;
+--
+ERROR 23514 value for domain anr_pos violates check constraint "anr_pos_check"
+
+=== #65 (line 89)
+alter table anr_few add column p3 anr_set;
+--
+ERROR 23502 domain anr_set does not allow null values
+
+=== #66 (line 90)
+alter table anr_few alter column id type anr_set;
+--
+ERROR 23514 value for domain anr_set violates check constraint "anr_set_check"
+
+=== #67 (line 91)
+alter table anr_few alter column id type anr_pos;
+--
+tag: ALTER TABLE
+
+=== #68 (line 92)
+select count(*), sum(id) from anr_few;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 30001 | 450045001
+tag: SELECT 1
+
+=== #69 (line 93)
+create index on anr_few (id);
+--
+tag: CREATE INDEX
+
+=== #70 (line 94)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #71 (line 95)
+insert into anr_few (id, b) values (40000, 'late');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #72 (line 96)
+delete from anr_few where id = 17;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #73 (line 97)
+alter table anr_few add column p4 anr_pos default 3;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #74 (line 98)
+update anr_few set p4 = 4 where id > 29999;
+--
+tag: UPDATE 3
+transaction status: T
+
+=== #75 (line 99)
+alter table anr_few alter column n type anr_pos;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #76 (line 100)
+commit;
+--
+tag: COMMIT
+
+=== #77 (line 101)
+select count(*), sum(id), sum(p4) from anr_few;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 30001 | 450084984 | 90006
+tag: SELECT 1
+
+=== #78 (line 102)
+create type anr_mood as enum ('sad', 'ok');
+--
+tag: CREATE TYPE
+
+=== #79 (line 103)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #80 (line 104)
+insert into anr_few (id, b) values (40001, 'one');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #81 (line 105)
+alter table anr_few add column m anr_mood default 'ok';
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #82 (line 106)
+insert into anr_few (id, b, m) values (40002, 'two', 'sad');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #83 (line 107)
+alter table anr_few alter column m type text;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #84 (line 108)
+commit;
+--
+tag: COMMIT
+
+=== #85 (line 109)
+select m, count(*), max(id) from anr_few group by m order by m;
+--
+columns: m (text 25) | count (int8 20) | max (int4 23)
+row: ok | 30002 | 40001
+row: sad | 1 | 40002
+tag: SELECT 2
+
+=== #86 (line 110)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #87 (line 111)
+select id, b, p4 from anr_few where id in (17, 18, 40000) order by id;
+--
+columns: id (int4 23) | b (text 25) | p4 (int4 23)
+row: 18 | 20b | 3
+row: 40000 | late | 4
+tag: SELECT 2
+
+=== #88 (line 112)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #89 (line 115)
+alter table anr add column bad int generated always as (100 / (id - 1501)) stored;
+--
+ERROR 22012 division by zero
+
+=== #90 (line 116)
+alter table anr_big add column bad int generated always as (100 / (id - 30001)) stored;
+--
+ERROR 22012 division by zero
+
+=== #91 (line 117)
+alter table anr_big alter column e type smallint;
+--
+ERROR 22003 smallint out of range
+
+=== #92 (line 118)
+alter table anr_big alter column e type int using case when id < 30000 then 1 else 1 / (id - id) end;
+--
+ERROR 22012 division by zero
+
+=== #93 (line 119)
+alter table anr alter column k1 type int using substr(t, 5)::int / (id - 2000);
+--
+ERROR 22012 division by zero
+
+=== #94 (line 120)
+alter table anr_big alter column t type int using nullif(substr(t, 5), '39999')::int;
+--
+ERROR 42804 operator class "text_pattern_ops" does not accept data type integer
+
+=== #95 (line 121)
+alter table anr_big alter column t type varchar(8);
+--
+ERROR 22001 value too long for type character varying(8)
+
+=== #96 (line 122)
+alter table anr_big alter column t type int;
+--
+ERROR 42804 column "t" cannot be cast automatically to type integer
+
+=== #97 (line 123)
+alter table anr_big alter column c type int using nullif(c, '39999c')::int;
+--
+ERROR 22P02 invalid input syntax for type integer: "1c"
+
+=== #98 (line 124)
+alter table anr_big alter column id type int using nullif(id, 20000);
+--
+ERROR 23502 column "id" of relation "anr_big" contains null values
+
+=== #99 (line 125)
+alter table anr alter column id type bigint using id / 2;
+--
+ERROR 23505 could not create unique index "anr_pkey" [DETAIL: Key (id)=(1) is duplicated.]
+
+=== #100 (line 126)
+alter table anr_big add column bad int not null default nullif((random() * 0)::int, 0);
+--
+ERROR 23502 column "bad" of relation "anr_big" contains null values
+
+=== #101 (line 127)
+alter table anr_big add column bad int not null generated always as (nullif(c, '20001c')::text::int) stored;
+--
+ERROR 22P02 invalid input syntax for type integer: "1c"
+
+=== #102 (line 128)
+alter table anr_big add column bad int not null generated always as (nullif(id, 20001)) stored;
+--
+ERROR 23502 column "bad" of relation "anr_big" contains null values
+
+=== #103 (line 129)
+alter table anr add column bad int not null generated always as (nullif(id, 1501)) stored;
+--
+ERROR 23502 column "bad" of relation "anr" contains null values
+
+=== #104 (line 130)
+alter table anr_big add column bad smallint generated always as (id) stored;
+--
+ERROR 22003 smallint out of range
+
+=== #105 (line 131)
+alter table anr_big add column bad varchar(4) generated always as (t) stored;
+--
+ERROR 22001 value too long for type character varying(4)
+
+=== #106 (line 132)
+alter table anr add constraint anr_low check (e < 5000);
+--
+tag: ALTER TABLE
+
+=== #107 (line 133)
+alter table anr alter column e type numeric using e * 2;
+--
+ERROR 23514 check constraint "anr_low" of relation "anr" is violated by some row
+
+=== #108 (line 134)
+alter table anr add column q int default (random() * 5)::int check (q > 9);
+--
+ERROR 23514 check constraint "anr_q_check" of relation "anr" is violated by some row
+
+=== #109 (line 135)
+select count(*), sum(id), sum(b), sum(e), count(distinct u) from anr;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | sum (numeric 1700) | count (int8 20)
+row: 2700 | 4051800 | 4049994 | 4051800 | 2700
+tag: SELECT 1
+
+=== #110 (line 136)
+select count(*), sum(id), sum(b), sum(e), count(distinct u) from anr_big;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | sum (numeric 1700) | count (int8 20)
+row: 33429 | 684440429 | 669669830 | 684440429 | 33429
+tag: SELECT 1
+
+=== #111 (line 137)
+select anr_same('anr'), anr_same('anr_big');
+--
+columns: anr_same (text 25) | anr_same (text 25)
+row: same | same
+tag: SELECT 1
+
+=== #112 (line 140)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #113 (line 141)
+update anr set t = 'new ' || id where id % 100 = 0;
+--
+tag: UPDATE 30
+transaction status: T
+
+=== #114 (line 142)
+insert into anr (id, b, t, e) values (4000, 2000, 'before', 1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #115 (line 143)
+delete from anr where id < 20;
+--
+tag: DELETE 17
+transaction status: T
+
+=== #116 (line 144)
+alter table anr add column x1 int generated always as (id * 2) stored;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #117 (line 145)
+update anr set b = b + 1 where id % 50 = 5;
+--
+tag: UPDATE 59
+transaction status: T
+
+=== #118 (line 146)
+insert into anr (id, b, t, e) values (4001, 2001, 'between', 2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #119 (line 147)
+savepoint one;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #120 (line 148)
+alter table anr alter column x1 set expression as (id * 3);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #121 (line 149)
+delete from anr where id = 21;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #122 (line 150)
+alter table anr add column x2 float8 default random();
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #123 (line 151)
+rollback to one;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #124 (line 152)
+select count(*), sum(x1), sum(b), count(*) filter (where t like 'new%') from anr;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | count (int8 20)
+row: 2685 | 8119258 | 4047690 | 30
+tag: SELECT 1
+transaction status: T
+
+=== #125 (line 153)
+alter table anr add column x3 bigint default (random() * 0)::int + 4;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #126 (line 154)
+update anr set t = 'moved ' || repeat('m', 300) || id where id % 9 = 0;
+--
+tag: UPDATE 298
+transaction status: T
+
+=== #127 (line 155)
+insert into anr (id, b, t, e) values (4002, 2002, 'after', 3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #128 (line 156)
+insert into anr (id, b, t, e) values (4002, 2002, 'twice', 3);
+--
+ERROR 23505 duplicate key value violates unique constraint "anr_pkey" [DETAIL: Key (id)=(4002) already exists.]
+transaction status: E
+
+=== #129 (line 157)
+rollback;
+--
+tag: ROLLBACK
+
+=== #130 (line 158)
+select count(*), sum(b) from anr;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 2700 | 4049994
+tag: SELECT 1
+
+=== #131 (line 159)
+select anr_same('anr');
+--
+columns: anr_same (text 25)
+row: same
+tag: SELECT 1
+
+=== #132 (line 160)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #133 (line 161)
+delete from anr where id < 20;
+--
+tag: DELETE 17
+transaction status: T
+
+=== #134 (line 162)
+alter table anr add column x1 int generated always as (id * 2) stored;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #135 (line 163)
+update anr set b = b + 1 where id % 50 = 5;
+--
+tag: UPDATE 59
+transaction status: T
+
+=== #136 (line 164)
+alter table anr alter column x1 type bigint;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #137 (line 165)
+alter table anr add column x3 bigint default (random() * 0)::int + 4;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #138 (line 166)
+update anr set t = 'moved ' || repeat('m', 300) || id where id % 9 = 0;
+--
+tag: UPDATE 298
+transaction status: T
+
+=== #139 (line 167)
+insert into anr (id, b, t, e) values (4002, 2002, 'after', 3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #140 (line 168)
+declare c cursor for select id from anr where id between 70 and 75 order by id for update;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #141 (line 169)
+fetch 2 from c;
+--
+columns: id (int4 23)
+row: 70
+row: 71
+tag: FETCH 2
+transaction status: T
+
+=== #142 (line 170)
+update anr set t = 'by cursor' where current of c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #143 (line 171)
+close c;
+--
+tag: CLOSE CURSOR
+transaction status: T
+
+=== #144 (line 172)
+commit;
+--
+tag: COMMIT
+
+=== #145 (line 173)
+select count(*), sum(x1 - 2 * id), sum(x3), sum(b), count(*) filter (where t like 'moved%') from anr;
+--
+columns: count (int8 20) | sum (numeric 1700) | sum (numeric 1700) | sum (numeric 1700) | count (int8 20)
+row: 2684 | 0 | 10736 | 4045691 | 298
+tag: SELECT 1
+
+=== #146 (line 174)
+select id from anr where t = 'by cursor';
+--
+columns: id (int4 23)
+row: 71
+tag: SELECT 1
+
+=== #147 (line 175)
+select anr_same('anr');
+--
+columns: anr_same (text 25)
+row: same
+tag: SELECT 1
+
+=== #148 (line 176)
+insert into anr (id, b, t, e) values (4002, 1, 'again', 1);
+--
+ERROR 23505 duplicate key value violates unique constraint "anr_pkey" [DETAIL: Key (id)=(4002) already exists.]
+
+=== #149 (line 177)
+insert into anr (id, b, t, e) values (4003, 1, 'BY cursor', 1);
+--
+ERROR 23505 duplicate key value violates unique constraint "anr_t" [DETAIL: Key (lower(t))=(by cursor) already exists.]
+
+=== #150 (line 178)
+update anr set e = 1 where id = 100 returning x1, x3;
+--
+columns: x1 (int8 20) | x3 (int8 20)
+row: 200 | 4
+tag: UPDATE 1
+
+=== #151 (line 179)
+delete from anr where id between 100 and 200;
+--
+tag: DELETE 91
+
+=== #152 (line 180)
+select anr_same('anr');
+--
+columns: anr_same (text 25)
+row: same
+tag: SELECT 1
+
+=== #153 (line 183)
+create table anr_ref (id int primary key, parent int references anr (id));
+--
+tag: CREATE TABLE
+
+=== #154 (line 184)
+insert into anr_ref select i, i from generate_series(300, 1500) i where i % 10 <> 4;
+--
+tag: INSERT 0 1081
+
+=== #155 (line 185)
+create view anr_seen as select id, t from anr where id < 310;
+--
+tag: CREATE VIEW
+
+=== #156 (line 186)
+create function anr_note() returns trigger language plpgsql as $$ begin raise notice '% %', tg_op, new.id; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #157 (line 187)
+create trigger anr_noted before insert or update on anr for each row execute function anr_note();
+--
+tag: CREATE TRIGGER
+
+=== #158 (line 188)
+alter table anr add column y uuid default gen_random_uuid();
+--
+tag: ALTER TABLE
+
+=== #159 (line 189)
+alter table anr alter column id type bigint;
+--
+ERROR 0A000 cannot alter type of a column used by a generated column
+
+=== #160 (line 190)
+alter table anr alter column x3 type numeric(10, 1);
+--
+tag: ALTER TABLE
+
+=== #161 (line 191)
+alter table anr_ref alter column parent type bigint;
+--
+tag: ALTER TABLE
+
+=== #162 (line 192)
+alter table anr_ref add column z float8 default random();
+--
+tag: ALTER TABLE
+
+=== #163 (line 193)
+alter table anr_ref alter column parent type bigint using parent + 5000;
+--
+ERROR 23503 insert or update on table "anr_ref" violates foreign key constraint "anr_ref_parent_fkey"
+
+=== #164 (line 194)
+insert into anr_ref values (1, 9999);
+--
+ERROR 23503 insert or update on table "anr_ref" violates foreign key constraint "anr_ref_parent_fkey"
+
+=== #165 (line 195)
+delete from anr where id = 301;
+--
+ERROR 23503 update or delete on table "anr" violates foreign key constraint "anr_ref_parent_fkey" on table "anr_ref"
+
+=== #166 (line 196)
+select * from anr_seen order by id;
+--
+columns: id (int4 23) | t (text 25)
+row: 20 | row 20
+row: 21 | row 21
+row: 22 | row 22
+row: 23 | row 23
+row: 25 | row 25
+row: 26 | row 26
+row: 27 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm27
+row: 28 | row 28
+row: 29 | row 29
+row: 30 | row 30
+row: 31 | row 31
+row: 32 | row 32
+row: 33 | row 33
+row: 35 | row 35
+row: 36 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm36
+row: 37 | row 37
+row: 38 | row 38
+row: 39 | row 39
+row: 40 | row 40
+row: 41 | row 41
+row: 42 | row 42
+row: 43 | row 43
+row: 45 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm45
+row: 46 | row 46
+row: 47 | row 47
+row: 48 | row 48
+row: 49 | row 49
+row: 50 | row 50
+row: 51 | row 51
+row: 52 | row 52
+row: 53 | row 53
+row: 55 | row 55
+row: 56 | row 56
+row: 57 | row 57
+row: 58 | row 58
+row: 59 | row 59
+row: 60 | row 60
+row: 61 | row 61
+row: 62 | row 62
+row: 63 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm63
+row: 65 | row 65
+row: 66 | row 66
+row: 67 | row 67
+row: 68 | row 68
+row: 69 | row 69
+row: 70 | row 70
+row: 71 | by cursor
+row: 72 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm72
+row: 73 | row 73
+row: 75 | row 75
+row: 76 | row 76
+row: 77 | row 77
+row: 78 | row 78
+row: 79 | row 79
+row: 80 | row 80
+row: 81 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm81
+row: 82 | row 82
+row: 83 | row 83
+row: 85 | row 85
+row: 86 | row 86
+row: 87 | row 87
+row: 88 | row 88
+row: 89 | row 89
+row: 90 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm90
+row: 91 | row 91
+row: 92 | row 92
+row: 93 | row 93
+row: 95 | row 95
+row: 96 | row 96
+row: 97 | row 97
+row: 98 | row 98
+row: 99 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm99
+row: 201 | row 201
+row: 202 | row 202
+row: 203 | row 203
+row: 205 | row 205
+row: 206 | row 206
+row: 207 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm207
+row: 208 | row 208
+row: 209 | row 209
+row: 210 | row 210
+row: 211 | row 211
+row: 212 | row 212
+row: 213 | row 213
+row: 215 | row 215
+row: 216 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm216
+row: 217 | row 217
+row: 218 | row 218
+row: 219 | row 219
+row: 220 | row 220
+row: 221 | row 221
+row: 222 | row 222
+row: 223 | row 223
+row: 225 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm225
+row: 226 | row 226
+row: 227 | row 227
+row: 228 | row 228
+row: 229 | row 229
+row: 230 | row 230
+row: 231 | row 231
+row: 232 | row 232
+row: 233 | row 233
+row: 235 | row 235
+row: 236 | row 236
+row: 237 | row 237
+row: 238 | row 238
+row: 239 | row 239
+row: 240 | row 240
+row: 241 | row 241
+row: 242 | row 242
+row: 243 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm243
+row: 245 | row 245
+row: 246 | row 246
+row: 247 | row 247
+row: 248 | row 248
+row: 249 | row 249
+row: 250 | row 250
+row: 251 | row 251
+row: 252 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm252
+row: 253 | row 253
+row: 255 | row 255
+row: 256 | row 256
+row: 257 | row 257
+row: 258 | row 258
+row: 259 | row 259
+row: 260 | row 260
+row: 261 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm261
+row: 262 | row 262
+row: 263 | row 263
+row: 265 | row 265
+row: 266 | row 266
+row: 267 | row 267
+row: 268 | row 268
+row: 269 | row 269
+row: 270 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm270
+row: 271 | row 271
+row: 272 | row 272
+row: 273 | row 273
+row: 275 | row 275
+row: 276 | row 276
+row: 277 | row 277
+row: 278 | row 278
+row: 279 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm279
+row: 280 | row 280
+row: 281 | row 281
+row: 282 | row 282
+row: 283 | row 283
+row: 285 | row 285
+row: 286 | row 286
+row: 287 | row 287
+row: 288 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm288
+row: 289 | row 289
+row: 290 | row 290
+row: 291 | row 291
+row: 292 | row 292
+row: 293 | row 293
+row: 295 | row 295
+row: 296 | row 296
+row: 297 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm297
+row: 298 | row 298
+row: 299 | row 299
+row: 300 | row 300
+row: 301 | row 301
+row: 302 | row 302
+row: 303 | row 303
+row: 305 | row 305
+row: 306 | moved mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm306
+row: 307 | row 307
+row: 308 | row 308
+row: 309 | row 309
+tag: SELECT 170
+
+=== #167 (line 197)
+update anr set x3 = 5 where id = 302;
+--
+notice: NOTICE 00000 UPDATE 302
+tag: UPDATE 1
+
+=== #168 (line 200)
+create table anr_long (id int primary key, t text, n int);
+--
+tag: CREATE TABLE
+
+=== #169 (line 201)
+alter table anr_long alter column t set storage external;
+--
+tag: ALTER TABLE
+
+=== #170 (line 202)
+insert into anr_long select i, repeat(chr(65 + i % 26), case when i % 100 = 0 then 20000 else 30 end), i from generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #171 (line 203)
+create index on anr_long (n);
+--
+tag: CREATE INDEX
+
+=== #172 (line 204)
+alter table anr_long add column u uuid default gen_random_uuid();
+--
+tag: ALTER TABLE
+
+=== #173 (line 205)
+alter table anr_long alter column n type bigint;
+--
+tag: ALTER TABLE
+
+=== #174 (line 206)
+alter table anr_long add column w text default repeat('w', 9000 + (random() * 0)::int);
+--
+tag: ALTER TABLE
+
+=== #175 (line 207)
+select count(*), sum(length(t)), sum(n), count(distinct u), sum(length(w)) from anr_long;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | count (int8 20) | sum (int8 20)
+row: 2000 | 459400 | 2001000 | 2000 | 18000000
+tag: SELECT 1
+
+=== #176 (line 208)
+select length(t), length(w) from anr_long where n = 700;
+--
+columns: length (int4 23) | length (int4 23)
+row: 20000 | 9000
+tag: SELECT 1
+
+=== #177 (line 209)
+alter table anr_long drop column w;
+--
+tag: ALTER TABLE
+
+=== #178 (line 210)
+delete from anr_long;
+--
+tag: DELETE 2000
+
+=== #179 (line 211)
+alter table anr_long add column v float8 default random();
+--
+tag: ALTER TABLE
+
+=== #180 (line 212)
+select count(*) from anr_long;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #181 (line 214)
+drop table anr, anr_big, anr_child, anr_ref, anr_long, anr_few cascade;
+--
+notice: NOTICE 00000 drop cascades to view anr_seen
+tag: DROP TABLE
+
+=== #182 (line 215)
+drop function anr_same(text), anr_next(int), anr_note();
+--
+tag: DROP FUNCTION
+
+=== #183 (line 216)
+drop domain anr_pos, anr_set;
+--
+tag: DROP DOMAIN
+
+=== #184 (line 217)
+drop type anr_mood;
+--
+tag: DROP TYPE

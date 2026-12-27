@@ -399,6 +399,12 @@ impl<'a> Batch<'a> {
         }
         if first {
             self.was_standby = self.standby();
+            if !self.was_standby && self.shared.node.turning() {
+                // A promotion is about to publish other definitions. What
+                // begins with those of the standby could not be committed.
+                let _lease = self.shared.enter(|| self.wait_check(stream))?;
+                self.shared.node.turned();
+            }
             self.settings.begin(self.was_standby);
             let mut saved = self.spare.take();
             match &mut saved { Some(s) => s.take_over(&self.settings), None => saved = Some(self.settings.clone()) }
