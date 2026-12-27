@@ -57,8 +57,9 @@ impl Engine {
     pub(super) fn beside_rows<T>(&self,reads: bool,run: impl FnOnce() -> Result<T,SqlError>) -> Result<T,SqlError> {
         let before = self.reading.alone.replace(!reads);
         let opens = reads && !self.reading.open.get() && !self.confined() && self.tx()?.private_writer();
+        let result = if opens { self.look_back() } else { Ok(()) };
         if opens { self.reading.open.set(true); }
-        let result = run();
+        let result = result.and_then(|_| run());
         self.reading.alone.set(before);
         if opens {
             self.reading.open.set(false);

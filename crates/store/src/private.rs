@@ -453,6 +453,24 @@ impl Txn {
         if let Some(image) = self.private.ahead.take() { self.snapshot = Some(image); }
     }
 
+    /// What a statement that is about to write reads until it ends, for
+    /// `look_back`. `None` if this doesn't have a view of its own.
+    pub fn keep_view(&mut self) -> Result<Option<SnapshotGuard>,SqlError> {
+        if !self.private.enabled { return Ok(None); }
+        self.onward()?;
+        if self.private.ahead.is_some() { return Ok(None); }
+        let view = self.view()?.clone();
+        // Edits are staged only in an image that nobody else holds.
+        if self.pending() { self.snapshot = Some(view.fork(self.private.meter.as_ref().ok_or_else(corrupt)?)?); }
+        Ok(Some(view))
+    }
+
+    /// Read from a view of `keep_view` again, until `join_view`. A routine
+    /// that writes meanwhile goes on from the image with all edits.
+    pub fn look_back(&mut self,view:&SnapshotGuard) {
+        if self.private.ahead.is_none() { self.private.ahead = self.snapshot.replace(view.clone()); }
+    }
+
     /// Leave a view that a query still reads for the image with all edits.
     fn onward(&mut self) -> Result<(),SqlError> {
         if !self.private.held.on { return Ok(()); }

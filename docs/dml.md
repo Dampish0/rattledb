@@ -193,10 +193,21 @@ conjuncts in the inference WHERE. An omitted target considers partial
 indexes only when the proposed tuple qualifies.
 
 Subqueries in RETURNING, ON CONFLICT DO UPDATE, MERGE actions and policy
-checks read the tables as they were when the statement began: the engine
-hides the statement's own writes from them. Functions follow their
-volatility, except that a STABLE function called in RETURNING sees the
-statement's rows, where PostgreSQL's doesn't.
+checks read the tables as they were when the statement began: they see
+neither the statement's own writes nor those of its triggers, to whatever
+table. The search for the rows to change does the same after a BEFORE
+STATEMENT trigger. Functions follow their volatility: a STABLE one reads what
+the statement began with, a VOLATILE one the newest rows.
+
+A transaction with a private write set keeps its view from before the first
+write for this; the serialized path and temporary tables use copies of the
+tables that are read. Differences from PostgreSQL that remain:
+
+- On the serialized path a STABLE function in RETURNING sees the statement's
+  rows, and so does the search for rows after a BEFORE STATEMENT trigger.
+- STABLE functions in CHECK constraints and defaults see the newest rows.
+- A sub-query with FOR UPDATE or FOR SHARE on a table that the statement
+  writes is refused there (0A000).
 
 The sub-queries and STABLE functions of a VALUES list are answered before the
 first row is written; an error among them comes at the turn of its row. So a

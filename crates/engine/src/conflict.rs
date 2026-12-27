@@ -77,8 +77,7 @@ impl Engine {
             scope.append(Scope::table(table,&excluded)?)?;
         }
         let bind = || self.assignments(table,&scope,&c.assignments,&c.filter);
-        let single = self.images.try_borrow().map_err(|_|no_transaction())?.single;
-        let (filter,assignments) = if single { bind()? } else { self.between_writes(table,bind)? };
+        let (filter,assignments) = if self.lone(table)? { bind()? } else { self.between_writes(table,bind)? };
         let width=table.columns.len();
         let mut reads=BTreeSet::new();
         for b in filter.iter().chain(assignments.iter().map(|(_,b)|b)) {
@@ -96,6 +95,9 @@ impl Conflict {
             else { self.indexes.iter().filter_map(|x|db.descended(table,&x.spec.name,leaf).cloned()).collect() };
         Conflict { indexes,..self.clone() }
     }
+
+    /// Whether the update may read tables or call a function.
+    pub fn asks(&self) -> bool { self.filter.iter().chain(self.assignments.iter().map(|(_,b)|b)).any(Bound::can_call) }
 
     /// The names of the arbiters that a conflict target chose.
     pub fn arbiters(&self) -> Vec<&str> {

@@ -285,6 +285,11 @@ impl Engine {
                 self.writable(&s.table)?.columns.iter().take(n).map(|c|c.name.clone()).collect()
             }
         };
+        let asks = match plan {
+            InsertPlan::Values(rows) => rows.iter().flatten().any(Bound::can_call),
+            InsertPlan::Select(..) => true,
+        };
+        if asks && self.preceded(self.writable(&s.table)?) { self.will_look()?; }
         let conflict = self.bind_conflict(s)?;
         let projection = self.returning(&conflict::target(s),&[],&s.returning)?;
         let projection = self.hand_on(&s.table,projection,&s.handed)?;
@@ -297,7 +302,7 @@ impl Engine {
             })?)
         } else { None };
         let listed = match plan {
-            InsertPlan::Values(rows) => given::listed(&Execution::new(self),rows)?,
+            InsertPlan::Values(rows) => self.as_before(|| given::listed(&Execution::new(self),rows))?,
             InsertPlan::Select(..) => None,
         };
         let together = conflict.is_none() && match plan {
@@ -482,12 +487,13 @@ impl Engine {
         let projection = self.returning(target,from,returning)?;
         let projection = self.hand_on(&target.name,projection,handed)?;
         let reads = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b)).collect();
+        if self.preceded(self.writable(&target.name)?) { self.will_look()?; }
         let mut events = self.projected_events(&target.name,op,columns,projection,reads,None)?;
         let table = self.lookup(&target.name)?;
         let execution = Execution::new(self);
         let (_,mut inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
-        let plan = access::Path::over(&execution,table,filter.as_ref(),&[],target.only)?;
+        let plan = self.finding(|| access::Path::over(&execution,table,filter.as_ref(),&[],target.only))?;
         self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
             assignments.map_or(false, |a| a.iter().any(|(_,b)| b.can_call()));
@@ -515,7 +521,7 @@ impl Engine {
         let all = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b))
             .map(|b| (ahead,b)).chain(events.returned(table.columns.len())).collect();
         query::unread::leave_out(self,&mut inputs,all);
-        let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new())?;
+        let mut sources = self.finding(|| join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new()))?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
         let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
@@ -575,14 +581,14 @@ impl Engine {
             }
             Ok(true)
         };
-        if table.view.is_some() {
+        self.finding(|| {
+            if table.view.is_none() { return plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row)); }
             for (spot,row) in events.view_rows(self)? {
                 let Some((home,tid)) = spot else { collect(table,0,None,row)?; continue; };
                 collect(table,home,Some(tid),row)?;
             }
-        } else {
-            plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row))?;
-        }
+            Ok(())
+        })?;
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
         if assignments.is_none() && events.removes(self,pending.iter().map(|p| p.0))? {
             events.remove_all(self,pending.into_iter().filter_map(|(spot,old,..)| spot.map(|(_,tid)| (tid,old))).collect())?;

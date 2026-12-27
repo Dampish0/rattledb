@@ -2023,6 +2023,9 @@ impl Input {
                         Source::Sample(s,_) => (&s.table,&s.who,&s.system,&s.only),
                         _ => return Err(no_transaction()),
                     };
+                    if lockable && db.overlaps(*oid)? {
+                        return Err(SqlError::new("0A000","row locking of a table that the same statement writes is not supported".to_string()));
+                    }
                     let t = db.input_table(*oid)?;
                     if lockable {
                         db.table_right_as(*who,t,"update",&[])?;

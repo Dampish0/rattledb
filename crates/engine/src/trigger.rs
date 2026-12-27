@@ -168,7 +168,11 @@ impl Engine {
         if let Some(p)=&projection {
             for t in &p.targets { t.bound.read_columns(table.columns.len(),&mut selected); }
         }
-        if let Some(c) = conflict { selected.extend(c.selected.iter().copied()); }
+        if let Some(c) = conflict {
+            selected.extend(c.selected.iter().copied());
+            // The policies for the update are bound after the first trigger.
+            if !c.assignments.is_empty() && !self.lone(table)? && (c.asks() || self.protected(table)) { self.will_look()?; }
+        }
         if table.view.is_some() {
             let table = table.clone();
             return self.table_events(&table,op,cols,projection,self.relation_role(),selected);
@@ -212,8 +216,12 @@ impl Engine {
                 if reads { list.extend(self.row_filter_as(table,"select",false,who)?); }
                 Ok(list)
             };
-            let single=self.images.try_borrow().map_err(|_|no_transaction())?.single;
-            checks=if single { bind()? } else { self.between_writes(table,bind)? };
+            let lone=self.lone(table)?;
+            checks=if lone { bind()? } else { self.between_writes(table,bind)? };
+            if !lone && checks.iter().any(|f| f.can_call()) { self.will_look()?; }
+        }
+        if projection.as_ref().map_or(false,|p| p.targets.iter().chain(p.handed.iter().flat_map(|h| &h.targets)).any(|t| t.bound.can_call())) {
+            self.will_look()?;
         }
         let visible = if self.protected_as(table,who) { Visibility::default() } else { self.visibility(table,cols) };
         // A view with INSTEAD OF triggers is written through them alone, even
@@ -460,7 +468,7 @@ impl Events {
             }
             let seen = if self.checks.is_empty() || self.lens.is_none() { None } else { Some(inherit::through(&self.lens,row.clone())) };
             for f in &self.checks {
-                if let Some(name) = f.refusal(db,seen.as_ref().unwrap_or(row))? {
+                if let Some(name) = db.as_before(|| f.refusal(db,seen.as_ref().unwrap_or(row)))? {
                     return Err(roles::denied(format!("new row violates row-level security policy {}for table \"{}\"",name,named.name)));
                 }
             }
@@ -725,24 +733,28 @@ impl Events {
                 for row in [&old,excluded] {
                     if let Some((projection,_))=view { input.extend(projection.image(db,row)?); } else { input.extend(row.iter().cloned()); }
                 }
-                let execution = Execution::new(db);
-                if let Some(f) = &c.filter {
-                    if !holds(&execution,f,&input,&[])? { return Ok(None); }
-                }
-                let table = db.trigger_table(self.named)?;
-                let using = db.row_filter_as(table,"update",false,u.who)?;
-                let select = if u.reads { db.row_filter_as(table,"select",false,u.who)? } else { None };
-                for f in using.iter().chain(select.iter()) {
-                    if let Some(name) = f.refusal(db,&old)? {
-                        return Err(roles::denied(format!("new row violates row-level security policy {}(USING expression) for table \"{}\"",name,table.name)));
+                let make = || -> Result<Option<Row>,SqlError> {
+                    let execution = Execution::new(db);
+                    if let Some(f) = &c.filter {
+                        if !holds(&execution,f,&input,&[])? { return Ok(None); }
                     }
-                }
-                let mut next = old.clone();
-                for (i,b) in &c.assignments {
-                    let slot=match view { Some((_,map))=>map.get(*i).copied().flatten().ok_or_else(no_transaction)?,None=>*i };
-                    *next.get_mut(slot).ok_or_else(no_transaction)? = eval(&execution,b,&input,&[])?;
-                }
-                let mut new = Some(next);
+                    let table = db.trigger_table(self.named)?;
+                    let using = db.row_filter_as(table,"update",false,u.who)?;
+                    let select = if u.reads { db.row_filter_as(table,"select",false,u.who)? } else { None };
+                    for f in using.iter().chain(select.iter()) {
+                        if let Some(name) = f.refusal(db,&old)? {
+                            return Err(roles::denied(format!("new row violates row-level security policy {}(USING expression) for table \"{}\"",name,table.name)));
+                        }
+                    }
+                    let mut next = old.clone();
+                    for (i,b) in &c.assignments {
+                        let slot=match view { Some((_,map))=>map.get(*i).copied().flatten().ok_or_else(no_transaction)?,None=>*i };
+                        *next.get_mut(slot).ok_or_else(no_transaction)? = eval(&execution,b,&input,&[])?;
+                    }
+                    Ok(Some(next))
+                };
+                let mut new = db.as_before(make)?;
+                if new.is_none() { return Ok(None); }
                 let old = Some(old);
                 match u.before(db,&old,&mut new)? {
                     Fate::Keep => {}
@@ -846,12 +858,15 @@ impl Events {
                 }
             }
             input.extend(source.iter().cloned());
-            let mut row = Vec::new();
-            for target in &p.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&input,&[])?); }
-            for list in &p.handed {
-                let given = std::mem::take(&mut row);
-                for target in &list.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&given,&[])?); }
-            }
+            let row = db.as_before(|| {
+                let mut row = Vec::new();
+                for target in &p.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&input,&[])?); }
+                for list in &p.handed {
+                    let given = std::mem::take(&mut row);
+                    for target in &list.targets { row.push(eval(&Execution::sharing(db,self.memo.clone()),&target.bound,&given,&[])?); }
+                }
+                Ok(row)
+            })?;
             let text = db.text_rows(self.result.columns.as_deref().unwrap_or_default(),std::slice::from_ref(&row));
             db.memory.add(crate::memory::row_bytes(&row).saturating_add(crate::memory::text_bytes(&text)))?;
             self.result.rows.extend(text);
