@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 /// Writers of an attended store make a checkpoint themselves once this many
 /// times the usual amount of WAL has come together.
-const BEHIND: u64 = 4;
+const BEHIND: u64 = 3;
 
 /// Smaller pools keep their frames for the others: a checkpoint writes their
 /// few pages while nobody may begin.

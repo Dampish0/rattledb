@@ -70,7 +70,7 @@ const LOGIN_STACK: usize = 2 * 1024 * 1024;
 
 fn usage() -> ! {
     eprintln!("usage: rattled --data DIR [--buffers N] [--listen ADDRESS:PORT] [--hba FILE] [--users FILE] [--authentication-timeout SECONDS] [--max-prepared-transactions N]");
-    eprintln!("       [--max-connections N] [--autovacuum on|off]");
+    eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB]");
     eprintln!("       [--tls-cert FILE --tls-key FILE] [--ssl on|off] [--ssl-min-protocol-version TLSv1.3] [--ssl-ciphers LIST]");
     eprintln!("       [--proxy-protocol-from CIDR[,CIDR]]");
     eprintln!("       [--standby-of HOST:PORT] [--slot NAME] [--replication-user USER] [--sync-standbys N] [--max-slot-wal-keep MB]");
@@ -129,6 +129,7 @@ fn main() {
     let mut zones = None;
     let mut connections = None;
     let mut autovacuum_on = None;
+    let mut distance = None;
     while let Some(flag) = args.next() {
         let value = match args.next() {
             Some(value) => value,
@@ -144,6 +145,10 @@ fn main() {
             "--data" if data.is_none() && !value.is_empty() => data = Some(value),
             "--buffers" if frames.is_none() => match value.parse::<usize>() {
                 Ok(n) if n >= 2 && n <= 1048576 => frames = Some(n),
+                _ => usage(),
+            },
+            "--checkpoint-distance" if distance.is_none() => match value.parse::<u64>() {
+                Ok(n) if n >= 16 && n <= 1048576 => distance = n.checked_mul(1048576),
                 _ => usage(),
             },
             "--from" if backup && source.is_none() => source = Some(value),
@@ -238,6 +243,7 @@ fn main() {
     let mut options = store::Options::default();
     // 128 MB, like PostgreSQL and as SHOW shared_buffers says.
     options.frames = frames.unwrap_or(16384);
+    if let Some(n) = distance { options.checkpoint_bytes = n; }
     let listen = listen.unwrap_or_else(|| String::from(DEFAULT_LISTEN));
     let config = match config::Config::load(Arc::clone(&security), hba, users, timeout.unwrap_or(60)) {
         Ok(config) => Arc::new(config),

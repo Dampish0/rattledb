@@ -10,6 +10,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 - Conditions joined by `AND` are tested from the cheapest to the dearest, as in PostgreSQL, instead of as written. `WHERE 100 / i > 1 AND j = 5` no longer fails for a row with `i = 0` that has another `j`, and a function with a high `COST` is called only for the rows that the other conditions leave.
 - A checkpoint no longer holds up all writers while it writes and syncs the pages. It spreads that work over the time until the next one, and `CHECKPOINT` holds up nobody either.
+- Checkpoints come after 1 GB of log instead of 256 MB, which makes small writing transactions 13 to 25 % faster from 16 clients up. A restart after a crash takes longer in return, and `wal/` more disk. The new option `--checkpoint-distance` sets another amount. See [operations](docs/operations.md#checkpoints).
 - A thread prepares the disk space of the log, which commits had to do before. They write about half as much.
 - A prepared `SELECT` of one row by its primary key or another unique key, such as `SELECT name FROM users WHERE id = $1`, costs the server less processor time, about half with many clients, and more of them run per second.
 - An `UPDATE`, `DELETE` or `INSERT` of one row that a session sends again and again with other constants is no longer parsed and planned each time, as was so for `SELECT` already.

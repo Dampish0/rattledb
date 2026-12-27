@@ -131,8 +131,8 @@ The server's usual checkpoint isn't one of these: see below.
    `Control::write` after quiescing and syncing everything. Clear before
    accepting writes. Recovery always checks WAL regardless of the flag.
 
-The server has a thread for checkpoints, one for each 256 MiB of WAL
-(`Store::tend`):
+The server has a thread for checkpoints, one for each 1 GiB of WAL
+(`Store::tend`; `--checkpoint-distance` sets another amount):
 
 1. It waits until no writer is active, and logs the checkpoint record there,
    with that same place as the start of recovery and no dirty pages. From here
@@ -152,8 +152,8 @@ before the control file names it. A standby that meets the record writes back
 all of its own pages first, as before. Another checkpoint that is made during
 step 2, as by `BASE_BACKUP`, takes its place.
 
-A writer makes a checkpoint itself, with the others waiting, only when 1 GiB
-has come together. Both count from where recovery would start. `CHECKPOINT`
+A writer makes a checkpoint itself, with the others waiting, only when three
+times as much has come together. Both count from where recovery would start. `CHECKPOINT`
 works like the thread (`Store::checkpoint_soon`), but doesn't spread the pages,
 and waits for at most a second for the writer. A pool of fewer than 64 pages is
 written during step 1. While one transaction stays active longer, and in a transaction
@@ -162,10 +162,12 @@ block, the checkpoint is fuzzy, and recovery still starts at the one before.
 That distance decides how much a small commit logs. The first change of a page
 after a checkpoint carries the whole page, so with 16 MiB between checkpoints
 a commit that updates one random row of a large table logged about 8 kB, and
-500 bytes with 256 MiB. In return recovery has more to read: about 2 seconds
-for 256 MiB of such commits. After a crash during step 2 it reads up to nearly
-twice that distance, as in PostgreSQL. (PostgreSQL makes a checkpoint for each 1 GB, or
-every 5 minutes.)
+500 bytes with 256 MiB. With 1 GiB instead of 256 MiB, TPC-B at scale 50 made
+13 to 25 % more transactions per second from 16 clients up. In return recovery
+has more to read. Killed in the middle of that load, the server was ready again
+after 2 seconds with 256 MiB, 5 to 6 with 512 MiB and 7.5 with 1 GiB, and
+PostgreSQL with `max_wal_size` at 1 GB after 5.4. After a crash during step 2
+recovery reads up to nearly twice the distance, as in PostgreSQL.
 
 ### Control file versions
 

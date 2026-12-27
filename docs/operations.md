@@ -22,6 +22,7 @@ connections it prints `rattled: listening on ADDRESS:PORT`.
 | Who may connect | `--hba`, `--users`, `--authentication-timeout`, `--make-verifier` | [Authentication](auth.md) |
 | Encryption | `--tls-cert`, `--tls-key`, `--ssl`, `--ssl-ciphers`, `--proxy-protocol-from` | [TLS](tls.md), [TLS proxy](tls-proxy.md) |
 | Memory | `--buffers` | [below](#memory) |
+| Checkpoints | `--checkpoint-distance` | [below](#checkpoints) |
 | Archiving and recovery | `--wal-archive`, `--restore-from`, `--recovery-target` | [Backup](backup.md) |
 | Standbys | `--standby-of`, `--slot`, `--replication-user`, `--sync-standbys`, `--max-slot-wal-keep` | [Replication](replication.md) |
 | Two-phase commit | `--max-prepared-transactions` | [Settings](settings.md#prepared-transactions) |
@@ -47,6 +48,16 @@ the reason in the log. A new name in the users file needs a restart.
 Give the supervisor time for the checkpoint
 before it kills the process (`docker stop --time 60`). A kill loses no
 committed transaction, but the next start has more to recover.
+
+## Checkpoints
+
+The server makes a checkpoint for each 1 GB of its log. `--checkpoint-distance`
+sets another amount in MB, from 16 to 1048576. A longer distance makes small
+writing transactions faster. A shorter one makes the server ready sooner after
+a crash and takes less disk: `wal/` holds up to about twice the distance, and
+three times at most, besides what standbys and long transactions keep. After a
+crash under a full load of small transactions, reading 1 GB of it took 7.5 seconds.
+A clean stop leaves nothing to recover.
 
 ## Memory
 

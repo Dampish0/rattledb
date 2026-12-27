@@ -80,7 +80,7 @@ fn io(e: std::io::Error) -> SqlError {
 /// after one logs the whole page, so with little log between them nearly every
 /// small commit to a large table logs several. With more, recovery takes
 /// longer: about a second for each 150 MiB of small commits.
-const DISTANCE: u64 = 256 * 1024 * 1024;
+const DISTANCE: u64 = 1024 * 1024 * 1024;
 
 /// Recovery has at least this many pages in memory, 8 MiB, however small the
 /// pool is to be. No client uses any then.
