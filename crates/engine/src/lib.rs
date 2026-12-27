@@ -216,7 +216,7 @@ use catalog::{display, ColumnDef, Row, Table};
 use eval::{eval, holds, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
-pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.5.0-alpha)";
+pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.5.1-alpha)";
 
 /// PostgreSQL's limit on the columns of a table.
 const MAX_COLUMNS: usize = 1600;

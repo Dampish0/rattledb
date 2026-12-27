@@ -1,0 +1,156 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE TABLE outer_rows (id int, k int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+CREATE TABLE owned (k int, own text, v int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 5)
+INSERT INTO outer_rows SELECT g, g % 2 FROM generate_series(1, 8) g;
+--
+tag: INSERT 0 8
+
+=== #4 (line 6)
+INSERT INTO owned SELECT g % 2, CASE WHEN g % 3 = 0 THEN 'a' ELSE 'b' END, g * 10 FROM generate_series(1, 12) g;
+--
+tag: INSERT 0 12
+
+=== #5 (line 7)
+CREATE ROLE policies_changing_reader;
+--
+tag: CREATE ROLE
+
+=== #6 (line 8)
+GRANT SELECT ON outer_rows, owned TO policies_changing_reader;
+--
+tag: GRANT
+
+=== #7 (line 9)
+ALTER TABLE owned ENABLE ROW LEVEL SECURITY;
+--
+tag: ALTER TABLE
+
+=== #8 (line 10)
+CREATE POLICY own_rows ON owned USING (own = current_setting('pcs.who'));
+--
+tag: CREATE POLICY
+
+=== #9 (line 11)
+SET pcs.who = 'a';
+--
+tag: SET
+
+=== #10 (line 12)
+SET ROLE policies_changing_reader;
+--
+tag: SET
+
+=== #11 (line 13)
+SELECT id, set_config('pcs.who', CASE WHEN id % 4 < 2 THEN 'a' ELSE 'b' END, false), (SELECT max(v) FROM owned WHERE owned.k = outer_rows.k) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | max (int4 23)
+row: 1 | a | 90
+row: 2 | b | 100
+row: 3 | b | 110
+row: 4 | a | 120
+row: 5 | a | 90
+row: 6 | b | 100
+row: 7 | b | 110
+row: 8 | a | 120
+tag: SELECT 8
+
+=== #12 (line 14)
+SELECT id, set_config('pcs.who', CASE WHEN id % 4 < 2 THEN 'a' ELSE 'none' END, false), EXISTS (SELECT 1 FROM owned WHERE owned.k <= outer_rows.k AND owned.k >= outer_rows.k) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | exists (bool 16)
+row: 1 | a | t
+row: 2 | none | f
+row: 3 | none | f
+row: 4 | a | t
+row: 5 | a | t
+row: 6 | none | f
+row: 7 | none | f
+row: 8 | a | t
+tag: SELECT 8
+
+=== #13 (line 15)
+SELECT id, set_config('pcs.who', CASE WHEN id % 4 < 2 THEN 'a' ELSE 'none' END, false), NOT EXISTS (SELECT 1 FROM owned WHERE owned.k <= outer_rows.k AND owned.k >= outer_rows.k AND v > 20) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | ?column? (bool 16)
+row: 1 | a | f
+row: 2 | none | t
+row: 3 | none | t
+row: 4 | a | f
+row: 5 | a | f
+row: 6 | none | t
+row: 7 | none | t
+row: 8 | a | f
+tag: SELECT 8
+
+=== #14 (line 16)
+SELECT id, set_config('pcs.who', CASE WHEN id % 4 < 2 THEN 'a' ELSE 'b' END, false), k IN (SELECT k FROM owned WHERE owned.v = outer_rows.id * 10) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | ?column? (bool 16)
+row: 1 | a | f
+row: 2 | b | t
+row: 3 | b | f
+row: 4 | a | f
+row: 5 | a | f
+row: 6 | b | f
+row: 7 | b | t
+row: 8 | a | f
+tag: SELECT 8
+
+=== #15 (line 17)
+SELECT id, set_config('pcs.who', CASE WHEN id % 4 < 2 THEN 'a' ELSE 'b' END, false), ARRAY(SELECT v FROM owned WHERE owned.k = outer_rows.k ORDER BY v) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | array (? 1007)
+row: 1 | a | {30,90}
+row: 2 | b | {20,40,80,100}
+row: 3 | b | {10,50,70,110}
+row: 4 | a | {60,120}
+row: 5 | a | {30,90}
+row: 6 | b | {20,40,80,100}
+row: 7 | b | {10,50,70,110}
+row: 8 | a | {60,120}
+tag: SELECT 8
+
+=== #16 (line 18)
+SET pcs.who = 'b';
+--
+tag: SET
+
+=== #17 (line 19)
+SELECT id, (SELECT max(v) FROM owned WHERE owned.k = outer_rows.k) FROM outer_rows ORDER BY id;
+--
+columns: id (int4 23) | max (int4 23)
+row: 1 | 110
+row: 2 | 100
+row: 3 | 110
+row: 4 | 100
+row: 5 | 110
+row: 6 | 100
+row: 7 | 110
+row: 8 | 100
+tag: SELECT 8
+
+=== #18 (line 20)
+RESET ROLE;
+--
+tag: RESET
+
+=== #19 (line 21)
+DROP TABLE outer_rows, owned;
+--
+tag: DROP TABLE
+
+=== #20 (line 22)
+DROP ROLE policies_changing_reader;
+--
+tag: DROP ROLE

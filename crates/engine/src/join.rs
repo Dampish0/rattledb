@@ -880,7 +880,7 @@ impl Input {
     /// its columns whether the query around it needs the value. False if that
     /// can't be told.
     fn reads(&self,wanted:&mut [bool]) -> bool {
-        if self.first.lateral() || self.steps.iter().any(|s| s.right.lateral()) { return false; }
+        if self.first.lateral() || self.steps.iter().any(|s| s.lateral()) { return false; }
         self.steps.iter().all(|s| {
             // What follows are columns of the queries around.
             let width = s.left_width.saturating_add(s.right_width);
@@ -1268,6 +1268,9 @@ struct Step {
     /// What else has to hold for a row to be of use, but isn't tested here:
     /// computing it can fail. It only leads to the rows worth comparing.
     hints: Vec<Bound>,
+    /// Whether `right` was bound without the left side, as that of a RIGHT or
+    /// FULL JOIN is, whatever `kind` is simplified to.
+    alone: bool,
 }
 
 /// An input of a join.
@@ -1284,6 +1287,7 @@ impl Step {
         let mut step = Step {
             kind: join.kind, right, left_width: scope.columns.len(),
             right_width: rhs.columns.len(), on: None, pairs: Vec::new(), marks: Vec::new(), hints: Vec::new(),
+            alone: matches!(join.kind, JoinKind::Right | JoinKind::Full),
         };
         let left = scope.visible.clone();
         let right: Vec<usize> = rhs.visible.iter().map(|i| i.saturating_add(step.left_width)).collect();
@@ -1300,6 +1304,9 @@ impl Step {
         }
         Ok(step)
     }
+
+    /// Whether the right side has rows of its own for each row on the left.
+    fn lateral(&self) -> bool { !self.alone && self.right.lateral() }
 
     /// Bind the join condition and, for USING, the columns it merges.
     fn merge(&mut self, engine: &Engine, scope: &mut Scope, outer: Option<&Scope>, left: &[usize], right: &[usize],
@@ -1440,7 +1447,7 @@ impl Step {
     /// `join` with the rows one at a time.
     fn pass_on(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
         // A lateral function sees each left row before the join filter runs.
-        if self.right.lateral() {
+        if self.lateral() {
             for row in left {
                 let mut context = row.clone();
                 context.extend_from_slice(outer);
@@ -1466,7 +1473,7 @@ impl Step {
     /// Whether a stored left side can be read while the joined rows go on.
     /// The rows wanted of a catalog depend on all of the left side.
     fn streams(&self, db: &Engine) -> Result<bool, SqlError> {
-        Ok(!self.right.lateral() && self.right.catalog(db)?.is_none() && !self.on.as_ref().map_or(false,Bound::writes_large))
+        Ok(!self.lateral() && self.right.catalog(db)?.is_none() && !self.on.as_ref().map_or(false,Bound::writes_large))
     }
 
     /// The terms of the condition that read one side only: those of the left
@@ -1589,7 +1596,7 @@ impl Step {
     fn tracked(&self,e:&Execution,outer:&[Value],left:Tracked,before:usize,at:usize,load:Load,keep:Keep) -> Result<Tracked,SqlError> {
         let db = e.engine;
         let mut out = Vec::new();
-        if self.right.lateral() {
+        if self.lateral() {
             for one in left {
                 let mut context = one.1.clone();
                 context.extend_from_slice(outer);
@@ -1878,7 +1885,7 @@ impl Input {
             let n = step.right.leaves();
             let now = rest.get(..n).ok_or_else(no_transaction)?;
             rest = rest.get(n..).ok_or_else(no_transaction)?;
-            let right = if step.right.lateral() {
+            let right = if step.lateral() {
                 let mut context = row.clone().unwrap_or_else(|| vec![Value::Null; step.left_width]);
                 context.extend_from_slice(outer);
                 step.right.again(e,&context,now)?
@@ -2453,7 +2460,7 @@ fn within_one(inputs: &[Input], b: &Bound) -> bool {
 /// `FROM a, b, c WHERE a.x = c.x AND c.y = b.y`. `None` for the written one.
 fn linked(inputs: &[Input], terms: &[&Bound], ahead: usize) -> Option<Vec<usize>> {
     // What is lateral reads the inputs before it, at their places.
-    if inputs.len() < 3 || inputs.iter().any(|i| i.first.lateral() || i.steps.iter().any(|s| s.right.lateral())) { return None; }
+    if inputs.len() < 3 || inputs.iter().any(|i| i.first.lateral() || i.steps.iter().any(|s| s.lateral())) { return None; }
     let input_of = |b: &Bound| -> Option<usize> {
         let (low,high) = span(b)?;
         let mut end = ahead;
@@ -2552,7 +2559,7 @@ impl Input {
     fn inner(&self,terms:&[Placed],right:Source,left:usize,own:bool) -> Step {
         let on = terms.iter().filter(|t| (own || t.1 < left) && quiet(t.0)).map(|t| t.0.clone())
             .reduce(|a,b| Bound::new(Kind::And(Box::new(a),Box::new(b)),Type::Bool,0));
-        Step { kind:JoinKind::Inner,right,left_width:left,right_width:self.width,on,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new() }
+        Step { kind:JoinKind::Inner,right,left_width:left,right_width:self.width,on,pairs:Vec::new(),marks:Vec::new(),hints:Vec::new(),alone:false }
     }
 
     /// The join of the `left` columns before it to this input, whose rows the

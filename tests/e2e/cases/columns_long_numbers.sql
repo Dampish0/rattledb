@@ -1,0 +1,37 @@
+-- Constants with more digits than a column of machine words holds, against
+-- columns that have such numbers in some rows and against others.
+create table cln (id int primary key, m numeric, p numeric, b bigint, i int);
+insert into cln select g, g / 10.0, (g - 2000) / 10.0, (g - 2000)::bigint * 1000000000, g - 2000 from generate_series(5, 4000) g;
+insert into cln values (1, 1.123456789012345678), (2, 1.5), (3, null), (4, -1.123456789012345678), (4001, 1.1234567890123456780), (4002, 123456789012345678901), (4003, 1.1234567890123457);
+select count(*) from cln where p = 1.123456789012345678;
+select count(*) from cln where p <> 1.123456789012345678;
+select count(*), min(p), max(p) from cln where p < 1.123456789012345678;
+select count(*), min(p), max(p) from cln where p <= -1.123456789012345678;
+select count(*), min(p), max(p) from cln where p > -1.123456789012345678;
+select count(*), min(p), max(p) from cln where p >= 1.123456789012345678;
+select count(*), min(b), max(b) from cln where b <> 1.123456789012345678;
+select count(*), min(b), max(b) from cln where b <> -1.123456789012345678;
+select count(*), min(b), max(b) from cln where b < 1.123456789012345678;
+select count(*), min(b), max(b) from cln where b > -1.123456789012345678;
+select count(*) from cln where b = 1.123456789012345678;
+select count(*), min(i), max(i) from cln where i <> 1.123456789012345678;
+select count(*), min(i), max(i) from cln where i >= -1.123456789012345678;
+select count(*), min(i), max(i) from cln where i <= -1.123456789012345678;
+select id from cln where m = 1.123456789012345678 order by id;
+select id from cln where 1.123456789012345678 = m order by id;
+select id from cln where m = -1.123456789012345678 order by id;
+select id from cln where m = 123456789012345678901 order by id;
+select id from cln where m in (1.123456789012345678, 7) order by id;
+select id from cln where m = 1.123456789012345679 or m = 1.123456789012345678 order by id;
+select count(*) from cln where m <> 1.123456789012345678;
+select count(*) from cln where not m = 1.123456789012345678;
+select id, m from cln where m between 1.12 and 1.123456789012345678 order by id;
+select id, m from cln where m > 1.12345678901234567 and m < 1.2 order by id;
+select count(*), sum(i) from cln where -b <> 1.123456789012345678;
+select count(*), sum(i) from cln where p * 2 <> 1.123456789012345678;
+select id from cln where m + 0 = 1.123456789012345678 order by id;
+select i % 3, count(*) from cln where p <> 1.123456789012345678 and i <> -1.123456789012345678 group by 1 order by 1;
+prepare long(numeric) as select count(*) from cln where m = $1;
+execute long(1.123456789012345678);
+execute long(1.5);
+drop table cln;

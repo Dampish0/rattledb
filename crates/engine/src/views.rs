@@ -874,6 +874,12 @@ pub(super) struct Route {
     only: bool,
     pub projection: Projection,
     policies: Vec<policies::Filter>,
+    /// For MERGE: the policies of the action, which refuse a row instead of
+    /// hiding it.
+    refusing: Option<policies::Filter>,
+    /// Whose rights and policies count for the base table.
+    who: u32,
+    op: &'static str,
     /// The base table's column behind each of the view's, if it is one.
     pub mapping: Vec<Option<usize>>,
     written: BTreeSet<usize>,
@@ -1035,7 +1041,7 @@ impl Engine {
         let protected=self.protected_as(&table,who) || self.protected(&table);
         let base = Box::new(self.table_events(&table,op,&changed,None,who,selected)?);
         let projection=Projection { layers,protected };
-        Ok(Route { base,oid: table.oid,only,projection,mapping,defaults,policies,written })
+        Ok(Route { base,oid: table.oid,only,projection,mapping,defaults,policies,refusing: None,who,op,written })
     }
 
 }
@@ -1080,11 +1086,34 @@ impl Route {
         let base = db.trigger_table(self.oid)?;
         db.lock_parts(base,db.below(base,self.only).into_iter())?;
         for part in self.stored(db)? {
-            for (tid,row) in part.scan(&db.tx()?,db.cancel.as_deref())? {
+            // The view's conditions may call functions that read tables, so
+            // the transaction isn't held while they run.
+            let found = part.scan(&db.tx()?,db.cancel.as_deref())?;
+            for (tid,row) in found {
                 if let Some(r) = self.shown(db,row)? { rows.push((Some((part.table.oid,tid)),r)); }
             }
         }
         Ok(rows)
+    }
+
+    /// Policies as MERGE applies them: those for SELECT hide rows, if it reads
+    /// any column, and those of the action refuse the rows that it changes.
+    pub fn merging(&mut self, db: &Engine, reads: bool) -> Result<(),SqlError> {
+        let base = db.trigger_table(self.oid)?;
+        self.policies = if reads { db.row_filter_as(base,"select",false,self.who)?.into_iter().collect() } else { Vec::new() };
+        self.refusing = if self.op == "INSERT" { None } else { db.row_filter_as(base,self.op,false,self.who)? };
+        Ok(())
+    }
+
+    /// Fail if the action's policies don't allow changing the stored row.
+    pub fn refuse(&self, db: &Engine, (oid,tid): partitions::Spot) -> Result<(),SqlError> {
+        let Some(f) = &self.refusing else { return Ok(()); };
+        let part = db.trigger_table(oid)?;
+        let Some(row) = db.tx()?.get(oid,tid)?.map(|r| part.completed(r)) else { return Ok(()); };
+        match f.refusal(db,&db.seen(self.oid,oid,row)?)? {
+            Some(name) => Err(policies::target_refused(&name,&db.trigger_table(self.oid)?.name)),
+            None => Ok(()),
+        }
     }
 
     /// The tables that store the view's rows: one, or its partitions, or

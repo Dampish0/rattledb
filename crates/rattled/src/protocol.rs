@@ -135,6 +135,19 @@ fn isolation(stmt: &Statement, text: &str) -> Result<Option<&'static str>,SqlErr
     Ok(None)
 }
 
+/// The `SET TRANSACTION` that a `BEGIN` with modes stands for inside a
+/// transaction: PostgreSQL warns that one is open, and still sets the modes.
+fn modes(stmt: &Statement, text: &str) -> Result<Option<Statement>,SqlError> {
+    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+        Statement::BeginReadWrite) { return Ok(None); }
+    let mut terms = words(text)?;
+    terms.retain(|t| !t.is_empty());
+    let opening = if matches!(terms.get(1).map(String::as_str),Some("work" | "transaction")) { 2 } else { 1 };
+    let rest: Vec<String> = terms.into_iter().skip(opening).collect();
+    if rest.is_empty() { return Ok(None); }
+    Ok(sql::parse(&format!("set transaction {}",rest.join(" ")))?.pop())
+}
+
 /// Whether `BEGIN` or `START TRANSACTION` says `DEFERRABLE`.
 fn deferrable(stmt: &Statement, text: &str) -> Result<bool,SqlError> {
     if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
@@ -768,6 +781,16 @@ impl<'a> Session<'a> {
             }
             _ => {
                 let mode = isolation(stmt,source)?;
+                if self.batch.status == b'T' {
+                    if let Some(set) = modes(stmt,source)? {
+                        if let Err(e) = self.execute(stream, out, &set, source, None, None, None) {
+                            // The warning still comes first.
+                            let open = SqlError::new("25001","there is already a transaction in progress".to_string());
+                            if self.batch.settings.hears("WARNING") { wire::put_notice(out, &diagnostic("WARNING", &open, &self.text)); }
+                            return Err(e.into());
+                        }
+                    }
+                }
                 let (result,block) = self.execute(stream, out, stmt, source, mode, None, params)?;
                 if block {
                     self.batch.status = b'T';

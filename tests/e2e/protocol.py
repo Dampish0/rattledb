@@ -307,6 +307,7 @@ def cases():
     yield from binary_copy()
     yield from copy_options()
     yield from copy_together()
+    yield from copy_end()
 
 
 def latin1():
@@ -583,6 +584,19 @@ def binary_copy():
     yield 'binary latin1 out', simple('copy (select a, b, array[b] from proto_bin where a in (4, 8) order by a) to stdout binary')
     yield 'binary latin1 untranslatable', simple('copy (select chr(8364)) to stdout binary')
     yield 'binary cleanup', simple('reset client_encoding; drop table proto_bin, proto_kinds; drop type proto_pair, proto_mood; drop domain proto_even')
+
+
+def copy_end():
+    """What ends the data of COPY FROM besides CopyDone: a line of `\\.`, and in
+    text format also one behind the last value of a row."""
+    yield 'end table', simple('create table proto_end(a text, b text)')
+    for name, data, tail in (
+            ('csv', b'1,2\n\\.\n3,4\n', 'csv'), ('csv crlf', b'1,2\r\n\\.\r\n3,4\r\n', 'csv'), ('csv quoted', b'"\\.",2\n\\.,3\n\\.x,4\n', 'csv'),
+            ('text', b'1\t2\n\\.\n3\t4\n', ''), ('text behind a value', b'1\tab\\.\n3\t4\n', ''), ('text empty value', b'1\t\\.\n3\t4\n', ''),
+            ('text inside', b'1\tab\\.c\n3\t4\n', ''), ('text escaped', b'1\t\\\\.\n3\t4\n', '')):
+        yield 'end ' + name, simple('truncate proto_end; copy proto_end from stdin ' + tail), (b'd', data), done
+        yield 'end %s rows' % name, simple('select * from proto_end order by a')
+    yield 'end cleanup', simple('drop table proto_end')
 
 
 def copy_together():

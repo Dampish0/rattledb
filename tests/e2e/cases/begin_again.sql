@@ -1,0 +1,27 @@
+-- BEGIN inside a transaction only warns, but its modes take effect.
+begin;
+begin isolation level serializable, read only;
+show transaction_isolation;
+show transaction_read_only;
+rollback;
+create table ba(a int);
+begin;
+select count(*) from ba;
+start transaction read only;
+insert into ba values (1);
+rollback;
+begin;
+select count(*) from ba;
+begin isolation level repeatable read;
+select 1;
+rollback;
+begin read only;
+select count(*) from ba;
+begin read write;
+rollback;
+begin;
+begin work;
+insert into ba values (2);
+commit;
+select * from ba;
+show transaction_read_only;

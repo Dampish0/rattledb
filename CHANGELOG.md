@@ -4,6 +4,23 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [0.5.1-alpha] - 2026-12-27
+
+This release closes a hole in row-level security, starts again after a crash that older versions could not recover from, and corrects wrong results.
+
+### Fixed
+
+- A server that stopped during a long commit, after a `CHECKPOINT` or the start of a base backup beside that commit, starts again. It ended with "gap in WAL undo range" if the log had ever been longer than 64 MB. This version also opens a data directory that an older one no longer does for this reason, with all commits in it.
+- `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number. `<>` with such a number no longer leaves out large negative ones.
+- A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
+- `MERGE` through a view over a table with row-level policies, for users to whom these policies apply: together with an `INSERT` action it saw and changed rows that the policies hide. It now follows the policies of the table, as `UPDATE` and `DELETE` through a view did already. `MERGE` with `DO NOTHING` that reads no column follows the policies for `SELECT`.
+- `MERGE` through a view may assign the same column in two of its actions. It failed with "multiple assignments to same column".
+- `UPDATE`, `DELETE` and `MERGE` through a view whose condition calls a function that reads a table work. They failed with "missing store transaction", as did `ATTACH PARTITION` with such a function in the partition key.
+- `RIGHT JOIN` and `FULL JOIN` with a function on the right, such as `sales RIGHT JOIN generate_series(1, 31) d ON d = sales.day`, gave wrong rows.
+- `BEGIN` or `START TRANSACTION` with an isolation level, `READ ONLY` or `READ WRITE` inside a transaction sets these modes or is refused, as in PostgreSQL. They were ignored, beside the usual warning.
+- A table with only restrictive policies shows no rows without testing them, which could fail for the lack of a right that they need.
+- `COPY FROM` in text format ends at a `\.` behind the last value of a line, as in PostgreSQL, and refuses one inside a line. It took them as data.
+
 ## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.
@@ -127,6 +144,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha
 [0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.2.0-alpha
