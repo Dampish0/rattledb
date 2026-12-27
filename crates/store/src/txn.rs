@@ -19,8 +19,25 @@ pub(crate) struct Step {
 enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
-    /// A run of new pairs, with the addresses and values it came from.
-    Pairs(Vec<u8>, Vec<(Tid, Arc<Vec<Value>>)>),
+    /// A run of new pairs, and where their keys' values are.
+    Pairs(Arc<Vec<u8>>, KeySource),
+}
+
+/// Where to find the values of the keys in a run. Only a transaction that is
+/// prepared for a two-phase commit needs them.
+pub(crate) enum KeySource {
+    /// The address and the values of each.
+    Each(Vec<(Tid, Arc<Vec<Value>>)>),
+    /// In these columns of the rows.
+    Rows(Arc<Vec<usize>>),
+}
+
+/// What a run or an edit has for `Txn::journal_log`.
+pub(crate) enum KeyValues {
+    Known(crate::index::PairEdit),
+    /// A new pair of this relation, for a row at this address, whose key is in
+    /// these columns.
+    InRow(u32, Tid, Arc<Vec<usize>>),
 }
 
 impl Step {
@@ -30,7 +47,7 @@ impl Step {
     pub(crate) fn pair(start: u64, prev: u64, undo: Vec<u8>) -> Step {
         Step { start, prev, before: Undo::Pair(undo), ddl: None }
     }
-    pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
+    pub(crate) fn pairs(start: u64, prev: u64, undo: Arc<Vec<u8>>, from: KeySource) -> Step {
         Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
     }
 }
@@ -820,19 +837,8 @@ impl Txn {
     }
 
     /// The index edits of the undo stack, oldest first.
-    pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<crate::index::PairEdit,SqlError>> + '_ {
-        self.steps.iter().flat_map(|step| match &step.before {
-            Undo::Pair(payload) => vec![crate::index::parse_pair(payload)],
-            Undo::Pairs(payload, from) => match crate::index::relation(payload) {
-                Ok(rel) => {
-                    let mut pairs = Vec::with_capacity(from.len());
-                    for (tid, key) in from.iter() { pairs.push(Ok((rel, *tid, true, (**key).clone()))); }
-                    pairs
-                }
-                Err(e) => vec![Err(e)],
-            },
-            Undo::Heap(_) => Vec::new(),
-        })
+    pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<KeyValues,SqlError>> + '_ {
+        self.steps.iter().flat_map(|step| edits(&step.before))
     }
 
     /// Metadata-only objects share the permanent OID allocator with heaps.
@@ -879,7 +885,8 @@ impl Txn {
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }
-                Undo::Pair(bytes) | Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pair(bytes) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
             }
             let clr = Kind::Compensation { original_start: step.start, undo_next_lsn: step.prev };
             self.last = db.wal.append(&Record::new(self.xid, self.last, clr))?;
@@ -923,11 +930,14 @@ impl Txn {
         Ok(())
     }
 
-    fn finish(&mut self, db: &Shared, s: &mut State) {
+    /// The notes are for the caller to drop: after a load that takes a while,
+    /// and nobody has to wait for it.
+    #[must_use]
+    fn finish(&mut self, db: &Shared, s: &mut State) -> Vec<Step> {
         self.owner = None;
-        self.steps.clear();
         s.active = None;
         if s.stalled > 0 { db.available.notify_all(); }
+        std::mem::take(&mut self.steps)
     }
 
     /// A drop forces synchronous commit even for an async writer. Cleanup
@@ -971,7 +981,9 @@ impl Txn {
             }
         }
         if self.later { db.running.defer(self.xid, self.space); }
-        self.finish(&db, &mut s);
+        let steps = self.finish(&db, &mut s);
+        drop(s);
+        drop(steps);
         Ok(())
     }
 
@@ -991,7 +1003,9 @@ impl Txn {
         if self.last != 0 {
             db.wal.append(&Record::new(self.xid, self.last, Kind::Abort))?;
         }
-        self.finish(&db, &mut s);
+        let steps = self.finish(&db, &mut s);
+        drop(s);
+        drop(steps);
         Ok(())
     }
 }
@@ -1006,4 +1020,31 @@ impl Drop for Txn {
             }
         }
     }
+}
+
+/// The index edits that an undo record takes back.
+fn edits(undo: &Undo) -> Vec<Result<KeyValues, SqlError>> {
+    let mut out = Vec::new();
+    match undo {
+        Undo::Heap(_) => {}
+        Undo::Pair(payload) => match crate::index::parse_pair(payload) {
+            Ok(edit) => out.push(Ok(KeyValues::Known(edit))),
+            Err(e) => out.push(Err(e)),
+        },
+        Undo::Pairs(payload, KeySource::Rows(columns)) => match crate::index::addresses(payload) {
+            Ok((rel, tids)) => {
+                out.reserve(tids.len());
+                for tid in tids { out.push(Ok(KeyValues::InRow(rel, tid, columns.clone()))); }
+            }
+            Err(e) => out.push(Err(e)),
+        },
+        Undo::Pairs(payload, KeySource::Each(from)) => match crate::index::relation(payload) {
+            Ok(rel) => {
+                out.reserve(from.len());
+                for (tid, key) in from.iter() { out.push(Ok(KeyValues::Known((rel, *tid, true, (**key).clone())))); }
+            }
+            Err(e) => out.push(Err(e)),
+        },
+    }
+    out
 }

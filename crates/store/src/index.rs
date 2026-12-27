@@ -158,6 +158,22 @@ pub(super) fn relation(bytes: &[u8]) -> Result<u32, SqlError> {
     Ok(rel)
 }
 
+/// The index of a run of new pairs, and the addresses in it.
+pub(super) fn addresses(bytes: &[u8]) -> Result<(u32, Vec<Tid>), SqlError> {
+    let mut input = Input(bytes);
+    if input.byte()? != 6 { return Err(corrupt()); }
+    let rel = input.word()?;
+    get_spec(&mut input, rel)?;
+    let mut tids = Vec::new();
+    while !input.0.is_empty() {
+        let n = usize::from(input.short()?);
+        let key = input.take(n)?;
+        let mut address = Input(key.get(n.saturating_sub(6)..).ok_or_else(corrupt)?);
+        tids.push((address.word()?.swap_bytes(), address.short()?.swap_bytes()));
+    }
+    Ok((rel, tids))
+}
+
 /// The order of the index that an undo payload is about.
 fn specification(bytes: &[u8], rel: u32) -> Result<Spec, SqlError> {
     let mut input = Input(bytes);

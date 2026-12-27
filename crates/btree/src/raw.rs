@@ -108,6 +108,21 @@ impl<'a> Raw<'a> {
         c.end().is_ok()
     }
 
+    /// How many bytes the entries take.
+    pub fn used(&self) -> usize { self.body.len() }
+
+    /// The last key.
+    pub fn last(&self) -> Result<Option<&'a [u8]>, SqlError> {
+        self.find(None, false)?.last.map(|at| Ok(self.entry(at)?.0)).transpose()
+    }
+
+    /// The leaf with `count` more entries at its end, which are as a leaf has
+    /// them and come behind the others.
+    pub fn longer(&self, count: usize, entries: &[u8]) -> Result<Box<Page>, SqlError> {
+        if self.head.level != 0 || self.body.len().saturating_add(entries.len()) > CAPACITY { return Err(corrupt()); }
+        self.image(self.head.count.saturating_add(count), self.body.len(), entries, self.body.len())
+    }
+
     pub fn fits(&self, key: &[u8]) -> bool {
         self.body.len().saturating_add(key.len()).saturating_add(2) <= CAPACITY
     }

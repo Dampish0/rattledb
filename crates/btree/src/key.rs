@@ -43,11 +43,17 @@ impl Spec {
     }
 
     pub fn key(&self, values: &[Value]) -> Result<Vec<u8>, SqlError> {
+        self.key_onto(Vec::new(), values)
+    }
+
+    /// The same behind what `out` has.
+    pub fn key_onto(&self, out: Vec<u8>, values: &[Value]) -> Result<Vec<u8>, SqlError> {
         if values.len() != self.columns.len() {
             return Err(invalid("wrong number of index columns"));
         }
-        let key = encode(&self.columns, values)?;
-        let size = key.len().saturating_add(6);
+        let from = out.len();
+        let key = encode_onto(out, &self.columns, values)?;
+        let size = key.len().saturating_sub(from).saturating_add(6);
         if size > MAX_KEY {
             return Err(SqlError::new("54000", format!(
                 "index row size {} exceeds btree version 4 maximum {} for index \"{}\"",
@@ -58,11 +64,13 @@ impl Spec {
 }
 
 /// Encode a leading tuple (possibly all columns), without the TID suffix.
-pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> {
+pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> { encode_onto(Vec::new(), columns, values) }
+
+/// The same behind what `out` has.
+fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> {
     if values.len() > columns.len() {
         return Err(invalid("too many index columns"));
     }
-    let mut out = Vec::new();
     for (col, value) in columns.iter().zip(values.iter()) {
         let room = match value {
             Value::Text(s) => s.len().saturating_mul(2).saturating_add(3),

@@ -32,6 +32,9 @@ impl NewPair {
     /// A pair as an index has it.
     pub(crate) fn stored(key: Vec<u8>) -> NewPair { NewPair { key, alone: false } }
 
+    /// A pair of a `Strip`.
+    pub fn of(pair: &[u8], alone: bool) -> NewPair { NewPair { key: pair.to_vec(), alone } }
+
     /// The same pair for a row that is somewhere else.
     pub fn moved(mut self, tid: Tid) -> NewPair {
         self.key.truncate(self.key.len().saturating_sub(6));
