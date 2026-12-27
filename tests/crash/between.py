@@ -70,8 +70,10 @@ def most(conn, mine, rng):
         m = rng.randint(3, 9)
         sql.append(f"delete from shared where owner = 0 and id % {m} = 0")
         rows = {i: r for i, r in rows.items() if i % m}
+        # None are missing if what was left had no such number.
         new = mine.new(SHARED - len(rows))
-        sql.append(f"insert into shared select i, 0, i % 1000, 'new' from generate_series({new[-1]}, {new[0]}) i")
+        if new:
+            sql.append(f"insert into shared select i, 0, i % 1000, 'new' from generate_series({new[-1]}, {new[0]}) i")
         rows.update({i: (i % 1000, "new") for i in new})
     if rng.random() < .2:
         ask(conn, "; ".join(sql))
