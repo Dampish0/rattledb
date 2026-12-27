@@ -120,6 +120,8 @@ const PAGES: usize = 2048;
 const BELOW: i64 = 1 << 20;
 /// Fewer numbers than this stay without bits.
 const SOME: usize = 1024;
+/// Unless they are known to be in so many pages.
+const CLOSE: usize = 8;
 
 /// Different whole numbers.
 #[derive(Clone, Default)]
@@ -195,9 +197,7 @@ impl Numbers {
     fn hold(&mut self, n: i64) -> bool {
         if n == FREE { return !std::mem::replace(&mut self.least,true); }
         if self.large && !self.broad && self.held >= SOME {
-            self.broad = true;
-            self.held = 0;
-            for x in std::mem::take(&mut self.slots) { if x != FREE { self.insert(x); } }
+            self.widen();
             return self.insert(n);
         }
         if self.held.saturating_add(1).saturating_mul(2) > self.slots.len() { self.reserve(self.held.saturating_add(1)); }
@@ -214,6 +214,21 @@ impl Numbers {
             at = at.saturating_add(1) & mask;
         }
         false
+    }
+
+    /// Gives a bit to each number that can have one.
+    fn widen(&mut self) {
+        self.broad = true;
+        self.held = 0;
+        for x in std::mem::take(&mut self.slots) { if x != FREE { self.insert(x); } }
+    }
+
+    /// Says that numbers from `low` to `high` will come. A large set begins
+    /// with bits if these fit in a few pages.
+    pub fn expect(&mut self, low: i64, high: i64) {
+        if !self.large || self.broad { return; }
+        let (Some(first),Some(last)) = (spot(low),spot(high)) else { return; };
+        if last.0.checked_sub(first.0).map_or(false,|n| n < CLOSE) { self.widen(); }
     }
 
     #[inline]
@@ -235,12 +250,18 @@ impl Numbers {
         }
     }
 
+    #[inline]
     pub fn contains(&self, n: i64) -> bool {
         if self.broad {
             if let Some((page,word,bit)) = spot(n) {
                 return self.pages.get(page).and_then(|p| p.get(word)).map_or(false,|w| *w & bit != 0);
             }
         }
+        self.has(n)
+    }
+
+    /// `contains` for a number without a bit.
+    fn has(&self, n: i64) -> bool {
         if n == FREE { return self.least; }
         let mask = self.slots.len().saturating_sub(1);
         let mut at = self.home(n) & mask;
@@ -296,6 +317,20 @@ impl Numbers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_numbers_have_bits() {
+        let range = [(-5i64,60_000i64),(-BELOW,-BELOW + 9),(-BELOW - 1,0),(0,1 << 40),(i64::MIN,i64::MAX)];
+        for (n,(low,high)) in range.into_iter().enumerate() {
+            let (mut told,mut other) = (Numbers::large(),Numbers::large());
+            assert!(told.insert(low) && other.insert(low));
+            told.expect(low,high);
+            assert!(told.broad == (n < 2));
+            for x in [high,low,low.wrapping_add(3),i64::MIN,i64::MAX,7] { assert!(told.insert(x) == other.insert(x)); }
+            for x in [low,high,7,8,i64::MIN,i64::MAX,low.wrapping_add(4)] { assert!(told.contains(x) == other.contains(x)); }
+            assert!(told.len() == other.len());
+        }
+    }
 
     #[test]
     fn sets_of_numbers() {

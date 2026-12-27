@@ -41,7 +41,8 @@ leaves let go of theirs:
 
 - Numbers become their distance from the least one in the twig, in one, two or four bytes, or stay as they are if that takes more.
 - Texts become places in a list of the different ones, which all twigs share as long as few new texts come up. If more than half of the rows (and more than 64) have a text of their own, the leaves keep their arrays.
-- Each block of up to 32 leaves, about 3000 to 4000 rows, has its least and greatest number. A condition that these answer looks at no row of the block.
+- Each block of up to 32 leaves, about 3000 to 4000 rows, has its least and greatest number, their sum and how many there are. A condition that these answer looks at no row of the block.
+- For texts from the list, the twig also has how many rows have each of them, if a text has at least four rows on average. That takes two bytes for each text of the list.
 
 A query then takes a block at a time. Conditions compare up to 64 packed numbers
 at once and leave one bit for each row (`crates/columns/src/bits.rs`). A
@@ -50,6 +51,18 @@ that are left, if they are at most a third, or else for all, are the numbers
 that the rest of the query needs unpacked. If a block has something
 that arrays can't tell, its leaves are looked at one by one, and only the rows
 of the leaf that has it are read as rows.
+
+What was counted when the rows were packed can answer a query without them
+(`crates/engine/src/query/vector/direct.rs`):
+
+- `count`, `sum`, `avg`, `min` and `max` of columns of numbers and dates, without conditions and groups, read only these totals of the twigs.
+- `count(*)` with one condition on a text column, or for each text of a column, adds up how many rows have each text.
+- A twig in which no row can pass a comparison of a number or a date with a constant is left out.
+
+This holds for twigs whose leaves are all as they were when they were packed. In a
+twig that was changed, the blocks without a changed leaf still have their totals, and
+only the other rows are read. A transaction that changed rows itself reads its
+own leaves, too.
 
 A packed array knows which leaves it was made from. A changed leaf is another
 one, so it no longer takes part, and the query makes that leaf's own
@@ -97,6 +110,15 @@ that fails with an error for some text, is tested on the rows that the others le
 - their arguments are columns or expressions, and the conditions of a `FILTER` are in the list, too.
 
 `HAVING`, window functions, sorting and the output work on the groups as usual.
+
+If one column alone says which group a row is in, a table has the group of each of
+its numbers, or of each text of the list. That is so for `GROUP BY` one column or an
+expression of one, such as `date_trunc('month', d)`, and for a [join](#joins) that groups by columns of the
+other table. A number that comes up for the first time goes the usual way, and all
+rows with the same one take a single look into the table. Sums of columns, of products of two of
+them and with `CASE` or `FILTER` then add the packed numbers
+(`crates/columns/src/sums.rs`). The table has room for numbers up to 262,144 apart; with others,
+with `double precision` or `numeric` keys, and with several, a hash table finds the groups.
 
 Integers and `numeric` are added up exactly, floating-point numbers in the
 order of the rows. If a leaf has something that no array holds, or a product

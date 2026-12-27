@@ -8,11 +8,11 @@
 //! certain, the row has to be asked.
 use super::*;
 use bind::CmpOp;
-use columns::{Bits, Column, Data, Maker, Part, Slice};
+use columns::{Bits, Column, Data, Maker, Packed, Part, Slice};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 mod input;
-pub(crate) use input::{read, Cell, Input, Learned, Names};
+pub(crate) use input::{limits, read, Cell, Input, Learned, Names};
 
 /// A smaller table isn't worth the preparations.
 const WORTH: usize = 512;
@@ -52,6 +52,9 @@ struct Held { part: Part, made: RefCell<Option<Arc<Column>>> }
 impl Arrays {
     /// The columns to ask [`store::Txn::batches`] for.
     pub fn wanted(&self) -> &[usize] { &self.slots }
+
+    /// Which of them a column is.
+    pub fn place(&self, slot: usize) -> Option<usize> { self.slots.binary_search(&slot.checked_sub(self.start)?).ok() }
 
     pub fn new(table: &Table, slots: BTreeSet<usize>) -> Arrays {
         let mut defaults = Vec::new();
@@ -126,13 +129,20 @@ impl Loaded<'_> {
         if self.picked.is_some() || self.rows < SHORT { return keep.list(); }
         let count = keep.count();
         if count > self.rows / FEW { return keep.list(); }
-        let rows = keep.numbers();
+        self.only(keep.numbers())
+    }
+
+    /// Lets go of all rows but these, which are in order. All rows were there until now.
+    pub fn only(&mut self, rows: Vec<u32>) -> Vec<bool> {
         for (_,c) in &mut self.others { *c = Arc::new(c.picked(&rows)); }
         for held in self.columns.iter_mut().flatten() { *held.made.get_mut() = None; }
-        self.rows = count;
+        self.rows = rows.len();
         self.picked = Some(rows);
-        vec![true; count]
+        vec![true; self.rows]
     }
+
+    /// Which rows of the batch these are, if not all.
+    pub fn picked(&self) -> Option<&[u32]> { self.picked.as_deref() }
 
     /// Which row of the batch the row `n` of these is.
     pub fn row(&self, n: usize) -> usize {
@@ -431,6 +441,39 @@ impl<'b> Test<'b> {
             _ => return None,
         }
         Some(true)
+    }
+
+    /// Whether the numbers of a packed column are such that no row passes.
+    pub fn rejects<'p>(&self, column: &dyn Fn(usize) -> Option<&'p Packed>) -> bool {
+        let Test::Number(n,op,ty,scale,x) = self else { return false; };
+        let Some(p) = column(*n).filter(|p| p.numbers() && !p.absent() && (p.ty() == *ty || number(p.ty()) && number(*ty))) else { return false; };
+        let (least,most) = p.range();
+        match span(*op,*scale,*x,p.scale()) {
+            Span::Between(low,high) => low > high || low > most || high < least,
+            Span::But(x) => least == x && most == x,
+            Span::All => false,
+        }
+    }
+
+    /// How many rows of a packed column pass, from how often it has each
+    /// text. None if that doesn't say it.
+    pub fn often<'p>(&self, column: &dyn Fn(usize) -> Option<&'p Packed>, learned: &RefCell<Learned>) -> Option<i64> {
+        let (n,ty) = match self { Test::Word(n,_,ty,_) | Test::Words(n,ty,..) => (*n,*ty), Test::Like(n,..) => (*n,Type::Text), _ => return None };
+        let p = column(n).filter(|p| p.ty() == ty && !p.absent())?;
+        let (often,list) = (p.often()?,p.dictionary()?);
+        let mut learned = learned.try_borrow_mut().ok()?;
+        let passed = learned.passed(std::ptr::from_ref(self).addr(),list.line(),match self { Test::Word(_,op,_,word) => Some((sides(*op),word.as_slice())), _ => None })?;
+        if passed.all.len() < list.words().len() { passed.all = self.passing(list.words())?; }
+        if passed.counted != passed.all.len() {
+            let pass = passed.all.iter().filter(|p| **p).count();
+            passed.others = pass > passed.all.len() / 2;
+            passed.counted = passed.all.len();
+            passed.few.clear();
+            for (n,p) in passed.all.iter().enumerate() { if *p != passed.others { passed.few.push(u32::try_from(n).ok()?); } }
+        }
+        let mut rows = 0usize;
+        for n in &passed.few { rows = rows.saturating_add(usize::from(often.get(*n as usize).copied().unwrap_or(0))); }
+        i64::try_from(if passed.others { p.there().saturating_sub(rows) } else { rows }).ok()
     }
 
     /// `sift` for texts from a list that many rows share. What the test says

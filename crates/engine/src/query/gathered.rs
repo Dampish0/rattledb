@@ -44,6 +44,9 @@ impl Gatherer<'_> {
             if !sure || !bits.any() { return Ok(sure); }
             let keep = from.pick(&bits);
             let before = found.numbers.len();
+            if let Input::Slot(n) = &self.input {
+                if let Some(columns::Part::Packed(s)) = from.part(*n) { if s.numbers() && s.ty() != Type::Unknown { found.numbers.expect(s.range().0,s.range().1); } }
+            }
             sure = self.input.values(e,&from,&keep).map_or(false,|c| {
                 if c.ty == Type::Unknown { found.null = true; return true; }
                 let (Some(values),true) = (c.whole(),c.scale == 0) else { return false; };

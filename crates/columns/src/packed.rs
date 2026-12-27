@@ -2,6 +2,11 @@
 //! values need: whole and decimal numbers as their distance from the least
 //! one, texts as places in a list of the different ones.
 //!
+//! What a whole block comes to is counted once, when it is packed: its least
+//! and greatest number, their sum, and how many there are. For texts it is
+//! how many rows have each of them, if they are few. A query that wants just
+//! that doesn't look at the rows.
+//!
 //! Most queries look at a few thousand rows at a time and drop most of them
 //! after a test. The tests here run on the narrow numbers, many of which fit
 //! into one register, and the least and greatest number of each block often
@@ -22,6 +27,9 @@ const ROOM: usize = 2;
 const FEW: usize = 4;
 /// Numbers this near to each other are looked up among bits.
 const NEAR: u64 = 1 << 16;
+/// How many rows have each text is counted if there are at least so many rows
+/// for each of the texts, so that the counts take less than the rows do.
+const OFTEN: usize = 4;
 
 /// What lists of texts have in common of which one is the beginning of the
 /// other, and how long the longest of them is. Only that one can be made
@@ -115,7 +123,7 @@ impl Texts {
 
 /// The numbers of the rows in the narrowest type that holds them.
 #[derive(Clone, Debug)]
-enum Codes {
+pub(crate) enum Codes {
     One(Vec<u8>),
     Two(Vec<u16>),
     Four(Vec<u32>),
@@ -134,24 +142,51 @@ pub struct Packed {
     /// if there is none.
     low: i64,
     high: i64,
-    codes: Codes,
+    pub(crate) codes: Codes,
     /// What the codes of texts mean.
     words: Option<Arc<Dictionary>>,
     gaps: Vec<u8>,
     absent: bool,
-    /// The least and the greatest number of each block. Empty if they aren't numbers.
-    zones: Vec<(i64,i64)>,
+    /// What the numbers of each block come to. Empty if they aren't numbers.
+    zones: Vec<Zone>,
+    /// How many rows have each text of the list, as far as it went then.
+    /// Empty if nobody counted.
+    often: Vec<u16>,
+    /// How many rows have a value.
+    there: usize,
 }
 
-/// The least and greatest of the numbers that are there.
-fn zone(values: &[i64], gaps: &[u8]) -> (i64,i64) {
-    let (mut low,mut high) = (i64::MAX,i64::MIN);
-    if gaps.is_empty() {
-        for x in values { low = low.min(*x); high = high.max(*x); }
-    } else {
-        for (x,g) in values.iter().zip(gaps) { if *g == 0 { low = low.min(*x); high = high.max(*x); } }
+/// What the numbers of one block come to.
+#[derive(Clone, Copy, Debug)]
+struct Zone {
+    /// Its first row.
+    from: usize,
+    /// The least and the greatest that is there.
+    low: i64,
+    high: i64,
+    sum: i128,
+    count: i64,
+}
+
+impl Zone {
+    fn of(from: usize, values: &[i64], gaps: &[u8]) -> Zone {
+        let mut z = Zone { from,low: i64::MAX,high: i64::MIN,sum: 0,count: 0 };
+        if gaps.is_empty() {
+            for x in values { z.low = z.low.min(*x); z.high = z.high.max(*x); }
+            for x in values { z.sum = z.sum.wrapping_add(i128::from(*x)); }
+            z.count = i64::try_from(values.len()).unwrap_or(i64::MAX);
+        } else {
+            for (x,g) in values.iter().zip(gaps) {
+                if *g != 0 { continue; }
+                z.low = z.low.min(*x);
+                z.high = z.high.max(*x);
+                // Not even all rows there can be make it overflow.
+                z.sum = z.sum.wrapping_add(i128::from(*x));
+                z.count = z.count.wrapping_add(1);
+            }
+        }
+        z
     }
-    (low,high)
 }
 
 impl Packed {
@@ -174,7 +209,8 @@ impl Packed {
             }
         }
         let absent = parts.iter().any(|c| c.absent);
-        let mut made = Packed { ty,scale,low: i64::MAX,high: i64::MIN,codes: Codes::One(Vec::new()),words: None,gaps,absent,zones: Vec::new() };
+        let mut made = Packed { ty,scale,low: i64::MAX,high: i64::MIN,codes: Codes::One(Vec::new()),words: None,gaps,absent,zones: Vec::new(),often: Vec::new(),there: 0 };
+        made.there = rows.saturating_sub(made.gaps.iter().filter(|g| **g != 0).count());
         match ty {
             Type::Float8 => {
                 let mut all = Vec::with_capacity(rows);
@@ -189,9 +225,9 @@ impl Packed {
                 for c in parts { all.extend_from_slice(c.whole()?); }
                 for (n,from) in edges.iter().enumerate() {
                     let to = edges.get(n.saturating_add(1)).copied().unwrap_or(rows);
-                    let one = zone(all.get(*from..to)?,if made.gaps.is_empty() { &[] } else { made.gaps.get(*from..to)? });
-                    made.low = made.low.min(one.0);
-                    made.high = made.high.max(one.1);
+                    let one = Zone::of(*from,all.get(*from..to)?,if made.gaps.is_empty() { &[] } else { made.gaps.get(*from..to)? });
+                    made.low = made.low.min(one.low);
+                    made.high = made.high.max(one.high);
                     made.zones.push(one);
                 }
                 made.narrow(all);
@@ -237,6 +273,14 @@ impl Packed {
         }
         self.low = 0;
         self.high = list.iter().copied().max().unwrap_or(0);
+        let texts = usize::try_from(self.high).unwrap_or(usize::MAX).saturating_add(1);
+        if texts.saturating_mul(OFTEN) <= rows && rows <= usize::from(u16::MAX) {
+            self.often.resize(texts,0);
+            for (n,p) in list.iter().enumerate() {
+                if self.gaps.get(n).map_or(false,|g| *g != 0) { continue; }
+                if let Some(o) = self.often.get_mut(*p as usize) { *o = o.wrapping_add(1); }
+            }
+        }
         self.narrow(list);
         Some(())
     }
@@ -250,10 +294,33 @@ impl Packed {
     /// The list that its texts are in.
     pub fn dictionary(&self) -> Option<&Arc<Dictionary>> { self.words.as_ref() }
 
+    pub fn ty(&self) -> Type { self.ty }
+    pub fn scale(&self) -> u32 { self.scale }
+    /// Whether rows can be older than the column.
+    pub fn absent(&self) -> bool { self.absent }
+    /// Whether it has numbers in units of its scale.
+    pub fn numbers(&self) -> bool { self.words.is_none() && !matches!(self.codes,Codes::Float(_)) }
+    /// How many rows have a value.
+    pub fn there(&self) -> usize { self.there }
+    /// The least number and the greatest. The first is more than the second if there is none.
+    pub fn range(&self) -> (i64,i64) { (self.low,self.high) }
+
+    /// The sum of all numbers, and how many they are.
+    pub fn total(&self) -> (i128,i64) {
+        let (mut sum,mut count) = (0i128,0i64);
+        for z in &self.zones { sum = sum.wrapping_add(z.sum); count = count.wrapping_add(z.count); }
+        (sum,count)
+    }
+
+    /// How many rows have each text of its list, if that was counted. No row
+    /// has one behind these.
+    pub fn often(&self) -> Option<&[u16]> { if self.often.is_empty() { None } else { Some(&self.often) } }
+
     /// About how many bytes it takes without the list of its texts.
     pub fn weight(&self) -> usize {
         let each = match &self.codes { Codes::One(_) => 1, Codes::Two(_) => 2, Codes::Four(_) => 4, _ => 8 };
-        self.len().saturating_mul(each).saturating_add(self.gaps.len()).saturating_add(self.zones.len().saturating_mul(16))
+        self.len().saturating_mul(each).saturating_add(self.gaps.len()).saturating_add(self.zones.len().saturating_mul(std::mem::size_of::<Zone>()))
+            .saturating_add(self.often.len().saturating_mul(2))
             .saturating_add(std::mem::size_of::<Packed>())
     }
 }
@@ -261,11 +328,13 @@ impl Packed {
 /// Some neighbouring rows of a [`Packed`] column, all in one block.
 #[derive(Clone, Debug)]
 pub struct Slice {
-    all: Arc<Packed>,
-    from: usize,
-    to: usize,
+    pub(crate) all: Arc<Packed>,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
     /// No number of these rows is less than the first or more than the second.
     zone: Option<(i64,i64)>,
+    /// What the numbers come to, if these are all rows of the block.
+    total: Option<(i128,i64)>,
 }
 
 /// Runs `$do` with `$v` as the codes of the rows if they are narrow
@@ -314,7 +383,10 @@ impl Slice {
     /// The rows `from` to before `to`, which are in this block.
     pub fn new(all: &Arc<Packed>, from: usize, to: usize, block: usize) -> Slice {
         let to = to.min(all.len());
-        Slice { all: all.clone(),from: from.min(to),to,zone: all.zones.get(block).copied() }
+        let zone = all.zones.get(block);
+        let end = all.zones.get(block.saturating_add(1)).map_or(all.len(),|z| z.from);
+        let total = zone.filter(|z| z.from == from && end == to).map(|z| (z.sum,z.count));
+        Slice { all: all.clone(),from: from.min(to),to,zone: zone.map(|z| (z.low,z.high)),total }
     }
 
     pub fn len(&self) -> usize { self.to.saturating_sub(self.from) }
@@ -327,7 +399,20 @@ impl Slice {
     /// Whether it has numbers in units of its scale.
     pub fn numbers(&self) -> bool { self.all.words.is_none() && !matches!(self.all.codes,Codes::Float(_)) }
 
-    fn gaps(&self) -> &[u8] { self.all.gaps.get(self.from..self.to).unwrap_or_default() }
+    /// The sum of its numbers and how many they are, and the least and the
+    /// greatest if there is one. None if somebody would have to add them up.
+    pub fn total(&self) -> Option<(i128,i64,i64,i64)> {
+        let ((sum,count),(low,high)) = (self.total?,self.zone?);
+        Some((sum,count,low,high))
+    }
+
+    /// No number of the whole column is less than the first or more than the
+    /// second. The codes count from the first.
+    pub fn range(&self) -> (i64,i64) { (self.all.low,self.all.high) }
+    /// The same, but closer if it is known for the block that the rows are in.
+    pub fn bounds(&self) -> (i64,i64) { self.zone.unwrap_or(self.range()) }
+
+    pub(crate) fn gaps(&self) -> &[u8] { self.all.gaps.get(self.from..self.to).unwrap_or_default() }
 
     /// Whether some row has no value.
     pub fn has_gaps(&self) -> bool { self.gaps().iter().any(|g| *g != 0) }
@@ -582,10 +667,15 @@ mod tests {
         let mut values: Vec<Option<i64>> = Vec::new();
         for c in all { for n in 0..c.len() { values.push(c.units().and_then(|v| v.get(n).copied()).filter(|_| c.there(n))); } }
         assert!(packed.len() == values.len());
+        let come = |some: &[Option<i64>]| some.iter().flatten().fold((0i128,0i64,i64::MAX,i64::MIN),|t,x| (t.0 + i128::from(*x),t.1 + 1,t.2.min(*x),t.3.max(*x)));
+        let whole = come(&values);
+        assert!((whole.0,whole.1) == packed.total() && (whole.2,whole.3) == packed.range() && packed.there() as i64 == whole.1);
         for (block,from) in edges.iter().enumerate() {
             let to = edges.get(block + 1).copied().unwrap_or(values.len());
             let some = values.get(*from..to).unwrap_or_default();
             let slice = Slice::new(packed,*from,to,block);
+            assert!(slice.total() == Some(come(some)));
+            if some.len() > 1 { assert!(Slice::new(packed,*from,to - 1,block).total().is_none() && Slice::new(packed,*from + 1,to,block).total().is_none()); }
             let whole = slice.column();
             for (n,v) in some.iter().enumerate() {
                 assert!(whole.there(n) == v.is_some() && slice.value_at(n) == whole.value_at(n));
@@ -671,6 +761,14 @@ mod tests {
             }
             let mut values = Vec::new();
             for c in &all { for n in 0..c.len() { values.push(c.value_at(n)); } }
+            assert!(packed.often().is_some() == (most < 300));
+            if let (Some(often),Some(d)) = (packed.often(),packed.dictionary()) {
+                for (n,count) in often.iter().enumerate() {
+                    let word = types::Value::Text(String::from_utf8_lossy(d.words().word(n)).to_string());
+                    assert!(usize::from(*count) == values.iter().filter(|v| **v == Some(word.clone())).count());
+                }
+                assert!(often.iter().map(|n| usize::from(*n)).sum::<usize>() == packed.there());
+            }
             for (block,from) in edges.iter().enumerate() {
                 let to = edges.get(block + 1).copied().unwrap_or(values.len());
                 let slice = Slice::new(&packed,*from,to,block);

@@ -1,0 +1,903 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema columns_totals;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = columns_totals;
+--
+tag: SET
+
+=== #3 (line 4)
+create table f (id int, k int, s smallint, b bigint, n numeric(10,2), free numeric, day date, t text collate "C", v varchar(12) collate "C", ch char(4) collate "C", r float8, ok boolean, none int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table d (id int, region int, name text collate "C");
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into f select g, case when g % 97 = 0 then null else g % 40 end, (g % 300 - 150)::smallint, case when g % 7 = 0 then null else (g % 1000 - 500) * 3000000000 end, (g::bigint * 104729 % 100000 - 50000) / 100.0, case when g % 3 = 0 then 1.5 else 2.25 end, date '2024-01-01' + g % 366, case when g % 11 = 0 then null else 'n' || g % 200 end, 'v' || g % 13, case when g % 2 = 0 then 'a' else 'ab' end, case when g % 5000 = 0 then 'NaN'::float8 else g % 100 / 4.0 end, g % 3 = 0, null from generate_series(1, 60000) g;
+--
+tag: INSERT 0 60000
+
+=== #6 (line 7)
+insert into d select g, g % 5, 'd' || g % 3 from generate_series(0, 30) g;
+--
+tag: INSERT 0 31
+
+=== #7 (line 8)
+insert into d select g, null, null from generate_series(31, 35) g;
+--
+tag: INSERT 0 5
+
+=== #8 (line 9)
+analyze f;
+--
+tag: ANALYZE
+
+=== #9 (line 10)
+analyze d;
+--
+tag: ANALYZE
+
+=== #10 (line 12)
+select count(*), sum(id), avg(id), min(id), max(id) from f;
+--
+columns: count (int8 20) | sum (int8 20) | avg (numeric 1700) | min (int4 23) | max (int4 23)
+row: 60000 | 1800030000 | 30000.500000000000 | 1 | 60000
+tag: SELECT 1
+
+=== #11 (line 13)
+select count(k), sum(k), min(k), max(k), avg(k) from f;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | avg (numeric 1700)
+row: 59382 | 1157913 | 0 | 39 | 19.4993937556835405
+tag: SELECT 1
+
+=== #12 (line 14)
+select sum(s), min(s), max(s), avg(s), sum(b), min(b), max(b), avg(b), count(b) from f;
+--
+columns: sum (int8 20) | min (int2 21) | max (int2 21) | avg (numeric 1700) | sum (numeric 1700) | min (int8 20) | max (int8 20) | avg (numeric 1700) | count (int8 20)
+row: -30000 | -150 | 149 | -0.50000000000000000000 | -76926000000000 | -1500000000000 | 1497000000000 | -1495770868.57609520 | 51429
+tag: SELECT 1
+
+=== #13 (line 15)
+select sum(n), avg(n), min(n), max(n), sum(free), avg(free), min(free), max(free) from f;
+--
+columns: sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700) | sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 700.00 | 0.01166666666666666667 | -499.91 | 499.99 | 120000.00 | 2.0000000000000000 | 1.5 | 2.25
+tag: SELECT 1
+
+=== #14 (line 16)
+select min(day), max(day), count(day), min(ok::int), count(ok) from f;
+--
+columns: min (date 1082) | max (date 1082) | count (int8 20) | min (int4 23) | count (int8 20)
+row: 2024-01-01 | 2024-12-31 | 60000 | 0 | 60000
+tag: SELECT 1
+
+=== #15 (line 17)
+select count(none), sum(none), min(none), max(none), avg(none), count(*) from f;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | avg (numeric 1700) | count (int8 20)
+row: 0 | NULL | NULL | NULL | NULL | 60000
+tag: SELECT 1
+
+=== #16 (line 18)
+select min(t), max(t), count(t), min(v), max(v), min(ch), max(ch) from f;
+--
+columns: min (text 25) | max (text 25) | count (int8 20) | min (text 25) | max (text 25) | min (bpchar 1042) | max (bpchar 1042)
+row: n0 | n99 | 54546 | v0 | v9 | "a   " | "ab  "
+tag: SELECT 1
+
+=== #17 (line 19)
+select min(r), max(r), count(r) from f;
+--
+columns: min (float8 701) | max (float8 701) | count (int8 20)
+row: 0 | NaN | 60000
+tag: SELECT 1
+
+=== #18 (line 20)
+select sum(k) + sum(s), count(*) - count(k), sum(n) / count(n) from f having count(*) > 5;
+--
+columns: ?column? (int8 20) | ?column? (int8 20) | ?column? (numeric 1700)
+row: 1127913 | 618 | 0.01166666666666666667
+tag: SELECT 1
+
+=== #19 (line 21)
+select count(*) from f having count(*) < 5;
+--
+columns: count (int8 20)
+tag: SELECT 0
+
+=== #20 (line 23)
+select count(*), sum(n) from f where id > 0;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 60000 | 700.00
+tag: SELECT 1
+
+=== #21 (line 24)
+select count(*), sum(n), max(id) from f where id > 60000;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (int4 23)
+row: 0 | NULL | NULL
+tag: SELECT 1
+
+=== #22 (line 25)
+select count(*), sum(n), max(id) from f where id = 31000;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (int4 23)
+row: 1 | 490.00 | 31000
+tag: SELECT 1
+
+=== #23 (line 26)
+select count(*), sum(n), max(id) from f where id between 20000 and 20010;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (int4 23)
+row: 11 | -99.05 | 20010
+tag: SELECT 1
+
+=== #24 (line 27)
+select count(*) from f where id < 100 and 10 / (id - 50000) < 5;
+--
+columns: count (int8 20)
+row: 99
+tag: SELECT 1
+
+=== #25 (line 28)
+select count(*) from f where n > 1000000;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #26 (line 30)
+select t, count(*) from f group by t order by 2 desc, 1 limit 5;
+--
+columns: t (text 25) | count (int8 20)
+row: NULL | 5454
+row: n0 | 273
+row: n1 | 273
+row: n10 | 273
+row: n100 | 273
+tag: SELECT 5
+
+=== #27 (line 31)
+select t, count(*) from f group by t order by 2, 1 nulls first limit 5;
+--
+columns: t (text 25) | count (int8 20)
+row: n106 | 272
+row: n108 | 272
+row: n11 | 272
+row: n110 | 272
+row: n117 | 272
+tag: SELECT 5
+
+=== #28 (line 32)
+select t, count(*), count(*) from f group by t having t is null or t like 'n19%' order by t;
+--
+columns: t (text 25) | count (int8 20) | count (int8 20)
+row: n19 | 273 | 273
+row: n190 | 273 | 273
+row: n191 | 273 | 273
+row: n192 | 273 | 273
+row: n193 | 273 | 273
+row: n194 | 272 | 272
+row: n195 | 273 | 273
+row: n196 | 272 | 272
+row: n197 | 273 | 273
+row: n198 | 272 | 272
+row: n199 | 273 | 273
+row: NULL | 5454 | 5454
+tag: SELECT 12
+
+=== #29 (line 33)
+select v, count(*) from f group by v order by v;
+--
+columns: v (varchar 1043) | count (int8 20)
+row: v0 | 4615
+row: v1 | 4616
+row: v10 | 4615
+row: v11 | 4615
+row: v12 | 4615
+row: v2 | 4616
+row: v3 | 4616
+row: v4 | 4616
+row: v5 | 4616
+row: v6 | 4615
+row: v7 | 4615
+row: v8 | 4615
+row: v9 | 4615
+tag: SELECT 13
+
+=== #30 (line 34)
+select v, count(*), sum(n), min(day), max(k) from f group by v order by v;
+--
+columns: v (varchar 1043) | count (int8 20) | sum (numeric 1700) | min (date 1082) | max (int4 23)
+row: v0 | 4615 | -26.60 | 2024-01-01 | 39
+row: v1 | 4616 | -235.96 | 2024-01-01 | 39
+row: v10 | 4615 | 243.35 | 2024-01-01 | 39
+row: v11 | 4615 | -513.30 | 2024-01-01 | 39
+row: v12 | 4615 | -269.95 | 2024-01-01 | 39
+row: v2 | 4616 | 54.68 | 2024-01-01 | 39
+row: v3 | 4616 | -654.68 | 2024-01-01 | 39
+row: v4 | 4616 | -364.04 | 2024-01-01 | 39
+row: v5 | 4616 | 926.60 | 2024-01-01 | 39
+row: v6 | 4615 | 269.95 | 2024-01-01 | 39
+row: v7 | 4615 | 513.30 | 2024-01-01 | 39
+row: v8 | 4615 | 756.65 | 2024-01-01 | 39
+row: v9 | 4615 | 0.00 | 2024-01-01 | 39
+tag: SELECT 13
+
+=== #31 (line 35)
+select ch, count(*), length(ch) from f group by ch order by ch;
+--
+columns: ch (bpchar 1042) | count (int8 20) | length (int4 23)
+row: "a   " | 30000 | 1
+row: "ab  " | 30000 | 2
+tag: SELECT 2
+
+=== #32 (line 36)
+select t, v, count(*) from f group by t, v order by 3 desc, 1, 2 limit 4;
+--
+columns: t (text 25) | v (varchar 1043) | count (int8 20)
+row: NULL | v1 | 420
+row: NULL | v11 | 420
+row: NULL | v12 | 420
+row: NULL | v3 | 420
+tag: SELECT 4
+
+=== #33 (line 37)
+select count(*) from f where t like '%7%';
+--
+columns: count (int8 20)
+row: 10364
+tag: SELECT 1
+
+=== #34 (line 38)
+select count(*) from f where t like 'n1_';
+--
+columns: count (int8 20)
+row: 2728
+tag: SELECT 1
+
+=== #35 (line 39)
+select count(*) from f where t = 'n17';
+--
+columns: count (int8 20)
+row: 273
+tag: SELECT 1
+
+=== #36 (line 40)
+select count(*) from f where t <> 'n17';
+--
+columns: count (int8 20)
+row: 54273
+tag: SELECT 1
+
+=== #37 (line 41)
+select count(*) from f where t in ('n17', 'n18', 'nothing');
+--
+columns: count (int8 20)
+row: 545
+tag: SELECT 1
+
+=== #38 (line 42)
+select count(*) from f where t not in ('n17', 'n18');
+--
+columns: count (int8 20)
+row: 54001
+tag: SELECT 1
+
+=== #39 (line 43)
+select count(*) from f where t > 'n17';
+--
+columns: count (int8 20)
+row: 32725
+tag: SELECT 1
+
+=== #40 (line 44)
+select count(*) from f where t not like '%7%';
+--
+columns: count (int8 20)
+row: 44182
+tag: SELECT 1
+
+=== #41 (line 45)
+select count(*) from f where t is null;
+--
+columns: count (int8 20)
+row: 5454
+tag: SELECT 1
+
+=== #42 (line 46)
+select count(*) from f where ch = 'a';
+--
+columns: count (int8 20)
+row: 30000
+tag: SELECT 1
+
+=== #43 (line 47)
+select count(*), count(t) from f where v = 'v3';
+--
+columns: count (int8 20) | count (int8 20)
+row: 4616 | 4196
+tag: SELECT 1
+
+=== #44 (line 49)
+select k, count(*), sum(n), avg(n), min(n), max(n) from f group by k order by k nulls first limit 6;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: NULL | 618 | 942.23 | 1.5246440129449838 | -497.68 | 499.49
+row: 0 | 1485 | -2024.00 | -1.3629629629629630 | -499.60 | 498.80
+row: 1 | 1485 | 1159.65 | 0.78090909090909090909 | -499.91 | 499.69
+row: 2 | 1485 | 1743.30 | 1.1739393939393939 | -499.82 | 499.78
+row: 3 | 1485 | 2326.95 | 1.5669696969696970 | -498.93 | 499.47
+row: 4 | 1484 | 87.04 | 0.05865229110512129380 | -499.64 | 499.96
+tag: SELECT 6
+
+=== #45 (line 50)
+select k, count(b), sum(b), avg(b), sum(s) from f group by k order by k desc limit 6;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | avg (numeric 1700) | sum (int8 20)
+row: NULL | 530 | 969000000000 | 1828301886.79245283 | 87
+row: 39 | 1273 | 75321000000000 | 59168106834.24980361 | 13436
+row: 38 | 1273 | 69942000000000 | 54942655145.32600157 | 11872
+row: 37 | 1273 | 62043000000000 | 48737627651.21759623 | 10395
+row: 36 | 1274 | 63192000000000 | 49601255886.97017268 | 8910
+row: 35 | 1273 | 58245000000000 | 45754124116.26080126 | 7425
+tag: SELECT 6
+
+=== #46 (line 51)
+select s, count(*), sum(n * k) from f group by s order by s limit 4;
+--
+columns: s (int2 21) | count (int8 20) | sum (numeric 1700)
+row: -150 | 200 | -12780.00
+row: -149 | 200 | 3256.62
+row: -148 | 200 | 12296.08
+row: -147 | 200 | -10707.62
+tag: SELECT 4
+
+=== #47 (line 52)
+select b, count(*), sum(id) from f group by b order by b nulls first limit 4;
+--
+columns: b (int8 20) | count (int8 20) | sum (int8 20)
+row: NULL | 8571 | 257147142
+row: -1500000000000 | 52 | 1578000
+row: -1497000000000 | 51 | 1509051
+row: -1494000000000 | 51 | 1500102
+tag: SELECT 4
+
+=== #48 (line 53)
+select n, count(*) from f group by n order by 2 desc, 1 limit 4;
+--
+columns: n (numeric 1700) | count (int8 20)
+row: -499.91 | 1
+row: -499.90 | 1
+row: -499.89 | 1
+row: -499.88 | 1
+tag: SELECT 4
+
+=== #49 (line 54)
+select free, count(*), sum(free) from f group by free order by free;
+--
+columns: free (numeric 1700) | count (int8 20) | sum (numeric 1700)
+row: 1.5 | 20000 | 30000.0
+row: 2.25 | 40000 | 90000.00
+tag: SELECT 2
+
+=== #50 (line 55)
+select none, count(*), sum(k) from f group by none;
+--
+columns: none (int4 23) | count (int8 20) | sum (int8 20)
+row: NULL | 60000 | 1157913
+tag: SELECT 1
+
+=== #51 (line 56)
+select ok, count(*), sum(k), sum(r) from f where r <> 'NaN' group by ok order by ok;
+--
+columns: ok (bool 16) | count (int8 20) | sum (int8 20) | sum (float8 701)
+row: f | 39992 | 771924 | 495000
+row: t | 19996 | 385989 | 247500
+tag: SELECT 2
+
+=== #52 (line 57)
+select r, count(*) from f group by r order by r desc limit 3;
+--
+columns: r (float8 701) | count (int8 20)
+row: NaN | 12
+row: 24.75 | 600
+row: 24.5 | 600
+tag: SELECT 3
+
+=== #53 (line 58)
+select day, sum(n * k) from f where day between date '2024-02-27' and date '2024-03-02' group by day order by day;
+--
+columns: day (date 1082) | sum (numeric 1700)
+row: 2024-02-27 | 73322.18
+row: 2024-02-28 | 43300.84
+row: 2024-02-29 | -1803.74
+row: 2024-03-01 | 55398.60
+row: 2024-03-02 | 27258.90
+tag: SELECT 5
+
+=== #54 (line 59)
+select date_trunc('month', day) m, sum(case when k > 25 then n else 0 end), count(*) from f group by m order by m;
+--
+columns: m (timestamptz 1184) | sum (numeric 1700) | count (int8 20)
+row: 2024-01-01 00:00:00+00 | 39436.92 | 5083
+row: 2024-02-01 00:00:00+00 | 39630.74 | 4756
+row: 2024-03-01 00:00:00+00 | 28613.03 | 5084
+row: 2024-04-01 00:00:00+00 | -1529.48 | 4920
+row: 2024-05-01 00:00:00+00 | -25664.19 | 5084
+row: 2024-06-01 00:00:00+00 | -39059.06 | 4920
+row: 2024-07-01 00:00:00+00 | -42459.81 | 5084
+row: 2024-08-01 00:00:00+00 | -33284.66 | 5084
+row: 2024-09-01 00:00:00+00 | -17617.23 | 4920
+row: 2024-10-01 00:00:00+00 | 3296.16 | 5084
+row: 2024-11-01 00:00:00+00 | 10776.25 | 4920
+row: 2024-12-01 00:00:00+00 | 33688.55 | 5061
+tag: SELECT 12
+
+=== #55 (line 60)
+select date_trunc('month', day) m, sum(case when k > 25 then n end), count(case when s > 0 then 1 end) from f where k <> 3 group by m order by m limit 5;
+--
+columns: m (timestamptz 1184) | sum (numeric 1700) | count (int8 20)
+row: 2024-01-01 00:00:00+00 | 39436.92 | 2438
+row: 2024-02-01 00:00:00+00 | 39630.74 | 2276
+row: 2024-03-01 00:00:00+00 | 28613.03 | 2427
+row: 2024-04-01 00:00:00+00 | -1529.48 | 2363
+row: 2024-05-01 00:00:00+00 | -25664.19 | 2424
+tag: SELECT 5
+
+=== #56 (line 61)
+select k % 3 m, count(*), sum(n) filter (where s > 0), sum(s) from f group by m order by m;
+--
+columns: m (int4 23) | count (int8 20) | sum (numeric 1700) | sum (int8 20)
+row: 0 | 20784 | 4183.49 | -10479
+row: 1 | 19299 | 2707.05 | -4629
+row: 2 | 19299 | -7986.43 | -14979
+row: NULL | 618 | 1245.89 | 87
+tag: SELECT 4
+
+=== #57 (line 62)
+select extract(year from day) y, count(*), sum(k * 2), sum(k + s), sum(-k) from f group by y order by y;
+--
+columns: y (numeric 1700) | count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2024 | 60000 | 2315826 | 1127826 | -1157913
+tag: SELECT 1
+
+=== #58 (line 63)
+select k, count(distinct s), sum(r) from f where k in (3, 5) and r <> 'NaN' group by k order by k;
+--
+columns: k (int4 23) | count (int8 20) | sum (float8 701)
+row: 3 | 15 | 15963.75
+row: 5 | 15 | 16685
+tag: SELECT 2
+
+=== #59 (line 65)
+select d.region, count(*), sum(f.n) from f join d on d.id = f.k group by d.region order by d.region;
+--
+columns: region (int4 23) | count (int8 20) | sum (numeric 1700)
+row: 0 | 10392 | 2597.35
+row: 1 | 8906 | 2902.19
+row: 2 | 8907 | -4.79
+row: 3 | 8909 | -1283.07
+row: 4 | 8908 | -2515.42
+row: NULL | 7422 | -4232.26
+tag: SELECT 6
+
+=== #60 (line 66)
+select d.region, count(*), count(f.k), sum(f.n) from f left join d on d.id = f.k group by d.region order by d.region;
+--
+columns: region (int4 23) | count (int8 20) | count (int8 20) | sum (numeric 1700)
+row: 0 | 10392 | 10392 | 2597.35
+row: 1 | 8906 | 8906 | 2902.19
+row: 2 | 8907 | 8907 | -4.79
+row: 3 | 8909 | 8909 | -1283.07
+row: 4 | 8908 | 8908 | -2515.42
+row: NULL | 13978 | 13360 | -996.26
+tag: SELECT 6
+
+=== #61 (line 67)
+select d.name, count(*), min(f.n), sum(f.n * f.s) from f join d on d.id = f.k group by d.name order by d.name;
+--
+columns: name (text 25) | count (int8 20) | min (numeric 1700) | sum (numeric 1700)
+row: d0 | 16331 | -499.86 | -716109.69
+row: d1 | 14845 | -499.91 | 2139585.15
+row: d2 | 14846 | -499.82 | -350036.74
+row: NULL | 7422 | -499.83 | -1024619.26
+tag: SELECT 4
+
+=== #62 (line 68)
+select d.region, count(*), sum(d.id) from f join d on d.id = f.k group by d.region order by d.region;
+--
+columns: region (int4 23) | count (int8 20) | sum (int8 20)
+row: 0 | 10392 | 155895
+row: 1 | 8906 | 120211
+row: 2 | 8907 | 129129
+row: 3 | 8909 | 138077
+row: 4 | 8908 | 147002
+row: NULL | 7422 | 244926
+tag: SELECT 6
+
+=== #63 (line 69)
+select d.region, sum(f.n) from f join d on d.id = f.k where f.s > 100 and d.name = 'd1' group by d.region order by d.region;
+--
+columns: region (int4 23) | sum (numeric 1700)
+row: 0 | -101.90
+row: 1 | 1572.70
+row: 2 | 1352.80
+row: 3 | -2528.75
+row: 4 | 3332.79
+tag: SELECT 5
+
+=== #64 (line 71)
+select sum(b * 100) from f;
+--
+columns: sum (numeric 1700)
+row: -7692600000000000
+tag: SELECT 1
+
+=== #65 (line 72)
+select sum(b * 10000000) from f;
+--
+ERROR 22003 bigint out of range
+
+=== #66 (line 73)
+select k, sum(k * 100000000) from f group by k order by k limit 3;
+--
+ERROR 22003 integer out of range
+
+=== #67 (line 74)
+select sum(s * s) from f where s between -150 and 149;
+--
+columns: sum (int8 20)
+row: 450010000
+tag: SELECT 1
+
+=== #68 (line 75)
+select s, sum(s * s) from f group by s order by s limit 2;
+--
+columns: s (int2 21) | sum (int8 20)
+row: -150 | 4500000
+row: -149 | 4440200
+tag: SELECT 2
+
+=== #69 (line 76)
+select k, sum(b * b) from f where k = 1 group by k;
+--
+ERROR 22003 bigint out of range
+
+=== #70 (line 77)
+create table edge (id int, x bigint, y int);
+--
+tag: CREATE TABLE
+
+=== #71 (line 78)
+insert into edge select g, 9223372036854775807, 2147483647 from generate_series(1, 9000) g;
+--
+tag: INSERT 0 9000
+
+=== #72 (line 79)
+insert into edge select g, -9223372036854775807 - 1, -2147483648 from generate_series(9001, 18000) g;
+--
+tag: INSERT 0 9000
+
+=== #73 (line 80)
+select sum(x), avg(x), min(x), max(x), sum(y), avg(y), min(y), max(y) from edge;
+--
+columns: sum (numeric 1700) | avg (numeric 1700) | min (int8 20) | max (int8 20) | sum (int8 20) | avg (numeric 1700) | min (int4 23) | max (int4 23)
+row: -9000 | -0.50000000000000000000 | -9223372036854775808 | 9223372036854775807 | -9000 | -0.50000000000000000000 | -2147483648 | 2147483647
+tag: SELECT 1
+
+=== #74 (line 81)
+select id % 2 m, sum(x), sum(y), count(*) from edge group by m order by m;
+--
+columns: m (int4 23) | sum (numeric 1700) | sum (int8 20) | count (int8 20)
+row: 0 | -4500 | -4500 | 9000
+row: 1 | -4500 | -4500 | 9000
+tag: SELECT 2
+
+=== #75 (line 82)
+select y, sum(x), count(*) from edge group by y order by y;
+--
+columns: y (int4 23) | sum (numeric 1700) | count (int8 20)
+row: -2147483648 | -83010348331692982272000 | 9000
+row: 2147483647 | 83010348331692982263000 | 9000
+tag: SELECT 2
+
+=== #76 (line 83)
+select x, count(*), sum(y) from edge group by x order by x;
+--
+columns: x (int8 20) | count (int8 20) | sum (int8 20)
+row: -9223372036854775808 | 9000 | -19327352832000
+row: 9223372036854775807 | 9000 | 19327352823000
+tag: SELECT 2
+
+=== #77 (line 84)
+select sum(y) from edge where y > 0;
+--
+columns: sum (int8 20)
+row: 19327352823000
+tag: SELECT 1
+
+=== #78 (line 85)
+select y, sum(y * y) from edge group by y order by y;
+--
+ERROR 22003 integer out of range
+
+=== #79 (line 86)
+select sum(x::bigint + 1) from edge;
+--
+ERROR 22003 bigint out of range
+
+=== #80 (line 88)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #81 (line 89)
+update f set n = n + 1, k = 100, t = 'new' where id = 30000;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #82 (line 90)
+delete from f where id = 45000;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #83 (line 91)
+insert into f (id, k, n, t) values (60001, 1000000, 9999999.99, 'n17'), (60002, -5, null, null);
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #84 (line 92)
+select count(*), sum(n), max(n), max(k), min(k), sum(id), count(t) from f;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (numeric 1700) | max (int4 23) | min (int4 23) | sum (int8 20) | count (int8 20)
+row: 60001 | 10001150.99 | 9999999.99 | 1000000 | -5 | 1800105003 | 54546
+tag: SELECT 1
+transaction status: T
+
+=== #85 (line 93)
+select k, count(*), sum(n) from f group by k having k not between 0 and 39 order by k;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700)
+row: -5 | 1 | NULL
+row: 100 | 1 | 201.00
+row: 1000000 | 1 | 9999999.99
+tag: SELECT 3
+transaction status: T
+
+=== #86 (line 94)
+select t, count(*) from f group by t having t in ('new', 'n17') or t is null order by t;
+--
+columns: t (text 25) | count (int8 20)
+row: n17 | 274
+row: new | 1
+row: NULL | 5455
+tag: SELECT 3
+transaction status: T
+
+=== #87 (line 95)
+select count(*) from f where t like 'n%';
+--
+columns: count (int8 20)
+row: 54546
+tag: SELECT 1
+transaction status: T
+
+=== #88 (line 96)
+select count(*) from f where t = 'new';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+transaction status: T
+
+=== #89 (line 97)
+select d.region, count(*) from f left join d on d.id = f.k group by d.region order by d.region;
+--
+columns: region (int4 23) | count (int8 20)
+row: 0 | 10390
+row: 1 | 8906
+row: 2 | 8907
+row: 3 | 8909
+row: 4 | 8908
+row: NULL | 13981
+tag: SELECT 6
+transaction status: T
+
+=== #90 (line 98)
+rollback;
+--
+tag: ROLLBACK
+
+=== #91 (line 99)
+select count(*), sum(n), max(n), max(k), min(k), sum(id), count(t) from f;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (numeric 1700) | max (int4 23) | min (int4 23) | sum (int8 20) | count (int8 20)
+row: 60000 | 700.00 | 499.99 | 39 | 0 | 1800030000 | 54546
+tag: SELECT 1
+
+=== #92 (line 100)
+update f set n = 0 where id between 100 and 200;
+--
+tag: UPDATE 101
+
+=== #93 (line 101)
+delete from f where id > 59000;
+--
+tag: DELETE 1000
+
+=== #94 (line 102)
+select count(*), sum(n), max(n), max(k), min(k), sum(id), count(t) from f;
+--
+columns: count (int8 20) | sum (numeric 1700) | max (numeric 1700) | max (int4 23) | min (int4 23) | sum (int8 20) | count (int8 20)
+row: 59000 | 2111.50 | 499.99 | 39 | 0 | 1740529500 | 53637
+tag: SELECT 1
+
+=== #95 (line 103)
+select t, count(*) from f group by t order by 2 desc, 1 limit 5;
+--
+columns: t (text 25) | count (int8 20)
+row: NULL | 5363
+row: n0 | 269
+row: n101 | 269
+row: n103 | 269
+row: n112 | 269
+tag: SELECT 5
+
+=== #96 (line 104)
+select count(*) from f where t like '%7%';
+--
+columns: count (int8 20)
+row: 10191
+tag: SELECT 1
+
+=== #97 (line 105)
+alter table f add column late int default 7;
+--
+tag: ALTER TABLE
+
+=== #98 (line 106)
+select count(late), sum(late), min(late), max(late), count(*) from f;
+--
+columns: count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23) | count (int8 20)
+row: 59000 | 413000 | 7 | 7 | 59000
+tag: SELECT 1
+
+=== #99 (line 107)
+select late, count(*), sum(late * k) from f group by late;
+--
+columns: late (int4 23) | count (int8 20) | sum (int8 20)
+row: 7 | 59000 | 7970396
+tag: SELECT 1
+
+=== #100 (line 108)
+update f set late = 8 where id <= 10;
+--
+tag: UPDATE 10
+
+=== #101 (line 109)
+select late, count(*), sum(late * k) from f group by late order by late;
+--
+columns: late (int4 23) | count (int8 20) | sum (int8 20)
+row: 7 | 58990 | 7970011
+row: 8 | 10 | 440
+tag: SELECT 2
+
+=== #102 (line 111)
+alter table f enable row level security;
+--
+tag: ALTER TABLE
+
+=== #103 (line 112)
+create policy few on f using (k < 10);
+--
+tag: CREATE POLICY
+
+=== #104 (line 113)
+create role columns_totals_reader;
+--
+tag: CREATE ROLE
+
+=== #105 (line 114)
+grant usage on schema columns_totals to columns_totals_reader;
+--
+tag: GRANT
+
+=== #106 (line 115)
+grant select on f to columns_totals_reader;
+--
+tag: GRANT
+
+=== #107 (line 116)
+set role columns_totals_reader;
+--
+tag: SET
+
+=== #108 (line 117)
+select count(*), max(k), sum(k) from columns_totals.f;
+--
+columns: count (int8 20) | max (int4 23) | sum (int8 20)
+row: 14599 | 9 | 65695
+tag: SELECT 1
+
+=== #109 (line 118)
+select v, count(*) from columns_totals.f group by v order by v limit 3;
+--
+columns: v (varchar 1043) | count (int8 20)
+row: v0 | 1119
+row: v1 | 1122
+row: v10 | 1122
+tag: SELECT 3
+
+=== #110 (line 119)
+select count(*) from columns_totals.f where t like '%7%';
+--
+columns: count (int8 20)
+row: 1327
+tag: SELECT 1
+
+=== #111 (line 120)
+reset role;
+--
+tag: RESET
+
+=== #112 (line 122)
+prepare p (int) as select count(*), sum(k) from f where id > $1;
+--
+tag: PREPARE
+
+=== #113 (line 123)
+execute p (0);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 59000 | 1138628
+tag: SELECT 1
+
+=== #114 (line 124)
+execute p (58990);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 10 | 315
+tag: SELECT 1
+
+=== #115 (line 125)
+execute p (null);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 0 | NULL
+tag: SELECT 1
+
+=== #116 (line 126)
+deallocate p;
+--
+tag: DEALLOCATE
+
+=== #117 (line 127)
+drop table f, d, edge;
+--
+tag: DROP TABLE
+
+=== #118 (line 128)
+drop schema columns_totals;
+--
+tag: DROP SCHEMA
+
+=== #119 (line 129)
+drop role columns_totals_reader;
+--
+tag: DROP ROLE
