@@ -31,6 +31,8 @@ pub enum Change {
     Rewrite(u32,Tid,Arc<Vec<u8>>,Vec<(u32,Vec<Value>)>),
     /// The same for many rows of a table.
     Renew(u32,Arc<crate::Renewal>),
+    /// All rows of a table that has just been cleared.
+    Block(u32,Arc<crate::Block>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -103,6 +105,9 @@ pub(crate) struct Writes {
     touched: Arc<BTreeSet<(u32,Tid)>>,
     /// And those that `Edit::Renew` changed, by their tables.
     renewals: Vec<(u32,Arc<crate::Renewal>)>,
+    /// Tables with nothing but rows of this transaction, each with the place
+    /// of its last `Edit::Block`.
+    pub(crate) remade: BTreeMap<u32,usize>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
@@ -129,6 +134,7 @@ fn weight(e:&Edit) -> usize {
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both share it all.
         Edit::Renew(_,new) => new.held() / 2,
+        Edit::Block(_,new) => new.held() / 2,
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
@@ -199,7 +205,7 @@ impl Store {
                 }
             }
             let Edit::Row(rel,Some(tid),_) = edit else { continue };
-            if synthetic(*tid) || tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
+            if synthetic(*tid) || tx.private.remade.contains_key(rel) || tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
             // The snapshot knows the files. The state would too, but whoever
             // installs a commit has it for as long as that takes. If the file
             // isn't there any more, there is just nothing to load.
@@ -591,6 +597,8 @@ impl Txn {
         self.private.renewed = self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Clear(_)));
         self.private.look = 0;
         self.private.log.truncate(n);
+        self.private.remade = self.private.edits.iter().enumerate().filter(|(_,(_,e))| matches!(e,Edit::Block(..)))
+            .map(|(n,(_,e))| (e.relation(),n)).collect();
         self.private.touched = Arc::default();
         for change in &self.private.log {
             if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change {
@@ -630,7 +638,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Renew(rel,_) => one.record_rel_all(*rel),
+                Edit::Renew(rel,_) | Edit::Block(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -644,6 +652,7 @@ impl Txn {
         self.private.sizes.push(size);
         self.private.log.push(change);
         self.private.renewed |= matches!(e,Edit::Clear(_));
+        if let Edit::Block(rel,_) = &e { self.private.remade.insert(*rel,self.private.edits.len()); }
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
         self.widen();
@@ -723,7 +732,7 @@ impl Txn {
 
     /// Whether this transaction made the row or changed it.
     fn own(&self,rel:u32,tid:Tid) -> bool {
-        synthetic(tid) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+        synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
     }
 
     /// The same for all rows of `Edit::Renew`, after it was appended.
@@ -1054,7 +1063,7 @@ impl Txn {
     /// and another may be in its place. None if it is gone.
     pub fn whereabouts(&self,then:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
         // Nobody else knows such a row, and no other gets its number.
-        if synthetic(tid) || then.pages(rel).is_none() { return Ok(Some(tid)); }
+        if synthetic(tid) || self.private.remade.contains_key(&rel) || then.pages(rel).is_none() { return Ok(Some(tid)); }
         let newest = match (&self.snapshot,&self.locks) {
             (Some(view),_) => view.clone(),
             (None,Some(l)) => l.latest()?.ok_or_else(locks::stale)?,
@@ -1126,7 +1135,7 @@ impl Txn {
                         }
                     },
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                    Edit::Clear(rel) => out.record_rel_all(*rel),
+                    Edit::Clear(rel) | Edit::Block(rel,_) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
                     Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) =>
@@ -1151,7 +1160,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Block(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1212,6 +1221,8 @@ impl Txn {
                 }
                 single = end.max(last);
             }
+            // Its rows may get addresses that others of it had.
+            if let Change::Clear(rel) = change { moved.forget(*rel); }
             if !writer.apply_renewed(n,change)? { writer.apply_change(&mut moved,change)?; }
             n = n.saturating_add(1);
         }
@@ -1247,6 +1258,10 @@ impl Txn {
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }
+            }
+            Change::Block(rel,new) => {
+                self.lay_block(*rel,new,&mut || Ok(()))?;
+                if let Some(p) = self.prebuilt.as_mut() { p.renewed.laid(*rel,new.count()); }
             }
             Change::Create(rel) => self.create_reserved(*rel)?,
             Change::Fill(heap,index,spec,keys) => {

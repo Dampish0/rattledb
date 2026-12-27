@@ -350,7 +350,7 @@ impl Txn {
                     for index in new.indexes() { c.index(index, false); }
                 },
                 Change::Pair(rel, index, ..) => if let Some(c) = entry(&mut all, &mut last, *rel) { c.index(*index, true); },
-                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) => { other.insert(*rel); }
+                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) | Change::Block(rel,_) => { other.insert(*rel); }
                 Change::Fill(heap, index, ..) | Change::Refill(heap, index, _) => { other.insert(*heap); other.insert(*index); }
                 Change::Define(..) => {}
             }

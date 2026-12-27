@@ -68,6 +68,30 @@ impl Entropy for Urandom {
     }
 }
 
+/// Random bytes that are read a block at a time, for one who needs many. The
+/// first block is small, and each further one is larger, up to a page.
+#[derive(Default)]
+pub struct Blocks { left: Vec<u8>, last: usize }
+
+impl Entropy for Blocks {
+    fn fill(&mut self, b: &mut [u8]) -> Result<()> { self.fill_from(&mut Urandom, b) }
+}
+
+impl Blocks {
+    /// The next bytes of those that come from `source`. None is given twice.
+    pub(crate) fn fill_from(&mut self, source: &mut impl Entropy, b: &mut [u8]) -> Result<()> {
+        if self.left.len() < b.len() {
+            let size = self.last.saturating_mul(4).clamp(64, 4096).max(b.len());
+            let mut block = vec![0u8; size];
+            source.fill(&mut block)?;
+            self.left = block;
+            self.last = size;
+        }
+        for to in b.iter_mut() { *to = self.left.pop().ok_or_else(|| error("XX000", "could not generate random values"))?; }
+        Ok(())
+    }
+}
+
 pub fn random_with(source: &mut impl Entropy) -> Result<Uuid> {
     let mut b = [0u8; 16];
     source.fill(&mut b)?;

@@ -18,6 +18,8 @@ mod renew;
 mod renewals;
 pub use renewals::{Packed, Renewal};
 mod renewing;
+mod remake;
+pub use remake::{Block, Patch, Raw, Rewritten};
 mod run;
 pub use run::Moved;
 mod prebuilt;
@@ -62,6 +64,8 @@ mod load_tests;
 mod relay_tests;
 #[cfg(test)]
 mod renewals_tests;
+#[cfg(test)]
+mod remake_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field};
 pub use storage::Tid;

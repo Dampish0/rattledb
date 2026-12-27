@@ -62,17 +62,22 @@ impl Engine {
         Ok(true)
     }
 
+    /// Fill the empty indexes of `t` that are `wanted` from its rows.
+    pub(super) fn refill_indexes(&self, t: &Table, wanted: &dyn Fn(&index::Index) -> bool) -> Result<(), SqlError> {
+        for x in t.indexes.iter().filter(|x| wanted(x)) {
+            let keys = x.entries(t, self, &Visibility::default())?;
+            let cancel = self.cancel.clone();
+            self.batch.try_borrow_mut().map_err(|_| no_transaction())?.as_mut().ok_or_else(no_transaction)?
+                .refill_index(t.oid, x.oid, keys, || params::check_cancel(cancel.as_deref()))?;
+        }
+        Ok(())
+    }
+
     /// Write the rows of `t` again. Their keys are what they were.
     pub(super) fn replace_rows(&self, t: &Table, rows: Vec<(Tid, Row)>) -> Result<(), SqlError> {
         if self.renew_heap(t, &rows)? {
             drop(rows);
-            for x in &t.indexes {
-                let keys = x.entries(t, self, &Visibility::default())?;
-                let cancel = self.cancel.clone();
-                self.batch.try_borrow_mut().map_err(|_| no_transaction())?.as_mut().ok_or_else(no_transaction)?
-                    .refill_index(t.oid, x.oid, keys, || params::check_cancel(cancel.as_deref()))?;
-            }
-            return Ok(());
+            return self.refill_indexes(t, &|_| true);
         }
         for (tid, row) in rows {
             self.check_cancel()?;

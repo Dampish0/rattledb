@@ -974,7 +974,7 @@ pub(crate) fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
 }
 
 /// Lock an older table as a statement does before it changes it.
-fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
+pub(crate) fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 
 fn image(db: &Store, csn: Csn) -> SnapshotGuard {
     let mut tx = ok(db.begin());

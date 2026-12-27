@@ -1,0 +1,217 @@
+-- ALTER TABLE that writes every row anew: a default that differs between the
+-- rows, a stored generated column, another type, a column that goes. The
+-- second table is large enough for several threads.
+-- setup
+drop table if exists anr, anr_big, anr_child, anr_long, anr_few cascade;
+create table anr (id int primary key, a int, b int, t text, pad varchar(60), e int);
+insert into anr select i, i % 50, i * 37 % 3001, 'row ' || i, repeat('p', i % 50), i from generate_series(1, 3000) i;
+create table anr_big (id int primary key, a int, b int, t text, pad text, c int, e int);
+insert into anr_big select i, i % 1000, i * 37 % 40009, 'row ' || i, repeat('x', 50), i, i from generate_series(1, 40000) i;
+create index anr_b on anr (b desc, id) include (a);
+create unique index anr_t on anr (lower(t));
+create index anr_part on anr (e) where a = 3;
+create index anr_big_b on anr_big (b);
+create index anr_big_t on anr_big (t text_pattern_ops);
+delete from anr where id % 10 = 4;
+delete from anr_big where id between 1000 and 1999 or id % 7 = 0;
+-- What each index finds must be what the rows say.
+create function anr_same(which text) returns text language plpgsql as $$
+declare plain text; found text; --
+begin
+  set local enable_indexscan = off; set local enable_bitmapscan = off; set local enable_indexonlyscan = off; set local enable_seqscan = on; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where b between 100 and 2500' into plain; --
+  set local enable_indexscan = on; set local enable_bitmapscan = on; set local enable_indexonlyscan = on; set local enable_seqscan = off; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where b between 100 and 2500' into found; --
+  if plain is distinct from found then return 'different'; end if; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where id > 0' into found; --
+  execute 'select md5(string_agg(x::text, '','' order by id)) from ' || which || ' x where id + 0 > 0' into plain; --
+  return case when plain = found then 'same' else 'different' end; --
+end $$;
+select anr_same('anr'), anr_same('anr_big');
+
+-- the four shapes, for few rows and for many
+alter table anr add column r float8 default random();
+alter table anr add column u uuid default gen_random_uuid();
+alter table anr add column g int generated always as (a + 1) stored;
+alter table anr alter column e type bigint;
+alter table anr_big add column r float8 default random();
+alter table anr_big add column u uuid default gen_random_uuid();
+alter table anr_big add column g int generated always as (a + 1) stored;
+alter table anr_big alter column e type bigint;
+select count(*), count(distinct r) > 2600, min(r) >= 0, max(r) < 1, count(distinct u), sum(g - a), sum(e - id), pg_typeof(min(e)) from anr;
+select count(*), count(distinct r) > 33000, min(r) >= 0, max(r) < 1, count(distinct u), sum(g - a), sum(e - id), pg_typeof(min(e)) from anr_big;
+select id, a, b, t, pad, e, g from anr where id in (1, 2, 1500, 3000) order by id;
+select id, a, b, t, e, g from anr_big where b in (1, 2, 40008) order by id;
+select anr_same('anr'), anr_same('anr_big');
+select count(*) from anr where lower(t) = 'row 77';
+select count(*) from anr where a = 3 and e > 100;
+select count(*), sum(id) from anr_big where t like 'row 123%';
+
+-- several in one statement, and after a column that no row has stored yet
+alter table anr add column k1 int default 7, add column k2 text default 'kept';
+alter table anr add column n1 numeric(8, 2) default random() * 1000, add column n2 int generated always as (k1 * 2 + b) stored, drop column pad;
+select count(*), count(n1), min(scale(n1)), max(scale(n1)), sum(n2 - b), min(k2), sum(k1) from anr;
+alter table anr alter column k1 type text using 'k' || k1 || t, alter column b type numeric;
+alter table anr drop column n2;
+alter table anr alter column b type numeric, alter column k1 type varchar(40) using k1 || '!';
+select k1, k2, b, t from anr where b between 5 and 8 order by b;
+select anr_same('anr');
+alter table anr_big drop column pad, alter column c type text using c || 'c', add column o oid default (random() * 100)::int;
+select count(*), min(c), max(c), max(o) <= 100 from anr_big;
+alter table anr_big alter column b type bigint;
+alter table anr_big drop column a cascade;
+select count(*), sum(b) from anr_big where b < 5000;
+select anr_same('anr_big');
+
+-- a seed gives the values in the order of the rows
+create table anr_few as select i as id, 0 as b from generate_series(1, 30000) i;
+select setseed(0.25);
+alter table anr_few add column r float8 default random();
+alter table anr_few add column n int default random(1, 100);
+select r, n from anr_few where id in (1, 2, 29999, 30000) order by id;
+select round(sum(r * id)::numeric, 2), sum(n * id) from anr_few;
+
+-- what needs one row after the other: sequences, functions of the user, domains
+alter table anr_few add column s serial, add column i int generated by default as identity (start 5 increment 2);
+select count(*), sum(s - id), sum(i - 2 * id) from anr_few;
+insert into anr_few (id, b) values (30001, 1) returning s, i;
+create function anr_next(int) returns int language plpgsql volatile as $$ begin return $1 + (select count(*) from anr_child); end $$;
+create table anr_child (id int);
+insert into anr_child values (1), (2);
+alter table anr_few add column f int default anr_next(10);
+alter table anr_few alter column b type text using anr_next(id) || 'b';
+select f, b from anr_few where id in (1, 30000) order by id;
+create domain anr_pos as int check (value > 0);
+create domain anr_set as int not null check (value < 20000);
+alter table anr_few add column p anr_pos default 1 + (random() * 5)::int;
+select min(p) > 0, count(p) from anr_few;
+alter table anr_few add column p2 anr_pos default 0 - (random() * 0)::int;
+alter table anr_few add column p3 anr_set;
+alter table anr_few alter column id type anr_set;
+alter table anr_few alter column id type anr_pos;
+select count(*), sum(id) from anr_few;
+create index on anr_few (id);
+begin;
+insert into anr_few (id, b) values (40000, 'late');
+delete from anr_few where id = 17;
+alter table anr_few add column p4 anr_pos default 3;
+update anr_few set p4 = 4 where id > 29999;
+alter table anr_few alter column n type anr_pos;
+commit;
+select count(*), sum(id), sum(p4) from anr_few;
+create type anr_mood as enum ('sad', 'ok');
+begin;
+insert into anr_few (id, b) values (40001, 'one');
+alter table anr_few add column m anr_mood default 'ok';
+insert into anr_few (id, b, m) values (40002, 'two', 'sad');
+alter table anr_few alter column m type text;
+commit;
+select m, count(*), max(id) from anr_few group by m order by m;
+set enable_seqscan = off;
+select id, b, p4 from anr_few where id in (17, 18, 40000) order by id;
+reset enable_seqscan;
+
+-- errors in the middle: the table is what it was
+alter table anr add column bad int generated always as (100 / (id - 1501)) stored;
+alter table anr_big add column bad int generated always as (100 / (id - 30001)) stored;
+alter table anr_big alter column e type smallint;
+alter table anr_big alter column e type int using case when id < 30000 then 1 else 1 / (id - id) end;
+alter table anr alter column k1 type int using substr(t, 5)::int / (id - 2000);
+alter table anr_big alter column t type int using nullif(substr(t, 5), '39999')::int;
+alter table anr_big alter column t type varchar(8);
+alter table anr_big alter column t type int;
+alter table anr_big alter column c type int using nullif(c, '39999c')::int;
+alter table anr_big alter column id type int using nullif(id, 20000);
+alter table anr alter column id type bigint using id / 2;
+alter table anr_big add column bad int not null default nullif((random() * 0)::int, 0);
+alter table anr_big add column bad int not null generated always as (nullif(c, '20001c')::text::int) stored;
+alter table anr_big add column bad int not null generated always as (nullif(id, 20001)) stored;
+alter table anr add column bad int not null generated always as (nullif(id, 1501)) stored;
+alter table anr_big add column bad smallint generated always as (id) stored;
+alter table anr_big add column bad varchar(4) generated always as (t) stored;
+alter table anr add constraint anr_low check (e < 5000);
+alter table anr alter column e type numeric using e * 2;
+alter table anr add column q int default (random() * 5)::int check (q > 9);
+select count(*), sum(id), sum(b), sum(e), count(distinct u) from anr;
+select count(*), sum(id), sum(b), sum(e), count(distinct u) from anr_big;
+select anr_same('anr'), anr_same('anr_big');
+
+-- in a transaction with other changes, before and after, and with savepoints
+begin;
+update anr set t = 'new ' || id where id % 100 = 0;
+insert into anr (id, b, t, e) values (4000, 2000, 'before', 1);
+delete from anr where id < 20;
+alter table anr add column x1 int generated always as (id * 2) stored;
+update anr set b = b + 1 where id % 50 = 5;
+insert into anr (id, b, t, e) values (4001, 2001, 'between', 2);
+savepoint one;
+alter table anr alter column x1 set expression as (id * 3);
+delete from anr where id = 21;
+alter table anr add column x2 float8 default random();
+rollback to one;
+select count(*), sum(x1), sum(b), count(*) filter (where t like 'new%') from anr;
+alter table anr add column x3 bigint default (random() * 0)::int + 4;
+update anr set t = 'moved ' || repeat('m', 300) || id where id % 9 = 0;
+insert into anr (id, b, t, e) values (4002, 2002, 'after', 3);
+insert into anr (id, b, t, e) values (4002, 2002, 'twice', 3);
+rollback;
+select count(*), sum(b) from anr;
+select anr_same('anr');
+begin;
+delete from anr where id < 20;
+alter table anr add column x1 int generated always as (id * 2) stored;
+update anr set b = b + 1 where id % 50 = 5;
+alter table anr alter column x1 type bigint;
+alter table anr add column x3 bigint default (random() * 0)::int + 4;
+update anr set t = 'moved ' || repeat('m', 300) || id where id % 9 = 0;
+insert into anr (id, b, t, e) values (4002, 2002, 'after', 3);
+declare c cursor for select id from anr where id between 70 and 75 order by id for update;
+fetch 2 from c;
+update anr set t = 'by cursor' where current of c;
+close c;
+commit;
+select count(*), sum(x1 - 2 * id), sum(x3), sum(b), count(*) filter (where t like 'moved%') from anr;
+select id from anr where t = 'by cursor';
+select anr_same('anr');
+insert into anr (id, b, t, e) values (4002, 1, 'again', 1);
+insert into anr (id, b, t, e) values (4003, 1, 'BY cursor', 1);
+update anr set e = 1 where id = 100 returning x1, x3;
+delete from anr where id between 100 and 200;
+select anr_same('anr');
+
+-- foreign keys, triggers and views go on
+create table anr_ref (id int primary key, parent int references anr (id));
+insert into anr_ref select i, i from generate_series(300, 1500) i where i % 10 <> 4;
+create view anr_seen as select id, t from anr where id < 310;
+create function anr_note() returns trigger language plpgsql as $$ begin raise notice '% %', tg_op, new.id; return new; end $$;
+create trigger anr_noted before insert or update on anr for each row execute function anr_note();
+alter table anr add column y uuid default gen_random_uuid();
+alter table anr alter column id type bigint;
+alter table anr alter column x3 type numeric(10, 1);
+alter table anr_ref alter column parent type bigint;
+alter table anr_ref add column z float8 default random();
+alter table anr_ref alter column parent type bigint using parent + 5000;
+insert into anr_ref values (1, 9999);
+delete from anr where id = 301;
+select * from anr_seen order by id;
+update anr set x3 = 5 where id = 302;
+
+-- rows that take several pages, and none at all
+create table anr_long (id int primary key, t text, n int);
+alter table anr_long alter column t set storage external;
+insert into anr_long select i, repeat(chr(65 + i % 26), case when i % 100 = 0 then 20000 else 30 end), i from generate_series(1, 2000) i;
+create index on anr_long (n);
+alter table anr_long add column u uuid default gen_random_uuid();
+alter table anr_long alter column n type bigint;
+alter table anr_long add column w text default repeat('w', 9000 + (random() * 0)::int);
+select count(*), sum(length(t)), sum(n), count(distinct u), sum(length(w)) from anr_long;
+select length(t), length(w) from anr_long where n = 700;
+alter table anr_long drop column w;
+delete from anr_long;
+alter table anr_long add column v float8 default random();
+select count(*) from anr_long;
+
+drop table anr, anr_big, anr_child, anr_ref, anr_long, anr_few cascade;
+drop function anr_same(text), anr_next(int), anr_note();
+drop domain anr_pos, anr_set;
+drop type anr_mood;

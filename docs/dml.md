@@ -143,9 +143,15 @@ are written again for a generated or identity column, a default that calls a
 volatile function or any user-defined one, a column of a user-defined type
 with a default or of a domain, and a value of more than 2,000 bytes. DROP
 COLUMN always writes them again, and `atthasmissing` is false afterwards.
+Several threads write the rows of a table of about 1,000 rows or more if the
+expression has only built-in functions that may run in any order, `random()`,
+`random_normal()`, `gen_random_uuid()` and `uuid_generate_v4()` among them. After
+`setseed()`, and with `nextval`, user-defined functions or a domain, one thread
+goes through the rows in their order ([store](store.md)).
 VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
 it into the rows.
-REINDEX and type changes allocate replacement tree OIDs.
+REINDEX allocates replacement tree OIDs. So does a type change for the indexes
+on the column, and in a table of less than about 1,000 rows for all.
 
 ### Assigning to a part of a column
 

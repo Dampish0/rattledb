@@ -46,6 +46,9 @@ pub(crate) fn add_unstamped(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, 
     encode(out,row)
 }
 
+/// One more value of the row at the end of `out`.
+pub(crate) fn add_value(out: Vec<u8>, value: &Value) -> Result<Vec<u8>, SqlError> { encode(out,std::slice::from_ref(value)) }
+
 /// Whether a row says that this transaction wrote it.
 pub(crate) fn written_by(row: &[u8], xmin: u32) -> bool {
     row.first() == Some(&2) && row.get(1..5) == Some(&xmin.to_le_bytes()[..])

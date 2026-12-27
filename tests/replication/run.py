@@ -653,11 +653,13 @@ def backlog():
 
 
 def longrows():
-    """Rows over several pages: in the backup, streamed, cut off by kills, undone and promoted."""
+    """Rows over several pages, and a table whose rows ALTER TABLE writes anew: in the backup, streamed, cut off by kills, undone
+    and promoted."""
     def same(p, r):
         caught_up(p, r)
         for q in ("select i, length(v), md5(v), n from t order by i", "select count(*), sum(length(v)) from t where n >= 0",
-                  "select i from t where n between 3 and 40 order by i"):
+                  "select i from t where n between 3 and 40 order by i", "select w::text from w order by id",
+                  "select id from w where n between 10 and 40 and n + 0 > 0 order by n, id"):
             assert query(p, q).rows == query(r, q).rows, q
 
     def text(i, size):
@@ -667,6 +669,8 @@ def longrows():
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key, v text, n int); create index on t(n)")
+            query(p, "create table w(id int primary key, n int); insert into w select g, g % 500 from generate_series(1, 5000) g; "
+                     "create index on w(n)")
             for i in range(20):
                 query(p, f"insert into t values({i}, {text(i, 100 + 150 * i)}, {i})")
             b.backup()
@@ -682,6 +686,13 @@ def longrows():
                           f"delete from t where i = {j}")[i % 4])
                 if i % 10 == 7:
                     query(p, "vacuum full t")
+                if i % 10 == 3:
+                    query(p, f"alter table w add r{i} float8 default random(), add g{i} int generated always as (n + {i}) stored")
+                    query(p, f"insert into w(id, n) values({5000 + i}, {i}); delete from w where id = {i}")
+                if i % 10 == 9:
+                    query(p, f"begin; alter table w alter r{i - 6} type text; update w set n = n + 1 where id % 9 = 0; "
+                             f"alter table w drop g{i - 6}; commit")
+                    query(p, "begin; alter table w add gone uuid default gen_random_uuid(); rollback")
                 if i % 8 == 0:
                     b.stop(True)
                     b.start(0)
@@ -691,6 +702,7 @@ def longrows():
                 moves = 0
                 while not copying.done() or moves < 3:
                     query(p, "vacuum full t")
+                    query(p, f"alter table w alter id type {'bigint' if moves % 2 else 'numeric'}")
                     moves += 1
                 copying.result()
             c.start(0)
