@@ -70,6 +70,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `@>`, `<@` and `&&` on arrays, and `@>` and `<@` on `jsonb` arrays, no longer compare each element with each other one. Two arrays of 100,000 numbers took up to 20 s, whatever `statement_timeout` said; now 0.1 s.
 - A query with tens of thousands of different aggregates obeys a cancel and `statement_timeout` while it is planned.
 - `new.x` in a trigger function, where the table has no column `x`, fails with 42703 as in PostgreSQL.
+- `ALTER ROLE ALL SET` and `RESET`, also with `IN DATABASE`, give all roles a setting. See [databases](docs/databases.md).
+- A reserved word such as `user` or `table` names a role only in quotes, as in PostgreSQL. `GRANT ... ON ... TO GROUP role` works.
 
 ## [0.5.1-alpha] - 2026-12-27
 

@@ -1,0 +1,454 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP DATABASE IF EXISTS e2e_alldb WITH (FORCE);
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP ROLE IF EXISTS e2e_allr;
+--
+(setup: output not checked)
+
+=== #3 (line 6)
+CREATE ROLE e2e_allr LOGIN;
+--
+tag: CREATE ROLE
+
+=== #4 (line 7)
+CREATE DATABASE e2e_alldb OWNER e2e_allr;
+--
+tag: CREATE DATABASE
+
+=== #5 (line 8)
+ALTER ROLE ALL SET geqo_seed = 0.25;
+--
+tag: ALTER ROLE
+
+=== #6 (line 9)
+ALTER ROLE ALL SET from_collapse_limit = 5;
+--
+tag: ALTER ROLE
+
+=== #7 (line 10)
+ALTER USER ALL SET join_collapse_limit = 5;
+--
+tag: ALTER ROLE
+
+=== #8 (line 11)
+ALTER ROLE ALL SET statement_timeout = '11min';
+--
+tag: ALTER ROLE
+
+=== #9 (line 12)
+ALTER ROLE ALL IN DATABASE e2e_alldb SET join_collapse_limit = 6;
+--
+tag: ALTER ROLE
+
+=== #10 (line 13)
+ALTER ROLE e2e_allr SET statement_timeout = '12min';
+--
+tag: ALTER ROLE
+
+=== #11 (line 14)
+SELECT d.datname, s.setrole, s.setconfig FROM pg_db_role_setting s
+  LEFT JOIN pg_database d ON d.oid = s.setdatabase
+  WHERE s.setrole = 0 ORDER BY 1 NULLS FIRST;
+--
+columns: datname (name 19) | setrole (oid 26) | setconfig (? 1009)
+row: NULL | 0 | {geqo_seed=0.25,from_collapse_limit=5,join_collapse_limit=5,statement_timeout=11min}
+row: e2e_alldb | 0 | {join_collapse_limit=6}
+tag: SELECT 2
+
+=== #12 (line 17)
+-- connect e2e_alldb e2e_allr
+--
+connected
+
+=== #13 (line 18)
+SHOW geqo_seed;
+--
+columns: geqo_seed (text 25)
+row: 0.25
+tag: SHOW
+
+=== #14 (line 19)
+SHOW from_collapse_limit;
+--
+columns: from_collapse_limit (text 25)
+row: 5
+tag: SHOW
+
+=== #15 (line 20)
+SHOW join_collapse_limit;
+--
+columns: join_collapse_limit (text 25)
+row: 6
+tag: SHOW
+
+=== #16 (line 21)
+SHOW statement_timeout;
+--
+columns: statement_timeout (text 25)
+row: 12min
+tag: SHOW
+
+=== #17 (line 22)
+SET from_collapse_limit = 1;
+--
+tag: SET
+
+=== #18 (line 23)
+RESET from_collapse_limit;
+--
+tag: RESET
+
+=== #19 (line 24)
+SHOW from_collapse_limit;
+--
+columns: from_collapse_limit (text 25)
+row: 5
+tag: SHOW
+
+=== #20 (line 26)
+ALTER ROLE ALL IN DATABASE e2e_alldb SET from_collapse_limit = 7;
+--
+tag: ALTER ROLE
+
+=== #21 (line 27)
+ALTER ROLE ALL SET from_collapse_limit = 7;
+--
+ERROR 42501 permission denied to alter setting
+
+=== #22 (line 28)
+ALTER ROLE ALL RESET ALL;
+--
+ERROR 42501 permission denied to alter setting
+
+=== #23 (line 29)
+ALTER ROLE ALL IN DATABASE rattledb SET from_collapse_limit = 7;
+--
+ERROR 42501 must be owner of database rattledb
+
+=== #24 (line 30)
+-- connect e2e_alldb
+--
+connected
+
+=== #25 (line 31)
+SHOW from_collapse_limit;
+--
+columns: from_collapse_limit (text 25)
+row: 7
+tag: SHOW
+
+=== #26 (line 32)
+SHOW join_collapse_limit;
+--
+columns: join_collapse_limit (text 25)
+row: 6
+tag: SHOW
+
+=== #27 (line 33)
+SHOW statement_timeout;
+--
+columns: statement_timeout (text 25)
+row: 11min
+tag: SHOW
+
+=== #28 (line 34)
+-- connect rattledb e2e_allr
+--
+connected
+
+=== #29 (line 35)
+SHOW join_collapse_limit;
+--
+columns: join_collapse_limit (text 25)
+row: 5
+tag: SHOW
+
+=== #30 (line 36)
+SHOW statement_timeout;
+--
+columns: statement_timeout (text 25)
+row: 12min
+tag: SHOW
+
+=== #31 (line 37)
+-- connect rattledb
+--
+connected
+
+=== #32 (line 38)
+ALTER ROLE ALL IN DATABASE nosuch SET geqo_seed = 1;
+--
+ERROR 3D000 database "nosuch" does not exist
+
+=== #33 (line 39)
+ALTER ROLE ALL SET nosuch = 3;
+--
+ERROR 42704 unrecognized configuration parameter "nosuch"
+
+=== #34 (line 40)
+ALTER ROLE ALL SET work_mem = -5;
+--
+ERROR 22023 -5 kB is outside the valid range for parameter "work_mem" (64 kB .. 2147483647 kB)
+
+=== #35 (line 41)
+ALTER ROLE ALL RENAME TO x;
+--
+ERROR 42601 syntax error at or near "RENAME" [position 16]
+
+=== #36 (line 42)
+ALTER ROLE ALL IN DATABASE e2e_alldb RENAME TO x;
+--
+ERROR 42601 syntax error at or near "RENAME" [position 38]
+
+=== #37 (line 43)
+ALTER ROLE ALL;
+--
+ERROR 42601 syntax error at or near ";" [position 15]
+
+=== #38 (line 44)
+ALTER ROLE ALL WITH LOGIN;
+--
+ERROR 42601 syntax error at or near "WITH" [position 16]
+
+=== #39 (line 45)
+ALTER GROUP ALL SET geqo_seed = 1;
+--
+ERROR 42601 syntax error at or near "ALL" [position 13]
+
+=== #40 (line 46)
+CREATE ROLE ALL;
+--
+ERROR 42601 syntax error at or near "ALL" [position 13]
+
+=== #41 (line 47)
+DROP ROLE ALL;
+--
+ERROR 42601 syntax error at or near "ALL" [position 11]
+
+=== #42 (line 49)
+CREATE ROLE "all";
+--
+tag: CREATE ROLE
+
+=== #43 (line 50)
+ALTER ROLE "all" SET geqo_seed = 1;
+--
+tag: ALTER ROLE
+
+=== #44 (line 51)
+SELECT rolname, rolconfig FROM pg_roles WHERE rolname = 'all';
+--
+columns: rolname (name 19) | rolconfig (? 1009)
+row: all | {geqo_seed=1}
+tag: SELECT 1
+
+=== #45 (line 52)
+DROP ROLE "all";
+--
+tag: DROP ROLE
+
+=== #46 (line 54)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #47 (line 55)
+ALTER ROLE ALL SET geqo_threshold = 20;
+--
+tag: ALTER ROLE
+transaction status: T
+
+=== #48 (line 56)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #49 (line 57)
+ALTER ROLE ALL SET geqo_seed TO DEFAULT;
+--
+tag: ALTER ROLE
+
+=== #50 (line 58)
+ALTER ROLE ALL RESET statement_timeout;
+--
+tag: ALTER ROLE
+
+=== #51 (line 59)
+SELECT setconfig FROM pg_db_role_setting WHERE setrole = 0 AND setdatabase = 0;
+--
+columns: setconfig (? 1009)
+row: {from_collapse_limit=5,join_collapse_limit=5}
+tag: SELECT 1
+
+=== #52 (line 60)
+ALTER ROLE ALL RESET ALL;
+--
+tag: ALTER ROLE
+
+=== #53 (line 61)
+SELECT count(*) FROM pg_db_role_setting WHERE setrole = 0 AND setdatabase = 0;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #54 (line 63)
+DROP DATABASE e2e_alldb;
+--
+tag: DROP DATABASE
+
+=== #55 (line 64)
+SELECT count(*) FROM pg_db_role_setting WHERE setrole = 0;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #56 (line 65)
+DROP ROLE e2e_allr;
+--
+tag: DROP ROLE
+
+=== #57 (line 67)
+CREATE ROLE select;
+--
+ERROR 42601 syntax error at or near "select" [position 13]
+
+=== #58 (line 68)
+CREATE ROLE none;
+--
+ERROR 42939 role name "none" is reserved [position 13]
+
+=== #59 (line 69)
+CREATE ROLE "none";
+--
+ERROR 42939 role name "none" is reserved [position 13]
+
+=== #60 (line 70)
+CREATE ROLE "user";
+--
+tag: CREATE ROLE
+
+=== #61 (line 71)
+GRANT "user" TO table;
+--
+ERROR 42601 syntax error at or near "table" [position 17]
+
+=== #62 (line 72)
+GRANT "user" TO none;
+--
+ERROR 42939 role name "none" is reserved [position 17]
+
+=== #63 (line 73)
+REVOKE "user" FROM order;
+--
+ERROR 42601 syntax error at or near "order" [position 20]
+
+=== #64 (line 74)
+ALTER ROLE user CONNECTION LIMIT 1;
+--
+ERROR 42601 syntax error at or near "user" [position 12]
+
+=== #65 (line 75)
+ALTER ROLE "user" RENAME TO group;
+--
+ERROR 42601 syntax error at or near "group" [position 29]
+
+=== #66 (line 76)
+ALTER ROLE "user" RENAME TO none;
+--
+ERROR 42939 role name "none" is reserved [position 29]
+
+=== #67 (line 77)
+ALTER DATABASE rattledb OWNER TO when;
+--
+ERROR 42601 syntax error at or near "when" [position 34]
+
+=== #68 (line 78)
+REASSIGN OWNED BY "user" TO where;
+--
+ERROR 42601 syntax error at or near "where" [position 29]
+
+=== #69 (line 79)
+DROP OWNED BY end;
+--
+ERROR 42601 syntax error at or near "end" [position 15]
+
+=== #70 (line 80)
+GRANT "user" TO "user" GRANTED BY limit;
+--
+ERROR 42601 syntax error at or near "limit" [position 35]
+
+=== #71 (line 82)
+CREATE TABLE every_role_t(a int);
+--
+tag: CREATE TABLE
+
+=== #72 (line 83)
+GRANT SELECT ON every_role_t TO GROUP "user", GROUP public;
+--
+tag: GRANT
+
+=== #73 (line 84)
+SELECT grantee, privilege_type FROM information_schema.role_table_grants WHERE table_name = 'every_role_t' AND grantee IN ('user', 'PUBLIC') ORDER BY grantee;
+--
+columns: grantee (name 19) | privilege_type (varchar 1043)
+row: PUBLIC | SELECT
+row: user | SELECT
+tag: SELECT 2
+
+=== #74 (line 85)
+REVOKE SELECT ON every_role_t FROM GROUP "user", public;
+--
+tag: REVOKE
+
+=== #75 (line 86)
+SELECT count(*) FROM information_schema.role_table_grants WHERE table_name = 'every_role_t' AND grantee IN ('user', 'PUBLIC');
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #76 (line 87)
+ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO GROUP "user";
+--
+tag: ALTER DEFAULT PRIVILEGES
+
+=== #77 (line 88)
+ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM GROUP "user";
+--
+tag: ALTER DEFAULT PRIVILEGES
+
+=== #78 (line 89)
+GRANT SELECT ON every_role_t TO GROUP;
+--
+ERROR 42601 syntax error at or near ";" [position 38]
+
+=== #79 (line 90)
+GRANT "user" TO GROUP current_user;
+--
+ERROR 42601 syntax error at or near "GROUP" [position 17]
+
+=== #80 (line 91)
+DROP TABLE every_role_t;
+--
+tag: DROP TABLE
+
+=== #81 (line 92)
+DROP ROLE user;
+--
+ERROR 42601 syntax error at or near "user" [position 11]
+
+=== #82 (line 93)
+DROP ROLE "user";
+--
+tag: DROP ROLE

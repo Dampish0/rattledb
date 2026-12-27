@@ -202,7 +202,8 @@ pub struct DatabaseTarget {
     pub oid: u32,
     pub allow: bool,
     pub limit: i32,
-    /// Database-wide settings, then the role's settings in this database.
+    /// The settings of every role and then of the database, a later one winning; the role's
+    /// settings in this database.
     general: Vec<(String,String)>,
     specific: Vec<(String,String)>,
 }
@@ -216,8 +217,8 @@ impl Admission {
         settings.user = name.to_string();
         settings.identities = [self.oid;3];
         // PostgreSQL precedence: startup packet (applied by the caller
-        // afterwards), role in database, role, database, configuration. Each
-        // becomes the value RESET returns to.
+        // afterwards), role in database, role, database, every role,
+        // configuration. Each becomes the value RESET returns to.
         let none = Vec::new();
         let (general,specific) = self.database.as_ref().map_or((&none,&none),|t| (&t.general,&t.specific));
         // A stored value that no longer holds is passed over with a warning: it can't lock the
@@ -246,7 +247,9 @@ impl Schema {
         let target = s.databases.iter().find(|(_,d)| d.name == database).map(|(&id,d)| {
             let config = |db: u32,role: u32| s.db_settings.values().find(|x| x.database==db && x.role==role)
                 .map_or_else(Vec::new,|x| x.config.clone());
-            DatabaseTarget { oid:id,allow:d.allow,limit:d.limit,general:config(id,0),specific:config(id,oid) }
+            let mut general = config(0,0);
+            general.extend(config(id,0));
+            DatabaseTarget { oid:id,allow:d.allow,limit:d.limit,general,specific:config(id,oid) }
         });
         Ok(Admission { oid,login:r.login,external:r.external,admin:r.admin,settings:s.has(oid,READ_SETTINGS,"usage"),replication:r.replication,limit:r.limit,expired,
             connect:target.as_ref().map_or(false,|t| self.0.allowed(oid,t.oid,"database","connect","",false)),
@@ -260,6 +263,33 @@ pub(super) fn names(c: &mut Cursor) -> Result<Vec<String>,SqlError> {
     let mut v = vec![c.id()?];
     while c.eat(",") { v.push(c.id()?); }
     Ok(v)
+}
+
+/// A role where a statement names one: not a reserved word unless it is quoted, but the words
+/// for the current roles, and never `none`.
+pub(super) fn role_name(c: &mut Cursor) -> Result<String,SqlError> {
+    let w = c.word(0);
+    if sql::is_reserved(w) && !matches!(w,"current_user"|"current_role"|"session_user") { return Err(c.bad()); }
+    let place = c.at(c.i);
+    let name = c.id()?;
+    if name == "none" { return Err(reserved(&name).or_at(place)); }
+    Ok(name)
+}
+
+pub(super) fn role_names(c: &mut Cursor) -> Result<Vec<String>,SqlError> {
+    let mut v = vec![role_name(c)?];
+    while c.eat(",") { v.push(role_name(c)?); }
+    Ok(v)
+}
+
+/// Who gets or loses a privilege: roles, each maybe behind the word `GROUP`, which says nothing.
+pub(super) fn grantees(c: &mut Cursor) -> Result<Vec<String>,SqlError> {
+    let mut v = Vec::new();
+    loop {
+        c.eat("group");
+        v.push(role_name(c)?);
+        if !c.eat(",") { return Ok(v); }
+    }
 }
 
 pub(super) fn qualified(c: &mut Cursor) -> Result<QualifiedName,SqlError> {
@@ -382,8 +412,30 @@ impl Engine {
         }))
     }
 
+    /// `ALTER ROLE ALL [IN DATABASE d] SET ...`: a login setting of every role, in every database
+    /// or in one.
+    fn everyone(&mut self,c: &mut Cursor) -> Result<QueryResult,SqlError> {
+        c.bump();
+        let database = if c.eat("in") { c.need("database")?; Some(c.id()?) } else { None };
+        if !matches!(c.word(0),"set"|"reset") { return Err(c.bad()); }
+        let id = match database {
+            Some(name) => {
+                let id = self.database_id(&name)?;
+                self.require_owner(id,"database",&name)?;
+                id
+            }
+            None if self.superuser() => 0,
+            None => return Err(denied("permission denied to alter setting".to_string())
+                .with_detail("Only roles with the SUPERUSER attribute may alter settings globally.".to_string())),
+        };
+        let sql = c.until(&[]);
+        self.database_setting(id,0,&sql)?;
+        Ok(QueryResult::command("ALTER ROLE".to_string()))
+    }
+
     fn edit_role(&mut self,c: &mut Cursor,create: bool,kind: &str) -> Result<QueryResult,SqlError> {
-        let name = c.id()?;
+        if !create && kind!="group" && c.word(0)=="all" { return self.everyone(c); }
+        let name = role_name(c)?;
         if !create && name.starts_with("pg_") && (c.word(0)!="rename" || self.sec().id(&name).is_some()) {
             return Err(reserved(&name).with_detail("Cannot alter reserved roles.".to_string()));
         }
@@ -399,7 +451,7 @@ impl Engine {
             let revoke = c.eat("drop");
             c.bump();
             if !revoke { c.bump(); }
-            let members = names(c)?;
+            let members = role_names(c)?;
             self.may_add(&name)?;
             let how = Membership { revoke,..Membership::default() };
             return self.change_members(&[name],&members,&how,QueryResult::command("ALTER ROLE".to_string()));
@@ -421,7 +473,7 @@ impl Engine {
             if self.settings.identities.contains(&id) || id<16384 {
                 return Err(SqlError::new("0A000","session user cannot be renamed".to_string()));
             }
-            let new = c.id()?;
+            let new = role_name(c)?;
             self.new_name(&new)?;
             self.check_reserved(id)?;
             self.rename_owner(id,&new)?;
@@ -451,7 +503,7 @@ impl Engine {
                     match what.as_str() {
                         "in" => {
                             if !c.eat("group") { c.need("role")?; }
-                            wanted.push((true,names(c)?,false));
+                            wanted.push((true,role_names(c)?,false));
                         }
                         "sysid" => {
                             let n = c.part(c.i,c.i.saturating_add(1));
@@ -459,7 +511,7 @@ impl Engine {
                             c.bump();
                             self.remark(SqlError::new("00000","SYSID can no longer be specified".to_string()));
                         }
-                        _ => wanted.push((false,names(c)?,what=="admin")),
+                        _ => wanted.push((false,role_names(c)?,what=="admin")),
                     }
                     seen.push(what);
                     continue;
@@ -579,7 +631,7 @@ impl Engine {
         } else { String::new() };
         let roles = names(c)?;
         c.need(if revoke {"from"} else {"to"})?;
-        let members = names(c)?;
+        let members = role_names(c)?;
         let mut options = BTreeMap::new();
         if c.eat("with") {
             loop {
@@ -687,7 +739,7 @@ impl Engine {
     pub(super) fn granted_by(&self,c:&mut Cursor) -> Result<u32,SqlError> {
         if !c.eat("granted") { return Ok(self.uid()); }
         c.need("by")?;
-        let id=self.role_id(&c.id()?)?;
+        let id=self.role_id(&role_name(c)?)?;
         if !self.sec().has(self.uid(),id,"usage") { return Err(denied("permission denied to grant privileges as role".to_string())); }
         Ok(id)
     }
@@ -700,7 +752,7 @@ impl Engine {
                 "Only roles with the CREATEROLE attribute and the ADMIN option on the target roles may drop roles.".to_string()));
         }
         let mut found=Vec::new();
-        for name in names(c)? {
+        for name in role_names(c)? {
             let Some(id)=self.sec().id(&name) else {
                 if !skip { return Err(missing(&name)); }
                 self.remark(SqlError::new("00000",format!("role \"{}\" does not exist, skipping",name)));
