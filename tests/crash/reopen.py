@@ -84,8 +84,11 @@ class Server:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         with open(self.log, "w") as out:
-            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data],
+            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data, *self.options()],
                                             stdout=out, stderr=subprocess.STDOUT)
+
+    def options(self):
+        return []
 
     def listens(self):
         """False if another server took the port first, which would answer in its place."""

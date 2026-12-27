@@ -5,10 +5,15 @@
 RATTLED names the server. Each table has one session that changes it at random and knows what it must hold,
 while others vacuum, analyze, reindex and write checkpoints. The server is killed, starts again on the same
 data, and every table and index must hold all that was answered and nothing that wasn't finished.
+
+    python3 -B tests/crash/pages.py standby [ROUNDS] [SECONDS] [SEED]
+
+The same changes with a standby, which is killed now and then. It must end up with the same tables and indexes.
 """
 import os
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -179,6 +184,70 @@ def tend(conn, rng):
     time.sleep(rng.random() * .1)
 
 
+def standby(rounds=3, seconds=6, seed=None):
+    seed = seed or int(os.environ.get("RATTLEDB_SEED") or random.randrange(1 << 30))
+    rng = random.Random(seed)
+    print("seed", seed, flush=True)
+    folder = tempfile.mkdtemp(prefix="pages.", dir=os.environ.get("TEST_TMPDIR"))
+    server, second = reopen.Server(folder + "/data"), None
+    tables = [Table(n, rng.random()) for n in range(TABLES)]
+    try:
+        with server.connect() as conn:
+            for t in tables:
+                t.create(conn)
+        from_ = ["--from", f"127.0.0.1:{server.port}", "--data", folder + "/copy"]
+        subprocess.run([reopen.BINARY, "basebackup", *from_], check=True, capture_output=True, timeout=60)
+        upstream = server.port
+
+        class Second(reopen.Server):
+            def options(self):
+                return ["--standby-of", f"127.0.0.1:{upstream}"]
+
+        second = Second(folder + "/copy")
+        for i in range(rounds):
+            wrong, count, end = [], [0], threading.Event()
+
+            def run(step, me):
+                try:
+                    with server.connect() as conn:
+                        while not end.is_set():
+                            step(conn)
+                            count[0] += 1
+                except Exception as e:
+                    wrong.append(f"{me}: {type(e).__name__} {str(e)[:600]}")
+
+            keeper = random.Random(rng.random())
+            work = [threading.Thread(target=run, args=(t.step, t.name), daemon=True) for t in tables] \
+                + [threading.Thread(target=run, args=(lambda c: tend(c, keeper), "tend"), daemon=True)]
+            for w in work:
+                w.start()
+            for _ in range(rng.randint(0, 2)):
+                time.sleep(seconds / 3)
+                second.stop()
+                second.start()
+            time.sleep(seconds / 3)
+            end.set()
+            for w in work:
+                w.join(60)
+            assert not wrong, wrong
+            with server.connect() as conn, second.connect() as copy:
+                until = time.time() + 60
+                lsn = ask(conn, "select pg_current_wal_lsn()")[0][0]
+                while ask(copy, f"select coalesce(pg_last_wal_replay_lsn() >= '{lsn}', false)")[0][0] != "t":
+                    assert time.time() < until, f"the standby stays behind: {second.said()}"
+                    time.sleep(.02)
+                for t in tables:
+                    t.held(copy, f"round {i + 1}, standby")
+                    t.held(conn, f"round {i + 1}, primary")
+            print(f"round {i + 1}: {count[0]} steps, rows {[len(t.rows) for t in tables]}", flush=True)
+        print("ok pages standby")
+    finally:
+        server.stop()
+        if second:
+            second.stop()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def main(rounds=3, seconds=6, seed=None):
     seed = seed or int(os.environ.get("RATTLEDB_SEED") or random.randrange(1 << 30))
     rng = random.Random(seed)
@@ -226,4 +295,7 @@ def main(rounds=3, seconds=6, seed=None):
 
 
 if __name__ == "__main__":
-    main(*map(int, sys.argv[1:]))
+    if sys.argv[1:2] == ["standby"]:
+        standby(*map(int, sys.argv[2:]))
+    else:
+        main(*map(int, sys.argv[1:]))
