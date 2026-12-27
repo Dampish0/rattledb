@@ -250,11 +250,11 @@ outside the lease: the pages of the changed rows are loaded before it, and the
 transaction's private copies are freed after it. After the sync the queued
 roots are published in the order of the log.
 
-Until then nobody sees the commit: readers get the last published root, its
-transaction ID counts as running, and the session keeps its row and table
-locks. No session gets an answer, or reads a row, that a crash could take
-back. A serializable transaction gets its commit number under the lease and
-counts as unfinished until its root is published.
+Until then readers don't see the commit: they get the last published root, and
+its transaction ID counts as running. Only its locks go before the sync, see
+[below](#locks-go-before-the-sync). No session gets a final answer that a crash
+could take back. A serializable transaction gets its commit number under the
+lease and counts as unfinished until its root is published.
 
 A session that finds the lease free takes it and commits alone. While one
 holds it, those of a database that also want to
@@ -281,6 +281,54 @@ of definitions, VACUUM, ANALYZE, a transaction on the serialized path,
 PREPARE and COMMIT PREPARED, notifications, backups, promotion. If the sync
 fails, nobody knows which of the queued commits survive, so the server stops
 serving until it has been restarted and has recovered.
+
+### Locks go before the sync
+
+A commit is *unsettled* from the moment it is installed until its record is on
+disk and its root is published. Its locks go at the start of that time, so
+that sessions that change the same row wait for each other's work but not for
+each other's syncs. One sync then covers many changes of one row. These rules
+keep that invisible:
+
+1. **What a transaction has seen is on disk before it ends.** Whoever takes a
+   lock may read a state that isn't settled: the row that it waited for, the
+   key that is there already, the parent of a foreign key. The transaction
+   remembers the newest such state, its *floor* (`locks::Floor`). Before the
+   client gets the answer that ends the transaction, the log is on disk up to
+   the floor's end, and not just to the end of the commit that was waited for.
+   So it is for COMMIT, with changes or without, for a statement by itself,
+   also if it changed nothing (`UPDATE 0`, `DO NOTHING`, `SKIP LOCKED`), for
+   PREPARE TRANSACTION, for ROLLBACK, and for an error that ends the
+   transaction, such as a duplicate key. A NOTIFY goes out after that wait. A
+   failed COMMIT waits for all that is installed, as a serialization failure
+   can come from commits that left no other trace.
+2. **Only who takes a lock sees such a state.** Every other statement reads the
+   published root. Roots are published in the order of the log.
+3. **A transaction never goes back.** In READ COMMITTED each statement reads the
+   newer of the published root and the floor. Statements of an open
+   transaction may show the client rows that aren't settled, and so may an
+   error after which a savepoint lets the transaction go on. They are no more
+   final than the transaction itself.
+4. **A kept snapshot is a published one.** REPEATABLE READ and SERIALIZABLE
+   never start on a floor, and SET TRANSACTION SNAPSHOT waits until the snapshot
+   that it takes over is settled. Changing a row that an unsettled commit
+   replaced raises `40001`, after the wait of rule 1. For the conflict checks of
+   serializable transactions a commit still ends when it is published.
+5. **If the sync fails, nobody is told of success.** All databases go offline as
+   before, and whoever waits for a floor gets the error of the log.
+6. **New states come before free locks.** The root that shows a commit is what
+   the next holder of a lock reads (`locks::Manager::publish`) before the first
+   lock of the commit goes. Without such a root nothing goes early.
+
+This holds for commits that only wrote rows, in groups or alone. All others,
+which drain the queue first, keep their locks until they are published: changes
+of definitions, VACUUM and ANALYZE, two-phase commits, commits with
+notifications, those on the serialized path or without an image, and all on a
+standby. [Transaction locks](locks.md#when-locks-go) says which locks go.
+
+To all others the transaction ID of an unsettled commit is in progress, in
+`pg_current_snapshot()` as in `pg_xact_status()`. To a transaction whose snapshot
+shows the commit, it is finished.
 
 ## Transaction IDs
 

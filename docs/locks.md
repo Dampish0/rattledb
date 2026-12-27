@@ -3,8 +3,9 @@
 On a snapshot-enabled primary, plain DML executes against a
 [private image](mvcc.md) (see "What runs privately" below). A
 transaction can hold locks while idle
-between messages. COMMIT retains them until the local decision is
-durable and published. Synchronous replication waits come afterward.
+between messages. COMMIT releases them when the decision is in the log, and
+answers when it is on disk ([below](#when-locks-go)). Synchronous replication
+waits come afterward.
 ROLLBACK and disconnect release them without installing private edits.
 
 ## SQL
@@ -314,6 +315,29 @@ row the switching transaction holds, the deadlock detector raises
   lock grant history. Rolling back removes later grants, including
   upgrades, and restores the earlier modes. A switch to serialized
   execution retains coarse admission through transaction end.
+
+## When locks go
+
+A commit that only wrote rows gives up its locks before its record is on disk.
+Whoever takes one of them next sees the commit, and gets no final answer before
+that is on disk too ([the rules](mvcc.md#locks-go-before-the-sync)).
+
+| Lock | Goes |
+|---|---|
+| Rows, in all four strengths | early |
+| Unique keys, and the keys of exclusion constraints | early |
+| Tables, up to ROW EXCLUSIVE | early |
+| The internal places among readers and writers | early |
+| Advisory locks of the transaction | early |
+| Tables from SHARE UPDATE EXCLUSIVE up, names of new objects | when the commit is published, and then so do all other locks of the transaction |
+| Advisory locks of the session | not with the transaction |
+
+The weak modes on tables don't tell their holder whom it follows: a statement
+that takes ROW EXCLUSIVE after LOCK TABLE ... IN SHARE MODE has gone reads the
+published state. So a transaction with a strong lock on a table keeps all it has
+until everybody can see its rows. The other way round, whoever gets a strong
+lock, or an advisory one, may count on the rows of those who had it before. Its
+next statement in READ COMMITTED sees them, settled or not.
 
 ## Prepared transactions
 

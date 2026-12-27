@@ -845,6 +845,7 @@ impl<'a> Session<'a> {
         if matches!(spec.source, sql::CopySource::Change(_)) {
             self.batch.rerun();
             let (result, _) = self.execute(stream, out, stmt, text, mode, None, None)?;
+            self.batch.confirm()?;
             for notice in result.notices.iter().filter(|n| self.batch.settings.hears(n.severity)) {
                 wire::put_notice(out, &diagnostic(notice.severity, &notice.error, &self.text));
             }
@@ -862,7 +863,10 @@ impl<'a> Session<'a> {
                 self.batch.note_statement(stmt, stream, text, mode)?;
                 continue;
             }
-            return match result? {
+            let copied = result?;
+            // A file of the server stays, whatever becomes of the transaction.
+            self.batch.confirm()?;
+            return match copied {
                 engine::Copied::All(result) => copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result),
                 engine::Copied::Table(rows) => copy::send_table(socket(stream)?, out, &mut self.batch, spec, set, &rows),
             };
@@ -968,6 +972,9 @@ impl<'a> Session<'a> {
             self.batch.check_cancel()?;
             row(out, result, next.saturating_add(count), values, formats, set)?;
             self.border.done(out);
+            // No later answer ends the transaction of a statement by itself but
+            // the one that these rows belong to.
+            if out.len() >= OUTPUT_LIMIT && self.batch.status == b'I' { self.batch.confirm()?; }
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
             count = count.saturating_add(1);
@@ -1161,6 +1168,7 @@ impl<'a> Session<'a> {
                 self.skip = false;
                 if self.batch.status == b'I' { self.finish(stream,true, out)?; }
             }
+            Frontend::Flush if self.batch.status == b'I' => self.batch.confirm()?,
             Frontend::Flush | Frontend::CopyDone | Frontend::CopyFail(_) | Frontend::CopyData(_) => {}
             Frontend::Terminate => return Err(Failure::End),
             Frontend::Unknown(tag) => {

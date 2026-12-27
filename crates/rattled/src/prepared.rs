@@ -238,8 +238,10 @@ impl<'a> Batch<'a> {
                 for (lock, mode) in &claim.record.locks {
                     if let (PreparedLock::Table(rel), locks::EXCLUSIVE) = (lock, *mode) { tables.insert(*rel); }
                 }
-                if let (false, Ok(Some(image))) = (tables.is_empty(), self.space.locks.latest()) {
-                    self.space.locks.alter(&tables, image.changes().csn);
+                if !tables.is_empty() {
+                    // What is published by now has the commit.
+                    let csn = self.space.lock().csn;
+                    self.space.locks.alter(&tables, csn);
                 }
                 self.release_prepared(&mut claim, true);
             }

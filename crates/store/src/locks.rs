@@ -341,7 +341,10 @@ struct Altered {
 pub struct Manager {
     state: Mutex<State>,
     light: Arc<Light>,
+    /// What whoever gets a lock reads: the newest state, settled or not.
     image: Mutex<Option<SnapshotGuard>>,
+    /// The commit up to which everything is on disk and shown to all.
+    settled: AtomicU64,
     altered: Mutex<Altered>,
     /// The last commit in `altered`. Most statements need no more than this.
     last_altered: AtomicU64,
@@ -359,6 +362,7 @@ impl Default for Manager {
             state: Mutex::new(State { light: light.clone(), ..State::default() }),
             light,
             image: Mutex::default(),
+            settled: AtomicU64::new(0),
             altered: Mutex::default(),
             last_altered: AtomicU64::new(0),
             advised: std::sync::atomic::AtomicBool::new(false),
@@ -375,6 +379,9 @@ impl Manager {
         self.state.lock().unwrap_or_else(|e|e.into_inner())
     }
 
+    /// `image` is what whoever gets a lock from now on has to go by. Call this
+    /// before the first lock of the commit that made it goes, and in the order
+    /// of the commits. It need not be on disk yet (see `Floor`).
     pub fn publish(&self,image:Option<SnapshotGuard>) {
         // Before anyone can see the new identities.
         if let Some(image) = &image {
@@ -387,6 +394,13 @@ impl Manager {
         drop(newest);
         drop(old);
     }
+
+    /// Everything up to commit `csn` is on disk and shown to all. Call this once
+    /// every new statement finds it there.
+    pub fn settle(&self,csn:Csn) { self.settled.store(csn,Ordering::SeqCst); }
+
+    /// The last commit that every new statement sees.
+    pub fn settled(&self) -> Csn { self.settled.load(Ordering::SeqCst) }
 
     /// Commit `csn` changed these tables. Call this before their locks go.
     pub fn alter(&self,tables:&BTreeSet<u32>,csn:Csn) {
@@ -408,7 +422,8 @@ impl Manager {
         all.floor > csn || all.tables.get(&oid).map_or(false,|at| *at > csn)
     }
 
-    /// The newest published image, or None while images are disabled.
+    /// The newest image, or None while images are disabled. It need not be
+    /// settled: a transaction asks its `Client`, which remembers that.
     pub fn latest(&self) -> Result<Option<SnapshotGuard>,SqlError> {
         Ok(self.image.lock().map_err(|_|offline())?.clone())
     }
@@ -524,8 +539,22 @@ impl Manager {
     /// work has been published if it was committed.
     pub fn end(&self,pid:u32,committed:bool) {
         let Some(held) = self.light.leave(pid) else { return };
-        if !held.is_common() { return; }
-        let mut state = self.lock();
+        if held.is_common() { self.release_all(self.lock(),pid,&held,committed); }
+    }
+
+    /// Release what `pid` holds as soon as its commit is in the log and
+    /// `publish` has its image, before it is on disk. All of it stays until
+    /// `end` if one of the locks keeps out sessions that would not notice whom
+    /// they follow: they take a weak mode on a table and read what is settled.
+    pub fn end_early(&self,pid:u32) {
+        let state = self.lock();
+        if state.history.get(&pid).map_or(false,|log| log.iter().any(|(r,mode,_)| follows(r,*mode) && !matches!(r,Resource::Advisory(..))
+            || matches!(r,Resource::Name(..)))) { return; }
+        if let Some(held) = self.light.leave(pid) { self.release_all(state,pid,&held,true); }
+    }
+
+    /// Everything of `pid`, which has left its own list already: `held`.
+    fn release_all(&self,mut state:MutexGuard<'_,State>,pid:u32,held:&light::Held,committed:bool) {
         state.later = Some(Vec::new());
         state.back(pid,0);
         state.release_noted(pid,&held.noted);
@@ -683,9 +712,48 @@ pub fn deleted() -> SqlError {
     SqlError::new("40001","could not serialize access due to concurrent delete".to_string())
 }
 
+/// The newest state that a transaction has seen by way of a lock although it
+/// was not settled: in the log, but maybe not on disk, and not shown to others.
+/// Until it is, the transaction must not end with an answer, and its later
+/// statements must not read anything older. All clients of a session share one.
+#[derive(Default)]
+pub struct Floor(Mutex<Option<SnapshotGuard>>);
+
+impl Floor {
+    fn lock(&self) -> MutexGuard<'_,Option<SnapshotGuard>> { self.0.lock().unwrap_or_else(|e|e.into_inner()) }
+
+    pub fn state(&self) -> Option<SnapshotGuard> { self.lock().clone() }
+
+    fn raise(&self,image:&SnapshotGuard) {
+        let mut held = self.lock();
+        if held.as_ref().map_or(false,|old| old.changes().csn >= image.changes().csn) { return; }
+        let old = held.replace(image.clone());
+        drop(held);
+        drop(old);
+    }
+
+    /// The transaction is over, or what it saw is settled.
+    pub fn clear(&self) {
+        let old = self.lock().take();
+        drop(old);
+    }
+}
+
+/// Whether whoever gets `mode` on `r` may count on seeing what the holders
+/// before it did, though nothing it reads for that goes through
+/// `Client::latest`: a strong lock on a table, or an advisory lock.
+fn follows(r:&Resource,mode:u8) -> bool {
+    match r {
+        Resource::Advisory(..) => true,
+        Resource::Schema | Resource::Writers | Resource::Table(_) => mode > ROW_EXCLUSIVE,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub manager: Arc<Manager>,
+    pub floor: Arc<Floor>,
     pub pid: u32,
     pub timeout: u64,
     pub deadlock: u64,
@@ -694,6 +762,15 @@ pub struct Client {
 }
 
 impl Client {
+    /// The newest image, settled or not. From here on the transaction has seen it.
+    pub(crate) fn latest(&self) -> Result<Option<SnapshotGuard>,SqlError> {
+        let image = self.manager.latest()?;
+        if let Some(image) = &image {
+            if image.changes().csn > self.manager.settled() { self.floor.raise(image); }
+        }
+        Ok(image)
+    }
+
     /// Take a lock until the transaction ends or rolls back past it.
     pub fn acquire(&self,r:Resource,mode:u8,how:u8,table:&str) -> Result<bool,SqlError> {
         self.request(r,mode,how,table,false)
@@ -735,11 +812,16 @@ impl Client {
     fn request(&self,r:Resource,mode:u8,how:u8,table:&str,session:bool) -> Result<bool,SqlError> {
         if session { self.manager.advised.store(true,Ordering::Relaxed); }
         if light(&r,mode) && self.manager.light.take(self.pid,&r,mode) { return Ok(true); }
-        if !heavy(&r,mode) { return self.ask(r,mode,how,table,session); }
-        self.manager.light.oppose(&r);
-        let result = self.ask(r.clone(),mode,how,table,session);
-        self.manager.light.relent(&r);
-        result
+        let follows = follows(&r,mode);
+        let granted = if heavy(&r,mode) {
+            self.manager.light.oppose(&r);
+            let result = self.ask(r.clone(),mode,how,table,session);
+            self.manager.light.relent(&r);
+            result?
+        } else { self.ask(r,mode,how,table,session)? };
+        // After the grant: the image of a commit comes before its locks go.
+        if granted && follows { self.latest()?; }
+        Ok(granted)
     }
 
     /// Request a lock from the common table. `r` is opposed if it has to be.
@@ -831,7 +913,7 @@ mod tests {
     #[test]
     fn tuple_upgrade() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Row(12,1,9);
         // A non-key update admits a foreign key probe.
@@ -858,7 +940,7 @@ mod tests {
     #[test]
     fn free_keys_up_to_a_busy_one() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,Arc::new(vec![n]))).collect();
         assert!(matches!(b.acquire(keys[3].clone(),UPDATE,WAIT,"i"),Ok(true)));
@@ -875,9 +957,34 @@ mod tests {
     }
 
     #[test]
+    fn locks_that_go_early() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
+        let b = Client { pid:2,..a.clone() };
+        let row = Resource::Row(12,1,9);
+        let strong = [None,Some((Resource::Table(12),MAINTAIN)),Some((Resource::Table(7),EXCLUSIVE)),
+            Some((Resource::Schema,EXCLUSIVE)),
+            Some((Resource::Schema,ACCESS)),Some((Resource::Advisory(0,7,1),EXCLUSIVE))];
+        for (i,extra) in strong.into_iter().enumerate() {
+            assert!(matches!(a.acquire(Resource::Table(12),ROW_EXCLUSIVE,WAIT,"t"),Ok(true)));
+            assert!(matches!(a.acquire(row.clone(),UPDATE,WAIT,"t"),Ok(true)));
+            if let Some((r,mode)) = extra { assert!(matches!(a.acquire(r,mode,WAIT,"t"),Ok(true))); }
+            m.end_early(1);
+            // Weak ones and an advisory lock hinder nothing.
+            let goes = i == 0 || i > 3;
+            assert!(matches!(b.acquire(row.clone(),UPDATE,SKIP,"t"),Ok(free) if free == goes));
+            assert!(m.held(1).is_empty() == goes);
+            m.end(1,true);
+            assert!(m.held(1).is_empty());
+            assert!(matches!(b.acquire(row.clone(),UPDATE,SKIP,"t"),Ok(true)));
+            m.end(2,true);
+        }
+    }
+
+    #[test]
     fn a_waiter_is_seen_by_the_holder() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,timeout:1000,..a.clone() };
         assert!(matches!(a.acquire(Resource::Schema,ACCESS,WAIT,"t"),Ok(true)));
         assert!(!m.blocks(1));
@@ -895,7 +1002,7 @@ mod tests {
     #[test]
     fn a_cycle_through_the_line_is_reordered() {
         let m = Arc::new(Manager::default());
-        let s = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None };
+        let s = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let r = Client { pid:2,..s.clone() };
         let t = Client { pid:3,..s.clone() };
         let advisory = Resource::Advisory(0,7,1);
@@ -923,7 +1030,7 @@ mod tests {
     #[test]
     fn a_cycle_of_held_locks_stays() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:4000,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         assert!(a.acquire(Resource::Table(1),EXCLUSIVE,WAIT,"t").is_ok());
         assert!(b.acquire(Resource::Table(2),EXCLUSIVE,WAIT,"u").is_ok());
@@ -941,7 +1048,7 @@ mod tests {
     #[test]
     fn advisory_scopes() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Advisory(0,1,1);
         let free = |m:&Manager| { let ok = matches!(b.acquire(r.clone(),UPDATE,SKIP,""),Ok(true)); m.end(2,true); ok };
@@ -967,7 +1074,7 @@ mod tests {
     #[test]
     fn restored_holds() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let (r,s,t) = (Resource::Advisory(0,1,1),Resource::Advisory(0,1,2),Resource::Advisory(0,1,3));
         for x in [&r,&s,&s] { assert!(matches!(a.acquire_session(x.clone(),UPDATE,WAIT,""),Ok(true))); }
@@ -992,7 +1099,7 @@ mod tests {
     #[test]
     fn forget_keeps_marks() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         assert!(a.acquire(Resource::Schema,ACCESS,WAIT,"").is_ok());
         assert!(a.acquire(Resource::Table(9),ACCESS,WAIT,"").is_ok());
@@ -1011,7 +1118,7 @@ mod tests {
     #[test]
     fn light_locks_meet_heavy_ones() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let c = Client { pid:3,..a.clone() };
         let t = Resource::Table(20000);
@@ -1053,7 +1160,7 @@ mod tests {
         let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut all = Vec::new();
         for pid in 1..5u32 {
-            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None };
+            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
             let inside = inside.clone();
             all.push(std::thread::Builder::new().spawn(move || {
                 let mut good = true;
@@ -1075,7 +1182,7 @@ mod tests {
     #[test]
     fn queue_edges_and_rewind() {
         let m = Arc::new(Manager::default());
-        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None };
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:10,repeatable:false,check:None,floor:Arc::default() };
         let b = Client { pid:2,..a.clone() };
         let r = Resource::Row(12,1,7);
         assert!(a.acquire(r.clone(),SHARE,WAIT,"t").is_ok());

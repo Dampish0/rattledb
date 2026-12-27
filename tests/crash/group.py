@@ -15,7 +15,7 @@ import time
 
 import reopen
 
-LOGS, MOVES, SKEWS, READERS, ACCOUNTS, PAIRS = 8, 4, 3, 2, 60, 6
+LOGS, MOVES, SKEWS, READERS, ACCOUNTS, PAIRS, HOTS, ROWS = 8, 4, 3, 2, 60, 6, 8, 2
 SETUP = f"""
 create table log(s int, n int, o int, k int, primary key(s, n));
 create table moves(s int, n int, primary key(s, n));
@@ -24,6 +24,8 @@ insert into account select i, 1000 from generate_series(1, {ACCOUNTS}) i;
 create table pair(id int, side int, v int not null, primary key(id, side));
 insert into pair select i, j, 50 from generate_series(1, {PAIRS}) i, generate_series(0, 1) j;
 create table other(i int);
+create table hot(id int primary key, v int not null);
+insert into hot select i, 0 from generate_series(1, {ROWS}) i;
 create sequence counter"""
 
 
@@ -77,6 +79,56 @@ def skew(conn, me, _):
     ask(conn, "rollback")
 
 
+class Counters:
+    """What clients know of the hot rows."""
+
+    def __init__(self):
+        self.told = multiprocessing.Array("i", HOTS * (ROWS + 1))
+        self.seen = multiprocessing.Array("i", ROWS + 1)
+        # The row whose increment a session has asked for and not heard of.
+        self.asked = multiprocessing.Array("i", HOTS)
+
+    def saw(self, row, v):
+        with self.seen.get_lock():
+            self.seen[row] = max(self.seen[row], int(v))
+
+    def count(self, row):
+        return sum(self.told[row::ROWS + 1])
+
+
+def hot(conn, me, counters):
+    """All write the same rows. A value counts as seen once the transaction that got it has ended."""
+    row = random.randint(1, ROWS)
+    add = f"update hot set v = v + 1 where id = {row} returning v"
+    lock = f"select v from hot where id = {row} for update"
+    kind = random.choice(["plain", "plain", "block", "lock", "undo", "skip", "none"])
+    if kind in ("plain", "block"):
+        counters.asked[me] = row
+        if kind == "plain":
+            v = ask(conn, add)[0][0]
+        else:
+            ask(conn, "begin")
+            v = ask(conn, add)[0][0]
+            after = ask(conn, f"select v from hot where id = {row}")[0][0]
+            assert after == v, f"wrote {v}, then read {after}"
+            ask(conn, "commit")
+        counters.told[me * (ROWS + 1) + row] += 1
+        counters.asked[me] = 0
+        counters.saw(row, v)
+    elif kind in ("lock", "undo"):
+        ask(conn, "begin")
+        v = ask(conn, lock)[0][0]
+        after = ask(conn, f"select v from hot where id = {row}")[0][0]
+        assert after == v, f"locked {v}, then read {after}"
+        ask(conn, "commit" if kind == "lock" else "rollback")
+        counters.saw(row, v)
+    elif kind == "skip":
+        for v, in ask(conn, lock + " skip locked"):
+            counters.saw(row, v)
+    else:
+        ask(conn, f"update hot set v = 0 where id = {row} and v < 0")
+
+
 def read(conn, me, _, last={}):
     """What was seen stays, sums are whole, and every row's transaction counts as finished."""
     level = random.choice(["read committed", "repeatable read"])
@@ -124,13 +176,21 @@ def contiguous(conn, table, answered, why):
         answered[s] = last
 
 
-def check(server, logged, moved, why):
+def check(server, logged, moved, counters, why):
     with server.connect() as conn:
         contiguous(conn, "log", logged, why)
         contiguous(conn, "moves", moved, why)
         lost = ask(conn, "select a.* from log a where k > 0 and not exists (select from log b where b.s = a.o and b.n = a.k) limit 3")
         assert not lost, f"{why}: seen by a commit that is there, but gone: {lost}"
         assert int(ask(conn, "select sum(v) from account")[0][0]) == 1000 * ACCOUNTS, why
+        for row, v in ask(conn, "select id, v from hot"):
+            row, v = int(row), int(v)
+            told, doubt = counters.count(row), list(counters.asked).count(row)
+            assert v >= counters.seen[row], f"{why}: hot row {row} has {v}, but {counters.seen[row]} was seen"
+            assert told <= v <= told + doubt, f"{why}: hot row {row} has {v}, {told} were answered and {doubt} in doubt"
+            # Those in doubt are decided now.
+            counters.told[row] += v - told
+        counters.asked[:] = [0] * HOTS
         skewed = ask(conn, "select id, sum(v) from pair group by id having sum(v) < 0")
         assert not skewed, f"{why}: write skew {skewed}"
 
@@ -139,14 +199,17 @@ def main(rounds=4, seconds=3):
     folder = tempfile.mkdtemp(prefix="group.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
     logged, moved = multiprocessing.Array("i", LOGS), multiprocessing.Array("i", MOVES)
+    counters = Counters()
     try:
         with server.connect() as conn:
             for sql in SETUP.split(";"):
                 ask(conn, sql)
         for i in range(rounds):
             failed, before = multiprocessing.Queue(), sum(logged) + sum(moved)
+            warm = sum(counters.told)
             work = [(write_log, n, logged) for n in range(LOGS)] + [(move, n, moved) for n in range(MOVES)] \
-                + [(skew, n, None) for n in range(SKEWS)] + [(read, n, None) for n in range(READERS)] + [(disturb, 0, None)]
+                + [(skew, n, None) for n in range(SKEWS)] + [(read, n, None) for n in range(READERS)] + [(disturb, 0, None)] \
+                + [(hot, n, counters) for n in range(HOTS)]
             sessions = [multiprocessing.Process(target=session, args=(server.port, step, n, answered, failed), daemon=True)
                         for step, n, answered in work]
             for p in sessions:
@@ -159,9 +222,11 @@ def main(rounds=4, seconds=3):
             assert not wrong and failed.empty(), wrong or failed.get()
             done = sum(logged) + sum(moved) - before
             assert done > 0, f"nothing was committed; {server.said()}"
+            warm = sum(counters.told) - warm
+            assert warm > 0, f"no hot row was changed; {server.said()}"
             server.start()
-            check(server, logged, moved, f"round {i + 1}")
-            print(f"round {i + 1}: {done} commits answered, all there", flush=True)
+            check(server, logged, moved, counters, f"round {i + 1}")
+            print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, all there", flush=True)
         print("ok group")
     finally:
         server.stop()

@@ -396,7 +396,7 @@ impl Txn {
     }
 
     fn latest(&self,l:&Client) -> Result<SnapshotGuard,SqlError> {
-        l.manager.latest()?.ok_or_else(||self.fallback())
+        l.latest()?.ok_or_else(||self.fallback())
     }
 
     /// Restaging an admitted set is never refused. The next new edit

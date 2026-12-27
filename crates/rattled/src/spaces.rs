@@ -89,12 +89,22 @@ pub(super) struct Root<'a> {
     published: MutexGuard<'a, Published>,
     turn: &'a AtomicU64,
     views: &'a crate::views::Views,
+    locks: &'a locks::Manager,
     changed: bool,
 }
 
 impl Root<'_> {
     /// The turn that what is read here belongs to.
     pub(super) fn turn(&self) -> u64 { self.turn.load(Ordering::Acquire) }
+
+    /// Tell those who don't take the lock of what has changed. The turn comes
+    /// first: who finds that a commit is settled has to find its image too.
+    pub(super) fn show(&mut self) {
+        self.changed = false;
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        self.views.clear();
+        self.locks.settle(self.published.csn);
+    }
 }
 
 impl Deref for Root<'_> {
@@ -111,16 +121,13 @@ impl DerefMut for Root<'_> {
 
 impl Drop for Root<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            self.turn.fetch_add(1, Ordering::AcqRel);
-            self.views.clear();
-        }
+        if self.changed { self.show(); }
     }
 }
 
 impl Space {
     pub(super) fn lock(&self) -> Root<'_> {
-        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views, changed: false }
+        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views, locks: &self.locks, changed: false }
     }
 
     /// The present turn of what is published.
@@ -133,6 +140,7 @@ impl Space {
         let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
             rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None };
         let locks = Arc::new(locks::Manager::with(store.running()));
+        locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
             published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(), line: Default::default(), dropped: AtomicBool::new(false) })
     }
@@ -143,6 +151,9 @@ pub struct Shared {
     pub replication_user: Option<String>,
     /// The cluster's store handle, for WAL and backup operations.
     pub(super) store: store::Store,
+    /// Holds a sync back, or fails it.
+    #[cfg(test)]
+    pub(super) hold: crate::early_tests::Hold,
     pub(super) gate: Gate,
     pub(super) budget: Budget,
     /// The snapshots of open transactions that others may start on.
@@ -193,7 +204,10 @@ impl Shared {
         let root = Space::new(&engine, store.clone(), budget.space());
         registry.track_locks(root.oid, &root.locks);
         let running = store.running();
-        let shared = Shared { node, replication_user, store, gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
+        let shared = Shared { node, replication_user, store,
+            #[cfg(test)]
+            hold: Default::default(),
+            gate: Gate::new(running), budget, exports: Default::default(), root: root.clone(),
             spaces: Mutex::new(BTreeMap::new()), registry, autovacuum: Default::default(), making: Default::default() };
         engine.end_batch(true)?;
         let list = root.lock().schema.databases();
