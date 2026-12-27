@@ -40,20 +40,10 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
-- A server that stopped during a long commit, after a `CHECKPOINT` or the start of a base backup beside that commit, starts again. It ended with "gap in WAL undo range" if the log had ever been longer than 64 MB. This version also opens a data directory that an older one no longer does for this reason, with all commits in it.
-- `RIGHT JOIN` and `FULL JOIN` with a function on the right, such as `sales RIGHT JOIN generate_series(1, 31) d ON d = sales.day`, no longer return the function's unmatched rows once for each row on the left, or none if the left side is empty.
 - `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `COALESCE`, `CASE`, `GREATEST`, `LEAST`, `ARRAY[...]` and `USING` over different string types have the type of the first one, as in PostgreSQL, instead of `text`. Blanks at the end of a `char(n)` no longer keep equal values apart in a `UNION`.
-- `BEGIN` or `START TRANSACTION` with an isolation level, `READ ONLY` or `READ WRITE` inside a transaction sets these modes or is refused after the first query. Only the warning came before.
-- `MERGE` through a view that can also insert no longer sees and changes rows that the table's row-level policies hide from the view's user. A row that may be seen but not changed is refused, as in a table.
-- `MERGE` through a view may assign the same column in two of its actions, and `MERGE` with `DO NOTHING` that reads no column follows the policies for `SELECT`.
-- `UPDATE`, `DELETE` and `MERGE` through a view whose condition calls a function that reads a table work. They failed with "missing store transaction".
-- A table with only restrictive policies shows no rows without testing them, which could fail for the lack of a right that they need.
-- `COPY FROM` in text format ends at a `\.` behind the last value of a line, as in PostgreSQL, and refuses one inside a line. It took the point as text and went on.
 - `DECLARE CURSOR` after a write in the same transaction no longer makes all other writers wait until the transaction ends.
 - `INSERT ... ON CONFLICT (id)` no longer waits for another transaction that holds a different unique key of the new row if a row with this `id` exists, as in PostgreSQL.
-- `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number, and `<>` no longer leaves out large negative ones.
 - Sub-queries and `STABLE` functions in `RETURNING`, `ON CONFLICT DO UPDATE`, `MERGE` actions and policy checks no longer see rows that a `BEFORE` trigger of the same statement wrote to another table, and an `UPDATE`, `DELETE` or `MERGE` no longer finds rows that its `BEFORE STATEMENT` trigger wrote.
-- A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
 - A column of a sub-query in `FROM`, a view or a `WITH` query that nothing reads is no longer computed. It raised errors that PostgreSQL doesn't, and cost time.
 - `information_schema.tables`, `views` and `columns` list the system's relations too, and `column_domain_usage` is there.
 - Ordinary roles can no longer read the catalogs that PostgreSQL keeps from them, such as `pg_statistic`, `pg_user_mapping`, `pg_hba_file_rules` and `pg_file_settings`. See [roles](docs/roles.md#private-catalogs).
@@ -67,6 +57,23 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `INSERT ... ON CONFLICT DO UPDATE` that assigns no key column no longer holds up others who insert rows that refer to the row.
 - `ORDER BY ... LIMIT` and aggregates with thousands of expressions keep to the memory limit, and a cancel gets through while a list of thousands of tables is planned.
 - An `INSERT` with a `serial` column and `RETURNING ctid` takes one number per row from the sequence. It took two, as the statement ran a second time.
+
+## [0.5.1-alpha] - 2026-12-27
+
+This release closes a hole in row-level security, starts again after a crash that older versions could not recover from, and corrects wrong results.
+
+### Fixed
+
+- A server that stopped during a long commit, after a `CHECKPOINT` or the start of a base backup beside that commit, starts again. It ended with "gap in WAL undo range" if the log had ever been longer than 64 MB. This version also opens a data directory that an older one no longer does for this reason, with all commits in it.
+- `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number. `<>` with such a number no longer leaves out large negative ones.
+- A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
+- `MERGE` through a view over a table with row-level policies, for users to whom these policies apply: together with an `INSERT` action it saw and changed rows that the policies hide. It now follows the policies of the table, as `UPDATE` and `DELETE` through a view did already. `MERGE` with `DO NOTHING` that reads no column follows the policies for `SELECT`.
+- `MERGE` through a view may assign the same column in two of its actions. It failed with "multiple assignments to same column".
+- `UPDATE`, `DELETE` and `MERGE` through a view whose condition calls a function that reads a table work. They failed with "missing store transaction", as did `ATTACH PARTITION` with such a function in the partition key.
+- `RIGHT JOIN` and `FULL JOIN` with a function on the right, such as `sales RIGHT JOIN generate_series(1, 31) d ON d = sales.day`, gave wrong rows.
+- `BEGIN` or `START TRANSACTION` with an isolation level, `READ ONLY` or `READ WRITE` inside a transaction sets these modes or is refused, as in PostgreSQL. They were ignored, beside the usual warning.
+- A table with only restrictive policies shows no rows without testing them, which could fail for the lack of a right that they need.
+- `COPY FROM` in text format ends at a `\.` behind the last value of a line, as in PostgreSQL, and refuses one inside a line. It took them as data.
 
 ## [0.5.0-alpha] - 2026-12-27
 
@@ -191,6 +198,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha
 [0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.2.0-alpha
