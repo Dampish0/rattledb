@@ -94,6 +94,12 @@ dropped at once. The expressions of the output are still evaluated for every
 row, as in PostgreSQL, so an error in one shows. WITH TIES, DISTINCT, window
 functions and set-returning functions need all the rows.
 [EXPLAIN](explain.md) uses the same path selection as execution.
+
+`ctid = value`, `ctid IN (...)` and `ctid = ANY (array)` read only the rows at
+those addresses, in every partition and child table (`Tid Scan` in EXPLAIN,
+`access.rs` `addressed`). The value may be a parameter, a variable, a column of
+the query around or a sub-query that runs once. An `OR` of several `ctid`s and
+`ctid < value` read the whole table; PostgreSQL has an address scan for those.
 FETCH FIRST or NEXT WITH TIES requires ORDER BY and extends the requested
 page through the last peer group using all sort keys and NULL ordering.
 

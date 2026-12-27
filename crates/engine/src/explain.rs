@@ -9,7 +9,9 @@ pub fn node(lines: &mut Vec<String>, depth: usize, label: &str) {
 
 /// `b`, which reads the columns of `table`.
 pub(super) fn expression(db: &Engine, table: &Table, b: &Bound, depth: usize) -> String {
-    let name = |i: usize| table.columns.get(i).map_or_else(|| "?column?".to_string(),|c| c.name.clone());
+    // The system columns follow the table's own.
+    let hidden = |i: usize| i.checked_sub(table.columns.len()).and_then(|n| system_columns::COLUMNS.get(n)).map_or("?column?",|c| c.0);
+    let name = |i: usize| table.columns.get(i).map_or_else(|| hidden(i).to_string(),|c| c.name.clone());
     written(db,&name,b,depth)
 }
 
@@ -56,6 +58,7 @@ pub(super) fn written(db: &Engine, name: &dyn Fn(usize) -> String, b: &Bound, de
             _ => "(expression)".to_string(),
         },
         Kind::Const(v) if b.ty == Type::Interval => format!("'{}'::interval",display(v)),
+        Kind::Const(v) if matches!(b.ty,Type::Tid | Type::Xid) => format!("'{}'::{}",display(v),b.ty.name()),
         Kind::Const(v) if b.ty == Type::Uuid => format!("'{}'::uuid",display(v)),
         Kind::Const(v) => display(v),
         Kind::NumericLiteral(n) => n.clone(),
@@ -142,10 +145,12 @@ fn single(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, pat
     let label = match path.index {
         Some(i) => format!("Index Scan{} using {} on {}", if path.backward { " Backward" } else { "" },
             i.spec.name, name),
+        None if path.at.is_some() => format!("Tid Scan on {}", name),
         None => format!("Seq Scan on {}", name),
     };
     node(lines, depth, &label);
-    for (used, name) in [(true, "Index Cond"), (false, "Filter")] {
+    let cond = if path.at.is_some() { "TID Cond" } else { "Index Cond" };
+    for (used, name) in [(true, cond), (false, "Filter")] {
         let mut parts = Vec::new();
         for (i, b) in access::terms(filter).into_iter().enumerate() {
             if let Some((_,predicate)) = path.index.and_then(|x|x.extra.predicate.as_ref()) {

@@ -528,7 +528,8 @@ impl Engine {
         let execution = Execution::new(self);
         let (_,mut inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
-        let plan = self.finding(|| access::Path::over(&execution,table,filter.as_ref(),&[],target.only))?;
+        let mut plan = self.finding(|| access::Path::over(&execution,table,filter.as_ref(),&[],target.only))?;
+        if at { plan.assured(); }
         self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
             assignments.map_or(false, |a| a.iter().any(|(_,b)| b.can_call()));

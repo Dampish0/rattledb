@@ -1,0 +1,513 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE ts(k int PRIMARY KEY, v int, p text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+INSERT INTO ts SELECT g, g % 10, 'p' || g FROM generate_series(1,2000) g;
+--
+tag: INSERT 0 2000
+
+=== #3 (line 4)
+ANALYZE ts;
+--
+tag: ANALYZE
+
+=== #4 (line 5)
+CREATE TABLE ts_at AS SELECT k AS n, ctid AS c FROM ts WHERE k IN (5,700,1500);
+--
+tag: SELECT 3
+
+=== #5 (line 6)
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE ctid = '(0,5)';
+--
+columns: "QUERY PLAN" (text 25)
+row: Tid Scan on ts
+row: "  TID Cond: (ctid = '(0,5)'::tid)"
+tag: EXPLAIN
+
+=== #6 (line 7)
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE '(0,5)'::tid = ctid AND v = 5;
+--
+columns: "QUERY PLAN" (text 25)
+row: Tid Scan on ts
+row: "  TID Cond: ('(0,5)'::tid = ctid)"
+row: "  Filter: (v = 5)"
+tag: EXPLAIN
+
+=== #7 (line 8)
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE ctid = ANY (ARRAY['(0,5)','(0,6)']::tid[]);
+--
+columns: "QUERY PLAN" (text 25)
+row: Tid Scan on ts
+row: "  TID Cond: (ctid = ANY ('{\"(0,5)\",\"(0,6)\"}'::tid[]))"
+tag: EXPLAIN
+
+=== #8 (line 9)
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE ctid = '(0,5)' AND k = 5;
+--
+columns: "QUERY PLAN" (text 25)
+row: Tid Scan on ts
+row: "  TID Cond: (ctid = '(0,5)'::tid)"
+row: "  Filter: (k = 5)"
+tag: EXPLAIN
+
+=== #9 (line 10)
+EXPLAIN (COSTS OFF) SELECT * FROM ts WHERE ctid <> '(0,5)';
+--
+columns: "QUERY PLAN" (text 25)
+row: Seq Scan on ts
+row: "  Filter: (ctid <> '(0,5)'::tid)"
+tag: EXPLAIN
+
+=== #10 (line 11)
+EXPLAIN (COSTS OFF) UPDATE ts SET v = 1 WHERE ctid = '(0,5)';
+--
+columns: "QUERY PLAN" (text 25)
+row: Update on ts
+row: "  ->  Tid Scan on ts"
+row: "        TID Cond: (ctid = '(0,5)'::tid)"
+tag: EXPLAIN
+
+=== #11 (line 12)
+EXPLAIN (COSTS OFF) DELETE FROM ts WHERE ctid = '(0,5)' AND v = 5;
+--
+columns: "QUERY PLAN" (text 25)
+row: Delete on ts
+row: "  ->  Tid Scan on ts"
+row: "        TID Cond: (ctid = '(0,5)'::tid)"
+row: "        Filter: (v = 5)"
+tag: EXPLAIN
+
+=== #12 (line 13)
+SELECT k FROM ts WHERE ctid = (SELECT c FROM ts_at WHERE n = 700);
+--
+columns: k (int4 23)
+row: 700
+tag: SELECT 1
+
+=== #13 (line 14)
+SELECT k FROM ts WHERE (SELECT c FROM ts_at WHERE n = 700) = ctid AND v = 1;
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #14 (line 15)
+SELECT k FROM ts WHERE ctid = ANY (ARRAY(SELECT c FROM ts_at)) ORDER BY k;
+--
+columns: k (int4 23)
+row: 5
+row: 700
+row: 1500
+tag: SELECT 3
+
+=== #15 (line 16)
+SELECT k FROM ts WHERE ctid IN (SELECT c FROM ts_at) ORDER BY k DESC;
+--
+columns: k (int4 23)
+row: 1500
+row: 700
+row: 5
+tag: SELECT 3
+
+=== #16 (line 17)
+SELECT k FROM ts WHERE ctid = NULL;
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #17 (line 18)
+SELECT k FROM ts WHERE ctid = '(0,0)';
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #18 (line 19)
+SELECT k FROM ts WHERE ctid = '(0,65535)';
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #19 (line 20)
+SELECT k FROM ts WHERE ctid = '(4294967295,65535)';
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #20 (line 21)
+SELECT k FROM ts WHERE ctid = '(900000,1)' OR k = 3;
+--
+columns: k (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #21 (line 22)
+SELECT k FROM ts WHERE ctid IN ('(0,0)', NULL, '(900000,1)');
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #22 (line 23)
+SELECT k FROM ts WHERE ctid NOT IN ('(0,0)', '(900000,1)') AND k < 3 ORDER BY k;
+--
+columns: k (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #23 (line 24)
+SELECT k FROM ts WHERE ctid = 'x';
+--
+ERROR 22P02 invalid input syntax for type tid: "x" [position 31]
+
+=== #24 (line 25)
+SELECT n, (SELECT k FROM ts WHERE ts.ctid = a.c) FROM ts_at a ORDER BY n;
+--
+columns: n (int4 23) | k (int4 23)
+row: 5 | 5
+row: 700 | 700
+row: 1500 | 1500
+tag: SELECT 3
+
+=== #25 (line 26)
+SELECT n, (SELECT count(*) FROM ts WHERE ts.ctid = a.c OR k = 1) FROM ts_at a ORDER BY n;
+--
+columns: n (int4 23) | count (int8 20)
+row: 5 | 2
+row: 700 | 2
+row: 1500 | 2
+tag: SELECT 3
+
+=== #26 (line 27)
+SELECT n, k FROM ts_at a JOIN ts ON ts.ctid = a.c ORDER BY n;
+--
+columns: n (int4 23) | k (int4 23)
+row: 5 | 5
+row: 700 | 700
+row: 1500 | 1500
+tag: SELECT 3
+
+=== #27 (line 28)
+SELECT n, k FROM ts_at a, LATERAL (SELECT k FROM ts WHERE ts.ctid = a.c LIMIT 1) x ORDER BY n;
+--
+columns: n (int4 23) | k (int4 23)
+row: 5 | 5
+row: 700 | 700
+row: 1500 | 1500
+tag: SELECT 3
+
+=== #28 (line 29)
+PREPARE by_place(tid) AS SELECT k FROM ts WHERE ctid = $1;
+--
+tag: PREPARE
+
+=== #29 (line 30)
+EXECUTE by_place('(900000,1)');
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #30 (line 31)
+EXECUTE by_place(NULL);
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #31 (line 32)
+DO $$ DECLARE c tid; n int; BEGIN SELECT ts_at.c INTO c FROM ts_at WHERE ts_at.n = 1500; SELECT k INTO n FROM ts WHERE ctid = c; RAISE NOTICE '%', n; END $$;
+--
+notice: NOTICE 00000 1500
+tag: DO
+
+=== #32 (line 33)
+UPDATE ts SET v = 100 WHERE ctid = (SELECT c FROM ts_at WHERE n = 5) RETURNING k, v;
+--
+columns: k (int4 23) | v (int4 23)
+row: 5 | 100
+tag: UPDATE 1
+
+=== #33 (line 34)
+DELETE FROM ts WHERE ctid = (SELECT c FROM ts_at WHERE n = 700) RETURNING k;
+--
+columns: k (int4 23)
+row: 700
+tag: DELETE 1
+
+=== #34 (line 35)
+SELECT k FROM ts WHERE ctid = (SELECT c FROM ts_at WHERE n = 700);
+--
+columns: k (int4 23)
+tag: SELECT 0
+
+=== #35 (line 36)
+SELECT k FROM ts WHERE ctid = (SELECT c FROM ts_at WHERE n = 1500) FOR UPDATE;
+--
+columns: k (int4 23)
+row: 1500
+tag: SELECT 1
+
+=== #36 (line 38)
+SELECT n FROM ts_at a WHERE EXISTS (SELECT 1 FROM (VALUES (1)) x(y) WHERE a.c = a.c) ORDER BY n;
+--
+columns: n (int4 23)
+row: 5
+row: 700
+row: 1500
+tag: SELECT 3
+
+=== #37 (line 39)
+CREATE TABLE ts_c(c tid, k int);
+--
+tag: CREATE TABLE
+
+=== #38 (line 40)
+INSERT INTO ts_c VALUES ('(0,2)', 1), ('(0,1)', 2);
+--
+tag: INSERT 0 2
+
+=== #39 (line 41)
+SELECT k FROM ts_c WHERE c = '(0,1)';
+--
+columns: k (int4 23)
+row: 2
+tag: SELECT 1
+
+=== #40 (line 42)
+SELECT k FROM ts_c WHERE ctid = '(0,1)';
+--
+columns: k (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #41 (line 43)
+SELECT k, (SELECT count(*) FROM ts WHERE ts_c.c = '(0,1)') FROM ts_c ORDER BY k;
+--
+columns: k (int4 23) | count (int8 20)
+row: 1 | 0
+row: 2 | 1999
+tag: SELECT 2
+
+=== #42 (line 44)
+SELECT a.k, (SELECT b.k FROM ts_c b WHERE b.ctid = a.c) FROM ts_c a ORDER BY 1;
+--
+columns: k (int4 23) | k (int4 23)
+row: 1 | 2
+row: 2 | 1
+tag: SELECT 2
+
+=== #43 (line 46)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #44 (line 47)
+INSERT INTO ts_c VALUES ('(0,3)', 3);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #45 (line 48)
+SELECT k FROM ts_c WHERE ctid = '(0,3)';
+--
+columns: k (int4 23)
+row: 3
+tag: SELECT 1
+transaction status: T
+
+=== #46 (line 49)
+SELECT k FROM ts_c WHERE ctid = '(0,4)';
+--
+columns: k (int4 23)
+tag: SELECT 0
+transaction status: T
+
+=== #47 (line 50)
+UPDATE ts_c SET k = 30 WHERE ctid = '(0,3)' RETURNING k;
+--
+columns: k (int4 23)
+row: 30
+tag: UPDATE 1
+transaction status: T
+
+=== #48 (line 51)
+SAVEPOINT s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #49 (line 52)
+DELETE FROM ts_c WHERE ctid = '(0,1)' RETURNING k;
+--
+columns: k (int4 23)
+row: 1
+tag: DELETE 1
+transaction status: T
+
+=== #50 (line 53)
+SELECT k FROM ts_c WHERE ctid = '(0,1)';
+--
+columns: k (int4 23)
+tag: SELECT 0
+transaction status: T
+
+=== #51 (line 54)
+ROLLBACK TO s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #52 (line 55)
+SELECT k FROM ts_c WHERE ctid = '(0,1)';
+--
+columns: k (int4 23)
+row: 1
+tag: SELECT 1
+transaction status: T
+
+=== #53 (line 56)
+COMMIT;
+--
+tag: COMMIT
+
+=== #54 (line 57)
+CREATE TEMP TABLE ts_t(k int);
+--
+tag: CREATE TABLE
+
+=== #55 (line 58)
+INSERT INTO ts_t SELECT generate_series(1,5);
+--
+tag: INSERT 0 5
+
+=== #56 (line 59)
+SELECT k FROM ts_t WHERE ctid = (SELECT ctid FROM ts_t WHERE k = 4);
+--
+columns: k (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #57 (line 60)
+DELETE FROM ts_t WHERE ctid IN (SELECT min(ctid) FROM ts_t) RETURNING k;
+--
+columns: k (int4 23)
+row: 1
+tag: DELETE 1
+
+=== #58 (line 62)
+CREATE TABLE ts_p(k int, v text) PARTITION BY RANGE (k);
+--
+tag: CREATE TABLE
+
+=== #59 (line 63)
+CREATE TABLE ts_p1 PARTITION OF ts_p FOR VALUES FROM (0) TO (10);
+--
+tag: CREATE TABLE
+
+=== #60 (line 64)
+CREATE TABLE ts_p2 (k int, v text);
+--
+tag: CREATE TABLE
+
+=== #61 (line 65)
+ALTER TABLE ts_p ATTACH PARTITION ts_p2 FOR VALUES FROM (10) TO (20);
+--
+tag: ALTER TABLE
+
+=== #62 (line 66)
+INSERT INTO ts_p VALUES (1,'a'), (2,'b'), (11,'c'), (12,'d');
+--
+tag: INSERT 0 4
+
+=== #63 (line 67)
+SELECT tableoid::regclass, k, v FROM ts_p WHERE ctid = '(0,2)' ORDER BY k;
+--
+columns: tableoid (? 2205) | k (int4 23) | v (text 25)
+row: ts_p1 | 2 | b
+row: ts_p2 | 12 | d
+tag: SELECT 2
+
+=== #64 (line 68)
+SELECT k, v FROM ts_p WHERE ctid = '(0,2)' AND k > 10;
+--
+columns: k (int4 23) | v (text 25)
+row: 12 | d
+tag: SELECT 1
+
+=== #65 (line 69)
+SELECT k, v FROM ts_p WHERE ctid = '(0,2)' AND tableoid = 'ts_p1'::regclass;
+--
+columns: k (int4 23) | v (text 25)
+row: 2 | b
+tag: SELECT 1
+
+=== #66 (line 70)
+EXPLAIN (COSTS OFF) SELECT * FROM ts_p WHERE ctid = '(0,2)' AND k > 10;
+--
+columns: "QUERY PLAN" (text 25)
+row: Tid Scan on ts_p2 ts_p
+row: "  TID Cond: (ctid = '(0,2)'::tid)"
+row: "  Filter: (k > 10)"
+tag: EXPLAIN
+
+=== #67 (line 71)
+CREATE TABLE ts_h(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #68 (line 72)
+CREATE TABLE ts_h1(c int) INHERITS (ts_h);
+--
+tag: CREATE TABLE
+
+=== #69 (line 73)
+INSERT INTO ts_h VALUES (1,'x'), (2,'y');
+--
+tag: INSERT 0 2
+
+=== #70 (line 74)
+INSERT INTO ts_h1 VALUES (3,'z',0), (4,'w',0);
+--
+tag: INSERT 0 2
+
+=== #71 (line 75)
+SELECT tableoid::regclass, a, b FROM ts_h WHERE ctid = '(0,2)' ORDER BY a;
+--
+columns: tableoid (? 2205) | a (int4 23) | b (text 25)
+row: ts_h | 2 | y
+row: ts_h1 | 4 | w
+tag: SELECT 2
+
+=== #72 (line 76)
+SELECT a, b FROM ONLY ts_h WHERE ctid = '(0,2)';
+--
+columns: a (int4 23) | b (text 25)
+row: 2 | y
+tag: SELECT 1
+
+=== #73 (line 77)
+UPDATE ts_h SET b = 'n' WHERE ctid = '(0,1)' AND a = 3 RETURNING a, b;
+--
+columns: a (int4 23) | b (text 25)
+row: 3 | n
+tag: UPDATE 1
+
+=== #74 (line 79)
+DO $$ DECLARE c CURSOR FOR SELECT * FROM ts; BEGIN FOR r IN c LOOP UPDATE ts SET v = r.k WHERE CURRENT OF c; END LOOP; END $$;
+--
+tag: DO
+
+=== #75 (line 80)
+SELECT count(*), sum(v), count(*) FILTER (WHERE v <> k) FROM ts;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 1999 | 2000300 | 0
+tag: SELECT 1
+
+=== #76 (line 81)
+DROP TABLE ts, ts_at, ts_c, ts_t, ts_p, ts_h, ts_h1;
+--
+tag: DROP TABLE

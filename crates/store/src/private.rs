@@ -737,6 +737,14 @@ impl Txn {
         Ok(())
     }
 
+    /// There is no row at an address that a statement asks for. One that this
+    /// transaction made may yet get that place, so the statement reruns once
+    /// it has. A serializable transaction has read that nothing is there.
+    pub fn vacant(&self,rel:u32) -> Result<(),SqlError> {
+        if self.private.enabled && self.private.next != 0 && self.pending() && !self.temp.contains(rel) { return Err(self.fallback()); }
+        self.read_relation(rel)
+    }
+
     /// The same, before a statement that shows the address of each row it
     /// inserts has done anything, such as drawing numbers from a sequence.
     pub fn placed(&self,rel:u32) -> Result<(),SqlError> {

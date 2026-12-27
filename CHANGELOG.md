@@ -43,6 +43,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 - `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `COALESCE`, `CASE`, `GREATEST`, `LEAST`, `ARRAY[...]` and `USING` over different string types have the type of the first one, as in PostgreSQL, instead of `text`. Blanks at the end of a `char(n)` no longer keep equal values apart in a `UNION`.
 - `DECLARE CURSOR` after a write in the same transaction no longer makes all other writers wait until the transaction ends.
+- `WHERE ctid = ...`, `ctid IN (...)` and `WHERE CURRENT OF` go straight to the row. They read the whole table for each statement: a loop that updates 8,000 rows through a cursor took 36 s and takes 0.1 s.
 - `UPDATE` and `DELETE ... WHERE CURRENT OF` could change another row under `READ COMMITTED`: if other transactions had deleted the cursor's row and inserted one that took its place, the new row was changed. If they had moved the row, nothing was. Now the row itself is found, or none if it was deleted, as in PostgreSQL.
 - `INSERT ... ON CONFLICT (id)` no longer waits for another transaction that holds a different unique key of the new row if a row with this `id` exists, as in PostgreSQL.
 - Sub-queries and `STABLE` functions in `RETURNING`, `ON CONFLICT DO UPDATE`, `MERGE` actions and policy checks no longer see rows that a `BEFORE` trigger of the same statement wrote to another table, and an `UPDATE`, `DELETE` or `MERGE` no longer finds rows that its `BEFORE STATEMENT` trigger wrote.

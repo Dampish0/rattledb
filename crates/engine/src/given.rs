@@ -108,9 +108,10 @@ fn sides(b: &Bound) -> Vec<(&Bound,&Bound)> {
 }
 
 impl Place<'_,'_> {
-    /// Whether an index or a partition key is made of `b`.
+    /// Whether an index or a partition key is made of `b`, or it is an address.
     fn keyed(&self, b: &Bound) -> bool {
         let Some(table) = self.table else { return true; };
+        if access::address(table,self.width,b) { return true; }
         if table.part.heirs || table.part.key.is_some() { return true; }
         let bare = match &b.kind { Kind::Cast { operand, .. } => &**operand, _ => b };
         table.indexes.iter().any(|x| (0..x.keys.len()).any(|n| x.matches(n,b) || x.matches(n,bare)))
