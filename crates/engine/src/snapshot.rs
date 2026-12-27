@@ -65,9 +65,15 @@ impl Engine {
     pub fn warm(&mut self) {
         let Ok(store) = self.store().cloned() else { return; };
         let Some(tx) = self.batch.get_mut().as_mut() else { return; };
-        store.warm(tx);
         let crew = helpers(&self.settings,tx.edit_count());
         tx.prebuild(&store,crew.as_ref().map_or(0,Crew::size));
+        store.warm(tx);
+    }
+
+    /// Whether what `warm` made fits the newest commit, `root`. The caller has
+    /// the installer lease.
+    pub fn meets(&mut self, root: Option<&SnapshotGuard>) -> bool {
+        self.batch.get_mut().as_mut().map_or(true, |tx| tx.meet(root))
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }

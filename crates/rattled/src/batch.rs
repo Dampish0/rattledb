@@ -881,9 +881,26 @@ impl<'a> Batch<'a> {
                 // while queued for the installer simply rolls back.
                 db.warm();
                 let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
-                self.lease = Some(if plain { self.shared.gate.enter(check)? } else { self.shared.enter(check)? });
-                let root = self.space.lock();
-                if root.offline { return Err(offline()); }
+                let mut again = 0u32;
+                let root = loop {
+                    self.lease = Some(if plain { self.shared.gate.enter(check)? } else { self.shared.enter(check)? });
+                    let root = self.space.lock();
+                    if root.offline { return Err(offline()); }
+                    let (_,view) = root.newest();
+                    drop(root);
+                    // New files that were made before others committed what
+                    // doesn't fit them are made again, which takes a while.
+                    // The last time, nobody comes in between.
+                    if db.meets(view.as_ref()) || view.is_none() { break self.space.lock(); }
+                    again = again.saturating_add(1);
+                    if again > 2 {
+                        db.warm();
+                        db.meets(view.as_ref());
+                        break self.space.lock();
+                    }
+                    self.lease = None;
+                    db.warm();
+                };
                 // A disabled image no longer matters here: replay applies
                 // the private changes to the physical store under the lease.
                 if self.version < root.breaks { return Err(locks::stale()); }

@@ -435,6 +435,32 @@ pub fn filled(rows: &[&[u8]]) -> Result<Box<Page>, SqlError> {
     Ok(p)
 }
 
+/// Whether a page has room for this many slots and bytes of tuples.
+pub fn holds(slots: usize, bytes: usize) -> bool {
+    slots.saturating_mul(LINE).saturating_add(HEADER_SIZE).saturating_add(bytes) <= PAGE_SIZE
+}
+
+/// A new page with each of these tuples in its slot. The slots rise, and those
+/// left out are vacant.
+pub fn laid(rows: &[(u16, &[u8])]) -> Result<Box<Page>, SqlError> {
+    let mut p = Box::new([0; PAGE_SIZE]);
+    init(&mut p);
+    let slots = rows.last().map_or(0, |r| usize::from(r.0).saturating_add(1));
+    if !holds(slots, rows.iter().fold(0usize, |n, r| n.saturating_add(r.1.len()))) { return Err(corrupt()); }
+    let mut upper = PAGE_SIZE;
+    let mut next = 0u16;
+    for (slot, bytes) in rows {
+        if *slot < next { return Err(corrupt()); }
+        next = slot.checked_add(1).ok_or_else(corrupt)?;
+        upper = upper.checked_sub(bytes.len()).ok_or_else(corrupt)?;
+        page::put(&mut p, upper, bytes);
+        set_line(&mut p, *slot, upper as u16, bytes.len() as u16, NORMAL);
+    }
+    let lower = HEADER_SIZE.saturating_add(slots.saturating_mul(LINE));
+    page::set_header(&mut p, Header { lsn: 0, page_type: HEAP, flags: 0, lower: lower as u16, upper: upper as u16 });
+    Ok(p)
+}
+
 /// Preserve the TID, packing on growth only. False means a page move is needed.
 pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     check_size(bytes.len())?;
@@ -457,6 +483,18 @@ pub(crate) fn replace(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, Sql
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page is laid with vacant slots between its rows, up to the last byte.
+    #[test]
+    fn lays_rows_in_their_slots() {
+        let long = vec![7u8; PAGE_SIZE - HEADER_SIZE - 6 * LINE - 3];
+        let p = laid(&[(1, &[1, 2, 3]), (5, &long)]).unwrap();
+        assert!(validate(&p) == Ok(()) && slots(&p) == Ok(6) && free_space(&p) == Ok(0));
+        assert!(get(&p, 0) == Ok(None) && get(&p, 1) == Ok(Some(&[1u8, 2, 3][..])) && get(&p, 5) == Ok(Some(&long[..])));
+        assert!(laid(&[(1, &[1, 2, 3, 4]), (5, &long)]).is_err() && laid(&[(5, &[1]), (5, &[1])]).is_err());
+        let empty = laid(&[]).unwrap();
+        assert!(validate(&empty) == Ok(()) && slots(&empty) == Ok(0));
+    }
 
     /// A row changed at any place gives the page that has the new row from the
     /// start.

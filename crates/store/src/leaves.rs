@@ -132,6 +132,11 @@ impl Loose for Pair {
     fn entry(self) -> PairEntry { ((Key::of(&self.0.0),self.0.1),()) }
 }
 
+impl Loose for RowEntry {
+    type Entry = RowEntry;
+    fn entry(self) -> RowEntry { self }
+}
+
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
     out.extend_from_slice(bytes);
@@ -834,7 +839,7 @@ fn apart<P: Ends>(old: &[Arc<P>], new: &[Arc<P>]) -> (Vec<Arc<P>>,Vec<Arc<P>>) {
 }
 
 /// What one entry was before and is afterwards.
-type Turned<T> = (Option<T>,Option<T>);
+pub(crate) type Turned<T> = (Option<T>,Option<T>);
 
 /// Add what differs between two orders of entries, each given in parts. False
 /// if `turned` gets longer than `most`.
@@ -1351,7 +1356,7 @@ impl<T: Entry> Pages<T> {
     /// The entries that `new` doesn't have, or has in another version, each
     /// with the one that it has instead, and those that only `new` has. Only
     /// leaves that they don't share are read. None if it's more than `most`.
-    fn turned(&self, new: &Self, most: usize) -> Result<Option<Vec<Turned<T>>>,SqlError> {
+    pub(crate) fn turned(&self, new: &Self, most: usize) -> Result<Option<Vec<Turned<T>>>,SqlError> {
         let (gone,come) = self.twigs.apart(&new.twigs);
         let (mut old,mut now) = (Vec::new(),Vec::new());
         if gone.len() == come.len() {
@@ -1704,6 +1709,17 @@ pub struct Fresh {
     pub(crate) pairs: Vec<(u32,Vec<Cut<PairEntry>>)>,
 }
 
+/// All rows of a heap that got a new file, cut into leaves for the image. One
+/// with the version 0 is still to get its number, and an identity too if that
+/// is 0.
+#[derive(Clone)]
+pub struct Relaid {
+    pub(crate) rows: Vec<Cut<RowEntry>>,
+    /// What others committed while the leaves were made: rows by their
+    /// address, or none where there isn't one any more.
+    pub(crate) late: Vec<(Tid,Option<RowEntry>)>,
+}
+
 /// Leaves for these entries, with some room in each if one doesn't do.
 fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<Leaf<T>>>,SqlError> {
     let most = if items.len() > ENTRIES { ENTRIES / 4 * 3 } else { ENTRIES };
@@ -1832,6 +1848,31 @@ impl Keys {
         }
         if !part.is_empty() { all.push(part); }
         all
+    }
+
+    /// The same for the pairs of an image's index, whose rows may have other
+    /// addresses now.
+    pub(crate) fn relocated(pages: &Pages<PairEntry>, to: &dyn Fn(Tid) -> Option<Tid>) -> Result<Keys,SqlError> {
+        let len = pages.count();
+        let mut pairs: Vec<PairEntry> = Vec::with_capacity(len);
+        let mut moved = false;
+        pages.scan(|(pair,())| {
+            let mut pair = pair.clone();
+            if let Some(tid) = to(pair.1) { pair.1 = tid; moved = true; }
+            pairs.push((pair,()));
+            Ok(true)
+        })?;
+        // Equal keys follow the addresses.
+        if moved { pairs.sort_by(|a,b| a.0.cmp(&b.0)); }
+        let mut all = Keys { parts: Vec::with_capacity(len / (ENTRIES / 2)), len: pairs.len(), bytes: 0 };
+        let mut part = Vec::with_capacity(ENTRIES / 2);
+        for pair in pairs {
+            all.bytes = all.bytes.saturating_add(pair.0.0.as_slice().len());
+            part.push(pair);
+            if part.len() >= ENTRIES / 2 { all.push(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 2))); }
+        }
+        if !part.is_empty() { all.push(part); }
+        Ok(all)
     }
 
     fn push(&mut self, mut part: Vec<PairEntry>) {
