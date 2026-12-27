@@ -124,7 +124,9 @@ must not publish the failing edit. Prior successful structural edits stand.
 instead of once per pair. Each leaf is logged as Insert records, or as one
 image when that is shorter. When keys arrive in rising order, the leaf at the
 right edge splits at 90 %, not in the middle, so such an index stays dense.
-`delete_run` is its inverse; a pair that isn't there is no error.
+`delete_run` is its inverse; a pair that isn't there is no error. Where a leaf
+gets or loses fewer than eight pairs of a run, both change it in place, pair by
+pair, instead of taking it apart.
 
 ## Pairs behind all others
 

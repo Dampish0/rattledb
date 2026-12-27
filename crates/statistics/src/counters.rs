@@ -328,6 +328,16 @@ impl Counters {
         });
     }
 
+    /// `updated` for rows that all stay on their pages and in their indexes.
+    pub fn updated_many(&self, table: u32, rows: i64) {
+        self.pend(|p| {
+            let t = p.tables.entry(table).or_default();
+            add(&mut t.upd, rows);
+            add(&mut t.hot, rows);
+            add(&mut p.changes.entry(table).or_default().upd, rows);
+        });
+    }
+
     pub fn deleted(&self, table: u32) { self.deleted_many(table, 1); }
 
     pub fn deleted_many(&self, table: u32, rows: i64) {

@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 mod gather;
 mod removal;
+mod renewal;
+pub(super) use renewal::Renewal;
 pub(super) use gather::settled;
 pub use gather::ROWS as COPY_ROWS;
 mod ready;

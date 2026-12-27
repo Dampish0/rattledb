@@ -88,6 +88,9 @@ const RUN_ROOM: usize = page::PAGE_SIZE / 4;
 /// would take longer to write.
 const SINGLE: usize = 40;
 
+/// About what a record has beside its row.
+const ABOUT: usize = 50;
+
 /// How many new pages a run logs before it puts them into the pool. They
 /// are in memory twice that long.
 const ADDED: usize = 512;
@@ -608,6 +611,60 @@ impl Heap {
         }
         c.lsn = last;
         c.publish(&mut hints)
+    }
+
+    /// Which of these rows of one page have to leave it when all get new bytes.
+    pub fn crowded(&self, n: u32, rows: &[(u16, &[u8])]) -> Result<Vec<bool>, SqlError> {
+        if n >= self.pool.files().num_pages(self.rel)? { return Err(absent()); }
+        let guard = self.pool.pin_read(self.rel, n)?;
+        let p = guard.page()?;
+        if page::header(p)?.page_type == page::FREE { return Err(absent()); }
+        heap_page::crowded(p, rows)
+    }
+
+    /// Give rows of one page new bytes, as far as it can hold them, and take
+    /// out those that get none. `log` gets the page as it was, which rows those
+    /// are and what to write about it, once, and returns where the last record
+    /// ends. The rows that go come first, then the others in their order. Taken
+    /// back in the reverse of that, each finds room; in another one it may not.
+    /// Returns which it took.
+    pub fn renew_run(&self, n: u32, rows: &[(u16, Option<&[u8]>)], log: &mut dyn FnMut(&Page, &[bool], &[PageOp]) -> Result<u64, SqlError>)
+        -> Result<Vec<bool>, SqlError> {
+        let first = match rows.first() { Some(row) => row.0, None => return Ok(Vec::new()) };
+        let mut hints = self.hints.lock().map_err(|_| internal())?;
+        let mut c = self.existing((n, first))?;
+        let before = c.guard.page()?;
+        let (mut next, taken) = heap_page::renewed(before, rows)?;
+        if !taken.contains(&true) { return Ok(taken); }
+        let mut ops: Vec<PageOp> = Vec::new();
+        let new = rows.iter().zip(&taken).filter(|(_, taken)| **taken).map(|(row, _)| row);
+        let size = new.clone().fold(0usize, |n, row| n.saturating_add(row.1.map_or(0, <[u8]>::len)).saturating_add(ABOUT));
+        if size < page::PAGE_SIZE / 2 && !self.pool.needs_image(before) {
+            // Done one by one, the page is laid out in another way, and one
+            // of them may have no room before a later one gets shorter.
+            let mut p = Box::new(*before);
+            let mut fits = true;
+            for (slot, _) in new.clone().filter(|row| row.1.is_none()) {
+                heap_page::delete(&mut p, *slot)?;
+                ops.push(PageOp::Delete { slot: *slot });
+            }
+            for (slot, bytes) in new {
+                let Some(bytes) = bytes else { continue; };
+                fits = heap_page::replace(&mut p, *slot, bytes)?;
+                if !fits { break; }
+                ops.push(PageOp::Update { slot: *slot, tuple: bytes.to_vec() });
+            }
+            if fits { next = p; } else { ops.clear(); }
+        }
+        if ops.is_empty() { ops.push(PageOp::FullImage(Box::new(*next))); }
+        let last = log(before, &taken, &ops)?;
+        if last <= page::lsn(before) {
+            return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
+        }
+        c.lsn = last;
+        c.next = Some(next);
+        c.publish(&mut hints)?;
+        Ok(taken)
     }
 
     /// Like insert (no old TID), delete (no new bytes) or update, for a log

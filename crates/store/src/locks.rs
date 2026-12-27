@@ -845,22 +845,22 @@ impl Client {
         self.request(r,mode,how,table,false)
     }
 
-    /// Take these keys from the `from`th on, up to the first that somebody
+    /// Take these keys or rows from the `from`th on, up to the first that somebody
     /// else has or awaits: its place, or the end.
-    pub(crate) fn take_free(&self,keys:&[Resource],from:usize) -> usize {
+    pub(crate) fn take_free(&self,keys:&[Resource],from:usize,mode:u8) -> usize {
         let mut n = from;
         let mut taken = Vec::new();
         while let Some(r) = keys.get(n) {
-            match self.manager.single.take(self.pid,r,UPDATE) {
+            match self.manager.single.take(self.pid,r,mode) {
                 Taken::New => taken.push(r.clone()),
                 Taken::Had => {}
                 // Somebody else has it, or waits for this one.
                 Taken::Common => if !self.manager.lock().queues.get(r).map_or(false,|q| q.held.iter()
-                    .any(|&(p,h)| p==self.pid && covers(h,UPDATE))) { break; }
+                    .any(|&(p,h)| p==self.pid && covers(h,mode))) { break; }
             }
             n = n.saturating_add(1);
         }
-        if !taken.is_empty() { self.manager.light.rows(self.pid,taken,UPDATE); }
+        if !taken.is_empty() { self.manager.light.rows(self.pid,taken,mode); }
         n
     }
 
@@ -1030,15 +1030,15 @@ mod tests {
         let keys: Vec<Resource> = (0..5u8).map(|n| Resource::Key(9,Arc::new(vec![n]))).collect();
         assert!(matches!(b.acquire(keys[3].clone(),UPDATE,WAIT,"i"),Ok(true)));
         let mark = m.mark(1);
-        assert!(a.take_free(&keys,0) == 3);
-        assert!(a.take_free(&keys,4) == 5);
+        assert!(a.take_free(&keys,0,UPDATE) == 3);
+        assert!(a.take_free(&keys,4,UPDATE) == 5);
         assert!(matches!(b.acquire(keys[2].clone(),UPDATE,SKIP,"i"),Ok(false)));
         m.end(2,true);
         // Its own are no obstacle.
-        assert!(a.take_free(&keys,0) == 5);
+        assert!(a.take_free(&keys,0,UPDATE) == 5);
         // Going back to the savepoint frees them.
         m.rewind(1,mark);
-        assert!(b.take_free(&keys,0) == 5);
+        assert!(b.take_free(&keys,0,UPDATE) == 5);
     }
 
     #[test]

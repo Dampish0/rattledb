@@ -43,6 +43,11 @@ pub(crate) fn list(tests: Vec<Bound>, negated: bool, pos: usize) -> Bound {
     Bound::new(Kind::InList { tests, negated, known }, Type::Bool, pos)
 }
 
+/// A list that only the choice of a path reads.
+pub(crate) fn unkept(tests: Vec<Bound>, pos: usize) -> Bound {
+    Bound::new(Kind::InList { tests, negated: false, known: Listed(None) }, Type::Bool, pos)
+}
+
 /// Whether every test compares the same operand with a constant in a type
 /// whose equal values have equal keys.
 fn plain(tests: &[Bound]) -> bool {

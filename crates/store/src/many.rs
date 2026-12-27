@@ -141,7 +141,7 @@ impl Txn {
         let Some(l) = self.locks.as_ref().filter(|_| from < keys.len()) else { return Ok(keys.len()); };
         // An inserter has its ID before it can wait, as in PostgreSQL.
         self.assign_xid()?;
-        Ok(l.take_free(keys, from))
+        Ok(l.take_free(keys, from, locks::UPDATE))
     }
 
     /// Lock one key, waiting for it.

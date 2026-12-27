@@ -311,6 +311,7 @@ def schedules():
     yield from arbiters()
     yield from merges()
     yield from writers()
+    yield from bulk_updates()
     yield from temporaries()
     yield from layers()
     yield from fires()
@@ -1412,6 +1413,40 @@ def writers():
              ["select sum(v) from iso_c", pair(7)])):
         yield f"writers/serializable/{name}", [("r", level), ("s", level), *(("r", q) for q in first),
             *(("s", q) for q in second), ("r", "commit"), ("s", "commit"), ("w", PAIR)]
+
+
+def bulk_updates():
+    """An UPDATE of many rows locks them together. For a row that somebody
+    else has, it waits, and goes on from what that one became."""
+    fill = "insert into iso_pair select g,g,'p' from generate_series(100,299) g"
+    look = "select k,v,payload from iso_pair where k<10 or k between 148 and 152 or k>300 order by k"
+    total = "select count(*),sum(v),sum(length(payload)) from iso_pair"
+    every = "update iso_pair set payload=payload||'s'"
+    some = "update iso_pair set payload=payload||v where v<>41 and k>=100"
+    joined = "update iso_pair t set payload=payload||x.g from generate_series(1,300) x(g) where x.g=t.k and t.v<200"
+    changes = {"value": "update iso_pair set v=41 where k=150", "text": "update iso_pair set payload='r' where k=150",
+               "key": "update iso_pair set k=301 where k=150", "gone": "delete from iso_pair where k=150",
+               "moved": "update iso_pair set payload=repeat('r',5000) where k between 149 and 150",
+               "bulk": "update iso_pair set payload=payload||'r' where k>=150"}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        start = [("w", fill), ("r", level), ("s", level), ("s", PAIR + " limit 1")]
+        done = [("s", "@drain"), ("s", "commit"), ("w", look), ("w", total)]
+        for decision in ("commit", "rollback"):
+            for name, first in changes.items():
+                for way, second in (("every", every), ("some", some), ("joined", joined)):
+                    yield f"bulk-update/{way}/{name}/{label}/{decision}", start + [
+                        ("r", first), ("s", "@wait " + second), ("r", decision)] + done
+                if name != "moved":
+                    yield f"bulk-update/first/{name}/{label}/{decision}", start + [
+                        ("r", every), ("s", "@wait " + first), ("r", decision)] + done
+        # Whoever committed before the statement began is seen, or refused.
+        for name, first in changes.items():
+            yield f"bulk-update/before/{name}/{label}", start + [("r", first), ("r", "commit"), ("s", some), ("s", "commit"),
+                ("w", look), ("w", total)]
+        # A key that refers to a row doesn't hold up a change of its other columns.
+        yield f"bulk-update/child/{label}", start + [("r", "insert into iso_child values(150)"), ("s", every), ("s", "commit"),
+            ("r", "commit"), ("w", look)]
+
 
 
 def temporaries():

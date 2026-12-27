@@ -4,13 +4,13 @@ use super::*;
 use crate::tests::{definer, scratch};
 use types::Value;
 
-fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r { Ok(v) => v, Err(e) => panic!("{e:?}") }
 }
 
-fn row(n: i32, pad: usize) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(pad))] }
+pub(crate) fn row(n: i32, pad: usize) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(pad))] }
 
-fn open(dir: &str) -> Store {
+pub(crate) fn open(dir: &str) -> Store {
     ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
 }
 
@@ -22,12 +22,12 @@ fn spec() -> btree::Spec {
 const ROWS: i32 = 6000;
 
 /// A table with an index on its number.
-struct Case { db: Store, rel: u32, index: u32, csn: std::cell::Cell<Csn> }
+pub(crate) struct Case { pub db: Store, pub rel: u32, pub index: u32, pub csn: std::cell::Cell<Csn> }
 
-type Content = (Vec<(Tid, Vec<Value>)>, Vec<(Vec<u8>, Tid)>);
+pub(crate) type Content = (Vec<(Tid, Vec<Value>)>, Vec<(Vec<u8>, Tid)>);
 
 impl Case {
-    fn new(dir: &str) -> Case {
+    pub fn new(dir: &str) -> Case {
         let db = open(dir);
         let mut tx = ok(db.begin());
         let rel = ok(tx.create_relation());
@@ -42,7 +42,7 @@ impl Case {
     }
 
     /// What everybody sees now.
-    fn root(&self) -> SnapshotGuard {
+    pub fn root(&self) -> SnapshotGuard {
         self.csn.set(self.csn.get() + 1);
         let mut tx = ok(self.db.begin());
         let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 28), self.csn.get(), 1)) else { panic!("no image"); };
@@ -50,31 +50,31 @@ impl Case {
         root
     }
 
-    fn start(&self, root: &SnapshotGuard) -> Txn {
+    pub fn start(&self, root: &SnapshotGuard) -> Txn {
         let mut tx = definer(&self.db, root);
         tx.statement(1, 1 << 28);
         tx
     }
 
-    fn set(&self, tx: &mut Txn, tid: Tid, old: i32, new: i32, pad: usize) {
+    pub fn set(&self, tx: &mut Txn, tid: Tid, old: i32, new: i32, pad: usize) {
         assert!(ok(tx.membership(self.rel, self.index, &[Value::Int4(old)], tid, false)));
         ok(tx.update(self.rel, tid, &row(new, pad)));
         assert!(ok(tx.membership(self.rel, self.index, &[Value::Int4(new)], tid, true)));
     }
 
-    fn remove(&self, tx: &mut Txn, tid: Tid, old: i32) {
+    pub fn remove(&self, tx: &mut Txn, tid: Tid, old: i32) {
         assert!(ok(tx.membership(self.rel, self.index, &[Value::Int4(old)], tid, false)));
         ok(tx.delete(self.rel, tid));
     }
 
-    fn add(&self, tx: &mut Txn, new: i32, pad: usize) -> Tid {
+    pub fn add(&self, tx: &mut Txn, new: i32, pad: usize) -> Tid {
         let tid = ok(tx.insert(self.rel, &row(new, pad)));
         assert!(ok(tx.membership(self.rel, self.index, &[Value::Int4(new)], tid, true)));
         tid
     }
 
     /// The changes of another transaction, committed on top of `root`.
-    fn other(&self, root: &SnapshotGuard, change: impl Fn(&mut Txn)) -> SnapshotGuard {
+    pub fn other(&self, root: &SnapshotGuard, change: impl Fn(&mut Txn)) -> SnapshotGuard {
         let mut tx = self.start(root);
         change(&mut tx);
         self.commit(root, &mut tx)
@@ -82,7 +82,7 @@ impl Case {
 
     /// Install `tx`, and give the image that follows `root`, which has to be
     /// what the files say.
-    fn commit(&self, root: &SnapshotGuard, tx: &mut Txn) -> SnapshotGuard {
+    pub fn commit(&self, root: &SnapshotGuard, tx: &mut Txn) -> SnapshotGuard {
         self.csn.set(self.csn.get() + 1);
         let mut writer = ok(self.db.begin_as(tx.early_xid()));
         writer.take_prebuilt(tx);
@@ -97,7 +97,7 @@ impl Case {
         next
     }
 
-    fn read(&self, tx: &mut Txn) -> Content {
+    pub fn read(&self, tx: &mut Txn) -> Content {
         ok(tx.open_index(self.index, spec()));
         let mut pairs = Vec::new();
         ok(tx.range(self.index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
@@ -106,7 +106,7 @@ impl Case {
     }
 
     /// Rows and entries in the files, which have to agree.
-    fn stored(&self) -> Content {
+    pub fn stored(&self) -> Content {
         let mut tx = ok(self.db.begin());
         let found = self.read(&mut tx);
         ok(tx.check_index(self.index));
@@ -118,13 +118,13 @@ impl Case {
         found
     }
 
-    fn file(&self) -> Option<u32> { ok(self.db.inner.lock()).names.phys(self.db.space, self.rel) }
+    pub fn file(&self) -> Option<u32> { ok(self.db.inner.lock()).names.phys(self.db.space, self.rel) }
 }
 
-fn number(row: &[Value]) -> i32 { if let Some(Value::Int4(n)) = row.first() { *n } else { panic!("no number") } }
+pub(crate) fn number(row: &[Value]) -> i32 { if let Some(Value::Int4(n)) = row.first() { *n } else { panic!("no number") } }
 
 /// The rows without their places.
-fn values(content: &Content) -> Vec<Vec<Value>> {
+pub(crate) fn values(content: &Content) -> Vec<Vec<Value>> {
     let mut all: Vec<Vec<Value>> = content.0.iter().map(|r| r.1.clone()).collect();
     all.sort_by_key(|r| (number(r), format!("{r:?}")));
     all
