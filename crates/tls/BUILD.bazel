@@ -2,6 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "tls",
+    # The count of sessions that wait and its limit are statics built by const fns.
+    const_eval = True,
     visibility = ["//visibility:public"],
     deps = ["//crates/crypto", "@rattle//library/std"],
 )
