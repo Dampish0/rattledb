@@ -380,7 +380,9 @@ copied from a large one gets its image in the same way, and so do all large
 ones after a promotion.
 
 The background thread copies pages in runs of 1 MB, for at most 5 ms or 4 MB
-at a time, under the installer lease, and gives way to commits in between. Up
+at a time, under the installer lease, and gives way to commits in between. If
+it had to wait more than 40 ms for the lease, because statements take long, it
+goes on for as long as it waited, up to 256 MB or 1/16 of the budget. Up
 to eight threads check the pages and build leaves from them, without the
 lease. What is committed from the first copy on is kept as a list of changed
 rows and index entries. The image takes them in, in the order of the commits,

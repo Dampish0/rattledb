@@ -25,6 +25,13 @@ const SMALL: u64 = 2 << 20;
 /// So much is copied before others get the lease, or for so long.
 const SLICE: usize = 4 << 20;
 const SLICE_MS: u64 = 5;
+/// Whoever had to wait longer than this for the lease keeps it as long as the
+/// wait was: beside statements that take seconds, 5 ms between two of them
+/// would never lead to an image.
+const LONG_MS: u64 = 40;
+/// The most that is copied then, and the part of the budget that it may be.
+const LONG_SLICE: usize = 256 << 20;
+const PART: usize = 16;
 /// How long a slice waits for a moment without anyone at the gate before it
 /// queues up like the others.
 const POLITE_MS: u32 = 20;
@@ -231,13 +238,18 @@ impl Shared {
         engine::ahead(helpers(), &mut || {
             self.making.check()?;
             if ready.is_empty() {
+                let asked = Instant::try_now().map_err(clock)?;
                 let _lease = if alone { None } else { Some(self.slice(space)?) };
+                let waited = asked.elapsed();
+                let long = waited > Duration::from_millis(LONG_MS);
+                let time = if long { waited } else { Duration::from_millis(SLICE_MS) };
+                let most = if long { (space.budget.limit() / PART).clamp(SLICE,LONG_SLICE) } else { SLICE };
                 let start = Instant::try_now().map_err(clock)?;
                 let mut size = 0usize;
                 while let Some(piece) = reader.read()? {
                     size = size.saturating_add(piece.size());
                     ready.push_back(piece);
-                    if alone || size >= SLICE || start.elapsed() >= Duration::from_millis(SLICE_MS) { break; }
+                    if alone || size >= most || start.elapsed() >= time { break; }
                 }
             }
             // Enough of them wait for each thread to have the next at hand.
@@ -254,7 +266,7 @@ impl Shared {
             if lease.is_some() { break; }
             thread::sleep(Duration::from_millis(1));
         }
-        let lease = match lease { Some(lease) => lease, None => self.gate.enter(|| self.making.check())? };
+        let lease = match lease { Some(lease) => lease, None => self.gate.enter_next(|| self.making.check())? };
         if space.lock().offline { return Err(crate::batch::offline()); }
         Ok(lease)
     }

@@ -71,7 +71,14 @@ impl Gate {
         !line.busy && line.queue.is_empty()
     }
 
-    pub fn enter(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> {
+    pub fn enter(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> { self.join(check,false) }
+
+    /// The same, but nobody goes past the queue as long as this one is in it.
+    /// For work that would hardly get on otherwise, beside statements that
+    /// each take long.
+    pub fn enter_next(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> { self.join(check,true) }
+
+    fn join(&self, check: impl Fn() -> Result<(), SqlError>, next: bool) -> Result<Lease<'_>, SqlError> {
         let mut line = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if line.open() {
             if !line.queue.is_empty() { line.passed = line.passed.saturating_add(1); }
@@ -82,6 +89,7 @@ impl Gate {
             let bell = Arc::new(Condvar::new());
             line.queue.insert(ticket, bell.clone());
             loop {
+                if next { line.passed = PASSES; }
                 let (guard, _) = bell.wait_timeout(line, Duration::from_millis(10))
                     .unwrap_or_else(|e| e.into_inner());
                 line = guard;
@@ -142,6 +150,20 @@ mod tests {
         line.busy = false;
         assert!(line.admit(0));
         assert!(line.passed == 0 && line.open());
+    }
+
+    #[test]
+    fn nobody_overtakes_who_must_be_next() {
+        let gate = Gate::default();
+        let held = gate.try_enter();
+        std::thread::scope(|s| {
+            let next = s.spawn(|| { let lease = gate.enter_next(|| Ok(())); lease.is_ok() });
+            while gate.0.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty() { std::thread::yield_now(); }
+            assert!(!gate.0.lock().unwrap_or_else(|e| e.into_inner()).open());
+            drop(held);
+            assert!(next.join().unwrap_or(false));
+        });
+        assert!(gate.try_enter().is_some());
     }
 
     #[test]
