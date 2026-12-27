@@ -9,6 +9,8 @@ Measurements of 0.5.0-alpha on 2026-12-27, beside PostgreSQL 17.12. The build me
 - Every commit was synced to disk.
 - `pgbench` ran for 8 seconds per line, on a machine that others share, so differences below about 10 % mean nothing.
 
+To find out where a query spends its time on one machine, run it with `max_parallel_workers_per_gather` at 0 and at 7 and compare the processor time of the server, not only the time until the answer: other work on the machine changes the second much more. The first runs after a load don't count, as they [pack the columns](columns.md#packed-arrays).
+
 ## Analytic queries
 
 Table `f` has 4,000,000 rows, `d` 50,000. Median of five runs in milliseconds, after one that isn't counted. Both servers returned the same results.

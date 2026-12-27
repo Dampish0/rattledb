@@ -22,6 +22,8 @@ const CHANGED: usize = 16;
 const USES: usize = 8;
 /// Fewer leaves aren't worth it.
 const SMALL: usize = 4;
+/// With so many twigs for each part, a part has whole ones.
+const TWIGS: usize = 8;
 
 /// A list of texts that several strips share, and what is charged for it.
 struct Listed { words: Arc<Dictionary>, meter: Arc<Meter>, charged: usize }
@@ -52,6 +54,10 @@ struct Strip {
 pub(crate) struct Strips<T: Entry> {
     /// They aren't kept alive, only their addresses.
     leaves: Vec<Weak<Leaf<T>>>,
+    /// The list that these were, and which of its parts others stood in for.
+    /// Nobody can change it or make another at its address as long as this is here.
+    list: Weak<Vec<Arc<Leaf<T>>>>,
+    fresh: Vec<usize>,
     /// The first row of each leaf, and the end of the last.
     starts: Vec<usize>,
     columns: Mutex<Vec<Strip>>,
@@ -94,6 +100,17 @@ impl<T: Entry> Strips<T> {
         None
     }
 
+    /// Whether these are the very leaves that it was made from, which takes
+    /// no look at each of them.
+    fn same(&self, leaves: &List<Leaf<T>>) -> bool {
+        if self.list.as_ptr().addr() != Arc::as_ptr(&leaves.parts).addr() || self.fresh.len() != leaves.fresh.len() { return false; }
+        for (n,f) in self.fresh.iter().zip(&leaves.fresh) {
+            let Some(known) = self.leaves.get(*n) else { return false; };
+            if *n != f.0 || known.as_ptr().addr() != Arc::as_ptr(&f.1).addr() { return false; }
+        }
+        true
+    }
+
     /// Where each of the leaves is in here.
     fn places(&self, leaves: &List<Leaf<T>>) -> Vec<Option<usize>> {
         let mut out = Vec::with_capacity(leaves.len());
@@ -111,7 +128,9 @@ impl<T: Entry> Strips<T> {
 
 /// What strips have for a query.
 struct View {
-    /// For each leaf of the twig, its place in the strips.
+    /// Whether the strips are about the twig's leaves and no others.
+    same: bool,
+    /// If not, the place in the strips for each leaf of the twig.
     places: Vec<Option<usize>>,
     strips: Option<Arc<Strips<RowEntry>>>,
     /// The wanted columns. None for one that isn't there, or only in the leaves.
@@ -124,7 +143,7 @@ struct View {
 
 impl View {
     fn of(strips: Option<Arc<Strips<RowEntry>>>, wanted: &[usize], leaves: &List<Leaf<RowEntry>>, hints: &mut Vec<(usize,Arc<Listed>)>) -> View {
-        let mut view = View { places: Vec::new(),strips: None,packed: Vec::with_capacity(wanted.len()),known: false,whole: false };
+        let mut view = View { same: false,places: Vec::new(),strips: None,packed: Vec::with_capacity(wanted.len()),known: false,whole: false };
         let Some(strips) = strips else { return view; };
         view.known = true;
         let mut columns = lock(&strips.columns);
@@ -136,12 +155,16 @@ impl View {
         }
         drop(columns);
         view.whole = view.packed.iter().all(|p| p.is_some());
-        view.places = strips.places(leaves);
+        view.same = strips.same(leaves);
+        if !view.same { view.places = strips.places(leaves); }
         strips.used.store(true,Ordering::Relaxed);
         strips.uses.fetch_add(1,Ordering::Relaxed);
         view.strips = Some(strips);
         view
     }
+
+    /// The place of leaf `n` of the twig in the strips.
+    fn place(&self, n: usize) -> Option<usize> { if self.same { Some(n) } else { self.places.get(n).copied().flatten() } }
 
     /// How many leaves aren't in the strips.
     fn changed(&self) -> usize { self.places.iter().filter(|p| p.is_none()).count() }
@@ -153,9 +176,10 @@ impl View {
     /// Where the run ends that leaf `from` begins.
     fn end(&self, from: usize, to: usize) -> usize {
         let mut next = from.saturating_add(1);
-        let Some(Some(place)) = self.places.get(from).filter(|_| self.whole) else { return next; };
+        let Some(place) = self.place(from).filter(|_| self.whole) else { return next; };
+        if self.same { return (place / BLOCK).saturating_add(1).saturating_mul(BLOCK).min(to); }
         let mut there = place.saturating_add(1);
-        while next < to && there % BLOCK != 0 && self.places.get(next) == Some(&Some(there)) {
+        while next < to && there % BLOCK != 0 && self.place(next) == Some(there) {
             next = next.saturating_add(1);
             there = there.saturating_add(1);
         }
@@ -178,20 +202,47 @@ fn hint(hints: &mut Vec<(usize,Arc<Listed>)>, slot: usize, list: &Arc<Listed>) {
 
 /// Some neighbouring leaves of one twig.
 pub(crate) struct Run<'a> {
-    pub leaves: Vec<&'a Arc<Leaf<RowEntry>>>,
+    leaves: &'a List<Leaf<RowEntry>>,
+    /// The first of them, and the one behind the last.
+    from: usize,
+    to: usize,
     view: &'a View,
     /// The place of the first in the strips.
     place: Option<usize>,
 }
 
+/// The columns of all rows of a twig, for a query that can do without the
+/// single rows.
+pub struct Whole {
+    pub rows: usize,
+    /// Those that were asked for, in this order.
+    pub columns: Vec<Arc<Packed>>,
+}
+
 impl<'a> Run<'a> {
+    /// How many leaves these are.
+    pub fn len(&self) -> usize { self.to.saturating_sub(self.from) }
+
+    pub fn leaf(&self, n: usize) -> Option<&'a Arc<Leaf<RowEntry>>> { self.leaves.at(self.from.checked_add(n).filter(|n| *n < self.to)?) }
+
+    /// How many rows they have.
+    pub fn rows(&self) -> usize {
+        // It takes a while to ask each of them.
+        if let (Some(place),Some(strips)) = (self.place,&self.view.strips) {
+            if let (Some(from),Some(to)) = (strips.starts.get(place),strips.starts.get(place.saturating_add(self.len()))) { return to.saturating_sub(*from); }
+        }
+        let mut n = 0usize;
+        for at in 0..self.len() { n = n.saturating_add(self.leaf(at).map_or(0,|l| l.count())); }
+        n
+    }
+
     /// The columns `wanted`, which are those that the run was made for. For
     /// one leaf, `make` has to get those that nobody made before.
     pub fn columns<F>(&self, wanted: &[usize], mut make: F) -> Result<Vec<Option<Part>>,SqlError>
     where F: FnMut(&Arc<Leaf<RowEntry>>,&[usize]) -> Result<Vec<Made>,SqlError> {
         let mut out = Vec::with_capacity(wanted.len());
-        let [leaf] = self.leaves.as_slice() else {
-            for n in 0..wanted.len() { out.push(self.place.and_then(|p| self.view.slice(n,p,self.leaves.len())).map(Part::Packed)); }
+        let Some(leaf) = self.leaf(0).filter(|_| self.len() == 1) else {
+            for n in 0..wanted.len() { out.push(self.place.and_then(|p| self.view.slice(n,p,self.len())).map(Part::Packed)); }
             return Ok(out);
         };
         let own = leaf.columns(wanted);
@@ -215,7 +266,9 @@ impl<'a> Run<'a> {
 
     /// One of its leaves.
     pub fn one(&self, n: usize) -> Option<Run<'a>> {
-        Some(Run { leaves: vec![*self.leaves.get(n)?],view: self.view,place: self.place.map(|p| p.saturating_add(n)) })
+        if n >= self.len() { return None; }
+        let from = self.from.saturating_add(n);
+        Some(Run { leaves: self.leaves,from,to: from.saturating_add(1),view: self.view,place: self.place.map(|p| p.saturating_add(n)) })
     }
 }
 
@@ -235,7 +288,7 @@ impl Twig<RowEntry> {
         let home = &self.leaves.at(0)?.home;
         let cache = home.cache.as_ref().filter(|c| c.scratch.is_some() && !c.over(c.share.load(Ordering::Relaxed) / 4))?;
         let leaves = self.leaves.all();
-        let place = |n: usize| view.places.get(n).copied().flatten();
+        let place = |n: usize| view.place(n);
         for (n,leaf) in leaves.iter().enumerate() {
             let missing: Vec<usize> = wanted.iter().enumerate().filter(|(at,_)| place(n).is_none() || view.packed.get(*at).map_or(true,|p| p.is_none())).map(|w| *w.1).collect();
             if !leaf.entered.load(Ordering::Acquire) || !missing.is_empty() && leaf.columns(&missing).iter().any(|c| c.is_none()) { return None; }
@@ -262,7 +315,8 @@ impl Twig<RowEntry> {
         columns.sort_by_key(|s| s.slot);
         for leaf in &leaves { leaf.forget(&|slot| columns.iter().any(|s| s.slot == slot && s.packed.is_some())); }
         home.meter.add(charged);
-        let made = Arc::new(Strips { leaves: leaves.iter().map(Arc::downgrade).collect(),starts,columns: Mutex::new(columns),uses: AtomicUsize::new(0),
+        let made = Arc::new(Strips { leaves: leaves.iter().map(Arc::downgrade).collect(),list: Arc::downgrade(&self.leaves.parts),
+            fresh: self.leaves.fresh.iter().map(|f| f.0).collect(),starts,columns: Mutex::new(columns),uses: AtomicUsize::new(0),
             used: AtomicBool::new(true),meter: home.meter.clone(),charged: AtomicUsize::new(charged) });
         cache.enter(Held::Strips(Arc::downgrade(&made)));
         Some(made)
@@ -279,7 +333,7 @@ impl Twig<RowEntry> {
                 None => {
                     let known = || {
                         let starts = &view.strips.as_ref()?.starts;
-                        let place = view.places.get(n).copied().flatten()?;
+                        let place = view.place(n)?;
                         Some(Slice::new(before.packed.as_ref()?,*starts.get(place)?,*starts.get(place.saturating_add(1))?,place / BLOCK).apart())
                     };
                     match known() {
@@ -309,25 +363,32 @@ impl Twig<RowEntry> {
 
 impl Pages<RowEntry> {
     /// Visits the leaves of one part, as `leaves_part` does, but
-    /// several together where strips have the columns `wanted` of them.
-    pub(crate) fn runs<F>(&self, part: usize, of: usize, wanted: &[usize], mut each: F) -> Result<(),SqlError>
+    /// several together where strips have the columns `wanted` of them. If
+    /// they have all of a twig's, `whole` is asked first, and if it says true,
+    /// nobody has to visit its leaves.
+    pub(crate) fn runs<F>(&self, part: usize, of: usize, wanted: &[usize], whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut each: F) -> Result<(),SqlError>
     where F: FnMut(Run) -> Result<bool,SqlError> {
         let all = self.leaf_count();
         let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
         let (from,to) = (edge(part),edge(part.saturating_add(1)));
+        let twigs = self.twigs.len() >= of.saturating_mul(TWIGS);
         let mut hints = Vec::new();
         let mut at = 0usize;
         for i in 0..self.twigs.len() {
             let Some(twig) = self.twigs.at(i) else { break; };
             let next = at.saturating_add(twig.leaves.len());
-            let (mut n,end) = (from.saturating_sub(at),to.saturating_sub(at).min(twig.leaves.len()));
+            let (mut n,mut end) = (from.saturating_sub(at),to.saturating_sub(at).min(twig.leaves.len()));
+            // The part where a twig begins has all of it then.
+            if twigs { (n,end) = (0,if at >= from && at < to { twig.leaves.len() } else { 0 }); }
             if next > from && n < end {
                 let view = twig.view(wanted,&mut hints);
+                if n == 0 && end == twig.leaves.len() && view.whole && (view.same || wanted.is_empty()) {
+                    let columns = view.packed.iter().flatten().cloned().collect();
+                    if whole(&Whole { rows: twig.count(),columns })? { n = end; }
+                }
                 while n < end {
                     let stop = view.end(n,end);
-                    let mut leaves = Vec::with_capacity(stop.saturating_sub(n));
-                    for m in n..stop { leaves.push(twig.leaves.at(m).ok_or_else(corrupt)?); }
-                    if !each(Run { leaves,view: &view,place: view.places.get(n).copied().flatten() })? { return Ok(()); }
+                    if !each(Run { leaves: &twig.leaves,from: n,to: stop,view: &view,place: view.place(n) })? { return Ok(()); }
                     n = stop;
                 }
             }
@@ -353,10 +414,14 @@ mod tests {
 
     /// All rows as the runs show them, and the most leaves that one had.
     fn seen(pages: &Pages<RowEntry>, wanted: &[usize], parts: usize) -> (Vec<Vec<Value>>,usize) {
-        let (mut out,mut most) = (Vec::new(),0);
+        let (mut out,mut most,mut whole) = (Vec::new(),0,0usize);
         for part in 0..parts {
-            let done = pages.runs(part,parts,wanted,|run| {
-                most = most.max(run.leaves.len());
+            let done = pages.runs(part,parts,wanted,&mut |all: &Whole| {
+                assert!(all.columns.len() == wanted.len() && all.columns.iter().all(|c| c.len() == all.rows));
+                whole = whole.saturating_add(all.rows);
+                Ok(false)
+            },|run| {
+                most = most.max(run.len());
                 let columns = run.columns(wanted,|leaf,wanted| {
                     let made = crate::batch::gather(&Leaf::load(leaf,true)?,wanted)?;
                     leaf.keep(wanted,&made);
@@ -366,13 +431,15 @@ mod tests {
                 for c in columns {
                     all.push(match c { Some(Part::Made(c)) => c, Some(Part::Packed(s)) => Arc::new(s.column()), None => return Err(corrupt()) });
                 }
-                let rows = run.leaves.iter().fold(0,|n,l| n + l.len);
+                let rows = (0..run.len()).fold(0,|n,at| n + run.leaf(at).map_or(0,|l| l.len));
+                assert!(rows == run.rows() && run.leaf(run.len()).is_none());
                 for c in &all { assert!(c.len() == rows); }
                 for n in 0..rows { out.push(all.iter().map(|c| c.value_at(n).unwrap_or(Value::Bool(true))).collect()); }
                 Ok(true)
             });
             assert!(done.is_ok());
         }
+        assert!(whole <= out.len());
         (out,most)
     }
 

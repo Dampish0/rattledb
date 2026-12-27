@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 mod strips;
 pub(crate) use strips::Run;
+pub use strips::Whole;
 use strips::Strips;
 
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
@@ -1105,6 +1106,8 @@ struct Twig<T: Entry> {
     charged: usize,
     /// What the entries weigh, once somebody has asked. `usize::MAX` if nobody has.
     bytes: AtomicUsize,
+    /// The same for how many they are.
+    count: AtomicUsize,
     /// Columns of its leaves, or of some that it had before.
     strips: Mutex<Option<Arc<Strips<T>>>>,
 }
@@ -1128,7 +1131,8 @@ impl<T: Entry> Twig<T> {
         for leaf in &leaves { newest = newest.max(leaf.newest); }
         let charged = leaves.len().saturating_mul(16).saturating_add(64);
         meter.add(charged);
-        Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), strips: Mutex::new(None) })
+        Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX),
+            strips: Mutex::new(None) })
     }
 
     /// `new` for leaves of which some were in the twig that had `strips`.
@@ -1153,11 +1157,23 @@ impl<T: Entry> Twig<T> {
         n
     }
 
+    /// How many entries there are. A query asks for a table's several times
+    /// while it is planned, and the leaves are all over the memory.
+    fn count(&self) -> usize {
+        let known = self.count.load(Ordering::Relaxed);
+        if known != usize::MAX { return known; }
+        let mut n = 0usize;
+        let mut walk = Walk::of(&self.leaves);
+        while let Some(leaf) = walk.part() { n = n.saturating_add(leaf.len); walk.step(); }
+        self.count.store(n,Ordering::Relaxed);
+        n
+    }
+
     /// A copy to change.
     fn follow(&self, meter: &Arc<Meter>) -> Twig<T> {
         meter.add(self.charged);
         Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged,
-            bytes: AtomicUsize::new(usize::MAX), strips: Mutex::new(self.handed()) }
+            bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX), strips: Mutex::new(self.handed()) }
     }
 
     /// Take over what became of its leaves, of which there is at least one.
@@ -1167,6 +1183,7 @@ impl<T: Entry> Twig<T> {
         }
         self.newest = self.newest.max(newest);
         self.bytes = AtomicUsize::new(usize::MAX);
+        self.count = AtomicUsize::new(usize::MAX);
         let now = self.leaves.len().saturating_mul(16).saturating_add(64);
         if now == self.charged { return; }
         self.meter.add(now);
@@ -1213,8 +1230,7 @@ impl<T: Entry> Pages<T> {
     /// How many entries there are.
     pub(crate) fn count(&self) -> usize {
         let mut n = 0usize;
-        let mut leaves = self.leaves();
-        while let Some(leaf) = leaves.next() { n = n.saturating_add(leaf.len); }
+        for i in 0..self.twigs.len() { if let Some(t) = self.twigs.at(i) { n = n.saturating_add(t.count()); } }
         n
     }
 
@@ -2094,7 +2110,7 @@ mod tests {
                 for key in model.keys() { if let Ok(Some(e)) = pages.get(key) { seen.push(e); } }
                 assert!(seen.len() == model.len() && seen.iter().eq(model.values()));
                 let weight: usize = model.values().map(|r| r.weight()).sum();
-                assert!(pages.bytes() == weight);
+                assert!(pages.bytes() == weight && pages.count() == model.len());
             }
             if round % 1000 == 0 {
                 let mut seen = Vec::new();

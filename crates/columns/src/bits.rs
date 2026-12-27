@@ -78,6 +78,25 @@ impl Bits {
         for (m,o) in self.masks.iter_mut().zip(&other.masks) { *m |= *o; }
     }
 
+    /// Lets go of those of `other`, which is about the same rows.
+    pub fn without(&mut self, other: &Bits) {
+        for (m,o) in self.masks.iter_mut().zip(&other.masks) { *m &= !*o; }
+    }
+
+    /// The groups `ids` of the rows, but 0 for those that aren't kept.
+    pub fn grouped(&self, ids: &[u32], out: &mut Vec<u32>) {
+        out.clear();
+        out.reserve(ids.len());
+        for (m,some) in self.masks.iter().zip(ids.chunks(64)) {
+            let mut left = *m;
+            for g in some {
+                // All bits of the number, or none.
+                out.push(*g & 0u32.wrapping_sub(left as u32 & 1));
+                left >>= 1;
+            }
+        }
+    }
+
     /// The numbers of the rows that are kept, in order.
     pub fn numbers(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.count());
@@ -124,6 +143,9 @@ impl Bits {
     /// The words of 64 rows, for tests that go through them side by side
     /// with 64 values each. They only ever take bits away.
     pub(crate) fn masks(&mut self) -> &mut [u64] { &mut self.masks }
+
+    /// The same to read.
+    pub(crate) fn words(&self) -> &[u64] { &self.masks }
 }
 
 #[cfg(test)]
@@ -147,6 +169,13 @@ mod tests {
             assert!(bits == Bits::none(rows));
             all.clear();
             assert!(!all.any());
+            let mut rest = Bits::all(rows);
+            rest.without(&Bits::of(&list));
+            assert!(rest.list() == list.iter().map(|k| !*k).collect::<Vec<bool>>());
+            let ids: Vec<u32> = (0..rows as u32).map(|n| u32::MAX - n).collect();
+            let mut some = vec![7];
+            Bits::of(&list).grouped(&ids,&mut some);
+            assert!(some == ids.iter().zip(&list).map(|(g,k)| if *k { *g } else { 0 }).collect::<Vec<u32>>());
         }
     }
 }

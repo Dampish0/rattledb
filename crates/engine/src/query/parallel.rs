@@ -332,7 +332,9 @@ impl<'p> Scan<'_,'p> {
     /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
         if let Some(v) = super::vector::Vector::of(engine,self) {
-            if self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
+            // What takes one thread less time than others take to begin.
+            let brief = v.brief() && helpers(engine,self.table,None) != 0 && v.glance(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
+            if brief || self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
                 v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
                 return Ok(true);
             }

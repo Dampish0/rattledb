@@ -2,6 +2,7 @@
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
 mod batch;
 pub use batch::Batch;
+pub use leaves::Whole;
 mod codec;
 mod index;
 mod recovery;

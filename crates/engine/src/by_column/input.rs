@@ -75,6 +75,11 @@ pub(crate) struct Passed {
     /// rows changes, and a new one can be at the same address.
     than: Option<Than>,
     pub all: Vec<bool>,
+    /// The places of those that pass, or of the others if they are fewer, and
+    /// whether they are those. For the first `counted` of `all`.
+    pub few: Vec<u32>,
+    pub others: bool,
+    pub counted: usize,
     /// The same for a test that is asked only about texts that rows have.
     pub each: Vec<Option<bool>>,
     /// Whether a NULL doesn't pass for certain.
@@ -165,10 +170,10 @@ impl Learned {
         // A table whose lists are all of their own needs no more than the last ones.
         if at.is_none() && self.1.len() >= LISTS { self.1.clear(); }
         let at = at.unwrap_or(self.1.len());
-        if at >= self.1.len() { self.1.push(Passed { of,line: line.clone(),than: None,all: Vec::new(),each: Vec::new(),null: None }); }
+        if at >= self.1.len() { self.1.push(Passed { of,line: line.clone(),than: None,all: Vec::new(),few: Vec::new(),others: false,counted: 0,each: Vec::new(),null: None }); }
         let found = self.1.get_mut(at)?;
         if found.than.as_ref().map(|t| (t.0,t.1.as_slice())) != than {
-            *found = Passed { of,line: line.clone(),than: than.map(|t| (t.0,t.1.to_vec())),all: Vec::new(),each: Vec::new(),null: None };
+            *found = Passed { of,line: line.clone(),than: than.map(|t| (t.0,t.1.to_vec())),all: Vec::new(),few: Vec::new(),others: false,counted: 0,each: Vec::new(),null: None };
         }
         Some(found)
     }
@@ -390,12 +395,7 @@ impl<'b> Input<'b> {
                 Arc::new(maker.done()?)
             }
             Input::Math(op,ty,x,y) => {
-                let (least,most) = match ty {
-                    Type::Int2 => (i64::from(i16::MIN),i64::from(i16::MAX)),
-                    Type::Int4 => (i64::from(i32::MIN),i64::from(i32::MAX)),
-                    Type::Date => datetime::DATES,
-                    _ => (i64::MIN,i64::MAX),
-                };
+                let (least,most) = limits(*ty);
                 let (x,y) = (x.values(engine,from,keep)?,y.values(engine,from,keep)?);
                 if [&x,&y].into_iter().any(|c| c.ty == Type::Date && !finite(c,keep)) { return None; }
                 let mut made = Column::math(*op,&x,&y,least,most)?;
@@ -444,6 +444,16 @@ impl<'b> Input<'b> {
                 Arc::new(x.values(engine,from,&left)?.only(&left))
             }
         })
+    }
+}
+
+/// The least and the greatest number that the type has.
+pub(crate) fn limits(ty: Type) -> (i64,i64) {
+    match ty {
+        Type::Int2 => (i64::from(i16::MIN),i64::from(i16::MAX)),
+        Type::Int4 => (i64::from(i32::MIN),i64::from(i32::MAX)),
+        Type::Date => datetime::DATES,
+        _ => (i64::MIN,i64::MAX),
     }
 }
 

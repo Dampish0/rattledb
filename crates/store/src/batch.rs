@@ -4,7 +4,7 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Leaf, Made, RowEntry, Run};
+use crate::leaves::{Leaf, Made, RowEntry, Run, Whole};
 use crate::{corrupt, SqlError, Tid, Txn};
 use columns::{Maker, Part};
 use std::sync::Arc;
@@ -29,14 +29,10 @@ impl Batch<'_> {
     }
 
     /// How many rows there are.
-    pub fn count(&self) -> usize {
-        let mut n = 0usize;
-        for leaf in &self.run.leaves { n = n.saturating_add(leaf.count()); }
-        n
-    }
+    pub fn count(&self) -> usize { self.run.rows() }
 
     /// Whether `apart` would give more than one.
-    pub fn divides(&self) -> bool { self.run.leaves.len() > 1 }
+    pub fn divides(&self) -> bool { self.run.len() > 1 }
 
     /// The same rows in smaller batches, while `visit` returns true.
     pub fn apart<F>(&self, mut visit: F) -> Result<bool,SqlError> where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
@@ -54,7 +50,7 @@ impl Batch<'_> {
             // Most ask for one row after the other.
             let (mut at,mut from) = self.open.as_ref().filter(|o| n >= o.1).map_or((0,0),|o| (o.0,o.1));
             let leaf = loop {
-                let leaf = self.run.leaves.get(at).ok_or_else(corrupt)?;
+                let leaf = self.run.leaf(at).ok_or_else(corrupt)?;
                 let next = from.saturating_add(leaf.count());
                 if n < next { break leaf; }
                 at = at.saturating_add(1);
@@ -69,17 +65,25 @@ impl Batch<'_> {
     }
 }
 
+/// Has all rows visited.
+fn never(_: &Whole) -> Result<bool,SqlError> { Ok(false) }
+
 impl Txn {
     /// Visits all rows of a relation in batches, while `visit` returns true.
     /// It can ask each for the columns `wanted`, which are in ascending
     /// order. False, and no visit, if they aren't there in that form.
-    pub fn batches<F>(&self, rel: u32, wanted: &[usize], mut visit: F) -> Result<bool,SqlError>
+    pub fn batches<F>(&self, rel: u32, wanted: &[usize], visit: F) -> Result<bool,SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretches(rel,wanted,&mut never,visit) }
+
+    /// The same, but some thousands of neighbouring rows whose columns are
+    /// packed are shown to `whole` first. If that says true, they are done.
+    pub fn stretches<F>(&self, rel: u32, wanted: &[usize], whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
     where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
         if self.temp.contains(rel) { return Ok(false); }
         let Some(view) = &self.snapshot else { return Ok(false); };
         self.read_relation(rel)?;
         let (part,of) = self.part.unwrap_or((0,1));
-        view.runs(rel,part,of,wanted,|run| visit(&mut Batch { run,open: None }))?;
+        view.runs(rel,part,of,wanted,whole,|run| visit(&mut Batch { run,open: None }))?;
         Ok(true)
     }
 }

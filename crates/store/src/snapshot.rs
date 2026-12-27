@@ -826,9 +826,9 @@ impl SnapshotGuard {
     }
 
     /// The leaves with the rows of one part. See [`crate::leaves::Pages::runs`].
-    pub(crate) fn runs<F>(&self, rel: u32, part: usize, of: usize, wanted: &[usize], visit: F) -> Result<(),SqlError>
-    where F: FnMut(crate::leaves::Run) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,visit)
+    pub(crate) fn runs<F>(&self, rel: u32, part: usize, of: usize, wanted: &[usize], whole: &mut dyn FnMut(&crate::leaves::Whole) -> Result<bool,SqlError>, visit: F)
+        -> Result<(),SqlError> where F: FnMut(crate::leaves::Run) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,whole,visit)
     }
 
     /// In how many leaves the rows of the relation are.

@@ -49,6 +49,10 @@ off. A table's `parallel_workers` storage parameter replaces the numbers above,
 but not the limits. There are never more threads than cores. If no thread is
 free, the session reads the table alone.
 
+Before a query of one table is divided that may need [no rows at all](columns.md#packed-arrays), such as `SELECT count(*), sum(x) FROM t`,
+the session's thread tries that alone. It gives up after 40,000 rows that it had to
+read, and then the threads begin from the start.
+
 COPY and the commit of many rows use the same settings
 ([protocol.md](protocol.md), [mvcc.md](mvcc.md)). CREATE INDEX, ADD PRIMARY KEY
 and UNIQUE read the table and sort the keys in parts by the table above, but
