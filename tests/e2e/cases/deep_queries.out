@@ -66,7 +66,7 @@ row: stack depth limit exceeded
 tag: SELECT 1
 
 === #11 (line 13)
-do $$ begin for i in 1..15 loop execute 'create view v' || i || ' as select ' || case when i=1 then '1' else '(select x from v' || i-1 || ')' end || repeat('+1',950) || ' as x'; end loop; end $$;
+do $$ begin for i in 1..80 loop execute 'create view v' || i || ' as select ' || case when i=1 then '1' else '(select x from v' || i-1 || ')' end || repeat('+1',950) || ' as x'; end loop; end $$;
 --
 tag: DO
 
@@ -78,12 +78,12 @@ row: 2851
 tag: SELECT 1
 
 === #13 (line 15)
-select x from v15;
+select x from v80;
 --
 ERROR 54001 stack depth limit exceeded
 
 === #14 (line 16)
-select run('select x from v15');
+select run('select x from v80');
 --
 columns: run (text 25)
 row: stack depth limit exceeded

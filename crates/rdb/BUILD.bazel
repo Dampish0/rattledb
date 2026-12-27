@@ -2,5 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "rdb",
+    fallback = False,
+    o3 = True,
+    whole_program = True,
     deps = ["//crates/auth", "//crates/tls", "//crates/wire", "@rattle//library/std"],
 )
