@@ -1,0 +1,118 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+create table late_error (i int, j int, t text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 2)
+insert into late_error select n, n % 7, 'w' || n % 3 from generate_series(1, 3000) n;
+--
+tag: INSERT 0 3000
+
+=== #3 (line 3)
+insert into late_error values (2147483647, 1, 'w1'), (0, 2, 'x');
+--
+tag: INSERT 0 2
+
+=== #4 (line 4)
+select count(*) from late_error where 100 / i > 1 and j = 6;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #5 (line 5)
+select count(*) from late_error where j = 6 and 100 / i > 1;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #6 (line 6)
+select count(*) from late_error where j between 1 and 6 and i + 1 > 5 and t = 'nothing';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #7 (line 7)
+select t, count(*) from late_error where t like 'w%' and i + 1 > 5 and j = 5 group by t order by t;
+--
+columns: t (text 25) | count (int8 20)
+row: w0 | 143
+row: w1 | 142
+row: w2 | 143
+tag: SELECT 3
+
+=== #8 (line 8)
+select i from late_error where i + 1 > 5 and j = 5 order by i limit 3;
+--
+columns: i (int4 23)
+row: 5
+row: 12
+row: 19
+tag: SELECT 3
+
+=== #9 (line 9)
+select i from late_error where j = 5 and i + 1 > 5 order by i limit 3;
+--
+columns: i (int4 23)
+row: 5
+row: 12
+row: 19
+tag: SELECT 3
+
+=== #10 (line 10)
+select i, j from late_error where i + 1 > 5 and j = 9;
+--
+columns: i (int4 23) | j (int4 23)
+tag: SELECT 0
+
+=== #11 (line 11)
+select count(*) from late_error where (100 / i > 1 or j = 3) and j = 4;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #12 (line 12)
+select count(*) from late_error where (j = 2 or 100 / i > 1) and j = 4;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #13 (line 13)
+select count(*) from late_error where case when i = 0 then false else 100 / i > 1 end and j = 4;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #14 (line 14)
+select count(*) from late_error where t::text || 'a' <> 'xa' and substr(t, 2)::int > 1 and j = 2;
+--
+columns: count (int8 20)
+row: 143
+tag: SELECT 1
+
+=== #15 (line 15)
+select count(*) from late_error where substr(t, 2)::int > 1 and t <> 'x';
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #16 (line 16)
+select count(*) from late_error where t <> 'x' and substr(t, 2)::int > 1;
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #17 (line 17)
+drop table late_error;
+--
+tag: DROP TABLE
