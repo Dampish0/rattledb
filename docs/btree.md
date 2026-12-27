@@ -148,6 +148,13 @@ After a crash before step 3 the tree has what it had and maybe some of the new
 pairs, which their undo removes. The new blocks are then lost until the index
 is built again, as after other interrupted splits.
 
+A `COPY` whose keys come in no order would touch nearly every leaf again for
+each batch of rows. So the store keeps the pairs of such an index in memory
+(`crates/store/src/held.rs`), with a hash of each unique key to notice one that
+comes twice, and sorts and adds them together: at the end of the load, before
+anything else uses the index, and whenever 256 MB wait. An empty index gets
+them by `extend`, one with pairs between the new ones by `insert_run`.
+
 ## Incomplete splits
 
 Splits redistribute existing entries before logging any user insertion.

@@ -675,6 +675,18 @@ def copy_large():
     yield load('nulls and twice', ((None, count + n % 51999) for n in range(count)), into='proto_large_null')
     yield load('nulls again', ((None, count + n) for n in mixed), into='proto_large_null')
     yield look('nulls again', 'proto_large_null')
+    # Keys in no order, of which one comes again much later.
+    yield 'large mixed setup', simple('truncate proto_large; truncate proto_large_null')
+    yield load('mixed twice', ((n if at != 51000 else mixed[17], n) for at, n in enumerate(mixed)))
+    yield load('mixed', ((n * 3, n) for n in mixed))
+    yield look('mixed')
+    yield load('mixed there already', ((n * 3 + (1 if at != 50000 else 0), n) for at, n in enumerate(mixed)))
+    yield load('mixed twice between', ((n * 3 + 1 if at != 51000 else mixed[17] * 3 + 1, n) for at, n in enumerate(mixed)))
+    yield load('mixed and a bad value', ((b'x' if at == 51500 else n * 3 + 1, n) for at, n in enumerate(mixed)))
+    yield load('mixed between', ((n * 3 + 1, n) for n in mixed))
+    yield look('mixed between')
+    yield load('mixed nulls', ((None if n % 3 else n, n if at != 51900 else mixed[3]) for at, n in enumerate(mixed)), into='proto_large_null')
+    yield load('mixed after rising', ((n if n < 20000 else 20000 + mixed[n], n) for n in range(count)), into='proto_large_null')
     yield 'large cleanup', simple('drop table proto_large, proto_large_null')
 
 

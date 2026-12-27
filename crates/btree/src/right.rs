@@ -92,6 +92,16 @@ impl Btree {
         Ok(Edge { inner, leaf: n })
     }
 
+    /// Whether it never had a pair, or lost them all with its pages.
+    pub fn is_empty(&self) -> Result<bool, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if meta.root == 0 { return Ok(true); }
+        if meta.pending.is_some() || meta.height != 1 { return Ok(false); }
+        let g = self.pool.pin_read(self.rel, meta.root)?;
+        Ok(Raw::leaf(g.page()?)?.head.count == 0)
+    }
+
     /// Whether this encoded key comes behind all that the index has.
     pub fn ends_before(&self, key: &[u8]) -> Result<bool, SqlError> {
         let _lock = self.structure.read().map_err(|_| internal())?;

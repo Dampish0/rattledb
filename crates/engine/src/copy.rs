@@ -414,6 +414,7 @@ impl Engine {
     /// that is `None` gets its column's default.
     pub fn copy_row(&mut self, target: &mut CopyTarget, values: Vec<Option<Value>>) -> Result<bool, SqlError> {
         self.check_cancel()?;
+        self.copy_settle()?;
         let mut row = vec![Value::Null; target.defaults.len()];
         let mut open = Vec::new();
         for (field,(&i, value)) in target.slots.iter().zip(values).enumerate() {
@@ -462,7 +463,13 @@ impl Engine {
         Ok(written)
     }
 
+    /// Index entries of ready rows may still wait.
+    fn copy_settle(&mut self) -> Result<(),SqlError> {
+        match self.batch.get_mut() { Some(tx) => tx.settle_pairs(),None => Ok(()) }
+    }
+
     pub fn copy_finish(&mut self, target: &mut CopyTarget) -> Result<(),SqlError> {
+        self.copy_settle()?;
         target.events.flush(self)?;
         if let Some(tx) = self.batch.get_mut() { tx.helpers = 0; }
         target.events.fire(self)?;

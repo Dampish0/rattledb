@@ -229,12 +229,13 @@ impl Events {
         if db.notes(oid)? || !db.tx()?.gathers(oid) { return Ok(false); }
         let (table,mut slot) = db.writer(&self.table)?;
         let tx = slot.as_mut().ok_or_else(no_transaction)?;
+        if !ready.whole() { tx.settle_pairs()?; }
         if !table.keys_free(tx,&ready).unwrap_or(false) { return Ok(false); }
         let count = ready.count();
         let tids: Vec<Tid> = match ready.rows {
             Rows::Flat(rows) => tx.insert_encoded(oid,rows.each())?,
             Rows::Each(rows) => tx.insert_encoded(oid,rows)?,
-            Rows::Laid(slab) => tx.append_slab(slab)?,
+            Rows::Laid(slab) => tx.take_slab(slab)?,
         };
         for keys in ready.keys {
             let mut pairs = Vec::with_capacity(count);

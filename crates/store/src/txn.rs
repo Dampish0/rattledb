@@ -180,6 +180,8 @@ pub struct Txn {
     pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
     /// Records of whole pages for the same purpose.
     pub(crate) images: Vec<Ready>,
+    /// Pairs of a load that wait to be sorted.
+    pub(crate) held: Vec<crate::held::Held>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -247,7 +249,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -256,7 +258,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -730,6 +732,12 @@ impl Txn {
 
     /// The physical relation and its open tree.
     pub(crate) fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
+        if self.held.iter().any(|h| h.index == rel) { return Err(corrupt()); }
+        self.bare_tree(rel)
+    }
+
+    /// The same if pairs still wait for it, too.
+    pub(crate) fn bare_tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
         let db = self.shared()?;
         let s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
@@ -906,6 +914,7 @@ impl Txn {
 
     /// Undo through the statement boundary, retaining earlier changes.
     pub fn rollback_to(&mut self, mark: Mark) -> Result<(), SqlError> {
+        self.held = Vec::new();
         if self.snapshot.is_some() {
             if let Some(l) = &self.locks {
                 if self.outdated.get() && !self.yielded() { l.manager.rewind_to_names(l.pid,mark.locks); }
@@ -943,7 +952,7 @@ impl Txn {
     /// A drop forces synchronous commit even for an async writer. Cleanup
     /// failures after the decision are retried by startup, never SQL errors.
     pub fn commit(&mut self) -> Result<(), SqlError> {
-        if self.pending() { return Err(invalid()); }
+        if self.pending() || !self.held.is_empty() { return Err(invalid()); }
         if self.snapshot.take().is_some() { return Ok(()); }
         let db = self.shared()?;
         let mut s = db.lock()?;

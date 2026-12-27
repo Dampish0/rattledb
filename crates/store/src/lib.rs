@@ -11,6 +11,7 @@ mod many;
 mod noted;
 mod slab;
 mod slab_pairs;
+mod held;
 pub use slab::{Flat, Layer, Slab};
 pub use slab_pairs::FlatKeys;
 mod renew;

@@ -173,8 +173,8 @@ impl Txn {
 
     /// Whether no index has one of the slab's keys that it may not have twice.
     pub fn slab_fits(&self, slab: &Slab) -> Result<bool, SqlError> {
-        for pairs in &slab.pairs {
-            if !self.pairs_fit(pairs)? { return Ok(false); }
+        for (order, pairs) in slab.layer.indexes.iter().zip(&slab.pairs) {
+            if !self.pairs_fit(order, pairs)? { return Ok(false); }
         }
         Ok(true)
     }
@@ -182,6 +182,14 @@ impl Txn {
     /// Put a slab that fits into its table and the indexes. Where its rows
     /// went, in their order.
     pub fn append_slab(&mut self, slab: Slab) -> Result<Vec<Tid>, SqlError> {
+        let tids = self.take_slab(slab)?;
+        self.settle_pairs()?;
+        Ok(tids)
+    }
+
+    /// The same, but pairs that come in no order may wait for those of later
+    /// slabs. Nothing can use their indexes before `settle_pairs`.
+    pub fn take_slab(&mut self, slab: Slab) -> Result<Vec<Tid>, SqlError> {
         let Slab { layer, counts, pages, mut leaves, pairs, count, size } = slab;
         if layer.xmin != self.row_xid()? { return Err(corrupt()); }
         let db = self.shared()?;
@@ -218,7 +226,7 @@ impl Txn {
             row.0.0 = *places.get(row.0.0 as usize).ok_or_else(corrupt)?;
         }
         if self.journal.limit != 0 { self.journal.load(layer.rel, Fresh { rows: leaves, pairs: Vec::new() }, count, size); }
-        for made in pairs { self.append_pairs(&places, made)?; }
+        for (order, made) in layer.indexes.iter().zip(pairs) { self.hold_pairs(order, &places, made)?; }
         Ok(tids)
     }
 }

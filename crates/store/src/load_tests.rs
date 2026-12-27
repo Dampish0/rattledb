@@ -42,6 +42,10 @@ fn slab(tx: &Txn, rel: u32, from: i32, count: i32) -> Result<Slab, (Flat, Vec<Fl
 /// the only ones of their kind.
 fn paired(tx: &Txn, rel: u32, index: u32, numbers: &[i32], alone: &dyn Fn(i32) -> bool) -> Slab {
     let Some(layer) = ok(tx.layer(rel, 1 << 26, &[(index, vec![0])])) else { panic!("no layer"); };
+    laid(&layer, numbers, alone)
+}
+
+fn laid(layer: &Layer, numbers: &[i32], alone: &dyn Fn(i32) -> bool) -> Slab {
     let (mut flat, mut keys) = (Flat::default(), FlatKeys::default());
     for n in numbers {
         ok(flat.add(&row(*n)));
@@ -242,6 +246,69 @@ fn slabs_bring_their_pairs() {
             let reader = Txn::reader(root.clone());
             assert!(ok(stored.scan(rel)) == ok(reader.scan(rel)));
             assert!(pairs_of(&stored, index) == pairs_of(&reader, index));
+        }
+    }
+}
+
+/// Pairs in no order wait for each other, beside and behind those of the
+/// index, up to a limit and past it, and are gone after a rollback.
+#[test]
+fn pairs_wait_to_be_sorted() {
+    for seed in 0..10u64 {
+        let db = store(&format!("held{}", seed));
+        let (rel, index, mut root) = empty(&db);
+        let mut dice = Dice(seed + 7);
+        let mut had: Vec<i32> = Vec::new();
+        for commit in 2..5u64 {
+            let mut tx = ok(db.begin());
+            tx.helpers = dice.below(4);
+            tx.statement(1, if seed == 9 { 100_000 } else { 1 << 30 });
+            let Some(layer) = ok(tx.layer(rel, 1 << 26, &[(index, vec![0])])) else { panic!("no layer"); };
+            // All numbers of this load are new, and come once.
+            let mut left: Vec<i32> = (0..[3000, 20_000, 40_000][dice.below(3)]).map(|n| n * 5 + commit as i32).collect();
+            let mixed = dice.below(4);
+            if mixed > 0 { for at in 1..left.len() { let other = dice.below(at + 1); left.swap(at, other); } }
+            let mark = tx.mark();
+            let mut places = Vec::new();
+            for some in left.chunks(1000 + dice.below(4000)) {
+                if some.len() < 1000 { continue; }
+                let slab = laid(&layer, some, &|n| n % 3 != 0);
+                assert!(ok(tx.slab_fits(&slab)));
+                let tids = ok(tx.take_slab(slab));
+                places.extend(some.iter().copied().zip(tids));
+                // One that came before, or that the index had.
+                let mut again: Vec<i32> = (1..1500).map(|n| n * 5 + 1_000_000).collect();
+                let known = places[dice.below(places.len())].0;
+                again.push(known);
+                assert!(ok(tx.slab_fits(&laid(&layer, &again, &|n| n % 3 != 0))) == (known % 3 == 0));
+                if let Some(old) = had.first() {
+                    again.pop();
+                    again.push(*old);
+                    assert!(ok(tx.slab_fits(&laid(&layer, &again, &|n| n % 3 != 0))) == (*old % 3 == 0));
+                }
+            }
+            if dice.below(4) == 0 {
+                ok(tx.rollback_to(mark));
+                assert!(pairs_of(&tx, index).len() == had.len());
+            } else {
+                if !tx.held.is_empty() { assert!(tx.commit().is_err() && tx.tree(index).is_err()); }
+                ok(tx.settle_pairs());
+                for (n, tid) in places.iter().step_by(301) {
+                    let (key, mut found) = ([Value::Int4(*n)], Vec::new());
+                    ok(tx.range(index, Bound::Included(&key), Bound::Included(&key), Direction::Forward, |_, at| { found.push(at); Ok(true) }));
+                    assert!(found == vec![*tid]);
+                }
+                had.extend(places.iter().map(|p| p.0));
+            }
+            let budget = Budget::new(1 << 30).shadowed();
+            let made = ok(tx.prepare_image(Some(&root), &budget, commit, 1));
+            ok(tx.commit());
+            let stored = ok(db.begin());
+            ok(stored.check_index(index));
+            assert!(pairs_of(&stored, index).len() == had.len() && ok(stored.scan(rel)).len() == had.len());
+            let Some(image) = made else { assert!(seed == 9); break; };
+            root = image;
+            assert!(pairs_of(&stored, index) == pairs_of(&Txn::reader(root.clone()), index));
         }
     }
 }
