@@ -542,6 +542,13 @@ leaf in it has a CRC-32C. One that can't be read back fails the statement with
 Published leaves never change, so each is written at most once. Changes
 of open transactions always stay in memory.
 
+Packed columns, which reports read instead of rows, may keep an eighth of the
+budget when memory is short, and don't go with the rows. The rest of them goes
+to a second scratch file of the same kind, which takes at most an eighth of
+what the first one may take, in addition to it
+([packed arrays](columns.md#when-memory-is-short)). One that is damaged, or for
+which there is no room, is made again from the rows.
+
 A database that doesn't fit the budget and the file together reads through
 the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
 readers wait for writers, and an open REPEATABLE READ transaction holds up

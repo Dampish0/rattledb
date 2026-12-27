@@ -13,9 +13,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 mod strips;
-pub(crate) use strips::Run;
+pub(crate) use strips::{Haste, Run};
 pub use strips::{Hints, Whole};
-use strips::Strips;
+use strips::{Lists, Rack, Slot, Strips, STRIPS};
 
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_,T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -362,8 +362,6 @@ fn vector<T>(v: &Vec<T>) -> usize { block(v.capacity().saturating_mul(std::mem::
 pub(crate) enum Held {
     Rows(Weak<Leaf<RowEntry>>),
     Pairs(Weak<Leaf<PairEntry>>),
-    /// Columns of several leaves.
-    Strips(Weak<Strips<RowEntry>>),
 }
 
 /// What became of a leaf whose turn it was. `Full`: the file has no room for it.
@@ -371,13 +369,12 @@ enum Turn { Out, Stays, Full }
 
 impl Held {
     fn alive(&self) -> bool {
-        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0, Held::Strips(s) => s.strong_count() != 0 }
+        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0 }
     }
     fn turn(&self, scratch: Option<&Scratch>) -> Turn {
         match self {
             Held::Rows(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
             Held::Pairs(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
-            Held::Strips(s) => s.upgrade().map_or(Turn::Out, |s| s.turn()),
         }
     }
 }
@@ -396,12 +393,23 @@ pub(crate) struct Cache {
     pub(crate) scratch: Option<Arc<Scratch>>,
     ring: Mutex<Ring>,
     broken: AtomicBool,
+    /// The strips have a share of their own.
+    rack: Rack,
 }
 
 impl Cache {
     pub(crate) fn new(meter: Arc<Meter>, share: Arc<AtomicUsize>, scratch: Option<Arc<Scratch>>) -> Cache {
-        Cache { meter, share, scratch, ring: Mutex::default(), broken: AtomicBool::new(false) }
+        Cache { meter, share, scratch, ring: Mutex::default(), broken: AtomicBool::new(false), rack: Rack::default() }
     }
+
+    /// Strips go to this file and not to the one of the leaves, which has to
+    /// have room for an image.
+    pub(crate) fn stowing(mut self, file: Option<Arc<Scratch>>) -> Cache { self.rack.file = file; self }
+
+    pub(crate) fn stow(&self) -> Option<Arc<Scratch>> { self.rack.file.clone() }
+
+    /// The bytes that this file takes.
+    pub(crate) fn stowed(&self) -> u64 { self.rack.file.as_ref().map_or(0, |s| s.size()) }
 
     /// Whether a leaf could not be read back since the last time this was
     /// asked. The image that needs it has to be built again.
@@ -429,6 +437,8 @@ impl Cache {
     pub(crate) fn trim(&self) -> bool {
         if !self.over(0) { return true; }
         if self.scratch.is_none() { return false; }
+        // Strips that take more than their share go before any leaf.
+        self.rack.cut(self.share.load(Ordering::Relaxed) / STRIPS);
         // Once it is full, only leaves that it already holds can go, and a
         // reader doesn't look through all of them each time.
         let mut scratch = self.scratch.as_deref();
@@ -444,6 +454,8 @@ impl Cache {
                 Turn::Full => { scratch = None; left = left.min(4096); lock(&self.ring).held.push_back(leaf); }
             }
         }
+        // An image is worth more than all of them.
+        if self.over(0) { self.rack.cut(0); }
         !self.over(0)
     }
 }
@@ -863,6 +875,21 @@ impl<T: Entry> Leaf<T> {
         cache.enter(T::hold(this));
         cache.trim();
         Ok(items)
+    }
+
+    /// The entries for one look at them: those that aren't in memory don't
+    /// come back for it.
+    fn glimpse(&self) -> Result<Arc<Vec<T>>,SqlError> {
+        let mut body = lock(&self.body);
+        body.settle(&self.home.meter);
+        if let Some(items) = &body.items { return Ok(items.clone()); }
+        // The place is this leaf's as long as it lives.
+        let place = body.place;
+        drop(body);
+        let cache = self.home.cache.as_ref().ok_or_else(corrupt)?;
+        let read = cache.scratch.as_ref().ok_or_else(corrupt)?.read(place.ok_or_else(corrupt)?).and_then(decode);
+        if read.is_err() { cache.broken.store(true,Ordering::Relaxed); }
+        Ok(Arc::new(read?.0))
     }
 
     /// Forget the entries, unless they were read since the last turn.
@@ -1316,7 +1343,7 @@ struct Twig<T: Entry> {
     /// The same for how many they are.
     count: AtomicUsize,
     /// Columns of its leaves, or of some that it had before.
-    strips: Mutex<Option<Arc<Strips<T>>>>,
+    strips: Arc<Slot<T>>,
 }
 
 /// A twig is divided beyond this many leaves.
@@ -1340,19 +1367,19 @@ impl<T: Entry> Twig<T> {
         let charged = leaves.len().saturating_mul(24).saturating_add(64);
         meter.add(charged);
         Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX),
-            strips: Mutex::new(None) })
+            strips: Arc::default() })
     }
 
     /// `new` for leaves of which some were in the twig that had `strips`.
     fn heir(leaves: Vec<Arc<Leaf<T>>>, strips: &Option<Arc<Strips<T>>>, meter: &Arc<Meter>) -> Result<Twig<T>,SqlError> {
         let strips = strips.as_ref().filter(|s| s.knows(&leaves)).cloned();
         let mut twig = Twig::new(leaves,meter)?;
-        *inside(&mut twig.strips) = strips;
+        twig.strips = Slot::with(strips);
         Ok(twig)
     }
 
-    /// Its strips for a twig that takes over. A writer doesn't wait for them.
-    fn handed(&self) -> Option<Arc<Strips<T>>> { self.strips.try_lock().ok().and_then(|s| s.clone()) }
+    /// Its strips for twigs that divide its leaves.
+    fn handed(&self) -> Option<Arc<Strips<T>>> { self.strips.now() }
 
     /// What the entries weigh, in memory or not.
     fn bytes(&self) -> usize {
@@ -1377,11 +1404,13 @@ impl<T: Entry> Twig<T> {
         n
     }
 
-    /// A copy to change.
+    /// A copy to change. Both have the same place for their strips, so whoever
+    /// makes some makes them for both.
     fn follow(&self, meter: &Arc<Meter>) -> Twig<T> {
         meter.add(self.charged);
+        self.strips.passed();
         Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged,
-            bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX), strips: Mutex::new(self.handed()) }
+            bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX), strips: self.strips.clone() }
     }
 
     /// Take over what became of its leaves, of which there is at least one.
@@ -1410,14 +1439,16 @@ pub(crate) struct Pages<T: Entry> {
     twigs: Arc<List<Twig<T>>>,
     /// Keys in the leaves made here that `publish` hasn't handed out yet.
     made: Vec<T::Key>,
+    /// Lists of texts for its strips.
+    lists: Arc<Lists>,
 }
 
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone() } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new() } }
+    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default() } }
 }
 
 impl<T: Entry> Pages<T> {

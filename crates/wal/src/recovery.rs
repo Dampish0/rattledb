@@ -14,9 +14,10 @@ pub trait RecoveryHandler {
     fn redo(&mut self, lsn: Lsn, record: &View<'_>) -> Result<(), SqlError>;
     fn undo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError>;
 
-    /// Everything has been given to `redo`. A handler that puts work off
-    /// finishes it here: the log isn't changed before that has succeeded.
-    fn redone(&mut self) -> Result<(), SqlError> { Ok(()) }
+    /// Everything has been given to `redo`, and the log ends at `end`. A handler
+    /// that puts work off finishes it here: the log isn't changed before that
+    /// has succeeded.
+    fn redone(&mut self, _end: Lsn) -> Result<(), SqlError> { Ok(()) }
 
     /// Optional redo-only page operation for a logical inverse. Generate
     /// this from the record alone, as preceding inverses may be buffered.
@@ -311,7 +312,7 @@ pub fn recover_and_open<H: RecoveryHandler>(
     report.redone = done.redone;
     report.replayed_clrs = done.clrs;
     drop(scan);
-    handler.redone()?;
+    handler.redone(report.end_lsn)?;
     let wal = Wal::resume(segments, report.end_lsn, table.last_commit)?;
     if report.in_flight != 0 {
         undo(dir, size, &wal, &table, handler, &mut past, &mut report)?;

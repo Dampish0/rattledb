@@ -20,6 +20,9 @@ use types::Type;
 
 /// So many different texts are no reason to look how many rows there are.
 const SOME: usize = 64;
+/// So many rows tell whether it is with them as with those before, which had
+/// too many different texts.
+const FIRST: usize = 512;
 /// A list of texts gets no longer than this many times the texts of the rows
 /// that it is made longer for, so that lists that few rows share stay short.
 const ROOM: usize = 2;
@@ -57,6 +60,26 @@ impl Dictionary {
     /// About how many bytes it takes.
     pub fn weight(&self) -> usize {
         self.words.bytes.len().saturating_add(self.words.ends.len().saturating_mul(8)).saturating_add(std::mem::size_of::<Dictionary>())
+    }
+
+    /// Its texts as bytes, for [`Dictionary::read`].
+    pub fn write(&self) -> Vec<u8> {
+        let words = &self.words;
+        let mut out = Vec::with_capacity(words.ends.len().saturating_mul(8).saturating_add(words.bytes.len()).saturating_add(8));
+        out.extend_from_slice(&(words.ends.len() as u64).to_le_bytes());
+        for end in &words.ends { out.extend_from_slice(&(*end as u64).to_le_bytes()); }
+        out.extend_from_slice(&words.bytes);
+        out
+    }
+
+    /// The list of `line` that `write` wrote. None if these bytes are none.
+    pub fn read(line: &Line, from: &[u8]) -> Option<Dictionary> {
+        let (count,rest) = from.split_first_chunk::<8>()?;
+        let (ends,bytes) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*count)).ok()?.checked_mul(8)?)?;
+        let mut words = Words { ends: ends.as_chunks::<8>().0.iter().map(|e| u64::from_le_bytes(*e) as usize).collect(),bytes: bytes.to_vec(),..Words::default() };
+        words.ends.shrink_to_fit();
+        if !words.ends.is_sorted() || words.ends.last().copied().unwrap_or(0) != bytes.len() { return None; }
+        Some(Dictionary { line: line.clone(),words })
     }
 
     /// A list that has the texts `own`, which are all different, and where
@@ -237,6 +260,25 @@ pub(crate) enum Codes {
     Float(Vec<f64>),
 }
 
+/// Appends the numbers as bytes, the lowest of each first.
+macro_rules! put {
+    ($out:expr, $values:expr, $size:literal) => {{
+        let from = $out.len();
+        $out.resize(from.saturating_add($values.len().saturating_mul($size)),0);
+        for (o,x) in $out.get_mut(from..).unwrap_or_default().as_chunks_mut::<$size>().0.iter_mut().zip($values) { *o = x.to_le_bytes(); }
+    }};
+}
+
+/// Takes the first `$rows` numbers of what `put` wrote.
+macro_rules! get {
+    ($from:ident, $rows:expr, $ty:ty, $size:literal) => {{
+        let (these,rest) = $from.split_at_checked($rows.checked_mul($size)?)?;
+        $from = rest;
+        let these: Vec<$ty> = these.as_chunks::<$size>().0.iter().map(|x| <$ty>::from_le_bytes(*x)).collect();
+        these
+    }};
+}
+
 /// The values of one column in many rows.
 #[derive(Clone, Debug)]
 pub struct Packed {
@@ -299,7 +341,13 @@ impl Packed {
     /// block, and `hint` a list that may have the texts; it gets the one that
     /// does. None if the columns don't fit together, or if nearly every row
     /// has a text of its own.
-    pub fn of(parts: &[Arc<Column>], edges: &[usize], hint: &mut Option<Arc<Dictionary>>) -> Option<Packed> {
+    pub fn of(parts: &[Arc<Column>], edges: &[usize], hint: &mut Option<Arc<Dictionary>>) -> Option<Packed> { Packed::after(parts,edges,hint,0) }
+
+    /// `of`, after `refused` other rows of the column had too many different
+    /// texts. If the first of these have all different ones as well, no more are
+    /// looked at. But only if these are no more rows than those: texts that
+    /// come again after a while are too many for a few rows and not for more.
+    pub fn after(parts: &[Arc<Column>], edges: &[usize], hint: &mut Option<Arc<Dictionary>>, refused: usize) -> Option<Packed> {
         let (ty,scale) = parts.iter().find(|c| c.ty != Type::Unknown).map_or((Type::Unknown,0),|c| (c.ty,c.scale));
         let mut rows = 0usize;
         for c in parts {
@@ -324,7 +372,7 @@ impl Packed {
                 }
                 made.codes = Codes::Float(all);
             }
-            Type::Text | Type::Bpchar => made.spell(parts,rows,hint)?,
+            Type::Text | Type::Bpchar => made.spell(parts,rows,hint,refused)?,
             _ => {
                 let mut all: Vec<i64> = Vec::with_capacity(rows);
                 for c in parts { all.extend_from_slice(c.whole()?); }
@@ -355,8 +403,9 @@ impl Packed {
     }
 
     /// Takes texts.
-    fn spell(&mut self, parts: &[Arc<Column>], rows: usize, hint: &mut Option<Arc<Dictionary>>) -> Option<()> {
+    fn spell(&mut self, parts: &[Arc<Column>], rows: usize, hint: &mut Option<Arc<Dictionary>>, refused: usize) -> Option<()> {
         let mut own = Texts::default();
+        let mut told = rows > refused || rows <= SOME;
         let mut places: Vec<usize> = Vec::with_capacity(rows);
         for c in parts {
             let Data::Words(words) = &c.data else { places.resize(places.len().saturating_add(c.len()),0); continue; };
@@ -368,6 +417,10 @@ impl Packed {
                 places.push(*place);
             }
             if own.words.len() > SOME.max(rows / 2) { return None; }
+            if !told && places.len() >= FIRST {
+                if own.words.len() == places.len() { return None; }
+                told = true;
+            }
         }
         let (all,codes) = Dictionary::with(hint.as_ref(),&own.words)?;
         *hint = Some(all.clone());
@@ -389,6 +442,55 @@ impl Packed {
         }
         self.narrow(list);
         Some(())
+    }
+
+    /// What it says without its rows: the least number, the greatest, their
+    /// sum, and how many there are. It has none of the rows, and of texts and
+    /// floating-point numbers it says nothing that means anything.
+    pub fn head(&self) -> Packed {
+        let codes = match &self.codes {
+            Codes::One(_) => Codes::One(Vec::new()),
+            Codes::Two(_) => Codes::Two(Vec::new()),
+            Codes::Three(s) => Codes::Three(Split { high: Vec::new(),low: Vec::new(),shift: s.shift }),
+            Codes::Four(_) => Codes::Four(Vec::new()),
+            Codes::Eight(_) => Codes::Eight(Vec::new()),
+            Codes::Float(_) => Codes::Float(Vec::new()),
+        };
+        Packed { ty: self.ty,scale: self.scale,low: self.low,high: self.high,codes,words: None,gaps: Vec::new(),absent: self.absent,
+            zones: self.zones.clone(),often: self.often.clone(),there: self.there }
+    }
+
+    /// Its rows as bytes, for `filled` of its head.
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.weight());
+        out.extend_from_slice(&(self.len() as u64).to_le_bytes());
+        match &self.codes {
+            Codes::One(v) => out.extend_from_slice(v),
+            Codes::Two(v) => put!(out,v,2),
+            Codes::Three(s) => { out.extend_from_slice(&s.high); put!(out,&s.low,2); }
+            Codes::Four(v) => put!(out,v,4),
+            Codes::Eight(v) => put!(out,v,8),
+            Codes::Float(v) => put!(out,v,8),
+        }
+        out.extend_from_slice(&self.gaps);
+        out
+    }
+
+    /// The column that this is the head of, from what `write` wrote of it, and
+    /// the list of its texts. None if the bytes aren't that.
+    pub fn filled(&self, words: Option<Arc<Dictionary>>, from: &[u8]) -> Option<Packed> {
+        let (rows,mut from) = from.split_first_chunk::<8>()?;
+        let rows = usize::try_from(u64::from_le_bytes(*rows)).ok()?;
+        let codes = match &self.codes {
+            Codes::One(_) => Codes::One(get!(from,rows,u8,1)),
+            Codes::Two(_) => Codes::Two(get!(from,rows,u16,2)),
+            Codes::Three(s) => Codes::Three(Split { high: get!(from,rows,u8,1),low: get!(from,rows,u16,2),shift: s.shift }),
+            Codes::Four(_) => Codes::Four(get!(from,rows,u32,4)),
+            Codes::Eight(_) => Codes::Eight(get!(from,rows,i64,8)),
+            Codes::Float(_) => Codes::Float(get!(from,rows,f64,8)),
+        };
+        if !from.is_empty() && from.len() != rows { return None; }
+        Some(Packed { codes,words,gaps: from.to_vec(),..self.head() })
     }
 
     pub fn len(&self) -> usize {
@@ -808,6 +910,12 @@ mod tests {
         let mut values: Vec<Option<i64>> = Vec::new();
         for c in all { for n in 0..c.len() { values.push(c.units().and_then(|v| v.get(n).copied()).filter(|_| c.there(n))); } }
         assert!(packed.len() == values.len());
+        // What was written and read again is the same.
+        let (head,bytes) = (packed.head(),packed.write());
+        assert!(head.is_empty() && head.range() == packed.range() && head.total() == packed.total() && head.there() == packed.there());
+        let Some(again) = head.filled(packed.dictionary().cloned(),&bytes) else { panic!("not read"); };
+        assert!(format!("{:?}",again) == format!("{:?}",packed));
+        assert!(head.filled(None,bytes.get(..bytes.len() - 1).unwrap_or_default()).is_none() || packed.is_empty());
         let come = |some: &[Option<i64>]| some.iter().flatten().fold((0i128,0i64,i64::MAX,i64::MIN),|t,x| (t.0 + i128::from(*x),t.1 + 1,t.2.min(*x),t.3.max(*x)));
         let whole = come(&values);
         assert!((whole.0,whole.1) == packed.total() && (whole.2,whole.3) == packed.range() && packed.there() as i64 == whole.1);
@@ -933,6 +1041,14 @@ mod tests {
             let mut values = Vec::new();
             for c in &all { for n in 0..c.len() { values.push(c.value_at(n)); } }
             assert!(packed.often().is_some() == (most < 300));
+            if let Some(d) = packed.dictionary() {
+                let (list,bytes) = (d.write(),packed.write());
+                let Some(again) = Dictionary::read(d.line(),&list) else { panic!("not read"); };
+                assert!(again == **d && Arc::ptr_eq(again.line(),d.line()) && again.weight() == d.weight());
+                assert!(Dictionary::read(d.line(),list.get(1..).unwrap_or_default()).is_none() && Dictionary::read(d.line(),&[1]).is_none());
+                let Some(filled) = packed.head().filled(Some(Arc::new(again)),&bytes) else { panic!("not read"); };
+                assert!(format!("{:?}",filled) == format!("{:?}",packed));
+            }
             if let (Some(often),Some(d)) = (packed.often(),packed.dictionary()) {
                 for (n,count) in often.iter().enumerate() {
                     let word = types::Value::Text(String::from_utf8_lossy(d.words().word(n)).to_string());
@@ -951,6 +1067,21 @@ mod tests {
             before = Some(packed);
         }
         assert!(before.is_some());
+        // 600 texts, each of them three times, but far apart.
+        let (all,_) = parts(&mut dice,1,&mut |_,maker| maker.gap(false));
+        let first = all.len();
+        let mut maker = Maker::new();
+        for n in 0..1800 { maker.word(Type::Text,format!("t{}",n % 600).as_bytes()); }
+        let Some(made) = maker.done().map(Arc::new) else { panic!("no column"); };
+        assert!(first > 0 && Packed::after(&[made.clone()],&[0],&mut None,0).is_some());
+        assert!(Packed::after(&[made.clone(),made.clone()],&[0,1800],&mut None,3600).is_some());
+        // Texts that come again after 900 rows are too many for 1000 rows, and
+        // that says nothing about more of them.
+        let round = |rows: usize| { let mut m = Maker::new(); for n in 0..rows { m.word(Type::Text,format!("n{}",n % 900).as_bytes()); } m.done().map(Arc::new) };
+        let (Some(few),Some(many)) = (round(1000),round(4000)) else { panic!("refused"); };
+        assert!(Packed::after(&[few.clone()],&[0],&mut None,0).is_none());
+        assert!(Packed::after(&[few],&[0],&mut None,1000).is_none());
+        assert!(Packed::after(&[many],&[0],&mut None,1000).is_some());
     }
 
     #[test]

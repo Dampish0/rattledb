@@ -602,6 +602,8 @@ impl<'s> Vector<'s> {
         let seen = std::cell::Cell::new(0i64);
         let saw = |rows: usize| seen.set(seen.get().saturating_add(i64::try_from(rows).unwrap_or(i64::MAX)));
         let mut whole = |whole: &store::Whole| -> Result<bool,SqlError> {
+            // These may have been packed just now, which takes some time.
+            db.check_cancel()?;
             if !self.stretch(engine,whole,&learned,&mut reader.try_borrow_mut().map_err(|_| scalar::bad())?.found)? { return Ok(false); }
             saw(whole.rows);
             Ok(true)
@@ -620,7 +622,7 @@ impl<'s> Vector<'s> {
         };
         let read = match some {
             Some((twigs,list)) => { twigs.batches(list,self.arrays.wanted(),visit)?; true }
-            None => db.tx()?.stretches(self.table.oid,self.arrays.wanted(),&mut whole,visit)?,
+            None => db.tx()?.stretches(self.table.oid,self.arrays.wanted(),patience.is_some(),&mut whole,visit)?,
         };
         let mut reader = reader.into_inner();
         reader.found.forget(engine);

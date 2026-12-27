@@ -34,10 +34,12 @@ into 64 bits without the point.
 
 ## Packed arrays
 
-128 leaves that follow each other are a twig. Once a query has the arrays of
-all leaves of a twig, it packs them into one for each column
-(`crates/columns/src/packed.rs`, `crates/store/src/leaves/strips.rs`), and the
-leaves let go of theirs:
+128 leaves that follow each other are a twig. Its columns are packed into one
+strip each (`crates/columns/src/packed.rs`, `crates/store/src/leaves/strips.rs`).
+As long as a quarter of the budget is free, the first query leaves its arrays
+with the leaves, and the next one packs them, after which the leaves let go of
+theirs. When memory is short, the first query that reads all rows packs them
+straight from the rows (see [below](#when-memory-is-short)):
 
 - Numbers become their distance from the least one in the twig, in one, two, three or four bytes, or stay as they are if that takes more. Of three bytes, the upper ones lie apart from the lowest, which a comparison needs only for rows that the upper ones leave open.
 - Texts become places in a list of the different ones, which all twigs share as long as few new texts come up. If more than half of the rows (and more than 64) have a text of their own, the leaves keep their arrays.
@@ -66,9 +68,33 @@ own leaves, too.
 
 A packed array knows which leaves it was made from. A changed leaf is another
 one, so it no longer takes part, and the query makes that leaf's own
-arrays. After 16 changed leaves the packed array goes, and the twig is
-packed anew when queries have read it a few more times.
-Packed arrays count as part of the image, too, and are dropped like the others.
+arrays. Once queries have read 16 leaves in this way, and 8 more for each
+packed column, the twig is packed anew. What the old arrays have of unchanged
+leaves goes into the new ones, so only the changed rows are read. The versions of
+a twig share the place for its packed arrays, so a query packs them for all
+others, and nobody packs the same twig twice: who has old ones uses them
+meanwhile, and who has none waits for the few milliseconds. After 1024 changes
+without a query they go.
+
+### When memory is short
+
+If less than a quarter of the budget is free, leaves keep no arrays, and rows
+are mostly in the [scratch file](mvcc.md#budget-and-reclamation). Reading and
+decoding them again is then nearly all that a query over a whole table costs. So
+the first query packs its columns, from rows that it reads without bringing
+them back into memory, and the arrays stay when the rows are gone.
+
+They have a share of the budget of their own, an eighth. Beyond that, those
+that nobody used lately go to a file beside the scratch file and are read
+back by the next query, which takes about a hundredth of the time that the rows
+take: a column has 1 to 8 bytes for each row, a row in the file 90 and more. The
+sums, counts and least and greatest numbers stay in memory, so a query that
+needs only these reads nothing. Lists of texts go when no packed array in memory
+uses them. Without room in the file, arrays are dropped and made again.
+
+A query that may stop early, such as one with `LIMIT` and no sorting, doesn't
+pack the first twig that it reads. A column whose texts are nearly all
+different isn't packed, so each query reads its rows as before.
 
 ## Conditions
 
