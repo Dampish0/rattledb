@@ -150,7 +150,8 @@ pub(crate) enum Test<'b> {
     /// There is a value, or, if true, there is none.
     There(usize,bool),
     Number(usize,CmpOp,Type,u32,i64),
-    /// The same for numbers that have no more places than this scale.
+    /// The same with a number between these units and the next, for columns
+    /// that have no more places than this scale. Others can have that number.
     Coarse(usize,CmpOp,u32,i64),
     /// One of the numbers, in order, or, if true, none of them.
     Among(usize,Type,u32,Vec<i64>,bool),
@@ -230,12 +231,7 @@ impl<'b> Test<'b> {
                     let (scale,n_,exact) = below(&v).filter(|_| number(ty))?;
                     if exact { return Some(Test::Number(n,op,Type::Numeric,scale,n_)); }
                     // The constant lies between this unit and the next.
-                    return Some(match op {
-                        CmpOp::Eq => Test::Never,
-                        CmpOp::NotEq => Test::Coarse(n,CmpOp::GtEq,scale,i64::MIN),
-                        CmpOp::Lt | CmpOp::LtEq => Test::Coarse(n,CmpOp::LtEq,scale,n_),
-                        CmpOp::Gt | CmpOp::GtEq => Test::Coarse(n,CmpOp::Gt,scale,n_),
-                    });
+                    return Some(Test::Coarse(n,op,scale,n_));
                 };
                 if kind != ty && !(number(kind) && number(ty)) { return None; }
                 Test::Number(n,op,kind,scale,number_)
@@ -346,7 +342,7 @@ impl<'b> Test<'b> {
             }
             Test::Coarse(_,op,scale,n) => {
                 if column.units().is_none() || !number(column.ty) || column.scale > *scale { return false; }
-                limited(column,keep,*op,*scale,*n);
+                beyond(column,keep,*op,*scale,*n);
             }
             Test::Among(_,ty,scale,values,not) => {
                 if column.units().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
@@ -475,6 +471,17 @@ fn units(n: i64, from: u32, to: u32) -> (i128,bool) {
     (n.div_euclid(by),n.rem_euclid(by) == 0)
 }
 
+/// The same for a number between `n` units and the next one, where the column
+/// has no more places than `scale`.
+fn beyond(column: &Column, keep: &mut [bool], op: CmpOp, scale: u32, n: i64) {
+    match op {
+        CmpOp::Eq => { for k in keep { *k = false; } }
+        CmpOp::NotEq => column.keep_there(keep,false),
+        CmpOp::Lt | CmpOp::LtEq => limited(column,keep,CmpOp::LtEq,scale,n),
+        CmpOp::Gt | CmpOp::GtEq => limited(column,keep,CmpOp::Gt,scale,n),
+    }
+}
+
 fn limited(column: &Column, keep: &mut [bool], op: CmpOp, scale: u32, n: i64) {
     let (n,exact) = units(n,scale,column.scale);
     let (least,most) = (i128::from(i64::MIN),i128::from(i64::MAX));
@@ -575,6 +582,12 @@ mod tests {
         assert!(kept(CmpOp::Lt,0,i64::MIN) == "......");
         assert!(kept(CmpOp::Gt,0,i64::MAX) == "......");
         assert!(kept(CmpOp::LtEq,0,i64::MAX) == "xxxxx.");
+        // Something between -0.5 and -0.4, which no number of the column is.
+        for (op,rows) in [(CmpOp::Lt,"xx...."),(CmpOp::LtEq,"xx...."),(CmpOp::Gt,"..xxx."),(CmpOp::GtEq,"..xxx."),(CmpOp::Eq,"......"),(CmpOp::NotEq,"xxxxx.")] {
+            let mut keep = [true; 6];
+            beyond(&c,&mut keep,op,1,-5);
+            assert!(keep.iter().map(|k| if *k { 'x' } else { '.' }).collect::<String>() == rows);
+        }
         let mut fine = Maker::new();
         for n in [i64::MIN,-5,5,i64::MAX] { fine.whole(Type::Numeric,16,n); }
         let Some(f) = fine.done() else { panic!("refused"); };

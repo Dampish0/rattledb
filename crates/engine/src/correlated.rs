@@ -350,7 +350,8 @@ impl Plan {
     fn known(&self, e: &Execution, outer: &[Value]) -> Result<Option<bool>, SqlError> {
         let Some(id) = self.id.0 else { return Ok(None); };
         // Where a grouping set lacks a column, the subquery sees NULL.
-        if self.alone() || !e.missing.is_empty() { return Ok(None); }
+        // A policy may read what set_config changes from row to row.
+        if self.alone() || !e.missing.is_empty() || e.engine.settings.changing() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
         let known = match seen {
             Some(Seen::Known(known)) => known,
@@ -404,7 +405,7 @@ impl Plan {
     /// keeps them; `None` if the sources have to be read.
     pub(super) fn matching(&self, e: &Execution, outer: &[Value]) -> Result<Option<Arc<Vec<Row>>>, SqlError> {
         let Some(id) = self.id.0 else { return Ok(None); };
-        if outer.is_empty() || self.filter.is_none() || self.alone() { return Ok(None); }
+        if outer.is_empty() || self.filter.is_none() || self.alone() || e.engine.settings.changing() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
         let next = match seen {
             Some(Seen::Plain | Seen::Known(_)) => return Ok(None),
