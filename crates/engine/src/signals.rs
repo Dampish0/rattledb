@@ -222,7 +222,7 @@ impl Engine {
         }
         let client = client.unwrap_or_else(|| Client {
             manager: Arc::new(locks::Manager::default()), pid: 0, timeout: 0, deadlock: 1000,
-            repeatable: false, check: None,
+            repeatable: false, check: None, floor: Arc::default(),
         });
         // Kept without the cancel check: it holds the session's socket, which
         // the server must have to itself between statements.

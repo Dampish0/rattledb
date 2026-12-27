@@ -94,12 +94,12 @@ impl Running {
     }
 
     /// The next ID and all in progress, but for the unpublished commits of
-    /// `space`, at one moment.
-    fn ids(&self, space: Option<u32>) -> (u64, Vec<u64>) {
+    /// `space` and those that the image of `shown` has, at one moment.
+    fn ids(&self, space: Option<u32>, shown: Option<&Moment>) -> (u64, Vec<u64>) {
         let ids = self.lock();
         let mut all: Vec<u64> = ids.open.iter().copied().chain(Some(ids.writer).filter(|x| *x != 0)).collect();
         for (xid, home) in &ids.later {
-            if space != Some(*home) { all.push(*xid); }
+            if space != Some(*home) && !shown.map_or(false, |m| m.finished(*xid)) { all.push(*xid); }
         }
         (ids.next, all)
     }
@@ -119,15 +119,19 @@ impl Ids {
 pub(crate) struct Moment { next: u64, running: Vec<u64> }
 
 impl Moment {
-    pub(crate) fn now(db: &Shared, _state: &State) -> Moment {
-        let (next, running) = db.running.ids(None);
+    /// For a transaction that reads the image of `shown`. An unpublished commit
+    /// that the image has is finished for this one only.
+    pub(crate) fn now(db: &Shared, _state: &State, shown: Option<&Moment>) -> Moment {
+        let (next, running) = db.running.ids(None, shown);
         Moment { next, running }
     }
+
+    fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
 
     /// As the image that `publisher` made for its database will show it. That
     /// has the commits before it, also those that wait for their sync.
     pub(crate) fn of(db: &Shared, _state: &State, publisher: u64, space: u32) -> Moment {
-        let (next, mut running) = db.running.ids(Some(space));
+        let (next, mut running) = db.running.ids(Some(space), None);
         running.retain(|x| *x != publisher);
         Moment { next, running }
     }
@@ -162,13 +166,13 @@ impl Txn {
             if s.replica {
                 return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
             }
-            Moment::now(&db, &s)
+            Moment::now(&db, &s, self.snapshot.as_ref().map(|root| root.moment()))
         };
         if let Some(root) = &self.snapshot {
             // What has finished by now may have been committed after the
-            // image that this transaction reads.
-            let newest = match &self.locks { Some(l) => l.manager.latest()?, None => None };
-            if newest.map_or(true, |n| n.changes().csn != root.changes().csn) {
+            // image that this transaction reads, unless that is still the
+            // published one. An image that isn't settled yet never is.
+            if self.locks.as_ref().map_or(true, |l| l.manager.settled() != root.changes().csn) {
                 let then = root.moment();
                 // A prepared transaction that was found at startup is only
                 // known since then.
@@ -194,7 +198,10 @@ impl Txn {
         if s.replica || xid == 0 { return Ok(None); }
         // PostgreSQL's bootstrap and frozen IDs.
         if xid < 3 { return Ok(Some("committed")); }
-        if db.running.ids(None).1.contains(&xid) { return Ok(Some("in progress")); }
+        // A commit that isn't published is finished for those who have seen it.
+        let floor = self.locks.as_ref().and_then(|l| l.floor.state());
+        let shown = floor.as_ref().or(self.snapshot.as_ref()).map(|root| root.moment());
+        if db.running.ids(None, shown).1.contains(&xid) { return Ok(Some("in progress")); }
         let ids = db.running.lock();
         if xid < ids.floor { return Ok(None); }
         Ok(Some(if ids.aborted.contains(&xid) { "aborted" } else { "committed" }))
@@ -210,7 +217,7 @@ mod tests {
     #[test]
     fn deferred_commits_are_in_progress() {
         let ids = Running::default();
-        let seen = |space| { let mut all = ids.ids(space).1; all.sort_unstable(); all };
+        let seen = |space| { let mut all = ids.ids(space, None).1; all.sort_unstable(); all };
         ids.open(5);
         ids.open(6);
         ids.install(5);
@@ -219,6 +226,14 @@ mod tests {
         assert!(seen(None) == vec![5, 6]);
         assert!(seen(Some(2)) == vec![5, 6]);
         assert!(seen(Some(1)) == vec![6]);
+        // Who reads an image with the commit counts it as finished, and
+        // nothing else that is running.
+        let shown = Moment { next: 7, running: vec![6] };
+        let mut all = ids.ids(None, Some(&shown)).1;
+        all.sort_unstable();
+        assert!(all == vec![6]);
+        let older = Moment { next: 5, running: Vec::new() };
+        assert!(ids.ids(None, Some(&older)).1.len() == 2);
         // The next one takes the lease in the meantime.
         ids.install(7);
         ids.reveal(5);

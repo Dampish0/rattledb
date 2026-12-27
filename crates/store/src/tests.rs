@@ -965,7 +965,7 @@ fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     let manager: Arc<locks::Manager> = Arc::default();
     manager.publish(Some(root.clone()));
     tx.participate(locks::Client { manager, pid: 1, timeout: 0, deadlock: 0,
-        repeatable: false, check: None }, true);
+        repeatable: false, check: None, floor: Arc::default() }, true);
     tx.statement(1, 1 << 20);
     tx.define_privately(true);
     tx
@@ -1968,7 +1968,7 @@ fn private_names() {
     manager.publish(Some(root.clone()));
     let start = |pid: u32, timeout: u64| {
         let mut tx = definer(&db, &root);
-        tx.participate(locks::Client { manager: manager.clone(), pid, timeout, deadlock: 0, repeatable: false, check: None }, true);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout, deadlock: 0, repeatable: false, check: None, floor: Arc::default() }, true);
         tx
     };
     let mut one = start(1, 0);
@@ -2004,7 +2004,7 @@ fn private_alterations() {
     manager.publish(Some(root.clone()));
     let start = |pid: u32, repeatable: bool| {
         let mut tx = definer(&db, &root);
-        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None }, true);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None, floor: Arc::default() }, true);
         tx
     };
     // Without the lock the change is refused, and goes to the other path.

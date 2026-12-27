@@ -24,6 +24,8 @@ mod checkpointer;
 mod first;
 mod crew;
 mod lookout;
+#[cfg(test)]
+mod early_tests;
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;

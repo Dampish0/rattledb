@@ -41,6 +41,10 @@ impl<'a> Batch<'a> {
         if export.database != self.space.oid {
             return Err(refused("0A000","cannot import a snapshot from a different database"));
         }
+        // A snapshot that is kept is on disk and published. One that the
+        // exporter knows only by way of a lock may not be yet.
+        let changes = export.image.changes();
+        if changes.csn > self.space.locks.settled() { shared.settle(&self.space, changes.end)?; }
         // Beside the exporter's own lock, so a change of definitions that
         // waits for the exporter can't get in between and stop both.
         self.space.locks.share_schema(export.pid,pid);

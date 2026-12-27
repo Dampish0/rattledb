@@ -82,6 +82,9 @@ pub struct Batch<'a> {
     /// Active SSI transaction ID (when isolation level is SERIALIZABLE).
     sxid: Option<u64>,
     ssi_poisoned: Arc<AtomicBool>,
+    /// What the transaction has seen by way of its locks before it was on
+    /// disk. Every `client` shares it.
+    floor: Arc<locks::Floor>,
     force: bool,
     /// The writer locks held before the present statement, and whether it
     /// joined the concurrent writers itself or found the session there.
@@ -131,7 +134,7 @@ impl<'a> Batch<'a> {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false, listened: false,
             status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0, seen: Cell::new((0,None)),
-            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
+            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), floor: Arc::default(), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -310,11 +313,30 @@ impl<'a> Batch<'a> {
 
     fn client(&mut self,stream:&Arc<TcpStream>) -> Client {
         let used = self.db.as_mut().and_then(Engine::take_manager).filter(|m| Arc::ptr_eq(m,&self.space.locks));
-        Client { manager:used.unwrap_or_else(|| self.space.locks.clone()), pid:self.settings.pid,
+        Client { manager:used.unwrap_or_else(|| self.space.locks.clone()), floor:self.floor.clone(), pid:self.settings.pid,
             timeout:self.settings.lock_timeout, deadlock:self.settings.deadlock_timeout,
             repeatable:matches!(self.settings.isolation(),"repeatable read"|"serializable"),
             check:if self.leaving { None }
                 else { Some(Arc::new(Probe(Watch::Stream(stream.clone()),self.settings.limits(),self.cancel.clone()))) } }
+    }
+
+    /// The newest state that this transaction has seen, as long as it isn't
+    /// published. Its statements must not read an older one.
+    fn floor(&self) -> Option<SnapshotGuard> {
+        let image = self.floor.state()?;
+        if image.changes().csn > self.space.locks.settled() { return Some(image); }
+        self.floor.clear();
+        None
+    }
+
+    /// Wait until all that this transaction has seen is on disk and published:
+    /// before an answer that the client takes as final. An error means that the
+    /// server can't tell what is left of it.
+    pub fn confirm(&self) -> Result<(),SqlError> {
+        match self.floor() {
+            Some(image) => self.shared.settle(&self.space,image.changes().end),
+            None => Ok(()),
+        }
     }
 
     /// A checkpoint between two writers, for a session that isn't one.
@@ -405,11 +427,13 @@ impl<'a> Batch<'a> {
         let mut reader = queries && self.verdicts.kept(text).map_or(false,|v| v.read);
         // A query that reads what is newest may find that without the lock.
         let newest = queries && !repeatable && self.pinned.is_none();
-        if newest && reader && eligible {
+        if newest && reader && eligible && self.floor().is_none() {
             if let Some(image) = self.space.views.find(client.pid,self.space.now(),(self.version,self.cluster),&self.verdicts) {
                 return self.enter(client,Some(image),first,Entry { read: true, private: false, merge: false, data, define });
             }
         }
+        // A snapshot that is kept is a published one.
+        if repeatable && self.pinned.is_none() { self.confirm()?; }
         let mut root = self.space.lock();
         let mut read = eligible && (root.image.is_some() || self.pinned.is_some());
         let mut private = false;
@@ -476,7 +500,7 @@ impl<'a> Batch<'a> {
             self.version = root.version;
             self.cluster = root.cluster;
         }
-        let view = if keep { None } else { root.image.clone() };
+        let view = if keep { None } else { newer(root.image.clone(),self.floor()) };
         if read && data && repeatable && self.pinned.is_none() {
             self.charge = view.as_ref().ok_or_else(missing)?.bytes();
             root.rr_bytes = root.rr_bytes.checked_add(self.charge).ok_or_else(missing)?;
@@ -511,7 +535,7 @@ impl<'a> Batch<'a> {
             if let Some(image) = view { db.pin(image)?; }
             // `note_statement` does it for a query, before anything needs it.
             if private || merge || !data {
-                db.participate(Client { check:None, manager:client.manager.clone(), ..client },private)
+                db.participate(Client { check:None, manager:client.manager.clone(), floor:client.floor.clone(), ..client },private)
             } else { Ok(()) }
         } else {
             // The new writer doesn't know what the former one defined.
@@ -772,6 +796,7 @@ impl<'a> Batch<'a> {
                 if let Some(done) = self.join(client, serializable)? { return Ok(done); }
             }
         }
+        let seen = self.floor();
         let db = self.db.as_mut().ok_or_else(missing)?;
         // The private transaction, once it is installed.
         let mut spent = None;
@@ -786,7 +811,7 @@ impl<'a> Batch<'a> {
                 // unless the transaction keeps the snapshot it has.
                 if db.deferred_events() && !client.repeatable {
                     let root = self.space.lock();
-                    let view = if root.version == self.version { root.image.clone() } else { None };
+                    let view = if root.version == self.version { newer(root.image.clone(),seen) } else { None };
                     drop(root);
                     if let Some(view) = view { db.pin(view)?; }
                 }
@@ -937,9 +962,11 @@ impl<'a> Batch<'a> {
                     if ssi.is_some() { self.sxid = None; }
                     let mut root = space.lock();
                     if attempt { root.attempted(&image,csn,fresh,limit); }
-                    if let Some(image) = image { root.tail.push_back(Installed { lsn: end, csn, commits: vec![Commit { csn, xid, ssi }], image: Some(image) }); }
+                    let pid = self.settings.pid;
+                    space.queue(&mut root, Installed { lsn: end, csn, commits: vec![Commit { csn, xid, pid, ssi }], image });
                     drop(root);
                     self.lease = None;
+                    space.locks.end_early(pid);
                     drop(spent.take());
                     shared.settle(&space,end)?;
                     return Ok((end,covered));
@@ -1025,7 +1052,7 @@ impl<'a> Batch<'a> {
         } else { None };
         db.warm();
         let db = self.db.take().ok_or_else(missing)?;
-        let order = Order { db, version: self.version, cluster: self.cluster, ssi };
+        let order = Order { db, pid: self.settings.pid, version: self.version, cluster: self.cluster, ssi };
         let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
         let reply = self.shared.together(&self.space, order, check);
         self.db = Some(reply.db);
@@ -1050,7 +1077,7 @@ impl<'a> Batch<'a> {
         self.again = false;
         self.command = 0;
         let signals = self.signals();
-        let result = if !self.attached { Ok((0,0)) }
+        let mut result = if !self.attached { Ok((0,0)) }
         else if self.invalid {
             self.db.as_mut().ok_or_else(missing).and_then(|db| db.end_batch(false)).map(|_| (0,0))
         } else { self.decide(commit,stream) };
@@ -1080,7 +1107,13 @@ impl<'a> Batch<'a> {
         // commits in order.
         let (channels, raised) = signals.take();
         if let Some(channels) = channels { self.listened = true; self.space.hub.subscribe(self.settings.pid, channels); }
-        if !raised.is_empty() { self.space.hub.publish(self.settings.pid, &raised); }
+        if !raised.is_empty() {
+            // Listeners can't take back what they hear.
+            match self.confirm() {
+                Ok(()) => self.space.hub.publish(self.settings.pid, &raised),
+                Err(e) => result = Err(e),
+            }
+        }
         self.abort_ssi();
         self.two_phase.preparing = None;
         self.two_phase.resolving = None;
@@ -1098,6 +1131,18 @@ impl<'a> Batch<'a> {
         engine::end_exclusion(self.settings.pid);
         self.lease = None;
         self.refresh = true;
+        // The client hears how the transaction ended, so what that rests on has
+        // to be on disk. Others needn't wait for the locks meanwhile. A failed
+        // commit doesn't say which of the last ones it failed for.
+        if commit || stream.is_some() {
+            let last = if commit && result.is_err() { self.space.unsettled() } else { None };
+            let settled = match last {
+                Some(lsn) => self.shared.settle(&self.space,lsn),
+                None => self.confirm(),
+            };
+            if let Err(e) = settled { result = Err(e); }
+        }
+        self.floor.clear();
         let (end,covered) = result?;
         let mut target = if commit && end > self.begin_lsn { end } else { 0 };
         let canceled = || -> Result<bool,SqlError> { Ok(self.cancel.load(Ordering::Relaxed) || self.settings.expired()?) };
@@ -1194,6 +1239,16 @@ fn admit(client: &Client, mode: u8, held: Option<u8>) -> Result<(),SqlError> {
         }
         client.manager.rewind(client.pid,mark);
         client.acquire(Resource::Schema,held,locks::WAIT,"schema")?;
+    }
+}
+
+/// The newer of the published image and one that its transaction has seen.
+/// Where that is newer, definitions are the same in both: a commit that
+/// changes them has everything before it published.
+fn newer(published: Option<SnapshotGuard>, seen: Option<SnapshotGuard>) -> Option<SnapshotGuard> {
+    match (published,seen) {
+        (Some(a),Some(b)) => Some(if b.changes().csn > a.changes().csn { b } else { a }),
+        (published,_) => published,
     }
 }
 

@@ -1,6 +1,6 @@
 """Replay named, ordered cross-session steps. Record only on PostgreSQL 17.
 
-Use a disposable cluster. A step that would wait for a future client
+Use a disposable cluster, or with --database a database of your own. A step that would wait for a future client
 packet fails by socket timeout. Portal steps retain exact DataRow frames.
 """
 import argparse
@@ -316,6 +316,45 @@ def schedules():
     yield from open_indexes()
     yield from serializable()
     yield from keyed()
+    yield from hot()
+
+
+def hot():
+    """Who waits for a row, a key or a parent goes on from the commit it waited for, and never back behind it."""
+    levels = {"rc": "begin", "rr": RR, "ser": "begin isolation level serializable"}
+    add, row = "update iso_pair set v=v+1 where k=1", "select v from iso_pair where k=1 for "
+    both = "update iso_pair set v=v+1 where k in (1,2)"
+    gone, new = "delete from iso_pair where k=1", "insert into iso_pair values(3,10,'x')"
+    parent = "select v from iso_parent where k=3"
+    cases = {
+        "update": (both, add + " returning v"), "delete": (both, gone + " returning v"),
+        "deleted": (gone, add + " returning v"), "nomatch": (both, "update iso_pair set v=0 where k=1 and v=40"),
+        "lock": (both, row + "update"), "share": (both, row + "share"),
+        "insert": (new, new), "nothing": (new, new + " on conflict do nothing"),
+        "upsert": (new, new + " on conflict(k) do update set v=iso_pair.v+1 returning v"),
+        "reinsert": (gone, "insert into iso_pair values(1,7,'y') returning v"),
+        "parent_deleted": ("delete from iso_parent where k=3", "insert into iso_cascade values(3,3,30)"),
+        "parent_moved": ("update iso_parent set k=4 where k=3", "insert into iso_cascade values(3,3,30)"),
+        "child_added": ("insert into iso_cascade values(3,3,30)", "delete from iso_parent where k=3"),
+    }
+    for level, begin in levels.items():
+        for label, (first, second) in cases.items():
+            for decision in ("commit", "rollback"):
+                yield f"hot/{level}/{label}/{decision}", [("w", "begin"), ("w", first), ("r", begin), ("r", "@wait " + second),
+                    ("w", decision), ("r", "@drain"), ("r", PAIR), ("r", parent), ("r", "commit"), ("s", PAIR),
+                    ("s", "select id,k,v from iso_cascade order by id")]
+        # Those that don't wait, before the commit and right after it.
+        for label, probe in [("nowait", row + "update nowait"), ("skip", row + "update skip locked")]:
+            yield f"hot/{level}/{label}", [("w", "begin"), ("w", both), ("r", begin), ("s", probe), ("w", "commit"),
+                ("r", probe), ("r", PAIR), ("r", "commit"), ("s", probe)]
+        yield f"hot/{level}/savepoint", [("w", "begin"), ("w", both), ("r", begin), ("r", "savepoint x"),
+            ("r", "@wait " + add + " returning v"), ("w", "commit"), ("r", "@drain"), ("r", "rollback to x"), ("r", PAIR),
+            ("r", add + " returning v"), ("r", "commit"), ("s", PAIR)]
+
+    # One after the other, each from the state that the one before left.
+    yield "hot/rc/chain", [("w", "begin"), ("w", add), ("r", "begin"), ("r", "@wait " + add + " returning v"),
+        ("w", "commit"), ("r", "@drain"), ("s", "begin"), ("s", "@wait " + add + " returning v"), ("r", "commit"),
+        ("s", "@drain"), ("s", PAIR), ("s", "commit"), ("w", PAIR)]
 
 
 def keyed():
@@ -1733,6 +1772,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--record", action="store_true")
+    parser.add_argument("--database", default="rattledb")
     parser.add_argument("--only", default="", help="schedules whose name starts with this")
     parser.add_argument("--part", default="1/1", help="I/N: every Nth schedule from the Ith on, to run N parts side by side")
     args = parser.parse_args()
@@ -1747,7 +1787,7 @@ def main():
     # Those of sequences go on from each other's values, so one part has them all.
     chosen = [s for i, s in enumerate(chosen) if (0 if s[0].startswith("seq/") else i) % parts == part - 1]
     actual, failed = {}, []
-    connect = lambda: pgclient.connect("127.0.0.1", args.port, timeout=3)
+    connect = lambda: pgclient.connect("127.0.0.1", args.port, database=args.database, timeout=3)
     with connect() as admin:
         version = admin.parameters["server_version"]
         if args.record and ("rattleDB" in version or not version.startswith("17.")):
