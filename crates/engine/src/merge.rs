@@ -170,6 +170,7 @@ impl Engine {
         let mut binder = Binder::query(self,Some(&full),"JOIN conditions");
         let on = binder.bind(&s.on)?;
         let mut on = binder.require_bool(on,"JOIN/ON")?;
+        quals::order(self,&mut on,full.columns.len(),&|| vec![0,width],quals::Place::On(sql::JoinKind::Inner));
         access::fold(self,&mut on);
         // NOT MATCHED sees only the source, NOT MATCHED BY SOURCE only the target.
         let source_only = full.without(0..width);

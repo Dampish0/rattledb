@@ -13,6 +13,35 @@ from the back, so late aggregate discovery in ORDER BY preserves indexes.
 4. Expand SELECT-list set-returning functions in lockstep and project.
 5. Apply the final ordering, DISTINCT or DISTINCT ON, OFFSET, and LIMIT.
 
+The conditions joined by AND in WHERE, HAVING or ON are not tested as written
+but from the cheapest to the dearest, as in PostgreSQL (`quals.rs`). That
+decides which error a query gives, if any: `WHERE 100 / i > 1 AND j = 5`
+divides only for the rows with `j = 5`. The planner sorts them once, before
+it chooses scans and indexes, and EXPLAIN shows the order.
+
+- A condition costs what its operators and functions do: 1 for most, the `COST`
+  of a function that a user made (100 unless given), 0 for constants, columns,
+  AND, OR, `IS NULL`, `CASE` and `COALESCE`, and half of 1 for each constant of
+  an IN list of up to 8, or 2 for a longer one. Casts count if PostgreSQL calls a
+  function for them.
+- Equal ones stay as written, but an equality goes behind the others.
+- What reads no column comes first, then the conditions on each table alone,
+  then the equality that joins two tables, then the rest, then `EXISTS` and `IN`
+  with a subquery. A condition on one table that calls a user's function waits
+  for the equality of the join.
+- A condition of HAVING without aggregates is tested before the groups are made,
+  unless there are several grouping sets.
+- [Policies](roles.md#row-policies) come first, but for cheap conditions
+  that can't tell anything about a hidden row.
+- CHECK, WITH CHECK, FILTER, `CASE`, the WHEN of a trigger and the WHERE of COPY
+  are tested as written.
+
+Known differences: PostgreSQL also tests equalities that it derives, such as
+`a = c` from `a = b AND b = c`. In a join, an error in a condition on one table
+may not come up for a row without a partner. The order of the tables in a join
+and the choice of an index can differ, and with them the first error. And a constant part that
+fails, such as `1 / 0`, is an error in PostgreSQL even if no row needs it.
+
 [Locking SELECT](locks.md) locks sorted candidates before OFFSET and LIMIT.
 LIMIT, OFFSET and window frame offsets can read the columns of outer queries,
 as in `LATERAL (… LIMIT t.n)`, but not those of their own (42P10).

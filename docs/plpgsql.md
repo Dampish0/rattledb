@@ -407,8 +407,8 @@ serialized path (0A000).
 
 ## Limits
 
-* LEAKPROOF, PARALLEL, COST and ROWS are recorded and have no effect on
-  plans. STRICT skips execution on null inputs.
+* LEAKPROOF, PARALLEL and ROWS are recorded and have no effect on plans. COST
+  decides [when a condition is tested](query.md#execution-order). STRICT skips execution on null inputs.
 * Not supported: the field names of a multi-OUT row or of a `record` result
   that has passed through a subquery (42809).
 * No `login` event triggers.

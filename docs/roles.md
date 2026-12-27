@@ -195,6 +195,10 @@ WITH CHECK tests new rows after BEFORE ROW triggers and falls back to USING.
 Superusers and BYPASSRLS roles bypass policies. Owners bypass them unless
 FORCE ROW LEVEL SECURITY is set. COPY FROM rejects protected targets.
 
+The policies are tested before the conditions of the query. As in PostgreSQL,
+only a condition that is cheaper than the first policy and can't tell anything about
+a hidden row, such as `id = 5`, may come before them.
+
 ## Security and upgrades
 
 For the bootstrap alias, HBA must select the same allowed method for

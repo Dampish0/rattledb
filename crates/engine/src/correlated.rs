@@ -253,25 +253,27 @@ pub(super) fn numbered(e: &Execution, b: &Bound, width: usize) -> Option<(usize,
 }
 
 /// Finds out for which rows of a table with `width` columns the `EXISTS`
-/// holds that `filter` starts with, so that arrays can tell. The columns that
+/// in `filter` holds, so that arrays can tell. The columns that
 /// the filter reads are marked then. False if that can't be, or the rest of
 /// the filter asks for more than columns.
 ///
-/// Arrays go on with a row that a condition gives an error for, and the next
-/// one may let go of it. So only the last condition may be one that can fail.
+/// `rows` is how many the table has. The other conditions come before the
+/// `EXISTS` and may leave few of them, so then its table may have no more.
 ///
 /// The subquery is read as a whole, which [`Plan::known`] would do as well
 /// when the second row asks or, if an index finds its rows, after
 /// [`LOOKUPS`]. So this is for a table with more rows, all of which ask.
-pub(super) fn foretold(e: &Execution, filter: &Bound, outer: &[Value], width: usize, read: &mut [bool]) -> Result<bool, SqlError> {
+pub(super) fn foretold(e: &Execution, filter: &Bound, outer: &[Value], width: usize, rows: usize, read: &mut [bool]) -> Result<bool, SqlError> {
     let terms = access::terms(Some(filter));
-    let Some((first, rest)) = terms.split_first() else { return Ok(false); };
-    let Some(plan) = asked(first) else { return Ok(false); };
+    let Some(term) = terms.iter().find(|t| asked(t).is_some()) else { return Ok(false); };
+    let Some(plan) = asked(term) else { return Ok(false); };
     let Some(id) = plan.id.0 else { return Ok(false); };
     if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(false); }
-    for t in rest { if !query::repeatable(t) || t.can_call() || !query::mark_columns(t, read) { return Ok(false); } }
-    let before = rest.split_last().map_or(rest, |(_, before)| before);
-    if !before.iter().all(|t| by_column::Test::of(e, t, outer, width).map_or(false, |t| t.harmless())) { return Ok(false); }
+    for t in &terms {
+        if std::ptr::from_ref(*t).addr() == std::ptr::from_ref(*term).addr() { continue; }
+        if !query::repeatable(t) || t.can_call() || !query::mark_columns(t, read) { return Ok(false); }
+    }
+    if terms.len() > 1 && !small(e, plan, rows)? { return Ok(false); }
     if !matches!(e.memo()?.matches.get(&id), Some(Seen::Known(_))) {
         match plan.learn(e, id, false) {
             Err(error) if final_error(&error) => return Err(error),
@@ -279,9 +281,15 @@ pub(super) fn foretold(e: &Execution, filter: &Bound, outer: &[Value], width: us
             _ => return Ok(false),
         }
     }
-    let Some((slot, ..)) = numbered(e, first, width) else { return Ok(false); };
+    let Some((slot, ..)) = numbered(e, term, width) else { return Ok(false); };
     if let Some(r) = read.get_mut(slot) { *r = true; }
     Ok(true)
+}
+
+/// Whether the subquery's table has at most `rows` rows.
+fn small(e: &Execution, plan: &query::Plan, rows: usize) -> Result<bool, SqlError> {
+    let Some((table, _)) = plan.base(e.engine)? else { return Ok(false); };
+    Ok(table.oid >= join::FIRST_USER && e.engine.tx()?.about(table.oid).map_or(false, |n| n <= rows))
 }
 
 /// The value of a subquery that the statement knows already.
@@ -314,12 +322,13 @@ pub(super) fn settled(e: &Execution, b: &Bound) -> Result<bool,SqlError> {
     Ok(true)
 }
 
-/// Says that a condition will be tested for many rows. If the first thing in
-/// it is an `EXISTS`, that doesn't wait for a second row to ask before it
-/// reads its table for all of them.
-pub(super) fn expected(e: &Execution, filter: Option<&Bound>) -> Result<(), SqlError> {
+/// Says that a condition will be tested for many rows, `rows` in all. An
+/// `EXISTS` in it then doesn't wait for a second row to ask before it reads its
+/// table for all of them, unless other conditions may leave few.
+pub(super) fn expected(e: &Execution, filter: Option<&Bound>, rows: usize) -> Result<(), SqlError> {
     let terms = access::terms(filter);
-    let Some(plan) = terms.first().and_then(|t| asked(t)) else { return Ok(()); };
+    let Some(plan) = terms.iter().find_map(|t| asked(t)) else { return Ok(()); };
+    if terms.len() > 1 && !small(e, plan, rows)? { return Ok(()); }
     let Some(id) = plan.id.0 else { return Ok(()); };
     if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(()); }
     e.memo()?.matches.entry(id).or_insert(Seen::Ran(1));

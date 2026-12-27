@@ -76,7 +76,11 @@ fn packed_arrays_answer_like_rows() {
             assert!(arrays == rows,"{} after {}: {:?} for {:?}",queries[at % queries.len()],change,arrays,rows);
         }
     }
-    // The division is asked before the last condition lets go of its row.
-    let early = "select count(*) from t where not exists (select 1 from k where k.a = t.a and k.g = 2) and 100 / (a - 300) > 1 and n = 0.005".to_string();
+    // The division is asked before the dearer condition lets go of its row, and
+    // after the cheaper one has, however they are written.
+    let known = "select count(*) from t where not exists (select 1 from k where k.a = t.a and k.g = 2)";
+    let early = format!("{} and a * 0 + 0 + 0 = 5 and 100 / (a - 300) > 1",known);
     for found in asked(&mut db,&budget,&[early]) { assert!(found == Err("22012"),"{:?}",found); }
+    let late = format!("{} and 100 / (a - 300) > 1 and n = 0.005",known);
+    for found in asked(&mut db,&budget,&[late]) { assert!(found == Ok(vec![vec![Some("0".to_string())]]),"{:?}",found); }
 }
