@@ -35,6 +35,7 @@ pub(crate) use deparse::{constraint, domain_check, domain_check_of, domain_check
 use deparse::*;
 use relations::*;
 use routines::*;
+pub(crate) use routines::routine_cost;
 use activity::*;
 pub(crate) use domains::{base as domain_base, REQUIRED};
 pub(crate) use activity::stamp;

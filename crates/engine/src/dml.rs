@@ -378,6 +378,7 @@ impl Engine {
                 let mut binder = Binder::query(self, Some(&scope), "WHERE");
                 let b = binder.bind(e)?;
                 let mut filter = binder.require_bool(b, "WHERE")?;
+                quals::order(self,&mut filter,scope.columns.len(),&|| scope.halves(table.columns.len()),quals::Place::Where);
                 access::fold(self,&mut filter);
                 Some(filter)
             }
@@ -525,11 +526,13 @@ impl Engine {
         let key_change = assignments.map_or(true,|values|tables.iter().chain(below.values()).any(|m| m.table.indexes.iter().any(|ix|
             ix.unique() && ix.eligible() && values.iter().any(|(i,_)|events.beneath(*i).map_or(false,|i| ix.keys.contains(&m.slot(i)))))));
         let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
+        let ahead = policy.as_ref().or(read.as_ref()).map_or(Vec::new(),|f| f.ahead(self,&access::terms(filter.as_ref()),table.columns.len()));
         let mut collect = |part:&Table,home:u32,tid:Option<store::Tid>,old:Row| -> Result<bool,SqlError> {
             // A row that a statement of the same WITH wrote is out of reach.
             if let Some(t) = tid {
                 if matches!(self.written(home,t)?,commands::Written::Same | commands::Written::Unseen) { return Ok(true); }
             }
+            for t in &ahead { if !holds(&execution,t,&old,&[])? { return Ok(true); } }
             for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
             self.check_cancel()?;
             let target = read_row(&old,part,tid)?;
@@ -598,6 +601,8 @@ impl Engine {
                 let mut binder = Binder::query(self, Some(&scope), "WHERE");
                 let b = binder.bind(e)?;
                 let mut filter = binder.require_bool(b, "WHERE")?;
+                let target = self.writable(&s.table.name)?.columns.len();
+                quals::order(self,&mut filter,scope.columns.len(),&|| scope.halves(target),quals::Place::Where);
                 access::fold(self,&mut filter);
                 Some(filter)
             }

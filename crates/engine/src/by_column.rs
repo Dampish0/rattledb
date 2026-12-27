@@ -598,10 +598,16 @@ fn textual(b: &Bound, n: usize) -> bool {
     b.children().into_iter().all(|c| textual(c,n))
 }
 
-/// Keeps the rows that pass all of the tests, as [`Test::keep`] does.
+/// Keeps the rows that pass all of the tests, as [`Test::keep`] does. After a
+/// test that couldn't tell because of an error, the next ones have no say: one
+/// of them might leave out the row that the error belongs to.
 pub(crate) fn every(tests: &[Test], engine: &Execution, from: &Loaded, keep: &mut Bits) -> bool {
     let mut sure = true;
-    for t in tests { sure = t.keep(engine,from,keep) && sure; }
+    for t in tests {
+        if t.keep(engine,from,keep) { continue; }
+        sure = false;
+        if !t.harmless() { break; }
+    }
     sure
 }
 
@@ -712,7 +718,14 @@ impl<'b> Tests<'b> {
     pub fn of(engine: &Execution, table: &Table, terms: &[&'b Bound], outer: &[Value]) -> Option<Tests<'b>> {
         if !worth(engine,table) { return None; }
         let mut list = Vec::new();
-        for t in terms { list.extend(Test::of(engine,t,outer,table.columns.len())); }
+        for t in terms {
+            match Test::of(engine,t,outer,table.columns.len()) {
+                Some(t) => list.push(t),
+                // It can fail for a row that a later one would leave out.
+                None if !join::quiet(t) => break,
+                None => {}
+            }
+        }
         if list.is_empty() { return None; }
         let mut slots = BTreeSet::new();
         for t in &list { t.slots(&mut slots); }

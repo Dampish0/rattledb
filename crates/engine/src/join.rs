@@ -101,6 +101,10 @@ impl Scope {
     /// How many of the columns are this query's own.
     fn own(&self) -> usize { self.columns.len().saturating_sub(self.outer.as_ref().map_or(0, |o| o.columns.len())) }
 
+    /// Where the columns of the table that a statement changes start, and those
+    /// of its other relations, if it has any.
+    pub fn halves(&self, target: usize) -> Vec<usize> { if self.names.len() < 2 { vec![0] } else { vec![0,target] } }
+
     /// The scope of a clause that is evaluated once for all rows, as LIMIT is.
     pub fn barring(&self, clause: &'static str) -> Scope {
         let n = self.columns.len();
@@ -806,12 +810,11 @@ fn reading<'a>(engine:&Execution<'a>,which:(u32,u32,u8,bool),terms:Vec<Bound>,wa
 impl Reading<'_> {
     fn each(&self,engine:&Execution,policy:Option<&policies::Filter>,emit:Emit) -> Result<(),SqlError> {
         let db = engine.engine;
-        let passes = |row: &mut Row| -> Result<bool,SqlError> {
-            for t in &self.terms { if !may_pass(engine,t,row)? { return Ok(false); } }
-            Ok(true)
-        };
+        let terms: Vec<&Bound> = self.terms.iter().collect();
+        let passes = |row: &mut Row| -> Result<bool,SqlError> { may_pass(engine,&terms,row) };
+        let ahead = policy.map_or(Vec::new(),|f| f.ahead(db,&terms,self.table.columns.len()));
         let tests = self.early.as_ref().filter(|_| self.path.whole() && self.path.reads().0.is_none())
-            .and_then(|_| by_column::Tests::of(engine,self.table,&self.terms.iter().collect::<Vec<_>>(),&[]));
+            .and_then(|_| by_column::Tests::of(engine,self.table,&terms,&[]));
         let kept = |batch: &mut store::Batch| match &tests {
             Some(t) => t.kept(engine,batch),
             None => Err(no_transaction()),
@@ -820,10 +823,10 @@ impl Reading<'_> {
             kept: tests.as_ref().map(|t| (t.wanted(),&kept as &dyn Fn(&mut store::Batch) -> Result<(Vec<bool>,bool),SqlError>)) };
         self.path.sifted(db,self.table,!db.objects.functions.is_empty(),self.early.as_ref().map(|_| &sieve),|part,tid,row| {
             db.check_cancel()?;
+            if !may_pass(engine,&ahead,row)? { return Ok(true); }
             if let Some(f) = policy { if !f.passes(db,row)? { return Ok(true); } }
             if self.system != 0 { system_columns::extend(&db.tx()?,part,self.system,tid,row)?; }
-            for t in &self.terms { if !may_pass(engine,t,row)? { return Ok(true); } }
-            emit(row)
+            if may_pass(engine,&terms,row)? { emit(row) } else { Ok(true) }
         })
     }
 
@@ -1325,6 +1328,8 @@ impl Step {
                 let mut binder = Binder::query(engine, Some(&on_scope), "JOIN conditions");
                 let b = binder.bind(e)?;
                 step.on = Some(binder.require_bool(b, "JOIN/ON")?);
+                let (left,own) = (step.left_width,scope.columns.len());
+                quals::arrange(engine,&mut step.on,own,&|| vec![0,left],quals::Place::On(join.kind));
                 if join.kind == JoinKind::Full && !access::terms(step.on.as_ref()).iter().any(|b| match &b.kind {
                     Kind::Const(Value::Bool(_)) => true,
                     Kind::Cmp(bind::CmpOp::Eq,a,b) => {
@@ -2392,14 +2397,31 @@ fn span(b: &Bound) -> Option<(usize,usize)> {
     b.children().into_iter().filter_map(span).reduce(|x,y| (x.0.min(y.0),x.1.max(y.1)))
 }
 
-/// Whether a term that is evaluated early lets `row` pass. One that fails
-/// does: a later join may drop the row, or else the whole filter reports it.
-fn may_pass(engine: &Execution, term: &Bound, row: &[Value]) -> Result<bool,SqlError> {
-    match holds(engine,term,row,&[]) {
-        Ok(passes) => Ok(passes),
-        Err(e) if correlated::final_error(&e) => Err(e),
-        Err(_) => Ok(true),
+/// Whether terms that are evaluated early let `row` pass. One that fails
+/// does, whatever the next ones say: a later join may drop the row, or else the
+/// whole filter reports it.
+fn may_pass(engine: &Execution, terms: &[&Bound], row: &[Value]) -> Result<bool,SqlError> {
+    for term in terms {
+        match holds(engine,term,row,&[]) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) if correlated::final_error(&e) => return Err(e),
+            Err(_) => return Ok(true),
+        }
     }
+    Ok(true)
+}
+
+/// The first column of each relation of a FROM clause.
+pub(super) fn starts(inputs: &[Input]) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut at = 0usize;
+    for input in inputs {
+        found.push(at);
+        for s in &input.steps { found.push(at.saturating_add(s.left_width)); }
+        at = at.saturating_add(input.width);
+    }
+    found
 }
 
 /// Whether every term can be true for `row`, read as if it followed `skip`
@@ -2412,8 +2434,7 @@ fn admits(engine: &Execution, terms: &[&Bound], skip: usize, row: &[Value]) -> R
         shifted.extend_from_slice(row);
     }
     let row = if skip == 0 { row } else { &shifted };
-    for t in terms { if !may_pass(engine,t,row)? { return Ok(false); } }
-    Ok(true)
+    may_pass(engine,terms,row)
 }
 
 /// The rows for which every term can be true, each read as if it followed
@@ -2449,8 +2470,19 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
     let tests = given::tests(engine,None,filter,total,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
-    let terms: Vec<&Bound> = tests.all().into_iter()
-        .filter(|t| (if alone { quiet(t) } else { repeatable(t) }) && span(t).map_or(false,|(a,b)| a >= ahead && b < total)).collect();
+    let mut terms: Vec<&Bound> = Vec::new();
+    // A term that has to wait may fail or do something for rows that a later
+    // one would drop. Those that can't fail are worth it all the same.
+    let mut waiting: Vec<(usize,usize)> = Vec::new();
+    for t in tests.all() {
+        let reach = span(t);
+        // Nothing is read if a condition that asks for no row says so.
+        if reach.is_none() && repeatable(t) && matches!(holds(engine,t,&[],&[]),Ok(false)) { return Ok(Vec::new()); }
+        if alone && !quiet(t) { if reach.map_or(false,|(_,b)| b < ahead) { continue; } else { break; } }
+        if !alone && !repeatable(t) { waiting.push(reach.unwrap_or((ahead,total))); continue; }
+        let Some((a,b)) = reach.filter(|(a,b)| *a >= ahead && *b < total) else { continue; };
+        if quiet(t) || !waiting.iter().any(|(x,y)| *x <= b && a <= *y) { terms.push(t); }
+    }
     let mut start = ahead;
     for input in inputs {
         let end = start.saturating_add(input.width);

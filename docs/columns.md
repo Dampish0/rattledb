@@ -83,7 +83,8 @@ The expressions (`crates/engine/src/by_column/input.rs`) are
 - `length(x)`, which reads the array alone
 
 Only the rows that pass are decoded. A condition that isn't in the list, or
-that fails with an error for some text, is tested on the rows that the others leave.
+that fails with an error for some text, is tested on the rows that the others leave. After a condition that can fail, such as
+`100 / a > 1`, the arrays test no more: a later one could remove the row before the error comes.
 
 ## Groups and aggregates
 
@@ -139,11 +140,11 @@ and `IN` and `NOT IN` with a subquery that selects one, look the number up in a 
 those that the subquery's table has. If its conditions are in the list above, the set is made from arrays,
 by [several threads](parallel.md) where they are allowed (`crates/engine/src/query/gathered.rs`).
 
-An `EXISTS` or `NOT EXISTS` of this kind that comes first in the `WHERE` of a query on a table of
+An `EXISTS` or `NOT EXISTS` of this kind in the `WHERE` of a query on a table of
 at least about 1000 rows is itself a condition on an array: the set is made before the first
-row is read, and the numbers of the outer rows are looked up block by block. This needs
-the conditions after it, but for the last, to be plain comparisons of a column. After
-one that can fail, such as `100 / a > 1`, another could remove the row before the error comes.
+row is read, and the numbers of the outer rows are looked up block by block. The other conditions are
+[tested before it](query.md#execution-order) and may leave few rows, so if there are any,
+the subquery's table must not have more rows than the query's.
 
 ## The first rows
 

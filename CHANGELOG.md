@@ -8,6 +8,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
+- Conditions joined by `AND` are tested from the cheapest to the dearest, as in PostgreSQL, instead of as written. `WHERE 100 / i > 1 AND j = 5` no longer fails for a row with `i = 0` that has another `j`, and a function with a high `COST` is called only for the rows that the other conditions leave.
 - A checkpoint no longer holds up all writers while it writes and syncs the pages. It spreads that work over the time until the next one, and `CHECKPOINT` holds up nobody either.
 - A thread prepares the disk space of the log, which commits had to do before. They write about half as much.
 - A prepared `SELECT` of one row by its primary key or another unique key, such as `SELECT name FROM users WHERE id = $1`, costs the server less processor time, about half with many clients, and more of them run per second.

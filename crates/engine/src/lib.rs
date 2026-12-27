@@ -143,6 +143,7 @@ mod casts;
 mod collations;
 mod languages;
 mod eval;
+mod quals;
 mod query;
 mod window;
 mod stats;
