@@ -358,7 +358,9 @@ fn durable_replay_twice() {
     reopened.check().unwrap();
 }
 
-fn restart(name: &str, records: &[Record]) -> (Btree, Arc<Log>) {
+fn restart(name: &str, records: &[Record]) -> (Btree, Arc<Log>) { restart_as(name, records, spec(Type::Text, false)) }
+
+fn restart_as(name: &str, records: &[Record], s: Spec) -> (Btree, Arc<Log>) {
     let log = Arc::new(Log(Mutex::new(records.to_vec())));
     let p = pool(name, 8, log.clone());
     let files = p.files();
@@ -371,7 +373,7 @@ fn restart(name: &str, records: &[Record]) -> (Btree, Arc<Log>) {
         }
         files.write_page(1, n, &data).unwrap();
     }
-    (Btree::open(p, 1, spec(Type::Text, false)).unwrap(), log)
+    (Btree::open(p, 1, s).unwrap(), log)
 }
 
 #[test]
@@ -957,4 +959,188 @@ fn parts_beside_changes() {
             assert!(held.len() > 600 && found.into_iter().collect::<Vec<_>>() == held);
         }
     }
+}
+
+/// Pairs in the form of a `Strip`: its bytes and where each begins.
+fn stored(spec: &Spec, pairs: &[(Vec<Value>, Tid)]) -> (Vec<u8>, Vec<u32>) {
+    let (mut bytes, mut starts) = (vec![9; 5], Vec::new());
+    for (key, tid) in pairs {
+        starts.push(bytes.len() as u32);
+        let key = spec.key(key).unwrap();
+        bytes.extend_from_slice(&(key.len() as u16 + 6).to_le_bytes());
+        bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&tid.0.to_be_bytes());
+        bytes.extend_from_slice(&tid.1.to_be_bytes());
+    }
+    (bytes, starts)
+}
+
+/// A key that is long for one number in `one`.
+fn uneven(n: u32, one: u32) -> Vec<Value> {
+    let tail = if n % one == 0 { 2400 } else { (n % 13) as usize };
+    vec![Value::Text(format!("{:07}{}", n, "q".repeat(tail)))]
+}
+
+/// Runs that begin with the key that the tree ends with. They go behind it by
+/// their addresses, but not into a unique index, and never before a pair.
+#[test]
+fn equal_keys_grow_by_their_addresses() {
+    let key = |n: u32| vec![Value::Int4((n / 7000) as i32)];
+    let s = spec(Type::Int4, false);
+    let (tree, log) = start("extend_equal", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let mut seed = 5;
+    let mut next = 0u32;
+    while next < 60_000 {
+        let count = [1, 40, 900, 2500][random(&mut seed) as usize % 4];
+        let pairs: Vec<_> = (next..next + count).map(|n| (key(n), (n, 1))).collect();
+        let (bytes, starts) = stored(&s, &pairs);
+        assert!(tree.extend(Strip::new(&bytes, &starts), &mut Each(&mut append)).unwrap());
+        next += count;
+        // The same key with an address before the last one.
+        let (bytes, starts) = stored(&s, &[(key(next - 1), (next - 1, 0))]);
+        assert!(!tree.extend(Strip::new(&bytes, &starts), &mut Each(&mut append)).unwrap());
+    }
+    tree.check().unwrap();
+    let model: Vec<Tid> = (0..next).map(|n| (n, 1)).collect();
+    both_ways(&tree, &model);
+    assert!(tree.lookup(&key(7000)) == Ok((7000..14_000).map(|n| (n, 1)).collect()));
+    let records = log.0.lock().unwrap().clone();
+    let (again, _) = restart_as("extend_equal_again", &records, s);
+    both_ways(&again, &model);
+
+    let s = spec(Type::Int4, true);
+    let (tree, log) = start("extend_equal_unique", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    for (n, fits) in [(0, true), (1, false), (7000, true)] {
+        let (bytes, starts) = stored(&s, &[(key(n), (n, 1))]);
+        assert!(tree.extend(Strip::new(&bytes, &starts), &mut Each(&mut append)) == Ok(fits));
+    }
+}
+
+/// Runs of every size behind trees of every height, beside single inserts
+/// and deletions, with short and long keys.
+#[test]
+fn a_tree_grows_at_its_end() {
+    for (round, one) in [2u32, 9, 400, 100_000].into_iter().enumerate() {
+        let s = spec(Type::Text, round % 2 == 0);
+        let (tree, log) = start(&format!("extend{}", round), 16, s.clone());
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let mut seed = round as u64 + 1;
+        let (mut next, mut model) = (0u32, Vec::new());
+        for step in 0..60 {
+            let count = [1, 2, 3, 40, 300, 2500][random(&mut seed) as usize % 6].min(if one < 10 { 300 } else { 2500 });
+            let pairs: Vec<_> = (next..next + count).map(|n| (uneven(n, one), (n, 1))).collect();
+            let (bytes, starts) = stored(&s, &pairs);
+            let strip = Strip::new(&bytes, &starts);
+            assert!(strip.len() == count as usize && strip.key(0).unwrap() == s.key(&pairs[0].0).unwrap());
+            assert!(tree.ends_before(strip.key(0).unwrap()).unwrap());
+            assert!(tree.extend(strip, &mut Each(&mut append)).unwrap());
+            assert!(!tree.ends_before(strip.key(0).unwrap()).unwrap());
+            // A second time they are behind nothing, and nothing changes.
+            let logged = log.0.lock().unwrap().len();
+            assert!(!tree.extend(strip, &mut Each(&mut append)).unwrap());
+            assert!(log.0.lock().unwrap().len() == logged);
+            model.extend((next..next + count).map(|n| (n, 1)));
+            next += count;
+            for _ in 0..random(&mut seed) % 4 {
+                let at = random(&mut seed) as usize % model.len();
+                let (n, _) = model.remove(at);
+                assert!(tree.delete(&uneven(n, one), (n, 1), &mut append) == Ok(true));
+                if model.is_empty() { break; }
+            }
+            if step % 5 == 0 {
+                assert!(tree.insert(&uneven(next, one), (next, 1), &mut append) == Ok(Inserted));
+                model.push((next, 1));
+                next += 1;
+            }
+            tree.check().unwrap();
+        }
+        both_ways(&tree, &model);
+        for (n, _) in model.iter().step_by(97) { assert!(tree.lookup(&uneven(*n, one)) == Ok(vec![(*n, 1)])); }
+        // The log alone gives the same pages.
+        let records = log.0.lock().unwrap().clone();
+        let (again, _) = restart_as(&format!("extend_again{}", round), &records, s.clone());
+        both_ways(&again, &model);
+    }
+}
+
+/// Leaves get full, and one that isn't last or is empty is left alone.
+#[test]
+fn an_extended_tree_is_full() {
+    let s = spec(Type::Int4, false);
+    let (tree, log) = start("extend_full", 64, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let pairs: Vec<_> = (0..40_000).map(|n| (vec![Value::Int4(n / 2)], (n as u32, 1))).collect();
+    for some in pairs.chunks(10_000) {
+        let (bytes, starts) = stored(&s, some);
+        assert!(tree.extend(Strip::new(&bytes, &starts), &mut Each(&mut append)).unwrap());
+    }
+    both_ways(&tree, &pairs.iter().map(|p| p.1).collect::<Vec<_>>());
+    let meta = tree.meta().unwrap();
+    let (mut leaves, mut full) = (0, 0);
+    for n in 1..tree.pool.files().num_pages(1).unwrap() {
+        let g = tree.pool.pin_read(1, n).unwrap();
+        let Ok(raw) = raw::Raw::read(g.page().unwrap()) else { continue; };
+        if raw.head.level != 0 { continue; }
+        leaves += 1;
+        if raw.used() + 13 > node::CAPACITY / 10 * 9 { full += 1; }
+    }
+    assert!(meta.height == 2 && full + 1 >= leaves);
+    // A smaller key belongs before others, wherever its row is.
+    let (bytes, starts) = stored(&s, &[(vec![Value::Int4(19_998)], (50_000, 1))]);
+    assert!(!tree.extend(Strip::new(&bytes, &starts), &mut Each(&mut append)).unwrap());
+    // Bytes that aren't pairs are an error, not a panic.
+    assert!(tree.extend(Strip::new(&[1, 2, 3], &[0, 2, 900]), &mut Each(&mut append)).is_err());
+    assert!(tree.extend(Strip::new(&[], &[]), &mut Each(&mut append)).unwrap());
+    tree.check().unwrap();
+}
+
+/// After a crash at any record the tree has either only what it had, with
+/// some of the new pairs, or all.
+#[test]
+fn interrupted_extensions() {
+    for (had, more) in [(0u32, 3u32), (0, 30), (1, 30), (5, 1), (40, 30), (40, 200), (300, 60)] {
+        let s = spec(Type::Text, false);
+        let (tree, log) = start(&format!("extend_cut{}_{}", had, more), 16, s.clone());
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        for i in 0..had { assert!(tree.insert(&wide(i), (i, 0), &mut append) == Ok(Inserted)); }
+        let from = log.0.lock().unwrap().len();
+        let pairs: Vec<_> = (had..had + more).map(|i| (wide(i), (i, 0))).collect();
+        let (bytes, starts) = stored(&s, &pairs);
+        let strip = Strip::new(&bytes, &starts);
+        assert!(tree.extend(strip, &mut Each(&mut append)).unwrap());
+        let all: Vec<Tid> = (0..had + more).map(|i| (i, 0)).collect();
+        both_ways(&tree, &all);
+        let records = log.0.lock().unwrap().clone();
+        for end in from..=records.len() {
+            let (recovered, wal) = restart(&format!("extend_cut{}_{}_{}", had, more, end), records.get(..end).unwrap());
+            let mut append = |r, n, op: &BtreeOp| wal.append(r, n, op);
+            let found = scan(&recovered, Unbounded, Unbounded, Forward);
+            assert!(found.len() >= had as usize && all.starts_with(&found));
+            both_ways(&recovered, &found);
+            // Undo takes the new ones out again, whether they are there or not.
+            for i in (had..had + more).rev() { recovered.delete(&wide(i), (i, 0), &mut append).unwrap(); }
+            both_ways(&recovered, all.get(..had as usize).unwrap());
+            assert!(recovered.meta().unwrap().pending.is_none());
+            for i in had..had + more { assert!(recovered.insert(&wide(i), (i, 0), &mut append) == Ok(Inserted)); }
+            both_ways(&recovered, &all);
+        }
+    }
+}
+
+/// `whole` gives what `encode` does, or nothing.
+#[test]
+fn whole_numbers_encode_alike() {
+    for (ty, make) in [(Type::Int2, (|n: i64| i16::try_from(n).ok().map(Value::Int2)) as fn(i64) -> Option<Value>),
+        (Type::Int4, |n| i32::try_from(n).ok().map(Value::Int4)), (Type::Int8, |n| Some(Value::Int8(n)))] {
+        let column = Column { ty, desc: false, nulls_first: false };
+        for n in [0i64, 1, -1, 255, 256, -32768, 32767, 32768, i32::MIN as i64, i32::MAX as i64, 1 << 31, i64::MIN, i64::MAX] {
+            let short = whole(&column, n).map(|(key, size)| key.get(..size).unwrap_or(&[]).to_vec());
+            let usual = make(n).and_then(|v| encode(&[column], &[v]).ok());
+            assert!(short == usual, "{}", n);
+        }
+        assert!(whole(&Column { ty, desc: true, nulls_first: false }, 1).is_none());
+    }
+    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false }, 1).is_none());
 }

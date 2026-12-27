@@ -65,6 +65,7 @@ class Node:
         self.db = root / str(i)
         self.log = root / f"log{i}"
         self.proc = None
+        self.check = True
 
     def start(self, upstream=None, *options):
         assert self.proc is None
@@ -74,9 +75,11 @@ class Node:
             cmd += ["--tls-cert", d / "chain.pem", "--tls-key", d / "server.key"]
         if upstream is not None:
             cmd += ["--standby-of", upstream_address(upstream)]
+        env = dict(os.environ, RATTLEDB_CHECK_INDEX="1")
+        if upstream is not None and self.check:
+            env["RATTLEDB_SNAPSHOT_CHECK"] = "1"  # each image that follows the log is compared with the store
         with self.log.open("wb") as out:
-            self.proc = subprocess.Popen([*cmd, *options], stdout=out, stderr=out,
-                                         env=dict(os.environ, RATTLEDB_CHECK_INDEX="1"))
+            self.proc = subprocess.Popen([*cmd, *options], stdout=out, stderr=out, env=env)
         wait(lambda: self.proc.poll() is not None or b"listening on" in self.log.read_bytes())
         assert self.proc.poll() is None, self.log.read_text()
 
@@ -94,6 +97,8 @@ class Node:
             raise
         self.proc = None
         assert code == (-9 if kill else 0), (code, self.log.read_text())
+        for lost in ("image disabled", "log not shown"):
+            assert lost not in self.log.read_text(), self.log.read_text()
 
     def backup(self, i=0):
         before = clock()
@@ -611,6 +616,9 @@ def restarts():
             assert query(p, "select * from t order by i").rows == query(r, "select * from t order by i").rows
         print("STOP/CONT reconnect, primary undo, 30 standby kills,", count, "writes passed")
     backlog()
+    images()
+    beside()
+    promises()
 
 
 def backlog():
@@ -652,12 +660,224 @@ def backlog():
     print("standby caught up with a long backlog over 4 kills, seen", *seen)
 
 
+def images():
+    """The images of a standby follow every kind of change, by row and by
+    entry, and go on after the promotion."""
+    lists = ("select k,n,md5(v) from r order by k", "select k,n from r where n between 10 and 40 order by n,k",
+             "select count(*),min(n),max(n) from r where n >= 0", "select * from s order by k",
+             "select k from r where v like 'w%' order by k")
+
+    def same(p, r):
+        caught_up(p, r)
+        for sql in lists:
+            assert query(p, sql).rows == query(r, sql).rows, sql
+        # Values are logged ahead of their use, so the standby's may be higher.
+        ahead = int(scalar(r, "last_value from q")) - int(scalar(p, "last_value from q"))
+        assert 0 <= ahead <= 40, ahead
+
+    two = ("--max-prepared-transactions", "4")
+    with cluster() as (a, b, _):
+        a.start(None, *two)
+        with connect(0) as p:
+            query(p, "create table r(k int primary key, n int, v text); create index rn on r(n); create table s(k int primary key, x text);"
+                     "create sequence q; insert into r select g, g % 50, repeat('v', g % 90) from generate_series(1,3000) g")
+            b.backup()
+            b.start(0, *two)
+            b.logged("streaming from")
+            defined = 0
+
+            def change(c, i, base):
+                nonlocal defined
+                k = base + rng.randrange(3000)
+                kind = rng.randrange(14)
+                if kind == 0:
+                    query(c, f"insert into r select g, g % 50, repeat('w', g % 200) from generate_series({base+10000+i*100},{base+10040+i*100}) g")
+                elif kind == 1:
+                    query(c, f"update r set n = n + 1 where k between {k} and {k+60}")
+                elif kind == 2:
+                    query(c, f"delete from r where k between {k} and {k+20}")
+                elif kind == 3:  # longer than a page, and back
+                    query(c, f"update r set v = repeat('w{i}', {rng.choice([3, 9000, 30000])}) where k = {k}")
+                elif kind == 4:
+                    query(c, f"begin; update r set n = -5 where k between {k} and {k+99}; rollback")
+                elif kind == 5:
+                    query(c, f"begin; savepoint x; delete from r where k between {k} and {k+9}; rollback to x; "
+                             f"insert into s values({base+i},'{i}'); commit")
+                elif kind == 6:
+                    query(c, f"begin; update r set v = v || 'p' where k = {k}; prepare transaction 'g{base}_{i}'")
+                    query(c, f"{rng.choice(['commit', 'rollback'])} prepared 'g{base}_{i}'")
+                elif kind == 7:
+                    query(c, "select nextval('q') from generate_series(1,40)")
+                elif kind == 8:
+                    query(c, "vacuum r")
+                elif kind == 9:
+                    query(c, f"insert into s values({k},'u') on conflict (k) do update set x = s.x || 'u'")
+                elif base == 0:  # definitions
+                    defined += 1
+                    query(c, rng.choice([
+                        "truncate s", "reindex index rn", f"create table t{i}(a int); insert into t{i} values(1)",
+                        f"alter table s add column c{i} int default {i}", "drop index rn; create index rn on r(n)",
+                        "alter table r alter v set not null", "checkpoint"]))
+
+            with connect(1) as r, connect(0) as other, ThreadPoolExecutor(2) as pool:
+                for turn in range(25):
+                    for done in [pool.submit(lambda c, base: [change(c, turn*20+j, base) for j in range(20)], c, base)
+                                 for c, base in ((p, 0), (other, 1000000))]:
+                        done.result()
+                    same(p, r)
+                    if turn % 8 == 7:
+                        r.close()
+                        b.stop(turn % 16 == 7)
+                        b.start(0, *two)
+                        r = connect(1)
+                expected = [query(p, sql).rows for sql in lists]
+                last = int(scalar(p, "last_value from q"))
+                old = connect(1)
+                query(old, "begin isolation level repeatable read; select count(*) from r", "T")
+                query(p, "delete from r where k % 7 = 3")
+                caught_up(p, r)
+                after = [query(p, sql).rows for sql in lists]
+                a.stop()
+                assert scalar(r, "pg_promote()") == "t"
+                assert [query(r, sql).rows for sql in lists] == after
+                # A block that began before goes on, and can't write.
+                assert [query(old, sql, "T").rows for sql in lists] == expected
+                error(old, "delete from r", "25006", "E")
+                query(old, "rollback")
+                old.close()
+                query(r, "begin; insert into r values(-1,20,'mine'); update r set n = 21 where k = -1; commit")
+                assert query(r, "select k,n from r where n = 21 and k < 0").rows == [["-1", "21"]]
+                assert int(scalar(r, "nextval('q')")) > last
+                r.close()
+        b.stop()
+        b.start(None, *two)
+        with connect(1) as r:
+            assert scalar(r, "n from r where k = -1") == "21"
+        b.stop()
+    print("images followed 1,000 changes,", defined, "of them to definitions or files, 3 restarts, a promotion")
+
+
+def beside():
+    """Statements on a standby run beside each other and beside its
+    replay, and never see half a transaction."""
+    with cluster() as (a, b, _):
+        b.check = False
+        a.start()
+        with connect(0) as p:
+            query(p, "create table l(k int primary key, n bigint, pad text); create table m(k int primary key, n bigint);"
+                     "insert into l select g,0,repeat('l',300) from generate_series(1,20000) g; insert into m select g,0 from generate_series(1,2000) g")
+            b.backup()
+            b.start(0)
+            b.logged("streaming from")
+            with connect(1) as slow, connect(1) as r, ThreadPoolExecutor(1) as pool:
+                caught_up(p, r)
+                begin = clock()
+                asleep = pool.submit(query, slow, "select count(*), pg_sleep(2) from m where k = 1")
+                time.sleep(.1)
+                for i in range(20):
+                    query(p, f"insert into m values({-i-1},0)")
+                    caught_up(p, r)
+                    assert scalar(r, "count(*) from m where k < 0") == str(i + 1)
+                assert not asleep.done(), "a sleeping reader held up the replay"
+                asleep.result()
+                assert clock() - begin >= 2
+            b.stop()
+            # A backlog, one transaction of which doesn't fit in memory at once.
+            for i in range(40):
+                query(p, f"begin; update l set n = n + {i+1}, pad = repeat('{i%10}',300) where k % 4 = {i%4}; "
+                         f"update m set n = n + {(i+1)*5000}  where k = {i%2000+1}; commit")
+            query(p, "begin; insert into l select g,1,repeat(md5(g::text),20) from generate_series(100001,200000) g; "
+                     "update m set n = n + 100000 where k = 1; commit")
+            b.start(0)
+            stop = threading.Event()
+
+            def reader():
+                n, worst, seen = 0, 0, set()
+                with connect(1) as c:
+                    while not stop.is_set():
+                        start = clock()
+                        x, y = query(c, "select (select sum(n) from l), (select sum(n) from m)").rows[0]
+                        worst = max(worst, clock() - start)
+                        assert x == y, (x, y)
+                        n += 1
+                        seen.add(x)
+                return n, worst, len(seen)
+
+            with connect(1) as r, ThreadPoolExecutor(4) as pool:
+                readers = [pool.submit(reader) for _ in range(4)]
+                try:
+                    caught_up(p, r)
+                    time.sleep(.2)
+                finally:
+                    stop.set()
+                done = [x.result() for x in readers]
+                total = scalar(p, "sum(n) from l")
+                assert scalar(r, "sum(n) from l") == scalar(r, "sum(n) from m") == total
+            b.stop(True)
+            b.start(0)
+            with connect(1) as r:
+                assert scalar(r, "sum(n) from l") == total
+            b.stop()
+        a.stop()
+    print("4 readers beside the replay: statements, longest s, states", *((n, round(w, 2), k) for n, w, k in done))
+
+
+def promises():
+    """What a synchronous standby has confirmed is on its disk, wherever
+    in an installation it is killed."""
+    kept = 0
+    with cluster() as (a, b, _):
+        b.check = False
+        a.start()
+        with connect(0) as p:
+            query(p, "create table t(k int primary key, v text); create index tv on t(v)")
+            query(p, "select pg_create_physical_replication_slot('b')")
+        b.backup()
+        a.stop()
+        for turn in range(12):
+            a.start(None, "--sync-standbys", "1")
+            b.start(0, "--slot", "b")
+            b.logged("streaming from")
+            acked = []
+
+            def writer(n):
+                with connect(0) as w:
+                    mine = 0
+                    try:
+                        while True:
+                            size = 400 if mine % 5 == n else 5
+                            query(w, f"insert into t select {turn*10000000+n*1000000+mine*2000}+g, repeat('{n}',700) || g from generate_series(1,{size}) g")
+                            acked.append((turn*10000000+n*1000000+mine*2000, size))
+                            mine += 1
+                    except (pgclient.ProtocolError, OSError):
+                        pass
+
+            with ThreadPoolExecutor(3) as pool:
+                writers = [pool.submit(writer, n) for n in range(3)]
+                time.sleep(rng.uniform(.4, 1.6))
+                b.stop(True)
+                a.stop(True)
+                for w in writers:
+                    w.result()
+            # With nobody to ask, it has only what is on its own disk.
+            b.start(0, "--slot", "b")
+            with connect(1) as r:
+                for first, size in acked:
+                    assert scalar(r, f"count(*) from t where k > {first} and k <= {first+2000}") == str(size), (turn, first)
+                assert scalar(r, "count(*) from (select k from t where v >= '' order by v) x") == scalar(r, "count(*) from t")
+            kept += len(acked)
+            b.stop()
+    print("standby killed 12 times during installations kept all", kept, "acknowledged commits")
+
+
 def longrows():
-    """Rows over several pages: in the backup, streamed, cut off by kills, undone and promoted."""
+    """Rows over several pages, and a table whose rows ALTER TABLE writes anew: in the backup, streamed, cut off by kills, undone
+    and promoted."""
     def same(p, r):
         caught_up(p, r)
         for q in ("select i, length(v), md5(v), n from t order by i", "select count(*), sum(length(v)) from t where n >= 0",
-                  "select i from t where n between 3 and 40 order by i"):
+                  "select i from t where n between 3 and 40 order by i", "select w::text from w order by id",
+                  "select id from w where n between 10 and 40 and n + 0 > 0 order by n, id"):
             assert query(p, q).rows == query(r, q).rows, q
 
     def text(i, size):
@@ -667,6 +887,8 @@ def longrows():
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key, v text, n int); create index on t(n)")
+            query(p, "create table w(id int primary key, n int); insert into w select g, g % 500 from generate_series(1, 5000) g; "
+                     "create index on w(n)")
             for i in range(20):
                 query(p, f"insert into t values({i}, {text(i, 100 + 150 * i)}, {i})")
             b.backup()
@@ -682,6 +904,13 @@ def longrows():
                           f"delete from t where i = {j}")[i % 4])
                 if i % 10 == 7:
                     query(p, "vacuum full t")
+                if i % 10 == 3:
+                    query(p, f"alter table w add r{i} float8 default random(), add g{i} int generated always as (n + {i}) stored")
+                    query(p, f"insert into w(id, n) values({5000 + i}, {i}); delete from w where id = {i}")
+                if i % 10 == 9:
+                    query(p, f"begin; alter table w alter r{i - 6} type text; update w set n = n + 1 where id % 9 = 0; "
+                             f"alter table w drop g{i - 6}; commit")
+                    query(p, "begin; alter table w add gone uuid default gen_random_uuid(); rollback")
                 if i % 8 == 0:
                     b.stop(True)
                     b.start(0)
@@ -691,6 +920,7 @@ def longrows():
                 moves = 0
                 while not copying.done() or moves < 3:
                     query(p, "vacuum full t")
+                    query(p, f"alter table w alter id type {'bigint' if moves % 2 else 'numeric'}")
                     moves += 1
                 copying.result()
             c.start(0)
@@ -802,6 +1032,62 @@ def reuse():
             held(r)
         b.stop()
     print(f"{end} rows went through a queue whose index grew to {before + grown} bytes: 4 standby kills, a backup during {turns} VACUUM, promotion")
+
+
+def eager():
+    """Clients that write as soon as the server is a primary: the only error they ever see says that it isn't one yet."""
+    rounds, writers, early = 8, 6, 0
+    for n in range(rounds):
+        with cluster() as (a, b, _):
+            a.start()
+            with connect(0) as p:
+                # More definitions to read make the promotion longer.
+                query(p, "".join(f"create table d{i}(i int primary key, v text default 'x');" for i in range(150)))
+                query(p, "create table t(w int, i int, primary key(w, i))")
+            b.backup()
+            b.start(0)
+            with connect(0) as p, connect(1) as r:
+                caught_up(p, r)
+            a.stop(True)
+            done, wrong, refused = threading.Event(), [], [0] * writers
+
+            def write(w):
+                kept = []
+                with connect(1) as r:
+                    i = 0
+                    while not done.is_set() or not kept:
+                        i += 1
+                        result = r.query(f"insert into t values({w}, {i})").results[-1]
+                        if not result.error:
+                            kept.append(i)
+                        elif result.error["C"] == "25006" and not kept:
+                            refused[w] += 1
+                        else:
+                            wrong.append((w, i, len(kept), result.error))
+                            break
+                return kept
+
+            with ThreadPoolExecutor(writers) as pool:
+                all_ = [pool.submit(write, w) for w in range(writers)]
+                try:
+                    time.sleep(.1)
+                    if n % 2:
+                        with connect(1) as r:
+                            assert scalar(r, "pg_promote()") == "t"
+                    else:
+                        b.proc.send_signal(signal.SIGUSR1)
+                    time.sleep(.5)
+                finally:
+                    done.set()
+                kept = [f.result() for f in all_]
+            assert not wrong, (n, wrong)
+            assert all(refused), refused
+            early += sum(refused)
+            with connect(1) as r:
+                rows = [[str(w), str(i)] for w in range(writers) for i in kept[w]]
+                assert query(r, "select w, i from t order by w, i").rows == rows
+            b.stop()
+    print(f"{writers} clients wrote through {rounds} promotions: {early} refusals before, no other error")
 
 
 def failover():
@@ -1030,6 +1316,7 @@ def stats(name, values):
 
 def measure():
     with cluster() as (a, b, follower):
+        b.check = False
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key); create table payload(v text)")
@@ -1182,7 +1469,7 @@ def databases():
 
 
 if __name__ == "__main__":
-    cases = (baseline, wire, converge, restarts, longrows, reuse, failover, slots, checkpoints, databases, measure)
+    cases = (baseline, wire, converge, restarts, images, beside, promises, eager, longrows, reuse, failover, slots, checkpoints, databases, measure)
     chosen = sys.argv[1:] or [f.__name__ for f in cases]
     for name in chosen:
         next(f for f in cases if f.__name__ == name)()

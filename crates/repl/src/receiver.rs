@@ -1,5 +1,5 @@
-//! One reconnecting receiver. Unfinished ranges live only in a staging
-//! file. Feedback never counts a staged byte as flushed.
+//! One reconnecting receiver. An unfinished range is in memory, or in a file
+//! without a name if it is long. Feedback never counts a byte of it as flushed.
 use super::*;
 use ranges::PART;
 use std::thread::{Builder, Scope, ScopedJoinHandle};
@@ -8,6 +8,9 @@ use transport::*;
 /// A range that comes so many milliseconds after another one was waiting for
 /// that.
 const AT_ONCE: u64 = 20;
+
+/// So many bytes of ranges may wait for the installation of the one before.
+const MOST: u64 = 48 * 1024 * 1024;
 
 fn identify(sock: &mut TcpStream) -> Result<(History, u64), SqlError> {
     let values = row(sock, "IDENTIFY_SYSTEM", 4)?;
@@ -39,7 +42,7 @@ fn receive(node: &Node, host: &dyn Host, address: &str, slot: Option<&str>, dela
     let mut sock = connect(address)?;
     let (history, primary) = identify(&mut sock)?;
     let s = node.lock()?;
-    let mut at = s.end;
+    let mut at = s.meta.received.unwrap_or(s.end);
     if !history.follows(&s.meta.history, at) || at > primary {
         return Err(error("timeline or system identifier diverged; refusing upstream"));
     }
@@ -51,8 +54,7 @@ fn receive(node: &Node, host: &dyn Host, address: &str, slot: Option<&str>, dela
     };
     query(&mut sock, &format!("START_REPLICATION {}PHYSICAL {} TIMELINE {}", prefix, lsn(at), history.timeline()))?;
     if frame(&mut sock, 4096)? != (b'W', vec![0,0,0]) { return Err(bad()); }
-    let mut pending = staging(node)?;
-    host.install(&history, &mut pending, at, at)?;
+    host.install(&history, &mut empty(node, at), false)?;
     eprintln!("streaming from {} at {} timeline {}", address, lsn(at), history.timeline());
     *delay = 50;
     let addr = sock.peer_addr().map_err(io)?;
@@ -61,20 +63,12 @@ fn receive(node: &Node, host: &dyn Host, address: &str, slot: Option<&str>, dela
         latest: primary, ..Receiver::default() });
     // A range that is still being installed has ended before this returns.
     let mut result = Ok(());
-    std::thread::scope(|s| result = take_ranges(node, host, &history, &mut sock, pending, at, s));
+    std::thread::scope(|s| result = take_ranges(node, host, &history, &mut sock, at, s));
     result
 }
 
-/// An empty file for a range. One that is still in use keeps its contents, but
-/// has no name any more and is gone when it is closed.
-fn staging(node: &Node) -> Result<File, SqlError> {
-    let path = format!("{}/krait.receive", node.dir);
-    match fs::remove_file(path.as_str()) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
-        _ => {}
-    }
-    OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path.as_str()).map_err(io)
-}
+/// A range that begins at `at`.
+fn empty(node: &Node, at: u64) -> Range { Range::new(&format!("{}/krait.receive", node.dir), at) }
 
 /// A range that another thread installs, and its end.
 struct Running<'s> {
@@ -90,14 +84,25 @@ fn finish(running: &mut Option<Running<'_>>, at: &mut u64) -> Result<(), SqlErro
     Ok(())
 }
 
+/// Install a range that is complete, and make `range` an empty one after it.
+fn install(node: &Node, host: &dyn Host, history: &History, range: &mut Range, behind: bool) -> Result<(), SqlError> {
+    let mut all = std::mem::replace(range, empty(node, range.end()));
+    all.finish()?;
+    host.install(history, &mut all, behind)
+}
+
 /// Receive one range after the other from `at` on and install them in order.
-/// While the primary has more, the next one arrives during that.
-fn take_ranges<'s, 'e>(node: &'e Node, host: &'e dyn Host, history: &'e History, sock: &mut TcpStream, mut pending: File,
+/// While the primary has more, the next ones arrive during that, and are
+/// installed as one: the disk is then synced less often.
+fn take_ranges<'s, 'e>(node: &'e Node, host: &'e dyn Host, history: &'e History, sock: &mut TcpStream,
     mut at: u64, scope: &'s Scope<'s, 'e>) -> Result<(), SqlError> {
-    // Where the range that arrives begins, how far it has, and its end.
+    // The range that arrives, where it begins, how far it has, and its end.
+    let mut pending = empty(node, at);
     let mut from = at;
     let mut written = at;
     let mut target = at;
+    // Where the primary's last range began, which may lie within this one.
+    let mut last = at;
     let mut running: Option<Running<'_>> = None;
     // When a range had arrived that the primary had cut off, and whether this
     // one came at once after such a one.
@@ -118,7 +123,14 @@ fn take_ranges<'s, 'e>(node: &'e Node, host: &'e dyn Host, history: &'e History,
         match *kind {
             b'k' if body.len() == 17 => {
                 finish(&mut running, &mut at)?;
+                if written == target && from < written {
+                    install(node, host, history, &mut pending, false)?;
+                    at = written;
+                    from = written;
+                    last = written;
+                }
                 if long(&mut body)? < at { return Err(bad()); }
+                node.level.store(true, Ordering::Release);
                 long(&mut body)?;
                 if body == [0] { continue; }
                 if body != [1] { return Err(bad()); }
@@ -127,30 +139,35 @@ fn take_ranges<'s, 'e>(node: &'e Node, host: &'e dyn Host, history: &'e History,
                 if long(&mut body)? != written { return Err(bad()); }
                 let end = long(&mut body)?;
                 long(&mut body)?;
-                if from == written {
+                if written == target {
                     target = end;
                     behind = full.map_or(false, |t| t.elapsed() < Duration::from_millis(AT_ONCE));
                 }
                 if end != target || body.is_empty() || body.len() > chunk(written, end) { return Err(bad()); }
-                pending.write_all(body).map_err(io)?;
+                pending.push(body)?;
                 written = written.checked_add(body.len() as u64).ok_or_else(bad)?;
                 if written == target {
-                    finish(&mut running, &mut at)?;
-                    pending.seek(SeekFrom::Start(0)).map_err(io)?;
-                    let cut = written.saturating_sub(from) >= PART;
-                    if cut && behind {
-                        // The primary hears of this range with a later answer.
-                        let mut input = std::mem::replace(&mut pending, staging(node)?);
-                        let thread = Builder::new().spawn_scoped(scope, move || host.install(history, &mut input, from, target)).map_err(io)?;
-                        running = Some(Running { end: written, thread });
-                    } else {
-                        host.install(history, &mut pending, from, written)?;
-                        at = written;
-                        pending.set_len(0).map_err(io)?;
-                        pending.seek(SeekFrom::Start(0)).map_err(io)?;
-                    }
-                    from = written;
+                    let cut = written.saturating_sub(last) >= PART;
+                    last = written;
+                    node.level.store(!cut, Ordering::Release);
                     full = if cut { Some(Instant::now()) } else { None };
+                    let size = written.saturating_sub(from);
+                    if cut && behind && running.as_ref().map_or(false, |r| !r.thread.is_finished()) && size < MOST {
+                        // The one before isn't done: take in more.
+                    } else {
+                        finish(&mut running, &mut at)?;
+                        if cut && behind {
+                            // The primary hears of this range with a later answer.
+                            let mut range = std::mem::replace(&mut pending, empty(node, written));
+                            range.finish()?;
+                            let thread = Builder::new().spawn_scoped(scope, move || host.install(history, &mut range, true)).map_err(io)?;
+                            running = Some(Running { end: written, thread });
+                        } else {
+                            install(node, host, history, &mut pending, cut)?;
+                            at = written;
+                        }
+                        from = written;
+                    }
                 }
             }
             _ => return Err(bad()),

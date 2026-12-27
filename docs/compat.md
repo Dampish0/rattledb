@@ -202,6 +202,8 @@ Known differences, kept out of those files:
 | A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
 | An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
 | `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
+| `ALTER TABLE` while a cursor of the same transaction reads the table | 55006 | accepted; the cursor goes on with the old rows. If the ALTER wrote every row of about 1,000 or more anew, `WHERE CURRENT OF` that cursor fails with 40001 |
+| Two volatile defaults in one `ALTER TABLE`, such as two columns with `DEFAULT random()` after `setseed()` | values are drawn row by row | values are drawn column by column |
 | Foreign keys that reference a partitioned table, in `pg_constraint` | one more row for each partition | one row |
 | `ROW(1, 'x'::text)` in a stored default, printed back | keeps the cast | `ROW(1, 'x')` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |

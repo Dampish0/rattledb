@@ -25,7 +25,7 @@ use tls::Stream as TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use store::Store;
+use store::{Installed, Range, Store};
 use sqlbase::SqlError;
 use types::Value;
 
@@ -38,7 +38,9 @@ pub trait Host: Sync {
     /// The stop position and the last commit timestamp through it.
     fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError>;
     fn snapshot(&self, pid: u32) -> Result<Snapshot, SqlError>;
-    fn install(&self, history: &History, input: &mut File, start: u64, end: u64) -> Result<(), SqlError>;
+    /// Install a range that ends between two transactions. `behind`: the
+    /// primary has more.
+    fn install(&self, history: &History, range: &mut Range, behind: bool) -> Result<(), SqlError>;
 }
 
 fn io(e: std::io::Error) -> SqlError { SqlError::new("08006", format!("replication I/O: {}", e)) }
@@ -148,6 +150,14 @@ struct Peer {
     flush: u64,
     apply: u64,
     keep: u64,
+    /// When its slot was saved last.
+    saved: Instant,
+}
+
+/// Up to where the standby on this slot has the log. The slot itself says what
+/// was saved of that, and only log before it may go.
+fn confirmed(peers: &BTreeMap<u32, Peer>, name: &str, pos: u64) -> u64 {
+    peers.values().filter(|p| p.slot.as_deref() == Some(name)).fold(pos, |pos, p| pos.max(p.flush))
 }
 
 struct State {
@@ -172,6 +182,11 @@ pub struct Node {
     /// Set once this was found to be no standby. It never becomes one again,
     /// so the statements that ask from then on needn't take the lock.
     primary: AtomicBool,
+    /// Set by a promotion, whose thread may not have published the definitions
+    /// of a primary yet. See `turned`.
+    turning: AtomicBool,
+    /// Whether a standby has caught up.
+    level: AtomicBool,
     pub sessions: std::sync::Arc<dyn Sessions>,
 }
 
@@ -196,7 +211,7 @@ impl Node {
         let archived = archive::begin(dir, archive, end)?;
         let state = State { meta, end, pruned: 0, archived, stats: Stats::default(), receiver: None,
             peers: BTreeMap::new(), backups: BTreeMap::new(), temporary: BTreeMap::new(), transfer: None, serial: 0 };
-        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false) };
+        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false), turning: AtomicBool::new(false), level: AtomicBool::new(false) };
         if promote {
             node.promote(&store)?;
             standard::retire(dir)?;
@@ -231,6 +246,7 @@ impl Node {
             for (&pid, p) in &s.peers {
                 if p.slot.as_deref() == Some(name.as_str()) { active = Some(pid); }
             }
+            let pos = confirmed(&s.peers, name, pos);
             let left = self.cap.map(|limit| limit.saturating_sub(s.end.saturating_sub(pos)));
             slots.push(Slot { name: name.clone(), temporary: false, active, restart: if lost { None } else { Some(pos) }, lost,
                 spare: if lost { None } else { left.and_then(|n| i64::try_from(n).ok()) } });
@@ -254,6 +270,13 @@ impl Node {
         if !standby { self.primary.store(true, Ordering::Release); }
         standby
     }
+
+    /// Whether this became a primary just now. Asked after `standby` said no.
+    pub fn turning(&self) -> bool { self.turning.load(Ordering::Acquire) }
+
+    /// The caller has had the installer lease since `turning`, and whoever
+    /// promotes keeps it until the definitions are published.
+    pub fn turned(&self) { self.turning.store(false,Ordering::Release); }
 
     /// The state, but nothing if it is locked and `busy` says that a range is
     /// being installed, which takes long.
@@ -286,8 +309,9 @@ impl Node {
         for &start in s.backups.values() { keep = keep.min(start); }
         if let Some(t) = &s.transfer { keep = keep.min(t.start); }
         let mut changed = false;
+        let s = &mut *s;
         for (name, pos) in &mut s.meta.slots {
-            if self.cap.map_or(false, |limit| end.saturating_sub(*pos) > limit) {
+            if self.cap.map_or(false, |limit| end.saturating_sub(confirmed(&s.peers, name, *pos)) > limit) {
                 eprintln!("replication slot {} invalidated: max-slot-wal-keep exceeded", name);
                 *pos = u64::MAX;
                 changed = true;
@@ -298,6 +322,32 @@ impl Node {
         if keep / wal::DEFAULT_SEGMENT_SIZE > s.pruned / wal::DEFAULT_SEGMENT_SIZE {
             s.pruned = store.prune(keep)?;
         }
+        Ok(())
+    }
+
+    /// A connection has ended. Its slot goes on from where it was.
+    fn leave(&self, pid: u32) -> Result<(), SqlError> {
+        let mut s = self.lock()?;
+        s.backups.remove(&pid);
+        let Some(peer) = s.peers.remove(&pid) else { return Ok(()) };
+        self.save_slot(&mut s, &peer)
+    }
+
+    fn save_slot(&self, s: &mut State, peer: &Peer) -> Result<(), SqlError> {
+        let Some(pos) = peer.slot.as_ref().and_then(|name| s.meta.slots.get_mut(name)) else { return Ok(()) };
+        if peer.flush <= *pos { return Ok(()); }
+        *pos = peer.flush;
+        s.meta.write(&self.dir)
+    }
+
+    /// Give up log that a standby doesn't need since its last restart point,
+    /// unless a backup does. A primary does it whenever it publishes.
+    pub fn tidy(&self, store: &Store) -> Result<(), SqlError> {
+        let s = self.lock()?;
+        if s.meta.received.is_none() { return Ok(()); }
+        let mut keep = s.transfer.as_ref().map_or(u64::MAX, |t| t.start);
+        for &start in s.backups.values() { keep = keep.min(start); }
+        store.prune(keep)?;
         Ok(())
     }
 
@@ -349,36 +399,62 @@ impl Node {
         meta.received = None;
         meta.write(&self.dir)?;
         store.promote()?;
+        self.turning.store(true,Ordering::Release);
         s.meta = meta;
         eprintln!("promoted to timeline {} at {}", s.meta.history.timeline(), lsn(s.end));
         Ok(())
     }
 
     /// A killed receiver either discards the suffix or repeats it in full.
-    /// The caller refreshes engine definitions before releasing readers.
-    pub fn install(&self, store: &Store, history: &History, input: &mut File, start: u64, end: u64)
-        -> Result<(), SqlError> {
-        let mut s = self.lock()?;
-        if s.meta.received != Some(start) || !history.follows(&s.meta.history, start) ||
-            store.position()? != start || end < start { return Err(error("stale replication stream")); }
-        if start == end && *history == s.meta.history { return Ok(()); }
-        let mut meta = s.meta.clone();
+    /// The caller has the installer lease, and refreshes the definitions
+    /// before it releases readers.
+    ///
+    /// The lock is free while the log is written and repeated: positions and
+    /// the state of the receiver can be read meanwhile.
+    pub fn install(&self, store: &Store, history: &History, range: &mut Range, behind: bool) -> Result<Installed, SqlError> {
+        let (start, end) = (range.start(), range.end());
+        let mut next = history.clone();
         // Do not claim a child timeline until its fork point has arrived.
-        meta.history = history.clone();
-        meta.history.forks.retain(|(fork, _)| *fork <= end);
-        if start != end {
-            let (checkpoint, decision) = store.receive(&mut std::io::BufReader::new(input), end)?;
-            if decision { meta.timestamp = now(); }
+        next.forks.retain(|(fork, _)| *fork <= end);
+        {
+            let mut s = self.lock()?;
+            if s.meta.received != Some(start) || !history.follows(&s.meta.history, start) ||
+                store.position()? != start || end < start { return Err(error("stale replication stream")); }
+            if start == end {
+                if next != s.meta.history {
+                    let mut meta = s.meta.clone();
+                    meta.history = next;
+                    meta.write(&self.dir)?;
+                    s.meta = meta;
+                }
+                return Ok(Installed { defined: false });
+            }
+        }
+        let decided = range.summary().decided;
+        let installed = store.install(range, behind, &|| {
+            let mut s = self.lock()?;
+            let mut meta = s.meta.clone();
+            meta.history = next.clone();
+            if decided { meta.timestamp = now(); }
             meta.received = Some(end);
             meta.write(&self.dir)?;
-            store.replay(start, checkpoint, s.backups.values().copied().min().unwrap_or(u64::MAX))?;
-        } else {
-            meta.write(&self.dir)?;
-        }
-        s.meta = meta;
-        s.end = end;
+            s.meta = meta;
+            Ok(())
+        })?;
+        Ok(installed)
+    }
+
+    /// Readers find all that this standby has repeated. The caller has the
+    /// installer lease.
+    pub fn shown(&self, store: &Store) -> Result<(), SqlError> {
+        let end = store.position()?;
+        let mut s = self.lock()?;
+        if s.meta.received == Some(end) { s.end = end; }
         Ok(())
     }
+
+    /// Whether this standby has, or had not long ago, all that the primary has.
+    pub fn level(&self) -> bool { self.level.load(Ordering::Acquire) }
 
     pub fn function(&self, store: &Store, admin: bool, name: &str, args: &[Value]) -> Result<Value, SqlError> {
         match name {
@@ -410,8 +486,9 @@ impl Node {
                 Some(Value::Lsn(at)) => Value::Text(standard::filename(s.meta.history.timeline(), *at)),
                 _ => Value::Null,
             }),
-            "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" =>
-                Ok(s.meta.received.map_or(Value::Null, Value::Lsn)),
+            "pg_last_wal_receive_lsn" => Ok(s.meta.received.map_or(Value::Null, Value::Lsn)),
+            // What is received may still have to be repeated.
+            "pg_last_wal_replay_lsn" => Ok(if standby { Value::Lsn(s.end) } else { Value::Null }),
             "pg_last_xact_replay_timestamp" if s.meta.timestamp != 0 =>
                 types::Temporal::recv(types::TimeKind::Timestamptz, &s.meta.timestamp.to_be_bytes()).map(Value::Temporal),
             "pg_last_xact_replay_timestamp" => Ok(Value::Null),

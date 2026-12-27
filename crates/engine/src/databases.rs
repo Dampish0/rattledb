@@ -455,7 +455,7 @@ impl Engine {
             d.name = new;
         } else if c.eat("owner") {
             c.need("to")?;
-            let role = c.id()?;
+            let role = roles::role_name(c)?;
             let new = self.role_id(&role)?;
             if new != d.owner {
                 self.require_owner(id, "database", &name)?;

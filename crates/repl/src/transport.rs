@@ -52,6 +52,9 @@ pub fn query(sock: &mut TcpStream, text: &str) -> Result<(), SqlError> {
 
 pub fn connect(address: &str) -> Result<TcpStream, SqlError> {
     let mut sock = tls::connect(address).map_err(|e| SqlError::new("08006",e))?;
+    // Each message with log gets a short answer of its own. Without this the
+    // second one would wait until the primary's system confirms the first.
+    sock.set_nodelay(true).map_err(io)?;
     sock.set_read_timeout(Some(Duration::from_secs(5))).map_err(io)?;
     sock.set_write_timeout(Some(Duration::from_secs(5))).map_err(io)?;
     let user = std::env::var("RATTLEDB_REPL_USER").unwrap_or_else(|_| "postgres".to_string());
@@ -119,6 +122,19 @@ pub fn removed(pos: u64) -> SqlError {
 pub fn chunk(pos: u64, end: u64) -> usize {
     end.saturating_sub(pos).min(wal::DEFAULT_SEGMENT_SIZE.saturating_sub(pos % wal::DEFAULT_SEGMENT_SIZE))
         .min(CHUNK as u64) as usize
+}
+
+/// Send the next message of the range that ends at `end`, with what `ahead`
+/// has from `pos` on, or else with what the files have.
+pub fn part(sock: &mut TcpStream, dir: &str, pos: u64, end: u64, ahead: &[u8]) -> Result<u64, SqlError> {
+    let len = chunk(pos, end);
+    let Some(log) = ahead.get(..len) else { return data(sock, dir, pos, end) };
+    let mut body = Vec::with_capacity(len.saturating_add(25));
+    body.push(b'w');
+    for n in [pos, end, now()] { body.extend_from_slice(&n.to_be_bytes()); }
+    body.extend_from_slice(log);
+    send(sock, b'd', &body)?;
+    pos.checked_add(len as u64).ok_or_else(bad)
 }
 
 /// A single XLogData message never crosses a segment boundary.

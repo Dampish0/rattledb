@@ -86,6 +86,10 @@ go to `log.added` up to 512 at a time, which makes each with
 (`files.extend_by`), and `pool.put_new` takes a finished page without reading
 the file.
 
+`heap.renew_run(page, rows, log)` gives many rows of one page new bytes, or takes
+them out, and logs either one record for each or one image, whichever is
+shorter. `heap.crowded` says before that which rows have to leave the page.
+
 ## Pages before the gate
 
 One commit at a time changes pages, and all others wait behind it. So a
@@ -105,6 +109,12 @@ one it was copied at, that is if nobody has changed the page since. Then the
 change itself follows as a small record. Otherwise the record is thrown away. If
 the page still has to be logged whole, that happens as described
 [below](#checkpoints-and-recovery).
+
+Mostly neither is needed. `pool.unready` picks the pages that need one of
+them, as a rule without the lock on the pool: for every fourth frame there is a
+hint of 16 bytes that names a page in memory and the LSN it was logged up to.
+Pages share hints, so a page without one is looked up under the lock. If a hint is
+wrong, the installer loads the page or logs it whole itself.
 
 ## Free space
 

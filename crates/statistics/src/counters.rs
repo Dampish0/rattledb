@@ -306,6 +306,21 @@ impl Counters {
         self.pending.try_borrow().map_or(0, |p| p.tables.get(&table).map_or(0, |t| t.seq_tup_read.saturating_add(t.idx_tup_fetch)))
     }
 
+    /// So many scans of `index` until `now` that found `rows` rows together.
+    pub fn lookups(&self, table: u32, index: u32, scans: i64, rows: i64, now: i64) {
+        self.pend(|p| {
+            let t = p.tables.entry(table).or_default();
+            add(&mut t.idx_scan, scans);
+            add(&mut t.idx_tup_fetch, rows);
+            t.last_idx = now;
+            let i = p.indexes.entry(index).or_default();
+            add(&mut i.scans, scans);
+            add(&mut i.tup_read, rows);
+            add(&mut i.tup_fetch, rows);
+            i.last = now;
+        });
+    }
+
     pub fn inserted(&self, table: u32) { self.inserted_many(table, 1); }
 
     pub fn inserted_many(&self, table: u32, rows: i64) {
@@ -325,6 +340,16 @@ impl Counters {
             if hot { add(&mut t.hot, 1); }
             if !same_page { add(&mut t.newpage, 1); }
             add(&mut p.changes.entry(table).or_default().upd, 1);
+        });
+    }
+
+    /// `updated` for rows that all stay on their pages and in their indexes.
+    pub fn updated_many(&self, table: u32, rows: i64) {
+        self.pend(|p| {
+            let t = p.tables.entry(table).or_default();
+            add(&mut t.upd, rows);
+            add(&mut t.hot, rows);
+            add(&mut p.changes.entry(table).or_default().upd, rows);
         });
     }
 
@@ -553,6 +578,19 @@ mod tests {
         let t = b.table(3).unwrap_or_default();
         assert!(t.seq_scan == 1);
         assert!(t.seq_tup_read == 4);
+    }
+
+    #[test]
+    fn many_lookups_count_like_single_ones() {
+        let (a, b) = (Counters::default(), Counters::default());
+        for found in [1, 0, 1] {
+            a.scan(3, Some(4), 9);
+            a.tuples(3, Some(4), found, found);
+        }
+        b.lookups(3, 4, 3, 2, 9);
+        for c in [&a, &b] { c.flush(true); }
+        assert!(a.table(3).is_some() && a.table(3) == b.table(3));
+        assert!(a.index(4).is_some() && a.index(4) == b.index(4));
     }
 
     #[test]

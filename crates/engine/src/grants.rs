@@ -343,7 +343,7 @@ impl Engine {
         while matches!(c.word(0),"for"|"in") {
             if c.eat("for") {
                 if !c.eat("role") { c.need("user")?; }
-                owner=self.role_id(&c.id()?)?;
+                owner=self.role_id(&roles::role_name(c)?)?;
                 if !self.sec().has(self.uid(),owner,"usage") { return Err(denied("permission denied to change default privileges".to_string())); }
             } else {
                 c.need("in")?;
@@ -483,7 +483,7 @@ impl Engine {
             }
         }
         c.need(if revoke {"from"} else {"to"})?;
-        let recipients=names(c)?;
+        let recipients=roles::grantees(c)?;
         let option=c.eat("with");
         if option { c.need("grant")?; c.need("option")?; }
         let who=self.granted_by(c)?;
@@ -751,8 +751,8 @@ impl Engine {
 
     pub(super) fn owned(&mut self,c:&mut Cursor,drop:bool) -> Result<QueryResult,SqlError> {
         c.need("by")?;
-        let roles=names(c)?;
-        let new=if drop { 0 } else { c.need("to")?; self.role_id(&c.id()?)? };
+        let roles=roles::role_names(c)?;
+        let new=if drop { 0 } else { c.need("to")?; self.role_id(&roles::role_name(c)?)? };
         let cascade=c.eat("cascade");
         if !cascade { c.eat("restrict"); }
         let mut result=QueryResult::command(if drop {"DROP OWNED"} else {"REASSIGN OWNED"}.to_string());

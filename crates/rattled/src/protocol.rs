@@ -127,8 +127,12 @@ fn words(text: &str) -> Result<Vec<String>,SqlError> {
     }).collect())
 }
 
+/// The length of `begin deferrable`, the shortest text that sets a level or
+/// deferral. Nearly every BEGIN is shorter.
+const SHORTEST: usize = 16;
+
 fn isolation(stmt: &Statement, text: &str) -> Result<Option<&'static str>,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(None); }
     let terms = words(text)?;
     for (i,t) in terms.iter().enumerate() {
@@ -161,7 +165,7 @@ fn modes(stmt: &Statement, text: &str) -> Result<Option<Statement>,SqlError> {
 
 /// Whether `BEGIN` or `START TRANSACTION` says `DEFERRABLE`.
 fn deferrable(stmt: &Statement, text: &str) -> Result<bool,SqlError> {
-    if !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
+    if text.len() < SHORTEST || !matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
         Statement::BeginReadWrite) { return Ok(false); }
     let terms = words(text)?;
     Ok(terms.iter().enumerate().any(|(i,t)| t == "deferrable"
@@ -318,6 +322,10 @@ struct Session<'a> {
     spoken: Option<(engine::Basis, Option<engine::encoding::Charset>)>,
     /// What simple queries have run before but for their constants.
     repeated: Repeated<Arc<Prepared>>,
+    /// The one that ran last, if it is a read by key.
+    again: Option<keyed::Again>,
+    /// What reads by key have yet to tell others.
+    tally: keyed::Tally,
     /// Watches the socket and the mailbox once the session listens.
     lookout: Option<Arc<Lookout>>,
 }
@@ -510,6 +518,7 @@ impl<'a> Session<'a> {
     /// What depends on the session's temporary objects is dropped durably
     /// when it ends, however it ends.
     fn leave(&mut self, stream:&mut Arc<TcpStream>) {
+        self.settle();
         if let Err(e) = self.batch.finish(false,None) { eprintln!("rattled: disconnect rollback: {}", e.message); return; }
         if !self.batch.leave() { return; }
         let mut out = Vec::new();
@@ -1081,7 +1090,10 @@ impl<'a> Session<'a> {
         let types = p.desc.parameters.as_slice();
         let clock = self.batch.settings.clock()?;
         let Some(values) = form.values(types, clock) else { return Ok(false); };
-        if self.simply(stream, &p, &values, out)? { return Ok(true); }
+        if self.simply(&p, &values, out) {
+            if !self.again.as_ref().is_some_and(|a| a.is(&self.text)) { self.again = keyed::Again::new(&form, &self.text, p); }
+            return Ok(true);
+        }
         self.batch.implicit_block = false;
         let result = self.run(stream, out, stmt, form.query(), Some(Supplied { types, values, of: Some(&*p), form: Some(&form) }));
         match p.standing(&self.batch) {
@@ -1254,7 +1266,9 @@ impl<'a> Session<'a> {
         self.border.done(&out);
         loop {
             if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
-            self.keyed(stream, &mut out)?;
+            // A setting that has changed is for the usual way to report.
+            if !self.batch.settings.moved(&reported) && self.keyed(stream, &mut out)? { continue; }
+            self.settle();
             let set = self.charset();
             let skip = self.skip;
             // None if the message is skipped until the next Sync.
@@ -1412,8 +1426,10 @@ impl Session<'_> {
     fn slim(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         *out = socket(stream)?.batch();
         self.border.done(out);
+        self.settle();
         self.text = String::new();
         self.repeated.clear();
+        self.again = None;
         for p in self.statements.values() { p.slim(); }
         socket(stream)?.slim();
         std::alloc::release_kept();
@@ -1455,11 +1471,12 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
         portals: Portals::default(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
-        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), lookout: None,
+        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), again: None, tally: keyed::Tally::default(), lookout: None,
     };
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();
     session.batch.settings.pid = pid;
+    session.tally.join(registry, pid);
     let own = stream.local_addr()?;
     session.batch.settings.port = own.port() as i32;
     session.batch.settings.server_addr = own.ip().to_string();

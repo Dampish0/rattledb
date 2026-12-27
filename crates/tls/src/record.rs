@@ -330,6 +330,24 @@ impl Stream {
         self.input.get(self.pos..).ok_or_else(invalid)
     }
 
+    /// Wait for more behind what has arrived and isn't read, where that is only
+    /// a part of a message. False if there is no room for more, if the client
+    /// has left, and with TLS.
+    pub fn more(&mut self) -> io::Result<bool> {
+        if self.failed || self.eof || self.done || !self.ahead { return Ok(false); }
+        self.input.drain(..self.pos.min(self.input.len()));
+        self.pos = 0;
+        let left = AHEAD.saturating_sub(self.input.len());
+        if left == 0 || left == AHEAD { return Ok(false); }
+        if self.room.len() != AHEAD { self.room.resize(AHEAD,0); }
+        let got = match patient(&mut self.raw,self.standing,self.room.get_mut(..left).ok_or_else(invalid)?) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(true),
+            result => result?,
+        };
+        self.input.extend_from_slice(self.room.get(..got).ok_or_else(invalid)?);
+        Ok(got != 0)
+    }
+
     /// Count the first `n` bytes of `arrived` as read.
     pub fn consume(&mut self, n: usize) { self.pos = self.pos.saturating_add(n).min(self.input.len()); }
 }

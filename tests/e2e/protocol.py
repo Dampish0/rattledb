@@ -314,6 +314,7 @@ def cases():
     yield from copy_together()
     yield from copy_end()
     yield from copy_skip()
+    yield from copy_large()
 
 
 def latin1():
@@ -626,6 +627,70 @@ def copy_skip():
     yield 'skip marker rows', simple('select * from proto_skip; drop table proto_skip; drop type skip_both, skip_pair, skip_mood; drop domain skip_pos')
 
 
+def copy_large():
+    """More than 4 MB at once, which threads make into pages of the table and
+    leaves of its indexes. The keys come in every order, behind those there
+    are and between them, and some of them twice."""
+    def load(name, rows, tail='', into='proto_large'):
+        data = b''.join(b'%s\t%d\t%s\n' % (b'\\N' if a is None else b'%d' % a if isinstance(a, int) else a, b, b't%07d' % (b * 7919 % 1000003) + b'x' * 70)
+                        for a, b in rows)
+        frames = tuple((b'd', data[at:at + 60000]) for at in range(0, len(data), 60000))
+        return ('large ' + name, simple('copy %s from stdin %s' % (into, tail)), *frames, done)
+
+    def look(name, table='proto_large'):
+        # By way of the table, and of each index.
+        return 'large %s rows' % name, simple(
+            f'select count(*), sum(a::bigint), sum(b::bigint), min(t), max(t), count(distinct t) from {table}; '
+            f'set enable_seqscan = off; set enable_bitmapscan = off; select count(*), sum(b) from {table} where a between 1000 and 90000; '
+            f'select a, b from {table} where a > 59990 order by a limit 3; select a, b from {table} order by a desc nulls last limit 2; '
+            f'select b, t from {table} order by t desc, b limit 3; select b, t from {table} where t like \'t05%\' order by t desc, b limit 3; '
+            f'select a, b from {table} where b % 1000 = 7 order by b % 1000, a limit 3; reset enable_seqscan; reset enable_bitmapscan')
+
+    count = 52000
+    mixed = [(n * 7919) % count for n in range(count)]
+    yield 'large setup', simple('create table proto_large(a int primary key, b int not null, t text); create index on proto_large(t desc, b); '
+                                'create index on proto_large(b)')
+    yield load('rising', ((n * 2, n) for n in range(count)))
+    yield look('rising')
+    yield load('between', ((n * 2 + 1, n) for n in mixed))
+    yield look('between')
+    yield load('falling', ((300000 - n, n) for n in range(count)))
+    yield look('falling')
+    # The first bad line is the one that is told.
+    yield load('twice', ((400000 + (n if n != 51000 else 17), n) for n in range(count)))
+    yield load('there already', ((400000 + n if n != 30000 else 5, n) for n in range(count)))
+    yield load('twice before a bad value', ((b'x' if n == 40001 else 400000 + (n if n != 40000 else 17), n) for n in range(count)))
+    yield load('bad value before twice', ((b'x' if n == 40000 else 400000 + (n if n != 40001 else 17), n) for n in range(count)))
+    yield load('null', ((None if n == 45000 else 400000 + n, n) for n in range(count)))
+    yield load('ignored', ((b'x' if n % 25000 == 3 else 400000 + n, n) for n in range(count)), '(on_error ignore)')
+    yield look('ignored')
+    yield 'large begin', simple('begin; delete from proto_large where a >= 200000; savepoint s')
+    yield load('undone', ((500000 + n, n) for n in range(count)))
+    yield 'large back', simple('rollback to s')
+    yield load('again', ((500000 + n, n) for n in mixed))
+    yield 'large commit', simple('update proto_large set a = a + 1000000 where a between 500000 and 500010; commit')
+    yield look('again')
+    yield 'large nulls setup', simple('create table proto_large_null(a int unique, b int unique nulls not distinct, t text)')
+    yield load('nulls', ((None if n % 3 == 0 else n, n) for n in mixed), into='proto_large_null')
+    yield look('nulls', 'proto_large_null')
+    yield load('nulls and twice', ((None, count + n % 51999) for n in range(count)), into='proto_large_null')
+    yield load('nulls again', ((None, count + n) for n in mixed), into='proto_large_null')
+    yield look('nulls again', 'proto_large_null')
+    # Keys in no order, of which one comes again much later.
+    yield 'large mixed setup', simple('truncate proto_large; truncate proto_large_null')
+    yield load('mixed twice', ((n if at != 51000 else mixed[17], n) for at, n in enumerate(mixed)))
+    yield load('mixed', ((n * 3, n) for n in mixed))
+    yield look('mixed')
+    yield load('mixed there already', ((n * 3 + (1 if at != 50000 else 0), n) for at, n in enumerate(mixed)))
+    yield load('mixed twice between', ((n * 3 + 1 if at != 51000 else mixed[17] * 3 + 1, n) for at, n in enumerate(mixed)))
+    yield load('mixed and a bad value', ((b'x' if at == 51500 else n * 3 + 1, n) for at, n in enumerate(mixed)))
+    yield load('mixed between', ((n * 3 + 1, n) for n in mixed))
+    yield look('mixed between')
+    yield load('mixed nulls', ((None if n % 3 else n, n if at != 51900 else mixed[3]) for at, n in enumerate(mixed)), into='proto_large_null')
+    yield load('mixed after rising', ((n if n < 20000 else 20000 + mixed[n], n) for n in range(count)), into='proto_large_null')
+    yield 'large cleanup', simple('drop table proto_large, proto_large_null')
+
+
 def copy_together():
     """COPY writes up to 1000 rows or 64 kB of text together, so an error in
     a later row comes before a duplicate key in an earlier one."""
@@ -933,6 +998,87 @@ def keyed():
     yield 'keyed end', simple('drop table proto_key, proto_two; drop role proto_reader; deallocate all')
 
 
+def pipelined():
+    """Many reads by key in one piece, among other messages. The answers have to
+    come as if each had been sent by itself."""
+    def read(value, *end, stmt='many', formats=(), results=(), described=True):
+        return bind([value], stmt, formats=formats, results=results), *([portal] if described else []), execute(), *end
+
+    def many(label, *messages, answers=1):
+        """All in one piece, for which the session gets ready `answers` times."""
+        yield label, together(*messages)
+        for i in range(1, answers):
+            yield '%s, answer %d' % (label, i + 1), together()
+
+    def flat(reads):
+        return [m for r in reads for m in r]
+
+    flush = b'H', b''
+    yield 'many tables', simple("create table proto_many(id int primary key, name text, big int8, ok bool, fixed char(4), at date); "
+        "insert into proto_many select n, 'name ' || n, n * 10000000000, n % 2 = 0, 'f' || n % 9, date '2024-01-01' + n from generate_series(1, 300) n; "
+        "insert into proto_many(id) values (1000); create table proto_log(n int primary key, s text); insert into proto_log values (1, 'log')")
+    yield 'many keep', parse('select * from proto_many where id = $1', 'many'), sync
+    yield 'many keep few', parse('select name, id from proto_many where id = $1', 'few'), sync
+    yield 'many keep log', parse('select s from proto_log where n = $1', 'log'), sync
+    yield 'many write', parse('insert into proto_log values ($1, $2)', 'write'), sync
+    yield 'many fail', parse('select 1 / (n - 1 + $1::int) from proto_log where n = 1', 'fail'), sync
+    for i in range(3):
+        for stmt in ('many', 'few', 'log'):
+            yield 'many warm %d %s' % (i, stmt), together(*read(b'1', sync, stmt=stmt))
+    ids = [b'1', b'300', b'301', b'2', b'1000', b'0', b'-1', b'2']
+    yield from many('many each with sync', *flat(read(n, sync) for n in ids), answers=len(ids))
+    yield from many('many with one sync', *flat(read(n) for n in ids), sync)
+    yield from many('many undescribed', *flat(read(b'%d' % (n * 7 % 320), stmt='few', described=False) for n in range(150)), sync)
+    yield from many('many more than fit', *flat(read(b'%d' % (n * 11 % 320), stmt='log', described=False) for n in range(400)), sync)
+    for label, bad in (('null', read(None)), ('text', read(b'x')), ('range', read(b'2147483648')), ('statement', read(b'1', stmt='none')),
+                       ('values', (bind([b'1', b'2'], 'many'), execute())), ('fail', read(b'0', stmt='fail'))):
+        yield from many('many bad %s with one sync' % label, *read(b'1'), *read(b'2'), *bad, *read(b'3'), sync)
+        yield from many('many bad %s with syncs' % label, *read(b'1', sync), *read(b'2', sync), *bad, sync, *read(b'3', sync), answers=4)
+    yield from many('many formats', *read(b'1'), *read(pack('!i', 2), formats=[1]), *read(b'3', results=[1]), *read(b'4', results=[0]),
+                    *read(b'5', described=False), *read(pack('!i', 6), formats=[1], results=[1], stmt='few'), *read(b'7', results=[1, 0], stmt='few'), sync)
+    yield from many('many formats, too many', *read(b'1', sync), *read(b'2', sync, results=[1, 0, 1]), *read(b'3', sync), answers=3)
+    yield from many('many statements', *flat(read(b'1', stmt=s) for s in ('many', 'few', 'log', 'few')), sync)
+    yield from many('many flush', *read(b'1', flush), *read(b'2', flush), *read(b'3'), flush, sync)
+    yield from many('many again', *read(b'1'), execute(), *read(b'2'), portal, execute(), sync)
+    yield from many('many rows at a time', bind([b'1'], 'many'), execute(limit=1), execute(), *read(b'2'), sync)
+    yield from many('many portals', bind([b'1'], 'many', portal='p'), *read(b'2'), execute('p'), bind([b'3'], 'many', portal='p2'), (b'C', b'Pp2\0'), execute('p2'), sync)
+    yield from many('many portals after', *read(b'2', sync), execute('p'), sync, execute(), sync, answers=3)
+    yield from many('many closed', *read(b'1'), (b'C', b'P\0'), *read(b'2'), (b'C', b'Slog\0'), *read(b'1', stmt='log'), sync)
+    yield 'many keep log again', parse('select s from proto_log where n = $1', 'log'), sync
+    for i in range(2):
+        yield 'many log again %d' % i, together(*read(b'1', sync, stmt='log'))
+    yield from many('many sees its write', *read(b'2', stmt='log'), bind([b'2', b'two'], 'write'), execute(), *read(b'2', stmt='log'), sync)
+    yield from many('many takes it back', *read(b'2', stmt='log'), bind([b'3', b'three'], 'write'), execute(), *read(b'3', stmt='log'), *read(b'0', stmt='fail'), sync,
+                    *read(b'3', sync, stmt='log'), answers=2)
+    yield from many('many in a transaction', *read(b'1'), simple('begin'), *read(b'1', sync), *read(b'0', sync, stmt='fail'), *read(b'1', sync), simple('rollback'),
+                    *read(b'1', sync), answers=6)
+    yield 'many columns', parse('select * from proto_log where n = $1', 'star'), sync
+    for i in range(2):
+        yield 'many columns %d' % i, together(*read(b'1', sync, stmt='star'))
+    yield from many('many change the table', *read(b'1', sync, stmt='star'), simple('alter table proto_log add column more int default 5'), *read(b'1', sync, stmt='star'),
+                    *read(b'1', sync, stmt='log'), answers=4)
+    yield from many('many add to the end', *read(b'1'), parse('select name from proto_many where id = $1', 'few'), *read(b'1'), sync)
+
+    ask = 'select name, big from proto_many where id = %s'
+    for i in range(3):
+        yield 'many asked %d' % i, simple(ask % 1)
+    yield from many('many simple', *(simple(ask % n) for n in (1, 2, 300, 301, 0, 5)), answers=6)
+    yield from many('many simple and others', simple(ask % 1), simple(ask % "'2'"), simple(ask % 3), simple(ask % 'x'), simple(ask % 4), simple('select'), simple(ask % 5),
+                    simple(ask % 6 + ';'), simple(ask % 3000000000), simple(''), simple(ask % 7), answers=11)
+    yield from many('many simple in a transaction', simple(ask % 1), simple('begin'), simple(ask % 2), simple(ask % 'x'), simple(ask % 3), simple('rollback'), simple(ask % 4), answers=7)
+    yield 'many unnamed', parse('select name from proto_many where id = $1'), sync
+    for i in range(3):
+        yield 'many unnamed %d' % i, together(*read(b'1', sync, stmt=''))
+    yield from many('many simple drop the unnamed', *read(b'1', sync, stmt=''), simple(ask % 1), *read(b'2', sync, stmt=''), *read(b'2', sync), answers=4)
+    # Pieces that end inside of a message.
+    whole = b''.join(together(*read(n, sync))[1] for n in ids[:3])
+    for at in (1, 4, 7, 30, len(whole) // 3, len(whole) // 3 + 1, len(whole) // 2, len(whole) - 1):
+        yield 'many cut at %d' % at, (None, whole[:at]), (None, whole[at:])
+        yield 'many cut at %d, answer 2' % at, together()
+        yield 'many cut at %d, answer 3' % at, together()
+    yield 'many end', simple('drop table proto_many, proto_log; deallocate all')
+
+
 def disconnect(port):
     """Terminate during COPY must undo even records in earlier packets."""
     with pgclient.connect('127.0.0.1', port) as c:
@@ -1057,13 +1203,18 @@ def main():
         for label, *messages in keyed():
             lines.append('-- ' + label)
             lines.extend(transcript(c, messages))
+    with pgclient.connect('127.0.0.1', args.port) as c:
+        c.query('drop table if exists proto_many, proto_log')
+        for label, *messages in pipelined():
+            lines.append('-- ' + label)
+            lines.extend(transcript(c, messages))
     actual = '\n'.join(lines) + '\n'
     if args.record:
         path.write_text(actual, encoding='utf8', newline='\n')
     elif actual != path.read_text(encoding='utf8'):
         print('\n'.join(difflib.unified_diff(path.read_text().splitlines(), lines, lineterm='')))
         raise SystemExit(1)
-    print(sum(1 for _ in (*cases(), *keyed())), 'transcripts', 'recorded' if args.record else 'passed')
+    print(sum(1 for _ in (*cases(), *keyed(), *pipelined())), 'transcripts', 'recorded' if args.record else 'passed')
 
 
 if __name__ == '__main__':

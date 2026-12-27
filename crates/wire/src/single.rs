@@ -1,14 +1,15 @@
 //! One execution of a prepared statement whose messages have all arrived:
-//! Bind, perhaps Describe, Execute and Sync, for the portal without a name and
-//! without a limit. Most clients send just that, in one piece. It is read
-//! where it lies, so nothing of it has to be copied first.
+//! Bind, perhaps Describe, and Execute, for the portal without a name and
+//! without a limit, and then Sync or the Bind of the next one. Most clients send
+//! just that, in one piece. It is read where it lies, so nothing of it has to
+//! be copied first. A simple query is read the same way.
 //!
 //! Everything else gives None, also what is wrong with a message. `decode`
 //! then takes the messages one by one.
 use super::*;
 
 /// Format codes, all of them 0 or 1.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Codes<'a>(&'a [u8]);
 
 impl Codes<'_> {
@@ -46,13 +47,16 @@ impl<'a> Iterator for Values<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Single<'a> {
     pub statement: &'a str,
     pub formats: Codes<'a>,
     pub values: Values<'a>,
     pub results: Codes<'a>,
     pub describe: bool,
-    /// The bytes of its messages before Sync.
+    /// Whether Sync ends it.
+    pub sync: bool,
+    /// The bytes of its messages, with Sync.
     pub length: usize,
 }
 
@@ -108,8 +112,38 @@ pub fn single(bytes: &[u8]) -> Option<Single<'_>> {
     };
     let (what, rest) = message(rest, b'E')?;
     if what != [0u8; 5] { return None; }
-    if !message(rest, b'S')?.0.is_empty() { return None; }
-    Some(Single { statement, formats, values, results, describe, length: bytes.len().checked_sub(rest.len())? })
+    // The next Bind ends the portal just as Sync does. After anything else it
+    // may be asked for once more.
+    let (sync, rest) = match rest.first()? {
+        b'B' if rest.get(5) == Some(&0) => (false, rest),
+        _ => match message(rest, b'S')? { ([], rest) => (true, rest), _ => return None },
+    };
+    Some(Single { statement, formats, values, results, describe, sync, length: bytes.len().checked_sub(rest.len())? })
+}
+
+/// The text of the simple query that `bytes` begin with, and the length of its
+/// message.
+pub fn query(bytes: &[u8]) -> Option<(&str, usize)> {
+    let (body, rest) = message(bytes, b'Q')?;
+    let (0, text) = body.split_last()? else { return None; };
+    if text.contains(&0) { return None; }
+    Some((std::str::from_utf8(text).ok()?, bytes.len().checked_sub(rest.len())?))
+}
+
+/// Whether `bytes` are the beginning of what `single` or `query` reads, and the
+/// rest is still to come.
+pub fn cut(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    for _ in 0..4 {
+        let Some(tag) = rest.first() else { return !bytes.is_empty(); };
+        if !matches!(tag, b'B' | b'D' | b'E' | b'S' | b'Q') { return false; }
+        let Some(length) = rest.get(1..).and_then(read_u32) else { return true; };
+        let Some(length) = usize::try_from(length).ok().filter(|n| *n >= 4).and_then(|n| n.checked_add(1)) else { return false; };
+        let Some(after) = rest.get(length..) else { return true; };
+        if matches!(tag, b'S' | b'Q') { return false; }
+        rest = after;
+    }
+    false
 }
 
 /// Starts a `DataRow` of `count` values, which `put_field` appends. Gives what
@@ -155,15 +189,44 @@ mod tests {
             if describe { parts.push((b'D', b"P\0")); }
             parts.push((b'E', &[0; 5]));
             parts.push((b'S', b""));
+            assert!(!cut(&[]) && !cut(&all(&parts)));
             let mut bytes = all(&parts);
             let length = bytes.len();
-            for n in 0..length { assert!(single(bytes.get(..n).unwrap_or(&[])).is_none(), "{}", n); }
+            for n in 0..length {
+                let some = bytes.get(..n).unwrap_or(&[]);
+                assert!(single(some).is_none() && cut(some) == (n > 0), "{}", n);
+            }
             bytes.extend_from_slice(b"Bxy");
             let Some(s) = single(&bytes) else { panic!("not read") };
-            assert!(s.statement == "st" && s.describe == describe && s.length + 5 == length);
+            assert!(s.statement == "st" && s.describe == describe && s.sync && s.length == length);
             assert!(s.values.count() == 2 && s.formats.binary(1) && s.results.binary(0) && s.results.list() == [1]);
             assert!(s.values.collect::<Vec<_>>() == [Some(&[7u8, 8][..]), None]);
         }
+    }
+
+    #[test]
+    fn the_next_bind_ends_an_execution() {
+        let mut bytes = all(&[(b'B', BIND), (b'E', &[0; 5])]);
+        let length = bytes.len();
+        assert!(single(&bytes).is_none() && cut(&bytes));
+        bytes.extend_from_slice(&all(&[(b'B', BIND)]));
+        assert!(single(&bytes).map(|s| (s.sync, s.length)) == Some((false, length)) && cut(&bytes));
+        // One for a portal with a name leaves this one as it is.
+        assert!(single(&all(&[(b'B', BIND), (b'E', &[0; 5]), (b'B', b"p\0st\0\0\0\0\0\0\0")])).is_none());
+    }
+
+    #[test]
+    fn reads_a_simple_query() {
+        let mut bytes = all(&[(b'Q', b"select 1\0")]);
+        for n in 0..bytes.len() {
+            let some = bytes.get(..n).unwrap_or(&[]);
+            assert!(query(some).is_none() && cut(some) == (n > 0), "{}", n);
+        }
+        let length = bytes.len();
+        bytes.extend_from_slice(b"Q\0");
+        assert!(query(&bytes) == Some(("select 1", length)) && !cut(&bytes));
+        for body in [&b""[..], b"select 1", b"select\0 1\0", b"\xff\0"] { assert!(query(&all(&[(b'Q', body)])).is_none()); }
+        assert!(!cut(b"P\0") && !cut(b"B\0\0\0\x03"));
     }
 
     #[test]

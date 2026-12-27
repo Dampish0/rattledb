@@ -1,0 +1,44 @@
+-- Rows by a list of keys: the keys are looked up together, and so are the rows.
+create table kl (id int primary key, v int, note text);
+insert into kl select n, n * 2, 'row ' || n from generate_series(1, 30000) n where n % 7 <> 0;
+analyze kl;
+select id, v, note from kl where id = any (array[5, 29999, 14, 12000, 5, null, -3, 40000, 1]) order by id;
+select id from kl where id in (29998, 3, 21, 15000, 8);
+select count(*), sum(v), min(note) from kl where id = any (array(select g * 13 from generate_series(1, 200) g));
+select count(*), sum(v), max(note) from kl where id = any (array(select g * 11 from generate_series(1, 2000) g));
+select count(*) from kl where id = any ('{}'::int[]);
+select count(*) from kl where id = any (null::int[]);
+select id, v from kl where id = any (array[100, 20000, 300]) and v > 500 order by id desc;
+select id from kl where id = any (array[25000, 24000, 23000, 22000]) order by id limit 2;
+prepare pick(int[]) as select id, note from kl where id = any ($1) order by id;
+execute pick('{9,18,27,10000,20000}');
+execute pick('{7,14}');
+execute pick('{29999,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}');
+-- A transaction sees its own changes.
+begin;
+update kl set v = -1 where id = any (array[9, 20000, 7]);
+delete from kl where id in (18, 10000);
+insert into kl values (7, 70, 'new');
+select id, v, note from kl where id = any (array[7, 9, 18, 10000, 20000, 27]) order by id;
+update kl set id = id + 100000 where id in (27, 7);
+execute pick('{7,27,100007,100027}');
+rollback;
+select id, v from kl where id = any (array[7, 9, 18, 10000, 20000, 27]) order by id;
+update kl set v = v + 1 where id = any (array[9, 20000, 7, 11, 13]) returning id, v;
+begin isolation level serializable;
+select id, v from kl where id in (9, 20000, 7, 11) order by id;
+commit;
+-- Keys of two columns, and one of several rows for a key.
+create table kl2 (a int, b text, c int, primary key (a, b));
+insert into kl2 select n % 500, 'b' || n / 500, n from generate_series(0, 24999) n;
+create index on kl2 (c);
+analyze kl2;
+select a, b, c from kl2 where a in (3, 499, 77) and b = 'b7' order by a;
+select a, b, c from kl2 where a = 5 and b = any (array['b1', 'b49', 'b50', null]) order by b;
+select count(*), sum(c) from kl2 where a = any (array[1, 2, 3]);
+select a, b from kl2 where c in (24999, 0, 12345, 25000) order by c;
+create temp table klt (id int primary key, v text);
+insert into klt select n, 't' || n from generate_series(1, 1000) n;
+select * from klt where id = any (array[3, 999, 1001, 500]) order by id;
+drop table kl, kl2, klt;
+deallocate pick;

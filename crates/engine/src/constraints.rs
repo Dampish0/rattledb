@@ -107,7 +107,7 @@ pub(super) fn references(expr: &Bound) -> BTreeSet<usize> {
 pub(super) struct Bounds(RefCell<(usize,BTreeMap<u32,std::sync::Arc<Bound>>)>);
 
 impl Bounds {
-    fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
+    pub(super) fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
         if let Ok(known) = self.0.try_borrow() {
             if known.0 == db.edits { if let Some(b) = known.1.get(&oid) { return Ok(b.clone()); } }
         }

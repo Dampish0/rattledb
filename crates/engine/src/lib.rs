@@ -99,6 +99,7 @@ mod persistence;
 mod methods;
 mod exclusion;
 mod refill;
+mod remake;
 mod stored;
 mod stored_fields;
 mod stored_types;

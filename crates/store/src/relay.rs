@@ -267,9 +267,66 @@ impl Files {
 /// The table that a change of rows or entries is about.
 pub(crate) fn heap_of(change: &Change) -> Option<u32> {
     match change {
-        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Pair(rel, ..) => Some(*rel),
+        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Pair(rel, ..) => Some(*rel),
         _ => None,
     }
+}
+
+/// The file of one index, for rows that are where `moved` says.
+fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &AtomicUsize)
+    -> Result<Option<Index>, SqlError> {
+    let Some(entries) = whole.entries(rel) else { return Ok(None); };
+    let to = |tid: Tid| moved.binary_search_by(|m| m.0.cmp(&tid)).ok().and_then(|n| moved.get(n)).map(|m| m.1);
+    let keys = Arc::new(Keys::relocated(entries, &to)?);
+    let size = keys.bytes().saturating_add(keys.len().saturating_mul(16)).saturating_mul(2);
+    if left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(size)).is_err() { return Ok(None); }
+    let file = {
+        let mut s = store.inner.lock()?;
+        if s.names.phys(store.space, rel).is_none() { return Ok(None); }
+        spaces::allocate(&mut s)?
+    };
+    let pairs: Vec<(&[u8], Tid)> = keys.iter().collect();
+    // The first block has what the tree knows about itself.
+    let outline = btree::outline(&pairs, 1);
+    let made = build(helpers, file, &outline, crate::index::leaf);
+    let leaves: ReadyLeaves = outline.iter().map(|l| l.block()).zip(made).collect();
+    drop(outline);
+    drop(pairs);
+    Ok(Some(Index { rel, file, keys, leaves, gone: Vec::new(), come: Vec::new() }))
+}
+
+/// Index files for these relations, as many at a time as there are threads.
+/// None if one of them can't be.
+fn relay_indexes(store: &Store, helpers: usize, whole: &SnapshotGuard, rels: &[u32], moved: &[(Tid, Tid)], left: &AtomicUsize)
+    -> Result<Option<Vec<Index>>, SqlError> {
+    let threads = helpers.saturating_add(1).min(rels.len()).max(1);
+    let each = (helpers.saturating_add(1) / threads).saturating_sub(1);
+    let work = |rels: &[u32]| {
+        let mut made = Vec::with_capacity(rels.len());
+        for rel in rels {
+            match relay_index(store, each, whole, *rel, moved, left) {
+                Ok(Some(index)) => made.push(index),
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(made))
+    };
+    let mut done: Vec<Result<Option<Vec<Index>>, SqlError>> = Vec::with_capacity(threads);
+    std::thread::scope(|s| {
+        let mut shares = rels.chunks(rels.len().div_ceil(threads).max(1));
+        let own = shares.next();
+        let mut started = Vec::new();
+        for share in shares { started.push((share, std::thread::Builder::new().spawn_scoped(s, move || work(share)).ok())); }
+        if let Some(own) = own { done.push(work(own)); }
+        for (share, thread) in started {
+            // What a thread that can't be had leaves out is done here.
+            done.push(match thread.and_then(|t| t.join().ok()) { Some(made) => made, None => work(share) });
+        }
+    });
+    let mut all = Vec::with_capacity(rels.len());
+    for made in done { match made? { Some(some) => all.extend(some), None => return Ok(None) } }
+    Ok(Some(all))
 }
 
 impl Txn {
@@ -288,8 +345,12 @@ impl Txn {
                     c.rows = c.rows.saturating_add(1);
                     for (index, _) in keys { c.index(*index, false); }
                 },
+                Change::Renew(rel, new) => if let Some(c) = entry(&mut all, &mut last, *rel) {
+                    c.rows = c.rows.saturating_add(new.count());
+                    for index in new.indexes() { c.index(index, false); }
+                },
                 Change::Pair(rel, index, ..) => if let Some(c) = entry(&mut all, &mut last, *rel) { c.index(*index, true); },
-                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) => { other.insert(*rel); }
+                Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) | Change::Block(rel,_) => { other.insert(*rel); }
                 Change::Fill(heap, index, ..) | Change::Refill(heap, index, _) => { other.insert(*heap); other.insert(*index); }
                 Change::Define(..) => {}
             }
@@ -383,38 +444,13 @@ impl Txn {
             leaves.extend(cut(some.into_iter().flatten().collect::<Vec<RowEntry>>()));
         }
         let moved = layout.moved;
-        let mut indexes = Vec::new();
-        for (rel, edited) in &c.indexes {
-            if !*edited && moved.is_empty() { continue; }
-            self.go_on()?;
-            let Some(index) = self.relay_index(store, helpers, whole, *rel, &moved, left)? else { return Ok(None); };
-            indexes.push(index);
-        }
+        self.go_on()?;
+        let rels: Vec<u32> = c.indexes.iter().filter(|i| i.1 || !moved.is_empty()).map(|i| i.0).collect();
+        let budget = AtomicUsize::new(*left);
+        let Some(indexes) = relay_indexes(store, helpers, whole, &rels, &moved, &budget)? else { return Ok(None); };
+        *left = budget.into_inner();
         let rows = Relaid { rows: leaves, late: Vec::new() };
         Ok(Some(Table { rel: c.rel, file, xmin: self.row_xid()?, seen: root.clone(), pages: made, rows, indexes }))
-    }
-
-    fn relay_index(&self, store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, moved: &[(Tid, Tid)], left: &mut usize)
-        -> Result<Option<Index>, SqlError> {
-        let Some(entries) = whole.entries(rel) else { return Ok(None); };
-        let to = |tid: Tid| moved.binary_search_by(|m| m.0.cmp(&tid)).ok().and_then(|n| moved.get(n)).map(|m| m.1);
-        let keys = Arc::new(Keys::relocated(entries, &to)?);
-        let size = keys.bytes().saturating_add(keys.len().saturating_mul(16)).saturating_mul(2);
-        let Some(rest) = left.checked_sub(size) else { return Ok(None); };
-        *left = rest;
-        let file = {
-            let mut s = store.inner.lock()?;
-            if s.names.phys(store.space, rel).is_none() { return Ok(None); }
-            spaces::allocate(&mut s)?
-        };
-        let pairs: Vec<(&[u8], Tid)> = keys.iter().collect();
-        // The first block has what the tree knows about itself.
-        let outline = btree::outline(&pairs, 1);
-        let made = build(helpers, file, &outline, crate::index::leaf);
-        let leaves: ReadyLeaves = outline.iter().map(|l| l.block()).zip(made).collect();
-        drop(outline);
-        drop(pairs);
-        Ok(Some(Index { rel, file, keys, leaves, gone: Vec::new(), come: Vec::new() }))
     }
 
     /// Bring the files that `prebuild` made up to the newest commit. The caller

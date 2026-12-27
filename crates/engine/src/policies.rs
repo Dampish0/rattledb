@@ -4,7 +4,7 @@
 //! with subqueries pins its relations and calls as a view does.
 use super::*;
 use plpgsql::Cursor;
-use roles::{qualified,names};
+use roles::qualified;
 
 /// A stored USING or WITH CHECK expression.
 #[derive(Clone,Default)]
@@ -424,7 +424,7 @@ impl Engine {
             p.command=c.id()?;
             if !matches!(p.command.as_str(),"all"|"select"|"insert"|"update"|"delete") { return Err(c.bad()); }
         }
-        if c.eat("to") { p.roles=names(c)?.iter().map(|n|self.grantee(n)).collect::<Result<_,_>>()?; }
+        if c.eat("to") { p.roles=roles::role_names(c)?.iter().map(|n|self.grantee(n)).collect::<Result<_,_>>()?; }
         // PostgreSQL gives no position in a policy's expression.
         let plain=|mut e:SqlError| { e.position=None; e };
         if c.eat("using") { p.using=self.policy_clause(table,c).map_err(plain)?; }

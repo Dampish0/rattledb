@@ -193,7 +193,7 @@ impl Btree {
     /// A block for a new page: the first free one, or one at the end. A
     /// crash before the caller writes to it leaves it in no list and in no
     /// tree. Handing it out twice would be worse.
-    fn take(&self, meta: &mut Meta, horizon: u64, append: &mut Append<'_>) -> Result<u32, SqlError> {
+    pub(crate) fn take(&self, meta: &mut Meta, horizon: u64, append: &mut Append<'_>) -> Result<u32, SqlError> {
         let n = meta.free;
         if n == 0 {
             return self.allocate();
@@ -294,7 +294,7 @@ impl Btree {
     /// `publish` of a leaf with one more key, or without the one that was
     /// found. That is done in the page itself, after the log has it: nothing
     /// is wrong with a page that was searched.
-    fn publish_key(&self, n: u32, g: &mut WriteGuard<'_>, place: &Place, key: Option<&[u8]>,
+    pub(crate) fn publish_key(&self, n: u32, g: &mut WriteGuard<'_>, place: &Place, key: Option<&[u8]>,
         horizon: u64, append: &mut Append<'_>) -> Result<(), SqlError> {
         let slot = place.slot as u16;
         let op = match key {
@@ -344,6 +344,13 @@ impl Btree {
     /// needs to remain pinned, even when the path is deeper than the pool.
     /// `many` says that more keys will follow right after this one.
     pub(crate) fn make_room(&self, meta: &mut Meta, key: &[u8], many: bool, horizon: u64, append: &mut Append<'_>)
+        -> Result<(), SqlError> { self.room_down_to(0, meta, key, many, horizon, append) }
+
+    /// The same for the inner pages alone.
+    pub(crate) fn make_room_above(&self, meta: &mut Meta, key: &[u8], horizon: u64, append: &mut Append<'_>)
+        -> Result<(), SqlError> { self.room_down_to(1, meta, key, true, horizon, append) }
+
+    fn room_down_to(&self, floor: u8, meta: &mut Meta, key: &[u8], many: bool, horizon: u64, append: &mut Append<'_>)
         -> Result<(), SqlError> {
         let mut n = meta.root;
         let mut parent = (0, 0);
@@ -368,7 +375,7 @@ impl Btree {
                     return Err(corrupt());
                 }
             }
-            if level == 0 {
+            if level == floor {
                 return Ok(());
             }
             let slot = node.items.iter().take_while(|i| i.key.as_slice() <= key).count();

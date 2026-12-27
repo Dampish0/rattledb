@@ -190,7 +190,11 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     if name.starts_with("#xml") { return crate::xml_sql::apply(name,a,db.settings.zone); }
     if crate::geometry::takes(name,a) { return crate::geometry::apply(name,a); }
     if let (Some(spec),[v]) = (name.strip_prefix(crate::column_size::CALL),a) { return crate::column_size::apply(db,spec,v); }
-    if let Some(op) = name.strip_prefix("#ext") { db.weigh_call(op,a)?; return crate::extras::apply(op,a,ty,db.settings.zone); }
+    if let Some(op) = name.strip_prefix("#ext") {
+        if op == "gen_random_uuid" { return db.random_uuid(); }
+        db.weigh_call(op,a)?;
+        return crate::extras::apply(op,a,ty,db.settings.zone);
+    }
     if let Some(f) = crate::search::called(name) { db.weigh_call(f,a)?; return crate::search::apply(db,f,a); }
     if let Some(f) = name.strip_prefix("#x:") { return crate::extensions::apply(db,f,a); }
     if matches!(name,"array" | "#matrix") { return crate::arrays::apply(name,a,ty); }

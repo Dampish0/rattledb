@@ -422,7 +422,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
     if a.iter().any(Value::is_null) { return Ok(Null); }
     let cancel = || db.check_cancel();
     Ok(match (name, a) {
-        ("uuid_generate_v4", []) => Value::Uuid(builtins::uuid::gen_random_uuid()?),
+        ("uuid_generate_v4", []) => db.random_uuid()?,
         ("uuid_generate_v1", []) => Value::Uuid(timed(false)?),
         ("uuid_generate_v1mc", []) => Value::Uuid(timed(true)?),
         ("uuid_generate_v3" | "uuid_generate_v5", [Value::Uuid(space), T(text)]) => {

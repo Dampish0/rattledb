@@ -354,24 +354,21 @@ impl Replayed {
     }
 }
 
-/// Repeat history over a durable WAL prefix. The standby supplies an
-/// already decided range and therefore needs neither analysis nor undo.
-pub fn replay_range<H: RecoveryHandler>(
-    dir: &str, size: u64, from: Lsn, first_page: Lsn, handler: &mut H, end_lsn: Lsn,
-) -> Result<(u64, u64), SqlError> {
-    let mut done = Replayed { redone: 0, clrs: 0 };
-    let mut past = Past::new(dir, size);
-    let mut scan = Scan::new(dir, from, size, end_lsn)?;
-    while scan.position() < end_lsn {
-        let start = scan.position();
-        let (lsn, view) = scan.next_view()?.ok_or_else(|| corrupt("gap in WAL redo range"))?;
-        if lsn > end_lsn {
-            return Err(corrupt("invalid redo boundary"));
-        }
-        if matches!(&view.body, Body::PageRedo { .. }) && lsn < first_page { continue; }
-        done.replay(start, lsn, &view, &mut past, handler)?;
+/// Repeats the records of a standby, which come one by one from an already
+/// decided range and therefore need neither analysis nor undo.
+pub struct Repeat {
+    done: Replayed,
+    past: Past,
+}
+
+impl Repeat {
+    pub fn new(dir: &str, size: u64) -> Repeat { Repeat { done: Replayed { redone: 0, clrs: 0 }, past: Past::new(dir, size) } }
+
+    /// Repeat the record from `start` to `end`. If it is a compensation, the
+    /// log before it has to be in the files.
+    pub fn step<H: RecoveryHandler>(&mut self, start: Lsn, end: Lsn, view: &View<'_>, handler: &mut H) -> Result<(), SqlError> {
+        self.done.replay(start, end, view, &mut self.past, handler)
     }
-    Ok((done.redone, done.clrs))
 }
 
 /// How many inverses are applied after one sync of the log, and how many

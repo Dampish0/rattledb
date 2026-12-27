@@ -124,11 +124,40 @@ anything else has changed, the rows go in as before.
 Rows that a transaction removes together leave the store page by page and leaf
 by leaf (`removals.rs`), with one record for each page.
 
+An UPDATE that changes many rows but none of their keys ([dml](dml.md#many-rows)) is one
+edit: the new rows by address, encoded once (`Txn::renew_rows`, `renewals.rs`). The
+transaction's own view and the snapshot image take it leaf by leaf. A table of
+which a large share changes gets a new file at COMMIT (`relay.rs`), and those
+of its indexes that need one are made side by side. If the finished pages would take
+more than half of the transaction's memory limit, or if few rows change, the rows
+go into the store page by page: as few rows as possible leave a page that can't hold
+them all and are put elsewhere first, then the page is written once, then the
+indexes hear where those rows are now. To take the edit back, the log has the
+old bytes of each row, as for single ones, and of a page first those of the rows
+that left it: undo goes backwards, and finds room for them only when the others
+are as short as before. PREPARE TRANSACTION spells the edit
+out row by row, so its format is the same as before.
+
 TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
 rows or more and its indexes new, empty files (`renew.rs`), as the first two
 steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE
 removes the rows one by one, since a prepared transaction can only keep
 changes of rows.
+
+An ALTER TABLE that gives each row another value in one column, a new column or
+one less (`engine/src/remake.rs`) makes the new rows of such a table from the bytes
+of the old ones: only the columns that the expression reads are decoded, and one
+value is put in, replaced or left out (`Patch` in `store/src/remake.rs`). Several
+threads take a part of the table's image each if the expression may run in any order.
+All rows are one edit, `Edit::Block`. Nobody else has the table and its file is new
+and empty, so every row gets its final address at once, page after page from the
+first. An index that doesn't depend on the column keeps its entries: the new
+addresses rise as the old ones do, so they are copied in their order with the
+new address in each. An entry without a row stops the command with `XX002`. The
+other indexes are built from the new rows. A row of several pages has no place
+ahead, so a table that has one gets its rows one by one. The pages are made,
+logged and handed over 1,024 at a time. The log has the same records as for
+TRUNCATE and `VACUUM FULL`, so recovery and a standby know nothing of all this.
 
 ## VACUUM
 

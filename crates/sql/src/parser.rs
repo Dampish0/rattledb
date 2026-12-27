@@ -52,7 +52,8 @@ const RESERVED: &[&str] = &[
     "unique", "user", "using", "variadic", "when", "where", "window", "with",
 ];
 
-fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
+/// Whether PostgreSQL reserves a word, so that it can only be a name in quotes.
+pub fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
 
 /// Keywords that can name functions and types but not columns or tables.
 fn is_type_func_keyword(w: &str) -> bool {

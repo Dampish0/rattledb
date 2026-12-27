@@ -10,6 +10,7 @@ mod scan;
 mod part;
 mod bulk;
 mod run;
+mod right;
 mod unlink;
 mod verify;
 
@@ -17,10 +18,11 @@ mod verify;
 mod tests;
 
 pub use bulk::{distinct, outline, Leaf, NewPages};
-pub use key::{Column, Spec, encode};
+pub use key::{Column, Spec, encode, whole};
 pub use ops::{BtreeOp, apply, is_image, redo, LEAF};
 pub use part::Part;
 pub use run::NewPair;
+pub use right::Strip;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};
 pub use unlink::{Look, Swept};
 pub use storage::Tid;

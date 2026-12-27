@@ -9,7 +9,7 @@ use super::*;
 use crate::prepared_codec::{decode, encode, put_word};
 use crate::private::Change;
 use crate::spaces::{entry, Entry};
-use crate::txn::heap;
+use crate::txn::{heap, KeyValues};
 use locks::Resource;
 use types::Value;
 
@@ -348,6 +348,8 @@ impl Txn {
         if self.journal.limit == 0 || self.journal.overflowed() { return Ok(None); }
         let mut pairs = self.pair_steps();
         let mut names: BTreeMap<(u32, Tid), Tid> = BTreeMap::new();
+        // The pairs of a load come after its rows and before other edits.
+        let mut rows: BTreeMap<(u32, Tid), Arc<Vec<u8>>> = BTreeMap::new();
         let mut inserted = 0u32;
         let mut log = Vec::new();
         for (command, edit) in self.single_edits() {
@@ -364,6 +366,7 @@ impl Txn {
                     let row = match new {
                         Some((tid, bytes)) => {
                             names.insert((*rel, *tid), name);
+                            rows.insert((*rel, *tid), bytes.clone());
                             Some(bytes.clone())
                         }
                         None => None,
@@ -378,14 +381,24 @@ impl Txn {
                     let spec = s.trees.get(&phys).ok_or_else(corrupt)?.specification();
                     // Steps also hold the edits that changed nothing.
                     let key = loop {
-                        let (p, t, a, key) = pairs.next().ok_or_else(corrupt)??;
+                        let (p, t, a, key) = match pairs.next().ok_or_else(corrupt)?? {
+                            KeyValues::Known(edit) => edit,
+                            // It may be a pair of a row that is gone again.
+                            KeyValues::InRow(p, t, _) if p != phys || t != *tid => continue,
+                            KeyValues::InRow(p, t, columns) => {
+                                let row = decode_row(rows.get(&(heap, t)).ok_or_else(corrupt)?)?;
+                                let mut key = Vec::with_capacity(columns.len());
+                                for column in columns.iter() { key.push(row.get(*column).ok_or_else(corrupt)?.clone()); }
+                                (p, t, true, key)
+                            }
+                        };
                         if p == phys && t == *tid && a == *add && spec.key(&key)? == *bytes { break key; }
                     };
                     let name = names.get(&(heap, *tid)).copied().unwrap_or(*tid);
                     Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                Edit::Renew(..) | Edit::Block(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
                     | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));

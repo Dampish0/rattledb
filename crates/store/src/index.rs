@@ -158,6 +158,45 @@ pub(super) fn relation(bytes: &[u8]) -> Result<u32, SqlError> {
     Ok(rel)
 }
 
+/// The index of a run of new pairs, and the addresses in it.
+pub(super) fn addresses(bytes: &[u8]) -> Result<(u32, Vec<Tid>), SqlError> {
+    let mut input = Input(bytes);
+    if input.byte()? != 6 { return Err(corrupt()); }
+    let rel = input.word()?;
+    get_spec(&mut input, rel)?;
+    let mut tids = Vec::new();
+    while !input.0.is_empty() {
+        let n = usize::from(input.short()?);
+        let key = input.take(n)?;
+        let mut address = Input(key.get(n.saturating_sub(6)..).ok_or_else(corrupt)?);
+        tids.push((address.word()?.swap_bytes(), address.short()?.swap_bytes()));
+    }
+    Ok((rel, tids))
+}
+
+/// The entries, each with its address, that an undo payload is about, and
+/// whether the edit added them.
+pub(super) fn entries(bytes: &[u8]) -> Result<(Vec<(Vec<u8>, Tid)>, bool), SqlError> {
+    let mut input = Input(bytes);
+    let tag = input.byte()?;
+    let rel = input.word()?;
+    if tag != 6 {
+        let added = match tag { 3 => true, 4 => false, _ => return Err(corrupt()) };
+        let tid = (input.word()?, input.short()?);
+        let spec = get_spec(&mut input, rel)?;
+        return Ok((vec![(spec.key(&decode_row(input.0)?)?, tid)], added));
+    }
+    get_spec(&mut input, rel)?;
+    let mut entries = Vec::new();
+    while !input.0.is_empty() {
+        let n = usize::from(input.short()?);
+        let (key, address) = input.take(n)?.split_at_checked(n.saturating_sub(6)).ok_or_else(corrupt)?;
+        let mut address = Input(address);
+        entries.push((key.to_vec(), (address.word()?.swap_bytes(), address.short()?.swap_bytes())));
+    }
+    Ok((entries, true))
+}
+
 /// The order of the index that an undo payload is about.
 fn specification(bytes: &[u8], rel: u32) -> Result<Spec, SqlError> {
     let mut input = Input(bytes);
@@ -210,7 +249,7 @@ pub(super) fn restore(db: &Shared, inverses: Vec<Vec<u8>>) -> Result<(), SqlErro
     let pool = if db.pool.frames() >= crate::RESTORED { db.pool.clone() } else {
         // The store's own pool has no page of an index yet.
         let files = db.pool.files().clone();
-        let own = BufferPool::new(files, crate::RESTORED, Arc::new(crate::Barrier(db.wal.clone())))?;
+        let own = BufferPool::new(files, crate::RESTORED, Arc::new(crate::Barrier(db.wal.clone(), db.gate.clone())))?;
         own.set_redo_lsn(s.horizon);
         Arc::new(own)
     };

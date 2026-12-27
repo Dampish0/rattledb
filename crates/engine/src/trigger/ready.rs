@@ -36,22 +36,45 @@ enum Rows {
     Flat(store::Flat),
     /// For a private set, or for pages that have others, too.
     Each(Vec<Arc<Vec<u8>>>),
-    /// As pages of their own.
+    /// As pages of their own, with the pairs of their keys.
     Laid(store::Slab),
 }
 
 /// Rows and their keys as the store holds them.
 pub struct Ready {
     rows: Rows,
-    /// For each index of the table, in its order.
+    /// For each index of the table, in its order. None for laid rows.
     keys: Vec<Keys>,
 }
 
 struct Keys {
     oid: u32,
+    /// How many columns a key has.
+    width: usize,
+    /// While the rows are flat: the encoded keys, and the values of them all.
+    flat: store::FlatKeys,
+    values: Vec<Value>,
     /// The encoded key of each row, its values, and the same bytes for its
     /// lock if it must be the only one of its kind.
     all: Vec<(Vec<u8>,Arc<Row>,Option<Arc<Vec<u8>>>)>,
+}
+
+impl Keys {
+    fn of(index: &Plain) -> Keys {
+        Keys { oid: index.oid,width: index.columns.len(),flat: Default::default(),values: Vec::new(),all: Vec::new() }
+    }
+
+    /// These keys one by one, for rows that aren't flat any more.
+    fn each(&self) -> Keys {
+        let mut values = self.values.iter();
+        let mut all = Vec::with_capacity(self.all.len());
+        for (bytes,alone) in self.flat.each() {
+            let key: Row = values.by_ref().take(self.width).cloned().collect();
+            let lock = if alone { Some(Arc::new(bytes.to_vec())) } else { None };
+            all.push((bytes.to_vec(),Arc::new(key),lock));
+        }
+        Keys { oid: self.oid,width: self.width,flat: Default::default(),values: Vec::new(),all }
+    }
 }
 
 impl Ready {
@@ -71,7 +94,11 @@ impl Ready {
             (Rows::Flat(rows),Rows::Flat(more)) => rows.append(std::mem::take(more)),
             _ => return Some(next),
         }
-        for (keys,more) in self.keys.iter_mut().zip(next.keys) { keys.all.extend(more.all); }
+        for (keys,more) in self.keys.iter_mut().zip(next.keys) {
+            keys.all.extend(more.all);
+            keys.flat.append(more.flat);
+            keys.values.extend(more.values);
+        }
         None
     }
 }
@@ -102,7 +129,7 @@ impl Maker {
     }
 
     pub fn start(&self) -> Ready {
-        Ready { rows: Rows::Flat(store::Flat::default()),keys: self.keys.iter().map(|k| Keys { oid: k.oid,all: Vec::new() }).collect() }
+        Ready { rows: Rows::Flat(store::Flat::default()),keys: self.keys.iter().map(Keys::of).collect() }
     }
 
     /// Has long runs of rows become pages in the threads that make them.
@@ -113,20 +140,25 @@ impl Maker {
 
     /// The last step before rows can be written, for this thread to do.
     pub fn finish(&self, ready: Ready) -> Ready {
-        let Ready { rows,keys } = ready;
-        let rows = match (rows,&self.layer) {
-            (Rows::Flat(rows),Some(layer)) => match layer.lay(rows) { Ok(slab) => Rows::Laid(slab),Err(rows) => Rows::Each(rows.each()) },
-            (Rows::Flat(rows),None) => Rows::Each(rows.each()),
-            (rows,_) => rows,
+        let Ready { rows,mut keys } = ready;
+        let rows = match rows { Rows::Flat(rows) => rows,rows => return Ready { rows,keys } };
+        let rows = match &self.layer {
+            Some(layer) => match layer.lay(rows,keys.iter_mut().map(|k| std::mem::take(&mut k.flat)).collect()) {
+                Ok(slab) => return Ready { rows: Rows::Laid(slab),keys: Vec::new() },
+                Err((rows,flat)) => {
+                    for (keys,flat) in keys.iter_mut().zip(flat) { keys.flat = flat; }
+                    rows
+                }
+            },
+            None => rows,
         };
-        Ready { rows,keys }
+        Ready { rows: Rows::Each(rows.each()),keys: keys.iter().map(Keys::each).collect() }
     }
 
     /// The same for rows that stay as they are.
     pub fn finished(&self, ready: &Ready) -> Option<Ready> {
         let Rows::Flat(rows) = &ready.rows else { return None; };
-        let keys = ready.keys.iter().map(|k| Keys { oid: k.oid,all: k.all.clone() }).collect();
-        Some(Ready { rows: Rows::Each(rows.each()),keys })
+        Some(Ready { rows: Rows::Each(rows.each()),keys: ready.keys.iter().map(Keys::each).collect() })
     }
 
     /// Whether the other one makes the same of every row.
@@ -153,15 +185,14 @@ impl Maker {
             if small && matches!(value,Value::Int4(n) if i16::try_from(*n).is_err()) || needed && value.is_null() { return Ok(false); }
         }
         for (index,keys) in self.keys.iter().zip(ready.keys.iter_mut()) {
-            let mut key = Vec::with_capacity(index.columns.len());
+            let from = keys.values.len();
             for &i in &index.columns {
                 let Some(value) = row.get(i) else { return Ok(false); };
-                key.push(value.clone());
+                keys.values.push(value.clone());
             }
+            let key = keys.values.get(from..).unwrap_or_default();
             let alone = index.clash.0 && (index.clash.1 || !key.iter().any(Value::is_null));
-            let bytes = index.spec.key(&key)?;
-            let lock = if alone { Some(Arc::new(bytes.clone())) } else { None };
-            keys.all.push((bytes,Arc::new(key),lock));
+            keys.flat.add(&index.spec,key,alone)?;
         }
         let Rows::Flat(rows) = &mut ready.rows else { return Ok(false); };
         rows.add(&row)?;
@@ -183,7 +214,9 @@ impl Events {
     /// How the store takes a load of about `size` bytes as whole pages.
     pub fn layer(&self, db: &Engine, size: usize) -> Result<Option<store::Layer>,SqlError> {
         let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
-        db.tx()?.layer(table.oid,size)
+        // The order of `Maker::of`.
+        let indexes: Vec<_> = table.indexes.iter().map(|x| (x.oid,x.keys.clone())).collect();
+        db.tx()?.layer(table.oid,size,&indexes)
     }
 
     /// Writes rows that are ready, as `flush` writes those that wait. False
@@ -196,12 +229,13 @@ impl Events {
         if db.notes(oid)? || !db.tx()?.gathers(oid) { return Ok(false); }
         let (table,mut slot) = db.writer(&self.table)?;
         let tx = slot.as_mut().ok_or_else(no_transaction)?;
+        if !ready.whole() { tx.settle_pairs()?; }
         if !table.keys_free(tx,&ready).unwrap_or(false) { return Ok(false); }
         let count = ready.count();
         let tids: Vec<Tid> = match ready.rows {
             Rows::Flat(rows) => tx.insert_encoded(oid,rows.each())?,
             Rows::Each(rows) => tx.insert_encoded(oid,rows)?,
-            Rows::Laid(slab) => tx.append_slab(slab)?,
+            Rows::Laid(slab) => tx.take_slab(slab)?,
         };
         for keys in ready.keys {
             let mut pairs = Vec::with_capacity(count);
@@ -220,6 +254,8 @@ impl Table {
     /// them. It stops at the first key that another transaction has locked,
     /// before it takes those of later rows: see `Txn::lock_free_keys`.
     fn keys_free(&self, tx: &Txn, ready: &Ready) -> Result<bool,SqlError> {
+        // The one transaction that writes past private sets has no such locks.
+        if let Rows::Laid(slab) = &ready.rows { return tx.slab_fits(slab); }
         let mut order: Vec<&Keys> = ready.keys.iter().filter(|k| k.all.iter().any(|(_,_,alone)| alone.is_some())).collect();
         if order.is_empty() { return Ok(true); }
         // The order of `reserve_keys`.

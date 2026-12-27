@@ -190,3 +190,26 @@ fn properties() -> Result<()> {
     }
     Ok(())
 }
+
+/// What comes in blocks is what the source gave, and nothing of it comes twice.
+#[test]
+fn blocks_of_random_bytes() {
+    struct Count(u32);
+    impl uuid::Entropy for Count {
+        fn fill(&mut self, b: &mut [u8]) -> Result<()> {
+            for four in b.chunks_mut(4) {
+                self.0 += 1;
+                for (to, from) in four.iter_mut().zip(self.0.to_be_bytes()) { *to = from; }
+            }
+            Ok(())
+        }
+    }
+    let (mut source, mut blocks) = (Count(0), uuid::Blocks::default());
+    let mut seen = std::collections::BTreeSet::new();
+    for n in 0..4000usize {
+        let mut b = vec![0u8; if n % 100 == 7 { 9000 } else { 16 }];
+        assert!(blocks.fill_from(&mut source, &mut b).is_ok());
+        for four in b.chunks(4) { assert!(seen.insert(four.to_vec())); }
+    }
+    assert!(uuid::random_with(&mut blocks).is_ok_and(|u| u.extract_version() == Some(4)));
+}

@@ -274,6 +274,12 @@ pub(crate) fn leaf(left: u32, right: u32, pairs: &[(&[u8], Tid)]) -> Result<Box<
     pack(NODE, &data)
 }
 
+/// The same from entries as a leaf stores them.
+pub(crate) fn stored(left: u32, right: u32, count: usize, entries: &[u8]) -> Result<Box<Page>, SqlError> {
+    let head = Head { level: 0, left, right, first: 0, count: 0 }.bytes(count);
+    heap_page::single(NODE, &[head.as_slice(), entries])
+}
+
 /// What a node says before its entries.
 pub(crate) struct Head {
     pub level: u8,

@@ -43,11 +43,17 @@ impl Spec {
     }
 
     pub fn key(&self, values: &[Value]) -> Result<Vec<u8>, SqlError> {
+        self.key_onto(Vec::new(), values)
+    }
+
+    /// The same behind what `out` has.
+    pub fn key_onto(&self, out: Vec<u8>, values: &[Value]) -> Result<Vec<u8>, SqlError> {
         if values.len() != self.columns.len() {
             return Err(invalid("wrong number of index columns"));
         }
-        let key = encode(&self.columns, values)?;
-        let size = key.len().saturating_add(6);
+        let from = out.len();
+        let key = encode_onto(out, &self.columns, values)?;
+        let size = key.len().saturating_sub(from).saturating_add(6);
         if size > MAX_KEY {
             return Err(SqlError::new("54000", format!(
                 "index row size {} exceeds btree version 4 maximum {} for index \"{}\"",
@@ -58,11 +64,28 @@ impl Spec {
 }
 
 /// Encode a leading tuple (possibly all columns), without the TID suffix.
-pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> {
+pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> { encode_onto(Vec::new(), columns, values) }
+
+/// What `encode` gives for one whole number in a rising column, and how many of
+/// these bytes it is. None for other columns, and if it doesn't fit.
+#[inline]
+pub fn whole(column: &Column, n: i64) -> Option<([u8; 9], usize)> {
+    if column.desc { return None; }
+    let (bits, size) = match column.ty {
+        Type::Int2 => ((i16::try_from(n).ok()? ^ i16::MIN) as u16 as u64, 2u32),
+        Type::Int4 => ((i32::try_from(n).ok()? ^ i32::MIN) as u32 as u64, 4),
+        Type::Int8 => ((n ^ i64::MIN) as u64, 8),
+        _ => return None,
+    };
+    let [a, b, c, d, e, f, g, h] = bits.wrapping_shl(64u32.wrapping_sub(size.wrapping_mul(8))).to_be_bytes();
+    Some(([1, a, b, c, d, e, f, g, h], size.wrapping_add(1) as usize))
+}
+
+/// The same behind what `out` has.
+fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError> {
     if values.len() > columns.len() {
         return Err(invalid("too many index columns"));
     }
-    let mut out = Vec::new();
     for (col, value) in columns.iter().zip(values.iter()) {
         let room = match value {
             Value::Text(s) => s.len().saturating_mul(2).saturating_add(3),

@@ -29,6 +29,11 @@ struct Probe(Watch,engine::Limits,Arc<AtomicBool>);
 /// The definitions and settings that a statement was described with.
 pub struct Footing { version: u64, cluster: u64, basis: engine::Basis }
 
+impl Footing {
+    /// The generations of the definitions. See `Batch::generation`.
+    pub fn definitions(&self) -> (u64,u64) { (self.version,self.cluster) }
+}
+
 /// The client's connection, or a second handle of its socket while COPY has
 /// the stream to itself.
 enum Watch { Stream(Arc<TcpStream>), Socket(std::net::TcpStream) }
@@ -230,7 +235,7 @@ impl<'a> Batch<'a> {
     }
 
     /// The generations of the definitions that a description made now uses.
-    fn generation(&self) -> Option<(u64,u64)> {
+    pub fn generation(&self) -> Option<(u64,u64)> {
         if self.lease.is_some() || self.ddl || self.has_temporary() { return None; }
         if self.saved.is_some() && self.db.is_some() {
             if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
@@ -260,8 +265,8 @@ impl<'a> Batch<'a> {
     /// between two transactions, in READ COMMITTED like most. None if what was
     /// described on `old` no longer holds, or if the statement could have to
     /// wait or to fail.
-    pub fn newest(&self, old: &Footing, table: u32) -> Option<SnapshotGuard> {
-        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary() || self.standby()
+    pub fn newest(&self, old: &Footing, table: u32) -> Option<Arc<SnapshotGuard>> {
+        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary()
             || !self.settings.ordinary() || !self.settings.rests_on(&old.basis)
             || self.space.dropped.load(Ordering::Acquire) || !self.space.locks.readable(table) { return None; }
         let (pid,of) = (self.settings.pid,(old.version,old.cluster));
@@ -269,7 +274,7 @@ impl<'a> Batch<'a> {
         let root = self.space.lock();
         if root.offline || (root.version,root.cluster) != of { return None; }
         self.space.views.keep(pid,&root);
-        root.image.clone()
+        root.image.clone().map(Arc::new)
     }
 
     /// The statement and parameter types that a FunctionCall of `oid` runs.
@@ -394,6 +399,12 @@ impl<'a> Batch<'a> {
         }
         if first {
             self.was_standby = self.standby();
+            if !self.was_standby && self.shared.node.turning() {
+                // A promotion is about to publish other definitions. What
+                // begins with those of the standby could not be committed.
+                let _lease = self.shared.enter(|| self.wait_check(stream))?;
+                self.shared.node.turned();
+            }
             self.settings.begin(self.was_standby);
             let mut saved = self.spare.take();
             match &mut saved { Some(s) => s.take_over(&self.settings), None => saved = Some(self.settings.clone()) }
@@ -469,7 +480,7 @@ impl<'a> Batch<'a> {
             }
             let (turn,of) = (self.space.now(),(self.version,self.cluster));
             let image = if data { self.space.views.find(client.pid,turn,of,&self.verdicts) }
-                else { self.space.views.image(client.pid,turn,of) };
+                else { self.space.views.image(client.pid,turn,of).map(|image| SnapshotGuard::clone(&image)) };
             if let Some(image) = image {
                 let view = newer(Some(image),self.floor());
                 return self.enter(client,view,first,Entry { read: true, private: writer, merge: false, data, define });
@@ -653,7 +664,7 @@ impl<'a> Batch<'a> {
     /// Whether `stmt` is a DO or CALL that only changes rows, so that it can
     /// run beside other writers. It can't end its transaction then.
     pub fn codes(&self, stmt: &Statement, text: &str) -> bool {
-        if self.turning || self.force || self.lease.is_some() || self.standby() || !Engine::turns(stmt) { return false; }
+        if self.turning || self.force || self.lease.is_some() || !Engine::turns(stmt) { return false; }
         let (effects,image) = {
             let root = self.space.lock();
             (self.pinned_effects.clone().unwrap_or_else(|| root.effects.clone()),root.image.is_some())
@@ -963,8 +974,11 @@ impl<'a> Batch<'a> {
         let cluster_only = wrote_shared && !db.wrote_local();
         shared.divide(&space);
         let limit = space.budget.limit();
+        // `pg_promote()` in this statement: `first_images` comes after it.
+        let promoted = self.was_standby && !shared.node.standby();
         let changed = self.ddl || db.catalog_changed();
-        let decided = commit && (changed || self.vacuum || self.was_standby || db.wrote());
+        // On a standby nobody changes anything. Its images follow the log.
+        let decided = commit && !shared.node.standby() && (changed || self.vacuum || promoted || db.wrote());
         let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
         // Any other commit follows only what is published.
         if !later {
@@ -978,7 +992,7 @@ impl<'a> Batch<'a> {
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
             let making = root.making.is_some();
-            let full = prior.is_none() && !making && (changed || self.was_standby || self.vacuum ||
+            let full = prior.is_none() && !making && !promoted && (changed || self.vacuum ||
                 (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
             let waiting = !root.tail.is_empty();
             drop(root);
@@ -1197,6 +1211,7 @@ impl<'a> Batch<'a> {
         // `pg_promote()` in this statement: prepared transactions get their
         // locks while writer admission is still ours.
         if self.was_standby && !self.standby() {
+            self.shared.first_images();
             if let Err(e) = self.shared.restore_prepared() {
                 eprintln!("rattled: prepared transactions not locked: {} {}", e.code, e.message);
                 self.space.lock().offline = true;

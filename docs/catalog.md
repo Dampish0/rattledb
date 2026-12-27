@@ -473,7 +473,7 @@ standbys keep working; they are formats, not branding, and never change:
 | magic 0x4b524149 ("KRAI") | bytes 0-3 of the control file ([wal](wal.md)) |
 | krait.control, krait.control.tmp | control file and its synced temporary |
 | krait.archive (KA1), krait.pgbackup (KB1) | archive setting and base-backup marker ([backup](backup.md)) |
-| krait.replication, krait.receive | replication state and partial receive range ([replication](replication.md)) |
+| krait.replication, krait.receive | replication state, and the file of a received range of more than 64 MiB, which loses its name as soon as it is open ([replication](replication.md)) |
 | krait.target, krait.restore | recovery receipt and staging ([backup](backup.md)) |
 | krait.pid | data-directory lock file ([storage](storage.md)) |
 | `Krait` marker in timeline history lines | `krait.replication` and history files |

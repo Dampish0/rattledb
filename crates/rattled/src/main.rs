@@ -23,6 +23,7 @@ mod analyzing;
 mod autovacuum;
 mod checkpointer;
 mod first;
+mod following;
 mod crew;
 mod lookout;
 #[cfg(test)]

@@ -19,8 +19,25 @@ pub(crate) struct Step {
 enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
-    /// A run of new pairs, with the addresses and values it came from.
-    Pairs(Vec<u8>, Vec<(Tid, Arc<Vec<Value>>)>),
+    /// A run of new pairs, and where their keys' values are.
+    Pairs(Arc<Vec<u8>>, KeySource),
+}
+
+/// Where to find the values of the keys in a run. Only a transaction that is
+/// prepared for a two-phase commit needs them.
+pub(crate) enum KeySource {
+    /// The address and the values of each.
+    Each(Vec<(Tid, Arc<Vec<Value>>)>),
+    /// In these columns of the rows.
+    Rows(Arc<Vec<usize>>),
+}
+
+/// What a run or an edit has for `Txn::journal_log`.
+pub(crate) enum KeyValues {
+    Known(crate::index::PairEdit),
+    /// A new pair of this relation, for a row at this address, whose key is in
+    /// these columns.
+    InRow(u32, Tid, Arc<Vec<usize>>),
 }
 
 impl Step {
@@ -30,7 +47,7 @@ impl Step {
     pub(crate) fn pair(start: u64, prev: u64, undo: Vec<u8>) -> Step {
         Step { start, prev, before: Undo::Pair(undo), ddl: None }
     }
-    pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
+    pub(crate) fn pairs(start: u64, prev: u64, undo: Arc<Vec<u8>>, from: KeySource) -> Step {
         Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
     }
 }
@@ -163,6 +180,8 @@ pub struct Txn {
     pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
     /// Records of whole pages for the same purpose.
     pub(crate) images: Vec<Ready>,
+    /// Pairs of a load that wait to be sorted.
+    pub(crate) held: Vec<crate::held::Held>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -181,14 +200,14 @@ pub(crate) fn heap(s: &State, rel: u32) -> Result<Arc<Heap>, SqlError> {
 const SAMPLE: usize = 64;
 
 /// A row as a scan finds it.
-enum Stored<'a> {
+pub(crate) enum Stored<'a> {
     /// Of a temporary table.
     Row(&'a [Value]),
     Bytes(&'a [u8]),
 }
 
 impl Stored<'_> {
-    fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
+    pub(crate) fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
         match self {
             Stored::Row(values) => {
                 row.clear();
@@ -205,9 +224,19 @@ pub struct Getter<'a> {
     tx: &'a Txn,
     rel: u32,
     finder: Option<crate::leaves::Finder<'a,crate::leaves::RowEntry>>,
+    /// Rows that were looked for together, in the order they are read in.
+    ahead: std::vec::IntoIter<crate::snapshot::Sight>,
 }
 
 impl Getter<'_> {
+    /// Says which rows `read` will be asked for next, in that order. Then they
+    /// are looked for together, which is faster if they are far apart.
+    pub fn expect(&mut self, tids: &[Tid]) -> Result<(), SqlError> {
+        if self.finder.is_none() { return Ok(()); }
+        if let Some(view) = self.tx.sight(self.rel)? { self.ahead = view.sights(self.rel, tids).into_iter(); }
+        Ok(())
+    }
+
     /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
     /// no such row.
     pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
@@ -216,11 +245,18 @@ impl Getter<'_> {
             *row = found;
             return Ok(true);
         };
-        let Some((_, (slot, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
+        let sight = self.ahead.next();
+        let (slot, bytes) = match sight.as_ref().and_then(|s| s.at(tid)) {
+            Some(found) => found,
+            None => match finder.seek(&tid)? {
+                Some((_, (slot, _, bytes))) => (slot, bytes.as_slice()),
+                None => return Ok(false),
+            },
+        };
         if tid.1 != u16::MAX {
             if let (Some(s), Some(view)) = (&self.tx.ssi, &self.tx.snapshot) { s.read_tuple(self.rel, view.identity(self.rel, *slot))?; }
         }
-        codec::decode_into(bytes.as_slice(), keep, row)?;
+        codec::decode_into(bytes, keep, row)?;
         Ok(true)
     }
 }
@@ -230,7 +266,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -239,7 +275,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -304,7 +340,7 @@ impl Txn {
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
     /// How many edits that is. Each pair of a new index counts as one.
     pub fn edit_count(&self) -> usize {
-        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), _ => 1 }))
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), Edit::Renew(_, new) => new.count(), Edit::Block(_, new) => new.count(), _ => 1 }))
     }
 
     /// Whether a table got a new file, which `edit_count` doesn't show.
@@ -499,12 +535,22 @@ impl Txn {
         }
     }
 
+    /// Where the rows with these keys are in the unique btree `index`, in the
+    /// order of the keys. None if it has to be read key by key.
+    pub fn by_keys(&self, index: u32, keys: &[&[Value]]) -> Result<Option<Vec<Option<Tid>>>, SqlError> {
+        if self.temp.contains(index) || self.ssi.is_some() || self.private.enabled { return Ok(None); }
+        match self.sight(index)? {
+            Some(view) => view.sought_all(index, keys).map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
         let finder = match self.sight(rel)? {
             Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
             _ => None,
         };
-        Ok(Getter { tx: self, rel, finder })
+        Ok(Getter { tx: self, rel, finder, ahead: Vec::new().into_iter() })
     }
 
     /// No state lock or heap pin survives a callback. Subqueries can scan
@@ -572,7 +618,7 @@ impl Txn {
         }
     }
 
-    fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
+    pub(crate) fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Stored) -> Result<bool, SqlError> {
         if let Some(rows) = self.temp.rows(rel) {
             for (&tid,row) in rows { if !visit(tid,Stored::Row(row))? { break; } }
@@ -713,6 +759,12 @@ impl Txn {
 
     /// The physical relation and its open tree.
     pub(crate) fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
+        if self.held.iter().any(|h| h.index == rel) { return Err(corrupt()); }
+        self.bare_tree(rel)
+    }
+
+    /// The same if pairs still wait for it, too.
+    pub(crate) fn bare_tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
         let db = self.shared()?;
         let s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
@@ -820,19 +872,8 @@ impl Txn {
     }
 
     /// The index edits of the undo stack, oldest first.
-    pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<crate::index::PairEdit,SqlError>> + '_ {
-        self.steps.iter().flat_map(|step| match &step.before {
-            Undo::Pair(payload) => vec![crate::index::parse_pair(payload)],
-            Undo::Pairs(payload, from) => match crate::index::relation(payload) {
-                Ok(rel) => {
-                    let mut pairs = Vec::with_capacity(from.len());
-                    for (tid, key) in from.iter() { pairs.push(Ok((rel, *tid, true, (**key).clone()))); }
-                    pairs
-                }
-                Err(e) => vec![Err(e)],
-            },
-            Undo::Heap(_) => Vec::new(),
-        })
+    pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<KeyValues,SqlError>> + '_ {
+        self.steps.iter().flat_map(|step| edits(&step.before))
     }
 
     /// Metadata-only objects share the permanent OID allocator with heaps.
@@ -879,7 +920,8 @@ impl Txn {
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }
-                Undo::Pair(bytes) | Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pair(bytes) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
             }
             let clr = Kind::Compensation { original_start: step.start, undo_next_lsn: step.prev };
             self.last = db.wal.append(&Record::new(self.xid, self.last, clr))?;
@@ -899,6 +941,7 @@ impl Txn {
 
     /// Undo through the statement boundary, retaining earlier changes.
     pub fn rollback_to(&mut self, mark: Mark) -> Result<(), SqlError> {
+        self.held = Vec::new();
         if self.snapshot.is_some() {
             if let Some(l) = &self.locks {
                 if self.outdated.get() && !self.yielded() { l.manager.rewind_to_names(l.pid,mark.locks); }
@@ -923,17 +966,20 @@ impl Txn {
         Ok(())
     }
 
-    fn finish(&mut self, db: &Shared, s: &mut State) {
+    /// The notes are for the caller to drop: after a load that takes a while,
+    /// and nobody has to wait for it.
+    #[must_use]
+    fn finish(&mut self, db: &Shared, s: &mut State) -> Vec<Step> {
         self.owner = None;
-        self.steps.clear();
         s.active = None;
         if s.stalled > 0 { db.available.notify_all(); }
+        std::mem::take(&mut self.steps)
     }
 
     /// A drop forces synchronous commit even for an async writer. Cleanup
     /// failures after the decision are retried by startup, never SQL errors.
     pub fn commit(&mut self) -> Result<(), SqlError> {
-        if self.pending() { return Err(invalid()); }
+        if self.pending() || !self.held.is_empty() { return Err(invalid()); }
         if self.snapshot.take().is_some() { return Ok(()); }
         let db = self.shared()?;
         let mut s = db.lock()?;
@@ -971,7 +1017,9 @@ impl Txn {
             }
         }
         if self.later { db.running.defer(self.xid, self.space); }
-        self.finish(&db, &mut s);
+        let steps = self.finish(&db, &mut s);
+        drop(s);
+        drop(steps);
         Ok(())
     }
 
@@ -991,7 +1039,9 @@ impl Txn {
         if self.last != 0 {
             db.wal.append(&Record::new(self.xid, self.last, Kind::Abort))?;
         }
-        self.finish(&db, &mut s);
+        let steps = self.finish(&db, &mut s);
+        drop(s);
+        drop(steps);
         Ok(())
     }
 }
@@ -1006,4 +1056,31 @@ impl Drop for Txn {
             }
         }
     }
+}
+
+/// The index edits that an undo record takes back.
+fn edits(undo: &Undo) -> Vec<Result<KeyValues, SqlError>> {
+    let mut out = Vec::new();
+    match undo {
+        Undo::Heap(_) => {}
+        Undo::Pair(payload) => match crate::index::parse_pair(payload) {
+            Ok(edit) => out.push(Ok(KeyValues::Known(edit))),
+            Err(e) => out.push(Err(e)),
+        },
+        Undo::Pairs(payload, KeySource::Rows(columns)) => match crate::index::addresses(payload) {
+            Ok((rel, tids)) => {
+                out.reserve(tids.len());
+                for tid in tids { out.push(Ok(KeyValues::InRow(rel, tid, columns.clone()))); }
+            }
+            Err(e) => out.push(Err(e)),
+        },
+        Undo::Pairs(payload, KeySource::Each(from)) => match crate::index::relation(payload) {
+            Ok(rel) => {
+                out.reserve(from.len());
+                for (tid, key) in from.iter() { out.push(Ok(KeyValues::Known((rel, *tid, true, (**key).clone())))); }
+            }
+            Err(e) => out.push(Err(e)),
+        },
+    }
+    out
 }
