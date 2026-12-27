@@ -7,6 +7,14 @@ use store::{SnapshotGuard, Budget, Csn};
 /// How many edits are worth another thread when they are installed.
 const HELPED: usize = 5000;
 
+/// Threads that help with so many edits. Most commits have a few and need
+/// none, so they don't look the parameters up either.
+fn helpers(settings: &Settings, edits: usize) -> Option<Crew> {
+    let wanted = edits / HELPED;
+    if wanted == 0 { return None; }
+    Some(Crew::hired(wanted.min(settings.whole("max_parallel_workers_per_gather")),settings.whole("max_parallel_workers")))
+}
+
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
         if let Some(tx) = self.batch.get_mut().as_mut() {
@@ -36,9 +44,8 @@ impl Engine {
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
             // Others wait for a large load to be over.
-            let crew = Crew::hired((old.edit_count() / HELPED).min(self.settings.whole("max_parallel_workers_per_gather")),
-                self.settings.whole("max_parallel_workers"));
-            writer.helpers = crew.size();
+            let crew = helpers(&self.settings,old.edit_count());
+            writer.helpers = crew.as_ref().map_or(0,Crew::size);
             writer.take_prebuilt(old);
             if let Err(e) = old.replay(&mut writer,&mut marks) {
                 writer.abort()?;
@@ -57,11 +64,10 @@ impl Engine {
     /// before others wait for it.
     pub fn warm(&mut self) {
         let Ok(store) = self.store().cloned() else { return; };
-        let (few,limit) = (self.settings.whole("max_parallel_workers_per_gather"),self.settings.whole("max_parallel_workers"));
         let Some(tx) = self.batch.get_mut().as_mut() else { return; };
         store.warm(tx);
-        let crew = Crew::hired((tx.edit_count() / HELPED).min(few),limit);
-        tx.prebuild(&store,crew.size());
+        let crew = helpers(&self.settings,tx.edit_count());
+        tx.prebuild(&store,crew.as_ref().map_or(0,Crew::size));
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }

@@ -184,6 +184,9 @@ struct Supplied<'p> {
 
 struct Prepared {
     text: String,
+    /// Of a `PREPARE` beside other statements: its own part of `text`, which
+    /// alone tells what running it may do.
+    own: Option<String>,
     statement: Option<Statement>,
     desc: Description,
     runs: Arc<std::sync::atomic::AtomicU64>,
@@ -544,7 +547,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn prepare(&mut self, name: String, statement: Option<Statement>, types: &[u32], from_sql: bool) -> Result<(), SqlError> {
+    fn prepare(&mut self, name: String, statement: Option<Statement>, types: &[u32], source: Option<&str>) -> Result<(), SqlError> {
         if !name.is_empty() && self.statements.contains_key(&name) {
             return Err(SqlError::new("42P05", format!("prepared statement \"{}\" already exists", name)));
         }
@@ -564,8 +567,9 @@ impl<'a> Session<'a> {
         self.batch.statements().insert(&name, engine::PreparedRow { statement: self.text.clone(),
             prepared: engine::micros().unwrap_or(0), parameters: desc.parameters.clone(),
             results: desc.columns.as_ref().map(|c| c.iter().map(|c| c.type_oid).collect()),
-            from_sql, runs: Arc::clone(&runs) });
-        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
+            from_sql: source.is_some(), runs: Arc::clone(&runs) });
+        let own = source.filter(|s| !s.is_empty() && s.len() < self.text.len()).map(str::to_string);
+        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), own, statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
         Ok(())
     }
 
@@ -632,7 +636,7 @@ impl<'a> Session<'a> {
         let start = sql::lexer::tokenize(source)?.into_iter()
             .skip_while(|t| !matches!(&t.kind,TokenKind::Word { text, .. } if text == "execute"))
             .find(|t| matches!(t.kind,TokenKind::LParen)).map_or(source.len(),|t|t.start);
-        let sql = format!("{} {}",p.text,source.get(start..).unwrap_or_default());
+        let sql = format!("{} {}",p.own.as_ref().unwrap_or(&p.text),source.get(start..).unwrap_or_default());
         Ok((p, sql))
     }
 
@@ -736,7 +740,7 @@ impl<'a> Session<'a> {
             }
             Statement::Prepare(name, types, inner) => {
                 let oids = self.batch.parameter_oids(types)?;
-                self.prepare(name.clone(), Some((**inner).clone()), &oids, true)?;
+                self.prepare(name.clone(), Some((**inner).clone()), &oids, Some(source))?;
                 "PREPARE"
             }
             Statement::Deallocate(name) => {
@@ -1051,7 +1055,7 @@ impl<'a> Session<'a> {
         let statement = form.parsed(&self.batch.settings.database)?;
         let desc = self.batch.describe(&statement, &form.declared()).ok()?;
         if !form.suits(&desc.parameters) || !self.batch.stands_on(&footing) { return None; }
-        Some(Prepared { text: String::new(), statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
+        Some(Prepared { text: String::new(), own: None, statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
             plan: Mutex::new(Some((footing,Default::default()))) })
     }
 
@@ -1105,7 +1109,7 @@ impl<'a> Session<'a> {
                 if stmts.len() > 1 {
                     return Err(SqlError::new("42601", String::from("cannot insert multiple commands into a prepared statement")).into());
                 }
-                self.prepare(name, stmts.pop(), &types, false)?;
+                self.prepare(name, stmts.pop(), &types, None)?;
                 wire::put_empty(out, b'1');
             }
             Frontend::Bind(b) => {

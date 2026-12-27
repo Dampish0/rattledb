@@ -14,22 +14,26 @@ pub(crate) const CAPACITY: usize = heap_page::MAX_TUPLE_SIZE - 15;
 pub(crate) struct Cursor<'a>(pub &'a [u8]);
 
 impl<'a> Cursor<'a> {
+    #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], SqlError> {
         let data = self.0.get(..n).ok_or_else(corrupt)?;
         self.0 = self.0.get(n..).ok_or_else(corrupt)?;
         Ok(data)
     }
 
+    #[inline]
     pub fn byte(&mut self) -> Result<u8, SqlError> {
         self.take(1)?.first().copied().ok_or_else(corrupt)
     }
 
+    #[inline]
     pub fn short(&mut self) -> Result<u16, SqlError> {
         let mut buf = [0; 2];
         buf.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(buf))
     }
 
+    #[inline]
     pub fn number(&mut self) -> Result<u32, SqlError> {
         let mut buf = [0; 4];
         buf.copy_from_slice(self.take(4)?);
@@ -40,6 +44,7 @@ impl<'a> Cursor<'a> {
         Ok(self.key()?.to_vec())
     }
 
+    #[inline]
     pub fn key(&mut self) -> Result<&'a [u8], SqlError> {
         let n = self.short()? as usize;
         if n == 0 || n > MAX_KEY {
@@ -49,6 +54,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// One entry of a node at this level: its key and its right child.
+    #[inline]
     pub fn entry(&mut self, level: u8) -> Result<(&'a [u8], u32), SqlError> {
         let key = self.key()?;
         let child = if level == 0 { 0 } else { self.number()? };

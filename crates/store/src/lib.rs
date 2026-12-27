@@ -32,6 +32,7 @@ pub use private::Change;
 mod bytes;
 mod leaves;
 mod scratch;
+mod shelf;
 mod sequence;
 pub mod running;
 mod steps;

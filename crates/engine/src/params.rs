@@ -25,6 +25,9 @@ pub struct Kept {
     point: std::sync::OnceLock<Option<crate::query::point::Point>>,
     /// Whether it is an update of one row by its key, once it has run.
     update: std::sync::OnceLock<Option<crate::step::Update>>,
+    /// Whether it is an insert of one row that nothing else hangs on, once it
+    /// has run.
+    insert: std::sync::OnceLock<Option<crate::step::Insert>>,
 }
 
 #[derive(Default, Clone)]
@@ -49,6 +52,9 @@ impl Kept {
         if let functions_user::Prepared::Update(s,filter,values) = &*plan {
             self.update.get_or_init(|| crate::step::Update::of(engine,s,filter.as_ref(),values));
         }
+        if let functions_user::Prepared::Insert(s,InsertPlan::Values(rows)) = &*plan {
+            self.insert.get_or_init(|| match rows.as_slice() { [row] => crate::step::Insert::of(engine,s,row), _ => None });
+        }
         self.point.get_or_init(|| match &*plan {
             functions_user::Prepared::Select(plan) => crate::query::point::Point::of(engine,plan),
             _ => None,
@@ -59,6 +65,7 @@ impl Kept {
     pub fn slim(&mut self) {
         self.point = Default::default();
         self.update = Default::default();
+        self.insert = Default::default();
     }
 
     /// The plan as the read of one row, if it has run and is that.
@@ -66,6 +73,9 @@ impl Kept {
 
     /// Whether it has run and is the update of one row by its key.
     pub fn updates_one(&self) -> bool { matches!(self.update.get(),Some(Some(_))) }
+
+    /// Whether it has run and is a plain insert of one row.
+    pub fn inserts_one(&self) -> bool { matches!(self.insert.get(),Some(Some(_))) }
 }
 
 #[derive(Clone)]
@@ -466,7 +476,13 @@ impl Engine {
                 let short = match kept.point() { Some(point) => self.select_one(plan,point)?, None => None };
                 match short { Some(result) => result, None => self.select_by(plan,binary)? }
             }
-            functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
+            functions_user::Prepared::Insert(s,plan) => {
+                let short = match (kept.insert.get(),plan) {
+                    (Some(Some(step)),InsertPlan::Values(rows)) => match rows.as_slice() { [row] => self.insert_one(step,row)?, _ => None },
+                    _ => None,
+                };
+                match short { Some(result) => result, None => self.insert_bound(s,plan)? }
+            }
             functions_user::Prepared::Update(s,filter,values) => {
                 let short = match kept.update.get() { Some(Some(step)) => self.update_one(step,filter.as_ref(),values)?, _ => None };
                 match short { Some(result) => result, None => self.update_bound(s,filter,values)? }
