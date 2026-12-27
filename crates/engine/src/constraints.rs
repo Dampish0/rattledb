@@ -132,7 +132,7 @@ impl Engine {
     }
 
     /// `bound_check` of the constraint `oid`, for the rows of a table.
-    fn row_check(&self,oid: u32,t: &Table,expr: &sql::Expr) -> Result<Bound,SqlError> {
+    pub(super) fn row_check(&self,oid: u32,t: &Table,expr: &sql::Expr) -> Result<Bound,SqlError> {
         if self.engine_checks.try_borrow().map_or(false,|known| known.contains(&oid)) { return self.as_stored(|| check(t,expr,Some(self))); }
         check(t,expr,None).or_else(|_| {
             let bound = self.as_stored(|| check(t,expr,Some(self)))?;

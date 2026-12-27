@@ -240,7 +240,7 @@ impl Engine {
     pub(super) fn look_back(&self) -> Result<(),SqlError> {
         let images=self.images.try_borrow().map_err(|_|no_transaction())?;
         let Some(view)=&images.view else { return Ok(()); };
-        if let Some(tx)=self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() { tx.look_back(view); }
+        if let Some(tx)=self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() { tx.look_back(view)?; }
         Ok(())
     }
 

@@ -1,0 +1,65 @@
+//! Which kept updates go the short way (`engine::step`).
+use super::*;
+use engine::{Engine, Kept};
+use std::sync::Arc;
+use store::Options;
+use types::Value;
+
+fn run(db: &mut Engine, text: &str) {
+    let list = match sql::parse(text) { Ok(l) => l, Err(e) => panic!("{}: {:?}", text, e) };
+    for s in list { if let Err(e) = db.execute(&s) { panic!("{}: {:?}", text, e); } }
+}
+
+/// Whether `text` with `$1 = 1` has a short form, after it has run.
+fn short(db: &mut Engine, text: &str) -> bool {
+    let Some(s) = sql::parse(text).ok().and_then(|mut l| l.pop()) else { panic!("{}", text) };
+    let kept: Arc<Kept> = Default::default();
+    if let Err(e) = db.execute_params(&s, &[23], vec![Value::Int4(1)], Some(kept.clone())) { panic!("{}: {:?}", text, e); }
+    kept.updates_one()
+}
+
+#[test]
+fn short_updates() {
+    let dir = match std::env::var("TEST_TMPDIR") { Ok(d) => format!("{}/short_updates", d), Err(_) => panic!("missing TEST_TMPDIR") };
+    let mut db = match Engine::open(&dir, Options::default()) { Ok(e) => e, Err(e) => panic!("{:?}", e) };
+    run(&mut db, "create table t(id int primary key, a int, b int, c varchar(5), n numeric(6,2), u int unique, check (a < 1000), check (b > 0));
+        create index on t(b); insert into t values (1,1,1,'x',1,1)");
+    for text in ["update t set a = a + $1 where id = 1", "update t set a = 5, c = 'ab' where id = $1", "update t set a = a where 1 = id and $1 = 1",
+        "update t as x set n = x.n * 2 where x.id = $1", "update t set a = case when a > 5 then 0 else a end where u = $1", "update t set c = c || 'y' where id = $1"] {
+        // The second condition of one of them isn't about the key.
+        assert!(short(&mut db, text) != text.contains("and"), "{}", text);
+    }
+    for text in ["update t set id = 1 where id = $1", "update t set b = 2 where id = $1", "update t set u = 1 where id = $1", "update t set a = $1",
+        "update t set a = 1 where id > $1", "update t set a = 1 where id = $1 and a = 1", "update t set a = 1 where b = $1",
+        "update t set a = 1 where id = $1 returning a", "update t set a = s.a from t s where t.id = $1 and s.id = t.id",
+        "update t set a = (select 1) where id = $1", "update t set a = abs(a) where id = $1", "update t set a = random()::int where id = $1"] {
+        assert!(!short(&mut db, text), "{}", text);
+    }
+    // What hangs on a changed row.
+    let text = "update t set a = a + 0 where id = $1";
+    for (on, off) in [("create function f() returns trigger language plpgsql as 'begin return new; end'; create trigger g before update on t for each row execute function f()", "drop trigger g on t"),
+        ("create table child(i int references t)", "drop table child"),
+        ("alter table t add constraint r foreign key (a) references t(id) not valid", "alter table t drop constraint r"),
+        ("alter table t add column g int generated always as (a + 1) stored", "alter table t drop column g"),
+        ("create domain d as int check (value > 0); alter table t add column e d", "alter table t drop column e"),
+        ("create index part on t(b) where a > 0", "drop index part"),
+        ("create index expr on t((a + b))", "drop index expr"),
+        ("alter table t enable row level security; alter table t force row level security; create role someone; create policy p on t using (true)",
+            "alter table t disable row level security; alter table t no force row level security"),
+        // Last, as a table stays marked for having had one.
+        ("create table heir() inherits (t)", "select 1")] {
+        assert!(short(&mut db, text), "{}", off);
+        run(&mut db, on);
+        let policies = on.contains("policy");
+        // The owner of a database is above policies.
+        assert!(!short(&mut db, text) || policies, "{}", on);
+        run(&mut db, off);
+    }
+    run(&mut db, "create table p(id int primary key, a int) partition by range (id); create table p1 partition of p for values from (0) to (10); insert into p values (1,1);
+        create view v as select * from t; insert into heir values (7,1,1,'x',1,7); alter table heir add primary key (id)");
+    for text in ["update p set a = 2 where id = $1", "update p1 set a = 2 where id = $1", "update v set a = 2 where id = $1"] {
+        assert!(!short(&mut db, text), "{}", text);
+    }
+    // Nothing of the table that it inherits from bears on a row of this one.
+    assert!(short(&mut db, "update heir set a = 2 where id = $1"));
+}

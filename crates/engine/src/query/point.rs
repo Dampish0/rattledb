@@ -27,10 +27,13 @@ enum From {
     Fixed(Value),
 }
 
+/// The values of all columns of a unique key.
+pub(crate) struct Key(Vec<From>);
+
 pub struct Point {
     table: u32,
     index: u32,
-    key: Vec<From>,
+    key: Key,
     /// The parameter that LIMIT names, if it does.
     limit: Option<usize>,
     wanted: Vec<bool>,
@@ -71,7 +74,7 @@ impl Point {
             || table.part.heirs && !only || input.system_columns() != 0 { return None; }
         if engine.row_filter_as(table,"select",false,input.principal()?).ok()?.is_some() { return None; }
         let terms = access::terms(plan.filter.as_ref());
-        let (index,key) = table.indexes.iter().find_map(|i| Some((i.oid,keyed(engine,i,&terms,&types)?)))?;
+        let (index,key) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?)))?;
         let columns = engine.result_columns(plan);
         let mut wanted = vec![false; table.columns.len()];
         let mut shown = Vec::new();
@@ -88,6 +91,9 @@ impl Point {
     /// The table that it reads.
     pub fn table(&self) -> u32 { self.table }
 
+    /// The index whose key it has.
+    pub(crate) fn index(&self) -> u32 { self.index }
+
     /// The columns of the result, which there always are.
     pub fn columns(&self) -> &Option<Vec<Column>> { &self.columns }
 
@@ -96,17 +102,7 @@ impl Point {
         if let Some(n) = self.limit {
             if !matches!(given.get(n),Some(Value::Int8(1..))) { return Hit::Unsure; }
         }
-        let mut key = Vec::with_capacity(self.key.len());
-        for from in &self.key {
-            let value = match from {
-                From::Fixed(v) => Some(v.clone()),
-                From::Given(n,ty) => given.get(*n).and_then(|v| access::compatible(v.clone(),*ty)),
-            };
-            match value {
-                Some(v) if !v.is_null() => key.push(v),
-                _ => return Hit::Unsure,
-            }
-        }
+        let Some(key) = self.key.given(given) else { return Hit::Unsure; };
         match image.by_key(self.table,self.index,&key,&self.wanted,LONGEST) {
             Ok(Found::Nothing) => Hit::Nothing,
             Ok(Found::Row(row)) => Hit::Row(row),
@@ -121,20 +117,37 @@ impl Point {
     }
 }
 
-/// Where the key of `index` comes from, if `terms` make each of its columns
-/// equal to a value and say nothing else, and no two rows have the same key.
-fn keyed(engine: &Engine, index: &index::Index, terms: &[&Bound], types: &[u32]) -> Option<Vec<From>> {
-    if index.extra.invalid || index.extra.access.is_some() || index.extra.predicate.is_some() || !index.extra.expressions.is_empty()
-        || !index.spec.unique || terms.len() != index.spec.columns.len() || terms.is_empty() { return None; }
-    let mut key = Vec::new();
-    for (i,column) in index.spec.columns.iter().enumerate() {
-        key.push(terms.iter().find_map(|term| {
-            let Kind::Cmp(CmpOp::Eq,a,b) = &term.kind else { return None; };
-            let value = if index.matches(i,a) { b } else if index.matches(i,b) { a } else { return None; };
-            source(engine,value,column.ty,types)
-        })?);
+impl Key {
+    /// Where the key of `index` comes from, if `terms` make each of its columns
+    /// equal to a value and say nothing else, and no two rows have the same key.
+    pub(crate) fn of(engine: &Engine, index: &index::Index, terms: &[&Bound], types: &[u32]) -> Option<Key> {
+        if index.extra.invalid || index.extra.access.is_some() || index.extra.predicate.is_some() || !index.extra.expressions.is_empty()
+            || !index.spec.unique || terms.len() != index.spec.columns.len() || terms.is_empty() { return None; }
+        let mut key = Vec::new();
+        for (i,column) in index.spec.columns.iter().enumerate() {
+            key.push(terms.iter().find_map(|term| {
+                let Kind::Cmp(CmpOp::Eq,a,b) = &term.kind else { return None; };
+                let value = if index.matches(i,a) { b } else if index.matches(i,b) { a } else { return None; };
+                source(engine,value,column.ty,types)
+            })?);
+        }
+        Some(Key(key))
     }
-    Some(key)
+
+    /// The key where the parameters are `given`. None if one of its values is
+    /// NULL or can't be compared.
+    pub(crate) fn given(&self, given: &[Value]) -> Option<Vec<Value>> {
+        let mut key = Vec::with_capacity(self.0.len());
+        for from in &self.0 {
+            let value = match from {
+                From::Fixed(v) => v.clone(),
+                From::Given(n,ty) => access::compatible(given.get(*n)?.clone(),*ty)?,
+            };
+            if value.is_null() { return None; }
+            key.push(value);
+        }
+        Some(key)
+    }
 }
 
 fn source(engine: &Engine, b: &Bound, ty: Type, types: &[u32]) -> Option<From> {

@@ -1,0 +1,176 @@
+//! Statements of a transaction that are about one row by the whole of a unique
+//! key, as in `UPDATE t SET n = n + $1 WHERE id = $2`. Like [`query::point`],
+//! which reads such a row outside a transaction, this notes at the first
+//! execution what the later ones need of the plan.
+//!
+//! An `Update` is only made for a table where nothing hangs on a changed row
+//! but the row itself: no trigger, foreign key, policy, generated column or
+//! domain, no partitions or children, and no index on a column that it sets.
+//! What it sets is computed without a function or a subquery, so computing it
+//! twice does no harm. That is why whatever is out of the ordinary, an error
+//! among it, sends the statement the usual way, which says the rest.
+use super::*;
+use bind::{Bound,Kind};
+use query::point::{Hit,Key,Point};
+use store::{SnapshotGuard,locks};
+
+pub(crate) struct Update {
+    table: u32,
+    index: u32,
+    key: Key,
+    /// The conditions of the table's CHECK constraints.
+    checks: Vec<Bound>,
+}
+
+/// Whether an expression has only parts that read the row and the parameters.
+fn simple(b: &Bound) -> bool {
+    matches!(b.kind,Kind::Const(_) | Kind::Param(_) | Kind::NumericLiteral(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Cast { .. }
+        | Kind::Arith(..) | Kind::Neg(_) | Kind::Cmp(..) | Kind::Distinct { .. } | Kind::Concat(..) | Kind::Not(_) | Kind::And(..) | Kind::Or(..)
+        | Kind::IsNull { .. } | Kind::IsBool { .. } | Kind::Case { .. } | Kind::Coalesce(_) | Kind::Extreme { .. } | Kind::NullIf { .. })
+        && b.children().iter().all(|b| simple(b))
+}
+
+impl Update {
+    /// The short form of a plan that has just run, if it has one.
+    #[inline(never)]
+    pub(crate) fn of(engine: &Engine, s: &sql::Update, filter: Option<&Bound>, values: &[(usize,Bound)]) -> Option<Update> {
+        if !s.from.is_empty() || !s.returning.is_empty() || !s.handed.is_empty() || s.table.system_columns != 0 || engine.statements_active() { return None; }
+        let table = engine.lookup(&s.table.name).ok()?;
+        if table.oid < 16384 || counters::is_local(table.oid) || table.view.is_some() || !table.generated.is_empty()
+            || table.part.key.is_some() || table.part.parent.is_some() || table.part.heirs { return None; }
+        if table.columns.iter().any(|c| c.domain != 0 || matches!(c.ty.element().unwrap_or(c.ty),Type::Named(_))) { return None; }
+        if engine.objects.triggers.values().any(|(t,_)| t.table_oid == table.oid) || !engine.above(table).is_empty()
+            || engine.checked_keys(table,"UPDATE").ok()? || engine.protected_as(table,engine.relation_role()) { return None; }
+        let set = |n: usize| values.iter().any(|(i,_)| *i == n);
+        for x in &table.indexes {
+            if x.extra.invalid || x.extra.access.is_some() || x.extra.predicate.is_some() || !x.extra.expressions.is_empty()
+                || x.keys.iter().chain(&x.extra.include).any(|&n| n == index::EXPR || set(n)) { return None; }
+        }
+        if !values.iter().all(|(_,b)| simple(b)) { return None; }
+        let mut checks = Vec::new();
+        for rule in &table.rules {
+            match &rule.test {
+                constraints::Test::Check(expr) => checks.push(engine.row_check(rule.oid,table,expr).ok().filter(simple)?),
+                constraints::Test::Foreign(_) => return None,
+                _ => {}
+            }
+        }
+        let types = engine.params.as_ref()?.types();
+        let terms = access::terms(filter);
+        let (index,key) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?)))?;
+        Some(Update { table: table.oid,index,key,checks })
+    }
+
+    /// The row that is to replace `old`. None where something is wrong with it.
+    fn replacing(&self, engine: &Engine, table: &Table, values: &[(usize,Bound)], old: &Row) -> Option<Row> {
+        let execution = Execution::new(engine);
+        let new = engine.assigned(&execution,values,old,old).ok()?;
+        let new = check_row(table,new,&Visibility::default()).ok()?;
+        for b in &self.checks {
+            if matches!(eval(&execution,b,&new,&[]),Err(_) | Ok(Value::Bool(false))) { return None; }
+        }
+        Some(new)
+    }
+}
+
+/// What a short update has done, or has to do.
+enum Next {
+    /// It is the usual way's.
+    Usual,
+    /// No row has the key.
+    None,
+    /// Whether the row has changed since the statement began, where it is,
+    /// what it is to be, and its key in each index.
+    Write(bool,store::Tid,Row,Vec<(u32,Row)>),
+}
+
+impl Engine {
+    /// The image that the running statement reads a row of `table` from by a
+    /// key of `index`, if a look into it is all that takes.
+    fn beside(tx: &Txn, table: &Table, index: u32, mode: u8) -> Result<Option<SnapshotGuard>,SqlError> {
+        if !tx.looks_up() { return Ok(None); }
+        tx.relation(table.oid,mode,locks::WAIT,&table.name)?;
+        tx.image_of(&[table.oid,index])
+    }
+
+    fn sought(&self, index: u32, table: u32, found: bool) {
+        self.counters.scan(table,Some(index),settings::micros().unwrap_or(0));
+        self.counters.tuples(table,Some(index),i64::from(found),i64::from(found));
+    }
+
+    fn replacement(&self, step: &Update, filter: Option<&Bound>, values: &[(usize,Bound)]) -> Result<Next,SqlError> {
+        let (Some(table),Some(params)) = (self.tables.of(step.table),&self.params) else { return Ok(Next::Usual); };
+        let Some(key) = step.key.given(params.values()) else { return Ok(Next::Usual); };
+        let tx = self.tx()?;
+        if !tx.private_writer() { return Ok(Next::Usual); }
+        let Some(image) = Self::beside(&tx,table,step.index,locks::ROW_EXCLUSIVE)? else { return Ok(Next::Usual); };
+        let Some((tid,row)) = image.row_by_key(table.oid,step.index,&key)? else {
+            self.sought(step.index,table.oid,false);
+            return Ok(Next::None);
+        };
+        drop(image);
+        self.check_cancel()?;
+        // As the usual way does for an update that keeps all keys.
+        let locked = tx.lock_row(table.oid,tid,locks::NO_KEY,locks::WAIT,&table.name)?;
+        let (changed,place,old) = match locked {
+            Some((id,Some(row))) => (true,Some(id),table.completed(row)),
+            Some((id,None)) => (false,Some(id),table.completed(row)),
+            None => (true,None,row),
+        };
+        let kept = match (place,filter) {
+            (None,_) => false,
+            (_,Some(f)) if changed => holds(&Execution::new(self),f,&old,&[])?,
+            _ => true,
+        };
+        let Some(place) = place.filter(|_| kept) else {
+            self.sought(step.index,table.oid,true);
+            return Ok(Next::None);
+        };
+        self.memory.add(crate::memory::row_bytes(&old).saturating_mul(2))?;
+        let Some(new) = step.replacing(self,table,values,&old) else { return Ok(Next::Usual); };
+        let keyed = table.keyed(self,&new)?;
+        let keys = table.physical_keys(&keyed,|_| true)?;
+        drop(keyed);
+        self.sought(step.index,table.oid,true);
+        Ok(Next::Write(changed,place,new,keys))
+    }
+
+    /// Run a kept UPDATE the short way. None if it has to go the usual one,
+    /// for which this has at most taken locks that it takes as well.
+    pub(crate) fn update_one(&mut self, step: &Update, filter: Option<&Bound>, values: &[(usize,Bound)]) -> Result<Option<QueryResult>,SqlError> {
+        let count = match self.replacement(step,filter,values)? {
+            Next::Usual => return Ok(None),
+            Next::None => 0,
+            Next::Write(changed,tid,row,keys) => {
+                let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
+                // The place of a row that others have changed is one in a
+                // newer image than the statement's.
+                if changed { tx.refresh_write()?; }
+                let now = tx.rewrite(step.table,tid,&row,keys)?;
+                let near = now.0 == tid.0;
+                self.counters.updated(step.table,near,near);
+                1
+            }
+        };
+        Ok(Some(QueryResult::command(format!("UPDATE {}",count))))
+    }
+
+    /// Read the row of `point`, which `plan` is, in a transaction that has
+    /// written. None if that takes the usual way.
+    pub(crate) fn select_one(&self, plan: &query::Plan, point: &Point) -> Result<Option<QueryResult>,SqlError> {
+        let (Some(table),Some(params)) = (self.tables.of(point.table()),&self.params) else { return Ok(None); };
+        let row = {
+            let tx = self.tx()?;
+            if !tx.private_writer() { return Ok(None); }
+            let Some(image) = Self::beside(&tx,table,point.index(),locks::ACCESS)? else { return Ok(None); };
+            match point.read(&image,params.values()) {
+                Hit::Unsure => return Ok(None),
+                Hit::Nothing => None,
+                Hit::Row(row) => Some(row),
+            }
+        };
+        self.sought(point.index(),point.table(),row.is_some());
+        let rows: Vec<Row> = row.iter().map(|r| point.values(r).cloned().collect()).collect();
+        self.answer_with(plan,rows,true).map(Some)
+    }
+}

@@ -80,7 +80,7 @@ impl Txn {
     pub fn stretches<F>(&self, rel: u32, wanted: &[usize], whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
     where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
         if self.temp.contains(rel) { return Ok(false); }
-        let Some(view) = &self.snapshot else { return Ok(false); };
+        let Some(view) = self.sight(rel)? else { return Ok(false); };
         self.read_relation(rel)?;
         let (part,of) = self.part.unwrap_or((0,1));
         view.runs(rel,part,of,wanted,whole,|run| visit(&mut Batch { run,open: None }))?;

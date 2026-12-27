@@ -116,7 +116,7 @@ impl Txn {
 
     /// Whether the index has this encoded key, in what this transaction sees.
     pub fn has_key(&self, index: u32, key: &[u8]) -> Result<bool, SqlError> {
-        match &self.snapshot {
+        match self.sight(index)? {
             Some(view) => Ok(view.key_tid(index, key)?.is_some()),
             None => self.tree(index)?.1.has(key),
         }
@@ -124,7 +124,7 @@ impl Txn {
 
     /// Whether an index has none of these encoded keys, which are in order.
     pub fn lacks_keys(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool, SqlError> {
-        if let Some(view) = &self.snapshot { return view.lacks(index, keys); }
+        if let Some(view) = self.sight(index)? { return view.lacks(index, keys); }
         self.tree(index)?.1.lacks(keys)
     }
 

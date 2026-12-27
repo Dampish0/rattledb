@@ -225,6 +225,13 @@ impl Limits {
             Some(end) => end, None => return Ok(false) } };
         Ok(micros()? >= end)
     }
+
+    /// How many microseconds are left, or None without a limit.
+    pub fn left(&self) -> Result<Option<u64>,SqlError> {
+        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
+            Some(end) => end, None => return Ok(None) } };
+        Ok(Some(u64::try_from(end.saturating_sub(micros()?)).unwrap_or(0)))
+    }
 }
 
 /// Parameters whose changes the client hears about.

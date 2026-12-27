@@ -1116,6 +1116,74 @@ fn large_sets_move_on() {
     assert!(ok(tx.scan(made)).len() == 200);
 }
 
+/// A small set of plain edits is put into the image only for who reads what
+/// it changes, and reads the same as one that is there at once.
+#[test]
+fn small_sets_are_late() {
+    let db = open(&scratch("late"));
+    let (rel, first) = setup(&db);
+    let (other, theirs) = setup(&db);
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    let mut tx = definer(&db, &base);
+    // A transaction without edits has nothing to be late with.
+    assert!(!tx.is_late());
+    let start = tx.mark();
+    assert!(ok(tx.update(rel,first,&row(5))) == first);
+    let new = ok(tx.insert(rel,&row(6)));
+    assert!(tx.is_late());
+    // Another relation is read from the root, and this one with the edits.
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(1))]);
+    let whole = vec![(first,row(5)),(new,row(6))];
+    assert!(ok(tx.scan(rel)) == whole);
+    assert!(ok(tx.get(rel,first)) == Some(row(5)) && ok(tx.get(rel,new)) == Some(row(6)));
+    assert!(ok(Txn::reader(base.clone()).scan(rel)) == vec![(first,row(1))]);
+    // Once they are read, the next edit goes to where the others are.
+    let mark = tx.mark();
+    ok(tx.delete(rel,new));
+    assert!(!tx.is_late());
+    assert!(ok(tx.scan(rel)) == vec![(first,row(5))]);
+    ok(tx.rollback_to(mark));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == whole);
+    // A newer root, of someone who changed the other relation.
+    let mut them = ok(db.begin());
+    them.statement(1,budget.limit());
+    let theirs = ok(them.update(other,theirs,&row(-9)));
+    let Some(root) = ok(them.prepare_image(Some(&base),&budget,2,1)) else { panic!("no root"); };
+    ok(them.commit());
+    ok(tx.repin(root));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == whole && ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    // A query keeps what it reads while a routine goes on.
+    let before = tx.hold_view();
+    ok(tx.delete(rel,new));
+    assert!(!tx.is_late() && ok(tx.scan(rel)) == vec![(first,row(5))]);
+    tx.release_view(before);
+    assert!(ok(tx.scan(rel)) == whole);
+    tx.join_view();
+    assert!(ok(tx.scan(rel)) == vec![(first,row(5))]);
+    // Definitions and large sets are there at once.
+    let mark = tx.mark();
+    let made = ok(tx.create_relation());
+    assert!(!tx.is_late() && tx.has_relation(made) && tx.created(made));
+    ok(tx.rollback_to(mark));
+    assert!(tx.is_late() && !tx.has_relation(made));
+    let mut mine = vec![(first,row(5))];
+    for n in 0..100 { mine.push((ok(tx.insert(rel,&row(n))),row(n))); }
+    assert!(!tx.is_late() && ok(tx.scan(rel)) == mine);
+    let mark = tx.mark();
+    ok(tx.rollback_to(start));
+    assert!(!tx.is_late() && !tx.pending() && ok(tx.scan(rel)) == vec![(first,row(1))]);
+    drop(mark);
+    ok(tx.delete(rel,first));
+    let last = ok(tx.insert(rel,&row(7)));
+    assert!(tx.is_late() && ok(tx.scan(rel)) == vec![(last,row(7))]);
+    ok(install(&db, &tx, &mut []));
+    let tx = ok(db.begin());
+    assert!(ok(tx.scan(rel)).iter().map(|r| r.1.clone()).collect::<Vec<_>>() == vec![row(7)]);
+}
+
 /// A private index holds every row at once. Equal keys follow the rows to
 /// the addresses that they get at the install, and later rows join them.
 #[test]

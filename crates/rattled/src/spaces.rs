@@ -76,8 +76,11 @@ pub struct Space {
     /// released. What a session read there holds until this moves, so it
     /// needn't queue for the lock to find that out.
     turn: AtomicU64,
-    /// Copies for queries, which then don't take the lock.
+    /// Copies for statements, which then don't take the lock.
     pub(super) views: crate::views::Views,
+    /// Whether the first image is being made (`Published::making`), for those
+    /// who don't take the lock.
+    unready: AtomicBool,
     /// Sessions whose commits are installed together.
     pub(super) line: crate::group::Line,
     /// Set once DROP DATABASE committed; the space is never reused.
@@ -89,8 +92,11 @@ pub(super) struct Root<'a> {
     published: MutexGuard<'a, Published>,
     turn: &'a AtomicU64,
     views: &'a crate::views::Views,
+    unready: &'a AtomicBool,
     locks: &'a locks::Manager,
     changed: bool,
+    /// What went out of use, to be freed once others have the lock.
+    old: Vec<crate::views::View>,
 }
 
 impl Root<'_> {
@@ -101,8 +107,9 @@ impl Root<'_> {
     /// first: who finds that a commit is settled has to find its image too.
     pub(super) fn show(&mut self) {
         self.changed = false;
-        self.turn.fetch_add(1, Ordering::SeqCst);
-        self.views.clear();
+        let turn = self.turn.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        self.unready.store(self.published.making.is_some(), Ordering::Release);
+        self.old.append(&mut self.views.show(&self.published, turn));
         self.locks.settle(self.published.csn);
     }
 }
@@ -127,11 +134,15 @@ impl Drop for Root<'_> {
 
 impl Space {
     pub(super) fn lock(&self) -> Root<'_> {
-        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views, locks: &self.locks, changed: false }
+        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, views: &self.views,
+            unready: &self.unready, locks: &self.locks, changed: false, old: Vec::new() }
     }
 
     /// The present turn of what is published.
     pub(super) fn now(&self) -> u64 { self.turn.load(Ordering::Acquire) }
+
+    /// Whether the first image is still being made.
+    pub(super) fn is_unready(&self) -> bool { self.unready.load(Ordering::Acquire) }
 
     /// The database as `db` has read its definitions, without an image.
     pub(super) fn new(db: &Engine, store: store::Store, budget: Budget) -> Arc<Space> {
@@ -142,7 +153,8 @@ impl Space {
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
-            published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(), line: Default::default(), dropped: AtomicBool::new(false) })
+            published: Mutex::new(root), turn: AtomicU64::new(1), views: crate::views::Views::new(),
+            unready: AtomicBool::new(false), line: Default::default(), dropped: AtomicBool::new(false) })
     }
 }
 

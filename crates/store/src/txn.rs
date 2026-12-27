@@ -244,7 +244,7 @@ impl Txn {
 
     /// What this transaction reads from, its own changes included, for
     /// readers that finish before it goes on. `None` if that is the store.
-    pub fn seen_from(&self) -> Option<crate::SnapshotGuard> { self.snapshot.clone() }
+    pub fn seen_from(&self) -> Result<Option<crate::SnapshotGuard>, SqlError> { Ok(self.all_seen()?.cloned()) }
 
     /// A reader of part `part` of `of` of the rows of any relation. Numbered
     /// from 0, the parts one after the other are all rows in their order.
@@ -327,7 +327,7 @@ impl Txn {
     /// The committed image that it reads: its own, or the newest one for the
     /// writer that has the store to itself.
     pub fn image(&self) -> Result<Option<crate::SnapshotGuard>,SqlError> {
-        if let Some(root) = &self.snapshot { return Ok(Some(root.clone())); }
+        if let Some(root) = self.all_seen()? { return Ok(Some(root.clone())); }
         match &self.locks { Some(l) => l.manager.latest(), None => Ok(None) }
     }
 
@@ -441,7 +441,7 @@ impl Txn {
     /// The `xmin` of the current version of a tuple.
     pub fn stamp(&self, rel: u32, tid: Tid) -> Result<u32, SqlError> {
         if self.temp.contains(rel) { return Ok(self.temp.stamp(rel,tid).unwrap_or(codec::FROZEN_XID)); }
-        if let Some(view) = &self.snapshot { return view.stamp(rel,tid); }
+        if let Some(view) = self.sight(rel)? { return view.stamp(rel,tid); }
         let db = self.shared()?;
         let s = db.lock()?;
         match heap(&s, self.resolve(&s, rel)?)?.get(tid)? {
@@ -480,7 +480,7 @@ impl Txn {
     /// `get` for a reader that uses some columns only, as with [`Txn::visit_wanted`].
     pub fn get_wanted(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>, SqlError> {
         if let Some(rows) = self.temp.rows(rel) { return Ok(rows.get(&tid).cloned()); }
-        if let Some(view) = &self.snapshot {
+        if let Some(view) = self.sight(rel)? {
             if tid.1 != u16::MAX {
                 if let Some(s) = &self.ssi {
                     if let Some(id) = view.row_id(rel, tid)? { s.read_tuple(rel, id)?; }
@@ -500,7 +500,7 @@ impl Txn {
     }
 
     pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
-        let finder = match &self.snapshot {
+        let finder = match self.sight(rel)? {
             Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
             _ => None,
         };
@@ -568,7 +568,7 @@ impl Txn {
     pub fn about(&self, rel: u32) -> Option<usize> {
         match self.temp.rows(rel) {
             Some(rows) => Some(rows.len()),
-            None => self.snapshot.as_ref().and_then(|view| view.about(rel)),
+            None => self.sight(rel).ok().flatten().and_then(|view| view.about(rel)),
         }
     }
 
@@ -578,7 +578,7 @@ impl Txn {
             for (&tid,row) in rows { if !visit(tid,Stored::Row(row))? { break; } }
             return Ok(());
         }
-        if let Some(view) = &self.snapshot {
+        if let Some(view) = self.sight(rel)? {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
             let each = |tid: Tid, bytes: &[u8]| visit(tid,Stored::Bytes(bytes));
             return match self.part { Some((part,of)) => view.visit_part(rel,part,of,each), None => view.visit(rel,each) };
@@ -717,7 +717,7 @@ impl Txn {
         direction: btree::Direction, visit: F) -> Result<(), SqlError>
     where F: FnMut(&[u8], Tid) -> Result<bool, SqlError> {
         if self.temp.contains(rel) { return self.temp.range(rel,lo,hi,direction,visit); }
-        if let Some(view) = &self.snapshot {
+        if let Some(view) = self.sight(rel)? {
             if let Some(s) = &self.ssi {
                 s.read_range(rel, view.range_pred(rel, lo, hi)?)?;
             }
@@ -781,7 +781,7 @@ impl Txn {
     /// allocating each row. The callback must not reenter the store.
     pub fn scan_checked<F>(&self, rel: u32, mut check: F) -> Result<Vec<(Tid, Vec<Value>)>, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
-        if let Some(view) = &self.snapshot {
+        if let Some(view) = self.sight(rel)? {
             if !self.temp.contains(rel) {
                 if let Some(s) = &self.ssi { s.read_relation(rel)?; }
                 let mut out = Vec::new();
@@ -840,7 +840,7 @@ impl Txn {
     /// The physical relation length includes pages awaiting a checkpoint.
     pub fn relation_bytes(&self, oid: u32) -> Result<i64,SqlError> {
         if self.temp.contains(oid) { return Ok(0); }
-        if let Some(view) = &self.snapshot { return view.size(oid); }
+        if let Some(view) = self.sight(oid)? { return view.size(oid); }
         let db = self.shared()?;
         let s = db.lock()?;
         Ok(i64::from(db.pool.files().num_pages(self.resolve(&s, oid)?)?) * 8192)

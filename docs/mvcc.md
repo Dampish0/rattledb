@@ -160,7 +160,12 @@ Its COW pages hold the transaction's own changes. Inserts take local
 TIDs with a slot outside the physical page range. Updates keep their
 local TID. An RC refresh applies the transaction's ordered edits to
 the new root. A rollback to a savepoint truncates the edits and
-reconstructs the surviving overlay. When a refresh finds at least 32 edits,
+reconstructs the surviving overlay. A set of up to 32 changed rows and index
+keys waits (`crates/store/src/late.rs`): the transaction reads the committed
+root itself, and the overlay is made once a statement reads a table that the
+set changes. So a short transaction that changes a row here and a row there
+never makes one, though others commit between its statements. Definitions, new
+relations and larger sets are staged at once. When a refresh finds at least 32 edits,
 the changes that others made since are added to the overlay instead, unless
 they touch a relation that the transaction changed too. The same holds for
 the view that unique keys are checked against. A new index is one edit with all its
@@ -173,6 +178,17 @@ another place. Two keys are the same only if their stored bytes are, so not
 `1.0` and `1.00`. General exclusion constraints always check the new row.
 PREPARE TRANSACTION writes such an edit as the entry's removal and addition,
 as before, so its record keeps its format.
+
+Within a transaction, a repeated `UPDATE` or `SELECT` of one row by a unique
+key goes a shorter way (`crates/engine/src/step.rs`), whether it is prepared or
+sent again with other constants. The update locks the row that the key leads
+to, waiting for it if need be, tests the conditions again if others have
+changed the row, and writes the new version, without a plan's usual steps. It
+leaves a value that doesn't fit or a check that fails to the usual way, before
+it has written anything. A table with triggers, foreign keys on either side, policies,
+generated columns, partitions, children or columns of a domain never takes it,
+nor does an update that changes an indexed column, has `RETURNING` or `FROM`,
+or calls a function.
 Uncommitted private changes have no WAL or recovery state.
 At least 32 new rows of one statement and table in a row (COPY, INSERT with
 many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
@@ -589,6 +605,24 @@ third; both are test builds without proofs):
 One client is as fast as before: it waits for a sync of its own in each
 commit. The delayed syncs run side by side without slowing each other. A real
 disk may not allow that, and then they stay one after the other.
+
+TPC-B, where all clients also update one of the few branch rows, gains from
+cheaper statements most of all, since a lock is held through what is left of
+the transaction. 0.6.0-alpha before and after the work on views, row locks,
+late sets and short updates; scale 50, prepared, 8 shared cores of a PC, the
+log in memory, old and new in turn, two rounds of 3 s (processor time of the
+server per transaction in microseconds, and TPS; both are test builds without
+proofs, and other work on the PC made the rounds differ by up to a factor of 2):
+
+| Clients | Time before | After | TPS before | After |
+|---|---|---|---|---|
+| 1 | 248, 297 | 204, 227 | 1,829, 2,188 | 1,598, 2,638 |
+| 16 | 244, 257 | 170, 191 | 7,776, 10,646 | 9,959, 13,557 |
+| 64 | 313, 311 | 194, 220 | 7,718, 12,601 | 13,449, 13,680 |
+| 256 | 508, 427 | 265, 210 | 4,776, 11,311 | 10,151, 22,199 |
+
+On that PC's disk, one round of 6 s gave 1,919 and 1,987 TPS with 16 clients,
+5,138 and 5,309 with 64, and 4,341 and 8,568 with 256.
 
 ## Serializable snapshot isolation
 

@@ -70,6 +70,8 @@ pub(crate) struct Writes {
     /// to a savepoint doesn't take them back.
     counters: std::cell::RefCell<BTreeMap<u32,Counter>>,
     base: Option<SnapshotGuard>,
+    /// Whether the snapshot still lacks the edits.
+    pub(crate) unstaged: crate::late::Late,
     /// The image with all edits, while a query goes on reading the view that
     /// it began with. Otherwise the transaction's snapshot is that image.
     ahead: Option<SnapshotGuard>,
@@ -79,7 +81,7 @@ pub(crate) struct Writes {
     /// Estimated bytes of each `edits`/`log` pair, charged to `meter`.
     sizes: Vec<usize>,
     bytes: usize,
-    meter: Option<Arc<Meter>>,
+    pub(crate) meter: Option<Arc<Meter>>,
     /// The rows of others that this changed.
     touched: Arc<BTreeSet<(u32,Tid)>>,
     next: u32,
@@ -388,7 +390,7 @@ impl Txn {
     /// READ COMMITTED sets may use a quarter of the reader budget. A
     /// REPEATABLE READ set is not capped: its cut cannot move to the
     /// physical transaction without a serialization failure.
-    fn allowance(&self) -> usize {
+    pub(crate) fn allowance(&self) -> usize {
         if self.locks.as_ref().map_or(false,|l|l.repeatable) { usize::MAX } else { self.journal.limit / 4 }
     }
 
@@ -416,7 +418,7 @@ impl Txn {
 
     /// Restaging an admitted set is never refused. The next new edit
     /// checks the allowance again.
-    fn overlay(&self,base:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
+    pub(crate) fn overlay(&self,base:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
         if !self.pending() { return Ok(base); }
         let meter = self.private.meter.as_ref().ok_or_else(corrupt)?;
         let mut image = base.fork(meter)?;
@@ -467,12 +469,21 @@ impl Txn {
 
     /// Read from a view of `keep_view` again, until `join_view`. A routine
     /// that writes meanwhile goes on from the image with all edits.
-    pub fn look_back(&mut self,view:&SnapshotGuard) {
-        if self.private.ahead.is_none() { self.private.ahead = self.snapshot.replace(view.clone()); }
+    pub fn look_back(&mut self,view:&SnapshotGuard) -> Result<(),SqlError> {
+        if self.private.ahead.is_some() { return Ok(()); }
+        self.settle()?;
+        self.private.ahead = self.snapshot.replace(view.clone());
+        Ok(())
+    }
+
+    /// Whether no query needs another view than the newest.
+    pub(crate) fn alone_in_view(&self) -> bool {
+        !self.private.held.on && self.private.held.view.is_none() && self.private.ahead.is_none()
     }
 
     /// Leave a view that a query still reads for the image with all edits.
     fn onward(&mut self) -> Result<(),SqlError> {
+        self.settle()?;
         if !self.private.held.on { return Ok(()); }
         let view = self.view()?.clone();
         let next = match self.private.ahead.take() {
@@ -489,7 +500,13 @@ impl Txn {
         if self.view()?.changes().csn == root.changes().csn { return Ok(()); }
         // The constraint overlay of an older root would only pin it.
         *self.private.checked.get_mut() = None;
-        self.snapshot = Some(self.carried(root.clone())?);
+        if self.defers() {
+            self.postpone(root.clone());
+        } else {
+            let image = self.carried(root.clone())?;
+            self.staged();
+            self.snapshot = Some(image);
+        }
         self.private.base = if self.pending() { Some(root) } else { None };
         Ok(())
     }
@@ -510,7 +527,13 @@ impl Txn {
             }
         }
         let root = self.private.base.clone().ok_or_else(corrupt)?;
+        if self.defers() {
+            self.postpone(root);
+            if n == 0 { self.private.base = None; }
+            return Ok(());
+        }
         let image = Some(self.overlay(root)?);
+        self.staged();
         // A query that still reads goes on with its own view.
         if self.private.ahead.is_some() { self.private.ahead = image; } else { self.snapshot = image; }
         if n == 0 { self.private.base = None; }
@@ -539,13 +562,14 @@ impl Txn {
             }
             s.check_write(&one)?;
         }
-        self.fork_private()?;
         let size = weight(&e).saturating_add(extra(&change));
+        let late = self.fork_private(if Self::plain(&e) { 1 } else { usize::MAX },size)?;
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(size);
         self.private.bytes = self.private.bytes.saturating_add(size);
         self.private.sizes.push(size);
         self.private.log.push(change);
         self.private.edits.push((self.journal.command,e.clone()));
+        if late { return Ok(()); }
         let limit = self.allowance();
         let staged = self.snapshot.as_mut().ok_or_else(corrupt)?.stage(&e,limit);
         staged.map_err(|x|self.spill(x))
@@ -554,7 +578,9 @@ impl Txn {
     /// `append_private` for each of these. Not for SERIALIZABLE.
     pub(crate) fn append_many(&mut self,new:Vec<(Edit,Change)>) -> Result<(),SqlError> {
         if new.is_empty() { return Ok(()); }
-        self.fork_private()?;
+        let few = new.len() < LARGE && new.iter().all(|(e,_)| Self::plain(e));
+        let size = if few { new.iter().fold(0usize,|n,(e,c)| n.saturating_add(weight(e)).saturating_add(extra(c))) } else { usize::MAX };
+        let late = self.fork_private(new.len(),size)?;
         let start = self.private.edits.len();
         let mut total = 0usize;
         for (e,change) in new {
@@ -566,15 +592,17 @@ impl Txn {
         }
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(total);
         self.private.bytes = self.private.bytes.saturating_add(total);
+        if late { return Ok(()); }
         let limit = self.allowance();
         let edits = self.private.edits.get(start..).ok_or_else(corrupt)?;
         let staged = self.snapshot.as_mut().ok_or_else(corrupt)?.stage_all(edits,limit);
         staged.map_err(|x|self.spill(x))
     }
 
-    /// Before the first edit: a view of its own.
-    fn fork_private(&mut self) -> Result<(),SqlError> {
-        self.onward()?;
+    /// Before `more` edits of `size` bytes: a view of its own to stage them
+    /// in, or true if they can wait until someone reads what they change.
+    fn fork_private(&mut self,more:usize,size:usize) -> Result<bool,SqlError> {
+        if self.private.held.on { self.onward()?; }
         // A query that writes by itself, as `lo_put` does for each row.
         if self.private.ahead.is_some() { return Err(self.fallback()); }
         if !self.pending() {
@@ -584,11 +612,13 @@ impl Txn {
                 Some(m) => m.clone(),
                 None => root.private_meter(),
             };
-            self.private.meter = Some(meter.clone());
-            self.snapshot = Some(root.fork(&meter)?);
-            self.private.base = Some(root);
+            self.private.meter = Some(meter);
+            self.private.base = Some(root.clone());
+            self.awaits(root);
         }
-        Ok(())
+        if self.defers_more(more,size) { return Ok(true); }
+        self.settle()?;
+        Ok(false)
     }
 
     /// The address of a new row until the install.
@@ -852,7 +882,7 @@ impl Txn {
 
     pub fn refresh_write(&mut self) -> Result<(),SqlError> {
         if self.private.enabled {
-            self.onward()?;
+            if self.private.held.on { self.onward()?; }
             let l = self.locks.clone().ok_or_else(corrupt)?;
             if !l.repeatable {
                 let root = self.latest(&l)?;
@@ -896,7 +926,7 @@ impl Txn {
     /// refreshed; the caller then refreshes and probes again.
     pub fn knows_row(&self,rel:u32,tid:Tid) -> Result<bool,SqlError> {
         if self.locks.is_none() || self.temp.contains(rel) || synthetic(tid) { return Ok(true); }
-        self.snapshot.as_ref().map_or(Ok(true),|view| Ok(view.row_id(rel,tid)?.is_some()))
+        self.sight(rel)?.map_or(Ok(true),|view| Ok(view.row_id(rel,tid)?.is_some()))
     }
 
     /// Whether this transaction's snapshot sees the latest committed

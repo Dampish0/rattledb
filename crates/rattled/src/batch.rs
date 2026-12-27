@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use types::SqlError;
 use store::{SnapshotGuard, Csn, Budget, locks::{self,Client,Resource}};
 
@@ -44,6 +45,8 @@ impl locks::Check for Probe {
         }
         Ok(())
     }
+
+    fn left(&self) -> Option<Duration> { self.1.left().unwrap_or(Some(0)).map(Duration::from_micros) }
 }
 
 
@@ -216,9 +219,15 @@ impl<'a> Batch<'a> {
         }
         let (turn,seen) = self.seen.get();
         if turn == self.space.now() { return seen; }
+        let (pid,turn) = (self.settings.pid,self.space.now());
+        if let Some(now) = self.space.views.generation(pid,turn) {
+            self.seen.set((turn,Some(now)));
+            return Some(now);
+        }
         let root = self.space.lock();
         let now = if root.offline { None } else { Some((root.version,root.cluster)) };
         self.seen.set((root.turn(),now));
+        self.space.views.keep(pid,&root);
         now
     }
 
@@ -420,16 +429,29 @@ impl<'a> Batch<'a> {
         if reads { client.acquire(Resource::Schema,reading,locks::WAIT,"schema")?; }
         let force = std::mem::take(&mut self.force);
         let eligible = !force && (control || data);
-        // Every statement of the database takes the lock below, so whatever
-        // doesn't need it comes before it.
         if !again { self.entry = client.manager.mark(client.pid); }
         let queries = data && !dml && !define && !coded;
-        let mut reader = queries && self.verdicts.kept(text).map_or(false,|v| v.read);
-        // A query that reads what is newest may find that without the lock.
-        let newest = queries && !repeatable && self.pinned.is_none();
-        if newest && reader && eligible && self.floor().is_none() {
-            if let Some(image) = self.space.views.find(client.pid,self.space.now(),(self.version,self.cluster),&self.verdicts) {
-                return self.enter(client,Some(image),first,Entry { read: true, private: false, merge: false, data, define });
+        let verdict = if data { self.verdicts.kept(text) } else { None };
+        let mut reader = queries && verdict.map_or(false,|v| v.read);
+        // Most statements go by what is newest, with the definitions that the
+        // session has, and find that without the lock on what is published.
+        let newest = eligible && !repeatable && self.pinned.is_none() && !define && !coded;
+        let writer = data && !reader && !copying && verdict.map_or(false,|v| v.private);
+        let mut hasty = false;
+        if newest && (control || reader || writer) {
+            if writer {
+                admit(&client,locks::ACCESS,reads.then_some(locks::ACCESS))?;
+                // An earlier statement of the transaction took it.
+                if !again { self.joined = client.manager.mark(client.pid) == self.entry; }
+                // Its place then protects what that one wrote.
+                hasty = !self.joined;
+            }
+            let (turn,of) = (self.space.now(),(self.version,self.cluster));
+            let image = if data { self.space.views.find(client.pid,turn,of,&self.verdicts) }
+                else { self.space.views.image(client.pid,turn,of) };
+            if let Some(image) = image {
+                let view = newer(Some(image),self.floor());
+                return self.enter(client,view,first,Entry { read: true, private: writer, merge: false, data, define });
             }
         }
         // A snapshot that is kept is a published one.
@@ -470,6 +492,9 @@ impl<'a> Batch<'a> {
                 self.lock_schema(&client,stmt)?;
             }
             let held = if ddl || define || coded { Some(self.schema_mode(stmt)) } else { reads.then_some(locks::ACCESS) };
+            // Two that have a place among the writers can't both have it alone,
+            // and the definitions that gave it to this one have changed.
+            if hasty { client.manager.forget(client.pid,&Resource::Writers); }
             admit(&client,locks::EXCLUSIVE,held)?;
             self.unregister();
             self.invalid = true;
@@ -514,7 +539,7 @@ impl<'a> Batch<'a> {
         } else if !read && !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none() {
             self.sxid = Some(self.space.locks.ssi.begin(self.settings.pid, root.csn, self.settings.read_only()));
         }
-        if newest && read && !private { self.space.views.keep(client.pid,&root); }
+        if newest && read { self.space.views.keep(client.pid,&root); }
         drop(root);
         self.enter(client,view,first,Entry { read, private, merge, data, define })
     }

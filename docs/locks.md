@@ -359,12 +359,21 @@ connections don't share a mutex (`crates/store/src/locks/light.rs`). Whoever
 wants SHARE or more on a table first turns this off for it and moves the locks
 that others have to the common lock table, where it then waits as usual.
 
+Locks on rows and unique keys that only one transaction has or wants aren't in
+the common table either, but in one of 64 smaller ones
+(`crates/store/src/locks/single.rs`). The second transaction that wants such a
+lock moves it to the common table, and it stays there until nobody has it.
+
 There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
 request except when a conversion already blocks that predecessor.
 Each queued request has a condition variable. Releasing a lock
 wakes eligible waiters on that resource. Timed waits release the mutex. Cancellation and
-socket checks run outside it. NOWAIT and lock_timeout raise `55P03`.
+socket checks run outside it. A waiter sleeps until it gets the lock, its
+session is cancelled or terminated, or one of its time limits is over. Every
+100 ms it looks whether its client is still there, and once it has waited for
+deadlock_timeout it looks for a deadlock every 10 ms, since others can close
+a cycle later. NOWAIT and lock_timeout raise `55P03`.
 Cancellation and statement_timeout raise `57014`. transaction_timeout ends the
 session with `25P04`. Zero disables
 lock_timeout. Negative timeouts and a zero deadlock_timeout raise
