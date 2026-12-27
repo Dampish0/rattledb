@@ -3,13 +3,14 @@
 //! Sums, differences and products of numbers are computed as such. `CASE`
 //! picks from the arrays of its branches. Anything else that depends on a
 //! single column, `date_trunc('month', day)`, say, is found out once for each
-//! different value of the column, and remembered for the next rows.
+//! different value of the column, and remembered for the next rows. The same
+//! goes for what depends on several columns and their different values together.
 //!
 //! No input for some rows means that no array holds its values, or that one
 //! of them is an error. Which it is, only the rows themselves can tell.
 use super::*;
 use crate::hashing::Seed;
-use columns::Math;
+use columns::{Math, Slots, Words};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -19,6 +20,8 @@ const MANY: usize = 4096;
 const LONG: usize = 128;
 /// All texts that an expression gives for a batch may take so many bytes.
 const HUGE: usize = 1 << 22;
+/// More columns than that seldom have the same values in many rows.
+const COLUMNS: usize = 4;
 /// The most branches of a `CASE`.
 const WHENS: usize = 32;
 
@@ -32,7 +35,7 @@ pub(crate) enum Cell {
 }
 
 impl Cell {
-    fn of(value: &Value) -> Option<Cell> {
+    pub fn of(value: &Value) -> Option<Cell> {
         Some(match value {
             Value::Null => Cell::Null,
             Value::Float8(x) => Cell::Float(*x),
@@ -42,7 +45,7 @@ impl Cell {
         })
     }
 
-    fn put(&self, maker: &mut Maker) {
+    pub fn put(&self, maker: &mut Maker) {
         match self {
             Cell::Null => maker.gap(false),
             Cell::Whole(ty,scale,n) => maker.whole(*ty,*scale,*n),
@@ -51,7 +54,7 @@ impl Cell {
         }
     }
 
-    fn size(&self) -> usize { if let Cell::Word(w) = self { w.len() } else { 0 } }
+    pub fn size(&self) -> usize { if let Cell::Word(w) = self { w.len() } else { 0 } }
 }
 
 /// The answers that one thread has found so far.
@@ -66,6 +69,53 @@ struct Known {
     null: Option<Cell>,
     /// A row that has nothing but the column.
     row: Row,
+    /// The scale that the numbers of each column have. `1.5` and `1.50`
+    /// aren't the same text.
+    scales: Vec<u32>,
+    /// What several columns have, as numbers, and the answers.
+    joint: Joint,
+}
+
+/// Values of several columns together, each once.
+#[derive(Default)]
+struct Joint {
+    seed: columns::Seed,
+    slots: Slots,
+    /// Of each: which of its values are NULL, as bits, and their numbers.
+    keys: Vec<u64>,
+    cells: Vec<Cell>,
+    names: Vec<Names>,
+}
+
+impl Joint {
+    fn held(&self, hash: u64, key: &[u64]) -> Option<usize> {
+        let mut from = hash as usize;
+        while let Some(n) = self.slots.next(hash,&mut from) {
+            let start = n.checked_mul(key.len())?;
+            if self.keys.get(start..start.checked_add(key.len())?) == Some(key) { return Some(n); }
+        }
+        None
+    }
+}
+
+/// Different texts, each with a number.
+#[derive(Default)]
+pub(crate) struct Names { slots: Slots, words: Words }
+
+impl Names {
+    pub fn place(&mut self, seed: &columns::Seed, word: &[u8]) -> usize {
+        let hash = seed.bytes(word);
+        let mut from = hash as usize;
+        while let Some(n) = self.slots.next(hash,&mut from) { if self.words.word(n) == word { return n; } }
+        self.slots.add(hash);
+        self.words.push(word)
+    }
+
+    pub fn count(&self) -> usize { self.words.len() }
+    pub fn word(&self, n: usize) -> &[u8] { self.words.word(n) }
+
+    /// How many bytes the texts have.
+    pub fn size(&self) -> usize { self.words.size() }
 }
 
 impl Learned {
@@ -74,7 +124,8 @@ impl Learned {
         let at = match self.0.iter().position(|k| k.of == of) {
             Some(at) => at,
             None => {
-                self.0.push(Known { of,numbers: HashMap::default(),words: HashMap::default(),null: None,row: vec![Value::Null; width] });
+                self.0.push(Known { of,numbers: HashMap::default(),words: HashMap::default(),null: None,row: vec![Value::Null; width],
+                    scales: Vec::new(),joint: Joint::default() });
                 self.0.len().saturating_sub(1)
             }
         };
@@ -87,6 +138,16 @@ impl Known {
         if let Some(place) = self.row.get_mut(slot) { *place = value; }
         // An error belongs to a row that gets this far.
         Cell::of(&eval(engine,b,&self.row,&[]).ok()?)
+    }
+
+    /// Forgets the answers if the columns' numbers have other scales now.
+    fn scaled(&mut self, columns: &[&Column]) {
+        let same = self.scales.len() == columns.len() && self.scales.iter().zip(columns).all(|(s,c)| c.ty == Type::Unknown || *s == c.scale);
+        if same { return; }
+        self.scales = columns.iter().map(|c| c.scale).collect();
+        self.numbers.clear();
+        self.joint = Joint::default();
+        self.joint.names.resize_with(columns.len(),Names::default);
     }
 }
 
@@ -102,6 +163,12 @@ pub(crate) enum Input<'b> {
     Math(Math,Type,Box<Input<'b>>,Box<Input<'b>>),
     /// An expression over one column, evaluated in a row of so many.
     Each(usize,&'b Bound,usize),
+    /// The same over a few columns.
+    Several(Vec<usize>,&'b Bound,usize),
+    /// A number as a floating-point one.
+    Real(Box<Input<'b>>),
+    /// How many characters a text has, or, if true, how many bytes.
+    Length(bool,Box<Input<'b>>),
     /// The value of the first branch whose tests all pass, or NULL.
     Choice(Type,Vec<Branch<'b>>),
     /// The first of these that isn't NULL.
@@ -119,7 +186,7 @@ impl<'b> Input<'b> {
         if let Some(v) = constant(engine,b,outer,width) {
             return Some(match Cell::of(&v)? { Cell::Whole(ty,scale,n) => Input::Same(ty,scale,n), cell => Input::Always(cell) });
         }
-        Input::made(engine,b,outer,width,depth.saturating_sub(1)).or_else(|| Input::each(b,outer,width))
+        Input::made(engine,b,outer,width,depth.saturating_sub(1)).or_else(|| Input::each(b,outer,width)).or_else(|| Input::several(b,outer,width))
     }
 
     fn made(engine: &Execution, b: &'b Bound, outer: &[Value], width: usize, depth: usize) -> Option<Input<'b>> {
@@ -128,7 +195,14 @@ impl<'b> Input<'b> {
             let y = Input::of(engine,y,outer,width,depth)?;
             Some(Input::Math(op,b.ty,Box::new(x),Box::new(y)))
         };
+        let length = |bytes,x: &'b Bound| {
+            if !matches!(x.ty,Type::Text | Type::Varchar) { return None; }
+            Some(Input::Length(bytes,Box::new(Input::of(engine,x,outer,width,depth)?)))
+        };
         match &b.kind {
+            Kind::Cast { operand, .. } if b.ty == Type::Float8 && number(operand.ty) =>
+                Some(Input::Real(Box::new(Input::of(engine,operand,outer,width,depth)?))),
+            Kind::Func(bind::Func::Length,args) => length(false,args.first()?),
             Kind::Cast { operand, truncate: None } if widens(operand.ty,b.ty) => Input::of(engine,operand,outer,width,depth),
             Kind::Arith(op,x,y) if number(b.ty) && number(x.ty) && number(y.ty) => two(match op {
                 types::ArithmeticOp::Add => Math::Add,
@@ -139,6 +213,8 @@ impl<'b> Input<'b> {
             Kind::Call(name,args) => match (name.as_str(),args.as_slice()) {
                 ("+",[x,y]) if matches!((x.ty,y.ty),(Type::Date,Type::Int4) | (Type::Int4,Type::Date)) => two(Math::Add,x,y),
                 ("-",[x,y]) if x.ty == Type::Date && matches!((y.ty,b.ty),(Type::Int4,Type::Date) | (Type::Date,Type::Int4)) => two(Math::Sub,x,y),
+                ("char_length" | "character_length",[x]) => length(false,x),
+                ("octet_length",[x]) => length(true,x),
                 _ => None,
             },
             Kind::Case { .. } => Some(Input::Choice(b.ty,Input::branches(engine,b,outer,width,depth)?)),
@@ -194,8 +270,18 @@ impl<'b> Input<'b> {
         told(b,n).then_some(Input::Each(n,b,all))
     }
 
+    /// The same for a few columns. Many rows have to have the same values in
+    /// all of them for it to help, which shows later.
+    fn several(b: &'b Bound, outer: &[Value], width: usize) -> Option<Input<'b>> {
+        if !fits(b.ty) || b.ty == Type::Bpchar { return None; }
+        let (list,all) = read(b,outer,width)?;
+        (list.len() <= COLUMNS && list.iter().all(|n| told(b,*n))).then_some(Input::Several(list,b,all))
+    }
+
     pub fn slots(&self, out: &mut BTreeSet<usize>) {
         match self {
+            Input::Several(list,..) => out.extend(list.iter().copied()),
+            Input::Real(x) | Input::Length(_,x) => x.slots(out),
             Input::Slot(n) | Input::Each(n,..) => { out.insert(*n); }
             Input::Same(..) | Input::Always(_) => {}
             Input::Math(_,_,x,y) => { x.slots(out); y.slots(out); }
@@ -235,6 +321,9 @@ impl<'b> Input<'b> {
                 Arc::new(made)
             }
             Input::Each(n,b,width) => Arc::new(each(engine,from,keep,*n,b,*width)?),
+            Input::Several(list,b,width) => Arc::new(several(engine,from,keep,list,b,*width)?),
+            Input::Real(x) => Arc::new(x.values(engine,from,keep)?.real()?),
+            Input::Length(bytes,x) => Arc::new(x.values(engine,from,keep)?.lengths(*bytes)?),
             Input::Choice(ty,list) => {
                 let mut left = keep.to_vec();
                 let mut parts = Vec::with_capacity(list.len());
@@ -294,12 +383,87 @@ fn finite(c: &Column, keep: &[bool]) -> bool {
 
 /// The only column that `b` reads, and the width of the row to evaluate it in.
 pub(super) fn single(b: &Bound, outer: &[Value], width: usize) -> Option<(usize,usize)> {
+    let (list,all) = read(b,outer,width)?;
+    if let [n] = list.as_slice() { Some((*n,all)) } else { None }
+}
+
+/// The columns that `b` reads, at least one, if its value depends on nothing
+/// else, and the width of the row to evaluate it in.
+pub(crate) fn read(b: &Bound, outer: &[Value], width: usize) -> Option<(Vec<usize>,usize)> {
     let all = width.saturating_add(outer.len());
     let mut reads = vec![false; all];
     if !query::mark_columns(b,&mut reads) || b.can_call() || !join::repeatable(b) { return None; }
-    let mut read = reads.iter().enumerate().filter(|r| *r.1).map(|r| r.0);
-    let n = read.next().filter(|n| *n < width)?;
-    read.next().is_none().then_some((n,all))
+    let list: Vec<usize> = reads.iter().enumerate().filter(|r| *r.1).map(|r| r.0).collect();
+    (!list.is_empty() && list.iter().all(|n| *n < width)).then_some((list,all))
+}
+
+/// `each` for an expression over the columns `list`.
+fn several(engine: &Execution, from: &Loaded, keep: &[bool], list: &[usize], b: &Bound, width: usize) -> Option<Column> {
+    let mut columns: Vec<&Column> = Vec::with_capacity(list.len());
+    for n in list { columns.push(&**from.get(*n)?); }
+    if columns.iter().any(|c| c.ty != Type::Unknown && match &c.data { Data::Words(_) => c.ty != Type::Text, Data::Whole(_) => false, _ => true }) { return None; }
+    let mut learned = from.learned.try_borrow_mut().ok()?;
+    let known = learned.known(b,width)?;
+    known.scaled(&columns);
+    // Too many different values, or too long ones: begin anew.
+    if known.joint.cells.len() > MANY || known.joint.names.iter().any(|n| n.size() > HUGE) { known.scales.clear(); known.scaled(&columns); }
+    // The number of each word among all that were seen, once it's needed.
+    let mut names: Vec<Vec<u64>> = Vec::with_capacity(columns.len());
+    for c in &columns { names.push(match &c.data { Data::Words(w) => vec![u64::MAX; w.len()], _ => Vec::new() }); }
+    // Where the answer that a row gets is among the words of this batch.
+    let mut places: HashMap<usize,Option<u32>,Seed> = HashMap::default();
+    let mut key: Vec<u64> = Vec::with_capacity(columns.len().saturating_add(1));
+    let (mut maker,mut bytes) = (Maker::new(),0usize);
+    for (row,k) in keep.iter().enumerate() {
+        if !*k { maker.gap(false); continue; }
+        key.clear();
+        key.push(0);
+        let mut nulls = 0u64;
+        for (at,((c,names),all)) in columns.iter().zip(names.iter_mut()).zip(known.joint.names.iter_mut()).enumerate() {
+            if c.ty == Type::Unknown || !c.there(row) { nulls |= 1u64 << at; key.push(0); continue; }
+            key.push(match &c.data {
+                Data::Whole(v) => *v.get(row)? as u64,
+                Data::Words(words) => {
+                    let place = *words.places().get(row)? as usize;
+                    let name = names.get_mut(place)?;
+                    if *name == u64::MAX { *name = all.place(&known.joint.seed,words.word(place)) as u64; }
+                    *name
+                }
+                _ => return None,
+            });
+        }
+        *key.first_mut()? = nulls;
+        let mut hash = known.joint.seed.start();
+        for k in &key { hash = known.joint.seed.add(hash,*k); }
+        let n = match known.joint.held(hash,&key) {
+            Some(n) => n,
+            None => {
+                for (n,c) in list.iter().zip(&columns) {
+                    let value = if c.ty == Type::Unknown || !c.there(row) { Value::Null } else {
+                        match &c.data {
+                            Data::Whole(v) => columns::value(c.ty,c.scale,*v.get(row)?)?,
+                            Data::Words(words) => Value::Text(std::str::from_utf8(words.word(*words.places().get(row)? as usize)).ok()?.to_string()),
+                            _ => return None,
+                        }
+                    };
+                    *known.row.get_mut(*n)? = value;
+                }
+                // An error belongs to a row that gets this far.
+                let cell = Cell::of(&eval(engine,b,&known.row,&[]).ok()?)?;
+                known.joint.keys.extend_from_slice(&key);
+                known.joint.cells.push(cell);
+                known.joint.slots.add(hash)
+            }
+        };
+        let cell = known.joint.cells.get(n)?;
+        if let Cell::Word(word) = cell {
+            let place = places.entry(n).or_insert(None);
+            if place.is_none() { bytes = bytes.saturating_add(word.len()); }
+            if bytes > HUGE { return None; }
+            maker.known(word,place);
+        } else { cell.put(&mut maker); }
+    }
+    maker.done()
 }
 
 /// Whether an array says all about the values of column `n` wherever `b` reads it.
@@ -312,6 +476,7 @@ fn each(engine: &Execution, from: &Loaded, keep: &[bool], n: usize, b: &Bound, w
     let column = from.get(n)?;
     let mut learned = from.learned.try_borrow_mut().ok()?;
     let known = learned.known(b,width)?;
+    known.scaled(&[&**column]);
     if known.null.is_none() && (column.has_gaps() || column.ty == Type::Unknown) { known.null = Some(known.asked(engine,b,n,Value::Null)?); }
     let null = known.null.clone().unwrap_or(Cell::Null);
     let mut maker = Maker::new();
@@ -366,7 +531,7 @@ fn each(engine: &Execution, from: &Loaded, keep: &[bool], n: usize, b: &Bound, w
                 bytes = bytes.saturating_add(cell.size());
                 cell.put(&mut maker);
             }
-            Data::Float(_) => return None,
+            Data::Float(_) | Data::Loose(..) => return None,
         }
         if bytes > HUGE { return None; }
     }

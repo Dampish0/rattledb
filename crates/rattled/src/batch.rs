@@ -7,6 +7,7 @@ use crate::TcpStream;
 use engine::{Description, Effects, Engine, Schema};
 use sql::Statement;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use types::SqlError;
@@ -64,6 +65,9 @@ pub struct Batch<'a> {
     /// Generations of the definitions bound in `db` (see `Published`).
     version: u64,
     cluster: u64,
+    /// The turn of the space (see `Root`) in which these were the published
+    /// generations, or None for a space that was offline.
+    seen: Cell<(u64,Option<(u64,u64)>)>,
     begin_lsn: u64,
     refresh: bool,
     ddl: bool,
@@ -109,7 +113,7 @@ impl<'a> Batch<'a> {
         Batch {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false, listened: false,
-            status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0,
+            status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0, seen: Cell::new((0,None)),
             ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
@@ -190,8 +194,12 @@ impl<'a> Batch<'a> {
             if self.db.as_ref().map_or(false,Engine::own_definitions) { return None; }
             return Some((self.version,self.cluster));
         }
+        let (turn,seen) = self.seen.get();
+        if turn == self.space.now() { return seen; }
         let root = self.space.lock();
-        if root.offline { None } else { Some((root.version,root.cluster)) }
+        let now = if root.offline { None } else { Some((root.version,root.cluster)) };
+        self.seen.set((root.turn(),now));
+        now
     }
 
     /// Whether what was described on `old` still holds.
@@ -273,9 +281,10 @@ impl<'a> Batch<'a> {
 
     /// Take logical admission before physical ownership. In particular
     /// a DDL waiter must leave the installer free for existing writers.
-    /// Returns whether the new objects of the statement stay private.
+    /// Returns whether the new objects of the statement stay private, and what
+    /// the statement waits for locks with.
     fn begin(&mut self, stream: &Arc<TcpStream>, stmt: &Statement, text: &str, mode: Option<&str>, ddl:bool)
-        -> Result<bool,SqlError> {
+        -> Result<(bool,Client),SqlError> {
         self.check_cancel()?;
         // A statement that runs again keeps the place it has among the writers.
         let again = std::mem::take(&mut self.again);
@@ -329,7 +338,7 @@ impl<'a> Batch<'a> {
                     poisoned: self.ssi_poisoned.clone(),
                 }))?;
             }
-            return Ok(false);
+            return Ok((false,client));
         }
         // Single-source monitoring queries (pg_stat_activity, cancel and
         // terminate) read only live session state, so they skip the schema
@@ -437,7 +446,7 @@ impl<'a> Batch<'a> {
         }
         let began = if read {
             if let Some(image) = view { db.pin(image)?; }
-            db.participate(Client { check:None,..client },private)
+            db.participate(Client { check:None, manager:client.manager.clone(), ..client },private)
         } else {
             // The new writer doesn't know what the former one defined.
             self.ddl |= db.shares_definitions();
@@ -454,7 +463,7 @@ impl<'a> Batch<'a> {
             }
         }
         if first { db.attach(&mut self.local); self.attached = true; }
-        began.map(|_| define && read)
+        began.map(|_| (define && read,client))
     }
 
     /// Take the lock on the definitions as a whole that a change of existing
@@ -630,7 +639,7 @@ impl<'a> Batch<'a> {
                 if spec.full || spec.options.iter().any(|o| o.name.eq_ignore_ascii_case("full")));
         // The list of sessions keeps only the start of a long statement.
         self.settings.query = if text.len() > 1023 { Some(Arc::from(text)) } else { None };
-        let define = self.begin(stream,stmt,text,mode,ddl)?;
+        let (define,mut client) = self.begin(stream,stmt,text,mode,ddl)?;
         if let Some(id) = importing::named(stmt) { self.import(id)?; }
         // Code that changes definitions says so itself. But a serializable
         // transaction isn't tracked while it runs code with the store to itself.
@@ -638,7 +647,6 @@ impl<'a> Batch<'a> {
         self.ddl |= ddl && !define && (!Engine::turns(stmt) || self.lease.is_some() && self.settings.isolation() == "serializable");
         // COPY needs the only handle of the stream for its transfer, so its
         // lock waits watch a second one.
-        let mut client = self.client(stream);
         if matches!(stmt,Statement::Copy(_)) {
             client.check = if self.leaving { None } else {
                 stream.watcher().ok().map(|s| Arc::new(Probe(Watch::Socket(s),self.settings.limits(),self.cancel.clone())) as Arc<dyn locks::Check>)
@@ -660,7 +668,9 @@ impl<'a> Batch<'a> {
     /// A commit that changed nothing keeps the CSN, so RR cuts stay valid.
     /// Also returns the WAL position covering the batch's counter values.
     fn decide(&mut self, commit: bool, stream:Option<&Arc<TcpStream>>) -> Result<(u64,u64),SqlError> {
-        let client = stream.map(|s| self.client(s));
+        // A transaction that only read has nothing to wait for.
+        let waits = commit && self.db.as_ref().map_or(false,|db| db.pending() || db.deferred_events());
+        let client = stream.filter(|_| waits).map(|s| self.client(s));
         let late = client.clone();
         let serializable = self.settings.isolation() == "serializable";
         if let Some(gid) = self.two_phase.preparing.take().filter(|_| commit) {

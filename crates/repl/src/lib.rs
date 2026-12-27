@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use tls::Stream as TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use store::Store;
@@ -168,6 +169,9 @@ pub struct Node {
     required: usize,
     cap: Option<u64>,
     state: Mutex<State>,
+    /// Set once this was found to be no standby. It never becomes one again,
+    /// so the statements that ask from then on needn't take the lock.
+    primary: AtomicBool,
     pub sessions: std::sync::Arc<dyn Sessions>,
 }
 
@@ -192,7 +196,7 @@ impl Node {
         let archived = archive::begin(dir, archive, end)?;
         let state = State { meta, end, pruned: 0, archived, stats: Stats::default(), receiver: None,
             peers: BTreeMap::new(), backups: BTreeMap::new(), temporary: BTreeMap::new(), transfer: None, serial: 0 };
-        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state) };
+        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false) };
         if promote {
             node.promote(&store)?;
             standard::retire(dir)?;
@@ -245,7 +249,10 @@ impl Node {
     pub fn synchronous(&self) -> bool { self.required > 0 }
 
     pub fn standby(&self) -> bool {
-        self.state.lock().map_or(true, |s| s.meta.received.is_some())
+        if self.primary.load(Ordering::Acquire) { return false; }
+        let standby = self.state.lock().map_or(true, |s| s.meta.received.is_some());
+        if !standby { self.primary.store(true, Ordering::Release); }
+        standby
     }
 
     /// Checkpoint pruning and sender registration share this lock. The

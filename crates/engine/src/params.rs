@@ -31,6 +31,9 @@ enum Holds {
 }
 
 impl Kept {
+    /// Whether the plan can serve again, as far as is known.
+    pub fn lasts(&self) -> bool { !matches!(*self.slot(),Holds::Unfit) }
+
     fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 

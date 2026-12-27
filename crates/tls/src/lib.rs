@@ -1,6 +1,8 @@
 //! TLS 1.3 for PostgreSQL. No PSK, early data or client authentication.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use crypto::{Hash, Secret, Aead, PrivateKey, Transcript};
 
@@ -103,13 +105,31 @@ pub struct Stream {
     /// The read timeout that `quiet` has set on the socket. The other reads
     /// go on when it ends them.
     standing: Option<Duration>,
+    /// How often in a row `glimpse` found nothing, and how many times it is
+    /// still left out because of that.
+    missed: u32,
+    skips: u32,
+}
+
+/// How many streams look for their next message without sleeping.
+static LOOKING: AtomicUsize = AtomicUsize::new(0);
+
+/// For how long one looks at most, in microseconds. To sleep and wake up again
+/// takes about as long.
+const GLIMPSE: u64 = 50;
+
+/// How many streams may look at a time: a quarter of the processors, but one
+/// at least.
+fn lookers() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).checked_div(4).unwrap_or(1).max(1))
 }
 
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
             rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
-            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None }
+            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None, missed:0, skips:0 }
     }
 
     /// Probe a queued connection without consuming a byte or changing
@@ -160,6 +180,7 @@ impl Stream {
             self.raw.set_read_timeout(Some(limit))?;
             self.standing = Some(limit);
         }
+        if !self.done && self.glimpse()? { return Ok(false); }
         loop {
             let result = if self.done { self.raw.peek(&mut [0u8]).map(|_| true) } else { self.gather() };
             match result {
@@ -172,6 +193,43 @@ impl Stream {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Look for the peer's next message for a moment instead of sleeping at
+    /// once, and say whether anything came (or the peer left). A client that
+    /// has just got its answer often sends the next statement before a
+    /// sleeping thread would be back on a processor, all the more so in a
+    /// virtual machine. Only a few streams do so at a time, they let other
+    /// threads go first, and one whose client takes its time soon stops trying.
+    fn glimpse(&mut self) -> io::Result<bool> {
+        if self.skips > 0 { self.skips = self.skips.saturating_sub(1); return Ok(false); }
+        if LOOKING.fetch_add(1,Ordering::Relaxed) >= lookers() {
+            LOOKING.fetch_sub(1,Ordering::Relaxed);
+            return Ok(false);
+        }
+        let found = self.look(Duration::from_micros(GLIMPSE));
+        LOOKING.fetch_sub(1,Ordering::Relaxed);
+        if matches!(found, Ok(true)) { self.missed = 0; } else {
+            self.missed = self.missed.saturating_add(1).min(10);
+            self.skips = 1u32.checked_shl(self.missed).unwrap_or(1);
+        }
+        found
+    }
+
+    fn look(&mut self, span: Duration) -> io::Result<bool> {
+        self.raw.set_nonblocking(true)?;
+        let start = Instant::now();
+        let found = loop {
+            match self.gather() {
+                Ok(_) => break Ok(true),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => break Err(e),
+            }
+            if start.elapsed() >= span { break Ok(false); }
+            std::thread::yield_now();
+        };
+        self.raw.set_nonblocking(false)?;
+        found
     }
 
     /// Whether something that has arrived is still to be read.

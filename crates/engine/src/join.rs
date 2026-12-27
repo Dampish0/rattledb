@@ -1033,7 +1033,7 @@ impl<'a> Flow<'a> {
         let fresh = || -> Vec<Met> { stages.iter().map(|_| Met::default()).collect() };
         let all = std::sync::Mutex::new(fresh());
         let spread = |table: &Table,path: &access::Path,job: &Job| match share {
-            Some(share) => share(table,path,&|e: &Execution,turn: &Turn,emit: Emit| {
+            Some(share) => (share.rows)(table,path,&|e: &Execution,turn: &Turn,emit: Emit| {
                 let mut mets = fresh();
                 job(e,turn,&mut |row| staged(stages,&mut mets,e,outer,row,&mut *emit))?;
                 let mut all = all.lock().map_err(|_| no_transaction())?;
@@ -1045,7 +1045,7 @@ impl<'a> Flow<'a> {
         let portable = stages.iter().all(|s| s.pairing.step.portable(engine.engine,&s.after));
         let mut mets = fresh();
         let mut more = true;
-        self.run(engine,outer,if portable { Some(&spread) } else { None },&mut |row| {
+        self.run(engine,outer,portable.then_some(Share { rows: &spread,columns: None }),&mut |row| {
             more = staged(stages,&mut mets,engine,outer,row,&mut *emit)?;
             Ok(more)
         })?;
@@ -1072,6 +1072,17 @@ impl<'a> Flow<'a> {
         let probe = if self.first { None } else { self.lookups.probe(db)? };
         if let Some(share) = share { if self.turned(engine,outer,probe.as_ref(),share,&mut *emit)? { return Ok(()); } }
         let mut pairing = if self.first { Some(self.waiting(engine)?) } else { None };
+        if let Some(columns) = share.and_then(|s| s.columns).filter(|_| self.meets(self.left,self.policy)) {
+            let hashes = match &probe { Some(p) => self.lookups.hashes(db,p,self.left.at_least(db)?)?, None => true };
+            if hashes {
+                let all = match pairing.take() { Some(p) => p, None => self.waiting(engine)? };
+                if self.met(self.left,&all,columns)? {
+                    db.memory.sub(all.lookup.bytes);
+                    return Ok(());
+                }
+                pairing = Some(all);
+            }
+        }
         if let Some(share) = share {
             if self.divides(engine,probe.as_ref())? {
                 let all = match pairing.take() { Some(p) => p, None => self.waiting(engine)? };
@@ -1147,6 +1158,12 @@ impl<'a> Flow<'a> {
             }
         }
         let pairing = Pairing::turned(engine,self.hash,held)?;
+        if let Some(columns) = share.columns.filter(|_| self.meets(other,policy.as_ref())) {
+            if self.met(other,&pairing,columns)? {
+                db.memory.sub(pairing.lookup.bytes);
+                return Ok(true);
+            }
+        }
         let divides = self.hash.portable(db,self.after) && other.helpers(engine,policy.as_ref()) > 0;
         if !divides || self.shared(outer,other,&pairing,share)?.is_none() {
             let mut met = Met::default();
@@ -1156,6 +1173,22 @@ impl<'a> Flow<'a> {
         }
         db.memory.sub(pairing.lookup.bytes);
         Ok(true)
+    }
+
+    /// Whether the rows of `asking` might be joined by columns.
+    fn meets(&self,asking:&Reading,policy:Option<&policies::Filter>) -> bool {
+        matches!(self.hash.kind,JoinKind::Inner | JoinKind::Left) && self.hash.marks.is_empty() && self.hash.hints.is_empty()
+            && policy.is_none() && asking.system == 0 && asking.path.whole() && asking.path.reads().0.is_none()
+            && Pairing::exact(self.hash,None,false).is_some()
+    }
+
+    /// Has `columns` join the rows of `asking` to those of `pairing`, if it can.
+    fn met(&self,asking:&Reading,pairing:&Pairing,columns:&Meet) -> Result<bool,SqlError> {
+        let Some(ask) = pairing.asks() else { return Ok(false); };
+        let (mine,theirs) = if pairing.is_turned() { (self.hash.left_width,0) } else { (0,self.hash.left_width) };
+        // Terms that read both sides or can fail are part of the filter, which is the caller's.
+        columns(&Meeting { table: asking.table,wanted: asking.path.named(asking.table),ask,mine,theirs,checks: &[],
+            keeps: self.hash.kind == JoinKind::Left,waiting: pairing })
     }
 
     /// Whether several threads can read the left side and join its rows, which
@@ -1171,7 +1204,7 @@ impl<'a> Flow<'a> {
     fn shared(&self,outer:&[Value],left:&Reading,pairing:&Pairing,share:Share) -> Result<Option<Met>,SqlError> {
         let (after,skip) = (self.after,self.skip);
         let all = std::sync::Mutex::new(Met::default());
-        let done = share(left.table,&left.path,&|e: &Execution,turn: &Turn,emit: Emit| {
+        let done = (share.rows)(left.table,&left.path,&|e: &Execution,turn: &Turn,emit: Emit| {
             let mut met = Met::default();
             left.each(e,None,&mut |row| {
                 if turn.over() { return Ok(false); }
@@ -1666,7 +1699,52 @@ pub(super) type Job<'a> = dyn Fn(&Execution,&Turn,Emit) -> Result<(),SqlError> +
 /// Lets several threads do a job, each for a part of the table. Their rows
 /// go where those of an [`Emit`] go. False if there are no threads for it,
 /// and then nothing has happened.
-pub(super) type Share<'a> = &'a dyn Fn(&Table,&access::Path,&Job) -> Result<bool,SqlError>;
+pub(super) type Spread<'a> = dyn Fn(&Table,&access::Path,&Job) -> Result<bool,SqlError> + 'a;
+
+/// Does all of a join by columns and what comes after it. False if that isn't
+/// possible, and then nothing has happened.
+pub(super) type Meet<'a> = dyn Fn(&Meeting) -> Result<bool,SqlError> + 'a;
+
+/// What a join can have its caller do instead of getting row after row.
+#[derive(Clone,Copy)]
+pub(super) struct Share<'a> {
+    pub rows: &'a Spread<'a>,
+    pub columns: Option<&'a Meet<'a>>,
+}
+
+/// A join whose only condition is that two columns have the same whole
+/// number. The rows of one side wait, those of a stored table ask for them.
+#[derive(Clone,Copy)]
+pub(super) struct Meeting<'a> {
+    pub table: &'a Table,
+    /// Which columns of the table matter, empty for all.
+    pub wanted: &'a [bool],
+    /// Its column with the number.
+    pub ask: usize,
+    /// Where the table's columns begin in a joined row, and where those of
+    /// the rows that wait do.
+    pub mine: usize,
+    pub theirs: usize,
+    /// Conditions on joined rows that nobody tests later.
+    pub checks: &'a [&'a Bound],
+    /// Whether a row that finds none is joined to NULLs.
+    pub keeps: bool,
+    waiting: &'a Pairing<'a>,
+}
+
+impl Meeting<'_> {
+    /// How many rows wait.
+    pub fn count(&self) -> usize { self.waiting.count() }
+
+    /// How many columns they have.
+    pub fn width(&self) -> usize { self.waiting.width() }
+
+    /// The number of a row that waits. None if it is NULL.
+    pub fn number(&self, n: usize) -> Option<i64> { self.waiting.number(n) }
+
+    /// Writes a row that waits into a joined row.
+    pub fn put(&self, n: usize, out: &mut Row) { self.waiting.write(n,out,self.theirs); }
+}
 
 /// One source's share of a joined row: where the row is stored, unless it
 /// can't be locked, and its values. None where an outer join padded it.
@@ -2333,14 +2411,21 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         }
         return Ok(rows);
     };
+    // An ON condition on two tables that can fail is tested by nobody else.
+    let told = match &apart { Some(a) => a.terms.iter().all(|t| quiet(t) || checks.iter().any(|c| c == t)), None => true };
+    let place = |at: usize| places.iter().position(|p| *p == at);
+    let meet = |m: &Meeting| match (share.and_then(|s| s.columns),place(m.mine),place(m.theirs)) {
+        (Some(columns),Some(mine),Some(theirs)) if told => columns(&Meeting { mine,theirs,checks: &checks,..*m }),
+        _ => Ok(false),
+    };
     let spread = |table: &Table,path: &access::Path,job: &Job| match share {
-        Some(share) => share(table,path,&|e: &Execution,turn: &Turn,emit: Emit| job(e,turn,&mut |row| {
+        Some(share) => (share.rows)(table,path,&|e: &Execution,turn: &Turn,emit: Emit| job(e,turn,&mut |row| {
             back(row);
             if all_true(e,&checks,row)? { emit(row) } else { Ok(true) }
         })),
         None => Ok(false),
     };
-    joined(engine,&taken,outer,&elsewhere,ahead,&moved,Some(&spread),Some(&mut |row| {
+    joined(engine,&taken,outer,&elsewhere,ahead,&moved,Some(Share { rows: &spread,columns: Some(&meet) }),Some(&mut |row| {
         back(row);
         if all_true(engine,&checks,row)? { emit(row) } else { Ok(true) }
     }))

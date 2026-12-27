@@ -11,9 +11,15 @@
 //! Row counts follow PostgreSQL's rules: `n_tup_*` and scan counters count work
 //! even if the transaction rolls back, while `n_live_tup` and `n_dead_tup` move
 //! with the outcome. Everything here is total: no counter can fail or overflow.
+//!
+//! Nearly every statement reads some table, so counting its scan must not make
+//! sessions wait for each other: a transaction that only read adds its counts to
+//! one of the hub's trays, which few sessions share. Whoever looks at the books
+//! or takes something out of them empties the trays into them first.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// One table's counters, in the order of `pg_stat_user_tables`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,9 +64,57 @@ pub struct Book {
     indexes: BTreeMap<u32, IndexCount>,
 }
 
-/// Process-wide totals, one book per database OID.
+type Books = BTreeMap<u32, Book>;
+
+/// How many trays a hub has.
+const TRAYS: usize = 64;
+
+/// What sessions have counted while they only read, still to be added to the
+/// books. It has a cache line of its own.
 #[derive(Default)]
-pub struct Hub(Mutex<BTreeMap<u32, Book>>);
+#[repr(align(128))]
+struct Tray {
+    /// Set while the counts are locked, so whoever finds it unset has seen
+    /// everything that was put here before.
+    filled: AtomicBool,
+    counts: Mutex<Books>,
+}
+
+/// Process-wide totals, one book per database OID.
+pub struct Hub {
+    books: Mutex<Books>,
+    trays: Vec<Tray>,
+    /// How many sessions have been given a tray.
+    given: AtomicUsize,
+}
+
+impl Default for Hub {
+    fn default() -> Hub {
+        Hub { books: Mutex::default(), trays: (0..TRAYS).map(|_| Tray::default()).collect(), given: AtomicUsize::new(0) }
+    }
+}
+
+impl Hub {
+    /// The next session's tray.
+    fn give(&self) -> usize { self.given.fetch_add(1, Ordering::Relaxed) % TRAYS }
+
+    /// The books with everything in them that the trays hold.
+    fn settled(&self) -> Option<MutexGuard<'_, Books>> {
+        let mut books = self.books.lock().ok()?;
+        for tray in &self.trays {
+            if !tray.filled.load(Ordering::Acquire) { continue; }
+            let Ok(mut counts) = tray.counts.lock() else { continue };
+            tray.filled.store(false, Ordering::Release);
+            let counts = std::mem::take(&mut *counts);
+            for (database, from) in counts {
+                let to = books.entry(database).or_default();
+                for (id, c) in from.tables { to.tables.entry(id).or_default().gain(&c); }
+                for (id, c) in from.indexes { to.indexes.entry(id).or_default().gain(&c); }
+            }
+        }
+        Some(books)
+    }
+}
 
 #[derive(Default)]
 struct Delta {
@@ -70,9 +124,13 @@ struct Delta {
 }
 
 /// A session's unflushed work: counts, and the row changes whose effect on
-/// `n_live_tup`/`n_dead_tup` depends on commit or abort.
+/// `n_live_tup`/`n_dead_tup` depends on commit or abort. A session comes back
+/// to the same few relations, so their entries stay when the counts have been
+/// passed on, and are zero.
 #[derive(Default)]
 struct Pending {
+    /// Whether anything was counted since.
+    busy: bool,
     tables: BTreeMap<u32, TableCount>,
     indexes: BTreeMap<u32, IndexCount>,
     /// inserted, updated, deleted per table in this transaction.
@@ -81,9 +139,48 @@ struct Pending {
     after: Vec<(u32, Box<dyn Fn(&mut TableCount) + Send>)>,
 }
 
+/// How many entries stay in a `Pending` at most.
+const KEPT: usize = 8;
+
 impl Pending {
-    fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.indexes.is_empty() && self.changes.is_empty() && self.after.is_empty()
+    fn wipe(&mut self) {
+        self.busy = false;
+        if self.tables.len() > KEPT { self.tables.clear(); }
+        if self.indexes.len() > KEPT { self.indexes.clear(); }
+        for t in self.tables.values_mut() { *t = TableCount::default(); }
+        for i in self.indexes.values_mut() { *i = IndexCount::default(); }
+        if !self.changes.is_empty() { self.changes.clear(); }
+        if !self.after.is_empty() { self.after.clear(); }
+    }
+
+    /// Whether it holds only what scans count.
+    fn reads(&self) -> bool { self.changes.is_empty() && self.after.is_empty() }
+}
+
+impl TableCount {
+    /// Add the counts of `c` that the outcome of its transaction doesn't matter for.
+    fn gain(&mut self, c: &TableCount) {
+        add(&mut self.seq_scan, c.seq_scan);
+        add(&mut self.seq_tup_read, c.seq_tup_read);
+        add(&mut self.idx_scan, c.idx_scan);
+        add(&mut self.idx_tup_fetch, c.idx_tup_fetch);
+        add(&mut self.ins, c.ins);
+        add(&mut self.upd, c.upd);
+        add(&mut self.del, c.del);
+        add(&mut self.hot, c.hot);
+        add(&mut self.newpage, c.newpage);
+        add(&mut self.ins_since_vacuum, c.ins_since_vacuum);
+        self.last_seq = self.last_seq.max(c.last_seq);
+        self.last_idx = self.last_idx.max(c.last_idx);
+    }
+}
+
+impl IndexCount {
+    fn gain(&mut self, c: &IndexCount) {
+        add(&mut self.scans, c.scans);
+        add(&mut self.tup_read, c.tup_read);
+        add(&mut self.tup_fetch, c.tup_fetch);
+        self.last = self.last.max(c.last);
     }
 }
 
@@ -99,6 +196,8 @@ pub struct Counters {
     /// `pg_stat_statements` entries, shared like the hub.
     pub statements: Arc<crate::statements::Book>,
     pending: RefCell<Pending>,
+    /// Which of the hub's trays takes the counts, once there were any.
+    tray: Cell<Option<usize>>,
 }
 
 fn add(a: &mut i64, b: i64) { *a = a.saturating_add(b); }
@@ -113,22 +212,19 @@ fn pick<'a>(hub: &'a mut Book, local: &'a mut Book, id: u32) -> &'a mut Book {
 impl Counters {
     /// A handle for a derived engine: same totals, empty pending book.
     pub fn share(&self) -> Counters {
-        Counters { hub: self.hub.clone(), database: Cell::new(self.database.get()), local: RefCell::new(Book::default()), statements: self.statements.clone(), pending: RefCell::new(Pending::default()) }
+        Counters { hub: self.hub.clone(), database: Cell::new(self.database.get()), local: RefCell::new(Book::default()), statements: self.statements.clone(), pending: RefCell::new(Pending::default()), tray: Cell::new(None) }
     }
 
     /// Make this what `from.share()` gives.
     pub fn follow(&mut self, from: &Counters) {
-        if !Arc::ptr_eq(&self.hub,&from.hub) { self.hub = from.hub.clone(); }
+        if !Arc::ptr_eq(&self.hub,&from.hub) { self.hub = from.hub.clone(); self.tray.set(None); }
         if !Arc::ptr_eq(&self.statements,&from.statements) { self.statements = from.statements.clone(); }
         self.database.set(from.database.get());
         let local = self.local.get_mut();
         if !local.tables.is_empty() { local.tables.clear(); }
         if !local.indexes.is_empty() { local.indexes.clear(); }
         let pending = self.pending.get_mut();
-        if !pending.tables.is_empty() { pending.tables.clear(); }
-        if !pending.indexes.is_empty() { pending.indexes.clear(); }
-        if !pending.changes.is_empty() { pending.changes.clear(); }
-        if !pending.after.is_empty() { pending.after.clear(); }
+        if pending.busy { pending.wipe(); }
     }
 
     /// Binds this session to a database's book.
@@ -138,26 +234,25 @@ impl Counters {
 
     /// DROP DATABASE: its counters go with it, so a reused OID starts at zero.
     pub fn forget_database(&self, database: u32) {
-        if let Ok(mut all) = self.hub.0.lock() { all.remove(&database); }
+        if let Some(mut all) = self.hub.settled() { all.remove(&database); }
     }
 
     /// The shared book of this session's database and its temporary-relation book.
     fn books<R>(&self, f: impl FnOnce(&mut Book, &mut Book) -> R) -> Option<R> {
-        let Ok(mut all) = self.hub.0.lock() else { return None };
+        let mut all = self.hub.settled()?;
         let Ok(mut local) = self.local.try_borrow_mut() else { return None };
         Some(f(all.entry(self.database.get()).or_default(), &mut local))
     }
 
     /// Reads the shared book of this session's database.
     fn shared<R>(&self, f: impl FnOnce(&Book) -> Option<R>) -> Option<R> {
-        self.hub.0.lock().ok().and_then(|all| all.get(&self.database.get()).and_then(f))
+        self.hub.settled().and_then(|all| all.get(&self.database.get()).and_then(f))
     }
 
     fn pend<R>(&self, f: impl FnOnce(&mut Pending) -> R) -> Option<R> {
-        self.pending.try_borrow_mut().ok().map(|mut p| f(&mut p))
+        self.pending.try_borrow_mut().ok().map(|mut p| { p.busy = true; f(&mut p) })
     }
 
-    /// A heap scan began: sequential when `index` is `None`.
     /// A sequential scan that lands in the shared totals at once (index builds).
     pub fn scan_now(&self, table: u32, now: i64, rows: i64) {
         self.books(|hub, local| {
@@ -168,6 +263,7 @@ impl Counters {
         });
     }
 
+    /// A heap scan began: sequential when `index` is `None`.
     pub fn scan(&self, table: u32, index: Option<u32>, now: i64) {
         self.pend(|p| match index {
             None => {
@@ -205,7 +301,7 @@ impl Counters {
     /// How many tuples of `table` have been read that this session hasn't
     /// passed on to the totals.
     pub fn read_of(&self, table: u32) -> i64 {
-        self.pend(|p| p.tables.get(&table).map_or(0, |t| t.seq_tup_read.saturating_add(t.idx_tup_fetch))).unwrap_or(0)
+        self.pending.try_borrow().map_or(0, |p| p.tables.get(&table).map_or(0, |t| t.seq_tup_read.saturating_add(t.idx_tup_fetch)))
     }
 
     pub fn inserted(&self, table: u32) { self.inserted_many(table, 1); }
@@ -285,36 +381,34 @@ impl Counters {
 
     /// Transaction end: counts always land; live/dead follow `commit`.
     pub fn flush(&self, commit: bool) {
+        let Ok(mut p) = self.pending.try_borrow_mut() else { return };
         // Without any there is no reason to queue for the totals.
-        let gathered = self.pend(|p| if p.is_empty() { None } else { Some(std::mem::take(p)) });
-        let Some(p) = gathered.flatten() else { return };
-        self.books(|hub, local| Self::land(hub, local, p, commit));
+        if !p.busy { return; }
+        let Ok(mut local) = self.local.try_borrow_mut() else { return };
+        let database = self.database.get();
+        if p.reads() {
+            let place = self.tray.get().unwrap_or_else(|| self.hub.give());
+            self.tray.set(Some(place));
+            if let Some(tray) = self.hub.trays.get(place) {
+                if let Ok(mut counts) = tray.counts.lock() {
+                    Self::land(counts.entry(database).or_default(), &mut local, &p, commit);
+                    tray.filled.store(true, Ordering::Release);
+                }
+            }
+        } else if let Ok(mut all) = self.hub.books.lock() {
+            Self::land(all.entry(database).or_default(), &mut local, &p, commit);
+        }
+        p.wipe();
     }
 
-    fn land(hub: &mut Book, local: &mut Book, p: Pending, commit: bool) {
-        for (id, c) in p.tables {
-            let t = pick(hub, local, id).tables.entry(id).or_default();
-            add(&mut t.seq_scan, c.seq_scan);
-            add(&mut t.seq_tup_read, c.seq_tup_read);
-            add(&mut t.idx_scan, c.idx_scan);
-            add(&mut t.idx_tup_fetch, c.idx_tup_fetch);
-            add(&mut t.ins, c.ins);
-            add(&mut t.upd, c.upd);
-            add(&mut t.del, c.del);
-            add(&mut t.hot, c.hot);
-            add(&mut t.newpage, c.newpage);
-            add(&mut t.ins_since_vacuum, c.ins_since_vacuum);
-            t.last_seq = t.last_seq.max(c.last_seq);
-            t.last_idx = t.last_idx.max(c.last_idx);
+    fn land(hub: &mut Book, local: &mut Book, p: &Pending, commit: bool) {
+        for (&id, c) in &p.tables {
+            if *c != TableCount::default() { pick(hub, local, id).tables.entry(id).or_default().gain(c); }
         }
-        for (id, c) in p.indexes {
-            let i = pick(hub, local, id).indexes.entry(id).or_default();
-            add(&mut i.scans, c.scans);
-            add(&mut i.tup_read, c.tup_read);
-            add(&mut i.tup_fetch, c.tup_fetch);
-            i.last = i.last.max(c.last);
+        for (&id, c) in &p.indexes {
+            if *c != IndexCount::default() { pick(hub, local, id).indexes.entry(id).or_default().gain(c); }
         }
-        for (id, d) in p.changes {
+        for (&id, d) in &p.changes {
             let (ins, upd, del) = (d.ins, d.upd, d.del);
             let t = pick(hub, local, id).tables.entry(id).or_default();
             if commit {
@@ -327,7 +421,7 @@ impl Counters {
             t.live = t.live.max(0);
         }
         if commit {
-            for (id, f) in p.after { f(pick(hub, local, id).tables.entry(id).or_default()); }
+            for (id, f) in &p.after { f(pick(hub, local, *id).tables.entry(*id).or_default()); }
         }
     }
 
@@ -343,7 +437,7 @@ impl Counters {
 
     /// `pg_stat_reset()`: the current database only, as in PostgreSQL.
     pub fn reset(&self) {
-        if let Ok(mut all) = self.hub.0.lock() { all.remove(&self.database.get()); }
+        if let Some(mut all) = self.hub.settled() { all.remove(&self.database.get()); }
         if let Ok(mut b) = self.local.try_borrow_mut() { *b = Book::default(); }
     }
 
@@ -446,6 +540,30 @@ mod tests {
         let t = b.table(3).unwrap_or_default();
         assert!(t.seq_scan == 1);
         assert!(t.seq_tup_read == 4);
+    }
+
+    #[test]
+    fn dropped_tables_leave_the_trays() {
+        let a = Counters::default();
+        let b = a.share();
+        for c in [&a, &b] {
+            c.scan(3, Some(4), 9);
+            c.tuples(3, Some(4), 2, 1);
+            c.flush(true);
+        }
+        let i = a.index(4).unwrap_or_default();
+        assert!(i.scans == 2 && i.tup_read == 4 && i.tup_fetch == 2 && i.last == 9);
+        b.scan(3, None, 10);
+        b.flush(true);
+        a.forget(3, &[4]);
+        assert!(b.table(3).is_none() && b.index(4).is_none());
+        // What a session has passed on isn't counted again.
+        b.scan(5, None, 11);
+        b.flush(true);
+        b.flush(true);
+        assert!(a.table(3).is_none());
+        assert!(a.table(5).map(|t| t.seq_scan) == Some(1));
+        assert!(b.read_of(3) == 0);
     }
 
     #[test]

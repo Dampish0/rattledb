@@ -178,6 +178,9 @@ discards them (`stats_databases.sql`). Temporary tables count in the session. A 
 when its transaction ends, as PostgreSQL does: `n_tup_ins/upd/del` and scans
 count even for rolled-back work, `n_live_tup` and `n_dead_tup` follow the
 outcome, and `n_mod_since_analyze` counts committed changes only.
+A transaction that only read leaves its counts in one of 64 trays, so that
+sessions don't wait for each other there, and whoever looks at the counters
+adds up the trays first (`crates/statistics/src/counters.rs`).
 `n_live_tup` is set by ANALYZE and VACUUM, so a table that predates a
 restart shows 0 until then.
 

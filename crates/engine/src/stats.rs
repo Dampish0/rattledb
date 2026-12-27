@@ -93,6 +93,93 @@ impl Moments {
 
 pub type Item = (Row,Value,Value);
 
+/// The numbers from which a percentile is picked at the end. They needn't be
+/// sorted for that, only parted at its place.
+#[derive(Clone)]
+pub enum Values {
+    Real(Vec<f64>),
+    /// Integers, days or microseconds.
+    Whole(Vec<i64>),
+}
+
+/// How doubles are sorted: NaN after all others. -0 comes before 0, to which
+/// it is equal, so that the outcome doesn't depend on the order of the rows.
+fn ascending(a: &f64, b: &f64) -> Ordering {
+    match (a.is_nan(),b.is_nan()) {
+        (false,false) => a.total_cmp(b),
+        (x,y) => x.cmp(&y),
+    }
+}
+
+impl Values {
+    pub fn of(ty: Type) -> Values { if ty == Type::Float8 { Values::Real(Vec::new()) } else { Values::Whole(Vec::new()) } }
+
+    pub fn add(&mut self, value: &Value) -> Result<(),SqlError> {
+        match (self,value) {
+            (_,Value::Null) => {}
+            (Values::Real(all),Value::Float8(x)) => all.push(*x),
+            (Values::Whole(all),v) => all.push(match crate::hashing::whole(v) {
+                Some(n) => n,
+                None => crate::by_column::whole(v).ok_or_else(scalar::bad)?.2,
+            }),
+            _ => return Err(scalar::bad()),
+        }
+        Ok(())
+    }
+
+    pub fn join(&mut self, other: &Values) {
+        match (self,other) {
+            (Values::Real(a),Values::Real(b)) => a.extend_from_slice(b),
+            (Values::Whole(a),Values::Whole(b)) => a.extend_from_slice(b),
+            _ => {}
+        }
+    }
+
+    fn len(&self) -> usize { match self { Values::Real(v) => v.len(), Values::Whole(v) => v.len() } }
+
+    /// What would have the place `n` if they were sorted.
+    fn at(&mut self, n: usize, ty: Type) -> Option<Value> {
+        if n >= self.len() { return None; }
+        match self {
+            Values::Real(v) => { v.select_nth_unstable_by(n,ascending); v.get(n).copied().map(Value::Float8) }
+            Values::Whole(v) => { v.select_nth_unstable(n); columns::value(ty,0,*v.get(n)?) }
+        }
+    }
+
+    /// The percentile `direct` of values of the type `ty`.
+    pub fn percentile(&mut self, op: &str, direct: Value, ty: Type, descending: bool) -> Result<Value,SqlError> {
+        let Value::Float8(p) = direct else { return Ok(Value::Null); };
+        fraction(p)?;
+        let n = self.len();
+        if n == 0 { return Ok(Value::Null); }
+        let last = n.saturating_sub(1);
+        let mut get = |i: usize| self.at(if descending { last.saturating_sub(i) } else { i },ty).unwrap_or(Value::Null);
+        if op == "percentile_disc" { return Ok(get(discrete(p,n))); }
+        let x = p * last as f64;
+        let i = x as usize;
+        let a = get(i);
+        if x == i as f64 { return Ok(a); }
+        between(a,get(i.saturating_add(1)),x - i as f64)
+    }
+}
+
+/// The place that `percentile_disc` takes of `n`.
+fn discrete(p: f64, n: usize) -> usize { ((p * n as f64).ceil() as usize).saturating_sub(1) }
+
+/// Fails if `p` isn't a percentile.
+fn fraction(p: f64) -> Result<(),SqlError> {
+    if p >= 0.0 && p <= 1.0 { return Ok(()); }
+    Err(SqlError::new("22003",format!("percentile value {} is not between 0 and 1",types::format_float8(p))))
+}
+
+/// The number that lies the part `by` of the way from `a` to `b`.
+fn between(a: Value, b: Value, by: f64) -> Result<Value,SqlError> {
+    match (a,b) {
+        (Value::Float8(a),Value::Float8(b)) => Ok(Value::Float8(a + by * (b - a))),
+        _ => Err(scalar::bad()),
+    }
+}
+
 /// Input is already ordered, including any explicit NULL placement.
 pub fn ordered(op: &str, items: &[Item], direct: Value, keys: &[SortKey]) -> Result<Value,SqlError> {
     let n = items.len();
@@ -109,18 +196,13 @@ pub fn ordered(op: &str, items: &[Item], direct: Value, keys: &[SortKey]) -> Res
     }
     if op.starts_with("percentile") {
         let p = match direct { Value::Float8(p) => p, _ => return Ok(Value::Null) };
-        if !(p >= 0.0 && p <= 1.0) {
-            return Err(SqlError::new("22003",format!("percentile value {} is not between 0 and 1",types::format_float8(p))));
-        }
+        fraction(p)?;
         if n == 0 { return Ok(Value::Null); }
-        if op == "percentile_disc" { return Ok(get(((p * n as f64).ceil() as usize).saturating_sub(1))); }
+        if op == "percentile_disc" { return Ok(get(discrete(p,n))); }
         let x = p * n.saturating_sub(1) as f64;
         let i = x as usize;
         if x == i as f64 { return Ok(get(i)); }
-        return match (get(i),get(i.saturating_add(1))) {
-            (Value::Float8(a),Value::Float8(b)) => Ok(Value::Float8(a + (x - i as f64) * (b - a))),
-            _ => Err(scalar::bad()),
-        };
+        return between(get(i),get(i.saturating_add(1)),x - i as f64);
     }
     let mut less = 0i64;
     let mut equal = 0i64;

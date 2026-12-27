@@ -1,0 +1,173 @@
+-- A simple query that ran before with other constants keeps its plan. It must
+-- answer like one that is new, whatever the constants are and what changed.
+-- setup
+drop schema if exists repeated cascade;
+create schema repeated;
+set search_path = repeated;
+create table t (id int primary key, small smallint, big bigint, num numeric(8,2), name text, code varchar(5), pad char(5), u uuid, d date, state text, b int);
+insert into t select i, i, i * 3000000000, i / 4.0, 'n' || i % 3, 'c' || i, 'p' || i, ('00000000-0000-0000-0000-00000000000' || i)::uuid, date '2024-01-01' + i, case when i < 3 then 'open' else 'done' end, i - 4 from generate_series(1, 9) i;
+select id, name from t where id = 1;
+select id, name from t where id = 2;
+select id, name from t where id = 3;
+select id, name from t where id = 3000000000;
+select id, name from t where id = 3000000001;
+select id, name from t where id = 007;
+select id, name from t where id = -1;
+select id, name from t where id = 1.5;
+select id, name from t where id = 2.0;
+select id, name from t where id = 99999999999999999999;
+select id from t where small = 1;
+select id from t where small = 70000;
+select id from t where small = 3;
+select id from t where big = 3000000000;
+select id from t where big = 6000000000;
+select id from t where big = 9000000000;
+select id from t where big = 9;
+select id from t where num = 1;
+select id from t where num = 2;
+select id from t where num > 1 and num <= 2 order by id;
+select id from t where num > 1 and num <= 1 order by id;
+select id from t where num > 0 and num <= 1 order by id;
+-- Strings.
+select id from t where name = 'n1' order by id desc limit 2;
+select id from t where name = 'n2' order by id desc limit 2;
+select id from t where name = 'n0' order by id desc limit 2;
+select id from t where name = 'it''s' order by id desc limit 2;
+select id from t where name = '' order by id desc limit 2;
+select id from t where code = 'c1';
+select id from t where code = 'c2   ';
+select id from t where code = 'c3';
+select id from t where code = 'longer than it is';
+select id from t where pad = 'p1';
+select id from t where pad = 'p2     ';
+select id from t where pad = 'p3 ';
+select id from t where u = '00000000-0000-0000-0000-000000000001';
+select id from t where u = '{00000000-0000-0000-0000-000000000002}';
+select id from t where u = 'none';
+select id from t where u = '00000000-0000-0000-0000-000000000003';
+select id from t where d = '2024-01-02';
+select id from t where d = 'January 3, 2024';
+select id from t where d = '2024-13-01';
+select id from t where id = '4';
+select id from t where id = '5';
+select id from t where id = 'five';
+select id from t where id = '6';
+-- Constants elsewhere.
+select id, 1 as one from t where id = 1 order by 1 limit 1;
+select id, 2 as one from t where id = 1 order by 1 limit 1;
+select id, 2 as one from t where id = 2 order by 1 limit 1;
+select id = 1 from t where id = 1;
+select id = 2 from t where id = 2;
+select id = 3 from t where id = 2;
+select b = 1, count(*) from t group by b = 1 order by 1;
+select b = 2, count(*) from t group by b = 2 order by 1;
+select b = 2, count(*) from t group by b = 3 order by 1;
+select count(*), max(name) from t where id > 1 and (state = 'open' or b >= 2);
+select count(*), max(name) from t where id > 3 and (state = 'open' or b >= 3);
+select count(*), max(name) from t where id > 0 and (state = 'done' or b >= 4);
+-- Errors, and where they point.
+select 12 / b from t where id = 3;
+select 12 / b from t where id = 5;
+select 12 / b from t where id = 4;
+select 12 / b from t where id = 6;
+select nothing from t where id = 1;
+select nothing from t where id = 22222;
+select nothing from t where id = 3;
+select id from t where name = 1;
+select id from t where name = 2;
+select id from t where id = 3 and;
+select id from t where id = 44 and;
+-- Definitions that change.
+select id, b from t where id = 7 and b = 3;
+select id, b from t where id = 8 and b = 4;
+alter table t alter b type text;
+select id, b from t where id = 7 and b = 3;
+select id, b from t where id = 88888 and b = 4;
+alter table t alter b type bigint using b::bigint;
+select id, b from t where id = 8 and b = 4;
+select id, b from t where id = 9 and b = 5;
+alter table t rename b to c;
+select id, b from t where id = 9 and b = 5;
+alter table t rename c to b;
+select id, b from t where id = 9 and b = 5;
+select * from t where id = 9;
+select * from t where id = 8;
+alter table t drop d;
+select * from t where id = 7;
+alter table t alter name type char(4);
+select id from t where name = 'n1 ' order by id;
+select id from t where name = 'n2 ' order by id;
+select id from t where name = 'n0 ' order by id;
+select length(name) from t where id = 1;
+-- Where names are looked up.
+create schema repeated2;
+create table repeated2.t (id int, name text);
+insert into repeated2.t values (1, 'second');
+select name from t where id = 1;
+select name from t where id = 1;
+set search_path = repeated2, repeated;
+select name from t where id = 1;
+select name from t where id = 2;
+create temp table t (id int, name text);
+insert into t values (1, 'temporary');
+select name from t where id = 1;
+select name from t where id = 1;
+drop table pg_temp.t;
+select name from t where id = 1;
+set search_path = repeated;
+select name from t where id = 1;
+-- A partial index, and views.
+create index on t (id) where state = 'open';
+select id from t where state = 'open' order by id;
+select id from t where state = 'done' order by id;
+select id from t where state = 'open' order by id;
+create view v as select id, state, current_setting('app.x', true) as x from t where id < 8;
+select id, x from v where state = 'open' order by id;
+set app.x = 'one';
+select id, x from v where state = 'open' order by id;
+set app.x = 'two';
+select id, x from v where state = 'open' order by id;
+create or replace view v as select id, state, 'fixed' as x from t where id < 2;
+select id, x from v where state = 'open' order by id;
+-- Transactions.
+begin;
+select state from t where id = 1;
+update t set state = 'mine' where id = 1;
+select state from t where id = 1;
+select state from t where id = 2;
+savepoint s;
+select 1 / (id - 2) from t where id = 2;
+select state from t where id = 1;
+rollback to s;
+select state from t where id = 1;
+alter table t rename state to status;
+select state from t where id = 1;
+rollback;
+select state from t where id = 1;
+-- multi
+select state from t where id = 1; select state from t where id = 2;
+-- end
+-- multi
+select state from t where id = 2 ; 
+-- end
+-- Backslashes.
+select id from t where state = 'a\b';
+select id from t where state = 'a\b';
+set standard_conforming_strings = off;
+set escape_string_warning = off;
+select id from t where state = 'op\145n' order by id;
+select id from t where state = 'op\145n' order by id;
+select id from t where state = 'open' order by id;
+reset standard_conforming_strings;
+select id from t where state = 'op\145n' order by id;
+-- Without constants, and at another time.
+select count(*) from t;
+insert into t (id) values (10);
+select count(*) from t;
+delete from t where id = 10;
+select count(*) from t;
+select now() - now() as zero, clock_timestamp() >= now() as later from t where id = 1;
+select now() - now() as zero, clock_timestamp() >= now() as later from t where id = 2;
+select now() - now() as zero, clock_timestamp() >= now() as later from t where id = 3;
+drop schema repeated cascade;
+drop schema repeated2 cascade;

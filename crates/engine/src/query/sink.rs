@@ -186,7 +186,7 @@ pub(super) struct Sink<'p> {
     plan: &'p Plan,
     shape: Shape,
     /// Nothing is lost where the targets are never evaluated for a row.
-    bare: bool,
+    pub bare: bool,
     /// Rows that wait for a window are kept up to the last column that matters.
     ends: usize,
     top: Option<sorting::Top>,
@@ -269,6 +269,10 @@ impl<'p> Sink<'p> {
         }
         Ok(self.output.len() < self.shape.enough)
     }
+
+    /// The sort keys of a row that has enough before it already: another one
+    /// that isn't before this one isn't needed.
+    pub fn bound(&self) -> Option<&Row> { self.top.as_ref().and_then(|t| t.last()) }
 
     /// Drops the rows that can't be among the first any more.
     fn cut(&mut self, engine: &Execution) {

@@ -334,7 +334,7 @@ impl Iterator for Places<'_> {
 /// Where the two sides have the whole numbers that a join compares, and
 /// nothing else: the column of a row that asks, and the cell of one that waits.
 #[derive(Clone,Copy)]
-struct Exact { ask: usize, wait: usize }
+pub(super) struct Exact { ask: usize, wait: usize }
 
 /// One side of a join, waiting for rows of the other: the right one, or the
 /// left one of an inner join that is turned.
@@ -411,7 +411,7 @@ impl<'a> Pairing<'a> {
     }
 
     /// See [`Exact`]. None if the join has to test more than that.
-    fn exact(step: &Step, columns: Option<&[usize]>, turned: bool) -> Option<Exact> {
+    pub fn exact(step: &Step, columns: Option<&[usize]>, turned: bool) -> Option<Exact> {
         if !step.pairs.is_empty() { return None; }
         let Some(Kind::Cmp(bind::CmpOp::Eq,a,b)) = step.on.as_ref().map(|on| &on.kind) else { return None; };
         if a.ty != b.ty || !hashing::numbered(a.ty) { return None; }
@@ -420,6 +420,25 @@ impl<'a> Pairing<'a> {
         if left >= step.left_width || right >= step.right_width { return None; }
         let (ask,wait) = if turned { (right,left) } else { (left,right) };
         Some(Exact { ask,wait: match columns { Some(own) => own.iter().position(|&n| n == wait)?, None => wait } })
+    }
+
+    /// The column with the number of a row that asks, if that is all the
+    /// condition there is.
+    pub fn asks(&self) -> Option<usize> { self.exact.map(|e| e.ask) }
+
+    /// Whether the rows that wait are those of the left side.
+    pub fn is_turned(&self) -> bool { self.turned }
+
+    /// How many rows wait, and how many columns they have.
+    pub fn count(&self) -> usize { self.rows.count }
+    pub fn width(&self) -> usize { self.width }
+
+    /// The number of row `n` in an [`Exact`] join.
+    pub fn number(&self, n: usize) -> Option<i64> { hashing::whole(self.rows.row(n)?.get(self.exact?.wait)?) }
+
+    /// Writes row `n` into `out` from `start` on.
+    pub fn write(&self, n: usize, out: &mut Row, start: usize) {
+        if let Some(row) = self.rows.row(n) { self.put(row,out,start); }
     }
 
     /// Writes a waiting row as it was into `out`, whose values from `start`

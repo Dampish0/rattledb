@@ -36,7 +36,7 @@ whole WHERE clause, so an index scan returns exactly what a sequential
 scan returns. The planner uses a btree path whenever one serves a term or
 an ORDER BY. Otherwise it takes the access method index that serves the
 most WHERE terms. A partial index must have every predicate conjunct among
-the WHERE terms.
+the WHERE terms, where the value of a parameter counts as if it were written.
 
 The rows of opclasses, opfamilies, operators and procedures come from a
 live PostgreSQL 17 (`opclasses.rs`), with PG names and OIDs. The btree_gist

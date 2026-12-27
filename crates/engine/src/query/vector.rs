@@ -3,16 +3,21 @@
 //! can tell (see [`by_column`]), groups by columns, and counts, sums,
 //! averages and extremes of columns or of sums and products of them.
 //!
+//! The table can also be the side of a join that asks for the rows of the
+//! other one, see [`Mates`]. The columns of both are then there as arrays.
+//!
 //! Whatever some rows have that no array holds, a number that is too long
 //! for one, say, sends just these rows through the [`Sink`] one by one. What
 //! the arrays came to until then goes there first, so that groups come in
 //! the order of their first rows and floating-point numbers are added in
 //! the order of the rows.
 use super::*;
-use super::sink::{weight, Group, Sink};
+use super::mates::{Kinds, Mates};
+use super::sink::{weight, Group, Shape, Sink};
 use bind::AggFunc;
 use by_column::{Arrays, Input, Learned, Loaded, Test};
-use columns::{Column, Data, Seed, Slots, Words};
+use by_column::Names;
+use columns::{Column, Data, Seed, Slots};
 use eval::totals::{plain, plus, Total};
 use std::collections::BTreeSet;
 
@@ -31,7 +36,7 @@ const MISSES: usize = 8;
 
 /// What is done with an argument's values.
 #[derive(Clone,Copy,PartialEq)]
-enum Work { Rows, Count, Sum, Float, Moments, Least, Most }
+enum Work { Rows, Count, Sum, Float, Moments, Least, Most, Values }
 
 /// An aggregate, or what one branch of its `CASE` adds to it.
 struct Aggregate<'s> {
@@ -55,31 +60,40 @@ pub(super) struct Vector<'s> {
     keys: Vec<Input<'s>>,
     aggregates: Vec<Aggregate<'s>>,
     arrays: Arrays,
+    /// What each row is joined to.
+    mates: Option<Mates<'s>>,
 }
 
 /// The totals of all groups for one aggregate. The first is that of the rows
 /// that don't count, the others follow in the order of the groups.
+///
+/// Decimal numbers can show different numbers of places. The last part of
+/// `Sum` and `Whole` then has how many each total shows.
 enum Totals {
     Count(Vec<i64>),
-    Sum(Vec<(i128,i64)>),
+    Sum(Vec<(i128,i64)>,Vec<u8>),
     Float(Vec<(f64,i64)>),
     Moments(Vec<crate::stats::Moments>),
-    Whole(Vec<Option<i64>>),
+    Whole(Vec<Option<i64>>,Vec<u8>),
     Real(Vec<Option<f64>>),
     Word(Vec<Option<Vec<u8>>>),
+    /// All values of each group, for a percentile.
+    Reals(Vec<Vec<f64>>),
+    Wholes(Vec<Vec<i64>>),
 }
 
 impl Totals {
     fn of(a: &Aggregate) -> Totals {
         match a.work {
             Work::Rows | Work::Count => Totals::Count(vec![0]),
-            Work::Sum => Totals::Sum(vec![(0,0)]),
+            Work::Sum => Totals::Sum(vec![(0,0)],Vec::new()),
+            Work::Values => if a.ty == Type::Float8 { Totals::Reals(vec![Vec::new()]) } else { Totals::Wholes(vec![Vec::new()]) },
             Work::Float => Totals::Float(vec![(0.0,0)]),
             Work::Moments => Totals::Moments(vec![Default::default()]),
             Work::Least | Work::Most => match a.ty {
                 Type::Float8 => Totals::Real(vec![None]),
                 Type::Text | Type::Varchar => Totals::Word(vec![None]),
-                _ => Totals::Whole(vec![None]),
+                _ => Totals::Whole(vec![None],Vec::new()),
             },
         }
     }
@@ -87,12 +101,20 @@ impl Totals {
     fn grow(&mut self) {
         match self {
             Totals::Count(v) => v.push(0),
-            Totals::Sum(v) => v.push((0,0)),
+            Totals::Sum(v,shown) => {
+                v.push((0,0));
+                if !shown.is_empty() { shown.push(0); }
+            }
             Totals::Float(v) => v.push((0.0,0)),
             Totals::Moments(v) => v.push(Default::default()),
-            Totals::Whole(v) => v.push(None),
+            Totals::Whole(v,shown) => {
+                v.push(None);
+                if !shown.is_empty() { shown.push(0); }
+            }
             Totals::Real(v) => v.push(None),
             Totals::Word(v) => v.push(None),
+            Totals::Reals(v) => v.push(Vec::new()),
+            Totals::Wholes(v) => v.push(Vec::new()),
         }
     }
 
@@ -101,8 +123,9 @@ impl Totals {
         if c.ty == Type::Unknown { return true; }
         match self {
             Totals::Count(_) => true,
-            Totals::Sum(_) | Totals::Whole(_) => matches!(c.data,Data::Whole(_)),
-            Totals::Float(_) | Totals::Real(_) | Totals::Moments(_) => matches!(c.data,Data::Float(_)),
+            Totals::Sum(..) | Totals::Whole(..) => c.units().is_some(),
+            Totals::Wholes(_) => c.scale == 0 && c.whole().is_some(),
+            Totals::Float(_) | Totals::Real(_) | Totals::Moments(_) | Totals::Reals(_) => matches!(c.data,Data::Float(_)),
             Totals::Word(_) => matches!(c.data,Data::Words(_)),
         }
     }
@@ -112,6 +135,7 @@ impl Totals {
         // Nothing but NULLs.
         if c.ty == Type::Unknown { return Ok(()); }
         let gaps = c.has_gaps();
+        self.loosen(c);
         match (self,&c.data) {
             (Totals::Count(totals),_) => {
                 for (n,g) in ids.iter().enumerate() {
@@ -119,7 +143,13 @@ impl Totals {
                     if let Some(t) = totals.get_mut(*g as usize) { *t = t.wrapping_add(1); }
                 }
             }
-            (Totals::Sum(totals),Data::Whole(v)) => {
+            (Totals::Sum(totals,shown),Data::Whole(v) | Data::Loose(v,_)) => {
+                if !shown.is_empty() {
+                    for (n,g) in ids.iter().enumerate() {
+                        if *g == 0 || !c.there(n) { continue; }
+                        if let Some(s) = shown.get_mut(*g as usize) { *s = (*s).max(c.places(n) as u8); }
+                    }
+                }
                 for (n,(g,x)) in ids.iter().zip(v).enumerate() {
                     if gaps && !c.there(n) { continue; }
                     // Not even all rows there can be make an i128 overflow.
@@ -140,12 +170,15 @@ impl Totals {
                     if let Some(t) = totals.get_mut(*g as usize) { t.add_two(*x,*x)?; }
                 }
             }
-            (Totals::Whole(totals),Data::Whole(v)) => {
+            (Totals::Whole(totals,shown),Data::Whole(v) | Data::Loose(v,_)) => {
                 for (n,(g,x)) in ids.iter().zip(v).enumerate() {
                     if gaps && !c.there(n) { continue; }
                     if let Some(t) = totals.get_mut(*g as usize) {
                         let better = match t { None => true, Some(old) => if most { *x > *old } else { *x < *old } };
-                        if better { *t = Some(*x); }
+                        if better {
+                            *t = Some(*x);
+                            if let Some(s) = shown.get_mut(*g as usize) { *s = c.places(n) as u8; }
+                        }
                     }
                 }
             }
@@ -174,19 +207,41 @@ impl Totals {
                     }
                 }
             }
+            (Totals::Reals(totals),Data::Float(v)) => {
+                for (n,(g,x)) in ids.iter().zip(v).enumerate() {
+                    if *g == 0 || gaps && !c.there(n) { continue; }
+                    if let Some(t) = totals.get_mut(*g as usize) { t.push(*x); }
+                }
+            }
+            (Totals::Wholes(totals),Data::Whole(v)) => {
+                for (n,(g,x)) in ids.iter().zip(v).enumerate() {
+                    if *g == 0 || gaps && !c.there(n) { continue; }
+                    if let Some(t) = totals.get_mut(*g as usize) { t.push(*x); }
+                }
+            }
             _ => return Err(scalar::bad()),
         }
         Ok(())
     }
 
+    /// Begins to note the places that numbers show, if those of `c` differ.
+    /// All before them had the column's scale.
+    fn loosen(&mut self, c: &Column) {
+        if !matches!(c.data,Data::Loose(..)) { return; }
+        let (count,shown) = match self { Totals::Sum(v,shown) => (v.len(),shown), Totals::Whole(v,shown) => (v.len(),shown), _ => return };
+        if shown.is_empty() { shown.resize(count,0); }
+    }
+
     /// `add` where all rows in `keep` are of one group. False if it's no faster.
     fn sweep(&mut self, c: &Column, keep: &[bool], most: bool) -> bool {
+        self.loosen(c);
         match (self,&c.data) {
             (Totals::Count(v),_) => { if let Some(t) = v.get_mut(1) { *t = t.wrapping_add(c.count(keep)); } }
-            (Totals::Sum(v),Data::Whole(_)) => {
+            (Totals::Sum(v,shown),Data::Whole(_) | Data::Loose(..)) => {
+                if let Some(s) = shown.get_mut(1) { *s = (*s).max(if c.count(keep) == 0 { 0 } else { c.most(keep) as u8 }); }
                 if let Some(t) = v.get_mut(1) { *t = (t.0.wrapping_add(c.sum(keep)),t.1.wrapping_add(c.count(keep))); }
             }
-            (Totals::Whole(v),Data::Whole(_)) => {
+            (Totals::Whole(v,shown),Data::Whole(_)) if shown.is_empty() => {
                 let (Some(t),Some((low,high))) = (v.get_mut(1),c.extremes(keep)) else { return true; };
                 let x = if most { high } else { low };
                 *t = Some(match t { None => x, Some(old) => if most { x.max(*old) } else { x.min(*old) } });
@@ -200,10 +255,16 @@ impl Totals {
     fn total(&mut self, g: usize, ty: Type, scale: u32) -> Result<Total,SqlError> {
         Ok(match self {
             Totals::Count(v) => Total::Count(v.get(g).copied().unwrap_or(0)),
-            Totals::Sum(v) => { let (sum,count) = v.get(g).copied().unwrap_or((0,0)); Total::Sum(sum,scale,count) }
+            Totals::Sum(v,shown) => {
+                let (sum,count) = v.get(g).copied().unwrap_or((0,0));
+                Total::Sum(sum,scale,shown.get(g).map_or(scale,|s| u32::from(*s)),count)
+            }
+            Totals::Reals(v) => Total::Values(crate::stats::Values::Real(v.get_mut(g).map(std::mem::take).unwrap_or_default())),
+            Totals::Wholes(v) => Total::Values(crate::stats::Values::Whole(v.get_mut(g).map(std::mem::take).unwrap_or_default())),
             Totals::Float(v) => { let (sum,count) = v.get(g).copied().unwrap_or((0.0,0)); Total::Float(sum,count) }
             Totals::Moments(v) => Total::Moments(v.get_mut(g).map(std::mem::take).unwrap_or_default()),
-            Totals::Whole(v) => Total::Best(match v.get(g).copied().flatten() {
+            Totals::Whole(v,shown) => Total::Best(match v.get(g).copied().flatten() {
+                Some(n) if !shown.is_empty() => columns::shown(i128::from(n),scale,shown.get(g).map_or(scale,|s| u32::from(*s))).ok_or_else(scalar::bad)?,
                 Some(n) => columns::value(ty,scale,n).ok_or_else(scalar::bad)?,
                 None => Value::Null,
             }),
@@ -218,20 +279,6 @@ impl Totals {
 
 /// Whether `a` is greater than `b`; NaN is greater than all others.
 fn above(a: f64, b: f64) -> bool { a > b || a.is_nan() && !b.is_nan() }
-
-/// Texts by which rows are grouped, each with a number.
-#[derive(Default)]
-struct Names { slots: Slots, words: Words }
-
-impl Names {
-    fn place(&mut self, seed: &Seed, word: &[u8]) -> usize {
-        let hash = seed.bytes(word);
-        let mut from = hash as usize;
-        while let Some(n) = self.slots.next(hash,&mut from) { if self.words.word(n) == word { return n; } }
-        self.slots.add(hash);
-        self.words.push(word)
-    }
-}
 
 /// The groups so far.
 struct Found {
@@ -258,20 +305,40 @@ struct Reader {
     ids: Vec<u32>,
     key: Vec<u64>,
     row: Row,
+    /// Which row each one of the batch is joined to, and what is known of these.
+    joined: Vec<u32>,
+    kinds: Kinds,
 }
 
 impl<'s> Vector<'s> {
     /// None if the query has something that arrays can't do.
     pub fn of(engine: &Execution, scan: &'s parallel::Scan) -> Option<Vector<'s>> {
-        let (plan,table,outer) = (scan.plan,scan.table,scan.outer);
-        let width = table.columns.len();
+        let plan = scan.plan;
+        if !scan.path.whole() || scan.path.reads().0.is_some() || plan.width != scan.table.columns.len()
+            || scan.test.is_some() != plan.filter.is_some() { return None; }
+        Vector::over(engine,plan,scan.shape,scan.table,scan.path.named(scan.table),scan.outer,None)
+    }
+
+    /// The same for a join.
+    pub fn met(engine: &Execution, plan: &'s Plan, shape: Shape, outer: &'s [Value], meeting: &'s join::Meeting<'s>) -> Result<Option<Vector<'s>>,SqlError> {
+        if plan.width != meeting.table.columns.len().saturating_add(meeting.width()) || !by_column::worth(engine,meeting.table) { return Ok(None); }
+        let Some(mates) = Mates::of(engine,meeting)? else { return Ok(None); };
+        let made = Vector::over(engine,plan,shape,meeting.table,meeting.wanted,outer,Some(mates));
+        let Some(mut made) = made else { return Ok(None); };
+        // Now it is clear which columns of the other side matter.
+        let there = match &mut made.mates { Some(m) => m.fill(engine)?, None => false };
+        Ok(there.then_some(made))
+    }
+
+    fn over(engine: &Execution, plan: &'s Plan, shape: Shape, table: &'s Table, wanted: &'s [bool], outer: &'s [Value], mates: Option<Mates<'s>>) -> Option<Vector<'s>> {
+        let (width,mut mates) = (plan.width,mates);
         let [set] = plan.sets.as_slice() else { return None; };
-        if !scan.path.whole() || scan.path.reads().0.is_some() || scan.shape.enough != usize::MAX || !plan.group_srfs.is_empty()
-            || plan.width != width || engine.work_budget.is_some() || !engine.missing.is_empty() || scan.test.is_some() != plan.filter.is_some()
+        if shape.enough != usize::MAX || !plan.group_srfs.is_empty() || engine.work_budget.is_some() || !engine.missing.is_empty()
             || set.len() > KEYS || !by_column::worth(engine,table) { return None; }
         let mut keys = Vec::new();
         for i in set {
             let b = plan.group.get(*i)?;
+            if let Some(m) = &mut mates { if m.key(b,outer,width) { continue; } }
             if b.ty == Type::Float8 { return None; }
             keys.push(Input::of(engine,b,outer,width,DEEP)?);
         }
@@ -289,6 +356,7 @@ impl<'s> Vector<'s> {
                 AggFunc::FloatStats(op) if crate::stats::pair(op).is_none() => Work::Moments,
                 AggFunc::Min if ty != Type::Bpchar => Work::Least,
                 AggFunc::Max if ty != Type::Bpchar => Work::Most,
+                AggFunc::Ordered(_) => Work::Values,
                 AggFunc::BoolAnd if ty == Type::Bool => Work::Least,
                 AggFunc::BoolOr if ty == Type::Bool => Work::Most,
                 _ => return None,
@@ -307,19 +375,38 @@ impl<'s> Vector<'s> {
                 aggregates.push(Aggregate { of,work,input: Some(input),ty });
             }
         }
-        let tests = match &plan.filter { Some(f) => Test::all(engine,f,outer,width)?, None => Vec::new() };
+        let mut tests = Vec::new();
+        let checks = mates.as_ref().map_or(&[][..],|m| m.checks());
+        for t in access::terms(plan.filter.as_ref()).into_iter().chain(checks.iter().copied()) {
+            if let Some(m) = &mut mates { if m.term(t,outer,width) { continue; } }
+            tests.push(Test::of(engine,t,outer,width)?);
+        }
         let mut slots = BTreeSet::new();
         for k in &keys { k.slots(&mut slots); }
         for t in &tests { t.slots(&mut slots); }
         for a in &aggregates { if let Some(input) = &a.input { input.slots(&mut slots); } }
-        Some(Vector { plan,table,outer,wanted: scan.path.named(table),tests,keys,aggregates,arrays: Arrays::new(table,slots) })
+        if let Some(m) = &mut mates {
+            // Before a row's mate is known, only what its own columns tell can be tested.
+            let (own,both) = tests.into_iter().partition(|t| m.apart(t));
+            tests = own;
+            m.later = both;
+            slots.insert(m.asks());
+            m.needs(&slots);
+        }
+        let arrays = Arrays::after(mates.as_ref().map_or(0,|m| m.start()),table,&slots);
+        Some(Vector { plan,table,outer,wanted,tests,keys,aggregates,arrays,mates })
     }
+
+    /// How many keys tell the groups apart. What is grouped by of the other
+    /// side of a join is one.
+    fn wide(&self) -> usize { self.keys.len().saturating_add(usize::from(self.mates.as_ref().map_or(false,Mates::groups))) }
 
     /// Reads the table, or the part of it that the engine has, into `sink`.
     /// False if it has to be read in another way; then nothing has happened.
     pub fn run(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool) -> Result<bool,SqlError> {
         let db = engine.engine;
-        let mut reader = Reader { found: self.fresh(),tried: 0,missed: 0,ids: Vec::new(),key: Vec::new(),row: Vec::new() };
+        let mut reader = Reader { found: self.fresh(),tried: 0,missed: 0,ids: Vec::new(),key: Vec::new(),row: Vec::new(),
+            joined: Vec::new(),kinds: Kinds::default() };
         let learned = RefCell::default();
         let mut seen = 0i64;
         let read = db.tx()?.batches(self.table.oid,|batch| {
@@ -339,10 +426,10 @@ impl<'s> Vector<'s> {
     fn fresh(&self) -> Found {
         let mut found = Found { seed: Seed::new(),slots: Slots::default(),keys: Vec::new(),names: Vec::new(),dense: Vec::new(),
             firsts: Vec::new(),totals: self.aggregates.iter().map(Totals::of).collect(),scales: Vec::new() };
-        found.names.resize_with(self.keys.len(),Names::default);
-        found.scales.resize(self.keys.len().saturating_add(self.aggregates.len()),None);
+        found.names.resize_with(self.wide(),Names::default);
+        found.scales.resize(self.wide().saturating_add(self.aggregates.len()),None);
         // Without keys there is one group, whatever the rows are.
-        if self.keys.is_empty() {
+        if self.wide() == 0 {
             for t in &mut found.totals { t.grow(); }
             found.firsts.push((Vec::new(),Vec::new()));
         }
@@ -354,9 +441,10 @@ impl<'s> Vector<'s> {
         let mut keep = Vec::new();
         if reader.missed < MISSES || reader.missed.saturating_mul(2) < reader.tried {
             reader.tried = reader.tried.saturating_add(1);
-            let from = self.arrays.load(batch,learned)?;
+            let mut from = self.arrays.load(batch,learned)?;
             keep.resize(from.rows,true);
-            let sure = by_column::every(&self.tests,engine,&from,&mut keep);
+            let mut sure = by_column::every(&self.tests,engine,&from,&mut keep);
+            if let (true,Some(m)) = (sure,&self.mates) { sure = m.meet(engine,self.plan.width,self.outer,&mut from,&mut keep,&mut reader.joined,&mut reader.kinds); }
             if !keep.iter().any(|k| *k) || sure && self.add(engine,batch,&from,&keep,reader,sink)? { return Ok(keep.len()); }
             reader.missed = reader.missed.saturating_add(1);
         } else {
@@ -367,6 +455,11 @@ impl<'s> Vector<'s> {
             if !*keep { continue; }
             batch.row(n,self.wanted,&mut reader.row)?;
             self.table.complete(&mut reader.row);
+            if let Some(m) = &self.mates {
+                let Some(mut row) = m.find(&reader.row).map(|mate| m.joined(&reader.row,mate,self.plan.width)) else { continue; };
+                if m.passes(engine,&row)? { sink.take(engine,self.outer,&mut row)?; }
+                continue;
+            }
             sink.take(engine,self.outer,&mut reader.row)?;
         }
         Ok(keep.len())
@@ -379,12 +472,24 @@ impl<'s> Vector<'s> {
         for k in &self.keys {
             match k.values(engine,from,keep) { Some(c) if !matches!(c.data,Data::Float(_)) => keys.push(c), _ => return Ok(false) }
         }
+        if let Some(m) = self.mates.as_ref().filter(|m| m.groups()) {
+            match reader.kinds.column(&reader.joined,keep) { Some(c) => keys.push(Arc::new(c)), None => return Ok(false) }
+        }
         let mut inputs = Vec::with_capacity(self.aggregates.len());
         for (a,totals) in self.aggregates.iter().zip(&reader.found.totals) {
             let Some(input) = &a.input else { inputs.push(None); continue; };
             match input.values(engine,from,keep) { Some(c) if totals.takes(&c) => inputs.push(Some(c)), _ => return Ok(false) }
         }
-        let scales: Vec<Option<u32>> = keys.iter().map(Some).chain(inputs.iter().map(|c| c.as_ref()))
+        // The numbers so far may have another scale that these fit as well.
+        for (c,had) in keys.iter_mut().map(Some).chain(inputs.iter_mut().map(|c| c.as_mut())).zip(&reader.found.scales) {
+            let (Some(c),Some(had)) = (c,had) else { continue; };
+            if c.scale == *had || c.ty != Type::Numeric { continue; }
+            let made = c.at(*had).flatten();
+            if let Some(made) = made { *c = Arc::new(made); }
+        }
+        // Counting doesn't care.
+        let counts = self.aggregates.iter().map(|a| matches!(a.work,Work::Rows | Work::Count));
+        let scales: Vec<Option<u32>> = keys.iter().map(Some).chain(inputs.iter().zip(counts).map(|(c,counts)| c.as_ref().filter(|_| !counts)))
             .map(|c| c.filter(|c| c.ty != Type::Unknown).map(|c| c.scale)).collect();
         if reader.found.scales.iter().zip(&scales).any(|(a,b)| a.is_some() && b.is_some() && a != b) {
             // Rare enough, one hopes, for not converting anything.
@@ -392,11 +497,16 @@ impl<'s> Vector<'s> {
             reader.missed = reader.missed.saturating_add(1);
         }
         for (a,b) in reader.found.scales.iter_mut().zip(scales) { if a.is_none() { *a = b; } }
+        for (a,input) in self.aggregates.iter().zip(&inputs) {
+            if let (Work::Values,Some(c)) = (a.work,input) {
+                engine.hold(usize::try_from(c.count(keep)).unwrap_or(0).saturating_mul(std::mem::size_of::<f64>()))?;
+            }
+        }
         self.places(engine,batch,&keys,keep,reader)?;
         for ((a,input),totals) in self.aggregates.iter().zip(&inputs).zip(reader.found.totals.iter_mut()) {
             let most = a.work == Work::Most;
             match input {
-                Some(c) => if !self.keys.is_empty() || !totals.sweep(c,keep,most) { totals.add(c,&reader.ids,most)?; },
+                Some(c) => if !keys.is_empty() || !totals.sweep(c,keep,most) { totals.add(c,&reader.ids,most)?; },
                 None => if let Totals::Count(totals) = totals {
                     for g in &reader.ids { if let Some(t) = totals.get_mut(*g as usize) { *t = t.wrapping_add(1); } }
                 },
@@ -423,7 +533,7 @@ impl<'s> Vector<'s> {
             for (at,((c,names),all)) in keys.iter().zip(names.iter_mut()).zip(reader.found.names.iter_mut()).enumerate() {
                 if !c.there(n) || c.ty == Type::Unknown { nulls |= 1u64 << at; reader.key.push(0); continue; }
                 reader.key.push(match &c.data {
-                    Data::Whole(v) => v.get(n).copied().unwrap_or(0) as u64,
+                    Data::Whole(v) | Data::Loose(v,_) => v.get(n).copied().unwrap_or(0) as u64,
                     Data::Words(words) => {
                         let place = words.places().get(n).copied().unwrap_or(0) as usize;
                         match names.get_mut(place) {
@@ -463,6 +573,7 @@ impl<'s> Vector<'s> {
         let mut row = Vec::new();
         batch.row(n,self.wanted,&mut row)?;
         self.table.complete(&mut row);
+        if let Some(m) = &self.mates { row = m.joined(&row,reader.joined.get(n).copied().ok_or_else(scalar::bad)?,self.plan.width); }
         row.extend_from_slice(self.outer);
         let mut key = Vec::new();
         for i in self.plan.sets.first().into_iter().flatten() {
@@ -486,7 +597,7 @@ impl<'s> Vector<'s> {
             let mut states: Vec<AggState> = Vec::with_capacity(self.plan.aggregates.len());
             for (at,(a,totals)) in self.aggregates.iter().zip(old.totals.iter_mut()).enumerate() {
                 let spec = self.plan.aggregates.get(a.of).ok_or_else(scalar::bad)?;
-                let scale = old.scales.get(self.keys.len().saturating_add(at)).copied().flatten().unwrap_or(0);
+                let scale = old.scales.get(self.wide().saturating_add(at)).copied().flatten().unwrap_or(0);
                 let state = AggState::of_total(spec,totals.total(n.saturating_add(1),a.ty,scale)?)?;
                 match states.get_mut(a.of) { Some(all) => all.merge(spec,&state)?, None => states.push(state) }
             }
@@ -497,8 +608,8 @@ impl<'s> Vector<'s> {
 
     /// Whether no row was added since the last time.
     fn idle(&self, found: &Found) -> bool {
-        self.keys.is_empty() && found.totals.iter().all(|t| matches!(t,Totals::Count(v) if v.iter().all(|n| *n == 0)))
-            || !self.keys.is_empty() && found.firsts.is_empty()
+        self.wide() == 0 && found.totals.iter().all(|t| matches!(t,Totals::Count(v) if v.iter().all(|n| *n == 0)))
+            || self.wide() != 0 && found.firsts.is_empty()
     }
 }
 

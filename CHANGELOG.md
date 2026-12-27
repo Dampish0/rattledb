@@ -19,6 +19,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
 - Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
 - That includes expressions: arithmetic, `CASE`, `COALESCE`, `date_trunc`, `extract`, functions of one column with few different values, `FILTER`, and the variance and deviation of `double precision`. A sub-query that doesn't depend on the row counts as a constant.
+- So are `ORDER BY ... LIMIT`, percentiles, sums of `numeric` columns without a declared scale, `length`, expressions of several columns, `row_number()`, `rank()` and `dense_rank()` as the only window function of a query on one table, and groups over a join of two tables on a unique whole number: 2 to 30 times faster in our measurements. A query that asks for `r <= 3` around `row_number()` gets no more rows than that of each partition.
 - Small commits write much less to the log: checkpoints come after 256 MiB of it instead of 16 MiB, so the whole-page copies that follow each one are rare. Recovery after a crash reads more log, but handles each record several times faster.
 - Scans decode only the columns that a query reads, and test the filter before the rest of a row.
 - `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.
@@ -29,6 +30,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
 - A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
 - Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
+- A simple query that a session repeats with other constants, such as `SELECT name FROM users WHERE id = 17`, keeps its plan like a prepared statement and costs the server about half. Clients that send their next statement at once are answered faster, and sessions that only read no longer wait for each other's locks.
+- A partial index also serves a prepared statement whose parameter has the value that its predicate asks for.
 - `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
 - Grouping, hash joins, window functions, `ORDER BY ... LIMIT` and `min` and `max` of text take a third to a half less processor time.
 - `EXISTS`, `NOT EXISTS` and `IN` over a sub-query that asks for equal values look each row up in a set of them, with several threads for a large table.

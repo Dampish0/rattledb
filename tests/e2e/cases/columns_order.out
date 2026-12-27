@@ -1,0 +1,853 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema columns_order;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = columns_order;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t (id int primary key, g smallint, k bigint, n numeric(12,2), f float8, x text collate "C", c char(6), d date, ts timestamp, o bool, free numeric, w numeric, u uuid);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into t select i, (i % 7)::smallint, case when i % 11 = 0 then null else (i::bigint * 7919 % 100003) end, case when i % 13 = 0 then null else (i::bigint * 104729 % 100019) / 100.0 end, case i % 997 when 0 then 'NaN' when 1 then '-Infinity' when 2 then null else (i::bigint * 15485863 % 1000003) / 64.0 end, case when i % 17 = 0 then null else 'näme ' || (i::bigint * 7919 % 9973) end, repeat('c', i % 5), date '2020-01-01' + (i * 31) % 6007, timestamp '2021-01-01' + (i * 7) % 6011 * interval '1 minute', case i % 3 when 0 then true when 1 then false end, case i % 5 when 0 then i / 10.0 when 1 then i when 2 then i / 4.0 when 3 then (i % 50) * 1.000 else null end, case when i = 4321 then 123456789012345678901234567890.5 else (i % 100) / 8.0 end, md5(i::text)::uuid from generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #5 (line 6)
+analyze t;
+--
+tag: ANALYZE
+
+=== #6 (line 7)
+select * from t order by n desc nulls last, id limit 3;
+--
+columns: id (int4 23) | g (int2 21) | k (int8 20) | n (numeric 1700) | f (float8 701) | x (text 25) | c (bpchar 1042) | d (date 1082) | ts (timestamp 1114) | o (bool 16) | free (numeric 1700) | w (numeric 1700) | u (? 2950)
+row: 361 | 4 | 58675 | 1000.06 | 5933.953125 | näme 6481 | "c     " | 2034-03-12 | 2021-01-02 18:07:00 | f | 361 | 7.6250000000000000 | 52720e00-3547-c705-61bf-5e03b95aa99f
+row: 722 | 1 | 17347 | 999.93 | 11867.90625 | näme 2989 | "cc    " | 2031-12-10 | 2021-01-04 12:14:00 | NULL | 180.5000000000000000 | 2.7500000000000000 | c8ed21db-4f67-8f3b-13b9-d5ee16489088
+row: 1083 | 5 | 76022 | 999.80 | 2176.8125 | näme 9470 | "ccc   " | 2029-09-08 | 2021-01-02 02:10:00 | t | 33.000 | 10.3750000000000000 | e5e63da7-9fcd-2beb-bd7c-b8bf1c1d0274
+tag: SELECT 3
+
+=== #7 (line 8)
+select id, n from t order by n desc, id limit 3;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 13 | NULL
+row: 26 | NULL
+row: 39 | NULL
+tag: SELECT 3
+
+=== #8 (line 9)
+select id, n from t order by n nulls first, id limit 3;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 13 | NULL
+row: 26 | NULL
+row: 39 | NULL
+tag: SELECT 3
+
+=== #9 (line 10)
+select id, n from t order by n, id offset 5 limit 3;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 3695 | 1.44
+row: 3334 | 1.57
+row: 2973 | 1.70
+tag: SELECT 3
+
+=== #10 (line 11)
+select id, k from t where g = 3 order by k desc nulls last, id limit 4;
+--
+columns: id (int4 23) | k (int8 20)
+row: 1970 | 99965
+row: 4483 | 99815
+row: 101 | 99798
+row: 2614 | 99648
+tag: SELECT 4
+
+=== #11 (line 12)
+select id, f from t order by f, id limit 9;
+--
+columns: id (int4 23) | f (float8 701)
+row: 1 | -Infinity
+row: 998 | -Infinity
+row: 1995 | -Infinity
+row: 2992 | -Infinity
+row: 3989 | -Infinity
+row: 4986 | -Infinity
+row: 5983 | -Infinity
+row: 3913 | 2.046875
+row: 282 | 4.140625
+tag: SELECT 9
+
+=== #12 (line 13)
+select id, f from t order by f desc, id limit 9;
+--
+columns: id (int4 23) | f (float8 701)
+row: 2 | NULL
+row: 999 | NULL
+row: 1996 | NULL
+row: 2993 | NULL
+row: 3990 | NULL
+row: 4987 | NULL
+row: 5984 | NULL
+row: 997 | NaN
+row: 1994 | NaN
+tag: SELECT 9
+
+=== #13 (line 14)
+select id, f from t order by f desc nulls last, id limit 9;
+--
+columns: id (int4 23) | f (float8 701)
+row: 997 | NaN
+row: 1994 | NaN
+row: 2991 | NaN
+row: 3988 | NaN
+row: 4985 | NaN
+row: 5982 | NaN
+row: 3631 | 15622.953125
+row: 3349 | 15618.8125
+row: 3067 | 15614.671875
+tag: SELECT 9
+
+=== #14 (line 15)
+select id, x from t order by x, id limit 4;
+--
+columns: id (int4 23) | x (text 25)
+row: 3190 | näme 1
+row: 1981 | näme 10
+row: 1830 | näme 1001
+row: 5020 | näme 1002
+tag: SELECT 4
+
+=== #15 (line 16)
+select id, x from t order by x desc nulls last, id limit 4;
+--
+columns: id (int4 23) | x (text 25)
+row: 2233 | näme 998
+row: 3593 | näme 9971
+row: 403 | näme 9970
+row: 3996 | näme 9968
+tag: SELECT 4
+
+=== #16 (line 17)
+select id, d from t order by d desc, id limit 3;
+--
+columns: id (int4 23) | d (date 1082)
+row: 4263 | 2036-06-11
+row: 2519 | 2036-06-10
+row: 775 | 2036-06-09
+tag: SELECT 3
+
+=== #17 (line 18)
+select id, ts, o from t order by o desc nulls last, ts desc, id limit 3;
+--
+columns: id (int4 23) | ts (timestamp 1114) | o (bool 16)
+row: 4293 | 2021-01-05 04:07:00 | t
+row: 858 | 2021-01-05 04:06:00 | t
+row: 5151 | 2021-01-05 04:02:00 | t
+tag: SELECT 3
+
+=== #18 (line 19)
+select id, free from t order by free desc nulls last, id limit 5;
+--
+columns: id (int4 23) | free (numeric 1700)
+row: 5996 | 5996
+row: 5991 | 5991
+row: 5986 | 5986
+row: 5981 | 5981
+row: 5976 | 5976
+tag: SELECT 5
+
+=== #19 (line 20)
+select id, free from t order by free, id limit 5;
+--
+columns: id (int4 23) | free (numeric 1700)
+row: 2 | 0.50000000000000000000
+row: 5 | 0.50000000000000000000
+row: 1 | 1
+row: 10 | 1.00000000000000000000
+row: 15 | 1.5000000000000000
+tag: SELECT 5
+
+=== #20 (line 21)
+select id, w from t order by w desc, id limit 3;
+--
+columns: id (int4 23) | w (numeric 1700)
+row: 4321 | 123456789012345678901234567890.5
+row: 99 | 12.3750000000000000
+row: 199 | 12.3750000000000000
+tag: SELECT 3
+
+=== #21 (line 22)
+select g, k, id from t order by g desc, k nulls first, id limit 4;
+--
+columns: g (int2 21) | k (int8 20) | id (int4 23)
+row: 6 | NULL | 55
+row: 6 | NULL | 132
+row: 6 | NULL | 209
+row: 6 | NULL | 286
+tag: SELECT 4
+
+=== #22 (line 23)
+select id, u from t order by g, d, id limit 3;
+--
+columns: id (int4 23) | u (? 2950)
+row: 3682 | 898aef09-32f6-aaec-da27-aba8e9903991
+row: 3101 | 62f91ce9-b820-a491-ee78-c108636db089
+row: 2520 | 070dbb60-24b5-ef93-7844-28afc71f2146
+tag: SELECT 3
+
+=== #23 (line 24)
+select id, n * 2 + k as s from t order by n * 2 + k desc nulls last, id limit 3;
+--
+columns: id (int4 23) | s (numeric 1700)
+row: 1528 | 101782.62
+row: 4925 | 101755.22
+row: 3056 | 101561.86
+tag: SELECT 3
+
+=== #24 (line 25)
+select id from t order by length(x) desc nulls last, id limit 3;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+tag: SELECT 3
+
+=== #25 (line 26)
+select id, c from t order by c desc, id limit 3;
+--
+columns: id (int4 23) | c (bpchar 1042)
+row: 4 | "cccc  "
+row: 9 | "cccc  "
+row: 14 | "cccc  "
+tag: SELECT 3
+
+=== #26 (line 27)
+select id, k from t where x like '%99%' and n > 10 order by k, id limit 3;
+--
+columns: id (int4 23) | k (int8 20)
+row: 4382 | 17
+row: 5809 | 91
+row: 1680 | 3521
+tag: SELECT 3
+
+=== #27 (line 28)
+select id, 1 / (id - 1) from t order by id desc limit 2;
+--
+columns: id (int4 23) | ?column? (int4 23)
+row: 6000 | 0
+row: 5999 | 0
+tag: SELECT 2
+
+=== #28 (line 29)
+select id, 1 / (id - 1) from t order by id limit 2;
+--
+ERROR 22012 division by zero
+
+=== #29 (line 30)
+select id from t order by 1 / (id - 1), id limit 2;
+--
+ERROR 22012 division by zero
+
+=== #30 (line 31)
+select id, n from t order by n desc nulls last, id fetch first 2 rows with ties;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 361 | 1000.06
+row: 722 | 999.93
+tag: SELECT 2
+
+=== #31 (line 32)
+select distinct g from t order by g desc limit 3;
+--
+columns: g (int2 21)
+row: 6
+row: 5
+row: 4
+tag: SELECT 3
+
+=== #32 (line 33)
+select id from t order by n desc nulls last, id limit 0;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #33 (line 34)
+select id from t where n is null and k is null order by d, id limit 3;
+--
+columns: id (int4 23)
+row: 2717
+row: 5434
+row: 2145
+tag: SELECT 3
+
+=== #34 (line 35)
+update t set n = 99999.99 where id = 17;
+--
+tag: UPDATE 1
+
+=== #35 (line 36)
+select id, n from t order by n desc nulls last, id limit 2;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 17 | 99999.99
+row: 361 | 1000.06
+tag: SELECT 2
+
+=== #36 (line 37)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #37 (line 38)
+update t set n = 100000 where id = 18;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #38 (line 39)
+delete from t where id = 17;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #39 (line 40)
+select id, n from t order by n desc nulls last, id limit 2;
+--
+columns: id (int4 23) | n (numeric 1700)
+row: 18 | 100000.00
+row: 361 | 1000.06
+tag: SELECT 2
+transaction status: T
+
+=== #40 (line 41)
+rollback;
+--
+tag: ROLLBACK
+
+=== #41 (line 43)
+select g, percentile_cont(0.5) within group (order by n), percentile_cont(0.25) within group (order by f) from t where f > '-Infinity' and f < 'NaN' group by g order by g;
+--
+columns: g (int2 21) | percentile_cont (float8 701) | percentile_cont (float8 701)
+row: 0 | 501.73 | 3872.078125
+row: 1 | 496.97 | 3917.625
+row: 2 | 503.16499999999996 | 3925.40625
+row: 3 | 493.315 | 3915.03125
+row: 4 | 487.96500000000003 | 3950.26171875
+row: 5 | 497.75 | 3861.203125
+row: 6 | 506.03499999999997 | 3933.6875
+tag: SELECT 7
+
+=== #42 (line 44)
+select percentile_cont(0) within group (order by n), percentile_cont(1) within group (order by n), percentile_cont(null) within group (order by n) from t;
+--
+columns: percentile_cont (float8 701) | percentile_cont (float8 701) | percentile_cont (float8 701)
+row: 0.66 | 99999.99 | NULL
+tag: SELECT 1
+
+=== #43 (line 45)
+select g, percentile_disc(0.5) within group (order by k), percentile_disc(0.9) within group (order by d), percentile_disc(0.1) within group (order by ts), percentile_disc(0.3) within group (order by f) from t group by g order by g;
+--
+columns: g (int2 21) | percentile_disc (int8 20) | percentile_disc (date 1082) | percentile_disc (timestamp 1114) | percentile_disc (float8 701)
+row: 0 | 50327 | 2034-10-28 | 2021-01-01 10:04:00 | 4641.515625
+row: 1 | 49936 | 2034-10-10 | 2021-01-01 09:54:00 | 4656.03125
+row: 2 | 49395 | 2034-10-12 | 2021-01-01 10:01:00 | 4728.515625
+row: 3 | 50439 | 2034-10-13 | 2021-01-01 09:52:00 | 4633.234375
+row: 4 | 50382 | 2034-10-14 | 2021-01-01 09:59:00 | 4732.65625
+row: 5 | 49824 | 2034-10-25 | 2021-01-01 09:50:00 | 4637.375
+row: 6 | 49767 | 2034-10-08 | 2021-01-01 09:57:00 | 4709.859375
+tag: SELECT 7
+
+=== #44 (line 46)
+select percentile_disc(0.5) within group (order by n), percentile_disc(0.5) within group (order by x), percentile_disc(0.5) within group (order by g) from t;
+--
+columns: percentile_disc (numeric 1700) | percentile_disc (text 25) | percentile_disc (int2 21)
+row: 499.58 | näme 5460 | 3
+tag: SELECT 1
+
+=== #45 (line 47)
+select percentile_cont(0.3) within group (order by k desc), percentile_disc(0.3) within group (order by k desc) from t;
+--
+columns: percentile_cont (float8 701) | percentile_disc (int8 20)
+row: 70014.4 | 70022
+tag: SELECT 1
+
+=== #46 (line 48)
+select o, percentile_cont(0.5) within group (order by k) filter (where g < 3), count(*) from t group by o order by o;
+--
+columns: o (bool 16) | percentile_cont (float8 701) | count (int8 20)
+row: f | 50010 | 2000
+row: t | 50112.5 | 2000
+row: NULL | 49627.5 | 2000
+tag: SELECT 3
+
+=== #47 (line 49)
+select percentile_cont(0.5) within group (order by k) from t where id < 0;
+--
+columns: percentile_cont (float8 701)
+row: NULL
+tag: SELECT 1
+
+=== #48 (line 50)
+select percentile_cont(0.5) within group (order by d - date '2020-01-01') from t;
+--
+columns: percentile_cont (float8 701)
+row: 3000.5
+tag: SELECT 1
+
+=== #49 (line 51)
+select percentile_cont(1.5) within group (order by n) from t;
+--
+ERROR 22003 percentile value 1.5 is not between 0 and 1
+
+=== #50 (line 52)
+select percentile_cont(g / 10.0) within group (order by n) from t group by g order by g;
+--
+columns: percentile_cont (float8 701)
+row: 1.18
+row: 103.82100000000001
+row: 207.19
+row: 306.74
+row: 397.29
+row: 498.66
+row: 601.21
+tag: SELECT 7
+
+=== #51 (line 53)
+select g, percentile_cont(0.5) within group (order by n), sum(n), max(x) from t group by g having percentile_cont(0.5) within group (order by n) > 0 order by g limit 3;
+--
+columns: g (int2 21) | percentile_cont (float8 701) | sum (numeric 1700) | max (text 25)
+row: 0 | 502.775 | 396304.84 | näme 998
+row: 1 | 497.425 | 396284.22 | näme 9967
+row: 2 | 503.62 | 396499.10 | näme 9971
+tag: SELECT 3
+
+=== #52 (line 54)
+select percentile_cont(0.5) within group (order by f) from t;
+--
+columns: percentile_cont (float8 701)
+row: 7808.359375
+tag: SELECT 1
+
+=== #53 (line 55)
+select mode() within group (order by g) from t where g in (1, 2) and id <> 1;
+--
+columns: mode (int2 21)
+row: 1
+tag: SELECT 1
+
+=== #54 (line 57)
+select sum(free), avg(free), min(free), max(free), count(free) from t;
+--
+columns: sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700) | count (int8 20)
+row: 4888950.00000000000000000000 | 1018.53125000000000000000 | 0.50000000000000000000 | 5996 | 4800
+tag: SELECT 1
+
+=== #55 (line 58)
+select g, sum(free), avg(free), min(free), max(free) from t group by g order by g;
+--
+columns: g (int2 21) | sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 0 | 697128.5000000000000000 | 1017.7058394160583942 | 1.7500000000000000 | 5971
+row: 1 | 699118.7500000000000000 | 1017.6401018922852984 | 1 | 5986
+row: 2 | 695968.00000000000000000000 | 1016.01167883211678832117 | 0.50000000000000000000 | 5966
+row: 3 | 697953.00000000000000000000 | 1017.42419825072886297376 | 1.00000000000000000000 | 5981
+row: 4 | 700804.2500000000000000 | 1023.0718978102189781 | 2.5000000000000000 | 5996
+row: 5 | 698289.50000000000000000000 | 1017.91472303206997084548 | 0.50000000000000000000 | 5976
+row: 6 | 699688.0000000000000000 | 1019.9533527696793003 | 2.0000000000000000 | 5991
+tag: SELECT 7
+
+=== #56 (line 59)
+select sum(w), avg(w), min(w), max(w) from t;
+--
+columns: sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 123456789012345678901234605012.87500000000000000000 | 20576131502057613150205767.50214583333333333333 | 0.00000000000000000000 | 123456789012345678901234567890.5
+tag: SELECT 1
+
+=== #57 (line 60)
+select sum(w), avg(w), min(w), max(w) from t where id < 4000;
+--
+columns: sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 24750.00000000000000000000 | 6.18904726181545386347 | 0.00000000000000000000 | 12.3750000000000000
+tag: SELECT 1
+
+=== #58 (line 61)
+select trim_scale(free), count(*) from t where id < 60 group by free order by free;
+--
+columns: trim_scale (numeric 1700) | count (int8 20)
+row: 0.5 | 2
+row: 1 | 2
+row: 1.5 | 1
+row: 1.75 | 1
+row: 2 | 1
+row: 2.5 | 1
+row: 3 | 4
+row: 3.5 | 1
+row: 4 | 1
+row: 4.25 | 1
+row: 4.5 | 1
+row: 5 | 1
+row: 5.5 | 2
+row: 6 | 1
+row: 6.75 | 1
+row: 8 | 3
+row: 9.25 | 1
+row: 10.5 | 1
+row: 11 | 1
+row: 11.75 | 1
+row: 13 | 2
+row: 14.25 | 1
+row: 16 | 1
+row: 18 | 1
+row: 21 | 1
+row: 23 | 1
+row: 26 | 1
+row: 28 | 1
+row: 31 | 1
+row: 33 | 1
+row: 36 | 1
+row: 38 | 1
+row: 41 | 1
+row: 43 | 1
+row: 46 | 1
+row: 48 | 1
+row: 51 | 1
+row: 56 | 1
+row: NULL | 12
+tag: SELECT 39
+
+=== #59 (line 62)
+select count(*) from t where free > 100.5;
+--
+columns: count (int8 20)
+row: 3298
+tag: SELECT 1
+
+=== #60 (line 63)
+select count(*) from t where free = 25;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #61 (line 64)
+select count(*) from t where free in (25, 25.5, 26.001);
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #62 (line 65)
+select count(*) from t where free between 1.25 and 7.75;
+--
+columns: count (int8 20)
+row: 139
+tag: SELECT 1
+
+=== #63 (line 66)
+select count(*) from t where free = k;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #64 (line 67)
+select sum(free * 2), sum(free + n), sum(-free) from t;
+--
+columns: sum (numeric 1700) | sum (numeric 1700) | sum (numeric 1700)
+row: 9777900.00000000000000000000 | 6829266.12000000000000000000 | -4888950.00000000000000000000
+tag: SELECT 1
+
+=== #65 (line 68)
+select free::text, count(*) from t where id between 20 and 40 group by 1 order by min(id);
+--
+columns: free (text 25) | count (int8 20)
+row: 2.0000000000000000 | 1
+row: 21 | 1
+row: 5.5000000000000000 | 1
+row: 23.000 | 1
+row: NULL | 4
+row: 2.5000000000000000 | 1
+row: 26 | 1
+row: 6.7500000000000000 | 1
+row: 28.000 | 1
+row: 3.0000000000000000 | 1
+row: 31 | 1
+row: 8.0000000000000000 | 1
+row: 33.000 | 1
+row: 3.5000000000000000 | 1
+row: 36 | 1
+row: 9.2500000000000000 | 1
+row: 38.000 | 1
+row: 4.0000000000000000 | 1
+tag: SELECT 18
+
+=== #66 (line 69)
+select w::text, count(*) from t where w < 1 group by 1 order by min(id);
+--
+columns: w (text 25) | count (int8 20)
+row: 0.12500000000000000000 | 60
+row: 0.25000000000000000000 | 60
+row: 0.37500000000000000000 | 60
+row: 0.50000000000000000000 | 60
+row: 0.62500000000000000000 | 60
+row: 0.75000000000000000000 | 60
+row: 0.87500000000000000000 | 60
+row: 0.00000000000000000000 | 60
+tag: SELECT 8
+
+=== #67 (line 70)
+select id, free from t where id in (1000, 1001, 1002, 1003) order by free, id;
+--
+columns: id (int4 23) | free (numeric 1700)
+row: 1003 | 3.000
+row: 1000 | 100.0000000000000000
+row: 1002 | 250.5000000000000000
+row: 1001 | 1001
+tag: SELECT 4
+
+=== #68 (line 72)
+create table m (id int primary key, x numeric);
+--
+tag: CREATE TABLE
+
+=== #69 (line 73)
+insert into m select g, case when g <= 2048 then g % 10 else (g % 10) * 0.1 end from generate_series(1, 4096) g;
+--
+tag: INSERT 0 4096
+
+=== #70 (line 74)
+select x::text, count(*) from m group by 1 order by min(id);
+--
+columns: x (text 25) | count (int8 20)
+row: 1 | 205
+row: 2 | 205
+row: 3 | 205
+row: 4 | 205
+row: 5 | 205
+row: 6 | 205
+row: 7 | 205
+row: 8 | 205
+row: 9 | 204
+row: 0 | 204
+row: 0.9 | 205
+row: 0.0 | 205
+row: 0.1 | 205
+row: 0.2 | 205
+row: 0.3 | 205
+row: 0.4 | 205
+row: 0.5 | 205
+row: 0.6 | 205
+row: 0.7 | 204
+row: 0.8 | 204
+tag: SELECT 20
+
+=== #71 (line 75)
+select count(*) from m where x::text = '0.5';
+--
+columns: count (int8 20)
+row: 205
+tag: SELECT 1
+
+=== #72 (line 76)
+select count(*) from m where x::text = '5';
+--
+columns: count (int8 20)
+row: 205
+tag: SELECT 1
+
+=== #73 (line 78)
+select max(length(x)), min(length(x)), sum(length(x)), max(octet_length(x)), max(char_length(x)), avg(length(x)) from t;
+--
+columns: max (int4 23) | min (int4 23) | sum (int8 20) | max (int4 23) | max (int4 23) | avg (numeric 1700)
+row: 9 | 6 | 50184 | 10 | 9 | 8.8852691218130312
+tag: SELECT 1
+
+=== #74 (line 79)
+select length(x), count(*) from t group by 1 order by 1;
+--
+columns: length (int4 23) | count (int8 20)
+row: 6 | 5
+row: 7 | 55
+row: 8 | 523
+row: 9 | 5065
+row: NULL | 352
+tag: SELECT 5
+
+=== #75 (line 80)
+select count(*) from t where length(x) = 7;
+--
+columns: count (int8 20)
+row: 55
+tag: SELECT 1
+
+=== #76 (line 81)
+select max(length(c)) from t;
+--
+columns: max (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #77 (line 82)
+select coalesce(x, 'none') || g, count(*) from t where id < 40 group by 1 order by min(id);
+--
+columns: ?column? (text 25) | count (int8 20)
+row: näme 79191 | 1
+row: näme 58652 | 1
+row: näme 38113 | 1
+row: näme 17574 | 1
+row: näme 96765 | 1
+row: näme 76226 | 1
+row: näme 55680 | 1
+row: näme 35141 | 1
+row: näme 14602 | 1
+row: näme 93793 | 1
+row: näme 73254 | 1
+row: näme 52715 | 1
+row: näme 32176 | 1
+row: näme 11630 | 1
+row: näme 90821 | 1
+row: näme 70282 | 1
+row: none3 | 1
+row: näme 29204 | 1
+row: näme 8665 | 1
+row: näme 87856 | 1
+row: näme 67310 | 1
+row: näme 46771 | 1
+row: näme 26232 | 1
+row: näme 5693 | 1
+row: näme 84884 | 1
+row: näme 64345 | 1
+row: näme 43806 | 1
+row: näme 23260 | 1
+row: näme 2721 | 1
+row: näme 81912 | 1
+row: näme 61373 | 1
+row: näme 40834 | 1
+row: näme 20295 | 1
+row: none6 | 1
+row: näme 78940 | 1
+row: näme 58401 | 1
+row: näme 37862 | 1
+row: näme 17323 | 1
+row: näme 96514 | 1
+tag: SELECT 39
+
+=== #78 (line 83)
+select coalesce(o::text, '?') || ' ' || g, count(*), sum(n) from t group by 1 order by min(id);
+--
+columns: ?column? (text 25) | count (int8 20) | sum (numeric 1700)
+row: false 1 | 286 | 133818.78
+row: ? 2 | 286 | 132030.81
+row: true 3 | 286 | 128413.63
+row: false 4 | 286 | 125625.47
+row: ? 5 | 286 | 126838.07
+row: true 6 | 286 | 129222.03
+row: false 0 | 286 | 127434.06
+row: ? 1 | 286 | 128817.83
+row: true 2 | 286 | 130030.43
+row: false 3 | 286 | 131243.03
+row: ? 4 | 286 | 130626.42
+row: true 5 | 286 | 131839.02
+row: false 6 | 286 | 133051.62
+row: ? 0 | 286 | 132435.01
+row: true 1 | 286 | 133647.61
+row: false 2 | 285 | 134437.86
+row: ? 3 | 285 | 233802.46
+row: true 4 | 285 | 134768.48
+row: false 5 | 285 | 136105.15
+row: ? 6 | 285 | 137270.65
+row: true 0 | 285 | 136435.77
+tag: SELECT 21
+
+=== #79 (line 84)
+select g || '/' || coalesce(o::text, 'x'), count(distinct k) from t group by 1 order by min(id) limit 5;
+--
+columns: ?column? (text 25) | count (int8 20)
+row: 1/false | 260
+row: 2/x | 260
+row: 3/true | 260
+row: 4/false | 260
+row: 5/x | 260
+tag: SELECT 5
+
+=== #80 (line 85)
+select case when o then g else -g end, count(*) from t group by 1 order by 1;
+--
+columns: case (int2 21) | count (int8 20)
+row: -6 | 571
+row: -5 | 571
+row: -4 | 572
+row: -3 | 571
+row: -2 | 571
+row: -1 | 572
+row: 0 | 857
+row: 1 | 286
+row: 2 | 286
+row: 3 | 286
+row: 4 | 285
+row: 5 | 286
+row: 6 | 286
+tag: SELECT 13
+
+=== #81 (line 86)
+select greatest(g, 3) + coalesce(o::int, 5), count(*) from t group by 1 order by 1;
+--
+columns: ?column? (int4 23) | count (int8 20)
+row: 3 | 1143
+row: 4 | 1429
+row: 5 | 570
+row: 6 | 572
+row: 7 | 286
+row: 8 | 1143
+row: 9 | 286
+row: 10 | 286
+row: 11 | 285
+tag: SELECT 9
+
+=== #82 (line 87)
+select 10 / g, count(*) from t group by 1;
+--
+ERROR 22012 division by zero
+
+=== #83 (line 88)
+select 10 / nullif(g, 0), count(*) from t group by 1 order by 1;
+--
+columns: ?column? (int4 23) | count (int8 20)
+row: 1 | 857
+row: 2 | 1714
+row: 3 | 857
+row: 5 | 857
+row: 10 | 858
+row: NULL | 857
+tag: SELECT 6
+
+=== #84 (line 89)
+select count(*) from t where n > (select avg(n) from t);
+--
+columns: count (int8 20)
+row: 2667
+tag: SELECT 1
+
+=== #85 (line 90)
+select count(*) from t where n < (select avg(free) from t) and f > (select 10000);
+--
+columns: count (int8 20)
+row: 1989
+tag: SELECT 1
+
+=== #86 (line 91)
+drop schema columns_order cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA

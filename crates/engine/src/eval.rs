@@ -593,8 +593,19 @@ fn unique(spec: &AggSpec) -> bool {
     spec.distinct && !matches!(spec.func,AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr)
 }
 
+/// The percentile that this is, if it needs nothing but the plain numbers of
+/// its argument, in any order (see [`crate::stats::Values`]).
+pub(crate) fn percentile(a: &AggSpec) -> Option<&'static str> {
+    let AggFunc::Ordered(op @ ("percentile_cont" | "percentile_disc")) = a.func else { return None; };
+    let ([key],Some(arg),Some(direct)) = (a.order.as_slice(),&a.arg,&a.direct) else { return None; };
+    let whole = matches!(arg.ty,Type::Int2 | Type::Int4 | Type::Int8 | Type::Date | Type::Timestamp | Type::Timestamptz);
+    (a.user.is_none() && !a.distinct && a.separator.is_none() && direct.ty == Type::Float8 && key.bound == *arg
+        && (arg.ty == Type::Float8 || op == "percentile_disc" && whole)).then_some(op)
+}
+
 /// Whether [`AggState::unite`] can put two halves of it together.
 pub(crate) fn merges(a: &AggSpec) -> bool {
+    if percentile(a).is_some() { return true; }
     a.user.is_none() && a.order.is_empty() && a.direct.is_none() && (!unique(a) || a.func == AggFunc::Count)
         && matches!(a.func,AggFunc::CountStar | AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
             | AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Any | AggFunc::Stats(_) | AggFunc::FloatStats(_) | AggFunc::Bits(_))
@@ -655,6 +666,10 @@ impl AggState {
                 Some(bytes) => engine.hold(bytes)?,
                 None => return Ok(()),
             }
+        }
+        if let Accumulator::Values(all) = &mut self.value {
+            engine.hold(std::mem::size_of::<f64>())?;
+            return all.add(value.get());
         }
         if !spec.order.is_empty() {
             let mut keys = Vec::new();
@@ -752,6 +767,7 @@ impl AggState {
             (Count(a),Count(b)) => *a = a.checked_add(*b).ok_or_else(overflow)?,
             (Numbers(a),Numbers(b)) => a.merge(b)?,
             (FloatStats(_,a),FloatStats(_,b)) => a.merge(b)?,
+            (Values(a),Values(b)) => a.join(b),
             (_,SumInt(Some(v))) => self.value.add(spec.func,Seen::Made(Value::Int8(*v)),Seen::Made(Value::Null))?,
             (_,SumFloat(Some(v))) => self.value.add(spec.func,Seen::Made(Value::Float8(*v)),Seen::Made(Value::Null))?,
             (_,Extreme(v) | Fold(_,v)) => self.value.add(spec.func,Seen::There(v),Seen::Made(Value::Null))?,
@@ -796,6 +812,10 @@ impl AggState {
     }
 
     pub fn finish(mut self, engine: &crate::Execution, spec: &AggSpec, row: &[Value]) -> Result<Value, SqlError> {
+        if let (Accumulator::Values(all),AggFunc::Ordered(op)) = (&mut self.value,spec.func) {
+            let v = match &spec.direct { Some(b) => eval(engine,b,row,&[])?, None => Value::Null };
+            return all.percentile(op,v,spec.arg.as_ref().map_or(Type::Float8,|b| b.ty),spec.order.first().map_or(false,|k| k.descending));
+        }
         if !spec.order.is_empty() {
             let mut items = std::mem::take(&mut self.ordered);
             items.sort_by(|a,b| crate::compare_keys(&a.0,&b.0,&spec.order));
@@ -846,6 +866,8 @@ enum Accumulator {
     Count(i64),
     SumInt(Option<i64>),
     Numbers(numeric::Accumulator),
+    /// What a percentile picks from.
+    Values(crate::stats::Values),
     FloatStats(&'static str,crate::stats::Moments),
     /// The state, jsonb, strict; an empty strict group over rows is `[]`.
     Array(json::ArrayAgg,bool,Option<bool>),
@@ -865,7 +887,10 @@ impl Accumulator {
             AggFunc::Ranges(name) => Accumulator::Ranges(spec.ty,name,Vec::new()),
             AggFunc::Bits(op) => Accumulator::Fold(op,Value::Null),
             AggFunc::CountStar | AggFunc::Count => Accumulator::Count(0),
-            AggFunc::Ordered(_) => Accumulator::Extreme(Value::Null),
+            AggFunc::Ordered(_) => match &spec.arg {
+                Some(arg) if percentile(spec).is_some() => Accumulator::Values(crate::stats::Values::of(arg.ty)),
+                _ => Accumulator::Extreme(Value::Null),
+            },
             AggFunc::FloatStats(op) => Accumulator::FloatStats(op,crate::stats::Moments::default()),
             AggFunc::Stats(op) => Accumulator::Numbers(numeric::Accumulator::new(op)),
             AggFunc::JsonArray(b,strict) => Accumulator::Array(json::ArrayAgg::default(),b,strict.then_some(false)),
@@ -928,6 +953,7 @@ impl Accumulator {
                 _ => {}
             }
             Accumulator::Array(..) | Accumulator::Object(..) => {}
+            Accumulator::Values(all) => all.add(value.get())?,
             Accumulator::SumFloat(sum) => {
                 let x = match value.get() {
                     Value::Float4(x) => f64::from(*x),
@@ -1024,7 +1050,7 @@ impl Accumulator {
             Accumulator::Strings(s) => s.map(Value::Text).unwrap_or(Value::Null),
             Accumulator::Xml(values) => crate::xml_sql::aggregated(&values),
             Accumulator::Extreme(v) => v,
-            Accumulator::User(_) => return Err(crate::scalar::bad()),
+            Accumulator::User(_) | Accumulator::Values(_) => return Err(crate::scalar::bad()),
         })
     }
 }

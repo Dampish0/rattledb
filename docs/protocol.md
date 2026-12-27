@@ -40,6 +40,19 @@ value for one statement only, such as `now()` in a comparison, isn't kept.
 Access paths and the order of joins are chosen at each execution, with the
 parameter values, so there is no generic plan that suits some values badly.
 
+A simple Query that a session has sent before with other constants runs the
+same way from its second time on (`crates/rattled/src/repeated.rs`): neither
+parsed nor planned, with its constants as parameters. That is so for a SELECT
+of one table or view, up to 960 bytes long, without a locking clause, whose
+constants are whole numbers without a sign, or strings, that `=`, `<>`, `<`,
+`<=`, `>` or `>=` compares with a column in WHERE. A string has to be a `text`,
+`varchar` or `uuid` there. Constants in other places are part of the text, and
+have to be the same. A query with a comment, an `E''` or `$$` string, a cast of
+such a constant or a name that begins with `pg_` always runs as usual, and so
+does each one while the session has temporary tables. A session keeps up to
+128 of them, until it has been idle for five seconds. Views and messages show
+the text as it was sent, and errors point into it.
+
 ## Error and notice fields
 
 Besides severity, SQLSTATE, message, detail, hint, position and context, an
@@ -266,6 +279,10 @@ lock acquisition. Blocking socket I/O can delay cancellation.
 
 After ReadyForQuery the session waits for the next message no longer than
 its [idle and transaction timeouts](settings.md#timeouts) allow, then sends a
-FATAL error and closes.
+FATAL error and closes. It first looks for the message for up to 50
+microseconds without sleeping, since many clients answer sooner than a
+sleeping thread is back (`Stream::glimpse` in `crates/tls`). At most a quarter
+of the processors do so at a time, other threads go first, and a session whose
+client takes longer soon tries it only once in a thousand statements.
 
 See [client checks](../tests/clients/README.md) for reproduction commands.

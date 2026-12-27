@@ -1931,7 +1931,11 @@ impl Engine {
     /// during execution. Cached recursive calls only need the shared plan.
     pub(super) fn prepare_spi(&self, stmt: Statement) -> Result<Arc<Prepared>,SqlError> {
         Ok(Arc::new(match stmt {
-            Statement::Select(s) => Prepared::Select(self.plan(&s,None,None)?),
+            Statement::Select(s) => {
+                let mut plan = self.plan(&s,None,None)?;
+                plan.settle_traits();
+                Prepared::Select(plan)
+            }
             Statement::Insert(s) if self.ruled(&s.table,crate::rules::INSERT)?.is_some() => Prepared::Command(Statement::Insert(s)),
             Statement::Update(s) if self.ruled(&s.table.name,crate::rules::UPDATE)?.is_some() => Prepared::Command(Statement::Update(s)),
             Statement::Delete(s) if self.ruled(&s.table.name,crate::rules::DELETE)?.is_some() => Prepared::Command(Statement::Delete(s)),

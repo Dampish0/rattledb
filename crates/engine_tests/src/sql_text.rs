@@ -498,3 +498,17 @@ fn computed_keys_use_indexes() {
     // A sub-query that only EXPLAIN sees isn't run.
     assert!(uses(&mut e, "SELECT * FROM k WHERE i = (SELECT 1/(count(*)-500) FROM k)::int"));
 }
+
+#[test]
+fn parameters_imply_a_partial_index() {
+    let mut db = database("partial_parameter");
+    assert!(run(&mut db,"create table jobs(id int, state text); insert into jobs select i, case when i % 100 = 0 then 'open' else 'done' end from generate_series(1,2000) i;
+        create index jobs_open on jobs(id) where state = 'open'").is_ok());
+    let Some(plan) = sql::parse("explain (costs off) select id from jobs where state = $1 and id > 0").ok().and_then(|mut s| s.pop()) else { assert!(false); return; };
+    let mut uses = |state: &str| db.execute_params(&plan,&[25],vec![types::Value::Text(state.to_string())],None)
+        .map(|r| r.rows.iter().flatten().flatten().any(|line| line.contains("jobs_open")));
+    assert!(uses("open") == Ok(true));
+    assert!(uses("done") == Ok(false));
+    assert!(uses("open") == Ok(true));
+    assert!(db.close().is_ok());
+}

@@ -2,6 +2,7 @@
 //! materialized values and metadata survive suspension, never a heap pin.
 use crate::analyzing;
 use crate::encoding;
+use crate::repeated::{self, Form, Known, Repeated};
 use super::*;
 use engine::{Column, Description, QueryResult};
 use sql::Statement;
@@ -164,6 +165,9 @@ struct Supplied<'p> {
     values: Vec<Value>,
     /// The statement itself, unless it's only explained.
     of: Option<&'p Prepared>,
+    /// The client sent no parameters but this text with constants, which `of`
+    /// has parameters for. Its plan must be one that was made for them.
+    form: Option<&'p Form>,
 }
 
 struct Prepared {
@@ -193,6 +197,12 @@ impl Prepared {
         let kept: Arc<engine::Kept> = Default::default();
         *slot = Some((batch.footing()?,kept.clone()));
         Some(kept)
+    }
+
+    /// The plan, if what it depends on is still as it was.
+    fn standing(&self, batch: &batch::Batch) -> Option<Arc<engine::Kept>> {
+        let slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().filter(|(footing,_)| batch.stands_on(footing)).map(|(_,kept)| kept.clone())
     }
 
     fn check_columns(&self, columns: &Option<Vec<Column>>) -> Result<(), SqlError> {
@@ -243,6 +253,8 @@ struct Session<'a> {
     border: encoding::Border,
     /// What `charset` found, and the parameters it comes from.
     spoken: Option<(engine::Basis, Option<engine::encoding::Charset>)>,
+    /// What simple queries have run before but for their constants.
+    repeated: Repeated<Arc<Prepared>>,
     /// Watches the socket and the mailbox once the session listens.
     lookout: Option<Arc<Lookout>>,
 }
@@ -583,6 +595,7 @@ impl<'a> Session<'a> {
            source: &str, params: Option<Supplied>) -> Result<QueryResult, Failure> {
         let started = if self.batch.statements_on() { Some(std::time::Instant::now()) } else { None };
         let prepared = match stmt { Statement::Execute(id, _) => self.statements.get(id).map(|p| p.text.clone()), _ => None };
+        let repeats = params.as_ref().map_or(false, |p| p.form.is_some());
         let mut result = self.run_statement(stream, out, stmt, source, params);
         // A concurrent index build commits its invalid index, then fails.
         if result.is_ok() {
@@ -592,7 +605,7 @@ impl<'a> Session<'a> {
             }
         }
         if let (Some(t), Ok(r)) = (started, &result) {
-            let text = prepared.as_deref().unwrap_or(source);
+            let text = prepared.as_deref().unwrap_or(if repeats { &self.text } else { source });
             self.batch.record_statement(text, prepared.is_some(), &r.tag, t.elapsed().as_secs_f64() * 1000.0);
         }
         result
@@ -708,7 +721,7 @@ impl<'a> Session<'a> {
                 let inner = p.statement.clone().ok_or_else(|| absent(id))?;
                 let explain = Statement::Explain(Box::new(sql::Explain { statement: inner, ..(**e).clone() }));
                 let oids = p.desc.parameters.as_slice();
-                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some(Supplied { types: oids, values: Vec::new(), of: None }))?;
+                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some(Supplied { types: oids, values: Vec::new(), of: None, form: None }))?;
                 return Ok(result);
             }
             Statement::Maintenance { vacuum: false, spec, .. } if analyzing::beside_writers(&self.batch) => {
@@ -722,7 +735,7 @@ impl<'a> Session<'a> {
                 if matches!(inner, Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite | Statement::Commit | Statement::Rollback | Statement::Chain(_)) {
                     return Err(SqlError::new("0A000", String::from("cannot EXECUTE transaction control")).into());
                 }
-                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some(Supplied { types: oids.as_slice(), values: Vec::new(), of: Some(&*p) }))?;
+                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some(Supplied { types: oids.as_slice(), values: Vec::new(), of: Some(&*p), form: None }))?;
                 p.check_columns(&result.columns)?;
                 return Ok(result);
             }
@@ -848,9 +861,16 @@ impl<'a> Session<'a> {
         loop {
             self.batch.note_statement(stmt, stream, text, mode)?;
             self.batch.acquire()?;
-            let kept = params.as_ref().and_then(|p| p.of).and_then(|p| p.kept(&self.batch));
+            let form = params.as_ref().and_then(|p| p.form);
+            let kept = params.as_ref().and_then(|p| p.of)
+                .and_then(|p| if form.is_some() { p.standing(&self.batch) } else { p.kept(&self.batch) });
+            // Its constants may mean something else now.
+            let anew = if form.is_some() && kept.is_none() { sql::parse_in(&self.text, Some(&self.batch.settings.database))?.pop() } else { None };
             let db = self.batch.acquired()?;
             let result = match (&params, args) {
+                _ if anew.is_some() => anew.as_ref().map_or_else(|| Err(absent("")), |stmt| db.execute(stmt)),
+                (Some(p), None) if form.is_some() => db.execute_params(stmt, p.types, p.values.clone(), kept)
+                    .map_err(|e| match form { Some(f) => f.placed(e), None => e }),
                 (Some(p), Some(args)) =>
                     db.arguments(args, p.types).and_then(|values| db.execute_params(stmt, p.types, values, kept)),
                 (Some(p), None) => db.execute_params(stmt, p.types, p.values.clone(), kept),
@@ -929,6 +949,50 @@ impl<'a> Session<'a> {
         Ok(new)
     }
 
+    /// Run the query in `text` with the plan of an earlier one that differed
+    /// only in constants. False if there is none; then nothing has happened.
+    fn repeat(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Result<bool, Failure> {
+        if self.batch.status == b'E' { return Ok(false); }
+        let Some(form) = repeated::form(&self.text) else { return Ok(false); };
+        let p = match self.repeated.find(&form) {
+            None => { self.repeated.note(&form, Known::Seen); return Ok(false); }
+            Some(Known::Unfit) => return Ok(false),
+            Some(Known::Ready(p)) => p.clone(),
+            Some(Known::Seen) => {
+                // Not while the session has definitions of its own.
+                let Some(footing) = self.batch.footing() else { return Ok(false); };
+                let known = match self.parameterized(&form, footing) { Some(p) => Known::Ready(Arc::new(p)), None => Known::Unfit };
+                let ready = match &known { Known::Ready(p) => Some(p.clone()), _ => None };
+                self.repeated.note(&form, known);
+                let Some(p) = ready else { return Ok(false); };
+                p
+            }
+        };
+        let Some(stmt) = &p.statement else { return Ok(false); };
+        let types = p.desc.parameters.as_slice();
+        let clock = self.batch.settings.clock()?;
+        let Some(values) = form.values(types, clock) else { return Ok(false); };
+        self.batch.implicit_block = false;
+        let result = self.run(stream, out, stmt, form.query(), Some(Supplied { types, values, of: Some(&*p), form: Some(&form) }));
+        match p.standing(&self.batch) {
+            Some(kept) if kept.lasts() => {}
+            Some(_) => self.repeated.note(&form, Known::Unfit),
+            None => self.repeated.note(&form, Known::Seen),
+        }
+        let result = result?;
+        self.emit(stream, out, &result, &[], &mut 0, 0, true, true)?;
+        Ok(true)
+    }
+
+    /// The query of `form` as a prepared statement that depends on `footing`.
+    fn parameterized(&mut self, form: &Form, footing: batch::Footing) -> Option<Prepared> {
+        let statement = form.parsed(&self.batch.settings.database)?;
+        let desc = self.batch.describe(&statement, &form.declared()).ok()?;
+        if !form.suits(&desc.parameters) || !self.batch.stands_on(&footing) { return None; }
+        Some(Prepared { text: String::new(), statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
+            plan: Mutex::new(Some((footing,Default::default()))) })
+    }
+
     fn dispatch(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, msg: Frontend) -> Response {
         match msg {
             Frontend::Query(text) => {
@@ -936,6 +1000,7 @@ impl<'a> Session<'a> {
                 self.portals.remove("");
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
+                if self.repeat(stream, out)? { return Ok(()); }
                 let (statements, texts, deferred) = match sql::parse_in(&self.text, Some(&self.batch.settings.database)) {
                     Ok(statements) => {
                         // Classify each statement by its own text. If the lexical
@@ -1010,7 +1075,7 @@ impl<'a> Session<'a> {
                 let mut keep = true;
                 if let Some(stmt) = &prepared.statement {
                     if p.result.is_none() {
-                        let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared) };
+                        let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared), form: None };
                         prepared.runs.fetch_add(1,Ordering::Relaxed);
                         self.batch.capture_portal = limit > 0;
                         let result = self.run(stream, out, stmt, &prepared.text, Some(params));
@@ -1210,6 +1275,7 @@ impl Session<'_> {
         *out = socket(stream)?.batch();
         self.border.done(out);
         self.text = String::new();
+        self.repeated.clear();
         socket(stream)?.slim();
         std::alloc::release_kept();
         Ok(())
@@ -1250,7 +1316,7 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
         portals: BTreeMap::new(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
-        border: encoding::Border::default(), spoken: None, lookout: None,
+        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), lookout: None,
     };
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();

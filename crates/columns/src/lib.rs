@@ -38,6 +38,9 @@ impl Words {
 
     pub fn is_empty(&self) -> bool { self.ends.is_empty() }
 
+    /// How many bytes the words have together.
+    pub fn size(&self) -> usize { self.bytes.len() }
+
     pub fn word(&self, n: usize) -> &[u8] {
         let from = n.checked_sub(1).and_then(|p| self.ends.get(p)).copied().unwrap_or(0);
         let to = self.ends.get(n).copied().unwrap_or(from);
@@ -74,6 +77,10 @@ pub enum Data {
     Whole(Vec<i64>),
     Float(Vec<f64>),
     Words(Words),
+    /// Decimal numbers that don't all show the same number of places: units
+    /// of the column's scale, and how many places each number shows. Those
+    /// can be more than the scale has, if they are zeros.
+    Loose(Vec<i64>,Vec<u8>),
 }
 
 /// The values of one column in some rows.
@@ -122,6 +129,7 @@ impl Maker {
             Data::Whole(v) => v.push(0),
             Data::Float(v) => v.push(0.0),
             Data::Words(w) => w.places.push(0),
+            Data::Loose(v,shown) => { v.push(0); shown.push(0); }
         }
     }
 
@@ -149,6 +157,30 @@ impl Maker {
         if let Data::Whole(v) = &mut self.made.data { v.push(value); } else { self.fits = false; }
     }
 
+    /// A number in the format of `numeric_send`, where not all numbers have
+    /// the same places or one has more than a machine word holds.
+    fn loose(&mut self, sent: &[u8]) {
+        let Some((shown,places,n)) = spread(sent).filter(|_| self.fits) else { self.fits = false; return; };
+        if self.made.ty == Type::Unknown {
+            self.made.ty = Type::Numeric;
+            self.made.scale = PLACES;
+            self.made.data = Data::Loose(vec![0; self.rows],vec![0; self.rows]);
+        }
+        // The lowest scale that holds all numbers stays the same for most rows.
+        let loose = matches!(self.made.data,Data::Loose(..));
+        let mut scale = if loose { self.made.scale.max(places) } else { PLACES.max(places) };
+        while !loose && scale < 16 && self.made.at(scale).is_none() { scale = scale.saturating_add(PLACES); }
+        let Some(ready) = self.made.at(scale) else { self.fits = false; return; };
+        if let Some(c) = ready { self.made = c; }
+        let by = power(self.made.scale.saturating_sub(places));
+        match (&mut self.made.data,by.and_then(|by| n.checked_mul(by))) {
+            (Data::Loose(v,all),Some(n)) => { v.push(n); all.push(shown); }
+            _ => { self.fits = false; return; }
+        }
+        if !self.made.gaps.is_empty() { self.made.gaps.push(0); }
+        self.rows = self.rows.saturating_add(1);
+    }
+
     pub fn float(&mut self, value: f64) {
         if !self.starts(Type::Float8,0) { return; }
         if let Data::Float(v) = &mut self.made.data { v.push(value); } else { self.fits = false; }
@@ -161,12 +193,25 @@ impl Maker {
         if let Data::Words(w) = &mut self.made.data { w.add(if ty == Type::Bpchar { trimmed(word) } else { word }); } else { self.fits = false; }
     }
 
+    /// A word like `word`, for a caller that knows the words apart: `place`
+    /// says where it is once a row has it.
+    pub fn known(&mut self, word: &[u8], place: &mut Option<u32>) {
+        if !self.starts(Type::Text,0) { return; }
+        let Data::Words(w) = &mut self.made.data else { self.fits = false; return; };
+        let at = match *place { Some(at) => at, None => u32::try_from(w.push(word)).unwrap_or(u32::MAX) };
+        *place = Some(at);
+        w.places.push(at);
+    }
+
     /// A value in the format in which clients get it, for the types whose
     /// rows are stored like that.
     pub fn sent(&mut self, ty: Type, bytes: &[u8]) {
         let whole = match (ty,bytes) {
             (Type::Numeric,_) => {
-                match decimal(bytes) { Some((scale,n)) => self.whole(ty,scale,n), None => self.fits = false }
+                match decimal(bytes) {
+                    Some((scale,n)) if self.made.ty == Type::Unknown || self.made.scale == scale && self.made.whole().is_some() => self.whole(ty,scale,n),
+                    _ => self.loose(bytes),
+                }
                 return;
             }
             (Type::Int2,[a,b]) => i64::from(i16::from_be_bytes([*a,*b])),
@@ -227,6 +272,35 @@ pub fn decimal(sent: &[u8]) -> Option<(u32,i64)> {
     Some((scale,if negative { n.checked_neg()? } else { n }))
 }
 
+/// The places of a [`Data::Loose`] column are a multiple of this.
+const PLACES: u32 = 4;
+
+/// A number in the format of `numeric_send` as the places that it shows, the
+/// places that it needs, in steps of four, and the units of the last of these.
+fn spread(sent: &[u8]) -> Option<(u8,u32,i64)> {
+    let mut words = sent.chunks_exact(2).map(|w| match w { [a,b] => u16::from_be_bytes([*a,*b]), _ => 0 });
+    let groups = i32::from(words.next()?);
+    let weight = i32::from(words.next()? as i16);
+    let negative = match words.next()? { 0 => false, 0x4000 => true, _ => return None };
+    let shown = u8::try_from(words.next()?).ok()?;
+    let mut n = 0i64;
+    for group in words { n = n.checked_mul(10_000)?.checked_add(i64::from(group))?; }
+    if n == 0 { return Some((shown,0,0)); }
+    let shift = weight.checked_sub(groups)?.checked_add(1)?.checked_mul(4)?;
+    if shift > 0 { n = n.checked_mul(power(shift.unsigned_abs())?)?; }
+    let places = if shift < 0 { shift.unsigned_abs() } else { 0 };
+    if places > 16 { return None; }
+    Some((shown,places,if negative { n.checked_neg()? } else { n }))
+}
+
+/// A decimal number in units of the last of `scale` places that shows
+/// `shown` of them, or more.
+pub fn shown(n: i128, scale: u32, shown: u32) -> Option<Value> {
+    let made = types::Numeric::of_units(n,scale);
+    if scale == shown { return Some(Value::Number(made)); }
+    made.round(i32::try_from(shown).ok()?).ok().map(Value::Number)
+}
+
 /// `n` as a value of the type `ty`, in units of the last of `scale` places.
 pub fn value(ty: Type, scale: u32, n: i64) -> Option<Value> {
     Some(match ty {
@@ -247,7 +321,98 @@ pub enum Math { Add, Sub, Mul }
 
 impl Column {
     pub fn len(&self) -> usize {
-        match &self.data { Data::Whole(v) => v.len(), Data::Float(v) => v.len(), Data::Words(w) => w.places.len() }
+        match &self.data { Data::Whole(v) => v.len(), Data::Float(v) => v.len(), Data::Words(w) => w.places.len(), Data::Loose(v,_) => v.len() }
+    }
+
+    /// The numbers in units of the column's scale, however many places they
+    /// show.
+    pub fn units(&self) -> Option<&[i64]> {
+        match &self.data { Data::Whole(v) | Data::Loose(v,_) => Some(v), _ => None }
+    }
+
+    /// How many places the number of row `n` shows.
+    pub fn places(&self, n: usize) -> u32 {
+        match &self.data { Data::Loose(_,shown) => shown.get(n).map_or(0,|s| u32::from(*s)), _ => self.scale }
+    }
+
+    /// The most places that a number of the rows in `keep` shows.
+    pub fn most(&self, keep: &[bool]) -> u32 {
+        let Data::Loose(_,shown) = &self.data else { return self.scale; };
+        let mut most = 0u8;
+        for (n,(k,s)) in keep.iter().zip(shown).enumerate() { if *k && *s > most && self.there(n) { most = *s; } }
+        u32::from(most)
+    }
+
+    /// Decimal numbers as a [`Data::Loose`] column of this scale. None if it
+    /// is too small or too large for them, and `Some(None)` if they are one.
+    pub fn at(&self, scale: u32) -> Option<Option<Column>> {
+        if self.ty != Type::Numeric { return None; }
+        if self.scale == scale && matches!(self.data,Data::Loose(..)) { return Some(None); }
+        let units = self.units()?;
+        let by = power(scale.abs_diff(self.scale))?;
+        let mut out = Vec::with_capacity(units.len());
+        for n in units {
+            out.push(if scale >= self.scale { n.checked_mul(by)? } else if n % by == 0 { n / by } else { return None; });
+        }
+        let shown = match &self.data { Data::Loose(_,shown) => shown.clone(), _ => vec![u8::try_from(self.scale).ok()?; units.len()] };
+        Some(Some(Column { ty: self.ty,scale,data: Data::Loose(out,shown),gaps: self.gaps.clone(),absent: self.absent }))
+    }
+
+    /// Whole and decimal numbers as the floating-point numbers next to them.
+    /// None if there are others, or if one is too long to be sure.
+    pub fn real(&self) -> Option<Column> {
+        if self.ty == Type::Unknown { return Some(self.clone()); }
+        // A division of two numbers that a double holds exactly gives the
+        // double next to the quotient, as reading the number's digits does.
+        let by = power(self.scale)? as f64;
+        let mut out = Vec::with_capacity(self.len());
+        if self.scale == 0 {
+            for n in self.units()? { out.push(*n as f64); }
+        } else {
+            let mut long = false;
+            for n in self.units()? {
+                long |= n.unsigned_abs() > 1 << 53;
+                out.push(*n as f64 / by);
+            }
+            if long { return None; }
+        }
+        Some(Column { ty: Type::Float8,scale: 0,data: Data::Float(out),gaps: self.gaps.clone(),absent: self.absent })
+    }
+
+    /// How many characters the texts have, or how many bytes.
+    pub fn lengths(&self, bytes: bool) -> Option<Column> {
+        if self.ty == Type::Unknown { return Some(self.clone()); }
+        let Data::Words(words) = &self.data else { return None; };
+        if self.ty != Type::Text { return None; }
+        let mut each = Vec::with_capacity(words.len());
+        for n in 0..words.len() {
+            let word = words.word(n);
+            // The bytes of a character that follow its first are 10xxxxxx.
+            let more = if bytes { 0 } else { word.iter().filter(|b| **b & 0xc0 == 0x80).count() };
+            each.push(i64::from(i32::try_from(word.len().saturating_sub(more)).ok()?));
+        }
+        let mut out = Vec::with_capacity(self.len());
+        for (n,place) in words.places.iter().enumerate() {
+            out.push(if self.there(n) { each.get(*place as usize).copied()? } else { 0 });
+        }
+        Some(Column { ty: Type::Int4,scale: 0,data: Data::Whole(out),gaps: self.gaps.clone(),absent: self.absent })
+    }
+
+    /// How the values of two rows compare, if both have one. NaN is more
+    /// than all other numbers.
+    pub fn order(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        use std::cmp::Ordering::Equal;
+        match &self.data {
+            Data::Whole(v) | Data::Loose(v,_) => v.get(a).cmp(&v.get(b)),
+            Data::Float(v) => {
+                let (Some(x),Some(y)) = (v.get(a),v.get(b)) else { return Equal; };
+                x.partial_cmp(y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
+            }
+            Data::Words(w) => {
+                let (Some(x),Some(y)) = (w.places.get(a),w.places.get(b)) else { return Equal; };
+                if x == y { Equal } else { w.word(*x as usize).cmp(w.word(*y as usize)) }
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
@@ -277,6 +442,7 @@ impl Column {
                 Data::Whole(_) => {}
                 Data::Float(_) => out.data = Data::Float(vec![0.0; self.len()]),
                 Data::Words(_) => out.data = Data::Words(Words { places: vec![0; self.len()],..Words::default() }),
+                Data::Loose(..) => return None,
             }
         }
         if out.ty != default.ty || out.scale != default.scale { return None; }
@@ -317,7 +483,7 @@ impl Column {
         if out.gaps.is_empty() { out.gaps.resize(self.len(),0); }
         for (g,k) in out.gaps.iter_mut().zip(keep) { if !*k { *g = NULL; } }
         // `sum` relies on it.
-        if let Data::Whole(v) = &mut out.data { for (x,k) in v.iter_mut().zip(keep) { if !*k { *x = 0; } } }
+        if let Data::Whole(v) | Data::Loose(v,_) = &mut out.data { for (x,k) in v.iter_mut().zip(keep) { if !*k { *x = 0; } } }
         out
     }
 
@@ -336,6 +502,7 @@ impl Column {
                     Data::Whole(_) => {}
                     Data::Float(_) => out.data = Data::Float(vec![0.0; rows]),
                     Data::Words(_) => out.data = Data::Words(Words { places: vec![0; rows],..Words::default() }),
+                    Data::Loose(..) => out.data = Data::Loose(vec![0; rows],vec![0; rows]),
                 }
             }
             if out.ty != part.ty || out.scale != part.scale { return None; }
@@ -344,6 +511,10 @@ impl Column {
             match (&mut out.data,&part.data) {
                 (Data::Whole(to),Data::Whole(v)) => for ((x,y),k) in to.iter_mut().zip(v).zip(&taken) { if *k { *x = *y; } },
                 (Data::Float(to),Data::Float(v)) => for ((x,y),k) in to.iter_mut().zip(v).zip(&taken) { if *k { *x = *y; } },
+                (Data::Loose(to,all),Data::Loose(v,shown)) => {
+                    for ((x,y),k) in to.iter_mut().zip(v).zip(&taken) { if *k { *x = *y; } }
+                    for ((x,y),k) in all.iter_mut().zip(shown).zip(&taken) { if *k { *x = *y; } }
+                }
                 (Data::Words(to),Data::Words(v)) => {
                     let first = u32::try_from(to.len()).ok()?;
                     for n in 0..v.len() { to.push(v.word(n)); }
@@ -357,6 +528,18 @@ impl Column {
         Some(out)
     }
 
+    /// The value of row `n` as the row has it. What a `character` was filled
+    /// up with is lost.
+    pub fn value_at(&self, n: usize) -> Option<Value> {
+        if self.ty == Type::Unknown || !self.there(n) { return Some(Value::Null); }
+        match &self.data {
+            Data::Whole(v) => value(self.ty,self.scale,*v.get(n)?),
+            Data::Float(v) => Some(Value::Float8(*v.get(n)?)),
+            Data::Loose(v,_) => shown(i128::from(*v.get(n)?),self.scale,self.places(n)),
+            Data::Words(words) => Some(Value::Text(std::str::from_utf8(words.word(*words.places().get(n)? as usize)).ok()?.to_string())),
+        }
+    }
+
     /// The numbers, if that is what it has.
     pub fn whole(&self) -> Option<&[i64]> { if let Data::Whole(v) = &self.data { Some(v) } else { None } }
 
@@ -365,6 +548,7 @@ impl Column {
         let data = match &self.data {
             Data::Whole(v) => v.len().saturating_mul(8),
             Data::Float(v) => v.len().saturating_mul(8),
+            Data::Loose(v,_) => v.len().saturating_mul(9),
             Data::Words(w) => w.places.len().saturating_mul(4).saturating_add(w.ends.len().saturating_mul(8)).saturating_add(w.bytes.len()),
         };
         data.saturating_add(self.gaps.len()).saturating_add(std::mem::size_of::<Column>())
@@ -384,14 +568,14 @@ impl Column {
 
     /// Keeps only rows whose number is one of `low` to `high`.
     pub fn keep_between(&self, keep: &mut [bool], low: i64, high: i64) {
-        let Data::Whole(v) = &self.data else { return; };
+        let Some(v) = self.units() else { return; };
         for (k,x) in keep.iter_mut().zip(v) { *k &= low <= *x && *x <= high; }
         self.keep_there(keep,false);
     }
 
     /// Keeps only rows whose number is another one.
     pub fn keep_but(&self, keep: &mut [bool], value: i64) {
-        let Data::Whole(v) = &self.data else { return; };
+        let Some(v) = self.units() else { return; };
         for (k,x) in keep.iter_mut().zip(v) { *k &= *x != value; }
         self.keep_there(keep,false);
     }
@@ -399,7 +583,7 @@ impl Column {
     /// Keeps only rows whose number is one of `values`, which are in order,
     /// or, if `not`, isn't.
     pub fn keep_among(&self, keep: &mut [bool], values: &[i64], not: bool) {
-        let Data::Whole(v) = &self.data else { return; };
+        let Some(v) = self.units() else { return; };
         for (k,x) in keep.iter_mut().zip(v) { if *k { *k = values.binary_search(x).is_ok() != not; } }
         self.keep_there(keep,false);
     }
@@ -426,7 +610,7 @@ impl Column {
     /// if one isn't from `least` to `most`, or if either has no numbers.
     /// A product has the places behind the point of both.
     pub fn math(op: Math, a: &Column, b: &Column, least: i64, most: i64) -> Option<Column> {
-        let (x,y) = (a.whole()?,b.whole()?);
+        let (x,y) = (a.units()?,b.units()?);
         let mut out = Vec::with_capacity(x.len());
         // Whatever went wrong shows at the end, which leaves the loops short.
         let mut bad = x.len() != y.len();
@@ -447,7 +631,17 @@ impl Column {
                 out.push(n);
             }
         }
-        (!bad).then(|| Column::computed(if a.ty == Type::Unknown { b.ty } else { a.ty },scale,out,a,b))
+        if bad { return None; }
+        let mut made = Column::computed(if a.ty == Type::Unknown { b.ty } else { a.ty },scale,out,a,b);
+        if matches!(a.data,Data::Loose(..)) || matches!(b.data,Data::Loose(..)) {
+            let mut shown = Vec::with_capacity(made.len());
+            for n in 0..made.len() {
+                let (x,y) = (a.places(n),b.places(n));
+                shown.push(u8::try_from(if op == Math::Mul { x.saturating_add(y) } else { x.max(y) }).ok()?);
+            }
+            if let Data::Whole(v) = &mut made.data { made.data = Data::Loose(std::mem::take(v),shown); }
+        }
+        Some(made)
     }
 
     /// How many of the rows in `keep` have a value.
@@ -463,7 +657,7 @@ impl Column {
 
     /// The sum of the numbers of the rows in `keep`.
     pub fn sum(&self, keep: &[bool]) -> i128 {
-        let Data::Whole(v) = &self.data else { return 0; };
+        let Some(v) = self.units() else { return 0; };
         // Two sums, of the upper halves and of the lower ones. Neither can
         // overflow, and the processor adds several numbers at once. A row
         // without a value has a 0.
@@ -533,6 +727,50 @@ mod tests {
             assert!(gaps.is_empty());
             assert!(w.places().iter().map(|p| w.word(*p as usize)).collect::<Vec<_>>() == [b"x",b"b",b"z"]);
         }
+    }
+
+    #[test]
+    fn decimals_that_show_different_places() {
+        let sent = |s: &str| types::parse_text(Type::Numeric,s).ok();
+        let of = |list: &[&str]| {
+            let mut maker = Maker::new();
+            for s in list { match sent(s) { Some(v) => maker.value(&v), None => maker.gap(false) } }
+            maker.done()
+        };
+        let Some(c) = of(&["79.1900000000000000","","-3","1000.030000000000000000","0.0"]) else { panic!("refused"); };
+        assert!(c.scale == 4 && c.units() == Some(&[791_900,0,-30_000,10_000_300,0]) && c.whole().is_none());
+        assert!([0,2,3,4].map(|n| c.places(n)) == [16,0,18,1]);
+        assert!(c.most(&[true,true,true,false,true]) == 16 && c.sum(&[true; 5]) == 10_762_200);
+        for (n,text) in [(0,"79.1900000000000000"),(2,"-3"),(3,"1000.030000000000000000"),(4,"0.0")] {
+            let units = c.units().and_then(|v| v.get(n)).copied().unwrap_or(1);
+            assert!(shown(i128::from(units),c.scale,c.places(n)).map(|v| if let Value::Number(x) = v { x.to_string() } else { String::new() }) == Some(text.to_string()), "{}", text);
+        }
+        // More places come later, or were there from the start.
+        assert!(of(&["1.5","0.123456","2"]).map(|c| (c.scale,c.sum(&[true; 3]))) == Some((8,362_345_600)));
+        assert!(of(&["1.25","1.50"]).map(|c| c.scale) == Some(2));
+        assert!(of(&["0.00000000000000001","1"]).is_none() && of(&["12345678901234567890","1.5"]).is_none() && of(&["NaN","1.5"]).is_none());
+        // Together with numbers that all have two places.
+        let Some(two) = of(&["1.25","1.50"]) else { panic!("refused"); };
+        assert!(two.at(4).flatten().map(|c| (c.sum(&[true; 2]),c.places(1))) == Some((27_500,2)));
+        assert!(two.at(0).is_none() && c.at(4) == Some(None));
+        assert!(two.real().map(|c| c.data) == Some(Data::Float(vec![1.25,1.5])));
+    }
+
+    #[test]
+    fn lengths_and_orders() {
+        let mut maker = Maker::new();
+        for w in ["a\u{e9}","","\u{4e2d}x"] { maker.word(Type::Text,w.as_bytes()); }
+        maker.gap(false);
+        let Some(c) = maker.done() else { panic!("refused"); };
+        assert!(c.lengths(false).and_then(|l| l.whole().map(|v| v.to_vec())) == Some(vec![2,0,2,0]));
+        assert!(c.lengths(true).and_then(|l| l.whole().map(|v| v.to_vec())) == Some(vec![3,0,4,0]));
+        assert!(c.lengths(true).map(|l| l.there(3)) == Some(false));
+        use std::cmp::Ordering::*;
+        assert!((c.order(0,1),c.order(1,2),c.order(0,0)) == (Greater,Less,Equal));
+        let mut maker = Maker::new();
+        for x in [f64::NAN,f64::INFINITY,-0.0,0.0] { maker.float(x); }
+        let Some(c) = maker.done() else { panic!("refused"); };
+        assert!((c.order(0,1),c.order(1,0),c.order(2,3),c.order(0,0)) == (Greater,Less,Equal,Equal));
     }
 
     #[test]

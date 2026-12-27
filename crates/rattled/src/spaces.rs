@@ -3,7 +3,8 @@
 use crate::admission::Gate;
 use engine::{Effects, Engine, Schema};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use types::SqlError;
 use store::{locks, Budget, Csn, SnapshotGuard};
@@ -67,15 +68,52 @@ pub struct Space {
     /// The database's LISTEN and NOTIFY mailboxes.
     pub(super) hub: crate::notify::Hub,
     pub(super) budget: Budget,
-    pub(super) published: Mutex<Published>,
+    published: Mutex<Published>,
+    /// Counts up whenever `published` may have changed, before its lock is
+    /// released. What a session read there holds until this moves, so it
+    /// needn't queue for the lock to find that out.
+    turn: AtomicU64,
     /// Set once DROP DATABASE committed; the space is never reused.
     pub(super) dropped: AtomicBool,
 }
 
-impl Space {
-    pub(super) fn lock(&self) -> MutexGuard<'_, Published> {
-        self.published.lock().unwrap_or_else(|e| e.into_inner())
+/// What is published, under its lock.
+pub(super) struct Root<'a> {
+    published: MutexGuard<'a, Published>,
+    turn: &'a AtomicU64,
+    changed: bool,
+}
+
+impl Root<'_> {
+    /// The turn that what is read here belongs to.
+    pub(super) fn turn(&self) -> u64 { self.turn.load(Ordering::Acquire) }
+}
+
+impl Deref for Root<'_> {
+    type Target = Published;
+    fn deref(&self) -> &Published { &self.published }
+}
+
+impl DerefMut for Root<'_> {
+    fn deref_mut(&mut self) -> &mut Published {
+        self.changed = true;
+        &mut self.published
     }
+}
+
+impl Drop for Root<'_> {
+    fn drop(&mut self) {
+        if self.changed { self.turn.fetch_add(1, Ordering::AcqRel); }
+    }
+}
+
+impl Space {
+    pub(super) fn lock(&self) -> Root<'_> {
+        Root { published: self.published.lock().unwrap_or_else(|e| e.into_inner()), turn: &self.turn, changed: false }
+    }
+
+    /// The present turn of what is published.
+    pub(super) fn now(&self) -> u64 { self.turn.load(Ordering::Acquire) }
 
     pub(super) fn new(db: &Engine, store: store::Store, budget: Budget, image: Option<SnapshotGuard>, csn: Csn, version: u64,
         attempt: bool) -> Arc<Space> {
@@ -89,7 +127,7 @@ impl Space {
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.publish(root.image.clone());
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
-            published: Mutex::new(root), dropped: AtomicBool::new(false) })
+            published: Mutex::new(root), turn: AtomicU64::new(1), dropped: AtomicBool::new(false) })
     }
 }
 

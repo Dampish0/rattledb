@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 pub(super) mod parallel;
 mod sink;
 mod vector;
+mod first;
+mod mates;
+mod ranked;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -339,8 +342,8 @@ impl Plan {
     /// A plan that gives `targets` of the rows of `inputs` that pass `filter`.
     pub(super) fn reading(inputs: Vec<join::Input>, width: usize, filter: Option<Bound>, targets: Vec<Target>) -> Plan {
         Plan { pulled:false,marks:Vec::new(),group_srfs:Vec::new(),lifted:false,outer_slots:Vec::new(),with_ties:false,inputs,ctes:Vec::new(),
-            recursive:None,inline:false,fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
-            windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new() }
+            recursive:None,inline:false,traits:Traits(None),fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
+            windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new(),within:Vec::new() }
     }
 
     /// What the first source carries of the system columns, as a DML
@@ -434,6 +437,30 @@ pub(crate) const KEY: usize = 48;
 /// Why a view that only DELETE can write is refused.
 pub(super) const NO_COLUMNS: &str = "Views that have no updatable columns are not automatically updatable.";
 
+/// What a plan that runs more than once needn't ask itself again. A copy
+/// knows nothing, since it may be about to change.
+#[derive(Debug)]
+pub(super) struct Traits(Option<Box<Trait>>);
+
+#[derive(Debug)]
+struct Trait {
+    /// Whether it may write large objects, and whether it calls anything.
+    large: bool,
+    calls: bool,
+    /// The columns that it reads of its input, as `columns_read` says.
+    reads: Vec<bool>,
+    /// Whether the filter has sub-queries.
+    queries: bool,
+    /// The columns that a filter reads which can be tested while the rest of
+    /// the row isn't decoded.
+    tested: Option<Vec<bool>>,
+}
+
+impl Clone for Traits { fn clone(&self) -> Traits { Traits(None) } }
+
+/// They follow from the rest of the plan.
+impl PartialEq for Traits { fn eq(&self, _: &Traits) -> bool { true } }
+
 /// A group retains one representative row. Binding proves every non-aggregate
 /// expression has the same value throughout the group.
 #[derive(Debug, Clone, PartialEq)]
@@ -445,6 +472,7 @@ pub(crate) struct Plan {
     ctes: Vec<(usize, Plan)>,
     recursive: Option<Recursive>,
     inline: bool,
+    traits: Traits,
     pub(super) fixed: Fixed,
     /// Tells the queries of a statement apart.
     pub(super) id: Fixed,
@@ -471,6 +499,9 @@ pub(crate) struct Plan {
     /// Lists to evaluate one after the other over a row of `targets`. Only a
     /// RETURNING list has any. See [`sql::Handed`].
     pub(super) handed: Vec<Plan>,
+    /// Comparisons that the query around it makes with the numbers of the
+    /// only window call. Rows for which one isn't true may be left out.
+    within: Vec<(bind::CmpOp,Bound)>,
 }
 
 /// Mark the columns that `b` reads in `read`. False if that isn't plain to
@@ -632,6 +663,7 @@ impl Plan {
     /// Push only simple comparisons on projected slots. Recheck the outer
     /// expression as usual and never cross a grouping or row-count boundary.
     fn push_filter(&mut self, outer: &Bound) {
+        self.push_ranks(outer);
         if self.read_only().is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return; }
         let map = |b: &Bound| -> Option<Bound> {
             match b.kind {
@@ -657,6 +689,24 @@ impl Plan {
                 None => b,
             });
         }
+    }
+
+    /// Notes how `outer` limits what `row_number()` and its like give. Those
+    /// numbers only grow in a partition, so the rest of it isn't needed then.
+    fn push_ranks(&mut self, outer: &Bound) {
+        let [call] = self.windows.as_slice() else { return; };
+        if call.ranks().is_none() || self.distinct.is_some() || self.limit.is_some() || self.offset.is_some() || !self.srfs.is_empty()
+            || !self.marks.is_empty() || self.set.is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return; }
+        let slot = call.at();
+        let numbers = |b: &Bound| b.kind.column_slot().and_then(|i| self.targets.get(i)).map_or(false,|t| matches!(t.bound.kind,Kind::Extra(n) if n == slot));
+        let fixed = |b: &Bound| matches!(b.kind,Kind::Const(_) | Kind::Param(_) | Kind::NumericLiteral(_));
+        let mut found = Vec::new();
+        for term in access::terms(Some(outer)).into_iter().take(32) {
+            let Kind::Cmp(op,a,b) = &term.kind else { continue; };
+            if numbers(a) && fixed(b) { found.push((*op,Bound::clone(b))); }
+            else if numbers(b) && fixed(a) { found.push((by_column::reversed(*op),Bound::clone(a))); }
+        }
+        self.within = found;
     }
 
     /// EXISTS only needs the presence of a row. Its target expressions are
@@ -1051,20 +1101,35 @@ impl Plan {
     /// Whether something it computes for a row could write: then nothing must
     /// be in the middle of being read.
     fn may_write(&self, db: &Engine) -> bool {
-        let large = self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound))
-            .chain(&self.filter).any(Bound::writes_large);
-        (large || !db.objects.functions.is_empty()) && (
-            self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
+        if let Some(known) = &self.traits.0 { return (known.large || !db.objects.functions.is_empty()) && known.calls; }
+        (self.may_write_large() || !db.objects.functions.is_empty()) && self.may_call()
+    }
+
+    fn may_write_large(&self) -> bool {
+        self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound)).chain(&self.filter).any(Bound::writes_large)
+    }
+
+    /// Note what follows from the plan as it is, before it runs many times.
+    pub(super) fn settle_traits(&mut self) {
+        let mut reads = vec![false; self.width];
+        let tested = self.filter.as_ref().map_or(false,|f| repeatable(f) && !f.can_call() && mark_columns(f,&mut reads));
+        self.traits = Traits(Some(Box::new(Trait { large: self.may_write_large(),calls: self.may_call(),reads: self.columns_read(self.width),
+            queries: self.filter.as_ref().map_or(false,|f| f.queries()),tested: tested.then_some(reads) })));
+    }
+
+    fn may_call(&self) -> bool {
+        self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
             || self.filter.as_ref().map_or(false, Bound::can_call) || self.group.iter().any(Bound::can_call)
             || self.aggregates.iter().any(|a| a.user.is_some() || a.arg.as_ref().map_or(false, Bound::can_call)
                 || a.separator.as_ref().map_or(false, Bound::can_call)
                 || a.filter.as_ref().map_or(false, Bound::can_call)
-                || a.order.iter().any(|k| k.bound.can_call())))
+                || a.order.iter().any(|k| k.bound.can_call()))
     }
 
     /// Which of the first `width` columns of its input it reads. Empty for
     /// all of them, and where that isn't plain to see.
     fn columns_read(&self, width: usize) -> Vec<bool> {
+        if let Some(known) = self.traits.0.as_ref().filter(|_| width == self.width) { return known.reads.clone(); }
         if self.pulled || !self.marks.is_empty() || !self.srfs.is_empty() || !self.group_srfs.is_empty() { return Vec::new(); }
         let mut pending: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
             .chain(self.sort.iter().map(|k| &k.bound)).collect();
@@ -1197,10 +1262,12 @@ impl Plan {
                 if shape.enough == usize::MAX && !calls { path.settle(engine,table)?; }
                 // The filter alone is tested on rows that aren't decoded any further.
                 let mut reads = vec![false; table.columns.len()];
-                let queries = self.filter.as_ref().map_or(false,|f| f.queries());
+                let traits = self.traits.0.as_ref().filter(|_| table.columns.len() == self.width);
+                let queries = traits.map_or_else(|| self.filter.as_ref().map_or(false,|f| f.queries()),|t| t.queries);
                 let known = queries && !calls && policy.is_none() && system == 0 && by_column::worth(engine,table)
                     && self.filter.as_ref().map_or(Ok(false),|f| correlated::settled(engine,f))?;
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if known { mark_known(f,&mut reads) }
+                    else if let Some(t) = traits { if let Some(own) = &t.tested { reads.clone_from(own); } t.tested.is_some() }
                     else { repeatable(f) && !f.can_call() && mark_columns(f,&mut reads) });
                 let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
                 if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
@@ -1223,7 +1290,8 @@ impl Plan {
                 Some(set) => set.execute(engine, outer)?,
                 None if demand.is_none() && !self.may_write(engine.engine) => {
                     let share = |table: &Table,path: &access::Path,job: &join::Job| parallel::spread(engine,self,shape,outer,table,path,job,&sink);
-                    let share: Option<join::Share> = if parallel::divides(self,shape,engine.engine) { Some(&share) } else { None };
+                    let meet = |m: &join::Meeting| parallel::met(engine,self,shape,outer,m,&sink);
+                    let share = parallel::divides(self,shape,engine.engine).then_some(join::Share { rows: &share,columns: grouped.then_some(&meet) });
                     join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,enough == usize::MAX && self.any_order(),&mut take)?;
                     Vec::new()
                 }
@@ -1731,7 +1799,7 @@ impl Engine {
             }
             if marks.iter().all(|m| m.mode == 0) { marks.clear(); }
         }
-        Ok(Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new() })
+        Ok(Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() })
     }
 
     pub(super) fn result_columns(&self, plan: &Plan) -> Vec<Column> {

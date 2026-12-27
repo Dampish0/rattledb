@@ -21,6 +21,11 @@ pub struct Call {
     frame: Frame,
 }
 
+/// What numbers rows: each has its own, or equal ones share the first one's,
+/// or the numbers have no gaps after those.
+#[derive(Clone,Copy,PartialEq)]
+pub enum Rank { Row, Gaps, Dense }
+
 #[derive(Clone,Debug,PartialEq)]
 struct Frame {
     unit: String,
@@ -209,6 +214,18 @@ impl Call {
         }
         v
     }
+
+    /// How it numbers the rows of a partition, if that is all it does.
+    pub fn ranks(&self) -> Option<Rank> {
+        if self.agg.is_some() { return None; }
+        match self.name.as_str() { "row_number" => Some(Rank::Row), "rank" => Some(Rank::Gaps), "dense_rank" => Some(Rank::Dense), _ => None }
+    }
+
+    /// The sort keys, first those of the partition, and how many these are.
+    pub fn order(&self) -> (&[SortKey],usize) { (&self.keys,self.split) }
+
+    /// Where its values go, see [`put`].
+    pub fn at(&self) -> usize { self.slot }
 
     /// Whether several threads can `arrange` a part of the rows each.
     pub fn divides(&self,db: &Engine) -> bool {

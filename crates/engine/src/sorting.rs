@@ -58,7 +58,7 @@ fn start_of(s: &str) -> u64 {
 fn shifted(n: i64) -> u64 { (n as u64) ^ (1u64 << 63) }
 
 /// A float in the order that SQL has: NaN is the greatest, and the zeros are equal.
-fn ranked(f: f64) -> u64 {
+pub(super) fn ranked(f: f64) -> u64 {
     if f.is_nan() { return u64::MAX; }
     let bits = if f == 0.0 { 0 } else { f.to_bits() };
     if bits >> 63 == 1 { !bits } else { bits | (1u64 << 63) }
@@ -300,6 +300,8 @@ pub(super) struct Top {
 
 impl Top {
     pub fn new(size: usize) -> Top { Top { size, last: None } }
+
+    pub fn last(&self) -> Option<&Row> { self.last.as_ref() }
 
     /// Whether a row that comes now with `row` as its keys is too late. One
     /// that is equal to the last is, as equal ones stay in order.

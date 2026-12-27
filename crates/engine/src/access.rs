@@ -77,6 +77,30 @@ impl Endpoint {
     }
 }
 
+/// The terms with the values of parameters in their place, if the table has a
+/// partial index: `state = $1` can imply its predicate `state = 'open'`. The
+/// path is for one execution, so they are constants. None if nothing changes.
+fn supplied(engine: &Execution, table: &Table, terms: &[&Bound]) -> Option<Vec<Bound>> {
+    if table.indexes.iter().all(|x| x.extra.predicate.is_none()) { return None; }
+    let mut any = false;
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        let mut term: Bound = (*term).clone();
+        if let Kind::Cmp(_,a,b) = &mut term.kind {
+            for side in [a,b] {
+                let mut side = &mut **side;
+                if let Kind::Cast { operand, .. } = &mut side.kind { side = &mut **operand; }
+                let Kind::Param(n) = side.kind else { continue; };
+                let Ok(v) = engine.engine.parameter_value(n,side.pos) else { continue; };
+                side.kind = Kind::Const(v);
+                any = true;
+            }
+        }
+        out.push(term);
+    }
+    any.then_some(out)
+}
+
 /// Flatten conjunctions only. An OR arm alone never implies a safe restriction.
 pub fn terms(filter: Option<&Bound>) -> Vec<&Bound> {
     let mut result = Vec::new();
@@ -284,6 +308,9 @@ impl<'a> Path<'a> {
     /// `written` are the terms as the statement has them, `tests` the same
     /// with the values that are known.
     fn choose(engine: &Execution, table: &'a Table, written: &[&Bound], tests: &[&Bound], sort: &[SortKey]) -> Path<'a> {
+        let given = supplied(engine,table,written);
+        let filled: Vec<&Bound>;
+        let written = match &given { Some(terms) => { filled = terms.iter().collect(); filled.as_slice() } None => written };
         let mut best = Path::default();
         // Whether the best btree path has an equality or IN prefix.
         let mut best_eq = false;

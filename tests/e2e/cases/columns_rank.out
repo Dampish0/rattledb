@@ -1,0 +1,431 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema columns_rank;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = columns_rank;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t (id int primary key, g int, k bigint, n numeric(12,2), f float8, x text collate "C", c char(4), d date, o bool, free numeric, j jsonb);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into t select i, case when i % 23 = 0 then null else i % 40 end, i::bigint * 7919 % 1009, case when i % 13 = 0 then null else (i::bigint * 104729 % 997) / 100.0 end, case i % 499 when 0 then 'NaN' when 1 then '-0' when 2 then 0 when 3 then null else (i::bigint * 7919 % 10007) / 64.0 end, case when i % 17 = 0 then null else 'name ' || i % 61 end, chr(97 + i % 5), date '2020-01-01' + i % 300, case i % 3 when 0 then true when 1 then false end, case i % 3 when 0 then i % 100 when 1 then (i % 100) / 4.0 end, '{"a": 1}' from generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+
+=== #5 (line 6)
+analyze t;
+--
+tag: ANALYZE
+
+=== #6 (line 7)
+select count(*) from (select g, row_number() over (partition by g order by n desc) r from t) s where r <= 3;
+--
+columns: count (int8 20)
+row: 123
+tag: SELECT 1
+
+=== #7 (line 8)
+select * from (select id, g, n, row_number() over (partition by g order by n desc, id) r from t) s where r = 1 order by g nulls first limit 6;
+--
+columns: id (int4 23) | g (int4 23) | n (numeric 1700) | r (int8 20)
+row: 299 | NULL | NULL | 1
+row: 520 | 0 | NULL | 1
+row: 481 | 1 | NULL | 1
+row: 442 | 2 | NULL | 1
+row: 403 | 3 | NULL | 1
+row: 364 | 4 | NULL | 1
+tag: SELECT 6
+
+=== #8 (line 9)
+select * from (select id, g, n, row_number() over (partition by g order by n desc nulls last, id) r from t) s where r < 3 order by g, r limit 6;
+--
+columns: id (int4 23) | g (int4 23) | n (numeric 1700) | r (int8 20)
+row: 3920 | 0 | 9.96 | 1
+row: 3240 | 0 | 9.86 | 2
+row: 521 | 1 | 9.90 | 1
+row: 4441 | 1 | 9.89 | 2
+row: 1722 | 2 | 9.93 | 1
+row: 1042 | 2 | 9.83 | 2
+tag: SELECT 6
+
+=== #9 (line 10)
+select * from (select t.*, row_number() over (partition by x order by f, id) r from t) s where r = 1 order by x limit 2;
+--
+columns: id (int4 23) | g (int4 23) | k (int8 20) | n (numeric 1700) | f (float8 701) | x (text 25) | c (bpchar 1042) | d (date 1082) | o (bool 16) | free (numeric 1700) | j (? 3802) | r (int8 20)
+row: 4941 | 21 | 777 | 0.58 | 6.390625 | name 0 | "b   " | 2020-05-21 | t | 41 | "{\"a\": 1}" | 1
+row: 1 | 1 | 856 | 0.44 | 0 | name 1 | "b   " | 2020-01-02 | f | 0.25000000000000000000 | "{\"a\": 1}" | 1
+tag: SELECT 2
+
+=== #10 (line 11)
+select * from (select id, x, d, c, o, free, row_number() over (partition by x, o order by d desc, id) r from t) s where 2 >= r order by x desc, o, r limit 6;
+--
+columns: id (int4 23) | x (text 25) | d (date 1082) | c (bpchar 1042) | o (bool 16) | free (numeric 1700) | r (int8 20)
+row: 3298 | NULL | 2020-10-25 | "d   " | f | 24.5000000000000000 | 1
+row: 595 | NULL | 2020-10-22 | "a   " | f | 23.7500000000000000 | 2
+row: 2397 | NULL | 2020-10-24 | "c   " | t | 97 | 1
+row: 4794 | NULL | 2020-10-21 | "e   " | t | 94 | 2
+row: 4199 | NULL | 2020-10-26 | "e   " | NULL | NULL | 1
+row: 1496 | NULL | 2020-10-23 | "b   " | NULL | NULL | 2
+tag: SELECT 6
+
+=== #11 (line 12)
+select * from (select g, k, rank() over (partition by g order by k / 100) r, id from t) s where r <= 2 order by g, r, id limit 8;
+--
+columns: g (int4 23) | k (int8 20) | r (int8 20) | id (int4 23)
+row: 0 | 85 | 1 | 560
+row: 0 | 19 | 1 | 600
+row: 0 | 38 | 1 | 1200
+row: 0 | 57 | 1 | 1800
+row: 0 | 76 | 1 | 2400
+row: 0 | 10 | 1 | 2440
+row: 0 | 95 | 1 | 3000
+row: 0 | 29 | 1 | 3040
+tag: SELECT 8
+
+=== #12 (line 13)
+select g, r, count(*) from (select g, dense_rank() over (partition by g order by k / 100 desc) r from t) s where r <= 2 group by 1, 2 order by 1, 2 limit 6;
+--
+columns: g (int4 23) | r (int8 20) | count (int8 20)
+row: 0 | 1 | 11
+row: 0 | 2 | 15
+row: 1 | 1 | 2
+row: 1 | 2 | 12
+row: 2 | 1 | 1
+row: 2 | 2 | 13
+tag: SELECT 6
+
+=== #13 (line 14)
+select r, count(*) from (select rank() over (order by d) r from t) s group by 1 order by 1 limit 4;
+--
+columns: r (int8 20) | count (int8 20)
+row: 1 | 16
+row: 17 | 17
+row: 34 | 17
+row: 51 | 17
+tag: SELECT 4
+
+=== #14 (line 15)
+select r, count(*) from (select dense_rank() over (order by free nulls first) r from t) s group by 1 order by 1 limit 4;
+--
+columns: r (int8 20) | count (int8 20)
+row: 1 | 1667
+row: 2 | 33
+row: 3 | 17
+row: 4 | 16
+tag: SELECT 4
+
+=== #15 (line 16)
+select r, count(*) from (select dense_rank() over (order by free desc) r from t) s group by 1 order by 1 limit 4;
+--
+columns: r (int8 20) | count (int8 20)
+row: 1 | 1667
+row: 2 | 17
+row: 3 | 17
+row: 4 | 16
+tag: SELECT 4
+
+=== #16 (line 17)
+select sum(r), max(r), count(*) from (select row_number() over () r from t) s;
+--
+columns: sum (numeric 1700) | max (int8 20) | count (int8 20)
+row: 12502500 | 5000 | 5000
+tag: SELECT 1
+
+=== #17 (line 18)
+select sum(r * id), max(r) from (select id, row_number() over (order by f desc, id) r from t) s;
+--
+columns: sum (numeric 1700) | max (int8 20)
+row: 31271029831 | 5000
+tag: SELECT 1
+
+=== #18 (line 19)
+select sum(r * id), max(r) from (select id, row_number() over (order by f nulls first, g desc, x, n, d desc, id) r from t) s;
+--
+columns: sum (numeric 1700) | max (int8 20)
+row: 31254368167 | 5000
+tag: SELECT 1
+
+=== #19 (line 20)
+select sum(r * id), max(r) from (select id, rank() over (partition by f) r from t) s;
+--
+columns: sum (numeric 1700) | max (int8 20)
+row: 12502500 | 1
+tag: SELECT 1
+
+=== #20 (line 21)
+select sum(r * id), max(r) from (select id, dense_rank() over (partition by o order by f, x) r from t) s;
+--
+columns: sum (numeric 1700) | max (int8 20)
+row: 10421590188 | 1667
+tag: SELECT 1
+
+=== #21 (line 22)
+select id, row_number() over (order by k, id) from t where g = 5 order by 2 limit 3;
+--
+columns: id (int4 23) | row_number (int8 20)
+row: 3205 | 1
+row: 1365 | 2
+row: 3805 | 3
+tag: SELECT 3
+
+=== #22 (line 23)
+select id, row_number() over (order by k, id) from t where g = 5 order by id desc limit 3;
+--
+columns: id (int4 23) | row_number (int8 20)
+row: 4965 | 17
+row: 4925 | 26
+row: 4885 | 35
+tag: SELECT 3
+
+=== #23 (line 24)
+select id, row_number() over (partition by g order by k, id) + 1, upper(x) from t where o and n > 5 order by 2 desc, id limit 3;
+--
+columns: id (int4 23) | ?column? (int8 20) | upper (text 25)
+row: 2553 | 31 | NAME 52
+row: 4347 | 30 | NAME 16
+row: 1518 | 29 | NAME 54
+tag: SELECT 3
+
+=== #24 (line 25)
+select distinct row_number() over (partition by g order by id) from t order by 1 desc limit 2;
+--
+columns: row_number (int8 20)
+row: 217
+row: 216
+tag: SELECT 2
+
+=== #25 (line 26)
+select id, c, rank() over (partition by c order by n, id) r from t order by r desc, c limit 2;
+--
+columns: id (int4 23) | c (bpchar 1042) | r (int8 20)
+row: 4940 | "a   " | 1000
+row: 4966 | "b   " | 1000
+tag: SELECT 2
+
+=== #26 (line 27)
+select id, j, row_number() over (order by id desc) r from t order by r limit 2;
+--
+columns: id (int4 23) | j (? 3802) | r (int8 20)
+row: 5000 | "{\"a\": 1}" | 1
+row: 4999 | "{\"a\": 1}" | 2
+tag: SELECT 2
+
+=== #27 (line 28)
+select g, count(*), rank() over (order by count(*) desc, g) from t group by g order by 3 limit 3;
+--
+columns: g (int4 23) | count (int8 20) | rank (int8 20)
+row: NULL | 217 | 1
+row: 0 | 120 | 2
+row: 3 | 120 | 3
+tag: SELECT 3
+
+=== #28 (line 29)
+select row_number() over (partition by g order by id), lag(id) over (partition by g order by id) from t order by id limit 2;
+--
+columns: row_number (int8 20) | lag (int4 23)
+row: 1 | NULL
+row: 1 | NULL
+tag: SELECT 2
+
+=== #29 (line 30)
+select g, sum(k) over (partition by g order by id) from t order by g, id limit 3;
+--
+columns: g (int4 23) | sum (numeric 1700)
+row: 0 | 943
+row: 0 | 1820
+row: 0 | 2631
+tag: SELECT 3
+
+=== #30 (line 32)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r > 120;
+--
+columns: count (int8 20)
+row: 97
+tag: SELECT 1
+
+=== #31 (line 33)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r between 2 and 4;
+--
+columns: count (int8 20)
+row: 123
+tag: SELECT 1
+
+=== #32 (line 34)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r <= 2.5;
+--
+columns: count (int8 20)
+row: 82
+tag: SELECT 1
+
+=== #33 (line 35)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r <= null;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #34 (line 36)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r <= 0;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #35 (line 37)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r <= 2 or r = 5;
+--
+columns: count (int8 20)
+row: 123
+tag: SELECT 1
+
+=== #36 (line 38)
+select count(*) from (select row_number() over (partition by g order by id) r from t) s where r = any(array[1, 3]);
+--
+columns: count (int8 20)
+row: 82
+tag: SELECT 1
+
+=== #37 (line 39)
+select count(*), max(r) from (select g, row_number() over (partition by g order by id) r from t) s where r <= 3 and g < 5;
+--
+columns: count (int8 20) | max (int8 20)
+row: 15 | 3
+tag: SELECT 1
+
+=== #38 (line 40)
+select count(*) from (select row_number() over (partition by g order by id) r from t limit 100) s where r <= 2;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #39 (line 41)
+select count(*) from (select row_number() over (partition by g order by id) r, rank() over (order by g) q from t) s where r <= 2 and q > 100;
+--
+columns: count (int8 20)
+row: 80
+tag: SELECT 1
+
+=== #40 (line 42)
+select max(q) from (select row_number() over (partition by g order by id) r, count(*) over (partition by g) q from t) s where r <= 2;
+--
+columns: max (int8 20)
+row: 217
+tag: SELECT 1
+
+=== #41 (line 43)
+select max(r) from (select r + 1 as r from (select row_number() over (partition by g order by id) r from t) a) s where r <= 2;
+--
+columns: max (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #42 (line 44)
+prepare p(int) as select count(*) from (select row_number() over (partition by g order by id) r from t) s where r <= $1;
+--
+tag: PREPARE
+
+=== #43 (line 45)
+execute p(1);
+--
+columns: count (int8 20)
+row: 41
+tag: SELECT 1
+
+=== #44 (line 46)
+execute p(3);
+--
+columns: count (int8 20)
+row: 123
+tag: SELECT 1
+
+=== #45 (line 47)
+execute p(null);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #46 (line 48)
+create view v as select id, g, row_number() over (partition by g order by k, id) r from t;
+--
+tag: CREATE VIEW
+
+=== #47 (line 49)
+select * from v where r = 2 order by g limit 3;
+--
+columns: id (int4 23) | g (int4 23) | r (int8 20)
+row: 2440 | 0 | 2
+row: 1121 | 1 | 2
+row: 1642 | 2 | 2
+tag: SELECT 3
+
+=== #48 (line 50)
+select count(*) from v;
+--
+columns: count (int8 20)
+row: 5000
+tag: SELECT 1
+
+=== #49 (line 51)
+select id, 1 / (g - 3), row_number() over (partition by g order by id) from t order by id limit 1;
+--
+ERROR 22012 division by zero
+
+=== #50 (line 52)
+select count(*) from (select row_number() over (partition by 1 / g order by id) r from t) s;
+--
+ERROR 22012 division by zero
+
+=== #51 (line 53)
+insert into t values (5001, 1, 1, 1, 1, 'x', 'c', '2020-01-01', true, 123456789012345678901234567890.123, null);
+--
+tag: INSERT 0 1
+
+=== #52 (line 54)
+select id, r from (select id, row_number() over (order by free desc nulls last, id) r from t) s where r <= 2 order by r;
+--
+columns: id (int4 23) | r (int8 20)
+row: 5001 | 1
+row: 99 | 2
+tag: SELECT 2
+
+=== #53 (line 55)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #54 (line 56)
+delete from t where id > 100;
+--
+tag: DELETE 4901
+transaction status: T
+
+=== #55 (line 57)
+select count(*), max(r) from (select row_number() over (partition by g order by id) r from t) s;
+--
+columns: count (int8 20) | max (int8 20)
+row: 100 | 4
+tag: SELECT 1
+transaction status: T
+
+=== #56 (line 58)
+rollback;
+--
+tag: ROLLBACK
+
+=== #57 (line 59)
+drop schema columns_rank cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA

@@ -5,8 +5,10 @@ use super::*;
 /// The outcome for one group.
 pub(crate) enum Total {
     Count(i64),
-    /// A sum in units of the last of so many places, and of how many numbers.
-    Sum(i128,u32,i64),
+    /// A sum in units of the last of so many places, how many places it
+    /// shows, and of how many numbers it is.
+    Sum(i128,u32,u32,i64),
+    Values(crate::stats::Values),
     Float(f64,i64),
     Best(Value),
     Moments(crate::stats::Moments),
@@ -32,14 +34,18 @@ impl AggState {
         match (&mut state.value,total) {
             (Accumulator::Count(n),Total::Count(total)) => *n = total,
             // Nothing was added.
-            (_,Total::Sum(_,_,0) | Total::Float(_,0)) => {}
-            (Accumulator::SumInt(sum),Total::Sum(total,0,_)) => {
+            (_,Total::Sum(_,_,_,0) | Total::Float(_,0)) => {}
+            (Accumulator::SumInt(sum),Total::Sum(total,0,_,_)) => {
                 let Ok(total) = i64::try_from(total) else {
                     return Err(SqlError::new(codes::NUMERIC_VALUE_OUT_OF_RANGE,"bigint out of range".to_string()));
                 };
                 *sum = Some(total);
             }
-            (Accumulator::Numbers(a),Total::Sum(total,scale,count)) => a.add_sum(total,scale,count)?,
+            (Accumulator::Numbers(a),Total::Sum(total,scale,shown,count)) => if scale == shown { a.add_sum(total,scale,count)? } else {
+                let Some(Value::Number(sum)) = columns::shown(total,scale,shown) else { return Err(crate::scalar::bad()); };
+                a.add_total(&sum,count)?;
+            },
+            (Accumulator::Values(all),Total::Values(values)) => *all = values,
             (Accumulator::SumFloat(sum),Total::Float(total,count)) => {
                 *sum = Some(total);
                 if spec.func == AggFunc::Avg { state.count = count; }

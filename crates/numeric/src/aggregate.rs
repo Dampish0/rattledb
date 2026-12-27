@@ -110,8 +110,14 @@ impl Accumulator {
     /// Adds `count` numbers of the given scale whose sum in units of their
     /// last place is `sum`. Only for Sum and Avg.
     pub fn add_sum(&mut self, sum: i128, scale: u32, count: i64) -> Result<(), SqlError> {
+        self.add_total(&Numeric::of_units(sum, scale), count)
+    }
+
+    /// Adds `count` numbers whose sum is `sum`, which shows as many places as
+    /// the one with the most. Only for Sum and Avg.
+    pub fn add_total(&mut self, sum: &Numeric, count: i64) -> Result<(), SqlError> {
         self.count = self.count.checked_add(count).ok_or_else(overflow)?;
-        self.sum = self.sum.sum(&Numeric::of_units(sum, scale));
+        self.sum = self.sum.sum(sum);
         Ok(())
     }
 

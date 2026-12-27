@@ -24,13 +24,13 @@ An array holds one of these, and which rows are NULL:
 | Array | Types |
 |---|---|
 | 64-bit integers | `smallint`, `integer`, `bigint`, `boolean`, `date`, `time`, `timestamp`, `timestamptz` |
-| 64-bit integers with one common scale | `numeric` |
+| 64-bit integers with one common scale, and how many places each shows if that differs | `numeric` |
 | floating-point numbers | `double precision` |
 | the different texts, and which one each row has | `text`, `varchar`, `char(n)` |
 
-There is none for other types, and none for a `numeric` column in a leaf whose
-values have different scales, more than 16 places behind the point, or don't
-fit into 64 bits without the point.
+There is none for other types, and none for a `numeric` column in a leaf that
+has a value with more than 16 places behind the point, or one that doesn't fit
+into 64 bits without the point.
 
 ## Conditions
 
@@ -52,6 +52,8 @@ The expressions (`crates/engine/src/by_column/input.rs`) are
 - anything else on one column alone that isn't volatile and calls no function that a user wrote, such as
   `date_trunc('month', d)` or `length(x)`: it is evaluated once for each different value, and the results of up to
   4096 values are remembered for the rest of the query
+- the same on several columns together, such as `coalesce(st, 'x') || qty`: once for each different combination
+- `length(x)`, which reads the array alone
 
 Only the rows that pass are decoded. A condition that isn't in the list, or
 that fails with an error for some text, is tested on the rows that the others leave.
@@ -63,7 +65,7 @@ that fails with an error for some text, is tested on the rows that the others le
 - it reads one stored table that has no policy for the user and at least about 500 rows,
 - all of its conditions are in the list above,
 - it groups by columns or expressions that have arrays (not `double precision`), without `ROLLUP`, `CUBE` or several grouping sets, or not at all,
-- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, and `stddev` and `variance` of `double precision` with their variants, without `DISTINCT` or `ORDER BY`, and
+- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `stddev` and `variance` of `double precision` with their variants, without `DISTINCT` or `ORDER BY`, and `percentile_cont` and `percentile_disc` of numbers and dates with one constant fraction, and
 - their arguments are columns or expressions, and the conditions of a `FILTER` are in the list, too.
 
 `HAVING`, window functions, sorting and the output work on the groups as usual.
@@ -73,4 +75,35 @@ order of the rows. If a leaf has something that no array holds, or a product
 doesn't fit into 64 bits, its rows are read one by one, and an error then is that of the
 first row that causes it. After several such leaves the rest of the table is read that way.
 
+A percentile collects its values and looks for the one or two that it needs,
+which takes less than sorting them (`crates/engine/src/stats.rs`).
+
 [Several threads](parallel.md) share the leaves of a large table.
+
+## Joins
+
+A query that groups or adds up the rows of two tables, joined by `JOIN` or
+`LEFT JOIN` on one whole number of the same type in both, works on arrays too
+(`crates/engine/src/query/mates.rs`). The rows of one table wait, as in every
+hash join, and no two of them may have the same number. For each leaf of the
+other table the matches are looked up, and the columns of the matching rows
+become arrays next to its own. What reads only the waiting rows, such as
+`GROUP BY c.name`, is evaluated once for each of them.
+
+Joins of three or more tables, with `USING`, on other types or on several
+columns pass rows on, as described for [parallel joins](parallel.md).
+
+## The first rows
+
+`ORDER BY ... LIMIT` on one table compares the first sort key's array with the
+last row that is among the first so far, and makes only the rows that come
+before it (`crates/engine/src/query/first.rs`).
+
+## Numbers of rows
+
+If `row_number()`, `rank()` or `dense_rank()` is the only window call of a query
+on one table, partition, sort keys and the place of each row are packed into
+one integer of 64 or 128 bits, and these are sorted instead of rows
+(`crates/engine/src/query/ranked.rs`). A query around it that asks for
+`r = 1`, `r <= 3` or `r < 3` gets no more rows than that of each partition. One
+thread does this, also where several are allowed.
