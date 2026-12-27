@@ -30,8 +30,8 @@ const SLICE_MS: u64 = 5;
 /// would never lead to an image.
 const LONG_MS: u64 = 40;
 /// The most that is copied then, and the part of the budget that it may be.
-const LONG_SLICE: usize = 256 << 20;
-const PART: usize = 16;
+const LONG_SLICE: usize = 1 << 30;
+const PART: usize = 4;
 /// How long a slice waits for a moment without anyone at the gate before it
 /// queues up like the others.
 const POLITE_MS: u32 = 20;
