@@ -221,6 +221,30 @@ fn field(raw: &[u8]) -> Result<Option<Bytes<'_>>, SqlError> {
     })
 }
 
+/// How many bytes come before the first of `stops`, or the end. It looks at
+/// eight bytes at once.
+fn before<const N: usize>(data: &[u8], stops: [u8; N]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const TOPS: u64 = 0x8080_8080_8080_8080;
+    let wide = stops.map(|s| ONES.wrapping_mul(u64::from(s)));
+    let mut left = data;
+    while let Some((eight, rest)) = left.split_first_chunk::<8>() {
+        let word = u64::from_le_bytes(*eight);
+        let mut found = 0u64;
+        for w in &wide {
+            // The lowest bit set belongs to the first byte that is zero here.
+            let other = word ^ *w;
+            found |= other.wrapping_sub(ONES) & !other & TOPS;
+        }
+        if found != 0 {
+            return data.len().saturating_sub(left.len()).saturating_add((found.trailing_zeros() / 8) as usize);
+        }
+        left = rest;
+    }
+    let more = left.iter().position(|b| stops.contains(b)).unwrap_or(left.len());
+    data.len().saturating_sub(left.len()).saturating_add(more)
+}
+
 impl Input<'_, '_> {
     /// Reads a file of the server.
     fn read_file(&mut self, mut file: File) -> Response {
@@ -375,13 +399,16 @@ impl Input<'_, '_> {
         while let Some(&first) = data.first() {
             let mut plain = 0usize;
             if !self.ended && !self.cr && !self.escaped {
-                plain = data.iter().position(|&b| matches!(b, b'\n' | b'\r')
-                    || if s.csv { b == s.quote || b == s.escape } else { b == b'\\' }).unwrap_or(data.len());
+                plain = if s.csv { before(data, [b'\n', b'\r', s.quote, s.escape]) } else { before(data, [b'\n', b'\r', b'\\']) };
                 plain = plain.min((wire::MAX_MESSAGE_LENGTH as usize).saturating_sub(self.raw.len()));
             }
             if plain == 0 {
                 self.byte(first)?;
                 plain = 1;
+            } else if self.raw.is_empty() && !self.quoted && data.get(plain) == Some(&b'\n') {
+                // A whole row needs no copy of its own.
+                self.spool.push(data.get(..plain).unwrap_or(&[]))?;
+                plain = plain.saturating_add(1);
             } else {
                 self.raw.extend_from_slice(data.get(..plain).unwrap_or(&[]));
             }
@@ -529,7 +556,7 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
     // A row that ON_ERROR leaves out moves the bounds between pieces.
     let maker = if spec.ignore { None } else { engine.copy_maker(target)? };
     let shape = Shape { spec, fields: target.fields.clone(), maker, set, clock: engine.clock()?, end };
-    let crew = engine.copy_helpers(target, spool.pieces.len());
+    let crew = engine.copy_helpers(target, spool.pieces.len())?;
     if records == 0 && spec.header == CopyHeader::Match {
         *context = Some(format!("COPY {}, line 1: \"\"", name));
         names(spec, "", target)?;
@@ -547,8 +574,9 @@ fn rows(batch: &mut Batch, spec: &CopyStatement, name: &str, target: &mut engine
     };
     // The rows may have to be written again.
     spool.pieces = pieces;
-    drop(crew);
     result?;
+    store(batch, name, target, &shape, records, &mut counts, context)?;
+    drop(crew);
     *context = None;
     let skipped = counts.skipped;
     if skipped != 0 {
@@ -570,31 +598,69 @@ struct Counts {
     lines: usize,
     written: usize,
     skipped: usize,
+    /// Rows that are ready to be written, and the pieces that they are from,
+    /// each with its lines. They come after all that is counted here.
+    ready: Option<engine::Ready>,
+    pieces: Vec<(Piece, usize)>,
+    /// How many bytes of the data they are.
+    size: usize,
 }
 
-/// Writes a piece, which comes after all others so far.
+/// So many bytes of the data are written together once a COPY knows about how
+/// much room its rows take. Then few pages are written before they are full,
+/// and each leaf of an index that many keys go to is written once for them.
+const TOGETHER: usize = 4 << 20;
+const TYPICAL: usize = 1000;
+
+/// Writes a piece, which comes after all others so far, or keeps it until
+/// there are more.
 fn write(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: &Shape, made: Made,
          records: usize, counts: &mut Counts, context: &mut Option<String>) -> Response {
     let Made { piece, ready, lines, rows } = made;
     if let Some(ready) = ready {
         batch.check_cancel()?;
-        let count = ready.count();
-        let done = counts.records.saturating_add(count);
-        *context = None;
-        match batch.acquired()?.copy_ready(target, ready, (done, records)) {
-            Ok(true) => {
-                counts.records = done;
-                counts.lines = counts.lines.saturating_add(lines);
-                counts.written = counts.written.saturating_add(count);
-                return Ok(());
-            }
-            Ok(false) => {}
-            Err(e) => {
-                *context = Some(format!("COPY {}, line {}", name, counts.lines.saturating_add(lines)));
-                return Err(e.into());
-            }
+        counts.size = counts.size.saturating_add(piece.raw.len());
+        counts.pieces.push((piece, lines));
+        match &mut counts.ready { Some(before) => before.append(ready), None => counts.ready = Some(ready) }
+        if counts.records >= TYPICAL && counts.size < TOGETHER { return Ok(()); }
+        return store(batch, name, target, shape, records, counts, context);
+    }
+    store(batch, name, target, shape, records, counts, context)?;
+    write_rows(batch, name, target, shape, (piece, rows), records, counts, context)
+}
+
+/// Writes the rows that are ready.
+fn store(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: &Shape,
+         records: usize, counts: &mut Counts, context: &mut Option<String>) -> Response {
+    let Some(ready) = counts.ready.take() else { return Ok(()); };
+    let pieces = std::mem::take(&mut counts.pieces);
+    counts.size = 0;
+    batch.check_cancel()?;
+    let count = ready.count();
+    let done = counts.records.saturating_add(count);
+    let lines = pieces.iter().fold(counts.lines, |n, (_, lines)| n.saturating_add(*lines));
+    *context = None;
+    match batch.acquired()?.copy_ready(target, ready, (done, records)) {
+        Ok(true) => {
+            counts.records = done;
+            counts.lines = lines;
+            counts.written = counts.written.saturating_add(count);
+        }
+        Ok(false) => for (piece, _) in pieces {
+            write_rows(batch, name, target, shape, (piece, Vec::new()), records, counts, context)?;
+        }
+        Err(e) => {
+            *context = Some(format!("COPY {}, line {}", name, lines));
+            return Err(e.into());
         }
     }
+    Ok(())
+}
+
+/// Writes the rows of a piece one by one, with their values as far as a thread
+/// has made them.
+fn write_rows(batch: &mut Batch, name: &str, target: &mut engine::CopyTarget, shape: &Shape, (piece, rows): (Piece, Vec<Option<Given>>),
+         records: usize, counts: &mut Counts, context: &mut Option<String>) -> Response {
     let mut rows = rows.into_iter();
     for raw in Records(&piece.raw) {
         if let Err(e) = batch.check_cancel() {
@@ -896,7 +962,7 @@ fn fields<'a>(s: &CopyStatement, text: &'a str, width: usize) -> Result<Vec<Fiel
         let start = pos;
         // Most fields have nothing to unescape.
         let plain = raw.get(start..).unwrap_or_default();
-        let length = plain.iter().position(|&b| b == s.delimiter || b == special).unwrap_or(plain.len());
+        let length = before(plain, [s.delimiter, special]);
         if plain.get(length) != Some(&special) {
             let field = plain.get(..length).unwrap_or_default();
             result.push(if field == s.null.as_bytes() {
@@ -1241,6 +1307,21 @@ mod tests {
         assert!(header(whole.get(..18).unwrap_or(&[])).is_ok_and(|n| n.is_none()));
         assert!(header(b"PGCOPY\n\xff\n\n\0").is_err());
         assert!(header(b"PGCOPY\n\xff\r\n\0\0\x01\0\0").is_err());
+    }
+
+    #[test]
+    fn finds_the_first_stop() {
+        for at in 0..40usize {
+            for len in at..40 {
+                let mut data = vec![b'x'; len];
+                // A byte that only differs in its low bit must not count.
+                if let Some(b) = data.get_mut(at) { *b = b'\n'; }
+                if let Some(b) = data.get_mut(at.saturating_add(1)) { *b = b'\n' ^ 1; }
+                if let Some(b) = data.get_mut(at.saturating_add(3)) { *b = b'\t'; }
+                assert!(before(&data, [b'\t', b'\n']) == at.min(len));
+                assert!(before(&data, [b'\r']) == len);
+            }
+        }
     }
 
     #[test]

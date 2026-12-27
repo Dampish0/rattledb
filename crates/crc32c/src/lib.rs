@@ -1,6 +1,6 @@
 //! CRC32C (Castagnoli), the checksum on rattleDB's pages and WAL records.
 //!
-//! Table-driven, one byte at a time. `crc32c(b"123456789") == 0xe3069283`.
+//! Table-driven, eight bytes at a time. `crc32c(b"123456789") == 0xe3069283`.
 //!
 //! The code is in `castagnoli.rt`, whose contracts say that its results are those of the bit-at-a-time definition in
 //! `specs/Lib.antt`; the build proves it (docs/proofs.md).

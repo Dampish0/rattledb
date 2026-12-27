@@ -4,6 +4,12 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## Unreleased
+
+### Changed
+
+- `COPY FROM` takes about half the processor time, and loads into a table with a primary key or another unique index no longer look up each key by itself: 2,000,000 rows take 2 s instead of 30 s in our measurements.
+
 ## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.

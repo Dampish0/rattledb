@@ -617,5 +617,18 @@ mod tests {
         assert!(compare(&v, &Value::Bpchar(String::from("x"))) == Ok(Some(Ordering::Equal)));
         assert!(cast(&v, Type::Bpchar, Type::Text) == Ok(Value::Text(String::from("x"))));
         assert!(crate::bpchar("xyz", 1, false).is_err());
+        for n in [0, 1, 63, 64, 65, 200] {
+            // One byte for each character, and more.
+            for (s, all) in [("x", "x"), ("\u{e9}", "\u{e9}"), ("", "")] {
+                let fits = s.is_empty() || n > 0;
+                let short = if fits { all } else { "" };
+                let full = Value::Bpchar(format!("{}{}", short, " ".repeat(n - short.chars().count())));
+                assert!(crate::bpchar(s, n, true) == Ok(full.clone()));
+                if fits { assert!(crate::bpchar(s, n, false) == Ok(full)); } else { assert!(crate::bpchar(s, n, false).is_err()); }
+            }
+        }
+        // Spaces that don't fit are left out, other characters aren't.
+        assert!(crate::bpchar("ab   ", 3, false) == Ok(Value::Bpchar(String::from("ab "))));
+        assert!(crate::bpchar("ab c", 3, false).is_err());
     }
 }

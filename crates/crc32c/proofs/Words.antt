@@ -2,12 +2,14 @@
 -- eight steps of its low byte, combined with the register shifted down by eight.
 
 from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
-from Rattle.crc32c.specs use bit_step, bit_steps, polynomial
+from Rattle.crc32c.specs use bit_step, bit_steps, byte_step, polynomial
 from native.Bits use
     bit_and-two-pow-sub-one, bit_xor-div-two-pow, bit_xor-zero, bit_xor_assoc, bit_xor_comm, bit_xor_left_comm,
     bit_xor_step, mul-two-pow-bit_xor
 from native.Bool use eqb
+from native.List use length
 from std.Bool use cond
+from std.List use List, [], foldl, ◌∷◌
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- What a step subtracts when the bit that falls out is `p`.
@@ -79,3 +81,24 @@ eight_steps r byte small =
     ∙ ap (λ v. bit_xor v (bit_steps 8 low)) (bit_steps_shifts 8 high ∙ top)
     ∙ bit_xor_comm (r / 256) (bit_steps 8 low)
     ∙ ap (λ v. bit_xor (bit_steps 8 v) (r / 256)) (sym masked)
+
+-- `k` times eight steps.
+abbrev pub turns : ℕ → ℕ → ℕ
+turns zero r = r
+turns (suc k) r = turns k (bit_steps 8 r)
+
+-- What is added to the register before some bytes only moves on while they are read.
+pub spread : (bytes : List ℕ) (x y : ℕ)
+    → foldl byte_step (bit_xor x y) bytes ≡ bit_xor (turns (length bytes) x) (foldl byte_step y bytes)
+spread [] x y = refl
+spread (b ∷ bytes) x y =
+    ap (λ v. foldl byte_step v bytes) (ap (bit_steps 8) (bit_xor_assoc x y b) ∙ bit_steps_xor 8 x (bit_xor y b))
+    ∙ spread bytes (bit_steps 8 x) (bit_steps 8 (bit_xor y b))
+
+-- The first of some bytes adds what it becomes in as many turns as there are bytes.
+pub peel : (r b : ℕ) (bytes : List ℕ) → b < 256
+    → foldl byte_step r (b ∷ bytes)
+      ≡ bit_xor (turns (suc (length bytes)) (bit_and (bit_xor r b) 255)) (foldl byte_step (r / 256) bytes)
+peel r b bytes small =
+    ap (λ v. foldl byte_step v bytes) (eight_steps r b small)
+    ∙ spread bytes (bit_steps 8 (bit_and (bit_xor r b) 255)) (r / 256)

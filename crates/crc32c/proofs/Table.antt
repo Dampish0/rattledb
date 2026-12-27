@@ -1,20 +1,20 @@
--- The 256 entries: entry `i` is `i` after eight steps.
+-- The entries of the tables: entry `i` of the first is `i` after eight steps, and each later table goes on by eight.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from Rattle.crc32c.specs use bit_steps
+from Rattle.crc32c.crate.proofs.Words use turns
 from native.List use get_elem?
 from std.List use List, [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
--- The `n` entries from `first` on, as the definition gives them.
-abbrev pub entries : ℕ → ℕ → List ℕ
-entries zero first = []
-entries (suc n) first = bit_steps 8 first ∷ entries n (suc first)
+-- The `n` entries from `first` on, each `k` turns of eight steps later.
+abbrev pub entries : ℕ → ℕ → ℕ → List ℕ
+entries k zero first = []
+entries k (suc n) first = turns k first ∷ entries k n (suc first)
 
-pub entry : (n first i v : ℕ) → get_elem? (entries n first) i ≡ some v → v ≡ bit_steps 8 (first + i)
-entry zero first i v found = absurd grind
-entry (suc n) first zero v found = grind
-entry (suc n) first (suc i) v found =
+pub entry : (k n first i v : ℕ) → get_elem? (entries k n first) i ≡ some v → v ≡ turns k (first + i)
+entry k zero first i v found = absurd grind
+entry k (suc n) first zero v found = grind
+entry k (suc n) first (suc i) v found =
     let same : suc first + i ≡ first + suc i = omega in
-    entry n (suc first) i v found ∙ ap (bit_steps 8) same
+    entry k n (suc first) i v found ∙ ap (turns k) same

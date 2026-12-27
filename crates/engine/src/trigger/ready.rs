@@ -45,6 +45,13 @@ struct Keys {
 impl Ready {
     /// How many rows there are.
     pub fn count(&self) -> usize { self.rows.len() }
+
+    /// Adds the rows after these, made by the same `Maker`.
+    pub fn append(&mut self, mut next: Ready) {
+        if self.rows.is_empty() { *self = next; return; }
+        self.rows.append(&mut next.rows);
+        for (keys,more) in self.keys.iter_mut().zip(next.keys) { keys.all.extend(more.all); }
+    }
 }
 
 impl Maker {

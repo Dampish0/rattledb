@@ -711,6 +711,35 @@ fn runs_follow_the_model() {
     }
 }
 
+/// `lacks` says of many keys what `has` says of each.
+#[test]
+fn many_keys_are_looked_up_at_once() {
+    let s = spec(Type::Int4, false);
+    let (tree, log) = start("lacks", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let encoded = |k: i32| s.key(&[Value::Int4(k)]).unwrap();
+    assert!(tree.lacks(&[encoded(1), encoded(2)]) == Ok(true));
+    // Every third key, some of them several times and across leaves.
+    for k in (0..9000).step_by(3) {
+        for tid in 0..if k % 900 == 0 { 700 } else { 1 } { tree.insert(&[Value::Int4(k)], (tid, 1), &mut append).unwrap(); }
+    }
+    let free: Vec<Vec<u8>> = (-50..9100).filter(|k| k % 3 != 0 || *k < 0 || *k >= 9000).map(encoded).collect();
+    assert!(tree.lacks::<Vec<u8>>(&[]) == Ok(true));
+    assert!(tree.lacks(&free) == Ok(true));
+    for k in (0..9000).step_by(3) {
+        assert!(tree.has(&encoded(k)) == Ok(true) && tree.lacks(&[encoded(k)]) == Ok(false));
+    }
+    // One that is there, among many that aren't.
+    for k in [0, 3, 900, 4500, 8100, 8997] {
+        let mut keys = free.clone();
+        let at = keys.partition_point(|f| *f < encoded(k));
+        keys.insert(at, encoded(k));
+        assert!(tree.lacks(&keys) == Ok(false));
+        assert!(tree.lacks(keys.get(at..).unwrap()) == Ok(false));
+        assert!(tree.lacks(keys.get(..at).unwrap()) == Ok(true));
+    }
+}
+
 /// Keys that arrive in order leave full leaves behind, singly or in runs.
 #[test]
 fn rising_keys_fill_leaves() {

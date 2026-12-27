@@ -8,6 +8,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 /// The most bytes that wait to be prepared or finished. A piece that is
 /// larger goes by itself.
 const AHEAD: usize = 4 << 20;
+/// So many small pieces can wait even for one thread.
+const LINED: usize = 64;
 
 /// What the threads hand each other.
 struct Line<J,M> {
@@ -72,7 +74,9 @@ impl<J,M> Desk<J,M> {
         self.more.notify_all();
     }
 
-    /// Reads pieces ahead of those it finishes, `most` at a time.
+    /// Reads pieces ahead of those it finishes, at least `most` at a time if
+    /// they are small, and more while a long `take` would leave the threads
+    /// without any.
     fn drive<E>(&self, most: usize, next: &mut dyn FnMut() -> Result<Option<(J,usize)>,E>, make: &(dyn Fn(J) -> M + Sync),
         take: &mut dyn FnMut(M) -> Result<(),E>) -> Result<(),E> {
         let mut sizes: VecDeque<usize> = VecDeque::new();
@@ -80,7 +84,7 @@ impl<J,M> Desk<J,M> {
         let mut failed = None;
         let mut ended = false;
         loop {
-            while !ended && sizes.len() < most && (held < AHEAD || sizes.is_empty()) {
+            while !ended && sizes.len() < most.max(LINED) && (held < AHEAD || sizes.is_empty()) {
                 match next() {
                     Ok(Some((job,size))) => {
                         self.put(taken.saturating_add(sizes.len()),job);

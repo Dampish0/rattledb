@@ -48,6 +48,41 @@ impl Btree {
         Ok(found)
     }
 
+    /// Whether no pair has any of these encoded logical keys, which rise. Each
+    /// leaf is read once for all of the keys that belong there.
+    pub fn lacks<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<bool, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if meta.root == 0 { return Ok(true); }
+        let mut left = keys;
+        while let Some(first) = left.first() {
+            let (n, guard) = self.descend(&meta, Some(first.as_ref()), false)?;
+            let mut leaf = self.leaf(&meta, n, guard.page()?)?;
+            drop(guard);
+            // The first pair behind the first key may be in a later leaf.
+            let limit = self.pool.files().num_pages(self.rel)?;
+            let mut steps = 0;
+            while leaf.below(first.as_ref())? == leaf.len() {
+                if leaf.right == 0 { return Ok(true); }
+                if steps >= limit { return Err(corrupt()); }
+                steps = steps.saturating_add(1);
+                let guard = self.pool.pin_read(self.rel, leaf.right)?;
+                leaf = self.leaf(&meta, leaf.right, guard.page()?)?;
+            }
+            let mut done = 0usize;
+            for key in left {
+                let key = key.as_ref();
+                let at = leaf.below(key)?;
+                // Those behind this leaf are looked up from the top.
+                if at == leaf.len() { break; }
+                if leaf.key(at)?.starts_with(key) { return Ok(false); }
+                done = done.saturating_add(1);
+            }
+            left = left.get(done.max(1)..).unwrap_or_default();
+        }
+        Ok(true)
+    }
+
     /// Visit encoded logical keys and TIDs in index order. Return false to stop.
     /// No pin is held during a visit. Do not reenter this index from the callback.
     pub fn range<F>(&self, lower: Bound<'_>, upper: Bound<'_>, direction: Direction, visit: F)

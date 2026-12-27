@@ -313,6 +313,9 @@ impl Heap {
             page::set_lsn(&mut image, lsn);
             hints.remember(n, heap_page::capacity(&image)?);
             self.pool.put_new(self.rel, n, image)?;
+            // Its room is known, so if that of all before it is, no survey has
+            // to read it again.
+            if hints.surveyed == n { hints.surveyed = n.saturating_add(1); }
             hints.last = Some(n);
             for slot in 0..part.len() { tids.push((n, u16::try_from(slot).map_err(|_| internal())?)); }
             n = n.saturating_add(1);
@@ -643,6 +646,26 @@ mod tests {
         assert!(noted.all.iter().any(|(n, _, used, _, _)| *n == 1 && *used == vec![0]));
         let long = [0; 9000];
         assert!(heap.insert_run(&[&long[..]], &mut noted).is_err());
+    }
+
+    #[test]
+    fn new_pages_need_no_survey() {
+        let wal = Arc::new(TestWal(Mutex::new(0)));
+        let path = crate::scratch("new_pages");
+        let heap = open(&path, true, wal.clone());
+        let rows: Vec<&[u8]> = vec![&[5; 3000]; 40];
+        let mut noted = Noted { wal: wal.clone(), all: Vec::new() };
+        heap.insert_run(&rows, &mut noted).unwrap();
+        assert!(!heap.survey().unwrap());
+        heap.pool.flush_all().unwrap();
+        drop(heap);
+        // After pages that nobody has looked at, they have to wait for that.
+        let again = open(&path, false, wal.clone());
+        let known = again.pool.files().num_pages(7).unwrap();
+        again.append_run(&[&rows[..2]], &mut noted).unwrap();
+        for _ in 0..known { assert!(again.survey().unwrap()); }
+        while again.survey().unwrap() {}
+        assert!(again.hints.lock().unwrap().surveyed == again.pool.files().num_pages(7).unwrap());
     }
 
     #[test]

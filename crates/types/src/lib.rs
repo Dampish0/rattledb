@@ -613,13 +613,30 @@ pub fn bpchar(s: &str, n: usize, explicit: bool) -> Result<Value, SqlError> {
     if n > 10485760 {
         return Err(SqlError::new(codes::INVALID_PARAMETER_VALUE, String::from("length for type char cannot exceed 10485760")));
     }
+    // Most texts have one byte for each character, and fit.
+    if s.len() <= n && s.is_ascii() {
+        let mut out = String::with_capacity(n);
+        out.push_str(s);
+        pad(&mut out, n.saturating_sub(s.len()));
+        return Ok(Value::Bpchar(out));
+    }
     let mut chars = s.chars();
     let mut out: String = chars.by_ref().take(n).collect();
     if !explicit && chars.any(|c| c != ' ') {
         return Err(SqlError::new(codes::STRING_DATA_RIGHT_TRUNCATION, format!("value too long for type character({})", n)));
     }
-    for _ in out.chars().count()..n { out.push(' '); }
+    let has = out.chars().count();
+    pad(&mut out, n.saturating_sub(has));
     Ok(Value::Bpchar(out))
+}
+
+/// Adds so many spaces.
+fn pad(out: &mut String, mut n: usize) {
+    const SPACES: &str = "                                                                ";
+    while let Some(some) = SPACES.get(..n.min(SPACES.len())).filter(|some| !some.is_empty()) {
+        out.push_str(some);
+        n = n.saturating_sub(some.len());
+    }
 }
 
 /// Input adapter for callers constructing a version-one row fixture.
