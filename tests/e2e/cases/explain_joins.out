@@ -1,0 +1,257 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE ej_a (id int, name text, city text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+CREATE TABLE ej_b (id int, a int, amount int, d date);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+CREATE TABLE ej_c (a int, note text);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+INSERT INTO ej_a SELECT i, 'n' || i, 't' || i % 50 FROM generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #5 (line 6)
+INSERT INTO ej_b SELECT i, i % 2000 + 1, i % 997, date '2024-01-01' + i % 300 FROM generate_series(1, 8000) i;
+--
+tag: INSERT 0 8000
+
+=== #6 (line 7)
+INSERT INTO ej_c SELECT i, 'c' || i FROM generate_series(1, 20) i;
+--
+tag: INSERT 0 20
+
+=== #7 (line 8)
+ANALYZE ej_a;
+--
+tag: ANALYZE
+
+=== #8 (line 9)
+ANALYZE ej_b;
+--
+tag: ANALYZE
+
+=== #9 (line 10)
+ANALYZE ej_c;
+--
+tag: ANALYZE
+
+=== #10 (line 11)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b JOIN ej_a ON ej_b.a = ej_a.id;
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Join
+row: "  Hash Cond: (ej_b.a = ej_a.id)"
+row: "  ->  Seq Scan on ej_b"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a"
+tag: EXPLAIN
+
+=== #11 (line 12)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b JOIN ej_a a ON b.a = a.id AND b.amount < length(a.name);
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Join
+row: "  Hash Cond: (b.a = a.id)"
+row: "  Join Filter: (b.amount < length(a.name))"
+row: "  ->  Seq Scan on ej_b b"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a a"
+tag: EXPLAIN
+
+=== #12 (line 13)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b JOIN ej_a a ON b.a = a.id WHERE b.amount > 5 AND a.city = 't3';
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Join
+row: "  Hash Cond: (b.a = a.id)"
+row: "  ->  Seq Scan on ej_b b"
+row: "        Filter: (amount > 5)"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a a"
+row: "              Filter: (city = 't3'::text)"
+tag: EXPLAIN
+
+=== #13 (line 14)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b LEFT JOIN ej_a a ON b.a = a.id AND a.city <> 't3';
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Left Join
+row: "  Hash Cond: (b.a = a.id)"
+row: "  ->  Seq Scan on ej_b b"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a a"
+row: "              Filter: (city <> 't3'::text)"
+tag: EXPLAIN
+
+=== #14 (line 15)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b LEFT JOIN ej_a a ON b.a = a.id WHERE coalesce(a.city, 'x') = 'x';
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Left Join
+row: "  Hash Cond: (b.a = a.id)"
+row: "  Filter: (COALESCE(a.city, 'x'::text) = 'x'::text)"
+row: "  ->  Seq Scan on ej_b b"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a a"
+tag: EXPLAIN
+
+=== #15 (line 16)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b LEFT JOIN ej_a a ON b.a = a.id AND b.amount > 7;
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Left Join
+row: "  Hash Cond: (b.a = a.id)"
+row: "  Join Filter: (b.amount > 7)"
+row: "  ->  Seq Scan on ej_b b"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_a a"
+tag: EXPLAIN
+
+=== #16 (line 17)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a FULL JOIN ej_c c ON a.id = c.a;
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Full Join
+row: "  Hash Cond: (a.id = c.a)"
+row: "  ->  Seq Scan on ej_a a"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_c c"
+tag: EXPLAIN
+
+=== #17 (line 18)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a RIGHT JOIN ej_c c ON a.id = c.a;
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Right Join
+row: "  Hash Cond: (a.id = c.a)"
+row: "  ->  Seq Scan on ej_a a"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_c c"
+tag: EXPLAIN
+
+=== #18 (line 19)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b x JOIN ej_c y USING (a) WHERE y.note < 'c5';
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Join
+row: "  Hash Cond: (x.a = y.a)"
+row: "  ->  Seq Scan on ej_b x"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_c y"
+row: "              Filter: (note < 'c5'::text)"
+tag: EXPLAIN
+
+=== #19 (line 20)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b, ej_a a WHERE b.a = a.id ORDER BY b.d, a.name DESC;
+--
+columns: "QUERY PLAN" (text 25)
+row: Sort
+row: "  Sort Key: b.d, a.name DESC"
+row: "  ->  Hash Join"
+row: "        Hash Cond: (b.a = a.id)"
+row: "        ->  Seq Scan on ej_b b"
+row: "        ->  Hash"
+row: "              ->  Seq Scan on ej_a a"
+tag: EXPLAIN
+
+=== #20 (line 21)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a, ej_c c WHERE a.id > c.a;
+--
+columns: "QUERY PLAN" (text 25)
+row: Nested Loop
+row: "  Join Filter: (a.id > c.a)"
+row: "  ->  Seq Scan on ej_a a"
+row: "  ->  Materialize"
+row: "        ->  Seq Scan on ej_c c"
+tag: EXPLAIN
+
+=== #21 (line 22)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a LEFT JOIN ej_c c ON a.id < c.a;
+--
+columns: "QUERY PLAN" (text 25)
+row: Nested Loop Left Join
+row: "  Join Filter: (a.id < c.a)"
+row: "  ->  Seq Scan on ej_a a"
+row: "  ->  Materialize"
+row: "        ->  Seq Scan on ej_c c"
+tag: EXPLAIN
+
+=== #22 (line 23)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a JOIN ej_b b ON a.id = b.a WHERE 1 = 2;
+--
+columns: "QUERY PLAN" (text 25)
+row: Result
+row: "  One-Time Filter: false"
+tag: EXPLAIN
+
+=== #23 (line 24)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_b b JOIN (VALUES (1), (2)) v ON true;
+--
+columns: "QUERY PLAN" (text 25)
+row: Nested Loop
+row: "  ->  Seq Scan on ej_b b"
+row: "  ->  Materialize"
+row: "        ->  Values Scan on \"*VALUES*\""
+tag: EXPLAIN
+
+=== #24 (line 25)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_c c, LATERAL (SELECT * FROM ej_b b WHERE b.a = c.a ORDER BY b.d LIMIT 2) x;
+--
+columns: "QUERY PLAN" (text 25)
+row: Nested Loop
+row: "  ->  Seq Scan on ej_c c"
+row: "  ->  Limit"
+row: "        ->  Sort"
+row: "              Sort Key: b.d"
+row: "              ->  Seq Scan on ej_b b"
+row: "                    Filter: (a = c.a)"
+tag: EXPLAIN
+
+=== #25 (line 26)
+EXPLAIN (COSTS OFF) SELECT * FROM ej_a a TABLESAMPLE system (50) JOIN ej_c c ON a.id = c.a;
+--
+columns: "QUERY PLAN" (text 25)
+row: Hash Join
+row: "  Hash Cond: (a.id = c.a)"
+row: "  ->  Sample Scan on ej_a a"
+row: "        Sampling: system ('50'::real)"
+row: "  ->  Hash"
+row: "        ->  Seq Scan on ej_c c"
+tag: EXPLAIN
+
+=== #26 (line 27)
+EXPLAIN (COSTS OFF, FORMAT JSON) SELECT * FROM ej_b b JOIN ej_a a ON b.a = a.id WHERE a.city = 't3';
+--
+columns: "QUERY PLAN" (? 114)
+row: "[\n  {\n    \"Plan\": {\n      \"Node Type\": \"Hash Join\",\n      \"Parallel Aware\": false,\n      \"Async Capable\": false,\n      \"Join Type\": \"Inner\",\n      \"Inner Unique\": false,\n      \"Hash Cond\": \"(b.a = a.id)\",\n      \"Plans\": [\n        {\n          \"Node Type\": \"Seq Scan\",\n          \"Parent Relationship\": \"Outer\",\n          \"Parallel Aware\": false,\n          \"Async Capable\": false,\n          \"Relation Name\": \"ej_b\",\n          \"Alias\": \"b\"\n        },\n        {\n          \"Node Type\": \"Hash\",\n          \"Parent Relationship\": \"Inner\",\n          \"Parallel Aware\": false,\n          \"Async Capable\": false,\n          \"Plans\": [\n            {\n              \"Node Type\": \"Seq Scan\",\n              \"Parent Relationship\": \"Outer\",\n              \"Parallel Aware\": false,\n              \"Async Capable\": false,\n              \"Relation Name\": \"ej_a\",\n              \"Alias\": \"a\",\n              \"Filter\": \"(city = 't3'::text)\"\n            }\n          ]\n        }\n      ]\n    }\n  }\n]"
+tag: EXPLAIN
+
+=== #27 (line 28)
+EXPLAIN (COSTS OFF, FORMAT JSON) SELECT * FROM ej_a a FULL JOIN ej_c c ON a.id = c.a;
+--
+columns: "QUERY PLAN" (? 114)
+row: "[\n  {\n    \"Plan\": {\n      \"Node Type\": \"Hash Join\",\n      \"Parallel Aware\": false,\n      \"Async Capable\": false,\n      \"Join Type\": \"Full\",\n      \"Inner Unique\": false,\n      \"Hash Cond\": \"(a.id = c.a)\",\n      \"Plans\": [\n        {\n          \"Node Type\": \"Seq Scan\",\n          \"Parent Relationship\": \"Outer\",\n          \"Parallel Aware\": false,\n          \"Async Capable\": false,\n          \"Relation Name\": \"ej_a\",\n          \"Alias\": \"a\"\n        },\n        {\n          \"Node Type\": \"Hash\",\n          \"Parent Relationship\": \"Inner\",\n          \"Parallel Aware\": false,\n          \"Async Capable\": false,\n          \"Plans\": [\n            {\n              \"Node Type\": \"Seq Scan\",\n              \"Parent Relationship\": \"Outer\",\n              \"Parallel Aware\": false,\n              \"Async Capable\": false,\n              \"Relation Name\": \"ej_c\",\n              \"Alias\": \"c\"\n            }\n          ]\n        }\n      ]\n    }\n  }\n]"
+tag: EXPLAIN
+
+=== #28 (line 29)
+EXPLAIN (COSTS OFF, FORMAT YAML) SELECT * FROM ej_b b LEFT JOIN ej_a a ON b.a = a.id;
+--
+columns: "QUERY PLAN" (text 25)
+row: "- Plan: \n    Node Type: \"Hash Join\"\n    Parallel Aware: false\n    Async Capable: false\n    Join Type: \"Left\"\n    Inner Unique: false\n    Hash Cond: \"(b.a = a.id)\"\n    Plans: \n      - Node Type: \"Seq Scan\"\n        Parent Relationship: \"Outer\"\n        Parallel Aware: false\n        Async Capable: false\n        Relation Name: \"ej_b\"\n        Alias: \"b\"\n      - Node Type: \"Hash\"\n        Parent Relationship: \"Inner\"\n        Parallel Aware: false\n        Async Capable: false\n        Plans: \n          - Node Type: \"Seq Scan\"\n            Parent Relationship: \"Outer\"\n            Parallel Aware: false\n            Async Capable: false\n            Relation Name: \"ej_a\"\n            Alias: \"a\""
+tag: EXPLAIN
+
+=== #29 (line 30)
+DROP TABLE ej_a, ej_b, ej_c;
+--
+tag: DROP TABLE

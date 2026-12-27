@@ -162,6 +162,61 @@ impl Split {
     }
 }
 
+/// Takes out of the sub-queries in the WHERE `b` what they ask of the row
+/// around them alone. In `a NOT IN (SELECT v FROM t WHERE x > 1 AND k = 2)`
+/// with an outer `x`, the sub-query is then the same for every row, and `x > 1`
+/// decides whether it counts: PostgreSQL's one-time filter. Rows have `width`
+/// columns, those further out included.
+pub(super) fn part(db: &Engine, b: &mut Bound, width: usize) {
+    let (gate, all) = match &mut b.kind {
+        Kind::And(x, y) | Kind::Or(x, y) => {
+            part(db, x, width);
+            return part(db, y, width);
+        }
+        Kind::Not(x) => return part(db, x, width),
+        Kind::Exists(plan) => (plan.gate(db, width), false),
+        Kind::Quantified { left, ty, all, plan, .. } if query::repeatable(left)
+            && matches!(plan.targets.as_slice(), [t] if t.bound.ty == *ty) => (plan.gate(db, width), *all),
+        _ => return,
+    };
+    let Some(gate) = gate else { return; };
+    let pos = b.pos;
+    // Of no rows, anything is true of all and nothing of any.
+    let gate = Bound::new(Kind::IsBool { operand: Box::new(gate), value: Some(true), negated: all }, Type::Bool, pos);
+    let rest = std::mem::replace(b, Bound::new(Kind::Const(Value::Null), Type::Bool, pos));
+    let (gate, rest) = (Box::new(gate), Box::new(rest));
+    *b = Bound::new(if all { Kind::Or(gate, rest) } else { Kind::And(gate, rest) }, Type::Bool, pos);
+}
+
+impl Plan {
+    /// The conditions on the row around it, of `outer` columns, if without
+    /// them it has the same rows for each. It then no longer has them. All
+    /// that can fail or change stays where it is.
+    fn gate(&mut self, db: &Engine, outer: usize) -> Option<Bound> {
+        if self.alone() || self.id.0.is_none() || !self.one_block() || !self.leaves_one() { return None; }
+        let (mut gates, mut own) = (Vec::new(), Vec::new());
+        for term in access::terms(self.filter.as_ref()) {
+            if !join::quiet(term) { return None; }
+            match reads(term, self.width)? {
+                (true, true) => return None,
+                (false, true) => gates.push(outside(term, self.width)?),
+                (_, false) => own.push(term.clone()),
+            }
+        }
+        if gates.is_empty() || !self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound)).all(join::quiet)
+            || !self.steady(&query::Execution::new(db)) { return None; }
+        let and = |a: Bound, b: Bound| Bound::new(Kind::And(Box::new(a), Box::new(b)), Type::Bool, 0);
+        let before = std::mem::replace(&mut self.filter, own.into_iter().reduce(and));
+        let mut read = vec![false; outer];
+        if !self.reads_around(&mut read) || read.contains(&true) {
+            self.filter = before;
+            return None;
+        }
+        self.fixed.0 = self.id.0;
+        gates.into_iter().reduce(and)
+    }
+}
+
 impl Sides {
     /// Whether no row can match `outer`, as far as the conditions on it say.
     fn shut(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {

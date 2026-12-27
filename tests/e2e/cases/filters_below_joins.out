@@ -1,0 +1,314 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table fj_a(x int, t text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create table fj_b(y int, u text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into fj_a values (1,'a'),(2,'b'),(3,null),(null,'d');
+--
+tag: INSERT 0 4
+
+=== #4 (line 5)
+insert into fj_b values (0,'p'),(1,'q'),(null,'r');
+--
+tag: INSERT 0 3
+
+=== #5 (line 6)
+select * from (select a.x+b.y c1 from fj_a a left join fj_b b on true) r where r.c1 in (1,2) order by 1;
+--
+columns: c1 (int4 23)
+row: 1
+row: 2
+row: 2
+tag: SELECT 3
+
+=== #6 (line 7)
+select * from (select a.x+b.y c1, a.t from fj_a a cross join fj_b b) r where r.c1 = 2 and r.t <> 'z' order by 1,2;
+--
+columns: c1 (int4 23) | t (text 25)
+row: 2 | a
+row: 2 | b
+tag: SELECT 2
+
+=== #7 (line 8)
+select * from (select a.x+b.y c1, b.u from fj_a a left join fj_b b on a.x = b.y) r where r.c1 is null order by u nulls last;
+--
+columns: c1 (int4 23) | u (text 25)
+row: NULL | NULL
+row: NULL | NULL
+row: NULL | NULL
+tag: SELECT 3
+
+=== #8 (line 9)
+select count(*) from (select coalesce(b.u,'none') c from fj_a a left join fj_b b on a.x = b.y) r where r.c = 'none';
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #9 (line 10)
+select count(*) from (select coalesce(b.u,'none') c from fj_a a full join fj_b b on a.x = b.y) r where r.c in ('none','p');
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #10 (line 11)
+select * from (select a.x, b.y from fj_a a left join fj_b b on a.x = b.y) r where not (r.y is not null) order by 1;
+--
+columns: x (int4 23) | y (int4 23)
+row: 2 | NULL
+row: 3 | NULL
+row: NULL | NULL
+tag: SELECT 3
+
+=== #11 (line 13)
+select * from (select a.x+1 c from fj_a a left join fj_b b on true order by 1 limit 2) r where r.c in (3,4);
+--
+columns: c (int4 23)
+tag: SELECT 0
+
+=== #12 (line 14)
+select * from (select distinct a.x+1 c from fj_a a, fj_b b) r where r.c in (3,4) order by 1;
+--
+columns: c (int4 23)
+row: 3
+row: 4
+tag: SELECT 2
+
+=== #13 (line 15)
+select * from (select a.x+1 c, count(*) n from fj_a a, fj_b b group by 1) r where r.c in (3,4) and r.n in (3) order by 1;
+--
+columns: c (int4 23) | n (int8 20)
+row: 3 | 3
+row: 4 | 3
+tag: SELECT 2
+
+=== #14 (line 16)
+select * from (select a.x+1 c, row_number() over (order by a.x) n from fj_a a) r where r.c in (3,4) order by 1;
+--
+columns: c (int4 23) | n (int8 20)
+row: 3 | 2
+row: 4 | 3
+tag: SELECT 2
+
+=== #15 (line 18)
+select * from (select 1/a.x c from fj_a a, fj_b b) r where r.c in (1);
+--
+columns: c (int4 23)
+row: 1
+row: 1
+row: 1
+tag: SELECT 3
+
+=== #16 (line 19)
+select * from (select 1/(a.x-1) c from fj_a a, fj_b b) r where r.c in (1);
+--
+ERROR 22012 division by zero
+
+=== #17 (line 21)
+create sequence fj_s;
+--
+tag: CREATE SEQUENCE
+
+=== #18 (line 22)
+select count(*) from (select nextval('fj_s') c from fj_a a, fj_b b) r where r.c in (1,2,3);
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #19 (line 23)
+select last_value from fj_s;
+--
+columns: last_value (int8 20)
+row: 12
+tag: SELECT 1
+
+=== #20 (line 26)
+create table fj_c(kf int, kn int, v int, tx text);
+--
+tag: CREATE TABLE
+
+=== #21 (line 27)
+insert into fj_c values (1,2,3,'k1'),(2,3,1,'k2'),(3,1,null,'k3'),(4,4,4,null),(null,1,2,'k5');
+--
+tag: INSERT 0 5
+
+=== #22 (line 28)
+select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1') order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 4
+tag: SELECT 2
+
+=== #23 (line 29)
+select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1' and r3.v is not null) order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 2
+row: 4
+tag: SELECT 3
+
+=== #24 (line 30)
+select kf from fj_c r1 where r1.kf in (select r3.v from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1') order by 1;
+--
+columns: kf (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #25 (line 31)
+select kf from fj_c r1 where not r1.kf in (select r3.v from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1') order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 4
+tag: SELECT 2
+
+=== #26 (line 32)
+select kf from fj_c r1 where r1.kf > all (select r3.v from fj_c r3 where r1.tx > 'k1' and r3.v < 3) order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 3
+row: 4
+tag: SELECT 3
+
+=== #27 (line 33)
+select kf from fj_c r1 where r1.kf < any (select r3.v from fj_c r3 where r1.tx > 'k1') order by 1;
+--
+columns: kf (int4 23)
+row: 2
+row: 3
+tag: SELECT 2
+
+=== #28 (line 34)
+select kf from fj_c r1 where exists (select 1 from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1' and r3.v = 4) order by 1;
+--
+columns: kf (int4 23)
+row: 2
+row: 3
+row: NULL
+tag: SELECT 3
+
+=== #29 (line 35)
+select kf from fj_c r1 where not exists (select 1 from fj_c r2 join fj_c r3 on r2.kn = r3.kf where r1.tx > 'k1' and r3.v = 4) order by 1 nulls first;
+--
+columns: kf (int4 23)
+row: 1
+row: 4
+tag: SELECT 2
+
+=== #30 (line 36)
+select kf from fj_c r1 where (r1.kf not in (select r3.v from fj_c r3 where r1.tx > 'k1')) is null order by 1;
+--
+columns: kf (int4 23)
+row: NULL
+tag: SELECT 1
+
+=== #31 (line 37)
+select kf, r1.kf not in (select r3.v from fj_c r3 where r1.tx > 'k1') from fj_c r1 order by 1;
+--
+columns: kf (int4 23) | ?column? (bool 16)
+row: 1 | t
+row: 2 | f
+row: 3 | f
+row: 4 | t
+row: NULL | NULL
+tag: SELECT 5
+
+=== #32 (line 38)
+select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r3 where r1.tx > 'k1' limit 1) and false;
+--
+columns: kf (int4 23)
+tag: SELECT 0
+
+=== #33 (line 39)
+select kf from fj_c r1 where r1.v = 3 or r1.kf not in (select count(*) from fj_c r3 where r1.tx > 'k1') order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 4
+
+=== #34 (line 40)
+select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r3 where r1.tx > 'k1' and r3.kn = r1.kn) order by 1;
+--
+columns: kf (int4 23)
+row: 1
+row: 2
+row: 4
+tag: SELECT 3
+
+=== #35 (line 41)
+prepare fj_p(text) as select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r3 where r1.tx > $1 and r3.v is not null) order by 1;
+--
+tag: PREPARE
+
+=== #36 (line 42)
+execute fj_p('k1');
+--
+columns: kf (int4 23)
+row: 1
+row: 4
+tag: SELECT 2
+
+=== #37 (line 43)
+execute fj_p('k9');
+--
+columns: kf (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: NULL
+tag: SELECT 5
+
+=== #38 (line 44)
+execute fj_p(null);
+--
+columns: kf (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: NULL
+tag: SELECT 5
+
+=== #39 (line 46)
+select kf from fj_c r1 where r1.kf in (select 1/(r3.v-1) from fj_c r3 where r1.tx > 'k9');
+--
+columns: kf (int4 23)
+tag: SELECT 0
+
+=== #40 (line 47)
+select kf from fj_c r1 where r1.kf in (select 1/(r3.v-1) from fj_c r3 where r1.tx > 'k1');
+--
+ERROR 22012 division by zero
+
+=== #41 (line 48)
+select kf from fj_c r1 where r1.kf not in (select r3.v from fj_c r3 where 1/(r1.kf-1) > 0);
+--
+ERROR 22012 division by zero
+
+=== #42 (line 49)
+drop table fj_a, fj_b, fj_c;
+--
+tag: DROP TABLE
+
+=== #43 (line 50)
+drop sequence fj_s;
+--
+tag: DROP SEQUENCE

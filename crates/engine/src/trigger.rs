@@ -680,29 +680,29 @@ impl Events {
         }
         if self.before(db,&None,&mut candidate)? != Fate::Keep { return Ok(None); }
         // PostgreSQL's speculative insertion: wait for any in-progress
-        // inserter of a conflicting key (our key reservation queues behind
-        // it), then probe the latest committed state. A conflicting row is
-        // locked and re-checked; if it changed or vanished meanwhile, READ
-        // COMMITTED starts over and REPEATABLE READ fails with 40001.
+        // inserter of a key of an arbiter (our key reservation queues behind
+        // it), then probe the latest committed state. The arbiters go one by
+        // one, and the keys of the other unique indexes wait for `apply`: a
+        // row that is found is not inserted, so they don't matter to it. A
+        // conflicting row is locked and re-checked; if it changed or vanished
+        // meanwhile, READ COMMITTED starts over and REPEATABLE READ fails
+        // with 40001.
         while let Some(c) = conflict {
             let excluded = candidate.as_ref().ok_or_else(no_transaction)?;
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let oid = table.oid;
             let mark = db.tx()?.lock_mark();
-            let keyed = table.keyed(db,excluded)?;
-            let keys = c.keys(db,excluded)?;
-            {
+            let mut found = None;
+            for (index,key) in c.keys(db,excluded)? {
+                index.reserve(&*db.tx()?,&key)?;
+                db.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
                 let tx = db.tx()?;
-                table.reserve_keys(&tx,db,None,Some(&keyed))?;
+                found = match tx.constraint_view(oid)? {
+                    Some(latest) => index.row_of(&latest,&key)?,
+                    None => index.row_of(&*tx,&key)?,
+                };
+                if found.is_some() { break; }
             }
-            db.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
-            let found = {
-                let tx = db.tx()?;
-                match tx.constraint_view(oid)? {
-                    Some(latest) => c.find(&latest,&keys)?,
-                    None => c.find(&tx,&keys)?,
-                }
-            };
             let Some(id) = found else { break; };
             // Lock the row rather than its keys: a FOR UPDATE holder may
             // still delete it, and must not then wait for our reservation.

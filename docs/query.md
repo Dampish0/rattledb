@@ -251,13 +251,14 @@ and a query that groups or sorts all the rows: groups and equal sort keys may
 then follow each other differently. The order is chosen when the query runs,
 from the size of the tables, their unique indexes and a guess of what each
 condition leaves. No statistics of ANALYZE are used. It replaces the written one
-only if it promises to save a quarter of the work, and EXPLAIN shows the written
-order.
+only if it promises to save a quarter of the work, and [EXPLAIN](explain.md#joins)
+shows the order chosen.
 
 An equality on an indexed column looks each left row up in the index. With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
-give the rows in the same order. EXPLAIN shows the index either way.
+give the rows in the same order. EXPLAIN shows what follows from the size of the
+tables; a run counts the left rows that it has.
 
 For an inner join whose right table has 20,000 rows or more, at least four
 times as many as come from the left, the left rows are held instead and the
@@ -379,6 +380,10 @@ cursor closes, so the rows are those of DECLARE's snapshot. Consequences:
 - `FOR UPDATE` and `FOR SHARE` lock every row at DECLARE, not as it is
   fetched.
 
+DECLARE after a write in the same transaction holds up no other writer. Only a
+cursor whose query itself shows the `ctid` of a row that the transaction changed
+[does](compat.md#cursors).
+
 Without SCROLL or NO SCROLL, PostgreSQL allows backward fetches when its plan
 can run backwards. rattleDB decides from the query's shape: an ORDER BY can,
 and so can a plain read of one table, view, subquery or VALUES list. Joins,
@@ -399,6 +404,11 @@ alone (`UPDATE 0`), also when another transaction changed it, where PostgreSQL
 under READ COMMITTED may follow it to its new version. A cursor over a view
 is not updatable, and PostgreSQL may refuse or accept an `ORDER BY` query
 differently, as its plan decides.
+
+A row that the transaction itself wrote gets its place in the table when the
+transaction commits or goes to the [serialized path](locks.md#what-runs-privately).
+The cursor learns the new places then. After a ROLLBACK TO a savepoint from
+before that, `CURRENT OF` on such a row gives 40001.
 
 ## Memory
 

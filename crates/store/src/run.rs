@@ -33,7 +33,7 @@ pub(super) type Pair = (NewPair, Tid, Arc<Vec<Value>>);
 
 /// Where the rows of a private set are in the store.
 #[derive(Default)]
-pub(crate) struct Moved {
+pub struct Moved {
     each: BTreeMap<(u32, Tid), Tid>,
     /// Rows that went in together, in the order of their names.
     pub(crate) runs: Vec<Together>,
@@ -63,7 +63,7 @@ impl Moved {
     }
 
     /// The address of a row, if it isn't the one that the set knows.
-    pub(crate) fn find(&self, rel: u32, name: Tid) -> Option<Tid> {
+    pub fn find(&self, rel: u32, name: Tid) -> Option<Tid> {
         if let Some(tid) = self.each.get(&(rel, name)) { return Some(*tid); }
         // Names rise from run to run, too.
         let after = self.runs.partition_point(|r| r.names.first().map_or(true, |first| *first <= name));

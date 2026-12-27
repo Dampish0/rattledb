@@ -35,11 +35,9 @@ pub(super) struct Keys<'a> {
 impl<'a> Keys<'a> {
     /// `on`, `pairs` and `hints` read `left` columns followed by `width` of
     /// the right side. The rows of that side wait, or those of the left one
-    /// if the join is `turned`. A condition that may do something is tested
-    /// for every pair of rows, which a subquery alone is no reason for.
+    /// if the join is `turned`.
     pub fn of(e: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, turned: bool) -> Keys<'a> {
-        let calls = on.map_or(false,|on| on.can_call() && !query::answers::lasting(e,on,&mut Vec::new()));
-        let all = if calls { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) };
+        let all = hashed(e,on,pairs,hints,left,width);
         let fallible = all.iter().any(|(a,b)| !quiet(a) || !quiet(b));
         let whole = if let [(a,b)] = all.as_slice() { hashing::numbered(a.ty) && hashing::numbered(b.ty) } else { false };
         let (lefts,rights): (Vec<&Bound>,Vec<&Bound>) = all.into_iter().unzip();
@@ -87,6 +85,14 @@ impl<'a> Keys<'a> {
         }
         Ok(())
     }
+}
+
+/// What a join looks rows up by: see [`equal`]. A condition that may do
+/// something is tested for every pair of rows, which a subquery alone is no
+/// reason for.
+pub(super) fn hashed<'a>(e: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize) -> Vec<(&'a Bound,&'a Bound)> {
+    let calls = on.map_or(false,|on| on.can_call() && !query::answers::lasting(e,on,&mut Vec::new()));
+    if calls { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) }
 }
 
 /// Values of the left and of the right side that must be equal.

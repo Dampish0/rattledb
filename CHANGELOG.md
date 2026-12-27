@@ -31,9 +31,14 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Packed arrays know what their numbers add up to and how many rows have each text. `count`, `sum`, `avg`, `min` and `max` of a whole table, `count(*)` by a text column and `count(*)` with a `LIKE` then hardly look at rows: over 4,000,000 of them the first takes 0.2 ms instead of 17 in our measurements.
 - Groups by one column, an expression of one or a column of a joined table are found by one look into an array, and sums, also of products and with `CASE` or `FILTER`, add packed numbers. Such queries take about a third of the processor time.
 - A subquery that reads the row around it runs once for each different set of values that it reads, not for each row, and totals such as `n > (SELECT avg(n) FROM b WHERE b.k = a.k)` are found for all of them by reading the table once. With 6,000 rows and 7 keys that query takes 2 ms instead of 540 ms. A join whose `ON` has such a subquery no longer compares every pair of rows. See [queries](docs/query.md).
+- `EXPLAIN` shows joins as they run: hash joins, nested loops and lookups in an index with their conditions, the order of the tables, and their aliases. Before, each was a nested loop, and conditions were missing.
+- A condition on a computed column of a sub-query in `FROM`, such as `r.c1 IN (1,2)` with `a.x + b.y AS c1`, is tested while the tables inside are joined, so the rows that fail it take no memory.
+- What an `EXISTS`, `IN` or `NOT IN` sub-query asks only of the row around it is tested once per row before the sub-query, which then runs once for all rows. A `NOT IN` over a join of 600-row tables took 0.5 ms instead of 197 ms in our measurements.
 
 ### Fixed
 
+- `DECLARE CURSOR` after a write in the same transaction no longer makes all other writers wait until the transaction ends.
+- `INSERT ... ON CONFLICT (id)` no longer waits for another transaction that holds a different unique key of the new row if a row with this `id` exists, as in PostgreSQL.
 - `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number, and `<>` no longer leaves out large negative ones.
 - Sub-queries and `STABLE` functions in `RETURNING`, `ON CONFLICT DO UPDATE`, `MERGE` actions and policy checks no longer see rows that a `BEFORE` trigger of the same statement wrote to another table, and an `UPDATE`, `DELETE` or `MERGE` no longer finds rows that its `BEFORE STATEMENT` trigger wrote.
 - A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.

@@ -380,7 +380,8 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   transaction of the database, not just those that used the table
   ([space](statistics.md#analyze-and-vacuum)).
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and
-  counts rows only for the whole statement.
+  counts rows only for the whole statement. It shows [joins](explain.md#joins) as
+  they run, which is not always PostgreSQL's way.
 - `xmin` is per transaction, not per subtransaction. `ctid` stays where an
   update fits in place. `cmin` and `cmax` are 0, `xmax` is 0 outside DELETE and
   ON CONFLICT DO UPDATE RETURNING, and `pg_typeof(cmin)` says `xid`.
@@ -406,6 +407,10 @@ SQL cursors and PL/pgSQL cursors are in; see [queries](query.md#cursors) and
   not through views.
 - Results are materialized at DECLARE: errors and locks come then, and the
   memory is held until the cursor closes.
+- A cursor whose query shows the `ctid` of rows that its transaction changed
+  makes other writers wait until the transaction ends.
+- `CURRENT OF` can give 40001 for a row that its own transaction wrote, after a
+  ROLLBACK TO ([details](query.md#where-current-of)).
 - Backward fetches without SCROLL are decided by the query's shape.
 - `FETCH`, `MOVE` and `CLOSE` reach SQL cursors, not protocol portals, and
   `pg_cursors` does not list portals.

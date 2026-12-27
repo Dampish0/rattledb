@@ -234,6 +234,7 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.rollback_to(mark)?;
         self.savepoints.truncate(i.saturating_add(1));
         self.temporary.cursors.rewind(cursors);
+        self.temporary.cursors.unmoved(i);
         self.temporary.signals.rewind(signals);
         self.temporary.large.rewind(large);
         self.timing.rewind(&timing);

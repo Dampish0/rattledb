@@ -292,6 +292,7 @@ def schedules():
         ("r","@drain"),("s","@drain"),("s","commit"),("r","rollback"),("w",PAIR)]
     yield from counters()
     yield from upserts()
+    yield from arbiters()
     yield from merges()
     yield from writers()
     yield from temporaries()
@@ -339,9 +340,11 @@ def hot():
     }
     for level, begin in levels.items():
         for label, (first, second) in cases.items():
+            # The old snapshot still sees the row that has the same key.
+            seen = PAIR + ",v" if label == "reinsert" else PAIR
             for decision in ("commit", "rollback"):
                 yield f"hot/{level}/{label}/{decision}", [("w", "begin"), ("w", first), ("r", begin), ("r", "@wait " + second),
-                    ("w", decision), ("r", "@drain"), ("r", PAIR), ("r", parent), ("r", "commit"), ("s", PAIR),
+                    ("w", decision), ("r", "@drain"), ("r", seen), ("r", parent), ("r", "commit"), ("s", PAIR),
                     ("s", "select id,k,v from iso_cascade order by id")]
         # Those that don't wait, before the commit and right after it.
         for label, probe in [("nowait", row + "update nowait"), ("skip", row + "update skip locked")]:
@@ -1102,6 +1105,70 @@ def cursors():
     yield "cursor/for-update", [("r", "begin"), ("r", "declare c cursor for select k,v from iso_pair where k=1 for update"),
         ("r", "fetch all in c"), ("s", "@wait update iso_pair set v=v+1 where k=1"), ("r", "commit"),
         ("s", "@drain"), ("w", PAIR)]
+    # After a write of its transaction, too, and nobody else waits for it.
+    all_rows, other = "select k,v from iso_pair", "update iso_pair set v=v+7 where k=2"
+    here = " where current of c returning k,v"
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        yield f"cursor/{label}/after-write", [("r", level), ("r", "update iso_pair set v=v+1 where k=1"),
+            ("r", "insert into iso_pair values(3,3,'n')"), ("r", "declare c scroll cursor for " + all_rows + " where k<9 order by k"),
+            ("s", other), ("w", "insert into iso_pair values(4,4,'n')"), ("r", "fetch 1 in c"),
+            ("r", "update iso_pair set v=0 where k in (1,3)"), ("r", "delete from iso_pair where k=3"),
+            ("r", "fetch all in c"), ("r", "fetch backward all in c"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/current-of", [("r", level), ("r", "update iso_pair set v=v+1 where k=1"),
+            ("r", "insert into iso_pair values(3,3,'n')"), ("r", "declare c cursor for " + all_rows + " where k in (1,3) order by k"),
+            ("s", other), ("r", "fetch 1 in c"), ("r", "update iso_pair set v=v+100" + here), ("r", "update iso_pair set v=v+100" + here),
+            ("r", "fetch 1 in c"), ("s", other), ("r", "delete from iso_pair" + here), ("r", "delete from iso_pair" + here),
+            ("r", "commit"), ("s", PAIR)]
+        # Something in between that rattleDB runs on its serialized path.
+        yield f"cursor/{label}/moved", [("r", level), ("r", "update iso_pair set payload=repeat('x',3000) where k=1"),
+            ("r", "insert into iso_pair select k,k,repeat('y',3000) from generate_series(3,8) k"),
+            ("r", "declare c cursor for " + all_rows + " where k in (1,2,5) order by k"), ("r", "fetch 1 in c"),
+            ("r", "do $$ begin perform 1; end $$"), ("r", "savepoint a"), ("r", "update iso_pair set v=v+100" + here), ("r", "fetch 1 in c"),
+            ("r", "update iso_pair set v=v+200" + here), ("r", "rollback to a"), ("r", "fetch 1 in c"),
+            ("r", "delete from iso_pair" + here), ("r", "commit"), ("s", PAIR)]
+    yield "cursor/after-write/for-update", [("r", "begin"), ("r", "update iso_pair set v=v+1 where k=1"),
+        ("r", "declare c cursor for " + all_rows + " where k=1 for update"), ("s", other), ("r", "fetch all in c"),
+        ("s", "@wait update iso_pair set v=v+1 where k=1"), ("r", "rollback"), ("s", "@drain"), ("w", PAIR)]
+    yield "cursor/after-write/hold", [("r", "begin"), ("r", "update iso_pair set v=v+1 where k=1"),
+        ("r", "declare h cursor with hold for " + PAIR), ("s", other), ("r", "commit"), ("s", other), ("r", "fetch all in h"),
+        ("r", "close h"), ("r", PAIR)]
+
+
+def arbiters():
+    """ON CONFLICT asks the arbiters first, one after the other: a row found
+    there isn't inserted, so who holds another unique key of it doesn't matter."""
+    create = ("create table iso_new(k int primary key, a int unique, b int unique, v int); "
+              "insert into iso_new values(1,1,1,0),(2,2,2,0)")
+    look = "select k,a,b,v from iso_new order by k"
+    held = "insert into iso_new values(3,3,3,0)"
+    update = " on conflict(k) do update set v=iso_new.v+1 returning k,a,b,v"
+    ins = "insert into iso_new values"
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        for decision in ("commit", "rollback"):
+            def after(*steps):
+                return [("s", create), ("w", "begin"), ("w", held), ("r", level)] + list(steps) + [
+                    ("r", "commit"), ("s", look), ("s", "drop table iso_new")]
+            for name, sql in (("update", ins + "(1,3,9,0)" + update),
+                              ("nothing", ins + "(1,3,9,0) on conflict(k) do nothing returning k"),
+                              ("where", ins + "(1,3,9,0) on conflict(k) do update set v=9 where iso_new.v>5 returning k"),
+                              ("untargeted", ins + "(1,3,9,0) on conflict do nothing returning k"),
+                              ("middle", ins + "(4,2,3,0) on conflict do nothing returning k")):
+                yield f"arbiter/{label}/found/{name}/{decision}", after(("r", sql), ("w", decision))
+            for name, sql in (("missing", ins + "(4,3,4,0)" + update),
+                              ("missing-nothing", ins + "(4,3,4,0) on conflict(k) do nothing returning k"),
+                              ("untargeted", ins + "(4,3,1,0) on conflict do nothing returning k"),
+                              ("last", ins + "(4,4,3,0) on conflict do nothing returning k"),
+                              ("same", ins + "(3,3,3,0)" + update),
+                              ("moves", ins + "(1,9,9,0) on conflict(k) do update set a=3 returning k,a,b,v"),
+                              ("two-rows", ins + "(1,3,9,0),(4,4,3,0)" + update)):
+                yield f"arbiter/{label}/waits/{name}/{decision}", after(("r", "@wait " + sql), ("w", decision), ("r", "@drain"))
+    # Each has the key that the other needs after its arbiter.
+    for name, target in (("update", update), ("nothing", " on conflict(k) do nothing returning k")):
+        yield f"arbiter/deadlock/{name}", [("s", create), ("w", "set deadlock_timeout='10s'"), ("r", "set deadlock_timeout='100ms'"),
+            ("w", "begin"), ("r", "begin"), ("w", ins + "(3,30,30,0)"), ("r", ins + "(4,40,40,0)"),
+            ("w", "@wait " + ins + "(5,40,5,0)" + target), ("r", ins + "(6,30,6,0)" + target), ("r", "rollback"),
+            ("w", "@drain"), ("w", "commit"), ("s", look), ("s", "drop table iso_new"),
+            ("w", "reset deadlock_timeout"), ("r", "reset deadlock_timeout")]
 
 
 def merges():

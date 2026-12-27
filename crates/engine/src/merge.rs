@@ -55,6 +55,8 @@ struct MergePlan {
     projection: Option<query::Plan>,
     /// Columns named by INSERT and by UPDATE actions, for column triggers.
     written: [Vec<String>;2],
+    /// What the target's columns and then the source's are called.
+    names: Vec<join::shown::Name>,
 }
 
 impl MergePlan {
@@ -235,7 +237,7 @@ impl Engine {
             select.items = s.returning.clone();
             Some(self.between_writes(table,|| self.merge_returning(&select,scope))?)
         };
-        Ok(MergePlan { table: table.clone(), width: source_width, inputs, on, clauses, projection, written })
+        Ok(MergePlan { names: join::shown::names(&full), table: table.clone(), width: source_width, inputs, on, clauses, projection, written })
     }
 
     /// The RETURNING columns, after checking the whole statement.
@@ -245,23 +247,48 @@ impl Engine {
 
     pub(super) fn explain_merge(&self, lines: &mut Vec<String>, s: &Merge) -> Result<(),SqlError> {
         let plan = self.bind_merge(s)?;
-        explain::node(lines,0,&format!("Merge on {}",plan.table.name));
+        let alias = s.table.alias.as_deref().unwrap_or(&plan.table.name);
+        explain::node(lines,0,&format!("Merge on {}",explain::part(&plan.table,alias,&plan.table,0,false)));
         explain::node(lines,6,match (plan.uses(INSERT),plan.has_source_clause()) {
             (true,true) => "Nested Loop Full Join",
             (true,false) => "Nested Loop Left Join",
             (false,true) => "Nested Loop Right Join",
             (false,false) => "Nested Loop",
         });
-        for input in &plan.inputs { input.explain(self,lines,12)?; }
-        match self.merge_probe(&plan,s.table.only) {
+        let width = plan.table.columns.len();
+        let source = plan.names.get(width..).unwrap_or_default();
+        let probe = self.merge_probe(&plan,alias,s.table.only);
+        // The term that the index answers; the others are tested on the pairs.
+        let sought = |t: &Bound| match (&probe,&t.kind) {
+            (Some(p),Kind::Cmp(bind::CmpOp::Eq,a,b)) => match (access::column(a),access::column(b)) {
+                (Some(x),Some(y)) if x.max(y) == width.saturating_add(p.slot) => Some((x.min(y),x.max(y))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut found = None;
+        let mut tested = Vec::new();
+        for t in access::terms(Some(&plan.on)) {
+            match sought(t).filter(|_| found.is_none()) { Some(f) => found = Some(f), None => tested.push(join::shown::text(self,&plan.names,t)) }
+        }
+        if let Some(line) = join::shown::all_of("        Join Filter",tested) { lines.push(line); }
+        let name = |n: usize| plan.names.get(n).cloned().unwrap_or_default();
+        let cond = found.map(|(key,slot)| format!("  Index Cond: ({} = {}.{})",name(key).1,name(slot).0,name(slot).1));
+        let how = join::shown::How { stream: false,share: false,free: false,locked: false };
+        join::shown::place(lines,12,join::shown::drawn(&Execution::planning(self),&plan.inputs,None,source,how)?);
+        match &probe {
             Some(p) => {
                 let many = p.parts.len() > 1;
                 if many { explain::node(lines,12,"Append"); }
-                for (_,_,label) in &p.parts { explain::node(lines,if many { 18 } else { 12 },label); }
+                let depth = if many { 18 } else { 12 };
+                for (_,_,label) in &p.parts {
+                    explain::node(lines,depth,label);
+                    if let Some(cond) = &cond { lines.push(format!("{}{}"," ".repeat(depth),cond)); }
+                }
             }
             None => {
                 let path = access::Path::over(&Execution::new(self),&plan.table,None,&[],s.table.only)?;
-                explain::scan(self,lines,12,&plan.table,&path,None,s.table.only);
+                explain::scan(self,lines,12,&plan.table,alias,&path,None,s.table.only);
             }
         }
         Ok(())
@@ -270,7 +297,7 @@ impl Engine {
     /// An index on a target column that ON equates with a source column,
     /// and that source column. Without NOT MATCHED BY SOURCE only the rows
     /// it returns are needed.
-    fn merge_probe(&self, plan: &MergePlan, only: bool) -> Option<Lookup> {
+    fn merge_probe(&self, plan: &MergePlan, alias: &str, only: bool) -> Option<Lookup> {
         if plan.table.view.is_some() || plan.has_source_clause() { return None; }
         let width = plan.table.columns.len();
         for term in access::terms(Some(&plan.on)) {
@@ -282,7 +309,7 @@ impl Engine {
             if let (Some(led),Some(c)) = (access::led(self,&plan.table,key,only),plan.table.columns.get(key)) {
                 let many = led.len() > 1;
                 let parts = led.into_iter().enumerate().map(|(n,(t,x))| (t.oid,x.oid,
-                    format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,t,n,many)))).collect();
+                    format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,alias,t,n,many)))).collect();
                 return Some(Lookup { slot,ty:c.ty,parts });
             }
         }
@@ -480,7 +507,7 @@ impl Engine {
         let table = &plan.table;
         let width = table.columns.len();
         let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0,Vec::new())?;
-        let probe = self.merge_probe(plan,only);
+        let probe = self.merge_probe(plan,"",only);
         if probe.is_none() {
             let rows = if let Some(view) = &table.view {
                 match actions.iter().flatten().next() {

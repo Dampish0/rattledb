@@ -45,6 +45,8 @@ struct Cursor {
     failed: bool,
     /// A loop runs over it, so it outlives the transaction and can't be closed.
     pinned: bool,
+    /// The rows of `CURRENT OF` that have moved since.
+    placed: Option<current_of::Placed>,
     statement: String,
     created: i64,
     /// Counts the rows against the server's memory until the cursor closes.
@@ -189,7 +191,7 @@ impl Cursors {
         let made = state.made;
         let at = Position { row: 0, len: answer.values.len(), scroll: options.scroll };
         state.open.insert(name.to_string(), Cursor { answer: Arc::new(answer), at, hold: options.hold,
-            binary: options.binary, current: true, made, failed: false, pinned: false, statement: options.statement, created: options.created, _memory: memory });
+            binary: options.binary, current: true, made, failed: false, pinned: false, placed: None, statement: options.statement, created: options.created, _memory: memory });
         Ok(())
     }
 
@@ -239,7 +241,25 @@ impl Cursors {
         let state = self.lock();
         let c = state.open.get(name).ok_or_else(|| unknown(name))?;
         let row = c.at.row.checked_sub(1).filter(|&i| i < c.at.len);
-        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone() })
+        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone(), placed: c.placed.clone() })
+    }
+
+    /// The transaction's rows have got their places in the store, with
+    /// `depth` savepoints open.
+    pub(super) fn moved(&self, moved: store::Moved, depth: usize) {
+        if self.0.unused() { return; }
+        let placed = current_of::Placed { moved: Arc::new(moved), depth, lost: false };
+        for c in self.lock().open.values_mut().filter(|c| c.current && c.answer.updatable.is_some()) {
+            c.placed = Some(placed.clone());
+        }
+    }
+
+    /// The transaction went back to its savepoint number `i`. If that is from
+    /// before `moved`, some rows are again where they were, and nothing says
+    /// which.
+    pub(super) fn unmoved(&self, i: usize) {
+        if self.0.unused() { return; }
+        for p in self.lock().open.values_mut().filter_map(|c| c.placed.as_mut()) { p.lost |= i < p.depth; }
     }
 
     pub fn close(&self, name: &str) -> bool { self.lock().open.remove(name).is_some() }
@@ -334,15 +354,14 @@ impl Engine {
         let backward = s.locks.is_empty() && (is_values(s) || plan.backward());
         let updatable = extra.map(|(tables, locked)| -> Result<_, SqlError> {
             let width = columns.len().saturating_sub(tables.len().saturating_mul(2));
-            let rows: Vec<Vec<(Option<String>, Option<String>)>> = text.iter_mut().map(|r| {
+            let rows: Vec<Vec<Option<(u32, store::Tid)>>> = values.iter_mut().map(|r| {
                 let hidden = r.split_off(width.min(r.len()));
-                hidden.chunks(2).map(|p| (p.first().cloned().flatten(), p.get(1).cloned().flatten())).collect()
+                hidden.chunks(2).map(current_of::spot).collect()
             }).collect();
-            for r in &mut values { r.truncate(width); }
+            for r in &mut text { r.truncate(width); }
             columns.truncate(width);
             types.truncate(width);
-            let sources: std::collections::BTreeSet<u32> = rows.iter().flatten()
-                .filter_map(|(oid, _)| oid.as_ref()?.parse().ok()).collect();
+            let sources: std::collections::BTreeSet<u32> = rows.iter().flatten().flatten().map(|spot| spot.0).collect();
             let db = self.tx()?;
             let files = sources.into_iter().map(|rel| (rel, db.relation_file(rel))).collect();
             Ok(Arc::new(current_of::Updatable { tables, locked, rows, files }))

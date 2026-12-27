@@ -7,23 +7,32 @@ pub fn node(lines: &mut Vec<String>, depth: usize, label: &str) {
     else { lines.push(format!("{}->  {}", " ".repeat(depth.saturating_sub(4)), label)); }
 }
 
+/// `b`, which reads the columns of `table`.
 pub(super) fn expression(db: &Engine, table: &Table, b: &Bound, depth: usize) -> String {
+    let name = |i: usize| table.columns.get(i).map_or_else(|| "?column?".to_string(),|c| c.name.clone());
+    written(db,&name,b,depth)
+}
+
+/// `b` with each column as `name` calls it.
+pub(super) fn written(db: &Engine, name: &dyn Fn(usize) -> String, b: &Bound, depth: usize) -> String {
     if depth == 0 { return "...".to_string(); }
-    let child = |c: &Bound| expression(db, table, c, depth - 1);
+    let child = |c: &Bound| written(db, name, c, depth - 1);
     match &b.kind {
-        Kind::Func(bind::Func::Lower,args) | Kind::Func(bind::Func::Upper,args) => {
-            let name = if matches!(b.kind,Kind::Func(bind::Func::Lower,_)) { "lower" } else { "upper" };
+        Kind::Func(f @ (bind::Func::Lower | bind::Func::Upper | bind::Func::Length | bind::Func::Abs),args) => {
+            let name = match f { bind::Func::Lower => "lower", bind::Func::Upper => "upper", bind::Func::Length => "length", _ => "abs" };
             format!("{}({})",name,args.first().map(child).unwrap_or_default())
         }
+        Kind::Coalesce(args) => format!("COALESCE({})",args.iter().map(child).collect::<Vec<_>>().join(", ")),
         // A value is known when the plan is for one execution.
         Kind::Param(n) => match db.parameter_value(*n,b.pos) {
             Ok(v) => child(&Bound::new(Kind::Const(v),b.ty,b.pos)),
             Err(_) => format!("${}", n),
         },
-        Kind::Column(i) | Kind::WireColumn(i,_) => table.columns.get(*i).map(|c| c.name.clone()).unwrap_or_default(),
+        Kind::Column(i) | Kind::WireColumn(i,_) => name(*i),
         Kind::Const(Value::Text(s)) | Kind::Const(Value::Bpchar(s)) | Kind::Const(Value::Citext(s)) =>
             format!("'{}'::{}", s.replace('\'', "''"), b.ty.name()),
         Kind::Const(Value::Null) => "NULL".to_string(),
+        Kind::Const(Value::Bool(v)) => v.to_string(),
         Kind::Stable(original,_) => child(original),
         Kind::Const(v) if matches!(b.ty,Type::Regconfig|Type::Regdictionary) && !v.is_null() =>
             format!("'{}'::{}",display(v).replace('\'',"''"),b.ty.name()),
@@ -90,10 +99,13 @@ pub(super) fn expression(db: &Engine, table: &Table, b: &Bound, depth: usize) ->
     }
 }
 
-/// A partition as PostgreSQL names it in a plan that reads `table`.
-pub(super) fn part(table: &Table, part: &Table, n: usize, many: bool) -> String {
-    if part.oid == table.oid && !(many && table.part.heirs) { return table.name.clone(); }
-    if many { format!("{} {}_{}",part.name,table.name,n.saturating_add(1)) } else { format!("{} {}",part.name,table.name) }
+/// A partition as PostgreSQL names it in a plan that reads `table`, which the
+/// query calls `alias`.
+pub(super) fn part(table: &Table, alias: &str, part: &Table, n: usize, many: bool) -> String {
+    if part.oid == table.oid && !(many && table.part.heirs) {
+        return if alias == table.name { table.name.clone() } else { format!("{} {}",table.name,alias) };
+    }
+    if many { format!("{} {}_{}",part.name,alias,n.saturating_add(1)) } else { format!("{} {}",part.name,alias) }
 }
 
 /// An `Append` can't compute: over the tables of an inheritance tree a
@@ -104,9 +116,11 @@ pub(super) fn computed(lines: &mut Vec<String>, depth: usize, table: &Table, pat
     depth.saturating_add(6)
 }
 
-pub fn scan(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, path: &access::Path,
+pub fn scan(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, alias: &str, path: &access::Path,
     filter: Option<&Bound>, only: bool) {
-    if !path.nothing && (path.parts.is_empty() && table.part.key.is_none() || only) { return single(db,lines,depth,table,path,filter,&table.name); }
+    if !path.nothing && (path.parts.is_empty() && table.part.key.is_none() || only) {
+        return single(db,lines,depth,table,path,filter,&part(table,alias,table,0,false));
+    }
     if path.parts.is_empty() {
         node(lines,depth,"Result");
         lines.push(format!("{}  One-Time Filter: false"," ".repeat(depth)));
@@ -117,7 +131,7 @@ pub fn scan(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, p
     let depth = if many { depth.saturating_add(6) } else { depth };
     for (n,(t,p)) in path.parts.iter().enumerate() {
         let filter = filter.map(|f| inherit::mapped(&p.lens,f));
-        single(db,lines,depth,t,p,filter.as_ref(),&part(table,t,n,many));
+        single(db,lines,depth,t,p,filter.as_ref(),&part(table,alias,t,n,many));
     }
 }
 
@@ -183,11 +197,12 @@ fn bitmap(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, ind
     if !conds.is_empty() { lines.push(format!("{}  Index Cond: {}", " ".repeat(child), join(&conds))); }
 }
 
-pub fn sort(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, keys: &[SortKey]) {
+/// `show` writes a key.
+pub fn sort(lines: &mut Vec<String>, depth: usize, show: &dyn Fn(&Bound) -> String, keys: &[SortKey]) {
     node(lines, depth, "Sort");
     let mut labels = Vec::new();
     for k in keys {
-        let mut label = expression(db, table, &k.bound, sql::MAX_HEIGHT);
+        let mut label = show(&k.bound);
         // PostgreSQL puts what the node below computes in parentheses.
         if !matches!(k.bound.kind, Kind::Column(_) | Kind::WireColumn(..)) { label = format!("({})", label); }
         if k.descending { label.push_str(" DESC"); }
@@ -216,13 +231,14 @@ impl Engine {
             }
             None => None,
         };
-        node(lines, 0, &format!("{} on {}", command, table.name));
+        let alias = target.alias.as_deref().unwrap_or(&table.name);
+        node(lines, 0, &format!("{} on {}", command, part(table,alias,table,0,false)));
         let path = access::Path::over(&Execution::planning(self), table, filter.as_ref(), &[], target.only)?;
         for (n,(t,_)) in path.parts.iter().enumerate() {
-            lines.push(format!("  {} on {}",command,part(table,t,n,path.parts.len() > 1)));
+            lines.push(format!("  {} on {}",command,part(table,alias,t,n,path.parts.len() > 1)));
         }
         let depth = if computes { computed(lines,6,table,&path) } else { 6 };
-        scan(self, lines, depth, table, &path, filter.as_ref(), target.only);
+        scan(self, lines, depth, table, alias, &path, filter.as_ref(), target.only);
         Ok(())
     }
 }

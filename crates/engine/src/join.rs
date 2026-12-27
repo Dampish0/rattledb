@@ -10,6 +10,7 @@ pub(crate) use lookup::Lookup;
 
 mod lookup;
 mod order;
+pub(super) mod shown;
 
 /// The name of a column that a stored definition doesn't know. Only the
 /// whole row of its table has it.
@@ -944,17 +945,43 @@ impl Input {
         Ok(rows)
     }
 
+    /// Which of `terms`, whose columns follow `skip` others, to test of the
+    /// first source's rows, and which after each of the joins: as soon as no
+    /// later join could still turn their columns to NULL.
+    fn spread<'t>(&self,mut terms:Vec<(&'t Bound,usize,usize)>,skip:usize) -> (Vec<&'t Bound>,Vec<Vec<&'t Bound>>) {
+        let kept = |n: usize| self.steps.iter().skip(n).all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
+        let mut ready = |n: usize| match self.steps.get(n) {
+            None => std::mem::take(&mut terms).into_iter().map(|t| t.0).collect(),
+            Some(next) if kept(n) => within(&mut terms,skip.saturating_add(next.left_width)),
+            _ => Vec::new(),
+        };
+        let first = ready(0);
+        let mut after = Vec::with_capacity(self.steps.len());
+        for n in 1..=self.steps.len() { after.push(ready(n)); }
+        (first,after)
+    }
+
+    /// The joins after the first that the rows of a stored table can go
+    /// through as they are read, if there are about `left` of them.
+    fn following(&self,db:&Engine,left:usize) -> Result<Vec<&Step>,SqlError> {
+        let mut later = Vec::new();
+        for step in self.steps.iter().skip(1) {
+            if !step.streams(db)? || step.by_index(db,left)?.is_some() { break; }
+            later.push(step);
+        }
+        Ok(later)
+    }
+
     /// `narrowed` with the rows one at a time.
-    fn each(&self,engine:&Execution,outer:&[Value],mut terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought,wanted:&[bool],
+    fn each(&self,engine:&Execution,outer:&[Value],terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought,wanted:&[bool],
         share:Option<Share>,emit:Emit) -> Result<(),SqlError> {
         let Some((last,steps)) = self.steps.split_last() else {
             for mut row in self.narrowed(engine,outer,terms,skip,sought,wanted)? { if !emit(&mut row)? { break; } }
             return Ok(());
         };
         let db = engine.engine;
-        let kept = |n: usize| self.steps.iter().skip(n).all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let width = self.steps.first().map_or(self.width,|s| s.left_width);
-        let first = if kept(0) { within(&mut terms,skip.saturating_add(width)) } else { Vec::new() };
+        let (first,tests) = self.spread(terms,skip);
         let own = wanted.get(..width).unwrap_or_default();
         let mut rows = Vec::new();
         // How many of the joins the rows have been through.
@@ -963,30 +990,14 @@ impl Input {
             Some(head) if self.first.is_stored() && head.streams(db)? => {
                 let theirs = |s: &Step| wanted.get(s.left_width..s.left_width.saturating_add(s.right_width)).unwrap_or_default();
                 let (table,policy) = self.first.reading(engine,&first,width,skip,own,share.is_some())?;
-                let left = table.at_least(db)?;
-                let mut later = Vec::new();
-                for step in self.steps.iter().skip(1) {
-                    if !step.streams(db)? || !step.pairs_up(db,left)? { break; }
-                    later.push(step);
-                }
+                let later = self.following(db,table.at_least(db)?)?;
                 done = later.len().saturating_add(1);
-                // What to test after which join.
-                let mut tests = Vec::new();
-                for n in 1..=done {
-                    tests.push(match self.steps.get(n) {
-                        None => std::mem::take(&mut terms).into_iter().map(|t| t.0).collect(),
-                        Some(next) if kept(n) => within(&mut terms,skip.saturating_add(next.left_width)),
-                        _ => Vec::new(),
-                    });
-                }
-                let mut tests = tests.into_iter();
+                let mut tests = tests.iter().cloned();
                 let after: Vec<&Bound> = tests.next().unwrap_or_default();
-                // Of an inner join, the right side needs only the rows that can pass.
                 let stored = |step: &Step,after: &[&Bound]| -> Result<Option<(Reading,Option<policies::Filter>)>,SqlError> {
                     if !step.right.is_stored() { return Ok(None); }
                     let from = skip.saturating_add(step.left_width);
-                    let to = from.saturating_add(step.right_width);
-                    let own: Vec<&Bound> = after.iter().copied().filter(|t| step.kind == JoinKind::Inner && span(t).is_some_and(|(a,b)| a >= from && b < to)).collect();
+                    let own = step.beforehand(after,from);
                     step.right.reading(engine,&own,step.right_width,from,theirs(step),share.is_some()).map(Some)
                 };
                 let other = stored(head,&after)?;
@@ -1013,12 +1024,11 @@ impl Input {
             _ => rows = self.first.narrowed(engine,outer,&first,width,skip,sought,own)?,
         }
         for (n,step) in steps.iter().enumerate().skip(done) {
-            if kept(n) { rows = passing(engine,rows,skip,&within(&mut terms,skip.saturating_add(step.left_width)))?; }
             rows = step.join(engine,outer,&rows,wanted)?;
+            if let Some(tests) = tests.get(n) { rows = passing(engine,rows,skip,tests)?; }
         }
-        if kept(steps.len()) { rows = passing(engine,rows,skip,&within(&mut terms,skip.saturating_add(last.left_width)))?; }
-        let rest: Vec<&Bound> = terms.iter().map(|t| t.0).collect();
-        last.pass_on(engine,outer,&rows,wanted,&mut |row| if admits(engine,&rest,skip,row)? { emit(row) } else { Ok(true) })?;
+        let rest = tests.last().map_or(&[][..],|t| t.as_slice());
+        last.pass_on(engine,outer,&rows,wanted,&mut |row| if admits(engine,rest,skip,row)? { emit(row) } else { Ok(true) })?;
         Ok(())
     }
 }
@@ -1044,6 +1054,10 @@ struct Flow<'a> {
     verify: &'a [&'a Bound],
     skip: usize,
 }
+
+/// Whether index lookups for `held` rows take less than reading a table of
+/// `size` rows.
+fn few(held: usize, size: usize) -> bool { held < MANY || size / (PROBE * PROBE) > held }
 
 /// A join that takes the rows of the one before it as they come. The right
 /// side is at hand.
@@ -1176,20 +1190,11 @@ impl<'a> Flow<'a> {
     fn turned(&self,engine:&Execution,outer:&[Value],probe:Option<&Probe>,share:Share,emit:Emit) -> Result<bool,SqlError> {
         let db = engine.engine;
         let Some((other,policy)) = self.other else { return Ok(false); };
-        if self.hash.kind != JoinKind::Inner || !other.path.whole() || self.hash.on.as_ref().is_some_and(Bound::can_call) { return Ok(false); }
-        let about = |table: &Table| Ok::<usize,SqlError>(db.tx()?.about(table.oid).unwrap_or(0));
-        let (mine,size) = (about(self.left.table)?,about(other.table)?);
-        // Where there are terms, only reading tells how many rows are left.
-        // That is in vain if there are too many.
-        let most = size / PROBE;
-        let worth = if self.left.terms.is_empty() { most } else { size.saturating_mul(PROBE) };
-        if size < parallel::LARGE || mine > worth { return Ok(false); }
-        let keys = equal(self.hash.on.as_ref(),&self.hash.pairs,&self.hash.hints,self.hash.left_width,self.hash.left_width.saturating_add(self.hash.right_width));
-        if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(false); }
-        let Some(held) = self.left.up_to(engine,self.policy,most)? else { return Ok(false); };
+        let Some(size) = self.hash.turns(db,self.left,other)? else { return Ok(false); };
+        let Some(held) = self.left.up_to(engine,self.policy,size / PROBE)? else { return Ok(false); };
         if held.is_empty() { return Ok(true); }
         if let Some(p) = probe {
-            if held.len() < MANY || size / (PROBE * PROBE) > held.len() {
+            if few(held.len(),size) {
                 self.lookups.look_up(engine,outer,p,&held,self.wanted,&mut |r| if admits(engine,self.verify,self.skip,r)? { emit(r) } else { Ok(true) })?;
                 return Ok(true);
             }
@@ -1445,9 +1450,34 @@ impl Step {
         Ok(None)
     }
 
-    /// Whether to read all of the right side for about `left` rows.
-    fn pairs_up(&self, db: &Engine, left: usize) -> Result<bool, SqlError> {
-        match self.probe(db)? { Some(p) => self.hashes(db,&p,left), None => Ok(true) }
+    /// The index to look for the right side's rows in, for about `left`
+    /// rows. None if it is better to read all of them, or there is no other way.
+    fn by_index<'a>(&self, db: &'a Engine, left: usize) -> Result<Option<Probe<'a>>, SqlError> {
+        let Some(p) = self.probe(db)? else { return Ok(None); };
+        Ok(if self.hashes(db,&p,left)? { None } else { Some(p) })
+    }
+
+    /// How many rows the right side `other` has, if the join may be worth
+    /// turning: few rows of `left` wait then for those of a large table.
+    /// Where there are terms, only reading tells how many rows are left. That
+    /// is in vain if there are too many.
+    fn turns(&self, db: &Engine, left: &Reading, other: &Reading) -> Result<Option<usize>, SqlError> {
+        if self.kind != JoinKind::Inner || !other.path.whole() || self.on.as_ref().is_some_and(Bound::can_call) { return Ok(None); }
+        let about = |table: &Table| Ok::<usize,SqlError>(db.tx()?.about(table.oid).unwrap_or(0));
+        let (mine,size) = (about(left.table)?,about(other.table)?);
+        let worth = if left.terms.is_empty() { size / PROBE } else { size.saturating_mul(PROBE) };
+        if size < parallel::LARGE || mine > worth { return Ok(None); }
+        let keys = equal(self.on.as_ref(),&self.pairs,&self.hints,self.left_width,self.left_width.saturating_add(self.right_width));
+        Ok((!keys.is_empty() && keys.iter().all(|(a,b)| quiet(a) && quiet(b))).then_some(size))
+    }
+
+    /// Those of `after`, tested when it has joined, that only the right side
+    /// has to pass, whose columns begin `from`. Of an inner join, it needs only
+    /// the rows that can.
+    fn beforehand<'t>(&self, after: &[&'t Bound], from: usize) -> Vec<&'t Bound> {
+        if self.kind != JoinKind::Inner { return Vec::new(); }
+        let to = from.saturating_add(self.right_width);
+        after.iter().copied().filter(|t| span(t).is_some_and(|(a,b)| a >= from && b < to)).collect()
     }
 
     /// Whether other threads can join its rows and test `after` of them.
@@ -1493,9 +1523,9 @@ impl Step {
         }
         let end = self.left_width.saturating_add(self.right_width);
         let own = wanted.get(self.left_width..end).unwrap_or_default();
-        match self.probe(engine.engine)? {
-            Some(p) if !self.hashes(engine.engine,&p,left.len())? => self.look_up(engine,outer,&p,left,own,emit),
-            _ => {
+        match self.by_index(engine.engine,left.len())? {
+            Some(p) => self.look_up(engine,outer,&p,left,own,emit),
+            None => {
                 let sought = if matches!(self.kind,JoinKind::Left | JoinKind::Inner) { self.sought(engine,left,&self.right)? } else { Sought::default() };
                 self.execute(engine,outer,left,self.right.rows_for(engine,outer,&sought,own)?,emit)
             }
@@ -2190,70 +2220,6 @@ impl Input {
         Ok(None)
     }
 
-    pub fn explain(&self, engine: &Engine, lines: &mut Vec<String>, mut depth: usize) -> Result<(), SqlError> {
-        if self.steps.is_empty() && depth == 0 {
-            if let Source::Derived(p) = &self.first { return p.explain(engine,lines); }
-        }
-        let show = |lines: &mut Vec<String>, depth: usize, source: &Source| -> Result<(),SqlError> {
-            let label = match source {
-                Source::Table(id,..) | Source::Before(id,..) => {
-                    let only = matches!(source,Source::Table(_,_,_,true));
-                    let table = engine.input_table(*id)?;
-                    let path = access::Path::over(&Execution::new(engine),table,None,&[],only)?;
-                    explain::scan(engine,lines,depth,table,&path,None,only);
-                    return Ok(());
-                }
-                Source::Sample(sample,alias) => return engine.explain_sample(lines,depth,sample,alias),
-                Source::Function(_) => "Function Scan",
-                Source::Sequence(_) => "Sequence Scan",
-                Source::Cte(_) | Source::Changed(_) | Source::Prior(..) => "CTE Scan",
-                Source::Transition(_) => "Named Tuplestore Scan",
-                Source::Lateral(_) | Source::Derived(_) => "Subquery Scan",
-                Source::Nested(input) => return input.explain(engine,lines,depth),
-            };
-            explain::node(lines,depth,label);
-            Ok(())
-        };
-        for step in self.steps.iter().rev() {
-            let kind = match step.kind {
-                JoinKind::Left => "Nested Loop Left Join", JoinKind::Right => "Nested Loop Right Join",
-                JoinKind::Full => "Nested Loop Full Join", JoinKind::Inner => "Nested Loop",
-            };
-            explain::node(lines, depth, kind);
-            depth = depth.saturating_add(6);
-        }
-        show(lines, depth, &self.first)?;
-        for step in &self.steps {
-            if let Some(p) = step.probe(engine)? {
-                let many = p.parts.len() > 1;
-                if many { explain::node(lines, depth, "Append"); }
-                let depth = if many { depth.saturating_add(6) } else { depth };
-                for (n,(table,idx)) in p.parts.iter().enumerate() {
-                    explain::node(lines, depth, &format!("Index Scan using {} on {}", idx.spec.name, explain::part(p.table,table,n,many)));
-                    if let Source::Table(id,..) = &self.first {
-                        let first=engine.input_table(*id)?;
-                        if let (Some(a), Some(b)) = (first.columns.get(p.slot),table.columns.get(p.column)) {
-                            lines.push(format!("{}  Index Cond: ({} = {}.{})", " ".repeat(depth), b.name, first.name, a.name));
-                        }
-                    }
-                }
-            } else {
-                show(lines, depth, &step.right)?;
-            }
-            depth = depth.saturating_sub(6);
-        }
-        Ok(())
-    }
-
-    /// The filter under a `Sample Scan`, which has no index path to show it.
-    pub fn explain_filter(&self, engine: &Engine, lines: &mut Vec<String>, depth: usize, filter: Option<&Bound>)
-        -> Result<(), SqlError> {
-        let (Source::Sample(sample,_),true,Some(filter)) = (&self.first,self.steps.is_empty(),filter) else { return Ok(()); };
-        let table = engine.input_table(sample.table)?;
-        lines.push(format!("{}  Filter: {}"," ".repeat(depth),explain::expression(engine,table,filter,sql::MAX_HEIGHT)));
-        Ok(())
-    }
-
     /// Whether it has the same rows for every outer row of the statement.
     pub fn steady(&self, e: &Execution) -> bool {
         self.first.steady(e) && self.steps.iter().all(|s| {
@@ -2502,19 +2468,9 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
     let tests = given::tests(engine,None,filter,total,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
-    let mut terms: Vec<&Bound> = Vec::new();
-    // A term that has to wait may fail or do something for rows that a later
-    // one would drop. Those that can't fail are worth it all the same.
-    let mut waiting: Vec<(usize,usize)> = Vec::new();
-    for t in tests.all() {
-        let reach = span(t);
-        // Nothing is read if a condition that asks for no row says so.
-        if reach.is_none() && repeatable(t) && matches!(holds(engine,t,&[],&[]),Ok(false)) { return Ok(Vec::new()); }
-        if alone && !quiet(t) { if reach.map_or(false,|(_,b)| b < ahead) { continue; } else { break; } }
-        if !alone && !repeatable(t) { waiting.push(reach.unwrap_or((ahead,total))); continue; }
-        let Some((a,b)) = reach.filter(|(a,b)| *a >= ahead && *b < total) else { continue; };
-        if quiet(t) || !waiting.iter().any(|(x,y)| *x <= b && a <= *y) { terms.push(t); }
-    }
+    let all = tests.all();
+    let Some(found) = usable(engine,&tests,&all,alone,ahead,total)? else { return Ok(Vec::new()); };
+    let terms: Vec<&Bound> = found.iter().filter_map(|n| all.get(*n).copied()).collect();
     let mut start = ahead;
     for input in inputs {
         let end = start.saturating_add(input.width);
@@ -2522,43 +2478,10 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         start = end;
     }
     let written: Vec<&Input> = inputs.iter().collect();
-    // Large tables may be worth another order than the written one.
-    let apart = if free && ahead == 0 && emit.is_some() && !alone { order::apart(engine.engine,inputs) } else { None };
-    let mut better = None;
-    if let Some(a) = &apart {
-        let all: Vec<&Bound> = terms.iter().copied().chain(a.terms.iter().copied()).collect();
-        better = order::better(engine,&a.inputs,&all)?.map(|order| (a.inputs.as_slice(),all,order));
-    }
-    // The caller doesn't test the ON conditions again. Those on two tables
-    // are part of a join, and the others are tested at the end.
-    let checks: Vec<&Bound> = match (&better,&apart) {
-        (Some((tables,..)),Some(a)) => a.terms.iter().copied().filter(|t| within_one(tables,t)).collect(),
-        _ => Vec::new(),
-    };
-    let (inputs,terms,order) = match better {
-        Some(found) => found,
-        None => match linked(inputs,&terms,ahead) {
-            Some(order) => (inputs,terms,order),
-            None => return joined(engine,&written,outer,&terms,ahead,&wanted,share,emit),
-        },
-    };
-    // Where each column is meanwhile.
-    let mut places: Vec<usize> = (0..total).collect();
-    let mut taken = Vec::new();
-    let mut next = ahead;
-    for &n in &order {
-        let Some(input) = inputs.get(n) else { continue; };
-        let start = inputs.iter().take(n).fold(ahead,|n,i| n.saturating_add(i.width));
-        for place in places.iter_mut().skip(start).take(input.width) {
-            *place = next;
-            next = next.saturating_add(1);
-        }
-        taken.push(input);
-    }
-    let elsewhere: Vec<Bound> = terms.iter().filter_map(|t| {
-        let mut t = (*t).clone();
-        relocate(&mut t,&places).then_some(t)
-    }).collect();
+    let apart = if free && emit.is_some() { divided(engine.engine,inputs,alone,ahead) } else { None };
+    let Arrangement { inputs,terms,order,checks } = arrangement(engine,inputs,terms,&apart,ahead)?;
+    let Some(order) = order else { return joined(engine,&written,outer,&terms,ahead,&wanted,share,emit); };
+    let Moved { places,taken,terms: elsewhere } = moved_to(inputs,&order,&terms,ahead,total);
     let mut moved = vec![true; wanted.len()];
     for (&place,&read) in places.iter().zip(&wanted) {
         if let Some(m) = moved.get_mut(place) { *m = read; }
@@ -2597,6 +2520,83 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         back(row);
         if all_true(engine,&checks,row)? { emit(row) } else { Ok(true) }
     }))
+}
+
+/// Which of `all` the joins can test before the caller does, by number.
+/// None if a condition that asks for no row says that there is none.
+fn usable(engine: &Execution, tests: &given::Tests, all: &[&Bound], alone: bool, ahead: usize, total: usize) -> Result<Option<Vec<usize>>,SqlError> {
+    let mut found = Vec::new();
+    // A term that has to wait may fail or do something for rows that a later
+    // one would drop. Those that can't fail are worth it all the same.
+    let mut waiting: Vec<(usize,usize)> = Vec::new();
+    for (n,t) in all.iter().copied().enumerate() {
+        let reach = span(t);
+        // Nothing is read if a condition that asks for no row says so.
+        if reach.is_none() && repeatable(t) && tests.sure(n) && matches!(holds(engine,t,&[],&[]),Ok(false)) { return Ok(None); }
+        if alone && !quiet(t) { if reach.map_or(false,|(_,b)| b < ahead) { continue; } else { break; } }
+        if !alone && !repeatable(t) { waiting.push(reach.unwrap_or((ahead,total))); continue; }
+        let Some((a,b)) = reach.filter(|(a,b)| *a >= ahead && *b < total) else { continue; };
+        if quiet(t) || !waiting.iter().any(|(x,y)| *x <= b && a <= *y) { found.push(n); }
+    }
+    Ok(Some(found))
+}
+
+/// The tables of `inputs`, if they may be worth another order than the
+/// written one. Only for a caller who doesn't mind the order of the rows.
+fn divided<'a>(db: &Engine, inputs: &'a [Input], alone: bool, ahead: usize) -> Option<order::Apart<'a>> {
+    if ahead == 0 && !alone { order::apart(db,inputs) } else { None }
+}
+
+/// What is joined, and how.
+struct Arrangement<'a> {
+    inputs: &'a [Input],
+    terms: Vec<&'a Bound>,
+    /// The order to join them in, if not the written one.
+    order: Option<Vec<usize>>,
+    /// The caller doesn't test the ON conditions again. Those on two tables
+    /// are part of a join, and these others are tested at the end.
+    checks: Vec<&'a Bound>,
+}
+
+fn arrangement<'a>(engine: &Execution, inputs: &'a [Input], terms: Vec<&'a Bound>, apart: &'a Option<order::Apart<'a>>, ahead: usize) -> Result<Arrangement<'a>,SqlError> {
+    if let Some(a) = apart {
+        let all: Vec<&Bound> = terms.iter().copied().chain(a.terms.iter().copied()).collect();
+        if let Some(order) = order::better(engine,&a.inputs,&all)? {
+            let checks = a.terms.iter().copied().filter(|t| within_one(&a.inputs,t)).collect();
+            return Ok(Arrangement { inputs: &a.inputs,terms: all,order: Some(order),checks });
+        }
+    }
+    let order = linked(inputs,&terms,ahead);
+    Ok(Arrangement { inputs,terms,order,checks: Vec::new() })
+}
+
+/// Inputs in another order than the written one.
+struct Moved<'a> {
+    /// Where each column is meanwhile.
+    places: Vec<usize>,
+    taken: Vec<&'a Input>,
+    /// The terms, which read the columns there.
+    terms: Vec<Bound>,
+}
+
+fn moved_to<'a>(inputs: &'a [Input], order: &[usize], terms: &[&Bound], ahead: usize, total: usize) -> Moved<'a> {
+    let mut places: Vec<usize> = (0..total).collect();
+    let mut taken = Vec::new();
+    let mut next = ahead;
+    for &n in order {
+        let Some(input) = inputs.get(n) else { continue; };
+        let start = inputs.iter().take(n).fold(ahead,|n,i| n.saturating_add(i.width));
+        for place in places.iter_mut().skip(start).take(input.width) {
+            *place = next;
+            next = next.saturating_add(1);
+        }
+        taken.push(input);
+    }
+    let terms = terms.iter().filter_map(|t| {
+        let mut t = (*t).clone();
+        relocate(&mut t,&places).then_some(t)
+    }).collect();
+    Moved { places,taken,terms }
 }
 
 fn all_true(engine: &Execution, terms: &[&Bound], row: &[Value]) -> Result<bool,SqlError> {
@@ -2740,33 +2740,74 @@ impl Input {
     }
 }
 
+/// The join of an input to what is there before it.
+struct Joint<'a> {
+    /// With the rows of the input at hand.
+    step: Step,
+    /// The same by index lookups, if the input is one table.
+    lookups: Option<Step>,
+    terms: Vec<Placed<'a>>,
+    /// See [`Ready::shaky`].
+    shaky: Vec<&'a Bound>,
+}
+
+impl<'a> Joint<'a> {
+    fn of(input: &Input, ready: Ready<'a>, left: usize) -> Joint<'a> {
+        let Ready { terms,shaky,guides } = ready;
+        Joint { step: input.paired_up(&terms,guides,left),lookups: input.looked_up(&terms,left),terms,shaky }
+    }
+
+    /// See [`Step::by_index`].
+    fn by_index<'e>(&self, db: &'e Engine, rows: usize) -> Result<Option<Probe<'e>>,SqlError> {
+        self.lookups.as_ref().map_or(Ok(None),|l| l.by_index(db,rows))
+    }
+
+    /// The terms on the new input alone, which it is read with.
+    fn own(&self) -> Vec<Placed<'a>> { self.terms.iter().filter(|t| t.1 >= self.step.left_width).copied().collect() }
+
+    /// What is left to test after index lookups.
+    fn unsure(&self) -> Vec<&'a Bound> { self.terms.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect() }
+}
+
+/// Whether [`chained`] can join `inputs`, but for index lookups.
+fn chains(db: &Engine, inputs: &[&Input], ahead: usize) -> Result<bool,SqlError> {
+    let Some((source,others)) = inputs.split_first() else { return Ok(false); };
+    if ahead != 0 || others.is_empty() || !source.steps.is_empty() || !source.first.is_stored() { return Ok(false); }
+    for input in others { if input.first.lateral() || input.first.catalog(db)?.is_some() { return Ok(false); } }
+    Ok(true)
+}
+
+/// The joins of [`chained`], for about `rows` rows of the first of `inputs`.
+/// `terms` are those without its own. None if index lookups might be better
+/// for a join after the first.
+fn chain<'t,'i>(db: &Engine, inputs: &[&'i Input], terms: &mut Terms<'t>, rows: usize) -> Result<Option<Vec<(&'i Input,Joint<'t>)>>,SqlError> {
+    let mut joints: Vec<(&'i Input,Joint<'t>)> = Vec::new();
+    let mut left = inputs.first().map_or(0,|i| i.width);
+    for input in inputs.iter().copied().skip(1) {
+        let width = left.saturating_add(input.width);
+        let joint = Joint::of(input,terms.ready(left,width),left);
+        if !joints.is_empty() && joint.by_index(db,rows)?.is_some() { return Ok(None); }
+        joints.push((input,joint));
+        left = width;
+    }
+    Ok(Some(joints))
+}
+
 /// `joined` where the first input is a stored table: its rows go through the
 /// joins as they are read. False, and nothing has happened, if that isn't
 /// possible, or if index lookups might be better for a join after the first.
 fn chained(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize, wanted: &[bool],
     share: Option<Share>, emit: Emit) -> Result<bool, SqlError> {
     let db = engine.engine;
-    let Some((source,others)) = inputs.split_first() else { return Ok(false); };
-    if ahead != 0 || others.is_empty() || !source.steps.is_empty() || !source.first.is_stored() { return Ok(false); }
-    for input in others { if input.first.lateral() || input.first.catalog(db)?.is_some() { return Ok(false); } }
+    let Some(source) = inputs.first() else { return Ok(false); };
+    if !chains(db,inputs,ahead)? { return Ok(false); }
     let mut terms = Terms::new(terms);
     let first: Vec<&Bound> = terms.ready(0,source.width).terms.iter().map(|t| t.0).collect();
     let (table,policy) = source.first.reading(engine,&first,source.width,0,wanted.get(..source.width).unwrap_or_default(),share.is_some())?;
-    let rows = table.at_least(db)?;
-    let mut steps = Vec::new();
-    let mut left = source.width;
-    for input in others {
-        let width = left.saturating_add(input.width);
-        let ready = terms.ready(left,width);
-        let lookups = input.looked_up(&ready.terms,left);
-        if let (Some(l),false) = (&lookups,steps.is_empty()) { if !l.pairs_up(db,rows)? { return Ok(false); } }
-        let step = input.paired_up(&ready.terms,ready.guides,left);
-        steps.push((*input,step,lookups,ready.terms,ready.shaky));
-        left = width;
-    }
+    let Some(joints) = chain(db,inputs,&mut terms,table.at_least(db)?)? else { return Ok(false); };
     let theirs = |step: &Step| wanted.get(step.left_width..step.left_width.saturating_add(step.right_width)).unwrap_or_default();
-    let right = |input: &Input,step: &Step,terms: &[Placed],gate: &Gate| -> Result<Held,SqlError> {
-        let own: Vec<Placed> = terms.iter().filter(|t| t.1 >= step.left_width).copied().collect();
+    let right = |input: &Input,joint: &Joint,gate: &Gate| -> Result<Held,SqlError> {
+        let (step,own) = (&joint.step,joint.own());
         if input.steps.is_empty() && input.first.is_stored() {
             let own: Vec<&Bound> = own.iter().map(|t| t.0).collect();
             let (table,policy) = input.first.reading(engine,&own,input.width,step.left_width,theirs(step),true)?;
@@ -2774,19 +2815,19 @@ fn chained(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bou
         }
         Held::all(engine,gate,input.narrowed(engine,outer,own,step.left_width,Sought::default(),theirs(step))?)
     };
-    let Some(((input,step,lookups,ready,shaky),later)) = steps.split_first() else { return Ok(false); };
+    let Some(((input,joint),later)) = joints.split_first() else { return Ok(false); };
     let mut stages = Vec::new();
-    for (input,step,_,ready,shaky) in later {
-        let pairing = Pairing::new(engine,step,theirs(step),&|gate| right(input,step,ready,gate))?;
-        stages.push(Stage { pairing,after: shaky.clone(),skip: 0 });
+    for (input,joint) in later {
+        let pairing = Pairing::new(engine,&joint.step,theirs(&joint.step),&|gate| right(input,joint,gate))?;
+        stages.push(Stage { pairing,after: joint.shaky.clone(),skip: 0 });
     }
-    let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
+    let (step,unsure) = (&joint.step,joint.unsure());
     let other = if input.steps.is_empty() && input.first.is_stored() {
-        let own: Vec<&Bound> = ready.iter().filter(|t| t.1 >= step.left_width).map(|t| t.0).collect();
+        let own: Vec<&Bound> = joint.own().iter().map(|t| t.0).collect();
         Some(input.first.reading(engine,&own,input.width,step.left_width,theirs(step),share.is_some())?)
     } else { None };
-    let flow = Flow { left:&table,other:other.as_ref(),policy:policy.as_ref(),hash:step,lookups:lookups.as_ref().unwrap_or(step),first:lookups.is_none(),
-        right:&|gate| right(input,step,ready,gate),wanted:theirs(step),after:shaky,verify:&unsure,skip:0 };
+    let flow = Flow { left:&table,other:other.as_ref(),policy:policy.as_ref(),hash:step,lookups:joint.lookups.as_ref().unwrap_or(step),first:joint.lookups.is_none(),
+        right:&|gate| right(input,joint,gate),wanted:theirs(step),after:&joint.shaky,verify:&unsure,skip:0 };
     flow.through(engine,outer,&stages,share,emit)?;
     Ok(true)
 }
@@ -2804,10 +2845,10 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
     for (i, input) in inputs.iter().enumerate() {
         let width = left.saturating_add(input.width);
         let mut last = if i.saturating_add(1) == inputs.len() { emit.take() } else { None };
-        let Ready { terms: ready,shaky,guides } = terms.ready(left,width);
+        let ready = terms.ready(left,width);
         // Functions on the right of a comma can reference earlier inputs.
         if input.first.lateral() && (i > 0 || !outer.is_empty()) {
-            let all: Vec<&Bound> = ready.iter().map(|t| t.0).chain(&guides).collect();
+            let all: Vec<&Bound> = ready.terms.iter().map(|t| t.0).chain(&ready.guides).collect();
             let mut product = Vec::new();
             for a in &rows {
                 let mut context = a.get(ahead..).unwrap_or_default().to_vec();
@@ -2835,22 +2876,20 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         }
         if i == 0 && ahead == 0 {
             if let Some(emit) = last {
-                input.each(engine,outer,ready,0,Sought::default(),wanted.get(..width).unwrap_or_default(),share,emit)?;
+                input.each(engine,outer,ready.terms,0,Sought::default(),wanted.get(..width).unwrap_or_default(),share,emit)?;
                 return Ok(Vec::new());
             } else {
-                rows = input.narrowed(engine,outer,ready,0,Sought::default(),wanted.get(..width).unwrap_or_default())?;
+                rows = input.narrowed(engine,outer,ready.terms,0,Sought::default(),wanted.get(..width).unwrap_or_default())?;
             }
             left = width;
             continue;
         }
-        let lookups = if i > 0 { input.looked_up(&ready,left) } else { None };
-        let unsure: Vec<&Bound> = ready.iter().filter(|t| !quiet(t.0)).map(|t| t.0).collect();
-        let step = input.paired_up(&ready,guides,left);
-        let own: Vec<_> = ready.iter().filter(|t| t.1 >= left).copied().collect();
+        let joint = Joint::of(input,ready,left);
+        let (step,shaky) = (&joint.step,&joint.shaky);
         let own_wanted = wanted.get(left..width).unwrap_or_default();
-        if let Some(lookups) = &lookups {
-            let probe = lookups.probe(engine.engine)?;
-            if probe.map_or(Ok(false),|p| lookups.hashes(engine.engine,&p,rows.len()).map(|h| !h))? {
+        if let Some(lookups) = joint.lookups.as_ref().filter(|_| i > 0) {
+            if lookups.by_index(engine.engine,rows.len())?.is_some() {
+                let unsure = joint.unsure();
                 if let Some(emit) = last.as_mut() {
                     lookups.pass_on(engine,outer,&rows,wanted,&mut |row| if admits(engine,&unsure,0,row)? { emit(row) } else { Ok(true) })?;
                     return Ok(Vec::new());
@@ -2862,14 +2901,14 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         }
         let chosen = input.steps.iter().all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let sought = if chosen { step.sought(engine,&rows,&input.first)? } else { Sought::default() };
-        let part = input.narrowed(engine,outer,own,left,sought,own_wanted)?;
+        let part = input.narrowed(engine,outer,joint.own(),left,sought,own_wanted)?;
         if let Some(emit) = last.as_mut() {
-            step.execute(engine,outer,&rows,part,&mut |row| if admits(engine,&shaky,0,row)? { emit(row) } else { Ok(true) })?;
+            step.execute(engine,outer,&rows,part,&mut |row| if admits(engine,shaky,0,row)? { emit(row) } else { Ok(true) })?;
             return Ok(Vec::new());
         }
         let mut next = Vec::new();
         step.execute(engine,outer,&rows,part,&mut |row| {
-            if admits(engine,&shaky,0,row)? {
+            if admits(engine,shaky,0,row)? {
                 engine.charge(row)?;
                 next.push(std::mem::take(row));
             }
