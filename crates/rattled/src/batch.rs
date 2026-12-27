@@ -1130,16 +1130,24 @@ fn beside_readers(stmt: &Statement) -> bool {
     }
 }
 
+/// How often `admit` starts anew before it keeps its place.
+const PATIENCE: u32 = 3;
+
 /// Wait for a place among the writers. A session that holds one may go on
 /// to change definitions, which waits for everyone who has a lock on them. So
 /// whoever waits here gives up its own, of mode `held`, and takes it again
 /// afterwards. A transaction that keeps its snapshot can't: its definitions
 /// must stay.
+///
+/// Where both are always busy, one that gives up a place whenever the other
+/// is taken might never have both. After a few rounds it keeps the place, and
+/// only gives it up again if that would be a deadlock.
 fn admit(client: &Client, mode: u8, held: Option<u8>) -> Result<(),SqlError> {
     if client.repeatable {
         client.acquire(Resource::Writers,mode,locks::WAIT,"writers")?;
         return Ok(());
     }
+    let mut rounds = 0u32;
     loop {
         if client.acquire(Resource::Writers,mode,locks::SKIP,"writers")? { return Ok(()); }
         client.manager.forget(client.pid,&Resource::Schema);
@@ -1147,6 +1155,14 @@ fn admit(client: &Client, mode: u8, held: Option<u8>) -> Result<(),SqlError> {
         client.acquire(Resource::Writers,mode,locks::WAIT,"writers")?;
         let Some(held) = held else { return Ok(()); };
         if client.acquire(Resource::Schema,held,locks::SKIP,"schema")? { return Ok(()); }
+        rounds = rounds.saturating_add(1);
+        if rounds >= PATIENCE {
+            match client.acquire(Resource::Schema,held,locks::WAIT,"schema") {
+                Ok(_) => return Ok(()),
+                Err(e) if e.code == "40P01" => {}
+                Err(e) => return Err(e),
+            }
+        }
         client.manager.rewind(client.pid,mark);
         client.acquire(Resource::Schema,held,locks::WAIT,"schema")?;
     }
