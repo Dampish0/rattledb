@@ -98,6 +98,7 @@ mod partitions;
 mod persistence;
 mod methods;
 mod exclusion;
+mod existing;
 mod refill;
 mod remake;
 mod stored;

@@ -431,7 +431,7 @@ impl Engine {
             c.part.rules.insert(new.name.clone());
             c.rules.push(new);
             c.rules.sort_by(|a,b| a.name.cmp(&b.name));
-            if rule.valid { self.validate_rule(&mut c,&rule.name)?; }
+            if rule.valid { self.validate_rule(&mut c,&rule.name,false)?; }
             let oid = c.oid;
             self.keep_table(c)?;
             self.rule_below(oid,&Rule { valid:rule.valid,..next },depth)?;
