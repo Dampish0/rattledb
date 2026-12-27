@@ -92,6 +92,7 @@ impl Before {
         Err(corrupt())
     }
 
+    /// The page `p` as undoing this leaves it.
     pub fn inverse(&self, p: &Page) -> Result<PageOp, SqlError> {
         let mut copy = Box::new(*p);
         match &self.run {
@@ -101,11 +102,12 @@ impl Before {
         Ok(PageOp::FullImage(copy))
     }
 
-    /// The same without the page at hand.
-    fn blind(self) -> PageOp {
-        match self.run {
-            Some(used) => PageOp::Vacate { slots: self.slots, used },
-            None => PageOp::Restore { slot: self.tid.1, slots: self.slots, tuple: self.row },
+    /// The same without the page at hand. It's enough for the log too, unless
+    /// the page has to be logged whole.
+    pub fn blind(&self) -> PageOp {
+        match &self.run {
+            Some(used) => PageOp::Vacate { slots: self.slots, used: used.clone() },
+            None => PageOp::Restore { slot: self.tid.1, slots: self.slots, tuple: self.row.clone() },
         }
     }
 }

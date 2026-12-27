@@ -2837,3 +2837,52 @@ fn new_files_made_beforehand() {
     drop(db);
     assert!(content(&roomy(&dir)) == before);
 }
+
+/// Undoing many rows logs each page whole once after a checkpoint, and then
+/// only the slots. The log alone brings the pages back.
+#[test]
+fn undo_logs_little() {
+    let dir = scratch("undo_small");
+    let db = roomy(&dir);
+    let row = |n: i32| vec![Value::Int4(n), Value::Text("u".repeat(40))];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let kept: Vec<Tid> = (0..300).map(|n| ok(tx.insert(rel, &row(n)))).collect();
+    ok(tx.commit());
+    let mut tx = ok(db.begin());
+    for n in 1000..3000 { ok(tx.insert(rel, &row(n))); }
+    for tid in kept.iter().step_by(3) { ok(tx.delete(rel, *tid)); }
+    for tid in kept.iter().skip(1).step_by(3) { ok(tx.update(rel, *tid, &row(7))); }
+    let from = ok(db.inner.wal.end_lsn());
+    ok(tx.abort());
+    assert!(ok(db.inner.wal.end_lsn()) - from < 600_000);
+    assert!(imaged(&db, &dir, from).is_empty());
+    let same = |db: &Store| {
+        let tx = ok(db.begin());
+        let mut rows = ok(tx.scan(rel));
+        rows.sort_by_key(|r| r.0);
+        assert!(rows.len() == 300);
+        assert!(rows.iter().enumerate().all(|(n, r)| kept.get(n) == Some(&r.0) && r.1 == row(n as i32)));
+    };
+    same(&db);
+
+    // After a checkpoint each page is logged whole once.
+    let mut tx = ok(db.begin());
+    for n in 1000..2000 { ok(tx.insert(rel, &row(n))); }
+    let mark = tx.mark();
+    for tid in kept.iter().take(50) { ok(tx.delete(rel, *tid)); }
+    let from = ok(db.inner.wal.end_lsn());
+    db.inner.pool.set_redo_lsn(from);
+    ok(tx.rollback_to(mark));
+    assert!(imaged(&db, &dir, from) == vec![(rel, 0)]);
+    ok(tx.abort());
+    let mut pages = imaged(&db, &dir, from);
+    let all = pages.len();
+    pages.sort_unstable();
+    pages.dedup();
+    assert!(all == pages.len() && all > 5);
+    same(&db);
+    drop(db);
+    same(&roomy(&dir));
+}

@@ -209,7 +209,7 @@ impl BufferPool {
 
     /// Whether the next change of the page has to log all of it. Certain
     /// only for who holds the engine's writer lock.
-    pub(crate) fn needs_image(&self, p: &Page) -> bool {
+    pub fn needs_image(&self, p: &Page) -> bool {
         page::lsn(p) <= self.redo.load(Ordering::Acquire)
     }
 

@@ -61,7 +61,10 @@ impl Builder {
     pub fn add(&mut self, word: String, position: Option<u16>) {
         let positions = self.words.entry(word).or_default();
         if let Some(position) = position {
-            positions.push(position);
+            // All places after the last one that a vector knows are the same.
+            if positions.last() != Some(&position) {
+                positions.push(position);
+            }
         }
     }
 
@@ -92,7 +95,25 @@ fn normalize(mut positions: Vec<u16>) -> Vec<u16> {
     out
 }
 
+/// The most bytes of words and positions in the vector of a document.
+const MAX_BYTES: usize = 1_048_575;
+
 impl Vector {
+    /// Fails if the vector of a document has more words and positions than PostgreSQL's can have.
+    pub fn check_size(&self) -> Result<(), SqlError> {
+        let mut bytes = 0usize;
+        for word in &self.words {
+            bytes = bytes.saturating_add(word.text.len());
+            bytes = bytes.saturating_add(bytes % 2);
+            bytes = bytes.saturating_add(2).saturating_add(word.positions.len().saturating_mul(2));
+        }
+        if bytes > MAX_BYTES {
+            return Err(error(codes::PROGRAM_LIMIT_EXCEEDED,
+                &format!("string is too long for tsvector ({bytes} bytes, max {MAX_BYTES} bytes)")));
+        }
+        Ok(())
+    }
+
     /// Parses the text form, such as `'a':1,3A b`.
     pub fn parse(input: &str) -> Result<Vector, SqlError> {
         let syntax = || error(codes::SYNTAX_ERROR, &format!("syntax error in tsvector: \"{input}\""));

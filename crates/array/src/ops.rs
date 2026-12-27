@@ -22,16 +22,39 @@ pub fn quantify<T, U>(left: Option<&U>, array: Option<&Array<T>>, all: bool,
     result
 }
 
+/// From this length on, sorting an array is cheaper than searching it again and again.
+const MANY: usize = 32;
+
+fn found<T: Element>(all: &[&T], x: &T) -> bool {
+    all.binary_search_by(|v| v.compare(x)).is_ok()
+}
+
 impl<T: Element> Array<T> {
     fn has(&self, x: &T) -> bool {
         self.data.iter().flatten().any(|v| v.compare(x) == Ordering::Equal)
     }
     pub fn contains(&self, rhs: &Self) -> bool {
+        if let Some(all) = self.sorted(rhs) {
+            return rhs.data.iter().all(|v| v.as_ref().map_or(false, |x| found(&all, x)));
+        }
         rhs.data.iter().all(|v| v.as_ref().map_or(false, |x| self.has(x)))
     }
     pub fn contained_by(&self, rhs: &Self) -> bool { rhs.contains(self) }
     pub fn overlaps(&self, rhs: &Self) -> bool {
+        if let Some(all) = self.sorted(rhs) {
+            return rhs.data.iter().flatten().any(|x| found(&all, x));
+        }
         rhs.data.iter().flatten().any(|x| self.has(x))
+    }
+
+    /// The elements in order, if both arrays are so long that a search of
+    /// this one for each element of `rhs` would take too long.
+    fn sorted(&self, rhs: &Self) -> Option<Vec<&T>> {
+        if self.data.len() < MANY || rhs.data.len() < MANY { return None; }
+        if !self.data.iter().chain(rhs.data.iter()).flatten().all(|v| v.sortable()) { return None; }
+        let mut all: Vec<&T> = self.data.iter().flatten().collect();
+        all.sort_by(|x, y| x.compare(y));
+        Some(all)
     }
 
     fn index(&self, subs: &[i32]) -> Option<usize> {

@@ -922,7 +922,8 @@ fn parsed(shape: &Shape, raw: &str) -> Result<Given, Wrong> {
             None => Value::Null,
             Some(value) if shape.fields.unparsed(i) => Value::Text(value.into_owned()),
             Some(value) if shape.early && !copy_early::timeless(*ty, &value) => return Err(Failure::from(bad("")).into()),
-            Some(value) => match types::parse_in(*ty, &value, shape.clock).and_then(|v| shape.fields.fit(i, v)) {
+            Some(value) => match engine::memory::reading(*ty, &value)
+                .and_then(|_room| types::parse_in(*ty, &value, shape.clock)).and_then(|v| shape.fields.fit(i, v)) {
                 Ok(v) => v,
                 Err(e) => return Err(Wrong { error: e.into(), value: Some((i, value.into_owned())) }),
             },

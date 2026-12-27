@@ -421,6 +421,10 @@ its own second pass, the rows of PL/pgSQL's query loops and `RETURN NEXT`, and
 open cursors. A statement that runs a subquery or a function for every row
 counts what that holds only while it runs.
 
+A text of 64 kB or more that turns into many small parts, such as `jsonb`, an
+array or a multirange, is weighed before it is read, in a parameter and in COPY FROM
+too: its parts can take forty times the memory of the text.
+
 Not counted: the rows that a transaction has written and not yet committed,
 PL/pgSQL variables, the state of a user-defined aggregate, the rows of a table
 while a join reads it from storage, and a result while it is sent to a slow

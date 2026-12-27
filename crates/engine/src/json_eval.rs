@@ -50,7 +50,10 @@ impl Engine {
     fn json_output(&self, doc: json::Json, out: Output) -> Result<Value, SqlError> {
         let mut value = match out.ty {
             Type::Json => Value::Json(doc),
-            Type::Jsonb => Value::jsonb(json::Jsonb::parse(doc.as_str())?),
+            Type::Jsonb => {
+                self.weigh_json(doc.as_str())?;
+                Value::jsonb(json::Jsonb::parse(doc.as_str())?)
+            }
             Type::Bytea => Value::Bytea(doc.as_str().as_bytes().to_vec()),
             Type::Bpchar => Value::Bpchar(doc.as_str().to_string()),
             _ => Value::Text(doc.as_str().to_string()),
@@ -121,6 +124,7 @@ impl Engine {
             "format" => Ok(Value::Json(json::Json::parse(&source(first)?)?)),
             "parse" => {
                 let doc = json::Json::parse(&source(first)?)?;
+                if words.has("unique") { self.weigh_json(doc.as_str())?; }
                 if words.has("unique") && !unique(&doc, 0)? { return Err(duplicate(None)); }
                 Ok(Value::Json(doc))
             }
@@ -145,6 +149,7 @@ impl Engine {
                     Some(wanted) => kind == wanted,
                     None => true,
                 };
+                if of_type && words.has("unique") { self.weigh_json(doc.as_str())?; }
                 Ok(Value::Bool(of_type && (!words.has("unique") || unique(&doc, 0)?)))
             }
             "agg" => {
@@ -328,7 +333,11 @@ impl Engine {
     pub(crate) fn json_context_item(&self, v: &Value) -> Result<json::Jsonb, SqlError> {
         match v {
             Value::Jsonb(j) => Ok(j.as_ref().clone()),
-            _ => Ok(json::Jsonb::parse(&source(v)?)?),
+            _ => {
+                let text = source(v)?;
+                self.weigh_json(&text)?;
+                Ok(json::Jsonb::parse(&text)?)
+            }
         }
     }
 

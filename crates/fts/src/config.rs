@@ -5,9 +5,6 @@ use crate::{french, stem};
 use crate::vector::{pack, Builder, Vector};
 use crate::{Notice, MAX_POSITION, MAX_WORD};
 
-/// The most lexemes that one call of `to_tsvector` collects.
-const MAX_LEXEMES: usize = 1_000_000;
-
 /// The longest word in bytes that a stemmer looks at.
 const MAX_STEMMED: usize = 1000;
 
@@ -237,27 +234,33 @@ fn take(chain: Chain, word: &str) -> Option<(Dictionary, Option<String>)> {
     None
 }
 
+/// Runs the dictionaries over a token. A token that one takes gets the position after `position`.
+fn look_up(config: Config, token: Token, position: &mut u32, notices: &mut Vec<Notice>) -> Lexed {
+    let mut entry = Lexed { token, position: None, lexeme: None, dictionary: None };
+    let chain = config.chain(entry.token.kind);
+    if chain.is_empty() {
+        return entry;
+    }
+    if entry.token.text.len() > MAX_WORD {
+        notices.push(Notice {
+            message: "word is too long to be indexed".to_string(),
+            detail: Some("Words longer than 2047 characters are ignored.".to_string()),
+        });
+    } else if let Some((dictionary, lexeme)) = take(chain, &entry.token.text) {
+        *position = position.saturating_add(1);
+        entry.position = Some(*position);
+        entry.lexeme = lexeme;
+        entry.dictionary = Some(dictionary);
+    }
+    entry
+}
+
 /// Runs the parser and the dictionaries over a document. Positions start after `start`.
 pub fn lex(config: Config, document: &str, start: u32, notices: &mut Vec<Notice>) -> Vec<Lexed> {
     let mut position = start;
     let mut out = Vec::new();
     for token in parser::parse(document) {
-        let mut entry = Lexed { token, position: None, lexeme: None, dictionary: None };
-        let chain = config.chain(entry.token.kind);
-        if !chain.is_empty() {
-            if entry.token.text.len() > MAX_WORD {
-                notices.push(Notice {
-                    message: "word is too long to be indexed".to_string(),
-                    detail: Some("Words longer than 2047 characters are ignored.".to_string()),
-                });
-            } else if let Some((dictionary, lexeme)) = take(chain, &entry.token.text) {
-                position = position.saturating_add(1);
-                entry.position = Some(position);
-                entry.lexeme = lexeme;
-                entry.dictionary = Some(dictionary);
-            }
-        }
-        out.push(entry);
+        out.push(look_up(config, token, &mut position, notices));
     }
     out
 }
@@ -276,21 +279,22 @@ pub fn columns_to_tsvector(config: Config, strings: &[&str], notices: &mut Vec<N
 fn build(config: Config, strings: &[&str], gap: u32, notices: &mut Vec<Notice>) -> Vector {
     let mut builder = Builder::default();
     let mut position = 0u32;
-    let mut count = 0usize;
+    let mut tokens = Vec::new();
     for text in strings {
-        let mut last = position;
         let mut any = false;
-        for entry in lex(config, text, position, notices) {
-            let Some(at) = entry.position else { continue };
-            last = at;
-            let Some(lexeme) = entry.lexeme else { continue };
-            any = true;
-            count = count.saturating_add(1);
-            if count <= MAX_LEXEMES {
+        let mut splitter = parser::Splitter::of(text);
+        while splitter.split_next(&mut tokens) {
+            for token in tokens.drain(..) {
+                let entry = look_up(config, token, &mut position, notices);
+                let Some(at) = entry.position else { continue };
+                let Some(lexeme) = entry.lexeme else { continue };
+                any = true;
                 builder.add(lexeme, Some(pack(at.min(MAX_POSITION), 0)));
             }
         }
-        position = if any { last.saturating_add(gap) } else { last };
+        if any {
+            position = position.saturating_add(gap);
+        }
     }
     let mut vector = builder.finish();
     // A vector made from a document keeps one position fewer than a literal does.

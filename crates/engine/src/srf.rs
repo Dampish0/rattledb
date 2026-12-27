@@ -250,6 +250,7 @@ impl Function {
             Some(Value::Jsonb(j)) => Some(json::Json::parse(&j.to_string())?),
             _ => None,
         };
+        if let Some(j) = &doc { db.weigh_json(j.as_str())?; }
         let set = self.name.ends_with("set");
         let Some(doc) = doc else {
             let row = |i: usize| base.and_then(|b| b.get(i)).map_or(Value::Null,|p| p.1.clone());
@@ -315,6 +316,7 @@ impl Function {
         let db = engine.engine;
         let name = self.name.as_str();
         let text = |s: Option<String>| s.map(Text).unwrap_or(Null);
+        db.weigh_call(name,&args)?;
         let rows: Vec<Row> = match (name,args.as_slice()) {
             // These give records themselves where one is wanted.
             (_,_) if crate::tablefunc::is_call(name) => return crate::tablefunc::rows(db,self,&args),

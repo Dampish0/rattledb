@@ -41,6 +41,8 @@ pub trait Element: Clone {
     fn recv(bytes: &[u8]) -> Result<Self>;
     fn compare(&self, other: &Self) -> Ordering;
     fn extra(&self) -> usize { 0 }
+    /// Whether `compare` orders all such values, so that they can be sorted for a search.
+    fn sortable(&self) -> bool { true }
     fn quote(s: &str) -> bool {
         s.is_empty() || s.eq_ignore_ascii_case("null") ||
             s.chars().any(|c| c == Self::DELIM || codec::space(c) || matches!(c, '{' | '}' | '"' | '\\'))

@@ -1,5 +1,8 @@
 use super::*;
 
+/// From this length on, `@>` sorts an array's scalars instead of searching them one by one.
+const MANY: usize = 32;
+
 fn offset(n: usize, i: i32) -> Option<usize> {
     let pos = if i < 0 { n.checked_sub(i.unsigned_abs() as usize)? } else { i as usize };
     if pos < n { Some(pos) } else { None }
@@ -54,11 +57,19 @@ impl Jsonb {
     /// For <@ reverse the operands.
     pub fn contains(&self, rhs: &Self) -> bool { self.covers(rhs, true) }
 
+    fn scalar(&self) -> bool { !matches!(self.v, Obj(_) | Arr(_)) }
+
     fn covers(&self, rhs: &Self, root: bool) -> bool {
         match (&self.v, &rhs.v) {
             (Obj(_), Obj(o)) => o.iter().all(|(k, v)| {
                 self.field(k).map(|x| x.covers(v, false)).unwrap_or(false)
             }),
+            (Arr(a), Arr(b)) if a.len() >= MANY && b.len() >= MANY => {
+                let mut plain: Vec<&Jsonb> = a.iter().filter(|x| x.scalar()).collect();
+                plain.sort();
+                b.iter().all(|v| if v.scalar() { plain.binary_search(&v).is_ok() }
+                    else { a.iter().any(|x| x.covers(v, false)) })
+            }
             (Arr(a), Arr(b)) => b.iter().all(|v| a.iter().any(|x| x.covers(v, false))),
             (Arr(a), _) if root => a.iter().any(|x| x == rhs && !matches!(x.v, Obj(_) | Arr(_))),
             _ => self == rhs,

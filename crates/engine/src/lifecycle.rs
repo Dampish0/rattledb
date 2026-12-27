@@ -213,6 +213,13 @@ impl Engine {
     /// keeps its own mark live, while RELEASE discards it and all children.
     pub fn has_savepoints(&self) -> bool { !self.savepoints.is_empty() }
 
+    /// Go back to the last savepoint after an error. As the block can only end
+    /// or go back now, nobody has to wait for what it took since then.
+    pub fn retreat(&mut self) -> Result<(), SqlError> {
+        let Some(name) = self.savepoints.last().map(|s| s.0.clone()) else { return Ok(()); };
+        self.savepoint(&name, "ROLLBACK TO SAVEPOINT").map(|_| ())
+    }
+
     pub(crate) fn savepoint(&mut self, name: &str, command: &str) -> Result<QueryResult, SqlError> {
         if !self.explicit {
             return Err(SqlError::new("25P01", format!("{} can only be used in transaction blocks", command)));

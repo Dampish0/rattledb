@@ -318,7 +318,10 @@ impl Engine {
                 } else {
                     self.key_dependents(&table,&id.name,*cascade,&mut result)?;
                     if *cascade { self.drop_referencing(&mut table,&id.name,&mut result)?; }
-                    self.guard_index(table.schema,&id.name)?;
+                    self.guard_index(table.schema,&id.name).map_err(|mut e| {
+                        e.message = format!("cannot drop constraint {} on table {} because other objects depend on it",id.name,table.name);
+                        e
+                    })?;
                     table.drop_constraint(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?, &id.name)?;
                 }
             }

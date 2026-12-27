@@ -190,8 +190,8 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     if name.starts_with("#xml") { return crate::xml_sql::apply(name,a,db.settings.zone); }
     if crate::geometry::takes(name,a) { return crate::geometry::apply(name,a); }
     if let (Some(spec),[v]) = (name.strip_prefix(crate::column_size::CALL),a) { return crate::column_size::apply(db,spec,v); }
-    if let Some(op) = name.strip_prefix("#ext") { return crate::extras::apply(op,a,ty,db.settings.zone); }
-    if let Some(f) = crate::search::called(name) { return crate::search::apply(db,f,a); }
+    if let Some(op) = name.strip_prefix("#ext") { db.weigh_call(op,a)?; return crate::extras::apply(op,a,ty,db.settings.zone); }
+    if let Some(f) = crate::search::called(name) { db.weigh_call(f,a)?; return crate::search::apply(db,f,a); }
     if let Some(f) = name.strip_prefix("#x:") { return crate::extensions::apply(db,f,a); }
     if matches!(name,"array" | "#matrix") { return crate::arrays::apply(name,a,ty); }
     if let ("json_populate_record" | "jsonb_populate_record",[base,doc,..]) = (name,a) {
@@ -388,9 +388,15 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
     let path = match a.get(1) { Some(Array(_,v)) => refs(v), _ => Vec::new() };
     let keys: Vec<&str> = path.iter().filter_map(|s| *s).collect();
     let option = |i: usize,default| match a.get(i) { Some(Bool(v)) => *v, _ => default };
+    // Each function that looks into a json value reads all of it.
+    if let (Some(Json(j)),false) = (a.first(),matches!(name,"to_json" | "to_jsonb" | "json_typeof")) { db.weigh_json(j.as_str())?; }
     Ok(match (name,a) {
         ("to_json",[v]) => Json(db.json_value(v,false)?),
-        ("to_jsonb",[v]) => Value::jsonb(json::Jsonb::parse(db.json_value(v,false)?.as_str())?),
+        ("to_jsonb",[v]) => {
+            let j = db.json_value(v,false)?;
+            db.weigh_json(j.as_str())?;
+            Value::jsonb(json::Jsonb::parse(j.as_str())?)
+        }
         ("row_to_json" | "array_to_json",[v,..]) => Json(db.json_value(v,option(1,false))?),
         ("json_object" | "jsonb_object",[Array(_,k),..]) => {
             let values = if a.len() == 2 { Some(path.as_slice()) } else { None };

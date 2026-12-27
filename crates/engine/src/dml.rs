@@ -6,7 +6,12 @@ use super::*;
 const TOGETHER: usize = 1 << 20;
 
 /// The defaults of a table's columns that a statement has bound, by column.
-pub(crate) type Defaults = std::collections::BTreeMap<usize,Bound>;
+#[derive(Default)]
+pub(crate) struct Defaults {
+    kept: std::collections::BTreeMap<usize,Bound>,
+    /// For a view, where its columns lead to.
+    stored: Vec<Option<views::Stored>>,
+}
 
 /// Whether `e` is a `record.*`, which stands for several values.
 fn whole_record(e: &sql::Expr) -> bool {
@@ -88,18 +93,20 @@ impl Engine {
                 }
                 let mut binder = Binder::query(self, None, "INSERT");
                 let mut projection = Vec::new();
+                let stored = self.leads(table,"INSERT")?;
                 for (i, column) in table.columns.iter().enumerate() {
+                    let written = views::stored_in(&stored,i,column);
                     let parts: Vec<usize> = targets.iter().enumerate().filter(|&(n, &slot)| slot == i && s.places.get(n).is_some_and(|p| p.is_some()))
                         .map(|(n, _)| n).collect();
-                    if !parts.is_empty() && !self.override_identity(column, s.overriding)? {
+                    if !parts.is_empty() && !self.override_identity(written, s.overriding)? {
                         let whole = binder.gathered(column, &s.places, &parts, &mut plan.targets)?;
                         projection.push(binder.assign(whole, column)?);
                         continue;
                     }
                     let source = targets.iter().position(|&slot| slot == i)
                         .and_then(|n| plan.targets.get_mut(n).map(|t| (n, t)));
-                    if source.is_some() && self.override_identity(column, s.overriding)? {
-                        projection.push(bind_default(column,None)?);
+                    if source.is_some() && self.override_identity(written, s.overriding)? {
+                        projection.push(bind_default(written,None)?);
                     } else if let Some((n, target)) = source {
                         // Only unknown literals and parameters borrow the destination
                         // type. Other coercions must happen after DISTINCT and LIMIT.
@@ -107,21 +114,22 @@ impl Engine {
                         if b.ty == Type::Unknown { *b = binder.assign(b.clone(), column)?; }
                         projection.push(binder.assign(Bound::new(Kind::Column(n), b.ty, b.pos), column)?);
                     } else {
-                        projection.push(self.column_default(column)?);
+                        projection.push(self.default_below(&stored,i,column)?);
                     }
                 }
                 return Ok(InsertPlan::Select(plan, projection));
             }
             InsertSource::DefaultValues => {
+                let stored = self.leads(table,"INSERT")?;
                 let mut row = Vec::new();
-                for column in &table.columns {
-                    row.push(self.column_default(column)?);
+                for (i,column) in table.columns.iter().enumerate() {
+                    row.push(self.default_below(&stored,i,column)?);
                 }
                 bound_rows.push(row);
             }
             InsertSource::Values(rows) => {
                 let first_len = rows.first().map_or(0, |r| r.len());
-                let mut defaults = Defaults::new();
+                let mut defaults = self.defaults(table)?;
                 bound_rows.reserve(rows.len());
                 for values in rows {
                     if values.len() != first_len {
@@ -189,10 +197,15 @@ impl Engine {
 
     /// The default of the column in `slot`, bound once for all rows of a statement.
     fn kept_default(&self, column: &ColumnDef, slot: usize, kept: &mut Defaults) -> Result<Bound,SqlError> {
-        if let Some(b) = kept.get(&slot) { return Ok(b.clone()); }
-        let b = self.column_default(column)?;
-        kept.insert(slot,b.clone());
+        if let Some(b) = kept.kept.get(&slot) { return Ok(b.clone()); }
+        let b = self.default_below(&kept.stored,slot,column)?;
+        kept.kept.insert(slot,b.clone());
         Ok(b)
+    }
+
+    /// For the rows that one statement inserts into `table`.
+    pub(crate) fn defaults(&self, table: &Table) -> Result<Defaults,SqlError> {
+        Ok(Defaults { stored: self.leads(table,"INSERT")?,..Defaults::default() })
     }
 
     /// Bind one VALUES row to the whole tuple, filling defaults, which the
@@ -241,7 +254,8 @@ impl Engine {
                 None => continue,
             };
             let b = match expr {
-                Some(_) if self.override_identity(column, overriding)? => bind_default(column,None)?,
+                Some(_) if self.override_identity(views::stored_in(&defaults.stored,index,column), overriding)? =>
+                    bind_default(views::stored_in(&defaults.stored,index,column),None)?,
                 Some(b) => binder.assign(b, column)?,
                 None => self.kept_default(column,index,defaults)?,
             };
@@ -402,6 +416,7 @@ impl Engine {
                 values.push(Some(binder.bind(&assignment.value)?));
             }
         }
+        let stored = if list.is_empty() { Vec::new() } else { self.leads(table,"UPDATE")? };
         let mut assignments: Vec<(usize, Bound)> = Vec::new();
         for (assignment, value) in list.iter().zip(values) {
             let column = &assignment.column;
@@ -417,6 +432,12 @@ impl Engine {
                     column.position,
                 )),
             };
+            // DEFAULT stands for the view's own default, or NULL without one,
+            // and is a value like any other for the table.
+            if let Some(below) = stored.get(index).and_then(|s| s.as_ref()) {
+                if below.column.generated.is_some() { return Err(stored::write_error(&below.column,false)); }
+                if below.column.identity == Some(true) { return Err(sequence::identity_error(&below.column,false)); }
+            }
             let b = match value {
                 Some(_) if def.generated.is_some() => return Err(stored::write_error(def,false)),
                 Some(_) if def.identity == Some(true) => return Err(sequence::identity_error(def,false)),
@@ -533,7 +554,7 @@ impl Engine {
             ix.unique() && ix.eligible() && values.iter().any(|(i,_)|events.beneath(*i).map_or(false,|i| ix.keys.contains(&m.slot(i)))))));
         let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
         let ahead = policy.as_ref().or(read.as_ref()).map_or(Vec::new(),|f| f.ahead(self,&access::terms(filter.as_ref()),table.columns.len()));
-        let mut collect = |part:&Table,home:u32,tid:Option<store::Tid>,old:Row| -> Result<bool,SqlError> {
+        let mut collect = |part:&Table,home:u32,tid:Option<store::Tid>,old:Row,under:Option<Row>| -> Result<bool,SqlError> {
             // A row that a statement of the same WITH wrote is out of reach.
             if let Some(t) = tid {
                 if matches!(self.written(home,t)?,commands::Written::Same | commands::Written::Unseen) { return Ok(true); }
@@ -575,17 +596,18 @@ impl Engine {
                     None => None,
                 };
                 self.memory.add(crate::memory::row_bytes(&old).saturating_add(crate::memory::row_bytes(source))
+                    .saturating_add(under.as_ref().map_or(0,|r| crate::memory::row_bytes(r)))
                     .saturating_add(new.as_ref().map_or(0,|r| crate::memory::row_bytes(r))))?;
-                pending.push((tid.map(|id| (home,id)),old,new,source.clone()));
+                pending.push((tid.map(|id| (home,id)),old,new,source.clone(),under));
                 break;
             }
             Ok(true)
         };
         self.finding(|| {
-            if table.view.is_none() { return plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row)); }
-            for (spot,row) in events.view_rows(self)? {
-                let Some((home,tid)) = spot else { collect(table,0,None,row)?; continue; };
-                collect(table,home,Some(tid),row)?;
+            if table.view.is_none() { return plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row,None)); }
+            for (spot,row,under) in events.view_rows(self)? {
+                let Some((home,tid)) = spot else { collect(table,0,None,row,under)?; continue; };
+                collect(table,home,Some(tid),row,None)?;
             }
             Ok(())
         })?;
@@ -594,7 +616,8 @@ impl Engine {
             events.remove_all(self,pending.into_iter().filter_map(|(spot,old,..)| spot.map(|(_,tid)| (tid,old))).collect())?;
             return events.finish(self);
         }
-        for (tid,old,new,source) in pending {
+        for (tid,old,new,source,under) in pending {
+            events.under(under);
             events.joined(self,tid,Some(old),new,&source)?;
         }
         events.finish(self)

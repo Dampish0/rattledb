@@ -1,0 +1,124 @@
+-- Writes through views: which default a column gets, identity and generated
+-- columns below a view, INSTEAD OF triggers of an inner view, ON CONFLICT and MERGE.
+-- setup
+drop table if exists vd_t0, vd_i0, vd_b0, vd_m, vd_ia, vd_bt, vd_tl, vd_p cascade;
+-- setup
+drop function if exists vd_trf(), vd_ft() cascade;
+-- setup
+drop domain if exists vd_d5;
+create table vd_t0(id int primary key, c1 smallint not null default 26, c2 int default 5);
+create view vd_v1 as select c1,id,c2 from vd_t0;
+insert into vd_v1(c1,id) values (3,1),(default,4);
+insert into vd_v1(id,c2) values (7,default),(8,1);
+insert into vd_v1(id,c1) values (9,default);
+select * from vd_t0 order by id;
+alter view vd_v1 alter column c2 set default 77;
+insert into vd_v1(id,c2) values (10,default),(11,1);
+insert into vd_v1(id) values (12),(13);
+select * from vd_t0 order by id;
+create table vd_i0(id int generated always as identity, a int);
+create view vd_v0 as select id,a from vd_i0;
+insert into vd_v0(id,a) values (5,1),(6,2);
+insert into vd_v0(id,a) values (5,1);
+insert into vd_v0(id,a) values (default,1),(default,2);
+insert into vd_v0(id,a) values (default,1),(6,2);
+insert into vd_v0(id,a) overriding user value values (9,3);
+insert into vd_v0(id,a) overriding user value values (9,3),(10,4);
+insert into vd_v0(id,a) overriding system value values (90,3),(100,4);
+insert into vd_v0(id,a) select 50,50;
+update vd_v0 set id=8 where a=-1;
+update vd_i0 set id=8 where a=-1;
+update vd_v0 set id=default where a=1;
+select * from vd_i0 order by id;
+create table vd_b0(id int primary key default 3, a int default 4);
+create view vd_w1 as select id,a from vd_b0 where a>0 with check option;
+create function vd_trf() returns trigger language plpgsql as $$ begin raise notice 'new %',new; return new; end $$;
+create trigger tr instead of insert on vd_w1 for each row execute function vd_trf();
+insert into vd_w1(id) values (1);
+insert into vd_w1(id,a) values (1,default),(2,-5);
+create view vd_w2 as select id,a from vd_w1;
+insert into vd_w2(id) values (1);
+insert into vd_w2(id,a) values (1,-5);
+insert into vd_w2(id,a) values (1,default),(2,-5);
+insert into vd_w2(id,a) values (1,1) on conflict (id) do nothing;
+insert into vd_w1(id,a) values (1,1) on conflict (id) do nothing;
+insert into vd_w1(id,a) values (1,1) on conflict do nothing;
+create domain vd_d5 as int default 5;
+create table vd_m(a vd_d5 default 7, b int default 8, c int default 9, id serial, g int generated always as (b+1) stored);
+create view vd_mv as select a,b,c,id,g from vd_m;
+insert into vd_mv(id) values (100);
+insert into vd_mv(id,a) values (101,default),(102,1);
+insert into vd_mv values (default,default,default,default,default);
+insert into vd_mv(b,g) values (1,5);
+insert into vd_mv(b,g) values (1,default),(2,default);
+update vd_mv set g=5 where a=-1;
+update vd_mv set g=default where a=-1;
+update vd_mv set b=default where id=101;
+select a,b,c,id,g from vd_m order by id;
+alter view vd_mv alter b set default 80;
+create view vd_mw as select id,c from vd_mv;
+create view vd_mx as select b as bb,id from vd_mv;
+insert into vd_mw(id) values (200);
+insert into vd_mx(id,bb) values (201,default),(202,3);
+insert into vd_mx(id) values (203),(204);
+insert into vd_mx(id) select 205;
+select a,b,c,id,g from vd_m where id>=200 order by id;
+create table vd_ia(id int generated always as identity, a int unique);
+create view vd_iav as select * from vd_ia;
+insert into vd_iav(a) values (1);
+insert into vd_iav(a) values (1) on conflict (a) do update set id=5;
+insert into vd_iav(a) values (1) on conflict (a) do update set id=default;
+insert into vd_iav(a) values (1) on conflict (a) do update set a=default returning *;
+merge into vd_iav using (values (7)) s(x) on vd_iav.a=s.x when not matched then insert (id,a) values (3,x);
+merge into vd_iav using (values (7)) s(x) on vd_iav.a=s.x when not matched then insert (id,a) values (default,x);
+merge into vd_iav using (values (7)) s(x) on vd_iav.a=s.x when matched then update set id=3;
+merge into vd_iav using (values (17)) s(x) on vd_iav.a=s.x when not matched then insert (id,a) overriding user value values (50,x);
+select * from vd_ia order by id;
+create table vd_bt(id int primary key default 3, a int default 4, h text default 'hid');
+insert into vd_bt values (1,1,'x'),(2,2,'y'),(3,-3,'z');
+create view vd_bi as select id,a,h from vd_bt;
+create table vd_tl(n int generated always as identity, what text);
+create function vd_ft() returns trigger language plpgsql as $$ begin insert into vd_tl(what) values (tg_op||' '||coalesce(old::text,'-')||' '||coalesce(new::text,'-')); if tg_op='DELETE' then return old; end if; if new.a=99 then return null; end if; new.a=new.a+1; return new; end $$;
+create trigger ti instead of insert or update or delete on vd_bi for each row execute function vd_ft();
+create view vd_bo as select id,a from vd_bi where a>0 with cascaded check option;
+insert into vd_bo(id) values (10) returning *;
+insert into vd_bo(id,a) values (11,5),(12,99) returning *;
+insert into vd_bo(id,a) values (13,-5) returning *;
+insert into vd_bo(id,a) values (14,default),(15,0) returning *;
+update vd_bo set a=a*10 where id<3 returning *;
+update vd_bo set a=-10 where id<3 returning *;
+delete from vd_bo where id=1 returning *;
+insert into vd_bo(id,a) values (1,1) on conflict do nothing;
+insert into vd_bo(id,a) values (1,1) on conflict (id) do nothing;
+merge into vd_bo using (values (1,50),(77,51)) s(i,x) on vd_bo.id=s.i when matched then update set a=x when not matched then insert values (i,x);
+select what from vd_tl order by n;
+select * from vd_bt order by id;
+-- A prepared statement sees the default of the day, and each action of MERGE its own columns.
+create table vd_p(id int primary key, a int default 1, b int default 2);
+create view vd_pv as select id, a, b from vd_p;
+prepare vd_ins as insert into vd_pv(id) values ($1);
+execute vd_ins(1);
+alter table vd_p alter column a set default 11;
+execute vd_ins(2);
+alter view vd_pv alter column b set default 22;
+execute vd_ins(3);
+alter table vd_p alter column a drop default;
+execute vd_ins(4);
+merge into vd_pv using (values (5),(6)) s(x) on vd_pv.id = s.x when not matched and s.x = 5 then insert (id, a) values (x, default) when not matched then insert (id, b) values (x, 7);
+select * from vd_p order by id;
+deallocate vd_ins;
+-- A trigger function that reads a field that its table doesn't have.
+create function vd_nf() returns trigger language plpgsql as $$ begin if new.nofield > 1 then return null; end if; return new; end $$;
+create trigger vd_nt before insert on vd_p for each row execute function vd_nf();
+insert into vd_p(id) values (50);
+drop function vd_nf() cascade;
+-- A constraint that others need.
+create table vd_q(id int references vd_p(id));
+alter table vd_p drop constraint vd_p_pkey;
+drop table vd_q;
+-- setup
+drop table if exists vd_t0, vd_i0, vd_b0, vd_m, vd_ia, vd_bt, vd_tl, vd_p cascade;
+-- setup
+drop function if exists vd_trf(), vd_ft() cascade;
+-- setup
+drop domain if exists vd_d5;

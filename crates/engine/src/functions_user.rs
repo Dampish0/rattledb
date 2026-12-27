@@ -1094,10 +1094,12 @@ impl Engine {
         // that name has it.
         if let Some(t) = table {
             if let Some(i) = self.locals.names.iter().rposition(|s| s == t) {
-                if self.parameter(i.saturating_add(1),pos)?.ty == Type::Named(2249)
+                let prefix = format!("{}.",t);
+                let fields = self.locals.names.iter().any(|s| s.starts_with(&prefix));
+                // NEW, OLD and variables of a table's row type have their fields' names here, too.
+                if (fields || self.parameter(i.saturating_add(1),pos)?.ty == Type::Named(2249))
                     && scope.map_or(Ok(None),|s| s.entry(None,t,pos))?.is_none() {
-                    let prefix = format!("{}.",t);
-                    return Err(if self.locals.names.iter().any(|s| s.starts_with(&prefix)) {
+                    return Err(if fields {
                         SqlError::at("42703",format!("record \"{}\" has no field \"{}\"",t,name),pos)
                     } else {
                         SqlError::new("55000",format!("record \"{}\" is not assigned yet",t))

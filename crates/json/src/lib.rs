@@ -77,6 +77,33 @@ fn held(j: &Jsonb, depth: usize) -> usize {
     }
 }
 
+/// About how many bytes the tree of the JSON text `s` takes, without making
+/// it: up to forty times the text. Text that isn't JSON gets some number too.
+/// In the text of an array of JSON values (`array`) the values are quoted.
+pub fn weight(s: &str, array: bool) -> usize {
+    let entry = std::mem::size_of::<(String, Jsonb)>();
+    let mut entries = 1usize;
+    let mut strings = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for b in s.bytes() {
+        if quoted {
+            if escaped { escaped = false; }
+            else if b == b'\\' { escaped = true; }
+            else if b == b'"' { quoted = false; }
+            continue;
+        }
+        match b {
+            b'"' => { quoted = !array; strings = strings.saturating_add(1); }
+            b',' => entries = entries.saturating_add(1),
+            // A list starts with room for four.
+            b'[' | b'{' => entries = entries.saturating_add(4),
+            _ => {}
+        }
+    }
+    entries.saturating_mul(entry).saturating_add(strings.saturating_mul(16)).saturating_add(s.len())
+}
+
 fn node(v: Value) -> Jsonb {
     Jsonb { v, span: (0, 0) }
 }

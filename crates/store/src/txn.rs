@@ -871,7 +871,10 @@ impl Txn {
                     if b.rel == SYSTEM { s.entries = None; }
                     let pin = db.pool.pin_write(b.rel, b.tid.0)?;
                     let op = b.inverse(pin.page()?)?;
-                    let redo = recovery::page_record(b.rel, b.tid.0, &op);
+                    // A whole page for each row would fill the disk when many are undone.
+                    let whole = db.pool.needs_image(pin.page()?);
+                    let redo = if whole { recovery::page_record(b.rel, b.tid.0, &op) }
+                        else { recovery::page_record(b.rel, b.tid.0, &b.blind()) };
                     let end = db.wal.append(&Record::new(0, 0, redo))?;
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
