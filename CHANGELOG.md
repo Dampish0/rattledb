@@ -66,6 +66,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `COPY ... FROM` with `ON_ERROR ignore` also skips rows with a malformed enum or composite value, and reports a `DEFAULT` marker for a column that has none. A CSV header that nobody compares may have an open quote.
 - `INSERT ... ON CONFLICT DO UPDATE` that assigns no key column no longer holds up others who insert rows that refer to the row.
 - `ORDER BY ... LIMIT` and aggregates with thousands of expressions keep to the memory limit, and a cancel gets through while a list of thousands of tables is planned.
+- An `INSERT` with a `serial` column and `RETURNING ctid` takes one number per row from the sequence. It took two, as the statement ran a second time.
 
 ## [0.5.0-alpha] - 2026-12-27
 
