@@ -190,7 +190,11 @@ on requested k keepalives. The sender accepts h feedback but has no MVCC
 horizon to adjust. An incomplete range lives in `krait.receive` and is
 replaced on reconnect. A backlog goes out in ranges of about 16 MB, or one
 transaction if that is longer, and the standby answers queries between them.
-Budget scratch space for the longest transaction's log.
+A standby that is behind receives the next range while it installs one: if a
+range of that size came at once after another, a thread installs it. They are
+still installed one by one, in order. Its feedback then names the last range
+that is installed, so the primary hears of the newest one with a later status.
+Budget scratch space for the log of the two longest transactions.
 
 A complete range takes the same exclusive reservation as a SQL batch.
 The receiver validates and appends records, forces WAL, then persists the
@@ -199,7 +203,8 @@ suffix and runs normal recovery. Incremental and startup replay share
 the WAL redo loop and the store Restart handler, including compensation,
 allocation, heap and B+tree records. The records are logged as they came, up to
 1 MiB at a time, except for those that end a transaction. Replay of a range
-keeps up to 4096 pages (32 MiB) in memory beside the pool. Primary restart finishes deferred
+keeps up to 4096 pages (32 MiB) in memory beside the pool, and changes them with
+several threads as [recovery](wal.md#recovery) does. Primary restart finishes deferred
 index inverses and logs their physical changes before publishing. The
 standby never generates its own checkpoint or compensation WAL.
 A checkpoint that the primary took while a transaction was open, as

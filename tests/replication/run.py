@@ -610,6 +610,46 @@ def restarts():
             caught_up(p, r)
             assert query(p, "select * from t order by i").rows == query(r, "select * from t order by i").rows
         print("STOP/CONT reconnect, primary undo, 30 standby kills,", count, "writes passed")
+    backlog()
+
+
+def backlog():
+    """A standby far behind receives a range while it installs another one,
+    and is killed in the middle of that."""
+    check = ("select count(*) || ' ' || sum(n) || ' ' || sum(hashtext(v)::bigint) || ' ' || "
+             "(select count(*) from big where k between 1 and 1000000) from big")
+    with cluster() as (a, b, follower):
+        a.start()
+        with connect(0) as p:
+            query(p, "create table big(k int primary key, n int, v text)")
+            b.backup()
+            start = position(scalar(p, "pg_current_wal_lsn()"))
+            for i in range(60):
+                query(p, f"insert into big select g, 0, repeat(md5(g::text), 30) "
+                         f"from generate_series({i*1000+1}, {i*1000+1000}) g")
+                query(p, f"update big set n = n + {i} where k % 50 = {i % 50}")
+            assert position(scalar(p, "pg_current_wal_lsn()")) - start > 5 * 16 * 1048576
+            expected = query(p, check).rows
+            seen = []
+            for _ in range(4):
+                b.start(0)
+                with connect(1) as r:
+                    before = int(scalar(r, "count(*) from big")) if seen else -1
+                    wait(lambda: scalar(r, "to_regclass('big') is not null") == "t"
+                         and int(scalar(r, "count(*) from big")) > before)
+                    seen.append(int(scalar(r, "count(*) from big")))
+                b.stop(kill=True)
+            assert seen == sorted(seen), seen
+            b.start(0)
+            with connect(1) as r:
+                caught_up(p, r)
+                assert query(r, check).rows == expected
+                query(p, "insert into big values (0, 1, 'last')")
+                caught_up(p, r)
+                assert scalar(r, "v from big where k = 0") == "last"
+            b.stop()
+        a.stop()
+    print("standby caught up with a long backlog over 4 kills, seen", *seen)
 
 
 def longrows():

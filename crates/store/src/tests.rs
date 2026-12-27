@@ -348,7 +348,7 @@ fn replay_compensations_before_data_sync() {
     // Simulate another crash with forced CLR groups but all pages
     // still in the restart cache, before publishing any new checkpoint.
     {
-        let files = ok(DataFiles::open(&dir));
+        let files = Arc::new(ok(DataFiles::open(&dir)));
         let mut present = ok(inventory(&dir, &files));
         let mut handler = recovery::Restart::new(&files, &mut present, 128);
         let report = ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
@@ -361,8 +361,8 @@ fn replay_compensations_before_data_sync() {
 /// only in its memory. The next one has to end in the same state.
 #[test]
 fn restart_dies_between_two_pages() {
-    for most in [1, 2, 5, 1000] {
-        let dir = scratch(&format!("half_{}", most));
+    for (most, workers) in [(1, 0), (2, 0), (5, 0), (1000, 0), (1, 2), (5, 1), (1000, 8)] {
+        let dir = scratch(&format!("half_{}_{}", most, workers));
         let db = open(&dir);
         let (rel, tid) = setup(&db);
         ok(db.checkpoint());
@@ -388,9 +388,11 @@ fn restart_dies_between_two_pages() {
         drop(tx);
         drop(db);
         for _ in 0..2 {
-            let files = ok(DataFiles::open(&dir));
+            let files = Arc::new(ok(DataFiles::open(&dir)));
             let mut present = ok(inventory(&dir, &files));
             let mut handler = recovery::Restart::new(&files, &mut present, most);
+            handler.workers = workers;
+            handler.short = 0;
             ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
         }
         let db = open(&dir);

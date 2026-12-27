@@ -6,6 +6,7 @@ pub use leaves::{Hints, Whole};
 mod codec;
 mod index;
 mod recovery;
+mod redo;
 mod many;
 mod noted;
 mod slab;
@@ -273,7 +274,10 @@ impl Store {
         }
         let mut handler = recovery::Restart::new(&files, &mut present, options.frames.max(RESTORED));
         handler.replica = received.is_some();
-        let (report, wal) = wal::recover_and_open(dir, options.segment_size, &mut handler)?;
+        let (report, wal) = match wal::recover_and_open(dir, options.segment_size, &mut handler) {
+            Ok(done) => done,
+            Err(e) => return Err(handler.failure(e)),
+        };
         handler.flush()?;
         if let Some(end) = received {
             if report.end_lsn != end || report.in_flight != 0 { return Err(corrupt()); }

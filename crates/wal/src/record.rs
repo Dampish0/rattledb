@@ -228,6 +228,15 @@ impl Record {
     pub fn decode(bytes: &[u8]) -> Result<Record, SqlError> { View::decode(bytes)?.record() }
 }
 
+/// Whether a frame is as long as it says and has a valid checksum.
+pub(crate) fn sealed(bytes: &[u8]) -> bool {
+    let mut input = Input(bytes);
+    let (Ok(len), Ok(expected)) = (input.word(), input.word()) else { return false };
+    if len as usize != bytes.len() || bytes.len() < HEADER || bytes.len() > MAX_RECORD { return false; }
+    let crc = crc32c::extend(crc32c::crc32c(&len.to_le_bytes()), &[0; 4]);
+    crc32c::extend(crc, input.0) == expected
+}
+
 fn owned(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     let mut out = Vec::new();
     out.try_reserve(bytes.len()).map_err(|_| no_memory())?;
@@ -248,16 +257,14 @@ impl<'a> View<'a> {
 
     /// Requires an exact length and a valid checksum.
     pub fn decode(bytes: &'a [u8]) -> Result<View<'a>, SqlError> {
+        if !sealed(bytes) { return Err(bad_record()); }
+        View::read(bytes)
+    }
+
+    /// The same for a frame that `sealed` has accepted.
+    pub(crate) fn read(bytes: &'a [u8]) -> Result<View<'a>, SqlError> {
         let mut input = Input(bytes);
-        let len = input.word()? as usize;
-        if len != bytes.len() || len < HEADER || len > MAX_RECORD {
-            return Err(bad_record());
-        }
-        let expected = input.word()?;
-        let crc = crc32c::extend(crc32c::crc32c(&(len as u32).to_le_bytes()), &[0; 4]);
-        if crc32c::extend(crc, input.0) != expected {
-            return Err(bad_record());
-        }
+        input.take(8)?;
         let tag = input.byte()?;
         let flags = input.byte()?;
         let xid = input.long()?;

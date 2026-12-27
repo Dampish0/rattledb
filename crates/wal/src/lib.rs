@@ -6,6 +6,7 @@ mod pace;
 mod reader;
 mod record;
 mod recovery;
+mod scan;
 mod segment;
 mod writer;
 

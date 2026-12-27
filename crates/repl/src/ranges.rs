@@ -4,7 +4,7 @@ use super::*;
 use transport::*;
 
 /// A part grows to at least this size, or to the end of its last transaction.
-const PART: u64 = 16 * 1024 * 1024;
+pub const PART: u64 = 16 * 1024 * 1024;
 /// Length, checksum, kind, flags and transaction of a log record, and the
 /// position of its predecessor.
 const HEADER: usize = 26;

@@ -220,6 +220,22 @@ and at the end: small commits change the same pages again and again, in no
 order. A crash meanwhile does no harm, since the next recovery starts at the
 same checkpoint.
 
+A long log is replayed by several threads. The first one reads the log and
+decides, in its order, everything that isn't a change of one page:
+transactions, new relations and the length of files, index inverses. The log is
+read 1 MiB at a time (`wal/src/scan.rs`), and up to two threads compare the
+checksums of whole pieces. The first bad record in the order of the log ends it,
+and nothing that was read ahead after that counts, not even an I/O error. Page
+changes go to up to six threads in batches of 256 KiB (`store/src/redo.rs`).
+Each has the pages of its own, chosen by relation and block, with its share of
+the memory above and its own file handles, so every page sees its changes in the
+order of the log. Compensations in the log are such changes too. Of several
+errors the one with the lowest LSN is reported, as one thread would have done.
+`redone` waits for all threads before the log is written to again, and undo then
+runs in the first thread alone. With eight CPUs, five threads change pages
+and two check; with two CPUs, one changes pages; with one CPU, or for less than
+1 MiB of page changes and 4 MiB of log, there are no extra threads.
+
 Both happen in one scan, record by record: redo needs neither the losers nor
 the end of the log. The checkpoint's own record is read first, and what lies
 between redo_lsn and its end is only repeated. Before the scan the log is
@@ -228,7 +244,8 @@ synced, and pages may only reach their files after the log that changed them.
 `recover_and_open` hands over the writer that logged the undo, which knows the
 end of the log and the last commit time, so that nobody reads the log again.
 
-`redo` gets a `View`, whose payload stays in the reader's buffer. A change of
+`redo` gets a `View`, whose payload stays in the reader's buffer unless another
+thread is to apply it. A change of
 one index entry is done in the page (`btree::redo`), as is a change of one row
 (`storage::redo`), and gives the same bytes as `apply`. A record with the whole
 page needs nothing from the file, so the old page isn't read.
@@ -237,7 +254,8 @@ Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
 Only if losers remain, index their record boundaries for backwards lookup,
-scanning from the redo boundary, and again from zero if a chain leads behind it
+scanning from where the first of them began (from the redo boundary if the
+checkpoint names one), and again from zero if a chain leads behind it
 and the checkpoint had no `prune` flag. The store's boundary covers all chains. Follow each
 prev_lsn strictly backwards within its xid. M2 assumes independent loser
 chains (single writer). The handler decides which records have row inverses.

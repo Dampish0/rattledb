@@ -1,6 +1,7 @@
 //! Serial analysis, redo and restartable logical undo. See docs/wal.md.
 use crate::{corrupt, invalid, no_memory, Body, Control, Kind, Lsn, Reader, Record, View, Wal, DEFAULT_SEGMENT_SIZE};
 use crate::reader::Past;
+use crate::scan::Scan;
 use crate::segment::Segments;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -12,6 +13,10 @@ pub trait RecoveryHandler {
     /// The log up to `lsn` is on disk, but where it ends isn't known yet.
     fn redo(&mut self, lsn: Lsn, record: &View<'_>) -> Result<(), SqlError>;
     fn undo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError>;
+
+    /// Everything has been given to `redo`. A handler that puts work off
+    /// finishes it here: the log isn't changed before that has succeeded.
+    fn redone(&mut self) -> Result<(), SqlError> { Ok(()) }
 
     /// Optional redo-only page operation for a logical inverse. Generate
     /// this from the record alone, as preceding inverses may be buffered.
@@ -107,7 +112,9 @@ fn validate(snapshot: &Kind, at: Lsn) -> Result<Lsn, SqlError> {
 
 #[derive(Clone, Copy)]
 enum Txn {
-    Active(Lsn),
+    /// Where its last record ends, and a place that none of its records in the
+    /// scanned part of the log begins before.
+    Active(Lsn, Lsn),
     Committed,
     Aborted,
 }
@@ -115,16 +122,15 @@ enum Txn {
 struct Analysis {
     txns: HashMap<u64, Txn>,
     /// The transaction of the last record, which `txns` doesn't know of yet:
-    /// mostly the next record is of the same one.
-    open: Option<(u64, Lsn)>,
+    /// mostly the next record is of the same one. As `Txn::Active` says.
+    open: Option<(u64, Lsn, Lsn)>,
     dirty: HashSet<(u32, u32)>,
     /// The page of the last record. None has this one from the start.
     page: (u32, u32),
     next_xid: u64,
     next_rel: u32,
     analyzed: u64,
-    undo_from: Lsn,
-    /// Whether a transaction may have begun before `undo_from`: this
+    /// Whether a transaction may have begun before the redo boundary: this
     /// checkpoint doesn't say that none did. That part of the log may be gone.
     earlier: bool,
     /// Where the checkpoint's record ends. Analysis begins there, redo may
@@ -154,7 +160,10 @@ impl Analysis {
     /// Bring `txns` up to date.
     fn settle(&mut self) -> Result<(), SqlError> {
         match self.open.take() {
-            Some((xid, last)) => self.txn(xid, Txn::Active(last)),
+            Some((xid, last, from)) => {
+                let from = match self.txns.get(&xid) { Some(Txn::Active(_, before)) => from.min(*before), _ => from };
+                self.txn(xid, Txn::Active(last, from))
+            }
             None => Ok(()),
         }
     }
@@ -176,9 +185,8 @@ impl Analysis {
                 self.first_page = self.first_page.min(rec);
             }
             for (xid, last) in active_xids {
-                self.txn(xid, Txn::Active(last))?;
+                self.txn(xid, Txn::Active(last, if last != 0 { control.redo_lsn } else { Lsn::MAX }))?;
                 if last != 0 {
-                    self.undo_from = control.redo_lsn;
                     self.earlier = record.flags & 1 == 0;
                 }
             }
@@ -191,7 +199,7 @@ impl Analysis {
     fn begin(dir: &str, size: u64, control: Option<Control>) -> Result<Analysis, SqlError> {
         let mut table = Analysis {
             txns: HashMap::new(), open: None, dirty: HashSet::new(), page: (u32::MAX, u32::MAX), next_xid: 1, next_rel: 1,
-            analyzed: 0, undo_from: control.map_or(0, |c| c.checkpoint_lsn), earlier: false, known: 0, first_page: 0,
+            analyzed: 0, earlier: false, known: 0, first_page: 0,
             // A new cluster has committed nothing before its first record.
             last_commit: Some(0),
         };
@@ -201,8 +209,8 @@ impl Analysis {
         Ok(table)
     }
 
-    /// One more record after the checkpoint.
-    fn note(&mut self, lsn: Lsn, view: &View<'_>) -> Result<(), SqlError> {
+    /// One more record after the checkpoint, from `start` to `lsn`.
+    fn note(&mut self, start: Lsn, lsn: Lsn, view: &View<'_>) -> Result<(), SqlError> {
         self.analyzed = self.analyzed.saturating_add(1);
         if let Body::PageRedo { rel, page_no, .. } = &view.body {
             self.page((*rel, *page_no))?;
@@ -221,14 +229,17 @@ impl Analysis {
             _ => None,
         };
         if view.xid == 0 { return Ok(()); }
-        if self.open.map_or(false, |(xid, _)| xid != view.xid) { self.settle()?; }
+        let from = match self.open {
+            Some((xid, _, from)) if xid == view.xid => from,
+            _ => { self.settle()?; start }
+        };
         match decided {
             Some(status) => {
                 self.open = None;
                 self.txn(view.xid, status)
             }
             None => {
-                self.open = Some((view.xid, lsn));
+                self.open = Some((view.xid, lsn, from));
                 Ok(())
             }
         }
@@ -244,7 +255,7 @@ impl Analysis {
             match txn {
                 Txn::Committed => report.committed = report.committed.saturating_add(1),
                 Txn::Aborted => report.aborted = report.aborted.saturating_add(1),
-                Txn::Active(_) => report.in_flight = report.in_flight.saturating_add(1),
+                Txn::Active(..) => report.in_flight = report.in_flight.saturating_add(1),
             }
         }
         report
@@ -279,13 +290,13 @@ pub fn recover_and_open<H: RecoveryHandler>(
     segments.settle(from)?;
     let mut table = Analysis::begin(dir, size, control)?;
     let mut past = Past::new(dir, size);
-    let mut scan = Reader::long(dir, from, size, u64::MAX)?;
+    let mut scan = Scan::new(dir, from, size, u64::MAX)?;
     let mut done = Replayed { redone: 0, clrs: 0 };
     loop {
         let at = scan.position();
         let Some((lsn, view)) = scan.next_view()? else { break };
         if at >= table.known {
-            table.note(lsn, &view)?;
+            table.note(at, lsn, &view)?;
         } else if lsn > table.known {
             return Err(corrupt("invalid redo boundary"));
         }
@@ -299,6 +310,8 @@ pub fn recover_and_open<H: RecoveryHandler>(
     }
     report.redone = done.redone;
     report.replayed_clrs = done.clrs;
+    drop(scan);
+    handler.redone()?;
     let wal = Wal::resume(segments, report.end_lsn, table.last_commit)?;
     if report.in_flight != 0 {
         undo(dir, size, &wal, &table, handler, &mut past, &mut report)?;
@@ -348,7 +361,7 @@ pub fn replay_range<H: RecoveryHandler>(
 ) -> Result<(u64, u64), SqlError> {
     let mut done = Replayed { redone: 0, clrs: 0 };
     let mut past = Past::new(dir, size);
-    let mut scan = Reader::long(dir, from, size, end_lsn.saturating_sub(from))?;
+    let mut scan = Scan::new(dir, from, size, end_lsn)?;
     while scan.position() < end_lsn {
         let start = scan.position();
         let (lsn, view) = scan.next_view()?.ok_or_else(|| corrupt("gap in WAL redo range"))?;
@@ -383,11 +396,11 @@ fn apply_group<H: RecoveryHandler>(
 /// never their payloads.
 fn boundaries(dir: &str, size: u64, from: Lsn, table: &Analysis, until: Lsn) -> Result<HashMap<Lsn, Lsn>, SqlError> {
     let mut starts = HashMap::new();
-    let mut scan = Reader::long(dir, from, size, u64::MAX)?;
+    let mut scan = Scan::new(dir, from, size, until)?;
     while scan.position() < until {
         let start = scan.position();
         let (end, rec) = scan.next_view()?.ok_or_else(|| corrupt("gap in WAL undo range"))?;
-        if matches!(table.txns.get(&rec.xid), Some(Txn::Active(_))) {
+        if matches!(table.txns.get(&rec.xid), Some(Txn::Active(..))) {
             starts.try_reserve(1).map_err(|_| no_memory())?;
             starts.insert(end, start);
         }
@@ -399,10 +412,14 @@ fn boundaries(dir: &str, size: u64, from: Lsn, table: &Analysis, until: Lsn) -> 
 fn undo<H: RecoveryHandler>(
     dir: &str, size: u64, wal: &Wal, table: &Analysis, handler: &mut H, past: &mut Past, report: &mut RecoveryReport,
 ) -> Result<(), SqlError> {
-    let mut starts = boundaries(dir, size, table.undo_from, table, report.end_lsn)?;
+    let mut from = report.end_lsn;
+    for txn in table.txns.values() {
+        if let Txn::Active(_, begun) = txn { from = from.min(*begun); }
+    }
+    let mut starts = boundaries(dir, size, from, table, report.end_lsn)?;
     let mut earlier = table.earlier;
     for (&xid, &txn) in &table.txns {
-        if let Txn::Active(mut cursor) = txn {
+        if let Txn::Active(mut cursor, _) = txn {
             let mut last = cursor;
             let mut pending = Vec::new();
             let mut held = 0u64;

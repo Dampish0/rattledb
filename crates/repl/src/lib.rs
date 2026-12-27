@@ -31,7 +31,7 @@ use types::Value;
 
 /// rattled holds its normal reservation only for these operations, never
 /// across a network read or write.
-pub trait Host {
+pub trait Host: Sync {
     /// Offer standbys what was logged since the last commit, such as
     /// sequence changes, unless a transaction is being installed.
     fn offer(&self) -> Result<(), SqlError>;
@@ -253,6 +253,13 @@ impl Node {
         let standby = self.state.lock().map_or(true, |s| s.meta.received.is_some());
         if !standby { self.primary.store(true, Ordering::Release); }
         standby
+    }
+
+    /// The state, but nothing if it is locked and `busy` says that a range is
+    /// being installed, which takes long.
+    fn unless(&self, busy: bool) -> Result<Option<MutexGuard<'_, State>>, SqlError> {
+        if busy { return Ok(self.state.try_lock().ok()); }
+        self.lock().map(Some)
     }
 
     /// Checkpoint pruning and sender registration share this lock. The
