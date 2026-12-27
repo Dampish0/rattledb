@@ -24,6 +24,12 @@ the places of the rows; the threads then read a part of the rows each. If the
 range has more than a quarter of the table's rows, the whole table is read
 instead, and the rows come in the table's order (`access.rs` `Path::settle`).
 
+A query that needs only packed numbers is a [sweep](columns.md#sweeps). It takes
+so little time that waking a thread matters: its helpers are threads that rest
+for two seconds between queries, and the session's own thread starts at once. Each takes the
+next few thousand rows as soon as it is done with the last ones, so one that
+comes late or is slow holds up nobody.
+
 ## Results
 
 They are the same as with one thread, down to the order of rows without an

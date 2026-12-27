@@ -51,6 +51,9 @@ impl Moments {
         Ok(())
     }
 
+    /// So many numbers, their sum, and that of the squares of their distances from the mean.
+    pub fn known(n: i64, sum: f64, squares: f64) -> Moments { Moments { n,x: sum,y: sum,xx: squares,yy: squares,xy: squares } }
+
     /// `add_two` for the same number twice, which gives the same bits.
     #[inline]
     pub fn add_one(&mut self, x: f64) -> Result<(), SqlError> {

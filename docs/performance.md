@@ -11,6 +11,8 @@ Measurements of 0.5.0-alpha on 2026-12-27, beside PostgreSQL 17.12. The build me
 
 To find out where a query spends its time on one machine, run it with `max_parallel_workers_per_gather` at 0 and at 7 and compare the processor time of the server, not only the time until the answer: other work on the machine changes the second much more. The first runs after a load don't count, as they [pack the columns](columns.md#packed-arrays).
 
+A change to a loop over packed numbers counts only if it gains on the optimised build, which is the one that ships (`o3` in `crates/rattled/BUILD.bazel`): much of what helps without the optimiser gains nothing with it, or costs time. Measure both versions in turn, several times each, on the same data.
+
 ## Analytic queries
 
 Table `f` has 4,000,000 rows, `d` 50,000. Median of five runs in milliseconds, after one that isn't counted. Both servers returned the same results.

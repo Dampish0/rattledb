@@ -239,7 +239,7 @@ impl Known {
 }
 
 /// A condition and what holds where it is the first that is true.
-pub(crate) struct Branch<'b> { tests: Vec<Test<'b>>, value: Input<'b> }
+pub(crate) struct Branch<'b> { pub tests: Vec<Test<'b>>, pub value: Input<'b> }
 
 pub(crate) enum Input<'b> {
     Slot(usize),

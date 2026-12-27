@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 mod strips;
 pub(crate) use strips::Run;
-pub use strips::Whole;
+pub use strips::{Hints, Whole};
 use strips::Strips;
 
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }

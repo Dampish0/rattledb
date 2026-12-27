@@ -4,8 +4,8 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Leaf, Made, RowEntry, Run, Whole};
-use crate::{corrupt, SqlError, Tid, Txn};
+use crate::leaves::{Hints, Leaf, Made, RowEntry, Run, Whole};
+use crate::{corrupt, SnapshotGuard, SqlError, Tid, Txn};
 use columns::{Maker, Part};
 use std::sync::Arc;
 use types::{Type, Value};
@@ -68,7 +68,40 @@ impl Batch<'_> {
 /// Has all rows visited.
 fn never(_: &Whole) -> Result<bool,SqlError> { Ok(false) }
 
+/// The rows of a relation as a statement sees them, some thousands of
+/// neighbours at a time. Several threads can share them and take turns.
+#[derive(Clone)]
+pub struct Twigs { view: SnapshotGuard, rel: u32 }
+
+impl Twigs {
+    pub fn len(&self) -> usize { self.view.pages(self.rel).map_or(0,|p| p.twig_count()) }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// The columns `wanted`, in ascending order, of the rows with number `n`,
+    /// if all of them are packed.
+    pub fn whole(&self, n: usize, wanted: &[usize], hints: &mut Hints) -> Option<Whole> { self.view.pages(self.rel)?.whole(n,wanted,hints) }
+
+    /// How many rows have number `n`.
+    pub fn rows(&self, n: usize) -> usize { self.view.pages(self.rel).map_or(0,|p| p.rows_of(n)) }
+
+    /// Visits the rows with these numbers as [`Txn::batches`] does.
+    pub fn batches<F>(&self, list: &[usize], wanted: &[usize], mut visit: F) -> Result<(),SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
+        self.view.pages(self.rel).ok_or_else(corrupt)?.some_runs(list,wanted,&mut |run| visit(&mut Batch { run,open: None }))
+    }
+}
+
 impl Txn {
+    /// All rows of a relation. None if they aren't there in that form. This
+    /// counts as reading all of them.
+    pub fn twigs(&self, rel: u32) -> Result<Option<Twigs>,SqlError> {
+        if self.temp.contains(rel) || self.part.is_some() { return Ok(None); }
+        let Some(view) = self.sight(rel)? else { return Ok(None); };
+        self.read_relation(rel)?;
+        Ok(Some(Twigs { view: view.clone(),rel }))
+    }
+
     /// Visits all rows of a relation in batches, while `visit` returns true.
     /// It can ask each for the columns `wanted`, which are in ascending
     /// order. False, and no visit, if they aren't there in that form.

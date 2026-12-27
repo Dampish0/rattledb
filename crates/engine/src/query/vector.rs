@@ -22,6 +22,8 @@ use eval::totals::{plain, plus, Total};
 use crate::hashing;
 use std::collections::BTreeSet;
 mod direct;
+mod hands;
+mod sweeping;
 
 /// More columns to group by don't come this way.
 const KEYS: usize = 16;
@@ -436,6 +438,9 @@ pub(super) struct Found {
     scales: Vec<Option<u32>>,
 }
 
+/// Writes the row with this number of those that are looked at.
+type Fetch<'a> = dyn FnMut(usize,&mut Row) -> Result<(),SqlError> + 'a;
+
 /// What one reader has of the query.
 struct Reader {
     found: Found,
@@ -459,6 +464,15 @@ struct Reader {
     kinds: Kinds,
 }
 
+/// The columns that something still reads of a group's row.
+fn reread(plan: &Plan) -> BTreeSet<usize> {
+    let mut read = BTreeSet::new();
+    for b in plan.targets.iter().map(|t| &t.bound).chain(&plan.having).chain(plan.sort.iter().map(|k| &k.bound)).chain(&plan.group)
+        .chain(plan.aggregates.iter().flat_map(|a| a.direct.iter())) { b.read_columns(plan.width,&mut read); }
+    for w in &plan.windows { for b in w.expressions() { b.read_columns(plan.width,&mut read); } }
+    read
+}
+
 /// The keys as columns of the table, if they are whole numbers, dates or texts and
 /// nothing reads another column of a group's row.
 fn named(plan: &Plan, table: &Table, keys: &[Input]) -> Option<Vec<(usize,Type)>> {
@@ -470,11 +484,7 @@ fn named(plan: &Plan, table: &Table, keys: &[Input]) -> Option<Vec<(usize,Type)>
         known.push((*n,ty));
     }
     if known.is_empty() { return None; }
-    let mut read = BTreeSet::new();
-    for b in plan.targets.iter().map(|t| &t.bound).chain(&plan.having).chain(plan.sort.iter().map(|k| &k.bound)).chain(&plan.group)
-        .chain(plan.aggregates.iter().flat_map(|a| a.direct.iter())) { b.read_columns(plan.width,&mut read); }
-    for w in &plan.windows { for b in w.expressions() { b.read_columns(plan.width,&mut read); } }
-    read.iter().all(|n| known.iter().any(|k| k.0 == *n)).then_some(known)
+    reread(plan).iter().all(|n| known.iter().any(|k| k.0 == *n)).then_some(known)
 }
 
 impl<'s> Vector<'s> {
@@ -575,14 +585,19 @@ impl<'s> Vector<'s> {
 
     /// Reads the table, or the part of it that the engine has, into `sink`.
     /// False if it has to be read in another way; then nothing has happened.
-    pub fn run(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool) -> Result<bool,SqlError> { self.read(engine,sink,over,None) }
+    pub fn run(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool) -> Result<bool,SqlError> { self.read(engine,sink,over,None,None) }
+
+    fn reader(&self, patience: Option<usize>) -> Reader {
+        Reader { found: self.fresh(),tried: 0,missed: 0,large: (0,0),ids: Vec::new(),groups: Vec::new(),masked: Vec::new(),
+            key: Vec::new(),row: Vec::new(),patience,over: false,joined: Vec::new(),kinds: Kinds::default() }
+    }
 
     /// `run`, but if it has patience for so many rows, it returns false once
-    /// it needs more of them, and nothing has happened then.
-    fn read(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool, patience: Option<usize>) -> Result<bool,SqlError> {
+    /// it needs more of them, and nothing has happened then. It can also read
+    /// only some twigs, and then others tell the statistics.
+    fn read(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool, patience: Option<usize>, some: Option<(&store::Twigs,&[usize])>) -> Result<bool,SqlError> {
         let db = engine.engine;
-        let reader = RefCell::new(Reader { found: self.fresh(),tried: 0,missed: 0,large: (0,0),ids: Vec::new(),groups: Vec::new(),masked: Vec::new(),
-            key: Vec::new(),row: Vec::new(),patience,over: false,joined: Vec::new(),kinds: Kinds::default() });
+        let reader = RefCell::new(self.reader(patience));
         let learned = RefCell::default();
         let seen = std::cell::Cell::new(0i64);
         let saw = |rows: usize| seen.set(seen.get().saturating_add(i64::try_from(rows).unwrap_or(i64::MAX)));
@@ -591,7 +606,7 @@ impl<'s> Vector<'s> {
             saw(whole.rows);
             Ok(true)
         };
-        let read = db.tx()?.stretches(self.table.oid,self.arrays.wanted(),&mut whole,|batch| {
+        let visit = |batch: &mut store::Batch| {
             db.check_cancel()?;
             if over() { return Ok(false); }
             let mut reader = reader.try_borrow_mut().map_err(|_| scalar::bad())?;
@@ -602,14 +617,19 @@ impl<'s> Vector<'s> {
                 reader.over |= reader.patience.is_none();
             }
             Ok(!reader.over)
-        });
-        let read = read?;
+        };
+        let read = match some {
+            Some((twigs,list)) => { twigs.batches(list,self.arrays.wanted(),visit)?; true }
+            None => db.tx()?.stretches(self.table.oid,self.arrays.wanted(),&mut whole,visit)?,
+        };
         let mut reader = reader.into_inner();
         reader.found.forget(engine);
         if !read || reader.over { return Ok(false); }
         let seen = seen.get();
-        db.counters.scan(self.table.oid,None,crate::settings::micros().unwrap_or(0));
-        db.counters.tuples(self.table.oid,None,seen,0);
+        if some.is_none() {
+            db.counters.scan(self.table.oid,None,crate::settings::micros().unwrap_or(0));
+            db.counters.tuples(self.table.oid,None,seen,0);
+        }
         sink.waiting = Some(reader.found);
         Ok(true)
     }
@@ -640,49 +660,88 @@ impl<'s> Vector<'s> {
     }
 
     /// Which groups can be among the first in the order of the sort's first
-    /// key, if that's a count or a sum. None if all have to be asked.
+    /// key, if that's a count or a sum. Where many are equal there, the next
+    /// keys decide as far as they are what the groups are named by. None if
+    /// all have to be asked.
     fn chosen(&self, found: &Found) -> Option<Vec<bool>> {
+        // The first total is that of the rows that don't count.
+        let all: Vec<usize> = (1..=found.firsts.len()).collect();
+        let order = self.order(&all,&mut self.aggregates.iter().zip(&found.totals))?;
+        let next = self.next();
+        let by = |a: usize,b: usize| compared(found,&next,a,b);
+        self.cut(&order,if next.is_empty() { None } else { Some(&by) })
+    }
+
+    /// The groups' numbers for the first key of the sort, turned so that the
+    /// least is the first. The groups are those whose totals are at `places`.
+    fn order<'a>(&self, places: &[usize], all: &mut dyn Iterator<Item = (&'a Aggregate,&'a Totals)>) -> Option<Vec<i64>> {
         let (count,key) = (self.first?,self.plan.sort.first()?);
-        if count == 0 || found.firsts.len() < count.saturating_mul(4).max(MANY) { return None; }
+        if count == 0 || places.len() < count.saturating_mul(4).max(MANY) { return None; }
         let Kind::Agg(of) = &key.bound.kind else { return None; };
         let mut order = None;
-        for (a,totals) in self.aggregates.iter().zip(&found.totals) {
+        for (a,totals) in all {
             // All totals must have a value, so that none of the groups that
             // are left out would have made one fail.
-            let values: Option<Vec<i64>> = match totals {
-                Totals::Count(v) => Some(v.clone()),
-                Totals::Sum(v,_) => {
-                    let mut out = Vec::with_capacity(v.len());
-                    for n in 0..v.len() { out.push(i64::try_from(v.get(n).0).ok()?); }
-                    Some(out)
-                }
-                Totals::Whole(..) | Totals::Real(_) | Totals::Word(_) | Totals::Float(_) => None,
+            let mut values = Vec::with_capacity(places.len());
+            let mut missing = false;
+            match totals {
+                Totals::Count(v) => for n in places { values.push(*v.get(*n)?); },
+                Totals::Sum(v,_) => for n in places {
+                    let (sum,rows) = v.get(*n);
+                    values.push(i64::try_from(sum).ok()?);
+                    missing |= rows == 0;
+                },
+                Totals::Whole(..) | Totals::Real(_) | Totals::Word(_) | Totals::Float(_) => {}
                 _ => return None,
-            };
+            }
             if a.of != *of { continue; }
             // Several of them make one sum, and only without a NULL is it in this order.
             if order.is_some() { return None; }
             match (totals,self.plan.aggregates.get(a.of)?.func) {
                 (Totals::Count(_),AggFunc::Count | AggFunc::CountStar) => {}
-                (Totals::Sum(v,_),AggFunc::Sum) if (1..v.len()).all(|n| v.get(n).1 != 0) => {}
+                (Totals::Sum(..),AggFunc::Sum) if !missing => {}
                 _ => return None,
             }
-            order = values;
+            order = Some(values);
         }
-        let all = order?;
-        let mut order = Vec::with_capacity(all.len());
-        // The first total is that of the rows that don't count.
-        for x in all.iter().skip(1) { order.push(*x); }
+        let mut order = order?;
         // The bits the other way round are the numbers in the opposite order.
         if key.descending { for x in &mut order { *x = !*x; } }
-        let mut sorted = order.clone();
-        let last = count.saturating_sub(1);
+        Some(order)
+    }
+
+    /// Which of the groups with these numbers can be among the first.
+    /// `next` compares two that have the same.
+    fn cut(&self, order: &[i64], next: Option<&dyn Fn(usize,usize) -> Ordering>) -> Option<Vec<bool>> {
+        let mut sorted = order.to_vec();
+        let last = self.first?.saturating_sub(1);
         if last >= sorted.len() { return None; }
         sorted.select_nth_unstable(last);
         let bound = *sorted.get(last)?;
         let mut out = Vec::with_capacity(order.len());
-        for x in &order { out.push(*x <= bound); }
+        for x in order { out.push(*x <= bound); }
+        let less = order.iter().filter(|x| **x < bound).count();
+        let mut same = Vec::new();
+        for (n,x) in order.iter().enumerate() { if *x == bound { same.push(n); } }
+        let last = last.saturating_sub(less);
+        let Some(next) = next.filter(|_| same.len() > last.saturating_add(1)) else { return Some(out); };
+        let (_,pivot,rest) = same.select_nth_unstable_by(last,|a,b| next(*a,*b));
+        for n in rest { if next(*n,*pivot) == Ordering::Greater { if let Some(o) = out.get_mut(*n) { *o = false; } } }
         Some(out)
+    }
+
+    /// The sort's keys after the first one, up to the first that isn't one of
+    /// the columns that name a group.
+    fn next(&self) -> Vec<Next> {
+        let mut out = Vec::new();
+        for k in self.plan.sort.iter().skip(1) {
+            let Kind::Column(n) = &k.bound.kind else { break; };
+            let Some(at) = self.known.iter().flatten().position(|(slot,_)| slot == n) else { break; };
+            let Some((_,ty)) = self.known.iter().flatten().nth(at) else { break; };
+            // Texts compare by bytes, all others as their numbers do.
+            out.push(Next { at,text: matches!(ty,Type::Text | Type::Varchar),descending: k.descending,nulls_first: k.nulls_first });
+        }
+        out
     }
 
     /// Adds the groups of rows that come after those of `all`. Returns them
@@ -882,7 +941,7 @@ impl<'s> Vector<'s> {
             }
         }
         // One group needs no list of groups, unless its values are looked at one by one.
-        if keys.is_empty() { reader.ids.clear(); } else { self.places(engine,batch,from,&keys,keep,reader)?; }
+        if keys.is_empty() { reader.ids.clear(); } else { self.places(engine,&mut |n,row| batch.row(n,self.wanted,row).map(|_| ()),from,&keys,keep,reader)?; }
         for ((a,input),totals) in self.aggregates.iter().zip(&inputs).zip(reader.found.totals.iter_mut()) {
             let most = a.work == Work::Most;
             match input {
@@ -904,8 +963,9 @@ impl<'s> Vector<'s> {
         Ok(true)
     }
 
-    /// Finds the group of each row for `reader.ids`, 0 for those that aren't in `keep`.
-    fn places(&self, engine: &Execution, batch: &mut store::Batch, from: &Loaded, keys: &[Arc<Column>], keep: &[bool], reader: &mut Reader) -> Result<(),SqlError> {
+    /// Finds the group of each row for `reader.ids`, 0 for those that aren't
+    /// in `keep`. `whole` writes the row with a number, for a new group.
+    fn places(&self, engine: &Execution, whole: &mut Fetch, from: &Loaded, keys: &[Arc<Column>], keep: &[bool], reader: &mut Reader) -> Result<(),SqlError> {
         reader.ids.clear();
         // Most rows have one number whose group was seen before.
         let alone = match keys { [c] if c.ty != Type::Unknown => c.units().map(|v| (v,c.has_gaps().then_some(c))), _ => None };
@@ -973,7 +1033,7 @@ impl<'s> Vector<'s> {
             let (known,hash) = reader.found.find(dense,&reader.key);
             let g = match known {
                 Some(g) => g,
-                None => self.group(engine,batch,from.row(n),n,hash,reader)?,
+                None => self.group(engine,whole,from.row(n),n,hash,reader)?,
             };
             reader.found.settle(dense,&reader.key,g);
             if dense.is_some() {} else if let (true,[0,x]) = (alone.is_some() && reader.found.firsts.len() <= RECENT,reader.key.as_slice()) {
@@ -992,13 +1052,13 @@ impl<'s> Vector<'s> {
 
     /// Adds the group of row `at` of the batch, whose key `reader` has. It is
     /// row `n` of those that are left.
-    fn group(&self, engine: &Execution, batch: &mut store::Batch, at: usize, n: usize, hash: Option<u64>, reader: &mut Reader) -> Result<u32,SqlError> {
+    fn group(&self, engine: &Execution, whole: &mut Fetch, at: usize, n: usize, hash: Option<u64>, reader: &mut Reader) -> Result<u32,SqlError> {
         if self.known.is_some() {
             engine.hold(self.weight(&[],&[]).saturating_add(self.spelt(&reader.key,&reader.found.names)))?;
             return reader.found.begin(Vec::new(),Vec::new(),&reader.key,hash);
         }
         let mut row = Vec::new();
-        batch.row(at,self.wanted,&mut row)?;
+        whole(at,&mut row)?;
         self.table.complete(&mut row);
         if let Some(m) = &self.mates { row = m.joined(&row,reader.joined.get(n).copied().ok_or_else(scalar::bad)?,self.plan.width); }
         row.extend_from_slice(self.outer);
@@ -1042,6 +1102,39 @@ impl<'s> Vector<'s> {
         self.wide() == 0 && found.totals.iter().all(|t| matches!(t,Totals::Count(v) if v.iter().all(|n| *n == 0)))
             || self.wide() != 0 && found.firsts.is_empty()
     }
+}
+
+/// A key of a sort that is one of the keys of the groups.
+struct Next {
+    /// Which one.
+    at: usize,
+    text: bool,
+    descending: bool,
+    nulls_first: bool,
+}
+
+/// How two groups compare by some of their keys.
+fn compared(found: &Found, by: &[Next], a: usize, b: usize) -> Ordering {
+    let wide = found.names.len().saturating_add(1);
+    let number = |g: usize,at: usize| found.keys.get(g.saturating_mul(wide).saturating_add(at)).copied().unwrap_or(0);
+    for k in by {
+        let at = k.at.saturating_add(1);
+        let (x,y) = (number(a,at),number(b,at));
+        let order = match (nth(number(a,0),k.at),nth(number(b,0),k.at)) {
+            (true,true) => Ordering::Equal,
+            (true,false) => if k.nulls_first { Ordering::Less } else { Ordering::Greater },
+            (false,true) => if k.nulls_first { Ordering::Greater } else { Ordering::Less },
+            (false,false) => {
+                let order = match found.names.get(k.at) {
+                    Some(names) if k.text => names.word(x as usize).cmp(names.word(y as usize)),
+                    _ => (x as i64).cmp(&(y as i64)),
+                };
+                if k.descending { order.reverse() } else { order }
+            }
+        };
+        if order != Ordering::Equal { return order; }
+    }
+    Ordering::Equal
 }
 
 /// Whether bit `n` is set.

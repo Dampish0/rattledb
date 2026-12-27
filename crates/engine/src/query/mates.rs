@@ -18,6 +18,9 @@ const NOBODY: u32 = u32::MAX;
 /// Whether the statement is cancelled is asked after so many rows.
 const CHECK: usize = 4096;
 
+/// The kinds of so many different numbers are remembered; a power of 2.
+const REMEMBERED: usize = 1024;
+
 /// A list of numbers may have so many holes for each of them.
 const SPARSE: usize = 4;
 
@@ -139,7 +142,8 @@ impl<'s> Mates<'s> {
     /// Whether the number that a row asks for says all that is needed of its mate.
     pub fn simple(&self) -> bool { self.later.is_empty() && self.cells.is_empty() }
 
-    fn theirs(&self, slot: usize) -> bool { slot.checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
+    /// Whether a column of the joined row is the mate's.
+    pub fn theirs(&self, slot: usize) -> bool { slot.checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
 
     /// Whether `b` reads nothing but the mate.
     fn owns(&self, b: &Bound, outer: &[Value], width: usize) -> bool {
@@ -180,9 +184,18 @@ impl<'s> Mates<'s> {
             // takes less time than when the batches ask for them.
             if self.terms.is_empty() && self.keys.iter().all(|b| by_column::slot(b,width).is_some()) {
                 let mut kinds = Kinds::default();
+                // Rows with the same number in the only column are of one kind.
+                let place = match self.keys.as_slice() { [b] => by_column::slot(b,width).and_then(|n| self.meeting.place(n)), _ => None };
+                let mut last = vec![(0i64,0u32); REMEMBERED];
                 for (n,slot) in self.kinds.iter().enumerate() {
                     if n % CHECK == 0 { engine.engine.check_cancel()?; }
-                    if let Some(kind) = u32::try_from(n).ok().and_then(|n| self.kind(engine,n,width,outer,&mut kinds)) { slot.store(kind,Ordering::Relaxed); }
+                    let number = place.and_then(|at| self.meeting.cell(n,at)).and_then(hashing::whole);
+                    if let Some(x) = number {
+                        if let Some((_,kind)) = last.get(x as usize % REMEMBERED).filter(|l| l.0 == x && l.1 != 0) { slot.store(*kind,Ordering::Relaxed); continue; }
+                    }
+                    let Some(kind) = u32::try_from(n).ok().and_then(|n| self.kind(engine,n,width,outer,&mut kinds)) else { continue; };
+                    slot.store(kind,Ordering::Relaxed);
+                    if let Some(l) = number.and_then(|x| last.get_mut(x as usize % REMEMBERED)) { *l = (number.unwrap_or(0),kind); }
                 }
             }
         }

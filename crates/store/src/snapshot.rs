@@ -855,6 +855,8 @@ impl SnapshotGuard {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,whole,visit)
     }
 
+    pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
+
     /// In how many leaves the rows of the relation are.
     pub fn leaf_count(&self, rel: u32) -> usize { self.0.image.rows.get(&rel).map_or(0, |r| r.leaf_count()) }
 

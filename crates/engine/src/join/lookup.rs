@@ -47,6 +47,9 @@ impl<'a> Keys<'a> {
         Keys { asks,waits,before,skip,fallible,whole,seed: Seed::draw() }
     }
 
+    /// The hash of the only value, if that is this whole number.
+    fn number(&self, n: i64) -> u64 { self.seed.number(n as u64).min(NOTHING - 1) }
+
     /// The hash of `parts`, which read `row` as if it followed `skip` other
     /// columns. `key` is only a buffer.
     fn hash(&self, engine: &Execution, parts: &[&Bound], row: &[Value], skip: usize, key: &mut Vec<u8>) -> Result<u64,SqlError> {
@@ -57,7 +60,7 @@ impl<'a> Keys<'a> {
                 if let Some(v) = i.checked_sub(skip).and_then(|i| row.get(i)) {
                     if v.is_null() { return Ok(NOTHING); }
                     if self.whole {
-                        if let Some(n) = hashing::whole(v) { return Ok(self.seed.number(n as u64).min(NOTHING - 1)); }
+                        if let Some(n) = hashing::whole(v) { return Ok(self.number(n)); }
                     }
                     catalog::encode_key_part(v,key);
                     continue;
@@ -70,7 +73,7 @@ impl<'a> Keys<'a> {
             let v = eval(engine,b,if skip == 0 { row } else { &shifted },&[])?;
             if v.is_null() { return Ok(NOTHING); }
             if self.whole {
-                if let Some(n) = hashing::whole(&v) { return Ok(self.seed.number(n as u64).min(NOTHING - 1)); }
+                if let Some(n) = hashing::whole(&v) { return Ok(self.number(n)); }
             }
             catalog::encode_key_part(&v,key);
         }
@@ -129,6 +132,19 @@ impl<'a> Gate<'a> {
         Gate { keys,tests,columns: (columns.len() < wanted.len()).then_some(columns),width }
     }
 
+    /// How to take all rows of `table` from arrays, if they wait for one
+    /// whole number and nothing is tested before.
+    fn arrayed(&self, engine: &Execution, table: &Reading) -> Option<Arrayed> {
+        let [Bound { kind: Kind::Column(n) | Kind::WireColumn(n,_),.. }] = self.keys.waits.as_slice() else { return None; };
+        if !self.keys.whole || !self.tests.is_empty() || !table.terms.is_empty() || table.system != 0 || self.width != table.table.columns.len()
+            || !table.path.whole() || table.path.reads() != (None,None) || engine.budgeted() || !engine.missing.is_empty()
+            || counters::is_local(table.table.oid) || !by_column::worth(engine,table.table) { return None; }
+        let key = n.checked_sub(self.keys.skip)?;
+        let own = match &self.columns { Some(own) => own.clone(), None => (0..self.width).collect() };
+        let key = own.iter().position(|n| *n == key)?;
+        Some(Arrayed { arrays: by_column::Arrays::new(table.table,own.iter().copied().collect()),own,key })
+    }
+
     /// Whether other threads can do this.
     fn portable(&self, db: &Engine) -> bool { self.tests.iter().chain(&self.keys.waits).copied().all(|b| db.portable(b)) }
 
@@ -155,6 +171,14 @@ impl<'a> Gate<'a> {
 
 /// Gets the rows that wait, through a gate.
 pub(super) type Rows<'a> = &'a dyn Fn(&Gate) -> Result<Held,SqlError>;
+
+/// Rows that wait and can be taken from the arrays of their columns.
+struct Arrayed {
+    arrays: by_column::Arrays,
+    /// The columns that are kept, and which of these has the number to join by.
+    own: Vec<usize>,
+    key: usize,
+}
 
 /// Rows that wait: `count` of them, each with `wide` cells. They lie one
 /// after the other, so that a row is found without looking up where it is.
@@ -183,6 +207,47 @@ impl Held {
         Ok(held)
     }
 
+    /// Adds the rows that [`Reading::each`] would give, from the arrays of the
+    /// columns. False if there are none for some of them; what was added then
+    /// has to go. `over` says that nobody needs the rest.
+    fn load(&mut self, engine: &Execution, gate: &Gate, table: &Table, from: &Arrayed, over: &dyn Fn() -> bool) -> Result<bool,SqlError> {
+        let db = engine.engine;
+        let (mut sure,mut bytes) = (true,0usize);
+        let learned = std::cell::RefCell::default();
+        self.wide = from.own.len();
+        let read = db.tx()?.batches(table.oid,from.arrays.wanted(),|batch| {
+            db.check_cancel()?;
+            if over() { return Ok(false); }
+            let rows = from.arrays.load(batch,&learned)?;
+            let columns: Vec<_> = from.own.iter().filter_map(|n| rows.get(*n)).collect();
+            // A `character` isn't there as the row has it.
+            sure = columns.len() == from.own.len() && !columns.iter().any(|c| c.ty == Type::Bpchar);
+            let mut more = 0usize;
+            for n in 0..rows.rows {
+                if !sure { return Ok(false); }
+                let start = self.cells.len();
+                for c in &columns { match c.value_at(n) { Some(v) => self.cells.push(v), None => sure = false } }
+                let row = self.cells.get(start..).unwrap_or_default();
+                more = more.saturating_add(memory::row_bytes(row));
+                self.hashes.list.push(match row.get(from.key) {
+                    None | Some(Value::Null) => NOTHING,
+                    Some(v) => match hashing::whole(v) { Some(n) => gate.keys.number(n), None => { sure = false; NOTHING } }
+                });
+            }
+            self.count = self.count.saturating_add(rows.rows);
+            bytes = bytes.saturating_add(more);
+            db.memory.add(more)?;
+            Ok(sure)
+        })?;
+        if !read || !sure {
+            db.memory.sub(bytes);
+            return Ok(false);
+        }
+        db.counters.scan(table.oid,None,crate::settings::micros().unwrap_or(0));
+        db.counters.tuples(table.oid,None,i64::try_from(self.count).unwrap_or(i64::MAX),0);
+        Ok(true)
+    }
+
     /// The rows of a stored table.
     pub fn read(engine: &Execution, gate: &Gate, table: &Reading, policy: Option<&policies::Filter>) -> Result<Held,SqlError> {
         if !gate.portable(engine.engine) { return Held::all(engine,gate,table.rows(engine,policy)?); }
@@ -192,8 +257,17 @@ impl Held {
             }
             Ok(true)
         };
+        let light = if policy.is_none() { gate.arrayed(engine,table) } else { None };
         let mut held = Held::default();
         let shared = parallel::divided(engine,table.table,table.path.reads().0,table.helpers(engine,policy),&|e: &Execution,turn: &Turn| {
+            if let Some(from) = &light {
+                let mut own = Held::default();
+                match own.load(e,gate,table.table,from,&|| turn.over()) {
+                    Ok(true) => return (Ok(()),own),
+                    Ok(false) => {}
+                    Err(error) => return (Err(error),Held::default()),
+                }
+            }
             let (mut own,mut key) = (Held::default(),Vec::new());
             let result = table.each(e,None,&mut |row| if turn.over() { Ok(false) } else { fill(e,row,&mut key,&mut own) });
             (result,own)
@@ -202,6 +276,10 @@ impl Held {
             Ok(())
         })?;
         if !shared {
+            if let Some(from) = &light {
+                if held.load(engine,gate,table.table,from,&|| false)? { return Ok(held); }
+                held = Held::default();
+            }
             let mut key = Vec::new();
             table.each(engine,policy,&mut |row| fill(engine,row,&mut key,&mut held))?;
         }
@@ -411,6 +489,15 @@ impl<'a> Pairing<'a> {
         let exact = Self::exact(step,gate.columns.as_deref(),turned);
         Ok(Pairing { step,own,rows: held,columns: gate.columns,width: gate.width,lookup,exact,turned })
     }
+
+    /// Where the rows that wait have this column of theirs, if it is kept.
+    pub fn place(&self, column: usize) -> Option<usize> {
+        match &self.columns { Some(own) => own.iter().position(|&n| n == column), None => Some(column) }
+    }
+
+    /// The value at such a place of row `n`.
+    #[inline]
+    pub fn cell(&self, n: usize, place: usize) -> Option<&Value> { self.rows.row(n)?.get(place) }
 
     /// See [`Exact`]. None if the join has to test more than that.
     pub fn exact(step: &Step, columns: Option<&[usize]>, turned: bool) -> Option<Exact> {

@@ -361,7 +361,39 @@ impl Twig<RowEntry> {
     }
 }
 
+/// What a reader has learned from one twig that helps it to pack the next.
+#[derive(Default)]
+pub struct Hints(Vec<(usize,Arc<Listed>)>);
+
 impl Pages<RowEntry> {
+    pub(crate) fn twig_count(&self) -> usize { self.twigs.len() }
+
+    /// How many rows twig `n` has.
+    pub(crate) fn rows_of(&self, n: usize) -> usize { self.twigs.at(n).map_or(0,|t| t.count()) }
+
+    /// The columns `wanted` of twig `n`, if all of them are packed.
+    pub(crate) fn whole(&self, n: usize, wanted: &[usize], hints: &mut Hints) -> Option<Whole> {
+        let twig = self.twigs.at(n)?;
+        let view = twig.view(wanted,&mut hints.0);
+        if !view.whole || !view.same { return None; }
+        Some(Whole { rows: twig.count(),columns: view.packed.into_iter().flatten().collect() })
+    }
+
+    /// Visits the leaves of these twigs as `runs` does.
+    pub(crate) fn some_runs(&self, twigs: &[usize], wanted: &[usize], each: &mut dyn FnMut(Run) -> Result<bool,SqlError>) -> Result<(),SqlError> {
+        let mut hints = Vec::new();
+        for twig in twigs.iter().filter_map(|n| self.twigs.at(*n)) {
+            let view = twig.view(wanted,&mut hints);
+            let mut n = 0usize;
+            while n < twig.leaves.len() {
+                let stop = view.end(n,twig.leaves.len());
+                if !each(Run { leaves: &twig.leaves,from: n,to: stop,view: &view,place: view.place(n) })? { return Ok(()); }
+                n = stop;
+            }
+        }
+        Ok(())
+    }
+
     /// Visits the leaves of one part, as `leaves_part` does, but
     /// several together where strips have the columns `wanted` of them. If
     /// they have all of a twig's, `whole` is asked first, and if it says true,
@@ -443,6 +475,33 @@ mod tests {
         (out,most)
     }
 
+    /// All rows as single twigs show them, and how many of these were packed.
+    fn by_twig(pages: &Pages<RowEntry>, wanted: &[usize]) -> (Vec<Vec<Value>>,usize) {
+        let (mut out,mut packed,mut hints) = (Vec::new(),0usize,Hints::default());
+        for n in 0..pages.twig_count() {
+            let before = out.len();
+            if let Some(all) = pages.whole(n,wanted,&mut hints) {
+                packed = packed.saturating_add(1);
+                assert!(all.columns.len() == wanted.len() && all.rows == pages.rows_of(n));
+                let columns: Vec<Column> = all.columns.iter().map(|c| Slice::new(c,0,c.len(),0).column()).collect();
+                for n in 0..all.rows { out.push(columns.iter().map(|c| c.value_at(n).unwrap_or(Value::Bool(true))).collect()); }
+            } else {
+                let done = pages.some_runs(&[n],wanted,&mut |run| {
+                    for at in 0..run.len() {
+                        let Some(leaf) = run.leaf(at) else { return Err(corrupt()); };
+                        let made = crate::batch::gather(&Leaf::load(leaf,true)?,wanted)?;
+                        for n in 0..leaf.len { out.push(made.iter().map(|c| c.as_ref().and_then(|c| c.value_at(n)).unwrap_or(Value::Bool(true))).collect()); }
+                    }
+                    Ok(true)
+                });
+                assert!(done.is_ok());
+            }
+            assert!(out.len().saturating_sub(before) == pages.rows_of(n));
+        }
+        assert!(pages.whole(pages.twig_count(),wanted,&mut hints).is_none() && pages.rows_of(pages.twig_count()) == 0);
+        (out,packed)
+    }
+
     #[test]
     fn strips_follow_the_leaves() {
         let dir = std::env::var("TEST_TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
@@ -473,6 +532,10 @@ mod tests {
                 assert!(first == expected(&now,wanted));
                 let (second,most) = seen(&pages,wanted,parts);
                 assert!(second == first);
+                let (third,packed) = by_twig(&pages,wanted);
+                assert!(third == first);
+                // As the runs left them: no text of the last column is packed.
+                assert!(if wanted.contains(&2) { packed == 0 } else { packed > 0 || round > 0 });
                 // Nearly all texts of the last column are different.
                 assert!((most > 1) == !wanted.contains(&2) || round > 0);
             }

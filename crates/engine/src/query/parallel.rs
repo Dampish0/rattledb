@@ -286,7 +286,8 @@ fn by_columns<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Val
 /// it can't, and then nothing has happened.
 pub(super) fn met<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], meeting: &join::Meeting, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
     let Some(v) = super::vector::Vector::met(engine,plan,shape,outer,meeting)? else { return Ok(false); };
-    if !by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? { return Ok(false); }
+    if !v.sweep(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?
+        && !by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? { return Ok(false); }
     v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
     Ok(true)
 }
@@ -334,7 +335,7 @@ impl<'p> Scan<'_,'p> {
         if let Some(v) = super::vector::Vector::of(engine,self) {
             // What takes one thread less time than others take to begin.
             let brief = v.brief() && helpers(engine,self.table,None) != 0 && v.glance(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
-            if brief || self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
+            if brief || v.sweep(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)? || self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
                 v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
                 return Ok(true);
             }

@@ -39,7 +39,7 @@ all leaves of a twig, it packs them into one for each column
 (`crates/columns/src/packed.rs`, `crates/store/src/leaves/strips.rs`), and the
 leaves let go of theirs:
 
-- Numbers become their distance from the least one in the twig, in one, two or four bytes, or stay as they are if that takes more.
+- Numbers become their distance from the least one in the twig, in one, two, three or four bytes, or stay as they are if that takes more. Of three bytes, the upper ones lie apart from the lowest, which a comparison needs only for rows that the upper ones leave open.
 - Texts become places in a list of the different ones, which all twigs share as long as few new texts come up. If more than half of the rows (and more than 64) have a text of their own, the leaves keep their arrays.
 - Each block of up to 32 leaves, about 3000 to 4000 rows, has its least and greatest number, their sum and how many there are. A condition that these answer looks at no row of the block.
 - For texts from the list, the twig also has how many rows have each of them, if a text has at least four rows on average. That takes two bytes for each text of the list.
@@ -99,6 +99,26 @@ Only the rows that pass are decoded. A condition that isn't in the list, or
 that fails with an error for some text, is tested on the rows that the others leave. After a condition that can fail, such as
 `100 / a > 1`, the arrays test no more: a later one could remove the row before the error comes.
 
+## Sweeps
+
+Most queries over packed arrays need nothing but numbers: conditions on packed
+columns, at most one column that names the group, and sums, counts, least and
+greatest numbers or statistics of packed numbers. Such a query is worked out
+once, as a list of steps that knows no table, statement or session
+(`crates/engine/src/query/vector/sweeping.rs`), and then runs over whole twigs
+(`crates/columns/src/sweep.rs`):
+
+- A condition gives one bit for each row of a block. Where a block's least and greatest number answer it, no row is looked at.
+- Each group is a place in an array, by the distance of its number from the least one. Where there are few groups, each has four places, and neighbouring rows add to different ones. With a joined table, a list says which group a number belongs to.
+- A total has 64 bits as long as that is certainly enough for the rows added so far, and then goes to one of 128.
+- Several threads take twigs in turn (`query/vector/hands.rs`), and their arrays are added up at the end.
+
+The numbers become groups only then. If `ORDER BY ... LIMIT` sorts by a total,
+the first groups are picked from the numbers. Twigs that aren't packed or were
+changed, and those with a sum that could overflow, are read leaf by leaf as
+described below, and their groups are added to the others. The arrays of a sweep
+count for the statement's [memory limit](query.md#memory).
+
 ## Groups and aggregates
 
 `crates/engine/src/query/vector.rs` computes a query from arrays alone if
@@ -121,7 +141,7 @@ them and with `CASE` or `FILTER` then add the packed numbers
 with `double precision` or `numeric` keys, and with several, a hash table finds the groups.
 
 Integers and `numeric` are added up exactly, floating-point numbers in the
-order of the rows. If a leaf has something that no array holds, or a product
+order of the rows, unless [several threads](parallel.md#results) share the table. If a leaf has something that no array holds, or a product
 doesn't fit into 64 bits, its rows are read one by one, and an error then is that of the
 first row that causes it. After several such leaves the rest of the table is read that way.
 
@@ -147,7 +167,8 @@ then looks only through the part that has the place.
 A query that groups or adds up the rows of two tables, joined by `JOIN` or
 `LEFT JOIN` on one whole number of the same type in both, works on arrays too
 (`crates/engine/src/query/mates.rs`). The rows of one table wait, as in every
-hash join, and no two of them may have the same number. For each leaf of the
+hash join, and no two of them may have the same number. If nothing is tested on
+them first, they are taken from the arrays of their columns. For each leaf of the
 other table the matches are looked up, and the columns of the matching rows
 become arrays next to its own. What reads only the waiting rows, such as
 `GROUP BY c.name`, is evaluated once for each of them.

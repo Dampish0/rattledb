@@ -198,6 +198,9 @@ impl<'a> Execution<'a> {
         self.memo.get().lock().map_err(|_| no_transaction())
     }
 
+    /// Whether each row that it keeps counts for the limit of a recursion.
+    pub(crate) fn budgeted(&self) -> bool { self.work_budget.is_some() }
+
     /// Count a row that the statement keeps. A branching recursive join can
     /// exhaust memory in one iteration, before the UNION node sees its first
     /// row, so producers are charged against its own budget too.
