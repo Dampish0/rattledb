@@ -189,7 +189,10 @@ static USAGE: [(&str, &str); 12] = [
         FROM pg_type t JOIN pg_namespace nt ON nt.oid = t.typnamespace JOIN pg_attribute a ON a.atttypid = t.oid
         JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace nc ON nc.oid = c.relnamespace
         WHERE t.typtype = 'd' AND c.relkind IN ('r', 'v', 'f', 'p') AND a.attnum > 0 AND NOT a.attisdropped
-          AND pg_has_role(t.typowner, 'USAGE')"),
+          AND pg_has_role(t.typowner, 'USAGE')
+        UNION ALL SELECT domain_catalog, domain_schema, domain_name, table_catalog, table_schema, table_name, column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'information_schema' AND domain_name IS NOT NULL AND pg_has_role(10::oid, 'USAGE')"),
     ("column_udt_usage", "SELECT current_database() AS udt_catalog, coalesce(nbt.nspname, nt.nspname) AS udt_schema,
         coalesce(bt.typname, t.typname) AS udt_name, current_database() AS table_catalog,
         nc.nspname AS table_schema, c.relname AS table_name, a.attname AS column_name

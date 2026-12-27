@@ -130,11 +130,11 @@ Known differences, kept out of those files:
 | Built-in support function of an aggregate or operator outside the listed ones | accepted | 42883 |
 | `CREATE OPERATOR CLASS`, `OPERATOR FAMILY` | accepted | 0A000 |
 | Operator naming a commutator or negator that doesn't exist yet | shell operator | the name is kept, no row |
-| `DROP OPERATOR` of one that only a table expression stored before rattleDB recorded operators uses, or a quantified `x op ANY (...)` in a CHECK, default or index | refused (2BP01) | accepted: the stored expression holds only the function or the written name |
-| `DROP OPERATOR` of one that only a SQL-standard function body or an argument default uses | refused (2BP01) | accepted |
+| `DROP OPERATOR` of one that only a table expression stored before rattleDB recorded operators uses | refused (2BP01) | accepted: the stored expression holds only the function or the written name |
+| An index over `x op ANY (...)` with a user's operator | built | 42883 |
 | `ALTER OPERATOR ... SET SCHEMA` of one that a view uses | the view follows | accepted: the view looks the written name up again |
 | A built-in function over a type with an implicit cast (`abs(money2)`) | takes it | 42883 |
-| `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION | temporary object | refused |
+| `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION, PROCEDURE and AGGREGATE | temporary object | refused: only relations can be temporary |
 | `pg_get_viewdef` of a view with SQL/JSON aggregates, `row(t.*)`, a SEARCH or CYCLE clause or a VARIADIC argument | prints the parsed query | prints the source text |
 | `AT TIME ZONE`, `TRIM` and `SUBSTRING ... FROM` in a stored CHECK, default or index expression, printed back | SQL syntax | the plain function call |
 | `COPY ... (ENCODING ...)` and `convert*` with an encoding of several bytes, such as EUC_JP or GBK | converts | 0A000 |
@@ -150,12 +150,13 @@ Known differences, kept out of those files:
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
 | A `"char"` value of 128 to 255 in `ORDER BY`, `<` and `>` | sorts after ASCII | sorts as its text, `\377` |
-| `"char" \|\| 'text'` | 42725, ambiguous | joins them |
 | `pg_current_snapshot()` and `txid_current_snapshot()` on a standby | the transactions the primary runs | 0A000; the primary doesn't send them |
 | `pg_export_snapshot()` in a transaction that has created or changed tables, functions or other definitions | exports the state without them | 0A000 |
 | `pg_export_snapshot()` inside a PL/pgSQL block with `EXCEPTION` | 25001 | exports |
 | `pg_xact_status()` and `txid_status()` of a transaction from before the server started or was promoted | its outcome while the commit log keeps it | NULL, as for one that is too old |
-| `information_schema.tables` and `columns` | list the system catalogs too | list the user's relations only |
+| `view_definition` in `information_schema.views` for the system's views | the query | NULL |
+| `information_schema.table_privileges`, `column_privileges`, `table_constraints`, `key_column_usage`, `view_table_usage` | list the system catalogs too | list the user's relations only |
+| `SELECT` from `pg_config` by a role with `pg_read_all_data` | 42501 for its function | allowed |
 | `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
@@ -192,9 +193,8 @@ Known differences, kept out of those files:
 | `default_table_access_method` naming such a method, as `pg_dump` writes for its tables | accepted | refused; only `heap` |
 | `ALTER TABLE ... SET ACCESS METHOD` | rewrites the table | records the method: every table method stores rows the same way |
 | Column default of an interval type, printed back | `'...'::interval day to second` | the text as written, `::interval` |
-| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a `reg*` field in the text of a whole row; an untyped literal for a `reg*` field in `ROW(...)::t`; `pg_typeof` of a domain over them; `RAISE` of a `reg*` variable | `42883`; prints the name; read by its input rules; names the domain; prints the name | accepted; prints the number; `22P02`; names the base type; prints the number |
+| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic on `oid`; a `reg*` field in the text of a whole row; an untyped literal for a `reg*` field in `ROW(...)::t`; `RAISE` of a `reg*` variable | `42883`; prints the name; read by its input rules; prints the name | accepted; prints the number; `22P02`; prints the number |
 | `CREATE CAST` from `oid`, `name` or a `reg*` type | makes the cast | warns that the source is a domain and ignores the cast |
-| `DROP EXTENSION pg_trgm` while a view uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that view too |
 | Row type of a system catalog as a column type (`c pg_namespace`) | accepted | 42704 |
 | `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
 | `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |

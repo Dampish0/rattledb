@@ -7,6 +7,7 @@
 use sql::{BinaryOp, Expr, ExprKind, TypeName, UnaryOp};
 use types::{codes, lookup_type, parse_text, ArithmeticOp, SqlError, Type, Value};
 
+use crate::builtin_domains::Member;
 use crate::catalog::ColumnDef;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -588,8 +589,42 @@ fn not_exist_prefix(symbol: &str, ty: Type, position: usize) -> SqlError {
         .with_hint("No operator matches the given name and argument type. You might need to add an explicit type cast.".to_string())
 }
 
+/// The type of an argument as its caller sees it: `oid`, not what holds it.
+fn seen_type(b: &Bound) -> String {
+    let seen = match crate::builtin_domains::bound_member(b) {
+        Some(Member::Domain(id,array)) => crate::builtin_domains::full_label(id,array),
+        _ => None,
+    };
+    seen.unwrap_or_else(|| b.ty.name().to_string())
+}
+
+/// Whether an argument has a type such as `oid` or `name`, which arithmetic
+/// isn't defined for although numbers or text hold it.
+fn nominal(b: &Bound) -> bool { matches!(crate::builtin_domains::bound_member(b),Some(Member::Domain(..))) }
+
+/// A value for a JSON function. JSON has an `oid` or a `regclass` as a string
+/// with its text, also as a field of a row.
+fn spelled(b: Bound) -> Bound {
+    let mut b = b;
+    if let Kind::Call(name, items) = &mut b.kind {
+        if name == "#row" || name.starts_with("#whole\0") {
+            *items = std::mem::take(items).into_iter().map(spelled).collect();
+            return b;
+        }
+    }
+    named(b)
+}
+
+/// Whether the function or aggregate makes JSON of any value.
+fn makes_json(name: &str) -> bool {
+    matches!(name,"to_json" | "to_jsonb" | "row_to_json" | "array_to_json" | "json_build_array" | "json_build_object"
+        | "jsonb_build_array" | "jsonb_build_object") || crate::json_sql::aggregate(name).is_some()
+        || matches!(crate::json_sql::label(name),Some("json_object" | "json_array" | "json_scalar" | "json_arrayagg" | "json_objectagg"))
+}
+
 pub(crate) fn not_exist_function(name: &str, args: &[Bound], position: usize) -> SqlError {
-    let types: Vec<&str> = args.iter().map(|a| a.ty.name()).collect();
+    let name = name.trim_start_matches(sql::WRITTEN);
+    let types: Vec<String> = args.iter().map(seen_type).collect();
     let name = name.strip_prefix("#ext").unwrap_or(name);
     SqlError::at(
         codes::UNDEFINED_FUNCTION,
@@ -716,6 +751,7 @@ impl<'a> Binder<'a> {
             ExprKind::Exists(q) => {
                 let mut plan = self.subplan(q, at)?;
                 plan.for_exists();
+                if let Some(engine) = self.engine { plan.leave_out(engine,&[]); }
                 Ok(Bound::new(Kind::Exists(plan), Type::Bool, pos))
             }
             ExprKind::Quantified { operand, op, all, query } => {
@@ -1224,8 +1260,8 @@ impl<'a> Binder<'a> {
         scope.allowed(index, at)?;
         if let Some(db) = self.engine { db.reached(scope.columns.len().saturating_sub(index))?; }
         if let (Some(db),Some((oid,n)))=(self.engine,column.origin) {
-            if !db.defining_view.get() && !db.sec().admin(db.relation_role()) && oid>=16384 {
-                if let Some(t)=db.tables.of(oid) {
+            if !db.defining_view.get() && !db.sec().admin(db.relation_role()) && (oid>=16384 || oid==crate::grants::SUBSCRIPTIONS) {
+                if let Some(t)=db.tables.of(oid).or_else(||db.virtuals.get(&crate::namespace::key(11,"pg_subscription"))) {
                     db.table_right(t,"select",&[usize::try_from(n).unwrap_or(0).saturating_sub(1)])?;
                 }
             }
@@ -1690,6 +1726,7 @@ impl<'a> Binder<'a> {
                 Ok(Bound::new(Kind::Pow(Box::new(l), Box::new(r)), Type::Float8, pos))
             }
             BinaryOp::Concat => {
+                self.char_joined(&l,&r,at)?;
                 // Text joins with anything but an array.
                 if !l.ty.is_text() && !r.ty.is_text() || l.ty.element().is_some() || r.ty.element().is_some() {
                     return Err(not_exist_operator(l.ty, "||", r.ty, at));
@@ -1714,6 +1751,22 @@ impl<'a> Binder<'a> {
                 pos,
             )),
         }
+    }
+
+    /// PostgreSQL can't choose among `||` of text for a `"char"`. A definition
+    /// that an older version stored keeps what it had.
+    fn char_joined(&self, l: &Bound, r: &Bound, at: usize) -> Result<(), SqlError> {
+        let wire = |b: &Bound| b.wire().or_else(|| crate::builtin::wire(b).map(|w| w.0));
+        let is_char = |b: &Bound| b.ty == Type::Text && wire(b) == Some(18);
+        let text = |b: &Bound| matches!(b.ty, Type::Text | Type::Varchar | Type::Bpchar | Type::Unknown);
+        if !(is_char(l) && text(r) || is_char(r) && text(l)) || self.engine.map_or(true, |db| db.rebinding()) { return Ok(()); }
+        let mut e = not_exist_operator(l.ty, "||", r.ty, at);
+        let label = |b: &Bound| wire(b).and_then(crate::builtin_domains::shown)
+            .map_or_else(|| b.ty.name().to_string(), str::to_string);
+        e.code = codes::AMBIGUOUS_FUNCTION;
+        e.message = format!("operator is not unique: {} || {}", label(l), label(r));
+        e.hint = Some("Could not choose a best candidate operator. You might need to add explicit type casts.".to_string());
+        Err(e)
     }
 
     /// Gives a string literal the type of the other operand of an arithmetic operator.
@@ -2145,10 +2198,11 @@ impl<'a> Binder<'a> {
         }
         let was_in_aggregate = self.in_aggregate;
         self.in_aggregate = was_in_aggregate || (aggregate && !over);
+        let json = makes_json(name);
         let mut bound = Vec::new();
         for arg in args {
             match self.bind(arg) {
-                Ok(b) => bound.push(b),
+                Ok(b) => bound.push(if json && !distinct { spelled(b) } else { b }),
                 Err(e) => {
                     self.in_aggregate = was_in_aggregate;
                     return Err(e);
@@ -2343,7 +2397,13 @@ impl<'a> Binder<'a> {
                 separator = Some(self.coerce_implicit(x,Type::Float8)?);
                 (AggFunc::FloatStats(op),Some(self.coerce_implicit(y,Type::Float8)?),
                     if op == "regr_count" { Type::Int8 } else { Type::Float8 })
-            } else { self.aggregate_signature(name, star, bound, at)? };
+            } else {
+                if matches!(name,"sum" | "avg" | "bit_and" | "bit_or" | "bit_xor" | "stddev" | "stddev_pop" | "stddev_samp"
+                    | "variance" | "var_pop" | "var_samp") && bound.iter().any(nominal) {
+                    return Err(not_exist_function(name,&bound,at));
+                }
+                self.aggregate_signature(name, star, bound, at)?
+            };
             if distinct && matches!(func,AggFunc::Any | AggFunc::Collect | AggFunc::StringAgg | AggFunc::XmlAgg | AggFunc::JsonArray(..) | AggFunc::JsonObject(..)) {
                 for b in arg.iter().chain(separator.iter()) {
                     if !order.iter().any(|k| k.bound == *b) {
@@ -2353,7 +2413,11 @@ impl<'a> Binder<'a> {
             }
             if let Some(a) = arg.as_ref().filter(|_| distinct) { crate::geometry::equality(a.ty,a.pos)?; }
             let spec = AggSpec { func, arg, ty, separator, distinct, filter, order, direct, user: mine };
-            if let Some(w) = &opts.over { return self.window_call(name,Vec::new(),Some(spec),w,at); }
+            let seen = spec.arg.as_ref().filter(|_| spec.user.is_none()).and_then(crate::builtin_domains::bound_member);
+            if let Some(w) = &opts.over {
+                let value = self.window_call(name,Vec::new(),Some(spec),w,at)?;
+                return self.relabel(name,value,seen);
+            }
             // An aggregate with exclusively outer variables belongs to
             // that level. Rebind there so input ordinals are relative to it.
             if let (Some(db),Some(scope)) = (self.engine,self.scope) {
@@ -2393,21 +2457,20 @@ impl<'a> Binder<'a> {
                 }
             };
             let value = Bound::new(Kind::Agg(index), ty, pos);
-            // `max(oid)` is an `oid`, and `array_agg(name)` a `name[]`.
-            let argument = self.aggregates.get(index).and_then(|a| a.arg.as_ref()).and_then(|a| a.wire())
-                .and_then(crate::builtin_domains::of_wire);
-            return match (name,argument) {
-                // The `reg*` types have only `oid`'s.
-                ("any_value",Some((id,array))) => Ok(self.builtin_coerce(value,id,array,true)?.ok_or_else(crate::scalar::bad)?),
-                ("min"|"max",Some((id,false))) if !crate::builtin_domains::textual(id) => Ok(self.builtin_coerce(value,26,false,true)?.ok_or_else(crate::scalar::bad)?),
-                ("array_agg",Some((id,false))) => Ok(self.builtin_coerce(value,id,true,true)?.ok_or_else(crate::scalar::bad)?),
-                _ => Ok(value),
-            };
+            return self.relabel(name,value,seen);
         }
         if distinct {
             return Err(SqlError::at("42809", format!("DISTINCT specified, but {} is not an aggregate function", name), at));
         }
-        if let Some(w) = &opts.over { return self.window_call(name,bound,None,w,at); }
+        if let Some(w) = &opts.over {
+            // `lag(name, 1, text)` is text: the default decides with the value.
+            let seen = match (bound.first().and_then(crate::builtin_domains::bound_member),bound.get(2).and_then(crate::builtin_domains::bound_member)) {
+                (Some(Member::Domain(18 | 19,_)),Some(Member::Plain(_))) => None,
+                (seen,_) => seen,
+            };
+            let value = self.window_call(name,bound,None,w,at)?;
+            return self.relabel(name,value,seen);
+        }
         if crate::window::builtin(name) {
             return Err(SqlError::at("42809",format!("window function {} requires an OVER clause",name),at));
         }
@@ -2419,16 +2482,11 @@ impl<'a> Binder<'a> {
         }
         if name == "pg_typeof" && bound.len() == 1 {
             let b = bound.pop().ok_or_else(crate::scalar::bad)?;
-            let b = match (&b.kind,args.first().map(|e| &e.kind)) {
-                (_,Some(ExprKind::Cast { .. })) => b,
-                (Kind::Column(i),_) => match self.scope.and_then(|s| s.columns.get(*i)).map_or(0,|c| c.domain) {
-                    0 => b,
-                    domain => {
-                        let (ty,at) = (b.ty,b.pos);
-                        Bound::new(Kind::Call(format!("#declared{}",domain),vec![b]),ty,at)
-                    }
-                },
-                _ => b,
+            let columns = self.scope.map_or(&[][..],|s| s.columns.as_slice());
+            let domain = match (self.engine,args.first()) { (Some(db),Some(e)) => db.domain_of(&b,e,columns), _ => 0 };
+            let b = if domain == 0 || matches!(b.kind,Kind::WireColumn(..)) && crate::builtin_domains::is(domain) { b } else {
+                let (ty,at) = (b.ty,b.pos);
+                Bound::new(Kind::Call(format!("#declared{}",domain),vec![b]),ty,at)
             };
             return Ok(Bound::new(Kind::TypeOf(Box::new(b)),Type::Text,pos));
         }
@@ -2496,7 +2554,7 @@ impl<'a> Binder<'a> {
             ("abs", 1) => {
                 let arg = match bound.pop() {
                     Some(a) if a.ty == Type::Unknown => self.coerce_implicit(a, Type::Float8)?,
-                    Some(a) if a.ty.is_numeric() => a,
+                    Some(a) if a.ty.is_numeric() && !nominal(&a) => a,
                     Some(a) => return Err(not_exist_function(name, &[a], at)),
                     None => return Err(not_exist_function(name, &[], at)),
                 };
@@ -2609,6 +2667,32 @@ impl<'a> Binder<'a> {
             ("overlaps", _) => crate::overlaps::bind(self, bound, builtin, at),
             _ => crate::functions::bind(self, name, bound, at),
         }
+    }
+
+    /// `not_exist_function`, with the names of the user's types.
+    pub(crate) fn no_function(&self, name: &str, args: &[Bound], at: usize) -> SqlError {
+        let mut e = not_exist_function(name,args,at);
+        if let (Some(db),true) = (self.engine,args.iter().any(|a| matches!(a.ty,Type::Named(_)))) {
+            let types: Vec<String> = args.iter().map(|a| if matches!(a.ty,Type::Named(_)) { db.type_name(a.ty) } else { seen_type(a) }).collect();
+            e.message = format!("function {}({}) does not exist",name,types.join(", "));
+        }
+        e
+    }
+
+    /// Give what `name` returns the type that it has for an argument which
+    /// clients see as `seen`: `max(oid)` is an `oid`, `array_agg(name)` a
+    /// `name[]` and `lag(regclass)` a `regclass`.
+    fn relabel(&mut self, name: &str, value: Bound, seen: Option<Member>) -> Result<Bound, SqlError> {
+        let Some(Member::Domain(id,array)) = seen else { return Ok(value); };
+        let (id,array) = match name {
+            "any_value" | "mode" | "percentile_disc" | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => (id,array),
+            // The `reg*` types have only `oid`'s.
+            "min" | "max" if !array && !crate::builtin_domains::textual(id) => (26,false),
+            "array_agg" if !array => (id,true),
+            _ => return Ok(value),
+        };
+        let kept = value.clone();
+        Ok(self.builtin_coerce(value,id,array,true)?.unwrap_or(kept))
     }
 
     fn aggregate_signature(

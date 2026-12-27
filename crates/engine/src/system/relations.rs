@@ -249,7 +249,9 @@ pub(super) fn measures(c: &ColumnDef,nested: bool) -> Vec<(&'static str,Value)> 
 
 pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]) {
     let updatable = t.view.as_ref().map(|_| db.updatable(t,false,16).1);
+    let owned = own::owned(db,t);
     for (n,c) in t.columns.iter().enumerate() {
+        if !owned && !own::shown(db,t,Some(&c.name)) { continue; }
         let own = own_type(db,c);
         let over = domain_over(db,c);
         let nested = over.map_or(false,|d| builtin_domains::user(d.parent) != 0);
@@ -270,7 +272,7 @@ pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]
         }
         fields.extend([
             ("column_name",text(&c.name)),("ordinal_position",num(n.saturating_add(1))),
-            ("column_default",default_sql(db,t,n,c,false).map(Value::Text).unwrap_or(N)),("is_nullable",yn(!(c.not_null || over.map_or(false,|d| d.required)))),
+            ("column_default",default_sql(db,t,n,c,false).filter(|_| owned).map_or(N,Value::Text)),("is_nullable",yn(!(c.not_null || over.map_or(false,|d| d.required)))),
             ("data_type",text(if c.ty.element().is_some() {"ARRAY"} else if added(c.ty) || own.is_some() {"USER-DEFINED"}
                 else {builtin_domains::shown(c.domain).unwrap_or_else(|| c.ty.name())})),
             ("udt_name",text(&own.as_ref().map(|u| u.1.clone()).or_else(|| builtin_domains::label(c.domain).map(str::to_string))
@@ -286,6 +288,8 @@ pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]
 
 pub(crate) fn information(db: &Engine,rows: &mut Rows,t: &Table) {
     let schema = db.space_name(t.schema);
+    if matches!(rows.table.name.as_str(),"tables"|"columns"|"views")
+        && (!rows.takes_name("table_name",&t.name) || !rows.takes_name("table_schema",schema) || !own::shown(db,t,None)) { return; }
     let database = &db.settings.database;
     let base = [("table_catalog",text(database)),("table_schema",text(schema)),("table_name",text(&t.name)),
         ("udt_catalog",text(database)),("constraint_catalog",text(database)),("constraint_schema",text(schema)),
@@ -297,7 +301,7 @@ pub(crate) fn information(db: &Engine,rows: &mut Rows,t: &Table) {
                 let mut fields = base.to_vec();
                 let events = db.updatable(t,false,16).0;
                 let triggered = |op: &str| yn(db.objects.triggers.values().any(|(tr,_)| tr.table_oid==t.oid && tr.instead && tr.events.iter().any(|e| e == op)));
-                fields.extend([("view_definition",text(&db.view_sql(t,false))),("check_option",text(if v.check.is_empty() { "NONE" } else { &v.check })),
+                fields.extend([("view_definition",if own::owned(db,t) { text(&db.view_sql(t,false)) } else { N }),("check_option",text(if v.check.is_empty() { "NONE" } else { &v.check })),
                     ("is_updatable",yn(events & 20 == 20)),("is_insertable_into",yn(events & 8 == 8)),("is_trigger_insertable_into",triggered("INSERT")),
                     ("is_trigger_updatable",triggered("UPDATE")),("is_trigger_deletable",triggered("DELETE"))]);
                 rows.push(&fields);

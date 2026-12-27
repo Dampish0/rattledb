@@ -5,10 +5,10 @@
 use super::*;
 use bind::{Bound, CmpOp, Kind};
 
-/// The values one column may have.
-enum Among { Ids(BTreeSet<i64>), Names(BTreeSet<String>) }
+/// The values one column may have, or the names that it may not have.
+enum Among { Ids(BTreeSet<i64>), Names(BTreeSet<String>), Others(BTreeSet<String>) }
 
-/// Every column named here has one of its values in the rows looked for.
+/// Every column named here has a value that it may have in the rows looked for.
 #[derive(Default)]
 pub(crate) struct Sought { parts: Vec<(usize, Among)> }
 
@@ -25,14 +25,21 @@ impl Sought {
         let mut sought = Sought::default();
         for t in terms {
             match &t.kind {
-                Kind::Cmp(CmpOp::Eq, ..) => if let Some((at, v)) = wanted(engine, table, t, outer) { sought.add(table, at, vec![v]); },
+                Kind::Cmp(CmpOp::Eq, ..) => if let Some((at, v)) = wanted(engine, table, t, CmpOp::Eq, outer) { sought.add(table, at, vec![v]); },
+                Kind::Cmp(CmpOp::NotEq, ..) => if let Some((at, v)) = wanted(engine, table, t, CmpOp::NotEq, outer) { sought.leave(table, at, v); },
+                Kind::InList { tests, negated: true, .. } => {
+                    let Some(tests) = crate::in_list::tests(engine, tests) else { continue; };
+                    for test in tests.iter() {
+                        if let Some((at, v)) = wanted(engine, table, test, CmpOp::Eq, outer) { sought.leave(table, at, v); }
+                    }
+                }
                 Kind::InList { tests, negated: false, .. } => {
                     let Some(tests) = crate::in_list::tests(engine, tests) else { continue; };
                     let mut place = None;
                     let mut values = Vec::new();
                     let mut known = !tests.is_empty();
                     for test in tests.iter() {
-                        match wanted(engine, table, test, outer) {
+                        match wanted(engine, table, test, CmpOp::Eq, outer) {
                             Some((at, v)) if place.map_or(true, |p| p == at) => { place = Some(at); values.push(v); }
                             _ => { known = false; break; }
                         }
@@ -68,6 +75,12 @@ impl Sought {
         }
     }
 
+    /// The column at `at` can't be the name `value`.
+    fn leave(&mut self, table: &Table, at: usize, value: Value) {
+        let text = table.columns.get(at).map_or(false, |c| c.ty == Type::Text && !late(table, &c.name));
+        if let (true, Value::Text(name)) = (text, value) { self.parts.push((at, Among::Others(BTreeSet::from([name])))); }
+    }
+
     pub(crate) fn join(&mut self, other: Sought) { self.parts.extend(other.parts); }
 
     pub(crate) fn nothing(&self) -> bool { self.parts.is_empty() }
@@ -81,15 +94,17 @@ impl Sought {
                 (_, None | Some(Value::Null)) => false,
                 (Among::Ids(ids), Some(Value::Int8(n))) => ids.contains(n),
                 (Among::Names(names), Some(Value::Text(s))) => names.contains(s),
+                (Among::Others(names), Some(Value::Text(s))) => !names.contains(s),
                 _ => true,
             }
         })
     }
 }
 
-/// The column of `table` that `test` compares for equality, and with what.
-fn wanted(engine: &Execution, table: &Table, test: &Bound, outer: &[Value]) -> Option<(usize, Value)> {
-    let Kind::Cmp(CmpOp::Eq, a, b) = &test.kind else { return None; };
+/// The column of `table` that `test` compares by `op`, and with what.
+fn wanted(engine: &Execution, table: &Table, test: &Bound, op: CmpOp, outer: &[Value]) -> Option<(usize, Value)> {
+    let Kind::Cmp(by, a, b) = &test.kind else { return None; };
+    if *by != op { return None; }
     for (own, other) in [(a, b), (b, a)] {
         let Some(at) = access::column(own) else { continue; };
         let Some(c) = table.columns.get(at) else { continue; };
@@ -121,6 +136,7 @@ impl Rows<'_> {
     pub(crate) fn takes_name(&self, column: &str, value: &str) -> bool {
         self.sought.parts.iter().all(|(at, among)| match among {
             Among::Names(names) if self.table.columns.get(*at).map_or(false, |c| c.name == column) => names.contains(value),
+            Among::Others(names) if self.table.columns.get(*at).map_or(false, |c| c.name == column) => !names.contains(value),
             _ => true,
         })
     }

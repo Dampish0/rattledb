@@ -1,0 +1,734 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP VIEW IF EXISTS uc_v;
+--
+(setup: output not checked)
+
+=== #2 (line 6)
+-- setup
+DROP TABLE IF EXISTS uc_t, uc_u CASCADE;
+--
+(setup: output not checked)
+
+=== #3 (line 8)
+-- setup
+DROP SEQUENCE IF EXISTS uc_sq;
+--
+(setup: output not checked)
+
+=== #4 (line 10)
+-- setup
+DROP FUNCTION IF EXISTS uc_im(int), uc_vo(int);
+--
+(setup: output not checked)
+
+=== #5 (line 11)
+create table uc_t(id int, s text);
+--
+tag: CREATE TABLE
+
+=== #6 (line 12)
+insert into uc_t values (1,'a'),(100000,'b');
+--
+tag: INSERT 0 2
+
+=== #7 (line 13)
+select count(*) from (select id*id c from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #8 (line 14)
+select count(*) from (select id*id c, id from uc_t) o where id > 0;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #9 (line 15)
+select id from (select id*id c, id from uc_t) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #10 (line 16)
+select id from (select id*id c, id from uc_t order by c) o order by id;
+--
+ERROR 22003 integer out of range
+
+=== #11 (line 17)
+select id from (select distinct id*id c, id from uc_t) o order by id;
+--
+ERROR 22003 integer out of range
+
+=== #12 (line 18)
+select id from (select id*id c, id from uc_t limit 5) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #13 (line 19)
+select id from (select id*id c, id from uc_t offset 0) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #14 (line 20)
+select count(*) from (select id*id c from uc_t union all select 1) o;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #15 (line 21)
+select count(*) from (select id*id c from uc_t union select 1) o;
+--
+ERROR 22003 integer out of range
+
+=== #16 (line 22)
+select count(*) from (select sum(id*id) c from uc_t) o;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #17 (line 23)
+select count(*) from (select id, sum(id*id) c from uc_t group by id) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #18 (line 24)
+select count(*) from (select id, id*id c from uc_t group by id) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #19 (line 25)
+select count(*) from (select id, row_number() over (order by id*id) c from uc_t) o;
+--
+ERROR 22003 integer out of range
+
+=== #20 (line 26)
+with o as (select id*id c from uc_t) select count(*) from o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #21 (line 27)
+with o as materialized (select id*id c from uc_t) select count(*) from o;
+--
+ERROR 22003 integer out of range
+
+=== #22 (line 28)
+with o as (select id*id c from uc_t) select count(*) from o, o p;
+--
+ERROR 22003 integer out of range
+
+=== #23 (line 29)
+create view uc_v as select id, id*id c from uc_t;
+--
+tag: CREATE VIEW
+
+=== #24 (line 30)
+select count(*) from uc_v;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #25 (line 31)
+select id from uc_v order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #26 (line 32)
+select a.id from uc_v a join uc_t b on a.id = b.id order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #27 (line 33)
+select a.id from uc_t b left join uc_v a on a.id = b.id order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #28 (line 34)
+select count(*) from (select id*id c from uc_t) o, uc_t x;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #29 (line 35)
+select o from (select id, id*id c from uc_t) o where id = 1;
+--
+columns: o (? 2249)
+row: "(1,1)"
+tag: SELECT 1
+
+=== #30 (line 36)
+select o from (select id, id*id c from uc_t) o where id = 100000;
+--
+ERROR 22003 integer out of range
+
+=== #31 (line 37)
+select count(*) from (select generate_series(1, id/50000) c, id*id d from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #32 (line 38)
+select exists (select id*id from uc_t);
+--
+columns: exists (bool 16)
+row: t
+tag: SELECT 1
+
+=== #33 (line 39)
+select count(*) from (select (select id*id) c from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #34 (line 40)
+create sequence uc_sq;
+--
+tag: CREATE SEQUENCE
+
+=== #35 (line 41)
+select count(*) from (select nextval('uc_sq') c, id from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #36 (line 42)
+select currval('uc_sq');
+--
+columns: currval (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #37 (line 43)
+select count(*) from (select random() c, id*id d from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #38 (line 44)
+select count(*) from (select id from (select id, id*id c from uc_t) i) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #39 (line 45)
+select count(*) from (select id*id as c from uc_t where id > 5 for update) o;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #40 (line 46)
+select count(*) from lateral (select id*id as c from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #41 (line 47)
+select x.id, o.a from uc_t x, lateral (select x.id*x.id c, x.id a) o order by 1;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 1
+row: 100000 | 100000
+tag: SELECT 2
+
+=== #42 (line 48)
+select count(*) from (values (1, 1/1), (2, 5/2)) v;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #43 (line 49)
+select count(*) from (select 1/0 c) o;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #44 (line 50)
+select count(*) from (select 1/0 c from uc_t) o;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #45 (line 51)
+insert into uc_t(id) select id from (select id*id c, id from uc_t) q;
+--
+tag: INSERT 0 2
+
+=== #46 (line 53)
+select id from (select id, sum(id*id) over () c from uc_t) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #47 (line 54)
+select id from (select id, sum(id*id) over (order by id) c, row_number() over (order by id) r from uc_t) o where r < 9 order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #48 (line 55)
+select v.a from uc_t t, lateral (values (t.id, t.id*t.id)) v(a, b) order by 1;
+--
+columns: a (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #49 (line 56)
+select v.a from uc_t t, lateral (values (t.id, t.id*t.id), (3, 4)) v(a, b) order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #50 (line 57)
+select id from (select id, id*id c from uc_t union all select 1, 2) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 5
+
+=== #51 (line 58)
+select id from (select id, id*id c from uc_t union all select 1, 2 limit 5) o order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #52 (line 59)
+select id from (select id, id*id c from uc_t union all select 1, 2 order by 1) o order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #53 (line 60)
+select id from ((select id, id*id c from uc_t union all select 1, 2) union all select 3, 4) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 1
+row: 3
+row: 100000
+row: 100000
+tag: SELECT 6
+
+=== #54 (line 61)
+select id from (select id, id*id c from uc_t union all select 1, 2::bigint) o order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #55 (line 62)
+select id from (select distinct on (id) id, id*id c from uc_t) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #56 (line 63)
+with a as (select id*id c, id from uc_t), b as (select id, c from a) select id from b order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #57 (line 64)
+with a as (select id*id c, id from uc_t) select id from (select id from a) b order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #58 (line 65)
+with a as (select id*id c, id from uc_t) select id from (select id, c from a) b order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #59 (line 66)
+with a as (select id*id c, id, random() r from uc_t) select id from a order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #60 (line 67)
+with a as not materialized (select id*id c, id from uc_t) select a.id, b.id from a, a b order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 1
+row: 1 | 1
+row: 1 | 1
+row: 1 | 100000
+row: 1 | 100000
+row: 1 | 100000
+row: 1 | 100000
+row: 100000 | 1
+row: 100000 | 1
+row: 100000 | 1
+row: 100000 | 1
+row: 100000 | 100000
+row: 100000 | 100000
+row: 100000 | 100000
+row: 100000 | 100000
+tag: SELECT 16
+
+=== #61 (line 68)
+with a as (select id*id c, id from uc_t) select (select count(*) from a);
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #62 (line 69)
+create function uc_im(int) returns int language plpgsql immutable as $$ begin raise exception 'im'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #63 (line 70)
+create function uc_vo(int) returns int language plpgsql as $$ begin raise exception 'vo'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #64 (line 71)
+select id from (select id, uc_im(id) c from uc_t) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #65 (line 72)
+select id from (select id, uc_vo(id) c from uc_t) o order by 1;
+--
+ERROR P0001 vo
+
+=== #66 (line 73)
+select id from (select id, (select max(x.id*x.id) from uc_t x) c from uc_t) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #67 (line 74)
+select id from (select id, (select uc_vo(1)) c from uc_t) o order by 1;
+--
+ERROR P0001 vo
+
+=== #68 (line 75)
+select id from (select id, array(select x.id*x.id from uc_t x) c from uc_t) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #69 (line 76)
+select id, (select o.id) from (select id, id*id c from uc_t) o order by 1;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 1
+row: 100000 | 100000
+row: 100000 | 100000
+tag: SELECT 4
+
+=== #70 (line 77)
+select id, (select max(b.id) from uc_t b where b.id <= o.id) from (select id, id*id c from uc_t) o order by 1;
+--
+columns: id (int4 23) | max (int4 23)
+row: 1 | 1
+row: 1 | 1
+row: 100000 | 100000
+row: 100000 | 100000
+tag: SELECT 4
+
+=== #71 (line 78)
+select id, exists (select 1 from uc_t b where b.id = o.id) from (select id, id*id c from uc_t) o order by 1;
+--
+columns: id (int4 23) | exists (bool 16)
+row: 1 | t
+row: 1 | t
+row: 100000 | t
+row: 100000 | t
+tag: SELECT 4
+
+=== #72 (line 79)
+select a.id from (select id, id*id c from uc_t) a left join (select id, id*id c from uc_t) b using (id) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 1
+row: 1
+row: 100000
+row: 100000
+row: 100000
+row: 100000
+tag: SELECT 8
+
+=== #73 (line 80)
+select a.id from (select id, id*id c from uc_t) a full join (select id, id*id c from uc_t) b using (id) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 1
+row: 1
+row: 100000
+row: 100000
+row: 100000
+row: 100000
+tag: SELECT 8
+
+=== #74 (line 81)
+select a.id from ((select id, id*id c from uc_t) a join uc_t b on a.id = b.id) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 1
+row: 1
+row: 100000
+row: 100000
+row: 100000
+row: 100000
+tag: SELECT 8
+
+=== #75 (line 82)
+select a.id, g from (select id, id*id c from uc_t) a, generate_series(1, 2) g order by 1, 2;
+--
+columns: id (int4 23) | g (int4 23)
+row: 1 | 1
+row: 1 | 1
+row: 1 | 2
+row: 1 | 2
+row: 100000 | 1
+row: 100000 | 1
+row: 100000 | 2
+row: 100000 | 2
+tag: SELECT 8
+
+=== #76 (line 83)
+select a.id, l.x from (select id, id*id c from uc_t) a, lateral (select a.id + 1 x, a.id * a.id y) l order by 1;
+--
+columns: id (int4 23) | x (int4 23)
+row: 1 | 2
+row: 1 | 2
+row: 100000 | 100001
+row: 100000 | 100001
+tag: SELECT 4
+
+=== #77 (line 84)
+select a.id, l.x from (select id, id*id c from uc_t) a, lateral (select a.c x) l order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #78 (line 85)
+select id from (select id, max(id) m, sum(id*id) c from uc_t group by id having sum(id) > 0) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #79 (line 86)
+select id from (select id, sum(id*id) c from uc_t group by id having sum(id*id) > 0) o order by 1;
+--
+ERROR 22003 integer out of range
+
+=== #80 (line 87)
+select m from (select max(id) m, sum(id*id) c from uc_t) o;
+--
+columns: m (int4 23)
+row: 100000
+tag: SELECT 1
+
+=== #81 (line 88)
+select count(m) from (select max(id) m, sum(id*id) c from uc_t group by grouping sets ((id), ())) o;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #82 (line 89)
+select exists (select c from (select id*id c from uc_t) o);
+--
+columns: exists (bool 16)
+row: t
+tag: SELECT 1
+
+=== #83 (line 90)
+select id from (select id, id*id c from uc_t) o where exists (select 1 from uc_t z where z.id = o.id) order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #84 (line 91)
+select sum(id) over (order by id) from (select id, id*id c from uc_t) o;
+--
+columns: sum (int8 20)
+row: 2
+row: 2
+row: 200002
+row: 200002
+tag: SELECT 4
+
+=== #85 (line 92)
+select generate_series(1, 2), id from (select id, id*id c from uc_t) o order by 1, 2;
+--
+columns: generate_series (int4 23) | id (int4 23)
+row: 1 | 1
+row: 1 | 1
+row: 1 | 100000
+row: 1 | 100000
+row: 2 | 1
+row: 2 | 1
+row: 2 | 100000
+row: 2 | 100000
+tag: SELECT 8
+
+=== #86 (line 93)
+select distinct id from (select id, id*id c from uc_t) o order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 100000
+tag: SELECT 2
+
+=== #87 (line 94)
+select id from (select id, id*id c from uc_t) o union select 5 order by 1;
+--
+columns: id (int4 23)
+row: 1
+row: 5
+row: 100000
+tag: SELECT 3
+
+=== #88 (line 95)
+create table uc_u(id int, n int);
+--
+tag: CREATE TABLE
+
+=== #89 (line 96)
+insert into uc_u values (1, 0), (100000, 0);
+--
+tag: INSERT 0 2
+
+=== #90 (line 97)
+update uc_u u set n = o.id from (select id, id*id c from uc_t) o where o.id = u.id;
+--
+tag: UPDATE 2
+
+=== #91 (line 98)
+update uc_u u set n = o.c from (select id, id*id c from uc_t where id = 1) o where o.id = u.id returning u.n, o.c;
+--
+columns: n (int4 23) | c (int4 23)
+row: 1 | 1
+tag: UPDATE 1
+
+=== #92 (line 99)
+delete from uc_u u using (select id, id*id c from uc_t) o where o.id = u.id and u.id = 1;
+--
+tag: DELETE 1
+
+=== #93 (line 100)
+select o.id from (select id, id*id c from uc_t) o order by id for update;
+--
+columns: id (int4 23)
+row: 1
+row: 1
+row: 100000
+row: 100000
+tag: SELECT 4
+
+=== #94 (line 101)
+drop view uc_v;
+--
+tag: DROP VIEW
+
+=== #95 (line 102)
+drop table uc_t, uc_u;
+--
+tag: DROP TABLE
+
+=== #96 (line 103)
+drop sequence uc_sq;
+--
+tag: DROP SEQUENCE
+
+=== #97 (line 104)
+drop function uc_im(int), uc_vo(int);
+--
+tag: DROP FUNCTION

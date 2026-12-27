@@ -492,6 +492,10 @@ impl Engine {
                 || stored_types::cast_types(e).into_iter().any(wanted))
         };
         let operators = self.operators_wanted(wanted);
+        // Whether an expression of a table does.
+        let used = |t: &Table, e: &sql::Expr, clause: &'static str| -> Result<bool,SqlError> {
+            Ok(names(e)? || operators && self.quantified_uses(t,e,clause,wanted))
+        };
         let typed = |ty: &Type| matches!(ty.element().unwrap_or(*ty),Type::Named(id) if wanted(id));
         // Whether a declared type uses one, and if so as an array of it.
         let uses = |ty: &Type,domain: u32| {
@@ -503,7 +507,7 @@ impl Engine {
             if gone.objects.contains(&t.oid) { continue; }
             let table = self.reg_name(2205,t.oid);
             let mut keyed = false;
-            for (e,_) in t.part.key.iter().flat_map(|k| &k.parts).filter_map(|p| p.expr.as_ref()) { keyed |= names(e)?; }
+            for (e,_) in t.part.key.iter().flat_map(|k| &k.parts).filter_map(|p| p.expr.as_ref()) { keyed |= used(t,e,"partition key expression")?; }
             if keyed { add(t.oid,Dependent::Partitioned { table: t.oid },format!("table {}",table),on); }
             let mut reads = false;
             for c in &t.columns {
@@ -523,10 +527,10 @@ impl Engine {
                     continue;
                 }
                 if let Some(e) = &c.generated {
-                    if names(e)? { column(&mut add,false); continue; }
+                    if used(t,e,"column generation expression")? { column(&mut add,false); continue; }
                 }
                 if let Some(e) = &c.default {
-                    if names(e)? {
+                    if used(t,e,"DEFAULT expression")? {
                         add(t.oid,Dependent::Default { table: t.oid,column: c.name.clone() },
                             format!("default value for column {} of table {}",c.name,table),on);
                     }
@@ -534,14 +538,14 @@ impl Engine {
             }
             for x in &t.indexes {
                 let mut hit = false;
-                for (e,_) in x.extra.expressions.values().chain(&x.extra.predicate) { hit |= names(e)?; }
+                for (e,_) in x.extra.expressions.values().chain(&x.extra.predicate) { hit |= used(t,e,"index expression")?; }
                 if hit {
                     add(x.oid,Dependent::Index { table: t.oid,oid: x.oid },format!("index {}",self.reg_name(2205,x.oid)),on);
                 }
             }
             for r in &t.rules {
                 if let constraints::Test::Check(e) = &r.test {
-                    if names(e)? {
+                    if used(t,e,"check constraint")? {
                         add(r.oid,Dependent::Check { table: t.oid,rule: r.name.clone() },
                             format!("constraint {} on table {}",r.name,table),on);
                     }
@@ -632,7 +636,8 @@ impl Engine {
             let array = !declared.is_empty() && declared.iter().all(|&a| a);
             if !declared.is_empty()
                 || self.objects.aggregates.get(&id).map_or(false,|a| a.support.iter().any(|&x| wanted(x)))
-                || f.args.iter().map(|a| &a.bindings).chain(&f.body_bindings).any(|b| b.iter().any(|&x| wanted(x))) {
+                || f.args.iter().map(|a| &a.bindings).chain(&f.body_bindings).any(|b| b.iter().any(|&x| wanted(x)))
+                || operators && self.routine_uses(f,wanted) {
                 add(id,Dependent::Function { id },self.routine_label(id),&of(array));
             }
         }

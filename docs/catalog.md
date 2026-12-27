@@ -420,6 +420,12 @@ The text search catalogs hold the built-in objects only, and `regconfig` and
 
 ## Scope and integration
 
+- `information_schema.tables`, `views` and `columns` list the system's relations
+  like the user's, with the domains of the information schema, and as in
+  PostgreSQL only those on which the role has a right. `system/own.rs` makes
+  these rows from the catalogs' layout and leaves them out early where the
+  query names another schema or table.
+
 - User functions and procedures appear in pg_proc, routines and parameters.
   Triggers belong to the table and appear once per event in information_schema.
   The definitions use current names after a schema rename. Deparsing preserves

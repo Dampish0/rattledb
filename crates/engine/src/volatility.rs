@@ -32,7 +32,7 @@ fn conversion(from: Type,to: Type) -> bool {
     if a.is_some() != b.is_some() { return string(from) || string(to); }
     let (from,to) = (a.unwrap_or(from),b.unwrap_or(to));
     if string(from) { return unsettled(to) || matches!(to,Type::Time | Type::Timetz | Type::Xml); }
-    if string(to) { return unsettled(from); }
+    if string(to) { return unsettled(from) || from == Type::Named(2249); }
     from != to && (from == Type::Money || to == Type::Money)
 }
 

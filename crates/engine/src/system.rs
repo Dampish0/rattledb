@@ -3,6 +3,7 @@
 mod activity;
 mod defined;
 mod domains;
+mod own;
 mod physical;
 
 pub(crate) fn physical_of(db: &Engine,oid: u32) -> syscat::physical::Physical { physical::of(db,oid) }
@@ -91,6 +92,9 @@ pub(super) fn layout(oid: u32) -> Option<(&'static str,&'static str)> {
     }
     None
 }
+
+/// Whether a system relation is a view. Its definition here has no query.
+pub(super) fn is_view(oid: u32) -> bool { layout(oid).map_or(false,|(kind,_)| kind == "v") }
 
 pub(super) fn wire(oid: u32, n: i16) -> Option<(u32,i16)> {
     let (_,cols) = layout(oid)?;
@@ -483,10 +487,16 @@ impl Engine {
             for t in self.virtuals.values().filter(|t| !self.extension_hidden(&t.name)) {
                 self.check_cancel()?;
                 if !rows.takes_id("attrelid",t.oid) { continue; }
-                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
-                if layout(t.oid).map_or(false,|(kind,_)| kind == "r") { physical::system_columns(&mut rows,t.oid); }
+                let kind = layout(t.oid).map_or("",|l| l.0);
+                for (n,c) in t.columns.iter().enumerate() {
+                    let ty = wire(t.oid,column_number(n)).map_or(0,|w| w.0);
+                    let c = ColumnDef { not_null: own::required(kind,&t.name,&c.name,ty),..c.clone() };
+                    attribute(self,&mut rows,t.oid,n,&c,false,self.column_lineage(t,&c.name),t.missing_value(n));
+                }
+                if kind == "r" { physical::system_columns(&mut rows,t.oid); }
             }
         }
+        if table.schema == 13317 { own::information(self,&mut rows)?; }
         for seq in self.objects.sequences.values() {
             sequence_rows(self,&mut rows,seq)?;
         }

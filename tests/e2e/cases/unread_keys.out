@@ -1,0 +1,177 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+create table unread_keys (id int, a int, s text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 2)
+insert into unread_keys values (1, 1, 'x'), (2, -1, 'y'), (3, 2, 'x'), (4, -2, 'z'), (5, 3, 'y');
+--
+tag: INSERT 0 5
+
+=== #3 (line 3)
+select id from (select distinct on (a * a) id, a * a c from unread_keys order by a * a, id) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 3
+row: 5
+tag: SELECT 3
+
+=== #4 (line 4)
+select id from (select distinct on (abs(a)) abs(a) c, id from unread_keys order by abs(a), id desc) o order by id;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+row: 5
+tag: SELECT 3
+
+=== #5 (line 5)
+select id from (select distinct on (c) a * a c, id from unread_keys order by c, id desc) o order by id;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+row: 5
+tag: SELECT 3
+
+=== #6 (line 6)
+select count(*) from (select distinct on (a * a) a * a c, upper(s) from unread_keys) o;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #7 (line 7)
+select id from (select a * a c, id from unread_keys order by c desc, id limit 2) o order by id;
+--
+columns: id (int4 23)
+row: 3
+row: 5
+tag: SELECT 2
+
+=== #8 (line 8)
+select id from (select a * a c, id from unread_keys order by 1 desc, id fetch first 1 rows with ties) o order by id;
+--
+columns: id (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #9 (line 9)
+select m from (select a * a c, max(id) m from unread_keys group by 1) o order by m;
+--
+columns: m (int4 23)
+row: 2
+row: 4
+row: 5
+tag: SELECT 3
+
+=== #10 (line 10)
+select m from (select a * a c, max(id) m from unread_keys group by c having a * a > 1) o order by m;
+--
+columns: m (int4 23)
+row: 4
+row: 5
+tag: SELECT 2
+
+=== #11 (line 11)
+select m from (select a * a c, max(id) m from unread_keys group by rollup (a * a)) o order by m;
+--
+columns: m (int4 23)
+row: 2
+row: 4
+row: 5
+row: 5
+tag: SELECT 4
+
+=== #12 (line 12)
+select m from (select a * a c, count(distinct abs(a)) m, sum(id) from unread_keys group by c order by sum(id) limit 2) o order by m;
+--
+columns: m (int8 20)
+row: 1
+row: 1
+tag: SELECT 2
+
+=== #13 (line 13)
+select r from (select rank() over (order by a * a) r, a * a c, sum(id) over (partition by a * a) from unread_keys) o order by r;
+--
+columns: r (int8 20)
+row: 1
+row: 1
+row: 3
+row: 3
+row: 5
+tag: SELECT 5
+
+=== #14 (line 14)
+select id from (select id, rank() over (order by a * a) r from unread_keys order by r, id limit 3) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+tag: SELECT 3
+
+=== #15 (line 15)
+select id from (select id, sum(a) over (order by id) r from unread_keys order by r, id limit 3) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 4
+tag: SELECT 3
+
+=== #16 (line 16)
+select id from (select distinct on (r) id, sum(abs(a)) over (partition by s) r from unread_keys order by r, id) o order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 4
+tag: SELECT 3
+
+=== #17 (line 17)
+select count(*) from (select a * a c from unread_keys intersect select 1) o;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #18 (line 18)
+select count(*) from (select a * a c from unread_keys except all select 1) o;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #19 (line 19)
+with q as (select distinct on (a * a) a * a c, id from unread_keys order by a * a, id) select id from q order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 3
+row: 5
+tag: SELECT 3
+
+=== #20 (line 20)
+select u.id, l.id from unread_keys u, lateral (select distinct on (v.a * v.a) v.id, v.a * v.a c, u.a * 2 e from unread_keys v where v.a > u.a order by v.a * v.a, v.id) l order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 3
+row: 1 | 5
+row: 2 | 1
+row: 2 | 3
+row: 2 | 5
+row: 3 | 5
+row: 4 | 1
+row: 4 | 3
+row: 4 | 5
+tag: SELECT 9
+
+=== #21 (line 21)
+drop table unread_keys;
+--
+tag: DROP TABLE

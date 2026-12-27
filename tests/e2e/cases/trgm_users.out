@@ -1,0 +1,153 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #2 (line 3)
+create extension pg_trgm;
+--
+tag: CREATE EXTENSION
+transaction status: T
+
+=== #3 (line 4)
+create schema tu_s;
+--
+tag: CREATE SCHEMA
+transaction status: T
+
+=== #4 (line 5)
+create view tu_s.v1 as select 'a'::text % 'b'::text as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #5 (line 6)
+create view tu_s.v2 as select point(1,1) <-> point(2,2) as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #6 (line 7)
+create view tu_s.v3 as select 5 % 3 as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #7 (line 8)
+create view tu_s.v4 as select 'a'::text <-> 'b'::text as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #8 (line 9)
+create view tu_s.v5 as select to_tsquery('a') <-> to_tsquery('b') as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #9 (line 10)
+create view tu_s.v6 as select similarity('a','b') as c;
+--
+tag: CREATE VIEW
+transaction status: T
+
+=== #10 (line 11)
+create function tu_s.f1() returns float8 language sql return point(1,1) <-> point(2,2);
+--
+tag: CREATE FUNCTION
+transaction status: T
+
+=== #11 (line 12)
+create function tu_s.f2() returns float4 language sql return 'a'::text <-> 'b'::text;
+--
+tag: CREATE FUNCTION
+transaction status: T
+
+=== #12 (line 13)
+create table tu_s.t(a text check (a % 'b'), b float4 default ('a'::text <-> 'c'::text), c float8 default (point(1,1) <-> point(2,2)));
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #13 (line 14)
+create materialized view tu_s.m1 as select 'a'::text <<-> 'b'::text as c;
+--
+tag: SELECT 1
+transaction status: T
+
+=== #14 (line 15)
+create materialized view tu_s.m2 as select box '((0,0),(1,1))' << box '((2,2),(3,3))' as c;
+--
+tag: SELECT 1
+transaction status: T
+
+=== #15 (line 16)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #16 (line 17)
+drop extension pg_trgm;
+--
+ERROR 2BP01 cannot drop extension pg_trgm because other objects depend on it
+transaction status: E
+
+=== #17 (line 18)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #18 (line 19)
+drop extension pg_trgm cascade;
+--
+notice: NOTICE 00000 drop cascades to 7 other objects
+tag: DROP EXTENSION
+transaction status: T
+
+=== #19 (line 20)
+select relname from pg_class where relnamespace = 'tu_s'::regnamespace order by 1;
+--
+columns: relname (name 19)
+row: m2
+row: t
+row: v2
+row: v3
+row: v5
+tag: SELECT 5
+transaction status: T
+
+=== #20 (line 21)
+select proname from pg_proc where pronamespace = 'tu_s'::regnamespace order by 1;
+--
+columns: proname (name 19)
+row: f1
+tag: SELECT 1
+transaction status: T
+
+=== #21 (line 22)
+select conname from pg_constraint where conrelid = 'tu_s.t'::regclass order by 1;
+--
+columns: conname (name 19)
+tag: SELECT 0
+transaction status: T
+
+=== #22 (line 23)
+select attname, atthasdef from pg_attribute where attrelid = 'tu_s.t'::regclass and attnum > 0 order by 1;
+--
+columns: attname (name 19) | atthasdef (bool 16)
+row: a | f
+row: b | f
+row: c | t
+tag: SELECT 3
+transaction status: T
+
+=== #23 (line 24)
+rollback;
+--
+tag: ROLLBACK

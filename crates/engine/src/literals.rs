@@ -18,6 +18,8 @@ pub(super) struct Literals {
     /// The user operators that it uses, and the functions that it calls by name.
     operators: BTreeSet<u32>,
     direct: BTreeSet<u32>,
+    /// The operators of pg_trgm that it uses.
+    similar: BTreeSet<&'static str>,
     /// The columns that each `*` or `t.*` stands for.
     stars: BTreeMap<usize,String>,
     /// The fields that the `*` of each `(row).*` stands for.
@@ -44,6 +46,7 @@ impl Literals {
     pub fn labels(&self) -> &BTreeSet<usize> { &self.labels }
     pub fn into_fields(self) -> Vec<(usize,String,String)> { self.fields }
     pub fn operators(&self) -> &BTreeSet<u32> { &self.operators }
+    pub fn similar(&self) -> &BTreeSet<&'static str> { &self.similar }
     pub fn direct(&self) -> &BTreeSet<u32> { &self.direct }
     pub fn call(&self,pos:usize) -> Option<&str> { self.calls.get(&pos).map(String::as_str) }
     pub fn cast(&self,pos:usize) -> Option<(Type,Option<usize>,u32)> { self.types.get(&pos).copied() }
@@ -218,6 +221,12 @@ impl Engine {
                 found.operators.insert(pin.operator);
                 if let Some(o)=self.objects.operators.get(&pin.operator) { found.pins.insert((pos,o.name.clone()),pin.write()); }
             }
+        }
+    }
+
+    pub(super) fn note_similar(&self,symbol:&'static str) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.similar.insert(symbol); }
         }
     }
 

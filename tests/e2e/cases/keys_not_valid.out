@@ -1,0 +1,280 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP TABLE IF EXISTS ku_f, ku_f2, ku_p CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+create table ku_p(id int primary key);
+--
+tag: CREATE TABLE
+
+=== #3 (line 5)
+create table ku_f(id int, p int, x int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+insert into ku_f values (1, 5, 0);
+--
+tag: INSERT 0 1
+
+=== #5 (line 7)
+alter table ku_f add constraint ku_fk foreign key (p) references ku_p not valid;
+--
+tag: ALTER TABLE
+
+=== #6 (line 8)
+update ku_f set x = 1;
+--
+tag: UPDATE 1
+
+=== #7 (line 9)
+update ku_f set p = 5;
+--
+tag: UPDATE 1
+
+=== #8 (line 10)
+update ku_f set p = 6;
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+
+=== #9 (line 11)
+update ku_f set p = p, x = 3;
+--
+tag: UPDATE 1
+
+=== #10 (line 12)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #11 (line 13)
+insert into ku_f values (2, 7, 0);
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+transaction status: E
+
+=== #12 (line 14)
+rollback;
+--
+tag: ROLLBACK
+
+=== #13 (line 15)
+create table ku_f2(id int primary key, p int, x int);
+--
+tag: CREATE TABLE
+
+=== #14 (line 16)
+alter table ku_f2 add constraint ku_fk2 foreign key (p) references ku_p deferrable initially deferred not valid;
+--
+tag: ALTER TABLE
+
+=== #15 (line 18)
+-- multi
+begin; insert into ku_f2 values (1, 9, 0); update ku_f2 set x = 4; commit;
+-- end
+--
+tag: BEGIN
+tag: INSERT 0 1
+tag: UPDATE 1
+ERROR 23503 insert or update on table "ku_f2" violates foreign key constraint "ku_fk2"
+
+=== #16 (line 20)
+rollback;
+--
+notice: WARNING 25P01 there is no transaction in progress
+tag: ROLLBACK
+
+=== #17 (line 21)
+insert into ku_f2 values (1, null, 0);
+--
+tag: INSERT 0 1
+
+=== #18 (line 22)
+drop table ku_f, ku_f2, ku_p;
+--
+tag: DROP TABLE
+
+=== #19 (line 24)
+create table ku_p(id int primary key);
+--
+tag: CREATE TABLE
+
+=== #20 (line 25)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #21 (line 26)
+create table ku_f(id int, p int, x int);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #22 (line 27)
+insert into ku_f values (1, 5, 0);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #23 (line 28)
+alter table ku_f add constraint ku_fk foreign key (p) references ku_p not valid;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #24 (line 29)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #25 (line 30)
+update ku_f set x = 1;
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+transaction status: E
+
+=== #26 (line 31)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #27 (line 32)
+update ku_f set p = p;
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+transaction status: E
+
+=== #28 (line 33)
+rollback;
+--
+tag: ROLLBACK
+
+=== #29 (line 34)
+create table ku_f(id int, p int, x int);
+--
+tag: CREATE TABLE
+
+=== #30 (line 35)
+insert into ku_f values (1, 5, 0);
+--
+tag: INSERT 0 1
+
+=== #31 (line 36)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #32 (line 37)
+insert into ku_f values (2, 6, 0);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #33 (line 38)
+alter table ku_f add constraint ku_fk foreign key (p) references ku_p not valid;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #34 (line 39)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #35 (line 40)
+update ku_f set x = 1 where id = 1;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #36 (line 41)
+update ku_f set x = 1 where id = 2;
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+transaction status: E
+
+=== #37 (line 42)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #38 (line 43)
+savepoint b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #39 (line 44)
+insert into ku_f values (3, null, 0);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #40 (line 45)
+update ku_f set x = 1 where id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #41 (line 46)
+rollback;
+--
+tag: ROLLBACK
+
+=== #42 (line 47)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #43 (line 48)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #44 (line 49)
+update ku_f set x = 1;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #45 (line 50)
+release a;
+--
+tag: RELEASE
+transaction status: T
+
+=== #46 (line 51)
+alter table ku_f add constraint ku_fk foreign key (p) references ku_p not valid;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #47 (line 52)
+update ku_f set x = 2;
+--
+ERROR 23503 insert or update on table "ku_f" violates foreign key constraint "ku_fk"
+transaction status: E
+
+=== #48 (line 53)
+rollback;
+--
+tag: ROLLBACK
+
+=== #49 (line 54)
+drop table ku_f, ku_p;
+--
+tag: DROP TABLE

@@ -11,6 +11,7 @@ mod first;
 mod mates;
 mod ranked;
 mod gathered;
+pub(crate) mod unread;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -29,6 +30,8 @@ pub(crate) struct Reach {
     /// The aggregates of outer queries in the subquery that's being bound.
     /// The queries in its FROM, WITH and UNION share them.
     lifts: Vec<bind::Lift>,
+    /// How often each `WITH` query in scope has been named, by position.
+    named: BTreeMap<usize, usize>,
     /// The queries inside it that have been bound or copied so far.
     weight: usize,
 }
@@ -36,11 +39,12 @@ pub(crate) struct Reach {
 impl Reach {
     /// Make this a new one. What is outside of all queries adds up otherwise.
     pub fn renew(&mut self) {
-        let Reach { near, ctes, fixed, lifts, weight } = self;
+        let Reach { near, ctes, fixed, lifts, named, weight } = self;
         *near = None;
         if !ctes.is_empty() { ctes.clear(); }
         if !fixed.is_empty() { fixed.clear(); }
         if !lifts.is_empty() { lifts.clear(); }
+        if !named.is_empty() { named.clear(); }
         *weight = 0;
     }
 }
@@ -1465,6 +1469,8 @@ impl Engine {
     pub(super) fn reached_cte(&self, id: usize) -> Result<(), SqlError> {
         let mut r = self.reaching()?;
         if !r.fixed.contains(&id) { r.ctes.insert(id); }
+        let times = r.named.entry(id).or_insert(0);
+        *times = times.saturating_add(1);
         Ok(())
     }
 
@@ -1501,13 +1507,15 @@ impl Engine {
             let mut r = self.reaching()?;
             let lifts = std::mem::take(&mut r.lifts);
             let before = lifts.len();
+            let named = std::mem::take(&mut r.named);
             let fixed = if outer.is_some() || hidden.is_some() { r.fixed.clone() } else { BTreeSet::new() };
-            (std::mem::replace(&mut *r, Reach { near: None, ctes: BTreeSet::new(), fixed, lifts, weight: 0 }), before)
+            (std::mem::replace(&mut *r, Reach { near: None, ctes: BTreeSet::new(), fixed, lifts, named, weight: 0 }), before)
         };
         let plan = self.plan_body(s,outer,hidden,resolve_unknown,target,preset);
         let mut r = self.reaching()?;
         let mut inner = std::mem::replace(&mut *r, saved);
         r.lifts = std::mem::take(&mut inner.lifts);
+        r.named = std::mem::take(&mut inner.named);
         let mut plan = plan?;
         plan.lifted = r.lifts.len() > before;
         let near = inner.near.filter(|&n| n <= outer.map_or(0,|s| s.columns.len()));
@@ -1540,6 +1548,7 @@ impl Engine {
             if let Some(scope) = outer { env.ctes = scope.ctes.clone(); }
         }
         let mut ctes = Vec::new();
+        let mut shadowed = Vec::new();
         let mut names = BTreeSet::new();
         for c in &s.ctes {
             let at = c.name.position;
@@ -1551,10 +1560,13 @@ impl Engine {
             {
                 let mut r = self.reaching()?;
                 if plan.fixed.0.is_some() { r.fixed.insert(at); } else { r.fixed.remove(&at); }
+                // A query around this one, of another text, can have one at the same place.
+                shadowed.push((at,r.named.remove(&at),c.materialized));
             }
             ctes.push((at, plan));
         }
         let returning = preset.is_some();
+        let whole = !returning && target.is_none();
         let (mut namespace, mut inputs) = if let Some(scope)=preset {
             (scope,Vec::new())
         } else if let Some((table,mapping))=target {
@@ -1828,7 +1840,18 @@ impl Engine {
             }
             if marks.iter().all(|m| m.mode == 0) { marks.clear(); }
         }
-        Ok(Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() })
+        let mut plan = Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() };
+        let mut named = Vec::new();
+        if !shadowed.is_empty() {
+            let mut r = self.reaching()?;
+            for (at,before,materialized) in shadowed {
+                let uses = match before { Some(n) => r.named.insert(at,n), None => r.named.remove(&at) };
+                named.push((at,uses.unwrap_or(0),materialized));
+            }
+        }
+        // What an UPDATE or a MERGE assigns isn't part of this plan.
+        if whole { plan.leave_out(self,&named); }
+        Ok(plan)
     }
 
     pub(super) fn result_columns(&self, plan: &Plan) -> Vec<Column> {
@@ -1897,6 +1920,8 @@ struct SetPlan {
     right: Plan,
     /// The further rows of a VALUES list.
     rows: Vec<Plan>,
+    /// Whether it is a VALUES list, which is computed as a whole.
+    values: bool,
     types: Vec<Type>,
 }
 
@@ -1951,7 +1976,7 @@ impl Engine {
             let bound = Bound { kind: Kind::Column(i), ty, typmod, pos };
             targets.push(Target { bound, name: called, origin: None,domain,wire,collation });
         }
-        Ok((SetPlan { op: s.op, all: s.all, left, right, rows, types }, targets))
+        Ok((SetPlan { op: s.op, all: s.all, left, right, rows, values: s.rows.is_some(), types }, targets))
     }
 }
 

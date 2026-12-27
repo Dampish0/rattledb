@@ -525,27 +525,10 @@ impl Engine {
         if f.sql_body {
             // SQL-standard RETURN / BEGIN ATOMIC bodies are parsed at
             // definition. Quoted SQL and PL/pgSQL retain runtime lookup.
-            let mut db=self.schema().0;
-            db.stack=self.stack;
-            db.settings=self.settings.clone();
-            db.sql_arguments=true;
-            let vars=self.argument_vars(&f);
-            db.parameters(&vars);
-            db.literals.replace(Some(literals::Literals::default()));
-            let mut bindings=Vec::new();
-            for mut stmt in sql::parse_stored(&f.body).map_err(|e| routine_check::in_body(e,&f,original))? {
-                let saved=db.begin_bindings(None,true)?;
-                db.routine_inputs(&mut stmt,&f.known).map_err(|e| routine_check::in_body(e,&f,original))?;
-                last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(|e| routine_check::in_body(e,&f,original))?));
-                // modify() binds the joined sources for its physical scan.
-                let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
-                if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
-                if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None).map_err(|e| routine_check::in_body(e,&f,original))?; }
-                let ids=db.end_bindings(saved,Ok(()))?.1;
-                bindings.push(ids);
-            }
+            let (bindings,result,found)=self.bind_standard_body(&f,None,&|e| routine_check::in_body(e,&f,original))?;
             f.body_bindings=bindings;
-            noted=db.literals.take();
+            last=result;
+            noted=found;
         }
         let stored = pin_operators(&mut f,stored,&defaults,noted)?;
         let tag = if f.procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" };
@@ -1497,6 +1480,39 @@ impl Engine {
 
     /// Defaults are caller-evaluated expressions, distinct from routine
     /// bodies. A shadowing helper must not change an omitted argument.
+    /// What the statements of an SQL-standard body bind to, what the last one
+    /// gives and what they note. `known` are the bindings of a stored body.
+    fn bind_standard_body(&self,f:&Routine,known:Option<&[Vec<u32>]>,place:&dyn Fn(SqlError) -> SqlError)
+        -> Result<(Vec<Vec<u32>>,Option<routine_check::Final>,Option<literals::Literals>),SqlError> {
+        let mut db=self.schema().0;
+        db.stack=self.stack;
+        db.settings=self.settings.clone();
+        db.sql_arguments=true;
+        let vars=self.argument_vars(f);
+        db.parameters(&vars);
+        db.literals.replace(Some(literals::Literals::default()));
+        let mut last=None;
+        let mut bindings=Vec::new();
+        for (i,mut stmt) in sql::parse_stored(&f.body).map_err(place)?.into_iter().enumerate() {
+            let saved=db.begin_bindings(known.and_then(|k| k.get(i)).map(Vec::as_slice),true)?;
+            db.routine_inputs(&mut stmt,&f.known).map_err(place)?;
+            last=Some(routine_check::final_of(&stmt,db.analyze(&stmt).map_err(place)?));
+            // modify() binds the joined sources for its physical scan.
+            let from=match &stmt { Statement::Update(s)=>Some(&s.from),Statement::Delete(s)=>Some(&s.from),_=>None };
+            if let Some(from)=from { join::bind_from(&db,&Scope::default(),from,None).map_err(place)?; }
+            if let Statement::Merge(s)=&stmt { join::bind_from(&db,&Scope::default(),&s.from,None).map_err(place)?; }
+            let ids=db.end_bindings(saved,Ok(()))?.1;
+            bindings.push(ids);
+        }
+        let found=db.literals.take();
+        Ok((bindings,last,found))
+    }
+
+    /// What a stored SQL-standard body notes, or nothing if it doesn't bind now.
+    pub(super) fn body_facts(&self,f:&Routine) -> Option<literals::Literals> {
+        self.bind_standard_body(f,Some(&f.body_bindings),&|e| e).ok().and_then(|b| b.2)
+    }
+
     pub(super) fn argument_default(&self,text:&str,ids:Option<&[u32]>) -> Result<(Bound,Vec<u32>),SqlError> {
         self.stored(ids,|| {
             let Some(Statement::Select(s))=sql::parse_stored(&format!("SELECT ({})",text))?.pop() else { return Err(invalid()); };

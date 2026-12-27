@@ -238,7 +238,9 @@ impl Engine {
             return Some((t.schema,index.map_or(&t.name,|x| &x.spec.name)));
         }
         if let Some(s) = self.objects.sequences.values().find(|s| s.id == oid) { return Some((s.schema,&s.name)); }
-        self.virtuals.values().find(|t| t.oid == oid).map(|t| (t.schema,t.name.as_str()))
+        if let Some(t) = self.virtuals.values().find(|t| t.oid == oid) { return Some((t.schema,t.name.as_str())); }
+        // A composite type is a relation without rows.
+        self.objects.types.get(&oid).filter(|t| matches!(t.kind,named::Data::Composite(_))).map(|t| (t.schema,t.name.as_str()))
     }
 
     /// Only literal reg* inputs are early bound. Explicit text and
@@ -298,7 +300,7 @@ impl Engine {
                 if let Some(s) = self.objects.sequences.get(&key) { return Some(s.id); }
                 if let Some(t) = self.tables.get(&key).or_else(|| self.virtuals.get(&key)) { return Some(t.oid); }
                 self.tables.values().filter(|t| t.schema == schema).find_map(|t|
-                    t.indexes.iter().find(|x| x.spec.name == n.name).map(|x| x.oid))
+                    t.indexes.iter().find(|x| x.spec.name == n.name).map(|x| x.oid)).or_else(|| self.composite_named(&n))
             }
             _ => None,
         }
@@ -321,8 +323,13 @@ impl Engine {
     }
 
     pub(super) fn visible(&self,oid: u32) -> bool {
-        self.relation(oid).map_or(false,|(schema,name)| self.resolve_schema(&QualifiedName {
-            schema: None,name: name.to_string(),position: 0 }) == schema)
+        self.relation(oid).map_or(false,|(schema,name)| {
+            let n = QualifiedName { schema: None,name: name.to_string(),position: 0 };
+            match self.resolve_schema(&n) {
+                0 => self.composite_named(&n) == Some(oid),
+                found => found == schema,
+            }
+        })
     }
 
     /// A value's type as `pg_typeof` prints it.

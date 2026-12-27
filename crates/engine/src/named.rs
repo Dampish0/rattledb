@@ -382,6 +382,17 @@ impl Engine {
         None
     }
 
+    /// The composite type that a relation's name finds if no table has it.
+    pub(super) fn composite_named(&self,n: &QualifiedName) -> Option<u32> {
+        let path = match &n.schema { Some(schema) => vec![self.space_id(schema)?], None => self.path_ids(true) };
+        for schema in path {
+            let found = self.objects.types.iter()
+                .find(|(_,t)| t.schema == schema && t.name == n.name && matches!(t.kind,Data::Composite(_)));
+            if let Some((&id,_)) = found { return Some(id); }
+        }
+        None
+    }
+
     pub(super) fn enum_function(&self,name: &str,ty: Type,args: &[Value]) -> Result<Value,SqlError> {
         let id = ty.element().unwrap_or(ty).oid();
         let n = self.objects.types.get(&id).ok_or_else(invalid)?;

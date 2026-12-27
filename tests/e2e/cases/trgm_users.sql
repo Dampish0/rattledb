@@ -1,0 +1,24 @@
+-- Views, functions, constraints and defaults that use the operators of pg_trgm. All of it is rolled back.
+begin;
+create extension pg_trgm;
+create schema tu_s;
+create view tu_s.v1 as select 'a'::text % 'b'::text as c;
+create view tu_s.v2 as select point(1,1) <-> point(2,2) as c;
+create view tu_s.v3 as select 5 % 3 as c;
+create view tu_s.v4 as select 'a'::text <-> 'b'::text as c;
+create view tu_s.v5 as select to_tsquery('a') <-> to_tsquery('b') as c;
+create view tu_s.v6 as select similarity('a','b') as c;
+create function tu_s.f1() returns float8 language sql return point(1,1) <-> point(2,2);
+create function tu_s.f2() returns float4 language sql return 'a'::text <-> 'b'::text;
+create table tu_s.t(a text check (a % 'b'), b float4 default ('a'::text <-> 'c'::text), c float8 default (point(1,1) <-> point(2,2)));
+create materialized view tu_s.m1 as select 'a'::text <<-> 'b'::text as c;
+create materialized view tu_s.m2 as select box '((0,0),(1,1))' << box '((2,2),(3,3))' as c;
+savepoint a;
+drop extension pg_trgm;
+rollback to a;
+drop extension pg_trgm cascade;
+select relname from pg_class where relnamespace = 'tu_s'::regnamespace order by 1;
+select proname from pg_proc where pronamespace = 'tu_s'::regnamespace order by 1;
+select conname from pg_constraint where conrelid = 'tu_s.t'::regclass order by 1;
+select attname, atthasdef from pg_attribute where attrelid = 'tu_s.t'::regclass and attnum > 0 order by 1;
+rollback;

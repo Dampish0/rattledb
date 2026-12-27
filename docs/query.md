@@ -36,6 +36,13 @@ Expression keys match the bound expression tree without source positions.
 For a partial index the planner requires every predicate conjunct in the
 query. A weaker filter falls back to another index or a sequential scan.
 
+A column of a sub-query in FROM, a view or a `WITH` query that nothing around
+it reads is not computed, so it costs nothing and raises no error, as in
+PostgreSQL (`query/unread.rs`). It is computed nevertheless where leaving it
+out would show: a volatile function or a set-returning one, a key of
+`DISTINCT` or of a set operation other than `UNION ALL`, and a `WITH` query
+that is materialized.
+
 A sequential scan decodes only the columns that the query reads anywhere:
 output, filter, joins, grouping, sorting, aggregates and windows
 (`Plan::columns_read`). The others are stepped over and stay NULL in memory.
@@ -267,10 +274,11 @@ entry's whole row (`SELECT t`, `count(t.*)`, `to_json(s)`); `t.*` as a
 function argument means the same, and inside `ROW(...)` it expands. A table
 or view gives its row type, so `pg_typeof(t)` is `t`; a subquery, CTE,
 VALUES or join alias gives `record`; a function with one scalar column
-gives that scalar. The unmatched side of an outer join gives NULL, not a
+gives that scalar. `pg_typeof` of a value with a domain names the domain, also
+through a sub-query, a view, `COALESCE`, `CASE`, `GREATEST` and a field. The unmatched side of an outer join gives NULL, not a
 row of NULLs. System and dropped columns are left out. `(t).col` and
-`(t).*` read it back. The functional form `t.col_function` is not
-supported.
+`(t).*` read it back, and so does `col(t)` if no function has that name and
+takes the row. The functional form `t.col_function` is not supported.
 
 Stored views keep their source text and bind relations by OID. A relation
 renamed or moved since is read with its original name as an alias, and

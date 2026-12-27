@@ -60,6 +60,23 @@ overwrite the database's own files, so treat it as a superuser. Row-level
 security also applies to `pg_read_all_data` and `pg_write_all_data`. See
 [operations](backup.md) for visibility, timeouts and SQLSTATEs.
 
+## Private catalogs
+
+Every role may read the catalogs, but for those that PostgreSQL keeps from
+PUBLIC: `pg_authid`, `pg_shadow`, `pg_largeobject`, `pg_statistic`,
+`pg_statistic_ext_data`, `pg_user_mapping`, `pg_config`, `pg_file_settings`,
+`pg_hba_file_rules`, `pg_ident_file_mappings`, `pg_replication_origin_status`,
+the column `subconninfo` of `pg_subscription`, and in `information_schema` the
+view `transforms` and the internal `_pg_foreign_data_wrappers`,
+`_pg_foreign_servers`, `_pg_foreign_tables`, `_pg_foreign_table_columns` and
+`_pg_user_mappings`. The views over them, such as `pg_stats`, `pg_roles` and
+`information_schema.foreign_servers`, are open to all and show each role what
+it may see.
+
+Rights to read a relation are checked when a statement is planned, PostgreSQL
+checks them when it runs: `PREPARE`, and a `WITH` query that nothing reads,
+are refused here (42501) where PostgreSQL accepts them.
+
 ## Membership and ownership
 
 `CREATE ROLE ... IN ROLE a ROLE b ADMIN c` makes the new role a member of

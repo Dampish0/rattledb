@@ -1,0 +1,58 @@
+-- The text of an enum or a row is only stable, so no index or generated column may keep it.
+-- setup
+DROP SCHEMA IF EXISTS ti_r CASCADE;
+-- setup
+DROP TABLE IF EXISTS ti_t, ti_g, ti_g2;
+-- setup
+DROP TYPE IF EXISTS ti_e;
+create type ti_e as enum ('A','B');
+create table ti_t(e ti_e, n name, c "char", d date, ts timestamptz, x text, v varchar);
+create index on ti_t (lower(e::text));
+create index on ti_t ((e::text));
+create index on ti_t ((d::text));
+create index on ti_t ((ts::date));
+create index on ti_t ((x || e));
+create index on ti_t ((x || d));
+create index on ti_t (lower(n::text));
+create index on ti_t ((x::ti_e));
+create index on ti_t (x) where e::text = 'A';
+create index on ti_t ((array[e]::text));
+create index on ti_t ((array[x]::text));
+create index on ti_t ((array[e]::text[]));
+create index on ti_t ((concat(x, x)));
+create index on ti_t ((row(x)::text));
+create table ti_g(e ti_e, t text generated always as (e::text) stored);
+create table ti_g2(d date, t text generated always as (d::text) stored);
+drop table ti_t;
+drop type ti_e;
+create schema ti_r;
+create type ti_r.p as (a int, b text);
+create type ti_r.pi as (a int, b int);
+create table ti_r.t(x int, a int[], p ti_r.p, d date, pa ti_r.p[], pi ti_r.pi, ta text[], fa float8[], da date[], j json, jb jsonb, r int4range);
+create index on ti_r.t((row(x)::text));
+create index on ti_r.t((row(x,x)::text));
+create index on ti_r.t((p::text));
+create index on ti_r.t((pi::text));
+create index on ti_r.t((a::text));
+create index on ti_r.t((ta::text));
+create index on ti_r.t((fa::text));
+create index on ti_r.t((pa::text));
+create index on ti_r.t((d::text));
+create index on ti_r.t((jb::text));
+create index on ti_r.t((r::text));
+create index on ti_r.t((row(x)::text::varchar));
+create index on ti_r.t((x::text));
+create index on ti_r.t((row(x) = row(1)));
+create index on ti_r.t((pi = row(1,2)::ti_r.pi));
+create index on ti_r.t((p = '(1,2)'::ti_r.p));
+create index on ti_r.t(('{1,2}'::text::int[]));
+create table ti_r.g(x int, y text generated always as (row(x)::text) stored);
+create table ti_r.g2(x ti_r.p, y text generated always as (x::text) stored);
+create table ti_r.g3(x int, primary key (x)) partition by range ((row(x)::text));
+create index on ti_r.t((concat(x, 'a')));
+create index on ti_r.t((x || 'a'));
+create index on ti_r.t((row(x) || 'a'));
+create index on ti_r.t((a || 'a'::text));
+create index on ti_r.t((p || 'a'::text));
+create index on ti_r.t((format('%s', x)));
+drop schema ti_r cascade;
