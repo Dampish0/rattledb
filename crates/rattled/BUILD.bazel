@@ -4,6 +4,9 @@ rattle_binary(
     name = "rattled",
     fallback = False,
     o3 = True,
+    # Which functions and branches run most, counted under a mixed load. It only
+    # guides the optimizer: an outdated profile costs speed, never correctness.
+    profile = "profile.txt",
     whole_program = True,
     deps = [
         "//crates/tls",
