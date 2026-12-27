@@ -2,14 +2,20 @@
 //! install a prefix. A failed install leaves the store offline until restart.
 use super::*;
 use std::io::Read;
+use wal::Body;
 
 pub(super) fn timestamp() -> Result<u64, SqlError> {
     let elapsed = std::time::UNIX_EPOCH.try_elapsed().map_err(io)?;
     u64::try_from(elapsed.as_micros()).ok().and_then(|n| n.checked_sub(946684800000000)).ok_or_else(offline)
 }
 
-/// How many pages a standby has in memory for replay, beside the pool: 8 MiB.
-const REPLAYED: usize = 1024;
+/// How many pages a standby has in memory for replay, beside the pool: 32 MiB,
+/// and only while it replays. With 8 MiB, small commits all over a table had
+/// most pages read and written several times for each 16 MiB of log.
+const REPLAYED: usize = 4096;
+
+/// How many bytes of records a standby logs at a time.
+const RUN: usize = 1024 * 1024;
 
 impl Store {
     pub fn writer_xid(&self) -> Option<u64> {
@@ -117,24 +123,33 @@ impl Store {
         let mut checkpoint = None;
         let mut decision = false;
         let mut active = None;
+        // Records that have been checked and not logged yet. Whatever ends a
+        // transaction is logged by itself, since the log notes its time.
+        let mut run = Vec::new();
         while at < end {
             let mut prefix = [0; 4];
             input.read_exact(&mut prefix).map_err(io)?;
             let len = u32::from_le_bytes(prefix) as usize;
             if len < 26 || len > wal::MAX_RECORD { return Err(corrupt()); }
             let next = at.checked_add(len as u64).filter(|n| *n <= end).ok_or_else(corrupt)?;
-            let mut bytes = vec![0; len];
-            bytes.get_mut(..4).ok_or_else(corrupt)?.copy_from_slice(&prefix);
-            input.read_exact(bytes.get_mut(4..).ok_or_else(corrupt)?).map_err(io)?;
-            let rec = wal::Record::decode(&bytes)?;
+            let from = run.len();
+            run.extend_from_slice(&prefix);
+            run.resize(from.saturating_add(len), 0);
+            input.read_exact(run.get_mut(from.saturating_add(4)..).ok_or_else(corrupt)?).map_err(io)?;
+            let rec = wal::View::decode(run.get(from..).ok_or_else(corrupt)?)?;
             if rec.xid != 0 {
                 self.inner.running.reach(rec.xid.checked_add(1).ok_or_else(corrupt)?);
                 if active.is_some() && active != Some(rec.xid) { return Err(corrupt()); }
                 active = Some(rec.xid);
             }
-            match &rec.kind {
-                Kind::Commit | Kind::CommitAt(_) | Kind::Abort => { active = None; decision = true; }
-                Kind::Checkpoint { redo_lsn, next_xid, next_rel, active_xids, .. } => {
+            let mut last = None;
+            match &rec.body {
+                Body::Other(Kind::Commit | Kind::CommitAt(_) | Kind::Abort) => {
+                    active = None;
+                    decision = true;
+                    last = Some(rec.record()?);
+                }
+                Body::Other(Kind::Checkpoint { redo_lsn, next_xid, next_rel, active_xids, .. }) => {
                     // One taken while a transaction was open needs the log from
                     // before it. The replica goes on from its last one then.
                     if active_xids.is_empty() && *redo_lsn == at { checkpoint = Some(at); }
@@ -143,7 +158,17 @@ impl Store {
                 }
                 _ => {}
             }
-            if self.inner.wal.append(&rec)? != next { return Err(corrupt()); }
+            if last.is_some() { run.truncate(from); }
+            if !run.is_empty() && (last.is_some() || next == end || run.len() >= RUN) {
+                let frame = wal::PageFrame::received(run);
+                let to = if last.is_some() { at } else { next };
+                if self.inner.wal.append_page(&frame)? != to { return Err(corrupt()); }
+                run = frame.into_bytes();
+                run.clear();
+            }
+            if let Some(rec) = last {
+                if self.inner.wal.append(&rec)? != next { return Err(corrupt()); }
+            }
             at = next;
         }
         if active.is_some() || self.durable()? != end { return Err(corrupt()); }

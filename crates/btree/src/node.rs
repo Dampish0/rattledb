@@ -40,7 +40,7 @@ impl<'a> Cursor<'a> {
         Ok(self.key()?.to_vec())
     }
 
-    fn key(&mut self) -> Result<&'a [u8], SqlError> {
+    pub fn key(&mut self) -> Result<&'a [u8], SqlError> {
         let n = self.short()? as usize;
         if n == 0 || n > MAX_KEY {
             return Err(corrupt());
@@ -330,6 +330,21 @@ impl Node {
         }
         c.end()?;
         Ok(Node { level: head.level, left: head.left, right: head.right, first: head.first, items })
+    }
+
+    /// The level of a node that `read` would accept.
+    pub fn check(p: &Page) -> Result<u8, SqlError> {
+        let (head, mut c) = Head::read(p)?;
+        let mut last: &[u8] = &[];
+        for _ in 0..head.count {
+            let (key, _) = c.entry(head.level)?;
+            if last >= key {
+                return Err(corrupt());
+            }
+            last = key;
+        }
+        c.end()?;
+        Ok(head.level)
     }
 
     pub fn used(&self) -> usize {

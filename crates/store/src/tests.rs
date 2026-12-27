@@ -74,6 +74,40 @@ fn cancel_and_undo_index_work() {
     ok(tx.commit());
 }
 
+/// The pairs of an index are taken back after recovery, with a pool of two
+/// frames too, and without a sync for each page that has to leave memory.
+#[test]
+fn a_small_pool_undoes_many_pairs() {
+    let dir = scratch("small_undo");
+    let db = roomy(&dir);
+    let (rel, first) = setup(&db);
+    let spec = btree::Spec {
+        name: "idx".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }],
+    };
+    let mut tx = ok(db.begin());
+    let index = ok(tx.build_index(spec.clone(), &[(vec![Value::Int4(1)], first)]));
+    // In no order, so that neighbours in the log are on different pages.
+    let key = |n: i32| 2 + n * 1237 % 3000;
+    let rows: Vec<(i32, Tid)> = (0..3000).map(|n| (key(n), ok(tx.insert(rel, &row(key(n)))))).collect();
+    for (n, tid) in &rows { assert!(ok(tx.index_edit(index, &[Value::Int4(*n)], *tid, true))); }
+    ok(tx.commit());
+    ok(db.checkpoint());
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    let before = pairs_of(&tx, index);
+    for (n, tid) in &rows { assert!(ok(tx.index_edit(index, &[Value::Int4(*n)], *tid, false))); }
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(tx);
+    drop(db);
+    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open(&dir, small));
+    assert!(ok(db.inner.wal.sync_count()) < 60);
+    let mut tx = ok(db.begin());
+    ok(tx.open_index(index, spec));
+    assert!(before.len() == 3001 && pairs_of(&tx, index) == before);
+}
+
 /// Undo reads the key's types back from the log, a user's type too: at
 /// ROLLBACK, and at a restart after a crash that left the work open.
 #[test]

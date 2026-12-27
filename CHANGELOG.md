@@ -13,6 +13,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `COPY FROM` takes about half the processor time, and loads into a table with a primary key or another unique index no longer look up each key by itself: 2,000,000 rows take 2 s instead of 30 s in our measurements.
 - Tables take less memory. Short rows of a snapshot image share buffers, and short index keys need none: with 4,000,000 rows of 100 bytes and an index on an `integer`, a server took 905 MB after a restart instead of 1,116 MB.
 - `RATTLEDB_SNAPSHOT_BYTES` counts what images take in memory, and an eighth more for the allocator. It used to count much more for tables with short rows, which went to the scratch file although there was room: of rows with 100 bytes, 1.8 times as many fit now.
+- After a crash the server is ready sooner: replaying the log of small commits takes about an eighth of the processor time, and a standby needs about a sixth to catch up. With a small `--buffers`, taking back a large transaction no longer waits for the disk at nearly every row: 0.1 s instead of 6.5 s for 6,000 deleted rows in our measurements.
 
 ## [0.5.0-alpha] - 2026-12-27
 

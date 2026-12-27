@@ -79,8 +79,12 @@ fn io(e: std::io::Error) -> SqlError {
 /// How much log comes together before a checkpoint. The first change of a page
 /// after one logs the whole page, so with little log between them nearly every
 /// small commit to a large table logs several. With more, recovery takes
-/// longer: about a second for each 64 MiB of small commits.
+/// longer: about a second for each 150 MiB of small commits.
 const DISTANCE: u64 = 256 * 1024 * 1024;
+
+/// Recovery has at least this many pages in memory, 8 MiB, however small the
+/// pool is to be. No client uses any then.
+const RESTORED: usize = 1024;
 
 /// Segment size must remain fixed for the life of a cluster. A zero
 /// checkpoint threshold selects explicit checkpoints only.
@@ -249,16 +253,16 @@ impl Store {
             files.create(SYSTEM)?;
             present.insert(SYSTEM);
         }
-        let mut handler = recovery::Restart::new(&files, &mut present, options.frames);
+        let mut handler = recovery::Restart::new(&files, &mut present, options.frames.max(RESTORED));
         handler.replica = received.is_some();
-        let report = wal::recover_with_segment_size(dir, options.segment_size, &mut handler)?;
+        let (report, wal) = wal::recover_and_open(dir, options.segment_size, &mut handler)?;
         handler.flush()?;
         if let Some(end) = received {
             if report.end_lsn != end || report.in_flight != 0 { return Err(corrupt()); }
         }
         let next_rel = report.next_rel.max(handler.next_rel);
         let inverses = handler.inverses;
-        let wal = Arc::new(Wal::with_segment_size(dir, options.segment_size)?);
+        let wal = Arc::new(wal);
         let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;

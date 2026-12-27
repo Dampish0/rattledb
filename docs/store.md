@@ -239,6 +239,10 @@ Retry on concurrent append. Checkpoint flag bit 0 means the redo boundary
 also covers every undo and CLR reference. After durable control publication
 delete whole segments ending at or before that boundary and sync wal/.
 
+The undo of index pairs runs after recovery through the regular writer. If the
+pool has fewer than 1024 frames, it gets a pool of that size for itself. In a
+small one, nearly every page that has to leave waits for a sync of the log.
+
 Open always recovers, including after clean shutdown. It reports analysis,
 redo, undo, CLR replay, WAL end and total open microseconds on stderr.
 Finish all transactions before consuming the store with close. Close

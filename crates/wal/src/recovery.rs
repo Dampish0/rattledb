@@ -1,14 +1,16 @@
 //! Serial analysis, redo and restartable logical undo. See docs/wal.md.
-use crate::{corrupt, invalid, no_memory, Control, Kind, Lsn, Reader, Record, Wal, DEFAULT_SEGMENT_SIZE};
+use crate::{corrupt, invalid, no_memory, Body, Control, Kind, Lsn, Reader, Record, View, Wal, DEFAULT_SEGMENT_SIZE};
+use crate::reader::Past;
 use crate::segment::Segments;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use types::SqlError;
 
 /// Page changes must check page LSN before applying. Logical changes and their
 /// inverses must be repeatable. A failed callback stops recovery immediately.
 pub trait RecoveryHandler {
-    fn redo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError>;
+    /// The log up to `lsn` is on disk, but where it ends isn't known yet.
+    fn redo(&mut self, lsn: Lsn, record: &View<'_>) -> Result<(), SqlError>;
     fn undo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError>;
 
     /// Optional redo-only page operation for a logical inverse. Generate
@@ -112,18 +114,30 @@ enum Txn {
 
 struct Analysis {
     txns: HashMap<u64, Txn>,
-    dirty: HashMap<(u32, u32), Lsn>,
+    /// The transaction of the last record, which `txns` doesn't know of yet:
+    /// mostly the next record is of the same one.
+    open: Option<(u64, Lsn)>,
+    dirty: HashSet<(u32, u32)>,
+    /// The page of the last record. None has this one from the start.
+    page: (u32, u32),
     next_xid: u64,
     next_rel: u32,
     analyzed: u64,
     undo_from: Lsn,
+    /// Where the checkpoint's record ends. Analysis begins there, redo may
+    /// have begun before.
+    known: Lsn,
+    /// Page changes that end before are in the files.
+    first_page: Lsn,
+    last_commit: Option<u64>,
 }
 
 impl Analysis {
-    fn page(&mut self, key: (u32, u32), rec: Lsn) -> Result<(), SqlError> {
+    fn page(&mut self, key: (u32, u32)) -> Result<(), SqlError> {
+        if key == self.page { return Ok(()); }
+        self.page = key;
         self.dirty.try_reserve(1).map_err(|_| no_memory())?;
-        let first = self.dirty.entry(key).or_insert(rec);
-        *first = (*first).min(rec);
+        self.dirty.insert(key);
         Ok(())
     }
 
@@ -134,16 +148,29 @@ impl Analysis {
         Ok(())
     }
 
-    fn seed(&mut self, reader: &mut Reader, control: Control) -> Result<(), SqlError> {
-        let (_, record) = reader.next_record()?.ok_or_else(|| corrupt("missing WAL checkpoint"))?;
+    /// Bring `txns` up to date.
+    fn settle(&mut self) -> Result<(), SqlError> {
+        match self.open.take() {
+            Some((xid, last)) => self.txn(xid, Txn::Active(last)),
+            None => Ok(()),
+        }
+    }
+
+    fn seed(&mut self, dir: &str, size: u64, control: Control) -> Result<(), SqlError> {
+        let mut reader = Reader::with_segment_size(dir, control.checkpoint_lsn, size)?;
+        let (known, record) = reader.next_record()?.ok_or_else(|| corrupt("missing WAL checkpoint"))?;
         if validate(&record.kind, control.checkpoint_lsn)? != control.redo_lsn {
             return Err(corrupt("control and WAL disagree on redo"));
         }
+        self.known = known;
+        self.first_page = known;
+        self.last_commit = control.commit_time;
         if let Kind::Checkpoint { dirty_pages, active_xids, next_xid, next_rel, .. } = record.kind {
             self.next_xid = next_xid;
             self.next_rel = next_rel;
             for (rel, page, rec) in dirty_pages {
-                self.page((rel, page), rec)?;
+                self.page((rel, page))?;
+                self.first_page = self.first_page.min(rec);
             }
             for (xid, last) in active_xids {
                 self.txn(xid, Txn::Active(last))?;
@@ -156,30 +183,51 @@ impl Analysis {
         Ok(())
     }
 
-    fn scan(reader: &mut Reader, control: Option<Control>) -> Result<Analysis, SqlError> {
+    /// What control's checkpoint knew.
+    fn begin(dir: &str, size: u64, control: Option<Control>) -> Result<Analysis, SqlError> {
         let mut table = Analysis {
-            txns: HashMap::new(), dirty: HashMap::new(), next_xid: 1, next_rel: 1,
-            analyzed: 0, undo_from: reader.position(),
+            txns: HashMap::new(), open: None, dirty: HashSet::new(), page: (u32::MAX, u32::MAX), next_xid: 1, next_rel: 1,
+            analyzed: 0, undo_from: control.map_or(0, |c| c.checkpoint_lsn), known: 0, first_page: 0,
+            // A new cluster has committed nothing before its first record.
+            last_commit: Some(0),
         };
         if let Some(c) = control {
-            table.seed(reader, c)?;
-        }
-        while let Some((lsn, rec)) = reader.next_record()? {
-            table.analyzed = table.analyzed.saturating_add(1);
-            if let Kind::PageRedo { rel, page_no, .. } = &rec.kind {
-                table.page((*rel, *page_no), lsn)?;
-                table.next_rel = table.next_rel.max(rel.checked_add(1).ok_or_else(|| corrupt("relation id exhausted"))?);
-            }
-            if rec.xid != 0 {
-                let status = match rec.kind {
-                    Kind::Commit | Kind::CommitAt(_) => Txn::Committed,
-                    Kind::Abort => Txn::Aborted,
-                    _ => Txn::Active(lsn),
-                };
-                table.txn(rec.xid, status)?;
-            }
+            table.seed(dir, size, c)?;
         }
         Ok(table)
+    }
+
+    /// One more record after the checkpoint.
+    fn note(&mut self, lsn: Lsn, view: &View<'_>) -> Result<(), SqlError> {
+        self.analyzed = self.analyzed.saturating_add(1);
+        if let Body::PageRedo { rel, page_no, .. } = &view.body {
+            self.page((*rel, *page_no))?;
+            self.next_rel = self.next_rel.max(rel.checked_add(1).ok_or_else(|| corrupt("relation id exhausted"))?);
+        }
+        let decided = match &view.body {
+            Body::Other(Kind::Commit) => {
+                self.last_commit = None;
+                Some(Txn::Committed)
+            }
+            Body::Other(Kind::CommitAt(time)) => {
+                self.last_commit = Some(*time);
+                Some(Txn::Committed)
+            }
+            Body::Other(Kind::Abort) => Some(Txn::Aborted),
+            _ => None,
+        };
+        if view.xid == 0 { return Ok(()); }
+        if self.open.map_or(false, |(xid, _)| xid != view.xid) { self.settle()?; }
+        match decided {
+            Some(status) => {
+                self.open = None;
+                self.txn(view.xid, status)
+            }
+            None => {
+                self.open = Some((view.xid, lsn));
+                Ok(())
+            }
+        }
     }
 
     fn report(&self, end_lsn: Lsn) -> RecoveryReport {
@@ -208,43 +256,85 @@ pub fn recover<H: RecoveryHandler>(dir: &str, handler: &mut H) -> Result<Recover
 pub fn recover_with_segment_size<H: RecoveryHandler>(
     dir: &str, size: u64, handler: &mut H,
 ) -> Result<RecoveryReport, SqlError> {
+    Ok(recover_and_open(dir, size, handler)?.0)
+}
+
+/// Recover, and go on with the writer that logged the undo. It knows where the
+/// log ends, so nobody has to read all of it again.
+///
+/// The log is read once: each record is redone as soon as analysis has seen
+/// it. Redo repeats all of history, so it need not know which transactions
+/// will turn out to be losers, nor where the log ends.
+pub fn recover_and_open<H: RecoveryHandler>(
+    dir: &str, size: u64, handler: &mut H,
+) -> Result<(RecoveryReport, Wal), SqlError> {
     let start = Instant::now();
     let segments = Segments::lock(dir, size)?;
     let control = Control::read(dir)?;
-    let mut scan = Reader::with_segment_size(dir, control.map_or(0, |c| c.checkpoint_lsn), size)?;
-    let table = Analysis::scan(&mut scan, control)?;
-    let mut report = table.report(scan.position());
-    // A temporary writer for undo's CLRs and aborts; it publishes no checkpoint.
-    let wal = Wal::resume(segments, report.end_lsn, None)?;
     let from = control.map_or(0, |c| c.redo_lsn);
-    let first_page = table.dirty.values().copied().min().unwrap_or(report.end_lsn);
-    redo(dir, size, from, first_page, handler, &mut report)?;
+    segments.settle(from)?;
+    let mut table = Analysis::begin(dir, size, control)?;
+    let mut past = Past::new(dir, size);
+    let mut scan = Reader::long(dir, from, size, u64::MAX)?;
+    let mut done = Replayed { redone: 0, clrs: 0 };
+    loop {
+        let at = scan.position();
+        let Some((lsn, view)) = scan.next_view()? else { break };
+        if at >= table.known {
+            table.note(lsn, &view)?;
+        } else if lsn > table.known {
+            return Err(corrupt("invalid redo boundary"));
+        }
+        if matches!(&view.body, Body::PageRedo { .. }) && lsn < table.first_page { continue; }
+        done.replay(at, lsn, &view, &mut past, handler)?;
+    }
+    table.settle()?;
+    let mut report = table.report(scan.position());
+    if report.end_lsn < table.known {
+        return Err(corrupt("gap in WAL redo range"));
+    }
+    report.redone = done.redone;
+    report.replayed_clrs = done.clrs;
+    let wal = Wal::resume(segments, report.end_lsn, table.last_commit)?;
     if report.in_flight != 0 {
-        undo(dir, size, &wal, &table, handler, &mut report)?;
+        undo(dir, size, &wal, &table, handler, &mut past, &mut report)?;
     }
     report.end_lsn = wal.end_lsn()?;
     wal.flush_to(report.end_lsn)?;
     report.elapsed = start.elapsed();
-    Ok(report)
+    Ok((report, wal))
 }
 
-fn fetch(dir: &str, size: u64, start: Lsn, xid: u64) -> Result<(Lsn, Record), SqlError> {
-    let mut scan = Reader::with_segment_size(dir, start, size)?;
-    match scan.next_record()? {
-        Some((end, rec)) if rec.xid == xid => Ok((end, rec)),
-        _ => Err(corrupt("broken WAL transaction link")),
+/// How many records were redone.
+struct Replayed {
+    redone: u64,
+    clrs: u64,
+}
+
+impl Replayed {
+    /// Repeat the record from `start` to `lsn`. Logical changes lack a
+    /// page-table entry. CLRs are redo-only operations.
+    fn replay<H: RecoveryHandler>(
+        &mut self, start: Lsn, lsn: Lsn, view: &View<'_>, past: &mut Past, handler: &mut H,
+    ) -> Result<(), SqlError> {
+        match &view.body {
+            Body::PageRedo { .. } | Body::Logical { .. } => {
+                handler.redo(lsn, view)?;
+                self.redone = self.redone.saturating_add(1);
+            }
+            Body::Other(Kind::Compensation { original_start, undo_next_lsn }) => {
+                let (end, original) = past.at(*original_start)?;
+                if end > start || original.xid != view.xid || original.prev_lsn != *undo_next_lsn
+                    || matches!(&original.body, Body::Other(_)) {
+                    return Err(corrupt("invalid WAL compensation"));
+                }
+                handler.compensate(lsn, end, &original.record()?)?;
+                self.clrs = self.clrs.saturating_add(1);
+            }
+            _ => {}
+        }
+        Ok(())
     }
-}
-
-/// Logical changes lack a page-table entry, so the checkpoint also gives a
-/// conservative start boundary for them. CLRs are redo-only operations.
-fn redo<H: RecoveryHandler>(
-    dir: &str, size: u64, from: Lsn, first_page: Lsn, handler: &mut H, report: &mut RecoveryReport,
-) -> Result<(), SqlError> {
-    let (redone, clrs) = replay_range(dir, size, from, first_page, handler, report.end_lsn)?;
-    report.redone = redone;
-    report.replayed_clrs = clrs;
-    Ok(())
 }
 
 /// Repeat history over a durable WAL prefix. The standby supplies an
@@ -252,35 +342,25 @@ fn redo<H: RecoveryHandler>(
 pub fn replay_range<H: RecoveryHandler>(
     dir: &str, size: u64, from: Lsn, first_page: Lsn, handler: &mut H, end_lsn: Lsn,
 ) -> Result<(u64, u64), SqlError> {
-    let mut redone = 0u64;
-    let mut clrs = 0u64;
-    let mut scan = Reader::with_segment_size(dir, from, size)?;
+    let mut done = Replayed { redone: 0, clrs: 0 };
+    let mut past = Past::new(dir, size);
+    let mut scan = Reader::long(dir, from, size, end_lsn.saturating_sub(from))?;
     while scan.position() < end_lsn {
         let start = scan.position();
-        let (lsn, rec) = scan.next_record()?.ok_or_else(|| corrupt("gap in WAL redo range"))?;
+        let (lsn, view) = scan.next_view()?.ok_or_else(|| corrupt("gap in WAL redo range"))?;
         if lsn > end_lsn {
             return Err(corrupt("invalid redo boundary"));
         }
-        match &rec.kind {
-            Kind::PageRedo { .. } if lsn < first_page => {}
-            Kind::PageRedo { .. } | Kind::Logical { .. } => {
-                handler.redo(lsn, &rec)?;
-                redone = redone.saturating_add(1);
-            }
-            Kind::Compensation { original_start, undo_next_lsn } => {
-                let (end, original) = fetch(dir, size, *original_start, rec.xid)?;
-                if end > start || original.prev_lsn != *undo_next_lsn
-                    || !matches!(&original.kind, Kind::PageRedo { .. } | Kind::Logical { .. }) {
-                    return Err(corrupt("invalid WAL compensation"));
-                }
-                handler.compensate(lsn, end, &original)?;
-                clrs = clrs.saturating_add(1);
-            }
-            _ => {}
-        }
+        if matches!(&view.body, Body::PageRedo { .. }) && lsn < first_page { continue; }
+        done.replay(start, lsn, &view, &mut past, handler)?;
     }
-    Ok((redone, clrs))
+    Ok((done.redone, done.clrs))
 }
+
+/// How many inverses are applied after one sync of the log, and how many
+/// bytes of it they may come from.
+const GROUP: usize = 1024;
+const GROUP_BYTES: u64 = 1024 * 1024;
 
 /// Force one bounded group before any callback can write its pages.
 fn apply_group<H: RecoveryHandler>(
@@ -298,13 +378,13 @@ fn apply_group<H: RecoveryHandler>(
 /// End pointers have no length trailer. Index only losers' record boundaries,
 /// never their payloads. A chain can reach behind the checkpoint.
 fn undo<H: RecoveryHandler>(
-    dir: &str, size: u64, wal: &Wal, table: &Analysis, handler: &mut H, report: &mut RecoveryReport,
+    dir: &str, size: u64, wal: &Wal, table: &Analysis, handler: &mut H, past: &mut Past, report: &mut RecoveryReport,
 ) -> Result<(), SqlError> {
     let mut starts = HashMap::new();
-    let mut scan = Reader::with_segment_size(dir, table.undo_from, size)?;
+    let mut scan = Reader::long(dir, table.undo_from, size, u64::MAX)?;
     while scan.position() < report.end_lsn {
         let start = scan.position();
-        let (end, rec) = scan.next_record()?.ok_or_else(|| corrupt("gap in WAL undo range"))?;
+        let (end, rec) = scan.next_view()?.ok_or_else(|| corrupt("gap in WAL undo range"))?;
         if matches!(table.txns.get(&rec.xid), Some(Txn::Active(_))) {
             starts.try_reserve(1).map_err(|_| no_memory())?;
             starts.insert(end, start);
@@ -314,10 +394,12 @@ fn undo<H: RecoveryHandler>(
         if let Txn::Active(mut cursor) = txn {
             let mut last = cursor;
             let mut pending = Vec::new();
+            let mut held = 0u64;
             while cursor != 0 {
                 let start = *starts.get(&cursor).ok_or_else(|| corrupt("missing WAL predecessor"))?;
-                let (end, rec) = fetch(dir, size, start, xid)?;
-                if end != cursor || rec.prev_lsn > start {
+                let (end, view) = past.at(start)?;
+                let rec = view.record()?;
+                if end != cursor || rec.xid != xid || rec.prev_lsn > start {
                     return Err(corrupt("invalid WAL predecessor"));
                 }
                 match &rec.kind {
@@ -341,8 +423,10 @@ fn undo<H: RecoveryHandler>(
                         report.undone = report.undone.saturating_add(1);
                         let next = rec.prev_lsn;
                         pending.push((last, cursor, rec));
-                        if !batch || pending.len() >= 128 {
+                        held = held.saturating_add(cursor.saturating_sub(start));
+                        if !batch || pending.len() >= GROUP || held >= GROUP_BYTES {
                             apply_group(wal, handler, &mut pending)?;
+                            held = 0;
                         }
                         cursor = next;
                     }

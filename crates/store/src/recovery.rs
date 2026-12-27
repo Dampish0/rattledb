@@ -2,10 +2,10 @@
 //! A system PageRedo can survive without its following CLR, so restoring
 //! a slot also has to work when the slot already has its original value.
 use crate::{codec::Input, corrupt, FIRST_REL};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use storage::{apply, heap_page, page, DataFiles, Page, PageOp, Tid, PAGE_SIZE};
 use types::SqlError;
-use wal::{Kind, Record, RecoveryHandler};
+use wal::{Body, Kind, Record, RecoveryHandler, View};
 
 pub(crate) fn page_record(rel: u32, page_no: u32, op: &PageOp) -> Kind {
     let mut payload = Vec::new();
@@ -111,22 +111,23 @@ impl Before {
 /// A page that restart has in memory.
 struct Held {
     page: Box<Page>,
-    /// The page's LSN in its file. One with another is written back.
-    stored: u64,
+    /// The page's LSN in its file. One with another is written back, and one
+    /// that wasn't read for it (`None`) too.
+    stored: Option<u64>,
     /// When it was last asked for, in the order of all requests.
     used: u64,
 }
 
 /// Applies the log to the data files, with the pages of late in memory: a
 /// long log changes the same pages again and again, in no order. They may
-/// reach the files late and in any order, because WAL through redo is durable
-/// on entry, the recovery writer forces each CLR group first, and until the
+/// reach the files late and in any order, because WAL is durable before it is
+/// read, the recovery writer forces each CLR group first, and until the
 /// next checkpoint another restart starts from the same place.
 pub(crate) struct Restart<'a> {
     files: &'a DataFiles,
     present: &'a mut BTreeSet<u32>,
     pub replica: bool,
-    held: BTreeMap<(u32, u32), Held>,
+    held: HashMap<(u32, u32), Held>,
     /// How many pages may be in memory.
     most: usize,
     clock: u64,
@@ -136,7 +137,7 @@ pub(crate) struct Restart<'a> {
 
 impl<'a> Restart<'a> {
     pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
-        Restart { files, present, replica: false, held: BTreeMap::new(), most, clock: 0,
+        Restart { files, present, replica: false, held: HashMap::new(), most, clock: 0,
             inverses: Vec::new(), next_rel: FIRST_REL }
     }
 
@@ -146,10 +147,11 @@ impl<'a> Restart<'a> {
     /// Do that with the pages that nobody asked for since `until`, in the
     /// order of the files.
     fn retire(&mut self, until: u64) -> Result<(), SqlError> {
-        for (key, held) in std::mem::take(&mut self.held) {
-            if held.used > until {
-                self.held.insert(key, held);
-            } else if page::lsn(&held.page) != held.stored {
+        let mut old: Vec<(u32, u32)> = self.held.iter().filter(|(_, h)| h.used <= until).map(|(key, _)| *key).collect();
+        old.sort_unstable();
+        for key in old {
+            let held = self.held.remove(&key).ok_or_else(corrupt)?;
+            if Some(page::lsn(&held.page)) != held.stored {
                 self.files.write_page(key.0, key.1, &held.page)?;
             }
         }
@@ -168,6 +170,9 @@ impl<'a> Restart<'a> {
         }
     }
 
+    /// A page to change. An `image` replaces it as a whole, so then its file
+    /// isn't read: should the page there be newer, the records after the image
+    /// bring it back to that state.
     fn page(&mut self, rel: u32, n: u32, image: bool) -> Result<&mut Page, SqlError> {
         self.clock = self.clock.saturating_add(1);
         if !self.held.contains_key(&(rel, n)) {
@@ -179,11 +184,8 @@ impl<'a> Restart<'a> {
                 // also leave unreachable, unwritten allocations behind.
                 for _ in pages..=n { self.files.extend(rel)?; }
             }
-            let page = match self.files.read_page(rel, n) {
-                Err(e) if image && e.code == "XX001" => Box::new([0; PAGE_SIZE]),
-                other => other?,
-            };
-            let stored = page::lsn(&page);
+            let page = if image { Box::new([0; PAGE_SIZE]) } else { self.files.read_page(rel, n)? };
+            let stored = if image { None } else { Some(page::lsn(&page)) };
             self.held.insert((rel, n), Held { page, stored, used: 0 });
         }
         let held = self.held.get_mut(&(rel, n)).ok_or_else(corrupt)?;
@@ -193,24 +195,22 @@ impl<'a> Restart<'a> {
 }
 
 impl RecoveryHandler for Restart<'_> {
-    fn redo(&mut self, lsn: u64, record: &Record) -> Result<(), SqlError> {
-        match &record.kind {
-            Kind::PageRedo { rel, page_no, payload } if self.present.contains(rel) => {
+    fn redo(&mut self, lsn: u64, record: &View<'_>) -> Result<(), SqlError> {
+        match &record.body {
+            Body::PageRedo { rel, page_no, payload } if self.present.contains(rel) => {
                 if let Some((&43, bytes)) = payload.split_first() {
                     if crate::index::relation(bytes)? != *rel { return Err(corrupt()); }
                     if !self.replica { self.inverses.push(bytes.to_vec()); }
                     return Ok(());
                 }
                 if matches!(payload.first(), Some(32..=42 | 44..=47)) {
-                    let op = btree::BtreeOp::decode(payload)?;
-                    let p = self.page(*rel, *page_no, op.is_image())?;
-                    return btree::apply(p, &op, lsn);
+                    let p = self.page(*rel, *page_no, btree::is_image(payload))?;
+                    return btree::redo(p, payload, lsn);
                 }
-                let op = PageOp::decode(payload)?;
-                let p = self.page(*rel, *page_no, matches!(&op, PageOp::FullImage(_)))?;
-                apply(p, &op, lsn)?;
+                let p = self.page(*rel, *page_no, storage::is_image(payload))?;
+                storage::redo(p, payload, lsn)?;
             }
-            Kind::Logical { payload } if record.xid == 0 => {
+            Body::Logical { payload } if record.xid == 0 => {
                 let mut input = Input(payload);
                 if input.byte()? != 0 || input.0.len() != 4 {
                     return Err(corrupt());
@@ -276,7 +276,8 @@ mod tests {
     use super::*;
 
     fn redo(r: &mut Restart<'_>, lsn: u64, n: u32, op: &PageOp) {
-        r.redo(lsn, &Record::new(0, 0, page_record(20000, n, op))).unwrap();
+        let bytes = Record::new(0, 0, page_record(20000, n, op)).encode().unwrap();
+        r.redo(lsn, &View::decode(&bytes).unwrap()).unwrap();
     }
 
     /// More pages than fit, changed in turns: each gets all of its changes,

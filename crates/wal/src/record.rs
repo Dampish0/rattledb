@@ -71,7 +71,33 @@ impl PageFrame {
         Ok(PageFrame(seal(out)?))
     }
 
+    /// Whole records, one after another, that `View::decode` has accepted and
+    /// of which none ends a transaction. A standby logs them as they came.
+    pub fn received(records: Vec<u8>) -> PageFrame { PageFrame(records) }
+
+    /// Give the memory back.
+    pub fn into_bytes(self) -> Vec<u8> { self.0 }
+
     pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
+}
+
+/// What a record says, while its bytes stay where they are. Replay looks at
+/// millions of them, so it copies none.
+#[derive(Debug)]
+pub enum Body<'a> {
+    PageRedo { rel: u32, page_no: u32, payload: &'a [u8] },
+    Logical { payload: &'a [u8] },
+    /// Never one of the kinds above.
+    Other(Kind),
+}
+
+/// A record in somebody else's memory.
+#[derive(Debug)]
+pub struct View<'a> {
+    pub xid: u64,
+    pub prev_lsn: Lsn,
+    pub flags: u8,
+    pub body: Body<'a>,
 }
 
 impl Record {
@@ -148,7 +174,29 @@ impl Record {
     }
 
     /// Requires an exact length and a valid checksum before copying any payload.
-    pub fn decode(bytes: &[u8]) -> Result<Record, SqlError> {
+    pub fn decode(bytes: &[u8]) -> Result<Record, SqlError> { View::decode(bytes)?.record() }
+}
+
+fn owned(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+    let mut out = Vec::new();
+    out.try_reserve(bytes.len()).map_err(|_| no_memory())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+impl<'a> View<'a> {
+    /// The same with memory of its own.
+    pub fn record(self) -> Result<Record, SqlError> {
+        let kind = match self.body {
+            Body::PageRedo { rel, page_no, payload } => Kind::PageRedo { rel, page_no, payload: owned(payload)? },
+            Body::Logical { payload } => Kind::Logical { payload: owned(payload)? },
+            Body::Other(kind) => kind,
+        };
+        Ok(Record { xid: self.xid, prev_lsn: self.prev_lsn, flags: self.flags, kind })
+    }
+
+    /// Requires an exact length and a valid checksum.
+    pub fn decode(bytes: &'a [u8]) -> Result<View<'a>, SqlError> {
         let mut input = Input(bytes);
         let len = input.word()? as usize;
         if len != bytes.len() || len < HEADER || len > MAX_RECORD {
@@ -164,11 +212,17 @@ impl Record {
         let xid = input.long()?;
         let prev_lsn = input.long()?;
         let kind = match tag {
-            1 => Kind::PageRedo { rel: input.word()?, page_no: input.word()?, payload: input.rest()? },
+            1 => {
+                let (rel, page_no) = (input.word()?, input.word()?);
+                return Ok(View { xid, prev_lsn, flags, body: Body::PageRedo { rel, page_no, payload: input.0 } });
+            }
+            5 => return Ok(View { xid, prev_lsn, flags, body: Body::Logical { payload: input.0 } }),
             2 => Kind::Commit,
             7 if xid != 0 => Kind::CommitAt(input.long()?),
             8 if xid == 0 && !input.0.is_empty() && input.0.len() <= 63 => {
-                Kind::RestorePoint(String::from_utf8(input.rest()?).map_err(|_| bad_record())?)
+                let name = owned(input.0)?;
+                input.0 = &[];
+                Kind::RestorePoint(String::from_utf8(name).map_err(|_| bad_record())?)
             }
             9 if xid == 0 && input.0.iter().all(|b| *b == 0) => {
                 let n = input.0.len();
@@ -178,14 +232,13 @@ impl Record {
             7..=9 => return Err(bad_record()),
             3 => Kind::Abort,
             4 => input.checkpoint()?,
-            5 => Kind::Logical { payload: input.rest()? },
             6 => Kind::Compensation { original_start: input.long()?, undo_next_lsn: input.long()? },
             _ => return Err(SqlError::new("0A000", format!("unknown WAL record type {}", tag))),
         };
         if !input.0.is_empty() {
             return Err(bad_record());
         }
-        Ok(Record { xid, prev_lsn, flags, kind })
+        Ok(View { xid, prev_lsn, flags, body: Body::Other(kind) })
     }
 }
 
@@ -217,14 +270,6 @@ impl<'a> Input<'a> {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(self.take(8)?);
         Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn rest(&mut self) -> Result<Vec<u8>, SqlError> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve(self.0.len()).map_err(|_| no_memory())?;
-        bytes.extend_from_slice(self.0);
-        self.0 = &[];
-        Ok(bytes)
     }
 
     fn checkpoint(&mut self) -> Result<Kind, SqlError> {

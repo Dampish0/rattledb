@@ -356,7 +356,7 @@ struct Mock {
 }
 
 impl RecoveryHandler for Mock {
-    fn redo(&mut self, lsn: Lsn, _: &Record) -> Result<(), SqlError> {
+    fn redo(&mut self, lsn: Lsn, _: &View<'_>) -> Result<(), SqlError> {
         self.events.push((true, lsn));
         if !self.live.contains(&lsn) {
             self.live.push(lsn);
@@ -416,10 +416,119 @@ fn interrupted_undo() {
     assert!(handler.live.is_empty());
 }
 
+/// A handler that gives up after so many inverses.
+struct Tired { left: usize, redone: Vec<Lsn>, undone: Vec<Lsn> }
+
+impl RecoveryHandler for Tired {
+    fn redo(&mut self, lsn: Lsn, view: &View<'_>) -> Result<(), SqlError> {
+        assert!(!matches!(&view.body, Body::Other(_)));
+        self.redone.push(lsn);
+        Ok(())
+    }
+
+    fn undo(&mut self, lsn: Lsn, record: &Record) -> Result<(), SqlError> {
+        assert!(matches!(&record.kind, Kind::Logical { .. }) && record.xid == 3);
+        self.left = self.left.checked_sub(1).ok_or_else(|| invalid("interrupted undo"))?;
+        self.undone.push(lsn);
+        Ok(())
+    }
+}
+
+/// Redo runs along with analysis, over segments that records cross. It has to
+/// find the same end and last commit as a scan of its own, give each record to
+/// the handler once, and take back a long loser over several kills.
+#[test]
+fn one_pass_over_many_segments() {
+    let dir = scratch("one_pass");
+    let size = 4096;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let old = ok(wal.append(&page(1, 0)));
+    ok(wal.append(&Record::new(1, old, Kind::CommitAt(100))));
+    let redo_lsn = ok(wal.end_lsn());
+    // Before the checkpoint's record, but redo needs them. The page change is
+    // in its file already.
+    let first = ok(wal.append(&logical(3, 0, 5000)));
+    ok(wal.append(&page(0, 0)));
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    ok(checkpoint(&wal, ok(wal.end_lsn()), Kind::Checkpoint {
+        redo_lsn, dirty_pages: vec![], active_xids: vec![(3, first)], next_xid: 4, next_rel: 8,
+    }));
+    let mut chain = vec![first];
+    for i in 0..2500 {
+        let last = chain.last().copied().unwrap_or(0);
+        chain.push(ok(wal.append(&logical(3, last, if i % 500 == 7 { 9000 } else { i % 90 }))));
+    }
+    let other = ok(wal.append(&page(4, 0)));
+    ok(wal.append(&Record::new(4, other, Kind::CommitAt(777))));
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    // The start of a record that never became whole.
+    ok(wal.append(&logical(5, 0, 3000)));
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    drop(wal);
+    let base = end - end % size;
+    let mut file = ok(OpenOptions::new().write(true).open(segment::path(&dir, base)));
+    ok(file.seek(SeekFrom::Start(end - base + 30)));
+    ok(file.write_all(&[1; 5]));
+    drop(file);
+
+    let mut redone = chain.clone();
+    redone.push(other);
+    let mut undone = Vec::new();
+    let mut clrs = 0;
+    for left in [0, 1, 1500, 5000] {
+        let mut handler = Tired { left, redone: Vec::new(), undone: Vec::new() };
+        let result = recover_and_open(&dir, size, &mut handler);
+        assert!(handler.redone == redone);
+        // What was logged as undone is only repeated, in the same order.
+        let repeated = handler.undone.len().min(clrs);
+        let expected: Vec<Lsn> = chain.iter().rev().copied().collect();
+        assert!(expected.starts_with(&handler.undone));
+        if let Ok((report, wal)) = result {
+            assert!(left == 5000 && report.replayed_clrs as usize == clrs && repeated == clrs);
+            assert!(report.undone as usize == chain.len() - clrs && report.dirty_pages == 1);
+            assert!(report.committed == 1 && report.in_flight == 1 && report.next_xid == 5);
+            assert!(ok(wal.last_commit()) == Some(777) && ok(wal.end_lsn()) == report.end_lsn);
+            // The writer goes on where recovery ended.
+            let next = ok(wal.append(&Record::new(6, 0, Kind::CommitAt(888))));
+            ok(wal.flush_to(next));
+            drop(wal);
+            let wal = ok(Wal::with_segment_size(&dir, size));
+            assert!(ok(wal.end_lsn()) == next && ok(wal.last_commit()) == Some(888));
+        } else {
+            assert!(left != 5000);
+        }
+        undone = handler.undone;
+        // A group is logged as a whole before the first of it is applied.
+        let mut reader = ok(Reader::with_segment_size(&dir, end, size));
+        clrs = 0;
+        while let Some((_, record)) = ok(reader.next_record()) {
+            if matches!(&record.kind, Kind::Compensation { .. }) { clrs += 1; }
+        }
+    }
+    assert!(undone.len() == chain.len());
+}
+
+/// A log that ends before the checkpoint does isn't one to start from.
+#[test]
+fn checkpoint_missing_from_the_log() {
+    let dir = scratch("lost_checkpoint");
+    let wal = ok(Wal::open(&dir));
+    let at = ok(wal.append(&logical(0, 0, 50)));
+    ok(checkpoint(&wal, at, Kind::Checkpoint { redo_lsn: 0, dirty_pages: vec![], active_xids: vec![], next_xid: 5, next_rel: 8 }));
+    drop(wal);
+    let mut file = ok(OpenOptions::new().write(true).open(segment::path(&dir, 0)));
+    ok(file.seek(SeekFrom::Start(30)));
+    ok(file.write_all(&[1; 5]));
+    drop(file);
+    let mut counter = Count(0);
+    assert!(recover(&dir, &mut counter).is_err() && counter.0 == 0);
+}
+
 struct Count(u64);
 
 impl RecoveryHandler for Count {
-    fn redo(&mut self, _: Lsn, _: &Record) -> Result<(), SqlError> {
+    fn redo(&mut self, _: Lsn, _: &View<'_>) -> Result<(), SqlError> {
         self.0 += 1;
         Ok(())
     }

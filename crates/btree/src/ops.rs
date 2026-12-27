@@ -4,6 +4,7 @@ use storage::{page, Page, PAGE_SIZE};
 use types::SqlError;
 use crate::corrupt;
 use crate::node::{self, put, Cursor, Item, Meta, Node, Plan, Split, Unlink};
+use crate::raw;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BtreeOp {
@@ -145,31 +146,13 @@ impl BtreeOp {
 
     pub(crate) fn stage(&self, p: &Page) -> Result<Box<Page>, SqlError> {
         match self {
-            Self::InitMeta(data) | Self::BeginSplit(data) | Self::BeginUnlink(data) => {
-                let fits = match Meta::read(data)?.pending {
-                    None => matches!(self, Self::InitMeta(_)),
-                    Some(Plan::Split(_)) => matches!(self, Self::BeginSplit(_)),
-                    Some(Plan::Unlink(_)) => matches!(self, Self::BeginUnlink(_)),
-                };
-                if !fits {
-                    return Err(corrupt());
-                }
-                Ok(data.clone())
-            }
-            Self::InitLeaf(data) | Self::InitInner(data) | Self::SplitRight(data) => {
-                let level = Node::read(data)?.level;
-                if (level != 0 && matches!(self, Self::InitLeaf(_)))
-                    || (level == 0 && matches!(self, Self::InitInner(_))) {
-                    return Err(corrupt());
-                }
-                Ok(data.clone())
-            }
-            Self::FullImage(data) => {
-                if Meta::read(data).is_err() && node::next_free(data).is_err() {
-                    Node::read(data)?;
-                }
-                Ok(data.clone())
-            }
+            Self::InitMeta(data) => imaged(32, data),
+            Self::InitLeaf(data) => imaged(33, data),
+            Self::InitInner(data) => imaged(34, data),
+            Self::SplitRight(data) => imaged(37, data),
+            Self::BeginSplit(data) => imaged(38, data),
+            Self::FullImage(data) => imaged(42, data),
+            Self::BeginUnlink(data) => imaged(44, data),
             Self::SetRoot { root, height } => {
                 let mut m = Meta::read(p)?;
                 if matches!(m.pending, Some(Plan::Unlink(_))) || *root == 0 || *height == 0 || *height > crate::node::MAX_HEIGHT {
@@ -255,6 +238,66 @@ impl Plan {
             Plan::Unlink(u) => ([u.parent, u.left, u.right, u.leaf], BtreeOp::SetFree { free: u.leaf }),
         }
     }
+}
+
+/// Check that a page is one that the record with this tag can bring.
+fn fits(tag: u8, p: &Page) -> Result<(), SqlError> {
+    let good = match tag {
+        32 => Meta::read(p)?.pending.is_none(),
+        38 => matches!(Meta::read(p)?.pending, Some(Plan::Split(_))),
+        44 => matches!(Meta::read(p)?.pending, Some(Plan::Unlink(_))),
+        33 => Node::check(p)? == 0,
+        34 => Node::check(p)? != 0,
+        37 => Node::check(p).is_ok(),
+        42 => Node::check(p).is_ok() || Meta::read(p).is_ok() || node::next_free(p).is_ok(),
+        _ => false,
+    };
+    if good { Ok(()) } else { Err(corrupt()) }
+}
+
+fn imaged(tag: u8, p: &Box<Page>) -> Result<Box<Page>, SqlError> {
+    fits(tag, p)?;
+    Ok(p.clone())
+}
+
+/// Whether an encoded record has the whole page, as `BtreeOp::is_image` says.
+pub fn is_image(payload: &[u8]) -> bool {
+    matches!(payload.first(), Some(32 | 33 | 34 | 37 | 38 | 42 | 44))
+}
+
+/// What `decode` and `apply` do. Nearly all records of an index bring or take
+/// one key, and that is done in the page itself, without a copy of the others.
+/// A page that comes from its file or an earlier record has its keys in
+/// order, so only the new one's neighbours are compared.
+pub fn redo(p: &mut Page, payload: &[u8], lsn: u64) -> Result<(), SqlError> {
+    if page::lsn(p) >= lsn {
+        return Ok(());
+    }
+    let (tag, rest) = payload.split_first().ok_or_else(corrupt)?;
+    let mut c = Cursor(rest);
+    match tag {
+        35 => {
+            let (slot, child, key) = (c.short()?, c.number()?, c.key()?);
+            c.end()?;
+            raw::insert(p, slot as usize, key, child)?;
+        }
+        36 => {
+            let slot = c.short()?;
+            c.end()?;
+            raw::remove(p, slot as usize)?;
+        }
+        32 | 33 | 34 | 37 | 38 | 42 | 44 => {
+            let image: &Page = rest.try_into().map_err(|_| corrupt())?;
+            fits(*tag, image)?;
+            p.copy_from_slice(image);
+        }
+        _ => {
+            let data = BtreeOp::decode(payload)?.stage(p)?;
+            p.copy_from_slice(data.as_slice());
+        }
+    }
+    page::set_lsn(p, lsn);
+    Ok(())
 }
 
 /// Redo in LSN order on a verified page, or start with zero and a covering image.

@@ -12,6 +12,9 @@ pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 /// doesn't, and a full disk shows before a commit needs the room.
 const AHEAD: u64 = 1024 * 1024;
 
+/// How much of the log after a record `Past` reads along with it.
+pub(crate) const NEAR: u64 = 64 * 1024;
+
 /// Write zeros from `at`, where the file stands, to the end of that piece.
 fn fill(mut file: &File, at: u64, size: u64) -> Result<(), SqlError> {
     let past = at % AHEAD;
@@ -56,6 +59,22 @@ impl Segments {
         let directory = File::open(&name).map_err(io_error)?;
         directory.try_lock().map_err(|_| SqlError::new("55P03", "cannot lock WAL directory".to_string()))?;
         Ok(Segments { dir: dir.to_string(), size, directory })
+    }
+
+    /// Sync the log from `from` on, with what a killed server had written but
+    /// not synced. Whatever is read from it afterwards stays there, so pages
+    /// may reach their files although the end of the log isn't known yet.
+    pub(crate) fn settle(&self, from: Lsn) -> Result<(), SqlError> {
+        let mut base = from.checked_sub(from % self.size.max(1)).unwrap_or(0);
+        loop {
+            match File::open(path(&self.dir, base)) {
+                Ok(file) => file.sync_data().map_err(io_error)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(io_error(e)),
+            }
+            base = base.checked_add(self.size).ok_or_else(|| corrupt("WAL position overflow"))?;
+        }
+        self.directory.sync_all().map_err(io_error)
     }
 
     /// Drop every suffix file, even beyond a gap. Shrinking before extending ensures
