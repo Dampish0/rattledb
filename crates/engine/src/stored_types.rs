@@ -26,6 +26,9 @@ pub(super) fn cast_types(e: &Expr) -> Vec<u32> {
     found
 }
 
+/// What stands before an OID that isn't to be printed as a name.
+const UNNAMED: char = '\u{1}';
+
 fn statistics_text(db: &Engine,e: &Expr) -> Option<String> {
     let text = system::deparse::expression(db,e)?;
     Some(if !matches!(e.kind,ExprKind::Function { .. }) && !text.starts_with('(') { format!("({})",text) } else { text })
@@ -46,12 +49,14 @@ impl Engine {
             }
             views::children(e,&mut pending,&mut Vec::new());
         }
-        statistics_text(self,&e)
+        // A configuration is stored by its OID, which printing would name.
+        search_configs::configurations_in(&mut e,&mut |raw,_| if raw.parse::<u32>().is_ok() { raw.insert(0,UNNAMED); });
+        statistics_text(self,&e).map(|text| text.replace(UNNAMED,""))
     }
 
     /// Such a source as it's shown, with the types' names.
     pub(super) fn statistics_shown(&self,source: &str) -> String {
-        if !source.contains(sql::lexer::TYPE_PIN) { return source.to_string(); }
+        if !source.contains(sql::lexer::TYPE_PIN) && !search_configs::names_configuration(source) { return source.to_string(); }
         policies::stored_expression(source).ok().and_then(|e| statistics_text(self,&e))
             .unwrap_or_else(|| source.to_string())
     }
@@ -60,13 +65,23 @@ impl Engine {
     /// `def` is its parse.
     pub(super) fn pinned_rule_source(&self,def: &mut sql::RuleDef,src: &str) -> Result<String,SqlError> {
         let mut edits = BTreeMap::new();
+        let mut failed = None;
         rules::expressions(def,&mut |e| {
+            // One at a time: the walk comes to what is inside by itself.
+            if let Some((raw,position)) = search_configs::configuration_at(e) {
+                match self.configuration_pin(raw) {
+                    Ok(Some(oid)) => { edits.insert(position,oid); }
+                    Ok(None) => {}
+                    Err(e) => { failed.get_or_insert(e.or_at(position)); }
+                }
+            }
             let ExprKind::Cast { type_name,.. } = &e.kind else { return; };
             if let Some(pin) = self.named_pin(type_name) {
                 let suffix = if type_name.dimensions > 0 || type_name.name.ends_with("[]") { "[]" } else { "" };
                 edits.insert(type_name.position,format!("{}{}",pin.write(),suffix));
             }
         })?;
+        if let Some(e) = failed { return Err(e); }
         Self::pinned_sql(src,edits)
     }
 

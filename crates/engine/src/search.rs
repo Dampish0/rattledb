@@ -240,8 +240,8 @@ pub(crate) fn deparse_config(db: &Engine, name: &str, args: &mut [String]) {
     let Some(literal) = first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else { return };
     if let Ok(config) = types::search::config(literal) {
         *first = format!("'{}'::regconfig", config.name());
-    } else if db.configuration_written(literal).is_ok() {
-        *first = format!("'{literal}'::regconfig");
+    } else if let Some(name) = db.configuration_shown(literal) {
+        *first = format!("'{}'::regconfig", name.replace('\'', "''"));
     }
 }
 
@@ -341,9 +341,9 @@ fn with_config(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlError> 
     let value = match (name, rest) {
         ("to_tsvector", [text]) => vector(document(db, config, text)?),
         ("to_tsquery", [T(text)]) => query(fts::tsq::to_tsquery(config, text, &mut notices)?),
-        ("plainto_tsquery", [T(text)]) => query(fts::tsq::plain(config, text, &mut notices)),
-        ("phraseto_tsquery", [T(text)]) => query(fts::tsq::phrase(config, text, &mut notices)),
-        ("websearch_to_tsquery", [T(text)]) => query(fts::tsq::web(config, text, &mut notices)),
+        ("plainto_tsquery", [T(text)]) => query(fts::tsq::plain(config, text, &mut notices)?),
+        ("phraseto_tsquery", [T(text)]) => query(fts::tsq::phrase(config, text, &mut notices)?),
+        ("websearch_to_tsquery", [T(text)]) => query(fts::tsq::web(config, text, &mut notices)?),
         ("json_to_tsvector" | "jsonb_to_tsvector", [doc, filter]) => {
             vector(search_documents::filtered(db, config, doc, filter)?)
         }
@@ -428,9 +428,12 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
                     let message = "lexeme array may not contain empty strings".to_string();
                     return Err(SqlError::new("22023", message));
                 }
+                fts::vector::check_word(&word)?;
                 builder.add(word, None);
             }
-            vector(builder.finish())
+            let made = builder.finish();
+            made.check_size()?;
+            vector(made)
         }
         ("tsvector_to_array", [V(v)]) => strings(v.words.iter().map(|w| w.text.clone()).collect())?,
         ("ts_rewrite", [Q(q), Q(target), Q(substitute)]) => query(q.rewrite(target, substitute)?),
@@ -442,11 +445,16 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
             })?;
             query(x.combine(y, fts::Item::Phrase(distance)))
         }
-        ("tsvector_concat", [V(x), V(y)]) => vector(x.concat(y)),
+        ("tsvector_concat", [V(x), V(y)]) => {
+            let made = x.concat(y);
+            made.check_size()?;
+            vector(made)
+        }
         ("tsquery_and", [Q(x), Q(y)]) => query(x.combine(y, fts::Item::And)),
         ("tsquery_or", [Q(x), Q(y)]) => query(x.combine(y, fts::Item::Or)),
         ("tsquery_not", [Q(x)]) => query(x.not()),
         ("regconfig_in", [T(text)]) => db.search_object(Regconfig, text)?,
+        ("regconfig_kept", [T(text)]) => db.kept_configuration(text)?,
         ("regdictionary_in", [T(text)]) => db.search_object(Regdictionary, text)?,
         ("regdictionary_kept", [T(text)]) => db.kept_dictionary(text)?,
         ("tsquery_contains", [Q(x), Q(y)]) => B(x.contains(y)),
@@ -456,7 +464,7 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
         ("ts_match_tt", [text, T(words)]) => {
             let config = current_config(db)?;
             let mut notices = Vec::new();
-            let q = fts::tsq::plain(config, words, &mut notices);
+            let q = fts::tsq::plain(config, words, &mut notices)?;
             report(db, notices);
             B(q.matches(&document(db, config, text)?))
         }

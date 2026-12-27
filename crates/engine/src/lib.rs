@@ -109,6 +109,7 @@ use store::{Options, Store, Txn, locks};
 use statistics::counters;
 use syscat::{builtin_objects, metadata};
 mod bind;
+mod own_binary;
 mod params;
 mod places;
 mod snapshot;
@@ -480,7 +481,13 @@ fn bind_default(column: &ColumnDef, db: literals::Session) -> Result<Bound, SqlE
                     if name=="nextval" { *name="#identity".to_string(); }
                 }
             }
-            binder.assign(b, column)
+            let mut b = binder.assign(b, column)?;
+            // Its row is shown before it's read back, which names it.
+            if let (None, Kind::Const(Value::Enum(3734, oid @ 16384.., _))) = (db, &b.kind) {
+                let text = Bound { kind: Kind::Const(Value::Text(oid.to_string())), ty: Type::Text, typmod: -1, pos: b.pos };
+                b.kind = Kind::Call(literals::KEPT_CONFIGURATION.to_string(), vec![text]);
+            }
+            Ok(b)
         }
         None => Ok(Bound { kind: Kind::Const(Value::Null), ty: column.ty, typmod: column.typmod(), pos: 0 }),
     }

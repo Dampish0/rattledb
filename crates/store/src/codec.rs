@@ -445,7 +445,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     _ => types::Type::Ltxtquery,
                 };
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             35 => {
                 let n = input.word()? as usize;
@@ -469,7 +469,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 if ty == Jsonb {
                     Value::jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
                 } else {
-                    types::receive(ty, b).map_err(|_| corrupt())?
+                    types::stored(ty, b).map_err(|_| corrupt())?
                 }
             }
             tag @ 37..=41 => {
@@ -481,13 +481,13 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     _ => types::Type::Varbit,
                 };
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             tag @ 43..=49 => {
                 use types::Type::*;
                 let ty = [Point, Lseg, Path, Rect, Polygon, Line, Circle].get((tag - 43) as usize).copied().ok_or_else(corrupt)?;
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             tag @ (50 | 51) if depth > 0 => {
                 let mut oids = [types::Type::Unknown;3];
@@ -548,7 +548,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                         _ => Err(corrupt()),
                     }
                 })?;
-                Value::Array(types::Type::Named(id),Box::new(array))
+                Value::Array(types::Type::Named(id),std::sync::Arc::new(array))
             }
             36 if depth > 0 => {
                 let id = input.word()?;
@@ -579,7 +579,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     let oid = u32::from_be_bytes(b.0.get(8..12).ok_or_else(corrupt)?.try_into().map_err(|_| corrupt())?);
                     types::Type::scalar(oid).ok_or_else(corrupt)?.array()
                 };
-                types::receive(ty,b.0).map_err(|_| corrupt())?
+                types::stored(ty,b.0).map_err(|_| corrupt())?
             }
             _ => return Err(corrupt()),
         };

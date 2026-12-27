@@ -505,7 +505,11 @@ fn pattern(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
             return Err(e);
         }
     };
-    let mut m = re.on(s(0).ok_or_else(bad)?,|| db.check_cancel().is_err())?;
+    let subject = s(0).ok_or_else(bad)?;
+    db.room(crate::memory::scan_bytes(subject))?;
+    let mut m = re.on(subject,|| db.check_cancel().is_err())?;
+    let (room,full) = db.memory.left();
+    m.limit(room,full);
     let start = i(2).unwrap_or(1);
     let nth = i(3).unwrap_or(1);
     Ok(match name {

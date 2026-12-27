@@ -49,6 +49,8 @@ impl<S: Spi> Frame<'_, S> {
         for value in values {
             scope.push(value.ok_or_else(|| err("42601", &format!("not enough arguments for cursor \"{}\"", name)))?);
         }
+        // PostgreSQL selects the arguments into variables, which sets FOUND.
+        if !args.is_empty() { self.found(true); }
         let current = self.vars.get(index).and_then(|v| types::format_text(&v.value));
         let portal = self.spi.open(current.as_deref(), &cursor.query, &scope, false, cursor.scroll)?;
         self.store_portal(index, &portal)?;

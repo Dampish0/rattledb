@@ -209,7 +209,8 @@ fn interval_styled(m: i128, d: i128, t: i128, style: Intervals) -> String {
                 let sec = u == "sec";
                 let s = if sec { seconds(n) } else { n.to_string() };
                 out.push_str(&format!(" {} {}",s,u));
-                if n != (if sec { SECOND as i128 } else { 1 }) { out.push('s'); }
+                // Of a second alone PostgreSQL leaves out the sign: `1 day -1 sec`.
+                if sec && n != SECOND as i128 && n != -(SECOND as i128) || !sec && n != 1 { out.push('s'); }
             }
             if out.len() == 1 { out.push_str(" 0"); }
             if negative { out.push_str(" ago"); }

@@ -80,7 +80,11 @@ impl<'a, F: FnMut() -> bool> Matcher<'a, F> {
         let mut rows = Vec::new();
         let mut at = 0;
         while let Some(groups) = self.search(at)? {
-            rows.push(self.row(&groups));
+            let row = self.row(&groups);
+            let mut bytes = 0usize;
+            for part in row.iter().flatten() { bytes = bytes.saturating_add(part.len()); }
+            self.take(row.len(), bytes)?;
+            rows.push(row);
             if !self.input.flags.global { break; }
             at = advance(whole(&groups)?);
         }
@@ -192,7 +196,9 @@ impl<'a, F: FnMut() -> bool> Matcher<'a, F> {
         while let Some(groups) = self.find(at, false)? {
             let s = whole(&groups)?;
             if s.0 != s.1 || (s.0 != last && s.0 != len) {
-                fields.push(self.text((last, s.0)));
+                let field = self.text((last, s.0));
+                self.take(1, field.len())?;
+                fields.push(field);
                 last = s.1;
             }
             at = advance(s);

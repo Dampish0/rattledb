@@ -146,11 +146,24 @@ fn year(s: &str, bc: bool, k: Kind, src: &str) -> Res<i64> {
     Ok(if bc { 1-y } else { y })
 }
 
+/// `20260228`: the last four digits are the month and the day.
+fn packed_day(s: &str) -> bool { s.len() >= 6 && digits(s) }
+
+/// Whether the parts so far are a date: three of them, one in one piece, or a
+/// year and the day in it as in `2026.059`.
+fn whole_day(fields: &[&str]) -> bool {
+    match fields {
+        [one] => packed_day(*one),
+        [year,day] => digits(*year) && year.len() >= 3 && digits(*day) && day.len() == 3,
+        _ => fields.len() >= 3,
+    }
+}
+
 fn calendar_day(parts: &[&str], bc: bool, order: Order, k: Kind, src: &str) -> Res<i64> {
     let bad = || syntax(k,src);
     let first = *parts.first().ok_or_else(bad)?;
     let (a,b,c) = match parts.len() {
-        1 if digits(first) && (first.len() == 6 || first.len() == 8) => {
+        1 if packed_day(first) => {
             let p = first.len()-4;
             (first.get(..p).ok_or_else(bad)?, first.get(p..p+2).ok_or_else(bad)?,
                 first.get(p+2..).ok_or_else(bad)?)
@@ -335,7 +348,7 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
             && !(token.starts_with('j') && token.get(1..2).map_or(false, |c| digits(c))) {
             // One with more than letters is a date, `jan-5-2026`, until there is one.
             let plain = token.bytes().all(|c| c.is_ascii_alphabetic());
-            let dated = fields.len() == 3 || relative.is_some() || julian.is_some()
+            let dated = whole_day(&fields) || relative.is_some() || julian.is_some()
                 || k == Time && (time.is_some() || !tokens.peek().map_or(false,|next| next.contains(':') || next.contains('-')));
             if plain || dated {
                 match Zone::literal(token) {
@@ -370,7 +383,7 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
         let body = word.split_once('+').map(|x| x.0).unwrap_or(word);
         let last = tokens.peek().map_or(true,|next| matches!(*next,"am" | "pm"));
         // After a date in one piece, `20260228`, the time of day may be so too.
-        let packed = k != Time && matches!(fields.as_slice(),[one] if digits(*one) && matches!(one.len(),6 | 8));
+        let packed = k != Time && matches!(fields.as_slice(),[one] if packed_day(*one));
         if packed && digits(word) && !packed_clock(word) { return Err(bad()); }
         let bare = time.is_none() && (packed && packed_clock(word) || bare_clock(word))
             && (packed || fields.len() == 3 || julian.is_some() || k == Time && fields.is_empty() && last);
@@ -378,7 +391,7 @@ fn civil(k: Kind, src: &str, lower: &str, session: Session) -> Res<(Temporal, Op
         let dotted = body.bytes().filter(|c| *c == b'.').count() == 2;
         if k == Time && word.split_once('-').map_or(false,|(a,b)| digits(a) && b.contains(':')) { return Err(bad()); }
         let is_clock = bare || body.contains(':') || iso || (k == Time && !dotted && !body.contains('-') && !body.contains('/'))
-            || ((fields.len() >= 3 || julian.is_some()) && digits(word));
+            || ((whole_day(&fields) || julian.is_some()) && (digits(word) || packed_clock(word)));
         if let Some(p) = word.find(|c| c == '+' || (is_clock && c == '-')) {
             if zone.is_some() { return Err(bad()); }
             zone = Some(literal_zone(word.get(p..).ok_or_else(bad)?,src,bad)?);
@@ -457,18 +470,7 @@ impl Session {
         let s = lower.as_str();
         match s {
             "infinity" | "+infinity" | "-infinity" if k != Time => infinite(k,s.starts_with('-')),
-            _ if k == Interval => {
-                let v = parse_interval(src,"")?;
-                // The SQL standard's leading minus is for every field, unless
-                // a later one has a sign too.
-                let mut fields = s.split_whitespace();
-                if self.zone.style().intervals != Intervals::Standard || !fields.next().map_or(false,|f| f.starts_with('-')) ||
-                    fields.any(|f| f.starts_with(['-','+'])) { return Ok(v); }
-                match v {
-                    Temporal(I(m,d,t)) => interval(-(m.abs() as i128),-(d.abs() as i128),-(t.abs() as i128)),
-                    _ => Ok(v),
-                }
-            }
+            _ if k == Interval => parse_interval_as(src,"",self.zone.style().intervals),
             "allballs" if k == Time => Ok(Temporal(T(0))),
             "epoch" if k != Time => match k {
                 Date => date(-UNIX / DAY),
@@ -497,9 +499,11 @@ impl Session {
         if lower == "allballs" { return Ok((self.parse(Time,src)?, Some(Zone::east(0)?))); }
         if lower == "now" { return Ok((self.parse(Time,src)?, None)); }
         let (t, zone, day) = civil(Time,src,&lower,self)?;
-        let zone = match zone {
-            None => return Ok((t, None)),
-            Some(z) => z,
+        let zone = match (zone,day) {
+            (Some(z),_) => z,
+            // The date chooses between the session's summer and winter time.
+            (None,Some(_)) => self.zone,
+            (None,None) => return Ok((t, None)),
         };
         // A zone with one offset needs no date, as in pg_get_timezone_offset.
         if !zone.dynamic() {

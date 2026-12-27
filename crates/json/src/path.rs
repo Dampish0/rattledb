@@ -194,7 +194,7 @@ fn precedence(op: &str) -> u8 {
     match op {
         "||" => 1,
         "&&" => 2,
-        "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "starts" | "like_regex" | "is" => 3,
+        "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "starts" | "starts with" | "like_regex" | "is" => 3,
         "+" | "-" => 4,
         "*" | "/" | "%" => 5,
         _ => 0,
@@ -464,7 +464,7 @@ impl Expr {
     fn print(&self, out: &mut String, parent: u8) {
         let p = match self {
             Binary(op, _, _) => precedence(op),
-            Regex(_, _) => 3,
+            Regex(_, _) => 6,
             Unary(op, _) if op == "-" || op == "+" => 6,
             _ => 8,
         };

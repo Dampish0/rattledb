@@ -42,6 +42,32 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- `CREATE TABLE AS` or `CREATE VIEW` with a column of type `record`, such as `CREATE TABLE t AS SELECT row(1, 2) AS r`, is refused as in PostgreSQL (42P16). In 0.5.0 it left a data directory that the server couldn't open again, with all its databases. This version opens such a directory.
+- A `tsvector` with many words, a word over 2,046 bytes, a circle with a negative radius and a very long `tsquery` can be read again after they were stored. Every query of the row failed with `invalid store data`, in 0.5.0 already for a long document with more than 131,072 different words. Rows that 0.5.0 stored are readable again, and PostgreSQL's limits are checked where such values are made.
+- Definitions keep the text search configuration that they name. A generated column, index, `CHECK`, default, view, policy or trigger with `to_tsvector('my_config', ...)` looked up the name in each session's `search_path`: another schema's configuration of the same name gave wrong index entries and values, and `CREATE INDEX` on a table with rows, `REINDEX` and `VACUUM FULL` failed with 42704. The configuration can also be renamed and moved now. The same goes for a plain string as the default of a `regclass` or similar column. Indexes and generated columns that 0.5.0 filled under different search paths need a `REINDEX` or an `UPDATE`.
+- A domain or view with a `COLLATE` of a schema outside the `search_path` works, instead of failing with `42704`, and definitions print the schema of the collation.
+- `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery` no longer leave out the words behind the 32,768th.
+- `ANALYZE` works for tables with large `path`, `polygon`, `tsvector` and `tsquery` values. It failed with `statistics row too large`, and autovacuum with it, so the table had no statistics.
+- A procedure that calls itself and commits can no longer end the server: from about 700 calls deep `COMMIT` and `ROLLBACK` give `54001`. In 0.5.0 any user who may create a procedure can stop the server like this.
+- PL/pgSQL loops that fill or read a large array take time in proportion to its length. Each `a[i] := x`, `a := a || x` and `a[i]` copied the whole array: 80,000 assignments took 30 s, and 1,000,000 take 0.3 s now.
+- A set-returning function with several `OUT` parameters gives all its rows in a select list, not only the first.
+- `INSERT`, `UPDATE` and `DELETE ... RETURNING ... INTO` in PL/pgSQL work for columns of the user's own types. They failed with `type with OID ... does not exist`.
+- Subscripts of type `bigint` or `numeric` work, as in `a[count(*)]`, and so do assignments of such values to elements of `integer[]` columns.
+- `#variable_conflict`, `plpgsql.variable_conflict`, `plpgsql.check_asserts` and assignments to parts of `jsonb` variables work in PL/pgSQL. A name such as `t.id` that means both a field of a variable and a column gives `42702` instead of the variable's value.
+- In PL/pgSQL, `WITH ... SELECT INTO` takes the first of several rows, `WHILE` and `LOOP` leave `FOUND` alone, a `FOR` over a query without rows sets its variables to NULL, `r.d[2] := x` works on a row that is still NULL, and a record with fewer or more fields than a row variable can be assigned to it.
+- One statement can no longer use up the server's memory, and end it, with a `VALUES` list of millions of rows, a large binary `jsonb` or array parameter, many large arguments in one call or row, `array_fill` of long texts, or endless notices. It fails with `53200` as others do.
+- A `regclass`, `regtype` or other object name that a statement stores in a `text` or `varchar` column is stored as the name. `INSERT INTO t SELECT 'orders'::regclass` stored the OID, without an error. The same holds for casts to `varchar(n)` and `char(n)`, `array_to_string`, and what `unnest` makes of an array of them.
+- `WITH RECURSIVE` works before `INSERT`, `UPDATE` and `DELETE`. It failed with `relation "x" does not exist`.
+- `real` and `double precision` print the same digits as PostgreSQL where two shortest forms read back alike: `8099.03125::real` is `8099.0312`, and `1e23` is `9.999999999999999e+22`.
+- Binary parameters of arrays of enums, composite types and domains are read. The bytes themselves were taken for the value: `INSERT INTO t(moods) VALUES ($1)` stored something like `\x000000010000...`, without an error, or failed with `22P03`. Composite values may now have fields of the user's own types, and a field of the wrong type gives 42804 as in PostgreSQL.
+- `VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY` and the like after another statement of the same pipeline give 25001. They ran, and committed what came before them.
+- `LOCK TABLE` works in functions, `DO` blocks and queries of several statements. It asked for a transaction block.
+- Executing a finished portal of an `INSERT` or another statement without rows again gives 55000, and an `INSERT ... RETURNING` that is fetched in parts reports the rows of the last part. `EXECUTE` of a statement that doesn't exist yet can be parsed. `int2vector` and `oidvector` have a binary form.
+- `x = ANY ('...'::text)` and the like, without an array, give 42809 instead of an error about an operator `#any=`.
+- `'orders'::regtype` and `to_regtype('orders')` find the row type of a table or view.
+- Dates written without separators may be followed by a zone name or a time with an offset, and may have years of five digits. `timetz` input may have a date without a zone.
+- A JSON `null` cast to a number or `boolean` gives `22023`, as in PostgreSQL 17, instead of NULL.
+- `PREPARE TRANSACTION` after making or removing a large object gives `0A000` and rolls back. It failed with `invalid store data`, and the server then refused every write until a restart.
 - `UNION`, `INTERSECT`, `EXCEPT`, `VALUES`, `COALESCE`, `CASE`, `GREATEST`, `LEAST`, `ARRAY[...]` and `USING` over different string types have the type of the first one, as in PostgreSQL, instead of `text`. Blanks at the end of a `char(n)` no longer keep equal values apart in a `UNION`.
 - `DECLARE CURSOR` after a write in the same transaction no longer makes all other writers wait until the transaction ends.
 - `WHERE ctid = ...`, `ctid IN (...)` and `WHERE CURRENT OF` go straight to the row. They read the whole table for each statement: a loop that updates 8,000 rows through a cursor took 36 s and takes 0.1 s.

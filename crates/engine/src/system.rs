@@ -159,7 +159,7 @@ pub(super) fn vector(ty: Type, s: &str) -> Value {
     let items: Vec<_> = s.split_whitespace().map(|n| types::parse_text(ty,n).ok()).collect();
     let n = i32::try_from(items.len()).unwrap_or(0);
     types::Array::new(if n==0 {Vec::new()} else {vec![(n,0)]},items)
-        .map_or(N,|a| Value::Array(ty,Box::new(a)))
+        .map_or(N,|a| Value::Array(ty,std::sync::Arc::new(a)))
 }
 
 pub(super) fn vector_text(v: &Value) -> Option<String> {

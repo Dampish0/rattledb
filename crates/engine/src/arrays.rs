@@ -47,7 +47,7 @@ pub fn construct(ty: Type, values: &[Value], nested: bool) -> Res<Value> {
     if empty && nonempty {
         return Err(SqlError::new("2202E","multidimensional arrays must have array expressions with matching dimensions".to_string()));
     }
-    Ok(Value::Array(element,Box::new(agg.finish().unwrap_or_else(Array::empty))))
+    Ok(Value::Array(element,std::sync::Arc::new(agg.finish().unwrap_or_else(Array::empty))))
 }
 
 fn sliced(name: &str) -> bool { name.chars().skip(4).any(|c| c != 'i') }
@@ -154,7 +154,7 @@ fn fill(args: &[Value],ty: Type) -> Res<Value> {
         }
         None => for n in &sizes { dims.push((*n,1)); },
     }
-    Ok(Value::Array(ty.element().ok_or_else(bad)?,Box::new(array::Array::fill(item(value.clone()),&dims)?)))
+    Ok(Value::Array(ty.element().ok_or_else(bad)?,std::sync::Arc::new(array::Array::fill(item(value.clone()),&dims)?)))
 }
 
 /// How many of the sorted thresholds are not above the value.
@@ -228,10 +228,11 @@ fn subscript(name: &str,args: &[Value],ty: Type) -> Res<Value> {
         (true,false) => a.assign(&subs,item(iter.next().ok_or_else(bad)?.clone()))?,
         (true,true) => match iter.next() {
             Some(Array(_,source)) => a.assign_slice(&ranges,source)?,
-            _ => return Ok(args.first().cloned().unwrap_or(Null)),
+            // Nothing changes, but a NULL array becomes an empty one.
+            _ => a.clone(),
         }
     };
-    Ok(Array(t,Box::new(result)))
+    Ok(Array(t,std::sync::Arc::new(result)))
 }
 
 pub fn apply(name: &str,args: &[Value],ty: Type) -> Res<Value> {
@@ -271,7 +272,7 @@ pub fn apply(name: &str,args: &[Value],ty: Type) -> Res<Value> {
         _ => return Ok(Null),
     };
     let val = if arg.is_null() { None } else { Some(arg) };
-    let wrap = |v| Array(t,Box::new(v));
+    let wrap = |v| Array(t,std::sync::Arc::new(v));
     let int = |i: Option<i32>| i.map(Int4).unwrap_or(Null);
     Ok(match (name,arg) {
         ("array_ndims",_) => int(a.ndims()),

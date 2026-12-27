@@ -245,7 +245,7 @@ mod tests {
 
     fn ints(v: &[Option<i32>]) -> Value {
         let a = Array::new(vec![(v.len() as i32, 1)], v.iter().map(|x| x.map(Value::Int4)).collect()).unwrap();
-        Value::Array(Type::Int4, Box::new(a))
+        Value::Array(Type::Int4, std::sync::Arc::new(a))
     }
 
     #[test]

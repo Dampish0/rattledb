@@ -1003,7 +1003,7 @@ impl Engine {
         if let Err(e) = self.recheck(false).and_then(|_| self.fire_events(false)) { self.timing.state().modes = saved; return Err(e); }
         self.timing.checked();
         let mut result = QueryResult::command("SET CONSTRAINTS".to_string());
-        if !self.explicit {
+        if !self.explicit && !self.implicit_block && !self.stack.nested() {
             result = result.with_notice("WARNING",SqlError::new("25P01","SET CONSTRAINTS can only be used in transaction blocks".to_string()));
         }
         Ok(result)

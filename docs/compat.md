@@ -145,7 +145,7 @@ Known differences, kept out of those files:
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
 | A recursive query whose arms are `varchar(n)` or `char(n)` and another string type | 42804, for the lengths differ | runs, without a length |
-| An error in the text of an enum, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
+| An error in an enum, composite, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
 | `coalesce(name_column, "char_column")` | 42804 | the `name` value |
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
@@ -238,7 +238,7 @@ operation has no `Subquery Scan` nodes.
 
 | Case | PostgreSQL 17 | rattleDB |
 |---|---|---|
-| `PREPARE TRANSACTION` after DDL | accepted | 0A000, and rolls back |
+| `PREPARE TRANSACTION` after DDL, after making, removing or extending a large object by a page, or after an UPDATE with more changes than a [write set](locks.md) may hold | accepted | 0A000, and rolls back |
 | A prepared transaction with a statement that ran on the [serialized path](locks.md#what-runs-privately) | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
 | A prepared transaction that wrote rows, then a serialized write of the database, such as DROP VIEW or ALTER TYPE | waits only on the tables it uses | waits for any table |
