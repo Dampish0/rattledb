@@ -29,6 +29,8 @@ pub(super) struct Path<'a> {
     pub wanted: Vec<bool>,
     /// The places of the rows, if the index has been read already.
     known: Option<Vec<Tid>>,
+    /// Where they are if they are few, in the order they are stored.
+    few: Option<Vec<Tid>>,
     /// The only places where a row can match, as `ctid` is compared with them.
     pub at: Option<Vec<Tid>>,
     /// Those places come from the statement itself, which knows that there may
@@ -180,7 +182,8 @@ fn lasting(b: &Bound) -> bool {
     own && b.children().into_iter().all(lasting)
 }
 
-fn settle(engine: &Engine,arg: &mut Bound) {
+/// Compute what has the same value for every row of the statement.
+pub(super) fn settle(engine: &Engine,arg: &mut Bound) {
     if matches!(arg.kind,Kind::Const(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Param(_)) || !constant(arg) { return; }
     if let Ok(v) = eval(&Execution::new(engine),arg,&[],&[]) {
         if !lasting(arg) { engine.momentary.set(true); }
@@ -266,6 +269,9 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
 
 /// How many rows `Path::stored_order` gathers at most.
 const SHORT_READ: usize = 256;
+
+/// How many keys or rows are looked for together.
+const TOGETHER: usize = 128;
 
 /// How many rows a LIMIT asks for, as `Path::fewer` guesses.
 const SOONER: usize = 16;
@@ -545,6 +551,10 @@ impl<'a> Path<'a> {
         (self.index.is_none() || self.known.is_some()) && self.at.is_none() && self.parts.is_empty() && !self.nothing && self.lens.is_none()
     }
 
+    /// Whether `whole` can be true, now or after `settle`: not if it looks up
+    /// one key.
+    pub fn spacious(&self) -> bool { self.index.is_none() || self.gathers() }
+
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
 
@@ -562,22 +572,45 @@ impl<'a> Path<'a> {
         let rows = tx.about(table.oid).unwrap_or(0);
         // The rows that a serializable transaction reads this way count one by one.
         if rows < query::parallel::LARGE || tx.ssi_session().is_some() { return Ok(()); }
-        let mut tids = Vec::new();
-        for (lo, hi) in &self.spans {
-            tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
-                tids.push(tid);
-                Ok(tids.len() <= rows / 4)
-            })?;
-            engine.engine.check_cancel()?;
-        }
+        let mut tids = self.places(engine.engine, &tx, index, rows / 4)?;
         if tids.len() > rows / 4 {
             self.index = None;
             self.spans.clear();
         } else if tids.len() > SHORT_READ {
             engine.hold(tids.len().saturating_mul(std::mem::size_of::<Tid>()))?;
             self.known = Some(tids);
+        } else {
+            tids.sort();
+            self.few = Some(tids);
         }
         Ok(())
+    }
+
+    /// Where the rows of the spans of `index` are, in that order. It stops
+    /// when there are more than `most`.
+    fn places(&self, engine: &Engine, tx: &Txn, index: &Index, most: usize) -> Result<Vec<Tid>, SqlError> {
+        let mut tids = Vec::new();
+        let mut single = self.spans.len() > 1;
+        for span in &self.spans { single = single && Self::alone(tx, index, span); }
+        for spans in self.spans.chunks(TOGETHER) {
+            engine.check_cancel()?;
+            if tids.len() > most { break; }
+            if single {
+                let keys: Vec<&[Value]> = spans.iter().map(|(lo,_)| lo.key.as_slice()).collect();
+                if let Some(found) = tx.by_keys(index.oid, &keys)? {
+                    tids.extend(found.into_iter().flatten());
+                    continue;
+                }
+            }
+            for (lo, hi) in spans {
+                tx.range(index.oid, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
+                    tids.push(tid);
+                    Ok(tids.len() <= most)
+                })?;
+                if tids.len() > most { break; }
+            }
+        }
+        Ok(tids)
     }
 
     /// `scan` where `visit` has no use for the rows that don't pass `sieve`.
@@ -665,16 +698,11 @@ impl<'a> Path<'a> {
     /// they are stored. PostgreSQL gives them like that too, from a table or
     /// bitmap scan, and programs come to rely on it. A longer read stays in
     /// index order, so that a LIMIT can still stop it early.
-    fn stored_order(&self, tx: &Txn, index: u32) -> Result<Option<Vec<Tid>>, SqlError> {
+    fn stored_order(&self, engine: &Engine, tx: &Txn, index: &Index) -> Result<Option<Vec<Tid>>, SqlError> {
+        if self.few.is_some() { return Ok(self.few.clone()); }
         if self.ordered || !self.gathers() { return Ok(None); }
-        let mut tids = Vec::new();
-        for (lo, hi) in &self.spans {
-            tx.range(index, lo.edge(), hi.edge(), Direction::Forward, |_, tid| {
-                tids.push(tid);
-                Ok(tids.len() <= SHORT_READ)
-            })?;
-            if tids.len() > SHORT_READ { return Ok(None); }
-        }
+        let mut tids = self.places(engine, tx, index, SHORT_READ)?;
+        if tids.len() > SHORT_READ { return Ok(None); }
         tids.sort();
         Ok(Some(tids))
     }
@@ -744,42 +772,48 @@ impl<'a> Path<'a> {
         if self.probe.is_some() { tx.read_relation(table.oid)?; }
         let mut getter = tx.getter(table.oid)?;
         let mut row = Vec::new();
-        let mut visit = |tid: Tid| {
+        let mut visit = |getter: &mut store::Getter<'_>, tid: Tid| {
             if !getter.read(tid, wanted, &mut row)? { return Err(dangling()); }
             visit(tid, &mut row)
         };
         if let Some(tids) = &self.known {
-            for &tid in tids.get(tx.share(tids.len())).unwrap_or_default() {
-                engine.check_cancel()?;
-                if !visit(tid)? { break; }
-            }
+            read_all(engine, &mut getter, tids.get(tx.share(tids.len())).unwrap_or_default(), &mut visit)?;
             return Ok(());
         }
         if let Some(probe) = &self.probe {
-            for tid in probe.tids(engine,&tx,index.oid)? { if !visit(tid)? { break; } }
+            for tid in probe.tids(engine,&tx,index.oid)? { if !visit(&mut getter, tid)? { break; } }
             return Ok(());
         }
         let direction = if self.backward { Direction::Backward } else { Direction::Forward };
-        if let Some(tids) = self.stored_order(&tx, index.oid)? {
-            for tid in tids {
-                engine.check_cancel()?;
-                if !visit(tid)? { break; }
-            }
-            return Ok(());
-        }
+        if let Some(tids) = self.stored_order(engine, &tx, index)? { return read_all(engine, &mut getter, &tids, &mut visit); }
         for span in &self.spans {
             engine.check_cancel()?;
             let (lo, hi) = span;
             let alone = Self::alone(&tx, index, span);
             let mut more = true;
             tx.range(index.oid, lo.edge(), hi.edge(), direction, |_, tid| {
-                more = visit(tid)?;
+                more = visit(&mut getter, tid)?;
                 Ok(more && !alone)
             })?;
             if !more { break; }
         }
         Ok(())
     }
+}
+
+/// Give `visit` the rows at `tids`, one after the other, until it has enough.
+fn read_all(engine: &Engine, getter: &mut store::Getter<'_>, tids: &[Tid], visit: &mut dyn FnMut(&mut store::Getter<'_>, Tid) -> Result<bool, SqlError>) -> Result<(), SqlError> {
+    for tids in tids.chunks(TOGETHER) {
+        engine.check_cancel()?;
+        // Rows of the same page follow each other in memory as it is.
+        let apart = tids.windows(2).filter(|w| matches!(w,[a,b] if a.0 != b.0)).count();
+        if apart > tids.len() / 2 { getter.expect(tids)?; }
+        for &tid in tids {
+            engine.check_cancel()?;
+            if !visit(getter, tid)? { return Ok(()); }
+        }
+    }
+    Ok(())
 }
 
 /// The columns whose values name a text search configuration.

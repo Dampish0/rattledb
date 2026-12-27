@@ -1,0 +1,306 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table kl (id int primary key, v int, note text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into kl select n, n * 2, 'row ' || n from generate_series(1, 30000) n where n % 7 <> 0;
+--
+tag: INSERT 0 25715
+
+=== #3 (line 4)
+analyze kl;
+--
+tag: ANALYZE
+
+=== #4 (line 5)
+select id, v, note from kl where id = any (array[5, 29999, 14, 12000, 5, null, -3, 40000, 1]) order by id;
+--
+columns: id (int4 23) | v (int4 23) | note (text 25)
+row: 1 | 2 | row 1
+row: 5 | 10 | row 5
+row: 12000 | 24000 | row 12000
+row: 29999 | 59998 | row 29999
+tag: SELECT 4
+
+=== #5 (line 6)
+select id from kl where id in (29998, 3, 21, 15000, 8);
+--
+columns: id (int4 23)
+row: 3
+row: 8
+row: 15000
+row: 29998
+tag: SELECT 4
+
+=== #6 (line 7)
+select count(*), sum(v), min(note) from kl where id = any (array(select g * 13 from generate_series(1, 200) g));
+--
+columns: count (int8 20) | sum (int8 20) | min (text 25)
+row: 172 | 448708 | row 1014
+tag: SELECT 1
+
+=== #7 (line 8)
+select count(*), sum(v), max(note) from kl where id = any (array(select g * 11 from generate_series(1, 2000) g));
+--
+columns: count (int8 20) | sum (int8 20) | max (text 25)
+row: 1715 | 37745730 | row 9999
+tag: SELECT 1
+
+=== #8 (line 9)
+select count(*) from kl where id = any ('{}'::int[]);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #9 (line 10)
+select count(*) from kl where id = any (null::int[]);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #10 (line 11)
+select id, v from kl where id = any (array[100, 20000, 300]) and v > 500 order by id desc;
+--
+columns: id (int4 23) | v (int4 23)
+row: 20000 | 40000
+row: 300 | 600
+tag: SELECT 2
+
+=== #11 (line 12)
+select id from kl where id = any (array[25000, 24000, 23000, 22000]) order by id limit 2;
+--
+columns: id (int4 23)
+row: 22000
+row: 23000
+tag: SELECT 2
+
+=== #12 (line 13)
+prepare pick(int[]) as select id, note from kl where id = any ($1) order by id;
+--
+tag: PREPARE
+
+=== #13 (line 14)
+execute pick('{9,18,27,10000,20000}');
+--
+columns: id (int4 23) | note (text 25)
+row: 9 | row 9
+row: 18 | row 18
+row: 27 | row 27
+row: 10000 | row 10000
+row: 20000 | row 20000
+tag: SELECT 5
+
+=== #14 (line 15)
+execute pick('{7,14}');
+--
+columns: id (int4 23) | note (text 25)
+tag: SELECT 0
+
+=== #15 (line 16)
+execute pick('{29999,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}');
+--
+columns: id (int4 23) | note (text 25)
+row: 1 | row 1
+row: 2 | row 2
+row: 3 | row 3
+row: 4 | row 4
+row: 5 | row 5
+row: 6 | row 6
+row: 8 | row 8
+row: 9 | row 9
+row: 10 | row 10
+row: 11 | row 11
+row: 12 | row 12
+row: 13 | row 13
+row: 15 | row 15
+row: 16 | row 16
+row: 17 | row 17
+row: 18 | row 18
+row: 19 | row 19
+row: 29999 | row 29999
+tag: SELECT 18
+
+=== #16 (line 18)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #17 (line 19)
+update kl set v = -1 where id = any (array[9, 20000, 7]);
+--
+tag: UPDATE 2
+transaction status: T
+
+=== #18 (line 20)
+delete from kl where id in (18, 10000);
+--
+tag: DELETE 2
+transaction status: T
+
+=== #19 (line 21)
+insert into kl values (7, 70, 'new');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #20 (line 22)
+select id, v, note from kl where id = any (array[7, 9, 18, 10000, 20000, 27]) order by id;
+--
+columns: id (int4 23) | v (int4 23) | note (text 25)
+row: 7 | 70 | new
+row: 9 | -1 | row 9
+row: 27 | 54 | row 27
+row: 20000 | -1 | row 20000
+tag: SELECT 4
+transaction status: T
+
+=== #21 (line 23)
+update kl set id = id + 100000 where id in (27, 7);
+--
+tag: UPDATE 2
+transaction status: T
+
+=== #22 (line 24)
+execute pick('{7,27,100007,100027}');
+--
+columns: id (int4 23) | note (text 25)
+row: 100007 | new
+row: 100027 | row 27
+tag: SELECT 2
+transaction status: T
+
+=== #23 (line 25)
+rollback;
+--
+tag: ROLLBACK
+
+=== #24 (line 26)
+select id, v from kl where id = any (array[7, 9, 18, 10000, 20000, 27]) order by id;
+--
+columns: id (int4 23) | v (int4 23)
+row: 9 | 18
+row: 18 | 36
+row: 27 | 54
+row: 10000 | 20000
+row: 20000 | 40000
+tag: SELECT 5
+
+=== #25 (line 27)
+update kl set v = v + 1 where id = any (array[9, 20000, 7, 11, 13]) returning id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 9 | 19
+row: 11 | 23
+row: 13 | 27
+row: 20000 | 40001
+tag: UPDATE 4
+
+=== #26 (line 28)
+begin isolation level serializable;
+--
+tag: BEGIN
+transaction status: T
+
+=== #27 (line 29)
+select id, v from kl where id in (9, 20000, 7, 11) order by id;
+--
+columns: id (int4 23) | v (int4 23)
+row: 9 | 19
+row: 11 | 23
+row: 20000 | 40001
+tag: SELECT 3
+transaction status: T
+
+=== #28 (line 30)
+commit;
+--
+tag: COMMIT
+
+=== #29 (line 32)
+create table kl2 (a int, b text, c int, primary key (a, b));
+--
+tag: CREATE TABLE
+
+=== #30 (line 33)
+insert into kl2 select n % 500, 'b' || n / 500, n from generate_series(0, 24999) n;
+--
+tag: INSERT 0 25000
+
+=== #31 (line 34)
+create index on kl2 (c);
+--
+tag: CREATE INDEX
+
+=== #32 (line 35)
+analyze kl2;
+--
+tag: ANALYZE
+
+=== #33 (line 36)
+select a, b, c from kl2 where a in (3, 499, 77) and b = 'b7' order by a;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 3 | b7 | 3503
+row: 77 | b7 | 3577
+row: 499 | b7 | 3999
+tag: SELECT 3
+
+=== #34 (line 37)
+select a, b, c from kl2 where a = 5 and b = any (array['b1', 'b49', 'b50', null]) order by b;
+--
+columns: a (int4 23) | b (text 25) | c (int4 23)
+row: 5 | b1 | 505
+row: 5 | b49 | 24505
+tag: SELECT 2
+
+=== #35 (line 38)
+select count(*), sum(c) from kl2 where a = any (array[1, 2, 3]);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 150 | 1837800
+tag: SELECT 1
+
+=== #36 (line 39)
+select a, b from kl2 where c in (24999, 0, 12345, 25000) order by c;
+--
+columns: a (int4 23) | b (text 25)
+row: 0 | b0
+row: 345 | b24
+row: 499 | b49
+tag: SELECT 3
+
+=== #37 (line 40)
+create temp table klt (id int primary key, v text);
+--
+tag: CREATE TABLE
+
+=== #38 (line 41)
+insert into klt select n, 't' || n from generate_series(1, 1000) n;
+--
+tag: INSERT 0 1000
+
+=== #39 (line 42)
+select * from klt where id = any (array[3, 999, 1001, 500]) order by id;
+--
+columns: id (int4 23) | v (text 25)
+row: 3 | t3
+row: 500 | t500
+row: 999 | t999
+tag: SELECT 3
+
+=== #40 (line 43)
+drop table kl, kl2, klt;
+--
+tag: DROP TABLE
+
+=== #41 (line 44)
+deallocate pick;
+--
+tag: DEALLOCATE

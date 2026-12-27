@@ -224,9 +224,19 @@ pub struct Getter<'a> {
     tx: &'a Txn,
     rel: u32,
     finder: Option<crate::leaves::Finder<'a,crate::leaves::RowEntry>>,
+    /// Rows that were looked for together, in the order they are read in.
+    ahead: std::vec::IntoIter<crate::snapshot::Sight>,
 }
 
 impl Getter<'_> {
+    /// Says which rows `read` will be asked for next, in that order. Then they
+    /// are looked for together, which is faster if they are far apart.
+    pub fn expect(&mut self, tids: &[Tid]) -> Result<(), SqlError> {
+        if self.finder.is_none() { return Ok(()); }
+        if let Some(view) = self.tx.sight(self.rel)? { self.ahead = view.sights(self.rel, tids).into_iter(); }
+        Ok(())
+    }
+
     /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
     /// no such row.
     pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
@@ -235,11 +245,18 @@ impl Getter<'_> {
             *row = found;
             return Ok(true);
         };
-        let Some((_, (slot, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
+        let sight = self.ahead.next();
+        let (slot, bytes) = match sight.as_ref().and_then(|s| s.at(tid)) {
+            Some(found) => found,
+            None => match finder.seek(&tid)? {
+                Some((_, (slot, _, bytes))) => (slot, bytes.as_slice()),
+                None => return Ok(false),
+            },
+        };
         if tid.1 != u16::MAX {
             if let (Some(s), Some(view)) = (&self.tx.ssi, &self.tx.snapshot) { s.read_tuple(self.rel, view.identity(self.rel, *slot))?; }
         }
-        codec::decode_into(bytes.as_slice(), keep, row)?;
+        codec::decode_into(bytes, keep, row)?;
         Ok(true)
     }
 }
@@ -323,7 +340,7 @@ impl Txn {
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
     /// How many edits that is. Each pair of a new index counts as one.
     pub fn edit_count(&self) -> usize {
-        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), _ => 1 }))
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), Edit::Renew(_, new) => new.count(), _ => 1 }))
     }
 
     /// Whether a table got a new file, which `edit_count` doesn't show.
@@ -518,12 +535,22 @@ impl Txn {
         }
     }
 
+    /// Where the rows with these keys are in the unique btree `index`, in the
+    /// order of the keys. None if it has to be read key by key.
+    pub fn by_keys(&self, index: u32, keys: &[&[Value]]) -> Result<Option<Vec<Option<Tid>>>, SqlError> {
+        if self.temp.contains(index) || self.ssi.is_some() || self.private.enabled { return Ok(None); }
+        match self.sight(index)? {
+            Some(view) => view.sought_all(index, keys).map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
         let finder = match self.sight(rel)? {
             Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
             _ => None,
         };
-        Ok(Getter { tx: self, rel, finder })
+        Ok(Getter { tx: self, rel, finder, ahead: Vec::new().into_iter() })
     }
 
     /// No state lock or heap pin survives a callback. Subqueries can scan

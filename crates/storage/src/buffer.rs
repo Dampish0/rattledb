@@ -315,6 +315,15 @@ impl BufferPool {
         Ok(())
     }
 
+    /// A page whose next change replaces all of it. So it comes empty, and its
+    /// file isn't read. The caller makes that change before anyone may look.
+    pub fn pin_blank(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {
+        let mut guard = self.pin(rel, n, false)?;
+        self.fill(&mut guard.data, &[0; PAGE_SIZE]);
+        guard.dirty = true;
+        Ok(WriteGuard(guard))
+    }
+
     /// Without `load` a page that isn't in the pool comes with whatever the
     /// frame had. The caller must fill it before anyone else can look.
     fn pin(&self, rel: u32, n: u32, load: bool) -> Result<ReadGuard<'_>, SqlError> {

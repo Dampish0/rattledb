@@ -221,6 +221,30 @@ source using the SELECT join executor. Each target row uses the first
 match in execution order. Make the match unique for deterministic results.
 A bare star includes joined inputs. Use target_alias.* for only the target.
 
+### Many rows
+
+An UPDATE that changes no key, in a table of 64 rows or more, makes the new rows in
+several threads, by the rules for [parallel scans](parallel.md#when), locks them
+together and writes them as one block (`trigger/renewal.rs`). For a row that
+somebody else has, it waits, and computes that row anew from what it has become, as for a
+single row. The statement goes row by row if
+
+- it has RETURNING, a system column, a sub-query, a volatile or user-defined
+  function, or sets a part of an array;
+- the table is temporary, partitioned, inherited or behind a view, or it has a
+  row trigger, a row level security policy, a generated column, or a
+  column of a domain or a user-defined type;
+- a SET column is in an index or a foreign key, or an index of the table is
+  partial, over an expression or not a B-tree;
+- an unfinished statement around it, such as one that called a function with
+  this UPDATE, may still come to the table's rows;
+- the transaction is SERIALIZABLE or has added rows before, to any table.
+
+A join with FROM is made by the session's thread. `WHERE id IN (SELECT ...)`, where
+the sub-query reads nothing of the row around it, runs that query first in a table of
+1000 rows or more. It looks the values up in an index on `id` if they are at most an
+eighth as many as the table's rows. That holds for SELECT and DELETE, too.
+
 `COPY (INSERT ... RETURNING ...) TO` sends the rows that the statement
 returns, also for UPDATE, DELETE, MERGE and a WITH that contains one. The
 statement runs like it does alone. Without RETURNING, or with rules that

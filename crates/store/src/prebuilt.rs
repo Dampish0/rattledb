@@ -94,7 +94,7 @@ impl Txn {
     /// the way is left to the install, which can do without.
     pub fn prebuild(&mut self, store: &Store, helpers: usize) {
         self.prebuilt = None;
-        if !self.private.enabled || self.private.log.len() < LEAST { return; }
+        if !self.private.enabled || self.edit_count() < LEAST { return; }
         // Together with the set, the pages stay within the budget. That leaves
         // them a quarter of it at least.
         let limit = self.journal.limit;

@@ -30,6 +30,8 @@ pub enum Change {
     /// row, and the key in each index. They're needed because the row may
     /// not fit where it is, which only the install finds out.
     Rewrite(u32,Tid,Arc<Vec<u8>>,Vec<(u32,Vec<Value>)>),
+    /// The same for many rows of a table.
+    Renew(u32,Arc<crate::Renewal>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -100,6 +102,8 @@ pub(crate) struct Writes {
     pub(crate) meter: Option<Arc<Meter>>,
     /// The rows of others that this changed.
     touched: Arc<BTreeSet<(u32,Tid)>>,
+    /// And those that `Edit::Renew` changed, by their tables.
+    renewals: Vec<(u32,Arc<crate::Renewal>)>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
@@ -124,6 +128,8 @@ fn weight(e:&Edit) -> usize {
         Edit::Row(_,_,Some((_,v))) => v.len() / 2,
         Edit::Pair(_,v,..) => v.len(),
         Edit::Define(_,_,Some(v)) => v.len(),
+        // Both share it all.
+        Edit::Renew(_,new) => new.held() / 2,
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
@@ -180,6 +186,19 @@ impl Store {
         let most = db.pool.frames() / SHARE;
         let mut pages = BTreeSet::new();
         for (_,edit) in &tx.private.edits {
+            if let Edit::Renew(rel,new) = edit {
+                if tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
+                let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) else { continue; };
+                let (mut last,mut left) = (None,most);
+                // They are logged as they will be.
+                for row in new.iter() {
+                    if last == Some(row.0.0) { continue; }
+                    let Some(n) = left.checked_sub(1) else { break; };
+                    left = n;
+                    last = Some(row.0.0);
+                    db.pool.warm(phys,row.0.0);
+                }
+            }
             let Edit::Row(rel,Some(tid),_) = edit else { continue };
             if synthetic(*tid) || tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
             // The snapshot knows the files. The state would too, but whoever
@@ -479,10 +498,11 @@ impl Txn {
     /// The overlay of a newer root. A large set isn't staged once more for
     /// each commit of others, unless that is less work than theirs.
     pub(crate) fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
-        if self.private.edits.len() >= LARGE {
+        let edits = self.edit_count();
+        if edits >= LARGE {
             if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
                 let mut image = root.fork(meter)?;
-                if image.follow_up(base,own,self.private.edits.len())? { return Ok(image); }
+                if image.follow_up(base,own,edits)? { return Ok(image); }
             }
         }
         self.overlay(root)
@@ -578,6 +598,9 @@ impl Txn {
                 if !synthetic(*tid) { Arc::make_mut(&mut self.private.touched).insert((*rel,*tid)); }
             }
         }
+        // There are as many as the log still has.
+        let left = self.private.log.iter().filter(|c| matches!(c,Change::Renew(..))).count();
+        self.private.renewals.truncate(left);
         let root = self.private.base.clone().ok_or_else(corrupt)?;
         if self.defers() {
             self.postpone(root);
@@ -608,6 +631,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
+                Edit::Renew(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -699,7 +723,15 @@ impl Txn {
     }
 
     /// Whether this transaction made the row or changed it.
-    fn own(&self,rel:u32,tid:Tid) -> bool { synthetic(tid) || self.private.touched.contains(&(rel,tid)) }
+    fn own(&self,rel:u32,tid:Tid) -> bool {
+        synthetic(tid) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+    }
+
+    /// The same for all rows of `Edit::Renew`, after it was appended.
+    pub(crate) fn note_renewal(&mut self,rel:u32,new:Arc<crate::Renewal>) { self.private.renewals.push((rel,new)); }
+
+    /// Whether the set may have rows that are new.
+    pub(crate) fn has_new_rows(&self) -> bool { self.private.next != 0 }
 
     pub(crate) fn stage(&mut self,rel:u32,old:Option<Tid>,row:Option<&[Value]>) -> Result<Tid,SqlError> {
         let tid = match old {
@@ -939,6 +971,7 @@ impl Txn {
         tx.locks = self.locks.clone();
         tx.ssi = self.ssi.clone();
         tx.private.touched = self.private.touched.clone();
+        tx.private.renewals = self.private.renewals.clone();
         Ok(Some(tx))
     }
 
@@ -1097,6 +1130,12 @@ impl Txn {
                         }
                     }
                     Edit::Row(rel, None, None) => out.record_rel_all(*rel),
+                    Edit::Renew(rel,new) => for row in new.iter() {
+                        match identity(view, *rel, row.0) {
+                            Some(id) => out.record_tuple(*rel, id),
+                            None => out.record_rel_all(*rel),
+                        }
+                    },
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
                     Edit::Clear(rel) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
@@ -1123,7 +1162,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1215,6 +1254,7 @@ impl Txn {
                     if !self.index_edit(*index,key,tid,false)? || !self.index_edit(*index,key,physical,true)? { return Err(corrupt()); }
                 }
             }
+            Change::Renew(rel,new) => self.apply_renewal(moved,*rel,new)?,
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }

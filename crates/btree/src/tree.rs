@@ -294,7 +294,7 @@ impl Btree {
     /// `publish` of a leaf with one more key, or without the one that was
     /// found. That is done in the page itself, after the log has it: nothing
     /// is wrong with a page that was searched.
-    fn publish_key(&self, n: u32, g: &mut WriteGuard<'_>, place: &Place, key: Option<&[u8]>,
+    pub(crate) fn publish_key(&self, n: u32, g: &mut WriteGuard<'_>, place: &Place, key: Option<&[u8]>,
         horizon: u64, append: &mut Append<'_>) -> Result<(), SqlError> {
         let slot = place.slot as u16;
         let op = match key {

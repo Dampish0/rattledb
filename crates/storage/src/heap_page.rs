@@ -442,10 +442,13 @@ pub fn holds(slots: usize, bytes: usize) -> bool {
 
 /// A new page with each of these tuples in its slot. The slots rise, and those
 /// left out are vacant.
-pub fn laid(rows: &[(u16, &[u8])]) -> Result<Box<Page>, SqlError> {
+pub fn laid(rows: &[(u16, &[u8])]) -> Result<Box<Page>, SqlError> { laid_among(0, rows) }
+
+/// `laid` with at least this many slots.
+fn laid_among(slots: u16, rows: &[(u16, &[u8])]) -> Result<Box<Page>, SqlError> {
     let mut p = Box::new([0; PAGE_SIZE]);
     init(&mut p);
-    let slots = rows.last().map_or(0, |r| usize::from(r.0).saturating_add(1));
+    let slots = rows.last().map_or(0, |r| usize::from(r.0).saturating_add(1)).max(usize::from(slots));
     if !holds(slots, rows.iter().fold(0usize, |n, r| n.saturating_add(r.1.len()))) { return Err(corrupt()); }
     let mut upper = PAGE_SIZE;
     let mut next = 0u16;
@@ -459,6 +462,58 @@ pub fn laid(rows: &[(u16, &[u8])]) -> Result<Box<Page>, SqlError> {
     let lower = HEADER_SIZE.saturating_add(slots.saturating_mul(LINE));
     page::set_header(&mut p, Header { lsn: 0, page_type: HEAP, flags: 0, lower: lower as u16, upper: upper as u16 });
     Ok(p)
+}
+
+/// Which of these new tuples have to go elsewhere, so that the page can hold
+/// the others: as few as possible from the end. They are given by their slots
+/// in rising order.
+pub fn crowded(p: &Page, new: &[(u16, &[u8])]) -> Result<Vec<bool>, SqlError> {
+    let slots = slots(p)?;
+    let mut size = 0usize;
+    for slot in 0..slots { size = size.saturating_add(get(p, slot)?.map_or(0, |tuple| tuple.len())); }
+    for (slot, bytes) in new {
+        let old = get(p, *slot)?.ok_or_else(corrupt)?.len();
+        size = size.saturating_sub(old).saturating_add(bytes.len());
+    }
+    let mut gone = vec![false; new.len()];
+    for (gone, (_, bytes)) in gone.iter_mut().zip(new).rev() {
+        if holds(usize::from(slots), size) { break; }
+        *gone = true;
+        size = size.saturating_sub(bytes.len());
+    }
+    Ok(gone)
+}
+
+/// The page with new bytes for these tuples, given by their slots in rising
+/// order, or without them, and which of them it took. One after the other,
+/// each is left as it was if the page can't hold what it is to be.
+pub fn renewed(p: &Page, new: &[(u16, Option<&[u8]>)]) -> Result<(Box<Page>, Vec<bool>), SqlError> {
+    let slots = slots(p)?;
+    let mut rows: Vec<(u16, &[u8])> = Vec::with_capacity(usize::from(slots));
+    for slot in 0..slots { if let Some(tuple) = get(p, slot)? { rows.push((slot, tuple)); } }
+    let mut size = rows.iter().fold(0usize, |n, r| n.saturating_add(r.1.len()));
+    // What goes makes room for those before it, too.
+    let mut gone = Vec::new();
+    for (slot, _) in new.iter().filter(|(_, bytes)| bytes.is_none()) {
+        size = size.saturating_sub(get(p, *slot)?.ok_or_else(corrupt)?.len());
+        gone.push(*slot);
+    }
+    let mut taken = Vec::with_capacity(new.len());
+    let mut at = 0usize;
+    for (slot, bytes) in new {
+        while rows.get(at).map_or(false, |r| r.0 < *slot) { at = at.saturating_add(1); }
+        let row = rows.get_mut(at).filter(|r| r.0 == *slot).ok_or_else(corrupt)?;
+        let Some(bytes) = bytes else { taken.push(true); continue; };
+        let next = size.saturating_sub(row.1.len()).saturating_add(bytes.len());
+        let fits = holds(usize::from(slots), next);
+        if fits {
+            row.1 = bytes;
+            size = next;
+        }
+        taken.push(fits);
+    }
+    if !gone.is_empty() { rows.retain(|r| gone.binary_search(&r.0).is_err()); }
+    Ok((laid_among(slots, &rows)?, taken))
 }
 
 /// Preserve the TID, packing on growth only. False means a page move is needed.
@@ -494,6 +549,37 @@ mod tests {
         assert!(laid(&[(1, &[1, 2, 3, 4]), (5, &long)]).is_err() && laid(&[(5, &[1]), (5, &[1])]).is_err());
         let empty = laid(&[]).unwrap();
         assert!(validate(&empty) == Ok(()) && slots(&empty) == Ok(0));
+    }
+
+    /// New tuples take the place of the old ones while there is room, and each
+    /// page on the way there could have been.
+    #[test]
+    fn renews_what_fits() {
+        let old = vec![1u8; 1000];
+        let mut p = laid(&[(0, &old), (2, &old), (3, &old), (4, &old), (5, &old), (6, &old), (7, &old), (9, &old)]).unwrap();
+        delete(&mut p, 9).unwrap();
+        let (long, short) = (vec![2u8; 1500], vec![3u8; 10]);
+        let new: Vec<(u16, Option<&[u8]>)> = vec![(0, Some(&long)), (2, Some(&long)), (3, Some(&long)), (5, Some(&short)), (6, Some(&long))];
+        let (q, taken) = renewed(&p, &new).unwrap();
+        assert!(taken == vec![true, true, false, true, true]);
+        assert!(validate(&q) == Ok(()) && slots(&q) == Ok(10));
+        for (slot, row) in [(0u16, Some(&long)), (1, None), (2, Some(&long)), (3, Some(&old)), (4, Some(&old)), (5, Some(&short)), (6, Some(&long)), (7, Some(&old)), (9, None)] {
+            assert!(get(&q, slot) == Ok(row.map(|r| r.as_slice())));
+        }
+        for slot in [1, 9, 20] {
+            for new in [None, Some(short.as_slice())] { assert!(renewed(&p, &[(slot, new)]).is_err()); }
+            assert!(crowded(&p, &[(slot, &short)]).is_err());
+        }
+        assert!(renewed(&p, &[(2, Some(&short)), (0, Some(&short))]).is_err());
+        // Without the last two, there is room for all others.
+        let all: Vec<(u16, &[u8])> = [0, 2, 3, 4, 5, 6, 7].iter().map(|slot| (*slot, long.as_slice())).collect();
+        let gone = crowded(&p, &all).unwrap();
+        assert!(gone == vec![false, false, false, false, false, true, true]);
+        let new: Vec<(u16, Option<&[u8]>)> = all.iter().zip(&gone).map(|(r, gone)| (r.0, (!gone).then_some(r.1))).collect();
+        let (q, taken) = renewed(&p, &new).unwrap();
+        assert!(!taken.contains(&false) && validate(&q) == Ok(()));
+        for (slot, row) in &new { assert!(get(&q, *slot) == Ok(*row)); }
+        assert!(crowded(&p, &[(0, &short), (7, &long)]) == Ok(vec![false, false]));
     }
 
     /// A row changed at any place gives the page that has the new row from the

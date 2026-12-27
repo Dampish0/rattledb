@@ -930,7 +930,8 @@ impl Plan {
         let mark = engine.engine.memory.mark();
         // A number stays the same as one of this type.
         let same = crate::hashing::numbered(from) && (ty == from || ty == Type::Int8) && self.targets.first().map_or(false,|t| t.bound.ty == from);
-        let gathered = if same { self.gathered(engine)? } else { None };
+        let asked = engine.memo()?.rows.contains_key(&id);
+        let gathered = if same && !asked { self.gathered(engine)? } else { None };
         engine.engine.memory.release(mark);
         if let Some(g) = gathered {
             members.null = g.null;
@@ -939,9 +940,11 @@ impl Plan {
             engine.memo()?.members.insert(id, members.clone());
             return Ok(Some(members));
         }
-        let rows = self.execute(engine,&[])?;
+        // The choice of a path may have asked for them already.
+        let known = engine.memo()?.rows.get(&id).cloned();
+        let rows = match known { Some(rows) => rows, None => Arc::new(self.execute(engine,&[])?) };
         engine.engine.memory.release(mark);
-        for r in rows {
+        for r in rows.iter() {
             let v = types::cast_in(r.first().unwrap_or(&Value::Null), from, ty, engine.engine.clock()?)?;
             members.add(engine, &v)?;
         }

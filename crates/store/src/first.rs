@@ -171,8 +171,8 @@ impl Reader {
 
 /// An image that isn't complete yet.
 pub struct First {
-    image: Image,
-    budget: Budget,
+    pub(super) image: Image,
+    pub(super) budget: Budget,
 }
 
 impl First {
@@ -255,7 +255,7 @@ impl First {
                     self.image.forget(rel);
                     for (index,_) in &fresh.pairs { self.image.forget(*index); }
                 }
-                Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
+                Edit::Renew(rel,_) | Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
             }
         }
         Ok(true)
@@ -304,13 +304,11 @@ impl First {
     /// As an image to go on from with `Txn::prepare_image`, which reads the
     /// relations that are still missing, the definitions and the sizes. The
     /// caller holds the installer lease, and `follow` has had every commit.
-    pub fn finish(self, store: &Store) -> Result<SnapshotGuard,SqlError> {
-        let First { mut image, budget } = self;
+    pub fn finish(mut self, store: &Store) -> Result<SnapshotGuard,SqlError> {
+        self.renew(store)?;
+        let First { image, budget } = self;
         let db = &store.inner;
         let s = db.lock()?;
-        for rel in image.files.keys() {
-            if s.names.phys(store.space(),rel) != image.files.get(&rel).copied() { image.forget(rel); }
-        }
         // No commit has this version, so nothing of it is kept.
         let changes = ChangeBatch { xid: 0, csn: 0, end: 0, schema: u64::MAX, reset: true, count: 0 };
         Ok(SnapshotGuard(Arc::new(Root::new(image,changes,&budget,db,&s,store.space())?)))
@@ -319,7 +317,7 @@ impl First {
 
 impl Image {
     /// Leave a relation out if it is there.
-    fn forget(&mut self, rel: u32) {
+    pub(super) fn forget(&mut self, rel: u32) {
         if self.sizes.contains_key(&rel) { self.remove(rel); }
     }
 }
