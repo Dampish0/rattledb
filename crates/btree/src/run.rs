@@ -1,12 +1,17 @@
 //! Many pairs at once, in order: every leaf is read and written once,
-//! however many of them it gets or loses.
+//! however many of them it gets or loses. Where a leaf gets or loses only a
+//! few, they are changed in the page itself, as single pairs are.
 
 use std::cmp::Ordering;
 use storage::{page, PAGE_SIZE};
 use types::SqlError;
 use crate::{internal, key, Append, Btree, BtreeOp, Tid};
 use crate::node::{Item, Meta, Node, CAPACITY};
+use crate::raw::Raw;
 use crate::scan::after;
+
+/// Taking a leaf apart costs as much as about so many single changes.
+const FEW: usize = 8;
 
 /// A pair as a leaf stores it.
 pub struct NewPair {
@@ -61,7 +66,43 @@ fn logical(key: &[u8]) -> &[u8] {
     key.get(..key.len().saturating_sub(6)).unwrap_or_default()
 }
 
+/// Whether fewer than `FEW` keys of a run belong in this leaf: `key` is within
+/// it, and `later`, which comes so many after it, isn't. Behind the last key
+/// there may be room for all of them.
+fn sparse(leaf: &Raw, key: &[u8], later: Option<&[u8]>) -> Result<bool, SqlError> {
+    let Some(last) = leaf.last()? else { return Ok(false); };
+    Ok(key <= last && later.map_or(true, |k| k > last))
+}
+
 impl Btree {
+    /// Add one pair of a run in place. None if it goes with the next ones, or
+    /// if the leaf has to be looked at as a whole. False if it can't be there.
+    fn put_one(&self, meta: &Meta, pair: &NewPair, later: Option<&NewPair>, horizon: u64, append: &mut Append<'_>)
+        -> Result<Option<bool>, SqlError> {
+        if meta.root == 0 { return Ok(None); }
+        let (n, mut g) = self.descend(meta, Some(&pair.key), false)?;
+        let leaf = Raw::leaf(g.page()?)?;
+        if !sparse(&leaf, &pair.key, later.map(|p| p.bytes()))? || !leaf.fits(&pair.key) { return Ok(None); }
+        let place = leaf.find(Some(&pair.key), false)?;
+        if place.found() { return Ok(Some(false)); }
+        if pair.alone && !leaf.lone(&place, logical(&pair.key))? { return Ok(None); }
+        self.publish_key(n, &mut g, &place, Some(&pair.key), horizon, append)?;
+        Ok(Some(true))
+    }
+
+    /// Take out one key of a run in place. None if it goes with the next
+    /// ones, and false if it isn't there.
+    fn take_one(&self, meta: &Meta, key: &[u8], later: Option<&[u8]>, horizon: u64, append: &mut Append<'_>)
+        -> Result<Option<bool>, SqlError> {
+        let (n, mut g) = self.descend(meta, Some(key), false)?;
+        let leaf = Raw::leaf(g.page()?)?;
+        if !sparse(&leaf, key, later)? { return Ok(None); }
+        let place = leaf.find(Some(key), false)?;
+        if !place.found() { return Ok(Some(false)); }
+        self.publish_key(n, &mut g, &place, None, horizon, append)?;
+        Ok(Some(true))
+    }
+
     /// The leaf where `key` belongs. The caller has the structure to itself.
     fn place(&self, meta: &Meta, key: &[u8]) -> Result<Place, SqlError> {
         let mut block = meta.root;
@@ -115,6 +156,13 @@ impl Btree {
         let mut left = pairs;
         let mut roomy = false;
         while let Some(first) = left.first() {
+            if !roomy {
+                match self.put_one(&meta, first, left.get(FEW), *lock, append)? {
+                    Some(true) => { left = left.get(1..).ok_or_else(internal)?; continue; }
+                    Some(false) => return Ok(false),
+                    None => {}
+                }
+            }
             let mut at = self.place(&meta, &first.key)?;
             let mut size = at.leaf.used();
             let mut count = 0usize;
@@ -176,6 +224,11 @@ impl Btree {
         self.complete(&mut meta, *lock, append)?;
         let mut left = keys;
         while let Some(first) = left.first() {
+            if let Some(found) = self.take_one(&meta, first, left.get(FEW).copied(), *lock, append)? {
+                gone = gone.saturating_add(usize::from(found));
+                left = left.get(1..).ok_or_else(internal)?;
+                continue;
+            }
             let mut at = self.place(&meta, first)?;
             let count = left.iter().take_while(|k| at.high.as_ref().map_or(true, |h| **k < h.as_slice())).count().max(1);
             let mut doomed = left.get(..count).ok_or_else(internal)?.iter().peekable();

@@ -1,0 +1,134 @@
+-- An UPDATE of many rows whose keys stay is made as one block. It must do what
+-- one row after the other would.
+CREATE TABLE bu (id int PRIMARY KEY, a int, name text, pad text);
+CREATE INDEX bu_a ON bu (a);
+INSERT INTO bu SELECT i, i * 7 % 1000, 'Name ' || i, repeat('x', 40) FROM generate_series(1, 3000) i;
+ALTER TABLE bu ADD COLUMN c int;
+UPDATE bu SET c = a * 2;
+SELECT count(*), sum(c), min(c), max(c), count(*) FILTER (WHERE c = a * 2) FROM bu;
+SELECT count(DISTINCT xmin::text) FROM bu;
+UPDATE bu SET c = NULL WHERE id % 3 = 0;
+SELECT count(*), count(c) FROM bu;
+UPDATE bu SET c = 0 WHERE c IS NULL;
+SELECT count(*), sum(c) FROM bu WHERE c = 0;
+UPDATE bu SET c = 0 WHERE c IS NULL;
+-- Several columns, each read as it was before.
+ALTER TABLE bu ADD COLUMN d int, ADD COLUMN low text, ADD COLUMN at timestamptz;
+UPDATE bu SET c = d, d = c, low = lower(name), at = now();
+SELECT count(c), sum(d), min(low), max(low), count(DISTINCT at) FROM bu;
+UPDATE bu SET (c, d) = (d, c), pad = pad || id WHERE id BETWEEN 1000 AND 2500;
+SELECT count(c), count(d), sum(length(pad)) FROM bu;
+-- The keys still find their rows, whether they have moved or not.
+SET enable_seqscan = off;
+SELECT id, a, c, low FROM bu WHERE id IN (1, 1000, 1001, 2500, 3000) ORDER BY id;
+SELECT count(*), sum(id) FROM bu WHERE a = 77;
+SELECT count(*) FROM bu WHERE id BETWEEN 990 AND 1010;
+RESET enable_seqscan;
+-- In batches.
+UPDATE bu SET c = NULL;
+UPDATE bu SET c = id WHERE id BETWEEN 1 AND 500;
+UPDATE bu SET c = id WHERE id IN (SELECT id FROM bu WHERE c IS NULL ORDER BY id LIMIT 300);
+SELECT count(c), sum(c), max(c) FROM bu;
+UPDATE bu SET c = id WHERE id IN (SELECT id::bigint FROM bu WHERE c IS NULL ORDER BY id LIMIT 200);
+UPDATE bu SET c = -c WHERE id IN (SELECT CASE WHEN g % 2 = 0 THEN g END FROM generate_series(1, 100) g);
+UPDATE bu SET c = 1 WHERE id IN (SELECT id FROM bu WHERE id < 0);
+UPDATE bu SET c = c + 1 WHERE id NOT IN (SELECT id FROM bu WHERE id > 20);
+SELECT count(c), sum(c), max(c) FROM bu;
+UPDATE bu SET c = 5 WHERE id IN (SELECT 1 / (id - id) FROM bu WHERE id < 5);
+SELECT count(*), sum(a) FROM bu WHERE id IN (SELECT a FROM bu WHERE id < 200);
+DELETE FROM bu WHERE id IN (SELECT id FROM bu ORDER BY id DESC LIMIT 100);
+SELECT count(*), max(id) FROM bu;
+-- From another table. One row there may go with several here.
+CREATE TABLE bus (id int PRIMARY KEY, x int);
+INSERT INTO bus SELECT i, i * 3 FROM generate_series(1, 2000) i;
+UPDATE bu SET c = s.x FROM bus s WHERE s.id = bu.id;
+SELECT count(*) FROM bu WHERE c = id * 3;
+UPDATE bu b SET d = s.x + b.a FROM bus s WHERE s.id = b.a AND s.x > 300;
+SELECT count(d), sum(d) FROM bu;
+-- An error leaves nothing.
+UPDATE bu SET c = 100 / (id - 2000);
+UPDATE bu SET c = id * 2000000;
+SELECT count(*) FROM bu WHERE c = id * 3;
+ALTER TABLE bu ADD COLUMN n numeric(6, 2) DEFAULT 1, ADD COLUMN s smallint, ADD COLUMN v varchar(3);
+UPDATE bu SET n = id / 7.0;
+SELECT sum(n), max(n) FROM bu;
+UPDATE bu SET n = id * 100;
+UPDATE bu SET s = id * 20;
+UPDATE bu SET v = name WHERE id > 5;
+UPDATE bu SET v = 'abc';
+ALTER TABLE bu ALTER COLUMN n SET NOT NULL;
+UPDATE bu SET n = NULLIF(id, 700);
+ALTER TABLE bu ADD CONSTRAINT bu_small CHECK (n < 2000);
+UPDATE bu SET n = id;
+UPDATE bu SET n = id % 1000;
+UPDATE bu SET c = 1;
+SELECT count(*), sum(n), min(v), max(v), sum(c), count(s) FROM bu;
+-- Taken back, in part or as a whole.
+BEGIN;
+UPDATE bu SET c = 2;
+SAVEPOINT a;
+UPDATE bu SET c = c + id WHERE id <= 1000;
+SELECT count(*), sum(c) FROM bu;
+UPDATE bu SET c = 100 / (c - 2);
+ROLLBACK TO a;
+SELECT count(*), sum(c) FROM bu;
+UPDATE bu SET c = c * 10, pad = repeat('y', 200) WHERE id > 1500;
+DELETE FROM bu WHERE id = 1501;
+UPDATE bu SET id = 9000 WHERE id = 1502;
+INSERT INTO bu (id, a, n) VALUES (1501, 1, 2);
+UPDATE bu SET c = c + 1;
+COMMIT;
+SELECT count(*), sum(c), sum(length(pad)) FROM bu;
+SELECT id, c, length(pad) FROM bu WHERE id IN (1500, 1501, 1502, 1503, 9000) ORDER BY id;
+BEGIN;
+UPDATE bu SET c = 0;
+ROLLBACK;
+SELECT sum(c) FROM bu;
+-- What looks at single rows.
+UPDATE bu SET c = id WHERE id < 100 RETURNING id = c;
+CREATE TABLE bul (what text, n bigint);
+CREATE FUNCTION bu_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_LEVEL = 'ROW' THEN new.c := -1; RETURN new; END IF; INSERT INTO bul SELECT TG_WHEN, sum(c) FROM bu; RETURN NULL; END $$;
+CREATE TRIGGER bu_before BEFORE UPDATE ON bu FOR EACH STATEMENT EXECUTE FUNCTION bu_note();
+CREATE TRIGGER bu_after AFTER UPDATE ON bu FOR EACH STATEMENT EXECUTE FUNCTION bu_note();
+UPDATE bu SET c = 3;
+SELECT * FROM bul;
+CREATE TRIGGER bu_row BEFORE UPDATE ON bu FOR EACH ROW WHEN (old.id > 2000) EXECUTE FUNCTION bu_note();
+UPDATE bu SET c = 4;
+SELECT c, count(*) FROM bu GROUP BY c ORDER BY c;
+DROP TRIGGER bu_row ON bu;
+DROP TRIGGER bu_before ON bu;
+DROP TRIGGER bu_after ON bu;
+-- Foreign keys: the referring columns, the key and the others.
+CREATE TABLE buf (id int PRIMARY KEY REFERENCES bu, r int REFERENCES bu DEFERRABLE INITIALLY DEFERRED, c int);
+INSERT INTO buf SELECT i, i, i FROM generate_series(1, 1000) i;
+UPDATE buf SET c = c + 1;
+UPDATE bu SET c = 6;
+UPDATE buf SET r = r + 100;
+SELECT count(*), sum(r), sum(c) FROM buf;
+BEGIN;
+UPDATE buf SET r = 100000;
+UPDATE buf SET c = 0;
+COMMIT;
+SELECT count(*), sum(r), sum(c) FROM buf;
+-- A generated column, a partial index and one on an expression.
+CREATE TABLE bug (id int, c int, g int GENERATED ALWAYS AS (c * 2) STORED);
+INSERT INTO bug SELECT i FROM generate_series(1, 500) i;
+UPDATE bug SET c = id;
+SELECT sum(g) FROM bug;
+CREATE TABLE bui (id int, c int, d int, t text);
+INSERT INTO bui SELECT i, i, i, 'T' || i FROM generate_series(1, 500) i;
+CREATE INDEX ON bui (d) WHERE c > 0;
+UPDATE bui SET c = -c WHERE id > 250;
+CREATE INDEX ON bui (lower(t));
+UPDATE bui SET t = 'U' || id;
+SET enable_seqscan = off;
+SELECT count(*) FROM bui WHERE d > 0 AND c > 0;
+SELECT id FROM bui WHERE lower(t) = 'u77';
+RESET enable_seqscan;
+-- Long rows, before and after.
+DROP INDEX bui_lower_idx;
+UPDATE bui SET t = repeat('long' || id, 3000) WHERE id <= 100;
+UPDATE bui SET t = 'short' || id WHERE id > 20;
+SELECT count(*), sum(length(t)), min(left(t, 8)) FROM bui;
+DROP TABLE buf, bus, bug, bui, bul, bu;
+DROP FUNCTION bu_note;

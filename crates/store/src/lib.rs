@@ -15,6 +15,8 @@ mod held;
 pub use slab::{Flat, Layer, Slab};
 pub use slab_pairs::FlatKeys;
 mod renew;
+mod renewals;
+pub use renewals::{Packed, Renewal};
 mod renewing;
 mod run;
 pub use run::Moved;
@@ -58,6 +60,8 @@ mod tests;
 mod load_tests;
 #[cfg(test)]
 mod relay_tests;
+#[cfg(test)]
+mod renewals_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field};
 pub use storage::Tid;
@@ -67,7 +71,7 @@ use codec::Input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use storage::{BufferPool, DataFiles, Heap, WalFlush};

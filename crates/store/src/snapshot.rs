@@ -56,6 +56,9 @@ struct Index {
 pub enum Edit {
     Row(u32, Option<Tid>, Option<(Tid,Arc<Vec<u8>>)>),
     Pair(u32, Vec<u8>, Tid, bool),
+    /// New versions of many rows, whose places and keys stay. Only private
+    /// sets hold this.
+    Renew(u32, Arc<crate::Renewal>),
     /// A new empty heap, or a new empty index. Only private sets hold this
     /// and the two below: the installer's image reads the store instead.
     Create(u32),
@@ -78,7 +81,7 @@ pub enum Edit {
 
 impl Edit {
     pub(crate) fn relation(&self) -> u32 {
-        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
             | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Define(r,..) => *r }
     }
 }
@@ -286,6 +289,13 @@ impl Image {
                     if old.is_some() { return Err(corrupt()); }
                     self.charge(weight,limit)?;
                 }
+            }
+            Edit::Renew(rel,new) => {
+                let first = self.number()?;
+                self.next = u64::try_from(new.count()).ok().and_then(|n| self.next.checked_add(n)).ok_or_else(exhausted)?;
+                let (old,weight) = self.rows.get_mut(rel).ok_or_else(corrupt)?.renew_all(new.parts(),first,self.next,&self.home)?;
+                self.bytes = self.bytes.checked_sub(old).ok_or_else(corrupt)?;
+                self.charge(weight,limit)?;
             }
             Edit::Pair(rel,key,tid,add) => {
                 let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;

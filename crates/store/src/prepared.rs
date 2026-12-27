@@ -384,7 +384,7 @@ impl Txn {
                     Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                Edit::Renew(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
                     | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));

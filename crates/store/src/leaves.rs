@@ -94,6 +94,8 @@ pub(crate) trait Entry: Clone {
     fn version(&self) -> u64;
     /// Go on as what `old` was, whose place it takes: a row keeps its number.
     fn succeed(&mut self, _old: &Self) {}
+    /// Take this number for its version.
+    fn number(&mut self, _version: u64) {}
     /// What it has in a buffer.
     fn bytes(&self) -> Option<&Bytes>;
     /// A number that never falls from one key to a later one.
@@ -167,6 +169,7 @@ impl Entry for RowEntry {
     fn weight(&self) -> usize { self.1.2.len().saturating_add(48) }
     fn version(&self) -> u64 { self.1.1 }
     fn succeed(&mut self, old: &RowEntry) { self.1.0 = old.1.0; }
+    fn number(&mut self, version: u64) { self.1.1 = version; }
     fn bytes(&self) -> Option<&Bytes> { Some(&self.1.2) }
     #[inline]
     fn head(key: &Tid) -> u64 { u64::from(key.0) << 16 | u64::from(key.1) }
@@ -1830,6 +1833,47 @@ impl<T: Entry> Pages<T> {
         Ok(weight)
     }
 
+    /// `renew` for many entries in rising order, all of which are here. Each
+    /// leaf is copied once. Their versions are numbered from `first` on, and
+    /// `newest` is no less than the last. Returns what the old ones and the
+    /// new ones weigh.
+    pub(crate) fn renew_all(&mut self, parts: &[Cut<T>], first: u64, newest: u64, home: &Home) -> Result<(usize,usize),SqlError> {
+        if home.cache.is_none() { self.made.clear(); }
+        let (mut before,mut after) = (0usize,0usize);
+        let mut version = first;
+        let mut new = Through { parts, part: 0, at: 0 };
+        while let Some(e) = new.next() {
+            let at = self.twig(e.key());
+            let twig = self.twigs.at(at).ok_or_else(corrupt)?.clone();
+            let mut leaves = Vec::with_capacity(twig.leaves.len());
+            for leaf in &twig.leaves.all() {
+                if new.next().map_or(true, |e| *e.key() > leaf.last) { leaves.push(leaf.clone()); continue; }
+                let items = Leaf::load(leaf,false)?;
+                let mut now = Vec::with_capacity(items.len());
+                for old in items.iter() {
+                    let Some(e) = new.next().filter(|e| e.key() == old.key()) else { now.push(old.clone()); continue; };
+                    let mut e = e.clone();
+                    e.succeed(old);
+                    e.number(version);
+                    version = version.checked_add(1).ok_or_else(corrupt)?;
+                    before = before.saturating_add(old.weight());
+                    after = after.saturating_add(e.weight());
+                    now.push(e);
+                    new.step();
+                }
+                // One that isn't there, or that was given twice.
+                if new.next().map_or(false, |e| *e.key() <= leaf.last) { return Err(corrupt()); }
+                for leaf in divide(now,newest,home)? {
+                    self.made.push(leaf.last.clone());
+                    leaves.push(leaf);
+                }
+            }
+            if new.next().map_or(false, |e| *e.key() <= twig.last) { return Err(corrupt()); }
+            self.regrow(at,&leaves,home)?;
+        }
+        Ok((before,after))
+    }
+
     /// Take away entries, given by their keys in rising order. Each leaf is
     /// copied once however many of them it loses. Returns what they weighed.
     pub(crate) fn cut(&mut self, keys: &[T::Key], home: &Home) -> Result<usize,SqlError> {
@@ -1921,6 +1965,21 @@ pub(crate) struct Cut<T: Entry> {
     pub items: Arc<Vec<T>>,
     bytes: usize,
     held: usize,
+}
+
+/// The entries of some leaves, one after the other.
+struct Through<'a,T: Entry> { parts: &'a [Cut<T>], part: usize, at: usize }
+
+impl<'a,T: Entry> Through<'a,T> {
+    fn next(&self) -> Option<&'a T> { self.parts.get(self.part)?.items.get(self.at) }
+
+    fn step(&mut self) {
+        self.at = self.at.saturating_add(1);
+        if self.parts.get(self.part).map_or(false, |p| self.at >= p.items.len()) {
+            self.part = self.part.saturating_add(1);
+            self.at = 0;
+        }
+    }
 }
 
 /// Cut entries in rising order into leaves that have some room.

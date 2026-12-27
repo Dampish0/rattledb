@@ -255,7 +255,7 @@ impl First {
                     self.image.forget(rel);
                     for (index,_) in &fresh.pairs { self.image.forget(*index); }
                 }
-                Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
+                Edit::Renew(rel,_) | Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
             }
         }
         Ok(true)

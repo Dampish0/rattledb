@@ -568,6 +568,22 @@ impl Engine {
         let key_change = assignments.map_or(true,|values|tables.iter().chain(below.values()).any(|m| m.table.indexes.iter().any(|ix|
             ix.unique() && ix.eligible() && values.iter().any(|(i,_)|events.beneath(*i).map_or(false,|i| ix.keys.contains(&m.slot(i)))))));
         let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
+        if let Some(values) = assignments.filter(|_| !calls && !at && system == 0 && policy.is_none() && read.is_none() && below.is_empty()) {
+            let checks = if tables.len() == 1 && plan.spacious() { events.renews(self,table,filter.as_ref(),values)? } else { None };
+            if let Some((checks,values)) = checks {
+                self.finding(|| plan.settle(&execution,table))?;
+                if plan.whole() {
+                    let renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks);
+                    let found = self.finding(|| {
+                        let packed = renewal.find(&execution,&plan,(&lookup,&sources))?;
+                        renewal.lock(&execution,packed,(&lookup,&sources))
+                    })?;
+                    self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                    events.renew(self,found)?;
+                    return events.finish(self);
+                }
+            }
+        }
         let ahead = policy.as_ref().or(read.as_ref()).map_or(Vec::new(),|f| f.ahead(self,&access::terms(filter.as_ref()),table.columns.len()));
         let mut collect = |part:&Table,home:u32,tid:Option<store::Tid>,old:Row,under:Option<Row>| -> Result<bool,SqlError> {
             // A row that a statement of the same WITH wrote is out of reach.

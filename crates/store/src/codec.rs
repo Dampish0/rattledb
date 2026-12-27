@@ -46,6 +46,11 @@ pub(crate) fn add_unstamped(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, 
     encode(out,row)
 }
 
+/// Whether a row says that this transaction wrote it.
+pub(crate) fn written_by(row: &[u8], xmin: u32) -> bool {
+    row.first() == Some(&2) && row.get(1..5) == Some(&xmin.to_le_bytes()[..])
+}
+
 /// Put the writer's id into a row that has been encoded without it.
 pub(crate) fn mark_writer(bytes: &mut [u8], xmin: u32) -> Result<(), SqlError> {
     bytes.get_mut(1..5).ok_or_else(corrupt)?.copy_from_slice(&xmin.to_le_bytes());

@@ -182,7 +182,8 @@ fn lasting(b: &Bound) -> bool {
     own && b.children().into_iter().all(lasting)
 }
 
-fn settle(engine: &Engine,arg: &mut Bound) {
+/// Compute what has the same value for every row of the statement.
+pub(super) fn settle(engine: &Engine,arg: &mut Bound) {
     if matches!(arg.kind,Kind::Const(_) | Kind::Column(_) | Kind::WireColumn(..) | Kind::Param(_)) || !constant(arg) { return; }
     if let Ok(v) = eval(&Execution::new(engine),arg,&[],&[]) {
         if !lasting(arg) { engine.momentary.set(true); }
@@ -549,6 +550,10 @@ impl<'a> Path<'a> {
     pub fn whole(&self) -> bool {
         (self.index.is_none() || self.known.is_some()) && self.at.is_none() && self.parts.is_empty() && !self.nothing && self.lens.is_none()
     }
+
+    /// Whether `whole` can be true, now or after `settle`: not if it looks up
+    /// one key.
+    pub fn spacious(&self) -> bool { self.index.is_none() || self.gathers() }
 
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
