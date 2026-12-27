@@ -2,7 +2,8 @@
 use crate::{advance, corrupt, invalid, io_error, Lsn};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use types::SqlError;
 
 pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
@@ -15,11 +16,15 @@ const AHEAD: u64 = 1024 * 1024;
 /// How much of the log after a record `Past` reads along with it.
 pub(crate) const NEAR: u64 = 64 * 1024;
 
-/// Write zeros from `at`, where the file stands, to the end of that piece.
-fn fill(mut file: &File, at: u64, size: u64) -> Result<(), SqlError> {
-    let past = at % AHEAD;
-    if past == 0 { return Ok(()); }
-    let mut left = AHEAD.saturating_sub(past).min(size.saturating_sub(at));
+/// The smallest segment that is prepared beforehand.
+const PREPARED: u64 = 16 * AHEAD;
+
+/// The next segment while it is being prepared, and when it is ready. Their
+/// names aren't those of segments, so nothing else takes them for one.
+const DRAFT: &str = "spare.tmp";
+const SPARE: &str = "spare";
+
+fn zeros(mut file: &File, mut left: u64) -> Result<(), SqlError> {
     let zeros = vec![0u8; 64 * 1024];
     while left > 0 {
         let n = (left as usize).min(zeros.len());
@@ -27,6 +32,13 @@ fn fill(mut file: &File, at: u64, size: u64) -> Result<(), SqlError> {
         left = left.saturating_sub(n as u64);
     }
     Ok(())
+}
+
+/// Write zeros from `at`, where the file stands, to the end of that piece.
+fn fill(file: &File, at: u64, size: u64) -> Result<(), SqlError> {
+    let past = at % AHEAD;
+    if past == 0 { return Ok(()); }
+    zeros(file, AHEAD.saturating_sub(past).min(size.saturating_sub(at)))
 }
 
 pub(crate) fn check_size(size: u64) -> Result<(), SqlError> {
@@ -45,6 +57,12 @@ pub(crate) struct Segments {
     pub(crate) dir: String,
     pub(crate) size: u64,
     directory: File,
+    /// The file that `reserve` works on, and how much of it is on disk.
+    draft: Mutex<Option<(File, u64)>>,
+    /// `SPARE` is there, full of zeros and on disk.
+    ready: AtomicBool,
+    /// The start of the last segment that was made from it.
+    filled: AtomicU64,
 }
 
 impl Segments {
@@ -58,7 +76,75 @@ impl Segments {
         }
         let directory = File::open(&name).map_err(io_error)?;
         directory.try_lock().map_err(|_| SqlError::new("55P03", "cannot lock WAL directory".to_string()))?;
-        Ok(Segments { dir: dir.to_string(), size, directory })
+        // Even a finished one may have been in use as a segment when the
+        // system stopped, and so have records in it.
+        for old in [DRAFT, SPARE] {
+            match fs::remove_file(format!("{}/{}", name, old)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_error(e)),
+                _ => {}
+            }
+        }
+        Ok(Segments { dir: dir.to_string(), size, directory, draft: Mutex::new(None),
+            ready: AtomicBool::new(false), filled: AtomicU64::new(u64::MAX) })
+    }
+
+    /// Prepare the next segment, so that no commit has to write its zeros and
+    /// wait for the disk to record its blocks. Each call writes and syncs one
+    /// piece if one is due while the log ends at `end`, and returns whether.
+    /// The last piece is due when three quarters of the segment before are used.
+    pub(crate) fn reserve(&self, end: Lsn) -> Result<bool, SqlError> {
+        let done = self.prepare(end);
+        // The commits may need its room.
+        if done.is_err() { let _ = fs::remove_file(format!("{}/wal/{}", self.dir, DRAFT)); }
+        done
+    }
+
+    fn prepare(&self, end: Lsn) -> Result<bool, SqlError> {
+        if self.size < PREPARED || self.ready.load(Ordering::Acquire) { return Ok(false); }
+        let used = end % self.size;
+        let mut draft = self.draft.lock().map_err(|_| corrupt("log segment lock"))?;
+        let name = format!("{}/wal/{}", self.dir, DRAFT);
+        let (file, done) = match draft.take() {
+            Some(old) => old,
+            // The log is as long as it was: nobody writes.
+            None if used < AHEAD => return Ok(false),
+            None => {
+                let file = OpenOptions::new().write(true).create(true).truncate(true).open(&name).map_err(io_error)?;
+                file.set_len(self.size).map_err(io_error)?;
+                (file, 0)
+            }
+        };
+        if done >= used.saturating_add(used / 3) && done < self.size {
+            *draft = Some((file, done));
+            return Ok(false);
+        }
+        let n = AHEAD.min(self.size.saturating_sub(done));
+        // After an error the file is given up, and the next call begins again.
+        zeros(&file, n)?;
+        file.sync_data().map_err(io_error)?;
+        let done = done.saturating_add(n);
+        if done < self.size {
+            *draft = Some((file, done));
+        } else {
+            file.sync_all().map_err(io_error)?;
+            fs::rename(&name, format!("{}/wal/{}", self.dir, SPARE)).map_err(io_error)?;
+            self.ready.store(true, Ordering::Release);
+        }
+        Ok(true)
+    }
+
+    /// The file of a segment that begins, which must not exist yet.
+    fn begin(&self, base: Lsn) -> Result<File, SqlError> {
+        let name = path(&self.dir, base);
+        if self.ready.load(Ordering::Acquire) && fs::symlink_metadata(&name).is_err() {
+            fs::rename(format!("{}/wal/{}", self.dir, SPARE), &name).map_err(io_error)?;
+            self.filled.store(base, Ordering::Release);
+            self.ready.store(false, Ordering::Release);
+            return OpenOptions::new().write(true).open(&name).map_err(io_error);
+        }
+        let file = OpenOptions::new().write(true).create_new(true).open(&name).map_err(io_error)?;
+        file.set_len(self.size).map_err(io_error)?;
+        Ok(file)
     }
 
     /// Sync the log from `from` on, with what a killed server had written but
@@ -161,17 +247,17 @@ impl Segments {
             let n = data.len().min(room as usize);
             let file = match open.take() {
                 Some((start, file)) if start == base && offset != 0 => file,
-                _ => Arc::new(OpenOptions::new().write(true).create_new(offset == 0).open(path(&self.dir, base)).map_err(io_error)?),
+                _ if offset == 0 => {
+                    created = true;
+                    Arc::new(self.begin(base)?)
+                }
+                _ => Arc::new(self.handle(base)?),
             };
-            if offset == 0 {
-                file.set_len(self.size).map_err(io_error)?;
-                created = true;
-            }
             let mut out = &*file;
             out.seek(SeekFrom::Start(offset)).map_err(io_error)?;
             out.write_all(data.get(..n).ok_or_else(|| corrupt("short WAL buffer"))?).map_err(io_error)?;
             let end = offset.saturating_add(n as u64);
-            if offset % AHEAD == 0 || offset / AHEAD != end / AHEAD {
+            if self.filled.load(Ordering::Acquire) != base && (offset % AHEAD == 0 || offset / AHEAD != end / AHEAD) {
                 fill(&file, end, self.size)?;
             }
             if end >= self.size {

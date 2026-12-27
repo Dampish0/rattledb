@@ -263,6 +263,14 @@ impl Wal {
         self.segments.prune(before)
     }
 
+    /// One step towards the next segment, and whether there was one to do. For
+    /// a thread of its own, which calls it again and again. An error harms
+    /// nothing: commits then take the disk space themselves.
+    pub fn reserve(&self) -> Result<bool, SqlError> {
+        let end = self.end_lsn()?;
+        self.segments.reserve(end)
+    }
+
     pub fn flushed_lsn(&self) -> Result<Lsn, SqlError> {
         Ok(self.lock()?.flushed)
     }

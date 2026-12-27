@@ -49,9 +49,15 @@ segments and syncs before reuse.
 Segments are named `wal/{start:016X}`. Default size is 64 MiB. Keep a custom
 size (1 KiB to 1 GiB) fixed across Wal and Reader `with_segment_size` calls
 and `recover_with_segment_size(dir, size, handler)`. New files are extended
-with set_len (zero-filled, potentially sparse). A write that reaches a new
-1 MiB piece of the file fills it with zeros first, so that the syncs after it
-have no new blocks to record. M2 retains history because
+with set_len (zero-filled, potentially sparse). A sync that also has to record
+new blocks of the file takes about twice as long, so the zeros are written and
+synced beforehand: a thread of the server (`Store::reserve_log`) prepares the
+next segment as `wal/spare.tmp`, 1 MiB at a time and a third faster than the
+log grows, and renames it to `wal/spare` when it is complete. The write that
+begins a segment renames that into place. Without one, as after a start or
+with segments below 16 MiB, a write that reaches a new 1 MiB piece of the file
+fills that with zeros itself. A start deletes both files: after a crash of the
+system the spare one may already have records in it. M2 retains history because
 active undo chains and compensation records can reach behind redo. Delete
 obsolete segments once retention tracking exists. No recycling.
 
@@ -99,6 +105,8 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
 
 ## Fuzzy checkpoints
 
+The server's usual checkpoint isn't one of these: see below.
+
 1. Write back pages in the background under the WAL rule. Sync data files
    before excluding their pages from the dirty table. Retain the earliest
    still-needed end for a page dirtied again during writeback. Arrange for
@@ -124,19 +132,39 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    accepting writes. Recovery always checks WAL regardless of the flag.
 
 The server has a thread for checkpoints, one for each 256 MiB of WAL
-(`Store::tend`). It writes back and syncs the dirty pages twice beside the
-writers, then waits until no writer is active and keeps the next one out only
-for the pages changed since. A writer makes a checkpoint itself only when
-1 GiB has come together. Both count from where recovery would start.
-`CHECKPOINT` works the same way (`Store::checkpoint_soon`), but waits for at
-most a second. While one transaction stays active longer, and in a transaction
+(`Store::tend`):
+
+1. It waits until no writer is active, and logs the checkpoint record there,
+   with that same place as the start of recovery and no dirty pages. From here
+   on the first change of each page logs the whole page again. Writers wait
+   only for this step, which needs no disk.
+2. Beside the writers it writes the pages that were dirty at that point, in
+   the order of the files, 128 at a time, and syncs them. It spreads them over
+   the next 80 % of the distance, by how far the log has come, so that the
+   commits' syncs find the disk free. When nobody writes, it goes on every 100
+   ms. A page may have been changed again by then; the log has that.
+3. When all of them are on disk, `krait.control` gets the position of the
+   record. Until then recovery starts at the checkpoint before, and passes
+   this one by.
+
+So the record promises something that isn't true yet, but nobody believes it
+before the control file names it. A standby that meets the record writes back
+all of its own pages first, as before. Another checkpoint that is made during
+step 2, as by `BASE_BACKUP`, takes its place.
+
+A writer makes a checkpoint itself, with the others waiting, only when 1 GiB
+has come together. Both count from where recovery would start. `CHECKPOINT`
+works like the thread (`Store::checkpoint_soon`), but doesn't spread the pages,
+and waits for at most a second for the writer. A pool of fewer than 64 pages is
+written during step 1. While one transaction stays active longer, and in a transaction
 block, the checkpoint is fuzzy, and recovery still starts at the one before.
 
 That distance decides how much a small commit logs. The first change of a page
 after a checkpoint carries the whole page, so with 16 MiB between checkpoints
 a commit that updates one random row of a large table logged about 8 kB, and
-500 bytes with 256 MiB. In return recovery has more to read: about 4 seconds
-for 256 MiB of such commits. (PostgreSQL makes a checkpoint for each 1 GB, or
+500 bytes with 256 MiB. In return recovery has more to read: about 2 seconds
+for 256 MiB of such commits. After a crash during step 2 it reads up to nearly
+twice that distance, as in PostgreSQL. (PostgreSQL makes a checkpoint for each 1 GB, or
 every 5 minutes.)
 
 ### Control file versions
