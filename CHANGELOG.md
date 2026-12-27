@@ -18,9 +18,11 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `RATTLEDB_SNAPSHOT_BYTES` counts what images take in memory, and an eighth more for the allocator. It used to count much more for tables with short rows, which went to the scratch file although there was room: of rows with 100 bytes, 1.8 times as many fit now.
 - After a crash the server is ready sooner: replaying the log of small commits takes about an eighth of the processor time, and a standby needs about a sixth to catch up. With a small `--buffers`, taking back a large transaction no longer waits for the disk at nearly every row: 0.1 s instead of 6.5 s for 6,000 deleted rows in our measurements.
 - Arrays of columns are packed for some thousand rows at a time, as small numbers or places in a list of texts, and conditions compare up to 64 of them at once. Counting with conditions, `ORDER BY ... LIMIT`, groups by a text column and `NOT EXISTS` over 4,000,000 rows take less than a fifth of the processor time in our measurements.
+- A subquery that reads the row around it runs once for each different set of values that it reads, not for each row, and totals such as `n > (SELECT avg(n) FROM b WHERE b.k = a.k)` are found for all of them by reading the table once. With 6,000 rows and 7 keys that query takes 2 ms instead of 540 ms. A join whose `ON` has such a subquery no longer compares every pair of rows. See [queries](docs/query.md).
 
 ### Fixed
 
+- A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
 - A column of a sub-query in `FROM`, a view or a `WITH` query that nothing reads is no longer computed. It raised errors that PostgreSQL doesn't, and cost time.
 - `information_schema.tables`, `views` and `columns` list the system's relations too, and `column_domain_usage` is there.
 - Ordinary roles can no longer read the catalogs that PostgreSQL keeps from them, such as `pg_statistic`, `pg_user_mapping`, `pg_hba_file_rules` and `pg_file_settings`. See [roles](docs/roles.md#private-catalogs).

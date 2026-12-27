@@ -168,6 +168,39 @@ scalar, ARRAY and LATERAL subqueries over tables, views and CTEs. A subquery
 whose WHERE calls a volatile or user-defined function, that locks rows, or
 whose rows need more than 128 MB is still read for every outer row.
 
+What a scalar, EXISTS, IN, ANY or ARRAY subquery answers is kept for the
+statement by the values of all outer columns and outer aggregates that it reads,
+at any depth, so it runs once for each different question and not for each row
+(`query/answers.rs`). Values that are equal but can be told apart, such as `1.0`
+and `1.00` or `'a'` and `'A'` in `citext`, are different questions, and NULL is
+one of its own. An error isn't kept, and nothing is asked before a row needs it.
+A subquery runs for every row as before if it
+
+- calls a user-defined or volatile function, or one that tells the state of the
+  server, or reads a system view, a sequence, `TABLESAMPLE` or `WITH RECURSIVE`,
+- locks rows, or reads what its own statement changes, such as a transition table,
+- reads a row-level policy that does one of these, or
+- comes after `set_config` in the same statement.
+
+LATERAL subqueries aren't kept either. The answers of one subquery take
+at most 128 MB, after which it starts over, and a statement stops keeping them
+when fewer than one in 64 of some 32,000 questions came up again. After 4,096
+questions without a repeat it keeps only one answer in 16 until there is one.
+
+If the subquery only computes totals, and only equalities tie it to the outer
+row, as in `n > (SELECT avg(n) FROM b WHERE b.k = a.k)`, all answers are found
+by reading its tables once and grouping by the equated columns
+(`query/groups.rs`). This is for `count`, `sum` and `avg` of whole numbers and
+`numeric`, `min` and `max` of whole numbers, dates and timestamps, `bool_and`,
+`bool_or`, and the variance functions. With an index on the column, the
+first 1,000 questions use that, and longer if none of them came up twice. If a
+group gives an error, or the groups need more than 128 MB, the subquery runs for
+each question instead, so the error only shows if a row asks for that group.
+
+A join whose ON has such a subquery is still matched by hash on its other
+equalities. If the subquery could do something, ON is tested for every
+pair of rows.
+
 `x IN (…)`, `x = ANY (array)` and their negations over constants or parameters
 are the same thing here (`in_list.rs`). An index on `x` serves both, and they
 prune partitions. With nine items or more, and a type whose values compare byte
@@ -354,7 +387,7 @@ total is reached, statements that hold less than 16 MB still run.
 The count is an estimate from the sizes of the values, for the rows that a
 statement keeps: rows of joins that have to wait, results, sorts, groups and what
 their aggregates collect, keys of joins, DISTINCT and set operations, windows,
-subquery and CTE results, rows that a write keeps for triggers, RETURNING or
+subquery and CTE results and the answers kept of correlated subqueries, rows that a write keeps for triggers, RETURNING or
 its own second pass, the rows of PL/pgSQL's query loops and `RETURN NEXT`, and
 open cursors. A statement that runs a subquery or a function for every row
 counts what that holds only while it runs.

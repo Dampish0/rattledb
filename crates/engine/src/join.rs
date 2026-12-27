@@ -593,6 +593,28 @@ impl Source {
         }
     }
 
+    /// Whether the rows around it say which rows it has, until the statement
+    /// ends. See [`query::answers`].
+    fn lasting(&self, e: &Execution, ctes: &mut Vec<usize>) -> bool {
+        match self {
+            Source::Table(id,who,..) | Source::Before(id,who,..) | Source::Prior(id,who,..) => {
+                // A system view tells what goes on now.
+                if *id < FIRST_USER && system::is_view(*id) { return false; }
+                let Ok(table) = e.engine.input_table(*id) else { return false; };
+                match e.engine.row_filter_as(table,"select",false,*who) {
+                    Ok(None) => true,
+                    Ok(Some(filter)) => filter.lasting(e),
+                    Err(_) => false,
+                }
+            }
+            Source::Function(f) => f.parts.iter().all(|(f,_)| query::answers::dependable_rows(e,f,ctes)),
+            Source::Derived(plan) | Source::Lateral(plan) => plan.lasting(e,ctes),
+            Source::Nested(input) => input.lasting(e,ctes),
+            Source::Cte(id) => e.dependable_cte(*id,ctes),
+            Source::Changed(_) | Source::Transition(_) | Source::Sequence(_) | Source::Sample(..) => false,
+        }
+    }
+
     /// How many parts a row of it has.
     fn leaves(&self) -> usize {
         match self {
@@ -2230,6 +2252,13 @@ impl Input {
             let width = s.left_width.saturating_add(s.right_width);
             s.right.steady(e) && s.on.as_ref().map_or(true,|on| correlated::local(on,width))
                 && s.pairs.iter().all(|(a,b,_)| correlated::local(a,width) && correlated::local(b,width))
+        })
+    }
+
+    /// The same for the rows around it. See [`query::answers`].
+    pub fn lasting(&self, e: &Execution, ctes: &mut Vec<usize>) -> bool {
+        self.sources().all(|s| s.lasting(e,ctes)) && self.steps.iter().all(|s| {
+            s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints).all(|b| query::answers::lasting(e,b,ctes))
         })
     }
 

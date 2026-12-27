@@ -35,9 +35,11 @@ pub(super) struct Keys<'a> {
 impl<'a> Keys<'a> {
     /// `on`, `pairs` and `hints` read `left` columns followed by `width` of
     /// the right side. The rows of that side wait, or those of the left one
-    /// if the join is `turned`.
-    pub fn of(on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, turned: bool) -> Keys<'a> {
-        let all = if on.map_or(false,Bound::can_call) { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) };
+    /// if the join is `turned`. A condition that may do something is tested
+    /// for every pair of rows, which a subquery alone is no reason for.
+    pub fn of(e: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, turned: bool) -> Keys<'a> {
+        let calls = on.map_or(false,|on| on.can_call() && !query::answers::lasting(e,on,&mut Vec::new()));
+        let all = if calls { Vec::new() } else { equal(on,pairs,hints,left,left.saturating_add(width)) };
         let fallible = all.iter().any(|(a,b)| !quiet(a) || !quiet(b));
         let whole = if let [(a,b)] = all.as_slice() { hashing::numbered(a.ty) && hashing::numbered(b.ty) } else { false };
         let (lefts,rights): (Vec<&Bound>,Vec<&Bound>) = all.into_iter().unzip();
@@ -238,7 +240,7 @@ pub(crate) struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     /// For all `rows` of the right side. See [`Keys::of`].
     pub fn new(engine: &Execution, on: Option<&'a Bound>, pairs: &'a [(Bound,Bound,bool)], hints: &'a [Bound], left: usize, width: usize, rows: &[Row]) -> Result<Lookup<'a>,SqlError> {
-        let keys = Keys::of(on,pairs,hints,left,width,false);
+        let keys = Keys::of(engine,on,pairs,hints,left,width,false);
         let (mut hashes,mut key) = (Hashes::default(),Vec::new());
         if rows.len() > FEW {
             for row in rows {
@@ -373,14 +375,14 @@ impl Met {
 impl<'a> Pairing<'a> {
     /// For the rows of the right side, which `rows` gets. `wanted` is for [`Gate::of`].
     pub fn new(engine: &Execution, step: &'a Step, wanted: &[bool], rows: Rows) -> Result<Pairing<'a>,SqlError> {
-        let (gate,own) = Self::gate(step,wanted);
+        let (gate,own) = Self::gate(engine,step,wanted);
         let held = rows(&gate)?;
         Self::over(engine,step,gate,own,held,false)
     }
 
     /// For `rows` of the right side, which are counted already.
     pub fn with(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
-        let (gate,own) = Self::gate(step,&[]);
+        let (gate,own) = Self::gate(engine,step,&[]);
         let held = Held::all(engine,&gate,rows)?;
         Self::over(engine,step,gate,own,held,false)
     }
@@ -388,17 +390,17 @@ impl<'a> Pairing<'a> {
     /// For an inner join, with `rows` of the left side.
     pub fn turned(engine: &Execution, step: &'a Step, rows: Vec<Row>) -> Result<Pairing<'a>,SqlError> {
         let (tests,own) = step.one_sided();
-        let keys = Keys::of(step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,true);
+        let keys = Keys::of(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,true);
         let gate = Gate::of(keys,tests,&[],step.left_width);
         let held = Held::all(engine,&gate,rows)?;
         Self::over(engine,step,gate,own,held,true)
     }
 
-    fn gate(step: &'a Step, wanted: &[bool]) -> (Gate<'a>,Vec<&'a Bound>) {
+    fn gate(engine: &Execution, step: &'a Step, wanted: &[bool]) -> (Gate<'a>,Vec<&'a Bound>) {
         let (own,others) = step.one_sided();
         // The other joins give back the rows of the right side without a match.
         let tests = if matches!(step.kind,JoinKind::Left | JoinKind::Inner) { others } else { Vec::new() };
-        let keys = Keys::of(step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,false);
+        let keys = Keys::of(engine,step.on.as_ref(),&step.pairs,&step.hints,step.left_width,step.right_width,false);
         (Gate::of(keys,tests,wanted,step.right_width),own)
     }
 

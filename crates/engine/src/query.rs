@@ -12,6 +12,8 @@ mod mates;
 mod ranked;
 mod gathered;
 pub(crate) mod unread;
+pub(crate) mod answers;
+mod groups;
 pub(crate) mod point;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
@@ -103,6 +105,8 @@ pub(crate) struct Memo {
     /// The rows of a query as keys; `None` if one holds a NULL.
     tuples: BTreeMap<u64, Arc<Option<BTreeSet<Vec<u8>>>>>,
     pub(super) matches: BTreeMap<u64, correlated::Seen>,
+    /// Of the subqueries that read the row around them.
+    answers: BTreeMap<u64, answers::Remembered>,
 }
 pub(crate) type SharedMemo = Arc<Mutex<Memo>>;
 
@@ -897,13 +901,16 @@ impl Plan {
             engine.memo()?.rows.insert(id,rows.clone());
             return Ok(rows);
         }
+        let beneath = if self.outer_slots.is_empty() { None } else { Some(self.beneath(engine,aggregates)?) };
+        let outer = beneath.as_ref().map_or(&[][..],|e| e.outer.as_slice());
+        let asked = match self.recall(engine,row,outer)? { answers::Asked::Known(rows) => return Ok(rows), asked => asked };
         // The caller reads the rows of a correlated subquery and drops them,
-        // once for each row around it.
+        // unless they answer other rows as well.
         let mark = engine.engine.memory.mark();
-        let rows = if self.outer_slots.is_empty() { self.execute(engine,row)? }
-            else { self.execute(&self.beneath(engine,aggregates)?,row)? };
+        let rows = Arc::new(self.execute(beneath.as_ref().unwrap_or(engine),row)?);
         engine.engine.memory.release(mark);
-        Ok(Arc::new(rows))
+        self.remember(engine,asked,row,outer,&rows)?;
+        Ok(rows)
     }
 
     /// An execution for this subquery, with the outer aggregates it reads.
