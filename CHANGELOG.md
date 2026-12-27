@@ -11,6 +11,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - An `UPDATE`, `DELETE` or `INSERT` of one row that a session sends again and again with other constants is no longer parsed and planned each time, as was so for `SELECT` already.
 - Short statements cost the server less processor time, prepared or not, above all by leaving out work for cursors, notifications, deferred checks and other things that the session doesn't use.
 - `COPY FROM` takes about half the processor time, and loads into a table with a primary key or another unique index no longer look up each key by itself: 2,000,000 rows take 2 s instead of 30 s in our measurements.
+- Tables take less memory. Short rows of a snapshot image share buffers, and short index keys need none: with 4,000,000 rows of 100 bytes and an index on an `integer`, a server took 905 MB after a restart instead of 1,116 MB.
+- `RATTLEDB_SNAPSHOT_BYTES` counts what images take in memory, and an eighth more for the allocator. It used to count much more for tables with short rows, which went to the scratch file although there was room: of rows with 100 bytes, 1.8 times as many fit now.
 
 ## [0.5.0-alpha] - 2026-12-27
 

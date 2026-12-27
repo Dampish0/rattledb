@@ -48,8 +48,8 @@ pub struct Made {
 enum Leaves {
     Begin(u32,Option<Spec>),
     /// With the highest number given to a row.
-    Rows(Pages<Row>,u64),
-    Pairs(Pages<Pair>),
+    Rows(Pages<RowEntry>,u64),
+    Pairs(Pages<PairEntry>),
     Gone,
 }
 
@@ -68,7 +68,7 @@ impl Piece {
             Raw::Gone => Leaves::Gone,
             Raw::Pairs(part) => {
                 let mut pairs = Builder::new();
-                part.pairs(|key,tid| pairs.add(((key.to_vec(),tid),()),&home))?;
+                part.pairs(|key,tid| pairs.add(((Key::of(key),tid),()),&home))?;
                 Leaves::Pairs(pairs.finish(&home)?)
             }
             Raw::Rows(pages,first,long,base) => {
@@ -80,11 +80,13 @@ impl Piece {
                     let start = base.saturating_add(u64::from(n.saturating_sub(first)).saturating_mul(SLOTS));
                     storage::heap_page::visit(page,|slot,tuple| {
                         if crate::spill::is_part(tuple) { return Ok(()); }
+                        let whole;
                         let row = if crate::spill::is_long(tuple) {
-                            long.next().filter(|(tid,_)| *tid == (n,slot)).ok_or_else(corrupt)?.1
-                        } else { tuple.to_vec() };
+                            whole = long.next().filter(|(tid,_)| *tid == (n,slot)).ok_or_else(corrupt)?.1;
+                            whole.as_slice()
+                        } else { tuple };
                         last = start.saturating_add(u64::from(slot)).saturating_add(1);
-                        rows.add(((n,slot),(RowId { incarnation: rel, generation, slot: last },last,Arc::new(row))),&home)
+                        rows.add_row((n,slot),RowId { incarnation: rel, generation, slot: last },last,row,&home)
                     })
                 })?;
                 Leaves::Rows(rows.finish(&home)?,last)
@@ -245,7 +247,7 @@ impl First {
         for (_,edit) in changes.edits {
             match edit {
                 Edit::Row(rel,old,new) => self.row(rel,old,new)?,
-                Edit::Pair(rel,key,tid,add) => self.pair(rel,((key,tid),()),add)?,
+                Edit::Pair(rel,key,tid,add) => self.pair(rel,((Key::of(&key),tid),()),add)?,
                 // The entries are read when all else is there.
                 Edit::Define(..) => {}
                 Edit::Load(rel,fresh) => {
@@ -276,7 +278,7 @@ impl First {
         // A row of another transaction may have been there first.
         let there = rows.get(&tid)?;
         let id = id.or(there.as_ref().map(|row| row.1.0)).unwrap_or(fresh);
-        let row: Row = (tid,(id,version,bytes));
+        let row: RowEntry = (tid,(id,version,Bytes::whole(bytes)));
         let weight = row.weight();
         rows.change(&tid,Some(row),&image.home)?;
         image.bytes = image.bytes.saturating_sub(there.map_or(0,|row| row.weight()));
@@ -284,7 +286,7 @@ impl First {
     }
 
     /// Have or not have an index entry.
-    fn pair(&mut self, rel: u32, pair: Pair, add: bool) -> Result<(),SqlError> {
+    fn pair(&mut self, rel: u32, pair: PairEntry, add: bool) -> Result<(),SqlError> {
         let image = &mut self.image;
         let Some(index) = image.indexes.get_mut(&rel) else { return Ok(()); };
         if index.pairs.get(&pair.0)?.is_some() == add { return Ok(()); }

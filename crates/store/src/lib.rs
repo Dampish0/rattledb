@@ -24,6 +24,7 @@ mod prepared;
 mod prepared_codec;
 pub use prepared::{export_locks, Claim, Info as PreparedInfo, Lock as PreparedLock, Log as PreparedLog, Record as PreparedRecord, Reservation};
 pub use private::Change;
+mod bytes;
 mod leaves;
 mod scratch;
 mod sequence;

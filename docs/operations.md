@@ -64,7 +64,11 @@ rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
 through the buffer pool, its readers wait for writers, and a long REPEATABLE
 READ transaction, such as `pg_dump`, holds up every writer. Give the pool more
-than the size of the data in use, and the file room for the rest:
+than the size of the data in use, and the file room for the rest. A row takes
+80 to 100 bytes beside its values, and about 45 for each index with a short
+key: a million rows of 100 bytes with an index on an `integer` take 240 MB.
+Leave room beside the pool: after a bulk load or many scattered updates the
+process can hold [much more than the pool counts](mvcc.md#budget-and-reclamation).
 
 ```sh
 RATTLEDB_SNAPSHOT_BYTES=8589934592 RATTLEDB_SNAPSHOT_SCRATCH_BYTES=68719476736 \

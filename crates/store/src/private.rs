@@ -943,7 +943,7 @@ impl Txn {
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
                     for (index,parts) in &fresh.pairs {
-                        for pair in parts.iter().flat_map(|p| p.items.iter()) { out.record_key(*index, pair.0.0.clone()); }
+                        for pair in parts.iter().flat_map(|p| p.items.iter()) { out.record_key(*index, pair.0.0.as_slice().to_vec()); }
                     }
                 }
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) =>
