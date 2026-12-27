@@ -16,6 +16,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 | [Native TLS 1.3](tls.md) | The built-in listener, still experimental |
 | [Settings](settings.md) | `SET`, per-role and per-database settings, server limits |
 | [Databases](databases.md) | Several databases in one cluster |
+| [Performance](performance.md) | Measurements beside PostgreSQL 17, with the method |
 | [Backup and recovery](backup.md) | Base backups, WAL archiving, point-in-time recovery |
 | [Replication and failover](replication.md) | Standbys, synchronous commit and promotion |
 | [Statistics and VACUUM](statistics.md) | `ANALYZE`, `pg_stat_*` views and `pg_stat_statements` |

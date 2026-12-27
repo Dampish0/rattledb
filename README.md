@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#compatibility">Compatibility</a> ·
+  <a href="#speed">Speed</a> ·
   <a href="#features">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
@@ -129,6 +130,20 @@ All four ran on a build of 0.5.0-alpha.
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
 
+## Speed
+
+rattleDB 0.5.0-alpha beside PostgreSQL 17.12, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
+
+| | PostgreSQL | rattleDB |
+|---|---:|---:|
+| 15 analytic queries over 4,000,000 rows in memory | 1x | 9.5x as fast on average |
+| Reads by primary key per second, 64 clients | 53,800 | 71,300 |
+| The same with prepared statements | 91,700 | 71,900 |
+| `pgbench` transactions per second on disk, 64 clients | 6,060 | 3,260 |
+| New connections per second, 16 clients | 1,040 | 9,840 |
+
+PostgreSQL is still ahead at transactions that write, which is what the [M4 milestone](#roadmap) works on next.
+
 ## Features
 
 | Area | What works today |
@@ -166,7 +181,7 @@ flowchart TB
     L -->|streaming replication| H["Hot standbys"]
 ```
 
-Today each connection has its own thread and queries run one row at a time. The performance milestone replaces both. The [design document](docs/DESIGN.md) covers the architecture, the constraints that Rattle imposes and the open questions.
+Each connection has its own thread. Large queries work on [columns in memory](docs/columns.md) and share the work among [several threads](docs/parallel.md), and small ones run row by row. The [design document](docs/DESIGN.md) covers the architecture, the constraints that Rattle imposes and the open questions.
 
 ### What the proofs cover
 
@@ -194,10 +209,10 @@ The proofs don't yet show that queries return correct results or that recovery n
 | **M3** Concurrent | MVCC, indexes, extended protocol, `pgbench` runs unmodified | ✅ Done |
 | **M5** Available | Replication, hot standby and [promotion](docs/milestones/M5.md) | ✅ Done |
 | **Stabilization** | ORM test suites, remaining compatibility gaps, long soak runs | 🚧 In progress |
-| **M4** Fast | Group commit, epoll reactor, vectorized execution, cost-based planner | Next |
+| **M4** Fast | Column-based and parallel queries, kept plans and group commit are in. Next: transactions with many clients | 🚧 In progress |
 | **M6** Proven core | Functional proofs of page formats, visibility and B+tree invariants | Planned |
 
-M5 was finished ahead of M4: correctness and stability come before performance work. No tuning has been done yet, so there are no benchmark results to publish.
+M5 was finished ahead of M4, because correctness and stability come before speed.
 
 ## Building from source
 

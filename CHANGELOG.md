@@ -4,7 +4,7 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
-## [0.5.0-alpha] - unreleased
+## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.
 
