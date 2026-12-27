@@ -11,7 +11,10 @@
 //! made once for this root.
 //!
 //! A set is never late while a query keeps an older view for itself
-//! (`hold_view`), and never one that creates, drops or refills something.
+//! (`hold_view`), and never one that creates, drops or refills something. The
+//! exception is a command that does nothing but give a table a new file with
+//! the same rows (`withheld`): nobody reads that set before COMMIT, and its
+//! image would take as much room as the set itself.
 use super::*;
 use crate::Edit;
 
@@ -45,7 +48,7 @@ impl Txn {
 
     /// Whether the snapshot lacks an edit of `rel`.
     fn concerns(&self, rel: u32) -> bool {
-        self.private.unstaged.on && self.private.edits.iter().any(|(_,e)| about(e) == Some(rel))
+        self.private.unstaged.on && self.private.edits.iter().any(|(_,e)| e.relation() == rel)
     }
 
     /// The image with all edits, whether the snapshot has them or not.

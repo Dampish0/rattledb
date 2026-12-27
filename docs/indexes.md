@@ -347,7 +347,8 @@ than misreading it.
 `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `REINDEX
 ... CONCURRENTLY` follow PostgreSQL's transaction rules (25001) but run as the
 ordinary statement does. `REINDEX {INDEX | TABLE | SCHEMA | DATABASE}`
-rebuilds the trees; `REINDEX SYSTEM` has nothing to rebuild.
+rebuilds the trees; `REINDEX SYSTEM` has nothing to rebuild. Of a table or an
+index it keeps only that table's writers waiting.
 
 `ALTER TABLE ... ADD CONSTRAINT c {PRIMARY KEY | UNIQUE} USING INDEX i` turns a
 plain unique B-tree into the constraint, renaming it to `c`. `CLUSTER` and

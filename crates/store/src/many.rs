@@ -31,7 +31,7 @@ impl Txn {
         self.insert_bytes(rel, rows)
     }
 
-    fn insert_bytes(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
+    pub(crate) fn insert_bytes(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         if !self.private.enabled { return self.insert_stored(rel, rows); }
         let mut tids = Vec::with_capacity(rows.len());
         let mut new = Vec::with_capacity(rows.len());

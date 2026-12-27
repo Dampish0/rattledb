@@ -310,6 +310,7 @@ def schedules():
     yield from definitions()
     yield from open_definitions()
     yield from open_alterations()
+    yield from two_databases()
     yield from open_partitions()
     yield from open_refreshes()
     yield from open_callers()
@@ -540,6 +541,59 @@ def open_definitions():
         ("r", f.format(1)), ("r", "rollback to x"), ("s", f.format(2)), ("r", "select iso_new_f(1)"),
         ("r", "commit"), ("s", "select has_table_privilege('iso_reader','iso_a','select')"),
         ("s", "drop function iso_new_f(int)")]
+
+
+def two_databases():
+    """An open schema change in one database, and what goes on in another (session x) and beside it."""
+    small = "update iso_small set v=v+1 where k=1 returning v"
+    changes = {
+        "type": ("create type iso_mood as enum('a')", "alter type iso_mood add value 'b'", "select enum_range(null::iso_mood)", "drop type iso_mood"),
+        "extension": ("select 1", "create extension hstore", "select 'a=>1'::hstore -> 'a'", "drop extension hstore"),
+        "view": ("create view iso_new as select 1 as one", "drop view iso_new", "select to_regclass('iso_new')", "select 1"),
+        "schema": ("create schema iso_s; create table iso_s.t(i serial)", "drop schema iso_s cascade", "select to_regclass('iso_s.t')", "select 1"),
+        "sequence": ("create sequence iso_new", "alter sequence iso_new restart 41", "select nextval('iso_new')", "drop sequence iso_new"),
+        "table": ("create table iso_new(i int)", "alter table iso_new add j int", "select count(i),count(j) from iso_new", "drop table iso_new"),
+        "routine": ("create table iso_new(i int)", "do $$ begin drop table iso_new; create table iso_new(t text); end $$",
+                    "select count(t) from iso_new", "drop table iso_new"),
+        "reindex": ("create table iso_new(i int primary key); insert into iso_new values(1)", "reindex table iso_new",
+                    "select i from iso_new where i=1", "drop table iso_new"),
+    }
+    for name, (before, change, seen, after) in changes.items():
+        for end in ("commit", "rollback"):
+            undo = after if end == "commit" or name not in ("view", "schema", "extension") else {
+                "view": "drop view iso_new", "schema": "drop schema iso_s cascade", "extension": "select 1"}[name]
+            look = seen if end == "commit" or name not in ("type", "extension") else "select 1"
+            yield f"apart/{name}/{end}", [("s", "set client_min_messages=error"), ("s", before), ("r", "set client_min_messages=error"),
+                ("r", "begin"), ("r", change), ("x", small), ("x", "begin"), ("x", "create table iso_new(k int)"), ("x", small),
+                ("x", "commit"), ("x", "select count(*) from iso_new"), ("r", end), ("x", small), ("s", look), ("s", undo)]
+    kind = "create type iso_mood as enum('a','b')"
+    # Both have one open, and end in either order.
+    for first, second in (("r", "x"), ("x", "r")):
+        yield f"apart/both/{first}", [("r", "begin"), ("x", "begin"), ("r", kind), ("x", kind), ("x", "alter type iso_mood add value 'c'"),
+            ("r", "create table iso_new(m iso_mood)"), ("x", "create table iso_new(m iso_mood)"), ("r", "insert into iso_new values('a')"),
+            ("x", "insert into iso_new values('b')"), (first, "commit"), (second, "select m from iso_new"), (second, "commit"),
+            ("s", "select m, enum_range(null::iso_mood) from iso_new"), ("x", "select m, enum_range(null::iso_mood) from iso_new"),
+            ("s", "drop table iso_new; drop type iso_mood")]
+    # What is undone inside the transaction, with writes before and after.
+    yield "apart/savepoint", [("s", "create type iso_mood as enum('a')"), ("r", "begin"), ("r", "update iso_a set v=v+1 where k=1"),
+        ("r", "savepoint one"), ("r", "alter type iso_mood rename to iso_moods"), ("r", "insert into iso_b values(2,2)"), ("x", small),
+        ("r", "rollback to one"), ("r", "select 'a'::iso_mood"), ("r", "alter type iso_mood add value 'z'"), ("r", "insert into iso_c values(2,2)"),
+        ("x", small), ("r", "commit"), ("s", "select (select count(*) from iso_b),(select count(*) from iso_c),(select v from iso_a),enum_range(null::iso_mood)"),
+        ("s", "drop type iso_mood")]
+    yield "apart/error", [("r", "begin"), ("r", kind), ("r", "select 1/0"), ("x", small), ("r", "commit"), ("s", "select to_regtype('iso_mood')")]
+    # A wait for a lock beside an open change ends as it does elsewhere.
+    yield "apart/timeout", [("r", "begin"), ("r", kind), ("r", "alter table iso_a add j int"), ("s", "set lock_timeout='100ms'"),
+        ("s", "select j from iso_a"), ("x", small), ("r", "rollback"), ("s", "select k from iso_a")]
+    yield "apart/deadlock", [("r", "set deadlock_timeout='10s'"), ("s", "set deadlock_timeout='100ms'"), ("r", "begin"), ("s", "begin"),
+        ("r", "alter table iso_c add j int"), ("s", "alter table iso_b add j int"), ("x", small), ("r", "@wait alter table iso_b add j int"),
+        ("s", "alter table iso_c add j int"), ("r", "@drain"), ("x", small), ("s", "rollback"), ("r", "rollback"), ("x", small)]
+    # Rows keep their transaction, whoever has read them before.
+    stamps = "select k,v,xmin::text::int=(select v from iso_box_x) from iso_new order by k"
+    yield "apart/vacuum_full", [("s", "create table iso_new(k int primary key, v int); insert into iso_new select i,i from generate_series(1,5) i; "
+         "delete from iso_new where k in (1,4); create table iso_box_x(v int); insert into iso_box_x select xmin::text::int from iso_new limit 1"),
+        ("r", RR), ("r", "select count(*) from iso_a"), ("s", "vacuum full iso_new"), ("s", stamps), ("s", "update iso_new set v=v+1 where k=2 returning v"),
+        ("s", "insert into iso_new values(1,1) returning v"), ("s", "insert into iso_new values(2,1)"), ("r", "commit"), ("r", stamps),
+        ("s", "drop table iso_new, iso_box_x")]
 
 
 def open_alterations():
@@ -1742,10 +1796,14 @@ LEFTOVERS = ("drop view if exists iso_new_v, iso_new", "drop table if exists iso
 
 def play(connect, admin, steps, expected):
     """Run one schedule and return its results, which have to be `expected`."""
+    if any(n == "x" for n, _ in steps):
+        with connect("x") as other:
+            run(other, "drop table if exists iso_small, iso_new, iso_kept; drop type if exists iso_mood; "
+                       "create table iso_small(k int primary key, v int); insert into iso_small values (1,0)")
     run(admin, RESET)
     results = []
     with ExitStack() as stack:
-        sessions = {n: stack.enter_context(connect()) for n in sorted(set("rsw") | {n for n, _ in steps})}
+        sessions = {n: stack.enter_context(connect(n)) for n in sorted(set("rsw") | {n for n, _ in steps})}
         pool = stack.enter_context(ThreadPoolExecutor(3))
         waits = {}
         for i, (n, sql) in enumerate(steps):
@@ -1787,12 +1845,21 @@ def main():
     # Those of sequences go on from each other's values, so one part has them all.
     chosen = [s for i, s in enumerate(chosen) if (0 if s[0].startswith("seq/") else i) % parts == part - 1]
     actual, failed = {}, []
-    connect = lambda: pgclient.connect("127.0.0.1", args.port, database=args.database, timeout=3)
+    # Session x works in a database of its own.
+    other = args.database + "_x"
+    connect = lambda name="": pgclient.connect("127.0.0.1", args.port, database=other if name == "x" else args.database, timeout=3)
+    apart = any(n == "x" for _, steps in chosen for n, _ in steps)
     with connect() as admin:
+        if apart:
+            # DROP DATABASE waits for a checkpoint, which takes its time on a busy disk.
+            admin.sock.settimeout(300)
+            admin.timeout = 300
         version = admin.parameters["server_version"]
         if args.record and ("rattleDB" in version or not version.startswith("17.")):
             parser.error("record only on PostgreSQL 17")
         run(admin, SETUP)
+        if apart:
+            run(admin, f"create database {other}")
         try:
             for name, steps in chosen:
                 try:
@@ -1807,6 +1874,8 @@ def main():
                         admin.query(left)
         finally:
             run(admin, CLEAN)
+            if apart:
+                run(admin, f"drop database {other}")
     if failed:
         sys.exit(f"{len(failed)} schedules failed, {len(actual)} passed")
     if args.record:

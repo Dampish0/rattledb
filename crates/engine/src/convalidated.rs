@@ -68,7 +68,7 @@ impl Engine {
         for mut t in changed {
             // As NOT VALID's own ALTER TABLE: SHARE ROW EXCLUSIVE.
             self.tx()?.relation(t.oid,locks::DEFINE,locks::WAIT,&t.name)?;
-            if self.tx()?.defining() && !self.made(&t) {
+            if self.tx()?.defining() && !self.solitary() && !self.made(&t) {
                 self.tx()?.deny();
                 return Err(SqlError::new("25006","cannot execute the statement on private definitions".to_string()));
             }

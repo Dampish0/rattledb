@@ -102,6 +102,7 @@ impl Engine {
         for key in keys {
             let Some(mut t) = self.tables.get(&key).cloned() else { continue };
             if t.indexes.is_empty() { continue; }
+            self.reindex_table(&t)?;
             for n in 0..t.indexes.len() {
                 self.check_cancel()?;
                 if let Some(x) = t.indexes.get(n).filter(|x| s.concurrently && x.extra.invalid) {

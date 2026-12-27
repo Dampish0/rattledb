@@ -585,8 +585,15 @@ def databases():
         print("PITR between two CREATE DATABASE commands recovered exactly the first")
 
 
+def gate():
+    """An open schema change or long work on one table keeps nobody else waiting."""
+    subprocess.run([sys.executable, "-B", str(ROOT / "tests/ops/gate.py"), "check"], check=True, env={**os.environ, "RATTLED": str(BIN)})
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if mode in ("local", "gate", "all"):
+        gate()
     if mode in ("local", "activity", "all"):
         activity()
     if mode in ("local", "streaming", "all"):

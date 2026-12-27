@@ -109,7 +109,8 @@ idle connections hold.
   after large deletes, and it never makes a file smaller. Writers wait until
   it has finished.
 - **VACUUM FULL** gives the space back to the operating system. It writes the
-  table and its indexes anew, and the database's other transactions wait.
+  table and its indexes anew. Transactions that use the table wait, others
+  only for the moment in which the new files are put in place.
 
 There is no automatic VACUUM yet.
 

@@ -39,6 +39,7 @@ pub(crate) struct Moved {
     pub(crate) runs: Vec<Together>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Together {
     pub rel: u32,
     pub names: Vec<Tid>,
@@ -228,7 +229,8 @@ impl Txn {
         let mut left = rows.into_iter();
         loop {
             let mut new = Vec::with_capacity(left.len().min(TOGETHER));
-            for row in left.by_ref().take(TOGETHER) { new.push(codec::restamp(&row, xmin)?); }
+            let kept = self.private.kept.contains(&rel);
+            for row in left.by_ref().take(TOGETHER) { new.push(if kept { row } else { codec::restamp(&row, xmin)? }); }
             if new.is_empty() { return Ok(tids); }
             let found = self.put_run(rel, &new)?;
             self.note_rows(rel, &found, new);

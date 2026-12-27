@@ -241,7 +241,7 @@ operation has no `Subquery Scan` nodes.
 | `PREPARE TRANSACTION` after DDL | accepted | 0A000, and rolls back |
 | A prepared transaction with a statement that ran on the [serialized path](locks.md#what-runs-privately) | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
-| A prepared transaction that wrote rows, then DDL, VACUUM FULL or a serialized write of the database | waits only on the tables it uses | waits for any table |
+| A prepared transaction that wrote rows, then a serialized write of the database, such as DROP VIEW or ALTER TYPE | waits only on the tables it uses | waits for any table |
 | SSI conflicts of a prepared serializable transaction after a restart | still checked | forgotten; its row locks remain |
 | A prepared transaction that wrote to a table with an exclusion constraint, after a restart | blocks the values it wrote | every other writer of that table waits |
 | A standby read of a table a prepared transaction truncated | waits for its lock | reads the committed rows |
@@ -376,8 +376,8 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   pages at the end of a heap stay (PostgreSQL cuts them off). Index pages
   that became empty are used again, apart from inner pages and the first leaf
   under each ([btree](btree.md#pages-used-again)). `VACUUM FULL` rewrites the
-  table and its indexes. It holds off writers of all tables, and waits for every open
-  transaction of the database, not just those that used the table
+  table and its indexes. A transaction with an older snapshot can't change the table's
+  rows after it, even if it hadn't used the table (`40001`)
   ([space](statistics.md#analyze-and-vacuum)).
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and
   counts rows only for the whole statement.

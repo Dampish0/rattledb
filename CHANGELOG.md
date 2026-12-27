@@ -31,6 +31,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Packed arrays know what their numbers add up to and how many rows have each text. `count`, `sum`, `avg`, `min` and `max` of a whole table, `count(*)` by a text column and `count(*)` with a `LIKE` then hardly look at rows: over 4,000,000 of them the first takes 0.2 ms instead of 17 in our measurements.
 - Groups by one column, an expression of one or a column of a joined table are found by one look into an array, and sums, also of products and with `CASE` or `FILTER`, add packed numbers. Such queries take about a third of the processor time.
 - A subquery that reads the row around it runs once for each different set of values that it reads, not for each row, and totals such as `n > (SELECT avg(n) FROM b WHERE b.k = a.k)` are found for all of them by reading the table once. With 6,000 rows and 7 keys that query takes 2 ms instead of 540 ms. A join whose `ON` has such a subquery no longer compares every pair of rows. See [queries](docs/query.md).
+- A schema change in an open transaction no longer stops the other databases of the server. `CREATE EXTENSION`, `DROP VIEW`, `DROP SCHEMA`, `ALTER TYPE` and the like kept every commit in every database waiting until their transaction ended; now they keep their changes to themselves until `COMMIT`, and only their own database waits. Changes of roles and databases still hold up all. See [locking](docs/locks.md#alone-in-the-database).
+- `VACUUM FULL`, `REINDEX` of a table or an index, `CREATE INDEX` and an `ALTER TABLE` that rewrites the table build the new files before they take the writer's place, so commits to other tables go on meanwhile. With two indexes on 2 million rows the longest that a small commit had to wait for `VACUUM FULL` is 0.7 s instead of 6.6 s, for `REINDEX` 0.3 s instead of 3.5 s and for `ALTER TABLE ... TYPE` 0.7 s instead of 5.1 s; part of that comes from the optimised build. A table too large for half of `RATTLEDB_SNAPSHOT_BYTES` still holds up all. `VACUUM FULL` waits only for transactions that have used the table, and commits table by table, as in PostgreSQL.
 
 ### Fixed
 
@@ -45,6 +47,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - An index or generated column over the text of a row is refused (42P17), as the text of an enum was already.
 - `oid`, `name` and `reg*` values keep their type in `min`, `max`, `array_agg`, `lag` and other functions that return their argument, `sum(oid)` is refused, JSON shows them as strings, and `pg_typeof` names domains.
 - Definitions and function bodies may name the current database, as in `CREATE FUNCTION db.schema.f()`; `'t'::regclass` finds composite types; and `"char" || text` is ambiguous as in PostgreSQL.
+- A transaction that had changed the schema forgot who owns the database once another session had changed a definition, and its next statements could fail with `42501`.
 
 ## [0.5.0-alpha] - 2026-12-27
 

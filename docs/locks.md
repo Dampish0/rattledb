@@ -167,10 +167,10 @@ Differences from PostgreSQL:
   its snapshot gets `40001`. It can go on reading the table as it was, and
   writing others.
 
-These changes still need the serialized path: in REPEATABLE READ and
+These changes need [the database to themselves](#alone-in-the-database): in REPEATABLE READ and
 SERIALIZABLE; of partitioned tables and partitions, other than which partitions
-there are; of parents and children of INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
-SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX; a rewrite of a table too
+there are; of parents and children of INHERITS, views, and tables that a view reads; ALTER TABLE ... OWNER, SET LOGGED and
+SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX of a partitioned table, a schema or a database; a rewrite of a table too
 big for the private write set (see below), or an index whose keys are; DROP ... CASCADE and other changes that reach further objects;
 a REFRESH without CONCURRENTLY of a materialized view that is too big for it;
 and any change in a database with event triggers. Triggers, policies and rules
@@ -195,15 +195,39 @@ and unique checks on those statements. The same holds when they write a
 partitioned table or go through an updatable view, which locks the row of
 the table below, when they fire triggers, and for the referential actions
 (CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
-that write](#code-that-writes), also if a query calls them for its rows. Every other write runs on the
-serialized path, holding exclusive writer admission through transaction end.
-It also holds the installer, which all databases of the cluster share: a
-serialized statement or a commit in another database waits for that
-transaction. That includes an UPDATE, DELETE or MERGE, a query with a locking
-clause and a WITH list that changes rows, if they call a function that writes;
-row security policies that call one; and DDL other than what [New
-objects](#new-objects) and [Changing a table](#changing-a-table) list. The
-classifier errs toward serializing.
+that write](#code-that-writes), also if a query calls them for its rows. So do
+`REINDEX TABLE`, `REINDEX INDEX` and `VACUUM FULL` of a table that isn't
+partitioned.
+
+### Alone in the database
+
+Every other write waits for the open writers of its database, and keeps out
+others until its transaction ends. That is DDL other than what [New
+objects](#new-objects) and [Changing a table](#changing-a-table) list, such as
+CREATE EXTENSION, DROP VIEW, DROP SCHEMA, ALTER TYPE or CLUSTER; an UPDATE,
+DELETE or MERGE, a query with a locking clause and a WITH list that changes
+rows, if they call a function that writes; and row security policies that call
+one. The classifier errs toward this. The changes stay private until COMMIT like
+those of any other transaction, so other databases go on however long it is open.
+Elsewhere *the serialized path* means this way or, where it isn't enough, the
+installer.
+
+### The installer
+
+The store has one place for a writer, the installer, which all databases of the
+cluster share. A commit takes it for as long as it puts its changes in place.
+The rows, pages and index leaves of new files are made before that. These hold
+it from their first change to the end of the transaction, so that every commit
+of the cluster waits for them:
+
+- changes of what all databases share: CREATE, ALTER, DROP and GRANT of roles,
+  databases and tablespaces, their comments, and ALTER SYSTEM;
+- DDL in a SERIALIZABLE transaction;
+- a transaction whose changes don't fit in the write-set allowance (see
+  below), such as an UPDATE of all rows of a
+  very large table;
+- DDL in a DO or CALL outside a transaction block that contains COMMIT or ROLLBACK;
+- any write while the server has no [snapshot image](mvcc.md) in memory.
 
 ### Code that writes
 
@@ -294,7 +318,8 @@ raises `40001` ("could not serialize access due to concurrent update")
 when the conflicting row is not the version its snapshot sees, for DO
 NOTHING too. A row proposed twice raises `21000`.
 
-A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`.
+A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
+half of it if it gives a table a new file.
 All private sets share one pool of that budget, separate from the
 published image's meter, so a large writer cannot disable the reader
 image. The size counts COW leaves plus an estimate for the edit

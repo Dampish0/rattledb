@@ -909,6 +909,7 @@ impl Engine {
             self.relink(t.oid,&name.name,&id.name)?;
             "ALTER INDEX"
         } else {
+            self.reindex_table(&t)?;
             self.rebuild(&mut t,n)?;
             for (child,index) in self.attached(&t,&name.name) {
                 let name = QualifiedName { name:index,schema:Some(self.space_name(child.schema).to_string()),position:0 };

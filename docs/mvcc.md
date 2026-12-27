@@ -26,9 +26,8 @@ changes to indexes and definitions.
   concurrently, and dangerous rw-antidependency structures raise `40001`
   ("could not serialize access due to read/write dependencies among
   transactions"). When snapshots are disabled or a statement falls back to
-  the serialized path (most DDL, effectful routines), the
-  transaction takes the installer lease and still checks concurrent
-  SERIALIZABLE readers at commit.
+  the [installer](locks.md#the-installer), the transaction takes its lease and
+  still checks concurrent SERIALIZABLE readers at commit.
 * In an explicit transaction, a portal materializes once and retains a guard
   while there are unread rows. Resume returns
   the remaining values from that execution, including after an RC refresh
@@ -41,8 +40,9 @@ changes to indexes and definitions.
   and functions called without FROM that only change rows.
   So does DDL that makes [new objects](locks.md#new-objects) or [changes a
   table](locks.md#changing-a-table), and work on [temporary
-  objects](locks.md#temporary-objects). Routines that write while a query reads
-  rows and other DDL take the installer for the rest of the transaction. See
+  objects](locks.md#temporary-objects). Other DDL keeps its changes in a private
+  write set too, but [has its database to itself](locks.md#alone-in-the-database).
+  Few statements take the installer for the rest of the transaction. See
   [locking](locks.md#what-runs-privately) for the exact list,
   the write-set allowance, waits and SQL support.
 * The protocol uses SQL lexer tokens for BEGIN and START options because
@@ -94,6 +94,10 @@ serialized execution. A DDL request waits before taking physical
 ownership, allowing earlier writers to commit. An engine that must
 switch execution paths replays its private changes under exclusive
 writer admission. The switch translates savepoint marks as it goes.
+There are three ways to run a statement that writes, and a session tries them
+in this order: private, private and [alone in the
+database](locks.md#alone-in-the-database), and with the installer's lease from
+its first change on.
 
 The server gate issues checked tickets under a short mutex. Each
 queued ticket has one condition variable, and tickets are served in

@@ -52,6 +52,19 @@ pub(crate) struct Writes {
     pub definitions: bool,
     /// Whether any statement so far might have.
     pub redefined: bool,
+    /// No other session can write in this database before the transaction
+    /// ends: it has the place of all writers.
+    solitary: bool,
+    /// Tables whose new rows are old ones in another file: they keep `xmin`.
+    pub(crate) kept: BTreeSet<u32>,
+    /// The edits come from `rewrite_privately`, and stay out of the image
+    /// however many they are.
+    pub(crate) withheld: bool,
+    /// The set gives a table a new file.
+    renewed: bool,
+    /// The running statement was denied for want of room, or for something
+    /// else that being the only writer doesn't change.
+    crowded: std::cell::Cell<bool>,
     /// Whether it changes a definition that other sessions already have.
     revised: std::cell::Cell<bool>,
     /// Relations that others may be using and that this changes, each with
@@ -125,7 +138,7 @@ fn extra(c:&Change) -> usize {
 }
 
 /// The entries of an index with the addresses that the rows of `heap` got.
-fn placed(moved:&crate::run::Moved,heap:u32,keys:&Arc<Keys>) -> Arc<Keys> {
+pub(crate) fn placed(moved:&crate::run::Moved,heap:u32,keys:&Arc<Keys>) -> Arc<Keys> {
     if !moved.any(heap) { return keys.clone(); }
     let mut now: Vec<(Vec<u8>,Tid)> = Vec::with_capacity(keys.len());
     for (key,t) in keys.iter() { now.push((key.to_vec(),moved.find(heap,t).unwrap_or(t))); }
@@ -193,7 +206,26 @@ impl Txn {
     pub fn define_privately(&mut self,on:bool) {
         self.private.definitions = on && self.private.enabled && self.snapshot.is_some();
         self.private.redefined |= self.private.definitions;
+        self.private.solitary = (self.private.definitions || self.private.solitary) && self.sole_writer();
+        self.private.crowded.set(false);
     }
+
+    fn sole_writer(&self) -> bool {
+        self.locks.as_ref().map_or(false,|l| l.manager.holds(l.pid,&Resource::Writers,locks::EXCLUSIVE))
+    }
+
+    /// Whether this private transaction is the only one that can write in its
+    /// database until it ends. Then it may change any definition, and needs
+    /// no lock on what it changes.
+    pub fn solitary(&self) -> bool { self.private.solitary }
+
+    /// Deny the running statement what it could not do as the only writer of
+    /// its database either.
+    pub fn refuse(&self) { self.deny(); self.private.crowded.set(true); }
+
+    /// Whether the running statement was denied for a reason that is still
+    /// there when nobody else writes in the database.
+    pub fn crowded(&self) -> bool { self.private.crowded.get() }
 
     /// Whether the running statement may define privately.
     pub fn defining(&self) -> bool { self.private.definitions }
@@ -212,7 +244,7 @@ impl Txn {
     /// on it, where others may already have it: at COMMIT they have to hear
     /// of it as of any other change.
     pub fn revise(&self,key:u32) {
-        if !self.private.definitions || self.temp.contains(key) { return; }
+        if !self.private.definitions || self.private.solitary || self.temp.contains(key) { return; }
         let base = self.private.base.as_ref().or(self.snapshot.as_ref());
         // Built-in objects may have no entry of their own.
         if key < 16384 || base.map_or(true,|b| b.definitions().contains_key(&key)) { self.private.revised.set(true); }
@@ -244,7 +276,7 @@ impl Txn {
     /// `claim`, for a caller that has its own answer where this statement had
     /// to wait and the holder then committed what `takes` accepts: true.
     pub fn hold(&self,space:u32,name:&str,takes:&dyn Fn(u32,&[u8]) -> bool) -> Result<bool,SqlError> {
-        if !self.private.definitions || self.temp.contains(space) { return Ok(false); }
+        if !self.private.definitions || self.private.solitary || self.temp.contains(space) { return Ok(false); }
         let l = self.locks.as_ref().ok_or_else(corrupt)?;
         let entry = Resource::Name(space,name.to_string());
         // Whoever had it before is among the definitions this statement read.
@@ -380,6 +412,7 @@ impl Txn {
     /// the installer lease after rolling back to the statement start.
     fn fallback(&self) -> SqlError {
         self.deny();
+        self.private.crowded.set(true);
         SqlError::new("53200","private write set moved to the serialized path".to_string())
     }
 
@@ -387,11 +420,16 @@ impl Txn {
         if e.code == "53200" { self.fallback() } else { e }
     }
 
-    /// READ COMMITTED sets may use a quarter of the reader budget. A
+    /// READ COMMITTED sets may use a quarter of the reader budget, and half of
+    /// it if they give a table a new file: that work done again under the
+    /// installer lease would stop every database for as long as it takes. All
+    /// sets together never have more than the budget (`room`). A
     /// REPEATABLE READ set is not capped: its cut cannot move to the
     /// physical transaction without a serialization failure.
     pub(crate) fn allowance(&self) -> usize {
-        if self.locks.as_ref().map_or(false,|l|l.repeatable) { usize::MAX } else { self.journal.limit / 4 }
+        if self.locks.as_ref().map_or(false,|l|l.repeatable) { usize::MAX }
+        else if self.private.renewed { self.journal.limit / 2 }
+        else { self.journal.limit / 4 }
     }
 
     /// The size of the changes staged so far, without the image's copies.
@@ -519,6 +557,7 @@ impl Txn {
         self.private.sizes.truncate(n);
         *self.private.checked.get_mut() = None;
         self.private.edits.truncate(n);
+        self.private.renewed = self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Clear(_)));
         self.private.log.truncate(n);
         self.private.touched = Arc::default();
         for change in &self.private.log {
@@ -568,6 +607,7 @@ impl Txn {
         self.private.bytes = self.private.bytes.saturating_add(size);
         self.private.sizes.push(size);
         self.private.log.push(change);
+        self.private.renewed |= matches!(e,Edit::Clear(_));
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
         let limit = self.allowance();
@@ -616,9 +656,17 @@ impl Txn {
             self.private.base = Some(root.clone());
             self.awaits(root);
         }
+        if self.private.withheld { return self.fitting().map(|()| true); }
         if self.defers_more(more,size) { return Ok(true); }
         self.settle()?;
         Ok(false)
+    }
+
+    /// Deny the statement if the edits so far are too many. Those that go
+    /// into the image are counted there.
+    pub(crate) fn fitting(&self) -> Result<(),SqlError> {
+        let meter = self.private.meter.as_ref().ok_or_else(corrupt)?;
+        crate::snapshot::room(meter,self.allowance()).map_err(|e|self.spill(e))
     }
 
     /// The address of a new row until the install.
@@ -685,8 +733,8 @@ impl Txn {
     pub fn relation(&self,oid:u32,mode:u8,how:u8,name:&str) -> Result<(),SqlError> {
         let Some(l) = &self.locks else { return Ok(()); };
         if self.temp.contains(oid) { self.temp.touch(); return Ok(()); }
-        // Nobody defines privately beside a writer on the serialized path.
-        if self.snapshot.is_none() { l.acquire(Resource::Table(oid),mode,how,name)?; return Ok(()); }
+        // Nobody defines privately beside the only writer.
+        if self.snapshot.is_none() || self.private.solitary { l.acquire(Resource::Table(oid),mode,how,name)?; return Ok(()); }
         // Reading a table that has changed since needs no note.
         let had = mode < locks::MAINTAIN || l.manager.holds(l.pid,&Resource::Table(oid),mode);
         self.table_lock(l,oid,mode,how,name)?;
@@ -726,7 +774,7 @@ impl Txn {
     /// the lock. A transaction that keeps its snapshot can't do that, and
     /// may only take a mode that keeps out no writer.
     pub fn alter_lock(&self,oid:u32,parts:&[u32],mode:u8,name:&str) -> Result<(),SqlError> {
-        if !self.private.definitions || self.temp.contains(oid) { return Ok(()); }
+        if !self.private.definitions || self.private.solitary || self.temp.contains(oid) { return Ok(()); }
         let l = self.locks.as_ref().ok_or_else(corrupt)?;
         if l.repeatable && mode > locks::MAINTAIN {
             self.deny();
@@ -746,7 +794,7 @@ impl Txn {
     /// COMMIT, so that statements on it start over even where the lock let
     /// them go on.
     pub fn reshape(&self,oid:u32) -> Result<(),SqlError> {
-        if self.private.definitions && !self.temp.contains(oid) {
+        if self.private.definitions && !self.private.solitary && !self.temp.contains(oid) {
             self.private.reshaped.try_borrow_mut().map_err(|_|corrupt())?.insert(oid);
         }
         Ok(())
@@ -755,7 +803,7 @@ impl Txn {
     /// Before the running statement makes something that refers to a table
     /// that others may have: the table stays as it is until COMMIT.
     pub fn refer(&self,oid:u32,name:&str) -> Result<(),SqlError> {
-        if !self.private.definitions || self.temp.contains(oid) || self.created(oid) { return Ok(()); }
+        if !self.private.definitions || self.private.solitary || self.temp.contains(oid) || self.created(oid) { return Ok(()); }
         self.relation(oid,locks::ACCESS,locks::WAIT,name)?;
         match &self.locks {
             Some(l) if l.manager.altered_since(oid,self.known) => Err(locks::stale()),
@@ -766,25 +814,29 @@ impl Txn {
     /// Whether a change of all rows of the table fits into the private set.
     pub fn roomy(&self,oid:u32) -> Result<bool,SqlError> {
         let size = usize::try_from(self.relation_bytes(oid)?).unwrap_or(usize::MAX);
-        Ok(size.saturating_mul(4) <= self.allowance())
+        let fits = size.saturating_mul(4) <= self.allowance();
+        self.private.crowded.set(!fits);
+        Ok(fits)
     }
 
     /// Whether an index of the table probably fits. It takes room for the
     /// keys, however wide the rows are; `fill_keys` counts what they need.
     pub fn roomy_keys(&self,oid:u32) -> Result<bool,SqlError> {
         if self.roomy(oid)? { return Ok(true); }
-        Ok(self.about(oid).map_or(false,|rows| rows.saturating_mul(256) <= self.allowance()))
+        let fits = self.about(oid).map_or(false,|rows| rows.saturating_mul(256) <= self.allowance());
+        self.private.crowded.set(!fits);
+        Ok(fits)
     }
 
-    /// Whether `alter_lock` covers the relation.
+    /// Whether `alter_lock` covers the relation, or nobody else could change it.
     pub fn alters(&self,rel:u32) -> bool {
-        self.private.altered.try_borrow().map_or(false,|all| all.contains_key(&rel))
+        self.private.solitary || self.private.altered.try_borrow().map_or(false,|all| all.contains_key(&rel))
     }
 
     /// Whether nobody else can change the relation or lock its rows until
     /// this transaction ends.
     pub(crate) fn alone(&self,rel:u32) -> bool {
-        self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 >= locks::READABLE))
+        self.private.solitary || self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 >= locks::READABLE))
     }
 
     /// The relations of others that this transaction may have changed in a
@@ -797,6 +849,7 @@ impl Txn {
 
     /// A rolled back savepoint gave up locks: what they covered goes too.
     pub(crate) fn unlocked(&mut self) {
+        self.private.solitary = self.private.solitary && self.sole_writer();
         let Some(l) = &self.locks else { return };
         self.private.altered.get_mut().retain(|_,(mode,table)| l.manager.holds(l.pid,&Resource::Table(*table),*mode));
     }
@@ -1020,6 +1073,7 @@ impl Txn {
     /// No lock acquisition or user expression is allowed under installation.
     pub fn replay(&self,writer:&mut Txn,marks:&mut [Mark]) -> Result<(),SqlError> {
         writer.journal.limit = self.journal.limit;
+        writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
         let mut moved = crate::run::Moved::default();
         let mut marks = marks.iter_mut().peekable();
@@ -1058,7 +1112,7 @@ impl Txn {
                 }
                 single = end.max(last);
             }
-            writer.apply_change(&mut moved,change)?;
+            if !writer.apply_renewed(n,change)? { writer.apply_change(&mut moved,change)?; }
             n = n.saturating_add(1);
         }
         if marks.next().is_some() { return Err(corrupt()); }
@@ -1096,7 +1150,7 @@ impl Txn {
             Change::Create(rel) => self.create_reserved(*rel)?,
             Change::Fill(heap,index,spec,keys) => {
                 self.create_reserved(*index)?;
-                self.load_index(*index,(**spec).clone(),placed(moved,*heap,keys),|| Ok(()))?;
+                self.load_index(*index,(**spec).clone(),placed(moved,*heap,keys),Default::default(),|| Ok(()))?;
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
             Change::Clear(rel) => self.clear_stored(*rel)?,

@@ -2728,3 +2728,112 @@ fn images_made_beforehand() {
     rows.sort_by_key(|r| r.0);
     assert!(ok(tx.scan(rel)) == rows);
 }
+
+/// The new files of a table that is written anew are made before the
+/// transaction's turn comes. What is in the store is the same without them,
+/// and after a restart.
+#[test]
+fn new_files_made_beforehand() {
+    let dir = scratch("new_files");
+    let db = roomy(&dir);
+    let spec = btree::Spec { name: "i".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let key = |n: i32| vec![Value::Int4(n)];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let index = ok(tx.create_relation());
+    ok(tx.catalog_put(index, b"index"));
+    let mut pairs = Vec::new();
+    for n in 0..3000 { pairs.push((key(n % 700), ok(tx.insert(rel, &row(n))))); }
+    pairs.sort_by_key(|p| (if let Some(Value::Int4(n)) = p.0.first() { *n } else { 0 }, p.1));
+    ok(tx.fill_index(index, spec.clone(), &pairs, || Ok(())));
+    ok(tx.commit());
+    // Holes, that a new file doesn't have.
+    let mut tx = ok(db.begin());
+    for (n, tid) in ok(tx.scan(rel)).iter().map(|r| r.0).enumerate() {
+        if n % 3 != 0 { continue; }
+        assert!(ok(tx.index_edit(index, &key(n as i32 % 700), tid, false)));
+        ok(tx.delete(rel, tid));
+    }
+    ok(tx.commit());
+    let mut csn = 0;
+    let mut start = || {
+        csn += 1;
+        let mut tx = ok(db.begin());
+        let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 28), csn, 1)) else { panic!("no image"); };
+        ok(tx.commit());
+        let mut tx = definer(&db, &root);
+        tx.statement(1, 1 << 28);
+        ok(alter(&tx, rel));
+        tx
+    };
+    let content = |db: &Store| {
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(index, spec.clone()));
+        let rows = ok(tx.scan(rel));
+        let stamps: Vec<_> = rows.iter().map(|r| ok(tx.stamp(rel, r.0))).collect();
+        for (key, tid) in pairs_of(&tx, index) {
+            let Some((_, row)) = rows.iter().find(|r| r.0 == tid) else { panic!("no row"); };
+            let Some(Value::Int4(n)) = row.first() else { panic!("no number"); };
+            assert!(ok(spec.key(&[Value::Int4(*n % 700)])) == key);
+        }
+        assert!(pairs_of(&tx, index).len() == rows.len());
+        (rows.into_iter().map(|r| r.1).collect::<Vec<_>>(), stamps)
+    };
+    let before = content(&db);
+    assert!(before.0.len() == 2000);
+    for prepared in [true, false] {
+        let mut tx = start();
+        ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+        if prepared { tx.prebuild(&db, 2); }
+        assert!(tx.prebuilt.is_some() == prepared);
+        let file = ok(db.inner.lock()).names.phys(db.space, rel);
+        let mut writer = ok(db.begin());
+        writer.take_prebuilt(&mut tx);
+        ok(tx.replay(&mut writer, &mut []));
+        // All that was made has been used.
+        if let Some(p) = &writer.prebuilt { assert!(p.spent()); }
+        ok(writer.commit());
+        assert!(ok(db.inner.lock()).names.phys(db.space, rel) != file);
+        // Rows, their order and their stamps are what they were.
+        assert!(content(&db) == before);
+    }
+    // Its rows can be read before COMMIT, although nobody does.
+    let mut tx = start();
+    ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+    assert!(tx.is_late());
+    assert!(ok(tx.scan(rel)).into_iter().map(|r| r.1).collect::<Vec<_>>() == before.0);
+    assert!(pairs_of(&tx, index).len() == before.0.len());
+    drop(tx);
+    // One that doesn't fit is refused, and can be taken back.
+    let mut tx = start();
+    tx.statement(1, 1 << 19);
+    let mark = tx.mark();
+    assert!(tx.rewrite_privately(rel, &[index], || Ok(())).is_err());
+    assert!(tx.crowded());
+    ok(tx.rollback_to(mark));
+    assert!(!tx.pending());
+    assert!(ok(tx.scan(rel)).into_iter().map(|r| r.1).collect::<Vec<_>>() == before.0);
+    drop(tx);
+    // One that is given up leaves nothing but a number that nobody has.
+    let mut tx = start();
+    ok(tx.rewrite_privately(rel, &[index], || Ok(())));
+    tx.prebuild(&db, 2);
+    let mut writer = ok(db.begin());
+    writer.take_prebuilt(&mut tx);
+    ok(tx.replay(&mut writer, &mut []));
+    ok(writer.abort());
+    assert!(content(&db) == before);
+    drop(tx);
+    // A cancel comes before anything has changed.
+    let mut tx = start();
+    let mut left = 100;
+    assert!(tx.rewrite_privately(rel, &[index], || {
+        left -= 1;
+        if left == 0 { Err(SqlError::new("57014", "canceled".to_string())) } else { Ok(()) }
+    }).is_err());
+    drop(tx);
+    drop(db);
+    assert!(content(&roomy(&dir)) == before);
+}

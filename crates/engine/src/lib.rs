@@ -159,7 +159,7 @@ mod seldom;
 mod frames;
 mod inherit_ddl;
 mod maintain;
-pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget};
+pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget, VacuumTargets};
 mod merge;
 mod cursors;
 pub use cursors::Cursors;
