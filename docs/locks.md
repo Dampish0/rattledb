@@ -216,8 +216,25 @@ installer.
 
 The store has one place for a writer, the installer, which all databases of the
 cluster share. A commit takes it for as long as it puts its changes in place.
-The rows, pages and index leaves of new files are made before that. These hold
-it from their first change to the end of the transaction, so that every commit
+The rows, pages and index leaves of new files are made before that.
+
+A transaction that changes at least 1,000 rows and an eighth of a table gives
+the table a new file at COMMIT, and also each index whose entries change. That
+holds for UPDATE, DELETE, MERGE, ON CONFLICT and the changes of foreign keys
+and triggers alike. A row that it hasn't changed keeps its address, as other
+transactions may have it locked or go by it. One that it has changed keeps it if
+the page has room. If some don't, or if there are new rows, all indexes that the
+changes name get new files. What others commit to the table while the files are
+made is put into them once the transaction has the installer. If it doesn't
+fit, the transaction gives the installer back and makes the files again, twice
+at most; the third time it keeps the installer meanwhile. Changes go in one by
+one, under the installer, if the table has rows longer than a page takes (8 kB),
+if the transaction also creates, truncates or rewrites the table or one of these
+indexes, if the files need more memory than the write set leaves, or if
+the transaction was prepared for two-phase commit.
+
+These transactions hold the installer
+from their first change to the end of the transaction, so that every commit
 of the cluster waits for them:
 
 - changes of what all databases share: CREATE, ALTER, DROP and GRANT of roles,
@@ -225,7 +242,7 @@ of the cluster waits for them:
 - DDL in a SERIALIZABLE transaction;
 - a transaction whose changes don't fit in the write-set allowance (see
   below), such as an UPDATE of all rows of a
-  very large table;
+  table too large for it;
 - DDL in a DO or CALL outside a transaction block that contains COMMIT or ROLLBACK;
 - any write while the server has no [snapshot image](mvcc.md) in memory.
 
@@ -319,7 +336,9 @@ when the conflicting row is not the version its snapshot sees, for DO
 NOTHING too. A row proposed twice raises `21000`.
 
 A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
-half of it if it gives a table a new file.
+three quarters of it if it gives a table a new file. An UPDATE of all rows takes
+about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
+them on the changed column.
 All private sets share one pool of that budget, separate from the
 published image's meter, so a large writer cannot disable the reader
 image. The size counts COW leaves plus an estimate for the edit

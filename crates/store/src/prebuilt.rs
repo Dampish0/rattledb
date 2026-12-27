@@ -18,11 +18,11 @@ pub(crate) const LEAST: usize = 1000;
 /// The most bytes of rows that are held as pages, too, during COMMIT.
 const MOST: usize = 64 << 20;
 /// How many pages go in under one hold of the state lock.
-const PAGES: usize = 128;
+pub(crate) const PAGES: usize = 128;
 /// How many pages are looked at to learn their room.
 const LOOKS: usize = 4096;
 
-type Made = (Box<Page>, PageFrame);
+pub(crate) type Made = (Box<Page>, PageFrame);
 
 /// The loads of a private set, by where they start in its log, and the files
 /// that it gives to tables and indexes in place of theirs.
@@ -30,6 +30,8 @@ type Made = (Box<Page>, PageFrame);
 pub(crate) struct Prebuilt {
     loads: BTreeMap<usize, Load>,
     pub(crate) renewed: Renewed,
+    /// New files with changed rows.
+    pub(crate) files: crate::relay::Files,
 }
 
 /// New rows of one table, as `run_at` finds them.
@@ -67,7 +69,7 @@ impl Load {
 impl Prebuilt {
     /// Whether nothing is left of it.
     #[cfg(test)]
-    pub(crate) fn spent(&self) -> bool { self.loads.is_empty() && self.renewed.spent() }
+    pub(crate) fn spent(&self) -> bool { self.loads.is_empty() && self.renewed.spent() && self.files.spent() }
 
     /// The load that goes from `start` to `end`.
     pub(crate) fn take(&mut self, start: usize, end: usize) -> Option<Load> {
@@ -93,7 +95,14 @@ impl Txn {
     pub fn prebuild(&mut self, store: &Store, helpers: usize) {
         self.prebuilt = None;
         if !self.private.enabled || self.private.log.len() < LEAST { return; }
-        self.prebuilt = self.loads(store, helpers).ok();
+        // Together with the set, the pages stay within the budget. That leaves
+        // them a quarter of it at least.
+        let limit = self.journal.limit;
+        let taken = self.private.meter.as_ref().map_or(0, |m| m.live());
+        let files = self.relay(store, helpers, limit.saturating_sub(taken).clamp(limit / 4, limit / 2)).unwrap_or_default();
+        let mut made = self.loads(store, helpers, &files).unwrap_or_default();
+        made.files = files;
+        self.prebuilt = Some(made);
     }
 
     /// Have what `prebuild` and `Store::warm` made for `from`.
@@ -102,7 +111,7 @@ impl Txn {
         self.images = std::mem::take(&mut from.images);
     }
 
-    fn loads(&self, db: &Store, helpers: usize) -> Result<Prebuilt, SqlError> {
+    fn loads(&self, db: &Store, helpers: usize, done: &crate::relay::Files) -> Result<Prebuilt, SqlError> {
         let (log, edits) = (&self.private.log, &self.private.edits);
         let mut found = Prebuilt::default();
         // Where the next load of a table starts, and the indexes with entries.
@@ -112,6 +121,7 @@ impl Txn {
         let mut files = Files::new(self.journal.limit);
         let mut n = 0usize;
         while let Some(change) = log.get(n) {
+            if done.covers(change) { n = n.saturating_add(1); continue; }
             files.follow(self, db, helpers, n, change, &mut found.renewed)?;
             let (count, end) = run_at(log, edits, n, usize::MAX);
             let place = if let Change::Row(rel, ..) = change { files.place(*rel, count >= LEAST) } else { Place::Unknown };

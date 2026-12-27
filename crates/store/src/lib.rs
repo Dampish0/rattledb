@@ -14,6 +14,7 @@ mod renew;
 mod renewing;
 mod run;
 mod prebuilt;
+mod relay;
 mod removals;
 mod checkpoint;
 mod replication;
@@ -50,6 +51,8 @@ pub use temp::{Temporary, TEMPORARY_OIDS};
 mod tests;
 #[cfg(test)]
 mod load_tests;
+#[cfg(test)]
+mod relay_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row};
 pub use storage::Tid;
@@ -170,6 +173,9 @@ struct Shared {
     created: bool,
     prepared: Mutex<prepared::Registry>,
     running: Arc<running::Running>,
+    /// By the files of tables that `relay` wrote: the one that first had the
+    /// addresses of their rows.
+    origins: Mutex<BTreeMap<u32, u32>>,
 }
 
 impl Shared {
@@ -284,6 +290,7 @@ impl Store {
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
+            origins: Mutex::default(),
         }), space: DEFAULT_SPACE };
         store.inner.running.reach(report.next_xid);
         store.inner.running.follow(received.is_some());

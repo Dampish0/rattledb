@@ -252,10 +252,18 @@ impl Txn {
 
     /// The physical file behind `rel` as this transaction reads it. It changes
     /// when the rows are rewritten, so an address is only good beside the file
-    /// it was read from. Asking does not take a snapshot reader off its path.
+    /// it was read from. A new file whose rows have kept their addresses counts
+    /// as the old one. Asking does not take a snapshot reader off its path.
     pub fn relation_file(&self, rel: u32) -> Option<u32> {
-        if let Some(view) = &self.snapshot { return view.file(rel); }
-        let s = self.owner.as_ref()?.lock().ok()?;
-        self.resolve(&s, rel).ok()
+        if let Some(view) = &self.snapshot {
+            let file = view.file(rel)?;
+            return Some(self.sequencer.as_ref().map_or(file, |q| q.shared().origin(file)));
+        }
+        let db = self.owner.as_ref()?;
+        let file = {
+            let s = db.lock().ok()?;
+            self.resolve(&s, rel).ok()?
+        };
+        Some(db.origin(file))
     }
 }

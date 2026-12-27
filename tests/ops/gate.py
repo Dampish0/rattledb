@@ -59,8 +59,12 @@ LONG = [
     ("alter type", "alter table big alter v type int", "alter table big alter v type bigint", True),
     ("add column", "alter table big drop column if exists w", "alter table big add w int default (random() * 1000)::int", True),
     ("add check", "", "alter table big add check (v >= 0)", True),
-    # Putting so many rows in place still holds everybody up (docs/locks.md), for longer if the machine is busy.
-    ("update", "", "update big set v = v + 1", None),
+    # These change every row, and give the table and its indexes new files (docs/locks.md).
+    ("update", "create index if not exists big_v on big(v)", "update big set v = v + 1", True),
+    ("update longer", "create index if not exists big_v on big(v)", "update big set pad = pad || ' that no longer fits'", True),
+    ("merge", "create index if not exists big_v on big(v)", "merge into big b using (select generate_series(min(id), max(id)) as i from big) s on b.id = s.i"
+     " when matched and b.id % 10 = 0 then delete when matched then update set v = b.v + 1", True),
+    ("delete", "", "delete from big where id % 2 = 0", True),
     ("vacuum", "", "vacuum big", True),
 ]
 
@@ -148,7 +152,7 @@ def one(server, case, rest, idle):
 
 
 def main(mode="measure", rows="", *chosen):
-    rows = int(rows or (60000 if mode == "check" else 2000000))
+    rows = int(rows or (200000 if mode == "check" else 2000000))
     folder = tempfile.mkdtemp(prefix="gate.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
     late = []

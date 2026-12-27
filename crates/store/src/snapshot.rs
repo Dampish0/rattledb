@@ -69,6 +69,9 @@ pub enum Edit {
     /// Many new rows of a heap at once, with the pairs of its indexes, or many
     /// new pairs of this index. Only the installer's journal holds this.
     Load(u32, Box<crate::leaves::Fresh>),
+    /// All rows of a heap in a new file, most of them where they were. Only the
+    /// installer's journal holds this.
+    Relay(u32, Box<crate::leaves::Relaid>),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
 }
@@ -76,7 +79,7 @@ pub enum Edit {
 impl Edit {
     pub(crate) fn relation(&self) -> u32 {
         match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
-            | Edit::Load(r,_) | Edit::Define(r,..) => *r }
+            | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Define(r,..) => *r }
     }
 }
 
@@ -329,8 +332,8 @@ impl Image {
                 };
                 if found != *before { return Err(locks::changed()); }
             }
-            // It takes `lay`.
-            Edit::Load(..) => return Err(corrupt()),
+            // They take `lay` and `relay`.
+            Edit::Load(..) | Edit::Relay(..) => return Err(corrupt()),
         }
         Ok(())
     }
@@ -355,6 +358,29 @@ impl Image {
             self.charge(weight,limit)?;
         }
         Ok(())
+    }
+
+    /// Take in a heap's new file. Whoever holds an older image or waits for a
+    /// row finds each one by the identity that it had.
+    fn relay(&mut self, rel: u32, new: &mut crate::leaves::Relaid, limit: usize) -> Result<(),SqlError> {
+        self.touch(rel);
+        if !self.sizes.contains_key(&rel) { return Ok(()); }
+        for part in &mut new.rows {
+            for row in Arc::make_mut(&mut part.items) {
+                if row.1.1 != 0 { continue; }
+                if row.1.0 == 0 { row.1.0 = self.number()?; }
+                row.1.1 = self.number()?;
+            }
+        }
+        let mut pages = Pages::default();
+        let mut weight = pages.lay(&new.rows,self.next,&self.home)?;
+        for (tid,row) in &new.late {
+            if let Some(row) = row { weight = weight.saturating_add(row.weight()); }
+            if let Some(old) = pages.change(tid,row.clone(),&self.home)? { weight = weight.saturating_sub(old.weight()); }
+        }
+        let old = std::mem::replace(self.rows.get_mut(&rel).ok_or_else(corrupt)?,pages);
+        self.bytes = self.bytes.saturating_sub(old.bytes());
+        self.charge(weight,limit)
     }
 
     /// Apply edits, additions together and removals together: a leaf that gets
@@ -410,11 +436,15 @@ impl Image {
     /// `apply_all` with `known` for edits with loads among them.
     fn apply_loads(&mut self, edits: &mut [(CommandId,Edit)], limit: usize) -> Result<(),SqlError> {
         let mut edits = edits;
-        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..))) {
+        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..) | Edit::Relay(..))) {
             let (some,rest) = edits.split_at_mut_checked(n).ok_or_else(corrupt)?;
             self.apply_all(some,limit,true)?;
             let Some(((_,load),rest)) = rest.split_first_mut() else { return Err(corrupt()); };
-            if let Edit::Load(rel,fresh) = load { self.lay(*rel,fresh,limit)?; }
+            match load {
+                Edit::Load(rel,fresh) => self.lay(*rel,fresh,limit)?,
+                Edit::Relay(rel,new) => self.relay(*rel,new,limit)?,
+                _ => return Err(corrupt()),
+            }
             edits = rest;
         }
         self.apply_all(edits,limit,true)
@@ -910,6 +940,8 @@ impl SnapshotGuard {
     }
 
     pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
+
+    pub(crate) fn entries(&self, index: u32) -> Option<&Pages<PairEntry>> { self.0.image.indexes.get(&index).map(|i| &i.pairs) }
 
     /// In how many leaves the rows of the relation are.
     pub fn leaf_count(&self, rel: u32) -> usize { self.0.image.rows.get(&rel).map_or(0, |r| r.leaf_count()) }

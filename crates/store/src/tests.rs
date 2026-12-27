@@ -959,7 +959,7 @@ fn catalog_index_follows_undo() {
 }
 
 /// A private transaction that may change definitions, over `root`.
-fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
+pub(crate) fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     let mut tx = Txn::reader(root.clone());
     tx.attach_sequencer(Some(db.sequencer()));
     let manager: Arc<locks::Manager> = Arc::default();

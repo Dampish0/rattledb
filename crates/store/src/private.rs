@@ -62,6 +62,8 @@ pub(crate) struct Writes {
     pub(crate) withheld: bool,
     /// The set gives a table a new file.
     renewed: bool,
+    /// At how many bytes to look again whether it will.
+    look: usize,
     /// The running statement was denied for want of room, or for something
     /// else that being the only writer doesn't change.
     crowded: std::cell::Cell<bool>,
@@ -123,7 +125,7 @@ fn weight(e:&Edit) -> usize {
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
-        Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Define(..) => 0,
+        Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
     };
     payload.saturating_mul(2).saturating_add(160)
 }
@@ -149,7 +151,7 @@ pub(crate) fn placed(moved:&crate::run::Moved,heap:u32,keys:&Arc<Keys>) -> Arc<K
 
 /// Private inserts carry a synthetic slot that no physical page has.
 /// Nobody else can see such a row, so it never needs a tuple lock.
-fn synthetic(tid:Tid) -> bool { tid.1 == u16::MAX }
+pub(crate) fn synthetic(tid:Tid) -> bool { tid.1 == u16::MAX }
 
 /// The identity of a row that a write set changes. None stands for the whole
 /// relation, which is always safe, so it covers a failure to look too.
@@ -178,7 +180,7 @@ impl Store {
         let mut pages = BTreeSet::new();
         for (_,edit) in &tx.private.edits {
             let Edit::Row(rel,Some(tid),_) = edit else { continue };
-            if synthetic(*tid) { continue; }
+            if synthetic(*tid) || tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
             // The snapshot knows the files. The state would too, but whoever
             // installs a commit has it for as long as that takes. If the file
             // isn't there any more, there is just nothing to load.
@@ -420,16 +422,25 @@ impl Txn {
         if e.code == "53200" { self.fallback() } else { e }
     }
 
-    /// READ COMMITTED sets may use a quarter of the reader budget, and half of
-    /// it if they give a table a new file: that work done again under the
+    /// READ COMMITTED sets may use a quarter of the reader budget, and three
+    /// quarters if they give a table a new file: that work done again under the
     /// installer lease would stop every database for as long as it takes. All
     /// sets together never have more than the budget (`room`). A
     /// REPEATABLE READ set is not capped: its cut cannot move to the
     /// physical transaction without a serialization failure.
     pub(crate) fn allowance(&self) -> usize {
         if self.locks.as_ref().map_or(false,|l|l.repeatable) { usize::MAX }
-        else if self.private.renewed { self.journal.limit / 2 }
+        else if self.private.renewed { self.journal.limit / 4 * 3 }
         else { self.journal.limit / 4 }
+    }
+
+    /// Find out now and then whether the set changes enough of a table to give
+    /// it a new file (`relay`).
+    fn widen(&mut self) {
+        let step = self.journal.limit / 32;
+        if self.private.renewed || self.private.bytes < self.private.look.max(step) { return; }
+        self.private.look = self.private.bytes.saturating_add(step);
+        self.private.renewed = self.relays();
     }
 
     /// The size of the changes staged so far, without the image's copies.
@@ -466,7 +477,7 @@ impl Txn {
 
     /// The overlay of a newer root. A large set isn't staged once more for
     /// each commit of others, unless that is less work than theirs.
-    fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
+    pub(crate) fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
         if self.private.edits.len() >= LARGE {
             if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
                 let mut image = root.fork(meter)?;
@@ -558,6 +569,7 @@ impl Txn {
         *self.private.checked.get_mut() = None;
         self.private.edits.truncate(n);
         self.private.renewed = self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Clear(_)));
+        self.private.look = 0;
         self.private.log.truncate(n);
         self.private.touched = Arc::default();
         for change in &self.private.log {
@@ -597,7 +609,7 @@ impl Txn {
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Define(..) => {}
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
             }
             s.check_write(&one)?;
         }
@@ -610,6 +622,7 @@ impl Txn {
         self.private.renewed |= matches!(e,Edit::Clear(_));
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
+        self.widen();
         let limit = self.allowance();
         let staged = self.snapshot.as_mut().ok_or_else(corrupt)?.stage(&e,limit);
         staged.map_err(|x|self.spill(x))
@@ -633,6 +646,7 @@ impl Txn {
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(total);
         self.private.bytes = self.private.bytes.saturating_add(total);
         if late { return Ok(()); }
+        self.widen();
         let limit = self.allowance();
         let edits = self.private.edits.get(start..).ok_or_else(corrupt)?;
         let staged = self.snapshot.as_mut().ok_or_else(corrupt)?.stage_all(edits,limit);
@@ -1032,7 +1046,7 @@ impl Txn {
                     Edit::Clear(rel) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
-                    Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Define(..) =>
+                    Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) =>
                         return crate::ssi::WriteSet::everything(),
                 }
             }
@@ -1054,7 +1068,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1075,6 +1089,7 @@ impl Txn {
         writer.journal.limit = self.journal.limit;
         writer.private.kept = self.private.kept.clone();
         if self.private.reserved.get() != 0 { writer.log_oids(self.private.reserved.get())?; }
+        let laid = writer.lay_files()?;
         let mut moved = crate::run::Moved::default();
         let mut marks = marks.iter_mut().peekable();
         let (log,edits) = (&self.private.log,&self.private.edits);
@@ -1090,6 +1105,7 @@ impl Txn {
                 *m = physical;
             }
             let Some(change) = log.get(n) else { break; };
+            if !laid.is_empty() && crate::relay::heap_of(change).map_or(false,|rel| laid.contains(&rel)) { n = n.saturating_add(1); continue; }
             writer.journal.command = edits.get(n).ok_or_else(corrupt)?.0;
             if n >= single {
                 let until = marks.peek().map_or(usize::MAX,|m|m.intents);
