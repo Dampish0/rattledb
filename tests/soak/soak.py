@@ -31,6 +31,7 @@ MODES = [
     (3, "pages", "crash/pages.py", ["15", "5"], 1800),
     (2, "pages-standby", "crash/pages.py", ["standby", "8", "5"], 1800),
     (2, "group", "crash/group.py", ["15", "3"], 1800),
+    (1, "between", "crash/between.py", ["10"], 1800),
 ]
 
 # Keep every harness temporary directory; the runner decides what to delete.
