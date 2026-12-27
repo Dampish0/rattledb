@@ -40,7 +40,8 @@ impl Engine {
                 SqlError::new(codes::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress".to_string())));
         }
         let writes = !matches!(explained::acting(statement), Statement::Select(_) | Statement::LockTable(..) | Statement::Setting { .. } | Statement::Explain(_) | Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite
-            | Statement::Fetch { .. } | Statement::CloseCursor(_) | Statement::Checkpoint
+            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_) | Statement::Checkpoint
+            | Statement::Savepoint(_) | Statement::Release(_)
             | Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify(..)
             | Statement::Discard(sql::Discard::Plans | sql::Discard::Sequences));
         self.dirty |= writes;

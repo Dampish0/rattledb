@@ -22,6 +22,29 @@ impl Btree {
         self.matches(&self.meta()?, values)
     }
 
+    /// Rows whose keys begin with `key`, a few at most, for one who only wants
+    /// to have their pages in memory. Others may change the tree meanwhile, and
+    /// no page but the one that it reads is kept from them.
+    pub fn hint(&self, key: &[u8], most: usize) -> Result<Vec<Tid>, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        let mut found = Vec::new();
+        if meta.root == 0 { return Ok(found); }
+        let mut n = meta.root;
+        for level in (1..meta.height).rev() {
+            let next = self.beneath(&meta, n, level, key)?;
+            if next == 0 || next == n { return Err(corrupt()); }
+            n = next;
+        }
+        let guard = self.pool.pin_read(self.rel, n)?;
+        let leaf = self.leaf(&meta, n, guard.page()?)?;
+        drop(guard);
+        let from = leaf.below(key)?;
+        let to = match after(key.to_vec()) { Some(end) => leaf.below(&end)?, None => leaf.len() };
+        for i in (from..to).take(most) { found.push(key::unpack(leaf.key(i)?)?.1); }
+        Ok(found)
+    }
+
     pub(crate) fn matches(&self, meta: &Meta, values: &[Value]) -> Result<Vec<Tid>, SqlError> {
         let key = self.spec.key(values)?;
         let mut result = Vec::new();

@@ -60,6 +60,32 @@ impl Engine {
         Ok(None)
     }
 
+    /// Whether this transaction has the store to itself without having changed
+    /// anything or having anything open that reads on.
+    pub fn untouched(&self) -> bool {
+        self.tx().map_or(false,|t| t.untouched()) && !self.wrote() && !self.deferred_events() && !self.own_definitions()
+            && !self.temporary.large.any()
+    }
+
+    /// The inverse of `install` for such a transaction: it gives the store back
+    /// and goes on with a snapshot without content (`store::hollow`).
+    pub fn step_aside(&mut self, budget: &Budget, csn: Csn, schema: u64) -> Result<(),SqlError> {
+        let sequencer = self.sequencer.take().filter(|q| self.store().map_or(false,|s| q.serves(s)));
+        let sequencer = match sequencer { Some(q) => Some(q), None => Some(self.store()?.sequencer()) };
+        let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)| *m).collect();
+        let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
+        tx.step_aside(budget,csn,schema,&mut marks)?;
+        tx.attach_sequencer(sequencer);
+        for ((_,mark,_,_,_),new) in self.savepoints.iter_mut().zip(marks) { *mark = new; }
+        Ok(())
+    }
+
+    /// Whether it reads such a snapshot.
+    pub fn is_hollow(&self) -> bool { self.tx().map_or(false,|t| t.is_hollow()) }
+
+    /// Others have committed since this transaction had the store.
+    pub fn displaced(&self) { self.temporary.cursors.displaced(); }
+
     /// Bring what COMMIT will change to memory and make the pages of a load,
     /// before others wait for it.
     pub fn warm(&mut self) {

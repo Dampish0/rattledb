@@ -327,13 +327,13 @@ impl Txn {
     /// statements have taken newer ones. A writer has none, and a private
     /// writer's root must stay unshared.
     pub fn root(&self) -> Option<crate::SnapshotGuard> {
-        if self.private.enabled { None } else { self.snapshot.clone() }
+        if self.private.enabled { None } else { self.filled().cloned() }
     }
 
     /// Whether the relation exists for this transaction's reads.
     pub fn has_relation(&self, rel: u32) -> bool {
         match &self.snapshot {
-            Some(view) => view.has_relation(rel),
+            Some(_) => self.filled().map_or(false,|view| view.has_relation(rel)),
             None => self.shared().and_then(|db| { let s = db.lock()?; self.resolve(&s, rel) }).is_ok(),
         }
     }
@@ -647,7 +647,7 @@ impl Txn {
 
     pub fn open_index(&self, rel: u32, spec: btree::Spec) -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(()); }
-        if let Some(view) = &self.snapshot { return if view.has_relation(rel) { Ok(()) } else { Err(corrupt()) }; }
+        if self.snapshot.is_some() { return if self.view()?.has_relation(rel) { Ok(()) } else { Err(corrupt()) }; }
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;

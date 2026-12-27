@@ -1144,3 +1144,26 @@ fn whole_numbers_encode_alike() {
     }
     assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false }, 1).is_none());
 }
+
+/// `hint` finds what `lookup` does, on every level and for a part of the key.
+#[test]
+fn hints_are_the_first_rows_of_a_key() {
+    let mut two = spec(Type::Int4, false);
+    let Some(column) = two.columns.first().cloned() else { panic!("no column") };
+    two.columns.push(column);
+    let (tree, log) = start("hints", 64, two.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let first = |k: i32| encode(two.columns.get(..1).unwrap(), &[Value::Int4(k)][..]).unwrap();
+    assert!(tree.hint(&first(1), 8).unwrap().is_empty());
+    for k in 0..3000 {
+        for n in 0..3 { tree.insert(&[Value::Int4(k), Value::Int4(n)], (k as u32, n as u16), &mut append).unwrap(); }
+    }
+    for k in (0..3000).step_by(37) {
+        let of = |n: u16| (k as u32, n);
+        assert!(tree.hint(&first(k), 8).unwrap() == vec![of(0), of(1), of(2)]);
+        assert!(tree.hint(&first(k), 2).unwrap() == vec![of(0), of(1)]);
+        let whole = encode(&two.columns, &[Value::Int4(k), Value::Int4(1)][..]).unwrap();
+        assert!(tree.hint(&whole, 8).unwrap() == vec![of(1)]);
+    }
+    assert!(tree.hint(&first(5000), 8).unwrap().is_empty());
+}

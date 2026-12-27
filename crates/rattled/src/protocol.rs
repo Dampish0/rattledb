@@ -915,6 +915,8 @@ impl<'a> Session<'a> {
     /// under the installer lease if a private write is refused.
     fn copy_from(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                  mode: Option<&str>, spec: &sql::CopyStatement, context: &mut Option<String>) -> Result<usize, Failure> {
+        // Nobody waits until this client has sent its rows.
+        if !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
         let mut rows = copy::receive(socket(stream)?, out, &mut self.batch, spec, context)?;
         let mut retried = false;
         let mut reruns = 0u32;
@@ -953,7 +955,8 @@ impl<'a> Session<'a> {
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;
         loop {
-            self.batch.note_statement(stmt, stream, text, mode)?;
+            let given = match &params { Some(p) if args.is_none() => p.values.as_slice(), _ => &[] };
+            self.batch.note_given(stmt, stream, text, mode, given)?;
             self.batch.acquire()?;
             let form = params.as_ref().and_then(|p| p.form);
             let kept = params.as_ref().and_then(|p| p.of)
@@ -1009,7 +1012,11 @@ impl<'a> Session<'a> {
             self.border.done(out);
             // No later answer ends the transaction of a statement by itself but
             // the one that these rows belong to.
-            if out.len() >= OUTPUT_LIMIT && self.batch.status == b'I' { self.batch.confirm()?; }
+            if out.len() >= OUTPUT_LIMIT {
+                if self.batch.status == b'I' { self.batch.confirm()?; }
+                // Nobody waits until a slow client has taken the rows.
+                if self.batch.status == b'I' || !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
+            }
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
             count = count.saturating_add(1);
@@ -1325,6 +1332,14 @@ impl Session<'_> {
     fn idle(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         let patience = self.batch.settings.patience(self.batch.status != b'I')?;
         let mut waited = Duration::ZERO;
+        if let Some(hold) = self.batch.holds_up() {
+            let hold = patience.map_or(hold,|(limit,..)| hold.min(limit));
+            if hold.is_zero() { if socket(stream)?.buffered() { return Ok(()); } }
+            else if socket(stream)?.wait(hold)? { return Ok(()); }
+            waited = hold;
+            // The next statement tells what went wrong here.
+            let _ = self.batch.step_aside();
+        }
         let mut slim = false;
         loop {
             let pid = self.batch.settings.pid;

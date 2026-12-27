@@ -494,8 +494,8 @@ database whose relations take up to 32 MB gets its image before that, and so
 does one with prepared transactions. The image of a larger one is made in the
 background, one database after the other. Until it is there, single statements
 take the way of a database without an image: one after the other, under the
-installer lease. `BEGIN` waits for the image, up to a minute, because a block
-would keep everyone else out until it ends. So does a change of definitions
+installer lease. The first statement of a block that needs rows waits for the
+image, up to a minute. So does a change of definitions
 that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
 without one it locks all definitions, and if an open block has read by then,
 everyone would wait behind it for that block. A database that `CREATE DATABASE`
@@ -542,10 +542,14 @@ leaf in it has a CRC-32C. One that can't be read back fails the statement with
 Published leaves never change, so each is written at most once. Changes
 of open transactions always stay in memory.
 
-A database that doesn't fit the budget and the file together reads through
-the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
-readers wait for writers, and an open REPEATABLE READ transaction holds up
-every writer until it ends.
+The file isn't larger by default because it takes room from the tables. On a
+full disk an image that finds no room is given up and commits go on, but the
+file keeps what it has: the tables and the log then run out of space that much
+sooner, and a server that can't write those has to be restarted. So raise the
+limit only by what the disk can spare.
+
+A database that doesn't fit the budget and the file together goes on [without
+an image](#without-an-image).
 
 The cap charges what the leaves take in memory and each root's own maps.
 A leaf keeps the bytes of its rows of up to 1 KiB one after the other in
@@ -596,6 +600,45 @@ leaves immediately. No background scan is required. VACUUM runs through
 the installer and advances an empty decision, forcing retirement of the
 previous root. Other read-only installer commits do not advance it. Shutdown logs peak live charges and peak RR pin charges.
 Two RR sessions holding the same cut are charged separately in the latter.
+
+## Without an image
+
+A database that has outgrown the budget and the scratch file is read through
+the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). The store
+has only the newest state of each row, so one session at a time works with it,
+the one with the installer lease: a statement that reads rows waits for other
+statements and for open transactions that have written. These don't hold
+anybody up and wait for nobody:
+
+- **Statements that read no table**, such as `BEGIN`, `SET`, `SELECT 1` or a
+  look at `pg_stat_activity`. They run on a hollow snapshot
+  (`store/hollow.rs`), which has a commit number and the transactions that ran
+  then, but no relations. A statement that turns out to need rows, in a function
+  for example, is denied and runs again with the lease.
+- **Transactions that have only read, while they wait for their client.** They
+  step aside (`rattled/vacant.rs`): the transaction gives the lease back, goes
+  on with a hollow snapshot and takes the lease again for its next statement.
+  At READ COMMITTED that happens at once. At REPEATABLE READ and SERIALIZABLE
+  it happens after 100 ms without a statement, and if somebody has committed
+  by the next one, that fails with `40001`, because the rows that it should
+  see are gone. So a report whose statements follow each other gets through,
+  and one that pauses beside writers doesn't.
+
+A transaction that has written keeps the lease until it ends, and so does one
+that has locked rows or tables. A client that is slow to take a large result
+holds up others at REPEATABLE READ, and at every level with `COPY TO`.
+
+Waiting for the lease ends with `statement_timeout`, a cancel or the end of
+the connection. Before the first statement of a transaction waits, it has the
+pages loaded that its condition points to, if that is of the form `key = value`
+(`engine/sought.rs`, `store/ahead.rs`). That needs no lease, so many sessions do
+it at a time. Later statements of a transaction that has the lease read from the
+disk with it.
+
+A commit without an image keeps the lease until its log is on disk, so commits
+don't share a sync as they do in a [group](#group-commit).
+
+`tests/clients/vacant.py` tests all this with a budget of 1 MiB.
 
 ## Reproduction
 

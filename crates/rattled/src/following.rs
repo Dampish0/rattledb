@@ -107,7 +107,13 @@ impl Shared {
     /// Bring one database to where the store is. With `defined`, its
     /// definitions are read again, too.
     fn follow(&self, space: &Space, changes: Repeated, defined: bool) -> Result<(), SqlError> {
-        if changes.is_empty() && !defined { return Ok(()); }
+        if changes.is_empty() && !defined {
+            // The store takes no notes for a database without an image. A
+            // transaction that has none has to notice that others have committed.
+            let mut root = space.lock();
+            if root.image.is_none() && root.making.is_none() { root.csn = advance(root.csn)?; }
+            return Ok(());
+        }
         let mut db = space.lock().schema.session(space.store.clone(),self.node.clone());
         let new = if defined {
             db.reload()?;

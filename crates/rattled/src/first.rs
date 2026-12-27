@@ -244,9 +244,9 @@ impl Shared {
         Ok(())
     }
 
-    /// Let a transaction block begin when the image is there. Without one it
-    /// would keep everyone else out until it ends, however long its client
-    /// takes for that. So does a change of definitions that is private with an
+    /// Let a transaction block have its first rows when the image is there.
+    /// Without one it would keep everyone else out once it has written, until
+    /// it ends, however long its client takes for that. So does a change of definitions that is private with an
     /// image: without one it locks them all, and behind it everybody would
     /// wait for the blocks that have read by then. Other statements don't wait.
     pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, check: F) -> Result<(), SqlError> {

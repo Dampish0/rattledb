@@ -43,7 +43,8 @@ impl Txn {
     /// The image to read relation or index `rel` from. `None` if this reads
     /// the store itself.
     pub(crate) fn sight(&self, rel: u32) -> Result<Option<&SnapshotGuard>, SqlError> {
-        if self.concerns(rel) { self.whole().map(Some) } else { Ok(self.snapshot.as_ref()) }
+        if self.concerns(rel) { return self.whole().map(Some); }
+        match &self.snapshot { Some(_) => self.view().map(Some), None => Ok(None) }
     }
 
     /// Whether the snapshot lacks an edit of `rel`.
@@ -90,7 +91,8 @@ impl Txn {
     /// of it, and no image of them all is made for that.
     pub fn seen_by_key(&self, table: u32, index: u32, key: &[types::Value]) -> Result<Option<Option<crate::Seen>>, SqlError> {
         if self.temp.contains(table) || self.temp.contains(index) { return Ok(None); }
-        let Some(root) = &self.snapshot else { return Ok(None); };
+        if self.snapshot.is_none() { return Ok(None); }
+        let root = self.view()?;
         if !self.concerns(table) && !self.concerns(index) { return root.seen_by_key(table,index,key).map(Some); }
         if !self.only_rewrites(table,index) {
             let mut seen = self.whole()?.seen_by_key(table,index,key)?;
