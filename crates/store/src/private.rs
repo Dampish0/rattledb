@@ -721,6 +721,13 @@ impl Txn {
         Ok(())
     }
 
+    /// The same, before a statement that shows the address of each row it
+    /// inserts has done anything, such as drawing numbers from a sequence.
+    pub fn placed(&self,rel:u32) -> Result<(),SqlError> {
+        if self.private.enabled && !self.temp.contains(rel) { return Err(self.fallback()); }
+        Ok(())
+    }
+
     pub fn membership(&mut self,heap:u32,index:u32,key:&[Value],tid:Tid,add:bool) -> Result<bool,SqlError> {
         if !self.private.enabled || self.temp.contains(index) { return self.index_edit(index,key,tid,add); }
         let bytes = self.view()?.encoded_key(index,key)?;

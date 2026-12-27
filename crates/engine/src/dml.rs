@@ -292,6 +292,11 @@ impl Engine {
         if asks && self.preceded(self.writable(&s.table)?) { self.will_look()?; }
         let conflict = self.bind_conflict(s)?;
         let projection = self.returning(&conflict::target(s),&[],&s.returning)?;
+        let system = projection.as_ref().map_or(0,|p| p.system_columns());
+        if system > 1 {
+            let table = self.writable(&s.table)?;
+            if system_columns::carried(table,system) { self.tx()?.placed(table.oid)?; }
+        }
         let projection = self.hand_on(&s.table,projection,&s.handed)?;
         let mut events = self.projected_events(&s.table,"INSERT",&written,projection,Vec::new(),conflict.as_ref())?;
         let mut update = if let Some(c) = s.conflict.as_ref().filter(|c| !c.assignments.is_empty()) {
