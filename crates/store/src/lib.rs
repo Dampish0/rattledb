@@ -33,7 +33,7 @@ mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
 mod snapshot;
-pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Made, Piece, Reader, RowId, SnapshotGuard, TransactionId};
+pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, SnapshotGuard, TransactionId};
 mod temp;
 mod vacuum;
 pub use vacuum::Emptied;

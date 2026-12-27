@@ -40,6 +40,23 @@ value for one statement only, such as `now()` in a comparison, isn't kept.
 Access paths and the order of joins are chosen at each execution, with the
 parameter values, so there is no generic plan that suits some values badly.
 
+A prepared SELECT that reads one row of one table by the whole of a primary key
+or unique index, as `SELECT name FROM t WHERE id = $1` does, is answered from
+its second execution on without a transaction being set up for it
+(`crates/rattled/src/protocol/keyed.rs`): with one look into the newest committed
+snapshot. That is so in READ COMMITTED and outside a transaction block, when
+Bind, Describe if there is one, Execute without a row limit and Sync arrive
+together, as most drivers send them. The key has to be compared with parameters
+or constants, whole numbers, `text`, `varchar` or `uuid`, and the result has to
+consist of columns of the table. It isn't so for a view or a partitioned table,
+under a row-level security policy, with `pg_stat_statements` in use, in a
+session with temporary tables, with a `transaction_timeout`, for a parameter
+that is NULL or not valid, or while another session has or wants a lock that
+keeps readers out of the table: the statement then runs as usual, with the same
+result, error or wait. Such a read never waits, so it doesn't look at
+`statement_timeout`. It counts in `pg_stat_user_tables`, `pg_stat_activity` and
+`pg_prepared_statements` like every other.
+
 A simple Query that a session has sent before with other constants runs the
 same way from its second time on (`crates/rattled/src/repeated.rs`): neither
 parsed nor planned, with its constants as parameters. That is so for a SELECT

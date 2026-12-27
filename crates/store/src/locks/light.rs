@@ -63,6 +63,15 @@ impl Held {
     pub(super) fn is_common(&self) -> bool { self.common || self.noted.iter().any(|n| n.moved) }
 }
 
+impl Manager {
+    /// Whether nobody has or wants a lock that keeps others from reading
+    /// `table`. Who reads a published image right after this answer, and then
+    /// never comes back to it, is as good as one who was done before.
+    pub fn readable(&self,table:u32) -> bool {
+        !self.light.opposed(&Resource::Schema) && !self.light.opposed(&Resource::Table(table))
+    }
+}
+
 /// Two sessions that run on different processors don't share a cache line, nor
 /// two lines next to each other, which processors fetch together.
 #[derive(Default)]

@@ -67,6 +67,14 @@ impl Views {
         Some(view.image.clone())
     }
 
+    /// The image, if there is a view of this turn with these definitions, for
+    /// a statement that is known to only read.
+    pub(super) fn image(&self, pid: u32, turn: u64, (version, cluster): (u64, u64)) -> Option<SnapshotGuard> {
+        let held = self.shelf(pid)?.lock();
+        let view = held.view.as_ref().filter(|v| v.turn == turn && v.version == version && v.cluster == cluster)?;
+        Some(view.image.clone())
+    }
+
     /// Make a view of `root` for the sessions beside `pid`, from the second
     /// time on that one of them asks in the same turn: where commits follow
     /// each other closely, it would be cleared before anyone used it.

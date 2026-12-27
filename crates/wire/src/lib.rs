@@ -5,6 +5,8 @@
 pub mod auth;
 mod extended;
 pub use extended::*;
+mod single;
+pub use single::*;
 pub mod binary;
 
 /// The protocol version that a `StartupMessage` asks for, 3.0.

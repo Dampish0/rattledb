@@ -20,6 +20,7 @@ fn quiet_time() -> Duration { Duration::from_secs(5) }
 const DELIVERY_SECONDS: u64 = 30;
 mod cursor;
 mod fastpath;
+mod keyed;
 mod procedures;
 
 pub(super) enum Failure {
@@ -208,6 +209,12 @@ impl Prepared {
         let kept: Arc<engine::Kept> = Default::default();
         *slot = Some((batch.footing()?,kept.clone()));
         Some(kept)
+    }
+
+    /// Keep the plan, but not what makes the next read by key short.
+    fn slim(&self) {
+        let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = slot.as_mut().and_then(|(_,kept)| Arc::get_mut(kept)) { kept.slim(); }
     }
 
     /// The plan, if what it depends on is still as it was.
@@ -1168,6 +1175,7 @@ impl<'a> Session<'a> {
         self.border.done(&out);
         loop {
             if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
+            self.keyed(stream, &mut out)?;
             let set = self.charset();
             let skip = self.skip;
             // None if the message is skipped until the next Sync.
@@ -1327,6 +1335,7 @@ impl Session<'_> {
         self.border.done(out);
         self.text = String::new();
         self.repeated.clear();
+        for p in self.statements.values() { p.slim(); }
         socket(stream)?.slim();
         std::alloc::release_kept();
         Ok(())
