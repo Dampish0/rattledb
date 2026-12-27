@@ -88,6 +88,12 @@ impl Filter {
     /// Whether a policy may call a function, which needs the transaction.
     pub fn can_call(&self) -> bool { self.allow.iter().chain(self.require.iter().map(|(_,b)|b)).any(Bound::can_call) }
 
+    /// Whether it lets the same rows pass until the statement ends. See
+    /// [`query::answers`].
+    pub fn lasting(&self,e:&Execution) -> bool {
+        self.allow.iter().chain(self.require.iter().map(|(_,b)|b)).all(|b|query::answers::lasting(e,b,&mut Vec::new()))
+    }
+
     /// Whether a query may see the row.
     pub fn passes(&self,db:&Engine,row:&Row) -> Result<bool,SqlError> {
         if self.queries { db.nested(||self.shows(db,row)) } else { self.shows(db,row) }

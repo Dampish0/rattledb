@@ -493,8 +493,11 @@ impl Settings {
             _ => false,
         };
         same && Arc::ptr_eq(&self.values,&after.values) && after.touched.is_empty() && self.identities == after.identities
-            && (self.live.unused() || self.live.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+            && !self.changing()
     }
+
+    /// Whether the running statement has changed a parameter for its own rest.
+    pub(crate) fn changing(&self) -> bool { !self.live.unused() && self.live.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 
     /// Make this the state after the running statement.
     pub(crate) fn set_live(&self, next: &Settings) {

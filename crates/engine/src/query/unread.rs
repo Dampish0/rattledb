@@ -80,7 +80,7 @@ pub(crate) fn leave_out(db: &Engine, inputs: &mut [join::Input], all: Vec<(usize
 
 impl Plan {
     /// All that it computes from the rows of its FROM list.
-    fn expressions(&self) -> Vec<&Bound> {
+    pub(super) fn expressions(&self) -> Vec<&Bound> {
         let mut all: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
             .chain(self.sort.iter().map(|k| &k.bound)).chain(&self.limit).chain(&self.offset).collect();
         for a in &self.aggregates { all.extend(parts(a)); }

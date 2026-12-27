@@ -1,0 +1,1761 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE SCHEMA answers;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+SET search_path = answers;
+--
+tag: SET
+
+=== #3 (line 5)
+CREATE TABLE a (id int PRIMARY KEY, k int, k2 int, n numeric, f float8, t text, j jsonb, d int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+CREATE TABLE b (id int PRIMARY KEY, k int, k2 int, n numeric, m numeric(8,2), t text, d int);
+--
+tag: CREATE TABLE
+
+=== #5 (line 7)
+INSERT INTO a SELECT i, CASE WHEN i % 9 = 0 THEN NULL ELSE i % 5 END, i % 2, (i % 4)::numeric, i % 3, 't' || i % 3, jsonb_build_object('v', i % 2), i % 7 FROM generate_series(1, 30) i;
+--
+tag: INSERT 0 30
+
+=== #6 (line 8)
+INSERT INTO b SELECT i, CASE WHEN i % 8 = 0 THEN NULL ELSE i % 4 END, i % 2, i * 1.5, i / 4.0, 't' || i % 4, i % 7 FROM generate_series(1, 50) i;
+--
+tag: INSERT 0 50
+
+=== #7 (line 10)
+SELECT id FROM a WHERE n < (SELECT avg(n) FROM b WHERE b.k = a.k) ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 5
+row: 6
+row: 7
+row: 8
+row: 10
+row: 11
+row: 12
+row: 13
+row: 15
+row: 16
+row: 17
+row: 20
+row: 21
+row: 22
+row: 23
+row: 25
+row: 26
+row: 28
+row: 30
+tag: SELECT 22
+
+=== #8 (line 11)
+SELECT id FROM a WHERE 0 = (SELECT count(*) FROM b WHERE b.k = a.k) ORDER BY id;
+--
+columns: id (int4 23)
+row: 4
+row: 9
+row: 14
+row: 18
+row: 19
+row: 24
+row: 27
+row: 29
+tag: SELECT 8
+
+=== #9 (line 12)
+SELECT id FROM a WHERE (SELECT sum(n) FROM b WHERE b.k = a.k) IS NULL ORDER BY id;
+--
+columns: id (int4 23)
+row: 4
+row: 9
+row: 14
+row: 18
+row: 19
+row: 24
+row: 27
+row: 29
+tag: SELECT 8
+
+=== #10 (line 13)
+SELECT id FROM a WHERE d <= (SELECT max(d) FROM b WHERE b.k = a.k AND b.d < a.d) ORDER BY id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #11 (line 14)
+SELECT id FROM a WHERE id < (SELECT id FROM b WHERE b.k = a.k ORDER BY m DESC, id LIMIT 1) ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 5
+row: 6
+row: 7
+row: 8
+row: 10
+row: 11
+row: 12
+row: 13
+row: 15
+row: 16
+row: 17
+row: 20
+row: 21
+row: 22
+row: 23
+row: 25
+row: 26
+row: 28
+row: 30
+tag: SELECT 22
+
+=== #12 (line 15)
+SELECT id FROM a WHERE d > (SELECT min(b.d) FROM b WHERE b.k = a.k AND b.k2 = a.k2) ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 10
+row: 11
+row: 12
+row: 13
+row: 20
+row: 22
+row: 23
+row: 30
+tag: SELECT 11
+
+=== #13 (line 17)
+SELECT id, k, (SELECT count(*) FROM b WHERE b.k = a.k), (SELECT count(t) FROM b WHERE b.k = a.k), (SELECT sum(m) FROM b WHERE b.k = a.k), (SELECT avg(m) FROM b WHERE a.k = b.k), (SELECT min(m) FROM b WHERE b.k = a.k), (SELECT max(id) FROM b WHERE b.k = a.k) FROM a ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23) | count (int8 20) | count (int8 20) | sum (numeric 1700) | avg (numeric 1700) | min (numeric 1700) | max (int4 23)
+row: 1 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 2 | 2 | 13 | 13 | 84.50 | 6.5000000000000000 | 0.50 | 50
+row: 3 | 3 | 12 | 12 | 75.00 | 6.2500000000000000 | 0.75 | 47
+row: 4 | 4 | 0 | 0 | NULL | NULL | NULL | NULL
+row: 5 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+row: 6 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 7 | 2 | 13 | 13 | 84.50 | 6.5000000000000000 | 0.50 | 50
+row: 8 | 3 | 12 | 12 | 75.00 | 6.2500000000000000 | 0.75 | 47
+row: 9 | NULL | 0 | 0 | NULL | NULL | NULL | NULL
+row: 10 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+row: 11 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 12 | 2 | 13 | 13 | 84.50 | 6.5000000000000000 | 0.50 | 50
+row: 13 | 3 | 12 | 12 | 75.00 | 6.2500000000000000 | 0.75 | 47
+row: 14 | 4 | 0 | 0 | NULL | NULL | NULL | NULL
+row: 15 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+row: 16 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 17 | 2 | 13 | 13 | 84.50 | 6.5000000000000000 | 0.50 | 50
+row: 18 | NULL | 0 | 0 | NULL | NULL | NULL | NULL
+row: 19 | 4 | 0 | 0 | NULL | NULL | NULL | NULL
+row: 20 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+row: 21 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 22 | 2 | 13 | 13 | 84.50 | 6.5000000000000000 | 0.50 | 50
+row: 23 | 3 | 12 | 12 | 75.00 | 6.2500000000000000 | 0.75 | 47
+row: 24 | 4 | 0 | 0 | NULL | NULL | NULL | NULL
+row: 25 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+row: 26 | 1 | 13 | 13 | 81.25 | 6.2500000000000000 | 0.25 | 49
+row: 27 | NULL | 0 | 0 | NULL | NULL | NULL | NULL
+row: 28 | 3 | 12 | 12 | 75.00 | 6.2500000000000000 | 0.75 | 47
+row: 29 | 4 | 0 | 0 | NULL | NULL | NULL | NULL
+row: 30 | 0 | 6 | 6 | 36.00 | 6.0000000000000000 | 1.00 | 44
+tag: SELECT 30
+
+=== #14 (line 18)
+SELECT id, (SELECT bool_and(id > 3) FROM b WHERE b.k = a.k), (SELECT bool_or(id > 48) FROM b WHERE b.k = a.k), (SELECT count(DISTINCT t) FROM b WHERE b.k = a.k), (SELECT round(stddev(n), 6) FROM b WHERE b.k = a.k), (SELECT string_agg(t, ',' ORDER BY id) FROM b WHERE b.k = a.k AND id < 20) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | bool_and (bool 16) | bool_or (bool 16) | count (int8 20) | round (numeric 1700) | string_agg (text 25)
+row: 1 | f | t | 1 | 23.366643 | t1,t1,t1,t1,t1
+row: 2 | f | t | 1 | 23.366643 | t2,t2,t2,t2,t2
+row: 3 | f | f | 1 | 21.633308 | t3,t3,t3,t3,t3
+row: 4 | NULL | NULL | 0 | NULL | NULL
+row: 5 | t | f | 1 | 22.449944 | t0,t0
+row: 6 | f | t | 1 | 23.366643 | t1,t1,t1,t1,t1
+row: 7 | f | t | 1 | 23.366643 | t2,t2,t2,t2,t2
+row: 8 | f | f | 1 | 21.633308 | t3,t3,t3,t3,t3
+row: 9 | NULL | NULL | 0 | NULL | NULL
+row: 10 | t | f | 1 | 22.449944 | t0,t0
+row: 11 | f | t | 1 | 23.366643 | t1,t1,t1,t1,t1
+tag: SELECT 11
+
+=== #15 (line 19)
+SELECT id, (SELECT coalesce(sum(d), -1) + count(*) * 2 FROM b WHERE b.k = a.k), (SELECT sum(d) FILTER (WHERE k2 = 1) FROM b WHERE b.k = a.k AND m > 1), (SELECT count(*) || '!' FROM b WHERE b.k = a.k + 1) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | ?column? (int8 20) | sum (int8 20) | ?column? (text 25)
+row: 1 | 64 | 37 | 13!
+row: 2 | 63 | NULL | 12!
+row: 3 | 58 | 31 | 0!
+row: 4 | -1 | NULL | 0!
+row: 5 | 30 | NULL | 13!
+row: 6 | 64 | 37 | 13!
+row: 7 | 63 | NULL | 12!
+row: 8 | 58 | 31 | 0!
+row: 9 | -1 | NULL | 0!
+row: 10 | 30 | NULL | 13!
+row: 11 | 64 | 37 | 13!
+tag: SELECT 11
+
+=== #16 (line 20)
+SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k HAVING count(*) > 11), (SELECT max(b.d) + a.id FROM b WHERE b.k = a.k) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | count (int8 20) | ?column? (int4 23)
+row: 1 | 13 | 7
+row: 2 | 13 | 8
+row: 3 | 12 | 9
+row: 4 | NULL | NULL
+row: 5 | NULL | 11
+row: 6 | 13 | 12
+row: 7 | 13 | 13
+row: 8 | 12 | 14
+row: 9 | NULL | NULL
+row: 10 | NULL | 16
+row: 11 | 13 | 17
+tag: SELECT 11
+
+=== #17 (line 21)
+SELECT id, ARRAY(SELECT id FROM b WHERE b.k = a.k AND b.id < 20 ORDER BY id) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | array (? 1007)
+row: 1 | {1,5,9,13,17}
+row: 2 | {2,6,10,14,18}
+row: 3 | {3,7,11,15,19}
+row: 4 | {}
+row: 5 | {4,12}
+row: 6 | {1,5,9,13,17}
+row: 7 | {2,6,10,14,18}
+row: 8 | {3,7,11,15,19}
+row: 9 | {}
+row: 10 | {4,12}
+row: 11 | {1,5,9,13,17}
+tag: SELECT 11
+
+=== #18 (line 22)
+SELECT id, k IN (SELECT b.d FROM b WHERE b.k2 = a.k2 AND b.id < 9), d > ALL (SELECT b.d FROM b WHERE b.k = a.k), d = ANY (SELECT b.d FROM b WHERE b.k = a.k), (k, d) IN (SELECT b.k, b.d FROM b WHERE b.k2 = a.k2) FROM a ORDER BY id;
+--
+columns: id (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | t | f | t | t
+row: 2 | t | f | t | t
+row: 3 | t | f | t | t
+row: 4 | t | t | f | NULL
+row: 5 | t | f | t | f
+row: 6 | t | f | t | NULL
+row: 7 | f | f | t | f
+row: 8 | f | f | t | NULL
+row: 9 | NULL | t | f | NULL
+row: 10 | f | f | f | NULL
+row: 11 | t | f | t | t
+row: 12 | t | f | t | t
+row: 13 | t | f | t | t
+row: 14 | t | t | f | f
+row: 15 | t | f | t | f
+row: 16 | t | f | t | NULL
+row: 17 | f | f | t | f
+row: 18 | NULL | t | f | NULL
+row: 19 | f | t | f | f
+row: 20 | f | f | t | t
+row: 21 | t | f | t | t
+row: 22 | t | f | t | t
+row: 23 | t | f | t | t
+row: 24 | t | t | f | NULL
+row: 25 | t | f | t | f
+row: 26 | t | f | t | NULL
+row: 27 | NULL | t | f | NULL
+row: 28 | f | f | t | f
+row: 29 | f | t | f | f
+row: 30 | f | f | t | t
+tag: SELECT 30
+
+=== #19 (line 23)
+SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.d > a.d) ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 5
+row: 7
+row: 8
+row: 10
+row: 11
+row: 12
+row: 15
+row: 16
+row: 17
+row: 21
+row: 22
+row: 23
+row: 25
+row: 26
+row: 28
+row: 30
+tag: SELECT 19
+
+=== #20 (line 24)
+SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.d > a.d AND b.n > a.n * 30) ORDER BY id;
+--
+columns: id (int4 23)
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+row: 9
+row: 10
+row: 11
+row: 13
+row: 14
+row: 15
+row: 18
+row: 19
+row: 20
+row: 23
+row: 24
+row: 25
+row: 27
+row: 29
+row: 30
+tag: SELECT 20
+
+=== #21 (line 26)
+SELECT a.id, b.id FROM a JOIN b ON a.id = b.id AND b.n > (SELECT avg(n) FROM b c WHERE c.k = a.k) ORDER BY 1;
+--
+columns: id (int4 23) | id (int4 23)
+row: 25 | 25
+row: 26 | 26
+row: 28 | 28
+row: 30 | 30
+tag: SELECT 4
+
+=== #22 (line 27)
+SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = b.id AND a.n > (SELECT avg(n) FROM b c WHERE c.k = a.k) ORDER BY 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | NULL
+row: 2 | NULL
+row: 3 | NULL
+row: 4 | NULL
+row: 5 | NULL
+row: 6 | NULL
+row: 7 | NULL
+row: 8 | NULL
+row: 9 | NULL
+row: 10 | NULL
+row: 11 | NULL
+row: 12 | NULL
+row: 13 | NULL
+row: 14 | NULL
+row: 15 | NULL
+row: 16 | NULL
+row: 17 | NULL
+row: 18 | NULL
+row: 19 | NULL
+row: 20 | NULL
+row: 21 | NULL
+row: 22 | NULL
+row: 23 | NULL
+row: 24 | NULL
+row: 25 | NULL
+row: 26 | NULL
+row: 27 | NULL
+row: 28 | NULL
+row: 29 | NULL
+row: 30 | NULL
+tag: SELECT 30
+
+=== #23 (line 28)
+SELECT a.id, b.id FROM a RIGHT JOIN b ON a.id = b.id AND EXISTS (SELECT FROM b c WHERE c.k = a.k AND c.n > b.n) ORDER BY 2, 1;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 1
+row: 2 | 2
+row: 3 | 3
+row: NULL | 4
+row: 5 | 5
+row: 6 | 6
+row: 7 | 7
+row: 8 | 8
+row: NULL | 9
+row: 10 | 10
+row: 11 | 11
+row: 12 | 12
+row: 13 | 13
+row: NULL | 14
+row: 15 | 15
+row: 16 | 16
+row: 17 | 17
+row: NULL | 18
+row: NULL | 19
+row: 20 | 20
+row: 21 | 21
+row: 22 | 22
+row: 23 | 23
+row: NULL | 24
+row: 25 | 25
+row: 26 | 26
+row: NULL | 27
+row: 28 | 28
+row: NULL | 29
+row: 30 | 30
+row: NULL | 31
+row: NULL | 32
+row: NULL | 33
+row: NULL | 34
+row: NULL | 35
+row: NULL | 36
+row: NULL | 37
+row: NULL | 38
+row: NULL | 39
+row: NULL | 40
+row: NULL | 41
+row: NULL | 42
+row: NULL | 43
+row: NULL | 44
+row: NULL | 45
+row: NULL | 46
+row: NULL | 47
+row: NULL | 48
+row: NULL | 49
+row: NULL | 50
+tag: SELECT 50
+
+=== #24 (line 29)
+SELECT a.id, b.id FROM a FULL JOIN b ON a.id = b.id AND b.n >= (SELECT max(n) FROM b c WHERE c.k = a.k) ORDER BY 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | NULL
+row: 2 | NULL
+row: 3 | NULL
+row: 4 | NULL
+row: 5 | NULL
+row: 6 | NULL
+row: 7 | NULL
+row: 8 | NULL
+row: 9 | NULL
+row: 10 | NULL
+row: 11 | NULL
+row: 12 | NULL
+row: 13 | NULL
+row: 14 | NULL
+row: 15 | NULL
+row: 16 | NULL
+row: 17 | NULL
+row: 18 | NULL
+row: 19 | NULL
+row: 20 | NULL
+row: 21 | NULL
+row: 22 | NULL
+row: 23 | NULL
+row: 24 | NULL
+row: 25 | NULL
+row: 26 | NULL
+row: 27 | NULL
+row: 28 | NULL
+row: 29 | NULL
+row: 30 | NULL
+row: NULL | 1
+row: NULL | 2
+row: NULL | 3
+row: NULL | 4
+row: NULL | 5
+row: NULL | 6
+row: NULL | 7
+row: NULL | 8
+row: NULL | 9
+row: NULL | 10
+row: NULL | 11
+row: NULL | 12
+row: NULL | 13
+row: NULL | 14
+row: NULL | 15
+row: NULL | 16
+row: NULL | 17
+row: NULL | 18
+row: NULL | 19
+row: NULL | 20
+row: NULL | 21
+row: NULL | 22
+row: NULL | 23
+row: NULL | 24
+row: NULL | 25
+row: NULL | 26
+row: NULL | 27
+row: NULL | 28
+row: NULL | 29
+row: NULL | 30
+row: NULL | 31
+row: NULL | 32
+row: NULL | 33
+row: NULL | 34
+row: NULL | 35
+row: NULL | 36
+row: NULL | 37
+row: NULL | 38
+row: NULL | 39
+row: NULL | 40
+row: NULL | 41
+row: NULL | 42
+row: NULL | 43
+row: NULL | 44
+row: NULL | 45
+row: NULL | 46
+row: NULL | 47
+row: NULL | 48
+row: NULL | 49
+row: NULL | 50
+tag: SELECT 80
+
+=== #25 (line 30)
+SELECT a.id, l.* FROM a LEFT JOIN LATERAL (SELECT max(b.id) AS top, count(*) FROM b WHERE b.k = a.k) l ON true WHERE a.id < 12 ORDER BY 1;
+--
+columns: id (int4 23) | top (int4 23) | count (int8 20)
+row: 1 | 49 | 13
+row: 2 | 50 | 13
+row: 3 | 47 | 12
+row: 4 | NULL | 0
+row: 5 | 44 | 6
+row: 6 | 49 | 13
+row: 7 | 50 | 13
+row: 8 | 47 | 12
+row: 9 | NULL | 0
+row: 10 | 44 | 6
+row: 11 | 49 | 13
+tag: SELECT 11
+
+=== #26 (line 31)
+SELECT a.id, l.x FROM a, LATERAL (SELECT (SELECT sum(b.d) FROM b WHERE b.k = a.k AND b.k2 = c.k2) AS x FROM b c WHERE c.id = a.id) l ORDER BY 1;
+--
+columns: id (int4 23) | x (int8 20)
+row: 1 | 38
+row: 2 | 37
+row: 3 | 34
+row: 4 | NULL
+row: 5 | NULL
+row: 6 | NULL
+row: 7 | NULL
+row: 8 | NULL
+row: 9 | NULL
+row: 10 | 18
+row: 11 | 38
+row: 12 | 37
+row: 13 | 34
+row: 14 | NULL
+row: 15 | NULL
+row: 16 | NULL
+row: 17 | NULL
+row: 18 | NULL
+row: 19 | NULL
+row: 20 | 18
+row: 21 | 38
+row: 22 | 37
+row: 23 | 34
+row: 24 | NULL
+row: 25 | NULL
+row: 26 | NULL
+row: 27 | NULL
+row: 28 | NULL
+row: 29 | NULL
+row: 30 | 18
+tag: SELECT 30
+
+=== #27 (line 32)
+SELECT id FROM a ORDER BY (SELECT count(*) FROM b WHERE b.k = a.k) DESC, id LIMIT 7;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 6
+row: 7
+row: 11
+row: 12
+row: 16
+tag: SELECT 7
+
+=== #28 (line 34)
+SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k AND b.d < (SELECT avg(c.d) FROM b c WHERE c.k2 = a.k2 AND c.k = b.k)) FROM a WHERE id < 20 ORDER BY id;
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 6
+row: 2 | 6
+row: 3 | 5
+row: 4 | 0
+row: 5 | 0
+row: 6 | 0
+row: 7 | 0
+row: 8 | 0
+row: 9 | 0
+row: 10 | 3
+row: 11 | 6
+row: 12 | 6
+row: 13 | 5
+row: 14 | 0
+row: 15 | 0
+row: 16 | 0
+row: 17 | 0
+row: 18 | 0
+row: 19 | 0
+tag: SELECT 19
+
+=== #29 (line 35)
+SELECT id, (SELECT max((SELECT count(*) FROM b c WHERE c.k = a.k AND c.d = b.d)) FROM b WHERE b.k2 = a.k2) FROM a WHERE id < 20 ORDER BY id;
+--
+columns: id (int4 23) | max (int8 20)
+row: 1 | 2
+row: 2 | 2
+row: 3 | 2
+row: 4 | 0
+row: 5 | 1
+row: 6 | 2
+row: 7 | 2
+row: 8 | 2
+row: 9 | 0
+row: 10 | 1
+row: 11 | 2
+row: 12 | 2
+row: 13 | 2
+row: 14 | 0
+row: 15 | 1
+row: 16 | 2
+row: 17 | 2
+row: 18 | 0
+row: 19 | 0
+tag: SELECT 19
+
+=== #30 (line 37)
+WITH w AS (SELECT k, d FROM b WHERE id < 30) SELECT id, (SELECT sum(d) FROM w WHERE w.k = a.k) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | sum (int8 20)
+row: 1 | 22
+row: 2 | 21
+row: 3 | 21
+row: 4 | NULL
+row: 5 | 15
+row: 6 | 22
+row: 7 | 21
+row: 8 | 21
+row: 9 | NULL
+row: 10 | 15
+row: 11 | 22
+tag: SELECT 11
+
+=== #31 (line 38)
+SELECT id, (WITH w AS (SELECT d FROM b WHERE b.k = a.k) SELECT sum(x.d) FROM w x, w y WHERE x.d = y.d) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | sum (int8 20)
+row: 1 | 72
+row: 2 | 69
+row: 3 | 60
+row: 4 | NULL
+row: 5 | 18
+row: 6 | 72
+row: 7 | 69
+row: 8 | 60
+row: 9 | NULL
+row: 10 | 18
+row: 11 | 72
+tag: SELECT 11
+
+=== #32 (line 39)
+WITH RECURSIVE r(n, c) AS (SELECT 1, 0::bigint UNION ALL SELECT n + 1, (SELECT count(*) FROM b WHERE b.k = r.n % 4) FROM r WHERE n < 9) SELECT * FROM r ORDER BY n;
+--
+columns: n (int4 23) | c (int8 20)
+row: 1 | 0
+row: 2 | 13
+row: 3 | 13
+row: 4 | 12
+row: 5 | 6
+row: 6 | 13
+row: 7 | 13
+row: 8 | 12
+row: 9 | 6
+tag: SELECT 9
+
+=== #33 (line 41)
+SELECT k, (SELECT count(*) FROM b WHERE b.d < sum(a.d) / 10) FROM a GROUP BY k ORDER BY k;
+--
+columns: k (int4 23) | count (int8 20)
+row: 0 | 15
+row: 1 | 7
+row: 2 | 7
+row: 3 | 7
+row: 4 | 7
+row: NULL | 7
+tag: SELECT 6
+
+=== #34 (line 42)
+SELECT k, k2, (SELECT count(*) FROM b WHERE b.k IS NOT DISTINCT FROM a.k) FROM a GROUP BY CUBE (k, k2) ORDER BY k, k2, 3;
+--
+columns: k (int4 23) | k2 (int4 23) | count (int8 20)
+row: 0 | 0 | 6
+row: 0 | 1 | 6
+row: 0 | NULL | 6
+row: 1 | 0 | 13
+row: 1 | 1 | 13
+row: 1 | NULL | 13
+row: 2 | 0 | 13
+row: 2 | 1 | 13
+row: 2 | NULL | 13
+row: 3 | 0 | 12
+row: 3 | 1 | 12
+row: 3 | NULL | 12
+row: 4 | 0 | 0
+row: 4 | 1 | 0
+row: 4 | NULL | 0
+row: NULL | 0 | 6
+row: NULL | 0 | 6
+row: NULL | 1 | 6
+row: NULL | 1 | 6
+row: NULL | NULL | 6
+row: NULL | NULL | 6
+tag: SELECT 21
+
+=== #35 (line 44)
+CREATE TABLE v (id int, n numeric, f float8, c text, j jsonb, i interval, r numeric[]);
+--
+tag: CREATE TABLE
+
+=== #36 (line 45)
+INSERT INTO v VALUES (1, 1.0, 0, 'a', '1.0', '1 month', '{1}'), (2, 1.00, '-0', 'A', '1.00', '30 days', '{1.0}'), (3, 1, 0, 'a', '1', '720 hours', '{1}'), (4, 1.0, '-0', 'A', '1.0', '1 month', '{1.0}'), (5, NULL, NULL, NULL, NULL, NULL, NULL), (6, NULL, 'NaN', NULL, 'null', NULL, NULL);
+--
+tag: INSERT 0 6
+
+=== #37 (line 46)
+SELECT id, (SELECT v.n::text || count(*) FROM b WHERE b.k = v.n), (SELECT v.f::text || count(*) FROM b WHERE b.k = v.f), (SELECT v.j::text || count(*) FROM b WHERE b.k = 1), (SELECT v.i::text || count(*) FROM b WHERE b.k = 1), (SELECT v.r::text || count(*) FROM b WHERE b.k = v.r[1]) FROM v ORDER BY id;
+--
+columns: id (int4 23) | ?column? (text 25) | ?column? (text 25) | ?column? (text 25) | ?column? (text 25) | ?column? (text 25)
+row: 1 | 1.013 | 06 | 1.013 | 1 mon13 | {1}13
+row: 2 | 1.0013 | -06 | 1.0013 | 30 days13 | {1.0}13
+row: 3 | 113 | 06 | 113 | 720:00:0013 | {1}13
+row: 4 | 1.013 | -06 | 1.013 | 1 mon13 | {1.0}13
+row: 5 | NULL | NULL | NULL | NULL | NULL
+row: 6 | NULL | NaN0 | null13 | NULL | NULL
+tag: SELECT 6
+
+=== #38 (line 47)
+SELECT id, (SELECT max(b.id + scale(v.n)) FROM b WHERE b.id = v.n), (SELECT count(*) FROM b WHERE b.t = 't' || v.n) FROM v ORDER BY id;
+--
+columns: id (int4 23) | max (int4 23) | count (int8 20)
+row: 1 | 2 | 0
+row: 2 | 3 | 0
+row: 3 | 1 | 13
+row: 4 | 2 | 0
+row: 5 | NULL | 0
+row: 6 | NULL | 0
+tag: SELECT 6
+
+=== #39 (line 48)
+CREATE EXTENSION citext SCHEMA answers;
+--
+tag: CREATE EXTENSION
+
+=== #40 (line 49)
+CREATE TABLE w (id int, t citext);
+--
+tag: CREATE TABLE
+
+=== #41 (line 50)
+INSERT INTO w VALUES (1, 'a'), (2, 'A'), (3, 'a'), (4, 'B'), (5, 'b');
+--
+tag: INSERT 0 5
+
+=== #42 (line 51)
+SELECT id, (SELECT w.t::text || count(*) FROM w x WHERE x.t = w.t), (SELECT min(x.id) FROM w x WHERE x.t = w.t) FROM w ORDER BY id;
+--
+columns: id (int4 23) | ?column? (text 25) | min (int4 23)
+row: 1 | a3 | 1
+row: 2 | A3 | 1
+row: 3 | a3 | 1
+row: 4 | B2 | 4
+row: 5 | b2 | 4
+tag: SELECT 5
+
+=== #43 (line 52)
+DROP TABLE w;
+--
+tag: DROP TABLE
+
+=== #44 (line 53)
+DROP EXTENSION citext;
+--
+tag: DROP EXTENSION
+
+=== #45 (line 55)
+SELECT id, (SELECT max(x.n) FROM v x WHERE x.f = v.f), (SELECT min(x.n) FROM v x WHERE x.f = v.f) FROM v ORDER BY id;
+--
+columns: id (int4 23) | max (numeric 1700) | min (numeric 1700)
+row: 1 | 1.0 | 1.0
+row: 2 | 1.0 | 1.0
+row: 3 | 1.0 | 1.0
+row: 4 | 1.0 | 1.0
+row: 5 | NULL | NULL
+row: 6 | NULL | NULL
+tag: SELECT 6
+
+=== #46 (line 57)
+CREATE TABLE z (k int, n int);
+--
+tag: CREATE TABLE
+
+=== #47 (line 58)
+INSERT INTO z VALUES (0, 1), (0, 5), (1, 0), (1, 2), (2, 4);
+--
+tag: INSERT 0 5
+
+=== #48 (line 59)
+SELECT id, (SELECT sum(100 / z.n) FROM z WHERE z.k = a.k) FROM a WHERE k IN (0, 2, 3, 4) ORDER BY id;
+--
+columns: id (int4 23) | sum (int8 20)
+row: 2 | 25
+row: 3 | NULL
+row: 4 | NULL
+row: 5 | 120
+row: 7 | 25
+row: 8 | NULL
+row: 10 | 120
+row: 12 | 25
+row: 13 | NULL
+row: 14 | NULL
+row: 15 | 120
+row: 17 | 25
+row: 19 | NULL
+row: 20 | 120
+row: 22 | 25
+row: 23 | NULL
+row: 24 | NULL
+row: 25 | 120
+row: 28 | NULL
+row: 29 | NULL
+row: 30 | 120
+tag: SELECT 21
+
+=== #49 (line 60)
+SELECT id, (SELECT sum(100 / z.n) FROM z WHERE z.k = a.k) FROM a WHERE k IN (0, 1) ORDER BY id;
+--
+ERROR 22012 division by zero
+
+=== #50 (line 61)
+SELECT id, CASE WHEN k <> 1 THEN (SELECT sum(100 / z.n) FROM z WHERE z.k = a.k) END FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | case (int8 20)
+row: 1 | NULL
+row: 2 | 25
+row: 3 | NULL
+row: 4 | NULL
+row: 5 | 120
+row: 6 | NULL
+row: 7 | 25
+row: 8 | NULL
+row: 9 | NULL
+row: 10 | 120
+row: 11 | NULL
+tag: SELECT 11
+
+=== #51 (line 62)
+SELECT id, (SELECT 10 / count(*) FROM z WHERE z.k = a.k) FROM a WHERE k < 3 ORDER BY id;
+--
+columns: id (int4 23) | ?column? (int8 20)
+row: 1 | 5
+row: 2 | 10
+row: 5 | 5
+row: 6 | 5
+row: 7 | 10
+row: 10 | 5
+row: 11 | 5
+row: 12 | 10
+row: 15 | 5
+row: 16 | 5
+row: 17 | 10
+row: 20 | 5
+row: 21 | 5
+row: 22 | 10
+row: 25 | 5
+row: 26 | 5
+row: 30 | 5
+tag: SELECT 17
+
+=== #52 (line 63)
+SELECT id, (SELECT 10 / count(*) FROM z WHERE z.k = a.k) FROM a WHERE k < 4 ORDER BY id;
+--
+ERROR 22012 division by zero
+
+=== #53 (line 64)
+SELECT id, (SELECT n FROM z WHERE z.k = a.k) FROM a WHERE k = 2 ORDER BY id;
+--
+columns: id (int4 23) | n (int4 23)
+row: 2 | 4
+row: 7 | 4
+row: 12 | 4
+row: 17 | 4
+row: 22 | 4
+tag: SELECT 5
+
+=== #54 (line 65)
+SELECT id, (SELECT n FROM z WHERE z.k = a.k) FROM a WHERE k IN (0, 2) ORDER BY id;
+--
+ERROR 21000 more than one row returned by a subquery used as an expression
+
+=== #55 (line 66)
+SELECT id, (SELECT sum(x) FROM (VALUES (9223372036854775807), (1)) q(x) WHERE a.k = 1) FROM a WHERE k = 2 ORDER BY id;
+--
+columns: id (int4 23) | sum (numeric 1700)
+row: 2 | NULL
+row: 7 | NULL
+row: 12 | NULL
+row: 17 | NULL
+row: 22 | NULL
+tag: SELECT 5
+
+=== #56 (line 68)
+CREATE SEQUENCE s;
+--
+tag: CREATE SEQUENCE
+
+=== #57 (line 69)
+SELECT count(*) FROM a WHERE (SELECT nextval('s') FROM b WHERE b.id = a.k2 + 1) > 0;
+--
+columns: count (int8 20)
+row: 30
+tag: SELECT 1
+
+=== #58 (line 70)
+SELECT last_value FROM s;
+--
+columns: last_value (int8 20)
+row: 30
+tag: SELECT 1
+
+=== #59 (line 71)
+SELECT count(DISTINCT (SELECT random() + count(*) FROM b WHERE b.k = a.k2)) > 25 FROM a;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #60 (line 72)
+SELECT count(DISTINCT x) FROM (SELECT (SELECT max(b.id) + nextval('s') FROM b WHERE b.k = a.k2) AS x FROM a) q;
+--
+columns: count (int8 20)
+row: 17
+tag: SELECT 1
+
+=== #61 (line 73)
+SELECT last_value FROM s;
+--
+columns: last_value (int8 20)
+row: 60
+tag: SELECT 1
+
+=== #62 (line 74)
+SELECT id, (SELECT sum(g) FROM generate_series(1, a.k) g), (SELECT count(*) FROM regexp_split_to_table(a.t, '') g) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | sum (int8 20) | count (int8 20)
+row: 1 | 1 | 2
+row: 2 | 3 | 2
+row: 3 | 6 | 2
+row: 4 | 10 | 2
+row: 5 | NULL | 2
+row: 6 | 1 | 2
+row: 7 | 3 | 2
+row: 8 | 6 | 2
+row: 9 | NULL | 2
+row: 10 | NULL | 2
+row: 11 | 1 | 2
+tag: SELECT 11
+
+=== #63 (line 76)
+CREATE TABLE log (k int);
+--
+tag: CREATE TABLE
+
+=== #64 (line 77)
+CREATE FUNCTION note(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (x); RETURN x; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #65 (line 78)
+SELECT id, note(k2), (SELECT count(*) FROM log WHERE log.k = a.k2) FROM a WHERE id < 7 ORDER BY id;
+--
+columns: id (int4 23) | note (int4 23) | count (int8 20)
+row: 1 | 1 | 0
+row: 2 | 0 | 0
+row: 3 | 1 | 0
+row: 4 | 0 | 0
+row: 5 | 1 | 0
+row: 6 | 0 | 0
+tag: SELECT 6
+
+=== #66 (line 79)
+SELECT count(*) FROM log;
+--
+columns: count (int8 20)
+row: 6
+tag: SELECT 1
+
+=== #67 (line 80)
+SELECT id, (SELECT note(b.id) FROM b WHERE b.id = a.k2 + 1) FROM a WHERE id < 7 ORDER BY id;
+--
+columns: id (int4 23) | note (int4 23)
+row: 1 | 2
+row: 2 | 1
+row: 3 | 2
+row: 4 | 1
+row: 5 | 2
+row: 6 | 1
+tag: SELECT 6
+
+=== #68 (line 81)
+SELECT count(*) FROM log;
+--
+columns: count (int8 20)
+row: 12
+tag: SELECT 1
+
+=== #69 (line 82)
+CREATE FUNCTION told(x int) RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RAISE NOTICE 'told %', x; RETURN x * 2; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #70 (line 83)
+SELECT id, (SELECT told(b.id) FROM b WHERE b.id = a.k2 + 1) FROM a WHERE id < 5 ORDER BY id;
+--
+notice: NOTICE 00000 told 2
+notice: NOTICE 00000 told 1
+notice: NOTICE 00000 told 2
+notice: NOTICE 00000 told 1
+columns: id (int4 23) | told (int4 23)
+row: 1 | 4
+row: 2 | 2
+row: 3 | 4
+row: 4 | 2
+tag: SELECT 4
+
+=== #71 (line 84)
+SELECT id, set_config('answers.x', id::text, false), (SELECT current_setting('answers.x') || max(b.id) FROM b WHERE b.k = a.k2) FROM a WHERE id < 5 ORDER BY id;
+--
+columns: id (int4 23) | set_config (text 25) | ?column? (text 25)
+row: 1 | 1 | 149
+row: 2 | 2 | 244
+row: 3 | 3 | 349
+row: 4 | 4 | 444
+tag: SELECT 4
+
+=== #72 (line 86)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #73 (line 87)
+UPDATE b SET n = n - (SELECT avg(n) FROM b x WHERE x.k = b.k) WHERE m > (SELECT avg(m) FROM b x WHERE x.k = b.k);
+--
+tag: UPDATE 21
+transaction status: T
+
+=== #74 (line 88)
+SELECT id, round(n, 4) FROM b ORDER BY id LIMIT 45;
+--
+columns: id (int4 23) | round (numeric 1700)
+row: 1 | 1.5000
+row: 2 | 3.0000
+row: 3 | 4.5000
+row: 4 | 6.0000
+row: 5 | 7.5000
+row: 6 | 9.0000
+row: 7 | 10.5000
+row: 8 | 12.0000
+row: 9 | 13.5000
+row: 10 | 15.0000
+row: 11 | 16.5000
+row: 12 | 18.0000
+row: 13 | 19.5000
+row: 14 | 21.0000
+row: 15 | 22.5000
+row: 16 | 24.0000
+row: 17 | 25.5000
+row: 18 | 27.0000
+row: 19 | 28.5000
+row: 20 | 30.0000
+row: 21 | 31.5000
+row: 22 | 33.0000
+row: 23 | 34.5000
+row: 24 | 36.0000
+row: 25 | 37.5000
+row: 26 | 39.0000
+row: 27 | 3.0000
+row: 28 | 6.0000
+row: 29 | 6.0000
+row: 30 | 6.0000
+row: 31 | 9.0000
+row: 32 | 48.0000
+row: 33 | 12.0000
+row: 34 | 12.0000
+row: 35 | 15.0000
+row: 36 | 18.0000
+row: 37 | 18.0000
+row: 38 | 18.0000
+row: 39 | 21.0000
+row: 40 | 60.0000
+row: 41 | 24.0000
+row: 42 | 24.0000
+row: 43 | 27.0000
+row: 44 | 30.0000
+row: 45 | 30.0000
+tag: SELECT 45
+transaction status: T
+
+=== #75 (line 89)
+DELETE FROM b WHERE n < (SELECT avg(n) FROM b x WHERE x.k = b.k);
+--
+tag: DELETE 21
+transaction status: T
+
+=== #76 (line 90)
+SELECT id, k FROM b ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23)
+row: 8 | NULL
+row: 12 | 0
+row: 14 | 2
+row: 15 | 3
+row: 16 | NULL
+row: 17 | 1
+row: 18 | 2
+row: 19 | 3
+row: 20 | 0
+row: 21 | 1
+row: 22 | 2
+row: 23 | 3
+row: 24 | NULL
+row: 25 | 1
+row: 26 | 2
+row: 32 | NULL
+row: 36 | 0
+row: 39 | 3
+row: 40 | NULL
+row: 41 | 1
+row: 42 | 2
+row: 43 | 3
+row: 44 | 0
+row: 45 | 1
+row: 46 | 2
+row: 47 | 3
+row: 48 | NULL
+row: 49 | 1
+row: 50 | 2
+tag: SELECT 29
+transaction status: T
+
+=== #77 (line 91)
+UPDATE a SET d = d + 1 WHERE id < 9 RETURNING id, d, (SELECT sum(x.d) FROM a x WHERE x.k = a.k), (SELECT count(*) FROM b WHERE b.k = a.k);
+--
+columns: id (int4 23) | d (int4 23) | sum (int8 20) | count (int8 20)
+row: 1 | 2 | 18 | 6
+row: 2 | 3 | 11 | 7
+row: 3 | 4 | 12 | 6
+row: 4 | 5 | 13 | 0
+row: 5 | 6 | 21 | 4
+row: 6 | 7 | 18 | 6
+row: 7 | 1 | 11 | 7
+row: 8 | 2 | 12 | 6
+tag: UPDATE 8
+transaction status: T
+
+=== #78 (line 92)
+MERGE INTO a USING b ON a.id = b.id WHEN MATCHED AND b.d < (SELECT avg(d) FROM b x WHERE x.k = a.k) THEN DELETE WHEN MATCHED THEN UPDATE SET d = (SELECT count(*) FROM b x WHERE x.k = a.k) WHEN NOT MATCHED THEN INSERT (id, k, d) VALUES (b.id, b.k, (SELECT count(*) FROM a x WHERE x.k2 = b.k2));
+--
+tag: MERGE 29
+transaction status: T
+
+=== #79 (line 93)
+SELECT id, k, d FROM a ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23) | d (int4 23)
+row: 1 | 1 | 2
+row: 2 | 2 | 3
+row: 3 | 3 | 4
+row: 4 | 4 | 5
+row: 5 | 0 | 6
+row: 6 | 1 | 7
+row: 7 | 2 | 1
+row: 9 | NULL | 2
+row: 10 | 0 | 3
+row: 11 | 1 | 4
+row: 12 | 2 | 7
+row: 13 | 3 | 6
+row: 14 | 4 | 0
+row: 17 | 2 | 7
+row: 18 | NULL | 0
+row: 19 | 4 | 0
+row: 20 | 0 | 4
+row: 24 | 4 | 0
+row: 25 | 0 | 4
+row: 26 | 1 | 6
+row: 27 | NULL | 6
+row: 28 | 3 | 0
+row: 29 | 4 | 1
+row: 30 | 0 | 2
+row: 32 | NULL | 15
+row: 36 | 0 | 15
+row: 39 | 3 | 15
+row: 40 | NULL | 15
+row: 41 | 1 | 15
+row: 42 | 2 | 15
+row: 43 | 3 | 15
+row: 44 | 0 | 15
+row: 45 | 1 | 15
+row: 46 | 2 | 15
+row: 47 | 3 | 15
+row: 48 | NULL | 15
+row: 49 | 1 | 15
+row: 50 | 2 | 15
+tag: SELECT 38
+transaction status: T
+
+=== #80 (line 94)
+INSERT INTO a (id, k, d) SELECT 100 + id, k, (SELECT count(*) FROM a x WHERE x.k = b.k) FROM b WHERE id < 45 ORDER BY id RETURNING id, d, (SELECT count(*) FROM a x WHERE x.k = a.k);
+--
+columns: id (int4 23) | d (int4 23) | count (int8 20)
+row: 108 | 0 | 0
+row: 112 | 7 | 7
+row: 114 | 7 | 7
+row: 115 | 6 | 6
+row: 116 | 0 | 0
+row: 117 | 7 | 7
+row: 118 | 7 | 7
+row: 119 | 6 | 6
+row: 120 | 7 | 7
+row: 121 | 7 | 7
+row: 122 | 7 | 7
+row: 123 | 6 | 6
+row: 124 | 0 | 0
+row: 125 | 7 | 7
+row: 126 | 7 | 7
+row: 132 | 0 | 0
+row: 136 | 7 | 7
+row: 139 | 6 | 6
+row: 140 | 0 | 0
+row: 141 | 7 | 7
+row: 142 | 7 | 7
+row: 143 | 6 | 6
+row: 144 | 7 | 7
+tag: INSERT 0 23
+transaction status: T
+
+=== #81 (line 95)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #82 (line 97)
+CREATE FUNCTION logs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (NEW.k2); RETURN NEW; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #83 (line 98)
+CREATE TRIGGER logs BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION logs();
+--
+tag: CREATE TRIGGER
+
+=== #84 (line 99)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #85 (line 100)
+TRUNCATE log;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #86 (line 101)
+UPDATE a SET d = (SELECT count(*) FROM log WHERE log.k = a.k2) WHERE id < 7;
+--
+tag: UPDATE 6
+transaction status: T
+
+=== #87 (line 102)
+SELECT id, d FROM a WHERE id < 7 ORDER BY id;
+--
+columns: id (int4 23) | d (int4 23)
+row: 1 | 0
+row: 2 | 0
+row: 3 | 0
+row: 4 | 0
+row: 5 | 0
+row: 6 | 0
+tag: SELECT 6
+transaction status: T
+
+=== #88 (line 103)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #89 (line 105)
+PREPARE p(int) AS SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k AND b.id > $1) FROM a WHERE id < 8 ORDER BY id;
+--
+tag: PREPARE
+
+=== #90 (line 106)
+EXECUTE p(0);
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 13
+row: 2 | 13
+row: 3 | 12
+row: 4 | 0
+row: 5 | 6
+row: 6 | 13
+row: 7 | 13
+tag: SELECT 7
+
+=== #91 (line 107)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #92 (line 108)
+INSERT INTO b (id, k) SELECT 100 + i, 1 FROM generate_series(1, 5) i;
+--
+tag: INSERT 0 5
+transaction status: T
+
+=== #93 (line 109)
+EXECUTE p(0);
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 18
+row: 2 | 13
+row: 3 | 12
+row: 4 | 0
+row: 5 | 6
+row: 6 | 18
+row: 7 | 13
+tag: SELECT 7
+transaction status: T
+
+=== #94 (line 110)
+EXECUTE p(20);
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 13
+row: 2 | 8
+row: 3 | 7
+row: 4 | 0
+row: 5 | 3
+row: 6 | 13
+row: 7 | 8
+tag: SELECT 7
+transaction status: T
+
+=== #95 (line 111)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #96 (line 112)
+EXECUTE p(0);
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 13
+row: 2 | 13
+row: 3 | 12
+row: 4 | 0
+row: 5 | 6
+row: 6 | 13
+row: 7 | 13
+tag: SELECT 7
+
+=== #97 (line 114)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #98 (line 115)
+DECLARE c CURSOR FOR SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #99 (line 116)
+FETCH 3 FROM c;
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 13
+row: 2 | 13
+row: 3 | 12
+tag: FETCH 3
+transaction status: T
+
+=== #100 (line 117)
+DELETE FROM b;
+--
+tag: DELETE 50
+transaction status: T
+
+=== #101 (line 118)
+FETCH 6 FROM c;
+--
+columns: id (int4 23) | count (int8 20)
+row: 4 | 0
+row: 5 | 6
+row: 6 | 13
+row: 7 | 13
+row: 8 | 12
+row: 9 | 0
+tag: FETCH 6
+transaction status: T
+
+=== #102 (line 119)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #103 (line 121)
+CREATE FUNCTION totals() RETURNS SETOF text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR i IN 1..2 LOOP FOR r IN SELECT id, (SELECT count(*) FROM b WHERE b.k = a.k) AS c FROM a WHERE id < 5 ORDER BY id LOOP RETURN NEXT i || ': ' || r.id || ' ' || r.c; END LOOP; INSERT INTO b (id, k) VALUES (200 + i, i); END LOOP; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #104 (line 122)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #105 (line 123)
+SELECT * FROM totals();
+--
+columns: totals (text 25)
+row: 1: 1 13
+row: 1: 2 13
+row: 1: 3 12
+row: 1: 4 0
+row: 2: 1 14
+row: 2: 2 13
+row: 2: 3 12
+row: 2: 4 0
+tag: SELECT 8
+transaction status: T
+
+=== #106 (line 124)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #107 (line 126)
+CREATE ROLE answers_reader;
+--
+tag: CREATE ROLE
+
+=== #108 (line 127)
+CREATE TABLE seen (k int, who text);
+--
+tag: CREATE TABLE
+
+=== #109 (line 128)
+INSERT INTO seen VALUES (1, 'answers_reader'), (2, 'answers_reader'), (3, 'other');
+--
+tag: INSERT 0 3
+
+=== #110 (line 129)
+GRANT USAGE ON SCHEMA answers TO answers_reader;
+--
+tag: GRANT
+
+=== #111 (line 130)
+GRANT SELECT ON a, b, seen TO answers_reader;
+--
+tag: GRANT
+
+=== #112 (line 131)
+ALTER TABLE b ENABLE ROW LEVEL SECURITY;
+--
+tag: ALTER TABLE
+
+=== #113 (line 132)
+CREATE POLICY b_seen ON b USING (EXISTS (SELECT 1 FROM seen WHERE seen.k = b.k AND who = current_user) AND d < (SELECT max(k) + 3 FROM seen WHERE seen.k >= b.k2));
+--
+tag: CREATE POLICY
+
+=== #114 (line 133)
+SET ROLE answers_reader;
+--
+tag: SET
+
+=== #115 (line 134)
+SELECT id, k, d FROM b ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23) | d (int4 23)
+row: 1 | 1 | 1
+row: 2 | 2 | 2
+row: 5 | 1 | 5
+row: 9 | 1 | 2
+row: 10 | 2 | 3
+row: 14 | 2 | 0
+row: 17 | 1 | 3
+row: 18 | 2 | 4
+row: 21 | 1 | 0
+row: 22 | 2 | 1
+row: 25 | 1 | 4
+row: 26 | 2 | 5
+row: 29 | 1 | 1
+row: 30 | 2 | 2
+row: 33 | 1 | 5
+row: 37 | 1 | 2
+row: 38 | 2 | 3
+row: 42 | 2 | 0
+row: 45 | 1 | 3
+row: 46 | 2 | 4
+row: 49 | 1 | 0
+row: 50 | 2 | 1
+tag: SELECT 22
+
+=== #116 (line 135)
+SELECT id, k, (SELECT count(*) FROM b WHERE b.k = a.k), (SELECT max(id) FROM b WHERE b.k = a.k AND b.d < a.d) FROM a ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23) | count (int8 20) | max (int4 23)
+row: 1 | 1 | 11 | 49
+row: 2 | 2 | 11 | 50
+row: 3 | 3 | 0 | NULL
+row: 4 | 4 | 0 | NULL
+row: 5 | 0 | 0 | NULL
+row: 6 | 1 | 11 | 49
+row: 7 | 2 | 11 | NULL
+row: 8 | 3 | 0 | NULL
+row: 9 | NULL | 0 | NULL
+row: 10 | 0 | 0 | NULL
+row: 11 | 1 | 11 | 49
+row: 12 | 2 | 11 | 50
+row: 13 | 3 | 0 | NULL
+row: 14 | 4 | 0 | NULL
+row: 15 | 0 | 0 | NULL
+row: 16 | 1 | 11 | 49
+row: 17 | 2 | 11 | 50
+row: 18 | NULL | 0 | NULL
+row: 19 | 4 | 0 | NULL
+row: 20 | 0 | 0 | NULL
+row: 21 | 1 | 11 | NULL
+row: 22 | 2 | 11 | 42
+row: 23 | 3 | 0 | NULL
+row: 24 | 4 | 0 | NULL
+row: 25 | 0 | 0 | NULL
+row: 26 | 1 | 11 | 49
+row: 27 | NULL | 0 | NULL
+row: 28 | 3 | 0 | NULL
+row: 29 | 4 | 0 | NULL
+row: 30 | 0 | 0 | NULL
+tag: SELECT 30
+
+=== #117 (line 136)
+RESET ROLE;
+--
+tag: RESET
+
+=== #118 (line 137)
+SELECT id, k, (SELECT count(*) FROM b WHERE b.k = a.k) FROM a WHERE id < 8 ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23) | count (int8 20)
+row: 1 | 1 | 13
+row: 2 | 2 | 13
+row: 3 | 3 | 12
+row: 4 | 4 | 0
+row: 5 | 0 | 6
+row: 6 | 1 | 13
+row: 7 | 2 | 13
+tag: SELECT 7
+
+=== #119 (line 138)
+DROP POLICY b_seen ON b;
+--
+tag: DROP POLICY
+
+=== #120 (line 139)
+CREATE POLICY b_set ON b USING (k = current_setting('answers.k')::int);
+--
+tag: CREATE POLICY
+
+=== #121 (line 140)
+SET answers.k = 1;
+--
+tag: SET
+
+=== #122 (line 141)
+SET ROLE answers_reader;
+--
+tag: SET
+
+=== #123 (line 142)
+SELECT i, set_config('answers.k', (i % 3)::text, false), (SELECT count(*) FROM b WHERE b.k2 = i % 2) FROM generate_series(1, 8) i;
+--
+columns: i (int4 23) | set_config (text 25) | count (int8 20)
+row: 1 | 1 | 13
+row: 2 | 2 | 13
+row: 3 | 0 | 0
+row: 4 | 1 | 0
+row: 5 | 2 | 0
+row: 6 | 0 | 6
+row: 7 | 1 | 13
+row: 8 | 2 | 13
+tag: SELECT 8
+
+=== #124 (line 143)
+RESET ROLE;
+--
+tag: RESET
+
+=== #125 (line 145)
+CREATE TABLE p (k int, d int) PARTITION BY LIST (k);
+--
+tag: CREATE TABLE
+
+=== #126 (line 146)
+CREATE TABLE p1 (k int, d int);
+--
+tag: CREATE TABLE
+
+=== #127 (line 147)
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (0, 1);
+--
+tag: ALTER TABLE
+
+=== #128 (line 148)
+CREATE TABLE p2 PARTITION OF p DEFAULT;
+--
+tag: CREATE TABLE
+
+=== #129 (line 149)
+INSERT INTO p SELECT k, d FROM b;
+--
+tag: INSERT 0 50
+
+=== #130 (line 150)
+SELECT id, (SELECT sum(d) FROM p WHERE p.k = a.k) FROM a WHERE id < 12 ORDER BY id;
+--
+columns: id (int4 23) | sum (int8 20)
+row: 1 | 38
+row: 2 | 37
+row: 3 | 34
+row: 4 | NULL
+row: 5 | 18
+row: 6 | 38
+row: 7 | 37
+row: 8 | 34
+row: 9 | NULL
+row: 10 | 18
+row: 11 | 38
+tag: SELECT 11
+
+=== #131 (line 151)
+UPDATE p SET d = (SELECT count(*) FROM p x WHERE x.k = p.k AND x.d = p.d) WHERE d > (SELECT avg(d) FROM p x WHERE x.k = p.k);
+--
+tag: UPDATE 24
+
+=== #132 (line 152)
+SELECT k, d, count(*) FROM p GROUP BY k, d ORDER BY k, d;
+--
+columns: k (int4 23) | d (int4 23) | count (int8 20)
+row: 0 | 0 | 1
+row: 0 | 1 | 4
+row: 0 | 2 | 1
+row: 1 | 0 | 2
+row: 1 | 1 | 3
+row: 1 | 2 | 8
+row: 2 | 0 | 2
+row: 2 | 1 | 3
+row: 2 | 2 | 8
+row: 3 | 0 | 2
+row: 3 | 1 | 3
+row: 3 | 2 | 7
+row: NULL | 1 | 1
+row: NULL | 2 | 1
+row: NULL | 3 | 1
+row: NULL | 4 | 1
+row: NULL | 5 | 1
+row: NULL | 6 | 1
+tag: SELECT 18
+
+=== #133 (line 154)
+CREATE TABLE big (id int, k int, u int, n numeric(10,2));
+--
+tag: CREATE TABLE
+
+=== #134 (line 155)
+INSERT INTO big SELECT i, i * 7919 % 2500, i, i % 977 / 4.0 FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+
+=== #135 (line 156)
+SELECT count(*), sum(id) FROM big x WHERE n > (SELECT avg(n) FROM big y WHERE y.k = x.k);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2500 | 6356250
+tag: SELECT 1
+
+=== #136 (line 157)
+SELECT count(*), sum(id) FROM big x WHERE n >= (SELECT max(n) FROM big y WHERE y.k = x.k - 1000);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 325 | 1392107
+tag: SELECT 1
+
+=== #137 (line 158)
+CREATE INDEX ON big (k);
+--
+tag: CREATE INDEX
+
+=== #138 (line 159)
+CREATE INDEX ON big (u);
+--
+tag: CREATE INDEX
+
+=== #139 (line 160)
+ANALYZE big;
+--
+tag: ANALYZE
+
+=== #140 (line 161)
+SELECT count(*), sum(id) FROM big x WHERE n > (SELECT avg(n) FROM big y WHERE y.k = x.k);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2500 | 6356250
+tag: SELECT 1
+
+=== #141 (line 162)
+SELECT count(*), sum(id) FROM big x WHERE n = (SELECT max(n) FROM big y WHERE y.u = x.u);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5000 | 12502500
+tag: SELECT 1
+
+=== #142 (line 163)
+SELECT sum(c), count(c) FROM (SELECT (SELECT sum(y.n) FROM big y WHERE y.k = x.u) AS c FROM big x) q;
+--
+columns: sum (numeric 1700) | count (int8 20)
+row: 597472.25 | 2499
+tag: SELECT 1
+
+=== #143 (line 164)
+DROP SCHEMA answers CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 13 other objects
+tag: DROP SCHEMA
+
+=== #144 (line 165)
+DROP ROLE answers_reader;
+--
+tag: DROP ROLE

@@ -38,11 +38,11 @@ pub(crate) struct Matches {
 }
 
 /// What a subquery's WHERE asks of the row around it.
-struct Sides {
+pub(super) struct Sides {
     /// Conditions that read outer columns only.
-    gates: Vec<Bound>,
+    pub(super) gates: Vec<Bound>,
     /// The outer sides of the equalities.
-    keys: Vec<Bound>,
+    pub(super) keys: Vec<Bound>,
 }
 
 /// For which outer rows an `EXISTS` holds.
@@ -53,15 +53,15 @@ pub(crate) struct Known {
 }
 
 /// The parts of a subquery's WHERE.
-struct Split {
+pub(super) struct Split {
     /// Conditions on its own rows.
-    own: Option<Bound>,
+    pub(super) own: Option<Bound>,
     /// Its own sides of the equalities.
-    inner: Vec<Bound>,
-    sides: Sides,
+    pub(super) inner: Vec<Bound>,
+    pub(super) sides: Sides,
     /// Whether these are all that it asks for, and equal keys say that the
     /// values are equal.
-    exact: bool,
+    pub(super) exact: bool,
 }
 
 /// What a statement knows about one of its subqueries.
@@ -124,7 +124,7 @@ fn outside(b: &Bound, width: usize) -> Option<Bound> {
 
 impl Split {
     /// `None` if the condition has no part that equates the two sides.
-    fn of(plan: &Plan) -> Option<Split> {
+    pub(super) fn of(plan: &Plan) -> Option<Split> {
         let width = plan.width;
         let (mut own, mut gates, mut keys, mut inner, mut exact) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), true);
         for term in access::terms(plan.filter.as_ref()) {
@@ -418,7 +418,8 @@ impl Plan {
     fn known(&self, e: &Execution, outer: &[Value]) -> Result<Option<bool>, SqlError> {
         let Some(id) = self.id.0 else { return Ok(None); };
         // Where a grouping set lacks a column, the subquery sees NULL.
-        if self.alone() || !e.missing.is_empty() { return Ok(None); }
+        // A policy may read what set_config changes from row to row.
+        if self.alone() || !e.missing.is_empty() || e.engine.settings.changing() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
         let known = match seen {
             Some(Seen::Known(known)) => known,
@@ -472,7 +473,7 @@ impl Plan {
     /// keeps them; `None` if the sources have to be read.
     pub(super) fn matching(&self, e: &Execution, outer: &[Value]) -> Result<Option<Arc<Vec<Row>>>, SqlError> {
         let Some(id) = self.id.0 else { return Ok(None); };
-        if outer.is_empty() || self.filter.is_none() || self.alone() { return Ok(None); }
+        if outer.is_empty() || self.filter.is_none() || self.alone() || e.engine.settings.changing() { return Ok(None); }
         let seen = e.memo()?.matches.get(&id).cloned();
         let next = match seen {
             Some(Seen::Plain | Seen::Known(_)) => return Ok(None),
@@ -502,7 +503,7 @@ impl Plan {
 
     /// Whether an index finds the rows for one outer row by what they are
     /// compared with.
-    fn looks_up(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
+    pub(super) fn looks_up(&self, e: &Execution, outer: &[Value]) -> Result<bool, SqlError> {
         let Some((table, only)) = self.base(e.engine)? else { return Ok(false); };
         if table.oid < join::FIRST_USER { return Ok(false); }
         let terms = access::terms(self.filter.as_ref());
