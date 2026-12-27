@@ -4,7 +4,8 @@
 //! cannot chase a relocated TID into another generation.
 use super::*;
 use btree::{Bound, Direction, Spec};
-use crate::leaves::{Builder, Cache, Entry, Home, Meter, Pages, Pair, Row};
+use crate::bytes::{Bytes, Key};
+use crate::leaves::{Builder, Cache, Entry, Home, Meter, Pages, PairEntry, RowEntry};
 use crate::scratch::Scratch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use types::Value;
@@ -31,7 +32,7 @@ fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_st
 struct Index {
     /// Shared, as each commit copies the list of the indexes.
     spec: Arc<Spec>,
-    pairs: Pages<Pair>,
+    pairs: Pages<PairEntry>,
 }
 
 /// The installer records logical edits separately from physical undo.
@@ -68,7 +69,7 @@ impl Edit {
 #[derive(Default)]
 struct Gone {
     rows: BTreeMap<u32,Vec<Tid>>,
-    pairs: BTreeMap<u32,Vec<(Vec<u8>,Tid)>>,
+    pairs: BTreeMap<u32,Vec<(Key,Tid)>>,
 }
 
 /// Fewer edits than this go into an image one by one.
@@ -134,7 +135,7 @@ struct Image {
     next: u64,
     /// `next` when the image was published: later versions are not in it.
     cut: u64,
-    rows: BTreeMap<u32,Pages<Row>>,
+    rows: BTreeMap<u32,Pages<RowEntry>>,
     indexes: BTreeMap<u32,Index>,
     /// Every statement that writes forks the image, and hardly any commit
     /// changes these two.
@@ -220,7 +221,7 @@ impl Image {
             // A new version in the old one's place changes its leaf once.
             Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
                 let old = self.rows.get(rel).ok_or_else(corrupt)?.get(tid)?.ok_or_else(corrupt)?;
-                let row = (*tid,(old.1.0,self.number()?,bytes.clone()));
+                let row = (*tid,(old.1.0,self.number()?,Bytes::whole(bytes.clone())));
                 let weight = row.weight();
                 self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
                 self.bytes = self.bytes.checked_sub(old.weight()).ok_or_else(corrupt)?;
@@ -236,7 +237,7 @@ impl Image {
                     RowId { incarnation: *rel, generation: self.generation, slot: self.number()? }
                 };
                 if let Some((tid,bytes)) = new {
-                    let row = (*tid,(id,self.number()?,bytes.clone()));
+                    let row = (*tid,(id,self.number()?,Bytes::whole(bytes.clone())));
                     let weight = row.weight();
                     let old = self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
                     if old.is_some() { return Err(corrupt()); }
@@ -245,7 +246,7 @@ impl Image {
             }
             Edit::Pair(rel,key,tid,add) => {
                 let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;
-                let pair: Pair = ((key.clone(),*tid),());
+                let pair: PairEntry = ((Key::of(key),*tid),());
                 let weight = pair.weight();
                 if index.pairs.change(&pair.0,add.then(|| pair.clone()),&self.home)?.is_some() == *add {
                     return Err(corrupt());
@@ -325,8 +326,8 @@ impl Image {
             }
             return Ok(());
         }
-        let mut rows: BTreeMap<u32,Vec<Row>> = BTreeMap::new();
-        let mut pairs: BTreeMap<u32,Vec<Pair>> = BTreeMap::new();
+        let mut rows: BTreeMap<u32,Vec<RowEntry>> = BTreeMap::new();
+        let mut pairs: BTreeMap<u32,Vec<PairEntry>> = BTreeMap::new();
         let mut gone = Gone::default();
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
@@ -340,7 +341,7 @@ impl Image {
                     }
                     Edit::Pair(_,key,tid,false) => {
                         self.add(&mut rows,&mut pairs,limit)?;
-                        gone.pairs.entry(rel).or_default().push((key.clone(),*tid));
+                        gone.pairs.entry(rel).or_default().push((Key::of(key),*tid));
                         continue;
                     }
                     _ => self.take(&mut gone)?,
@@ -348,9 +349,9 @@ impl Image {
                 match edit {
                     Edit::Row(_,None,Some((tid,bytes))) => {
                         let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
-                        rows.entry(rel).or_default().push((*tid,(id,self.number()?,bytes.clone())));
+                        rows.entry(rel).or_default().push((*tid,(id,self.number()?,Bytes::whole(bytes.clone()))));
                     }
-                    Edit::Pair(_,key,tid,true) => pairs.entry(rel).or_default().push(((key.clone(),*tid),())),
+                    Edit::Pair(_,key,tid,true) => pairs.entry(rel).or_default().push(((Key::of(key),*tid),())),
                     _ => {
                         self.add(&mut rows,&mut pairs,limit)?;
                         self.apply(edit,limit)?;
@@ -378,7 +379,7 @@ impl Image {
         Ok(())
     }
 
-    fn add(&mut self, rows: &mut BTreeMap<u32,Vec<Row>>, pairs: &mut BTreeMap<u32,Vec<Pair>>, limit: usize) -> Result<(),SqlError> {
+    fn add(&mut self, rows: &mut BTreeMap<u32,Vec<RowEntry>>, pairs: &mut BTreeMap<u32,Vec<PairEntry>>, limit: usize) -> Result<(),SqlError> {
         for (rel,mut new) in std::mem::take(rows) {
             new.sort_by(|a,b| a.0.cmp(&b.0));
             let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
@@ -657,7 +658,7 @@ impl SnapshotGuard {
         let mut found = Vec::new();
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(found); };
         index.pairs.scan(|((key,tid),_)| {
-            if tids.contains(tid) { found.push((*tid,key.clone())); }
+            if tids.contains(tid) { found.push((*tid,key.as_slice().to_vec())); }
             Ok(true)
         })?;
         Ok(found)
@@ -667,7 +668,7 @@ impl SnapshotGuard {
     pub(crate) fn key_tid(&self, index: u32, key: &[u8]) -> Result<Option<Tid>,SqlError> {
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(None); };
         let mut found = None;
-        index.pairs.walk(Some(&(key.to_vec(),(0,0))),false,|((k,tid),_)| {
+        index.pairs.walk(Some(&(Key::of(key),(0,0))),false,|((k,tid),_)| {
             if k.as_slice() < key { return Ok(true); }
             if k.as_slice() == key { found = Some(*tid); }
             Ok(false)
@@ -684,10 +685,11 @@ impl SnapshotGuard {
         while let Some(first) = left.first() {
             let mut before = left.len();
             let mut found = false;
-            index.pairs.walk(Some(&((*first).clone(),(0,0))),false,|((k,_),_)| {
-                if k < *first { return Ok(true); }
-                before = left.partition_point(|key| *key < k);
-                found = left.get(before).map_or(false,|key| *key == k);
+            index.pairs.walk(Some(&(Key::of(first),(0,0))),false,|((k,_),_)| {
+                let k = k.as_slice();
+                if k < first.as_slice() { return Ok(true); }
+                before = left.partition_point(|key| key.as_slice() < k);
+                found = left.get(before).map_or(false,|key| key.as_slice() == k);
                 Ok(false)
             })?;
             if found { return Ok(false); }
@@ -780,17 +782,20 @@ impl SnapshotGuard {
     }
 
     pub(crate) fn get(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)?
-            .map(|(_,(_,_,v))| crate::codec::decode_wanted(&v,keep)).transpose()
+        // The leaf at hand is enough, so that nobody else has to count a holder of the row.
+        match self.finder(rel)?.seek(&tid)? {
+            Some((_,(_,_,bytes))) => crate::codec::decode_wanted(bytes.as_slice(),keep).map(Some),
+            None => Ok(None),
+        }
     }
 
-    pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,Row>,SqlError> {
+    pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,RowEntry>,SqlError> {
         Ok(self.0.image.rows.get(&rel).ok_or_else(corrupt)?.finder())
     }
 
     pub(crate) fn stamp(&self, rel: u32, tid: Tid) -> Result<u32,SqlError> {
-        match self.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)? {
-            Some((_,(_,_,bytes))) => crate::codec::stamp(&bytes),
+        match self.finder(rel)?.seek(&tid)? {
+            Some((_,(_,_,bytes))) => crate::codec::stamp(bytes.as_slice()),
             None => Ok(crate::codec::FROZEN_XID),
         }
     }
@@ -798,26 +803,26 @@ impl SnapshotGuard {
     /// Sequence heaps are read through crate::sequence, never the image.
     pub(crate) fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(),SqlError>
     where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes))
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes.as_slice()))
     }
 
     /// `visit` for one part of the rows. See [`crate::leaves::Pages::scan_part`].
     pub(crate) fn visit_part<F>(&self, rel: u32, part: usize, of: usize, mut visit: F) -> Result<(),SqlError>
     where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes))
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes.as_slice()))
     }
 
     /// The leaves with the rows of one part. See [`crate::leaves::Pages::scan_part`].
     pub(crate) fn leaves<F>(&self, rel: u32, part: usize, of: usize, visit: F) -> Result<(),SqlError>
-    where F: FnMut(&Arc<crate::leaves::Leaf<crate::leaves::Row>>) -> Result<bool,SqlError> {
+    where F: FnMut(&Arc<crate::leaves::Leaf<crate::leaves::RowEntry>>) -> Result<bool,SqlError> {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.leaves_part(part,of,visit)
     }
 
     /// In how many leaves the rows of the relation are.
     pub fn leaf_count(&self, rel: u32) -> usize { self.0.image.rows.get(&rel).map_or(0, |r| r.leaf_count()) }
 
-    /// About how many rows the relation has, from what they weigh.
-    pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
+    /// How many rows the relation has.
+    pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.count()) }
 
     pub(crate) fn range_pred(&self, rel: u32, lo: Bound, hi: Bound) -> Result<crate::ssi::RangePred,SqlError> {
         let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
@@ -837,13 +842,14 @@ impl SnapshotGuard {
         let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
         let pred = self.range_pred(rel, lo, hi)?;
         let backward = dir == Direction::Backward;
-        let from = pred.low.as_ref().map(|a| (a.clone(),(0,0)));
+        let from = pred.low.as_ref().map(|a| (Key::of(a),(0,0)));
         index.pairs.walk(from.as_ref(),backward,|((k,tid),_)| {
+            let k = k.as_slice();
             if let Some(a) = &pred.low {
-                if k < a || (!pred.lo_inc && k.starts_with(a)) { return Ok(!backward); }
+                if k < a.as_slice() || (!pred.lo_inc && k.starts_with(a)) { return Ok(!backward); }
             }
             if let Some(b) = &pred.high {
-                if k >= b && (!k.starts_with(b) || !pred.hi_inc) { return Ok(backward); }
+                if k >= b.as_slice() && (!k.starts_with(b) || !pred.hi_inc) { return Ok(backward); }
             }
             visit(k,*tid)
         })
@@ -942,7 +948,7 @@ impl Txn {
                 let spec = Arc::new(tree.specification().clone());
                 let mut pairs = Builder::new();
                 tree.range_isolated(Bound::Unbounded,Bound::Unbounded,Direction::Forward,|key,tid| {
-                    pairs.add(((key.to_vec(),tid),()),&image.home)?;
+                    pairs.add(((Key::of(key),tid),()),&image.home)?;
                     Ok(true)
                 })?;
                 let pairs = pairs.finish(&image.home)?;
@@ -953,7 +959,7 @@ impl Txn {
                 crate::spill::scan(h, |tid,row| {
                     let slot = image.number()?;
                     let id = RowId { incarnation: rel, generation: image.generation, slot };
-                    rows.add((tid,(id,slot,Arc::new(row.to_vec()))),&image.home)
+                    rows.add_row(tid,id,slot,row,&image.home)
                 })?;
                 let rows = rows.finish(&image.home)?;
                 image.bytes = image.bytes.checked_add(rows.bytes()).ok_or_else(full)?;

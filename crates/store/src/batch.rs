@@ -4,7 +4,7 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Leaf, Made, Row};
+use crate::leaves::{Leaf, Made, RowEntry};
 use crate::{corrupt, SqlError, Tid, Txn};
 use columns::{Column, Maker};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use types::{Type, Value};
 
 /// Some rows of one relation.
 pub struct Batch<'a> {
-    leaf: &'a Arc<Leaf<Row>>,
-    rows: Option<Arc<Vec<Row>>>,
+    leaf: &'a Arc<Leaf<RowEntry>>,
+    rows: Option<Arc<Vec<RowEntry>>>,
 }
 
 impl Batch<'_> {
@@ -26,7 +26,7 @@ impl Batch<'_> {
         Ok(columns)
     }
 
-    fn rows(&mut self) -> Result<&[Row],SqlError> {
+    fn rows(&mut self) -> Result<&[RowEntry],SqlError> {
         if self.rows.is_none() { self.rows = Some(Leaf::load(self.leaf,true)?); }
         self.rows.as_ref().map(|r| r.as_slice()).ok_or_else(corrupt)
     }
@@ -37,7 +37,7 @@ impl Batch<'_> {
     /// Decodes the columns `keep` of row `n`, or all if that's empty, into `row`.
     pub fn row(&mut self, n: usize, keep: &[bool], row: &mut Vec<Value>) -> Result<Tid,SqlError> {
         let (tid,(_,_,bytes)) = self.rows()?.get(n).ok_or_else(corrupt)?;
-        codec::decode_into(bytes,keep,row)?;
+        codec::decode_into(bytes.as_slice(),keep,row)?;
         Ok(*tid)
     }
 }
@@ -57,11 +57,11 @@ impl Txn {
 }
 
 /// The columns `wanted` of the rows.
-fn gather(rows: &[Row], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
+fn gather(rows: &[RowEntry], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
     let mut makers: Vec<Maker> = Vec::with_capacity(wanted.len());
     for _ in wanted { makers.push(Maker::new()); }
     if !wanted.is_empty() {
-        for (_,(_,_,bytes)) in rows { split(bytes,wanted,&mut makers)?; }
+        for (_,(_,_,bytes)) in rows { split(bytes.as_slice(),wanted,&mut makers)?; }
     }
     Ok(makers.into_iter().map(|m| m.done().map(Arc::new)).collect())
 }
@@ -130,12 +130,13 @@ fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
 mod tests {
     use super::*;
     use crate::RowId;
+    use crate::bytes::Bytes;
 
-    fn rows(values: &[Vec<Value>]) -> Vec<Row> {
+    fn rows(values: &[Vec<Value>]) -> Vec<RowEntry> {
         let mut out = Vec::new();
         for v in values {
             let Ok(bytes) = crate::encode_row(v) else { panic!("not encoded"); };
-            out.push(((1,out.len() as u16),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(bytes))));
+            out.push(((1,out.len() as u16),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Bytes::whole(Arc::new(bytes)))));
         }
         out
     }
@@ -170,6 +171,6 @@ mod tests {
         let Ok(made) = gather(&rows(&all),&[0,1,2]) else { panic!("corrupt"); };
         let there: Vec<bool> = made.iter().map(|c| c.is_some()).collect();
         assert!(there == [true,false,false]);
-        assert!(gather(&[((1,1),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(vec![7])))],&[0]).is_err());
+        assert!(gather(&[((1,1),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Bytes::whole(Arc::new(vec![7]))))],&[0]).is_err());
     }
 }

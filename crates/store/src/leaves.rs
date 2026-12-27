@@ -3,6 +3,7 @@
 //! A published leaf never changes: a writer copies it first. So what it holds
 //! can be in memory, in the scratch file or in both, and a root that is over
 //! its budget only has to forget the leaves that nobody has read lately.
+use crate::bytes::{block, Bytes, Key, CHUNK, LONG, OWNER};
 use crate::scratch::{Place, Scratch};
 use crate::{corrupt, RowId, SqlError, Tid};
 use crate::codec::Input;
@@ -27,8 +28,9 @@ const BYTES: usize = 256 * 1024;
 const NOTES: usize = 16;
 /// Nor do the entries that such changes replaced keep more than this in memory.
 const STALE: usize = 16 * 1024;
-/// What a leaf takes when its entries are in the scratch file only.
-pub(crate) const SHELL: usize = 224;
+/// What a leaf takes when its entries are in the scratch file only, with its
+/// places in the twig and in the ring of the cache.
+pub(crate) const SHELL: usize = 336;
 
 /// Memory held by all live roots. A leaf is charged once however many
 /// roots share it: when it is built, copied or read back, and released on
@@ -58,7 +60,12 @@ impl Meter {
         self.live.fetch_sub(n, Ordering::Relaxed);
         if let Some(p) = &self.parent { p.sub(n); }
     }
-    pub(crate) fn live(&self) -> usize { self.live.load(Ordering::Relaxed) }
+    /// The bytes in use, and an eighth for the allocator: its pages are never
+    /// quite full, and those that become empty stay for reuse.
+    pub(crate) fn live(&self) -> usize {
+        let bytes = self.live.load(Ordering::Relaxed);
+        bytes.saturating_add(bytes / 8)
+    }
     pub(crate) fn peak(&self) -> usize { *lock(&self.peak) }
     pub(crate) fn note_peak(&self) {
         let live = self.live();
@@ -73,20 +80,48 @@ impl Meter {
 pub(crate) trait Entry: Clone {
     type Key: Ord + Clone;
     fn key(&self) -> &Self::Key;
-    /// An estimate: the encoded payload plus allocation overhead.
+    /// About what it takes in a packed leaf. It depends on nothing but the
+    /// entry, so that an image can add it and take it away again. What a leaf
+    /// is charged is measured (`measure`).
     fn weight(&self) -> usize;
     /// The number of the change that made it, 0 where nobody asks.
     fn version(&self) -> u64;
+    /// What it has in a buffer.
+    fn bytes(&self) -> Option<&Bytes>;
+    /// Have the same bytes in another buffer.
+    fn put(&mut self, bytes: Bytes);
     fn write(&self, out: &mut Vec<u8>);
-    fn read(from: &mut Input) -> Result<Self,SqlError>;
+    /// Read what `write` wrote. `from` is at the end of `all`.
+    fn read(from: &mut Input, all: &Arc<Vec<u8>>) -> Result<Self,SqlError>;
     fn hold(leaf: &Arc<Leaf<Self>>) -> Held;
+}
+
+/// An entry as a load brings it, with an allocation of its own.
+pub(crate) trait Loose {
+    type Entry: Entry;
+    fn entry(self) -> Self::Entry;
 }
 
 /// A row's identity, the number of the change that made this version of it,
 /// and its encoded values.
-pub(crate) type Tuple = (RowId,u64,Arc<Vec<u8>>);
-pub(crate) type Row = (Tid,Tuple);
+pub(crate) type Row = (Tid,(RowId,u64,Arc<Vec<u8>>));
 pub(crate) type Pair = ((Vec<u8>,Tid),());
+/// The same as leaves have them.
+pub(crate) type RowEntry = (Tid,(RowId,u64,Bytes));
+pub(crate) type PairEntry = ((Key,Tid),());
+
+impl Loose for Row {
+    type Entry = RowEntry;
+    fn entry(self) -> RowEntry {
+        let (tid,(id,version,bytes)) = self;
+        (tid,(id,version,Bytes::whole(bytes)))
+    }
+}
+
+impl Loose for Pair {
+    type Entry = PairEntry;
+    fn entry(self) -> PairEntry { ((Key::of(&self.0.0),self.0.1),()) }
+}
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -98,18 +133,22 @@ fn put_tid(out: &mut Vec<u8>, tid: Tid) {
     out.extend_from_slice(&tid.1.to_le_bytes());
 }
 
-fn take_bytes(from: &mut Input) -> Result<Vec<u8>,SqlError> {
+/// The next bytes of `from`, which is at the end of `all`, and where they are.
+fn take_bytes<'a>(from: &mut Input<'a>, all: &[u8]) -> Result<(usize,&'a [u8]),SqlError> {
     let len = usize::try_from(from.long()?).map_err(|_| corrupt())?;
-    Ok(from.take(len)?.to_vec())
+    let at = all.len().checked_sub(from.0.len()).ok_or_else(corrupt)?;
+    Ok((at,from.take(len)?))
 }
 
 fn take_tid(from: &mut Input) -> Result<Tid,SqlError> { Ok((from.word()?,from.short()?)) }
 
-impl Entry for Row {
+impl Entry for RowEntry {
     type Key = Tid;
     fn key(&self) -> &Tid { &self.0 }
-    fn weight(&self) -> usize { self.1.2.len().saturating_add(200) }
+    fn weight(&self) -> usize { self.1.2.len().saturating_add(64) }
     fn version(&self) -> u64 { self.1.1 }
+    fn bytes(&self) -> Option<&Bytes> { Some(&self.1.2) }
+    fn put(&mut self, bytes: Bytes) { self.1.2 = bytes; }
     fn write(&self, out: &mut Vec<u8>) {
         let (id,version,bytes) = &self.1;
         put_tid(out,self.0);
@@ -117,37 +156,129 @@ impl Entry for Row {
         out.extend_from_slice(&id.generation.to_le_bytes());
         out.extend_from_slice(&id.slot.to_le_bytes());
         out.extend_from_slice(&version.to_le_bytes());
-        put_bytes(out,bytes);
+        put_bytes(out,bytes.as_slice());
     }
-    fn read(from: &mut Input) -> Result<Row,SqlError> {
+    fn read(from: &mut Input, all: &Arc<Vec<u8>>) -> Result<RowEntry,SqlError> {
         let tid = take_tid(from)?;
         let id = RowId { incarnation: from.word()?, generation: from.long()?, slot: from.long()? };
         let version = from.long()?;
-        Ok((tid,(id,version,Arc::new(take_bytes(from)?))))
+        let (at,bytes) = take_bytes(from,all)?;
+        Ok((tid,(id,version,Bytes::part(all.clone(),at,bytes.len()))))
     }
-    fn hold(leaf: &Arc<Leaf<Row>>) -> Held { Held::Rows(Arc::downgrade(leaf)) }
+    fn hold(leaf: &Arc<Leaf<RowEntry>>) -> Held { Held::Rows(Arc::downgrade(leaf)) }
 }
 
-impl Entry for Pair {
-    type Key = (Vec<u8>,Tid);
-    fn key(&self) -> &(Vec<u8>,Tid) { &self.0 }
-    fn weight(&self) -> usize { self.0.0.len().saturating_add(112) }
+impl Entry for PairEntry {
+    type Key = (Key,Tid);
+    fn key(&self) -> &(Key,Tid) { &self.0 }
+    fn weight(&self) -> usize { self.0.0.bytes().map_or(0,|b| b.len()).saturating_add(36) }
     fn version(&self) -> u64 { 0 }
+    fn bytes(&self) -> Option<&Bytes> { self.0.0.bytes() }
+    fn put(&mut self, bytes: Bytes) { self.0.0 = Key::There(bytes); }
     fn write(&self, out: &mut Vec<u8>) {
-        put_bytes(out,&self.0.0);
+        put_bytes(out,self.0.0.as_slice());
         put_tid(out,self.0.1);
     }
-    fn read(from: &mut Input) -> Result<Pair,SqlError> {
-        let key = take_bytes(from)?;
+    fn read(from: &mut Input, all: &Arc<Vec<u8>>) -> Result<PairEntry,SqlError> {
+        let (_,key) = take_bytes(from,all)?;
+        let key = Key::of(key);
         Ok(((key,take_tid(from)?),()))
     }
-    fn hold(leaf: &Arc<Leaf<Pair>>) -> Held { Held::Pairs(Arc::downgrade(leaf)) }
+    fn hold(leaf: &Arc<Leaf<PairEntry>>) -> Held { Held::Pairs(Arc::downgrade(leaf)) }
 }
+
+/// What entries take in memory, and how much of that `pack` would save.
+fn measure<T: Entry>(items: &Vec<T>) -> (usize,usize) {
+    let size = std::mem::size_of::<T>();
+    let room = block(items.capacity().saturating_mul(size));
+    let mut held = room.saturating_add(OWNER);
+    let mut spare = room.saturating_sub(block(items.len().saturating_mul(size)));
+    // Those that share a buffer are neighbors.
+    let mut last: Option<&Arc<Vec<u8>>> = None;
+    for e in items {
+        let Some(bytes) = e.bytes() else { continue; };
+        let len = bytes.len();
+        if let Some(of) = bytes.shared() {
+            if !last.is_some_and(|l| Arc::ptr_eq(l,of)) {
+                let takes = block(of.capacity());
+                held = held.saturating_add(takes).saturating_add(OWNER);
+                spare = spare.saturating_add(of.len());
+                last = Some(of);
+            }
+            spare = spare.saturating_sub(len);
+        } else {
+            let own = bytes.own();
+            held = held.saturating_add(own);
+            let least = if len > LONG { block(len).saturating_add(OWNER) } else { len };
+            spare = spare.saturating_add(own.saturating_sub(least));
+        }
+    }
+    (held,spare)
+}
+
+/// Put short bytes one after the other into new buffers, and give up room
+/// that the vectors have to spare.
+fn pack<T: Entry>(items: &mut Vec<T>) {
+    // `shrink_to_fit` may leave them in the block that they have.
+    let size = std::mem::size_of::<T>();
+    if vector(items) != block(items.len().saturating_mul(size)) {
+        let mut exact = Vec::with_capacity(items.len());
+        exact.append(items);
+        *items = exact;
+    }
+    let mut rest = items.as_mut_slice();
+    loop {
+        let (mut count,mut size) = (0usize,0usize);
+        for e in rest.iter() {
+            let len = e.bytes().map_or(0,|b| b.len());
+            if len <= LONG {
+                if size.saturating_add(len) > CHUNK { break; }
+                size = size.saturating_add(len);
+            }
+            count = count.saturating_add(1);
+        }
+        let Some((some,more)) = std::mem::take(&mut rest).split_at_mut_checked(count) else { return; };
+        if some.is_empty() { return; }
+        rest = more;
+        let mut all: Vec<u8> = Vec::with_capacity(size);
+        for e in some.iter() {
+            let Some(b) = e.bytes() else { continue; };
+            if b.len() <= LONG { all.extend_from_slice(b.as_slice()); }
+        }
+        let all = Arc::new(all);
+        let mut from = 0usize;
+        for e in some {
+            let Some(b) = e.bytes() else { continue; };
+            let len = b.len();
+            if len <= LONG {
+                e.put(Bytes::part(all.clone(),from,len));
+                from = from.saturating_add(len);
+            } else if b.shared().is_some() || b.own() > block(len).saturating_add(OWNER) {
+                let own = Bytes::whole(Arc::new(b.as_slice().to_vec()));
+                e.put(own);
+            }
+        }
+    }
+}
+
+/// Pack entries if that saves an eighth or more. Returns what they take.
+fn tidy<T: Entry>(items: &mut Vec<T>) -> usize {
+    let (held,spare) = measure(items);
+    if spare <= held / 8 { return held; }
+    pack(items);
+    measure(items).0
+}
+
+/// What an entry takes beside a shared buffer.
+fn own<T: Entry>(e: &T) -> usize { e.bytes().map_or(0,|b| b.own()) }
+
+/// What the buffer of a vector takes.
+fn vector<T>(v: &Vec<T>) -> usize { block(v.capacity().saturating_mul(std::mem::size_of::<T>())) }
 
 /// A published leaf with its entries in memory, without keeping it alive.
 pub(crate) enum Held {
-    Rows(Weak<Leaf<Row>>),
-    Pairs(Weak<Leaf<Pair>>),
+    Rows(Weak<Leaf<RowEntry>>),
+    Pairs(Weak<Leaf<PairEntry>>),
 }
 
 /// What became of a leaf whose turn it was. `Full`: the file has no room for it.
@@ -250,6 +381,8 @@ struct Body<T: Entry> {
     notes: Vec<Note<T>>,
     /// What the entries weigh that the notes replace.
     stale: usize,
+    /// What entries and notes take in memory, 0 when they aren't there.
+    held: usize,
     place: Option<Place>,
     /// Columns that were made from the entries, by number. None for one that
     /// no array holds. They go when the entries go.
@@ -264,7 +397,17 @@ pub(crate) type Made = Option<Arc<Column>>;
 
 /// `items` after the changes in `notes`.
 fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
-    let mut all = Vec::with_capacity(items.len().saturating_add(notes.len()));
+    // Room for just as many, so that the vector takes the place of one like it.
+    // A leaf that grows has room for more.
+    let mut len = items.len();
+    for (key,value) in &notes {
+        match (items.binary_search_by(|e| e.key().cmp(key)),value) {
+            (Ok(_),None) => len = len.saturating_sub(1),
+            (Err(_),Some(_)) => len = len.saturating_add(1),
+            _ => {}
+        }
+    }
+    let mut all = Vec::with_capacity(if len > items.len() { len.saturating_add(NOTES) } else { len });
     let mut rest = items;
     for (key,value) in notes {
         let (n,there) = match rest.binary_search_by(|e| e.key().cmp(&key)) { Ok(n) => (n,1), Err(n) => (n,0) };
@@ -278,12 +421,22 @@ fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
 
 impl<T: Entry> Body<T> {
     /// Put the notes in their places.
-    fn settle(&mut self) {
+    fn settle(&mut self, meter: &Meter) {
         if self.notes.is_empty() { return; }
         let notes = std::mem::take(&mut self.notes);
         self.stale = 0;
         let Some(items) = self.items.take() else { return; };
-        self.items = Some(Arc::new(noted(&items,notes)));
+        let mut items = noted(&items,notes);
+        let held = tidy(&mut items);
+        self.items = Some(Arc::new(items));
+        self.charge(meter,held);
+    }
+
+    /// Have the meter count `held` bytes for the entries.
+    fn charge(&mut self, meter: &Meter, held: usize) {
+        if held > self.held { meter.add(held.saturating_sub(self.held)); }
+        if held < self.held { meter.sub(self.held.saturating_sub(held)); }
+        self.held = held;
     }
 }
 
@@ -310,40 +463,55 @@ pub(crate) struct Leaf<T: Entry> {
 impl<T: Entry> Drop for Leaf<T> {
     fn drop(&mut self) {
         let body = inside(&mut self.body);
-        let bytes = if body.items.is_some() { self.bytes.saturating_add(body.extra) } else { 0 };
-        self.home.meter.sub(bytes.saturating_add(SHELL));
+        self.home.meter.sub(body.held.saturating_add(body.extra).saturating_add(SHELL));
         let scratch = self.home.cache.as_ref().and_then(|c| c.scratch.as_ref());
         if let (Some(place),Some(scratch)) = (body.place,scratch) { scratch.free(place); }
     }
 }
 
 impl<T: Entry> Leaf<T> {
-    fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> { Leaf::of(Arc::new(items),newest,home) }
+    fn new(mut items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+        let held = tidy(&mut items);
+        Leaf::tidied(Arc::new(items),held,newest,home)
+    }
 
-    fn of(items: Arc<Vec<T>>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
-        let bytes = items.iter().try_fold(0usize, |n,e| n.checked_add(e.weight())).ok_or_else(corrupt)?;
-        Leaf::weighed(items,bytes,newest,home)
+    /// The same for entries that others may hold too, and that take `held` bytes.
+    fn tidied(items: Arc<Vec<T>>, held: usize, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+        let mut bytes = 0usize;
+        for e in items.iter() { bytes = bytes.checked_add(e.weight()).ok_or_else(corrupt)?; }
+        Leaf::weighed(items,bytes,held,newest,home)
     }
 
     /// The same if somebody has added up what they weigh.
-    fn weighed(items: Arc<Vec<T>>, bytes: usize, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+    fn weighed(items: Arc<Vec<T>>, bytes: usize, held: usize, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
         let last = items.last().ok_or_else(corrupt)?.key().clone();
-        home.meter.add(bytes.saturating_add(SHELL));
+        home.meter.add(held.saturating_add(SHELL));
         Ok(Leaf { last, newest, len: items.len(), bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, place: None, columns: Vec::new(), extra: 0 }) })
+            body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, held, place: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// A copy to change. It shares the entries until it has too many notes,
     /// but is charged as if it didn't.
     fn follow(this: &Arc<Self>, home: &Home) -> Result<Leaf<T>,SqlError> {
         let body = lock(&this.body);
-        let shared = body.items.as_ref().map(|items| (items.clone(),body.notes.clone(),body.stale));
+        let shared = body.items.as_ref().map(|items| {
+            let notes = body.notes.clone();
+            let held = body.held.saturating_sub(vector(&body.notes)).saturating_add(vector(&notes));
+            (items.clone(),notes,body.stale,held)
+        });
         drop(body);
-        let (items,notes,stale) = match shared { Some(all) => all, None => (Leaf::load(this,false)?,Vec::new(),0) };
-        home.meter.add(this.bytes.saturating_add(SHELL));
+        let (items,notes,stale,held) = match shared {
+            Some(all) => all,
+            None => {
+                let items = Leaf::load(this,false)?;
+                let held = measure(&items).0;
+                (items,Vec::new(),0,held)
+            }
+        };
+        home.meter.add(held.saturating_add(SHELL));
         Ok(Leaf { last: this.last.clone(), newest: this.newest, len: this.len, bytes: this.bytes, home: home.clone(),
             entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(items), notes, stale, place: None, columns: Vec::new(), extra: 0 }) })
+            body: Mutex::new(Body { items: Some(items), notes, stale, held, place: None, columns: Vec::new(), extra: 0 }) })
     }
 
     /// Where the entry under `key` is found, without placing the notes: a leaf
@@ -368,27 +536,46 @@ impl<T: Entry> Leaf<T> {
     /// Replace, add or take away the entry under `key`. Returns the one before,
     /// and whether the last key is another one now.
     fn edit(&mut self, key: &T::Key, value: Option<T>) -> Result<(Option<T>,bool),SqlError> {
+        // One from another leaf would keep that one's buffer.
+        let mut value = value;
+        if let Some(e) = &mut value {
+            let far = e.bytes().filter(|b| b.shared().is_some()).cloned();
+            if let Some(b) = far { e.put(b.alone()); }
+        }
         let (gain,version) = value.as_ref().map_or((0,0), |e| (e.weight(),e.version()));
+        let come_own = value.as_ref().map_or(0,own);
         let (come,behind) = (value.is_some(),*key > self.last);
         let ends = !come && *key == self.last;
         let body = inside(&mut self.body);
         let sole = body.items.as_mut().is_some_and(|v| Arc::get_mut(v).is_some());
+        // What the vector took before and takes afterwards, and what is freed.
+        let (before,after,freed);
         let old = if sole || ends || body.notes.len() >= NOTES || body.stale > STALE {
-            body.settle();
-            let items = Arc::make_mut(body.items.as_mut().ok_or_else(corrupt)?);
-            match (items.binary_search_by(|e| e.key().cmp(key)),value) {
+            body.settle(&self.home.meter);
+            let items = body.items.as_mut().ok_or_else(corrupt)?;
+            before = vector(items);
+            let items = Arc::make_mut(items);
+            let old = match (items.binary_search_by(|e| e.key().cmp(key)),value) {
                 (Ok(n),Some(v)) => Some(std::mem::replace(items.get_mut(n).ok_or_else(corrupt)?,v)),
                 (Ok(n),None) if n < items.len() => Some(items.remove(n)),
                 (Err(n),Some(v)) if n <= items.len() => { items.insert(n,v); None }
                 _ => return Err(corrupt()),
-            }
+            };
+            after = vector(items);
+            // Its bytes in a shared buffer stay until the leaf is packed.
+            freed = old.as_ref().map_or(0,own);
+            old
         } else {
             let items = body.items.as_ref().ok_or_else(corrupt)?;
+            before = vector(&body.notes);
+            // The entries keep what a note replaces.
+            let mut gone = 0usize;
             let below = match items.binary_search_by(|e| e.key().cmp(key)) { Ok(n) => items.get(n), Err(_) => None };
-            match body.notes.binary_search_by(|e| e.0.cmp(key)) {
+            let old = match body.notes.binary_search_by(|e| e.0.cmp(key)) {
                 Ok(n) => {
                     let note = body.notes.get_mut(n).ok_or_else(corrupt)?;
                     let old = std::mem::replace(&mut note.1,value);
+                    gone = old.as_ref().map_or(0,own);
                     if !come && old.is_none() { return Err(corrupt()); }
                     if !come && below.is_none() && n < body.notes.len() { body.notes.remove(n); }
                     old
@@ -396,18 +583,23 @@ impl<T: Entry> Leaf<T> {
                 Err(n) => {
                     let old = below.cloned();
                     if !come && old.is_none() { return Err(corrupt()); }
+                    // The next copy wouldn't have room for more either.
+                    body.notes.reserve_exact(1);
                     if n > body.notes.len() { return Err(corrupt()); }
                     body.notes.insert(n,(key.clone(),value));
                     old
                 }
-            }
+            };
+            after = vector(&body.notes);
+            freed = gone;
+            old
         };
+        let held = body.held.saturating_add(after).saturating_add(come_own).saturating_sub(before).saturating_sub(freed);
+        body.charge(&self.home.meter,held);
         let loss = old.as_ref().map_or(0, |e| e.weight());
         if !body.notes.is_empty() { body.stale = body.stale.saturating_add(loss); }
         let end = if ends { body.items.as_ref().and_then(|v| v.last()).map(|e| e.key().clone()) } else { None };
         self.bytes = self.bytes.checked_add(gain).and_then(|n| n.checked_sub(loss)).ok_or_else(corrupt)?;
-        if gain > loss { self.home.meter.add(gain.saturating_sub(loss)); }
-        if loss > gain { self.home.meter.sub(loss.saturating_sub(gain)); }
         self.newest = self.newest.max(version);
         if come && old.is_none() { self.len = self.len.saturating_add(1); }
         if !come { self.len = self.len.saturating_sub(1); }
@@ -421,14 +613,15 @@ impl<T: Entry> Leaf<T> {
     pub(crate) fn load(this: &Arc<Self>, scan: bool) -> Result<Arc<Vec<T>>,SqlError> {
         if !scan && !this.used.load(Ordering::Relaxed) { this.used.store(true,Ordering::Relaxed); }
         let mut body = lock(&this.body);
-        body.settle();
+        body.settle(&this.home.meter);
         if let Some(items) = &body.items { return Ok(items.clone()); }
         let cache = this.home.cache.as_ref().ok_or_else(corrupt)?;
         let scratch = cache.scratch.as_ref().ok_or_else(corrupt)?;
-        let read = scratch.read(body.place.ok_or_else(corrupt)?).and_then(|bytes| decode(&bytes));
+        let read = scratch.read(body.place.ok_or_else(corrupt)?).and_then(decode);
         if read.is_err() { cache.broken.store(true,Ordering::Relaxed); }
-        let items = Arc::new(read?);
-        this.home.meter.add(this.bytes);
+        let (items,held) = read?;
+        let items = Arc::new(items);
+        body.charge(&this.home.meter,held);
         body.items = Some(items.clone());
         drop(body);
         cache.enter(T::hold(this));
@@ -441,7 +634,7 @@ impl<T: Entry> Leaf<T> {
         if self.used.swap(false,Ordering::Relaxed) { return Turn::Stays; }
         // Somebody reads it just now.
         let Ok(mut body) = self.body.try_lock() else { return Turn::Stays; };
-        body.settle();
+        body.settle(&self.home.meter);
         let Some(items) = body.items.clone() else { return Turn::Out; };
         if body.place.is_none() {
             let Some(place) = scratch.and_then(|s| s.write(&encode(&items))) else { return Turn::Full; };
@@ -449,9 +642,9 @@ impl<T: Entry> Leaf<T> {
         }
         body.items = None;
         body.columns = Vec::new();
-        let extra = std::mem::take(&mut body.extra);
+        let gone = std::mem::take(&mut body.extra).saturating_add(std::mem::take(&mut body.held));
         drop(body);
-        self.home.meter.sub(self.bytes.saturating_add(extra));
+        self.home.meter.sub(gone);
         Turn::Out
     }
 
@@ -593,11 +786,16 @@ fn encode<T: Entry>(items: &[T]) -> Vec<u8> {
     out
 }
 
-fn decode<T: Entry>(bytes: &[u8]) -> Result<Vec<T>,SqlError> {
-    let mut from = Input(bytes);
-    let mut items = Vec::new();
-    while !from.0.is_empty() { items.push(T::read(&mut from)?); }
-    Ok(items)
+/// What `encode` wrote, and what it takes in memory.
+fn decode<T: Entry>(bytes: Vec<u8>) -> Result<(Vec<T>,usize),SqlError> {
+    let all = Arc::new(bytes);
+    let mut from = Input(&all);
+    let mut items = Vec::with_capacity(ENTRIES);
+    while !from.0.is_empty() { items.push(T::read(&mut from,&all)?); }
+    // Free of what is between them.
+    pack(&mut items);
+    let held = measure(&items).0;
+    Ok((items,held))
 }
 
 /// A list is copied as a whole up to this length.
@@ -863,6 +1061,14 @@ impl<T: Entry> Pages<T> {
         let mut n = 0usize;
         let mut leaves = self.leaves();
         while let Some(leaf) = leaves.next() { n = n.saturating_add(leaf.bytes); }
+        n
+    }
+
+    /// How many entries there are.
+    pub(crate) fn count(&self) -> usize {
+        let mut n = 0usize;
+        let mut leaves = self.leaves();
+        while let Some(leaf) = leaves.next() { n = n.saturating_add(leaf.len); }
         n
     }
 
@@ -1188,7 +1394,7 @@ impl<T: Entry> Pages<T> {
         }
         let rest = leaves.split_off(i.min(leaves.len()));
         for p in parts {
-            let leaf = Leaf::weighed(p.items.clone(),p.bytes,newest,home)?;
+            let leaf = Leaf::weighed(p.items.clone(),p.bytes,p.held,newest,home)?;
             self.made.push(leaf.last.clone());
             leaves.push(Arc::new(leaf));
         }
@@ -1287,44 +1493,53 @@ impl<T: Entry> Pages<T> {
 pub(crate) struct Cut<T: Entry> {
     pub items: Arc<Vec<T>>,
     bytes: usize,
+    held: usize,
 }
 
 /// Cut entries in rising order into leaves that have some room.
-pub(crate) fn cut<T: Entry>(items: Vec<T>) -> Vec<Cut<T>> {
+pub(crate) fn cut<L: Loose>(items: Vec<L>) -> Vec<Cut<L::Entry>> {
     let mut parts = Vec::new();
-    let mut part: Vec<T> = Vec::new();
+    let mut part: Vec<L::Entry> = Vec::with_capacity(ENTRIES / 4 * 3);
     let mut bytes = 0usize;
     for e in items {
+        let e = e.entry();
         let weight = e.weight();
         if !part.is_empty() && (part.len() >= ENTRIES / 4 * 3 || bytes.saturating_add(weight) > BYTES) {
-            parts.push(Cut { items: Arc::new(std::mem::take(&mut part)), bytes });
+            parts.push(Cut::of(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 4 * 3)),bytes));
             bytes = 0;
         }
         bytes = bytes.saturating_add(weight);
         part.push(e);
     }
-    if !part.is_empty() { parts.push(Cut { items: Arc::new(part), bytes }); }
+    if !part.is_empty() { parts.push(Cut::of(part,bytes)); }
     parts
+}
+
+impl<T: Entry> Cut<T> {
+    fn of(mut items: Vec<T>, bytes: usize) -> Cut<T> {
+        let held = tidy(&mut items);
+        Cut { items: Arc::new(items), bytes, held }
+    }
 }
 
 /// Many new rows of a heap and the pairs of its indexes, cut into leaves for
 /// the image. The numbers of the rows are still to be given.
 #[derive(Clone)]
 pub struct Fresh {
-    pub(crate) rows: Vec<Cut<Row>>,
-    pub(crate) pairs: Vec<(u32,Vec<Cut<Pair>>)>,
+    pub(crate) rows: Vec<Cut<RowEntry>>,
+    pub(crate) pairs: Vec<(u32,Vec<Cut<PairEntry>>)>,
 }
 
 /// Leaves for these entries, with some room in each if one doesn't do.
 fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<Leaf<T>>>,SqlError> {
     let most = if items.len() > ENTRIES { ENTRIES / 4 * 3 } else { ENTRIES };
     let mut leaves = Vec::new();
-    let mut part = Vec::new();
+    let mut part = Vec::with_capacity(items.len().min(most));
     let mut bytes = 0usize;
     for e in items {
         let weight = e.weight();
         if !part.is_empty() && (part.len() >= most || bytes.saturating_add(weight) > BYTES) {
-            leaves.push(Arc::new(Leaf::new(std::mem::take(&mut part),newest,home)?));
+            leaves.push(Arc::new(Leaf::new(std::mem::replace(&mut part,Vec::with_capacity(most)),newest,home)?));
             bytes = 0;
         }
         bytes = bytes.saturating_add(weight);
@@ -1338,7 +1553,7 @@ fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<L
 fn halves<T: Entry>(leaf: &mut Leaf<T>) -> Result<(Leaf<T>,Leaf<T>),SqlError> {
     let (newest,home) = (leaf.newest,leaf.home.clone());
     let body = inside(&mut leaf.body);
-    body.settle();
+    body.settle(&home.meter);
     let items = body.items.as_ref().ok_or_else(corrupt)?;
     let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
     Ok((Leaf::new(head.to_vec(),newest,&home)?,Leaf::new(tail.to_vec(),newest,&home)?))
@@ -1425,7 +1640,8 @@ impl<T: Entry> Cursor<'_,T> {
 /// image each. The images share them, so that nothing copies a key.
 #[derive(Default)]
 pub struct Keys {
-    parts: Vec<Arc<Vec<Pair>>>,
+    /// Each with what it takes in memory.
+    parts: Vec<(Arc<Vec<PairEntry>>,usize)>,
     len: usize,
     bytes: usize,
 }
@@ -1434,14 +1650,19 @@ impl Keys {
     pub(crate) fn new(keys: Vec<(Vec<u8>,Tid)>) -> Keys {
         let mut all = Keys { parts: Vec::with_capacity(keys.len() / (ENTRIES / 2)), len: keys.len(), bytes: 0 };
         let mut part = Vec::with_capacity(ENTRIES / 2);
-        for key in keys {
-            all.bytes = all.bytes.saturating_add(key.0.len());
+        for (key,tid) in keys {
+            all.bytes = all.bytes.saturating_add(key.len());
             // A key takes a page's third at most, so that `BYTES` isn't reached.
-            part.push((key,()));
-            if part.len() >= ENTRIES / 2 { all.parts.push(Arc::new(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 2)))); }
+            part.push(((Key::of(&key),tid),()));
+            if part.len() >= ENTRIES / 2 { all.push(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 2))); }
         }
-        if !part.is_empty() { all.parts.push(Arc::new(part)); }
+        if !part.is_empty() { all.push(part); }
         all
+    }
+
+    fn push(&mut self, mut part: Vec<PairEntry>) {
+        let held = tidy(&mut part);
+        self.parts.push((Arc::new(part),held));
     }
 
     pub(crate) fn len(&self) -> usize { self.len }
@@ -1450,13 +1671,13 @@ impl Keys {
     pub(crate) fn bytes(&self) -> usize { self.bytes }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
-        self.parts.iter().flat_map(|part| part.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
+        self.parts.iter().flat_map(|part| part.0.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
     }
 
     /// The pages of an image that has just these pairs.
-    pub(crate) fn pages(&self, home: &Home) -> Result<Pages<Pair>,SqlError> {
+    pub(crate) fn pages(&self, home: &Home) -> Result<Pages<PairEntry>,SqlError> {
         let mut builder = Builder::new();
-        for part in &self.parts { builder.share(part,home)?; }
+        for (part,held) in &self.parts { builder.share(part,*held,home)?; }
         builder.finish(home)
     }
 }
@@ -1468,10 +1689,25 @@ pub(crate) struct Builder<T: Entry> {
     items: Vec<T>,
     bytes: usize,
     newest: u64,
+    /// The bytes of rows whose buffer is `pending`.
+    room: Vec<u8>,
+    pending: Arc<Vec<u8>>,
+}
+
+impl Builder<RowEntry> {
+    /// Add a row whose bytes the caller keeps. They are copied to their leaf
+    /// without an allocation for each.
+    pub(crate) fn add_row(&mut self, tid: Tid, id: RowId, version: u64, bytes: &[u8], home: &Home) -> Result<(),SqlError> {
+        let at = self.room.len();
+        self.room.extend_from_slice(bytes);
+        self.add((tid,(id,version,Bytes::part(self.pending.clone(),at,bytes.len()))),home)
+    }
 }
 
 impl<T: Entry> Builder<T> {
-    pub(crate) fn new() -> Self { Builder { pages: Pages::default(), items: Vec::new(), bytes: 0, newest: 0 } }
+    pub(crate) fn new() -> Self {
+        Builder { pages: Pages::default(), items: Vec::with_capacity(ENTRIES / 2), bytes: 0, newest: 0, room: Vec::new(), pending: Arc::default() }
+    }
 
     pub(crate) fn add(&mut self, e: T, home: &Home) -> Result<(),SqlError> {
         let before = match (self.items.last(),self.pages.twigs.end()) {
@@ -1489,18 +1725,31 @@ impl<T: Entry> Builder<T> {
 
     fn flush(&mut self, home: &Home) -> Result<(),SqlError> {
         if self.items.is_empty() { return Ok(()); }
-        let leaf = Leaf::new(std::mem::take(&mut self.items),self.newest,home)?;
+        let mut items = std::mem::replace(&mut self.items,Vec::with_capacity(ENTRIES / 2));
+        if !self.room.is_empty() {
+            let all = Arc::new(std::mem::take(&mut self.room));
+            for e in items.iter_mut() {
+                let there = e.bytes().filter(|b| b.shared().is_some_and(|of| Arc::ptr_eq(of,&self.pending))).map(|b| b.within(all.clone()));
+                if let Some(b) = there { e.put(b); }
+            }
+            pack(&mut items);
+            // The next leaf can have the buffer, unless a long row was in it.
+            if let Ok(mut room) = Arc::try_unwrap(all) {
+                if room.capacity() <= BYTES.saturating_mul(2) { room.clear(); self.room = room; }
+            }
+        }
+        let leaf = Leaf::new(items,self.newest,home)?;
         self.bytes = 0;
         self.keep(leaf,home)
     }
 
     /// Add a leaf with entries that others hold too.
-    fn share(&mut self, items: &Arc<Vec<T>>, home: &Home) -> Result<(),SqlError> {
+    fn share(&mut self, items: &Arc<Vec<T>>, held: usize, home: &Home) -> Result<(),SqlError> {
         self.flush(home)?;
         if let (Some(twig),Some(first)) = (self.pages.twigs.end(),items.first()) {
             if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
         }
-        self.keep(Leaf::of(items.clone(),0,home)?,home)
+        self.keep(Leaf::tidied(items.clone(),held,0,home)?,home)
     }
 
     fn keep(&mut self, leaf: Leaf<T>, home: &Home) -> Result<(),SqlError> {
@@ -1523,7 +1772,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn pairs(pages: &Pages<Pair>) -> Vec<Pair> {
+    fn pairs(pages: &Pages<PairEntry>) -> Vec<PairEntry> {
         let mut all = Vec::new();
         assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
         all
@@ -1534,16 +1783,16 @@ mod tests {
     fn merged_like_single_changes() {
         let meter = Arc::new(Meter::new(1 << 30, None));
         let home = Home { meter: meter.clone(), cache: None };
-        let entry = |n: u32| ((n.to_be_bytes().to_vec(), (n, 1)), ());
-        let mut merged: Pages<Pair> = Pages::default();
-        let mut single: Pages<Pair> = Pages::default();
+        let entry = |n: u32| ((Key::of(&n.to_be_bytes()), (n, 1)), ());
+        let mut merged: Pages<PairEntry> = Pages::default();
+        let mut single: Pages<PairEntry> = Pages::default();
         // From, step, count: the first ones, behind all, between them, a few
         // here and there, before all, and more than one twig takes.
         for (from, step, count) in [(100_000u32, 4u32, 500u32), (102_000, 4, 3000), (100_001, 4, 2000),
             (100_002, 1000, 12), (10, 3, 700), (200_000, 1, 20_000), (100_003, 4, 3300)] {
             let old = merged.clone();
             let before = pairs(&old);
-            let items: Vec<Pair> = (0..count).map(|i| entry(from + i * step)).collect();
+            let items: Vec<PairEntry> = (0..count).map(|i| entry(from + i * step)).collect();
             for e in &items { assert!(matches!(single.change(&e.0, Some(e.clone()), &home), Ok(None))); }
             assert!(merged.merge(items.clone(), &home).is_ok());
             assert!(pairs(&merged) == pairs(&single));
@@ -1559,7 +1808,7 @@ mod tests {
                     assert!(matches!(finder.seek(&(e.0.0.clone(), (e.0.1.0, 2))), Ok(None)));
                 }
             }
-            assert!(matches!(finder.seek(&(vec![255; 9], (0, 0))), Ok(None)));
+            assert!(matches!(finder.seek(&(Key::of(&[255; 9]), (0, 0))), Ok(None)));
             // Taken away together: all, some here and there, those of a stretch.
             for some in [items.clone(), items.iter().step_by(5).cloned().collect(), items.iter().skip(40).take(400).cloned().collect::<Vec<_>>()] {
                 let (mut cut, mut one) = (merged.clone(), merged.clone());
@@ -1592,19 +1841,19 @@ mod tests {
     fn blended_like_made_again() {
         let meter = Arc::new(Meter::new(1 << 30, None));
         let home = Home { meter: meter.clone(), cache: None };
-        let row = |n: u32, version: u64| -> Row {
-            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Arc::new(vec![1, 2, 3])))
+        let row = |n: u32, version: u64| -> RowEntry {
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Bytes::whole(Arc::new(vec![1, 2, 3]))))
         };
-        let all = |pages: &Pages<Row>| {
+        let all = |pages: &Pages<RowEntry>| {
             let mut all = Vec::new();
             assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
             all
         };
         for start in [0u32, 3, 40_000] {
-            let mut base: Pages<Row> = Pages::default();
+            let mut base: Pages<RowEntry> = Pages::default();
             for n in 0..start { assert!(base.change(&(n * 4, 1), Some(row(n * 4, 1)), &home).is_ok()); }
             let mut own = base.clone();
-            let mut mine: Vec<(Tid, Option<Row>)> = (0..3000).map(|n| ((1_000_000 + n, 1), Some(row(1_000_000 + n, 1 << 63)))).collect();
+            let mut mine: Vec<(Tid, Option<RowEntry>)> = (0..3000).map(|n| ((1_000_000 + n, 1), Some(row(1_000_000 + n, 1 << 63)))).collect();
             for n in (0..start).step_by(1000) { mine.push(((n * 4, 1), None)); }
             for (key, new) in &mine { assert!(own.change(key, new.clone(), &home).is_ok()); }
             for round in 1..60u32 {
@@ -1646,12 +1895,12 @@ mod tests {
     fn noted_like_changed() {
         let meter = Arc::new(Meter::new(1 << 30, None));
         let home = Home { meter: meter.clone(), cache: None };
-        let row = |n: u32, version: u64| -> Row {
+        let row = |n: u32, version: u64| -> RowEntry {
             let bytes = vec![1; usize::try_from(version % 700).unwrap()];
-            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Arc::new(bytes)))
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Bytes::whole(Arc::new(bytes))))
         };
-        let mut model: BTreeMap<Tid, Row> = BTreeMap::new();
-        let mut pages: Pages<Row> = Pages::default();
+        let mut model: BTreeMap<Tid, RowEntry> = BTreeMap::new();
+        let mut pages: Pages<RowEntry> = Pages::default();
         for n in 0..30_000 {
             assert!(pages.change(&(n, 1), Some(row(n, 1)), &home).is_ok());
             model.insert((n, 1), row(n, 1));
@@ -1703,6 +1952,86 @@ mod tests {
         drop(kept);
         drop(pages);
         assert!(meter.live() == 0);
+    }
+
+    /// Every leaf is charged what its vectors and buffers take, however it came
+    /// to be, and little of that is waste.
+    #[test]
+    fn charged_what_they_take() {
+        fn check<T: Entry>(pages: &Pages<T>, meter: &Meter) -> (usize, usize) {
+            let (mut all, mut waste) = (0, 0);
+            for twig in pages.twigs.all() {
+                all += twig.charged;
+                for leaf in twig.leaves.all() {
+                    let body = lock(&leaf.body);
+                    let Some(items) = &body.items else { panic!("no entries"); };
+                    let (held, spare) = measure(items);
+                    let notes: usize = body.notes.iter().filter_map(|n| n.1.as_ref()).map(own).sum();
+                    assert!(body.held == held + notes + if body.notes.is_empty() { 0 } else { vector(&body.notes) });
+                    all += body.held + SHELL;
+                    waste += spare;
+                }
+            }
+            // A list holds some of the leaves that others have replaced (`fresh`).
+            let live = meter.live.load(Ordering::Relaxed);
+            let old = live.checked_sub(all);
+            assert!(old.is_some_and(|n| n <= all / 3), "{} of {}", all, live);
+            (all, waste)
+        }
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let id = RowId { incarnation: 1, generation: 1, slot: 1 };
+        for len in [20usize, 120, 1000, 3000] {
+            let mut builder = Builder::new();
+            for n in 0..5000 { assert!(builder.add_row((n, 1), id, 1, &vec![7; len + n as usize % 9], &home).is_ok()); }
+            let Ok(mut pages) = builder.finish(&home) else { panic!("not built"); };
+            let (all, waste) = check(&pages, &meter);
+            assert!(waste < all / 20 && all < 5000 * (len + 4) * 11 / 10 + 5000 * 72, "{}: {}", len, all);
+            // Changed one by one, each in a copy that takes the place of the last.
+            for n in 0..6000u32 {
+                let key = (n * 7919 % 5500, 1);
+                let mut bytes = Vec::with_capacity(len * 2);
+                bytes.resize(len, 9);
+                let new = if n % 11 == 0 && matches!(pages.get(&key), Ok(Some(_))) { None } else { Some((key, (id, 2, Bytes::whole(Arc::new(bytes))))) };
+                let mut next = pages.clone();
+                assert!(next.change(&key, new, &home).is_ok());
+                pages = next;
+                if n % 500 == 0 { check(&pages, &meter); }
+            }
+            check(&pages, &meter);
+            assert!(pages.scan(|e| Ok(e.1.2.len() >= len)).is_ok());
+            let (all, waste) = check(&pages, &meter);
+            assert!(waste < all / 6, "{}: {} of {}", len, waste, all);
+            let keys: Vec<Tid> = (0..5500).step_by(3).map(|n| (n, 1)).filter(|k| matches!(pages.get(k), Ok(Some(_)))).collect();
+            assert!(pages.cut(&keys, &home).is_ok());
+            check(&pages, &meter);
+        }
+        for len in [8usize, 60] {
+            let mut keys = Vec::new();
+            for n in 0..5000u32 { let mut k = vec![b'k'; len]; k.extend(n.to_be_bytes()); keys.push((k, (n, 1))); }
+            let Ok(mut pages) = Keys::new(keys.clone()).pages(&home) else { panic!("no pages"); };
+            check(&pages, &meter);
+            for (k, tid) in keys.iter().step_by(3) {
+                assert!(matches!(pages.change(&(Key::of(k), *tid), None, &home), Ok(Some(_))));
+                assert!(matches!(pages.change(&(Key::of(k), (tid.0, 2)), Some(((Key::of(k), (tid.0, 2)), ())), &home), Ok(None)));
+            }
+            check(&pages, &meter);
+        }
+        assert!(meter.live() == 0);
+    }
+
+    /// What goes to the scratch file and comes back is the same.
+    #[test]
+    fn written_and_read_back() {
+        let id = RowId { incarnation: 1, generation: 2, slot: 3 };
+        let rows: Vec<RowEntry> = [0usize, 5, 1024, 1025, 9000, 40].iter().zip(1u32..)
+            .map(|(len, n)| ((n, 1), (id, u64::from(n), Bytes::whole(Arc::new(vec![n as u8; *len]))))).collect();
+        assert!(matches!(decode::<RowEntry>(encode(&rows)), Ok((all, held)) if all == rows && held == measure(&all).0));
+        let pairs: Vec<PairEntry> = [0usize, 22, 23, 2000].iter().map(|len| ((Key::of(&vec![1; *len]), (7, 8)), ())).collect();
+        assert!(matches!(decode::<PairEntry>(encode(&pairs)), Ok((all, _)) if all == pairs));
+        let mut short = encode(&rows);
+        short.pop();
+        assert!(decode::<RowEntry>(short).is_err());
     }
 
     #[test]

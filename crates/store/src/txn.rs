@@ -130,7 +130,7 @@ impl Stored<'_> {
 pub struct Getter<'a> {
     tx: &'a Txn,
     rel: u32,
-    finder: Option<crate::leaves::Finder<'a,crate::leaves::Row>>,
+    finder: Option<crate::leaves::Finder<'a,crate::leaves::RowEntry>>,
 }
 
 impl Getter<'_> {
@@ -146,7 +146,7 @@ impl Getter<'_> {
         if tid.1 != u16::MAX {
             if let Some(s) = &self.tx.ssi { s.read_tuple(self.rel, *id)?; }
         }
-        codec::decode_into(bytes, keep, row)?;
+        codec::decode_into(bytes.as_slice(), keep, row)?;
         Ok(true)
     }
 }

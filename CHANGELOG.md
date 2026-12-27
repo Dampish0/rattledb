@@ -4,6 +4,13 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [Unreleased]
+
+### Changed
+
+- Tables take less memory. Short rows of a snapshot image share buffers, and short index keys need none: with 4,000,000 rows of 100 bytes and an index on an `integer`, a server took 905 MB after a restart instead of 1,116 MB.
+- `RATTLEDB_SNAPSHOT_BYTES` counts what images take in memory, and an eighth more for the allocator. It used to count much more for tables with short rows, which went to the scratch file although there was room: of rows with 100 bytes, 1.8 times as many fit now.
+
 ## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.
