@@ -1851,7 +1851,8 @@ impl Engine {
         }
         let (mut filter,mut having) = (filter,having);
         if !group.is_empty() && s.sets.len() < 2 { quals::lower(&mut having,&mut filter); }
-        quals::arrange(self,&mut having,width,&Vec::new,quals::Place::Having);
+        let nowhere = || Vec::new();
+        quals::arrange(self,&mut having,width,&nowhere,quals::Place::Having);
         quals::arrange(self,&mut filter,width,&|| join::starts(&inputs),quals::Place::Where);
         if let Some(b) = &mut filter { access::fold(self,b); }
         if let ([input],Some(f)) = (inputs.as_mut_slice(),filter.as_ref()) {

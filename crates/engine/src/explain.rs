@@ -209,7 +209,8 @@ impl Engine {
             Some(e) => {
                 let b = binder.bind(e)?;
                 let mut filter = binder.require_bool(b,"WHERE")?;
-                quals::order(self,&mut filter,scope.columns.len(),&Vec::new,quals::Place::Where);
+                let nowhere = || Vec::new();
+                quals::order(self,&mut filter,scope.columns.len(),&nowhere,quals::Place::Where);
                 access::fold(self,&mut filter);
                 Some(filter)
             }
