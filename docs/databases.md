@@ -195,7 +195,10 @@ database gives `0A000 cross-database references are not implemented`,
 after the earlier statements of the same simple Query have run, as in
 PostgreSQL. The parser rejects a relation name (quoted in the message);
 the binder rejects a column reference (unquoted), each with PostgreSQL's
-position (`tests/e2e/cases/qualified_databases.sql`). DROP ROLE counts what the role owns or may use in every
+position (`tests/e2e/cases/qualified_databases.sql`). Definitions may name the
+current database too, before a function, a type or a relation, and so may the
+bodies of functions (`tests/e2e/cases/database_in_definitions.sql`); the
+stored text goes without it. DROP ROLE counts what the role owns or may use in every
 database (`2BP01`, DETAIL "N objects in database d").
 
 ## Server structure

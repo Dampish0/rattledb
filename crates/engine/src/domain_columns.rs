@@ -18,6 +18,28 @@ impl Engine {
         }
         match (&b.kind,&expr.kind) {
             (Kind::Column(i) | Kind::WireColumn(i,_),ExprKind::Column { .. }) => columns.get(*i).map_or(0,|c| c.domain),
+            // A field of a composite value.
+            (Kind::Column(i) | Kind::WireColumn(i,_),ExprKind::Function { name,.. }) if name.starts_with("#field") =>
+                columns.get(*i).map_or(0,|c| c.domain),
+            (Kind::Call(name,row),ExprKind::Function { .. }) if name.starts_with("#attr") => {
+                let field = name.strip_prefix("#attr").and_then(|n| n.parse::<usize>().ok());
+                let of = row.first().and_then(|r| self.row_columns(r.ty.oid()));
+                field.zip(of).and_then(|(i,of)| of.get(i).map(|f| f.domain)).unwrap_or(0)
+            },
+            // The type that all alternatives have. If they differ, it's a base type.
+            (Kind::Coalesce(bound) | Kind::Extreme { args: bound,.. },ExprKind::Function { args,.. }) => self.shared_domain(bound.iter().collect(),args.iter().collect(),columns),
+            (Kind::Case { whens,else_result: Some(other) },ExprKind::Case { whens: written,else_result: Some(last),.. }) => {
+                let mut bound: Vec<&Bound> = whens.iter().map(|w| &w.1).collect();
+                let mut exprs: Vec<&Expr> = written.iter().map(|w| &w.result).collect();
+                bound.push(other);
+                exprs.push(last);
+                self.shared_domain(bound,exprs,columns)
+            }
+            (Kind::Call(call,bound),ExprKind::Function { name,args,.. }) if call == "array" && name == "array" => {
+                let id = self.shared_domain(bound.iter().collect(),args.iter().collect(),columns);
+                // There is no array of a domain over an array here.
+                if self.domain_chain(id).last().map_or(false,|d| d.2.ty.element().is_none()) { id } else { 0 }
+            }
             (Kind::Scalar(plan),_) => plan.targets.first().filter(|t| t.bound.ty == b.ty).map_or(0,|t| t.domain),
             // An element of an array of the domain.
             (Kind::Call(name,args),ExprKind::Function { .. }) if name.trim_start_matches("#ext") == "#geti" => match args.first() {
@@ -27,6 +49,18 @@ impl Engine {
             },
             _ => 0,
         }
+    }
+
+    /// The domain that each of these has, or 0.
+    fn shared_domain(&self,bound: Vec<&Bound>,exprs: Vec<&Expr>,columns: &[join::Slot]) -> u32 {
+        if bound.len() != exprs.len() { return 0; }
+        let mut found = None;
+        for (b,e) in bound.into_iter().zip(exprs) {
+            let id = self.domain_of(b,e,columns);
+            if id == 0 || found.map_or(false,|f| f != id) { return 0; }
+            found = Some(id);
+        }
+        found.unwrap_or(0)
     }
 
     /// The type that keeps the values of the domain `id` in a column of this

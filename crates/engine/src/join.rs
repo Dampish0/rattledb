@@ -570,6 +570,18 @@ impl Source {
         matches!(self, Source::Lateral(_) | Source::Function(_)) || matches!(self, Source::Nested(input) if input.lateral)
     }
 
+    /// Marks what it reads of the row that it runs for.
+    fn reads_around(&self, around: &mut [bool]) -> bool {
+        match self {
+            Source::Derived(plan) | Source::Lateral(plan) => plan.reads_around(around),
+            Source::Nested(input) => input.reads_around(0,around),
+            Source::Function(f) => f.parts.iter().all(|(f,_)| f.table.is_none()
+                && f.arguments().iter().all(|b| query::unread::mark_deep(b,around))),
+            Source::Sample(..) => false,
+            _ => true,
+        }
+    }
+
     /// Whether it has the same rows for every outer row of the statement.
     fn steady(&self, e: &Execution) -> bool {
         match self {
@@ -2040,6 +2052,98 @@ impl Input {
 
     pub fn principal(&self) -> Option<u32> {
         match &self.first { Source::Table(_,who,..) => Some(*who), _ => None }
+    }
+
+    /// Whether one of its queries may compute what nobody reads. Looks at the
+    /// first level only, for it is asked for each statement.
+    pub fn computes(&self) -> bool {
+        self.sources().any(|s| match s {
+            Source::Derived(plan) | Source::Lateral(plan) => plan.computes(),
+            Source::Nested(input) => input.computes(),
+            _ => false,
+        })
+    }
+
+    /// Whether it holds a query, or names one of a WITH list.
+    pub fn queries(&self) -> bool {
+        self.sources().any(|s| match s {
+            Source::Derived(_) | Source::Lateral(_) | Source::Cte(_) => true,
+            Source::Nested(input) => input.queries(),
+            _ => false,
+        })
+    }
+
+    fn sources(&self) -> impl Iterator<Item = &Source> { std::iter::once(&self.first).chain(self.steps.iter().map(|s| &s.right)) }
+
+    /// Marks what its first source reads of the items before it.
+    pub fn reads_left(&self, left: &mut [bool]) -> bool { !self.first.lateral() || self.first.reads_around(left) }
+
+    /// Whether reading its rows changes nothing.
+    pub fn idle(&self, db: &Engine) -> bool {
+        self.sources().all(|s| match s {
+            Source::Derived(plan) | Source::Lateral(plan) => plan.idle(db),
+            Source::Nested(input) => input.idle(db),
+            Source::Function(_) | Source::Changed(_) | Source::Sequence(_) => false,
+            _ => true,
+        })
+    }
+
+    /// Marks what it reads of the row around the query, where the items before
+    /// it have `before` columns. See [`query::unread`].
+    pub fn reads_around(&self, before: usize, around: &mut [bool]) -> bool {
+        self.steps.iter().all(|s| {
+            let all = s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints).collect();
+            query::unread::mark_beyond(all,s.left_width.saturating_add(s.right_width),around)
+        }) && std::iter::once((before,&self.first)).chain(self.steps.iter().map(|s| (s.left_width,&s.right))).all(|(left,s)| {
+            if !s.lateral() { return s.reads_around(around); }
+            let mut all = vec![false; left];
+            all.extend_from_slice(around);
+            if !s.reads_around(&mut all) { return false; }
+            for (to,from) in around.iter_mut().zip(all.into_iter().skip(left)) { *to |= from; }
+            true
+        })
+    }
+
+    /// The columns that are asked of each source, if `read` are those that the
+    /// query reads of the whole.
+    fn asked(&self, mut read: Vec<bool>) -> Vec<Vec<bool>> {
+        read.resize(self.width,true);
+        for s in &self.steps {
+            let end = s.left_width.saturating_add(s.right_width);
+            let plain = s.pairs.iter().flat_map(|p| [&p.0,&p.1]).chain(&s.on).chain(&s.hints)
+                .all(|b| query::unread::mark_deep(b,read.get_mut(..end).unwrap_or_default()));
+            if !plain { read.fill(true); }
+            if !s.right.lateral() { continue; }
+            if let Some(left) = read.get_mut(..s.left_width) { if !s.right.reads_around(left) { left.fill(true); } }
+        }
+        let first = self.steps.first().map_or(self.width,|s| s.left_width);
+        std::iter::once((0,first)).chain(self.steps.iter().map(|s| (s.left_width,s.right_width)))
+            .map(|(at,width)| read.get(at..at.saturating_add(width)).map_or_else(|| vec![true; width],|own| own.to_vec())).collect()
+    }
+
+    /// Stop its queries from computing what isn't in `read`.
+    pub fn leave_out(&mut self, db: &Engine, read: Vec<bool>) {
+        if !self.queries() { return; }
+        let asked = self.asked(read);
+        for (source,own) in std::iter::once(&mut self.first).chain(self.steps.iter_mut().map(|s| &mut s.right)).zip(asked) {
+            match source {
+                Source::Derived(plan) | Source::Lateral(plan) => plan.shorten(db,&own),
+                Source::Nested(input) => input.leave_out(db,own),
+                _ => {}
+            }
+        }
+    }
+
+    /// Looks for the places that name a `WITH` query.
+    pub fn find(&self, found: &mut query::unread::Found, read: Vec<bool>) {
+        for (source,own) in self.sources().zip(self.asked(read)) {
+            match source {
+                Source::Cte(id) if *id == found.id => found.add(&own),
+                Source::Derived(plan) | Source::Lateral(plan) => plan.find(found),
+                Source::Nested(input) => input.find(found,own),
+                _ => {}
+            }
+        }
     }
 
     pub fn projection(&mut self) -> Option<&mut query::Plan> {

@@ -18,6 +18,17 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - After a crash the server is ready sooner: replaying the log of small commits takes about an eighth of the processor time, and a standby needs about a sixth to catch up. With a small `--buffers`, taking back a large transaction no longer waits for the disk at nearly every row: 0.1 s instead of 6.5 s for 6,000 deleted rows in our measurements.
 - Arrays of columns are packed for some thousand rows at a time, as small numbers or places in a list of texts, and conditions compare up to 64 of them at once. Counting with conditions, `ORDER BY ... LIMIT`, groups by a text column and `NOT EXISTS` over 4,000,000 rows take less than a fifth of the processor time in our measurements.
 
+### Fixed
+
+- A column of a sub-query in `FROM`, a view or a `WITH` query that nothing reads is no longer computed. It raised errors that PostgreSQL doesn't, and cost time.
+- `information_schema.tables`, `views` and `columns` list the system's relations too, and `column_domain_usage` is there.
+- Ordinary roles can no longer read the catalogs that PostgreSQL keeps from them, such as `pg_statistic`, `pg_user_mapping`, `pg_hba_file_rules` and `pg_file_settings`. See [roles](docs/roles.md#private-catalogs).
+- A foreign key that is `NOT VALID` no longer refuses updates of other columns in old rows without a parent.
+- `DROP OPERATOR` is refused while a constraint, default, index, policy, trigger or function uses the operator, and `DROP EXTENSION pg_trgm` no longer counts views that use `<->` or `%` on other types.
+- An index or generated column over the text of a row is refused (42P17), as the text of an enum was already.
+- `oid`, `name` and `reg*` values keep their type in `min`, `max`, `array_agg`, `lag` and other functions that return their argument, `sum(oid)` is refused, JSON shows them as strings, and `pg_typeof` names domains.
+- Definitions and function bodies may name the current database, as in `CREATE FUNCTION db.schema.f()`; `'t'::regclass` finds composite types; and `"char" || text` is ambiguous as in PostgreSQL.
+
 ## [0.5.0-alpha] - 2026-12-27
 
 This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.

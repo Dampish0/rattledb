@@ -63,13 +63,21 @@ fn restricted(id:u32) -> Option<u32> {
     RESTRICTED.iter().find(|(_,ids)|ids.contains(&id)).map(|(to,_)|*to)
 }
 
+/// The system tables and views that PUBLIC may not read, besides the ones with
+/// passwords and large objects: statistics with values of the tables, user
+/// mappings, the server's files, and views the information schema keeps to itself.
+/// Of `pg_subscription` the connection string is private, see `granted`.
+const PRIVATE: [u32; 15] = [SUBSCRIPTIONS,1418,2619,3429,12110,12114,12118,12130,12339,13539,13607,13616,13628,13640,13653];
+/// `pg_subscription`, the only catalog with rights by column.
+pub(crate) const SUBSCRIPTIONS: u32 = 6100;
+
 fn base_public(id:u32,kind:&str,right:&str) -> bool {
     match kind {
         "schema" => matches!(id,11|2200|13317) && right=="usage",
         // initdb revokes TEMP on the templates from PUBLIC.
         "database" => right=="connect" || right=="temp" && !matches!(id,1|4),
         "function"|"procedure"|"routine" => right=="execute" && restricted(id).is_none(),
-        "table" => id<16384 && !matches!(id,1260|2613|12005) && right=="select",
+        "table" => id<16384 && !matches!(id,1260|2613|12005) && !PRIVATE.contains(&id) && right=="select",
         "type" => right=="usage",
         _ => false,
     }
@@ -275,6 +283,7 @@ impl Engine {
         if id==temporary::TEMP && kind=="schema" {
             return right=="usage" || right=="create" && self.allowed(who,self.sec().database,"database","temp","",false);
         }
+        if id==SUBSCRIPTIONS && right=="select" && !option && !matches!(col,""|"subconninfo") { return true; }
         let owner=self.owner_of(id,kind);
         if id>=16384 && owner==0 { return false; }
         !option && base_public(id,kind,right) || self.sec().has(who,owner,"usage")
@@ -301,7 +310,7 @@ impl Engine {
         if if columns.is_empty() { (0..t.columns.len()).any(ok) } else { columns.iter().all(|&i|ok(i)) } {
             return Ok(());
         }
-        Err(denied(format!("permission denied for {} {}",if t.oid==12005 {"view"} else {t.kind()},t.name)))
+        Err(denied(format!("permission denied for {} {}",if system::is_view(t.oid) {"view"} else {t.kind()},t.name)))
     }
 
     pub(super) fn initial_acl(&mut self,id:u32,kind:&str,schema:u32,owner:u32) -> Result<(),SqlError> {

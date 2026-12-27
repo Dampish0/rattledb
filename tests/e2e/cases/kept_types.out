@@ -1,0 +1,451 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP SCHEMA IF EXISTS kt_s CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+create schema kt_s;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 6)
+create domain kt_s.dom as int check (value > 0);
+--
+tag: CREATE DOMAIN
+
+=== #4 (line 7)
+create domain kt_s.dom2 as kt_s.dom;
+--
+tag: CREATE DOMAIN
+
+=== #5 (line 8)
+create table kt_s.t(a int, d kt_s.dom, d2 kt_s.dom2, nm name, o oid);
+--
+tag: CREATE TABLE
+
+=== #6 (line 9)
+create type kt_s.pair as (x int, y kt_s.dom);
+--
+tag: CREATE TYPE
+
+=== #7 (line 10)
+create view kt_s.v as select a, d from kt_s.t;
+--
+tag: CREATE VIEW
+
+=== #8 (line 11)
+insert into kt_s.t values (1, 2, 3, 'abc', 77);
+--
+tag: INSERT 0 1
+
+=== #9 (line 12)
+select a(t), d(t), nm(t) from kt_s.t;
+--
+columns: a (int4 23) | d (int4 23) | nm (name 19)
+row: 1 | 2 | abc
+tag: SELECT 1
+
+=== #10 (line 13)
+select a(v) from kt_s.v v;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #11 (line 14)
+select x(row(1,2)::kt_s.pair);
+--
+columns: x (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #12 (line 15)
+select x(p) from (select row(1,2)::kt_s.pair p) q;
+--
+columns: x (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #13 (line 16)
+select b(t) from kt_s.t;
+--
+ERROR 42883 function b(kt_s.t) does not exist [position 8]
+
+=== #14 (line 17)
+select a(kt_s.t) from kt_s.t;
+--
+ERROR 42P01 missing FROM-clause entry for table "kt_s" [position 10]
+
+=== #15 (line 18)
+select a(q) from (select 1 a) q;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #16 (line 19)
+select a(t, 1) from kt_s.t;
+--
+ERROR 42883 function a(kt_s.t, integer) does not exist [position 8]
+
+=== #17 (line 20)
+select 'kt_s.pair'::regclass;
+--
+columns: regclass (? 2205)
+row: kt_s.pair
+tag: SELECT 1
+
+=== #18 (line 21)
+set search_path = kt_s;
+--
+tag: SET
+
+=== #19 (line 22)
+select 'pair'::regclass;
+--
+columns: regclass (? 2205)
+row: pair
+tag: SELECT 1
+
+=== #20 (line 23)
+select 'pair'::regclass::oid = (select typrelid from pg_type where typname = 'pair');
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #21 (line 24)
+select to_regclass('pair');
+--
+columns: to_regclass (? 2205)
+row: pair
+tag: SELECT 1
+
+=== #22 (line 25)
+select to_regclass('kt_s.pair');
+--
+columns: to_regclass (? 2205)
+row: pair
+tag: SELECT 1
+
+=== #23 (line 26)
+reset search_path;
+--
+tag: RESET
+
+=== #24 (line 27)
+select pg_typeof(1::kt_s.dom), pg_typeof(d), pg_typeof(d2) from kt_s.t;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: kt_s.dom | kt_s.dom | kt_s.dom2
+tag: SELECT 1
+
+=== #25 (line 28)
+select pg_typeof(d + 1), pg_typeof(max(d)), pg_typeof(coalesce(d, d)) from kt_s.t group by d;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: integer | integer | kt_s.dom
+tag: SELECT 1
+
+=== #26 (line 29)
+select pg_typeof(x) from (select d x from kt_s.t) q;
+--
+columns: pg_typeof (? 2206)
+row: kt_s.dom
+tag: SELECT 1
+
+=== #27 (line 30)
+select pg_typeof((row(1,2)::kt_s.pair).y);
+--
+columns: pg_typeof (? 2206)
+row: kt_s.dom
+tag: SELECT 1
+
+=== #28 (line 31)
+select pg_typeof(array[d]) from kt_s.t;
+--
+columns: pg_typeof (? 2206)
+row: kt_s.dom[]
+tag: SELECT 1
+
+=== #29 (line 32)
+select pg_typeof(null::kt_s.dom);
+--
+columns: pg_typeof (? 2206)
+row: kt_s.dom
+tag: SELECT 1
+
+=== #30 (line 33)
+select pg_typeof(d) from kt_s.v;
+--
+columns: pg_typeof (? 2206)
+row: kt_s.dom
+tag: SELECT 1
+
+=== #31 (line 34)
+select array_agg(nm), array_agg(o), min(nm), max(o) from kt_s.t;
+--
+columns: array_agg (? 1003) | array_agg (? 1028) | min (text 25) | max (oid 26)
+row: {abc} | {77} | abc | 77
+tag: SELECT 1
+
+=== #32 (line 35)
+select pg_typeof(array_agg(nm)), pg_typeof(array_agg(o)), pg_typeof(max(o)), pg_typeof(array[o]), pg_typeof(array[nm]) from kt_s.t;
+--
+ERROR 42803 column "t.o" must appear in the GROUP BY clause or be used in an aggregate function [position 94]
+
+=== #33 (line 36)
+select pg_typeof(min(o)), pg_typeof(array_agg(o::regclass)), pg_typeof(array_agg('kt_s.t'::regclass)) from kt_s.t;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: oid | regclass[] | regclass[]
+tag: SELECT 1
+
+=== #34 (line 37)
+select max(nm) from kt_s.t;
+--
+columns: max (text 25)
+row: abc
+tag: SELECT 1
+
+=== #35 (line 38)
+select pg_typeof(max(nm)) from kt_s.t;
+--
+columns: pg_typeof (? 2206)
+row: text
+tag: SELECT 1
+
+=== #36 (line 39)
+select mode() within group (order by o), pg_typeof(mode() within group (order by o)), pg_typeof(mode() within group (order by nm)) from kt_s.t;
+--
+columns: mode (oid 26) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: 77 | oid | name
+tag: SELECT 1
+
+=== #37 (line 40)
+select pg_typeof(any_value(nm)), pg_typeof(any_value(o)) from kt_s.t;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206)
+row: name | oid
+tag: SELECT 1
+
+=== #38 (line 41)
+select pg_typeof(first_value(nm) over ()), pg_typeof(lag(o) over ()), pg_typeof(array_agg(o) over ()) from kt_s.t;
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: name | oid | oid[]
+tag: SELECT 1
+
+=== #39 (line 42)
+select string_agg(nm, ',') from kt_s.t;
+--
+columns: string_agg (text 25)
+row: abc
+tag: SELECT 1
+
+=== #40 (line 43)
+select sum(o) from kt_s.t;
+--
+ERROR 42883 function sum(oid) does not exist [position 8]
+
+=== #41 (line 44)
+select json_agg(nm), jsonb_agg(o) from kt_s.t;
+--
+columns: json_agg (? 114) | jsonb_agg (? 3802)
+row: "[\"abc\"]" | "[\"77\"]"
+tag: SELECT 1
+
+=== #42 (line 45)
+drop schema kt_s cascade;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA
+
+=== #43 (line 47)
+create temp table kt_o(o oid, n name, r regclass, c "char");
+--
+tag: CREATE TABLE
+
+=== #44 (line 48)
+insert into kt_o values (77, 'abc', 'pg_class', 'x');
+--
+tag: INSERT 0 1
+
+=== #45 (line 49)
+select to_json(o), to_jsonb(o), to_json(n), to_json(r), to_json(c) from kt_o;
+--
+columns: to_json (? 114) | to_jsonb (? 3802) | to_json (? 114) | to_json (? 114) | to_json (? 114)
+row: "\"77\"" | "\"77\"" | "\"abc\"" | "\"pg_class\"" | "\"x\""
+tag: SELECT 1
+
+=== #46 (line 50)
+select row_to_json(kt_o) from kt_o;
+--
+columns: row_to_json (? 114)
+row: "{\"o\":\"77\",\"n\":\"abc\",\"r\":\"pg_class\",\"c\":\"x\"}"
+tag: SELECT 1
+
+=== #47 (line 51)
+select to_jsonb(kt_o) from kt_o;
+--
+columns: to_jsonb (? 3802)
+row: "{\"c\": \"x\", \"n\": \"abc\", \"o\": \"77\", \"r\": \"pg_class\"}"
+tag: SELECT 1
+
+=== #48 (line 52)
+select json_build_object('a', o, 'b', r), jsonb_build_array(o, n) from kt_o;
+--
+columns: json_build_object (? 114) | jsonb_build_array (? 3802)
+row: "{\"a\" : \"77\", \"b\" : \"pg_class\"}" | "[\"77\", \"abc\"]"
+tag: SELECT 1
+
+=== #49 (line 53)
+select json_agg(o), json_agg(r), jsonb_agg(r), json_object_agg(n, o), jsonb_object_agg(n, o) from kt_o;
+--
+columns: json_agg (? 114) | json_agg (? 114) | jsonb_agg (? 3802) | json_object_agg (? 114) | jsonb_object_agg (? 3802)
+row: "[\"77\"]" | "[\"pg_class\"]" | "[\"pg_class\"]" | "{ \"abc\" : \"77\" }" | "{\"abc\": \"77\"}"
+tag: SELECT 1
+
+=== #50 (line 54)
+select json_agg(kt_o) from kt_o;
+--
+columns: json_agg (? 114)
+row: "[{\"o\":\"77\",\"n\":\"abc\",\"r\":\"pg_class\",\"c\":\"x\"}]"
+tag: SELECT 1
+
+=== #51 (line 55)
+select to_json(array[o]), to_jsonb(array_agg(o)) from kt_o;
+--
+ERROR 42803 column "kt_o.o" must appear in the GROUP BY clause or be used in an aggregate function [position 22]
+
+=== #52 (line 56)
+select avg(o) from kt_o;
+--
+ERROR 42883 function avg(oid) does not exist [position 8]
+
+=== #53 (line 57)
+select stddev(o) from kt_o;
+--
+ERROR 42883 function stddev(oid) does not exist [position 8]
+
+=== #54 (line 58)
+select sum(r) from kt_o;
+--
+ERROR 42883 function sum(regclass) does not exist [position 8]
+
+=== #55 (line 59)
+select sum(n) from kt_o;
+--
+ERROR 42883 function sum(name) does not exist [position 8]
+
+=== #56 (line 60)
+select sum(c) from kt_o;
+--
+ERROR 42883 function sum("char") does not exist [position 8]
+
+=== #57 (line 61)
+select bit_and(o) from kt_o;
+--
+ERROR 42883 function bit_and(oid) does not exist [position 8]
+
+=== #58 (line 62)
+select abs(o) from kt_o;
+--
+ERROR 42883 function abs(oid) does not exist [position 8]
+
+=== #59 (line 63)
+select sum(o) over () from kt_o;
+--
+ERROR 42883 function sum(oid) does not exist [position 8]
+
+=== #60 (line 64)
+select sum(o::int8) from kt_o;
+--
+columns: sum (numeric 1700)
+row: 77
+tag: SELECT 1
+
+=== #61 (line 65)
+select lag(o, 1, 5) over (), lead(o) over (), last_value(r) over (), nth_value(n, 1) over (), first_value(c) over () from kt_o;
+--
+columns: lag (oid 26) | lead (oid 26) | last_value (? 2205) | nth_value (name 19) | first_value (char 18)
+row: 5 | NULL | pg_class | abc | x
+tag: SELECT 1
+
+=== #62 (line 66)
+select max(o) over (), min(r) over (), array_agg(r) over (), any_value(n) over (), max(n) over () from kt_o;
+--
+columns: max (oid 26) | min (oid 26) | array_agg (? 2210) | any_value (name 19) | max (text 25)
+row: 77 | 1259 | {pg_class} | abc | abc
+tag: SELECT 1
+
+=== #63 (line 67)
+select percentile_disc(0.5) within group (order by o), mode() within group (order by r), mode() within group (order by c) from kt_o;
+--
+columns: percentile_disc (oid 26) | mode (? 2205) | mode (char 18)
+row: 77 | pg_class | x
+tag: SELECT 1
+
+=== #64 (line 68)
+select array_agg(o::regclass), array_agg(1259::regclass), max(1259::regclass), any_value('a'::name), array_agg(distinct n), array_agg('a'::name) from kt_o;
+--
+columns: array_agg (? 2210) | array_agg (? 2210) | max (oid 26) | any_value (name 19) | array_agg (? 1003) | array_agg (? 1003)
+row: {77} | {pg_class} | 1259 | a | {abc} | {a}
+tag: SELECT 1
+
+=== #65 (line 69)
+select array_agg(coalesce(n, 'q')), array_agg(case when true then o end) from kt_o;
+--
+columns: array_agg (? 1003) | array_agg (? 1028)
+row: {abc} | {77}
+tag: SELECT 1
+
+=== #66 (line 70)
+select max(o) filter (where true), array_agg(o order by o) filter (where false) from kt_o;
+--
+columns: max (oid 26) | array_agg (? 1028)
+row: 77 | NULL
+tag: SELECT 1
+
+=== #67 (line 71)
+select count(o), count(distinct n) from kt_o;
+--
+columns: count (int8 20) | count (int8 20)
+row: 1 | 1
+tag: SELECT 1
+
+=== #68 (line 72)
+select json_object(array[n]::text[], array['1']) from kt_o;
+--
+columns: json_object (? 114)
+row: "{\"abc\" : \"1\"}"
+tag: SELECT 1
+
+=== #69 (line 73)
+select first_value(o) over (order by o), rank() over (order by n) from kt_o union all select 5, 6;
+--
+columns: first_value (oid 26) | rank (int8 20)
+row: 77 | 1
+row: 5 | 6
+tag: SELECT 2
+
+=== #70 (line 74)
+create temp table kt_o2 as select first_value(o) over () f, mode() within group (order by o) m, lag(n) over () l from kt_o group by o, n;
+--
+tag: SELECT 1
+
+=== #71 (line 75)
+create temp table kt_o3 as select first_value(o) over () f, lag(n) over () l from kt_o;
+--
+tag: SELECT 1
+
+=== #72 (line 76)
+select * from kt_o3;
+--
+columns: f (oid 26) | l (name 19)
+row: 77 | NULL
+tag: SELECT 1

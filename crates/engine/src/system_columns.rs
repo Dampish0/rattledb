@@ -6,7 +6,7 @@ use super::*;
 use join::{Scope,Slot};
 
 /// Names, types and the wire type where it differs, in attribute order -1, -2, ...
-const COLUMNS: [(&str, Type, Option<u32>); 6] = [
+pub(crate) const COLUMNS: [(&str, Type, Option<u32>); 6] = [
     ("ctid",Type::Tid,None),("xmin",Type::Xid,None),("cmin",Type::Xid,Some(29)),
     ("xmax",Type::Xid,None),("cmax",Type::Xid,Some(29)),("tableoid",Type::Int8,Some(26))];
 

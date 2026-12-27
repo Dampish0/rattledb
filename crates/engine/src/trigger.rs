@@ -22,9 +22,16 @@ enum Fate {
     Move,
 }
 
-/// A change that foreign keys are checked for: the table, the new row's place
-/// and the old row.
-pub(super) type Edit = (u32,Option<Spot>,Option<Row>);
+/// A change that foreign keys are checked for.
+pub(super) struct Edit {
+    pub table: u32,
+    /// Where the new row is.
+    pub at: Option<Spot>,
+    pub old: Option<Row>,
+    /// Whether this transaction wrote the old row too, so that its key may
+    /// not have been checked even if it stays the same.
+    pub fresh: bool,
+}
 
 pub(super) struct Events {
     table: String,
@@ -493,6 +500,14 @@ impl Events {
         router.keeps(db,db.tables.get(&self.table).ok_or_else(no_transaction)?.oid,row)
     }
 
+    /// What RETURNING computes, each with the columns that the target of `width`
+    /// columns has there before those of the sources.
+    pub(super) fn returned(&self, width: usize) -> Vec<(usize,&Bound)> {
+        let Some(p) = &self.projection else { return Vec::new(); };
+        let ahead = if p.system_columns() == 0 { width } else { width.saturating_add(system_columns::COLUMNS.len()) };
+        p.targets.iter().map(|t| (ahead,&t.bound)).collect()
+    }
+
     fn partitioned(&self) -> bool { !self.under && self.router.as_ref().map_or(false,|r| r.partitioned()) }
 
     /// The partition for a new row, once its values have their final precision.
@@ -545,7 +560,7 @@ impl Events {
         let fate = leaf.store(db,None,&mut None,&mut new,source,&mut view)?;
         let at = leaf.at.map(|tid| (oid,tid));
         self.collect(oid,leaf);
-        if fate == Fate::Keep && self.foreign { self.edits.push((top,at,prior)); }
+        if fate == Fate::Keep && self.foreign { self.edits.push(Edit { table:top,at,old:prior,fresh:false }); }
         Ok(fate == Fate::Keep)
     }
 
@@ -758,6 +773,7 @@ impl Events {
         // RETURNING may name system columns; a removed row's `xmin` is read first.
         let system = self.projection.as_ref().map_or(0,|p| p.system_columns());
         let mut removed = None;
+        let mut fresh = false;
         let live = if self.route.is_some() || self.instead { None } else {
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let before = old.as_ref().map(|row|table.keyed(db,row)).transpose()?;
@@ -767,7 +783,12 @@ impl Events {
             table.reserve_keys(tx,db,before.as_ref(),after.as_ref())?;
             let live = match (tid,&before,&after) {
                 (None,None,Some(row)) => Some(table.insert(tx,db,row,visible)?),
-                (Some(id),Some(prev),Some(row)) => Some(table.update(tx,db,id,prev,row,visible)?),
+                (Some(id),Some(prev),Some(row)) => {
+                    // Only a key that is NOT VALID has rows that were never checked.
+                    fresh = table.rules.iter().any(|r| !r.valid && matches!(r.test,constraints::Test::Foreign(_)))
+                        && tx.stamp(table.oid,id)? == tx.row_xid()?;
+                    Some(table.update(tx,db,id,prev,row,visible)?)
+                }
                 (Some(id),Some(prev),None) => {
                     if system != 0 { removed = Some(tx.stamp(table.oid,id)?); }
                     table.delete(tx,db,id,prev)?;
@@ -780,14 +801,14 @@ impl Events {
             db.note_write(oid,tid,live)?;
             live
         };
-        self.follow(db,(tid,live,removed),old,new,source,update)?;
+        self.follow(db,(tid,live,removed),fresh,old,new,source,update)?;
         Ok(live)
     }
 
     /// What follows from a written row: AFTER ROW triggers, transition
     /// tables, RETURNING and foreign keys. `at` is where the row was, where
-    /// it is and the stamp of a removed one.
-    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), old: Option<Row>, new: Option<Row>,
+    /// it is and the stamp of a removed one. For `fresh` see [`Edit`].
+    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), fresh: bool, old: Option<Row>, new: Option<Row>,
         source: &[Value], update: Option<&Events>) -> Result<(),SqlError> {
         let (tid,live,removed) = at;
         self.count = self.count.saturating_add(1);
@@ -838,7 +859,7 @@ impl Events {
         }
         if foreign {
             let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
-            self.edits.push((oid,live.map(|tid| (oid,tid)),old));
+            self.edits.push(Edit { table:oid,at:live.map(|tid| (oid,tid)),old,fresh });
         }
         Ok(())
     }

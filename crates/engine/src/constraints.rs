@@ -479,14 +479,14 @@ impl Engine {
 
     fn apply_changes(&mut self, edits: &[trigger::Edit]) -> Result<(),SqlError> {
         let mut known = BTreeMap::new();
-        for (oid,_,_) in edits {
+        for trigger::Edit { table:oid,.. } in edits {
             if known.contains_key(oid) { continue; }
             let t = self.trigger_table(*oid)?;
             let mut incoming = self.referring(t);
             incoming.retain(|r| !t.settings.silent.contains(&(r.oid,true)));
             known.insert(*oid,(t.clone(),incoming));
         }
-        for (oid,tid,old) in edits {
+        for trigger::Edit { table:oid,at:tid,old,fresh } in edits {
             let (t,incoming) = known.get(oid).ok_or_else(no_transaction)?;
             let new = match tid {
                 Some((oid,id)) => { let part = self.trigger_table(*oid)?; self.tx()?.get(*oid,*id)?.map(|r| part.completed(r)) }
@@ -559,7 +559,7 @@ impl Engine {
                 for rule in &t.rules {
                     if let Test::Foreign(f) = &rule.test {
                         if t.settings.silent.contains(&(rule.oid,false)) { continue; }
-                        if let Some(prev) = old {
+                        if let Some(prev) = old.as_ref().filter(|_| rule.valid || !fresh) {
                             if same(&project(t,&f.columns,prev)?,&project(t,&f.columns,&row)?)? { continue; }
                         }
                         if let Some(mode) = f.mode {

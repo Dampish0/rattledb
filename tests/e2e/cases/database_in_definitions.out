@@ -1,0 +1,307 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP SCHEMA IF EXISTS dd_s, dd_i CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+-- setup
+DROP AGGREGATE IF EXISTS public.dd_ag(int);
+--
+(setup: output not checked)
+
+=== #3 (line 7)
+-- setup
+DROP PROCEDURE IF EXISTS public.dd_pr();
+--
+(setup: output not checked)
+
+=== #4 (line 9)
+-- multi
+create schema dd_s; create table dd_s.t(a int);
+-- end
+--
+tag: CREATE SCHEMA
+tag: CREATE TABLE
+
+=== #5 (line 11)
+create function rattledb.dd_s.f(x int) returns int language sql as 'select $1';
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 12)
+create function dd_s.tf() returns trigger language plpgsql as 'begin return new; end';
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 13)
+create trigger tr before insert on rattledb.dd_s.t for each row execute function rattledb.dd_s.tf();
+--
+tag: CREATE TRIGGER
+
+=== #8 (line 14)
+alter function rattledb.dd_s.f(int) immutable;
+--
+tag: ALTER FUNCTION
+
+=== #9 (line 15)
+comment on function rattledb.dd_s.f(int) is 'x';
+--
+tag: COMMENT
+
+=== #10 (line 16)
+grant execute on function rattledb.dd_s.f(int) to public;
+--
+tag: GRANT
+
+=== #11 (line 17)
+grant select on rattledb.dd_s.t to public;
+--
+tag: GRANT
+
+=== #12 (line 18)
+create function dd_s.a() returns bigint language sql begin atomic select count(*) from rattledb.dd_s.t; insert into rattledb.dd_s.t values (rattledb.dd_s.f(3)); select count(*) from rattledb.dd_s.t; end;
+--
+tag: CREATE FUNCTION
+
+=== #13 (line 19)
+select dd_s.a();
+--
+columns: a (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #14 (line 20)
+create function dd_s.b() returns bigint language sql return (select count(rattledb.dd_s.t.a) from rattledb.dd_s.t);
+--
+tag: CREATE FUNCTION
+
+=== #15 (line 21)
+select dd_s.b();
+--
+columns: b (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #16 (line 22)
+create function dd_s.c() returns bigint language sql begin atomic select count(*) from other.dd_s.t; end;
+--
+ERROR 0A000 cross-database references are not implemented: "other.dd_s.t" [position 88]
+
+=== #17 (line 23)
+create function other.dd_s.f(x int) returns int language sql as 'select $1';
+--
+ERROR 0A000 cross-database references are not implemented: other.dd_s.f
+
+=== #18 (line 24)
+drop trigger tr on rattledb.dd_s.t;
+--
+tag: DROP TRIGGER
+
+=== #19 (line 25)
+create domain rattledb.dd_s.d as int;
+--
+tag: CREATE DOMAIN
+
+=== #20 (line 26)
+create type rattledb.dd_s.e as enum ('a');
+--
+tag: CREATE TYPE
+
+=== #21 (line 27)
+create sequence rattledb.dd_s.s;
+--
+tag: CREATE SEQUENCE
+
+=== #22 (line 28)
+select 1::rattledb.dd_s.d;
+--
+columns: d (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #23 (line 29)
+create function dd_s.g(rattledb.dd_s.d) returns rattledb.dd_s.e language sql as 'select null::dd_s.e';
+--
+tag: CREATE FUNCTION
+
+=== #24 (line 30)
+create view rattledb.dd_s.v as select * from rattledb.dd_s.t;
+--
+tag: CREATE VIEW
+
+=== #25 (line 31)
+drop function rattledb.dd_s.f(int);
+--
+ERROR 2BP01 cannot drop function dd_s.f(integer) because other objects depend on it
+
+=== #26 (line 32)
+drop type rattledb.dd_s.e cascade;
+--
+notice: NOTICE 00000 drop cascades to function dd_s.g(dd_s.d)
+tag: DROP TYPE
+
+=== #27 (line 33)
+drop schema dd_s cascade;
+--
+notice: NOTICE 00000 drop cascades to 8 other objects
+tag: DROP SCHEMA
+
+=== #28 (line 34)
+create aggregate rattledb.public.dd_ag(int) (sfunc = int4pl, stype = int);
+--
+tag: CREATE AGGREGATE
+
+=== #29 (line 35)
+drop aggregate rattledb.public.dd_ag(int);
+--
+tag: DROP AGGREGATE
+
+=== #30 (line 36)
+create procedure rattledb.public.dd_pr() language sql as 'select 1';
+--
+tag: CREATE PROCEDURE
+
+=== #31 (line 37)
+call rattledb.public.dd_pr();
+--
+tag: CALL
+
+=== #32 (line 38)
+drop procedure rattledb.public.dd_pr();
+--
+tag: DROP PROCEDURE
+
+=== #33 (line 41)
+-- multi
+create schema dd_i; create domain dd_i.d as int; create table dd_i.t(a int);
+-- end
+--
+tag: CREATE SCHEMA
+tag: CREATE DOMAIN
+tag: CREATE TABLE
+
+=== #34 (line 43)
+create function dd_i.g(rattledb.dd_i.d) returns rattledb.dd_i.d language sql as 'select $1';
+--
+tag: CREATE FUNCTION
+
+=== #35 (line 44)
+create function dd_i.h(x rattledb.dd_i.d, y int default 1) returns table(a rattledb.dd_i.d) language sql as 'select $1';
+--
+tag: CREATE FUNCTION
+
+=== #36 (line 45)
+create function other.dd_i.f(x int) returns int language sql as 'select $1';
+--
+ERROR 0A000 cross-database references are not implemented: other.dd_i.f
+
+=== #37 (line 46)
+drop function other.dd_i.f(int);
+--
+ERROR 0A000 cross-database references are not implemented: other.dd_i.f
+
+=== #38 (line 47)
+select a(t, 1) from dd_i.t;
+--
+ERROR 42883 function a(dd_i.t, integer) does not exist [position 8]
+
+=== #39 (line 48)
+select dd_i.g(1), dd_i.h(2);
+--
+columns: g (int4 23) | h (int4 23)
+row: 1 | 2
+tag: SELECT 1
+
+=== #40 (line 49)
+drop function rattledb.dd_i.g(rattledb.dd_i.d);
+--
+tag: DROP FUNCTION
+
+=== #41 (line 50)
+create procedure rattledb.dd_i.p() language sql as 'select 1';
+--
+tag: CREATE PROCEDURE
+
+=== #42 (line 51)
+call rattledb.dd_i.p();
+--
+tag: CALL
+
+=== #43 (line 52)
+drop schema dd_i cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA
+
+=== #44 (line 54)
+create schema dd_s;
+--
+tag: CREATE SCHEMA
+
+=== #45 (line 55)
+create table dd_s.t(a int);
+--
+tag: CREATE TABLE
+
+=== #46 (line 56)
+insert into dd_s.t values (1);
+--
+tag: INSERT 0 1
+
+=== #47 (line 57)
+create function dd_s.f1() returns bigint language sql as 'select count(*) from rattledb.dd_s.t';
+--
+tag: CREATE FUNCTION
+
+=== #48 (line 58)
+select dd_s.f1();
+--
+columns: f1 (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #49 (line 59)
+create function dd_s.f2() returns bigint language plpgsql as 'declare n bigint; begin select count(*) into n from rattledb.dd_s.t; update rattledb.dd_s.t set a = a + 1; return n; end';
+--
+tag: CREATE FUNCTION
+
+=== #50 (line 60)
+select dd_s.f2();
+--
+columns: f2 (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #51 (line 61)
+create function dd_s.f3() returns bigint language sql begin atomic select count(*) from rattledb.dd_s.t; end;
+--
+tag: CREATE FUNCTION
+
+=== #52 (line 62)
+select dd_s.f3();
+--
+columns: f3 (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #53 (line 63)
+select rattledb.dd_s.f3();
+--
+columns: f3 (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #54 (line 64)
+create function rattledb.dd_s.f4() returns int language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #55 (line 65)
+drop schema dd_s cascade;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA

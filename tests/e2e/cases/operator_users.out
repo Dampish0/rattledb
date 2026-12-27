@@ -1,0 +1,331 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP SCHEMA IF EXISTS ou_s CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+create schema ou_s;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 5)
+create function ou_s.f(int, int) returns boolean language sql immutable as 'select $1 > $2';
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 6)
+create operator ou_s.### (leftarg = int, rightarg = int, function = ou_s.f);
+--
+tag: CREATE OPERATOR
+
+=== #5 (line 7)
+create table ou_s.t(a int, check (a operator(ou_s.###) 1));
+--
+tag: CREATE TABLE
+
+=== #6 (line 8)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #7 (line 9)
+create table ou_s.t2(a int, b boolean default (3 operator(ou_s.###) 1));
+--
+tag: CREATE TABLE
+
+=== #8 (line 10)
+alter table ou_s.t drop constraint t_a_check;
+--
+tag: ALTER TABLE
+
+=== #9 (line 11)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #10 (line 12)
+alter table ou_s.t2 alter b drop default;
+--
+tag: ALTER TABLE
+
+=== #11 (line 13)
+create index i on ou_s.t((a operator(ou_s.###) 1));
+--
+tag: CREATE INDEX
+
+=== #12 (line 14)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #13 (line 15)
+drop index ou_s.i;
+--
+tag: DROP INDEX
+
+=== #14 (line 16)
+create index i on ou_s.t(a) where a operator(ou_s.###) 1;
+--
+tag: CREATE INDEX
+
+=== #15 (line 17)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #16 (line 18)
+drop index ou_s.i;
+--
+tag: DROP INDEX
+
+=== #17 (line 19)
+create domain ou_s.d as int check (value operator(ou_s.###) 1);
+--
+tag: CREATE DOMAIN
+
+=== #18 (line 20)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #19 (line 21)
+drop domain ou_s.d;
+--
+tag: DROP DOMAIN
+
+=== #20 (line 22)
+create policy p on ou_s.t using (a operator(ou_s.###) 1);
+--
+tag: CREATE POLICY
+
+=== #21 (line 23)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #22 (line 24)
+drop policy p on ou_s.t;
+--
+tag: DROP POLICY
+
+=== #23 (line 25)
+create table ou_s.g(a int, b boolean generated always as (a operator(ou_s.###) 1) stored);
+--
+tag: CREATE TABLE
+
+=== #24 (line 26)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #25 (line 27)
+drop table ou_s.g;
+--
+tag: DROP TABLE
+
+=== #26 (line 28)
+create function ou_s.sf(x int default 1, y boolean default (3 operator(ou_s.###) 1)) returns int language sql return x;
+--
+tag: CREATE FUNCTION
+
+=== #27 (line 29)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #28 (line 30)
+drop function ou_s.sf;
+--
+tag: DROP FUNCTION
+
+=== #29 (line 31)
+create function ou_s.sf(x int) returns boolean language sql return x operator(ou_s.###) 1;
+--
+tag: CREATE FUNCTION
+
+=== #30 (line 32)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #31 (line 33)
+drop function ou_s.sf;
+--
+tag: DROP FUNCTION
+
+=== #32 (line 34)
+create table ou_s.tr(a int);
+--
+tag: CREATE TABLE
+
+=== #33 (line 35)
+create function ou_s.tf() returns trigger language plpgsql as 'begin return new; end';
+--
+tag: CREATE FUNCTION
+
+=== #34 (line 36)
+create trigger tg before update on ou_s.tr for each row when (new.a operator(ou_s.###) 1) execute function ou_s.tf();
+--
+tag: CREATE TRIGGER
+
+=== #35 (line 37)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #36 (line 38)
+drop operator ou_s.### (int, int) cascade;
+--
+notice: NOTICE 00000 drop cascades to trigger tg on table ou_s.tr
+tag: DROP OPERATOR
+
+=== #37 (line 39)
+select count(*) from pg_trigger where tgname = 'tg';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #38 (line 40)
+drop schema ou_s cascade;
+--
+notice: NOTICE 00000 drop cascades to 5 other objects
+tag: DROP SCHEMA
+
+=== #39 (line 42)
+create schema ou_s;
+--
+tag: CREATE SCHEMA
+
+=== #40 (line 43)
+create function ou_s.f(int, int) returns boolean language sql immutable as 'select $1 > $2';
+--
+tag: CREATE FUNCTION
+
+=== #41 (line 44)
+create operator ou_s.### (leftarg = int, rightarg = int, function = ou_s.f);
+--
+tag: CREATE OPERATOR
+
+=== #42 (line 45)
+create table ou_s.t(a int, check (a operator(ou_s.###) any (array[1, 2])));
+--
+tag: CREATE TABLE
+
+=== #43 (line 46)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #44 (line 47)
+drop table ou_s.t;
+--
+tag: DROP TABLE
+
+=== #45 (line 48)
+create table ou_s.t(a int, b boolean default (3 operator(ou_s.###) all (array[1, 2])));
+--
+tag: CREATE TABLE
+
+=== #46 (line 49)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #47 (line 50)
+drop table ou_s.t;
+--
+tag: DROP TABLE
+
+=== #48 (line 51)
+create table ou_s.t(a int);
+--
+tag: CREATE TABLE
+
+=== #49 (line 52)
+create table ou_s.tr(a int);
+--
+tag: CREATE TABLE
+
+=== #50 (line 53)
+create function ou_s.tf() returns trigger language plpgsql as 'begin return new; end';
+--
+tag: CREATE FUNCTION
+
+=== #51 (line 54)
+create trigger tg before update on ou_s.tr for each row when (new.a operator(ou_s.###) 1) execute function ou_s.tf();
+--
+tag: CREATE TRIGGER
+
+=== #52 (line 55)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #53 (line 56)
+create trigger tg2 before update on ou_s.tr for each row when (new.a operator(ou_s.###) any (array[1])) execute function ou_s.tf();
+--
+tag: CREATE TRIGGER
+
+=== #54 (line 57)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #55 (line 58)
+drop table ou_s.tr;
+--
+tag: DROP TABLE
+
+=== #56 (line 59)
+create function ou_s.sf(x int default 1, y boolean default (3 operator(ou_s.###) 1)) returns int language sql return x;
+--
+tag: CREATE FUNCTION
+
+=== #57 (line 60)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #58 (line 61)
+create function ou_s.sg(x int) returns boolean language sql return x operator(ou_s.###) 1;
+--
+tag: CREATE FUNCTION
+
+=== #59 (line 62)
+create function ou_s.sh(x int) returns boolean language sql begin atomic select 1; select x operator(ou_s.###) any (array[1]); end;
+--
+tag: CREATE FUNCTION
+
+=== #60 (line 63)
+drop operator ou_s.### (int, int);
+--
+ERROR 2BP01 cannot drop operator ou_s.###(integer,integer) because other objects depend on it
+
+=== #61 (line 64)
+create view ou_s.v as select ou_s.sg(1) s;
+--
+tag: CREATE VIEW
+
+=== #62 (line 65)
+drop operator ou_s.### (int, int) cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP OPERATOR
+
+=== #63 (line 66)
+select count(*) from pg_proc where pronamespace = 'ou_s'::regnamespace;
+--
+columns: count (int8 20)
+row: 2
+tag: SELECT 1
+
+=== #64 (line 67)
+drop schema ou_s cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP SCHEMA

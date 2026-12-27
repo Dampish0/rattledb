@@ -261,7 +261,9 @@ tuple after BEFORE ROW triggers. CHECK expressions use the catalog's
 expression codec. Use scalar expressions without subqueries.
 ALTER TABLE supports ADD CONSTRAINT, NOT VALID, VALIDATE CONSTRAINT,
 DROP CONSTRAINT and ALTER COLUMN SET or DROP NOT NULL. NOT VALID skips
-the initial scan. Validation scans existing rows.
+the initial scan. Validation scans existing rows. Until then an UPDATE checks
+a foreign key only for rows whose key it changes and for rows that the same
+transaction wrote, so old rows without a parent can still be updated.
 
 Foreign keys require REFERENCES on the parent table or every referenced
 column, plus a primary key or a matching unique index. A column may have

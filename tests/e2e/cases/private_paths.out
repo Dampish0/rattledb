@@ -1,0 +1,325 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create role pp_user;
+--
+tag: CREATE ROLE
+
+=== #2 (line 3)
+create table pp_t (id int primary key, secret text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into pp_t select n, 's' || n from generate_series(1, 10) n;
+--
+tag: INSERT 0 10
+
+=== #4 (line 5)
+analyze pp_t;
+--
+tag: ANALYZE
+
+=== #5 (line 6)
+create view pp_open as select count(*) > 0 as filled from pg_statistic;
+--
+tag: CREATE VIEW
+
+=== #6 (line 7)
+grant select on pp_open to pp_user;
+--
+tag: GRANT
+
+=== #7 (line 8)
+create schema pp_own;
+--
+tag: CREATE SCHEMA
+
+=== #8 (line 9)
+grant create, usage on schema pp_own to pp_user;
+--
+tag: GRANT
+
+=== #9 (line 10)
+create function pp_definer() returns boolean language sql security definer as $$ select count(*) > 0 from pg_catalog.pg_statistic $$;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 11)
+set role pp_user;
+--
+tag: SET
+
+=== #11 (line 12)
+select count(*) from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #12 (line 13)
+select 1 from pg_statistic limit 1;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #13 (line 14)
+select from pg_statistic limit 0;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #14 (line 15)
+table pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #15 (line 16)
+select (select stavalues1 from pg_statistic limit 1);
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #16 (line 17)
+select exists (select from pg_statistic);
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #17 (line 18)
+select 1 where 1 in (select starelid::int from pg_statistic);
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #18 (line 19)
+with s as (select * from pg_statistic) select count(*) from s;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #19 (line 20)
+select 1 from pg_class c, lateral (select stavalues1 from pg_statistic where starelid = c.oid) l limit 1;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #20 (line 21)
+select 1 from pg_class c left join pg_statistic s on s.starelid = c.oid limit 1;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #21 (line 22)
+select s from pg_statistic s limit 1;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #22 (line 23)
+select 1 union all select 1 from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #23 (line 24)
+copy pg_statistic to stdout;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #24 (line 25)
+copy (select 1 from pg_statistic) to stdout;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #25 (line 26)
+create table pp_own.pp_copy as select * from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #26 (line 27)
+create view pp_own.pp_view as select starelid from pg_statistic;
+--
+tag: CREATE VIEW
+
+=== #27 (line 28)
+create function pp_own.pp_sql() returns bigint language sql as $$ select count(*) from pg_statistic $$;
+--
+tag: CREATE FUNCTION
+
+=== #28 (line 29)
+select pp_own.pp_sql();
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #29 (line 30)
+create function pp_own.pp_plpgsql() returns bigint language plpgsql as $$ begin return (select count(*) from pg_statistic); end $$;
+--
+tag: CREATE FUNCTION
+
+=== #30 (line 31)
+select pp_own.pp_plpgsql();
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #31 (line 32)
+explain (costs off) select 1 from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #32 (line 33)
+explain (analyze, costs off, timing off, summary off) select 1 from pg_statistic;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #33 (line 34)
+select count(*) from pg_stats where tablename = 'pp_t';
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #34 (line 35)
+select filled from pp_open;
+--
+columns: filled (bool 16)
+row: t
+tag: SELECT 1
+
+=== #35 (line 36)
+select pp_definer();
+--
+columns: pp_definer (bool 16)
+row: t
+tag: SELECT 1
+
+=== #36 (line 37)
+select umoptions from pg_user_mapping;
+--
+ERROR 42501 permission denied for table pg_user_mapping
+
+=== #37 (line 38)
+select count(*) from pg_hba_file_rules;
+--
+ERROR 42501 permission denied for view pg_hba_file_rules
+
+=== #38 (line 39)
+select count(*) from pg_file_settings;
+--
+ERROR 42501 permission denied for view pg_file_settings
+
+=== #39 (line 40)
+select count(*) from pg_config;
+--
+ERROR 42501 permission denied for view pg_config
+
+=== #40 (line 41)
+select subconninfo from pg_subscription;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #41 (line 42)
+select subname from pg_subscription;
+--
+columns: subname (name 19)
+tag: SELECT 0
+
+=== #42 (line 43)
+select * from pg_subscription;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #43 (line 44)
+select s from pg_subscription s;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #44 (line 45)
+select count(*) from pg_subscription;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #45 (line 46)
+select count(subconninfo) from pg_subscription;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #46 (line 47)
+select 1 from pg_subscription where subconninfo = 'x';
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #47 (line 48)
+select 1 from pg_subscription order by subconninfo;
+--
+ERROR 42501 permission denied for table pg_subscription
+
+=== #48 (line 49)
+select rolpassword from pg_authid;
+--
+ERROR 42501 permission denied for table pg_authid
+
+=== #49 (line 50)
+select passwd from pg_shadow;
+--
+ERROR 42501 permission denied for view pg_shadow
+
+=== #50 (line 51)
+select has_table_privilege('pg_statistic', 'select'), has_table_privilege('pg_stats', 'select'), has_column_privilege('pg_subscription', 'subconninfo', 'select'), has_column_privilege('pg_subscription', 'subname', 'select');
+--
+columns: has_table_privilege (bool 16) | has_table_privilege (bool 16) | has_column_privilege (bool 16) | has_column_privilege (bool 16)
+row: f | t | f | t
+tag: SELECT 1
+
+=== #51 (line 52)
+reset role;
+--
+tag: RESET
+
+=== #52 (line 53)
+prepare pp_q as select count(*) > 0 from pg_statistic;
+--
+tag: PREPARE
+
+=== #53 (line 54)
+execute pp_q;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #54 (line 55)
+set role pp_user;
+--
+tag: SET
+
+=== #55 (line 56)
+execute pp_q;
+--
+ERROR 42501 permission denied for table pg_statistic
+
+=== #56 (line 57)
+reset role;
+--
+tag: RESET
+
+=== #57 (line 58)
+drop function pp_definer();
+--
+tag: DROP FUNCTION
+
+=== #58 (line 59)
+drop owned by pp_user;
+--
+tag: DROP OWNED
+
+=== #59 (line 60)
+drop schema pp_own;
+--
+tag: DROP SCHEMA
+
+=== #60 (line 61)
+drop view pp_open;
+--
+tag: DROP VIEW
+
+=== #61 (line 62)
+drop table pp_t;
+--
+tag: DROP TABLE
+
+=== #62 (line 63)
+drop role pp_user;
+--
+tag: DROP ROLE

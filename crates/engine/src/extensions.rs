@@ -379,6 +379,7 @@ pub(crate) fn operator(binder: &mut Binder, symbol: &str, l: &Bound, r: &Bound, 
     if !l.ty.is_text() || !r.ty.is_text() || !binder.engine.map_or(true, |db| db.extension_reached(TRGM, space)) {
         return Ok(None);
     }
+    if let (Some(db),Some(own)) = (binder.engine,OPERATORS.get(position)) { db.note_similar(own); }
     let ret = if position < 5 { Type::Bool } else { Type::Float4 };
     scalar::bind(binder, &format!("{}{}", PREFIX, symbol), vec![l.clone(), r.clone()], vec![Text, Text], ret, at).map(Some)
 }
@@ -551,7 +552,10 @@ fn not_text(t: &Table, e: &sql::Expr) -> bool {
 }
 
 /// The first thing from `ext` that an expression in the definition of `t` uses.
-fn used(ext: &str, t: &Table, e: &sql::Expr) -> Option<String> {
+/// `facts` is what binding it noted, which knows pg_trgm's operators from others
+/// of the same name.
+fn used(ext: &str, t: &Table, e: &sql::Expr, facts: Option<&literals::Literals>) -> Option<String> {
+    if let Some(found) = similar(facts) { return Some(found); }
     let mut e = e.clone();
     let mut pending = vec![&mut e];
     while let Some(e) = pending.pop() {
@@ -565,7 +569,7 @@ fn used(ext: &str, t: &Table, e: &sql::Expr) -> Option<String> {
             }
             ExprKind::Cast { type_name, .. } if type_name.name.trim_end_matches("[]").rsplit('.').next()
                 .is_some_and(|w| type_names(ext).contains(&w)) => return Some(format!("type {}", ext)),
-            ExprKind::Binary { op, left, right } if ext == TRGM => {
+            ExprKind::Binary { op, left, right } if ext == TRGM && facts.is_none() => {
                 // `%` is also modulo: only beside a string literal is it surely ours.
                 let literal = matches!(left.kind, ExprKind::String(_)) || matches!(right.kind, ExprKind::String(_));
                 let symbol = op.symbol();
@@ -580,15 +584,29 @@ fn used(ext: &str, t: &Table, e: &sql::Expr) -> Option<String> {
     None
 }
 
+/// The first of pg_trgm's operators that a definition uses.
+fn similar(facts: Option<&literals::Literals>) -> Option<String> {
+    let first = facts?.similar().iter().min_by_key(|s| created(s))?;
+    Some(format!("operator {}(text,text)", first))
+}
+
+/// Where pg_trgm's script creates a function or operator that a definition can use.
+fn created(name: &str) -> usize {
+    const ORDER: [&str; 17] = ["set_limit", "show_limit", "show_trgm", "similarity", "%", "word_similarity", "%>", "<%", "<->",
+        "<->>", "<<->", "strict_word_similarity", "%>>", "<<%", "<->>>", "<<<->", "gist_trgm_ops"];
+    ORDER.iter().position(|&n| n == name).unwrap_or(ORDER.len())
+}
+
 /// The same for SQL text: a view's query or a routine's body.
-fn mentioned(ext: &str, text: &str) -> Option<String> {
+fn mentioned(ext: &str, text: &str, facts: Option<&literals::Literals>) -> Option<String> {
+    if let Some(found) = similar(facts) { return Some(found); }
     use sql::lexer::{tokenize, TokenKind};
     let tokens = tokenize(text).ok()?;
     let mut previous: Option<&str> = None;
     for (n, t) in tokens.iter().enumerate() {
         if let TokenKind::Op(symbol) = &t.kind {
             let literal = matches!(tokens.get(n.saturating_add(1)).map(|t| &t.kind), Some(TokenKind::String(_)));
-            if ext == TRGM && OPERATORS.contains(&symbol.as_str()) && (symbol != "%" || literal) {
+            if ext == TRGM && facts.is_none() && OPERATORS.contains(&symbol.as_str()) && (symbol != "%" || literal) {
                 return Some(format!("operator {}(text,text)", symbol));
             }
         }
@@ -639,12 +657,19 @@ impl Engine {
         let mut out: Vec<(u32, Dependent)> = Vec::new();
         let qualified = |schema: u32, name: &str| format!("{}.{}", quote(self.space_name(schema)), quote(name));
         let found_in = |line: String, drop: String, rank: u8| Dependent { line, drop, routine: None, rank };
+        let used = |t: &Table, e: &sql::Expr| {
+            let facts = if ext == TRGM { self.expression_facts(t, e) } else { None };
+            used(ext, t, e, facts.as_ref())
+        };
         for t in self.tables.values().filter(|t| t.oid >= 16384) {
             if let Some(view) = &t.view {
                 // The statement views are read by name; other extensions by call.
                 let found = if ext == statistics::statements::NAME {
                     view.source.to_ascii_lowercase().contains(ext).then(|| format!("view {}", ext))
-                } else { mentioned(ext, &view.source) };
+                } else {
+                    let facts = if ext == TRGM { self.view_reads(t.oid, view) } else { None };
+                    mentioned(ext, &view.source, facts.as_ref())
+                };
                 let found = found.or_else(|| t.columns.iter().any(|c| provides(ext, c.ty)).then(|| format!("type {}", ext)));
                 if let Some(what) = found {
                     let kind = if view.materialized { "MATERIALIZED VIEW" } else { "VIEW" };
@@ -668,12 +693,12 @@ impl Engine {
                     out.push((t.oid, found_in(line, column.clone(), 3)));
                 }
                 // What goes with a column that is dropped is not reported.
-                if let Some(what) = c.default.as_ref().filter(|_| !provides(ext, c.ty)).and_then(|e| used(ext, t, e)) {
+                if let Some(what) = c.default.as_ref().filter(|_| !provides(ext, c.ty)).and_then(|e| used(t, e)) {
                     let line = format!("default value for column {} of table {} depends on {}", c.name, shown, what);
                     let drop = format!("ALTER TABLE IF EXISTS {} ALTER COLUMN {} DROP DEFAULT", table, quote(&c.name));
                     out.push((t.oid, found_in(line, drop, 2)));
                 }
-                if let Some(what) = c.generated.as_ref().and_then(|e| used(ext, t, e)) {
+                if let Some(what) = c.generated.as_ref().and_then(|e| used(t, e)) {
                     let line = format!("column {} of table {} depends on {}", c.name, shown, what);
                     out.push((t.oid, found_in(line, column, 3)));
                 }
@@ -682,7 +707,7 @@ impl Engine {
                 if let constraints::Test::Check(e) = &rule.test {
                     let goes = self.bound_check(t, e).is_ok_and(|b| constraints::references(&b).iter()
                         .any(|&n| t.columns.get(n).is_some_and(|c| provides(ext, c.ty))));
-                    if let Some(what) = used(ext, t, e).filter(|_| !goes) {
+                    if let Some(what) = used(t, e).filter(|_| !goes) {
                         let line = format!("constraint {} on table {} depends on {}", rule.name, shown, what);
                         let drop = format!("ALTER TABLE IF EXISTS {} DROP CONSTRAINT IF EXISTS {} CASCADE",
                             table, quote(&rule.name));
@@ -697,7 +722,7 @@ impl Engine {
                 }
                 let what = match x.extra.access.as_deref().and_then(|a| methods::extension_class(ext, a)) {
                     Some((class, method)) => Some(format!("operator class {} for access method {}", class, method)),
-                    None => x.extra.expressions.values().chain(&x.extra.predicate).find_map(|(e, _)| used(ext, t, e)),
+                    None => x.extra.expressions.values().chain(&x.extra.predicate).find_map(|(e, _)| used(t, e)),
                 };
                 if let Some(what) = what {
                     let object = if x.extra.options.exclude { format!("constraint {} on table {}", x.spec.name, shown) }
@@ -712,7 +737,10 @@ impl Engine {
         for (&oid, f) in &self.objects.functions {
             let typed = f.args.iter().map(|a| a.ty).chain(f.outputs.iter().map(|o| o.1)).any(|t| provides(ext, t));
             let what = if typed { Some(format!("type {}", ext)) }
-                else if f.sql_body { mentioned(ext, &f.body) } else { None };
+                else if f.sql_body {
+                    let facts = if ext == TRGM { self.body_facts(f) } else { None };
+                    mentioned(ext, &f.body, facts.as_ref())
+                } else { None };
             if let Some(what) = what {
                 let line = format!("{} depends on {}", self.routine_label(oid), what);
                 out.push((oid, Dependent { line, drop: String::new(), routine: Some(oid), rank: 4 }));
@@ -752,20 +780,30 @@ impl Engine {
         }
         // Policies and trigger conditions, which hold their text.
         for (&oid, p) in &self.sec().policies {
-            let Some(what) = p.clauses().into_iter().find_map(|c| mentioned(ext, &c.src)) else { continue; };
             let Some(t) = self.tables.values().find(|t| t.oid == p.table) else { continue; };
+            let Some(what) = p.clauses().into_iter().find_map(|c| {
+                let facts = if ext == TRGM { self.clause_facts(t, c) } else { None };
+                mentioned(ext, &c.src, facts.as_ref())
+            }) else { continue; };
             let line = format!("policy {} on table {} depends on {}", p.name, self.reg_name(2205, t.oid), what);
             let drop = format!("DROP POLICY IF EXISTS {} ON {}", quote(&p.name), qualified(t.schema, &t.name));
             out.push((oid, found_in(line, drop, 1)));
         }
         for (&oid, (g, _)) in &self.objects.triggers {
-            let Some(what) = mentioned(ext, &g.condition) else { continue; };
             let Some(t) = self.tables.values().find(|t| t.oid == g.table_oid) else { continue; };
+            let facts = if ext == TRGM { self.condition_facts(g, t) } else { None };
+            let Some(what) = mentioned(ext, &g.condition, facts.as_ref()) else { continue; };
             let line = format!("trigger {} on table {} depends on {}", g.name, self.reg_name(2205, t.oid), what);
             let drop = format!("DROP TRIGGER IF EXISTS {} ON {}", quote(&g.name), qualified(t.schema, &t.name));
             out.push((oid, found_in(line, drop, 1)));
         }
-        out.sort_by_key(|d| d.0);
+        // PostgreSQL goes through what the extension has, and what uses each.
+        let part = |d: &Dependent| {
+            if ext != TRGM { return 0; }
+            let what = d.line.rsplit_once(" depends on ").map_or("", |l| l.1);
+            what.split(['(', ' ']).find(|w| !matches!(*w, "operator" | "function" | "class" | "")).map_or(0, created)
+        };
+        out.sort_by_key(|d| (part(&d.1), d.0));
         out.into_iter().map(|d| d.1).collect()
     }
 }

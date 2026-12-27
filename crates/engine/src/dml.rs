@@ -484,7 +484,7 @@ impl Engine {
         let mut events = self.projected_events(&target.name,op,columns,projection,reads,None)?;
         let table = self.lookup(&target.name)?;
         let execution = Execution::new(self);
-        let (_,inputs) = join::bind_from(self,&Scope::default(),from,None)?;
+        let (_,mut inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
         let plan = access::Path::over(&execution,table,filter.as_ref(),&[],target.only)?;
         self.lock_parts(table,plan.divided())?;
@@ -511,6 +511,9 @@ impl Engine {
         let mut blank = vec![Value::Null; table.columns.len()];
         if system != 0 { system_columns::absent(&mut blank); }
         let ahead = blank.len();
+        let all = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b))
+            .map(|b| (ahead,b)).chain(events.returned(table.columns.len())).collect();
+        query::unread::leave_out(self,&mut inputs,all);
         let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new())?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);

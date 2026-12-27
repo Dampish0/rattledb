@@ -251,7 +251,12 @@ impl Cursor<'_> {
     pub fn object(&mut self) -> Result<String> {
         let n = self.id()?;
         if !self.eat(".") { return Ok(n); }
-        Ok(format!("{}\0{}",n,self.id()?))
+        let name = self.id()?;
+        // The current database's name is taken out before this reads the text.
+        if self.eat(".") {
+            return Err(err("0A000", &format!("cross-database references are not implemented: {}.{}.{}", n, name, self.id()?)));
+        }
+        Ok(format!("{}\0{}",n,name))
     }
 
     /// One type of a signature. A user type keeps its text for the engine to
