@@ -17,6 +17,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
 | `pool.warm(rel, n)` | () |
+| `pool.unlogged(rel, n)` | Option<Box<Page>> |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
 `rel` and `n` are u32. Opening creates missing directories and takes the
@@ -94,6 +95,17 @@ during it. At most an eighth of the frames load pages at a time, and one
 commit loads at most a sixteenth of them, so the installer always finds a
 frame. A failure is ignored: the installer meets it again.
 
+The first change of a page after a checkpoint has to log all 8 KB of it, and
+the checksum of that takes longer than everything else that a short commit does
+to the page. So `warm` also makes these records, up to 32 for one transaction:
+`pool.unlogged` copies a page of rows if its next change will need that, and if
+nobody uses it at the moment. The installer calls `Heap::edit` with an
+`EditLog`, whose `image` appends such a record if the page's LSN is still the
+one it was copied at, that is if nobody has changed the page since. Then the
+change itself follows as a small record. Otherwise the record is thrown away. If
+the page still has to be logged whole, that happens as described
+[below](#checkpoints-and-recovery).
+
 ## Free space
 
 Each `Heap` keeps the room of its pages in memory, as a tree of maxima: an
@@ -109,7 +121,9 @@ is found by the next survey or restart.
 Set `pool.set_redo_lsn(checkpoint_lsn)` at startup and at checkpoint start
 under the engine writer lock. The initial horizon is zero. When the old
 page LSN is at or below it, the heap logs one FullImage of the finished
-page in place of its deltas. This includes first use of a zero block.
+page in place of its deltas, or, with a record made
+[beforehand](#pages-before-the-gate), the page as it was and then the deltas.
+This includes first use of a zero block.
 The image's own LSN and checksum are superseded by redo and write-out.
 
 `pool.dirty_pages() -> Vec<((u32, u32), u64)>` reports the latest published
@@ -153,6 +167,11 @@ give 8192 minus the 8-byte-aligned sum of 24 and 4. We match its
 `row is too big: size N, maximum size 8160`, rounding N up to eight bytes.
 This is the limit of one tuple. A table row may be longer: the store splits it
 into [several tuples](store.md). Only the system heap's rows meet the limit.
+
+An edit is logged before the page changes, so a failed append leaves the page as
+it was. A row that is deleted, replaced by one that isn't longer, or put where
+there is room for it is then changed in the pinned page itself. Other edits
+prepare a copy, which takes the page's place.
 
 Both guard types pin exclusively. A mutable borrow marks a frame dirty.
 A guard owns the frame's box until drop. CLOCK skips empty frame slots

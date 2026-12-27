@@ -43,10 +43,10 @@ fn too_large() -> SqlError {
 }
 
 /// Fill in the checksum of a record that is complete but for it.
-fn seal(mut out: Vec<u8>) -> Result<Vec<u8>, SqlError> {
-    let crc = crc32c::crc32c(&out);
-    out.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
-    Ok(out)
+fn seal(record: &mut [u8]) -> Result<(), SqlError> {
+    let crc = crc32c::crc32c(record);
+    record.get_mut(4..8).ok_or_else(bad_record)?.copy_from_slice(&crc.to_le_bytes());
+    Ok(())
 }
 
 /// The encoded redo record of a page, for no transaction. It doesn't say
@@ -68,7 +68,8 @@ impl PageFrame {
         out.extend_from_slice(&page_no.to_le_bytes());
         out.extend_from_slice(head);
         out.extend_from_slice(body);
-        Ok(PageFrame(seal(out)?))
+        seal(&mut out)?;
+        Ok(PageFrame(out))
     }
 
     /// Whole records, one after another, that `View::decode` has accepted and
@@ -131,8 +132,16 @@ impl Record {
 
     /// Encodes exactly one record, with no alignment padding between records.
     pub fn encode(&self) -> Result<Vec<u8>, SqlError> {
-        let (tag, len) = self.layout()?;
         let mut out = Vec::new();
+        self.encode_onto(&mut out)?;
+        Ok(out)
+    }
+
+    /// The same behind the records that `out` has. After an error `out` is of
+    /// no use any more. Returns how long the record is.
+    pub(crate) fn encode_onto(&self, out: &mut Vec<u8>) -> Result<usize, SqlError> {
+        let (tag, len) = self.layout()?;
+        let from = out.len();
         out.try_reserve(len).map_err(|_| no_memory())?;
         out.extend_from_slice(&(len as u32).to_le_bytes());
         out.extend_from_slice(&[0, 0, 0, 0, tag, self.flags]);
@@ -167,10 +176,11 @@ impl Record {
             }
             Kind::CommitAt(t) => out.extend_from_slice(&t.to_le_bytes()),
             Kind::RestorePoint(name) => out.extend_from_slice(name.as_bytes()),
-            Kind::Padding(_) => out.resize(len, 0),
+            Kind::Padding(_) => out.resize(from.saturating_add(len), 0),
             Kind::Commit | Kind::Abort => {}
         }
-        seal(out)
+        seal(out.get_mut(from..).ok_or_else(bad_record)?)?;
+        Ok(len)
     }
 
     /// Requires an exact length and a valid checksum before copying any payload.

@@ -12,9 +12,39 @@ pub type Tid = (u32, u16);
 /// end LSN. WAL durability is handled separately by WalFlush.
 pub type Append<'a> = dyn FnMut(u32, u32, &PageOp) -> Result<u64, SqlError> + 'a;
 
-/// Also expose the affected slot and unmodified page, even when the redo
-/// operation is a full image. A move visits the old page, then the new one.
-pub type EditLog<'a> = dyn FnMut(Tid, &Page, &PageOp) -> Result<u64, SqlError> + 'a;
+/// Logs the changes of one edit.
+pub trait EditLog {
+    /// A page must be logged whole before it changes. If a record of it as
+    /// it was at `lsn` is at hand, append that and return its end. Otherwise
+    /// append nothing, and `change` gets the whole page as it will be.
+    fn image(&mut self, _n: u32, _lsn: u64) -> Result<Option<u64>, SqlError> { Ok(None) }
+
+    /// Log an operation. This also has the affected slot and the page before
+    /// the edit, even when the operation is a full image. A move visits the
+    /// old page, then the new one.
+    fn change(&mut self, tid: Tid, before: &Page, op: &PageOp) -> Result<u64, SqlError>;
+}
+
+/// Whoever has no record at hand needs only a function.
+impl<F> EditLog for F
+where F: FnMut(Tid, &Page, &PageOp) -> Result<u64, SqlError> {
+    fn change(&mut self, tid: Tid, before: &Page, op: &PageOp) -> Result<u64, SqlError> { self(tid, before, op) }
+}
+
+/// Keeps a receipt of each record.
+struct Receipts<'a, 'b> {
+    rel: u32,
+    append: &'a mut Append<'b>,
+    all: Vec<LoggedOp>,
+}
+
+impl EditLog for Receipts<'_, '_> {
+    fn change(&mut self, tid: Tid, _before: &Page, op: &PageOp) -> Result<u64, SqlError> {
+        let lsn = (self.append)(self.rel, tid.0, op)?;
+        self.all.push(LoggedOp { rel: self.rel, page_no: tid.0, op: op.clone(), lsn });
+        Ok(lsn)
+    }
+}
 
 /// The tuples of one new page.
 pub type Part<'a> = &'a [&'a [u8]];
@@ -86,39 +116,105 @@ fn room(p: &Page) -> Result<Option<usize>, SqlError> {
     }
 }
 
-/// A private working copy keeps failed appends out of the dirty page table.
-/// In a move, both pages stay pinned through all appends.
+/// Do what an operation says to a page whose layout has been checked, as it
+/// is for each page in the pool (`DataFiles::read_page`, `ops::redo`).
+fn act(p: &mut Page, op: &PageOp) -> Result<(), SqlError> {
+    match op {
+        PageOp::Init { .. } => heap_page::init(p),
+        PageOp::Insert { slot, tuple } => {
+            heap_page::insert_at(p, *slot, tuple)?.ok_or_else(internal)?;
+        }
+        PageOp::Update { slot, tuple } => if !heap_page::replace(p, *slot, tuple)? { return Err(internal()); },
+        PageOp::Delete { slot } => heap_page::remove(p, *slot)?,
+        PageOp::Compact => heap_page::compact(p)?,
+        _ => return Err(internal()),
+    }
+    Ok(())
+}
+
+/// A pinned page and what will be done to it. Nothing happens to the page
+/// before all of that is logged, so a failed append leaves it as it was. In a
+/// move, both pages stay pinned through all appends.
 struct Change<'a> {
     guard: WriteGuard<'a>,
     n: u32,
-    next: Box<Page>,
+    /// The page as it will be. None if `ops` are done to the page itself once
+    /// they are logged, which must be certain to work then: a row goes where
+    /// there is room for it, takes the place of one that isn't shorter, or
+    /// is taken away.
+    next: Option<Box<Page>>,
     ops: Vec<PageOp>,
+    /// Where the last record ends.
+    lsn: u64,
+    /// The page's room may be another one afterwards.
+    resized: bool,
 }
 
 impl Change<'_> {
-    fn log(&mut self, heap: &Heap, slot: u16, append: &mut EditLog<'_>, out: &mut Vec<LoggedOp>)
-        -> Result<(), SqlError> {
-        let before = self.guard.page()?;
-        let mut last = page::lsn(before);
-        if heap.pool.needs_image(before) {
-            self.ops.clear();
-            self.ops.push(PageOp::FullImage(self.next.clone()));
+    /// The page as planned so far.
+    fn page(&self) -> Result<&Page, SqlError> {
+        match &self.next { Some(p) => Ok(p), None => self.guard.page() }
+    }
+
+    /// The same to change it.
+    fn copy(&mut self) -> Result<&mut Page, SqlError> {
+        if self.next.is_none() {
+            let mut p = Box::new(*self.guard.page()?);
+            for op in &self.ops { act(&mut p, op)?; }
+            self.next = Some(p);
         }
-        for op in std::mem::take(&mut self.ops) {
-            let lsn = append((self.n, slot), before, &op)?;
-            if lsn <= last || out.last().map_or(false, |prev| prev.lsn >= lsn) {
-                return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
-            }
-            last = lsn;
-            out.push(LoggedOp { rel: heap.rel, page_no: self.n, op, lsn });
-        }
-        page::set_lsn(&mut self.next, last);
+        self.next.as_deref_mut().ok_or_else(internal)
+    }
+
+    fn plan(&mut self, op: PageOp) -> Result<(), SqlError> {
+        if let Some(p) = &mut self.next { act(p, &op)?; }
+        self.ops.push(op);
         Ok(())
     }
 
-    fn publish(&mut self, hints: &mut Hints) -> Result<(), SqlError> {
-        hints.remember(self.n, heap_page::capacity(&self.next)?);
-        self.guard.page_mut()?.copy_from_slice(self.next.as_slice());
+    /// Log what is planned. `end` is where the edit's last record ended.
+    fn log(&mut self, heap: &Heap, slot: u16, log: &mut dyn EditLog, end: &mut u64) -> Result<(), SqlError> {
+        self.lsn = page::lsn(self.guard.page()?);
+        if heap.pool.needs_image(self.guard.page()?) {
+            match log.image(self.n, self.lsn)? {
+                Some(lsn) => self.advance(lsn, end)?,
+                None => {
+                    let image = PageOp::FullImage(Box::new(*self.copy()?));
+                    self.ops.clear();
+                    self.ops.push(image);
+                }
+            }
+        }
+        let ops = std::mem::take(&mut self.ops);
+        for op in &ops {
+            let lsn = log.change((self.n, slot), self.guard.page()?, op)?;
+            self.advance(lsn, end)?;
+        }
+        self.ops = ops;
+        Ok(())
+    }
+
+    fn advance(&mut self, lsn: u64, end: &mut u64) -> Result<(), SqlError> {
+        if lsn <= self.lsn || lsn <= *end {
+            return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
+        }
+        self.lsn = lsn;
+        *end = lsn;
+        Ok(())
+    }
+
+    fn publish(mut self, hints: &mut Hints) -> Result<(), SqlError> {
+        if let Some(mut next) = self.next.take() {
+            page::set_lsn(&mut next, self.lsn);
+            hints.remember(self.n, heap_page::capacity(&next)?);
+            self.guard.replace(next);
+            return Ok(());
+        }
+        let p = self.guard.page_mut()?;
+        for op in &self.ops { act(p, op)?; }
+        page::set_lsn(p, self.lsn);
+        // Adding up what the rows take is most of the work here.
+        if self.resized { hints.remember(self.n, heap_page::capacity(p)?); }
         Ok(())
     }
 }
@@ -135,8 +231,7 @@ impl Heap {
 
     fn change(&self, n: u32) -> Result<Change<'_>, SqlError> {
         let guard = self.pool.pin_write(self.rel, n)?;
-        let next = Box::new(*guard.page()?);
-        Ok(Change { guard, n, next, ops: Vec::new() })
+        Ok(Change { guard, n, next: None, ops: Vec::new(), lsn: 0, resized: true })
     }
 
     fn existing(&self, tid: Tid) -> Result<Change<'_>, SqlError> {
@@ -144,8 +239,8 @@ impl Heap {
             return Err(absent());
         }
         let c = self.change(tid.0)?;
-        if page::header(&c.next)?.page_type == page::FREE
-            || heap_page::get(&c.next, tid.1)?.is_none() {
+        let p = c.page()?;
+        if page::header(p)?.page_type == page::FREE || heap_page::get(p, tid.1)?.is_none() {
             return Err(absent());
         }
         Ok(c)
@@ -156,24 +251,24 @@ impl Heap {
     fn try_insert(&self, n: u32, bytes: &[u8], hints: &mut Hints)
         -> Result<Option<(Change<'_>, u16)>, SqlError> {
         let mut c = self.change(n)?;
-        if page::header(&c.next)?.page_type == page::FREE {
-            heap_page::init(&mut c.next);
-            c.ops.push(PageOp::Init { page_type: page::HEAP });
+        if page::header(c.page()?)?.page_type == page::FREE {
+            c.copy()?;
+            c.plan(PageOp::Init { page_type: page::HEAP })?;
         }
-        let slot = match heap_page::insert(&mut c.next, bytes)? {
+        let slot = match heap_page::vacancy(c.page()?, bytes.len())? {
             Some(slot) => slot,
             None => {
-                let space = heap_page::capacity(&c.next)?;
+                let space = heap_page::capacity(c.page()?)?;
                 if !space.map_or(false, |size| size >= bytes.len()) {
                     hints.remember(n, space);
                     return Ok(None);
                 }
-                heap_page::compact(&mut c.next)?;
-                c.ops.push(PageOp::Compact);
-                heap_page::insert(&mut c.next, bytes)?.ok_or_else(internal)?
+                c.copy()?;
+                c.plan(PageOp::Compact)?;
+                heap_page::vacancy(c.page()?, bytes.len())?.ok_or_else(internal)?
             }
         };
-        c.ops.push(PageOp::Insert { slot, tuple: bytes.to_vec() });
+        c.plan(PageOp::Insert { slot, tuple: bytes.to_vec() })?;
         Ok(Some((c, slot)))
     }
 
@@ -352,16 +447,17 @@ impl Heap {
 
     fn with_room(&self, n: u32, need: usize, hints: &mut Hints) -> Result<Option<Change<'_>>, SqlError> {
         let mut c = self.change(n)?;
-        let space = room(&c.next)?;
+        let space = room(c.page()?)?;
         if !space.map_or(false, |size| size >= need) {
             hints.remember(n, space);
             return Ok(None);
         }
-        if page::header(&c.next)?.page_type == page::FREE {
-            heap_page::init(&mut c.next);
+        let next = c.copy()?;
+        if page::header(next)?.page_type == page::FREE {
+            heap_page::init(next);
         } else {
             // Checks the page too.
-            heap_page::compact(&mut c.next)?;
+            heap_page::compact(next)?;
         }
         Ok(Some(c))
     }
@@ -379,20 +475,21 @@ impl Heap {
                 left = left.get(count..).ok_or_else(internal)?;
                 continue;
             };
-            let slots = heap_page::slots(&c.next)?;
-            let taken = heap_page::fill(&mut c.next, left)?;
+            let slots = heap_page::slots(c.page()?)?;
+            let taken = heap_page::fill(c.copy()?, left)?;
             if taken.is_empty() { return Err(internal()); }
             let reused = taken.iter().take_while(|slot| **slot < slots).count();
             let reused = taken.get(..reused).ok_or_else(internal)?;
             let old = page::lsn(c.guard.page()?);
-            let lsn = log.filled(c.n, slots, reused, &PageOp::FullImage(c.next.clone()))?;
+            let lsn = log.filled(c.n, slots, reused, &PageOp::FullImage(Box::new(*c.page()?)))?;
             if lsn <= old {
                 return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
             }
-            page::set_lsn(&mut c.next, lsn);
+            c.lsn = lsn;
+            let n = c.n;
             c.publish(&mut hints)?;
-            hints.last = Some(c.n);
-            for slot in &taken { tids.push((c.n, *slot)); }
+            hints.last = Some(n);
+            for slot in &taken { tids.push((n, *slot)); }
             left = left.get(taken.len()..).ok_or_else(internal)?;
         }
         Ok(tids)
@@ -401,7 +498,7 @@ impl Heap {
     /// Append while pinned and publish the stamped image before returning.
     pub fn insert(&self, bytes: &[u8], append: &mut Append<'_>)
         -> Result<(Tid, Vec<LoggedOp>), SqlError> {
-        self.edit(None, Some(bytes), &mut |tid, _, op| append(self.rel, tid.0, op))
+        self.receipted(None, Some(bytes), append)
     }
 
     pub fn get(&self, tid: Tid) -> Result<Option<Vec<u8>>, SqlError> {
@@ -419,11 +516,18 @@ impl Heap {
     /// Try the original slot first. A move requires two available frames.
     pub fn update(&self, tid: Tid, bytes: &[u8], append: &mut Append<'_>)
         -> Result<(Tid, Vec<LoggedOp>), SqlError> {
-        self.edit(Some(tid), Some(bytes), &mut |t, _, op| append(self.rel, t.0, op))
+        self.receipted(Some(tid), Some(bytes), append)
     }
 
     pub fn delete(&self, tid: Tid, append: &mut Append<'_>) -> Result<Vec<LoggedOp>, SqlError> {
-        Ok(self.edit(Some(tid), None, &mut |t, _, op| append(self.rel, t.0, op))?.1)
+        Ok(self.receipted(Some(tid), None, append)?.1)
+    }
+
+    fn receipted(&self, target: Option<Tid>, value: Option<&[u8]>, append: &mut Append<'_>)
+        -> Result<(Tid, Vec<LoggedOp>), SqlError> {
+        let mut log = Receipts { rel: self.rel, append, all: Vec::new() };
+        let tid = self.edit(target, value, &mut log)?;
+        Ok((tid, log.all))
     }
 
     /// Delete rows of one page. `log` gets the page as it was and what to
@@ -433,10 +537,10 @@ impl Heap {
         let first = match slots.first() { Some(slot) => *slot, None => return Ok(()) };
         let mut hints = self.hints.lock().map_err(|_| internal())?;
         let mut c = self.existing((n, first))?;
-        heap_page::delete_all(&mut c.next, slots)?;
+        heap_page::delete_all(c.copy()?, slots)?;
         let before = c.guard.page()?;
         let ops: Vec<PageOp> = if slots.len() > SINGLE || self.pool.needs_image(before) {
-            vec![PageOp::FullImage(c.next.clone())]
+            vec![PageOp::FullImage(Box::new(*c.page()?))]
         } else {
             slots.iter().map(|slot| PageOp::Delete { slot: *slot }).collect()
         };
@@ -444,55 +548,58 @@ impl Heap {
         if last <= page::lsn(before) {
             return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
         }
-        page::set_lsn(&mut c.next, last);
+        c.lsn = last;
         c.publish(&mut hints)
     }
 
-    /// Like insert (no old TID), delete (no new bytes) or update, with a
-    /// before-image callback. Delete returns the vacated TID.
-    pub fn edit(&self, target: Option<Tid>, value: Option<&[u8]>, append: &mut EditLog<'_>)
-        -> Result<(Tid, Vec<LoggedOp>), SqlError> {
+    /// Like insert (no old TID), delete (no new bytes) or update, for a log
+    /// that wants the before-image. Delete returns the vacated TID.
+    pub fn edit(&self, target: Option<Tid>, value: Option<&[u8]>, log: &mut dyn EditLog) -> Result<Tid, SqlError> {
         if let Some(bytes) = value {
             heap_page::check_size(bytes.len())?;
         }
         let mut hints = self.hints.lock().map_err(|_| internal())?;
-        let mut ops = Vec::new();
-        let tid = match target {
-            Some(tid) => tid,
-            None => {
-                let (mut c, slot) = self.place(value.ok_or_else(internal)?, &mut hints, None)?;
-                c.log(self, slot, append, &mut ops)?;
-                c.publish(&mut hints)?;
-                hints.last = Some(c.n);
-                return Ok(((c.n, slot), ops));
-            }
+        let mut end = 0;
+        let Some(tid) = target else {
+            let (mut c, slot) = self.place(value.ok_or_else(internal)?, &mut hints, None)?;
+            c.log(self, slot, log, &mut end)?;
+            let n = c.n;
+            c.publish(&mut hints)?;
+            hints.last = Some(n);
+            return Ok((n, slot));
         };
         let mut old = self.existing(tid)?;
-        let bytes = match value {
-            Some(bytes) => bytes,
-            None => {
-                heap_page::delete(&mut old.next, tid.1)?;
-                old.ops.push(PageOp::Delete { slot: tid.1 });
-                old.log(self, tid.1, append, &mut ops)?;
-                old.publish(&mut hints)?;
-                return Ok((tid, ops));
-            }
-        };
-        if heap_page::update_in_place(&mut old.next, tid.1, bytes)? {
-            old.ops.push(PageOp::Update { slot: tid.1, tuple: bytes.to_vec() });
-            old.log(self, tid.1, append, &mut ops)?;
+        let Some(bytes) = value else {
+            old.plan(PageOp::Delete { slot: tid.1 })?;
+            old.log(self, tid.1, log, &mut end)?;
             old.publish(&mut hints)?;
-            return Ok((tid, ops));
+            return Ok(tid);
+        };
+        let len = heap_page::get(old.page()?, tid.1)?.ok_or_else(absent)?.len();
+        let fits = if bytes.len() <= len {
+            old.resized = bytes.len() < len;
+            true
+        } else {
+            // It gets longer only by packing the page.
+            heap_page::update_in_place(old.copy()?, tid.1, bytes)?
+        };
+        if fits {
+            // A copy has it already.
+            old.ops.push(PageOp::Update { slot: tid.1, tuple: bytes.to_vec() });
+            old.log(self, tid.1, log, &mut end)?;
+            old.publish(&mut hints)?;
+            return Ok(tid);
         }
+        old.next = None;
         let (mut new, slot) = self.place(bytes, &mut hints, Some(tid.0))?;
-        heap_page::delete(&mut old.next, tid.1)?;
-        old.ops.push(PageOp::Delete { slot: tid.1 });
-        old.log(self, tid.1, append, &mut ops)?;
-        new.log(self, slot, append, &mut ops)?;
+        old.plan(PageOp::Delete { slot: tid.1 })?;
+        old.log(self, tid.1, log, &mut end)?;
+        new.log(self, slot, log, &mut end)?;
         old.publish(&mut hints)?;
+        let n = new.n;
         new.publish(&mut hints)?;
-        hints.last = Some(new.n);
-        Ok(((new.n, slot), ops))
+        hints.last = Some(n);
+        Ok((n, slot))
     }
 
     /// Visit rows in TID order. Release each pin before calling engine code.
@@ -764,5 +871,103 @@ mod tests {
         heap_page::init(surveyed.pool.pin_write(7, tid.0).unwrap().page_mut().unwrap());
         surveyed.relearn(tid.0);
         assert!(surveyed.hints.lock().unwrap().free.first(8000, 0) == Some(tid.0));
+    }
+
+    /// Has a record of each page at hand, and fails after `left` records.
+    struct AtHand { wal: Arc<TestWal>, left: usize, images: Vec<(u32, u64)>, ops: Vec<(u32, PageOp, u64)> }
+
+    impl EditLog for AtHand {
+        fn image(&mut self, n: u32, lsn: u64) -> Result<Option<u64>, SqlError> {
+            self.images.push((n, lsn));
+            if self.left == 0 { return Err(internal()); }
+            self.left -= 1;
+            self.wal.append().map(Some)
+        }
+
+        fn change(&mut self, tid: Tid, _: &Page, op: &PageOp) -> Result<u64, SqlError> {
+            if self.left == 0 { return Err(internal()); }
+            self.left -= 1;
+            let lsn = self.wal.append()?;
+            self.ops.push((tid.0, op.clone(), lsn));
+            Ok(lsn)
+        }
+    }
+
+    /// With a record of the page as it was, only the change is logged, and
+    /// that once. Whatever fails, the page stays as it was.
+    #[test]
+    fn records_at_hand() {
+        let wal = Arc::new(TestWal(Mutex::new(0)));
+        let heap = open(&crate::scratch("at_hand"), true, wal.clone());
+        let (a, _) = heap.insert(&[1; 100], &mut |_, _, _| wal.append()).unwrap();
+        let (b, _) = heap.insert(&[2; 100], &mut |_, _, _| wal.append()).unwrap();
+        let page = || *heap.pool.pin_read(7, 0).unwrap().page().unwrap();
+        let edits: [(Option<Tid>, Option<&[u8]>); 5] = [(Some(a), Some(&[3; 100])), (Some(a), Some(&[4; 50])),
+            (Some(b), Some(&[5; 300])), (None, Some(&[6; 80])), (Some(b), None)];
+        for (target, value) in edits {
+            let redo = *wal.0.lock().unwrap();
+            heap.pool.set_redo_lsn(redo);
+            let before = page();
+            for left in 0..2 {
+                let mut log = AtHand { wal: wal.clone(), left, images: Vec::new(), ops: Vec::new() };
+                assert!(heap.edit(target, value, &mut log).is_err());
+                assert!(page() == before && log.images == vec![(0, page::lsn(&before))]);
+            }
+            let mut log = AtHand { wal: wal.clone(), left: 9, images: Vec::new(), ops: Vec::new() };
+            heap.edit(target, value, &mut log).unwrap();
+            assert!(log.images.len() == 1 && !log.ops.is_empty());
+            // Replay has the page from the record, and does the change.
+            let mut p = before;
+            for (n, op, lsn) in &log.ops {
+                assert!(*n == 0 && !matches!(op, PageOp::FullImage(_)));
+                assert!(apply(&mut p, op, *lsn).is_ok());
+            }
+            assert!(page() == p);
+            // From now on nobody asks for one.
+            let mut log = AtHand { wal: wal.clone(), left: 9, images: Vec::new(), ops: Vec::new() };
+            heap.edit(Some(a), Some(&[7; 50]), &mut log).unwrap();
+            assert!(log.images.is_empty() && log.ops.len() == 1);
+        }
+    }
+
+    /// Changes in place, moves and new rows in any order: the rows are those
+    /// of a map, and replay makes the same pages.
+    #[test]
+    fn edits_like_replay() {
+        let wal = Arc::new(TestWal(Mutex::new(0)));
+        let heap = open(&crate::scratch("edits"), true, wal.clone());
+        let mut log = |_: u32, _: u32, _: &PageOp| wal.append();
+        let mut model = std::collections::BTreeMap::new();
+        let mut copies: std::collections::BTreeMap<u32, Box<Page>> = std::collections::BTreeMap::new();
+        let mut seed = 5u32;
+        let mut draw = |n: usize| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as usize % n };
+        for round in 0..3000usize {
+            let value = vec![(round % 251) as u8; 1 + draw(if round % 50 == 0 { 3000 } else { 200 })];
+            let chosen = if model.is_empty() { None } else { model.keys().nth(draw(model.len())).copied() };
+            let ops = match (draw(5), chosen) {
+                (0, Some(tid)) => { model.remove(&tid); heap.delete(tid, &mut log).unwrap() }
+                (1 | 2, Some(tid)) => {
+                    let old: Vec<u8> = model.remove(&tid).unwrap();
+                    // Half of them have the same length.
+                    let value = if draw(2) == 0 { vec![(round % 249) as u8; old.len()] } else { value };
+                    let (to, ops) = heap.update(tid, &value, &mut log).unwrap();
+                    model.insert(to, value);
+                    ops
+                }
+                _ => { let (tid, ops) = heap.insert(&value, &mut log).unwrap(); assert!(model.insert(tid, value).is_none()); ops }
+            };
+            // Replay makes the same pages, byte by byte. (One that comes back
+            // from the file later has its checksum too.)
+            for r in &ops {
+                let p: &mut Box<Page> = copies.entry(r.page_no).or_insert_with(|| Box::new([0; PAGE_SIZE]));
+                assert!(apply(p, &r.op, r.lsn).is_ok());
+            }
+            for r in &ops {
+                let guard = heap.pool.pin_read(7, r.page_no).unwrap();
+                assert!(copies.get(&r.page_no).map(|p| &**p) == Some(guard.page().unwrap()));
+            }
+        }
+        for (tid, value) in &model { assert!(heap.get(*tid) == Ok(Some(value.clone()))); }
+        assert!(copies.len() > 4 && copies.len() == heap.pool.files().num_pages(7).unwrap() as usize);
     }
 }

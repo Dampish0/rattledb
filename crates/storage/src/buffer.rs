@@ -4,6 +4,7 @@
 //! that reads little uses little.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use types::SqlError;
 use crate::{internal, page, DataFiles, Page};
@@ -32,7 +33,6 @@ struct Table {
     frames: Vec<Frame>,
     index: BTreeMap<PageId, usize>,
     hand: usize,
-    redo: u64,
     /// Frames that `flush_pages` writes out right now.
     flushing: BTreeSet<usize>,
     /// How many threads wait for a page. Nobody is woken without need: that
@@ -69,6 +69,8 @@ pub struct BufferPool {
     wal: Arc<dyn WalFlush>,
     table: Mutex<Table>,
     available: Condvar,
+    /// The checkpoint horizon.
+    redo: AtomicU64,
 }
 
 /// Readers also pin exclusively in M2. Drop before pinning the same page again.
@@ -115,6 +117,12 @@ impl WriteGuard<'_> {
         self.0.dirty = true;
         self.0.data.as_deref_mut().ok_or_else(internal)
     }
+
+    /// Put another image in the page's place.
+    pub(crate) fn replace(&mut self, p: Box<Page>) {
+        self.0.dirty = true;
+        self.0.data = Some(p);
+    }
 }
 
 impl BufferPool {
@@ -123,7 +131,7 @@ impl BufferPool {
         if frames == 0 {
             return Err(SqlError::new("22023", "empty buffer pool".to_string()));
         }
-        let mut table = Table { frames: Vec::new(), index: BTreeMap::new(), hand: 0, redo: 0,
+        let mut table = Table { frames: Vec::new(), index: BTreeMap::new(), hand: 0,
             flushing: BTreeSet::new(), waiting: 0, warming: 0 };
         table.frames.try_reserve_exact(frames)
             .map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
@@ -132,7 +140,7 @@ impl BufferPool {
                 key: None, data: None, pinned: false, recent: false, dirty: None,
             });
         }
-        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new() })
+        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0) })
     }
 
     pub fn files(&self) -> &Arc<DataFiles> {
@@ -159,11 +167,32 @@ impl BufferPool {
 
     /// Set the checkpoint horizon under the engine's writer lock.
     pub fn set_redo_lsn(&self, lsn: u64) {
-        self.lock().redo = lsn;
+        self.redo.store(lsn, Ordering::Release);
     }
 
+    /// Whether the next change of the page has to log all of it. Certain
+    /// only for who holds the engine's writer lock.
     pub(crate) fn needs_image(&self, p: &Page) -> bool {
-        page::lsn(p) <= self.lock().redo
+        page::lsn(p) <= self.redo.load(Ordering::Acquire)
+    }
+
+    /// A copy of a page of rows whose next change has to log all of it, if
+    /// the pool has the page and nobody uses it. Whoever is about to change
+    /// the page can make the record from that before it's their turn. The
+    /// page is still the same then if its LSN is.
+    pub fn unlogged(&self, rel: u32, n: u32) -> Option<Box<Page>> {
+        let mut table = self.lock();
+        let i = *table.index.get(&(rel, n))?;
+        let f = table.frames.get(i)?;
+        // While another page makes room for it, the frame has the old one.
+        if f.pinned || f.key != Some((rel, n)) { return None; }
+        let p = f.data.as_deref()?;
+        if page::lsn(p) == 0 || !self.needs_image(p) { return None; }
+        let guard = self.take(&mut table, i).ok()?;
+        drop(table);
+        let p = guard.page().ok()?;
+        if page::header(p).ok()?.page_type != page::HEAP { return None; }
+        Some(Box::new(*p))
     }
 
     fn take<'a>(&'a self, table: &mut Table, i: usize) -> Result<ReadGuard<'a>, SqlError> {
@@ -550,5 +579,39 @@ mod tests {
             files.drop_relation(rel).unwrap();
             assert!(worker.join().unwrap());
         }
+    }
+
+    #[test]
+    fn unlogged_pages_are_copied() {
+        struct Quiet;
+        impl WalFlush for Quiet { fn flush_to(&self, _: u64) -> Result<(), SqlError> { Ok(()) } }
+        let files = Arc::new(DataFiles::open(&crate::scratch("unlogged")).unwrap());
+        files.create(1).unwrap();
+        let pool = BufferPool::new(files.clone(), 4, Arc::new(Quiet)).unwrap();
+        for n in 0..4 {
+            assert!(files.extend(1) == Ok(n));
+            // The last one stays as the file has it.
+            if n == 3 { break; }
+            let mut guard = pool.pin_write(1, n).unwrap();
+            let p = guard.page_mut().unwrap();
+            heap_page::init(p);
+            if n == 2 { *p = [0; crate::PAGE_SIZE]; }
+            page::set_lsn(p, 5);
+        }
+        assert!(pool.unlogged(1, 0).is_none());
+        pool.set_redo_lsn(5);
+        let copy = pool.unlogged(1, 0).unwrap();
+        assert!(*copy == *pool.pin_read(1, 0).unwrap().page().unwrap());
+        // It lets go of the page, and waits for nobody who has it.
+        let guard = pool.pin_write(1, 1).unwrap();
+        assert!(pool.unlogged(1, 1).is_none());
+        drop(guard);
+        assert!(pool.unlogged(1, 1).is_some() && pool.unlogged(1, 1).is_some());
+        // Not a page of rows, not in memory, and never written.
+        assert!(pool.unlogged(1, 2).is_none() && pool.unlogged(1, 3).is_none() && pool.unlogged(2, 0).is_none());
+        drop(pool.pin_read(1, 3));
+        assert!(pool.unlogged(1, 3).is_none());
+        page::set_lsn(pool.pin_write(1, 0).unwrap().page_mut().unwrap(), 6);
+        assert!(pool.unlogged(1, 0).is_none());
     }
 }

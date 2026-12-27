@@ -582,3 +582,47 @@ fn prepared_segments() {
     assert!(counter.0 == written && report.analyzed == written);
     assert!(!has("spare") && !has("spare.tmp"));
 }
+
+/// Two records in one step are the same as one after the other, nothing comes
+/// between them, and neither may end a transaction.
+#[test]
+fn two_in_one_step() {
+    let dir = scratch("two");
+    let size = 64 * 1024 * 1024;
+    let wal = Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let (first, second) = (logical(5, 0, 33), page(0, 0));
+    let whole = ok(first.encode()).len() as u64;
+    let start = ok(wal.end_lsn());
+    let (a, b, c) = ok(wal.append_two(&first, &second));
+    assert!(a == start && b == start + whole && c == b + ok(second.encode()).len() as u64);
+    assert!(ok(wal.end_lsn()) == c);
+    for kind in [Kind::Commit, Kind::CommitAt(1), Kind::Abort] {
+        let end = Record::new(5, 0, kind);
+        assert!(wal.append_two(&end, &second).is_err() && wal.append_two(&first, &end).is_err());
+    }
+    assert!(ok(wal.end_lsn()) == c);
+    let mut threads = Vec::new();
+    for i in 1..=4u64 {
+        let shared = Arc::clone(&wal);
+        threads.push(ok(std::thread::Builder::new().spawn(move || {
+            for j in 0..300u64 {
+                let long = if j % 100 == 7 { 700_000 } else { j as usize };
+                let mark = Record::new(0, i * 1000 + j, Kind::PageRedo { rel: 1, page_no: 1, payload: vec![4; 9] });
+                let (_, _, end) = ok(shared.append_two(&logical(i, i * 1000 + j, long), &mark));
+                // The buffer that was written is used again.
+                if j % 10 == 0 { ok(shared.flush_to(end)); }
+            }
+        })));
+    }
+    for t in threads { assert!(t.join().is_ok()); }
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    let mut reader = ok(Reader::with_segment_size(&dir, c, size));
+    let mut pairs = 0;
+    while let Some((_, one)) = ok(reader.next_record()) {
+        let Some((_, two)) = ok(reader.next_record()) else { panic!("a record without the other") };
+        assert!(matches!(one.kind, Kind::Logical { .. }) && matches!(two.kind, Kind::PageRedo { .. }));
+        assert!(one.prev_lsn == two.prev_lsn && one.xid == one.prev_lsn / 1000);
+        pairs += 1;
+    }
+    assert!(pairs == 1200);
+}

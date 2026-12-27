@@ -223,10 +223,11 @@ impl Image {
         match edit {
             // A new version in the old one's place changes its leaf once.
             Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
-                let old = self.rows.get(rel).ok_or_else(corrupt)?.get(tid)?.ok_or_else(corrupt)?;
-                let row = (*tid,(old.1.0,self.number()?,Bytes::whole(bytes.clone())));
+                // It gets the number of the old one there.
+                let id = RowId { incarnation: *rel, generation: self.generation, slot: 0 };
+                let row = (*tid,(id,self.number()?,Bytes::whole(bytes.clone())));
                 let weight = row.weight();
-                self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
+                let old = self.rows.get_mut(rel).ok_or_else(corrupt)?.renew(tid,row,&self.home)?;
                 self.bytes = self.bytes.checked_sub(old.weight()).ok_or_else(corrupt)?;
                 self.charge(weight,limit)?;
             }
