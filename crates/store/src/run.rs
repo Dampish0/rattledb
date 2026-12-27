@@ -58,6 +58,12 @@ impl Together {
 impl Moved {
     pub(crate) fn note(&mut self, rel: u32, name: Tid, tid: Tid) { self.each.insert((rel, name), tid); }
 
+    /// The table has a new file, and none of the rows that it had.
+    pub(crate) fn forget(&mut self, rel: u32) {
+        self.each.retain(|(r, _), _| *r != rel);
+        self.runs.retain(|r| r.rel != rel);
+    }
+
     /// Whether it has any row of this table.
     pub(crate) fn any(&self, rel: u32) -> bool {
         self.runs.iter().any(|r| r.rel == rel) || self.each.range((rel, (0, 0))..).next().map_or(false, |((r, _), _)| *r == rel)

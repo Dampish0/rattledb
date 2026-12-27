@@ -26,7 +26,7 @@ fn inside<T>(m: &mut Mutex<T>) -> &mut T {
 }
 
 /// A leaf is split beyond this many entries or bytes.
-const ENTRIES: usize = 128;
+pub(crate) const ENTRIES: usize = 128;
 const BYTES: usize = 256 * 1024;
 /// A leaf notes this many changes beside its entries before it copies them.
 const NOTES: usize = 16;
@@ -2037,6 +2037,12 @@ pub(crate) fn cut<L: Loose>(items: Vec<L>) -> Vec<Cut<L::Entry>> {
 }
 
 impl<T: Entry> Cut<T> {
+    /// One leaf with these entries, no more than `ENTRIES`.
+    pub(crate) fn leaf(items: Vec<T>) -> Cut<T> {
+        let bytes = items.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+        Cut::of(items,bytes)
+    }
+
     fn of(mut items: Vec<T>, bytes: usize) -> Cut<T> {
         let held = tidy(&mut items);
         Cut { items: Arc::new(items), bytes, held }
@@ -2215,6 +2221,33 @@ impl Keys {
         }
         if !part.is_empty() { all.push(part); }
         Ok(all)
+    }
+
+    /// The same for part `part` of `of` of the pairs, where every row has
+    /// another address and the addresses follow each other as before.
+    pub(crate) fn carried(pages: &Pages<PairEntry>, part: usize, of: usize, to: &dyn Fn(Tid) -> Result<Tid,SqlError>) -> Result<Keys,SqlError> {
+        let mut all = Keys { parts: Vec::with_capacity(pages.count() / of.max(1) / (ENTRIES / 2)), len: 0, bytes: 0 };
+        let mut some = Vec::with_capacity(ENTRIES / 2);
+        pages.scan_part(part,of,|((key,tid),())| {
+            all.bytes = all.bytes.saturating_add(key.as_slice().len());
+            all.len = all.len.saturating_add(1);
+            some.push(((key.clone(),to(*tid)?),()));
+            if some.len() >= ENTRIES / 2 { all.push(std::mem::replace(&mut some,Vec::with_capacity(ENTRIES / 2))); }
+            Ok(true)
+        })?;
+        if !some.is_empty() { all.push(some); }
+        Ok(all)
+    }
+
+    /// Those that follow each other as one.
+    pub(crate) fn joined(all: Vec<Keys>) -> Keys {
+        let mut one = Keys { parts: Vec::new(), len: 0, bytes: 0 };
+        for keys in all {
+            one.len = one.len.saturating_add(keys.len);
+            one.bytes = one.bytes.saturating_add(keys.bytes);
+            one.parts.extend(keys.parts);
+        }
+        one
     }
 
     fn push(&mut self, mut part: Vec<PairEntry>) {

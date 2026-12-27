@@ -69,7 +69,7 @@ impl Engine {
     pub(crate) fn portable(&self, b: &Bound) -> bool { join::repeatable(b) && self.self_contained(b) }
 
     /// The same if helpers get the values of the parts that `given` names.
-    fn portable_with(&self, b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool { join::repeatable_with(b,given) && self.self_contained(b) }
+    pub(crate) fn portable_with(&self, b: &Bound, given: &dyn Fn(&Bound) -> bool) -> bool { join::repeatable_with(b,given) && self.self_contained(b) }
 
     fn self_contained(&self, b: &Bound) -> bool {
         plain(b.ty) && match &b.kind {
@@ -82,10 +82,13 @@ impl Engine {
     /// An engine that can evaluate portable expressions in another thread,
     /// over part `part` of `of` of what `view` has.
     fn helper(&self, view: store::SnapshotGuard, part: usize, of: usize, memory: memory::Meter) -> Engine {
+        // Random numbers of its own, so that none waits for another.
+        let mut settings = self.settings.clone();
+        settings.prng = Default::default();
         Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),
             view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
-            settings: self.settings.clone(),tx_start: self.tx_start,stmt_start: self.stmt_start,
+            settings,tx_start: self.tx_start,stmt_start: self.stmt_start,
             patterns: Mutex::new(regex::Cache::new(32)),zone_memo: Mutex::new(None),
             spaces: Default::default(),virtuals: self.virtuals.clone(),started: self.started,
             tables: Default::default(),objects: Default::default(),store: None,replication: None,reserved: BTreeSet::new(),admin: false,changed_catalog: false,
@@ -183,6 +186,11 @@ pub(crate) fn divided<T: Send>(engine: &Execution, table: &Table, index: Option<
 /// statistics about the scan.
 pub(crate) fn maintained<T: Send>(engine: &Execution, table: &Table, work: &Work<T>, merge: impl FnMut(T) -> Result<(),SqlError>) -> Result<bool,SqlError> {
     dealt(engine,table,allowed(engine,table,None,"max_parallel_maintenance_workers"),work,merge,|| (),&mut None)
+}
+
+/// The threads that may help to write a table anew.
+pub(crate) fn maintainers(engine: &Execution, table: &Table) -> Crew {
+    Crew::hired(allowed(engine,table,None,"max_parallel_maintenance_workers"),engine.engine.settings.whole("max_parallel_workers"))
 }
 
 /// Does what `divided` says between `begin` and setting `read`, the number
