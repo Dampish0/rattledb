@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use storage::{page, BufferPool, Page, WriteGuard};
 use types::{SqlError, Value};
 use crate::{corrupt, internal, invalid, key, BtreeOp, Spec, Tid};
-use crate::node::{self, Item, Meta, Node, Plan, Split, CAPACITY, MAX_HEIGHT, MAX_KEY};
+use crate::node::{self, Divide, Item, Meta, Node, Plan, Split, CAPACITY, MAX_HEIGHT, MAX_KEY};
 use crate::raw::{Leaf, Raw};
 
 /// Return the strictly increasing, nonzero WAL end LSN. Never reenter the pool.
@@ -92,7 +92,7 @@ impl Btree {
     }
 
     /// The structural edit that this page still waits for.
-    fn outstanding(&self, meta: &Meta, n: u32, p: &Page) -> Option<BtreeOp> {
+    pub(crate) fn outstanding(&self, meta: &Meta, n: u32, p: &Page) -> Option<BtreeOp> {
         if page::lsn(p) < meta.lsn { meta.pending.as_ref().and_then(|s| s.step(n)) } else { None }
     }
 
@@ -267,9 +267,9 @@ impl Btree {
 
     /// Split existing entries only. Before BeginSplit all newly written pages
     /// are unreachable. Afterwards the plan suffices to reconstruct every edit.
-    fn split(&self, meta: &mut Meta, n: u32, node: &Node, rising: bool, parent: (u32, u16),
+    fn split(&self, meta: &mut Meta, n: u32, node: &Node, place: Divide<'_>, parent: (u32, u16),
         horizon: u64, append: &mut Append<'_>) -> Result<(), SqlError> {
-        let (keep, separator, other) = node.split(n, rising)?;
+        let (keep, separator, other) = node.split(n, place)?;
         if parent.0 == 0 && meta.height >= MAX_HEIGHT {
             return Err(SqlError::new("54000", "btree height limit exceeded".to_string()));
         }
@@ -315,7 +315,8 @@ impl Btree {
     /// With exclusive structural access, split unsafe nodes on the way down.
     /// Each parent has room for even a maximum-size separator. No ancestor
     /// needs to remain pinned, even when the path is deeper than the pool.
-    pub(crate) fn make_room(&self, meta: &mut Meta, key: &[u8], horizon: u64, append: &mut Append<'_>)
+    /// `many` says that more keys will follow right after this one.
+    pub(crate) fn make_room(&self, meta: &mut Meta, key: &[u8], many: bool, horizon: u64, append: &mut Append<'_>)
         -> Result<(), SqlError> {
         let mut n = meta.root;
         let mut parent = (0, 0);
@@ -326,9 +327,8 @@ impl Btree {
             }
             let need = if level == 0 { key.len() + 2 } else { MAX_KEY + 6 };
             if node.used() + need > CAPACITY {
-                let rising = level == 0 && node.right == 0
-                    && node.items.last().map_or(false, |i| i.key.as_slice() < key);
-                self.split(meta, n, &node, rising, parent, horizon, append)?;
+                let place = if level == 0 { divide(&node, key, many) } else { Divide::Middle };
+                self.split(meta, n, &node, place, parent, horizon, append)?;
                 if level == 0 {
                     return Ok(());
                 }
@@ -384,7 +384,7 @@ impl Btree {
         if let Some(result) = self.try_insert(&meta, &key, *lock, append)? {
             return Ok(result);
         }
-        self.make_room(&mut meta, &key, *lock, append)?;
+        self.make_room(&mut meta, &key, false, *lock, append)?;
         self.try_insert(&meta, &key, *lock, append)?.ok_or_else(internal)
     }
 
@@ -414,4 +414,12 @@ impl Btree {
             return Ok(true);
         }
     }
+}
+
+/// Where to divide a full leaf that `key` belongs in.
+fn divide<'a>(leaf: &Node, key: &'a [u8], many: bool) -> Divide<'a> {
+    if leaf.items.last().map_or(false, |i| i.key.as_slice() < key) && (many || leaf.right == 0) { return Divide::Rising; }
+    // The right side gets the key, so it must be the smaller one.
+    let below = leaf.items.iter().take_while(|i| i.key.as_slice() < key).fold(0usize, |n, i| n.saturating_add(i.size()));
+    if many && below >= leaf.used() / 2 { Divide::Before(key) } else { Divide::Middle }
 }

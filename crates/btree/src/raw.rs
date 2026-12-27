@@ -4,7 +4,7 @@
 
 use storage::{heap_page, Page};
 use types::SqlError;
-use crate::corrupt;
+use crate::{corrupt, key, Tid};
 use crate::node::{put, Cursor, Head, Node, CAPACITY, MAX_KEY, NODE};
 
 /// A stored node.
@@ -60,6 +60,17 @@ impl<'a> Raw<'a> {
         }
         c.end()?;
         Ok(Place { slot: self.head.count, at: self.body.len(), child, size: 0 })
+    }
+
+    /// Whether these are the neighbours and the pairs, and nothing else.
+    pub fn holds(&self, left: u32, right: u32, pairs: &[(&[u8], Tid)]) -> bool {
+        if self.head.left != left || self.head.right != right || self.head.count != pairs.len() { return false; }
+        let mut c = Cursor(self.body);
+        for (key, tid) in pairs {
+            let Ok((k, _)) = c.entry(self.head.level) else { return false; };
+            if key::unpack(k) != Ok((*key, *tid)) { return false; }
+        }
+        c.end().is_ok()
     }
 
     pub fn fits(&self, key: &[u8]) -> bool {

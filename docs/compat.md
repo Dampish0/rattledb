@@ -384,7 +384,7 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   pages at the end of a heap stay (PostgreSQL cuts them off). Index pages
   that became empty are used again, apart from inner pages and the first leaf
   under each ([btree](btree.md#pages-used-again)). `VACUUM FULL` rewrites the
-  table and its indexes. Both hold off writers, and `VACUUM FULL` waits for every open
+  table and its indexes. It holds off writers of all tables, and waits for every open
   transaction of the database, not just those that used the table
   ([space](statistics.md#analyze-and-vacuum)).
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and

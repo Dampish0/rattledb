@@ -18,6 +18,8 @@ use store::{SnapshotGuard, Csn, Budget, locks::{self,Client,Resource}};
 mod prepared;
 #[path = "importing.rs"]
 mod importing;
+#[path = "vacuuming.rs"]
+pub mod vacuuming;
 
 struct Probe(Watch,engine::Limits,Arc<AtomicBool>);
 

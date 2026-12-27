@@ -3,7 +3,8 @@
 use storage::{page, Page};
 use types::{SqlError, Value};
 use crate::{internal, invalid, key, node, BtreeOp, Btree, NewPair, Tid};
-use crate::node::{separator, Item, Node, CAPACITY, MAX_HEIGHT};
+use crate::raw::Raw;
+use crate::node::{separator, Item, Meta, Node, CAPACITY, MAX_HEIGHT};
 
 /// How many leaves are made and logged before they go into the pool.
 const TOGETHER: usize = 512;
@@ -29,6 +30,11 @@ impl Leaf<'_> {
     /// The page. Needs nothing but the pairs, so any thread can make it.
     pub fn page(&self) -> Result<Box<Page>, SqlError> { node::leaf(self.left, self.right, self.pairs) }
 
+    /// Whether this is the page.
+    pub fn is(&self, page: &Page) -> bool {
+        Raw::leaf(page).map_or(false, |raw| raw.holds(self.left, self.right, self.pairs))
+    }
+
     fn edge(&self) -> Result<Edge, SqlError> {
         let end = |pair: Option<&(&[u8], Tid)>| pair.map(|(k, tid)| key::physical(k.to_vec(), *tid)).unwrap_or_default();
         Ok(Edge { block: self.block, low: end(self.pairs.first()), high: end(self.pairs.last()) })
@@ -53,7 +59,92 @@ struct Cut {
     end: usize,
 }
 
+/// Whether pairs rise and none has a key that another one may not have.
+pub fn distinct(pairs: &[NewPair]) -> Result<bool, SqlError> {
+    let mut last: Option<&NewPair> = None;
+    for p in pairs {
+        if let Some(l) = last {
+            if l.bytes() >= p.bytes() { return Ok(false); }
+            if (l.alone() || p.alone()) && l.parts()?.0 == p.parts()?.0 { return Ok(false); }
+        }
+        last = Some(p);
+    }
+    Ok(true)
+}
+
+/// The pairs of a small tree and many new `distinct` ones as one list. None
+/// if a pair is in both or a key is there twice that must not be.
+fn merged<'a>(old: &'a [NewPair], new: &'a [NewPair]) -> Result<Option<Vec<(&'a [u8], Tid)>>, SqlError> {
+    let mut all: Vec<(&[u8], Tid)> = Vec::with_capacity(old.len().saturating_add(new.len()));
+    let mut rest = new;
+    for o in old {
+        let (before, behind) = rest.split_at_checked(rest.partition_point(|p| p.bytes() < o.bytes())).ok_or_else(internal)?;
+        for p in before { all.push(p.parts()?); }
+        rest = behind;
+        // Equal keys are side by side.
+        let pair = o.parts()?;
+        for p in [before.last(), behind.first()].into_iter().flatten() {
+            if p.bytes() == o.bytes() || p.alone() && p.parts()?.0 == pair.0 { return Ok(None); }
+        }
+        all.push(pair);
+    }
+    for p in rest { all.push(p.parts()?); }
+    Ok(Some(all))
+}
+
+/// The leaves that `fill` makes of these pairs if it gets the blocks from
+/// `first` on.
+pub fn outline<'a>(pairs: &'a [(&'a [u8], Tid)], first: u32) -> Vec<Leaf<'a>> {
+    let target = CAPACITY * 90 / 100;
+    let mut leaves = Vec::new();
+    let (mut block, mut left) = (first, 0);
+    let (mut from, mut used) = (0usize, 0usize);
+    for (n, (k, _)) in pairs.iter().enumerate() {
+        let size = k.len().saturating_add(8);
+        if used > 0 && used.saturating_add(size) > target {
+            let right = block.saturating_add(1);
+            leaves.push(Leaf { block, left, right, pairs: pairs.get(from..n).unwrap_or_default() });
+            (left, block) = (block, right);
+            (from, used) = (n, 0);
+        }
+        used = used.saturating_add(size);
+    }
+    leaves.push(Leaf { block, left, right: 0, pairs: pairs.get(from..).unwrap_or_default() });
+    leaves
+}
+
 impl Btree {
+    /// The first block that `fill` would take and the pairs that are there
+    /// already. None if there are more than `most` of them, or more levels
+    /// than two, or free pages, which only `insert_run` uses.
+    pub fn room_to_fill(&self, most: usize) -> Result<Option<(u32, Vec<NewPair>)>, SqlError> {
+        let first = self.pool.files().num_pages(self.rel)?.max(1);
+        Ok(self.contents(&self.meta()?, most)?.map(|(old, _)| (first, old)))
+    }
+
+    /// All pairs of a small tree, in order, and its blocks.
+    fn contents(&self, meta: &Meta, most: usize) -> Result<Option<(Vec<NewPair>, Vec<u32>)>, SqlError> {
+        if meta.height > 2 || meta.pending.is_some() || meta.free != 0 { return Ok(None); }
+        let mut pairs = Vec::new();
+        let mut blocks = Vec::new();
+        if meta.root == 0 { return Ok(Some((pairs, blocks))); }
+        blocks.push(meta.root);
+        let mut leaves = vec![meta.root];
+        if meta.height == 2 {
+            let root = self.read(meta, meta.root)?;
+            leaves.clear();
+            for slot in 0..=root.items.len() { leaves.push(root.child(slot)?); }
+            blocks.extend(leaves.iter().copied());
+        }
+        for block in leaves {
+            let leaf = self.read(meta, block)?;
+            if leaf.level != 0 { return Err(crate::corrupt()); }
+            for item in leaf.items { pairs.push(NewPair::stored(item.key)); }
+            if pairs.len() > most { return Ok(None); }
+        }
+        Ok(Some((pairs, blocks)))
+    }
+
     /// Build an empty index from entries sorted by encoded key then TID.
     /// The leaf fillfactor defaults to 90. Inner pages use a 70% target.
     pub fn bulk_build(&self, entries: &[(Vec<Value>, Tid)], fillfactor: Option<u8>,
@@ -74,21 +165,26 @@ impl Btree {
         self.load(entries.map(|(key, tid)| (key, tid, false)), None, pages)
     }
 
-    /// Whether no pair has been added since the index was made.
-    pub fn is_new(&self) -> Result<bool, SqlError> {
-        let meta = self.meta()?;
-        Ok(meta.root == 0 || meta.height == 1 && meta.pending.is_none() && self.read(&meta, meta.root)?.items.is_empty())
-    }
-
-    /// Fill an index that `is_new` with pairs in rising order. Each page is
-    /// written once, and none can be reached before the last.
-    pub fn fill(&self, pairs: &[NewPair], pages: &mut dyn NewPages) -> Result<(), SqlError> {
-        let mut all = Vec::with_capacity(pairs.len());
-        for p in pairs {
-            let (key, tid) = p.parts()?;
-            all.push((key, tid, p.alone()));
+    /// Add `distinct` pairs to an index that has `room_to_fill` for
+    /// `most`: a new tree takes the place of the old one, whose blocks become
+    /// free. Each page is written once, and none can be reached before the
+    /// last. False if a pair can't be added; then nothing has changed.
+    pub fn fill(&self, pairs: &[NewPair], most: usize, pages: &mut dyn NewPages) -> Result<bool, SqlError> {
+        let lock = self.structure.write().map_err(|_| internal())?;
+        let Some((old, blocks)) = self.contents(&self.meta()?, most)? else {
+            return Err(invalid("the index has too many entries to be filled"));
+        };
+        let Some(all) = merged(&old, pairs)? else { return Ok(false); };
+        self.build(*lock, all.into_iter().map(|(k, tid)| (k, tid, false)), None, pages)?;
+        // A crash in here loses these blocks until the index is rebuilt.
+        let mut free = 0;
+        let mut append = |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op);
+        for block in &blocks {
+            self.write(*block, BtreeOp::FullImage(node::free_page(free)?), *lock, &mut append)?;
+            free = *block;
         }
-        self.load(all.into_iter(), None, pages)
+        if !blocks.is_empty() { self.write(0, BtreeOp::SetFree { free }, *lock, &mut append)?; }
+        Ok(true)
     }
 
     fn load<'a, I>(&self, entries: I, fillfactor: Option<u8>, pages: &mut dyn NewPages) -> Result<(), SqlError>
@@ -98,11 +194,19 @@ impl Btree {
             return Err(invalid("btree fillfactor must be between 10 and 100"));
         }
         let lock = self.structure.write().map_err(|_| internal())?;
-        let mut meta = self.meta()?;
+        let meta = self.meta()?;
         if meta.root != 0 && (meta.height != 1 || meta.pending.is_some()
             || !self.read(&meta, meta.root)?.items.is_empty()) {
             return Err(invalid("bulk build requires an empty index"));
         }
+        self.build(*lock, entries, fillfactor, pages)
+    }
+
+    /// Write a tree of these entries in place of what there is.
+    fn build<'a, I>(&self, horizon: u64, entries: I, fillfactor: Option<u8>, pages: &mut dyn NewPages) -> Result<(), SqlError>
+    where I: Iterator<Item = (&'a [u8], Tid, bool)> {
+        let factor = fillfactor.unwrap_or(90);
+        let mut meta = self.meta()?;
         self.reserve_meta()?;
         let target = CAPACITY * factor as usize / 100;
         let mut level = Vec::new();
@@ -131,7 +235,7 @@ impl Btree {
                 block = next;
                 used = 0;
                 if cuts.len() >= TOGETHER {
-                    self.store_leaves(&pairs, &cuts, *lock, pages, &mut level)?;
+                    self.store_leaves(&pairs, &cuts, horizon, pages, &mut level)?;
                     pairs.clear();
                     cuts.clear();
                 }
@@ -140,18 +244,18 @@ impl Btree {
             pairs.push((k, tid));
         }
         cuts.push(Cut { block, left, right: 0, end: pairs.len() });
-        self.store_leaves(&pairs, &cuts, *lock, pages, &mut level)?;
+        self.store_leaves(&pairs, &cuts, horizon, pages, &mut level)?;
         meta.height = 1;
         let mut append = |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op);
         while level.len() > 1 {
             if meta.height >= MAX_HEIGHT {
                 return Err(SqlError::new("54000", "btree height limit exceeded".to_string()));
             }
-            level = self.parents(level, meta.height, *lock, &mut append)?;
+            level = self.parents(level, meta.height, horizon, &mut append)?;
             meta.height += 1;
         }
         meta.root = level.first().ok_or_else(internal)?.block;
-        self.write(0, BtreeOp::InitMeta(meta.image()?), *lock, &mut append)?;
+        self.write(0, BtreeOp::InitMeta(meta.image()?), horizon, &mut append)?;
         Ok(())
     }
 

@@ -50,6 +50,10 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
 - Connecting costs the server less, most of all when many clients connect at once, since the threads of ended sessions serve the next ones. A session that has been idle for 5 seconds gives back the memory that large results left behind, and an idle one that listens to a channel no longer wakes up a hundred times a second.
 - Loading and unloading use several threads: `COPY FROM` and `CREATE INDEX` take about half as long as before, and so does `COPY TO`, which sends a table's rows while it reads them instead of collecting them in memory first. `max_parallel_maintenance_workers` now limits the threads that build an index.
+- `VACUUM` and `VACUUM ANALYZE` run beside writers and take a fraction of the time. `VACUUM FULL` still holds writers off.
+- A large `COPY` or `INSERT ... SELECT` holds other sessions' commits up for about 10 to 25 ms instead of 100 or more, since most of its work is done before its turn comes.
+- `TRUNCATE` and the forms of `ALTER TABLE` that write every row take a fraction of the time, since the table gets a new file. `DELETE` of many rows is several times faster.
+- `ADD CHECK`, `SET NOT NULL` and loads into a table with CHECK constraints are several times faster.
 - Queries on the system catalogs read only the rows they need.
 - Joins on computed values look up equal values instead of comparing every pair of rows.
 - Indexes and partition pruning work with expressions that have one value for the whole query, such as `$1 + 1` or `now() - interval '1 day'`.

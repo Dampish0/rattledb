@@ -98,7 +98,8 @@ impl crate::Store {
 }
 
 impl Txn {
-    fn cluster(&self) -> Result<Arc<Shared>, SqlError> {
+    /// The store, for what a snapshot reader may do beside its snapshot too.
+    pub(crate) fn cluster(&self) -> Result<Arc<Shared>, SqlError> {
         self.owner.clone().or_else(|| self.sequencer.as_ref().map(|s| s.shared().clone()))
             .ok_or_else(|| SqlError::new("25006", "transaction IDs are not available here".to_string()))
     }

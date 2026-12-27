@@ -46,8 +46,10 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
 - `rebuild(pairs, append)` is `bulk_build` from encoded keys, as `range` gives
   them. It accepts equal keys: the caller has checked them, at insertion or,
   for a new index, after sorting them.
-- `fill(pairs, pages)` does the same for a tree that has no pairs, which
-  `is_new` finds out. The caller has logged the pairs' undo.
+- `fill(pairs, most, pages)` does the same for new pairs and those of a tree
+  that has at most `most`, two levels and no free pages, which `room_to_fill`
+  finds out. The old tree's blocks become free pages. The caller has logged the
+  new pairs' undo.
 - These three hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
   whose blocks are already reserved and returns each page with the end of its log
   record, so that the caller can have several threads encode them. `append`
@@ -159,8 +161,9 @@ A leaf goes in one plan, which is logged and finished like a split's:
 A split first logs SetFree with the second page of the list, then writes the
 page. A crash between the two loses that one page until the index is rebuilt.
 
-- Each step holds the structure latch exclusively, for the leaves of one inner
-  page (at most a few hundred). Others can work on the index between steps.
+- `emptied` tells first where there is something to free. Each step of `sweep`
+  holds the structure latch exclusively and frees at most as many leaves of one
+  inner page as the caller says. Others can work on the index between steps.
 - The first child of an inner page stays, as its range has no left neighbor
   under the same parent, and so do inner pages. After a queue has moved on,
   one inner page and one leaf stay per few hundred freed leaves.

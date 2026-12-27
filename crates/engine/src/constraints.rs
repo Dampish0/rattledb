@@ -101,6 +101,25 @@ pub(super) fn references(expr: &Bound) -> BTreeSet<usize> {
     found
 }
 
+/// The checks of the table that a statement writes, bound at the first row.
+/// They are bound again if a trigger changes a function meanwhile.
+#[derive(Default)]
+pub(super) struct Bounds(RefCell<(usize,BTreeMap<u32,std::sync::Arc<Bound>>)>);
+
+impl Bounds {
+    fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
+        if let Ok(known) = self.0.try_borrow() {
+            if known.0 == db.edits { if let Some(b) = known.1.get(&oid) { return Ok(b.clone()); } }
+        }
+        let bound = std::sync::Arc::new(db.row_check(oid,t,expr)?);
+        if let Ok(mut known) = self.0.try_borrow_mut() {
+            if known.0 != db.edits { *known = (db.edits,BTreeMap::new()); }
+            known.1.insert(oid,bound.clone());
+        }
+        Ok(bound)
+    }
+}
+
 fn missing(name: &str, table: &Table) -> SqlError {
     SqlError::new("42704",format!("constraint \"{}\" of relation \"{}\" does not exist",name,table.name))
 }
@@ -208,28 +227,45 @@ impl Engine {
         let i = t.rules.iter().position(|r| r.name == name).ok_or_else(|| missing(name,t))?;
         let rule = t.rules.get(i).ok_or_else(no_transaction)?;
         if rule.valid { return Ok(()); }
-        // A check may call a function, which needs the transaction.
+        if let Test::Check(expr) = &rule.test {
+            let violated = || SqlError::new("23514",format!("check constraint \"{}\" of relation \"{}\" is violated by some row",name,t.name))
+                .with_constraint(self.space_name(t.schema),&t.name,name);
+            let bound = self.row_check(rule.oid,t,expr)?;
+            let exec = Execution::new(self);
+            if bound.can_call() {
+                // The function needs the transaction.
+                let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
+                for (_,row) in rows {
+                    self.check_cancel()?;
+                    if matches!(eval(&exec,&bound,&row,&[])?,Value::Bool(false)) { return Err(violated()); }
+                }
+            } else {
+                let mut keep = vec![false; t.columns.len()];
+                if !query::mark_columns(&bound,&mut keep) { keep.clear(); }
+                self.tx()?.visit_wanted(t.oid,&keep,|_,row| {
+                    params::check_cancel(self.cancel.as_deref())?;
+                    t.complete(row);
+                    if matches!(eval(&exec,&bound,row,&[])?,Value::Bool(false)) { return Err(violated()); }
+                    Ok(true)
+                })?;
+            }
+            t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
+            return Ok(());
+        }
         let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
         for (_,row) in rows {
             self.check_cancel()?;
-            match &rule.test {
-                Test::Check(expr) => {
-                    if matches!(eval(&Execution::new(self),&self.row_check(rule.oid,t,expr)?,&row,&[])?,Value::Bool(false)) {
-                        return Err(SqlError::new("23514",format!("check constraint \"{}\" of relation \"{}\" is violated by some row",name,t.name))
-                            .with_constraint(self.space_name(t.schema),&t.name,name));
-                    }
-                }
-                Test::Foreign(f) => self.check_foreign(t,&row,f,name)?,
-            }
+            if let Test::Foreign(f) = &rule.test { self.check_foreign(t,&row,f,name)?; }
         }
         t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
         Ok(())
     }
 
-    pub(super) fn checks(&self, t: &Table, row: &[Value], visible:&Visibility) -> Result<(),SqlError> {
+    /// Test the checks of `t` on a new row. `known` is the statement's own.
+    pub(super) fn checks(&self, t: &Table, row: &[Value], visible:&Visibility, known: &Bounds) -> Result<(),SqlError> {
         for rule in &t.rules {
             if let Test::Check(expr) = &rule.test {
-                if matches!(eval(&Execution::new(self),&self.row_check(rule.oid,t,expr)?,row,&[])?,Value::Bool(false)) {
+                if matches!(eval(&Execution::new(self),&*known.get(self,t,rule.oid,expr)?,row,&[])?,Value::Bool(false)) {
                     return Err(visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule.name))
                         .with_constraint(self.space_name(t.schema),&t.name,&rule.name),t,row));
                 }

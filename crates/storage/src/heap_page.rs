@@ -234,6 +234,17 @@ pub fn delete(p: &mut Page, slot: u16) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// Delete several rows. One that isn't there is an error, and the page is of
+/// no use then.
+pub(crate) fn delete_all(p: &mut Page, slots: &[u16]) -> Result<(), SqlError> {
+    validate(p)?;
+    for slot in slots {
+        get(p, *slot)?.ok_or_else(corrupt)?;
+        set_line(p, *slot, 0, 0, DEAD);
+    }
+    Ok(())
+}
+
 /// Repack in slot order, optionally replacing one row. Build the new image
 /// separately so a failed growth leaves the old bytes intact.
 fn pack(p: &mut Page, change: Option<(u16, &[u8])>) -> Result<bool, SqlError> {
@@ -334,7 +345,7 @@ pub(crate) fn fill(p: &mut Page, rows: &[&[u8]]) -> Result<Vec<u16>, SqlError> {
 }
 
 /// How many of these tuples, from the first on, a new page takes.
-pub(crate) fn fitting(rows: &[&[u8]]) -> usize {
+pub fn fitting(rows: &[&[u8]]) -> usize {
     let mut used = HEADER_SIZE;
     rows.iter().take_while(|row| {
         used = used.saturating_add(LINE).saturating_add(row.len());

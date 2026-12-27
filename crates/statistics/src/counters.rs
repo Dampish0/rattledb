@@ -121,6 +121,8 @@ struct Delta {
     ins: i64,
     upd: i64,
     del: i64,
+    /// All rows went before these changes.
+    emptied: bool,
 }
 
 /// A session's unflushed work: counts, and the row changes whose effect on
@@ -326,11 +328,21 @@ impl Counters {
         });
     }
 
-    pub fn deleted(&self, table: u32) {
+    pub fn deleted(&self, table: u32) { self.deleted_many(table, 1); }
+
+    pub fn deleted_many(&self, table: u32, rows: i64) {
         self.pend(|p| {
             let t = p.tables.entry(table).or_default();
-            add(&mut t.del, 1);
-            add(&mut p.changes.entry(table).or_default().del, 1);
+            add(&mut t.del, rows);
+            add(&mut p.changes.entry(table).or_default().del, rows);
+        });
+    }
+
+    /// TRUNCATE took all rows. As in PostgreSQL, none of them counts as
+    /// deleted, and with COMMIT the table has neither live nor dead ones.
+    pub fn truncated(&self, table: u32) {
+        self.pend(|p| {
+            p.changes.insert(table, Delta { emptied: true, ..Delta::default() });
         });
     }
 
@@ -412,6 +424,7 @@ impl Counters {
             let (ins, upd, del) = (d.ins, d.upd, d.del);
             let t = pick(hub, local, id).tables.entry(id).or_default();
             if commit {
+                if d.emptied { t.live = 0; t.dead = 0; }
                 add(&mut t.modified, ins.saturating_add(upd).saturating_add(del));
                 add(&mut t.live, ins.saturating_sub(del));
                 add(&mut t.dead, upd.saturating_add(del));

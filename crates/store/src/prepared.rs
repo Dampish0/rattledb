@@ -370,7 +370,8 @@ impl Txn {
                     Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) => return Err(corrupt()),
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                    | Edit::Load(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));
         }

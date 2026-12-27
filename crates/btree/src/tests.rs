@@ -495,7 +495,7 @@ fn sweep(tree: &Btree, append: &mut Append<'_>) -> u32 {
     let mut freed = 0;
     let mut from: Option<Vec<u8>> = None;
     loop {
-        let step = tree.sweep(from.as_deref(), append).unwrap();
+        let step = tree.sweep(from.as_deref(), u32::MAX, append).unwrap();
         freed += step.freed;
         if step.next.is_none() {
             return freed;
@@ -691,7 +691,8 @@ fn runs_follow_the_model() {
         } else {
             let gone: Vec<NewPair> = keys.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
             let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
-            tree.delete_run(&gone, &mut append).unwrap();
+            let known = keys.iter().filter(|k| model.contains(*k)).count();
+            assert!(tree.delete_run(&gone, &mut append) == Ok(known));
             for k in &keys { model.remove(k); }
         }
         tree.check().unwrap();
@@ -724,6 +725,79 @@ fn rising_keys_fill_leaves() {
         let size: usize = pairs.iter().map(|p| p.bytes().len() + 2).sum();
         let pages = tree.pool.files().num_pages(1).unwrap() as usize;
         assert!(pages * PAGE_SIZE * 8 / 10 < size + 4 * PAGE_SIZE);
+    }
+}
+
+/// A long run between two keys of a full tree leaves pages behind that are
+/// two thirds full at least.
+#[test]
+fn runs_between_keys_fill_leaves() {
+    let s = spec(Type::Int4, true);
+    let (tree, log) = start("between", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let pair = |k: i32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (k as u32, 1), true);
+    let old: Vec<NewPair> = (0..5000).map(|k| pair(k * 20_000)).collect();
+    assert!(tree.insert_run(&old, &mut append) == Ok(true));
+    let before = tree.pool.files().num_pages(1).unwrap() as usize;
+    let new: Vec<NewPair> = (1..19_000).map(|k| pair(k + 40_000_000)).collect();
+    for part in new.chunks(5000) { assert!(tree.insert_run(part, &mut append) == Ok(true)); }
+    tree.check().unwrap();
+    let size: usize = new.iter().map(|p| p.bytes().len() + 2).sum();
+    let pages = tree.pool.files().num_pages(1).unwrap() as usize - before;
+    assert!(pages * PAGE_SIZE * 2 / 3 < size + 4 * PAGE_SIZE);
+}
+
+/// `fill` puts new pairs and those of a small tree into one new tree, and the
+/// old one's blocks are used again. What it can't add changes nothing.
+#[test]
+fn small_trees_are_filled_as_a_whole() {
+    for count in [0, 1, 200, 3000] {
+        let s = spec(Type::Int4, true);
+        let (tree, log) = start(&format!("small{}", count), 16, s.clone());
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let pair = |k: i32, n: u32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (n, 1), true);
+        let old: Vec<NewPair> = (0..count).map(|k| pair(k * 6, 1)).collect();
+        assert!(tree.insert_run(&old, &mut append) == Ok(true));
+        if count > 0 { assert!(tree.room_to_fill(count as usize - 1).unwrap().is_none()); }
+        let (_, there) = tree.room_to_fill(3000).unwrap().unwrap();
+        assert!(there.iter().map(|p| p.bytes()).eq(old.iter().map(|p| p.bytes())));
+        let mut new: Vec<NewPair> = (0..10_000).map(|k| pair(k * 2 + 1, 2)).collect();
+        if count > 0 {
+            for n in [0, 2] {
+                let clash = [pair(0, n)];
+                let records = log.0.lock().unwrap().len();
+                assert!(tree.fill(&clash, 3000, &mut Each(&mut append)) == Ok(false));
+                assert!(log.0.lock().unwrap().len() == records);
+            }
+        }
+        let blocks = tree.pool.files().num_pages(1).unwrap().max(1) - 1;
+        assert!(tree.fill(&new, 3000, &mut Each(&mut append)) == Ok(true));
+        tree.check().unwrap();
+        let mut free = 0;
+        let mut next = tree.meta().unwrap().free;
+        while next != 0 {
+            free += 1;
+            let g = tree.pool.pin_read(1, next).unwrap();
+            next = node::next_free(g.page().unwrap()).unwrap();
+        }
+        assert!(free == blocks);
+        new.extend(old);
+        new.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        let mut found = Vec::new();
+        tree.range(Unbounded, Unbounded, Forward, |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }).unwrap();
+        assert!(found.len() == new.len());
+        assert!(found.iter().zip(&new).all(|(f, p)| p.parts() == Ok((f.0.as_slice(), f.1))));
+        let more: Vec<NewPair> = (50_000..60_000).map(|k| pair(k, 3)).collect();
+        assert!(tree.insert_run(&more, &mut append) == Ok(true));
+        assert!(tree.meta().unwrap().free == 0);
+        tree.check().unwrap();
+        let mut pages = BTreeMap::new();
+        replay(&log.0.lock().unwrap(), &mut pages);
+        tree.pool.flush_all().unwrap();
+        for (n, data) in &mut pages {
+            page::set_checksum(data);
+            assert!(*data == tree.pool.files().read_page(1, *n).unwrap());
+        }
     }
 }
 

@@ -79,6 +79,33 @@ impl Txn {
         self.append_many(new)
     }
 
+    /// `delete` for each of these rows of a table that `gathers`.
+    pub fn delete_many(&mut self, rel: u32, tids: &[Tid]) -> Result<(), SqlError> {
+        if !self.private.enabled {
+            let mut tids = tids.to_vec();
+            return self.delete_run(rel, &mut tids);
+        }
+        let mut gone = Vec::with_capacity(tids.len());
+        for tid in tids { gone.push((Edit::Row(rel, Some(*tid), None), Change::Row(rel, *tid, false, None))); }
+        self.append_many(gone)?;
+        self.touch(rel, tids);
+        Ok(())
+    }
+
+    /// Take out these pairs of `heap`'s rows: encoded keys, their values and
+    /// the addresses.
+    pub fn unpair_many(&mut self, heap: u32, index: u32, pairs: Vec<(Vec<u8>, Arc<Vec<Value>>, Tid)>) -> Result<(), SqlError> {
+        if !self.private.enabled {
+            let mut gone: Vec<_> = pairs.into_iter().map(|(bytes, key, tid)| (btree::NewPair::new(bytes, tid, false), tid, key)).collect();
+            return self.unpair_all(index, &mut gone);
+        }
+        let mut gone = Vec::with_capacity(pairs.len());
+        for (bytes, key, tid) in pairs {
+            gone.push((Edit::Pair(index, bytes, tid, false), Change::Pair(heap, index, tid, key, false)));
+        }
+        self.append_many(gone)
+    }
+
     /// A key as the index holds it.
     pub fn encoded_key(&self, index: u32, key: &[Value]) -> Result<Vec<u8>, SqlError> {
         match &self.snapshot {

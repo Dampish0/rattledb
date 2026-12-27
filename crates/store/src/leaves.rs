@@ -267,8 +267,13 @@ impl<T: Entry> Leaf<T> {
     fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> { Leaf::of(Arc::new(items),newest,home) }
 
     fn of(items: Arc<Vec<T>>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
-        let last = items.last().ok_or_else(corrupt)?.key().clone();
         let bytes = items.iter().try_fold(0usize, |n,e| n.checked_add(e.weight())).ok_or_else(corrupt)?;
+        Leaf::weighed(items,bytes,newest,home)
+    }
+
+    /// The same if somebody has added up what they weigh.
+    fn weighed(items: Arc<Vec<T>>, bytes: usize, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+        let last = items.last().ok_or_else(corrupt)?.key().clone();
         home.meter.add(bytes.saturating_add(SHELL));
         Ok(Leaf { last, newest, bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
             body: Mutex::new(Body { items: Some(items), place: None, columns: Vec::new(), extra: 0 }) })
@@ -771,14 +776,95 @@ impl<T: Entry> Pages<T> {
             if !behind && !rest.is_empty() { rest.remove(0); }
             leaves.extend(made);
             leaves.append(&mut rest);
-            // Like leaves, those that are divided get some room.
-            let most = if leaves.len() > LEAVES { LEAVES / 4 * 3 } else { LEAVES };
-            let twigs = Arc::make_mut(&mut self.twigs);
-            let rest = twigs.split_off(at.min(twigs.len()));
-            for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::new(some.to_vec(),&home.meter)?)); }
-            twigs.extend(rest.into_iter().skip(1));
+            self.regrow(at,&leaves,home)?;
         }
         Ok(())
+    }
+
+    /// Put these leaves in place of the twig at `at`, or at the end.
+    fn regrow(&mut self, at: usize, leaves: &[Arc<Leaf<T>>], home: &Home) -> Result<(),SqlError> {
+        // Like leaves, those that are divided get some room.
+        let most = if leaves.len() > LEAVES { LEAVES / 4 * 3 } else { LEAVES };
+        let twigs = Arc::make_mut(&mut self.twigs);
+        let rest = twigs.split_off(at.min(twigs.len()));
+        for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::new(some.to_vec(),&home.meter)?)); }
+        twigs.extend(rest.into_iter().skip(1));
+        Ok(())
+    }
+
+    /// `merge` for entries that were cut into leaves beforehand. They are
+    /// taken as they are if none that is here belongs between them.
+    pub(crate) fn lay(&mut self, parts: &[Cut<T>], newest: u64, home: &Home) -> Result<usize,SqlError> {
+        let mut weight = 0usize;
+        for p in parts { weight = weight.saturating_add(p.bytes); }
+        let (Some(first),Some(last)) = (parts.first(),parts.last()) else { return Ok(0); };
+        let (Some(first),Some(last)) = (first.items.first(),last.items.last()) else { return Ok(0); };
+        let at = self.twig(first.key()).min(self.twigs.len().saturating_sub(1));
+        let (mut leaves,i) = match self.twigs.get(at) {
+            Some(t) => (t.leaves.clone(),t.leaf(first.key())),
+            None => (Vec::new(),0),
+        };
+        let between = match leaves.get(i) {
+            Some(leaf) => match Leaf::load(leaf,false)?.first() { Some(e) => e.key() <= last.key(), None => true },
+            None => false,
+        };
+        if between {
+            let mut all = Vec::new();
+            for p in parts { all.extend_from_slice(&p.items); }
+            self.merge(all,home)?;
+            return Ok(weight);
+        }
+        let rest = leaves.split_off(i.min(leaves.len()));
+        for p in parts {
+            let leaf = Leaf::weighed(p.items.clone(),p.bytes,newest,home)?;
+            self.made.push(leaf.last.clone());
+            leaves.push(Arc::new(leaf));
+        }
+        leaves.extend(rest);
+        self.regrow(at,&leaves,home)?;
+        Ok(weight)
+    }
+
+    /// Take away entries, given by their keys in rising order. Each leaf is
+    /// copied once however many of them it loses. Returns what they weighed.
+    pub(crate) fn cut(&mut self, keys: &[T::Key], home: &Home) -> Result<usize,SqlError> {
+        // Nothing is ever handed out of a private set.
+        if home.cache.is_none() { self.made.clear(); }
+        let mut weight = 0usize;
+        let mut rest = keys;
+        while let Some(first) = rest.first() {
+            let at = self.twig(first).min(self.twigs.len().saturating_sub(1));
+            let twig = self.twigs.get(at).ok_or_else(corrupt)?.clone();
+            let mut leaves = Vec::with_capacity(twig.leaves.len());
+            let before = rest.len();
+            for leaf in &twig.leaves {
+                let mut count = 0usize;
+                for k in rest { if *k > leaf.last { break; } count = count.saturating_add(1); }
+                if count == 0 { leaves.push(leaf.clone()); continue; }
+                let (gone,later) = rest.split_at_checked(count).ok_or_else(corrupt)?;
+                rest = later;
+                let items = Leaf::load(leaf,false)?;
+                let mut left = Vec::with_capacity(items.len().saturating_sub(count));
+                let mut gone = gone.iter().peekable();
+                for e in items.iter() {
+                    if matches!(gone.peek(), Some(k) if *k == e.key()) {
+                        weight = weight.saturating_add(e.weight());
+                        gone.next();
+                    } else { left.push(e.clone()); }
+                }
+                // One that isn't there, or that was given twice.
+                if gone.next().is_some() { return Err(corrupt()); }
+                if left.is_empty() { continue; }
+                let leaf = Leaf::new(left,leaf.newest,home)?;
+                self.made.push(leaf.last.clone());
+                leaves.push(Arc::new(leaf));
+            }
+            if rest.len() == before { return Err(corrupt()); }
+            let twigs = Arc::make_mut(&mut self.twigs);
+            if leaves.is_empty() { twigs.remove(at); continue; }
+            *twigs.get_mut(at).ok_or_else(corrupt)? = Arc::new(Twig::new(leaves,&home.meter)?);
+        }
+        Ok(weight)
     }
 
     /// Add a leaf behind all others.
@@ -809,6 +895,39 @@ impl<T: Entry> Pages<T> {
             if !leaf.entered.swap(true,Ordering::Relaxed) { cache.enter(T::hold(leaf)); }
         }
     }
+}
+
+/// Entries that will be a leaf, and what they weigh.
+#[derive(Clone)]
+pub(crate) struct Cut<T: Entry> {
+    pub items: Arc<Vec<T>>,
+    bytes: usize,
+}
+
+/// Cut entries in rising order into leaves that have some room.
+pub(crate) fn cut<T: Entry>(items: Vec<T>) -> Vec<Cut<T>> {
+    let mut parts = Vec::new();
+    let mut part: Vec<T> = Vec::new();
+    let mut bytes = 0usize;
+    for e in items {
+        let weight = e.weight();
+        if !part.is_empty() && (part.len() >= ENTRIES / 4 * 3 || bytes.saturating_add(weight) > BYTES) {
+            parts.push(Cut { items: Arc::new(std::mem::take(&mut part)), bytes });
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(weight);
+        part.push(e);
+    }
+    if !part.is_empty() { parts.push(Cut { items: Arc::new(part), bytes }); }
+    parts
+}
+
+/// Many new rows of a heap and the pairs of its indexes, cut into leaves for
+/// the image. The numbers of the rows are still to be given.
+#[derive(Clone)]
+pub struct Fresh {
+    pub(crate) rows: Vec<Cut<Row>>,
+    pub(crate) pairs: Vec<(u32,Vec<Cut<Pair>>)>,
 }
 
 /// Leaves for these entries, with some room in each if one doesn't do.
@@ -1032,6 +1151,18 @@ mod tests {
                 }
             }
             assert!(matches!(finder.seek(&(vec![255; 9], (0, 0))), Ok(None)));
+            // Taken away together: all, some here and there, those of a stretch.
+            for some in [items.clone(), items.iter().step_by(5).cloned().collect(), items.iter().skip(40).take(400).cloned().collect::<Vec<_>>()] {
+                let (mut cut, mut one) = (merged.clone(), merged.clone());
+                let keys: Vec<_> = some.iter().map(|e| e.0.clone()).collect();
+                let weight = some.iter().fold(0, |n, e| n + e.weight());
+                assert!(matches!(cut.cut(&keys, &home), Ok(n) if n == weight));
+                for k in &keys { assert!(matches!(one.change(k, None, &home), Ok(Some(_)))); }
+                assert!(pairs(&cut) == pairs(&one));
+                assert!(cut.bytes() == one.bytes());
+                if let Some(k) = keys.first() { assert!(cut.cut(std::slice::from_ref(k), &home).is_err()); }
+            }
+            assert!(pairs(&merged) == pairs(&single));
             for twig in merged.twigs.iter() {
                 assert!(!twig.leaves.is_empty() && twig.leaves.len() <= LEAVES);
                 for leaf in &twig.leaves {

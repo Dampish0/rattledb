@@ -26,6 +26,9 @@ impl Step {
     pub(crate) fn page(start: u64, prev: u64, before: recovery::Before) -> Step {
         Step { start, prev, before: Undo::Heap(before), ddl: None }
     }
+    pub(crate) fn pair(start: u64, prev: u64, undo: Vec<u8>) -> Step {
+        Step { start, prev, before: Undo::Pair(undo), ddl: None }
+    }
     pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
         Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
     }
@@ -84,6 +87,8 @@ pub struct Txn {
     pub(crate) part: Option<(usize,usize)>,
     /// How many other threads may help to put a private set into the store.
     pub helpers: usize,
+    /// What was made of its private set before the installer lease.
+    pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -151,7 +156,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0 }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -160,7 +165,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0 }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -225,7 +230,12 @@ impl Txn {
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
     /// How many edits that is. Each pair of a new index counts as one.
     pub fn edit_count(&self) -> usize {
-        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(if let Edit::Fill(_, _, keys) = e { keys.len() } else { 1 }))
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), _ => 1 }))
+    }
+
+    /// Whether a table got a new file, which `edit_count` doesn't show.
+    pub fn renewed(&self) -> bool {
+        self.private.edits.iter().any(|(_, e)| matches!(e, Edit::Clear(_) | Edit::Refill(..)))
     }
 
     /// Record that a reader attempted a write. Only a writer clears it,
@@ -313,7 +323,7 @@ impl Txn {
     }
 
     /// Change one tuple, logging how to undo it first.
-    fn edit_tuple(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>)
+    pub(crate) fn edit_tuple(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>)
         -> Result<Tid, SqlError> {
         let mut previous = None;
         let result = heap(s, rel)?.edit(target, tuple, &mut |tid, page, op| {
@@ -578,10 +588,25 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec.clone())?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, check: &mut check })?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
         s.trees.insert(phys, tree);
         // The next image takes the keys as they are instead of reading them.
         self.journal.push(Edit::Fill(rel, Arc::new(spec), keys));
+        Ok(())
+    }
+
+    /// Put an index of these entries into a new file of `rel`.
+    pub(crate) fn refill_stored<F>(&mut self, rel: u32, keys: Arc<Keys>, mut check: F) -> Result<(), SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        let spec = self.tree(rel)?.1.specification().clone();
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let (_, phys) = self.replace_file(&db, &mut s, rel)?;
+        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
+        tree.set_redo_lsn(s.horizon)?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
+        s.trees.insert(phys, tree);
+        self.journal.push(Edit::Refill(rel, keys));
         Ok(())
     }
 
@@ -594,7 +619,7 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.bulk_build(rows, None, &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, check: &mut check })?;
+        tree.bulk_build(rows, None, &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, ready: Default::default(), check: &mut check })?;
         s.trees.insert(phys, tree);
         Ok(())
     }
@@ -771,6 +796,10 @@ impl Txn {
             s.active = Some((self.xid, self.last));
             if let Some((mut pin, op)) = heap {
                 apply(pin.page_mut()?, &op, self.last)?;
+            }
+            if let Undo::Heap(b) = &step.before {
+                // The table finds the room again that this gave back.
+                if let Some(heap) = s.heaps.get(&b.rel) { heap.relearn(b.tid.0); }
             }
             if let Some(ddl) = &step.ddl { ddl.undo(db, s)?; }
             self.steps.pop();

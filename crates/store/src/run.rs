@@ -22,6 +22,9 @@ const KEYS: usize = 1 << 20;
 
 /// An empty index gets at least so many pairs at once by being built.
 const BUILD: usize = 1000;
+/// An index is written again as a whole if it has less than one pair for so
+/// many new ones.
+pub(crate) const FEW: usize = 8;
 /// How many new pages are worth another thread.
 const SHARE: usize = 24;
 
@@ -33,18 +36,18 @@ pub(super) type Pair = (NewPair, Tid, Arc<Vec<Value>>);
 pub(crate) struct Moved {
     each: BTreeMap<(u32, Tid), Tid>,
     /// Rows that went in together, in the order of their names.
-    runs: Vec<Together>,
+    pub(crate) runs: Vec<Together>,
 }
 
-struct Together {
-    rel: u32,
-    names: Vec<Tid>,
-    tids: Vec<Tid>,
+pub(crate) struct Together {
+    pub rel: u32,
+    pub names: Vec<Tid>,
+    pub tids: Vec<Tid>,
 }
 
 impl Together {
     /// The names mostly follow each other without gaps.
-    fn find(&self, name: Tid) -> Option<Tid> {
+    pub(crate) fn find(&self, name: Tid) -> Option<Tid> {
         let guess = name.0.checked_sub(self.names.first()?.0)? as usize;
         let at = if self.names.get(guess) == Some(&name) { guess } else { self.names.binary_search(&name).ok()? };
         self.tids.get(at).copied()
@@ -70,13 +73,13 @@ impl Moved {
 
 /// Logs what a run of inserts does to the pages of a heap: for each page how
 /// to take it back, then the page.
-struct Records<'a> {
-    tx: &'a mut Txn,
-    db: &'a Shared,
-    state: &'a mut State,
-    phys: u32,
+pub(crate) struct Records<'a> {
+    pub tx: &'a mut Txn,
+    pub db: &'a Shared,
+    pub state: &'a mut State,
+    pub phys: u32,
     /// Something is in the log, so a failure can't be undone by forgetting.
-    logged: bool,
+    pub logged: bool,
 }
 
 impl Records<'_> {
@@ -88,6 +91,14 @@ impl Records<'_> {
         self.tx.steps.push(Step::page(start, prev, before));
         self.logged = true;
         Ok(())
+    }
+
+    /// Log a new page. Where its record ends.
+    pub(crate) fn page(&mut self, n: u32, frame: &PageFrame) -> Result<u64, SqlError> {
+        self.undo(n, 0, &[])?;
+        let end = self.db.wal.append_page(frame)?;
+        self.state.dirty.entry((self.phys, n)).or_insert(end);
+        Ok(end)
     }
 }
 
@@ -105,9 +116,7 @@ impl RunLog for Records<'_> {
         let all = build(self.tx.helpers, self.phys, &work, built);
         for (n, made) in (first..).zip(all) {
             let (image, frame) = made?;
-            self.undo(n, 0, &[])?;
-            let end = self.db.wal.append_page(&frame)?;
-            self.state.dirty.entry((self.phys, n)).or_insert(end);
+            let end = self.page(n, &frame)?;
             pages.push((image, end));
         }
         Ok(pages)
@@ -117,7 +126,7 @@ impl RunLog for Records<'_> {
 /// A new page and its log record.
 pub(crate) type Built = Result<(Box<Page>, PageFrame), SqlError>;
 
-fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
+pub(crate) fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
     let image = heap_page::filled(job.1)?;
     let frame = PageFrame::new(phys, job.0, ops::IMAGE, image.as_slice())?;
     Ok((image, frame))
@@ -240,53 +249,100 @@ impl Txn {
     }
 
     /// Add pairs to an index. False if one can't be added.
-    pub(super) fn pair_run(&mut self, rel: u32, new: Vec<Pair>) -> Result<bool, SqlError> {
+    pub(super) fn pair_run(&mut self, rel: u32, mut new: Vec<Pair>) -> Result<bool, SqlError> {
+        new.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
         let (phys, tree) = self.tree(rel)?;
-        let spec = tree.specification();
-        let mut run = new;
-        run.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
-        // The pages of a new index are written once, after the records that
-        // say how to take the pairs back. Until the last page is there, the
-        // index has none of them, and taking back a missing pair is harmless.
-        let mut whole = if run.len() >= BUILD && tree.is_new()? { Some(Vec::with_capacity(run.len())) } else { None };
-        let mut left = run.into_iter().peekable();
-        while left.peek().is_some() {
-            let mut size = 0usize;
-            let mut pairs = Vec::new();
-            let mut from = Vec::new();
-            while let Some((p, _, _)) = left.peek() {
-                size = size.saturating_add(p.bytes().len()).saturating_add(2);
-                if !pairs.is_empty() && (size > KEYS || pairs.len() >= TOGETHER) { break; }
-                let Some((p, tid, values)) = left.next() else { break; };
-                from.push((tid, values));
-                pairs.push(p);
-            }
-            let undo = crate::index::run(phys, spec, pairs.iter().map(|p| p.bytes()))?;
-            let db = self.shared()?;
+        let new = Sorted::new(phys, tree.specification(), new)?;
+        self.pair_sorted(rel, new, Default::default(), true)
+    }
+
+    /// The same for pairs in the order of the index. `ready` has leaves for
+    /// them in case that it is written as a whole. Without `journal` the
+    /// caller tells the image about them.
+    pub(crate) fn pair_sorted(&mut self, rel: u32, run: Sorted, ready: crate::index::ReadyLeaves, journal: bool)
+        -> Result<bool, SqlError> {
+        if !run.distinct { return Ok(false); }
+        let (_, tree) = self.tree(rel)?;
+        // An index that has few pairs beside so many new ones is written as a
+        // whole, after the records that say how to take the pairs back. Until
+        // its last page is there, the index has none of them, and taking back
+        // a missing pair is harmless.
+        let few = run.pairs.len() / FEW;
+        let whole = run.pairs.len() >= BUILD && tree.room_to_fill(few)?.is_some();
+        let db = self.shared()?;
+        let mut left = run.pairs.as_slice();
+        for Portion { count, undo, from } in run.parts {
+            let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
             let mut s = db.lock()?;
             let prev = self.last;
             let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
             self.last = end;
             self.steps.push(Step::pairs(start, prev, undo, from));
             s.active = Some((self.xid, self.last));
-            if whole.is_none() && !tree.insert_run(&pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
-            if self.journal.limit != 0 {
-                for p in &pairs {
+            if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+            if journal && self.journal.limit != 0 {
+                for p in pairs {
                     let (key, tid) = p.parts()?;
                     self.journal.push(Edit::Pair(rel, key.to_vec(), tid, true));
                 }
             }
-            if let Some(all) = &mut whole { all.extend(pairs); }
         }
-        if let Some(all) = whole {
-            let db = self.shared()?;
+        if whole {
             let mut s = db.lock()?;
             let helpers = self.helpers;
-            tree.fill(&all, &mut crate::index::Building { db: &db, state: &mut s, helpers, check: &mut || Ok(()) }).map_err(|e| {
-                // The keys have been checked, so none of them can clash.
-                if e.code == "23505" { corrupt() } else { e }
-            })?;
+            return tree.fill(&run.pairs, few, &mut crate::index::Building { db: &db, state: &mut s, helpers, ready, check: &mut || Ok(()) });
         }
         Ok(true)
+    }
+}
+
+/// Pairs in the order of an index, with the records that say how to take them
+/// back. Making it needs no lock.
+pub(crate) struct Sorted {
+    pairs: Vec<NewPair>,
+    parts: Vec<Portion>,
+    /// Whether they can all be in the index.
+    distinct: bool,
+}
+
+/// The pairs that one record has.
+struct Portion {
+    count: usize,
+    undo: Vec<u8>,
+    from: Vec<(Tid, Arc<Vec<Value>>)>,
+}
+
+impl Sorted {
+    pub(crate) fn new(phys: u32, spec: &btree::Spec, run: Vec<Pair>) -> Result<Sorted, SqlError> {
+        let mut all = Vec::with_capacity(run.len());
+        let mut from = Vec::with_capacity(run.len());
+        for (p, tid, values) in run {
+            all.push(p);
+            from.push((tid, values));
+        }
+        let mut parts = Vec::new();
+        let mut from = from.into_iter();
+        let mut left = all.as_slice();
+        while !left.is_empty() {
+            let mut size = 0usize;
+            let count = left.iter().take(TOGETHER).take_while(|p| {
+                size = size.saturating_add(p.bytes().len()).saturating_add(2);
+                size <= KEYS
+            }).count().max(1);
+            let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
+            let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
+            parts.push(Portion { count, undo, from: from.by_ref().take(count).collect() });
+        }
+        let distinct = btree::distinct(&all)?;
+        Ok(Sorted { pairs: all, parts, distinct })
+    }
+
+    pub(crate) fn pairs(&self) -> &[NewPair] { &self.pairs }
+
+    /// The pairs with where their rows are.
+    pub(crate) fn apart(self) -> impl Iterator<Item = Pair> {
+        self.pairs.into_iter().zip(self.parts.into_iter().flat_map(|p| p.from)).map(|(p, (tid, values))| (p, tid, values))
     }
 }

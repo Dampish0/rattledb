@@ -17,7 +17,7 @@ pub fn beside_writers(batch: &Batch) -> bool {
 }
 
 /// Run `work` in a transaction of its own.
-fn step<T>(batch: &mut Batch, stream: &Arc<TcpStream>, statement: &Statement, text: &str,
+pub fn step<T>(batch: &mut Batch, stream: &Arc<TcpStream>, statement: &Statement, text: &str,
     work: impl FnOnce(&mut Engine) -> Result<T, SqlError>) -> Result<T, SqlError> {
     let result = batch.note_statement(statement, stream, text, Some("read committed")).and_then(|_| {
         let db = batch.acquire()?;
@@ -32,7 +32,7 @@ fn step<T>(batch: &mut Batch, stream: &Arc<TcpStream>, statement: &Statement, te
 }
 
 /// What a transaction that only reads is begun as.
-fn reading() -> Result<Statement, SqlError> {
+pub fn reading() -> Result<Statement, SqlError> {
     sql::parse("SELECT")?.into_iter().next()
         .ok_or_else(|| SqlError::new("XX000", "no statement".to_string()))
 }
@@ -50,15 +50,21 @@ pub fn table(batch: &mut Batch, stream: &Arc<TcpStream>, statement: &Statement, 
         }
     };
     before_store(batch)?;
-    // Statistics change no definition that a writer's work depends on.
-    batch.statistics = true;
-    let stored = step(batch, stream, statement, "ANALYZE", |db| {
+    store(batch, stream, statement, |db| {
         let sample = match sample {
             Some(sample) => Some(sample),
             None => db.analyze_read(spec, target, pause)?,
         };
         match sample { Some(sample) => db.analyze_write(sample, automatic), None => Ok(Vec::new()) }
-    });
+    })
+}
+
+/// Store what was found about a table. `statement` is an ANALYZE.
+pub fn store<T>(batch: &mut Batch, stream: &Arc<TcpStream>, statement: &Statement,
+    work: impl FnOnce(&mut Engine) -> Result<T, SqlError>) -> Result<T, SqlError> {
+    // Statistics change no definition that a writer's work depends on.
+    batch.statistics = true;
+    let stored = step(batch, stream, statement, "ANALYZE", work);
     batch.statistics = false;
     stored
 }

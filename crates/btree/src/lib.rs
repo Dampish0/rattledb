@@ -15,12 +15,12 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use bulk::{Leaf, NewPages};
+pub use bulk::{distinct, outline, Leaf, NewPages};
 pub use key::{Column, Spec, encode};
 pub use ops::{BtreeOp, apply, LEAF};
 pub use run::NewPair;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};
-pub use unlink::Swept;
+pub use unlink::{Look, Swept};
 pub use storage::Tid;
 use types::SqlError;
 

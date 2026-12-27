@@ -75,7 +75,7 @@ impl Events {
             db.check_cancel()?;
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let row = check_row(table,row,&self.visible)?;
-            db.checks(table,&row,&self.visible)?;
+            db.checks(table,&row,&self.visible,&self.bounds)?;
             row
         } else {
             let mut new = Some(row);

@@ -578,6 +578,10 @@ impl Engine {
             plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row))?;
         }
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+        if assignments.is_none() && events.removes(self,pending.iter().map(|p| p.0))? {
+            events.remove_all(self,pending.into_iter().filter_map(|(spot,old,..)| spot.map(|(_,tid)| (tid,old))).collect())?;
+            return events.finish(self);
+        }
         for (tid,old,new,source) in pending {
             events.joined(self,tid,Some(old),new,&source)?;
         }

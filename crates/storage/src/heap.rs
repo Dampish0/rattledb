@@ -54,6 +54,10 @@ const SWEEP: u32 = 64;
 /// smaller is left to single inserts, since a run logs whole pages.
 const RUN_ROOM: usize = page::PAGE_SIZE / 4;
 
+/// More rows deleted from one page are logged as the page: one record for each
+/// would take longer to write.
+const SINGLE: usize = 40;
+
 /// How many new pages a run logs before it puts them into the pool. They
 /// are in memory twice that long.
 const ADDED: usize = 512;
@@ -229,19 +233,26 @@ impl Heap {
         self.try_insert(n, bytes, hints)?.ok_or_else(internal)
     }
 
-    /// Learn the room of every page, as VACUUM does. Nothing is written.
-    /// `check` runs before each page and may cancel.
-    pub fn survey(&self, check: &mut dyn FnMut() -> Result<(), SqlError>) -> Result<(), SqlError> {
+    /// Learn the room of the next page that wasn't looked at since the heap
+    /// was opened. VACUUM asks until there is none, which is the answer.
+    /// Nothing is written, and others can write to the heap in between.
+    pub fn survey(&self) -> Result<bool, SqlError> {
         let end = self.pool.files().num_pages(self.rel)?;
-        for n in 0..end {
-            check()?;
-            // The hints are locked before a pin, as in an edit.
-            let mut hints = self.hints.lock().map_err(|_| internal())?;
-            self.look(n, &mut hints)?;
-        }
+        // The hints are locked before a pin, as in an edit.
         let mut hints = self.hints.lock().map_err(|_| internal())?;
-        hints.surveyed = hints.surveyed.max(end);
-        Ok(())
+        let n = hints.surveyed;
+        if n >= end { return Ok(false); }
+        self.look(n, &mut hints)?;
+        hints.surveyed = n.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Note a page's room again after something else than this heap changed
+    /// it. If the page can't be read, whoever wants its room finds out.
+    pub fn relearn(&self, n: u32) {
+        if let Ok(mut hints) = self.hints.lock() {
+            let _ = self.look(n, &mut hints);
+        }
     }
 
     /// A page with at least `need` bytes of room for a run, in the order in
@@ -287,11 +298,17 @@ impl Heap {
             parts.push(part);
             left = rest;
         }
+        self.add_parts(&parts, hints, log, tids)?;
+        Ok(rows.len().saturating_sub(left.len()))
+    }
+
+    fn add_parts(&self, parts: &[Part<'_>], hints: &mut Hints, log: &mut dyn RunLog, tids: &mut Vec<Tid>)
+        -> Result<(), SqlError> {
         let first = self.pool.files().extend_by(self.rel, u32::try_from(parts.len()).map_err(|_| internal())?)?;
-        let pages = log.added(first, &parts)?;
+        let pages = log.added(first, parts)?;
         if pages.len() != parts.len() { return Err(internal()); }
         let mut n = first;
-        for ((mut image, lsn), part) in pages.into_iter().zip(&parts) {
+        for ((mut image, lsn), part) in pages.into_iter().zip(parts) {
             if lsn == 0 { return Err(internal()); }
             page::set_lsn(&mut image, lsn);
             hints.remember(n, heap_page::capacity(&image)?);
@@ -300,7 +317,34 @@ impl Heap {
             for slot in 0..part.len() { tids.push((n, u16::try_from(slot).map_err(|_| internal())?)); }
             n = n.saturating_add(1);
         }
-        Ok(rows.len().saturating_sub(left.len()))
+        Ok(())
+    }
+
+    /// The number that the next new page gets, if a run of `size` bytes may go
+    /// into new pages only: the pages there are have little room for it. None
+    /// also if `survey` hasn't looked at all of them.
+    pub fn tail(&self, size: usize) -> Result<Option<u32>, SqlError> {
+        let end = self.pool.files().num_pages(self.rel)?;
+        let hints = self.hints.lock().map_err(|_| internal())?;
+        if hints.surveyed < end { return Ok(None); }
+        let need = u16::try_from(RUN_ROOM).map_err(|_| internal())?;
+        let mut from = 0;
+        let mut spare = 0usize;
+        while let Some(n) = hints.free.first(need, from).filter(|n| *n < end) {
+            spare = spare.saturating_add(RUN_ROOM);
+            if spare > size / 16 { return Ok(None); }
+            from = n.saturating_add(1);
+        }
+        Ok(Some(end))
+    }
+
+    /// Insert tuples into new pages, each of which gets one of `parts`. Where
+    /// they went, in their order.
+    pub fn append_run(&self, parts: &[Part<'_>], log: &mut dyn RunLog) -> Result<Vec<Tid>, SqlError> {
+        let mut hints = self.hints.lock().map_err(|_| internal())?;
+        let mut tids = Vec::new();
+        self.add_parts(parts, &mut hints, log, &mut tids)?;
+        Ok(tids)
     }
 
     fn with_room(&self, n: u32, need: usize, hints: &mut Hints) -> Result<Option<Change<'_>>, SqlError> {
@@ -377,6 +421,28 @@ impl Heap {
 
     pub fn delete(&self, tid: Tid, append: &mut Append<'_>) -> Result<Vec<LoggedOp>, SqlError> {
         Ok(self.edit(Some(tid), None, &mut |t, _, op| append(self.rel, t.0, op))?.1)
+    }
+
+    /// Delete rows of one page. `log` gets the page as it was and what to
+    /// write about it, once, and returns where the last record ends.
+    pub fn delete_run(&self, n: u32, slots: &[u16], log: &mut dyn FnMut(&Page, &[PageOp]) -> Result<u64, SqlError>)
+        -> Result<(), SqlError> {
+        let first = match slots.first() { Some(slot) => *slot, None => return Ok(()) };
+        let mut hints = self.hints.lock().map_err(|_| internal())?;
+        let mut c = self.existing((n, first))?;
+        heap_page::delete_all(&mut c.next, slots)?;
+        let before = c.guard.page()?;
+        let ops: Vec<PageOp> = if slots.len() > SINGLE || self.pool.needs_image(before) {
+            vec![PageOp::FullImage(c.next.clone())]
+        } else {
+            slots.iter().map(|slot| PageOp::Delete { slot: *slot }).collect()
+        };
+        let last = log(before, &ops)?;
+        if last <= page::lsn(before) {
+            return Err(SqlError::new("XX000", "WAL position did not advance".to_string()));
+        }
+        page::set_lsn(&mut c.next, last);
+        c.publish(&mut hints)
     }
 
     /// Like insert (no old TID), delete (no new bytes) or update, with a
@@ -667,7 +733,13 @@ mod tests {
         }
         drop(reopened);
         let surveyed = open(&path, false, wal.clone());
-        surveyed.survey(&mut || Ok(())).unwrap();
-        assert!(surveyed.survey(&mut || Err(crate::internal())).is_err());
+        for _ in 0..pages { assert!(surveyed.survey().unwrap()); }
+        assert!(!surveyed.survey().unwrap());
+        // Something else empties a page that is known to be full.
+        let (tid, _) = surveyed.insert(&[1; 4000], &mut |_, _, _| wal.append()).unwrap();
+        surveyed.insert(&[1; 4000], &mut |_, _, _| wal.append()).unwrap();
+        heap_page::init(surveyed.pool.pin_write(7, tid.0).unwrap().page_mut().unwrap());
+        surveyed.relearn(tid.0);
+        assert!(surveyed.hints.lock().unwrap().free.first(8000, 0) == Some(tid.0));
     }
 }

@@ -370,8 +370,9 @@ impl Node {
     /// Balance bytes, keeping at least one key on either side. An inner
     /// pivot moves up and its downlink becomes the new leftmost downlink.
     /// Where keys arrive in rising order, the left side stays nine tenths
-    /// full instead, since it won't get any more.
-    pub fn split(&self, block: u32, rising: bool) -> Result<(usize, Vec<u8>, Node), SqlError> {
+    /// full instead, since it won't get any more. `Before` is for leaves:
+    /// many keys will come from that one on, and it goes to the right side.
+    pub fn split(&self, block: u32, place: Divide<'_>) -> Result<(usize, Vec<u8>, Node), SqlError> {
         let total = self.used();
         let mut best = total;
         let mut used = 0;
@@ -380,13 +381,21 @@ impl Node {
             if i > 0 && (self.level == 0 || i + 1 < self.items.len()) {
                 let right = total - used - if self.level == 0 { 0 } else { item.size() };
                 let cost = used.max(right);
-                let better = if rising { used <= CAPACITY / 10 * 9 } else { cost < best };
+                let better = if matches!(place, Divide::Rising) { used <= CAPACITY / 10 * 9 } else { cost < best };
                 if better {
                     cut = i;
                     best = cost;
                 }
             }
             used += item.size();
+        }
+        let mut first = None;
+        if let Divide::Before(key) = place {
+            let below = self.items.iter().take_while(|i| i.key.as_slice() < key).count();
+            if below > 0 && below < self.items.len() {
+                cut = below;
+                first = Some(key);
+            }
         }
         if cut == 0 {
             return Err(corrupt());
@@ -396,7 +405,7 @@ impl Node {
         let sep = if self.level == 0 {
             right.left = block;
             right.right = self.right;
-            separator(&self.items.get(cut - 1).ok_or_else(corrupt)?.key, &pivot.key)?
+            separator(&self.items.get(cut - 1).ok_or_else(corrupt)?.key, first.unwrap_or(&pivot.key))?
         } else {
             pivot.key.clone()
         };
@@ -406,6 +415,10 @@ impl Node {
         Ok((cut, sep, right))
     }
 }
+
+/// Where to divide a full node.
+#[derive(Clone, Copy)]
+pub enum Divide<'a> { Middle, Rising, Before(&'a [u8]) }
 
 /// Any shorter prefix of right is also a prefix of left.
 pub(crate) fn separator(left: &[u8], right: &[u8]) -> Result<Vec<u8>, SqlError> {

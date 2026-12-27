@@ -29,6 +29,15 @@ impl NewPair {
 
     pub fn bytes(&self) -> &[u8] { &self.key }
 
+    /// A pair as an index has it.
+    pub(crate) fn stored(key: Vec<u8>) -> NewPair { NewPair { key, alone: false } }
+
+    /// The same pair for a row that is somewhere else.
+    pub fn moved(mut self, tid: Tid) -> NewPair {
+        self.key.truncate(self.key.len().saturating_sub(6));
+        NewPair::new(self.key, tid, self.alone)
+    }
+
     /// Whether no other pair may have its logical key.
     pub(crate) fn alone(&self) -> bool { self.alone }
 
@@ -70,7 +79,7 @@ impl Btree {
     }
 
     /// Put a changed leaf in place, logged as `ops` or as a whole page,
-    /// whichever is shorter.
+    /// whichever is shorter. No `ops` ask for the page.
     fn replace(&self, block: u32, leaf: &Node, ops: Vec<BtreeOp>, horizon: u64, append: &mut Append<'_>)
         -> Result<(), SqlError> {
         let mut data = leaf.image()?;
@@ -79,7 +88,7 @@ impl Btree {
         let size = ops.iter().fold(0usize, |n, op| {
             n.saturating_add(if let BtreeOp::Insert { key, .. } = op { key.len() } else { 0 }).saturating_add(48)
         });
-        if last <= horizon || size >= PAGE_SIZE {
+        if ops.is_empty() || last <= horizon || size >= PAGE_SIZE {
             self.publish(block, &mut g, BtreeOp::FullImage(data.clone()), data, horizon, append)?;
             return Ok(());
         }
@@ -113,7 +122,7 @@ impl Btree {
             }
             if count == 0 {
                 if roomy { return Err(internal()); }
-                self.make_room(&mut meta, &first.key, *lock, append)?;
+                self.make_room(&mut meta, &first.key, true, *lock, append)?;
                 roomy = true;
                 continue;
             }
@@ -121,7 +130,8 @@ impl Btree {
             let part = left.get(..count).ok_or_else(internal)?;
             let mut items: Vec<Item> = Vec::with_capacity(at.leaf.items.len().saturating_add(count));
             let mut old = std::mem::take(&mut at.leaf.items).into_iter().peekable();
-            let mut ops = Vec::with_capacity(count);
+            let mut ops = Vec::new();
+            let single = part.iter().fold(0usize, |n, p| n.saturating_add(p.key.len()).saturating_add(48)) < PAGE_SIZE;
             for p in part {
                 while let Some(i) = old.peek() {
                     if i.key >= p.key { break; }
@@ -142,7 +152,7 @@ impl Btree {
                         || at.high.as_ref().map_or(false, |h| after(key.to_vec()).map_or(true, |a| a > *h));
                     if outside && self.holds(&meta, key)? { return Ok(false); }
                 }
-                ops.push(BtreeOp::Insert { slot: items.len() as u16, key: p.key.clone(), child: 0 });
+                if single { ops.push(BtreeOp::Insert { slot: items.len() as u16, key: p.key.clone(), child: 0 }); }
                 items.push(Item { key: p.key.clone(), child: 0 });
             }
             items.extend(old);
@@ -154,10 +164,12 @@ impl Btree {
     }
 
     /// Remove stored keys, given in rising order. Those missing are left out.
-    pub fn delete_run(&self, keys: &[&[u8]], append: &mut Append<'_>) -> Result<(), SqlError> {
+    /// Returns how many there were.
+    pub fn delete_run(&self, keys: &[&[u8]], append: &mut Append<'_>) -> Result<usize, SqlError> {
         let lock = self.structure.write().map_err(|_| internal())?;
         let mut meta = self.meta()?;
-        if meta.root == 0 { return Ok(()); }
+        let mut gone = 0usize;
+        if meta.root == 0 { return Ok(gone); }
         self.complete(&mut meta, *lock, append)?;
         let mut left = keys;
         while let Some(first) = left.first() {
@@ -178,6 +190,7 @@ impl Btree {
                 }
                 if found { slots.push(slot as u16); } else { items.push(item); }
             }
+            gone = gone.saturating_add(slots.len());
             if !slots.is_empty() {
                 at.leaf.items = items;
                 // From the end, so that no slot moves before its turn.
@@ -186,6 +199,6 @@ impl Btree {
             }
             left = left.get(count..).ok_or_else(internal)?;
         }
-        Ok(())
+        Ok(gone)
     }
 }

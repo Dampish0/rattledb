@@ -38,6 +38,7 @@ impl Engine {
             let crew = Crew::hired((old.edit_count() / HELPED).min(self.settings.whole("max_parallel_workers_per_gather")),
                 self.settings.whole("max_parallel_workers"));
             writer.helpers = crew.size();
+            writer.take_prebuilt(old);
             if let Err(e) = old.replay(&mut writer,&mut marks) {
                 writer.abort()?;
                 return Err(e);
@@ -51,9 +52,15 @@ impl Engine {
         Ok(None)
     }
 
-    /// Bring what COMMIT will change to memory, before others wait for it.
-    pub fn warm(&self) {
-        if let (Ok(store),Ok(tx)) = (self.store(),self.tx()) { store.warm(&tx); }
+    /// Bring what COMMIT will change to memory and make the pages of a load,
+    /// before others wait for it.
+    pub fn warm(&mut self) {
+        let Ok(store) = self.store().cloned() else { return; };
+        let (few,limit) = (self.settings.whole("max_parallel_workers_per_gather"),self.settings.whole("max_parallel_workers"));
+        let Some(tx) = self.batch.get_mut().as_mut() else { return; };
+        store.warm(tx);
+        let crew = Crew::hired((tx.edit_count() / HELPED).min(few),limit);
+        tx.prebuild(&store,crew.size());
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }
@@ -128,9 +135,10 @@ impl Engine {
         Ok(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.take_changes())
     }
 
-    /// Whether the transaction has changes, but no more than `most`.
+    /// Whether the transaction has changes, but no more than `most`, and all
+    /// of them in the files that the tables had.
     pub fn changed_little(&self, most: usize) -> bool {
-        self.tx().map_or(false, |t| t.pending() && t.edit_count() <= most)
+        self.tx().map_or(false, |t| t.pending() && t.edit_count() <= most && !t.renewed())
     }
 
     /// Rebind only committed catalog objects, preserving the transaction

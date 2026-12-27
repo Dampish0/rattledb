@@ -43,6 +43,9 @@ impl Before {
         Ok(Before { rel, tid, slots, row, run: None })
     }
 
+    /// The tuple that was there.
+    pub fn row(&self) -> Option<&[u8]> { self.row.as_deref() }
+
     pub fn logical(&self) -> Kind {
         if let Some(used) = &self.run {
             let mut payload = vec![5];

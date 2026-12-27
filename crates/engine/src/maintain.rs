@@ -81,6 +81,15 @@ fn plan(vacuum: bool, spec: &Maintain) -> Result<Plan, SqlError> {
     Ok(p)
 }
 
+impl Plan {
+    fn columns_allowed(&self, spec: &Maintain) -> Result<(), SqlError> {
+        if self.vacuum && !self.analyze && spec.targets.iter().any(|t| !t.1.is_empty()) {
+            return Err(SqlError::new("0A000", "ANALYZE option must be specified when a column list is provided".to_string()));
+        }
+        Ok(())
+    }
+}
+
 /// Small deterministic generator for reservoir sampling.
 struct Random(u64);
 
@@ -233,13 +242,10 @@ impl Engine {
 
     pub(super) fn maintenance(&mut self, vacuum: bool, spec: &Maintain) -> Result<QueryResult, SqlError> {
         let p = plan(vacuum, spec)?;
-        let what = if vacuum { "VACUUM" } else { "ANALYZE" };
         if vacuum && (self.explicit || self.implicit_block) {
             return Err(SqlError::new("25001", "VACUUM cannot run inside a transaction block".to_string()));
         }
-        if vacuum && !spec.targets.is_empty() && !p.analyze && spec.targets.iter().any(|t| !t.1.is_empty()) {
-            return Err(SqlError::new("0A000", "ANALYZE option must be specified when a column list is provided".to_string()));
-        }
+        p.columns_allowed(spec)?;
         let (targets, mut result) = self.targets(vacuum, spec)?;
         for t in targets {
             self.check_cancel()?;
@@ -563,6 +569,38 @@ impl Engine {
     /// Store what `analyze_read` found. `automatic` counts it for autovacuum.
     pub fn analyze_write(&mut self, sample: Sample, automatic: bool) -> Result<Vec<Notice>, SqlError> {
         let notices = self.store_sample(sample, automatic)?;
+        self.dirty = true;
+        self.invalidate();
+        Ok(notices)
+    }
+
+    /// `analyze_targets` for a VACUUM, or None if it is a VACUUM FULL.
+    pub fn vacuum_targets(&mut self, spec: &Maintain) -> Result<Option<(Vec<Target>, QueryResult)>, SqlError> {
+        let p = plan(true, spec)?;
+        p.columns_allowed(spec)?;
+        if p.full { return Ok(None); }
+        self.targets(true, spec).map(Some)
+    }
+
+    /// Read one table for a VACUUM that isn't FULL, beside writers: find the
+    /// room in its pages and the index pages to free, and count its rows.
+    /// None if the table is gone.
+    pub fn vacuum_read(&mut self, spec: &Maintain, target: &Target) -> Result<Option<(Sample, Vec<store::Emptied>)>, SqlError> {
+        let p = plan(true, spec)?;
+        let Some(table) = self.tables.get(&target.key).filter(|t| t.oid == target.relid) else { return Ok(None) };
+        let indexes: Vec<u32> = if p.keep_indexes { Vec::new() } else { table.indexes.iter().map(|x| x.oid).collect() };
+        let mut emptied = Vec::new();
+        {
+            let tx = self.tx()?;
+            tx.survey_relation(target.relid, || self.check_cancel())?;
+            for index in indexes { emptied.append(&mut tx.emptied(index, || self.check_cancel())?); }
+        }
+        Ok(self.sample_table(&p, target, &|| Ok(()))?.map(|sample| (sample, emptied)))
+    }
+
+    /// All of a VACUUM for one table in the writer's place, for a temporary one.
+    pub fn vacuum_whole(&mut self, spec: &Maintain, target: &Target) -> Result<Vec<Notice>, SqlError> {
+        let notices = self.maintain_table(&plan(true, spec)?, target)?;
         self.dirty = true;
         self.invalidate();
         Ok(notices)

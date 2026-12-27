@@ -108,14 +108,42 @@ are unchanged.
 No free space map outlives the process. After a restart the heap learns its
 pages' room again as it goes ([storage](storage.md#free-space)).
 
+## Many rows at once
+
+A transaction keeps its changes to itself until COMMIT puts them into the store
+(the replay), one transaction at a time. What doesn't depend on others is done
+before its turn comes. `Txn::prebuild` (`prebuilt.rs`) makes the heap pages of a
+load of 1,000 rows or more, their log frames, the records that take its index
+entries back, the leaves for the snapshot image and, for an index that is new or
+has less than one entry for eight new ones, the index's leaves. The row
+addresses in all this are a guess. Under the lease `apply_load` logs the pages
+and hands them over. If others have added pages to the table meanwhile, it
+moves the addresses by as many and makes the frames and leaves again; if
+anything else has changed, the rows go in as before.
+
+Rows that a transaction removes together leave the store page by page and leaf
+by leaf (`removals.rs`), with one record for each page.
+
+TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
+rows or more and its indexes new, empty files (`renew.rs`), as the first two
+steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE
+removes the rows one by one, since a prepared transaction can only keep
+changes of rows.
+
 ## VACUUM
 
-Plain `VACUUM` calls `tx.survey_relation`, which reads every page of the heap
-and notes its free room. Then `tx.sweep_index` takes the empty leaves out of
-each index of the table, for later splits to use
-([btree](btree.md#pages-used-again)); `INDEX_CLEANUP off` leaves that out. The
-heap is not written. Each step of a sweep is redo-only, like a split, and stays
+Plain `VACUUM` runs beside writers: it reads from a snapshot in short steps and
+takes the writer's place only to free index pages, a few at a time, and to
+store what it counted. `tx.survey_relation` reads the heap page by page and
+notes the free room. `tx.emptied` finds the empty leaves of each index of the
+table, and `Store::sweep_index` takes them out, 32 in one transaction, for later
+splits to use ([btree](btree.md#pages-used-again)); `INDEX_CLEANUP off` leaves
+that out. If a TRUNCATE or an ALTER TABLE gives the table a new file meanwhile,
+the old one is left alone. The heap is not written. Each step of a sweep is redo-only, like a split, and stays
 whatever becomes of the transaction.
+
+Whoever reads pages while others write holds the state lock for each page: with
+very few buffers a writer may need all but that one.
 
 `VACUUM FULL` calls `tx.rewrite_relation(rel, indexes)` (`vacuum.rs`). In one
 transaction, under the engine's exclusion of other writers, it:

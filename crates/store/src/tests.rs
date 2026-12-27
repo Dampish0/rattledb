@@ -1221,6 +1221,201 @@ fn runs_of_new_rows() {
     assert!(content(&tx) == expected);
 }
 
+/// A private set that removes many rows is installed page by page. Rows in
+/// several parts, new rows between the removed ones, savepoints, undo and a
+/// cut give what single edits would.
+#[test]
+fn runs_of_removed_rows() {
+    let dir = scratch("runs_removed");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut rows = Vec::new();
+    for n in 0..5000 {
+        let width = if n % 1000 == 7 { 30_000 } else { n as usize % 200 };
+        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text("w".repeat(width))]))));
+    }
+    let keys = |by: i32| {
+        let mut keys: Vec<_> = rows.iter().map(|(n, tid)| (n % by, *tid)).collect();
+        keys.sort_unstable();
+        keys.into_iter().map(|(n, tid)| (vec![Value::Int4(n)], tid)).collect::<Vec<_>>()
+    };
+    let one = ok(tx.build_index(spec("one", true), &keys(1_000_000)));
+    let many = ok(tx.build_index(spec("many", false), &keys(7)));
+    ok(tx.commit());
+    let content = |tx: &Txn| {
+        let rows = ok(tx.scan(rel));
+        for index in [one, many] {
+            if !tx.read_view() { ok(tx.check_index(index)); }
+            let mut tids = Vec::new();
+            ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+                |_, tid| { tids.push(tid); Ok(true) }));
+            tids.sort_unstable();
+            assert!(tids == rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
+        let mut names: Vec<i32> = rows.iter().map(|r| match r.1.first() { Some(Value::Int4(n)) => *n, _ => -1 }).collect();
+        names.sort_unstable();
+        names
+    };
+    let before = content(&ok(db.begin()));
+    assert!(before.len() == 5000);
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut reader = ok(db.begin());
+    let Some(root) = ok(reader.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(reader.commit());
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 28);
+    let mut mark = None;
+    let mut half = Vec::new();
+    let mut expected = Vec::new();
+    for (n, tid) in &rows {
+        if *n == 3000 {
+            mark = Some(tx.mark());
+            half = expected.clone();
+            half.extend(3000..5000);
+            half.sort_unstable();
+        }
+        // A few stay, and a new row now and then ends a run.
+        if n % 10 == 9 && *n < 2000 { expected.push(*n); continue; }
+        for (index, key) in [(one, *n), (many, n % 7)] {
+            assert!(ok(tx.membership(rel, index, &[Value::Int4(key)], *tid, false)));
+        }
+        ok(tx.delete(rel, *tid));
+        if n % 700 == 0 {
+            let name = 10_000 + n;
+            let tid = ok(tx.insert(rel, &row(name)));
+            assert!(ok(tx.membership(rel, one, &[Value::Int4(name)], tid, true)));
+            assert!(ok(tx.membership(rel, many, &[Value::Int4(name % 7)], tid, true)));
+            expected.push(name);
+        }
+    }
+    expected.sort_unstable();
+    let Some(mark) = mark else { panic!("no mark"); };
+    let mut writer = ok(db.begin());
+    let start = writer.mark();
+    let mut marks = [mark];
+    ok(tx.replay(&mut writer, &mut marks));
+    assert!(content(&writer) == expected);
+    // Cut off now, everything is back.
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let copy = format!("{}-cut", dir);
+    duplicate(&dir, &copy);
+    let other = open(&copy);
+    let reader = ok(other.begin());
+    ok(reader.open_index(one, spec("one", true)));
+    ok(reader.open_index(many, spec("many", false)));
+    assert!(content(&reader) == before);
+    drop(reader);
+    for mark in marks { ok(writer.rollback_to(mark)); }
+    assert!(content(&writer) == half);
+    ok(writer.rollback_to(start));
+    assert!(content(&writer) == before);
+    ok(tx.replay(&mut writer, &mut []));
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    assert!(content(&Txn::reader(next)) == expected);
+    drop(tx);
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(one, spec("one", true)));
+    ok(tx.open_index(many, spec("many", false)));
+    assert!(content(&tx) == expected);
+}
+
+/// A cleared table has a new file: its new rows, savepoints, undo and a cut
+/// give what removing each row would, privately and on the serialized path.
+#[test]
+fn cleared_tables() {
+    let dir = scratch("cleared");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = btree::Spec { name: "one".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut keys = Vec::new();
+    for n in 0..3000 { keys.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n))))); }
+    let index = ok(tx.build_index(spec.clone(), &keys));
+    ok(tx.commit());
+    let content = |tx: &Txn| {
+        let rows = ok(tx.scan(rel));
+        if !tx.read_view() { ok(tx.check_index(index)); }
+        let mut tids = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |_, tid| { tids.push(tid); Ok(true) }));
+        tids.sort_unstable();
+        assert!(tids == rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        let mut names: Vec<i32> = rows.iter().map(|r| match r.1.first() { Some(Value::Int4(n)) => *n, _ => -1 }).collect();
+        names.sort_unstable();
+        names
+    };
+    let before = content(&ok(db.begin()));
+    let fill = |tx: &mut Txn, from: i32, count: i32| {
+        let mut keys = Vec::new();
+        for n in from..from + count { keys.push((ok(spec.key(&[Value::Int4(n)])), ok(tx.insert(rel, &row(n))))); }
+        ok(tx.refill_index(rel, index, keys, || Ok(())));
+    };
+    // By the writer itself.
+    let mut tx = ok(db.begin());
+    let start = tx.mark();
+    assert!(ok(tx.clear_table(rel, &[index])));
+    assert!(content(&tx).is_empty());
+    fill(&mut tx, 5000, 100);
+    let mark = tx.mark();
+    assert!(ok(tx.clear_table(rel, &[index])));
+    fill(&mut tx, 7000, 5);
+    assert!(content(&tx) == (7000..7005).collect::<Vec<_>>());
+    ok(tx.rollback_to(mark));
+    assert!(content(&tx) == (5000..5100).collect::<Vec<_>>());
+    ok(tx.rollback_to(start));
+    assert!(content(&tx) == before);
+    ok(tx.abort());
+    // In a private set, whose image follows without reading the store.
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut reader = ok(db.begin());
+    let Some(root) = ok(reader.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(reader.commit());
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 28);
+    // Without a lock on the table it can't.
+    assert!(!ok(tx.clear_table(rel, &[index])));
+    ok(tx.alter_lock(rel, &[index], locks::EXCLUSIVE, "t"));
+    assert!(ok(tx.clear_table(rel, &[index])));
+    assert!(content(&tx).is_empty());
+    fill(&mut tx, 9000, 400);
+    let expected = content(&tx);
+    assert!(expected == (9000..9400).collect::<Vec<_>>());
+    assert!(content(&Txn::reader(root.clone())) == before);
+    let mut writer = ok(db.begin());
+    let start = writer.mark();
+    ok(tx.replay(&mut writer, &mut []));
+    assert!(content(&writer) == expected);
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let copy = format!("{}-cut", dir);
+    duplicate(&dir, &copy);
+    let other = open(&copy);
+    let reader = ok(other.begin());
+    ok(reader.open_index(index, spec.clone()));
+    assert!(content(&reader) == before);
+    drop(reader);
+    ok(writer.rollback_to(start));
+    assert!(content(&writer) == before);
+    ok(tx.replay(&mut writer, &mut []));
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    assert!(content(&Txn::reader(next)) == expected);
+    drop(tx);
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    assert!(content(&tx) == expected);
+}
+
 /// Rows and pairs added together leave the same as one by one, in tables of
 /// others and one's own, also after going back to a savepoint.
 #[test]

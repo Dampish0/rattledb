@@ -20,17 +20,22 @@ pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &Bt
     Ok(end)
 }
 
+/// Made leaves of a tree that is still to be filled.
+pub(crate) type ReadyLeaves = std::collections::VecDeque<(u32, Built)>;
+
 /// Logs the pages of a new index.
 pub(super) struct Building<'a> {
     pub db: &'a Shared,
     pub state: &'a mut State,
     /// How many threads may help.
     pub helpers: usize,
+    /// Leaves that were made before, in their order, each with its block.
+    pub ready: ReadyLeaves,
     /// Says now and then whether to go on.
     pub check: &'a mut dyn FnMut() -> Result<(), SqlError>,
 }
 
-fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
+pub(crate) fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
     let image = leaf.page()?;
     let frame = PageFrame::new(rel, leaf.block(), LEAF, image.as_slice())?;
     Ok((image, frame))
@@ -45,7 +50,18 @@ impl NewPages for Building<'_> {
     fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
         (self.check)()?;
         let mut pages = Vec::with_capacity(leaves.len());
-        for (new, made) in leaves.iter().zip(build(self.helpers, rel, leaves, leaf)) {
+        let mut all = Vec::with_capacity(leaves.len());
+        for new in leaves {
+            // Another session's pairs may have come between them.
+            let fits = match self.ready.front() {
+                Some((block, Ok((image, _)))) => *block == new.block() && new.is(image),
+                _ => false,
+            };
+            if !fits { break; }
+            all.extend(self.ready.pop_front().map(|(_, made)| made));
+        }
+        all.extend(build(self.helpers, rel, leaves.get(all.len()..).unwrap_or_default(), leaf));
+        for (new, made) in leaves.iter().zip(all) {
             let (image, frame) = made?;
             let end = self.db.wal.append_page(&frame)?;
             self.state.dirty.entry((rel, new.block())).or_insert(end);
@@ -154,7 +170,7 @@ pub(super) fn inverse(db: &Shared, s: &mut State, bytes: &[u8]) -> Result<(), Sq
             keys.push(input.take(n)?);
         }
         let tree = open(db, s, rel, spec)?;
-        return tree.delete_run(&keys, &mut |r, n, op| append(db, s, r, n, op));
+        return tree.delete_run(&keys, &mut |r, n, op| append(db, s, r, n, op)).map(|_| ());
     }
     let restore = tag == 4;
     let tid = (input.word()?, input.short()?);

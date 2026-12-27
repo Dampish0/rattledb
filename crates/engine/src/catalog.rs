@@ -143,10 +143,15 @@ impl Table {
     }
 
     pub fn delete(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
-        self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
-        tx.delete(self.oid, tid)?;
+        self.remove(tx, db, tid, row)?;
         db.counters.deleted(self.oid);
         Ok(())
+    }
+
+    /// `delete` for a row that isn't counted as deleted.
+    pub fn remove(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
+        self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
+        tx.delete(self.oid, tid)
     }
 
     pub fn column_index(&self, name: &str) -> Option<usize> {

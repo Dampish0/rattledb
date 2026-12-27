@@ -41,14 +41,29 @@ pub enum Edit {
     /// A new index with all its entries, in order.
     Fill(u32, Arc<Spec>, Arc<crate::leaves::Keys>),
     Drop(u32),
+    /// All rows of a heap go at once: it has a new empty file.
+    Clear(u32),
+    /// These entries, in order, in place of all that an index had.
+    Refill(u32, Arc<crate::leaves::Keys>),
+    /// Many new rows of a heap at once, with the pairs of its indexes. Only
+    /// the installer's journal holds this.
+    Load(u32, Box<crate::leaves::Fresh>),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
 }
 
 impl Edit {
     fn relation(&self) -> u32 {
-        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Define(r,..) => *r }
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
+            | Edit::Load(r,_) | Edit::Define(r,..) => *r }
     }
+}
+
+/// Rows and index entries that leave an image together.
+#[derive(Default)]
+struct Gone {
+    rows: BTreeMap<u32,Vec<Tid>>,
+    pairs: BTreeMap<u32,Vec<(Vec<u8>,Tid)>>,
 }
 
 /// Fewer edits than this go into an image one by one.
@@ -74,6 +89,7 @@ impl Journal {
         let bytes = match &edit {
             Edit::Row(_,_,Some((_,v))) => v.len(),
             Edit::Pair(_,v,..) => v.len(),
+            // What they say is in the image only.
             _ => 0,
         };
         self.bytes = self.bytes.saturating_add(96).saturating_add(bytes);
@@ -234,6 +250,20 @@ impl Image {
                 self.charge(size,limit)?;
             }
             Edit::Drop(rel) => self.remove(*rel),
+            Edit::Clear(rel) => {
+                let rows = std::mem::take(self.rows.get_mut(rel).ok_or_else(corrupt)?);
+                self.bytes = self.bytes.saturating_sub(rows.bytes());
+                self.sizes.insert(*rel,0);
+            }
+            Edit::Refill(rel,keys) => {
+                let pairs = keys.pages(&self.home)?;
+                let size = pairs.bytes();
+                let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;
+                let old = std::mem::replace(&mut index.pairs,pairs);
+                self.bytes = self.bytes.saturating_sub(old.bytes());
+                self.sizes.insert(*rel,0);
+                self.charge(size,limit)?;
+            }
             Edit::Define(key,before,after) => {
                 let entries = Arc::make_mut(&mut self.catalog);
                 let found = match after {
@@ -242,14 +272,36 @@ impl Image {
                 };
                 if found != *before { return Err(locks::changed()); }
             }
+            // It takes `lay`.
+            Edit::Load(..) => return Err(corrupt()),
         }
         Ok(())
     }
 
-    /// Apply edits, additions together: a leaf that gets many of them is
-    /// copied once. With `known`, those of relations that the image doesn't
-    /// have are left out: it reads them from the store afterwards. A new
-    /// index that was filled at once needn't be read.
+    /// Take in new rows with their pairs, as `apply_all` does with `known`.
+    fn lay(&mut self, rel: u32, fresh: &mut crate::leaves::Fresh, limit: usize) -> Result<(),SqlError> {
+        if self.sizes.contains_key(&rel) {
+            for part in &mut fresh.rows {
+                for row in Arc::make_mut(&mut part.items) {
+                    row.1.0 = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                    row.1.1 = self.number()?;
+                }
+            }
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.lay(&fresh.rows,self.next,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        for (index,parts) in &fresh.pairs {
+            if !self.sizes.contains_key(index) { continue; }
+            let weight = self.indexes.get_mut(index).ok_or_else(corrupt)?.pairs.lay(parts,0,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        Ok(())
+    }
+
+    /// Apply edits, additions together and removals together: a leaf that gets
+    /// or loses many of them is copied once. With `known`, those of relations
+    /// that the image doesn't have are left out: it reads them from the store
+    /// afterwards. A new index that was filled at once needn't be read.
     fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
         if edits.len() < FEW {
             for (_,edit) in edits {
@@ -259,10 +311,24 @@ impl Image {
         }
         let mut rows: BTreeMap<u32,Vec<Row>> = BTreeMap::new();
         let mut pairs: BTreeMap<u32,Vec<Pair>> = BTreeMap::new();
+        let mut gone = Gone::default();
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
                 let rel = edit.relation();
                 if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { continue; }
+                match edit {
+                    Edit::Row(_,Some(tid),None) => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        gone.rows.entry(rel).or_default().push(*tid);
+                        continue;
+                    }
+                    Edit::Pair(_,key,tid,false) => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        gone.pairs.entry(rel).or_default().push((key.clone(),*tid));
+                        continue;
+                    }
+                    _ => self.take(&mut gone)?,
+                }
                 match edit {
                     Edit::Row(_,None,Some((tid,bytes))) => {
                         let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
@@ -276,6 +342,22 @@ impl Image {
                 }
             }
             self.add(&mut rows,&mut pairs,limit)?;
+            self.take(&mut gone)?;
+        }
+        Ok(())
+    }
+
+    /// Take out what `gone` holds.
+    fn take(&mut self, gone: &mut Gone) -> Result<(),SqlError> {
+        for (rel,mut tids) in std::mem::take(&mut gone.rows) {
+            tids.sort_unstable();
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.cut(&tids,&self.home)?;
+            self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
+        }
+        for (rel,mut keys) in std::mem::take(&mut gone.pairs) {
+            keys.sort_unstable();
+            let weight = self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.cut(&keys,&self.home)?;
+            self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
         }
         Ok(())
     }
@@ -810,7 +892,15 @@ impl Txn {
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
-        image.apply_all(&self.journal.edits,limit,true)?;
+        let mut edits = self.journal.edits.as_mut_slice();
+        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..))) {
+            let (some,rest) = edits.split_at_mut_checked(n).ok_or_else(corrupt)?;
+            image.apply_all(some,limit,true)?;
+            let Some(((_,load),rest)) = rest.split_first_mut() else { return Err(corrupt()); };
+            if let Edit::Load(rel,fresh) = load { image.lay(*rel,fresh,limit)?; }
+            edits = rest;
+        }
+        image.apply_all(edits,limit,true)?;
         // An index may have been built and dropped again.
         for (_,edit) in &self.journal.edits {
             if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }
@@ -846,8 +936,9 @@ impl Txn {
         let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
         let mut root = Root::new(image,changes,self.journal.bytes,budget,db,&s,space)?;
         root.changes.edits = std::mem::take(&mut self.journal.edits);
-        // Nobody needs all keys of a new index beside those in the image.
-        root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..)));
+        // Nobody needs all keys of a new index, or all rows of a load, beside
+        // those in the image.
+        root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..) | Edit::Refill(..) | Edit::Load(..)));
         Ok(SnapshotGuard(Arc::new(root)))
     }
 }

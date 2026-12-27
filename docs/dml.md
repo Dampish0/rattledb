@@ -298,6 +298,8 @@ TABLE_NAME and CONSTRAINT_NAME for row constraint violations.
 
 TRUNCATE CASCADE emits a notice for each additional table. All target
 tables must pass TRUNCATE checks before the first BEFORE trigger fires.
+Tables of more than a few pages get new, empty files
+([store](store.md#many-rows-at-once)).
 See [query execution](query.md#ctes-and-from) for data-modifying CTEs.
 
 ## Rows written twice

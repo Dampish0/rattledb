@@ -82,7 +82,15 @@ with pgclient.connect(*addr, timeout=120) as c:  # 300,000 rows on a busy machin
         print('SELECT, PL/pgSQL, recursive and lock cancellation, timeout and reuse passed')
         # VACUUM and ANALYZE honour statement_timeout and cancel (57014) and leave nothing behind.
         assert c.query('create table proto_stat as select g as i, g % 7 as k from generate_series(1, 300000) g')[0].tag == 'SELECT 300000'
-        for statement in ('analyze proto_stat', 'vacuum proto_stat', 'vacuum (analyze) proto_stat', 'analyze'):
+        # VACUUM alone is done with this table in less time than that, so it waits for a lock first.
+        with pgclient.connect(*addr, timeout=5) as holder:
+            assert holder.query('begin; lock table proto_stat in share update exclusive mode').status == 'T'
+            assert c.query("set statement_timeout='30ms'")[0].tag == 'SET'
+            error = c.query('vacuum proto_stat')[0].error
+            assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', error
+            assert c.query('reset statement_timeout')[0].tag == 'RESET'
+            assert holder.query('rollback').status == 'I'
+        for statement in ('analyze proto_stat', 'vacuum (analyze) proto_stat', 'analyze'):
             assert c.query("set statement_timeout='3ms'")[0].tag == 'SET'
             error = c.query(statement)[0].error
             assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', (statement, error)

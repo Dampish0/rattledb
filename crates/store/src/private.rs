@@ -35,6 +35,11 @@ pub enum Change {
     Fill(u32,u32,Arc<btree::Spec>,Arc<Keys>),
     /// The end of a relation that this transaction created.
     Drop(u32),
+    /// All rows of a heap go: it gets a new empty file.
+    Clear(u32),
+    /// An index gets these entries for all that it had: relation, index, keys
+    /// as the tree holds them, in order.
+    Refill(u32,u32,Arc<Keys>),
     /// A catalog entry's value before and after.
     Define(u32,Option<Arc<Vec<u8>>>,Option<Arc<Vec<u8>>>),
 }
@@ -101,8 +106,8 @@ fn weight(e:&Edit) -> usize {
         Edit::Pair(_,v,..) => v.len(),
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both copies share the keys.
-        Edit::Fill(_,_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
-        Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => 0,
+        Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
+        Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Define(..) => 0,
     };
     payload.saturating_mul(2).saturating_add(160)
 }
@@ -114,6 +119,16 @@ fn extra(c:&Change) -> usize {
         let text = if let Value::Text(s) = v { s.len() } else { 0 };
         n.saturating_add(text).saturating_add(80)
     })
+}
+
+/// The entries of an index with the addresses that the rows of `heap` got.
+fn placed(moved:&crate::run::Moved,heap:u32,keys:&Arc<Keys>) -> Arc<Keys> {
+    if !moved.any(heap) { return keys.clone(); }
+    let mut now: Vec<(Vec<u8>,Tid)> = Vec::with_capacity(keys.len());
+    for (key,t) in keys.iter() { now.push((key.to_vec(),moved.find(heap,t).unwrap_or(t))); }
+    // Equal keys follow the addresses, which may have changed.
+    now.sort_unstable();
+    Arc::new(Keys::new(now))
 }
 
 /// Private inserts carry a synthetic slot that no physical page has.
@@ -485,7 +500,9 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) => {}
+                Edit::Clear(rel) => one.record_rel_all(*rel),
+                Edit::Refill(index,_) => one.record_index_all(*index),
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Define(..) => {}
             }
             s.check_write(&one)?;
         }
@@ -547,6 +564,12 @@ impl Txn {
             .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
         // Physical slot numbers are bounded by the 8 KiB page.
         Ok((self.private.next,u16::MAX))
+    }
+
+    /// Note that this transaction changed rows that others may know.
+    pub(crate) fn touch(&mut self,rel:u32,tids:&[Tid]) {
+        let touched = Arc::make_mut(&mut self.private.touched);
+        for tid in tids.iter().filter(|t| !synthetic(**t)) { touched.insert((rel,*tid)); }
     }
 
     /// Whether this transaction made the row or changed it.
@@ -696,7 +719,7 @@ impl Txn {
 
     /// Whether nobody else can change the relation or lock its rows until
     /// this transaction ends.
-    fn alone(&self,rel:u32) -> bool {
+    pub(crate) fn alone(&self,rel:u32) -> bool {
         self.private.altered.try_borrow().map_or(false,|all| all.get(&rel).map_or(false,|a| a.0 >= locks::READABLE))
     }
 
@@ -888,8 +911,10 @@ impl Txn {
                     }
                     Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
+                    Edit::Clear(rel) => out.record_rel_all(*rel),
+                    Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
-                    Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) =>
+                    Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Define(..) =>
                         return crate::ssi::WriteSet::everything(),
                 }
             }
@@ -911,6 +936,14 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
+                Edit::Clear(rel) => out.record_rel_all(*rel),
+                Edit::Refill(index,_) => out.record_index_all(*index),
+                Edit::Load(rel,fresh) => {
+                    out.record_insert(*rel);
+                    for (index,parts) in &fresh.pairs {
+                        for pair in parts.iter().flat_map(|p| p.items.iter()) { out.record_key(*index, pair.0.0.clone()); }
+                    }
+                }
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Define(..) =>
                     return crate::ssi::WriteSet::everything(),
             }
@@ -943,12 +976,22 @@ impl Txn {
                 let until = marks.peek().map_or(usize::MAX,|m|m.intents);
                 let (rows,end) = crate::run::run_at(log,edits,n,until);
                 if rows >= crate::run::RUN {
+                    if let Some(load) = writer.prebuilt.as_mut().and_then(|p| p.take(n,end)) {
+                        if writer.apply_load(&mut moved,load)? { n = end; continue; }
+                    }
                     let part = (log.get(n..end).ok_or_else(corrupt)?,edits.get(n..end).ok_or_else(corrupt)?);
                     writer.apply_run(&mut moved,part.0,part.1)?;
                     n = end;
                     continue;
                 }
-                single = end;
+                let (gone,last) = crate::removals::removals_at(log,edits,n,until);
+                if gone >= crate::run::RUN {
+                    let part = (log.get(n..last).ok_or_else(corrupt)?,edits.get(n..last).ok_or_else(corrupt)?);
+                    writer.apply_removals(&moved,part.0,part.1)?;
+                    n = last;
+                    continue;
+                }
+                single = end.max(last);
             }
             writer.apply_change(&mut moved,change)?;
             n = n.saturating_add(1);
@@ -988,16 +1031,11 @@ impl Txn {
             Change::Create(rel) => self.create_reserved(*rel)?,
             Change::Fill(heap,index,spec,keys) => {
                 self.create_reserved(*index)?;
-                let keys = if moved.any(*heap) {
-                    let mut now: Vec<(Vec<u8>,Tid)> = Vec::with_capacity(keys.len());
-                    for (key,t) in keys.iter() { now.push((key.to_vec(),moved.find(*heap,t).unwrap_or(t))); }
-                    // Equal keys follow the addresses, which may have changed.
-                    now.sort_unstable();
-                    Arc::new(Keys::new(now))
-                } else { keys.clone() };
-                self.load_index(*index,(**spec).clone(),keys,|| Ok(()))?;
+                self.load_index(*index,(**spec).clone(),placed(moved,*heap,keys),|| Ok(()))?;
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
+            Change::Clear(rel) => self.clear_stored(*rel)?,
+            Change::Refill(heap,index,keys) => self.refill_stored(*index,placed(moved,*heap,keys),|| Ok(()))?,
             Change::Define(key,before,after) => {
                 if self.entry_bytes(*key)?.as_ref() != before.as_deref() { return Err(locks::changed()); }
                 match after {

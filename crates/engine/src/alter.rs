@@ -58,7 +58,7 @@ impl Engine {
             }
             self.guard_events(t,"TRUNCATE")?;
             if !covered.contains(&t.oid) { self.require(t.oid,"table",&t.name,"truncate")?; }
-            self.change_table(t,locks::EXCLUSIVE,true)?;
+            self.change_table(t,locks::EXCLUSIVE,!self.clears(t)?)?;
         }
         // BEFORE triggers can have nontransactional effects (e.g. nextval).
         // Validate the entire cascade before starting any trigger queue.
@@ -67,14 +67,7 @@ impl Engine {
         }
         for name in names {
             let key = self.ddl_table(name)?.key();
-            let cancel = self.cancel.clone();
-            let table = self.tables.get(&key).ok_or_else(no_transaction)?;
-            let rows = table.scan(&self.tx()?, cancel.as_deref())?;
-            for (tid, row) in rows {
-                params::check_cancel(cancel.as_deref())?;
-                let row = table.keyed(self,&row)?;
-                table.delete(self.writer(&key)?.1.as_mut().ok_or_else(no_transaction)?, self, tid, &row)?;
-            }
+            self.empty_table(&key)?;
         }
         if restart {
             for name in names {
@@ -291,8 +284,14 @@ impl Engine {
                 if !set && table.primary_key.contains(&i) {
                     return Err(SqlError::new("42P16",format!("column \"{}\" is in a primary key",id.name)));
                 }
-                if *set && table.scan(&self.tx()?,self.cancel.as_deref())?.iter().any(|(_,row)| row.get(i).map_or(true,Value::is_null)) {
-                    return Err(self.contains_null(&table,&id.name));
+                if *set {
+                    let keep: Vec<bool> = (0..table.columns.len()).map(|n| n == i).collect();
+                    self.tx()?.visit_wanted(table.oid,&keep,|_,row| {
+                        params::check_cancel(self.cancel.as_deref())?;
+                        table.complete(row);
+                        if row.get(i).map_or(true,Value::is_null) { return Err(self.contains_null(&table,&id.name)); }
+                        Ok(true)
+                    })?;
                 }
                 table.columns.get_mut(i).ok_or_else(no_transaction)?.not_null = *set;
             }
@@ -487,19 +486,17 @@ impl Engine {
                     else if num > index.saturating_add(1) { table.comments.insert((oid,num.saturating_sub(1)),v); }
                 }
                 // Read with the columns that the rows were written for.
-                let rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
+                let mut rows = table.scan(&self.tx()?, self.cancel.as_deref())?;
                 table.settings.filled.clear();
                 if index < table.columns.len() { table.columns.remove(index); }
                 for p in table.part.key.iter_mut().flat_map(|k| &mut k.parts) {
                     if p.slot != index::EXPR && p.slot > index { p.slot = p.slot.saturating_sub(1); }
                 }
                 table.rebind()?;
-                for (tid, mut row) in rows {
-                    self.check_cancel()?;
+                for (_, row) in &mut rows {
                     if index < row.len() { row.remove(index); }
-                    let row = table.keyed(self,&row)?;
-                    table.rewrite(self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut().ok_or_else(no_transaction)?,self, tid, &row)?;
                 }
+                self.replace_rows(&table,rows)?;
             }
         }
         table.rebind()?;
@@ -544,7 +541,7 @@ impl Engine {
         if !plain || column.default.is_some() || column.identity.is_some() { self.row_fixed(table)?; }
         let default = self.column_default(&column)?;
         let value = self.lasting(&column, &default)?.filter(|v| !required || !v.is_null());
-        let rows = match &value {
+        let mut rows = match &value {
             Some(_) => Vec::new(),
             None => {
                 self.change_table(table, locks::EXCLUSIVE, true)?;
@@ -560,18 +557,16 @@ impl Engine {
             return Ok(());
         }
         table.settings.filled.clear();
-        for (tid, mut row) in rows {
+        for (_, row) in &mut rows {
             self.check_cancel()?;
             let value = eval(&Execution::new(self), &default, &[], &[])?;
             if plain { self.check_typed(domain, ty, &value)?; }
             if plain && value.is_null() && required { return Err(self.contains_null(table,&name)); }
             row.push(value);
-            table.generate(self,&mut row)?;
-            let row = check_row(table, row,&self.visibility(table,&[]))?;
-            let row = table.keyed(self,&row)?;
-            table.rewrite(self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut().ok_or_else(no_transaction)?,self, tid, &row)?;
+            table.generate(self,row)?;
+            *row = check_row(table, std::mem::take(row),&self.visibility(table,&[]))?;
         }
-        Ok(())
+        self.replace_rows(table,rows)
     }
 }
 
@@ -774,20 +769,26 @@ impl Engine {
     /// and the constraints `rules` follow.
     fn recompute(&mut self,t:&mut Table,i:usize,value:Option<&Bound>,rules:&[String]) -> Result<(),SqlError> {
         let domain = t.columns.get(i).ok_or_else(no_transaction)?.domain;
-        let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
-        for (tid,mut row) in rows {
+        let mut rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
+        for (_,row) in &mut rows {
             self.check_cancel()?;
             if let Some(b) = value {
-                let next = eval(&Execution::new(self),b,&row,&[])?;
+                let next = eval(&Execution::new(self),b,row,&[])?;
                 *row.get_mut(i).ok_or_else(no_transaction)? = next;
             }
-            t.generate(self,&mut row)?;
+            t.generate(self,row)?;
             let c = t.columns.get(i).ok_or_else(no_transaction)?;
             if c.not_null && row.get(i).map_or(true,|v| v.is_null()) { return Err(self.contains_null(t,&c.name)); }
             if domain != 0 { self.check_domain(domain,row.get(i).ok_or_else(no_transaction)?)?; }
-            let row = check_row(t,row,&self.visibility(t,&[]))?;
-            self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,tid,&row)?;
+            *row = check_row(t,std::mem::take(row),&self.visibility(t,&[]))?;
         }
+        if !self.renew_heap(t,&rows)? {
+            for (tid,row) in &rows {
+                self.check_cancel()?;
+                self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.update(t.oid,*tid,row)?;
+            }
+        }
+        drop(rows);
         t.settings.filled.clear();
         for n in 0..t.indexes.len() { self.rebuild(t,n)?; }
         let col = t.columns.get(i).ok_or_else(no_transaction)?.name.clone();

@@ -6,7 +6,10 @@ mod codec;
 mod index;
 mod recovery;
 mod many;
+mod renew;
 mod run;
+mod prebuilt;
+mod removals;
 mod checkpoint;
 mod replication;
 mod txn;
@@ -32,6 +35,7 @@ mod snapshot;
 pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, RowId, SnapshotGuard, TransactionId};
 mod temp;
 mod vacuum;
+pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
 
 #[cfg(test)]

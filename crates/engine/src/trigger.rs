@@ -6,6 +6,7 @@ use plpgsql::{Trigger, Var};
 use std::sync::Arc;
 
 mod gather;
+mod removal;
 pub(super) use gather::settled;
 pub use gather::ROWS as COPY_ROWS;
 mod ready;
@@ -65,6 +66,7 @@ pub(super) struct Events {
     result: QueryResult,
     count: usize,
     waiting: gather::Waiting,
+    bounds: constraints::Bounds,
 }
 
 /// What `WHEN` may read of the old and the new row.
@@ -206,7 +208,7 @@ impl Engine {
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default() };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
         self.take_images()?;
         if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(table.oid)?); }
         // The statements of one WITH fire these triggers once.
@@ -268,7 +270,7 @@ impl Engine {
             leaves:BTreeMap::new(),touched:BTreeSet::new(),conflict:None,at:None,who:root.who,reads:root.reads,visible,
             checks:if op == "DELETE" { Vec::new() } else { root.checks.clone() },
             projection:if moved { None } else { root.projection.clone() },memo:root.memo.clone(),
-            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0,waiting:gather::Waiting::default() })
+            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0,waiting:gather::Waiting::default(),bounds:Default::default() })
     }
 
     /// An update takes a row out of `leaf`. A key that refers to part of the
@@ -461,7 +463,7 @@ impl Events {
             if let Some(row) = new.take() {
                 let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
                 let row = check_row(table,row,&self.visible)?;
-                db.checks(table,&row,&self.visible)?;
+                db.checks(table,&row,&self.visible,&self.bounds)?;
                 *new = Some(row);
             }
         }

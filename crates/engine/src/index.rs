@@ -248,7 +248,7 @@ impl Index {
 
     /// All pairs in the order of the tree, checked: no two of a unique index
     /// are equal. Keeps only encoded keys and row locators during construction.
-    fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid)>, SqlError> {
+    pub(super) fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid)>, SqlError> {
         let mut parts = Vec::new();
         // Each thread sorts the pairs of the rows that it reads.
         let shared = self.portable(db) && query::parallel::maintained(&Execution::new(db),table,&|e: &Execution,turn: &query::parallel::Turn| {

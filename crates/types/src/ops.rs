@@ -322,7 +322,7 @@ fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         (Value::Int4(x),Value::Xid(y)) => (*x as u32).cmp(y),
         (Value::Tid(a,b),Value::Tid(c,d)) => (a,b).cmp(&(c,d)),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Bpchar(x), Value::Bpchar(y)) => x.trim_end_matches(' ').cmp(y.trim_end_matches(' ')),
+        (Value::Bpchar(x), Value::Bpchar(y)) => if x == y { Ordering::Equal } else { unpadded(x).cmp(unpadded(y)) },
         // The same folding as SQL's lower().
         (Value::Citext(x), Value::Citext(y)) =>
             x.bytes().map(|b| b.to_ascii_lowercase()).cmp(y.bytes().map(|b| b.to_ascii_lowercase())),
@@ -340,6 +340,14 @@ fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         },
     };
     Ok(Some(ordering))
+}
+
+/// A `char(n)` without the blanks that pad it, which take no part in a
+/// comparison. The order of UTF-8 bytes is that of the characters.
+fn unpadded(s: &str) -> &[u8] {
+    let bytes = s.as_bytes();
+    let end = bytes.iter().rposition(|b| *b != b' ').map_or(0, |n| n.saturating_add(1));
+    bytes.get(..end).unwrap_or(bytes)
 }
 
 /// Rounds to the nearest integer, with ties to even, as C's `rint` does by default.
