@@ -47,6 +47,8 @@ struct Cursor {
     pinned: bool,
     /// The rows of `CURRENT OF` that have moved since.
     placed: Option<current_of::Placed>,
+    /// Nothing tells any more where its rows are (`displaced`).
+    adrift: bool,
     statement: String,
     created: i64,
     /// Counts the rows against the server's memory until the cursor closes.
@@ -191,7 +193,7 @@ impl Cursors {
         let made = state.made;
         let at = Position { row: 0, len: answer.values.len(), scroll: options.scroll };
         state.open.insert(name.to_string(), Cursor { answer: Arc::new(answer), at, hold: options.hold,
-            binary: options.binary, current: true, made, failed: false, pinned: false, placed: None, statement: options.statement, created: options.created, _memory: memory });
+            binary: options.binary, current: true, made, failed: false, pinned: false, placed: None, adrift: false, statement: options.statement, created: options.created, _memory: memory });
         Ok(())
     }
 
@@ -241,7 +243,7 @@ impl Cursors {
         let state = self.lock();
         let c = state.open.get(name).ok_or_else(|| unknown(name))?;
         let row = c.at.row.checked_sub(1).filter(|&i| i < c.at.len);
-        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone(), placed: c.placed.clone() })
+        Ok(current_of::Place { held: c.hold && !c.current, row, updatable: c.answer.updatable.clone(), placed: c.placed.clone(), adrift: c.adrift })
     }
 
     /// The transaction's rows have got their places in the store, with
@@ -251,6 +253,15 @@ impl Cursors {
         let placed = current_of::Placed { moved: Arc::new(moved), depth, lost: false };
         for c in self.lock().open.values_mut().filter(|c| c.current && c.answer.updatable.is_some()) {
             c.placed = Some(placed.clone());
+        }
+    }
+
+    /// Others have changed the store since cursors read their rows from it, so
+    /// the addresses of those may mean others now.
+    pub(super) fn displaced(&self) {
+        if self.0.unused() { return; }
+        for c in self.lock().open.values_mut().filter(|c| c.current) {
+            c.adrift |= c.answer.updatable.as_ref().map_or(false,|u| u.view.is_none());
         }
     }
 

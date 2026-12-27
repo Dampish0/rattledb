@@ -108,7 +108,7 @@ impl Txn {
     /// A key as the index holds it.
     pub fn encoded_key(&self, index: u32, key: &[Value]) -> Result<Vec<u8>, SqlError> {
         match &self.snapshot {
-            Some(view) => view.encoded_key(index, key),
+            Some(_) => self.view()?.encoded_key(index, key),
             None => self.tree(index)?.1.specification().key(key),
         }
     }

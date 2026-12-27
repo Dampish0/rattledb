@@ -3,6 +3,8 @@
 
 mod access_methods;
 mod advance;
+mod sought;
+pub use sought::Sought;
 mod cascades;
 mod dispatch;
 mod event_changes;

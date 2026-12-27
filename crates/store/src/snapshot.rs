@@ -193,6 +193,12 @@ struct Image {
 }
 
 impl Image {
+    fn empty(budget: &Budget, csn: Csn) -> Image {
+        Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
+            generation: csn, next: 0, cut: 0, bytes: 0,
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() }
+    }
+
     /// Compare complete physical order at the same installer boundary.
     /// No SQL, volatile expression or policy is evaluated a second time.
     fn check(&self, state: &State, space: u32) -> Result<(),SqlError> {
@@ -738,6 +744,8 @@ struct Root {
     changes: ChangeBatch,
     /// Which transactions ran when it was published.
     moment: crate::running::Moment,
+    /// It says when it was made and nothing else (crate::hollow).
+    hollow: bool,
 }
 
 impl Root {
@@ -753,7 +761,7 @@ impl Root {
         let moment = crate::running::Moment::of(db,s,changes.xid,space);
         // From here the root's drop returns its own charge.
         budget.meter.add(charge);
-        let root = Root { image, charge, logical, changes, moment };
+        let root = Root { image, charge, logical, changes, moment, hollow: false };
         // The directory counts against the cluster cap too.
         if !budget.cache.trim() { return Err(full()); }
         budget.meter.note_peak();
@@ -778,6 +786,12 @@ pub(crate) enum Fate {
 pub struct SnapshotGuard(Arc<Root>);
 
 impl SnapshotGuard {
+    /// The snapshot of commit `csn` without any content (crate::hollow).
+    pub(crate) fn hollow(budget: &Budget, csn: Csn, schema: u64, moment: crate::running::Moment) -> SnapshotGuard {
+        let changes = ChangeBatch { xid: 0, csn, end: 0, schema, reset: false, count: 0 };
+        SnapshotGuard(Arc::new(Root { image: Image::empty(budget,csn), charge: 0, logical: 0, changes, moment, hollow: true }))
+    }
+    pub(crate) fn is_hollow(&self) -> bool { self.0.hollow }
     pub fn changes(&self) -> &ChangeBatch { &self.0.changes }
     pub(crate) fn moment(&self) -> &crate::running::Moment { &self.0.moment }
     /// Logical size, counting leaves shared with other roots.
@@ -870,7 +884,7 @@ impl SnapshotGuard {
         let changes = ChangeBatch { xid:0, csn:prior.csn, end:prior.end, schema:prior.schema,
             reset:false, count:0 };
         image.home.meter.add(charge);
-        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone() })))
+        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone(),hollow:self.0.hollow })))
     }
 
     /// No other guard or reader shares this root, so it can be staged.
@@ -1095,9 +1109,7 @@ impl Txn {
         let live = |rel: &u32| s.names.phys(space,*rel).is_some();
         let mut image = match prior {
             Some(root) => root.0.image.clone(),
-            None => Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
-                generation: csn, next: 0, cut: 0, bytes: 0,
-                home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() },
+            None => Image::empty(budget,csn),
         };
         if prior.is_none() {
             let mut size = 0u64;

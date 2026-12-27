@@ -46,8 +46,14 @@ impl Running {
     pub(crate) fn follow(&self, standby: bool) { self.lock().standby = standby; }
 
     /// An ID for the physical writer, also a standby's (replay, local
-    /// bookkeeping). It holds the state lock until it calls `install`.
-    pub(crate) fn draw(&self) -> Result<u64, SqlError> { self.lock().draw() }
+    /// bookkeeping). It is the installer's at once, so that nobody finds it
+    /// neither running nor to come.
+    pub(crate) fn draw(&self) -> Result<u64, SqlError> {
+        let mut ids = self.lock();
+        let xid = ids.draw()?;
+        ids.writer = xid;
+        Ok(xid)
+    }
 
     /// An ID for a private write set. It is in progress at once if it is
     /// `tracked`, so that no snapshot finds it neither running nor to come.
@@ -114,17 +120,23 @@ impl Ids {
     }
 }
 
-/// What ran at one moment: the next ID and the IDs in progress. The state
-/// lock is held, as the writer draws its ID before it is known as such.
+/// What ran at one moment: the next ID and the IDs in progress.
 #[derive(Clone, Default)]
 pub(crate) struct Moment { next: u64, running: Vec<u64> }
 
 impl Moment {
     /// For a transaction that reads the image of `shown`. An unpublished commit
     /// that the image has is finished for this one only.
-    pub(crate) fn now(db: &Shared, _state: &State, shown: Option<&Moment>) -> Moment {
+    pub(crate) fn now(db: &Shared, shown: Option<&Moment>) -> Moment {
         let (next, running) = db.running.ids(None, shown);
         Moment { next, running }
+    }
+
+    /// The same moment for a transaction that has just given the ID `xid` back
+    /// without having used it.
+    pub(crate) fn without(mut self, xid: u64) -> Moment {
+        self.running.retain(|x| *x != xid);
+        self
     }
 
     fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
@@ -167,7 +179,7 @@ impl Txn {
             if s.replica {
                 return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
             }
-            Moment::now(&db, &s, self.snapshot.as_ref().map(|root| root.moment()))
+            Moment::now(&db, self.snapshot.as_ref().map(|root| root.moment()))
         };
         if let Some(root) = &self.snapshot {
             // What has finished by now may have been committed after the

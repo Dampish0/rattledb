@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use types::SqlError;
@@ -29,9 +29,51 @@ impl Handle {
     fn shared(file: File) -> Arc<Mutex<Handle>> { Arc::new(Mutex::new(Handle { file, unsynced: true })) }
 }
 
+/// More handles of a relation's file, for those who want to read a page while
+/// another one is read or written: the disk serves several at a time.
+struct Spares {
+    idle: Mutex<Vec<File>>,
+    /// How many of them all relations have open.
+    open: Arc<AtomicUsize>,
+}
+
+/// So many handles more than one per relation are open at most, and so many of
+/// one relation stay open when nobody uses them.
+const SPARES: usize = 128;
+const IDLE: usize = 16;
+
+impl Spares {
+    fn new(open: &Arc<AtomicUsize>) -> Arc<Spares> { Arc::new(Spares { idle: Mutex::new(Vec::new()), open: open.clone() }) }
+
+    /// None if there can't be another one now. The usual handle always works.
+    fn take(&self, path: &str) -> Option<File> {
+        if let Some(file) = self.idle.lock().ok()?.pop() { return Some(file); }
+        if self.open.fetch_add(1, Ordering::Relaxed) < SPARES {
+            if let Ok(file) = File::open(path) { return Some(file); }
+        }
+        self.open.fetch_sub(1, Ordering::Relaxed);
+        None
+    }
+
+    fn give(&self, file: File) {
+        if let Ok(mut idle) = self.idle.lock() {
+            if idle.len() < IDLE { idle.push(file); return; }
+        }
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Spares {
+    fn drop(&mut self) {
+        let left = self.idle.lock().map_or(0, |idle| idle.len());
+        self.open.fetch_sub(left, Ordering::Relaxed);
+    }
+}
+
 struct Relation {
     /// Whoever holds this lock doesn't ask for that of the relations.
     handle: Arc<Mutex<Handle>>,
+    spares: Arc<Spares>,
     pages: u32,
     allocated: u64,
     written: Written,
@@ -83,6 +125,8 @@ pub struct DataFiles {
     /// Locked for a moment only, never while a page is read or written: every
     /// change of a row asks how many pages there are.
     relations: Mutex<BTreeMap<u32, Relation>>,
+    /// See `Spares::open`.
+    spares: Arc<AtomicUsize>,
     /// Where the log ended when the server started, once that is known.
     end: AtomicU64,
     /// Whether the server's messages say already that this was too early.
@@ -146,7 +190,8 @@ impl DataFiles {
                 "lock file \"krait.pid\" already exists".to_string()),
             TryLockError::Error(err) => io_error(err),
         })?;
-        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
+        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)),
+            end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
     }
 
     fn files(&self) -> Result<MutexGuard<'_, BTreeMap<u32, Relation>>, SqlError> {
@@ -180,7 +225,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
-        files.insert(rel, Relation { handle: Handle::shared(file), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
         Ok(())
     }
 
@@ -214,7 +259,7 @@ impl DataFiles {
         if pages > u32::MAX as u64 {
             return Err(too_large());
         }
-        files.insert(rel, Relation { handle: Handle::shared(file), pages: pages as u32, allocated, written: Written::default() });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: pages as u32, allocated, written: Written::default() });
         Ok(())
     }
 
@@ -275,12 +320,28 @@ impl DataFiles {
     /// Reject bad CRCs, malformed layouts and pages that are newer than the log
     /// before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
-        let handle = self.holding(rel, n)?;
+        let (handle, spares) = {
+            let files = self.files()?;
+            let r = files.get(&rel).ok_or_else(|| missing(rel))?;
+            if n >= r.pages { return Err(invalid(rel, n)); }
+            (r.handle.clone(), r.spares.clone())
+        };
         let mut p = Box::new([0; PAGE_SIZE]);
-        let mut h = open(&handle)?;
-        read(&mut h.file, rel, n, &mut p)?;
         // Checking takes longer than reading, and others wait for the file.
-        drop(h);
+        let busy = match handle.try_lock() {
+            Ok(mut h) => { read(&mut h.file, rel, n, &mut p)?; false }
+            Err(_) => true,
+        };
+        if busy {
+            match spares.take(&format!("{}/{}", self.base, rel)) {
+                Some(mut file) => {
+                    let done = read(&mut file, rel, n, &mut p);
+                    spares.give(file);
+                    done?;
+                }
+                None => read(&mut open(&handle)?.file, rel, n, &mut p)?,
+            }
+        }
         let p = sound(rel, n, p)?;
         self.covered(rel, n, &p)?;
         Ok(p)
@@ -566,5 +627,28 @@ mod tests {
         DataFiles::sync_all(&files, &|_| true).unwrap();
         assert!(files.unsynced() == Ok(vec![]));
         assert!(files.sync(7).err().map(|e| e.code) == Some("42P01"));
+    }
+
+    #[test]
+    fn a_busy_file_is_read_with_another_handle() {
+        let files = DataFiles::open(&crate::scratch("spares")).unwrap();
+        files.create(5).unwrap();
+        let mut p = [0; PAGE_SIZE];
+        heap_page::init(&mut p);
+        for n in 0..3 {
+            assert!(files.extend(5) == Ok(n));
+            files.write_page(5, n, &p).unwrap();
+        }
+        let open = || files.spares.load(Ordering::Relaxed);
+        assert!(files.read_page(5, 1).is_ok() && open() == 0);
+        let handle = files.holding(5, 0).unwrap();
+        let held = handle.lock().unwrap();
+        for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
+        assert!(files.read_page(5, 3).err() == Some(invalid(5, 3)));
+        assert!(open() == 1);
+        drop(held);
+        // They go with the relation.
+        files.drop_relation(5).unwrap();
+        assert!(open() == 0);
     }
 }

@@ -136,6 +136,12 @@ impl Btree {
         Ok((n, g))
     }
 
+    /// `below` for the page `n`, which is kept for no longer than that.
+    pub(crate) fn beneath(&self, meta: &Meta, n: u32, level: u8, probe: &[u8]) -> Result<u32, SqlError> {
+        let guard = self.pool.pin_read(self.rel, n)?;
+        self.below(meta, n, guard.page()?, level, Some(probe), false)
+    }
+
     /// The child of an inner page that leads to the probe.
     fn below(&self, meta: &Meta, n: u32, p: &Page, level: u8, probe: Option<&[u8]>, reverse: bool)
         -> Result<u32, SqlError> {

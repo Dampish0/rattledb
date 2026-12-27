@@ -252,6 +252,9 @@ impl Descriptors {
         }
     }
 
+    /// Whether the transaction has a large object open.
+    pub(super) fn any(&self) -> bool { !self.state.unused() && self.lock().slots.iter().any(Option::is_some) }
+
     pub(super) fn close_all(&self) { if !self.state.unused() { self.lock().slots.clear(); } }
 
     /// Positions, for a statement that runs again under the installer.

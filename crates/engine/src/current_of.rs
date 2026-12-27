@@ -49,6 +49,8 @@ pub(super) struct Place {
     pub row: Option<usize>,
     pub updatable: Option<Arc<Updatable>>,
     pub placed: Option<Placed>,
+    /// The transaction gave the store to others since the cursor read it.
+    pub adrift: bool,
 }
 
 fn changed() -> SqlError { SqlError::new("40001","could not serialize access due to concurrent update".to_string()) }
@@ -56,6 +58,7 @@ fn changed() -> SqlError { SqlError::new("40001","could not serialize access due
 impl Place {
     /// The address that the row at `spot` has now. None if it is gone.
     fn now(&self,tx:&store::Txn,view:Option<&store::SnapshotGuard>,(oid,tid):(u32,store::Tid)) -> Result<Option<store::Tid>,SqlError> {
+        if self.adrift { return Err(changed()); }
         // Others may have moved it first, and then this transaction did.
         let tid = match view {
             Some(view) => match tx.whereabouts(view,oid,tid)? { Some(tid) => tid, None => return Ok(None) },

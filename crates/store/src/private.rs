@@ -433,12 +433,13 @@ impl Txn {
     }
 
     pub(crate) fn view(&self) -> Result<&SnapshotGuard,SqlError> {
-        self.snapshot.as_ref().ok_or_else(corrupt)
+        let view = self.snapshot.as_ref().ok_or_else(corrupt)?;
+        if view.is_hollow() { Err(self.fallback()) } else { Ok(view) }
     }
 
     /// Deny private execution. The session reruns the statement under
     /// the installer lease after rolling back to the statement start.
-    fn fallback(&self) -> SqlError {
+    pub(crate) fn fallback(&self) -> SqlError {
         self.deny();
         self.private.crowded.set(true);
         SqlError::new("53200","private write set moved to the serialized path".to_string())
@@ -573,7 +574,8 @@ impl Txn {
     }
 
     pub(crate) fn rebase(&mut self,root:SnapshotGuard) -> Result<(),SqlError> {
-        if self.view()?.changes().csn == root.changes().csn { return Ok(()); }
+        let old = self.snapshot.as_ref().ok_or_else(corrupt)?;
+        if old.changes().csn == root.changes().csn && old.is_hollow() == root.is_hollow() { return Ok(()); }
         // The constraint overlay of an older root would only pin it.
         *self.private.checked.get_mut() = None;
         if self.defers() {
@@ -1066,7 +1068,8 @@ impl Txn {
             (Some(_),Some(l)) if locked => l.latest(),
             // Edits are staged only in an image that nobody else holds.
             (Some(view),_) if self.pending() => Ok(Some(view.fork(self.private.meter.as_ref().ok_or_else(corrupt)?)?)),
-            (view,_) => Ok(view.clone()),
+            (Some(_),_) => self.view().cloned().map(Some),
+            (None,_) => Ok(None),
         }
     }
 

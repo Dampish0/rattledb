@@ -42,6 +42,8 @@ pub mod machine;
 pub mod ssi;
 mod private;
 mod late;
+mod hollow;
+mod ahead;
 mod prepared;
 mod prepared_codec;
 pub use prepared::{export_locks, Claim, Info as PreparedInfo, Lock as PreparedLock, Log as PreparedLog, Record as PreparedRecord, Reservation};
@@ -367,9 +369,8 @@ impl Store {
                 continue;
             }
             let reuse = early != 0 && early < self.inner.running.next();
-            let xid = if reuse { early } else { self.inner.running.draw()? };
+            let xid = if reuse { self.inner.running.install(early); early } else { self.inner.running.draw()? };
             s.active = Some((xid, 0));
-            self.inner.running.install(xid);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
             // The ID stays visibly assigned (backend_xid) before any write.
             if reuse { tx.early.set(xid); }
