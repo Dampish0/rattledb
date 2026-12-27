@@ -59,7 +59,7 @@ LONG = [
     ("alter type", "alter table big alter v type int", "alter table big alter v type bigint", True),
     ("add column", "alter table big drop column if exists w", "alter table big add w int default (random() * 1000)::int", True),
     ("add check", "", "alter table big add check (v >= 0)", True),
-    # Putting so many rows in place still holds everybody up (docs/store.md), for longer if the machine is busy.
+    # Putting so many rows in place still holds everybody up (docs/locks.md), for longer if the machine is busy.
     ("update", "", "update big set v = v + 1", None),
     ("vacuum", "", "vacuum big", True),
 ]
