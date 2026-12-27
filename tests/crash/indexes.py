@@ -295,8 +295,8 @@ def kill_at(root, proc, c, statement, tag):
         return COMMITTED if committed(wal, start) else tail(wal, start)[1]
 
 
-# READ COMMITTED builds an index when it commits, REPEATABLE READ at once.
-LEVEL = ["", " isolation level repeatable read"]
+# READ COMMITTED builds an index when it commits, SERIALIZABLE at once.
+LEVEL = ["", " isolation level serializable"]
 
 
 def crash(root, n):

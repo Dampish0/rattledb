@@ -115,6 +115,10 @@ class Table:
     def differs(self, conn):
         """What the server shows otherwise, by a scan and by an index."""
         names = list(self.columns)
+        # A new name alone shows in no value.
+        shown = [r[0] for r in ask(conn, f"select attname from pg_attribute where attrelid = '{self.name}'::regclass and attnum > 0 and not attisdropped order by attnum")]
+        if shown != ["id"] + names:
+            return f"{self.name}: columns {shown} for {names}"
         want = [[str(i)] + [self.rows[i][c] for c in names] for i in sorted(self.rows)]
         got = [list(r) for r in ask(conn, f"select * from {self.name} order by id")]
         if got != want:

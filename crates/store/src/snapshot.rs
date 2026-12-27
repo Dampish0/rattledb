@@ -29,6 +29,17 @@ pub struct RowId {
 }
 
 fn exhausted() -> SqlError { SqlError::new("54000", "snapshot identity exhausted".to_string()) }
+/// Whether what a private meter counts, and all of them together, still fit.
+pub(crate) fn room(meter: &Meter, limit: usize) -> Result<(),SqlError> {
+    if meter.live() > limit { return Err(full()); }
+    if limit != usize::MAX {
+        if let Some(pool) = &meter.parent {
+            if pool.live() > pool.cap { return Err(full()); }
+        }
+    }
+    Ok(())
+}
+
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 
 #[derive(Clone)]
@@ -62,7 +73,7 @@ pub enum Edit {
 }
 
 impl Edit {
-    fn relation(&self) -> u32 {
+    pub(crate) fn relation(&self) -> u32 {
         match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
             | Edit::Load(r,_) | Edit::Define(r,..) => *r }
     }
@@ -210,13 +221,7 @@ impl Image {
             self.publish();
             return if cache.trim() { Ok(()) } else { Err(full()) };
         }
-        if self.home.meter.live() > limit { return Err(full()); }
-        if limit != usize::MAX {
-            if let Some(pool) = &self.home.meter.parent {
-                if pool.live() > pool.cap { return Err(full()); }
-            }
-        }
-        Ok(())
+        room(&self.home.meter,limit)
     }
 
     /// Let the leaves that this image made leave memory.

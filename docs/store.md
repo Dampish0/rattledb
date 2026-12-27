@@ -145,8 +145,19 @@ whatever becomes of the transaction.
 Whoever reads pages while others write holds the state lock for each page: with
 very few buffers a writer may need all but that one.
 
-`VACUUM FULL` calls `tx.rewrite_relation(rel, indexes)` (`vacuum.rs`). In one
-transaction, under the engine's exclusion of other writers, it:
+`VACUUM FULL` of a table keeps out only that table's readers and writers. Its
+private transaction clears the table and puts the same rows in again, with the
+bytes of their `xmin` (`rewrite_privately` in `renewing.rs`). Before a commit
+takes the writer's place, the new files of every table that it clears are made
+in memory, heap pages and index leaves, for file numbers that are taken ahead;
+if the commit fails, those numbers stay unused. In the writer's place the pages
+are only logged and handed over, and whatever isn't as it was foreseen is made
+again. TRUNCATE, `REINDEX`, `CREATE INDEX` and an ALTER TABLE that writes every row
+commit in the same way.
+
+A table that doesn't fit in a private write set is rewritten in place.
+`tx.rewrite_relation(rel, indexes)` (`vacuum.rs`) does that in one
+transaction, under the engine's exclusion of other writers. It:
 
 1. gives the table's OID a new, empty physical file (the drop and the create
    of a relation membership, each an ordinary system heap edit);
@@ -165,8 +176,7 @@ and the old files go, at the latest at the next start. A standby or a restored
 base backup replays the same records as for any create and drop. The snapshot
 image names rows by address, so the commit drops the relation and its indexes
 from it and reads the new files. An older image that a reader still holds is
-kept, as it names no file. The commit counts as a definition change, so
-`VACUUM FULL` waits for the open transactions. Beyond that a transaction with
+kept, as it names no file. A transaction with
 an older snapshot cannot write at an old address, and a cursor remembers which
 files its rows came from: both give `40001`.
 

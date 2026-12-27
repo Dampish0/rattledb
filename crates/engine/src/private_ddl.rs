@@ -4,7 +4,9 @@
 //! the replacement of functions and views. A READ COMMITTED transaction also
 //! changes a table or refreshes a materialized view that others may be using,
 //! once it has the lock that PostgreSQL takes. Other sessions go on reading, writing and defining
-//! meanwhile. Everything else takes the installer lease.
+//! meanwhile. Everything else has the database to itself (`solitary`), and
+//! also stays private if it can. Only what concerns the whole cluster, or
+//! doesn't fit into a private set, takes the installer lease.
 use super::*;
 use plpgsql::{Alteration, Cursor, ObjectCommand, Target, Utility, parse_utility};
 use sql::{Alter, ColumnDef, Constraint, CreateTable, RuleCommand, TypeAction};
@@ -42,6 +44,11 @@ fn makes(statement: &Statement, names: &Names<'_>) -> bool {
         Statement::TableAs(s, None, ..) => permanent(&s.name),
         Statement::CreateIndex(s) => table(&s.table),
         Statement::DropIndex(s, _) => s.names.iter().all(names.index),
+        Statement::Reindex(sql::Reindex { kind, name: Some(name), .. }) => match kind {
+            sql::ReindexKind::Table => table(name),
+            sql::ReindexKind::Index => (names.index)(name),
+            _ => false,
+        },
         Statement::CreateSchema(..) => true,
         Statement::View(v) => !v.temporary && permanent(&v.name),
         Statement::Routine(src) | Statement::Comment(src) => kept(src, names),
@@ -270,7 +277,7 @@ impl Engine {
     /// statement should change none. CASCADE can still reach one.
     pub(super) fn local_edits(&self, statement: &Statement) -> Option<usize> {
         let tx = self.tx().ok()?;
-        if tx.defining() && locally(statement, &Local { table: &|_| true, sequence: &|_| true, index: &|_| true, referenced: false })
+        if tx.defining() && !tx.solitary() && locally(statement, &Local { table: &|_| true, sequence: &|_| true, index: &|_| true, referenced: false })
             && self.defines_locally(statement) { Some(tx.definition_edits()) } else { None }
     }
 
@@ -320,7 +327,7 @@ impl Engine {
         let tx = self.tx()?;
         if !tx.defining() || t.schema == temporary::TEMP || tx.owns_definition(t.oid) { return Ok(()); }
         if mode <= locks::MAINTAIN { return tx.alter_lock(t.oid, &[], mode, &t.name); }
-        if !lockable(t) || rewrites && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
+        if !lockable(t) && !tx.solitary() || rewrites && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
         tx.alter_lock(t.oid, &self.parts(t), mode, &t.name)
     }
 
@@ -333,6 +340,13 @@ impl Engine {
         self.change_table(t, locks::SHARE, false)
     }
 
+    /// `change_table` for indexes that are built again under another number:
+    /// a query of someone else may be about to read the old one.
+    pub(super) fn reindex_table(&self, t: &Table) -> Result<(), SqlError> {
+        self.index_table(t)?;
+        self.change_table(t, locks::EXCLUSIVE, false)
+    }
+
     /// `change_table` for the rows of a materialized view. CONCURRENTLY lets
     /// those who read it go on, and writes only what is different, which is
     /// known too late to ask whether it fits.
@@ -341,7 +355,7 @@ impl Engine {
         if !tx.defining() || tx.owns_definition(t.oid) { return Ok(()); }
         // Any other kind of table is refused, which needs no lock.
         if t.view.as_ref().map_or(true, |v| !v.materialized) { return Ok(()); }
-        if !stored(t) || !concurrently && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
+        if !stored(t) && !tx.solitary() || !concurrently && !tx.roomy(t.oid)? { return Err(not_private(&tx)); }
         tx.alter_lock(t.oid, &self.parts(t), if concurrently { locks::READABLE } else { locks::EXCLUSIVE }, &t.name)
     }
 
@@ -357,7 +371,7 @@ impl Engine {
     /// start over once this commits, also where the lock lets them go on.
     pub(super) fn change_partitions(&self, all: &[(&Table, u8)]) -> Result<(), SqlError> {
         let tx = self.tx()?;
-        if !tx.defining() { return Ok(()); }
+        if !tx.defining() || tx.solitary() { return Ok(()); }
         let others: Vec<(&Table, u8)> = all.iter().copied()
             .filter(|(t, _)| t.schema != temporary::TEMP && !tx.owns_definition(t.oid)).collect();
         if others.iter().any(|(t, _)| !divisible(t)) { return Err(not_private(&tx)); }
@@ -397,7 +411,13 @@ impl Engine {
     pub(super) fn keep_private(&self, statement: &Statement) -> Result<(), SqlError> {
         if !self.tx()?.defining() || matches!(statement, Statement::Select(_) | Statement::Explain(_) | Statement::Insert(_)
             | Statement::Update(_) | Statement::Delete(_) | Statement::With(..) | Statement::Setting { .. }
-            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) || self.defines_locally(statement)
+            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_)) { return Ok(()); }
+        if self.solitary() {
+            // A query around it goes on with the definitions that it began with.
+            if self.reading.nested { self.tx()?.refuse(); return Err(not_private(&self.tx()?)); }
+            return Ok(());
+        }
+        if self.defines_locally(statement)
             // A serializable transaction's DDL is not tracked for conflicts.
             || self.settings.isolation() != "serializable" && self.defines_privately(statement, true) {
             return Ok(());
@@ -482,6 +502,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether the open transaction is private and the only one that can write
+    /// in its database.
+    pub fn solitary(&self) -> bool { self.tx().map_or(false, |tx| tx.solitary()) }
+
+    /// Whether the statement was denied for a reason that remains when nobody
+    /// else writes in the database.
+    pub fn crowded(&self) -> bool { self.tx().map_or(false, |tx| tx.crowded()) }
+
+    /// Whether the private transaction gave a table a new file.
+    pub fn renewed(&self) -> bool { self.tx().map_or(false, |tx| tx.renewed()) }
+
     /// Whether the open transaction holds definitions that are private.
     pub fn own_definitions(&self) -> bool { self.tx().map_or(false, |tx| tx.defined() || tx.temp.redefined()) }
 
@@ -522,7 +553,11 @@ impl Engine {
     /// Read the definitions again: the committed ones that the transaction
     /// sees by now, with its own among them.
     pub fn merge_definitions(&mut self) -> Result<(), SqlError> {
-        let (tables, spaces, objects) = definition::load(&self.tx()?, self.cancel.as_deref())?;
+        let (tables, spaces, mut objects) = definition::load(&self.tx()?, self.cancel.as_deref())?;
+        // A private transaction doesn't know whose image it reads.
+        let security = &mut objects.security;
+        security.database = self.store()?.space();
+        security.owner = security.databases.get(&security.database).map_or(10, |d| d.owner);
         self.tables = tables.into();
         self.spaces = spaces.into();
         self.objects = objects.into();

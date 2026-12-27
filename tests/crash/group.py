@@ -16,6 +16,9 @@ import time
 import reopen
 
 LOGS, MOVES, SKEWS, READERS, ACCOUNTS, PAIRS, HOTS, ROWS = 8, 4, 3, 2, 60, 6, 8, 2
+# Sessions that change the schema in long transactions: those of tables beside everybody else, the others in
+# database `apart`, whose schema only one of them can change at a time.
+TABLES, OBJECTS = 2, 2
 SETUP = f"""
 create table log(s int, n int, o int, k int, primary key(s, n));
 create table moves(s int, n int, primary key(s, n));
@@ -152,11 +155,52 @@ def disturb(conn, me, _):
     time.sleep(random.random() * .05)
 
 
-def session(port, step, me, answered, failed):
+def define(conn, me, answered, objects):
+    """Each transaction replaces the objects of the session's last one, and stays open for a while."""
+    n = answered[me] + 1
+    old, new = f"s{me}_{n - 1}", f"s{me}_{n}"
+    ask(conn, "begin")
+    if objects:
+        done = ask(conn, f"create type e{new} as enum('a', 'b'); create sequence q{new} start {n};"
+                         f"create function f{new}() returns int language sql as 'select {n}'; drop type if exists e{old}", ("40P01",))
+        if done is not None and me == 0:
+            done = ask(conn, "create extension if not exists hstore" if n % 2 else "drop extension if exists hstore", ("40P01",))
+        if done is not None:
+            done = ask(conn, f"drop sequence if exists q{old}; drop function if exists f{old}()", ("40P01",))
+    else:
+        done = ask(conn, f"create table t{new}(i int primary key, v int); insert into t{new} select i, {n} from generate_series(1, 200) i;"
+                         f"alter table t{new} alter v type bigint; create index on t{new}(v); drop table if exists t{old}", ("40P01",))
+    if done is not None:
+        done = ask(conn, f"insert into defined values ({me}, {n})")
+    time.sleep(random.random() * .2)
+    if done is None or random.random() < .2:
+        # What it made must be gone, too.
+        ask(conn, "rollback")
+    else:
+        ask(conn, "commit")
+        answered[me] = n
+
+
+def tables(conn, me, answered):
+    define(conn, me, answered, False)
+
+
+def objects(conn, me, answered):
+    define(conn, me, answered, True)
+
+
+def compact(conn, me, _):
+    """New files for tables that others write."""
+    ask(conn, random.choice(["vacuum full log", "vacuum full moves", "reindex table log", "reindex table account", "vacuum full account"]),
+        ("40001", "40P01"))
+    time.sleep(random.random() * .3)
+
+
+def session(port, step, me, answered, failed, database):
     random.seed(os.getpid())
     try:
         # Not server.connect(): only its parent process can ask whether the server runs.
-        with reopen.pgclient.connect("127.0.0.1", port, timeout=60) as conn:
+        with reopen.pgclient.connect("127.0.0.1", port, database=database, timeout=60) as conn:
             while True:
                 step(conn, me, answered)
     except (Gone, ConnectionError, reopen.pgclient.ProtocolError):
@@ -174,6 +218,25 @@ def contiguous(conn, table, answered, why):
         assert first == 1 and rows == last, f"{why}: {table} {s} has {rows} rows up to {last}"
         assert told <= last <= told + 1, f"{why}: {table} {s} was told {told}, has {last}"
         answered[s] = last
+
+
+def whole(server, database, answered, kinds, why):
+    """Of every session there are the objects of its last transaction, all of them and no others."""
+    with server.connect(database=database) as conn:
+        contiguous(conn, "defined", answered, why)
+        have = {name for name, in ask(conn, "select relname from pg_class where relname ~ '^[tq]s[0-9]' and relkind in ('r','S') "
+                "union select typname from pg_type where typname ~ '^es[0-9]' union select proname from pg_proc where proname ~ '^fs[0-9]'")}
+        want = {f"{kind}s{s}_{n}" for s, n in enumerate(answered) if n for kind in kinds}
+        assert have == want, f"{why}: {database} has {sorted(have)} instead of {sorted(want)}"
+        for s, n in enumerate(answered):
+            if n and "t" in kinds:
+                rows = ask(conn, f"select count(*), min(v), max(v), pg_typeof(max(v)) from ts{s}_{n}")
+                assert rows == [["200", str(n), str(n), "bigint"]], f"{why}: ts{s}_{n} has {rows}"
+                rows = ask(conn, f"set enable_seqscan=off; select count(*) from ts{s}_{n} where v = {n}")
+                assert rows == [["200"]], f"{why}: the index of ts{s}_{n} finds {rows}"
+            elif n:
+                rows = ask(conn, f"select fs{s}_{n}(), nextval('qs{s}_{n}') >= {n}, enum_range(null::es{s}_{n})")
+                assert rows == [[str(n), "t", "{a,b}"]], f"{why}: the objects of {s} give {rows}"
 
 
 def check(server, logged, moved, counters, why):
@@ -200,17 +263,23 @@ def main(rounds=4, seconds=3):
     server = reopen.Server(folder + "/data")
     logged, moved = multiprocessing.Array("i", LOGS), multiprocessing.Array("i", MOVES)
     counters = Counters()
+    tabled, objected = multiprocessing.Array("i", TABLES), multiprocessing.Array("i", OBJECTS)
     try:
         with server.connect() as conn:
             for sql in SETUP.split(";"):
                 ask(conn, sql)
+            ask(conn, "create database apart")
+        for database in ("rattledb", "apart"):
+            with server.connect(database=database) as conn:
+                ask(conn, "create table defined(s int, n int, primary key(s, n))")
         for i in range(rounds):
             failed, before = multiprocessing.Queue(), sum(logged) + sum(moved)
-            warm = sum(counters.told)
+            warm, defined = sum(counters.told), [sum(tabled), sum(objected)]
             work = [(write_log, n, logged) for n in range(LOGS)] + [(move, n, moved) for n in range(MOVES)] \
                 + [(skew, n, None) for n in range(SKEWS)] + [(read, n, None) for n in range(READERS)] + [(disturb, 0, None)] \
-                + [(hot, n, counters) for n in range(HOTS)]
-            sessions = [multiprocessing.Process(target=session, args=(server.port, step, n, answered, failed), daemon=True)
+                + [(hot, n, counters) for n in range(HOTS)] + [(tables, n, tabled) for n in range(TABLES)] + [(compact, 0, None)] \
+                + [(objects, n, objected) for n in range(OBJECTS)]
+            sessions = [multiprocessing.Process(target=session, args=(server.port, step, n, answered, failed, "apart" if step is objects else "rattledb"), daemon=True)
                         for step, n, answered in work]
             for p in sessions:
                 p.start()
@@ -224,9 +293,13 @@ def main(rounds=4, seconds=3):
             assert done > 0, f"nothing was committed; {server.said()}"
             warm = sum(counters.told) - warm
             assert warm > 0, f"no hot row was changed; {server.said()}"
+            defined = [sum(tabled) - defined[0], sum(objected) - defined[1]]
+            assert min(defined) > 0, f"no schema was changed: {defined}; {server.said()}"
             server.start()
+            whole(server, "rattledb", tabled, "t", f"round {i + 1}")
+            whole(server, "apart", objected, "eqf", f"round {i + 1}")
             check(server, logged, moved, counters, f"round {i + 1}")
-            print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, all there", flush=True)
+            print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, {sum(defined)} schema changes, all there", flush=True)
         print("ok group")
     finally:
         server.stop()

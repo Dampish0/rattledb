@@ -184,11 +184,16 @@ impl Txn {
     /// Give an OID an empty file in place of the one it has, which goes when
     /// the transaction commits. Returns the old and the new physical number.
     pub(crate) fn replace_file(&mut self, db: &Shared, s: &mut State, rel: u32) -> Result<(u32, u32), SqlError> {
-        let old = self.resolve(s, rel)?;
         let new = spaces::allocate(s)?;
+        Ok((self.replace_with(db, s, rel, new)?, new))
+    }
+
+    /// The same with a number that `allocate` gave before. Returns the old one.
+    pub(crate) fn replace_with(&mut self, db: &Shared, s: &mut State, rel: u32, new: u32) -> Result<u32, SqlError> {
+        let old = self.resolve(s, rel)?;
         self.unregister(db, s, old)?;
         self.register(db, s, new, self.space, rel)?;
-        Ok((old, new))
+        Ok(old)
     }
 
     /// Write a table's rows, packed and with their bytes unchanged (so with
@@ -200,6 +205,7 @@ impl Txn {
     where F: FnMut() -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(()); }
         if self.private.definitions || self.pending() {
+            self.deny();
             return Err(SqlError::new("XX000", "cannot rewrite a relation with private changes".to_string()));
         }
         let db = self.shared()?;

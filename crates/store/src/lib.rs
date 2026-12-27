@@ -11,6 +11,7 @@ mod noted;
 mod slab;
 pub use slab::{Flat, Layer, Slab};
 mod renew;
+mod renewing;
 mod run;
 mod prebuilt;
 mod removals;

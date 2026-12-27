@@ -17,6 +17,8 @@ use store::{SnapshotGuard, Csn, Budget, locks::{self,Client,Resource}};
 
 #[path = "prepared.rs"]
 mod prepared;
+#[path = "solitary.rs"]
+mod solitary;
 #[path = "importing.rs"]
 mod importing;
 #[path = "vacuuming.rs"]
@@ -67,6 +69,9 @@ pub struct Batch<'a> {
     /// Whether the session has ever listened. If not, it needn't ask the hub.
     pub listened: bool,
     lease: Option<Lease<'a>>,
+    /// An installed write set. Freeing a large one takes time, for which
+    /// nobody should have to wait.
+    spent: Option<::store::Txn>,
     db: Option<Engine>,
     /// Generations of the definitions bound in `db` (see `Published`).
     version: u64,
@@ -88,7 +93,12 @@ pub struct Batch<'a> {
     /// What the transaction has seen by way of its locks before it was on
     /// disk. Every `client` shares it.
     floor: Arc<locks::Floor>,
+    /// The present statement has to run again: with the database to itself, or
+    /// with the store if `serial`.
     force: bool,
+    serial: bool,
+    /// It has the database to itself, and its changes are private.
+    secluded: bool,
     /// The writer locks held before the present statement, and whether it
     /// joined the concurrent writers itself or found the session there.
     entry: usize,
@@ -136,8 +146,8 @@ impl<'a> Batch<'a> {
         Batch {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false, listened: false,
-            status: b'I', begin_lsn: 0, lease: None, db: None, version: 0, cluster: 0, seen: Cell::new((0,None)),
-            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), floor: Arc::default(), force: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
+            status: b'I', begin_lsn: 0, lease: None, spent: None, db: None, version: 0, cluster: 0, seen: Cell::new((0,None)),
+            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), floor: Arc::default(), force: false, serial: false, secluded: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -383,8 +393,9 @@ impl<'a> Batch<'a> {
         if let Some(level) = mode {
             if self.status != b'T' { self.settings.set_isolation(level)?; }
         }
+        self.secluded = false;
         let session = (ddl || matches!(stmt,Statement::Maintenance { vacuum: false, .. })) && self.defines_locally(stmt,first);
-        let define = session || ddl && self.defines(stmt,first);
+        let mut define = session || ddl && self.defines(stmt,first);
         let coded = ddl && self.codes(stmt,text);
         let ddl = ddl && !define && !coded;
         let client = self.client(stream);
@@ -394,7 +405,7 @@ impl<'a> Batch<'a> {
             Statement::LockTable(..) | Statement::With(..)) || matches!(stmt,Statement::Copy(c) if c.input || matches!(c.source,sql::CopySource::Change(_)));
         // It reads like a query. If a function in it writes, it has the store to itself.
         let copying = !dml && matches!(stmt,Statement::Copy(_));
-        let data = dml || define || coded || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
+        let mut data = dml || define || coded || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
         let control = matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
             Statement::BeginReadWrite | Statement::Setting { .. } | Statement::Savepoint(_) |
             Statement::Release(_) | Statement::RollbackTo(_) | Statement::SetConstraints(..) |
@@ -428,6 +439,7 @@ impl<'a> Batch<'a> {
         let reading = if repeatable && !self.settings.read_only() { locks::ROW_EXCLUSIVE } else { locks::ACCESS };
         if reads { client.acquire(Resource::Schema,reading,locks::WAIT,"schema")?; }
         let force = std::mem::take(&mut self.force);
+        let serial = std::mem::take(&mut self.serial);
         let eligible = !force && (control || data);
         if !again { self.entry = client.manager.mark(client.pid); }
         let queries = data && !dml && !define && !coded;
@@ -488,7 +500,7 @@ impl<'a> Batch<'a> {
             if define || coded {
                 // The image has gone meanwhile, or the code is another one.
                 self.force_lease();
-                self.force = false;
+                (self.force,self.serial) = (false,false);
                 self.lock_schema(&client,stmt)?;
             }
             let held = if ddl || define || coded { Some(self.schema_mode(stmt)) } else { reads.then_some(locks::ACCESS) };
@@ -496,15 +508,21 @@ impl<'a> Batch<'a> {
             // and the definitions that gave it to this one have changed.
             if hasty { client.manager.forget(client.pid,&Resource::Writers); }
             admit(&client,locks::EXCLUSIVE,held)?;
-            self.unregister();
-            self.invalid = true;
-            self.lease = Some(self.shared.enter(|| self.wait_check(stream))?);
-            root = self.space.lock();
-            if self.pinned.as_ref().map_or(false, |s| s.changes().csn != root.csn) {
-                return Err(locks::stale());
+            if !serial && self.secludes(stmt) && self.seclude()? {
+                self.secluded = true;
+                (read,private,define,data) = (true,true,true,true);
+                root = self.space.lock();
+            } else {
+                self.unregister();
+                self.invalid = true;
+                self.lease = Some(self.shared.enter(|| self.wait_check(stream))?);
+                root = self.space.lock();
+                if self.pinned.as_ref().map_or(false, |s| s.changes().csn != root.csn) {
+                    return Err(locks::stale());
+                }
+                self.invalid = false;
+                self.begin_lsn = self.space.store.position()?;
             }
-            self.invalid = false;
-            self.begin_lsn = self.space.store.position()?;
         }
         if root.offline { return Err(offline()); }
         // An RR cut keeps the definitions it was taken with, even when a
@@ -642,9 +660,13 @@ impl<'a> Batch<'a> {
         self.portal_pin = None;
     }
 
-    /// Rerun the current statement under the installer lease: a snapshot
-    /// reader reached a write. Nothing from the first run was sent.
-    pub fn force_lease(&mut self) {
+    /// Rerun the current statement with the database to itself, or if that
+    /// isn't enough under the installer lease: a snapshot reader reached a
+    /// write. Nothing from the first run was sent. True if it is the lease,
+    /// after which there is no other way.
+    pub fn force_lease(&mut self) -> bool {
+        self.serial = self.secluded || self.db.as_ref().map_or(true,Engine::crowded);
+        if !self.serial { if let Some(db) = &self.db { db.again(); } }
         self.space.locks.restore_holds(self.settings.pid,&self.holds);
         // The first run changed nothing, so its place among the concurrent
         // writers and its row locks go. Two sessions that kept theirs would
@@ -654,6 +676,7 @@ impl<'a> Batch<'a> {
         }
         self.force = true;
         self.portal_pin = None;
+        self.serial
     }
 
     /// Whether an earlier statement's transaction is still open.
@@ -797,12 +820,14 @@ impl<'a> Batch<'a> {
         let db = self.db.as_mut().ok_or_else(missing)?;
         // Then the definitions that changed are all the transaction's own.
         let own_only = self.lease.is_none() && !db.deferred_events();
+        // It had the database to itself, so nobody was told what it changes.
+        let solitary = self.lease.is_none() && db.solitary();
         // The install starts a new writer, which doesn't know the former.
         let revises = own_only && db.revises_definitions();
         if self.lease.is_none() {
             // Temporary definitions are no change for others.
             db.catalog_published();
-            self.ddl |= db.shares_definitions();
+            self.ddl |= db.shares_definitions() || solitary && db.renewed();
         }
         // It only read. Nothing below concerns it but its conflicts with others.
         if commit && own_only && self.sxid.is_none() && resolving.is_none() && !db.pending()
@@ -814,7 +839,7 @@ impl<'a> Batch<'a> {
         let altered = db.altered_tables();
         // It only wrote rows, and nobody but the readers has to hear of it:
         // others may install theirs while it waits for its sync.
-        let plain = own_only && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
+        let plain = own_only && !solitary && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
             && altered.is_empty() && !db.signals().pending_actions();
         if commit && plain {
             if let Some(client) = client.clone() {
@@ -1037,7 +1062,7 @@ impl<'a> Batch<'a> {
                 db.catalog_published();
                 self.version = version;
                 root.version = version;
-                if !own_only && !self.statistics { root.breaks = version; }
+                if (!own_only || solitary) && !self.statistics { root.breaks = version; }
                 // A snapshot that is kept wouldn't notice this.
                 if revises { root.revised = version; }
                 root.schema = schema;
@@ -1054,6 +1079,7 @@ impl<'a> Batch<'a> {
             // changes before any later statement runs.
             if let Some((list, committed)) = committed { shared.refresh(space.oid, &committed, &list); }
         }
+        self.spent = spent;
         Ok((end,covered))
     }
 
@@ -1098,7 +1124,7 @@ impl<'a> Batch<'a> {
         self.pinned = None;
         self.pinned_effects = None;
         self.portal_pin = None;
-        self.force = false;
+        (self.force,self.serial,self.secluded) = (false,false,false);
         self.again = false;
         self.command = 0;
         let signals = self.signals();
@@ -1155,6 +1181,7 @@ impl<'a> Batch<'a> {
         self.space.locks.end(self.settings.pid,commit && result.is_ok());
         engine::end_exclusion(self.settings.pid);
         self.lease = None;
+        self.spent = None;
         self.refresh = true;
         // The client hears how the transaction ended, so what that rests on has
         // to be on disk. Others needn't wait for the locks meanwhile. A failed

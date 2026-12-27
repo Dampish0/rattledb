@@ -1059,7 +1059,7 @@ impl Engine {
     pub(super) fn rewrite_holders(&mut self,id: u32,a: Option<&TypeAction>,shape: Option<Vec<Option<usize>>>) -> Result<(),SqlError> {
         let after = self.row_fields(id).unwrap_or_default();
         let tables: Vec<_> = self.tables.values().filter(|t| t.kind() != "view" && (t.columns.iter().any(|c| self.holds(c.ty,c.domain,id,0)) || shape.is_some() && stored_fields::uses(t,id))).cloned().collect();
-        if !tables.is_empty() && self.tx()?.defining() { return Err(private_ddl::not_private(&self.tx()?)); }
+        if !tables.is_empty() && self.tx()?.defining() && !self.solitary() { return Err(private_ddl::not_private(&self.tx()?)); }
         let constrains = matches!(a,Some(TypeAction::AlterDomain(DomainAction::Check(..) | DomainAction::NotNull(true,_))));
         if constrains {
             for t in &tables {

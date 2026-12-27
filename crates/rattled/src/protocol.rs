@@ -775,7 +775,7 @@ impl<'a> Session<'a> {
             Statement::Maintenance { vacuum: false, spec, .. } if analyzing::beside_writers(&self.batch) => {
                 return Ok(analyzing::command(&mut self.batch, stream, stmt, spec)?);
             }
-            Statement::Maintenance { vacuum: true, spec, .. } if vacuuming::plain(&self.batch, spec) => {
+            Statement::Maintenance { vacuum: true, spec, .. } if analyzing::beside_writers(&self.batch) => {
                 return Ok(vacuuming::command(&mut self.batch, stream, stmt, spec)?);
             }
             Statement::Checkpoint if analyzing::beside_writers(&self.batch) => {
@@ -858,8 +858,7 @@ impl<'a> Session<'a> {
             db.clear_probe();
             if result.is_err() && !retried && db.snapshot_denied() {
                 drop(db.error_notices());
-                retried = true;
-                self.batch.force_lease();
+                retried = self.batch.force_lease();
                 self.batch.note_statement(stmt, stream, text, mode)?;
                 continue;
             }
@@ -894,8 +893,7 @@ impl<'a> Session<'a> {
                     reruns = reruns.saturating_add(1);
                     db.again();
                 } else {
-                    retried = true;
-                    self.batch.force_lease();
+                    retried = self.batch.force_lease();
                 }
                 continue;
             }
@@ -942,8 +940,7 @@ impl<'a> Session<'a> {
                     db.again();
                     self.batch.rerun();
                 } else {
-                    retried = true;
-                    self.batch.force_lease();
+                    retried = self.batch.force_lease();
                 }
                 continue;
             }

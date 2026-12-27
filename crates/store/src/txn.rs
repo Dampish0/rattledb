@@ -399,7 +399,7 @@ impl Txn {
 
     /// An encoded row of a private set.
     pub(crate) fn put_bytes(&mut self, rel: u32, target: Option<Tid>, row: &Arc<Vec<u8>>) -> Result<Tid, SqlError> {
-        let row = codec::restamp(row, self.row_xid()?)?;
+        let row = if self.private.kept.contains(&rel) { row.clone() } else { codec::restamp(row, self.row_xid()?)? };
         self.edit_row(rel, target, Some(row))
     }
 
@@ -650,13 +650,13 @@ impl Txn {
             self.deny();
         }
         let rel = self.create_relation()?;
-        self.load_index(rel, spec, Arc::new(keys), check)?;
+        self.load_index(rel, spec, Arc::new(keys), Default::default(), check)?;
         Ok(rel)
     }
 
     /// `fill_index` with keys as the tree holds them, in order. That no two
     /// of a unique index are equal has been checked.
-    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, mut check: F)
+    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, ready: crate::index::ReadyLeaves, mut check: F)
         -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         let db = self.shared()?;
@@ -664,7 +664,7 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec.clone())?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready, check: &mut check })?;
         s.trees.insert(phys, tree);
         // The next image takes the keys as they are instead of reading them.
         self.journal.push(Edit::Fill(rel, Arc::new(spec), keys));
@@ -672,15 +672,26 @@ impl Txn {
     }
 
     /// Put an index of these entries into a new file of `rel`.
-    pub(crate) fn refill_stored<F>(&mut self, rel: u32, keys: Arc<Keys>, mut check: F) -> Result<(), SqlError>
+    pub(crate) fn refill_stored<F>(&mut self, rel: u32, keys: Arc<Keys>, check: F) -> Result<(), SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        self.refill_into(rel, keys, None, Default::default(), check)
+    }
+
+    /// The same. `file` is the number that it gets, if it was taken before,
+    /// and `ready` has leaves that were made for it.
+    pub(crate) fn refill_into<F>(&mut self, rel: u32, keys: Arc<Keys>, file: Option<u32>, ready: crate::index::ReadyLeaves,
+        mut check: F) -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         let spec = self.tree(rel)?.1.specification().clone();
         let db = self.shared()?;
         let mut s = db.lock()?;
-        let (_, phys) = self.replace_file(&db, &mut s, rel)?;
+        let phys = match file {
+            Some(new) => { self.replace_with(&db, &mut s, rel, new)?; new }
+            None => self.replace_file(&db, &mut s, rel)?.1,
+        };
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready, check: &mut check })?;
         s.trees.insert(phys, tree);
         self.journal.push(Edit::Refill(rel, keys));
         Ok(())
