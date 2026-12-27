@@ -18,10 +18,16 @@ pub struct Sight {
 }
 
 impl Sight {
-    fn row(&self) -> Option<&[u8]> {
-        let (tid,(_,_,bytes)) = self.spot.find(&self.tid)?;
-        if *tid == self.tid { Some(bytes.as_slice()) } else { None }
+    fn row(&self) -> Option<&[u8]> { self.stored().map(|(_,bytes)| bytes) }
+
+    /// Which slot the row has, and its bytes.
+    fn stored(&self) -> Option<(&u64,&[u8])> {
+        let (tid,(slot,_,bytes)) = self.spot.find(&self.tid)?;
+        if *tid == self.tid { Some((slot,bytes.as_slice())) } else { None }
     }
+
+    /// The same for the row at `tid`, if this is it.
+    pub(crate) fn at(&self, tid: Tid) -> Option<(&u64,&[u8])> { if self.tid == tid { self.stored() } else { None } }
 
     /// See `SnapshotGuard::show_by_key`.
     pub fn show(&self, shown: &[usize], longest: usize, each: &mut dyn FnMut(usize,Option<crate::codec::Field<'_>>) -> bool) -> Option<()> {
@@ -95,6 +101,31 @@ impl SnapshotGuard {
             Ok(false)
         })?;
         Ok(at)
+    }
+
+    /// Where the rows with these keys are in the unique btree `index`, in the
+    /// order of the keys. Faster than one after the other.
+    pub(crate) fn sought_all(&self, index: u32, keys: &[&[Value]]) -> Result<Vec<Option<Tid>>,SqlError> {
+        let entries = self.0.image.indexes.get(&index).ok_or_else(corrupt)?;
+        let mut wanted = Vec::with_capacity(keys.len());
+        for key in keys { wanted.push(Some((Key::of(&btree::encode(&entries.spec.columns,key)?),(0,0)))); }
+        let mut tids = Vec::with_capacity(keys.len());
+        for ((spot,sought),key) in entries.pairs.spots(&wanted,false).iter().zip(&wanted).zip(keys) {
+            let found = sought.as_ref().and_then(|sought| spot.find(sought).map(|e| if e.0.0 == sought.0 { Some(e.0.1) } else { None }));
+            tids.push(match found {
+                Some(tid) => tid,
+                // It is not in memory, or on the edge of what was looked at.
+                None => self.sought(index,key)?,
+            });
+        }
+        Ok(tids)
+    }
+
+    /// The rows of `rel` at these places, as far as they are in memory.
+    pub(crate) fn sights(&self, rel: u32, tids: &[Tid]) -> Vec<Sight> {
+        let Some(rows) = self.0.image.rows.get(&rel) else { return Vec::new(); };
+        let wanted: Vec<Option<Tid>> = tids.iter().map(|tid| Some(*tid)).collect();
+        rows.spots(&wanted,true).into_iter().zip(tids).map(|(spot,tid)| Sight { spot,tid: *tid }).collect()
     }
 
     /// The whole row, as it is stored, and where it is.
