@@ -28,7 +28,7 @@ const KEPT_BYTES: usize = 128 * 1024 * 1024;
 
 /// How often an index finds the rows before they are kept: a few lookups cost
 /// less than a big table.
-const LOOKUPS: usize = 1000;
+pub(super) const LOOKUPS: usize = 1000;
 
 /// The rows of a subquery by the values that outer rows are compared with.
 pub(crate) struct Matches {
@@ -181,8 +181,18 @@ impl Known {
         let Split { own, inner, sides, .. } = split;
         let single = inner.len() == 1;
         let targets = inner.into_iter().map(|bound| Target { name: String::new(), bound, wire: None, origin: None, domain: 0, collation: 0 }).collect();
-        let rows = Plan::reading(plan.inputs.clone(), plan.width, own, targets).execute(&e.within(KEPT_BYTES), &[])?;
+        let reading = Plan::reading(plan.inputs.clone(), plan.width, own, targets);
         let (mut found, mut held) = (Set::default(), 0usize);
+        if single {
+            let mark = e.engine.memory.mark();
+            let gathered = reading.gathered(e)?;
+            e.engine.memory.release(mark);
+            if let Some(g) = gathered {
+                held = found.take(g.numbers);
+                return Ok((Known { sides, found }, held));
+            }
+        }
+        let rows = reading.execute(&e.within(KEPT_BYTES), &[])?;
         for row in rows {
             e.engine.check_cancel()?;
             if row.iter().any(Value::is_null) { continue; }
@@ -246,6 +256,18 @@ pub(super) fn settled(e: &Execution, b: &Bound) -> Result<bool,SqlError> {
     if b.plan().is_some() { return Ok(false); }
     for c in b.children() { if !settled(e,c)? { return Ok(false); } }
     Ok(true)
+}
+
+/// Says that a condition will be tested for many rows. If the first thing in
+/// it is an `EXISTS`, that doesn't wait for a second row to ask before it
+/// reads its table for all of them.
+pub(super) fn expected(e: &Execution, filter: Option<&Bound>) -> Result<(), SqlError> {
+    let terms = access::terms(filter);
+    let Some(plan) = terms.first().and_then(|t| asked(t)) else { return Ok(()); };
+    let Some(id) = plan.id.0 else { return Ok(()); };
+    if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(()); }
+    e.memo()?.matches.entry(id).or_insert(Seen::Ran(1));
+    Ok(())
 }
 
 /// Whether other threads might test this part of a WHERE, with the answers

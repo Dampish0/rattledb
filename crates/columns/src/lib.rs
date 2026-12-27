@@ -11,7 +11,7 @@
 //! rows, `engine` decides which loops give a query's answer. Whatever doesn't
 //! fit an array is refused as a whole, and then the rows answer the query.
 mod groups;
-pub use groups::{Seed, Slots};
+pub use groups::{Numbers, Seed, Slots};
 use types::{Type, Value};
 
 /// Marks a row that has no value here: its value is NULL.
@@ -46,6 +46,9 @@ impl Words {
         let to = self.ends.get(n).copied().unwrap_or(from);
         self.bytes.get(from..to).unwrap_or_default()
     }
+
+    /// All words one behind the other, and where each ends.
+    pub fn all(&self) -> (&[u8],&[usize]) { (&self.bytes,&self.ends) }
 
     /// Which word each row has. It means nothing for a row without a value.
     pub fn places(&self) -> &[u32] { &self.places }
@@ -472,6 +475,11 @@ impl Column {
         Column { ty,scale,data: Data::Whole(vec![value; rows]),gaps: Vec::new(),absent: false }
     }
 
+    /// Numbers, one in every row.
+    pub fn of_whole(ty: Type, scale: u32, values: Vec<i64>) -> Column {
+        Column { ty,scale,data: Data::Whole(values),gaps: Vec::new(),absent: false }
+    }
+
     /// No value in any of `rows` rows.
     pub fn nothing(rows: usize) -> Column {
         Column { ty: Type::Unknown,scale: 0,data: Data::Whole(vec![0; rows]),gaps: vec![NULL; rows],absent: false }
@@ -481,9 +489,10 @@ impl Column {
     pub fn only(&self, keep: &[bool]) -> Column {
         let mut out = self.clone();
         if out.gaps.is_empty() { out.gaps.resize(self.len(),0); }
-        for (g,k) in out.gaps.iter_mut().zip(keep) { if !*k { *g = NULL; } }
+        // Without a jump, which nobody could foresee for rows in no order.
+        for (g,k) in out.gaps.iter_mut().zip(keep) { *g = if *k { *g } else { NULL }; }
         // `sum` relies on it.
-        if let Data::Whole(v) | Data::Loose(v,_) = &mut out.data { for (x,k) in v.iter_mut().zip(keep) { if !*k { *x = 0; } } }
+        if let Data::Whole(v) | Data::Loose(v,_) = &mut out.data { for (x,k) in v.iter_mut().zip(keep) { *x &= i64::from(*k).wrapping_neg(); } }
         out
     }
 
@@ -569,7 +578,10 @@ impl Column {
     /// Keeps only rows whose number is one of `low` to `high`.
     pub fn keep_between(&self, keep: &mut [bool], low: i64, high: i64) {
         let Some(v) = self.units() else { return; };
-        for (k,x) in keep.iter_mut().zip(v) { *k &= low <= *x && *x <= high; }
+        if low > high { for k in keep { *k = false; } return; }
+        // One comparison: a number below the least becomes a very large one.
+        let most = high.wrapping_sub(low) as u64;
+        for (k,x) in keep.iter_mut().zip(v) { *k &= x.wrapping_sub(low) as u64 <= most; }
         self.keep_there(keep,false);
     }
 
@@ -692,6 +704,7 @@ impl Column {
     }
 
     /// Whether row `n` has a value.
+    #[inline]
     pub fn there(&self, n: usize) -> bool { self.gaps.get(n).map_or(true, |g| *g == 0) }
 }
 

@@ -67,6 +67,8 @@ struct Known {
     numbers: HashMap<i64,Cell,Seed>,
     words: HashMap<Vec<u8>,Cell,Seed>,
     null: Option<Cell>,
+    /// The latest numbers whose answer is a number, too, and these answers.
+    quick: Quick,
     /// A row that has nothing but the column.
     row: Row,
     /// The scale that the numbers of each column have. `1.5` and `1.50`
@@ -75,6 +77,23 @@ struct Known {
     /// What several columns have, as numbers, and the answers.
     joint: Joint,
 }
+
+/// Numbers with their answers, each at the place that its last bits say.
+#[derive(Default)]
+struct Quick {
+    /// Empty before the first one.
+    list: Vec<(i64,i64)>,
+    /// What all answers are.
+    kind: Option<(Type,u32)>,
+    /// Whether one was something else, and nothing goes this way any more.
+    off: bool,
+}
+
+/// How many numbers it has: enough for the days of two years. A power of two.
+const QUICK: usize = 1024;
+
+/// A place without a number has this one, which never gets there.
+const NEVER: i64 = i64::MIN;
 
 /// Values of several columns together, each once.
 #[derive(Default)]
@@ -124,7 +143,7 @@ impl Learned {
         let at = match self.0.iter().position(|k| k.of == of) {
             Some(at) => at,
             None => {
-                self.0.push(Known { of,numbers: HashMap::default(),words: HashMap::default(),null: None,row: vec![Value::Null; width],
+                self.0.push(Known { of,numbers: HashMap::default(),words: HashMap::default(),null: None,quick: Quick::default(),row: vec![Value::Null; width],
                     scales: Vec::new(),joint: Joint::default() });
                 self.0.len().saturating_sub(1)
             }
@@ -140,12 +159,40 @@ impl Known {
         Cell::of(&eval(engine,b,&self.row,&[]).ok()?)
     }
 
+    /// The answer for a number of the column in `slot`.
+    fn told(&mut self, engine: &Execution, b: &Bound, slot: usize, column: &Column, x: i64) -> Option<Cell> {
+        if let Some(cell) = self.numbers.get(&x) { return Some(cell.clone()); }
+        let cell = self.asked(engine,b,slot,columns::value(column.ty,column.scale,x)?)?;
+        if self.numbers.len() < MANY && cell.size() <= LONG { self.numbers.insert(x,cell.clone()); }
+        Some(cell)
+    }
+
+    /// The answers for the numbers `v` of the column in `slot`, none of which
+    /// is missing. None if one of them isn't a number like the others.
+    fn quickly(&mut self, engine: &Execution, b: &Bound, slot: usize, column: &Column, v: &[i64], keep: &[bool]) -> Option<Column> {
+        if self.quick.list.is_empty() { self.quick.list.resize(QUICK,(NEVER,0)); }
+        let mut out = Vec::with_capacity(v.len());
+        for (x,k) in v.iter().zip(keep) {
+            if !*k { out.push(0); continue; }
+            let at = *x as usize & (QUICK - 1);
+            if let Some((y,answer)) = self.quick.list.get(at) { if y == x && *x != NEVER { out.push(*answer); continue; } }
+            let Cell::Whole(ty,scale,n) = self.told(engine,b,slot,column,*x)? else { self.quick.off = true; return None; };
+            if self.quick.kind.map_or(false,|k| k != (ty,scale)) { self.quick.off = true; return None; }
+            self.quick.kind = Some((ty,scale));
+            if let Some(place) = self.quick.list.get_mut(at) { *place = (*x,n); }
+            out.push(n);
+        }
+        let (ty,scale) = self.quick.kind?;
+        Some(Column::of_whole(ty,scale,out))
+    }
+
     /// Forgets the answers if the columns' numbers have other scales now.
     fn scaled(&mut self, columns: &[&Column]) {
         let same = self.scales.len() == columns.len() && self.scales.iter().zip(columns).all(|(s,c)| c.ty == Type::Unknown || *s == c.scale);
         if same { return; }
         self.scales = columns.iter().map(|c| c.scale).collect();
         self.numbers.clear();
+        self.quick = Quick::default();
         self.joint = Joint::default();
         self.joint.names.resize_with(columns.len(),Names::default);
     }
@@ -478,6 +525,9 @@ fn each(engine: &Execution, from: &Loaded, keep: &[bool], n: usize, b: &Bound, w
     let known = learned.known(b,width)?;
     known.scaled(&[&**column]);
     if known.null.is_none() && (column.has_gaps() || column.ty == Type::Unknown) { known.null = Some(known.asked(engine,b,n,Value::Null)?); }
+    if let (Data::Whole(v),false,false) = (&column.data,column.has_gaps() || column.ty == Type::Unknown,known.quick.off) {
+        if let Some(made) = known.quickly(engine,b,n,column,v,keep) { return Some(made); }
+    }
     let null = known.null.clone().unwrap_or(Cell::Null);
     let mut maker = Maker::new();
     let mut bytes = 0usize;
@@ -517,15 +567,7 @@ fn each(engine: &Execution, from: &Loaded, keep: &[bool], n: usize, b: &Bound, w
             Data::Whole(v) => {
                 let x = *v.get(row)?;
                 if last.as_ref().map_or(true,|l| l.0 != x) {
-                    let found = known.numbers.get(&x).cloned();
-                    last = Some((x,match found {
-                        Some(cell) => cell,
-                        None => {
-                            let cell = known.asked(engine,b,n,columns::value(column.ty,column.scale,x)?)?;
-                            if known.numbers.len() < MANY && cell.size() <= LONG { known.numbers.insert(x,cell.clone()); }
-                            cell
-                        }
-                    }));
+                    last = Some((x,known.told(engine,b,n,column,x)?));
                 }
                 let cell = &last.as_ref()?.1;
                 bytes = bytes.saturating_add(cell.size());

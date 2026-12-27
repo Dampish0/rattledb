@@ -72,10 +72,13 @@ impl Hasher for Hash {
 
 /// Values of one type, or keys made of several, to ask whether one of them
 /// is there. NULL is for whoever asks.
-#[derive(Default)]
 pub(crate) struct Set {
-    whole: HashSet<i64,Seed>,
+    whole: columns::Numbers,
     others: HashSet<Vec<u8>,Seed>,
+}
+
+impl Default for Set {
+    fn default() -> Set { Set { whole: columns::Numbers::large(),others: HashSet::default() } }
 }
 
 impl Set {
@@ -87,8 +90,16 @@ impl Set {
         self.add_key(key)
     }
 
+    /// Has these numbers and no other values from now on. Returns the bytes
+    /// that they count for.
+    pub fn take(&mut self, numbers: columns::Numbers) -> usize {
+        self.others.clear();
+        self.whole = numbers;
+        self.whole.len().saturating_mul(crate::eval::WHOLE)
+    }
+
     pub fn has(&self, v: &Value) -> bool {
-        if let Some(n) = whole(v) { return self.whole.contains(&n); }
+        if let Some(n) = whole(v) { return self.whole.contains(n); }
         let mut key = Vec::new();
         crate::catalog::encode_key_part(v,&mut key);
         self.others.contains(&key)

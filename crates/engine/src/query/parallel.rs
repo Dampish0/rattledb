@@ -141,6 +141,9 @@ impl Turn<'_> {
 /// function says that nobody needs it any more.
 type ByColumns<'a,'p> = dyn Fn(&Execution,&mut Sink<'p>,&dyn Fn() -> bool) -> Result<bool,SqlError> + Sync + 'a;
 
+/// Adds what the rows of the next part came to.
+type Adding<'a,'p> = dyn Fn(&Execution,&mut Sink<'p>,Sink<'p>) -> Result<(),SqlError> + 'a;
+
 /// What a thread does with the part of the table that its engine reads.
 pub(crate) type Work<'a,T> = dyn Fn(&Execution,&Turn) -> (Result<(),SqlError>,T) + Sync + 'a;
 
@@ -267,12 +270,12 @@ pub(super) fn spread<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer
 /// Has `run` read the table, or each of several threads its part of it if
 /// the work `divides`. It says false if there is another way to go, and so does this.
 fn by_columns<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], table: &Table, divides: bool, sink: &RefCell<Sink<'p>>,
-    run: &ByColumns<'_,'p>) -> Result<bool,SqlError> {
+    run: &ByColumns<'_,'p>, add: &Adding<'_,'p>) -> Result<bool,SqlError> {
     if divides && divided(engine,table,None,helpers(engine,table,None),&|e: &Execution,turn: &Turn| {
         let mut own = Sink::new(plan,shape,outer);
         let result = run(e,&mut own,&|| turn.over()).and_then(|read| if read { own.arrange(e) } else { Err(no_transaction()) });
         (result,own)
-    },|own| sink.try_borrow_mut().map_err(|_| no_transaction())?.merge(engine,own))? { return Ok(true); }
+    },|own| add(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?,own))? { return Ok(true); }
     let mut own = sink.try_borrow_mut().map_err(|_| no_transaction())?;
     run(engine,&mut own,&|| false)
 }
@@ -281,7 +284,9 @@ fn by_columns<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Val
 /// it can't, and then nothing has happened.
 pub(super) fn met<'p>(engine: &Execution, plan: &'p Plan, shape: Shape, outer: &[Value], meeting: &join::Meeting, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
     let Some(v) = super::vector::Vector::met(engine,plan,shape,outer,meeting)? else { return Ok(false); };
-    by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over))
+    if !by_columns(engine,plan,shape,outer,meeting.table,true,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? { return Ok(false); }
+    v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
+    Ok(true)
 }
 
 impl<'p> Scan<'_,'p> {
@@ -316,18 +321,21 @@ impl<'p> Scan<'_,'p> {
 
     /// Has `run` read the table, or each thread its part of it, into a sink.
     /// It says false if there is another way to go, and so does this.
-    fn by_columns(&self, engine: &Execution, sink: &RefCell<Sink<'p>>, run: &ByColumns<'_,'p>) -> Result<bool,SqlError> {
+    fn by_columns(&self, engine: &Execution, sink: &RefCell<Sink<'p>>, run: &ByColumns<'_,'p>, add: &Adding<'_,'p>) -> Result<bool,SqlError> {
         let divides = divides_passing(self.plan,self.shape,engine.engine) && self.testable(engine)?;
-        by_columns(engine,self.plan,self.shape,self.outer,self.table,divides,sink,run)
+        by_columns(engine,self.plan,self.shape,self.outer,self.table,divides,sink,run,add)
     }
 
     /// Reads the table by columns or with the help of other threads. False if
     /// it is left to do because neither is possible.
     pub fn shared(&self, engine: &Execution, sink: &RefCell<Sink<'p>>) -> Result<bool,SqlError> {
         if let Some(v) = super::vector::Vector::of(engine,self) {
-            if self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over))? { return Ok(true); }
+            if self.by_columns(engine,sink,&|e,own,over| v.run(e,own,over),&|e,mine,own| v.join(e,mine,own))? {
+                v.settle(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)?;
+                return Ok(true);
+            }
         } else if let Some(f) = super::first::First::of(engine,self,sink)? {
-            if self.by_columns(engine,sink,&|e,own,over| f.run(e,own,over))? { return Ok(true); }
+            if self.by_columns(engine,sink,&|e,own,over| f.run(e,own,over),&|e,mine,own| mine.merge(e,own))? { return Ok(true); }
         } else if let Some(r) = super::ranked::Ranked::of(engine,self) {
             // One thread does all of it faster than several could sort whole rows.
             if r.run(engine,&mut *sink.try_borrow_mut().map_err(|_| no_transaction())?)? { return Ok(true); }

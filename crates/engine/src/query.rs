@@ -10,6 +10,7 @@ mod vector;
 mod first;
 mod mates;
 mod ranked;
+mod gathered;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -836,6 +837,17 @@ impl Plan {
         if let Some(found) = engine.memo()?.members.get(&id) { return Ok(Some(found.clone())); }
         let mut members = Members::default();
         let mark = engine.engine.memory.mark();
+        // A number stays the same as one of this type.
+        let same = crate::hashing::numbered(from) && (ty == from || ty == Type::Int8) && self.targets.first().map_or(false,|t| t.bound.ty == from);
+        let gathered = if same { self.gathered(engine)? } else { None };
+        engine.engine.memory.release(mark);
+        if let Some(g) = gathered {
+            members.null = g.null;
+            engine.engine.memory.keep(members.keys.take(g.numbers))?;
+            let members = Arc::new(Arc::new(members));
+            engine.memo()?.members.insert(id, members.clone());
+            return Ok(Some(members));
+        }
         let rows = self.execute(engine,&[])?;
         engine.engine.memory.release(mark);
         for r in rows {
@@ -1237,9 +1249,14 @@ impl Plan {
             && self.targets.iter().any(|t| !repeatable(&t.bound))
             && self.sort.iter().all(|k| repeatable(&k.bound));
         let enough = if early { offset.saturating_add(limit) } else { usize::MAX };
+        // Of groups, too, only the first may matter in the end.
+        let first = (sort && limit != usize::MAX && !self.with_ties && grouped && self.distinct.is_none()
+            && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit));
+        let quiet = self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Agg(_)) || join::quiet(&t.bound));
         let shape = sink::Shape { late,enough,sort,
             top: (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
-                && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit)) };
+                && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit)),
+            first: first.filter(|_| quiet) };
         let sink = RefCell::new(sink::Sink::new(self,shape,outer));
         let mut take = |row: &mut Row| sink.try_borrow_mut().map_err(|_| no_transaction())?.take(engine,outer,row);
         if let Some(rows) = kept {
@@ -1269,6 +1286,8 @@ impl Plan {
                 let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if known { mark_known(f,&mut reads) }
                     else if let Some(t) = traits { if let Some(own) = &t.tested { reads.clone_from(own); } t.tested.is_some() }
                     else { repeatable(f) && !f.can_call() && mark_columns(f,&mut reads) });
+                if queries && !calls && shape.enough == usize::MAX && path.whole() && path.reads() == (None,None)
+                    && engine.engine.tx()?.about(table.oid).map_or(false,|n| n >= correlated::LOOKUPS) { correlated::expected(engine,self.filter.as_ref())?; }
                 let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
                 if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
                     scan.read(engine,calls,|part,tid,row| {
@@ -1313,6 +1332,7 @@ impl Plan {
             found.sort_by(|a,b| a.0.cmp(&b.0));
             for (_,g) in found { ordered.push((id,g)); }
         }
+        let mut top = first.map(sorting::Top::new);
         for (id,g) in ordered {
             engine.engine.check_cancel()?;
             let context = contexts.get(id).ok_or_else(scalar::bad)?;
@@ -1325,7 +1345,16 @@ impl Plan {
             if let Some(h) = &self.having {
                 if !holds(context,h,&g.row,&finished)? { continue; }
             }
-            if self.windows.is_empty() {
+            if let Some(top) = &mut top {
+                // Nobody sees the groups that come after the last one asked for.
+                if quiet && top.last().is_some() && top.misses(&self.sort_keys(context,&g.row,&finished)?,&self.sort) { continue; }
+                self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;
+                if top.full(output.len()) {
+                    let mut bytes = 0usize;
+                    for (row,_) in top.cut(&mut output,&self.sort) { bytes = bytes.saturating_add(memory::row_bytes(&row)); }
+                    engine.engine.memory.sub(bytes);
+                }
+            } else if self.windows.is_empty() {
                 self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;
             } else {
                 engine.hold(memory::row_bytes(&g.row).saturating_add(memory::row_bytes(&finished)))?;

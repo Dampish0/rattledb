@@ -111,6 +111,81 @@ fn ascending(a: &f64, b: &f64) -> Ordering {
     }
 }
 
+/// From so many values on it's faster to count first how many lie in each of
+/// [`PARTS`] equal parts between the least and the greatest.
+const LARGE: usize = 1 << 15;
+const PARTS: usize = 1 << 12;
+
+/// The parts that have the values of the places `from` to `to`, and how many
+/// values are in the parts before them. `None` if those are too many of `all`
+/// for the counting to have been of use.
+fn parts(counts: &[usize], from: usize, to: usize, all: usize) -> Option<(usize,usize,usize)> {
+    let mut before = 0usize;
+    let mut first = None;
+    for (n,count) in counts.iter().enumerate() {
+        let after = before.saturating_add(*count);
+        if first.is_none() && from < after { first = Some((n,before)); }
+        if to < after {
+            let (low,less) = first?;
+            return (after.saturating_sub(less) <= all / 4).then_some((low,n,less));
+        }
+        before = after;
+    }
+    None
+}
+
+/// The part of `x`. No greater number has an earlier one, however it's rounded.
+#[inline]
+fn part_of(x: f64, least: f64, by: f64) -> usize { (((x - least) * by) as usize).min(PARTS - 1) }
+
+/// The same for whole numbers.
+#[inline]
+fn whole_part(x: i64, least: i64, by: u32) -> usize { ((x.wrapping_sub(least) as u64).checked_shr(by).unwrap_or(0) as usize).min(PARTS - 1) }
+
+/// The values among which those of the places `from` to `to` are, and how many
+/// come before them. `None` if they are few, far apart or not all finite.
+fn near_reals(all: &[f64], from: usize, to: usize) -> Option<(Vec<f64>,usize)> {
+    if all.len() < LARGE { return None; }
+    let (mut least,mut most,mut finite) = (f64::INFINITY,f64::NEG_INFINITY,true);
+    for x in all {
+        finite &= x.is_finite();
+        least = if *x < least { *x } else { least };
+        most = if *x > most { *x } else { most };
+    }
+    let by = PARTS as f64 / (most - least);
+    if !finite || !by.is_finite() || by <= 0.0 { return None; }
+    let mut counts = vec![0usize; PARTS];
+    for x in all { if let Some(c) = counts.get_mut(part_of(*x,least,by)) { *c = c.wrapping_add(1); } }
+    let (low,high,before) = parts(&counts,from,to,all.len())?;
+    let mut out = Vec::new();
+    for x in all {
+        let part = part_of(*x,least,by);
+        if low <= part && part <= high { out.push(*x); }
+    }
+    Some((out,before))
+}
+
+/// The same for whole numbers.
+fn near_wholes(all: &[i64], from: usize, to: usize) -> Option<(Vec<i64>,usize)> {
+    if all.len() < LARGE { return None; }
+    let (mut least,mut most) = (i64::MAX,i64::MIN);
+    for x in all {
+        least = least.min(*x);
+        most = most.max(*x);
+    }
+    // The highest bits of the distance, as many as there are parts.
+    let by = (64 - PARTS.trailing_zeros()).saturating_sub((most.wrapping_sub(least) as u64).leading_zeros());
+    let mut counts = vec![0usize; PARTS];
+    for x in all { if let Some(c) = counts.get_mut(whole_part(*x,least,by)) { *c = c.wrapping_add(1); } }
+    let (low,high,before) = parts(&counts,from,to,all.len())?;
+    let mut out = Vec::new();
+    for x in all {
+        let part = whole_part(*x,least,by);
+        if low <= part && part <= high { out.push(*x); }
+    }
+    Some((out,before))
+}
+
 impl Values {
     pub fn of(ty: Type) -> Values { if ty == Type::Float8 { Values::Real(Vec::new()) } else { Values::Whole(Vec::new()) } }
 
@@ -137,6 +212,15 @@ impl Values {
 
     fn len(&self) -> usize { match self { Values::Real(v) => v.len(), Values::Whole(v) => v.len() } }
 
+    /// Those among which the ones of the places `from` to `to` are, and how
+    /// many come before them, if that spares looking through all again.
+    fn near(&self, from: usize, to: usize) -> Option<(Values,usize)> {
+        match self {
+            Values::Real(v) => near_reals(v,from,to).map(|(v,n)| (Values::Real(v),n)),
+            Values::Whole(v) => near_wholes(v,from,to).map(|(v,n)| (Values::Whole(v),n)),
+        }
+    }
+
     /// What would have the place `n` if they were sorted.
     fn at(&mut self, n: usize, ty: Type) -> Option<Value> {
         if n >= self.len() { return None; }
@@ -153,10 +237,18 @@ impl Values {
         let n = self.len();
         if n == 0 { return Ok(Value::Null); }
         let last = n.saturating_sub(1);
-        let mut get = |i: usize| self.at(if descending { last.saturating_sub(i) } else { i },ty).unwrap_or(Value::Null);
-        if op == "percentile_disc" { return Ok(get(discrete(p,n))); }
+        let discrete = (op == "percentile_disc").then(|| discrete(p,n));
         let x = p * last as f64;
-        let i = x as usize;
+        let i = discrete.unwrap_or(x as usize);
+        let next = if discrete.is_some() { i } else { i.saturating_add(1).min(last) };
+        let place = |i: usize| if descending { last.saturating_sub(i) } else { i };
+        let (from,to) = (place(i).min(place(next)),place(i).max(place(next)));
+        let (mut some,before) = match self.near(from,to) { Some((v,n)) => (Some(v),n), None => (None,0) };
+        let mut get = |i: usize| match &mut some {
+            Some(v) => v.at(place(i).saturating_sub(before),ty),
+            None => self.at(place(i),ty),
+        }.unwrap_or(Value::Null);
+        if discrete.is_some() { return Ok(get(i)); }
         let a = get(i);
         if x == i as f64 { return Ok(a); }
         between(a,get(i.saturating_add(1)),x - i as f64)

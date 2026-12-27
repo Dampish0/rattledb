@@ -156,6 +156,10 @@ pub(crate) enum Test<'b> {
     Among(usize,Type,u32,Vec<i64>,bool),
     Float(usize,CmpOp,f64),
     Word(usize,CmpOp,Type,Vec<u8>),
+    /// One of the words, in order, or, if true, none of them.
+    Words(usize,Type,Vec<Vec<u8>>,bool),
+    /// Like the pattern, or, if true, not.
+    Like(usize,regex::Search,bool),
     /// Something about a text, evaluated in a row of so many columns.
     Each(usize,&'b Bound,usize),
     Either(Vec<Test<'b>>,Vec<Test<'b>>),
@@ -182,6 +186,7 @@ impl<'b> Test<'b> {
                 _ => None,
             },
             Kind::InList { tests, negated, .. } => Test::among(engine,tests,*negated,outer,width),
+            Kind::Like { operand, pattern, escape, negated, case_insensitive } => Test::like(engine,operand,pattern,escape.as_deref(),*negated,*case_insensitive,outer,width),
             Kind::Or(x,y) => Test::all(engine,x,outer,width).zip(Test::all(engine,y,outer,width)).map(|(x,y)| Test::Either(x,y)),
             _ => None,
         };
@@ -241,7 +246,7 @@ impl<'b> Test<'b> {
     fn among(engine: &Execution, tests: &[Bound], not: bool, outer: &[Value], width: usize) -> Option<Test<'b>> {
         // What an array of `<> ALL` has besides its values, no list says.
         if not && in_list::array(tests).is_some() { return None; }
-        let (mut at,mut found) = (None,Vec::new());
+        let (mut at,mut found,mut words) = (None,Vec::new(),Vec::new());
         for t in in_list::tests(engine,tests)?.iter() {
             let Kind::Cmp(CmpOp::Eq,x,item) = &t.kind else { return None; };
             let n = slot(x,width)?;
@@ -251,6 +256,8 @@ impl<'b> Test<'b> {
                 // NOT IN is never true beside a NULL.
                 Value::Null if not => return Some(Test::Never),
                 Value::Null => {}
+                Value::Text(s) if matches!(x.ty,Type::Text | Type::Varchar) => words.push(s.into_bytes()),
+                Value::Bpchar(s) if x.ty == Type::Bpchar => words.push(columns::trimmed(s.as_bytes()).to_vec()),
                 v => {
                     let v = whole(&v)?;
                     if v.0 != x.ty && !(number(v.0) && number(x.ty)) { return None; }
@@ -259,11 +266,27 @@ impl<'b> Test<'b> {
             }
         }
         let Some((n,ty)) = at else { return if not { None } else { Some(Test::Never) }; };
+        if matches!(ty,Type::Text | Type::Varchar | Type::Bpchar) {
+            words.sort();
+            return Some(Test::Words(n,if ty == Type::Bpchar { ty } else { Type::Text },words,not));
+        }
         let scale = found.iter().map(|v| v.1).max().unwrap_or(0);
         let mut values = Vec::with_capacity(found.len());
         for v in found { values.push(v.2.checked_mul(columns::power(scale.saturating_sub(v.1))?)?); }
         values.sort();
         Some(Test::Among(n,ty,scale,values,not))
+    }
+
+    /// None if the pattern isn't the same for all rows, or has more than
+    /// texts and `%`.
+    fn like(engine: &Execution, operand: &Bound, pattern: &Bound, escape: Option<&Bound>, not: bool, insensitive: bool, outer: &[Value], width: usize) -> Option<Test<'b>> {
+        let n = slot(operand,width).filter(|_| matches!(operand.ty,Type::Text | Type::Varchar))?;
+        let Value::Text(pattern) = constant(engine,pattern,outer,width)? else { return None; };
+        let escape = match escape {
+            Some(e) => match constant(engine,e,outer,width)? { Value::Text(e) => Some(e), _ => return None },
+            None => None,
+        };
+        Some(Test::Like(n,regex::Search::new(&pattern,escape.as_deref(),insensitive)?,not))
     }
 
     fn each(b: &'b Bound, outer: &[Value], width: usize) -> Option<Test<'b>> {
@@ -274,7 +297,8 @@ impl<'b> Test<'b> {
     pub fn slots(&self, out: &mut BTreeSet<usize>) {
         match self {
             Test::Never => {}
-            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => { out.insert(*n); }
+            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..)
+                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) => { out.insert(*n); }
             Test::Either(x,y) => for t in x.iter().chain(y) { t.slots(out); },
             Test::Made(x,_) => x.slots(out),
             Test::Pair(_,x,y) => { x.slots(out); y.slots(out); }
@@ -298,7 +322,8 @@ impl<'b> Test<'b> {
                 let (Some(x),Some(y)) = (x.values(engine,from,keep),y.values(engine,from,keep)) else { return false; };
                 return paired(&x,&y,keep,*op);
             }
-            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..) | Test::Each(n,..) => *n,
+            Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..)
+                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) => *n,
         };
         match from.get(n) { Some(column) => self.sift(engine,column,keep), None => false }
     }
@@ -341,6 +366,11 @@ impl<'b> Test<'b> {
                 if column.ty != *ty { return false; }
                 let (less,equal,more) = sides(*op);
                 let mut passes = Vec::with_capacity(words.len());
+                if less == more {
+                    for n in 0..words.len() { passes.push((words.word(n) == word.as_slice()) == equal); }
+                    column.keep_words(keep,&passes);
+                    return true;
+                }
                 for n in 0..words.len() {
                     passes.push(match words.word(n).cmp(word.as_slice()) {
                         std::cmp::Ordering::Less => less,
@@ -349,6 +379,22 @@ impl<'b> Test<'b> {
                     });
                 }
                 column.keep_words(keep,&passes);
+            }
+            Test::Words(_,ty,list,not) => {
+                let Data::Words(words) = &column.data else { return false; };
+                if column.ty != *ty { return false; }
+                let mut passes = Vec::with_capacity(words.len());
+                for n in 0..words.len() {
+                    let word = words.word(n);
+                    passes.push(list.binary_search_by(|w| w.as_slice().cmp(word)).is_ok() != *not);
+                }
+                column.keep_words(keep,&passes);
+            }
+            Test::Like(_,search,not) => {
+                let Data::Words(words) = &column.data else { return false; };
+                if column.ty != Type::Text { return false; }
+                let (bytes,ends) = words.all();
+                column.keep_words(keep,&search.all(bytes,ends,*not));
             }
             Test::Each(at,b,width) => {
                 let Data::Words(words) = &column.data else { return false; };

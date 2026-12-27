@@ -39,9 +39,11 @@ tables of a join:
 
 - a column compared with a constant, a parameter or a sub-query that gives one value and doesn't depend on the row, by `=`, `<>`, `<`, `<=`, `>`, `>=` or `BETWEEN`
 - `IN`, `= ANY(array)` and `NOT IN` with constants
+- `LIKE`, `ILIKE` and their negations on a text column, with a constant pattern that has no `_`: the pieces between
+  the `%` are searched for in all texts of an array at once (`crates/regex/src/like.rs`)
 - `IS NULL`, `IS NOT NULL`, a boolean column and its negation
 - any condition on one text column alone that isn't volatile and calls no
-  function that a user wrote, such as `LIKE`: it is evaluated once for each different text
+  function that a user wrote, such as `name ~ 'x'` or `LIKE` with a `_`: it is evaluated once for each different text
 - two of these with `OR`
 - all of these on an expression instead of a column, and two columns or expressions compared with each other
 
@@ -65,7 +67,7 @@ that fails with an error for some text, is tested on the rows that the others le
 - it reads one stored table that has no policy for the user and at least about 500 rows,
 - all of its conditions are in the list above,
 - it groups by columns or expressions that have arrays (not `double precision`), without `ROLLUP`, `CUBE` or several grouping sets, or not at all,
-- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `stddev` and `variance` of `double precision` with their variants, without `DISTINCT` or `ORDER BY`, and `percentile_cont` and `percentile_disc` of numbers and dates with one constant fraction, and
+- its aggregates are `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `stddev` and `variance` of `double precision` with their variants, without `DISTINCT` or `ORDER BY`, `count(DISTINCT x)` of anything but `double precision` and `char(n)`, and `percentile_cont` and `percentile_disc` of numbers and dates with one constant fraction, and
 - their arguments are columns or expressions, and the conditions of a `FILTER` are in the list, too.
 
 `HAVING`, window functions, sorting and the output work on the groups as usual.
@@ -75,8 +77,20 @@ order of the rows. If a leaf has something that no array holds, or a product
 doesn't fit into 64 bits, its rows are read one by one, and an error then is that of the
 first row that causes it. After several such leaves the rest of the table is read that way.
 
+`count(DISTINCT x)` keeps the different numbers of each group, or a number for
+each different text (`crates/columns/src/groups.rs`). A set of many numbers that are close to
+each other takes one bit for each.
+
+The threads that share a table put their groups together as arrays of totals,
+too. Only then do these become the groups that the rest of the query works on.
+Where `ORDER BY ... LIMIT` sorts by a count or a sum first, no `HAVING` drops
+any and nothing in the query could fail for one, only the groups that can be among the
+first do.
+
 A percentile collects its values and looks for the one or two that it needs,
-which takes less than sorting them (`crates/engine/src/stats.rs`).
+which takes less than sorting them (`crates/engine/src/stats.rs`). If there are many, it first
+counts how many lie in each of 4096 equal parts between the least and the greatest, and
+then looks only through the part that has the place.
 
 [Several threads](parallel.md) share the leaves of a large table.
 
@@ -92,6 +106,13 @@ become arrays next to its own. What reads only the waiting rows, such as
 
 Joins of three or more tables, with `USING`, on other types or on several
 columns pass rows on, as described for [parallel joins](parallel.md).
+
+## Subqueries
+
+`EXISTS` and `NOT EXISTS` that compare one whole number with one of the row around them,
+and `IN` and `NOT IN` with a subquery that selects one, look the number up in a set of
+those that the subquery's table has. If its conditions are in the list above, the set is made from arrays,
+by [several threads](parallel.md) where they are allowed (`crates/engine/src/query/gathered.rs`).
 
 ## The first rows
 

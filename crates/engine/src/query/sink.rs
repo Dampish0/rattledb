@@ -180,6 +180,8 @@ pub(super) struct Shape {
     pub sort: bool,
     /// How many of the first rows in the sort's order are asked for.
     pub top: Option<usize>,
+    /// The same of the groups, where nobody else needs one of them.
+    pub first: Option<usize>,
 }
 
 pub(super) struct Sink<'p> {
@@ -206,6 +208,10 @@ pub(super) struct Sink<'p> {
     plain: Vec<Option<eval::Plain>>,
     /// The columns that the sort keys are, if they are nothing else.
     slots: Option<Vec<usize>>,
+    /// Groups that came after all others and are still arrays of totals.
+    pub waiting: Option<super::vector::Found>,
+    /// Whether any other row or group came here.
+    pub filled: bool,
 }
 
 impl<'p> Sink<'p> {
@@ -229,13 +235,14 @@ impl<'p> Sink<'p> {
         let bare = shape.late || plan.targets.iter().all(|t| matches!(t.bound.kind,Kind::Column(_) | Kind::WireColumn(..) | Kind::Const(_)));
         Sink { plan,shape,bare,ends,top: shape.top.map(sorting::Top::new),groups,pending: Vec::new(),arranged: 0,sorted: None,output: Vec::new(),
             values: Vec::new(),key: Vec::new(),plain: plan.aggregates.iter().map(eval::plain).collect(),
-            slots: plan.sort.iter().map(|k| k.bound.kind.column_slot()).collect() }
+            slots: plan.sort.iter().map(|k| k.bound.kind.column_slot()).collect(),waiting: None,filled: false }
     }
 
     /// Takes a row of the FROM list and leaves it in any state. False once
     /// there are enough.
     pub fn take(&mut self, engine: &Execution, outer: &[Value], input: &mut Row) -> Result<bool, SqlError> {
         engine.engine.check_cancel()?;
+        self.filled = true;
         let plan = self.plan;
         input.extend_from_slice(outer);
         if let Some(f) = &plan.filter {
@@ -381,6 +388,7 @@ impl<'p> Sink<'p> {
     /// Adds what a group of the only grouping set got from the rows that come
     /// next. `engine` already counts its memory.
     pub fn adopt(&mut self, engine: &Execution, key: Vec<u8>, group: Group) -> Result<(),SqlError> {
+        self.filled = true;
         let mine = self.groups.get_mut(0).ok_or_else(scalar::bad)?;
         mine.unite(engine,&self.plan.aggregates,key,group)
     }
@@ -388,6 +396,7 @@ impl<'p> Sink<'p> {
     /// Adds what `other` got from the rows that come next. `engine` already
     /// counts the memory of both.
     pub fn merge(&mut self, engine: &Execution, other: Sink) -> Result<(),SqlError> {
+        self.filled = self.filled || other.filled;
         for (mine,found) in self.groups.iter_mut().zip(other.groups) {
             if mine.list.is_empty() { *mine = found; continue; }
             for (key,g) in found.list { mine.unite(engine,&self.plan.aggregates,key,g)?; }

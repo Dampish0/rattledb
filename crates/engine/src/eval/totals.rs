@@ -11,13 +11,15 @@ pub(crate) enum Total {
     Values(crate::stats::Values),
     Float(f64,i64),
     Best(Value),
+    /// The different values that are counted.
+    Different(Known),
     Moments(crate::stats::Moments),
 }
 
 /// Whether the aggregate is nothing more than its function of its argument,
 /// where its filter lets a row pass.
 pub(crate) fn plain(spec: &AggSpec) -> bool {
-    merges(spec) && !unique(spec) && spec.separator.is_none()
+    merges(spec) && spec.separator.is_none()
 }
 
 /// The sum as the row by row addition has it, or its error.
@@ -33,6 +35,10 @@ impl AggState {
         let mut state = AggState::new(spec);
         match (&mut state.value,total) {
             (Accumulator::Count(n),Total::Count(total)) => *n = total,
+            (Accumulator::Count(n),Total::Different(known)) => {
+                *n = known.len();
+                state.seen = Some(Box::new(known));
+            }
             // Nothing was added.
             (_,Total::Sum(_,_,_,0) | Total::Float(_,0)) => {}
             (Accumulator::SumInt(sum),Total::Sum(total,0,_,_)) => {

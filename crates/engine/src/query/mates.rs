@@ -91,17 +91,13 @@ pub(super) struct Kinds {
     /// number of its key and 2.
     list: Vec<u32>,
     names: Names,
+    /// The numbers of the keys of the batch's rows, 0 where nobody asks.
+    made: Vec<i64>,
 }
 
 impl Kinds {
-    /// The numbers of the keys of these mates.
-    pub fn column(&self, joined: &[u32], keep: &[bool]) -> Option<Column> {
-        let mut maker = Maker::new();
-        for (mate,k) in joined.iter().zip(keep) {
-            if *k { maker.whole(Type::Int8,0,i64::from(*self.list.get(*mate as usize)?)); } else { maker.gap(false); }
-        }
-        maker.done()
-    }
+    /// The numbers of the keys of the mates that the batch's rows have met.
+    pub fn column(&mut self) -> Column { Column::of_whole(Type::Int8,0,std::mem::take(&mut self.made)) }
 }
 
 impl<'s> Mates<'s> {
@@ -183,23 +179,48 @@ impl<'s> Mates<'s> {
     /// False if arrays can't tell; no row was dropped in vain then.
     pub fn meet(&self, engine: &Execution, width: usize, outer: &[Value], from: &mut Loaded, keep: &mut [bool], joined: &mut Vec<u32>, kinds: &mut Kinds) -> bool {
         joined.clear();
-        joined.resize(keep.len(),NOBODY);
+        let kindly = !self.terms.is_empty() || !self.keys.is_empty();
+        kinds.made.clear();
+        if kindly {
+            kinds.made.reserve(keep.len());
+            if kinds.list.is_empty() { kinds.list.resize(self.meeting.count().saturating_add(1),0); }
+        }
         let nulls = self.meeting.count() as u32;
+        // Whether both the mates and their kinds were found at once.
+        let mut done = false;
         {
             let Some(asks) = from.get(self.asks()) else { return false; };
             let none = asks.ty == Type::Unknown;
             let Some(numbers) = asks.whole().filter(|_| none || asks.scale == 0) else { return false; };
             let gaps = asks.has_gaps();
-            for (n,((k,mate),x)) in keep.iter_mut().zip(joined.iter_mut()).zip(numbers).enumerate() {
+            if let (Numbers::Near(low,places),false,false) = (&self.numbers,none || gaps,self.meeting.keeps) {
+                joined.reserve(keep.len());
+                for (k,x) in keep.iter_mut().zip(numbers) {
+                    // A number below the least becomes a very large one.
+                    let mate = if *k { places.get(x.wrapping_sub(*low) as usize).copied().unwrap_or(NOBODY) } else { NOBODY };
+                    joined.push(mate);
+                    if !kindly { *k = mate != NOBODY; continue; }
+                    if mate == NOBODY { *k = false; kinds.made.push(0); continue; }
+                    let mut kind = kinds.list.get(mate as usize).copied().unwrap_or(0);
+                    if kind == 0 {
+                        // An error belongs to a row that gets this far.
+                        let Some(found) = self.kind(engine,mate,width,outer,kinds) else { return false; };
+                        kind = found;
+                        if let Some(slot) = kinds.list.get_mut(mate as usize) { *slot = kind; }
+                    }
+                    *k = kind != 1;
+                    kinds.made.push(i64::from(kind));
+                }
+                done = true;
+            } else { joined.resize(keep.len(),NOBODY); for (n,((k,mate),x)) in keep.iter_mut().zip(joined.iter_mut()).zip(numbers).enumerate() {
                 if !*k { continue; }
                 if !none && (!gaps || asks.there(n)) { *mate = self.numbers.find(*x); }
                 if *mate == NOBODY { if self.meeting.keeps { *mate = nulls; } else { *k = false; } }
-            }
+            } }
         }
-        if !self.terms.is_empty() || !self.keys.is_empty() {
-            if kinds.list.is_empty() { kinds.list.resize(self.meeting.count().saturating_add(1),0); }
+        if kindly && !done {
             for (k,mate) in keep.iter_mut().zip(joined.iter()) {
-                if !*k { continue; }
+                if !*k { kinds.made.push(0); continue; }
                 let mut kind = kinds.list.get(*mate as usize).copied().unwrap_or(0);
                 if kind == 0 {
                     // An error belongs to a row that gets this far.
@@ -208,6 +229,7 @@ impl<'s> Mates<'s> {
                     if let Some(slot) = kinds.list.get_mut(*mate as usize) { *slot = kind; }
                 }
                 *k = kind != 1;
+                kinds.made.push(i64::from(kind));
             }
         }
         for (slot,cells) in &self.cells {

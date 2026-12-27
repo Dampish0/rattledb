@@ -542,19 +542,22 @@ fn function(func: Func, mut values: Vec<Value>, settings: &crate::Settings) -> R
 /// The values that an aggregate with DISTINCT has had. They are all of one
 /// type, so one of the two sets stays empty.
 #[derive(Default)]
-struct Known {
-    whole: std::collections::HashSet<i64,crate::hashing::Seed>,
+pub(crate) struct Known {
+    whole: columns::Numbers,
     others: std::collections::HashSet<Vec<u8>,crate::hashing::Seed>,
     /// The last value's key, to use its memory again.
     key: Vec<u8>,
 }
 
 /// The bytes that a whole number takes in a set.
-const WHOLE: usize = 24;
+pub(crate) const WHOLE: usize = 24;
 
 impl Known {
+    /// Takes over whole numbers, for one that has nothing yet.
+    pub fn adopt(&mut self, numbers: columns::Numbers) { self.whole = numbers; }
+
     /// The bytes that the pair takes if it is new.
-    fn add(&mut self, value: &Value, sep: &Value) -> Option<usize> {
+    pub fn add(&mut self, value: &Value, sep: &Value) -> Option<usize> {
         let whole = match value {
             Value::Int2(n) => Some(i64::from(*n)),
             Value::Int4(n) => Some(i64::from(*n)),
@@ -572,12 +575,8 @@ impl Known {
 
     /// Adds another's values. Returns the bytes that those take which both had.
     fn join(&mut self, mut rhs: Known) -> usize {
-        if self.whole.len() < rhs.whole.len() { std::mem::swap(&mut self.whole,&mut rhs.whole); }
         if self.others.len() < rhs.others.len() { std::mem::swap(&mut self.others,&mut rhs.others); }
-        let mut both = 0usize;
-        for n in rhs.whole {
-            if !self.whole.insert(n) { both = both.saturating_add(WHOLE); }
-        }
+        let mut both = self.whole.join(rhs.whole).saturating_mul(WHOLE);
         for key in rhs.others {
             let bytes = key.len().saturating_add(crate::query::KEY);
             if !self.others.insert(key) { both = both.saturating_add(bytes); }
@@ -589,7 +588,7 @@ impl Known {
 }
 
 /// Whether DISTINCT makes a difference.
-fn unique(spec: &AggSpec) -> bool {
+pub(crate) fn unique(spec: &AggSpec) -> bool {
     spec.distinct && !matches!(spec.func,AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr)
 }
 

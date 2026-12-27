@@ -110,9 +110,220 @@ impl Slots {
     }
 }
 
+/// An empty slot of [`Numbers`]. This number itself is kept apart.
+const FREE: i64 = i64::MIN;
+/// So many numbers have a bit each in a page, which has so many words.
+const PAGE: usize = 1 << 15;
+const PAGE_WORDS: usize = PAGE / 64;
+/// Numbers from `-BELOW` to `PAGES * PAGE - BELOW` can have bits.
+const PAGES: usize = 2048;
+const BELOW: i64 = 1 << 20;
+/// Fewer numbers than this stay without bits.
+const SOME: usize = 1024;
+
+/// Different whole numbers.
+#[derive(Clone, Default)]
+pub struct Numbers {
+    seed: Seed,
+    /// Each number at the first free slot from where its hash points. At least
+    /// half of the slots are free, and their number is a power of two.
+    slots: Vec<i64>,
+    /// How many are in `slots`.
+    held: usize,
+    /// Whether [`FREE`] is one of them.
+    least: bool,
+    /// Whether numbers that aren't large may have a bit instead of a slot,
+    /// and whether they do, which begins once there are some.
+    large: bool,
+    broad: bool,
+    /// The bits, in pages that are empty until a number is in them.
+    pages: Vec<Vec<u64>>,
+    marked: usize,
+}
+
+/// The page that has the bit of `n`, the word there, and the bit.
+#[inline]
+fn spot(n: i64) -> Option<(usize,usize,u64)> {
+    let at = usize::try_from(n.checked_add(BELOW)?).ok()?;
+    let page = at / PAGE;
+    (page < PAGES).then_some((page,at % PAGE / 64,1u64 << (at % 64)))
+}
+
+impl Numbers {
+    /// For one large set: it may take 8 MB, whatever numbers there are, but
+    /// a number takes a bit where many are close to each other.
+    pub fn large() -> Numbers { Numbers { large: true,..Numbers::default() } }
+
+    /// The same without drawing a seed, which takes longer than a few numbers do.
+    pub fn seeded(seed: Seed, large: bool) -> Numbers {
+        Numbers { seed,slots: Vec::new(),held: 0,least: false,large,broad: false,pages: Vec::new(),marked: 0 }
+    }
+
+    pub fn len(&self) -> usize { self.held.saturating_add(self.marked).saturating_add(usize::from(self.least)) }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// Whether the number is new.
+    #[inline]
+    pub fn insert(&mut self, n: i64) -> bool {
+        if self.broad {
+            if let Some((page,word,bit)) = spot(n) {
+                if let Some(w) = self.pages.get_mut(page).and_then(|p| p.get_mut(word)) {
+                    let new = *w & bit == 0;
+                    *w |= bit;
+                    self.marked = self.marked.saturating_add(usize::from(new));
+                    return new;
+                }
+                return self.begin(page,word,bit);
+            }
+        }
+        self.hold(n)
+    }
+
+    /// The first number of a page.
+    fn begin(&mut self, page: usize, word: usize, bit: u64) -> bool {
+        if self.pages.len() <= page { self.pages.resize_with(page.saturating_add(1),Vec::new); }
+        if let Some(p) = self.pages.get_mut(page) {
+            if p.is_empty() { p.resize(PAGE_WORDS,0); }
+            if let Some(w) = p.get_mut(word) { *w |= bit; }
+        }
+        self.marked = self.marked.saturating_add(1);
+        true
+    }
+
+    /// Adds a number that has no bit.
+    fn hold(&mut self, n: i64) -> bool {
+        if n == FREE { return !std::mem::replace(&mut self.least,true); }
+        if self.large && !self.broad && self.held >= SOME {
+            self.broad = true;
+            self.held = 0;
+            for x in std::mem::take(&mut self.slots) { if x != FREE { self.insert(x); } }
+            return self.insert(n);
+        }
+        if self.held.saturating_add(1).saturating_mul(2) > self.slots.len() { self.reserve(self.held.saturating_add(1)); }
+        let mask = self.slots.len().saturating_sub(1);
+        let mut at = self.home(n) & mask;
+        for _ in 0..self.slots.len() {
+            let Some(slot) = self.slots.get_mut(at) else { return false; };
+            if *slot == n { return false; }
+            if *slot == FREE {
+                *slot = n;
+                self.held = self.held.saturating_add(1);
+                return true;
+            }
+            at = at.saturating_add(1) & mask;
+        }
+        false
+    }
+
+    #[inline]
+    fn home(&self, n: i64) -> usize { self.seed.add(self.seed.start(),n as u64) as usize }
+
+    /// Makes room for so many in all.
+    fn reserve(&mut self, count: usize) {
+        let size = count.saturating_mul(2).checked_next_power_of_two().unwrap_or(0).max(16);
+        if size <= self.slots.len() { return; }
+        let mask = size.saturating_sub(1);
+        let before = std::mem::replace(&mut self.slots,vec![FREE; size]);
+        for n in before {
+            if n == FREE { continue; }
+            let mut at = self.home(n) & mask;
+            for _ in 0..size {
+                if let Some(slot) = self.slots.get_mut(at) { if *slot == FREE { *slot = n; break; } }
+                at = at.saturating_add(1) & mask;
+            }
+        }
+    }
+
+    pub fn contains(&self, n: i64) -> bool {
+        if self.broad {
+            if let Some((page,word,bit)) = spot(n) {
+                return self.pages.get(page).and_then(|p| p.get(word)).map_or(false,|w| *w & bit != 0);
+            }
+        }
+        if n == FREE { return self.least; }
+        let mask = self.slots.len().saturating_sub(1);
+        let mut at = self.home(n) & mask;
+        for _ in 0..self.slots.len() {
+            match self.slots.get(at) { Some(x) if *x == n => return true, Some(x) if *x != FREE => {} _ => return false }
+            at = at.saturating_add(1) & mask;
+        }
+        false
+    }
+
+    /// All of them, in no order that means anything.
+    pub fn list(&self) -> Vec<i64> {
+        let mut out = Vec::with_capacity(self.len());
+        if self.least { out.push(FREE); }
+        for n in &self.slots { if *n != FREE { out.push(*n); } }
+        for (page,words) in self.pages.iter().enumerate() {
+            for (at,word) in words.iter().enumerate() {
+                let start = page.saturating_mul(PAGE).saturating_add(at.saturating_mul(64)) as i64;
+                let mut left = *word;
+                while left != 0 {
+                    out.push(start.saturating_add(i64::from(left.trailing_zeros())).saturating_sub(BELOW));
+                    left &= left.wrapping_sub(1);
+                }
+            }
+        }
+        out
+    }
+
+    /// Adds another's numbers. Returns how many both had.
+    pub fn join(&mut self, other: Numbers) -> usize {
+        let mut other = other;
+        if other.broad && !self.broad || other.broad == self.broad && other.held > self.held { std::mem::swap(self,&mut other); }
+        let together = self.len().saturating_add(other.len());
+        if other.broad {
+            // Both have bits, and `other` has only the rest in its slots.
+            if self.pages.len() < other.pages.len() { self.pages.resize_with(other.pages.len(),Vec::new); }
+            let mut marked = 0usize;
+            for (mine,theirs) in self.pages.iter_mut().zip(std::mem::take(&mut other.pages)) {
+                if mine.is_empty() { *mine = theirs; } else { for (a,b) in mine.iter_mut().zip(&theirs) { *a |= *b; } }
+            }
+            for page in &self.pages { for w in page { marked = marked.saturating_add(w.count_ones() as usize); } }
+            self.marked = marked;
+        }
+        // Room for all at once: numbers that come in the order of their slots
+        // would crowd at the front of a smaller table.
+        if !self.broad || other.broad { self.reserve(self.held.saturating_add(other.held)); }
+        if other.least { self.hold(FREE); }
+        for n in &other.slots { if *n != FREE { self.insert(*n); } }
+        together.saturating_sub(self.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_of_numbers() {
+        for broad in [false,true] {
+            let made = || if broad { Numbers::large() } else { Numbers::default() };
+            let some = [0i64,-1,1,63,64,-BELOW,-BELOW - 1,i64::MIN,i64::MAX,(PAGES * PAGE) as i64 - BELOW,(PAGES * PAGE) as i64 - BELOW - 1];
+            let mut set = made();
+            assert!(set.is_empty());
+            for n in some { assert!(!set.contains(n) && set.insert(n) && !set.insert(n) && set.contains(n)); }
+            for n in 0..5000i64 { set.insert(n * 7919 % 3001 * 1_000_003); }
+            assert!(set.broad == broad && !set.contains(2) && set.contains(1_000_003));
+            let mut list = set.list();
+            list.sort();
+            assert!(list.len() == set.len() && set.len() == 3000 + some.len());
+            for n in some { assert!(list.binary_search(&n).is_ok()); }
+            // With one of either kind.
+            for other in [Numbers::default(),Numbers::large(),{ let mut all = Numbers::large(); all.broad = true; all }] {
+                let (mut other,mut all) = (other,set.clone());
+                for n in [0i64,5,i64::MIN,i64::MIN + 5,1 << 40,3_000_000] { other.insert(n); }
+                let (count,theirs) = (all.len(),other.clone());
+                assert!(all.join(other) == 2 && all.len() == count + 4);
+                for n in theirs.list().into_iter().chain(set.list()) { assert!(all.contains(n)); }
+                assert!(all.list().len() == all.len());
+                let mut back = theirs;
+                assert!(back.join(set.clone()) == 2 && back.len() == all.len());
+            }
+        }
+    }
 
     #[test]
     fn each_key_has_its_place() {

@@ -152,6 +152,6 @@ mod tests;
 mod functions;
 mod like;
 pub use functions::check;
-pub use like::{like, like_prefix, similar_to_escape, similar_to, substring_similar};
+pub use like::{like, like_prefix, Search, similar_to_escape, similar_to, substring_similar};
 #[cfg(test)]
 mod fixtures;
