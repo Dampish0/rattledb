@@ -149,8 +149,8 @@ System heap 1 stores a tag and u32 key followed by bytes. Tag 0 registers
 a live relation with an empty value. Tag 1 holds opaque engine metadata.
 Both use the same heap, redo and undo as user tables.
 
-Logical WAL payloads have seven tag values. Tags 5 and 6 are new after
-0.4.0, as is PageOp tag 8: a build that doesn't know them refuses to recover
+Logical WAL payloads have seven tag values. Tags 5 and 6 are new in
+0.5.0, as is PageOp tag 8: a build that doesn't know them refuses to recover
 a log that holds them.
 
 * 0 followed by u32 OID reserves an id, starting at 16384. Append this

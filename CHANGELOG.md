@@ -4,7 +4,9 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
-## Unreleased
+## [0.5.0-alpha] - unreleased
+
+This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.
 
 ### Added
 
@@ -13,6 +15,12 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - A query or the input of an `INSERT` that calls a function for its rows, such as `SELECT note(id) FROM t`, no longer holds up every other writer if the function only changes rows. Sub-queries of such a query don't see the function's changes any more, as in PostgreSQL.
 - `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `CREATE INDEX` on larger tables with wide rows no longer hold up writers of other tables.
 - Several threads read large tables for one query, find the matches of a hash join and count distinct values, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
+- In READ COMMITTED, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE` and `CREATE INDEX` on ordinary tables, temporary tables, and `DO`, `CALL` and functions that only change rows no longer hold up every other writer until the transaction ends, only those who use the same tables.
+- `pg_dump` works while other sessions write, and `pg_dump -j` works.
+- All 15 predefined roles of PostgreSQL 17, and `COPY` and the file functions on the server's files.
+- The types `pg_lsn`, `xid8`, `pg_snapshot` and `"char"`, and row types as column types.
+- Client encodings with one byte per character, among them `WIN1252`, which `psql` on Windows asks for.
+- Every number template in `to_char` and `to_number`, the date methods of SQL/JSON paths, and functions behind casts and operators by name, such as `date(created_at)`.
 
 ### Changed
 
@@ -42,26 +50,6 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
 - Connecting costs the server less, most of all when many clients connect at once, since the threads of ended sessions serve the next ones. A session that has been idle for 5 seconds gives back the memory that large results left behind, and an idle one that listens to a channel no longer wakes up a hundred times a second.
 - Loading and unloading use several threads: `COPY FROM` and `CREATE INDEX` take about half as long as before, and so does `COPY TO`, which sends a table's rows while it reads them instead of collecting them in memory first. `max_parallel_maintenance_workers` now limits the threads that build an index.
-
-### Fixed
-
-- `WHERE kind = 'n' AND val::int > 2` no longer fails on a row whose `kind` is NULL: like PostgreSQL, a condition stops at the first part that isn't true. The same goes for `ON`, `HAVING`, `WHEN` and policies.
-- `min` and `max` of an enum.
-- A primary key in some grouping sets but not in all of them no longer lets a query use the table's other columns ungrouped.
-
-## [0.4.0-alpha] - unreleased
-
-### Added
-
-- In READ COMMITTED, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE` and `CREATE INDEX` on ordinary tables, temporary tables, and `DO`, `CALL` and functions that only change rows no longer hold up every other writer until the transaction ends, only those who use the same tables.
-- `pg_dump` works while other sessions write, and `pg_dump -j` works.
-- All 15 predefined roles of PostgreSQL 17, and `COPY` and the file functions on the server's files.
-- The types `pg_lsn`, `xid8`, `pg_snapshot` and `"char"`, and row types as column types.
-- Client encodings with one byte per character, among them `WIN1252`, which `psql` on Windows asks for.
-- Every number template in `to_char` and `to_number`, the date methods of SQL/JSON paths, and functions behind casts and operators by name, such as `date(created_at)`.
-
-### Changed
-
 - Queries on the system catalogs read only the rows they need.
 - Joins on computed values look up equal values instead of comparing every pair of rows.
 - Indexes and partition pruning work with expressions that have one value for the whole query, such as `$1 + 1` or `now() - interval '1 day'`.
@@ -81,6 +69,9 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `ALTER TABLE ... DROP COLUMN ... CASCADE` also drops what depends on the generated columns made of that column.
 - A domain whose `CHECK` or `DEFAULT` uses a user-defined operator works after a restart.
 - Columns of a domain type keep it in views and `CREATE TABLE AS`.
+- `WHERE kind = 'n' AND val::int > 2` no longer fails on a row whose `kind` is NULL: like PostgreSQL, a condition stops at the first part that isn't true. The same goes for `ON`, `HAVING`, `WHEN` and policies.
+- `min` and `max` of an enum.
+- A primary key in some grouping sets but not in all of them no longer lets a query use the table's other columns ungrouped.
 
 ## [0.3.0-alpha] - 2026-12-26
 
@@ -126,7 +117,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
-[0.4.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.4.0-alpha
+[0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.1.0-alpha
