@@ -1,0 +1,268 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select pg_export_snapshot() ~ '^[0-9A-F]{8}-[0-9A-F]{8}-1$' as shape;
+--
+columns: shape (bool 16)
+row: t
+tag: SELECT 1
+
+=== #2 (line 3)
+select pg_typeof(pg_catalog.pg_export_snapshot());
+--
+columns: pg_typeof (? 2206)
+row: text
+tag: SELECT 1
+
+=== #3 (line 4)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #4 (line 5)
+select right(pg_export_snapshot(),2), right(pg_export_snapshot(),2);
+--
+columns: right (text 25) | right (text 25)
+row: -1 | -2
+tag: SELECT 1
+transaction status: T
+
+=== #5 (line 6)
+select right(pg_export_snapshot(),2) from generate_series(1,2);
+--
+columns: right (text 25)
+row: -3
+row: -4
+tag: SELECT 2
+transaction status: T
+
+=== #6 (line 7)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #7 (line 8)
+select pg_export_snapshot();
+--
+ERROR 25001 cannot export a snapshot from a subtransaction
+transaction status: E
+
+=== #8 (line 9)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #9 (line 10)
+rollback;
+--
+tag: ROLLBACK
+
+=== #10 (line 11)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #11 (line 12)
+set transaction snapshot 'A';
+--
+ERROR 0A000 a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ
+transaction status: E
+
+=== #12 (line 13)
+rollback;
+--
+tag: ROLLBACK
+
+=== #13 (line 14)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #14 (line 15)
+set transaction snapshot 'abc';
+--
+ERROR 22023 invalid snapshot identifier: "abc"
+transaction status: E
+
+=== #15 (line 16)
+rollback;
+--
+tag: ROLLBACK
+
+=== #16 (line 17)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #17 (line 18)
+set transaction snapshot 'A';
+--
+ERROR 42704 snapshot "A" does not exist
+transaction status: E
+
+=== #18 (line 19)
+rollback;
+--
+tag: ROLLBACK
+
+=== #19 (line 20)
+begin isolation level serializable;
+--
+tag: BEGIN
+transaction status: T
+
+=== #20 (line 21)
+set transaction snapshot '00000003-0000001B-1';
+--
+ERROR 42704 snapshot "00000003-0000001B-1" does not exist
+transaction status: E
+
+=== #21 (line 22)
+select 1;
+--
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+transaction status: E
+
+=== #22 (line 23)
+rollback;
+--
+tag: ROLLBACK
+
+=== #23 (line 24)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #24 (line 25)
+select 1;
+--
+columns: ?column? (int4 23)
+row: 1
+tag: SELECT 1
+transaction status: T
+
+=== #25 (line 26)
+set transaction snapshot 'A';
+--
+ERROR 25001 SET TRANSACTION SNAPSHOT must be called before any query
+transaction status: E
+
+=== #26 (line 27)
+rollback;
+--
+tag: ROLLBACK
+
+=== #27 (line 28)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 29)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #29 (line 30)
+set transaction snapshot 'A';
+--
+ERROR 25001 SET TRANSACTION SNAPSHOT must be called before any query
+transaction status: E
+
+=== #30 (line 31)
+rollback;
+--
+tag: ROLLBACK
+
+=== #31 (line 32)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #32 (line 33)
+set local transaction snapshot 'A';
+--
+ERROR 0A000 SET LOCAL TRANSACTION SNAPSHOT is not implemented
+transaction status: E
+
+=== #33 (line 34)
+rollback;
+--
+tag: ROLLBACK
+
+=== #34 (line 35)
+set transaction snapshot 5;
+--
+ERROR 42601 syntax error at or near "5" [position 26]
+
+=== #35 (line 36)
+set transaction snapshot 'A', read only;
+--
+ERROR 42601 syntax error at or near "," [position 29]
+
+=== #36 (line 37)
+set transaction read only snapshot 'A';
+--
+ERROR 42601 syntax error at or near "snapshot" [position 27]
+
+=== #37 (line 38)
+set session characteristics as transaction snapshot 'A';
+--
+ERROR 42601 syntax error at or near "snapshot" [position 44]
+
+=== #38 (line 39)
+do $$ begin set transaction snapshot 'A'; end $$;
+--
+ERROR 25001 SET TRANSACTION SNAPSHOT must be called before any query
+
+=== #39 (line 40)
+create table snapshot_export_t(a int);
+--
+tag: CREATE TABLE
+
+=== #40 (line 41)
+begin isolation level repeatable read;
+--
+tag: BEGIN
+transaction status: T
+
+=== #41 (line 42)
+insert into snapshot_export_t values (1);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #42 (line 43)
+select pg_export_snapshot() is not null;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+transaction status: T
+
+=== #43 (line 44)
+commit;
+--
+tag: COMMIT
+
+=== #44 (line 45)
+drop table snapshot_export_t;
+--
+tag: DROP TABLE
+
+=== #45 (line 46)
+select provolatile, proparallel, proisstrict, prorettype::regtype from pg_proc where oid = 3809;
+--
+columns: provolatile (char 18) | proparallel (char 18) | proisstrict (bool 16) | prorettype (? 2206)
+row: v | u | t | text
+tag: SELECT 1

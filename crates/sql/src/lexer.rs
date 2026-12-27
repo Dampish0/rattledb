@@ -67,11 +67,41 @@ pub const PIN: &str = "#user:";
 /// Starts the word that stands for a user type in a stored definition.
 pub const TYPE_PIN: &str = "#type:";
 
+/// Starts the word after an operator of a stored definition that tells which
+/// user operator it is: `#op:SYMBOL:` and what follows `PIN` for its function.
+/// The operator itself stays, as its precedence depends on how it's written.
+pub const OPERATOR_PIN: &str = "#op:";
+
+/// The user operators of a stored definition: the name of the call that each
+/// stands for, by where it is and its symbol.
+pub type OperatorPins = std::collections::BTreeMap<(usize, String), String>;
+
+/// Takes the pins of operators out of the tokens. Several operators can be
+/// behind one token, such as BETWEEN, and all of their pins follow it.
+pub fn operator_pins(tokens: Vec<Token>) -> (Vec<Token>, OperatorPins) {
+    let mut pins = OperatorPins::new();
+    let pinned = |t: &Token| matches!(&t.kind, TokenKind::Word { text, quoted: true } if text.starts_with(OPERATOR_PIN));
+    if !tokens.iter().any(pinned) { return (tokens, pins); }
+    let mut kept: Vec<Token> = Vec::new();
+    for token in tokens {
+        let pin = match &token.kind {
+            TokenKind::Word { text, quoted: true } => text.strip_prefix(OPERATOR_PIN).and_then(|t| t.split_once(':'))
+                .map(|(symbol, call)| (String::from(symbol), format!("{}{}", PIN, call))),
+            _ => None,
+        };
+        match (pin, kept.last().map(|t| t.start)) {
+            (Some((symbol, call)), Some(at)) => { pins.insert((at, symbol), call); }
+            _ => kept.push(token),
+        }
+    }
+    (kept, pins)
+}
+
 /// Refuses the names that only a stored definition may hold. They name an
 /// object by its OID, past the schema's privileges, so nobody may write one.
 pub fn check_reserved(tokens: &[Token]) -> Result<(), SqlError> {
     match tokens.iter().find_map(|t| match &t.kind {
-        TokenKind::Word { text, quoted: true } if text.starts_with(PIN) || text.starts_with(TYPE_PIN) => Some((text, t.start)),
+        TokenKind::Word { text, quoted: true } if [PIN, TYPE_PIN, OPERATOR_PIN].iter().any(|p| text.starts_with(p)) => Some((text, t.start)),
         _ => None,
     }) {
         Some((text, at)) => Err(SqlError::at("42939", format!("name \"{}\" is reserved", text), at)),
@@ -80,10 +110,10 @@ pub fn check_reserved(tokens: &[Token]) -> Result<(), SqlError> {
 }
 
 /// Cuts an identifier to `MAX_IDENTIFIER_LENGTH` bytes without splitting a character.
-/// The name that pins a user function lists its argument types and stays whole.
+/// What pins a user function or operator lists its argument types and stays whole.
 fn truncate_identifier(mut s: String) -> String {
     let pin = s.strip_prefix(PIN).map_or(false, |p| p.bytes().all(|c| c.is_ascii_digit() || matches!(c, b':' | b',' | b'_')));
-    if s.len() > MAX_IDENTIFIER_LENGTH && !pin {
+    if s.len() > MAX_IDENTIFIER_LENGTH && !pin && !s.starts_with(OPERATOR_PIN) {
         let mut cut = MAX_IDENTIFIER_LENGTH;
         while cut > 0 && !s.is_char_boundary(cut) {
             cut -= 1;

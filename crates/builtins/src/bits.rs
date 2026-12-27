@@ -10,7 +10,8 @@ pub const MAX_BITS: usize = 83_886_080;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bits {
     len: u32,
-    data: Vec<u8>,
+    /// Boxed so that a bit string doesn't grow every SQL value.
+    data: Box<Vec<u8>>,
 }
 
 fn bad(code: &'static str, message: String) -> SqlError { SqlError::new(code, message) }
@@ -32,7 +33,7 @@ impl Bits {
         let mut data = Vec::new();
         data.try_reserve_exact(n.div_ceil(8)).map_err(|_| error("53200", "out of memory"))?;
         data.resize(n.div_ceil(8), 0);
-        Ok(Bits { len: u32::try_from(n).map_err(|_| too_long())?, data })
+        Ok(Bits { len: u32::try_from(n).map_err(|_| too_long())?, data: Box::new(data) })
     }
 
     pub fn len(&self) -> usize { self.len as usize }
@@ -108,7 +109,7 @@ impl Bits {
         let n = usize::try_from(head).ok().filter(|&n| n <= MAX_BITS).ok_or_else(malformed)?;
         if data.len() < n.div_ceil(8) { return Err(error("08P01", "insufficient data left in message")); }
         if data.len() > n.div_ceil(8) { return Err(error("22P03", "incorrect binary data format")); }
-        let mut out = Bits { len: n as u32, data: data.to_vec() };
+        let mut out = Bits { len: n as u32, data: Box::new(data.to_vec()) };
         out.mask();
         Ok(out)
     }
@@ -151,16 +152,16 @@ impl Bits {
             let name = match op { "&" => "AND", "|" => "OR", _ => "XOR" };
             return Err(bad("22026", format!("cannot {} bit strings of different sizes", name)));
         }
-        let data = self.data.iter().zip(&other.data).map(|(&a, &b)| match op {
+        let data = self.data.iter().zip(other.data.iter()).map(|(&a, &b)| match op {
             "&" => a & b,
             "|" => a | b,
             _ => a ^ b,
         }).collect();
-        Ok(Bits { len: self.len, data })
+        Ok(Bits { len: self.len, data: Box::new(data) })
     }
 
     pub fn not(&self) -> Bits {
-        let mut out = Bits { len: self.len, data: self.data.iter().map(|b| !b).collect() };
+        let mut out = Bits { len: self.len, data: Box::new(self.data.iter().map(|b| !b).collect()) };
         out.mask();
         out
     }
@@ -279,7 +280,7 @@ mod tests {
     use super::*;
 
     fn bits(s: &str) -> Bits {
-        Bits::parse(s).unwrap_or(Bits { len: 0, data: Vec::new() })
+        Bits::parse(s).unwrap_or(Bits { len: 0, data: Box::default() })
     }
 
     #[test]

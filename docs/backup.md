@@ -34,7 +34,7 @@ SELECT * FROM pg_stat_archiver;
 ```
 
 These functions require superuser (42501) and a writable node (55000).
-They return exclusive end LSNs as text. Names are 1 to 63 UTF-8 bytes
+They return exclusive end LSNs as `pg_lsn`. Names are 1 to 63 UTF-8 bytes
 (22023). A switch fills the remaining space with checksummed records.
 At an exact boundary it returns immediately. Neither operation rolls
 back. Use a separate statement after committing the changes to keep.

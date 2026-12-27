@@ -2,9 +2,13 @@
 //! the FunctionCall message and SQL calls by name.
 use super::*;
 use crate::large_objects::{Frozen, Layout, Meta, Open, Source, LIMIT};
+use std::io::{Read, Write};
 use types::Value;
 
 type Res<T> = Result<T,SqlError>;
+
+/// How much of a server file is in memory at once.
+const PIECE: usize = 1 << 18;
 
 const INV_READ: i64 = 0x40000;
 const INV_WRITE: i64 = 0x20000;
@@ -69,6 +73,10 @@ fn object(a: &[Value], i: usize) -> Res<u32> {
 
 fn bytes(a: &[Value], i: usize) -> Res<&[u8]> {
     match a.get(i) { Some(Value::Bytea(b)) => Ok(b), _ => Err(crate::large_objects::corrupt()) }
+}
+
+fn text(a: &[Value], i: usize) -> Res<&str> {
+    match a.get(i) { Some(Value::Text(s)) => Ok(s), _ => Err(crate::large_objects::corrupt()) }
 }
 
 fn int4(n: u64) -> Res<Value> {
@@ -190,13 +198,11 @@ impl Engine {
                 if name == "lo_tell64" { return Ok(Value::Int8(at as i64)); }
                 int4(at).map_err(|_| SqlError::new("22003",format!("lo_tell result out of range for large-object descriptor {}",fd)))
             }
-            // Server files: refused, as COPY refuses them.
-            "lo_import" | "lo_export" => {
-                if !self.superuser() {
-                    return Err(crate::roles::denied(format!("permission denied for function {}",name)));
-                }
-                Err(SqlError::new("0A000","server-side large object files are not supported yet".to_string()))
-            }
+            // PostgreSQL grants EXECUTE on these to nobody.
+            "lo_import" | "lo_export" if !self.superuser() =>
+                Err(crate::roles::denied(format!("permission denied for function {}",name))),
+            "lo_import" => self.large_import(text(a,0)?,if a.len() > 1 { object(a,1)? } else { 0 }),
+            "lo_export" => self.large_export(object(a,0)?,text(a,1)?),
             _ => Err(crate::large_objects::corrupt()),
         }
     }
@@ -229,6 +235,51 @@ impl Engine {
         if write { self.large_require(&m,"update")?; }
         let frozen = if write { None } else { Some(Frozen::new(&*self.tx()?,l,oid)?) };
         Ok(Value::Int4(self.temporary.large.open(oid,write,frozen)?))
+    }
+
+    /// Makes a large object from a file of the server.
+    fn large_import(&self, name: &str, oid: u32) -> Res<Value> {
+        self.check_write("lo_import()")?;
+        let mut file = server_files::object_source(self.settings.value("data_directory").unwrap_or("."),name)?;
+        let mut data = vec![0u8;PIECE];
+        let mut made = None;
+        let mut offset = 0u64;
+        loop {
+            self.check_cancel()?;
+            let n = file.read(&mut data).map_err(|e| server_files::failed(&format!("could not read server file \"{}\"",name),&e))?;
+            // The object comes after the first read, which tells a directory from a file.
+            let (l,oid) = match made {
+                Some(known) => known,
+                None => {
+                    let oid = self.large_create(oid)?;
+                    let known = (self.large_lookup(oid)?.0,oid);
+                    made = Some(known);
+                    known
+                }
+            };
+            if n == 0 { return Ok(Value::Int8(i64::from(oid))); }
+            self.large_write(l,oid,offset,data.get(..n).unwrap_or(&[]))?;
+            offset = offset.saturating_add(n as u64);
+        }
+    }
+
+    /// Writes a large object to a file of the server.
+    fn large_export(&self, oid: u32, name: &str) -> Res<Value> {
+        let (l,m) = self.large_lookup(oid)?;
+        self.large_require(&m,"select")?;
+        let mut file = server_files::object_target(self.settings.value("data_directory").unwrap_or("."),name)?;
+        let tx = self.tx()?;
+        let source = Source::Live(&tx);
+        let end = crate::large_objects::size(source,l,oid)?;
+        let mut offset = 0u64;
+        while offset < end {
+            self.check_cancel()?;
+            let data = crate::large_objects::read(source,l,oid,offset,PIECE as u64,end)?;
+            if data.is_empty() { break; }
+            file.write_all(&data).map_err(|e| server_files::failed(&format!("could not write server file \"{}\"",name),&e))?;
+            offset = offset.saturating_add(data.len() as u64);
+        }
+        Ok(Value::Int4(1))
     }
 
     fn large_get(&self, a: &[Value]) -> Res<Value> {

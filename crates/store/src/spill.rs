@@ -36,6 +36,9 @@ pub(crate) fn start(tuple: &[u8]) -> &[u8] {
 /// Whether a tuple is a later piece of a row, which no address names.
 pub(crate) fn is_part(tuple: &[u8]) -> bool { tuple.first() == Some(&PART) }
 
+/// Whether a tuple is the first of several that make a row.
+pub(crate) fn is_long(tuple: &[u8]) -> bool { tuple.first() == Some(&HEAD) }
+
 fn address(bytes: &[u8]) -> Option<Tid> {
     let block = bytes.get(0..4)?.try_into().ok()?;
     let slot = bytes.get(4..6)?.try_into().ok()?;
@@ -113,8 +116,13 @@ pub(crate) fn parts(heap: &Heap, tid: Tid) -> Result<Vec<Tid>, SqlError> {
         Some(tuple) if !is_part(&tuple) => tuple,
         _ => return Err(SqlError::new("02000", "heap tuple not found".to_string())),
     };
+    if is_long(&tuple) { parts_of(heap, &tuple) } else { Ok(Vec::new()) }
+}
+
+/// The parts of the row that this first tuple starts.
+pub(crate) fn parts_of(heap: &Heap, head: &[u8]) -> Result<Vec<Tid>, SqlError> {
     let mut found = Vec::new();
-    if tuple.first() == Some(&HEAD) { follow(heap, &tuple, |part, _| { found.push(part); Ok(()) })?; }
+    follow(heap, head, |part, _| { found.push(part); Ok(()) })?;
     Ok(found)
 }
 

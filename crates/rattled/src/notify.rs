@@ -7,7 +7,8 @@
 //! read can neither slow the others nor grow memory without bound. One that
 //! overflows loses its queue and is ended.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use crate::lookout::Lookout;
 
 /// The most bytes of notifications that may wait for one session.
 pub const MAX_QUEUED: usize = 16 << 20;
@@ -27,6 +28,8 @@ struct Mailbox {
     queue: VecDeque<Notification>,
     bytes: usize,
     overflowed: bool,
+    /// Wakes the session if it's idle.
+    lookout: Option<Arc<Lookout>>,
 }
 
 /// What an idle session has to do.
@@ -59,6 +62,7 @@ impl Hub {
     pub fn publish(&self, sender: u32, raised: &[(String, String)]) {
         let mut boxes = self.lock();
         for mailbox in boxes.values_mut() {
+            let before = mailbox.queue.len();
             for (channel, payload) in raised {
                 if mailbox.overflowed || !mailbox.channels.contains(channel) { continue; }
                 let size = channel.len().saturating_add(payload.len()).saturating_add(OVERHEAD);
@@ -70,16 +74,17 @@ impl Hub {
                     mailbox.queue.push_back(Notification { sender, channel: channel.clone(), payload: payload.clone() });
                 }
             }
+            if mailbox.overflowed || mailbox.queue.len() != before { if let Some(l) = &mailbox.lookout { l.ring(); } }
         }
     }
 
-    pub fn waiting(&self, pid: u32) -> Waiting {
-        match self.lock().get(&pid) {
-            None => Waiting::Never,
-            Some(m) if m.overflowed => Waiting::Overflowed,
-            Some(m) if !m.queue.is_empty() => Waiting::Queued,
-            Some(_) => Waiting::Nothing,
-        }
+    /// What waits for `pid`, whose `lookout` hears of what comes from now on.
+    pub fn waiting(&self, pid: u32, lookout: Option<&Arc<Lookout>>) -> Waiting {
+        let mut boxes = self.lock();
+        let Some(mailbox) = boxes.get_mut(&pid) else { return Waiting::Never };
+        if mailbox.lookout.is_none() { mailbox.lookout = lookout.map(Arc::clone); }
+        if mailbox.overflowed { return Waiting::Overflowed; }
+        if mailbox.queue.is_empty() { Waiting::Nothing } else { Waiting::Queued }
     }
 
     /// Take what is queued for `pid` on the channels it still listens to,
@@ -113,9 +118,9 @@ mod tests {
         assert!(hub.drain(1).map_or(0, |q| q.len()) == 1);
         let many = vec![note("b"); MAX_QUEUED / 8000 + 1];
         hub.publish(9, &many);
-        assert!(matches!(hub.waiting(2), Waiting::Overflowed));
+        assert!(matches!(hub.waiting(2, None), Waiting::Overflowed));
         assert!(hub.drain(2).is_none());
         hub.remove(2);
-        assert!(matches!(hub.waiting(2), Waiting::Never));
+        assert!(matches!(hub.waiting(2, None), Waiting::Never));
     }
 }

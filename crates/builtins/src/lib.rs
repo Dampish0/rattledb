@@ -3,6 +3,7 @@ use sqlbase::SqlError;
 
 pub mod numbers;
 pub mod math;
+mod erf;
 pub mod bytea;
 pub mod encoding;
 pub mod bits;
@@ -12,6 +13,7 @@ pub mod geo;
 pub mod hash;
 pub mod uuid;
 pub mod text;
+pub mod ascii;
 pub mod escape;
 pub mod aes;
 pub mod trgm;
@@ -19,6 +21,8 @@ pub mod dmetaphone;
 pub mod fuzzy;
 pub mod unaccent;
 pub mod crypt;
+pub mod normalize;
+mod normalize_data;
 
 #[cfg(test)]
 mod fixtures;

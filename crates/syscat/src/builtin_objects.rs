@@ -1695,6 +1695,12 @@ const PROCS_2: &str = "1429|pt_contained_poly|600 604|16|f|i|t|f|pt_contained_po
 2792|tidge|27 27|16|f|i|t|f|tidge
 2793|tidle|27 27|16|f|i|t|f|tidle
 2896|xml|25|142|f|s|t|f|texttoxml
+2943|txid_current||20|f|s|t|f|pg_current_xact_id
+2944|txid_current_snapshot||2970|f|s|t|f|pg_current_snapshot
+2945|txid_snapshot_xmin|2970|20|f|i|t|f|pg_snapshot_xmin
+2946|txid_snapshot_xmax|2970|20|f|i|t|f|pg_snapshot_xmax
+2947|txid_snapshot_xip|2970|20|f|i|t|t|pg_snapshot_xip
+2948|txid_visible_in_snapshot|20 2970|16|f|i|t|f|pg_visible_in_snapshot
 2971|text|16|25|f|i|t|f|booltext
 2981|record_eq|2249 2249|16|f|i|t|f|record_eq
 2982|record_ne|2249 2249|16|f|i|t|f|record_ne
@@ -1734,6 +1740,8 @@ const PROCS_2: &str = "1429|pt_contained_poly|600 604|16|f|i|t|f|pt_contained_po
 3343|jsonb_delete|3802 1009|3802|f|i|t|f|jsonb_delete_array
 3344|cash_mul_int8|790 20|790|f|i|t|f|cash_mul_int8
 3345|cash_div_int8|790 20|790|f|i|t|f|cash_div_int8
+3348|txid_current_if_assigned||20|f|s|t|f|pg_current_xact_id_if_assigned
+3360|txid_status|20|25|f|v|t|f|pg_xact_status
 3399|int8_mul_cash|20 790|790|f|i|t|f|int8_mul_cash
 3437|prefixsel|2281 26 2281 23|701|f|s|t|f|prefixsel
 3438|prefixjoinsel|2281 26 2281 21 2281|701|f|s|t|f|prefixjoinsel
@@ -1889,15 +1897,83 @@ const PROCS_3: &str = "3510|enum_lt|3500 3500|16|f|i|t|f|enum_lt
 5037|xid8ge|5069 5069|16|f|i|t|f|xid8ge
 5040|matchingsel|2281 26 2281 23|701|f|s|t|f|matchingsel
 5041|matchingjoinsel|2281 26 2281 21 2281|701|f|s|t|f|matchingjoinsel
+5059|pg_current_xact_id||5069|f|s|t|f|pg_current_xact_id
+5060|pg_current_xact_id_if_assigned||5069|f|s|t|f|pg_current_xact_id_if_assigned
+5061|pg_current_snapshot||5038|f|s|t|f|pg_current_snapshot
+5062|pg_snapshot_xmin|5038|5069|f|i|t|f|pg_snapshot_xmin
+5063|pg_snapshot_xmax|5038|5069|f|i|t|f|pg_snapshot_xmax
+5064|pg_snapshot_xip|5038|5069|f|i|t|t|pg_snapshot_xip
+5065|pg_visible_in_snapshot|5069 5038|16|f|i|t|f|pg_visible_in_snapshot
+5066|pg_xact_status|5069|25|f|v|t|f|pg_xact_status
 5071|xid|5069|28|f|i|t|f|xid8toxid
 5084|xid8eq|5069 5069|16|f|i|t|f|xid8eq
-5085|xid8ne|5069 5069|16|f|i|t|f|xid8ne";
+5085|xid8ne|5069 5069|16|f|i|t|f|xid8ne
+5096|xid8cmp|5069 5069|23|f|i|t|f|xid8cmp
+5097|xid8_larger|5069 5069|5069|f|i|t|f|xid8_larger
+5098|xid8_smaller|5069 5069|5069|f|i|t|f|xid8_smaller";
 
 /// Functions that are listed for their parameter names.
-const NAMED: &str = "1268|parse_ident|25 16|1009|f|i|t|f|parse_ident
+const NAMED: &str = "438|num_nulls|2276|23|f|i|f|f|pg_num_nulls
+440|num_nonnulls|2276|23|f|i|f|f|pg_num_nonnulls
+228|dround|701|701|f|i|t|f|dround
+229|dtrunc|701|701|f|i|t|f|dtrunc
+233|dexp|701|701|f|i|t|f|dexp
+234|dlog1|701|701|f|i|t|f|dlog1
+1176|timestamptz|1082 1083|1184|f|s|t|f|
+1257|textlen|25|23|f|i|t|f|textlen
+1339|dlog10|701|701|f|i|t|f|dlog10
+1359|timestamptz|1082 1266|1184|f|i|t|f|datetimetz_timestamptz
+1731|numeric_sqrt|1700|1700|f|i|t|f|numeric_sqrt
+1733|numeric_exp|1700|1700|f|i|t|f|numeric_exp
+1735|numeric_ln|1700|1700|f|i|t|f|numeric_ln
+1737|numeric_log|1700 1700|1700|f|i|t|f|numeric_log
+1980|numeric_div_trunc|1700 1700|1700|f|i|t|f|numeric_div_trunc
+2025|timestamp|1082 1083|1114|f|i|t|f|datetime_timestamp
+1346|pow|701 701|701|f|i|t|f|dpow
+1738|pow|1700 1700|1700|f|i|t|f|numeric_power
+2622|pg_rotate_logfile||16|f|v|t|f|pg_rotate_logfile
+2623|pg_stat_file|25|2249|f|v|t|f|pg_stat_file_1arg
+2624|pg_read_file|25 20 20|25|f|v|t|f|pg_read_file_off_len
+2625|pg_ls_dir|25|25|f|v|t|t|pg_ls_dir_1arg
+3293|pg_read_file|25 20 20 16|25|f|v|t|f|pg_read_file_off_len_missing
+3295|pg_read_binary_file|25 20 20 16|17|f|v|t|f|pg_read_binary_file_off_len_missing
+3297|pg_ls_dir|25 16 16|25|f|v|t|t|pg_ls_dir
+3307|pg_stat_file|25 16|2249|f|v|t|f|pg_stat_file
+3353|pg_ls_logdir||2249|f|v|t|t|pg_ls_logdir
+3354|pg_ls_waldir||2249|f|v|t|t|pg_ls_waldir
+3800|pg_current_logfile||25|f|v|f|f|pg_current_logfile
+3801|pg_current_logfile|25|25|f|v|f|f|pg_current_logfile_1arg
+3826|pg_read_file|25|25|f|v|t|f|pg_read_file_all
+3827|pg_read_binary_file|25 20 20|17|f|v|t|f|pg_read_binary_file_off_len
+3828|pg_read_binary_file|25|17|f|v|t|f|pg_read_binary_file_all
+5029|pg_ls_tmpdir||2249|f|v|t|t|pg_ls_tmpdir_noargs
+5030|pg_ls_tmpdir|26|2249|f|v|t|t|pg_ls_tmpdir_1arg
+5031|pg_ls_archive_statusdir||2249|f|v|t|t|pg_ls_archive_statusdir
+6208|pg_read_file|25 16|25|f|v|t|f|pg_read_file_all_missing
+6209|pg_read_binary_file|25 16|17|f|v|t|f|pg_read_binary_file_all_missing
+6270|pg_ls_logicalsnapdir||2249|f|v|t|t|pg_ls_logicalsnapdir
+6271|pg_ls_logicalmapdir||2249|f|v|t|t|pg_ls_logicalmapdir
+6272|pg_ls_replslotdir|25|2249|f|v|t|t|pg_ls_replslotdir
+6210|pg_input_is_valid|25 25|16|f|s|t|f|pg_input_is_valid
+6211|pg_input_error_info|25 25|2249|f|s|t|f|pg_input_error_info
+6221|date_add|1184 1186|1184|f|s|t|f|timestamptz_pl_interval
+6222|date_add|1184 1186 25|1184|f|i|t|f|timestamptz_pl_interval_at_zone
+6223|date_subtract|1184 1186|1184|f|s|t|f|timestamptz_mi_interval
+6273|date_subtract|1184 1186 25|1184|f|i|t|f|timestamptz_mi_interval_at_zone
+1268|parse_ident|25 16|1009|f|i|t|f|parse_ident
 1689|aclexplode|1034|2249|f|s|t|t|aclexplode
 3960|json_populate_record|2283 114 16|2283|f|s|f|f|json_populate_record
-3961|json_populate_recordset|2283 114 16|2283|f|s|f|t|json_populate_recordset";
+3961|json_populate_recordset|2283 114 16|2283|f|s|f|t|json_populate_recordset
+2851|pg_walfile_name|3220|25|f|i|t|f|pg_walfile_name
+2852|pg_current_wal_insert_lsn||3220|f|v|t|f|pg_current_wal_insert_lsn
+3165|pg_wal_lsn_diff|3220 3220|1700|f|i|t|f|pg_wal_lsn_diff
+3251|pg_lsn_cmp|3220 3220|23|f|i|t|f|pg_lsn_cmp
+3252|pg_lsn_hash|3220|23|f|i|t|f|pg_lsn_hash
+3330|pg_current_wal_flush_lsn||3220|f|v|t|f|pg_current_wal_flush_lsn
+3413|pg_lsn_hash_extended|3220 20|20|f|i|t|f|pg_lsn_hash_extended
+4187|pg_lsn_larger|3220 3220|3220|f|i|t|f|pg_lsn_larger
+4188|pg_lsn_smaller|3220 3220|3220|f|i|t|f|pg_lsn_smaller
+6103|pg_lsn|1700|3220|f|i|t|f|numeric_pg_lsn";
 
 /// The xml functions that the server has.
 const XML: &str = "2614|xmlexists|25 142|16|f|i|t|f|xmlexists
@@ -1918,5 +1994,6 @@ const XML: &str = "2614|xmlexists|25 142|16|f|i|t|f|xmlexists
 /// its layout; the source, last, may hold `|`.
 pub fn procs() -> impl Iterator<Item = &'static str> {
     PROCS_1.lines().chain(PROCS_2.lines()).chain(PROCS_3.lines()).chain(NAMED.lines())
-        .chain(XML.lines()).chain(crate::type_functions::procs())
+        .chain(XML.lines()).chain(crate::type_functions::procs()).chain(crate::callable::procs())
+        .chain(crate::aggregates::procs())
 }

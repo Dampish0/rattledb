@@ -1,5 +1,6 @@
 //! COPY FROM shares INSERT constraints and one store mark across all frames.
 use super::*;
+use std::sync::{Arc, atomic::AtomicBool};
 
 fn twice(name: &str) -> SqlError { SqlError::new("42701",format!("column \"{}\" specified more than once",name)) }
 
@@ -54,16 +55,42 @@ pub struct CopyTarget {
     filter: Option<Bound>,
     /// Gives back what the notices about skipped rows take.
     _memory: crate::memory::Scope,
-    pub force_null: Vec<bool>,
-    pub force_not_null: Vec<bool>,
-    pub columns: Vec<(String, Type)>,
+    pub fields: std::sync::Arc<Fields>,
     slots: Vec<usize>,
-    modifiers: Vec<Option<usize>>,
-    domains: Vec<u32>,
     pub invalid_field: Option<usize>,
+    /// The line of the next row and its length.
+    pub place: (usize,usize),
+    /// How many rows there are up to the next one, and in all of the data.
+    pub count: (usize,usize),
+    /// What the transaction had staged when the COPY began.
+    staged: usize,
+    /// Whether rows are written together.
+    gathers: bool,
+    /// Whether an error in a key names the line without its text.
+    pub bare: bool,
 }
 
-impl CopyTarget {
+/// What a row of the data has, for whoever makes values of it, in any thread.
+pub struct Fields {
+    pub columns: Vec<(String, Type)>,
+    pub force_null: Vec<bool>,
+    pub force_not_null: Vec<bool>,
+    modifiers: Vec<Option<usize>>,
+    domains: Vec<u32>,
+    /// Whether the data may ask for the field's default.
+    marked: Vec<bool>,
+}
+
+/// PostgreSQL's COPY writes the rows it gathered once this much text waits.
+pub const COPY_TEXT: usize = 65_535;
+
+/// A thread is worth its start for so many pieces of the data.
+const PIECES: usize = 6;
+
+/// After so many rows a COPY knows about how much room the others take.
+const TYPICAL: usize = 1000;
+
+impl Fields {
     /// Whether this field's text goes to `copy_row` as it is, because the
     /// type's input function needs the catalog (`oid`, `regclass`).
     pub fn unparsed(&self,field: usize) -> bool {
@@ -77,7 +104,15 @@ impl CopyTarget {
     }
 
     /// Whether the data may ask for this field's default.
-    pub fn defaulted(&self,field: usize) -> bool { self.marked.get(field).is_some_and(|d| d.is_some()) }
+    pub fn defaulted(&self,field: usize) -> bool { self.marked.get(field) == Some(&true) }
+
+    /// Whether any thread can make values of a row: their types need nothing
+    /// of the session, and no catalog. `plain` types ask for no more.
+    pub fn portable(&self) -> bool { self.columns.iter().all(|&(_,ty)| query::parallel::plain(ty)) }
+
+    /// Whether a value of the field in the binary format is what the engine
+    /// keeps, without its help.
+    pub fn direct(&self) -> bool { self.portable() && self.domains.iter().all(|&id| id == 0) }
 
     /// The type that this field's binary form is read as.
     pub fn wire(&self,field: usize) -> u32 {
@@ -86,12 +121,70 @@ impl CopyTarget {
     }
 }
 
+impl CopyTarget {
+    /// The line of the row that failed, if it was read before the last one.
+    pub fn failed(&self) -> Option<usize> { self.events.failed() }
+}
+
+/// COPY names no position for a table that it can't find.
+fn unplaced(mut e: SqlError) -> SqlError { e.position = None; e }
+
+/// The types whose text depends on nothing but the value and the settings:
+/// boolean, bytea, the numbers, the strings, json, dates and times, uuid.
+const SIMPLE: &[u32] = &[16,17,20,21,23,25,114,700,701,1042,1043,1082,1083,1114,1184,1186,1266,1700,2950,3802];
+/// How many leaves of the image a part of a table has, and the most parts.
+const LEAVES: usize = 16;
+const MOST: usize = 16_384;
+
+/// What COPY TO sends.
+pub enum Copied {
+    All(QueryResult),
+    Table(CopyRows),
+}
+
+/// The rows of a stored table as one snapshot has them. They are read a part
+/// at a time while they are sent, by any thread.
+pub struct CopyRows {
+    pub columns: Vec<Column>,
+    table: Table,
+    /// Where each of `columns` is in a row.
+    slots: Vec<usize>,
+    /// The columns of the table that are among them.
+    keep: Vec<bool>,
+    view: store::SnapshotGuard,
+    parts: usize,
+    settings: Settings,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl CopyRows {
+    /// How many parts there are. One after the other they are all rows in
+    /// the order of the table.
+    pub fn parts(&self) -> usize { self.parts }
+
+    pub fn read(&self, part: usize, each: &mut dyn FnMut(&[Value]) -> Result<(),SqlError>) -> Result<(),SqlError> {
+        store::Txn::part_reader(self.view.clone(),part,self.parts).visit_wanted(self.table.oid,&self.keep,|_,row| {
+            params::check_cancel(self.cancel.as_deref())?;
+            self.table.complete(row);
+            each(row)?;
+            Ok(true)
+        })
+    }
+
+    /// The columns of a row in the order of `columns`.
+    pub fn fields<'a>(&'a self, row: &'a [Value]) -> impl Iterator<Item=&'a Value> {
+        self.slots.iter().map(move |&i| row.get(i).unwrap_or(&Value::Null))
+    }
+
+    pub fn format(&self, v: &Value) -> Option<String> { self.settings.format(v) }
+}
+
 impl Engine {
     /// The table and the columns that COPY FROM writes, or the error that it
     /// owes before it asks for data.
     fn copy_slots(&self, name: &QualifiedName, list: &Option<Vec<sql::Ident>>) -> Result<(&Table,Vec<usize>), SqlError> {
         self.known_schema(name)?;
-        let table = self.writable(name)?;
+        let table = self.writable(name).map_err(unplaced)?;
         let mut slots = Vec::new();
         if let Some(list) = list {
             for id in list {
@@ -104,6 +197,9 @@ impl Engine {
             slots.extend(table.columns.iter().enumerate().filter(|(_,c)|c.generated.is_none()).map(|(i,_)|i));
         }
         self.table_right(table,"insert",&slots)?;
+        if self.settings.read_only() && table.schema != temporary::TEMP {
+            return Err(SqlError::new("25006","cannot execute COPY FROM in a read-only transaction".to_string()));
+        }
         if self.protected(table) { return Err(SqlError::new("0A000","COPY FROM not supported with row-level security".to_string())); }
         Ok((table,slots))
     }
@@ -141,7 +237,7 @@ impl Engine {
         if names.is_empty() { quoted.fill(true); }
         let table = match &spec.source {
             sql::CopySource::Table(name,_) => Some(self.lookup(name)?),
-            sql::CopySource::Query(_) => None,
+            sql::CopySource::Query(_) | sql::CopySource::Change(_) => None,
         };
         for id in names {
             if let Some(table) = table {
@@ -189,6 +285,7 @@ impl Engine {
         let domains = slots.iter().filter_map(|&i| table.columns.get(i).map(|c| c.domain)).collect();
         let written:Vec<_>=slots.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()).collect();
         let mark = self.tx()?.mark();
+        let staged = self.tx()?.staged_bytes();
         let announced = exclusion::mark(self);
         let queued = self.timing.queue_mark();
         let session = (self.temporary.signals.mark(),self.temporary.large.mark());
@@ -202,7 +299,33 @@ impl Engine {
                 return Err(result.err().unwrap_or_else(refused));
             }
         };
-        Ok(CopyTarget { mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), force_null, force_not_null, columns, slots, modifiers, domains,invalid_field: None })
+        let settled = defaults.iter().chain(&marked).chain(std::iter::once(&filter)).flatten().all(|b| trigger::settled(b));
+        let gathers = settled && events.gathers(self)?;
+        let bare = gathers || events.scatters();
+        let fields = std::sync::Arc::new(Fields { columns, force_null, force_not_null, modifiers, domains, marked: marked.iter().map(|d| d.is_some()).collect() });
+        Ok(CopyTarget { place: (0,0), count: (0,0), staged, gathers, bare, mark, announced, queued, session, events, defaults, marked, filter, _memory: crate::memory::scope(&self.memory), fields, slots,invalid_field: None })
+    }
+
+    /// How other threads can make rows of this COPY ready to be written, if
+    /// nothing has to look at them one by one.
+    pub fn copy_maker(&self, target: &CopyTarget) -> Result<Option<crate::Maker>, SqlError> {
+        if !target.gathers || target.filter.is_some() || !target.fields.direct() || target.fields.marked.contains(&true) { return Ok(None); }
+        target.events.maker(self,&target.slots,&target.defaults)
+    }
+
+    /// The threads that may help a COPY FROM of so many pieces.
+    pub fn copy_helpers(&self, target: &CopyTarget, pieces: usize) -> crate::Crew {
+        let worth = if target.fields.portable() { pieces / PIECES } else { 0 };
+        crate::Crew::hired(worth.min(self.settings.whole("max_parallel_workers_per_gather")),self.settings.whole("max_parallel_workers"))
+    }
+
+    /// Writes rows that are ready. False if they have to go one by one, and
+    /// then nothing has been written. `count` is as in `CopyTarget`.
+    pub fn copy_ready(&mut self, target: &mut CopyTarget, ready: crate::Ready, count: (usize,usize)) -> Result<bool, SqlError> {
+        if !target.events.write_ready(self,ready)? { return Ok(false); }
+        if self.snapshot_denied() { return Err(refused()); }
+        if count.0 >= TYPICAL { self.tx()?.foresee(target.staged,count.0,count.1)?; }
+        Ok(true)
     }
 
     /// Roll back every frame, including writes already evicted from the pool.
@@ -236,11 +359,11 @@ impl Engine {
                 open.push((field,i));
                 continue;
             };
-            if let Some(&id) = target.domains.get(field) {
+            if let Some(&id) = target.fields.domains.get(field) {
                 if id != 0 {
                     target.invalid_field = Some(field);
                     if builtin_domains::is(id) {
-                        let array = target.columns.get(field).map_or(false,|(_,ty)| ty.element().is_some());
+                        let array = target.fields.columns.get(field).map_or(false,|(_,ty)| ty.element().is_some());
                         value = self.builtin_value(id,array,&value)?;
                     } else {
                         self.check_domain(id,&value)?;
@@ -259,31 +382,52 @@ impl Engine {
             if let (Some(slot),Some(Some(b))) = (row.get_mut(i),target.marked.get(field)) { *slot = eval(&Execution::new(self), b, &[], &[])?; }
         }
         if let Some(b) = &target.filter {
-            if !is_true(&eval(&Execution::new(self),b,&row,&[])?) {
+            if !holds(&Execution::new(self),b,&row,&[])? {
                 return if self.snapshot_denied() { Err(refused()) } else { Ok(false) };
             }
         }
-        let written = target.events.write(self,None,None,Some(row))?;
+        let (line,size) = target.place;
+        let written = if target.gathers { target.events.gather(self,line,size,COPY_TEXT,row)? } else { target.events.write(self,None,None,Some(row))? };
         // A trigger may have caught the refusal.
         if self.snapshot_denied() { return Err(refused()); }
+        let (done,all) = target.count;
+        if done >= TYPICAL && !target.events.waits() { self.tx()?.foresee(target.staged,done,all)?; }
         Ok(written)
     }
 
     pub fn copy_finish(&mut self, target: &mut CopyTarget) -> Result<(),SqlError> {
+        target.events.flush(self)?;
         target.events.fire(self)?;
         if self.snapshot_denied() { return Err(refused()); }
         self.memory.clear();
         Ok(())
     }
 
+    /// Run the statement of a COPY (INSERT … RETURNING …) TO.
+    pub(super) fn copy_change(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
+        let body = match statement { Statement::With(_, body) => body, other => other };
+        let returns = match body {
+            Statement::Insert(s) => !s.returning.is_empty(),
+            Statement::Update(s) => !s.returning.is_empty(),
+            Statement::Delete(s) => !s.returning.is_empty(),
+            Statement::Merge(s) => !s.returning.is_empty(),
+            _ => true,
+        };
+        self.check_rules_in_copy(body, returns)?;
+        if !returns { return Err(SqlError::new("0A000", String::from("COPY query must have a RETURNING clause"))); }
+        self.run(statement)
+    }
+
     /// Convert table COPY TO to a projection, preserving order and column names.
-    /// The binary format needs the values too.
-    pub fn copy_source(&self, source: &sql::CopySource, binary: bool) -> Result<QueryResult, SqlError> {
+    /// The binary format needs the values too. A table that is stored as it
+    /// is shown isn't read yet.
+    pub fn copy_source(&self, source: &sql::CopySource, binary: bool) -> Result<Copied, SqlError> {
         match source {
-            sql::CopySource::Query(q) => self.select_as(q,binary),
+            sql::CopySource::Query(q) => self.select_as(q,binary).map(Copied::All),
+            sql::CopySource::Change(_) => Err(SqlError::new("0A000", String::from("statement needs a session"))),
             sql::CopySource::Table(name, list) => {
                 self.known_schema(name)?;
-                let only = self.lookup(name)?.part.heirs;
+                let only = self.lookup(name).map_err(unplaced)?.part.heirs;
                 let mut query = Select::default();
                 let first = sql::TableRef { sample: None, column_types:Vec::new(), item_columns: Vec::new(), lateral: false, rows_from: Vec::new(), function: None, name: name.clone(), alias: None, columns: Vec::new(), derived: None, system_columns:0, known: Vec::new(), only, nested: None };
                 query.from.push(sql::FromItem { first, joins: Vec::new() });
@@ -311,8 +455,42 @@ impl Engine {
                         query.items.push(SelectItem::Expr {expr,alias:None});
                     }
                 }
-                self.select_as(&query,binary)
+                // As in `select_as`.
+                let _memory = memory::scope(&self.memory);
+                let plan = self.plan(&query,None,None)?;
+                if let Some(rows) = self.copy_rows(&plan)? { return Ok(Copied::Table(rows)); }
+                self.select_by(&plan,binary).map(Copied::All)
             }
         }
+    }
+
+    /// The rows of this plan, if they are those of a stored table and their
+    /// columns print without knowing more than the settings.
+    fn copy_rows(&self, plan: &query::Plan) -> Result<Option<CopyRows>, SqlError> {
+        let columns = self.result_columns(plan);
+        if !columns.iter().all(|c| SIMPLE.contains(&c.type_oid)) { return Ok(None); }
+        let engine = crate::Execution::new(self);
+        let Some((table,slots)) = plan.stored_columns(&engine)? else { return Ok(None); };
+        let view = {
+            let tx = self.tx()?;
+            tx.read_relation(table.oid)?;
+            tx.seen_from()
+        };
+        let Some(view) = view else { return Ok(None); };
+        let keep = (0..table.columns.len()).map(|n| slots.contains(&n)).collect();
+        // Large enough to be worth a turn, small enough to wait in memory.
+        let parts = (view.leaf_count(table.oid) / LEAVES).clamp(1,MOST);
+        self.counters.scan(table.oid,None,crate::settings::micros().unwrap_or(0));
+        Ok(Some(CopyRows { columns,table: table.clone(),slots,keep,view,parts,settings: self.settings.clone(),cancel: self.cancel.clone() }))
+    }
+
+    /// The threads that may help to send these rows.
+    pub fn copy_senders(&self, rows: &CopyRows) -> crate::Crew {
+        crate::Crew::hired(query::parallel::helpers(&crate::Execution::new(self),&rows.table,None),self.settings.whole("max_parallel_workers"))
+    }
+
+    /// Tells the statistics how many rows were read.
+    pub fn copy_sent(&self, rows: &CopyRows, count: usize) {
+        self.counters.tuples(rows.table.oid,None,i64::try_from(count).unwrap_or(i64::MAX),0);
     }
 }

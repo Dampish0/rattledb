@@ -1,0 +1,209 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select 'a'::"char"::text,'abc'::"char"::text,''::"char"::text,'\141'::"char"::text,97::"char"::text,'a'::"char"::int,'\377'::"char"::int,''::"char"::int;
+--
+columns: text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | int4 (int4 23) | int4 (int4 23) | int4 (int4 23)
+row: a | a | "" | a | a | 97 | -1 | 0
+tag: SELECT 1
+
+=== #2 (line 3)
+select 200::"char";
+--
+ERROR 22003 "char" out of range
+
+=== #3 (line 4)
+select 'a'::"char"::bigint;
+--
+ERROR 42846 cannot cast type "char" to bigint [position 19]
+
+=== #4 (line 5)
+select 'a'::"char" < 'b'::"char",'a'::"char" = 'a','a'::"char"::text || 'b';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (text 25)
+row: t | t | ab
+tag: SELECT 1
+
+=== #5 (line 6)
+create table ch(k "char" primary key,v "char"[]);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into ch values('b','{x,y}'),('a',null),('','{}');
+--
+tag: INSERT 0 3
+
+=== #7 (line 8)
+select k::text,v::text from ch order by k;
+--
+columns: k (text 25) | v (text 25)
+row: "" | {}
+row: a | NULL
+row: b | {x,y}
+tag: SELECT 3
+
+=== #8 (line 9)
+select k::int from ch where k='a';
+--
+columns: k (int4 23)
+row: 97
+tag: SELECT 1
+
+=== #9 (line 10)
+insert into ch values('a',null);
+--
+ERROR 23505 duplicate key value violates unique constraint "ch_pkey" [DETAIL: Key (k)=(a) already exists.]
+
+=== #10 (line 11)
+select pg_typeof(k)::text,pg_typeof(v)::text from ch limit 1;
+--
+columns: pg_typeof (text 25) | pg_typeof (text 25)
+row: "\"char\"" | "\"char\"[]"
+tag: SELECT 1
+
+=== #11 (line 12)
+select '||/'::regoper::text,'!!'::regoper::text,'0'::regoper::text;
+--
+columns: text (text 25) | text (text 25) | text (text 25)
+row: "||/" | !! | 0
+tag: SELECT 1
+
+=== #12 (line 13)
+select '-'::regoper;
+--
+ERROR 42725 more than one operator named - [position 8]
+
+=== #13 (line 14)
+select 'nosuch'::regoper;
+--
+ERROR 42883 operator does not exist: nosuch [position 8]
+
+=== #14 (line 15)
+select '@#@@'::regoper;
+--
+ERROR 42883 operator does not exist: @#@@ [position 8]
+
+=== #15 (line 16)
+select '=(integer,integer)'::regoperator::text,'+(none,integer)'::regoperator::text,'||/(NONE,double precision)'::regoperator::text;
+--
+columns: text (text 25) | text (text 25) | text (text 25)
+row: =(integer,integer) | +(NONE,integer) | "||/(NONE,double precision)"
+tag: SELECT 1
+
+=== #16 (line 17)
+select '-'::regoperator;
+--
+ERROR 22P02 expected a left parenthesis [position 8]
+
+=== #17 (line 18)
+select '-(int4'::regoperator;
+--
+ERROR 22P02 expected a right parenthesis [position 8]
+
+=== #18 (line 19)
+select '-(int4)'::regoperator;
+--
+ERROR 42P02 missing argument [position 8]
+
+=== #19 (line 20)
+select '-(int4,int4,int4)'::regoperator;
+--
+ERROR 54023 too many arguments [position 8]
+
+=== #20 (line 21)
+select '-(int4,bool)'::regoperator;
+--
+ERROR 42883 operator does not exist: -(int4,bool) [position 8]
+
+=== #21 (line 22)
+select to_regoper('-') is null,to_regoper('||/')::text,to_regoperator('-(int4,bool)') is null,to_regoperator('=(int4,int4)')::text;
+--
+columns: ?column? (bool 16) | to_regoper (text 25) | ?column? (bool 16) | to_regoperator (text 25)
+row: t | "||/" | t | =(integer,integer)
+tag: SELECT 1
+
+=== #22 (line 23)
+select '=(integer,integer)'::regoperator::oid,'||/'::regoper::oid;
+--
+columns: oid (oid 26) | oid (oid 26)
+row: 96 | 597
+tag: SELECT 1
+
+=== #23 (line 24)
+select attname::text,attnum,atttypid::regtype::text,attlen,attbyval,attalign::text,attstorage::text,attnotnull from pg_attribute where attrelid='ch'::regclass order by attnum;
+--
+columns: attname (text 25) | attnum (int2 21) | atttypid (text 25) | attlen (int2 21) | attbyval (bool 16) | attalign (text 25) | attstorage (text 25) | attnotnull (bool 16)
+row: tableoid | -6 | oid | 4 | t | i | p | t
+row: cmax | -5 | cid | 4 | t | i | p | t
+row: xmax | -4 | xid | 4 | t | i | p | t
+row: cmin | -3 | cid | 4 | t | i | p | t
+row: xmin | -2 | xid | 4 | t | i | p | t
+row: ctid | -1 | tid | 6 | f | s | p | t
+row: k | 1 | "\"char\"" | 1 | t | c | p | t
+row: v | 2 | "\"char\"[]" | -1 | f | i | x | f
+tag: SELECT 8
+
+=== #24 (line 25)
+create type chm as enum('a');
+--
+tag: CREATE TYPE
+
+=== #25 (line 26)
+create type chc as (a int,b text);
+--
+tag: CREATE TYPE
+
+=== #26 (line 27)
+create domain chd as numeric;
+--
+tag: CREATE DOMAIN
+
+=== #27 (line 28)
+select typname::text,typlen,typbyval,typalign::text,typstorage::text from pg_type where typname in ('chm','_chm','chc','_chc','chd','_chd','ch','_ch') order by typname collate "C";
+--
+columns: typname (text 25) | typlen (int2 21) | typbyval (bool 16) | typalign (text 25) | typstorage (text 25)
+row: _ch | -1 | f | d | x
+row: _chc | -1 | f | d | x
+row: _chd | -1 | f | i | x
+row: _chm | -1 | f | i | x
+row: ch | -1 | f | d | x
+row: chc | -1 | f | d | x
+row: chd | -1 | f | i | m
+row: chm | 4 | t | i | p
+tag: SELECT 8
+
+=== #28 (line 29)
+select typname::text,typlen,typbyval,typalign::text,typstorage::text from pg_type where oid < 10000 and typtype='b' and typname in ('int4','text','numeric','timestamptz','name','char','uuid','inet','point','tid','pg_lsn','_int8','_text') order by typname collate "C";
+--
+columns: typname (text 25) | typlen (int2 21) | typbyval (bool 16) | typalign (text 25) | typstorage (text 25)
+row: _int8 | -1 | f | d | x
+row: _text | -1 | f | i | x
+row: char | 1 | t | c | p
+row: inet | -1 | f | i | m
+row: int4 | 4 | t | i | p
+row: name | 64 | f | c | p
+row: numeric | -1 | f | i | m
+row: pg_lsn | 8 | t | d | p
+row: point | 16 | f | d | p
+row: text | -1 | f | i | x
+row: tid | 6 | f | s | p
+row: timestamptz | 8 | t | d | p
+row: uuid | 16 | f | c | p
+tag: SELECT 13
+
+=== #29 (line 30)
+drop table ch;
+--
+tag: DROP TABLE
+
+=== #30 (line 31)
+drop type chm,chc;
+--
+tag: DROP TYPE
+
+=== #31 (line 32)
+drop domain chd;
+--
+tag: DROP DOMAIN

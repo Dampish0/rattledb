@@ -101,8 +101,8 @@ def test(c, other):
         ("except", "select count(*) from (select a, s from t except select a, s from t) x"),
         ("subquery kept", "select count(*) from u where (k, repeat('x', 100)) in (select a, s from t)"),
         ("cte", "with x as materialized (select * from t) select count(*) from x"),
-        ("generate_series", "select count(*) from generate_series(1, 1000000) g"),
-        ("product", "select count(*) from generate_series(1, 2000) a, generate_series(1, 2000) b"),
+        ("generate_series", "select count(*) from (select g from generate_series(1, 1000000) g order by -g) x"),
+        ("product", "select count(*) from (select a from generate_series(1, 2000) a, generate_series(1, 2000) b order by a + b) x"),
         ("insert select", "insert into made select * from t"),
         ("update", "update t set s = s"),
         ("delete returning", "delete from t returning *"),
@@ -112,6 +112,10 @@ def test(c, other):
     ]:
         refused(c, other, name, sql)
 
+    # The rows of a lone series are made one by one, so they take no memory.
+    passes(c, "streamed series", "select count(*) from generate_series(1, 3000000) g", [["3000000"]])
+    # Nor do the rows of the last join.
+    passes(c, "streamed product", "select count(*) from generate_series(1, 2000) a, generate_series(1, 2000) b", [["4000000"]])
     passes(c, "return next function", """create function many() returns setof text language plpgsql as
         $$ begin for i in 1..1000000 loop return next repeat('y', 100); end loop; end $$""")
     refused(c, other, "return next", "select count(*) from many()")
@@ -131,7 +135,7 @@ def test(c, other):
     # What a statement held is given back: one that needs most of its limit
     # runs again and again, also after others failed.
     for i in range(50):
-        passes(c, f"repeat {i}", "select count(*) from (select * from t where a <= 75000 offset 0) x", [["75000"]])
+        passes(c, f"repeat {i}", "select count(*) from (select * from t where a <= 150000 offset 0) x", [["150000"]])
         if FAILED:
             break
 
@@ -152,15 +156,15 @@ def test(c, other):
 
     # The server's total: a cursor holds on to its rows, so the next large
     # statement of another session is refused and a small one runs.
-    passes(c, "holder", "begin; declare held cursor for select * from t where a <= 50000")
+    passes(c, "holder", "begin; declare held cursor for select * from t where a <= 70000")
     passes(c, "holder two", "declare more cursor for select * from t where a <= 25000")
-    refused(other, c, "server total", "select count(*) from (select * from t where a <= 75000 offset 0) x",
+    refused(other, c, "server total", "select count(*) from (select * from t where a <= 150000 offset 0) x",
             "all sessions")
     passes(other, "small while full", "select count(*) from (select * from t where a <= 10000 order by a) x",
            [["10000"]])
     passes(c, "release", "commit")
-    passes(other, "after release", "select count(*) from (select * from t where a <= 75000 offset 0) x",
-           [["75000"]])
+    passes(other, "after release", "select count(*) from (select * from t where a <= 150000 offset 0) x",
+           [["150000"]])
 
 
 if __name__ == "__main__":

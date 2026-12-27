@@ -16,6 +16,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `BufferPool::new(Arc<DataFiles>, frames: usize, Arc<dyn WalFlush>)` | BufferPool |
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
+| `pool.warm(rel, n)` | () |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
 `rel` and `n` are u32. Opening creates missing directories and takes the
@@ -75,6 +76,24 @@ let (tid, records) = heap.insert(bytes, &mut |rel, block, op| {
    `flush_to(&self, lsn: u64) -> Result<(), SqlError>`. Eviction and checkpoint
    call it before each dirty write. Commit durability is the engine's job.
 
+`heap.insert_run(rows, log)` stores many rows, none longer than a page
+takes, page by page: vacant slots first, then new ones. It calls `log.filled`
+once per page that existed, with the page, its former slot count, the vacant
+slots it took and one FullImage, so a page of rows costs one record. New pages
+go to `log.added` up to 512 at a time, which makes each with
+`heap_page::filled`, logs its image and returns it. Their blocks are reserved together
+(`files.extend_by`), and `pool.put_new` takes a finished page without reading
+the file.
+
+## Pages before the gate
+
+One commit at a time changes pages, and all others wait behind it. So a
+transaction first calls `Store::warm`, which loads the pages of the rows it
+changed (`pool.warm`), and waits for the disk before it asks for its turn, not
+during it. At most an eighth of the frames load pages at a time, and one
+commit loads at most a sixteenth of them, so the installer always finds a
+frame. A failure is ignored: the installer meets it again.
+
 ## Free space
 
 Each `Heap` keeps the room of its pages in memory, as a tree of maxima: an
@@ -120,6 +139,10 @@ Compaction preserves live slots and packs in slot order.
 PageOp tags 1 through 6 denote Init, Insert, Delete, Update, Compact and
 FullImage. Init carries a type byte. Row edits carry a little-endian u16
 slot and, except for Delete, a u16 length and bytes. Images are 8192 bytes.
+Two more undo row edits and may be applied twice: 7 is Restore (slot u16,
+former slot count u16, tuple or 65535 for none), 8 is Vacate (former slot
+count u16, count u16, that many slots u16): it empties the slots that a run
+of inserts took and removes the pointers it added.
 
 rattleDB's 24-byte header and first pointer leave 8160 bytes. PostgreSQL 17
 without TOAST has the same maximum for an entire tuple on 8 KiB pages.

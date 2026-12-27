@@ -40,21 +40,19 @@ pub const MAX_CHAIN: usize = 500;
 /// walks the tree.
 pub const MAX_TOTAL: usize = 5000;
 
-/// PostgreSQL's reserved keywords, which can't be column, table or function names unquoted.
-fn is_reserved(w: &str) -> bool {
-    matches!(
-        w,
-        "all" | "analyse" | "analyze" | "and" | "any" | "array" | "as" | "asc" | "asymmetric" | "both" | "case"
-            | "cast" | "check" | "collate" | "column" | "constraint" | "create" | "current_catalog" | "current_date"
-            | "current_role" | "current_time" | "current_timestamp" | "current_user" | "default" | "deferrable"
-            | "desc" | "distinct" | "do" | "else" | "end" | "except" | "false" | "fetch" | "for" | "foreign"
-            | "from" | "grant" | "group" | "having" | "in" | "initially" | "intersect" | "into" | "lateral"
-            | "leading" | "limit" | "localtime" | "localtimestamp" | "not" | "null" | "offset" | "on" | "only"
-            | "or" | "order" | "placing" | "primary" | "references" | "returning" | "select" | "session_user"
-            | "some" | "symmetric" | "system_user" | "table" | "then" | "to" | "trailing" | "true" | "union"
-            | "unique" | "user" | "using" | "variadic" | "when" | "where" | "window" | "with"
-    )
-}
+/// PostgreSQL's reserved keywords, which can't be column, table or function names unquoted. Sorted.
+const RESERVED: &[&str] = &[
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast",
+    "check", "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role",
+    "current_time", "current_timestamp", "current_user", "default", "deferrable", "desc", "distinct", "do",
+    "else", "end", "except", "false", "fetch", "for", "foreign", "from", "grant", "group", "having", "in",
+    "initially", "intersect", "into", "lateral", "leading", "limit", "localtime", "localtimestamp", "not",
+    "null", "offset", "on", "only", "or", "order", "placing", "primary", "references", "returning", "select",
+    "session_user", "some", "symmetric", "system_user", "table", "then", "to", "trailing", "true", "union",
+    "unique", "user", "using", "variadic", "when", "where", "window", "with",
+];
+
+fn is_reserved(w: &str) -> bool { RESERVED.binary_search_by(|r| (*r).cmp(w)).is_ok() }
 
 /// Keywords that can name functions and types but not columns or tables.
 fn is_type_func_keyword(w: &str) -> bool {
@@ -68,9 +66,13 @@ fn is_type_func_keyword(w: &str) -> bool {
 
 /// Words that may not be a column alias without `AS`.
 fn is_bare_label_excluded(w: &str) -> bool {
-    is_reserved(w)
-        || is_type_func_keyword(w)
-        || matches!(w, "over" | "filter" | "within" | "varying" | "without" | "day" | "hour" | "minute" | "month" | "second" | "year")
+    matches!(
+        w,
+        "array" | "as" | "char" | "character" | "create" | "day" | "except" | "fetch" | "filter" | "for" | "from"
+            | "grant" | "group" | "having" | "hour" | "intersect" | "into" | "isnull" | "limit" | "minute" | "month"
+            | "not" | "notnull" | "offset" | "on" | "order" | "over" | "overlaps" | "precision" | "returning"
+            | "second" | "to" | "union" | "varying" | "where" | "window" | "with" | "within" | "without" | "year"
+    )
 }
 
 /// Statements that PostgreSQL has and rattleDB doesn't yet.
@@ -118,6 +120,8 @@ struct Parser<'a> {
     system_columns: u8,
     /// The columns of `PARTITION OF` are written without types.
     untyped: bool,
+    /// The user operators that a stored definition names.
+    pins: crate::lexer::OperatorPins,
 }
 
 struct IntoTarget {
@@ -149,7 +153,7 @@ impl<'a> Parser<'a> {
     fn two_phase(&mut self, what: TwoPhase) -> Result<Statement, SqlError> {
         let TokenKind::String(gid) = &self.peek().kind else { return Err(self.unexpected()); };
         let gid = gid.clone();
-        self.bump();
+        self.skip();
         Ok(Statement::TwoPhase(what, gid))
     }
 
@@ -163,6 +167,18 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         token
+    }
+
+    /// `bump` for a token that nobody needs, whose text isn't copied.
+    fn skip(&mut self) {
+        if self.pos < self.tokens.len() { self.pos += 1; }
+    }
+
+    /// Skips a token and says where it was.
+    fn passed(&mut self) -> usize {
+        let at = self.start();
+        self.skip();
+        at
     }
 
     fn start(&self) -> usize {
@@ -195,7 +211,7 @@ impl<'a> Parser<'a> {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
-            self.bump();
+            self.skip();
             true
         } else {
             false
@@ -212,7 +228,7 @@ impl<'a> Parser<'a> {
 
     fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.is(kind) {
-            self.bump();
+            self.skip();
             true
         } else {
             false
@@ -252,7 +268,29 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    /// The call that an operator of a stored definition is pinned to.
+    fn pinned(&self, kind: ExprKind, position: usize) -> ExprKind {
+        let pin = match &kind {
+            ExprKind::Binary { op, .. } => self.operator_pin(op.symbol(), position),
+            ExprKind::Unary { op, .. } => self.operator_pin(op.symbol(), position),
+            _ => None,
+        };
+        let Some(name) = pin else { return kind; };
+        let args = match kind {
+            ExprKind::Binary { left, right, .. } => vec![*left, *right],
+            ExprKind::Unary { operand, .. } => vec![*operand],
+            other => return other,
+        };
+        ExprKind::Function { name, args, star: false, distinct: false, builtin: false }
+    }
+
+    fn operator_pin(&self, symbol: &str, position: usize) -> Option<String> {
+        let local = symbol.rsplit_once('.').map_or(symbol, |(_, name)| name);
+        self.pins.get(&(position, String::from(local))).cloned()
+    }
+
     fn node(&self, kind: ExprKind, position: usize) -> Result<Expr, SqlError> {
+        let kind = if self.pins.is_empty() { kind } else { self.pinned(kind, position) };
         let height = kind.child_height() + 1;
         if height > MAX_HEIGHT {
             return Err(too_deep(position));
@@ -268,7 +306,7 @@ impl<'a> Parser<'a> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Word { text, quoted } if quoted || !(is_reserved(&text) || is_type_func_keyword(&text)) => {
-                self.bump();
+                self.skip();
                 Ok(Ident { name: text, position: token.start })
             }
             _ => Err(self.unexpected()),
@@ -279,7 +317,7 @@ impl<'a> Parser<'a> {
     fn label(&mut self) -> Result<String, SqlError> {
         match self.peek().kind.clone() {
             TokenKind::Word { text, .. } => {
-                self.bump();
+                self.skip();
                 Ok(text)
             }
             _ => Err(self.unexpected()),
@@ -319,7 +357,7 @@ impl<'a> Parser<'a> {
     /// `(p)` after the name of a time type: a number without a sign.
     fn time_precision(&mut self) -> Result<Vec<i64>, SqlError> {
         if self.peek().kind == TokenKind::LParen && !matches!(self.peek_n(1).kind, TokenKind::Number(_)) {
-            self.bump();
+            self.skip();
             return Err(self.unexpected());
         }
         self.type_modifiers()
@@ -333,7 +371,7 @@ impl<'a> Parser<'a> {
         loop {
             let negative = self.is_op("-");
             if negative {
-                self.bump();
+                self.skip();
             }
             let value = match &self.peek().kind {
                 TokenKind::Number(n) => n.parse::<i64>().ok(),
@@ -341,7 +379,7 @@ impl<'a> Parser<'a> {
             };
             match value {
                 Some(v) => {
-                    self.bump();
+                    self.skip();
                     modifiers.push(if negative { -v } else { v });
                 }
                 None => return Err(self.unexpected()),
@@ -360,7 +398,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word { text, quoted } => (text, quoted),
             _ => return Err(self.unexpected()),
         };
-        self.bump();
+        self.skip();
         if !quoted && text == "pg_catalog" && self.eat(&TokenKind::Dot) {
             self.enter()?;
             let ty = self.type_name()?;
@@ -439,7 +477,7 @@ impl<'a> Parser<'a> {
         let array = self.eat_kw("array");
         let mut dimensions = 0u16;
         while self.eat(&TokenKind::LBracket) {
-            if matches!(self.peek().kind,TokenKind::Number(_)) { self.bump(); }
+            if matches!(self.peek().kind,TokenKind::Number(_)) { self.skip(); }
             self.expect(&TokenKind::RBracket)?;
             dimensions = dimensions.checked_add(1).ok_or_else(|| self.unexpected())?;
         }
@@ -458,7 +496,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("begin") && self.is_kw_n(1, "atomic") || depth > 0 && self.is_kw("case") {
                 depth = depth.saturating_add(1);
             } else if depth > 0 && self.is_kw("end") { depth -= 1; }
-            self.bump();
+            self.skip();
         }
         if depth != 0 { return Err(self.unexpected()); }
         Ok(Statement::Routine(self.src.get(start..self.start()).unwrap_or("").trim().to_string()))
@@ -479,7 +517,7 @@ impl<'a> Parser<'a> {
         let at = self.language_at().ok_or_else(|| self.unexpected())?;
         if self.is_kw_n(at + 2, "handler") { return self.utility(); }
         let skip = self.is_kw_n(1, "or");
-        for _ in 0..=at { self.bump(); }
+        for _ in 0..=at { self.skip(); }
         let name = self.col_id()?.name;
         Ok(Statement::Extension { create: true, names: vec![name], skip, schema: None, cascade: false, alter: false, version: None })
     }
@@ -487,7 +525,7 @@ impl<'a> Parser<'a> {
     // ---- Statements ----
 
     fn setting_value(&mut self, name: &str) -> Result<String,SqlError> {
-        let sign = if self.is_op("-") { self.bump(); "-" } else if self.is_op("+") { self.bump(); "+" } else { "" };
+        let sign = if self.is_op("-") { self.skip(); "-" } else if self.is_op("+") { self.skip(); "+" } else { "" };
         let value = self.copy_value()?;
         // Each item of a list of names is one name, whatever it contains.
         let listed = matches!(name,"search_path"|"temp_tablespaces"|"local_preload_libraries"|"session_preload_libraries");
@@ -523,7 +561,7 @@ impl<'a> Parser<'a> {
         let dotted = matches!(self.peek_n(1).kind,TokenKind::Dot);
         if command == "set" {
             if self.is_kw("session") && self.is_kw_n(1,"characteristics") {
-                self.bump(); self.bump();
+                self.skip(); self.skip();
                 self.expect_kw("as")?;
                 self.expect_kw("transaction")?;
                 let modes = self.transaction_modes("default_")?;
@@ -532,32 +570,40 @@ impl<'a> Parser<'a> {
             if !dotted && self.eat_kw("local") { command = "set local".to_string(); }
             else if !dotted && !self.is_kw_n(1,"authorization") { self.eat_kw("session"); }
             if self.is_kw("transaction") && !dotted {
-                self.bump();
-                if self.is_kw("snapshot") { return Err(unsupported("SET TRANSACTION SNAPSHOT",self.start())); }
+                self.skip();
+                if self.is_kw("snapshot") {
+                    self.skip();
+                    let TokenKind::String(id) = self.peek().kind.clone() else { return Err(self.unexpected()); };
+                    self.skip();
+                    if command == "set local" {
+                        return Err(SqlError::new(codes::FEATURE_NOT_SUPPORTED,"SET LOCAL TRANSACTION SNAPSHOT is not implemented".to_string()));
+                    }
+                    return Ok(Statement::Setting { command, name: "transaction".to_string(), value: Some(format!("snapshot={}",id)) });
+                }
                 let modes = self.transaction_modes("")?;
                 return Ok(Statement::Setting { command, name: "transaction".to_string(), value: Some(modes) });
             }
         }
         let set = command != "show" && command != "reset";
         let mut spaced = true;
-        let name = if self.is_kw("time") && self.is_kw_n(1,"zone") { self.bump(); self.bump(); "timezone".to_string() }
-            else if self.is_kw("session") && self.is_kw_n(1,"authorization") { self.bump(); self.bump(); "session_authorization".to_string() }
-            else if self.is_kw("role") && !self.is_kw_n(1,"to") && !matches!(&self.peek_n(1).kind,TokenKind::Op(o) if o == "=") { self.bump(); "role".to_string() }
+        let name = if self.is_kw("time") && self.is_kw_n(1,"zone") { self.skip(); self.skip(); "timezone".to_string() }
+            else if self.is_kw("session") && self.is_kw_n(1,"authorization") { self.skip(); self.skip(); "session_authorization".to_string() }
+            else if self.is_kw("role") && !self.is_kw_n(1,"to") && !matches!(&self.peek_n(1).kind,TokenKind::Op(o) if o == "=") { self.skip(); "role".to_string() }
             else if set && self.is_kw("names") {
                 // `SET NAMES` alone is the default.
-                self.bump();
+                self.skip();
                 if self.is(&TokenKind::Semicolon) || self.is(&TokenKind::Eof) {
                     return Ok(Statement::Setting { command, name: "client_encoding".to_string(), value: None });
                 }
                 "client_encoding".to_string()
             } else if set && self.is_kw("xml") && self.is_kw_n(1,"option") {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 let word = self.label()?.to_ascii_lowercase();
                 if !matches!(word.as_str(),"document" | "content") { return Err(self.unexpected()); }
                 return Ok(Statement::Setting { command, name: "xmloption".to_string(), value: Some(word) });
             } else if !set && self.is_kw("transaction") {
-                self.bump();
+                self.skip();
                 self.expect_kw("isolation")?;
                 self.expect_kw("level")?;
                 "transaction_isolation".to_string()
@@ -570,7 +616,7 @@ impl<'a> Parser<'a> {
             };
         if !set { return Ok(Statement::Setting { command, name, value: None }); }
         if !spaced {
-            if self.is_op("=") { self.bump(); } else { self.expect_kw("to")?; }
+            if self.is_op("=") { self.skip(); } else { self.expect_kw("to")?; }
         }
         if self.eat_kw("default") || spaced && name == "timezone" && self.eat_kw("local") {
             return Ok(Statement::Setting { command, name, value: None });
@@ -609,7 +655,7 @@ impl<'a> Parser<'a> {
     fn names_system_columns(&self) -> u8 {
         let mut found = 0;
         let mut open = 0usize;
-        for token in self.tokens.iter().skip(self.pos) {
+        for token in self.tokens.get(self.pos..).unwrap_or(&[]) {
             match &token.kind {
                 TokenKind::LParen => open = open.saturating_add(1),
                 TokenKind::RParen => open = open.saturating_sub(1),
@@ -641,7 +687,7 @@ impl<'a> Parser<'a> {
             "reindex" => self.reindex(),
             "cluster" => self.cluster(),
             "set" if self.is_kw_n(1,"constraints") => {
-                self.bump(); self.bump();
+                self.skip(); self.skip();
                 let mut ids = Vec::new();
                 if !self.eat_kw("all") {
                     loop {
@@ -662,9 +708,9 @@ impl<'a> Parser<'a> {
             "alter" if self.keyword_n(1) == Some("large") => self.utility(),
             "alter" if self.is_kw_n(1,"table") && (2..9).any(|n| self.is_kw_n(n,"row") && self.is_kw_n(n+1,"level")) => self.utility(),
             "set" | "show" | "reset" => self.setting(),
-            "call" => { self.bump(); self.expr().map(Statement::Call) }
+            "call" => { self.skip(); self.expr().map(Statement::Call) }
             "refresh" => {
-                self.bump();
+                self.skip();
                 self.expect_kw("materialized")?;
                 self.expect_kw("view")?;
                 let concurrent = self.eat_kw("concurrently");
@@ -688,12 +734,12 @@ impl<'a> Parser<'a> {
             "alter" if self.is_kw_n(1, "table") && (2..7).any(|n| matches!(self.keyword_n(n), Some("enable" | "disable"))) => self.utility(),
             "copy" => self.copy_statement(),
             "prepare" if self.keyword_n(1) == Some("transaction") && matches!(self.peek_n(2).kind, TokenKind::String(_)) => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Prepare)
             }
             "prepare" => {
-                self.bump();
+                self.skip();
                 let name = self.col_id()?.name;
                 let mut types = Vec::new();
                 if self.eat(&TokenKind::LParen) {
@@ -708,7 +754,7 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Prepare(name, types, Box::new(self.statement()?)))
             }
             "execute" => {
-                self.bump();
+                self.skip();
                 let name = self.col_id()?.name;
                 let mut args = Vec::new();
                 if self.eat(&TokenKind::LParen) {
@@ -719,12 +765,12 @@ impl<'a> Parser<'a> {
                 Ok(Statement::Execute(name, args))
             }
             "deallocate" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("prepare");
                 Ok(Statement::Deallocate(if self.eat_kw("all") { None } else { Some(self.col_id()?.name) }))
             }
             "discard" => {
-                self.bump();
+                self.skip();
                 let what = match self.keyword() {
                     Some("all") => Discard::All,
                     Some("plans") => Discard::Plans,
@@ -732,7 +778,7 @@ impl<'a> Parser<'a> {
                     Some("temp" | "temporary") => Discard::Temp,
                     _ => return Err(self.unexpected()),
                 };
-                self.bump();
+                self.skip();
                 Ok(Statement::Discard(what))
             }
             "select" => self.select().map(Statement::Select),
@@ -748,7 +794,7 @@ impl<'a> Parser<'a> {
             "delete" => self.delete().map(Statement::Delete),
             "merge" => self.merge().map(Statement::Merge),
             "lock" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("table");
                 let mut names = Vec::new();
                 loop {
@@ -756,7 +802,7 @@ impl<'a> Parser<'a> {
                     let paren = only && self.eat(&TokenKind::LParen);
                     names.push((self.qualified_name()?, only));
                     if paren { self.expect(&TokenKind::RParen)?; }
-                    if !only && self.is_op("*") { self.bump(); }
+                    if !only && self.is_op("*") { self.skip(); }
                     if !self.eat(&TokenKind::Comma) { break; }
                 }
                 let mode = if self.eat_kw("in") {
@@ -781,7 +827,7 @@ impl<'a> Parser<'a> {
             "create" => self.create(),
             "alter" => self.alter(),
             "truncate" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("table");
                 let mut names = Vec::new();
                 let mut only = Vec::new();
@@ -790,7 +836,7 @@ impl<'a> Parser<'a> {
                     let paren = alone && self.eat(&TokenKind::LParen);
                     names.push(self.qualified_name()?);
                     if paren { self.expect(&TokenKind::RParen)?; }
-                    if !alone && self.is_op("*") { self.bump(); }
+                    if !alone && self.is_op("*") { self.skip(); }
                     only.push(alone);
                     if !self.eat(&TokenKind::Comma) { break; }
                 }
@@ -804,7 +850,7 @@ impl<'a> Parser<'a> {
             "drop" => self.drop(),
             "explain" => self.explain(),
             "begin" | "start" => {
-                self.bump();
+                self.skip();
                 if word == "start" {
                     self.expect_kw("transaction")?;
                 } else if !self.eat_kw("work") {
@@ -819,7 +865,7 @@ impl<'a> Parser<'a> {
                             _ => {}
                         }
                     }
-                    self.bump();
+                    self.skip();
                 }
                 if word == "start" {
                     return Ok(Statement::Start(match begin {
@@ -829,37 +875,37 @@ impl<'a> Parser<'a> {
                 Ok(begin)
             }
             "commit" if self.keyword_n(1) == Some("prepared") => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Commit)
             }
             "rollback" if self.keyword_n(1) == Some("prepared") => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.two_phase(TwoPhase::Rollback)
             }
             "commit" | "end" => {
-                self.bump();
+                self.skip();
                 if !self.eat_kw("work") {
                     self.eat_kw("transaction");
                 }
                 Ok(if self.chain()? { Statement::Chain(true) } else { Statement::Commit })
             }
             "checkpoint" => {
-                self.bump();
+                self.skip();
                 Ok(Statement::Checkpoint)
             }
             "savepoint" => {
-                self.bump();
+                self.skip();
                 Ok(Statement::Savepoint(self.col_id()?.name))
             }
             "release" => {
-                self.bump();
+                self.skip();
                 self.eat_kw("savepoint");
                 Ok(Statement::Release(self.col_id()?.name))
             }
             "rollback" | "abort" => {
-                self.bump();
+                self.skip();
                 if !self.eat_kw("work") {
                     self.eat_kw("transaction");
                 }
@@ -933,8 +979,9 @@ fn located<'a>(src: &'a str, catalog: Option<&'a str>) -> Result<Vec<(usize, Sta
 }
 
 fn statements<'a>(src: &'a str, tokens: Vec<Token>, catalog: Option<&'a str>) -> Result<Vec<(usize, Statement)>, SqlError> {
+    let (tokens, pins) = crate::lexer::operator_pins(tokens);
     let eof = Token { kind: TokenKind::Eof, start: src.len(), end: src.len() };
-    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false };
+    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false, pins };
     let mut statements = Vec::new();
     loop {
         while parser.eat(&TokenKind::Semicolon) {}
@@ -960,7 +1007,7 @@ pub fn parse_type(src: &str) -> Result<TypeName, SqlError> {
     let tokens = tokenize(src)?;
     check_reserved(&tokens)?;
     let eof = Token { kind: TokenKind::Eof, start: src.len(), end: src.len() };
-    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog: None, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false };
+    let mut parser = Parser { src, tokens, pos: 0, depth: 0, query_depth: 0, tallest: std::cell::Cell::new(0), below: 0, cte_count: 0, eof, catalog: None, into: None, branches: 0, grouped: 0, system_columns: 0, untyped: false, pins: Default::default() };
     let ty = parser.type_name()?;
     if !parser.at_eof() { return Err(parser.unexpected()); }
     Ok(ty)
@@ -969,6 +1016,13 @@ pub fn parse_type(src: &str) -> Result<TypeName, SqlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_every_reserved_word() {
+        assert!(RESERVED.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        assert!(RESERVED.iter().all(|w| is_reserved(w)));
+        assert!(!is_reserved("") && !is_reserved("aaa") && !is_reserved("selects") && !is_reserved("zone"));
+    }
 
     fn one(src: &str) -> Statement {
         match parse(src) {

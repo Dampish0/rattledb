@@ -7,6 +7,7 @@
 
 use super::catalog::Table;
 use super::constraints::Test;
+use super::shared::Shared;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
@@ -23,32 +24,39 @@ struct Places {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Tables {
+struct Body {
     map: BTreeMap<String, Table>,
     places: OnceLock<Arc<Places>>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Tables(Shared<Body>);
+
 impl From<BTreeMap<String, Table>> for Tables {
-    fn from(map: BTreeMap<String, Table>) -> Self { Tables { map, places: OnceLock::new() } }
+    fn from(map: BTreeMap<String, Table>) -> Self { Tables(Body { map, places: OnceLock::new() }.into()) }
 }
 
 impl Deref for Tables {
     type Target = BTreeMap<String, Table>;
-    fn deref(&self) -> &BTreeMap<String, Table> { &self.map }
+    fn deref(&self) -> &BTreeMap<String, Table> { &self.0.map }
 }
 
 impl DerefMut for Tables {
     fn deref_mut(&mut self) -> &mut BTreeMap<String, Table> {
-        self.places = OnceLock::new();
-        &mut self.map
+        let body: &mut Body = &mut self.0;
+        body.places = OnceLock::new();
+        &mut body.map
     }
 }
 
 impl Tables {
+    /// See [`Shared::follow`].
+    pub fn follow(&mut self, from: &Tables) { self.0.follow(&from.0); }
+
     fn places(&self) -> &Places {
-        self.places.get_or_init(|| {
+        self.0.places.get_or_init(|| {
             let mut p = Places::default();
-            for (key, t) in &self.map {
+            for (key, t) in &self.0.map {
                 p.holders.insert(t.oid, key.clone());
                 for x in &t.indexes { p.holders.insert(x.oid, key.clone()); }
                 if let Some((parent, _)) = &t.part.parent { p.parts.entry(*parent).or_default().push(key.clone()); }
@@ -66,7 +74,7 @@ impl Tables {
     pub fn of(&self, oid: u32) -> Option<&Table> { self.holder(oid).filter(|t| t.oid == oid) }
 
     /// The table with this OID, or the one with this index.
-    pub fn holder(&self, oid: u32) -> Option<&Table> { self.map.get(self.places().holders.get(&oid)?) }
+    pub fn holder(&self, oid: u32) -> Option<&Table> { self.0.map.get(self.places().holders.get(&oid)?) }
 
     /// The partitions of a table, in the order of their keys.
     pub fn parts_of(&self, oid: u32) -> Vec<&Table> { self.named(self.places().parts.get(&oid)) }
@@ -75,6 +83,6 @@ impl Tables {
     pub fn referring(&self, key: &str) -> Vec<&Table> { self.named(self.places().referring.get(key)) }
 
     fn named(&self, keys: Option<&Vec<String>>) -> Vec<&Table> {
-        keys.map(|k| k.iter().filter_map(|k| self.map.get(k)).collect()).unwrap_or_default()
+        keys.map(|k| k.iter().filter_map(|k| self.0.map.get(k)).collect()).unwrap_or_default()
     }
 }

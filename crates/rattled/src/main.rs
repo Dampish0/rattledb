@@ -9,11 +9,21 @@ mod session;
 mod encoding;
 mod protocol;
 mod copy;
+mod copy_file;
 mod login;
 mod config;
 mod slots;
+mod settle;
+mod group;
+mod verdicts;
+mod views;
+mod repeated;
 mod analyzing;
 mod autovacuum;
+mod checkpointer;
+mod first;
+mod crew;
+mod lookout;
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -44,6 +54,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use activity::Registry;
+use crew::{Connection, Crew, House};
 use slots::Slots;
 use repl::Sessions;
 
@@ -53,8 +64,8 @@ use wire::Startup;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:5432";
 const OUTPUT_LIMIT: usize = 64 * 1024;
-/// Enough to read the startup packets and to run TLS and SCRAM. A session
-/// gets its large stack only once it has logged in.
+/// Enough to read the startup packets and to run TLS and SCRAM. A client
+/// gets a thread with a large stack only once it has logged in.
 const LOGIN_STACK: usize = 2 * 1024 * 1024;
 
 fn usage() -> ! {
@@ -328,8 +339,15 @@ fn main() {
     // Pages of 8 kB, shown in the largest whole unit.
     if let Some(n) = frames { server.push(("shared_buffers", n.to_string())); }
     if let Some(n) = prepared { server.push(("max_prepared_transactions", n.to_string())); }
-    let server = Arc::new(server);
 
+    if let Err(e) = first::start(engine.clone()) {
+        eprintln!("rattled: cannot start the thread for first images: {}", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = checkpointer::start(engine.clone()) {
+        eprintln!("rattled: cannot start checkpointer: {}", e);
+        std::process::exit(1);
+    }
     if autovacuum_on {
         if let Err(e) = autovacuum::start(engine.clone(), std::time::Duration::from_secs(u64::from(naptime))) {
             eprintln!("rattled: cannot start autovacuum: {}", e);
@@ -338,11 +356,12 @@ fn main() {
     }
 
     let slots = Arc::new(Slots::new(connections));
+    let house = Arc::new(House { engine, sessions, security, slots: Arc::clone(&slots), server, crew: Crew::new(engine::SESSION_STACK) });
+    let door = Crew::new(LOGIN_STACK);
     let mut next_pid = 1u32;
     for stream in listener.incoming() {
         match stream {
             Ok(mut raw) => {
-                let security = Arc::clone(&security);
                 let control = match raw.try_clone() { Ok(s) => s, Err(_) => continue };
                 // Before a thread is made for it.
                 let Some(arrival) = Slots::arrive(&slots, &raw) else {
@@ -352,36 +371,10 @@ fn main() {
                     }
                     continue;
                 };
-                let mut stream = Arc::new(TcpStream::new(raw));
                 let pid = next_pid;
                 next_pid = if next_pid >= 2_000_000_000 { 1 } else { next_pid.saturating_add(1) };
-                let shared = Arc::clone(&engine);
-                let policy = config.policy();
-                let server = Arc::clone(&server);
-                let sessions = Arc::clone(&sessions);
-                let slots = Arc::clone(&slots);
-                let started = thread::Builder::new().stack_size(LOGIN_STACK).spawn(move || {
-                    // A disconnect or a failed write ends just this session.
-                    let login = greet(&mut stream, &shared, &policy, &sessions, &security);
-                    if let Ok(Some(login)) = login {
-                        drop(arrival);
-                        let started = thread::Builder::new().stack_size(engine::SESSION_STACK).spawn(move || {
-                            let _ = serve(&mut stream, login, control, pid, &shared, &policy, &sessions, &slots, &security, &server);
-                            if let Some(s) = Arc::get_mut(&mut stream) { s.close_notify(); }
-                        });
-                        if let Err(error) = started {
-                            eprintln!("rattled: can't start session: {}", error);
-                        }
-                        return;
-                    }
-                    if let Some(s) = Arc::get_mut(&mut stream) {
-                        if arrival.evicted() { let _ = fatal(s, "53300", slots::TOO_MANY); }
-                        s.close_notify();
-                    }
-                });
-                if let Err(error) = started {
-                    eprintln!("rattled: can't start session: {}", error);
-                }
+                Crew::serve(&door, &house, Connection { stream: Arc::new(TcpStream::new(raw)), control, pid,
+                    policy: config.policy(), arrival: Some(arrival), login: None });
             }
             Err(error) => eprintln!("rattled: accept failed: {}", error),
         }
@@ -394,6 +387,8 @@ struct Login {
     role: engine::Admission,
     /// Whether the server offers TLS.
     tls: bool,
+    /// `method:user`, or nothing if the client was trusted.
+    system_user: String,
 }
 
 fn fatal(stream: &mut TcpStream, code: &str, message: &str) -> io::Result<()> {
@@ -492,12 +487,13 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
                 let role=match engine.admission(user,database) {
                     Ok(r)=>r,Err(e)=>return fatal(stream,e.code,&e.message).map(|_| None),
                 };
-                if !login::authenticate(stream, &deadline, policy, user, database, replicate,&role)? {
+                let Some(method) = login::authenticate(stream, &deadline, policy, user, database, replicate,&role)? else {
                     return Ok(None);
-                }
+                };
+                let identity_text = if method.is_empty() { String::new() } else { format!("{}:{}",method,user) };
                 stream.deadline(None)?;
                 deadline.clear(stream)?;
-                return Ok(Some(Login { params, role, tls: identity.is_some() }));
+                return Ok(Some(Login { params, role, tls: identity.is_some(), system_user: identity_text }));
             }
         }
     }
@@ -506,7 +502,7 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
 /// A logged-in client's session.
 fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream, pid: u32, engine: &Shared, policy: &login::Policy,
     sessions: &Registry, slots: &Arc<Slots>, security: &Security, server: &[(&str, String)]) -> io::Result<()> {
-    let Login { params, role, tls } = login;
+    let Login { params, role, tls, system_user } = login;
     let stream = Arc::get_mut(socket).ok_or_else(||io::Error::from(io::ErrorKind::Other))?;
     let (mut user, mut application, mut database, mut replication) = ("", "", None, "false");
     for (name, value) in &params {
@@ -575,6 +571,7 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
     let peer = stream.peer_addr()?;
     settings.connection(tls,&security.ciphers,stream.encrypted,tls::cipher(stream.suite),
         peer.ip().to_string(),peer.port());
+    settings.system_user = system_user;
     for (name, value) in server { settings.describe_server(name,value); }
     let mut warnings = match role.configure(&mut settings,user) {
         Ok(warnings) => warnings,

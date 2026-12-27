@@ -22,6 +22,13 @@ pub(super) struct Frame<'a, S: Spi> {
     bound: Vec<(usize, Arc<parser::Bound>)>,
     /// The line of the statement in progress.
     line: usize,
+    /// Whether a variable was given another name.
+    aliased: bool,
+}
+
+/// The label of the variables of a block, a loop or a routine.
+fn labelled(name: &str) -> Option<Arc<String>> {
+    if name.is_empty() { None } else { Some(Arc::new(name.to_string())) }
 }
 
 pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routine: &Routine,
@@ -29,7 +36,7 @@ pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routi
     vars.push(Var::new("found", Type::Bool, Value::Bool(false)));
     let mut f = Frame { spi, vars, output: &routine.outputs, rows: Vec::new(), count: 0,
         stacked: None, signature, set: routine.set, trigger: routine.trigger, columns: &routine.columns,
-        bound: Vec::new(), line: 0 };
+        bound: Vec::new(), line: 0, aliased: false };
     if !matches!(f.step(&program.0)?, Flow::Return) && !routine.set {
         if routine.trigger || routine.outputs.iter().any(|o| o.0.is_empty()) {
             return Err(err("2F005", "control reached end of function without RETURN"));
@@ -59,22 +66,69 @@ fn assign(spi: &impl Spi, v: &mut Var, from: Type, value: &Value) -> Result<()> 
 
 /// Whether the rows of a query come from a command that writes.
 fn writes(text: &str) -> bool {
+    // Almost all start with one of these, and need no look at the rest.
+    let start = text.trim_start();
+    let end = start.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(start.len());
+    let apart = !start.as_bytes().get(end).map_or(false, |b| b.is_ascii_digit() || matches!(*b, b'_' | b'$') || !b.is_ascii());
+    if apart && ["select", "values", "table", "with"].iter().any(|w| start.get(..end).map_or(false, |s| s.eq_ignore_ascii_case(w))) {
+        return false;
+    }
     let word = parser::Cursor::new(text).map(|p| p.word(0).to_string()).unwrap_or_default();
     !matches!(word.as_str(), "select" | "values" | "table" | "with" | "(")
 }
 
 impl<S: Spi> Frame<'_, S> {
     pub fn expr(&mut self, sql: &str) -> Result<Var> {
-        let q = self.spi.query(&format!("SELECT {}", sql), &self.vars, false)?;
-        let ty = q.columns.first().map_or(Type::Unknown, |c| c.1);
-        let value = q.rows.first().and_then(|r| r.first()).cloned().unwrap_or(Value::Null);
+        let (ty, value) = self.work_out(sql)?;
         Ok(Var::new("", ty, value))
+    }
+
+    /// The type and value of an expression.
+    fn work_out(&mut self, sql: &str) -> Result<(Type, Value)> {
+        self.renew();
+        self.spi.value(sql, &self.vars)
+    }
+
+    /// Bring the copies that stand for `ALIAS FOR` names up to date.
+    fn renew(&mut self) {
+        if !self.aliased { return; }
+        for i in 0..self.vars.len() {
+            let of = self.vars.get(i).map_or(0, |v| v.alias);
+            let Some(original) = of.checked_sub(1).and_then(|n| self.vars.get(n)) else { continue; };
+            let (value, fields) = (original.value.clone(), original.fields.clone());
+            if let Some(v) = self.vars.get_mut(i) {
+                v.value = value;
+                v.fields = fields;
+            }
+        }
+    }
+
+    /// Where the variable `name` of the block, loop or routine `label` is.
+    fn place_in(vars: &[Var], label: &str, name: &str) -> Option<usize> {
+        let i = vars.iter().rposition(|v| v.name == name && v.label.as_ref().map_or(false, |l| l.as_str() == label))?;
+        Some(vars.get(i)?.alias.checked_sub(1).unwrap_or(i))
+    }
+
+    /// A field that's assigned makes the row be there.
+    fn filled(&mut self, name: &str) {
+        let Some((row, _)) = name.split_once('.') else { return; };
+        if let Ok(v) = Self::var(&mut self.vars, row) {
+            if v.fields.is_some() { v.present(true); }
+        }
+    }
+
+    /// Where the variable `name`, or the one that it's another name for, is.
+    fn place_of(vars: &[Var], name: &str) -> Option<usize> {
+        let numbered = name.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1));
+        let i = match numbered { Some(i) => i, None => vars.iter().rposition(|v| v.name == name)? };
+        Some(vars.get(i)?.alias.checked_sub(1).unwrap_or(i))
     }
 
     fn test(&mut self, sql: &str) -> Result<bool> {
         if sql.is_empty() || sql == "true" { return Ok(true); }
-        let v = self.expr(sql)?;
-        Ok(types::cast(&v.value, v.ty, Type::Bool)? == Value::Bool(true))
+        let (ty, value) = self.work_out(sql)?;
+        if let Value::Bool(b) = value { return Ok(b); }
+        Ok(types::cast(&value, ty, Type::Bool)? == Value::Bool(true))
     }
 
     fn integer(&mut self, sql: &str, part: &str) -> Result<i32> {
@@ -130,6 +184,11 @@ impl<S: Spi> Frame<'_, S> {
 
     /// Assign to a part of a variable, or of a field when it has fields.
     fn assign_part(&mut self, names: &[String], path: &str, text: &str) -> Result<()> {
+        let names = match names {
+            [label, name, ..] if Self::place_of(&self.vars, label).is_none() && Self::place_in(&self.vars, label, name).is_some() =>
+                names.get(1..).unwrap_or_default(),
+            _ => names,
+        };
         let [first, rest @ ..] = names else { return Ok(()); };
         let whole = names.join(".");
         let unknown = || err("42601", &format!("\"{}\" is not a known variable", whole));
@@ -139,25 +198,33 @@ impl<S: Spi> Frame<'_, S> {
             (true, [field, rest @ ..]) => (format!("{}.{}", first, field), rest),
             _ => (first.clone(), rest),
         };
+        if rest.is_empty() && path.is_empty() {
+            let x = self.expr(text)?;
+            assign(self.spi, Self::var(&mut self.vars, &base)?, x.ty, &x.value)?;
+            self.filled(&base);
+            return Ok(());
+        }
         let mut full = String::new();
         for name in rest { full.push_str(&format!(".\"{}\"", name.replace('"', "\"\""))); }
         full.push_str(path);
         Self::var(&mut self.vars, &base)?;
+        self.renew();
         let found = self.spi.place(&base, &full, text, &self.vars)?;
         let ty = found.columns.first().map_or(Type::Unknown, |c| c.1);
         let value = found.rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
         assign(self.spi, Self::var(&mut self.vars, &base)?, ty, &value)?;
-        if base.contains('.') { Self::var(&mut self.vars, first)?.present(true); }
+        self.filled(&base);
         Ok(())
     }
 
     fn var<'b>(vars: &'b mut [Var], name: &str) -> Result<&'b mut Var> {
         let mut path = name.splitn(2, '.');
         let base = path.next().unwrap_or("");
-        let v = if let Some(i) = base.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1)) {
-            vars.get_mut(i)
-        } else { vars.iter_mut().rev().find(|v| v.name == base) };
-        let v = v.ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", base)))?;
+        let place = Self::place_of(vars, base);
+        if let (None, Some((label, own))) = (place, name.split_once('.')) {
+            if let Some(v) = Self::place_in(vars, label, own).and_then(|i| vars.get_mut(i)) { return Ok(v); }
+        }
+        let v = place.and_then(|i| vars.get_mut(i)).ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", base)))?;
         if let Some(field) = path.next() {
             if v.ty.oid() == 2249 && v.fields.as_ref().map_or(false, Vec::is_empty) {
                 return Err(err("55000", &format!("record \"{}\" is not assigned yet", base)));
@@ -203,7 +270,7 @@ impl<S: Spi> Frame<'_, S> {
             Value::Record(_, parts, _) => {
                 let message = if self.set && named { "wrong record type supplied in RETURN NEXT" }
                     else { "returned record type does not match expected record type" };
-                let parts: Vec<(Type, Value)> = parts.into_iter().collect();
+                let parts: Vec<(Type, Value)> = *parts;
                 match self.shaped(parts) {
                     Ok(row) => row,
                     Err(detail) => {
@@ -229,11 +296,11 @@ impl<S: Spi> Frame<'_, S> {
             let types: Vec<(Type, Value)> = result.columns.iter().map(|c| (c.1, Value::Null)).collect();
             self.shaped(types).map_err(mismatch)?;
         }
-        let names: std::sync::Arc<[String]> = result.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().into();
+        let names = std::sync::Arc::new(result.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>());
         for values in result.rows {
             let parts: Vec<(Type, Value)> = result.columns.iter().map(|c| c.1).zip(values).collect();
             let row = if self.columns.is_empty() {
-                Value::Record(2249, parts.into_iter().collect(), Some(names.clone()))
+                Value::record(2249, parts, Some(names.clone()))
             } else {
                 self.shaped(parts).map_err(mismatch)?
             };
@@ -263,7 +330,7 @@ impl<S: Spi> Frame<'_, S> {
             out.push((want.ty, value));
         }
         let names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
-        Ok(Value::Record(2249, out.into_iter().collect(), Some(names.into())))
+        Ok(Value::record(2249, out, Some(names.into())))
     }
 
     fn emit(&mut self, text: &str) -> Result<()> {
@@ -281,9 +348,9 @@ impl<S: Spi> Frame<'_, S> {
             self.rows.push(row);
             return Ok(());
         }
-        let name = text.to_ascii_lowercase();
-        if self.record_output() { return self.emit_record(&name, text); }
-        let record = self.vars.iter().rev().find(|v| v.name == name).filter(|v| v.fields.is_some());
+        if self.record_output() { return self.emit_record(&text.to_ascii_lowercase(), text); }
+        let named = |v: &Var| v.name.len() == text.len() && v.name.bytes().zip(text.bytes()).all(|(a, b)| a == b.to_ascii_lowercase());
+        let record = self.vars.iter().rev().find(|v| named(v)).filter(|v| v.fields.is_some());
         if self.trigger {
             // The row that the trigger passes on, field by field.
             if let Some(v) = record {
@@ -292,9 +359,9 @@ impl<S: Spi> Frame<'_, S> {
                 }
                 return Ok(());
             }
-            if name == "null" { return Ok(()); }
+            if text.eq_ignore_ascii_case("null") { return Ok(()); }
             match self.expr(text)?.value {
-                Value::Record(_, parts, _) => self.rows.push(parts.into_iter().map(|p| p.1).collect()),
+                Value::Record(_, parts, _) => self.rows.push((*parts).into_iter().map(|p| p.1).collect()),
                 Value::Null => {}
                 _ => return Err(err("42804", "cannot return non-composite value from function returning composite type")),
             }
@@ -302,13 +369,17 @@ impl<S: Spi> Frame<'_, S> {
         }
         let (value, from) = match record {
             Some(v) => (v.whole(), v.ty),
-            None => { let v = self.expr(text)?; (v.value, v.ty) }
+            None => { let (ty, value) = self.work_out(text)?; (value, ty) }
         };
         let to = self.output.first().map_or(from, |o| o.1);
         if !value.is_null() && !matches!(value, Value::Record(..)) && self.row_result().is_some() && from != Type::Unknown {
             return Err(err("42804", "cannot return non-composite value from function returning composite type"));
         }
-        self.rows.push(vec![self.spi.coerce(&value, from, to, None)?]);
+        let value = self.spi.coerce(&value, from, to, None).map_err(|e| {
+            if self.set { return e; }
+            e.within(|| format!("PL/pgSQL function {} while casting return value to function's return type", self.signature))
+        })?;
+        self.rows.push(vec![value]);
         Ok(())
     }
 
@@ -334,7 +405,7 @@ impl<S: Spi> Frame<'_, S> {
         }
         match row {
             Some((ty, fields)) => self.rows.extend(result.rows.into_iter().map(|values|
-                vec![Value::Record(ty.oid(), fields.iter().map(|f| f.ty).zip(values).collect(), None)])),
+                vec![Value::record(ty.oid(), fields.iter().map(|f| f.ty).zip(values).collect(), None)])),
             None => self.rows.extend(result.rows),
         }
         Ok(())
@@ -342,21 +413,20 @@ impl<S: Spi> Frame<'_, S> {
 
     /// `name type`, where the type may be that of a variable: `v%TYPE`.
     fn declare(&self, name: &str, spec: &str) -> Result<Var> {
-        let lower = spec.to_ascii_lowercase();
-        if let Some(at) = lower.rfind("%type") {
-            let (of, suffix) = (lower.get(..at).unwrap_or("").trim(), lower.get(at.saturating_add(5)..).unwrap_or("").trim());
-            let mut path = of.splitn(2, '.');
-            let base = path.next().unwrap_or("");
-            let found = self.vars.iter().rev().find(|v| v.name == base).and_then(|v| match path.next() {
-                Some(field) => v.fields.as_ref().and_then(|f| f.iter().find(|f| f.name == field)),
-                None => Some(v),
-            });
+        if let Some((base, field, array)) = parser::same_type(spec) {
+            let found = match (self.vars.iter().rev().find(|v| v.name == base), field) {
+                (Some(v), Some(field)) => v.fields.as_ref().and_then(|f| f.iter().find(|f| f.name == field)),
+                (None, Some(field)) => Self::place_in(&self.vars, &base, &field).and_then(|i| self.vars.get(i)),
+                (v, None) => v,
+            };
             if let Some(v) = found {
                 let mut copy = v.clone();
                 copy.name = name.to_string();
+                copy.alias = 0;
+                copy.label = None;
                 copy.constant = false;
                 copy.required = false;
-                if !suffix.is_empty() {
+                if array {
                     copy.ty = copy.ty.array();
                     copy.fields = None;
                 } else if let Some(fields) = &mut copy.fields {
@@ -378,17 +448,39 @@ impl<S: Spi> Frame<'_, S> {
         Ok(Flow::Next)
     }
 
-    fn block(&mut self, decls: &[Decl], body: &Body, handlers: &[(Vec<String>, Body)]) -> Result<Flow> {
+    fn block(&mut self, label: &str, decls: &[Decl], body: &Body, handlers: &[(Vec<String>, Body)]) -> Result<Flow> {
+        let label = labelled(label);
         for decl in decls {
+            if !decl.alias.is_empty() {
+                let of = Self::place_of(&self.vars, &decl.alias);
+                let Some((i, original)) = of.and_then(|i| Some((i, self.vars.get(i)?))) else {
+                    return Err(err("42704", &format!("variable \"{}\" does not exist", decl.alias)));
+                };
+                let mut v = original.clone();
+                v.name = decl.name.clone();
+                v.alias = i.saturating_add(1);
+                v.label = label.clone();
+                self.vars.push(v);
+                self.aliased = true;
+                continue;
+            }
             let mut v = self.declare(&decl.name, &decl.spec)?;
             v.required = decl.required;
             if !decl.init.is_empty() {
-                let x = self.expr(&decl.init)?;
-                assign(self.spi, &mut v, x.ty, &x.value)?;
+                let set = self.expr(&decl.init).and_then(|x| {
+                    // Unlike an assignment, this doesn't read a row from text.
+                    if v.fields.is_some() && !matches!(x.value, Value::Null | Value::Record(..)) {
+                        return Err(err("42804", "cannot assign non-composite value to a record variable"));
+                    }
+                    assign(self.spi, &mut v, x.ty, &x.value)
+                });
+                set.map_err(|e| e.within(|| format!("PL/pgSQL function {} line {} during statement block local variable initialization",
+                    self.signature, self.line)))?;
             } else if v.required {
                 return Err(err("23502", &format!("variable \"{}\" must have a default value, since it's declared NOT NULL", v.name)));
             }
             v.constant = decl.constant;
+            v.label = label.clone();
             if let Some(cursor) = &decl.cursor { self.bound.push((self.vars.len(), cursor.clone())); }
             self.vars.push(v);
         }
@@ -417,6 +509,7 @@ impl<S: Spi> Frame<'_, S> {
 
     /// The rows of `q`, and whether it's a command that writes.
     fn query_kind(&mut self, q: &Query) -> Result<(Rows, bool)> {
+        self.renew();
         if !q.dynamic { return Ok((self.spi.query(&q.text, &self.vars, false)?, writes(&q.text))); }
         let text = types::format_text(&self.expr(&q.text)?.value)
             .ok_or_else(|| err("22004", "query string argument of EXECUTE is null"))?;
@@ -431,7 +524,7 @@ impl<S: Spi> Frame<'_, S> {
         let Some(row) = rows.rows.first() else { return Ok(()); };
         for ((name, value), column) in names.iter().zip(row).zip(&rows.columns) {
             assign(self.spi, Self::var(&mut self.vars, name)?, column.1, value)?;
-            if let Some((record, _)) = name.split_once('.') { Self::var(&mut self.vars, record)?.present(true); }
+            self.filled(name);
         }
         Ok(())
     }
@@ -561,7 +654,9 @@ impl<S: Spi> Frame<'_, S> {
                 let end = self.integer(b, "upper bound")?;
                 let step = self.integer(by, "BY value")?;
                 if step <= 0 { return Err(err("22023", "BY value of FOR loop must be greater than zero")); }
-                self.vars.push(Var::new(name, Type::Int4, Value::Null));
+                let mut v = Var::new(name, Type::Int4, Value::Null);
+                v.label = labelled(label);
+                self.vars.push(v);
                 range = Some((Some(start), end, if *reverse { -step } else { step }));
             }
             Iter::Query(names, q) => {
@@ -603,6 +698,7 @@ impl<S: Spi> Frame<'_, S> {
     }
 
     fn step(&mut self, s: &Stmt) -> Result<Flow> {
+        self.renew();
         let n = self.vars.len();
         self.line = s.0;
         let kept = self.rows.len();
@@ -617,7 +713,7 @@ impl<S: Spi> Frame<'_, S> {
         self.vars.truncate(n);
         self.bound.retain(|b| b.0 < n);
         result.map_err(|mut e| {
-            if e.context.is_none() {
+            e = e.within(|| {
                 let op = match s.1 {
                     Op::Raise(_) => "RAISE", Op::Assert(..) => "ASSERT", Op::Assign(..) | Op::Place(..) => "assignment",
                     Op::Return(..) => "RETURN", Op::Branch(..) => "IF", Op::Loop(..) => "loop",
@@ -627,8 +723,8 @@ impl<S: Spi> Frame<'_, S> {
                     Op::End(true,_) => "COMMIT", Op::End(false,_) => "ROLLBACK", Op::Call(_) => "CALL",
                     _ => "SQL statement",
                 };
-                e.context = Some(format!("PL/pgSQL function {} line {} at {}", self.signature, s.0, op));
-            }
+                format!("PL/pgSQL function {} line {} at {}", self.signature, s.0, op)
+            });
             e.position = None;
             e
         })
@@ -642,16 +738,16 @@ impl<S: Spi> Frame<'_, S> {
             Op::Open(name, open) => self.open(name, open)?,
             Op::Fetch(name, direction, into) => self.fetch(name, direction, into)?,
             Op::Close(name) => self.close(name)?,
+            Op::Assign(_, _, s) | Op::Place(_, _, s) if s.is_empty() => return Err(err("42601", "assignment source returned 0 columns")),
             Op::Assign(n, subs, s) if !subs.is_empty() => self.assign_array(n,subs,s)?,
             Op::Assign(n, _, s) => {
                 let x = self.expr(s)?;
                 assign(self.spi, Self::var(&mut self.vars, n)?, x.ty, &x.value)?;
-                // A field that's assigned makes the row be there.
-                if let Some((row, _)) = n.split_once('.') { Self::var(&mut self.vars, row)?.present(true); }
+                self.filled(n);
             }
             Op::Place(names, path, s) => self.assign_part(names, path, s)?,
             Op::Block(label, decls, body, handlers) => {
-                return match self.block(decls, body, handlers)? {
+                return match self.block(label, decls, body, handlers)? {
                     Flow::Jump(true, l) if !l.is_empty() && *label == l => Ok(Flow::Next),
                     flow => Ok(flow),
                 };

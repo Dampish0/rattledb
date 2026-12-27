@@ -2,6 +2,7 @@
 //! after the version byte; version one rows still decode. Preserve float bits and decimal
 //! scale exactly, including values that compare equal as SQL keys.
 use crate::corrupt;
+use std::sync::Arc;
 use types::{Numeric, SqlError, Value};
 
 fn large() -> SqlError {
@@ -19,9 +20,44 @@ pub fn encode_row(row: &[Value]) -> Result<Vec<u8>, SqlError> {
 /// The writer's id takes the place of the value count, so the row is no
 /// longer than in version one and the values run to its end.
 pub(crate) fn encode_stamped(row: &[Value], xmin: u32) -> Result<Vec<u8>, SqlError> {
-    let mut out = vec![2];
+    let mut out = Vec::with_capacity(room(row));
+    out.push(2);
     out.extend_from_slice(&xmin.to_le_bytes());
     encode(out,row)
+}
+
+/// About how long an encoded row gets, so that it seldom has to move while it
+/// grows.
+fn room(row: &[Value]) -> usize {
+    row.iter().fold(5usize, |n, v| n.saturating_add(match v {
+        Value::Text(s) | Value::Bpchar(s) => s.len().saturating_add(5),
+        Value::Null | Value::Bool(_) => 1,
+        _ => 9,
+    }))
+}
+
+/// A new row for `Txn::insert_encoded`, which puts the writer's id in its
+/// place. Any thread can make one: it takes no transaction.
+pub fn unstamped_row(row: &[Value]) -> Result<Vec<u8>, SqlError> { encode_stamped(row, 0) }
+
+/// Put the writer's id into a row that has been encoded without it.
+pub(crate) fn mark_writer(bytes: &mut [u8], xmin: u32) -> Result<(), SqlError> {
+    bytes.get_mut(1..5).ok_or_else(corrupt)?.copy_from_slice(&xmin.to_le_bytes());
+    Ok(())
+}
+
+/// A row of a private set for the transaction that puts it into the store.
+pub(crate) fn restamp(bytes: &Arc<Vec<u8>>, xmin: u32) -> Result<Arc<Vec<u8>>, SqlError> {
+    let mut input = Input(bytes);
+    match input.byte()? {
+        2 if input.word()? == xmin => return Ok(bytes.clone()),
+        1 | 2 => {}
+        _ => return Err(corrupt()),
+    }
+    let mut out = vec![2];
+    out.extend_from_slice(&xmin.to_le_bytes());
+    out.extend_from_slice(input.0);
+    Ok(Arc::new(out))
 }
 
 /// A row written before version two counts as frozen, PostgreSQL's id 2.
@@ -58,6 +94,20 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                 out.push(33);
                 out.extend_from_slice(&x.to_le_bytes());
             }
+            Value::Xid8(n) => {
+                out.push(58);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            Value::Snapshot(old,s) => {
+                out.push(if *old { 60 } else { 59 });
+                let bytes = s.send();
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(&bytes);
+            }
+            Value::Lsn(n) => {
+                out.push(57);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
             Value::Tid(block,line) => {
                 out.push(34);
                 out.extend_from_slice(&block.to_le_bytes());
@@ -75,7 +125,7 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                 out.push(36);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&u32::try_from(fields.len()).map_err(|_| large())?.to_le_bytes());
-                for (t,_) in fields {
+                for (t,_) in fields.iter() {
                     out.push(u8::from(t.element().is_some()));
                     out.extend_from_slice(&t.element().unwrap_or(*t).oid().to_le_bytes());
                 }
@@ -212,28 +262,35 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
 pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Input<'a> {
+    #[inline]
     pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], SqlError> {
-        let bytes = self.0.get(..n).ok_or_else(corrupt)?;
-        self.0 = self.0.get(n..).ok_or_else(corrupt)?;
+        let (bytes,rest) = self.0.split_at_checked(n).ok_or_else(corrupt)?;
+        self.0 = rest;
         Ok(bytes)
     }
 
+    #[inline]
     pub(crate) fn byte(&mut self) -> Result<u8, SqlError> {
-        self.take(1)?.first().copied().ok_or_else(corrupt)
+        let (&first,rest) = self.0.split_first().ok_or_else(corrupt)?;
+        self.0 = rest;
+        Ok(first)
     }
 
+    #[inline]
     pub(crate) fn short(&mut self) -> Result<u16, SqlError> {
         let mut bytes = [0; 2];
         bytes.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub(crate) fn word(&mut self) -> Result<u32, SqlError> {
         let mut bytes = [0; 4];
         bytes.copy_from_slice(self.take(4)?);
         Ok(u32::from_le_bytes(bytes))
     }
 
+    #[inline]
     pub(crate) fn long(&mut self) -> Result<u64, SqlError> {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(self.take(8)?);
@@ -243,14 +300,74 @@ impl<'a> Input<'a> {
 
 /// Decode exactly one row. Never allocate from an unchecked length.
 pub fn decode_row(bytes: &[u8]) -> Result<Vec<Value>, SqlError> {
-    decode(bytes,MAX_NESTING)
+    decode(bytes,MAX_NESTING,&[])
+}
+
+/// Decode a row for a reader that wants some of its values. `keep` is empty
+/// for all of them, or says it for every column of the relation. The others
+/// are NULL, also those that the row was stored without if it holds
+/// everything that is wanted.
+pub(crate) fn decode_wanted(bytes: &[u8], keep: &[bool]) -> Result<Vec<Value>, SqlError> {
+    decode(bytes,MAX_NESTING,keep)
+}
+
+/// `decode_wanted` into a row that is left from before, whatever it holds.
+/// A scan that keeps few of its rows doesn't have to make a new one for each.
+pub(crate) fn decode_into(bytes: &[u8], keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
+    if row.capacity() == 0 { row.reserve(keep.len()); }
+    fill(bytes,MAX_NESTING,keep,row)
+}
+
+/// Step over a value that starts with `tag`. False for one that has to be
+/// decoded to find its end.
+#[inline]
+pub(crate) fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
+    let size = match tag {
+        0..=2 => 0,
+        3 | 33 => 4,
+        4 | 5 | 34 | 42 | 57 | 58 => 8,
+        7 => 20,
+        30..=32 => {
+            input.take(if tag == 30 { 8 } else { 4 })?;
+            input.word()? as usize
+        }
+        6 | 8..=29 | 35 | 37..=41 | 43..=49 | 53..=56 | 59 | 60 => input.word()? as usize,
+        _ => return Ok(false),
+    };
+    input.take(size)?;
+    Ok(true)
 }
 
 /// How deep composite values and arrays of them may hold one another. The
 /// engine allows types 32 levels deep, and each level can also be an array.
 const MAX_NESTING: usize = 100;
 
-fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
+fn decode(bytes: &[u8],depth: usize,keep: &[bool]) -> Result<Vec<Value>,SqlError> {
+    let mut row = Vec::with_capacity(keep.len());
+    fill(bytes,depth,keep,&mut row)?;
+    Ok(row)
+}
+
+/// Put `value` at `n`, which is in the row or right after it.
+#[inline]
+fn place(row: &mut Vec<Value>, n: usize, value: Value) {
+    match row.get_mut(n) {
+        Some(slot) => *slot = value,
+        None => row.push(value),
+    }
+}
+
+/// Make the value at `n` a NULL. Mostly it is one already.
+#[inline]
+fn blank(row: &mut Vec<Value>, n: usize) {
+    match row.get_mut(n) {
+        Some(Value::Null) => {}
+        Some(slot) => *slot = Value::Null,
+        None => row.push(Value::Null),
+    }
+}
+
+fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<(),SqlError> {
     let mut input = Input(bytes);
     let (count, to_end) = match input.byte()? {
         1 => (input.word()? as usize, false),
@@ -264,22 +381,56 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
     if count > input.0.len() {
         return Err(corrupt());
     }
-    let mut row = Vec::new();
-    for _ in 0..count {
+    // Nobody asked for anything from here on.
+    let end = if keep.is_empty() { usize::MAX } else { keep.iter().rposition(|k| *k).map_or(0,|n| n.saturating_add(1)) };
+    let mut seen = 0usize;
+    for n in 0..count {
+        if n >= end {
+            for n in n..keep.len() { blank(row,n); }
+            row.truncate(keep.len());
+            return Ok(());
+        }
         if to_end && input.0.is_empty() {
             break;
         }
-        let value = match input.byte()? {
-            0 => Value::Null,
+        let tag = input.byte()?;
+        if keep.get(n) == Some(&false) && skip(&mut input,tag)? {
+            blank(row,n);
+            seen = n.saturating_add(1);
+            continue;
+        }
+        let value = match tag {
+            0 => { blank(row,n); seen = n.saturating_add(1); continue; }
             1 => Value::Bool(false),
             2 => Value::Bool(true),
-            3 => Value::Int4(input.word()? as i32),
-            4 => Value::Int8(input.long()? as i64),
+            3 => {
+                let new = input.word()? as i32;
+                if let Some(Value::Int4(old)) = row.get_mut(n) { *old = new; seen = n.saturating_add(1); continue; }
+                Value::Int4(new)
+            }
+            4 => {
+                let new = input.long()? as i64;
+                if let Some(Value::Int8(old)) = row.get_mut(n) { *old = new; seen = n.saturating_add(1); continue; }
+                Value::Int8(new)
+            }
+            6 => {
+                let size = input.word()? as usize;
+                let text = std::str::from_utf8(input.take(size)?).map_err(|_| corrupt())?;
+                match row.get_mut(n) {
+                    Some(slot) => slot.write_text(text),
+                    None => row.push(Value::Text(text.to_string())),
+                }
+                seen = n.saturating_add(1);
+                continue;
+            }
+            9 => {
+                let size = input.word()? as usize;
+                Value::Number(Numeric::recv(input.take(size)?).map_err(|_| corrupt())?)
+            }
             5 => Value::Float8(f64::from_bits(input.long()?)),
-            tag @ (6 | 8) => {
+            8 => {
                 let n = input.word()? as usize;
-                let text = String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?;
-                if tag == 8 { Value::Bpchar(text) } else { Value::Text(text) }
+                Value::Bpchar(String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?)
             }
             tag @ 54..=56 => {
                 let ty = match tag {
@@ -302,15 +453,15 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                 let s = format!("{}e-{}", i128::from_le_bytes(raw), scale);
                 Value::Number(Numeric::parse(&s).map_err(|_| corrupt())?)
             }
-            tag @ 9..=27 => {
+            tag @ 10..=27 => {
                 use types::Type::*;
-                let ty = [Numeric, Date, Time, Timestamp, Timestamptz, Interval, Json, Jsonb, JsonPath, Array(25), Timetz,
+                let ty = [Date, Time, Timestamp, Timestamptz, Interval, Json, Jsonb, JsonPath, Array(25), Timetz,
                     Int2, Float4, Bytea, Uuid, Inet, Cidr, Macaddr, Macaddr8]
-                    .get((tag - 9) as usize).copied().ok_or_else(corrupt)?;
+                    .get((tag - 10) as usize).copied().ok_or_else(corrupt)?;
                 let n = input.word()? as usize;
                 let b = input.take(n)?;
                 if ty == Jsonb {
-                    Value::Jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
+                    Value::jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
                 } else {
                     types::receive(ty, b).map_err(|_| corrupt())?
                 }
@@ -347,13 +498,19 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                         0 => None, 1 => Some("[)"), 2 => Some("(]"), 3 => Some("[]"), 4 => Some("()"), _ => return Err(corrupt()),
                     };
                     let n = input.word()? as usize;
-                    let mut row = decode(input.take(n)?,depth-1)?;
+                    let mut row = decode(input.take(n)?,depth-1,&[])?;
                     let (Some(hi),Some(lo),true) = (row.pop(),row.pop(),row.is_empty()) else { return Err(corrupt()); };
                     parts.push(((!lo.is_null()).then_some(lo),(!hi.is_null()).then_some(hi),flags));
                 }
                 types::spans::user_value((range,multi,subtype),tag == 51,parts).map_err(|_| corrupt())?
             }
             33 => Value::Xid(input.word()?),
+            57 => Value::Lsn(input.long()?),
+            58 => Value::Xid8(input.long()?),
+            tag @ (59 | 60) => {
+                let n = input.word()? as usize;
+                Value::Snapshot(tag == 60,Box::new(types::xids::Snapshot::receive(input.take(n)?).ok_or_else(corrupt)?))
+            }
             42 => Value::Money(input.long()? as i64),
             53 => {
                 let n = input.word()? as usize;
@@ -367,7 +524,7 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                 let id = input.word()?;
                 let rank = input.word()?;
                 let n = input.word()? as usize;
-                Value::Enum(id,rank,String::from_utf8(input.take(n)?.to_vec()).map_err(|_| corrupt())?)
+                Value::Enum(id,rank,std::str::from_utf8(input.take(n)?).map_err(|_| corrupt())?.into())
             }
             31 => {
                 let id = input.word()?;
@@ -378,7 +535,7 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                 let id = input.word()?;
                 let n = input.word()? as usize;
                 let array = types::Array::recv_with(input.take(n)?,id,|bytes| {
-                    let mut row = decode(bytes,depth-1)?;
+                    let mut row = decode(bytes,depth-1,&[])?;
                     match row.pop() {
                         Some(v @ (Value::Enum(oid,..) | Value::Record(oid,..))) if oid == id && row.is_empty() => Ok(v),
                         Some(v @ Value::Range(types::Type::Named(oid),_)) if oid == id && row.is_empty() => Ok(v),
@@ -401,11 +558,11 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
                     shape.push(if array { ty.array() } else { ty });
                 }
                 let n = input.word()? as usize;
-                let values = decode(input.take(n)?,depth-1)?;
+                let values = decode(input.take(n)?,depth-1,&[])?;
                 if values.len() != shape.len() {
                     return Err(corrupt());
                 }
-                Value::Record(id,shape.into_iter().zip(values).collect(),None)
+                Value::record(id,shape.into_iter().zip(values).collect(),None)
             }
             tag @ (28 | 29) => {
                 let n = input.word()? as usize;
@@ -420,12 +577,14 @@ fn decode(bytes: &[u8],depth: usize) -> Result<Vec<Value>,SqlError> {
             }
             _ => return Err(corrupt()),
         };
-        row.push(value);
+        place(row,n,value);
+        seen = n.saturating_add(1);
     }
     if !input.0.is_empty() {
         return Err(corrupt());
     }
-    Ok(row)
+    row.truncate(seen);
+    Ok(())
 }
 
 #[cfg(test)]

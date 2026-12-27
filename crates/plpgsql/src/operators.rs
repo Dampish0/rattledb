@@ -65,7 +65,7 @@ impl Cursor<'_> {
         let (ty, mut declared) = self.ty()?;
         declared.span = (0, 0);
         Ok(Argument { name: String::new(), ty, declared, mode: "in".to_string(), default: String::new(),
-            bindings: Vec::new() })
+            default_at: 0, bindings: Vec::new() })
     }
 
     fn operator_options(&mut self) -> Result<OperatorDef> {

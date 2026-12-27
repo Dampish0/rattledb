@@ -1,14 +1,21 @@
 //! Virtual relations use the ordinary binder, joins, grouping and sorting.
 //! Build only the requested relation, from the transaction's current definitions.
 mod activity;
+mod defined;
+mod domains;
+mod physical;
+
+pub(crate) fn physical_of(db: &Engine,oid: u32) -> syscat::physical::Physical { physical::of(db,oid) }
 pub(crate) mod deparse;
 mod query_text;
-mod query_tree;
+pub(super) mod query_tree;
 pub(super) mod relations;
 mod resolve;
-pub(crate) use resolve::has_operator;
+pub(crate) use resolve::{has_operator,plain};
 mod routines;
 mod search;
+mod sought;
+pub(crate) use sought::Sought;
 pub(crate) mod type_io;
 
 /// The comments on the built-in text search objects, as object, class, sub-object and text.
@@ -28,6 +35,7 @@ use deparse::*;
 use relations::*;
 use routines::*;
 use activity::*;
+pub(crate) use domains::{base as domain_base, REQUIRED};
 pub(crate) use activity::stamp;
 pub(super) use resolve::oid as type_oid;
 pub(super) use query_text::Printer;
@@ -87,18 +95,20 @@ pub(super) fn layout(oid: u32) -> Option<(&'static str,&'static str)> {
 pub(super) fn wire(oid: u32, n: i16) -> Option<(u32,i16)> {
     let (_,cols) = layout(oid)?;
     let wire = int(cols.split_whitespace().nth(usize::try_from(n).ok()?.checked_sub(1)?)?.split_once(':')?.1);
-    let len = match wire { 16|18 => 1, 19 => 64, 21 => 2, 23|24|26|28|700 => 4, 20|701|1184 => 8, _ => -1 };
-    Some((wire,len))
+    Some((wire,syscat::physical::of(wire).len))
 }
 
 pub(super) struct Rows<'a> {
     pub(super) table: &'a Table,
     rows: Vec<Row>,
+    /// Rows that can't be among these are left out.
+    sought: &'a Sought,
 }
 
 impl Rows<'_> {
     /// Unknown optional metadata is NULL. Catalog flags default to false.
     pub(super) fn push(&mut self,fields: &[(&str,Value)]) {
+        if !self.wants(fields) { return; }
         self.rows.push(self.table.columns.iter().map(|c| {
             if let Some((_,v)) = fields.iter().find(|(k,_)| *k == c.name) {
                 return match (c.ty,v) {
@@ -115,6 +125,7 @@ impl Rows<'_> {
 
 fn type_rows(rows: &mut Rows) {
     for line in metadata::COMPOSITES.lines() {
+        if !rows.takes_line("oid","typname",line) { continue; }
         let f: Vec<_> = line.split('|').collect();
         if let [oid,name,relation,array] = f.as_slice() {
             rows.push(&[("oid",id(int(oid))),("typname",text(name)),("typnamespace",id(11)),("typowner",id(10)),
@@ -125,6 +136,7 @@ fn type_rows(rows: &mut Rows) {
         }
     }
     for line in metadata::TYPES.lines() {
+        if !rows.takes_line("oid","typname",line) { continue; }
         let f: Vec<_> = line.split('|').collect();
         if let [oid,name,_,kind,cat,elem,array,len,byval,align,storage,coll,delim,..] = f.as_slice() {
             rows.push(&[("oid",id(int(oid))),("typname",text(name)),("typnamespace",id(11)),("typowner",id(10)),
@@ -169,28 +181,37 @@ fn list(values: impl Iterator<Item = Value>) -> Value {
 
 fn procs(rows: &mut Rows) {
     for line in proc_lines() {
+        if !rows.takes_line("oid","proname",line) { continue; }
         let f: Vec<_> = line.splitn(9, '|').collect();
         if let [oid,name,args,ret,kind,vol,strict,set,src] = f.as_slice() {
-            let (mut names,mut modes,mut all,mut count) = (Value::Null,Value::Null,Value::Null,0);
+            let (mut names,mut modes,mut all,mut count,mut any) = (Value::Null,Value::Null,Value::Null,0,0);
             if let Some((n,m,defaults,types)) = crate::builtin_names::listed(oid) {
                 count = defaults;
                 if !n.is_empty() { names = list(n.split(',').map(|n| text(n))); }
+                any = crate::builtin_names::variadic(m,types);
                 if !m.is_empty() {
                     modes = list(m.chars().map(|c| text(&c.to_string())));
                     all = types::arrays::vector(Type::Int8,types.split_whitespace().map(|t| id(int(t))).collect()).unwrap_or(Value::Null);
                 }
             }
-            rows.push(&[("proargnames",names),("proargmodes",modes),("proallargtypes",all),("oid",id(int(oid))),("proname",text(name)),("pronamespace",id(11)),("proowner",id(10)),
+            let number: u32 = oid.parse().unwrap_or(0);
+            let (cost,estimate) = syscat::running::cost(number,*set == "t");
+            rows.push(&[("proparallel",text(syscat::running::parallel(number))),("proleakproof",B(syscat::running::leakproof(number))),
+                ("procost",Value::Float4(cost.into())),("prorows",Value::Float4(estimate.into())),("proargnames",names),("proargmodes",modes),("proallargtypes",all),("oid",id(int(oid))),("proname",text(name)),("pronamespace",id(11)),("proowner",id(10)),
                 ("proargtypes",vector(Type::Int8,args)),("pronargs",num(args.split_whitespace().count())),("prorettype",id(int(ret))),
                 ("prokind",text(kind)),("provolatile",text(vol)),("proisstrict",B(*strict=="t")),("proretset",B(*set=="t")),
-                ("prosrc",text(src)),("prolang",id(if src.is_empty() || src.starts_with("select ") { 14 } else { 12 })),("provariadic",id(0)),("pronargdefaults",num(count))]);
+                ("prosrc",text(src)),("prolang",id(if src.is_empty() || src.starts_with("select ") || src.starts_with("see ") { 14 } else { 12 })),("provariadic",id(any)),("pronargdefaults",num(count))]);
         }
     }
 }
 
 impl Engine {
-    pub(super) fn system_rows(&self,table: &Table) -> Result<Vec<Row>,SqlError> {
-        let mut rows = Rows { table,rows: Vec::new() };
+    pub(super) fn system_rows(&self,table: &Table) -> Result<Vec<Row>,SqlError> { self.catalog_rows(table,&Sought::default()) }
+
+    /// The rows of a catalog table, without some of those that can't be among
+    /// the ones `sought`.
+    pub(super) fn catalog_rows(&self,table: &Table,sought: &Sought) -> Result<Vec<Row>,SqlError> {
+        let mut rows = Rows { table,rows: Vec::new(),sought };
         let name = table.name.as_str();
         let db = &self.settings.database;
         match name {
@@ -228,14 +249,19 @@ impl Engine {
             }
             "pg_am"|"pg_opclass"|"pg_opfamily"|"pg_amop"|"pg_amproc" => {
                 if name == "pg_am" { self.access_method_rows(&mut rows); }
-                for row in methods::catalog(name,self.class_extensions()).unwrap_or_default() {
+                for mut row in methods::catalog(name,self.class_extensions()).unwrap_or_default() {
+                    if let Some(schema) = self.class_schema(name,&row) {
+                        for (column,v) in row.iter_mut() {
+                            if matches!(*column,"opcnamespace"|"opfnamespace") { *v = id(schema); }
+                        }
+                    }
                     rows.push(&row);
                 }
             }
             "pg_collation" => self.collation_rows(&mut rows),
             "pg_roles"|"pg_authid"|"pg_shadow"|"pg_user"|"pg_db_role_setting" => {
                 let secret=matches!(name,"pg_authid"|"pg_shadow");
-                if secret && !self.superuser() { return Err(roles::denied(format!("permission denied for table {}",name))); }
+                if secret && !self.superuser() && !self.sec().has(self.uid(),roles::READ_DATA,"usage") { return Err(roles::denied(format!("permission denied for table {}",name))); }
                 for (&oid,r) in &self.sec().roles {
                     if matches!(name,"pg_shadow"|"pg_user") && !r.login { continue; }
                     if name=="pg_db_role_setting" && r.config.is_empty() { continue; }
@@ -380,7 +406,7 @@ impl Engine {
                         ("granted",B(l.granted)),("fastpath",B(false))]);
                 }
             }
-            "pg_stat_activity" | "pg_stat_archiver" | "pg_stat_replication" | "pg_stat_wal_receiver" => {
+            "pg_stat_activity" | "pg_stat_archiver" | "pg_stat_replication" | "pg_stat_wal_receiver" | "pg_replication_slots" => {
                 let waits = self.lock_waits()?;
                 if let Some(node) = &self.replication { self.statistics(node, &mut rows, name, &waits)?; }
                 else if name == "pg_stat_activity" {
@@ -440,15 +466,15 @@ impl Engine {
                 rows.push(&[("objoid",id(2200)),("classoid",id(2615)),("objsubid",I(0)),
                     ("privtype",text("i")),("initprivs",text(PUBLIC_ACL))]);
             }
-            "schemata"|"pg_namespace" => for (&oid,s) in &self.spaces {
+            "schemata"|"pg_namespace" => for (&oid,s) in self.spaces.iter() {
                 rows.push(&[("oid",id(oid)),("nspname",text(&s.name)),
                     ("nspacl",self.acl_value(oid,"schema","")?),("nspowner",id(self.owner_id(oid))),
                     ("catalog_name",text(db)),("schema_name",text(&s.name)),("schema_owner",text(self.sec().name(self.owner_id(oid))))]);
             }
-            _ => {}
+            _ => self.defined_rows(&mut rows)?,
         }
         if matches!(name,"pg_description"|"pg_shdescription") { self.comment_rows(&mut rows); }
-        if matches!(name,"pg_type"|"pg_enum"|"domains"|"pg_class"|"pg_attribute"|"pg_constraint"|"pg_range") {
+        if matches!(name,"pg_type"|"pg_enum"|"domains"|"pg_class"|"pg_attribute"|"pg_constraint"|"pg_range"|"check_constraints") {
             self.named_rows(&mut rows);
         }
         if name == "pg_class" {
@@ -456,7 +482,9 @@ impl Engine {
         } else if name == "pg_attribute" {
             for t in self.virtuals.values().filter(|t| !self.extension_hidden(&t.name)) {
                 self.check_cancel()?;
-                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
+                if !rows.takes_id("attrelid",t.oid) { continue; }
+                for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
+                if layout(t.oid).map_or(false,|(kind,_)| kind == "r") { physical::system_columns(&mut rows,t.oid); }
             }
         }
         for seq in self.objects.sequences.values() {
@@ -464,7 +492,8 @@ impl Engine {
         }
         for t in self.tables.values() {
             self.check_cancel()?;
-            if matches!(name,"pg_constraint"|"table_constraints"|"check_constraints"|"key_column_usage"|"referential_constraints") {
+            if matches!(name,"pg_constraint"|"table_constraints"|"check_constraints"|"key_column_usage"|"referential_constraints"
+                |"constraint_column_usage"|"constraint_table_usage") {
                 rule_rows(self,&mut rows,t)?;
             }
             match name {
@@ -483,7 +512,12 @@ impl Engine {
                 "pg_partitioned_table" => if let Some(key) = &t.part.key {
                     partitions::describe(self,&mut rows,t,key);
                 }
-                "pg_attribute" => for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name)); }
+                "pg_attribute" if !rows.takes_id("attrelid",t.oid) => {}
+                "pg_attribute" => {
+                    for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
+                    if t.kind() != "view" { physical::system_columns(&mut rows,t.oid); }
+                }
+                "pg_attrdef" if !rows.takes_id("adrelid",t.oid) => {}
                 "pg_attrdef" => for (n,c) in t.columns.iter().enumerate() {
                     if let Some(expr) = generated(self,t,c).or_else(||default_sql(self,t,n,c,false)) {
                         let oid = default_oid(t.oid,n);
@@ -518,7 +552,13 @@ impl Engine {
             }
         }
         if name == "pg_constraint" { self.trigger_rows(&mut rows)?; }
-        if name == "pg_type" { return Ok(self.type_functions(table,rows.rows)); }
+        if name == "pg_type" {
+            // The functions of a domain come from the row of its base type.
+            let kind = table.column_index("typtype");
+            let domain = |row: &Row| kind.and_then(|at| row.get(at)).map_or(false,|v| matches!(v,Value::Text(s) if s == "d"));
+            if !sought.nothing() && rows.rows.iter().any(domain) { return self.system_rows(table); }
+            return Ok(self.type_functions(table,rows.rows));
+        }
         Ok(rows.rows)
     }
 }
@@ -535,6 +575,7 @@ pub(super) fn row_array(table: u32) -> u32 { table | 0x4000_0000 }
 /// A relation's row type and its array type.
 fn relation_types(db: &Engine,rows: &mut Rows,t: &Table) {
     let array = row_array(t.oid);
+    if !rows.takes_id("oid",t.oid) && !rows.takes_id("oid",array) { return; }
     let owner = id(db.owner_id(t.oid));
     rows.push(&[("oid",id(t.oid)),("typname",text(&t.name)),("typnamespace",id(t.schema)),
         ("typowner",owner.clone()),("typlen",I(-1)),("typtype",text("c")),("typcategory",text("C")),
@@ -552,7 +593,7 @@ impl Engine {
         use named::Data;
         let name = rows.table.name.as_str();
         for (&oid,t) in &self.objects.types {
-            let (kind,category,base,len,required,default) = match &t.kind {
+            let (kind,category,base,required,default) = match &t.kind {
                 Data::Composite(fields) => {
                     if name == "pg_class" {
                         rows.push(&[("oid",id(oid)),("relname",text(&t.name)),("relnamespace",id(t.schema)),("relowner",id(self.owner_id(oid))),
@@ -561,10 +602,10 @@ impl Engine {
                     if name == "pg_attribute" {
                         for (i,(field,ty)) in fields.iter().enumerate() {
                             attribute(self,rows,oid,i,&ColumnDef { collation:0,physical:Default::default(),generated:None, identity:None,small:false,domain:t.domains.get(i).copied().unwrap_or(0),name:field.clone(),ty:*ty,max_length:t.modifiers.get(i).copied().flatten(),
-                                dimensions:u16::from(ty.element().is_some()),not_null:false,default:None },false,(0,true));
+                                dimensions:u16::from(ty.element().is_some()),not_null:false,default:None },false,(0,true),None);
                         }
                     }
-                    ("c","C",0,-1,false,N)
+                    ("c","C",0,false,N)
                 }
                 Data::Enum(labels) => {
                     if name == "pg_enum" {
@@ -573,7 +614,7 @@ impl Engine {
                                 ("enumsortorder",Value::Float4(i as f32 + 1.0)),("enumlabel",text(label))]);
                         }
                     }
-                    ("e","E",0,4,false,N)
+                    ("e","E",0,false,N)
                 }
                 Data::Range(r) => {
                     if name == "pg_range" {
@@ -582,39 +623,34 @@ impl Engine {
                             ("rngcollation",id(collation)),("rngsubopc",id(class)),
                             ("rngcanonical",id(canonical)),("rngsubdiff",id(diff))]);
                     }
-                    ("r","R",0,-1,false,N)
+                    ("r","R",0,false,N)
                 }
-                Data::Multirange(_) => ("m","R",0,-1,false,N),
+                Data::Multirange(_) => ("m","R",0,false,N),
                 Data::Domain(d) => {
-                    let over = if d.parent != 0 { d.parent } else { d.ty.oid() };
+                    let over = domains::base(self,d);
                     let default = d.default.as_ref().and_then(|e|stored(self,Place::Value(over),e,false)).map_or(N,|s|Value::Text(s.0));
-                    if name == "domains" {
-                        rows.push(&[("domain_catalog",text(&self.settings.database)),("domain_schema",text(self.space_name(t.schema))),
-                            ("domain_name",text(&t.name)),("data_type",text(if matches!(d.ty,Type::Named(_)) {"USER-DEFINED"} else {d.ty.name()})),
-                            ("domain_default",default.clone()),("udt_catalog",text(&self.settings.database)),("udt_schema",text("pg_catalog")),
-                            ("udt_name",text(d.ty.internal_name())),("dtd_identifier",text("1"))]);
-                    }
-                    if name == "pg_constraint" {
-                        for (i,(key,e)) in d.checks.iter().enumerate() {
-                            rows.push(&[("oid",id(domain_check_oid(oid,i).unwrap_or(0))),("conname",text(key)),
-                                ("connamespace",id(t.schema)),("contype",text("c")),("convalidated",B(true)),("conrelid",id(0)),
-                                ("contypid",id(oid)),("conindid",id(0)),("conbin",stored(self,Place::Domain(over),e,false).map_or(N,|s|Value::Text(s.0)))]);
-                        }
-                    }
+                    if name == "domains" { domains::information(self,rows,t,d,default.clone()); }
+                    if matches!(name,"pg_constraint"|"check_constraints") { domains::constraints(self,rows,oid,t,d); }
                     let base = over;
-                    ("d",if d.ty.is_numeric() { "N" } else { "S" },base,i32::from(d.ty.size()),d.required,default)
+                    ("d",if d.ty.is_numeric() { "N" } else { "S" },base,d.required,default)
                 }
             };
             if name != "pg_type" { continue; }
+            let array = types::array_oid(oid);
+            let (own,outer) = (physical::of(self,oid),physical::of(self,array));
+            let (modifier,dimensions) = match &t.kind {
+                Data::Domain(d) => (domains::modifier(d),i32::from(domains::column(d).dimensions)),
+                _ => (-1,0),
+            };
             rows.push(&[("oid",id(oid)),("typname",text(&t.name)),("typnamespace",id(t.schema)),("typowner",id(self.owner_id(oid))),
-                ("typacl",self.acl_value(oid,"type","").unwrap_or(N)),("typlen",I(len)),("typbyval",B(len==4)),("typtype",text(kind)),("typcategory",text(category)),("typisdefined",B(true)),
+                ("typacl",self.acl_value(oid,"type","").unwrap_or(N)),("typlen",I(i32::from(own.len))),("typbyval",B(own.by_value)),("typtype",text(kind)),("typcategory",text(category)),("typisdefined",B(true)),
                 ("typdelim",text(",")),("typrelid",id(if kind=="c" { oid } else { 0 })),("typelem",id(0)),
-                ("typarray",id(types::array_oid(oid))),("typalign",text("i")),("typstorage",text(if len>0 {"p"} else {"x"})),
+                ("typarray",id(array)),("typalign",text(own.align)),("typstorage",text(own.storage)),
                 ("typcollation",id(self.type_collation(&t.kind))),("typbasetype",id(base)),("typnotnull",B(required)),("typdefault",default),
-                ("typtypmod",I(-1)),("typndims",I(0))]);
-            rows.push(&[("oid",id(types::array_oid(oid))),("typname",text(&format!("_{}",t.name))),("typnamespace",id(t.schema)),
+                ("typtypmod",I(modifier)),("typndims",I(dimensions))]);
+            rows.push(&[("oid",id(array)),("typname",text(&format!("_{}",t.name))),("typnamespace",id(t.schema)),
                 ("typowner",id(self.owner_id(oid))),("typlen",I(-1)),("typtype",text("b")),("typcategory",text("A")),("typisdefined",B(true)),
-                ("typdelim",text(",")),("typrelid",id(0)),("typelem",id(oid)),("typarray",id(0)),("typalign",text("i")),
+                ("typdelim",text(",")),("typrelid",id(0)),("typelem",id(oid)),("typarray",id(0)),("typalign",text(outer.align)),
                 ("typstorage",text("x")),("typcollation",id(0)),("typbasetype",id(0)),("typtypmod",I(-1)),("typndims",I(0))]);
         }
     }

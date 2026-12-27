@@ -193,19 +193,55 @@ def foreign_keys(s):
         assert rows(a, "select count(*) from d") == [["0"]] and prepared(a) == []
 
 
+def exclusion(s):
+    """Rivals of a prepared key wait for it, also after a restart."""
+    with s.connect() as c:
+        run(c, "create table room (during int4range, exclude using gist (during with &&))")
+        run(c, "create table late (during int4range, "
+               "exclude using gist (during with &&) deferrable initially deferred)")
+        run(c, "insert into room values ('[50,60)')")
+    for table in ("room", "late"):
+        for restart in (False, True):
+            for end in ("commit", "rollback"):
+                with s.connect() as a:
+                    run(a, f"delete from {table}")
+                    run(a, "begin")
+                    run(a, f"insert into {table} values ('[1,5)')")
+                    run(a, "prepare transaction 'room'")
+                if restart:
+                    s.stop(signal.SIGKILL)
+                    s.start()
+                with s.connect() as c:
+                    blocked(c, f"insert into {table} values ('[4,8)')")
+                    if not restart:
+                        run(c, f"insert into {table} values ('[10,20)')")
+                    run(c, f"{end} prepared 'room'")
+                    if end == "commit":
+                        fails(c, f"insert into {table} values ('[4,8)')", "23P01")
+                    else:
+                        run(c, f"insert into {table} values ('[4,8)')")
+    with s.connect() as c:
+        run(c, "drop table room")
+        run(c, "drop table late")
+
+
 def serialized(s):
-    """A transaction that called what may change definitions wrote physically."""
+    """A transaction that ran DO wrote physically."""
     with s.connect() as c:
         run(c, "create table s (id int primary key, v int); create table audit (n serial, id int)")
         run(c, "create function note() returns trigger language plpgsql as "
                "$$ begin insert into audit (id) values (new.id); return new; end $$")
         run(c, "create trigger note after insert or update on s for each row execute function note()")
-        run(c, "create function zero() returns int language plpgsql as "
-               "$$ begin if false then truncate audit; end if; return 0; end $$")
         run(c, "insert into s values (1, 0), (2, 0)")
     with s.connect() as a:
+        # A block that changes definitions still can't be prepared.
+        for text in ("create table made (i int)", "alter table s add column w int", "grant select on s to public"):
+            run(a, "begin")
+            run(a, f"do $$ begin {text}; end $$")
+            fails(a, "prepare transaction 'bad'", "0A000")
+        assert prepared(a) == []
         run(a, "begin")
-        run(a, "insert into s values (3, zero())")
+        run(a, "do $$ begin insert into s values (3, 0); truncate audit; insert into audit (id) values (1), (2), (3); end $$")
         run(a, "update s set v = 1 where id = 3")
         run(a, "update s set v = 1 where id = 1")
         run(a, "update s set v = 2 where id = 1")
@@ -228,8 +264,19 @@ def serialized(s):
     s.start()
     with s.connect() as c:
         blocked(c, "select v from tr")  # ACCESS EXCLUSIVE, as in PostgreSQL
-        run(c, "commit prepared 'truncate'")
+        with s.connect() as b:
+            # Who waits for the table then sees it truncated.
+            done = []
+            waiter = threading.Thread(target=lambda: done.append(rows(b, "select n, v from tr")))
+            waiter.start()
+            time.sleep(.3)
+            assert not done
+            run(c, "commit prepared 'truncate'")
+            waiter.join(10)
+            assert done == [[["3", "3"]]], done
         assert rows(c, "select n, v from tr") == [["3", "3"]]
+        run(c, "begin; alter table tr add column w int")
+        fails(c, "prepare transaction 'altered'", "0A000")
         run(c, "begin; truncate tr restart identity")
         fails(c, "prepare transaction 'restart'", "0A000")  # the new sequence is a definition
 
@@ -367,6 +414,45 @@ def standby(s, t):
     t.stop()
 
 
+def runs(s):
+    """Many new rows at once: installed as runs, under another transaction ID."""
+    check = "select count(*), sum(id), count(distinct pad) from many"
+    run_ = "insert into many select n, n % 11, repeat('x', n % 200) || n from generate_series({}, {}) n"
+    with s.connect() as c:
+        run(c, "create table many (id int primary key, v int, pad text)")
+        run(c, "create index on many (v)")
+        run(c, run_.format(1, 1000))
+        run(c, "delete from many where id % 3 = 0")
+        run(c, "vacuum many")
+        before = rows(c, check)
+    for name, first in (("commit", 1001), ("rollback", 9001)):
+        for restart in (False, True):
+            with s.connect() as a:
+                run(a, "begin")
+                run(a, run_.format(first, first + 2999))
+                run(a, "savepoint s")
+                run(a, run_.format(first + 5000, first + 5500))
+                run(a, "rollback to s")
+                run(a, f"delete from many where id = {first + 7}")
+                run(a, "prepare transaction 'many'", "I")
+            if restart:
+                s.stop(signal.SIGKILL)
+                s.start()
+            with s.connect() as b:
+                assert rows(b, check) == before
+                run(b, f"{name} prepared 'many'")
+                if name == "commit":
+                    assert rows(b, f"select count(*) from many where id between {first} and {first + 9999}") == [["2999"]]
+                    run(b, run_.format(first + 7, first + 7))
+                    run(b, f"delete from many where id >= {first} and id < {first + 3000}")
+                assert rows(b, check) == before
+                for v in range(11):
+                    run(b, "set enable_seqscan = on")
+                    whole = rows(b, f"select count(*) from many where v + 0 = {v}")
+                    run(b, "set enable_seqscan = off")
+                    assert rows(b, f"select count(*) from many where v = {v}") == whole
+
+
 def kills(s, count):
     """SIGKILL at any point leaves each transaction absent, prepared or committed."""
     with s.connect() as c:
@@ -416,7 +502,7 @@ def main():
         s, t = Server(Path(tmp), "a", PORT), Server(Path(tmp), "b", PORT + 1)
         try:
             s.start()
-            for test in (basics, rollback, foreign_keys, serialized, triggers, restrictions, serializable):
+            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, serializable):
                 test(s)
                 print("ok", test.__name__, flush=True)
             kills(s, count)

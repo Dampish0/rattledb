@@ -1,0 +1,494 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE js_a (id int PRIMARY KEY, k int, n int, t text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+CREATE TABLE js_b (id int PRIMARY KEY, k int, v int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+CREATE TABLE js_c (id int, w int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+CREATE INDEX js_b_k ON js_b (k);
+--
+tag: CREATE INDEX
+
+=== #5 (line 6)
+INSERT INTO js_a SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 700 END, g % 13, 't' || g % 50 FROM generate_series(1, 5000) g;
+--
+tag: INSERT 0 5000
+
+=== #6 (line 7)
+INSERT INTO js_b SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 900 END, g % 17 FROM generate_series(1, 3000) g;
+--
+tag: INSERT 0 3000
+
+=== #7 (line 8)
+INSERT INTO js_c SELECT g % 40, g FROM generate_series(1, 120) g;
+--
+tag: INSERT 0 120
+
+=== #8 (line 9)
+ANALYZE js_a;
+--
+tag: ANALYZE
+
+=== #9 (line 10)
+ANALYZE js_b;
+--
+tag: ANALYZE
+
+=== #10 (line 11)
+ANALYZE js_c;
+--
+tag: ANALYZE
+
+=== #11 (line 12)
+SELECT count(*), sum(a.id), sum(b.id), sum(a.n * b.v) FROM js_a a JOIN js_b b ON a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13410 | 33311337 | 19431437 | 640528
+tag: SELECT 1
+
+=== #12 (line 13)
+SELECT count(*), sum(a.id), sum(b.id), count(b.id), count(a.id) FROM js_a a LEFT JOIN js_b b ON a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | count (int8 20)
+row: 13864 | 34447472 | 19431437 | 13410 | 13864
+tag: SELECT 1
+
+=== #13 (line 14)
+SELECT count(*), sum(a.id), sum(b.id), count(b.id), count(a.id) FROM js_a a RIGHT JOIN js_b b ON a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | count (int8 20)
+row: 14352 | 33311337 | 20948494 | 14352 | 13410
+tag: SELECT 1
+
+=== #14 (line 15)
+SELECT count(*), sum(a.id), sum(b.id), count(b.id), count(a.id) FROM js_a a FULL JOIN js_b b ON a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | count (int8 20)
+row: 14806 | 34447472 | 20948494 | 14352 | 13864
+tag: SELECT 1
+
+=== #15 (line 16)
+SELECT count(*), sum(a.id), sum(b.id), count(b.id) FROM js_a a LEFT JOIN js_b b ON a.k = b.k AND b.v > a.n;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 9636 | 24010488 | 11387277 | 7847
+tag: SELECT 1
+
+=== #16 (line 17)
+SELECT count(*), sum(a.id), sum(b.id), count(b.id) FROM js_a a LEFT JOIN js_b b ON a.k = b.k AND a.n < 3 WHERE b.id IS NULL;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 3950 | 9880650 | NULL | 0
+tag: SELECT 1
+
+=== #17 (line 18)
+SELECT count(*), sum(k), sum(a.id) FROM js_a a JOIN js_b b USING (k);
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13410 | 4265537 | 33311337
+tag: SELECT 1
+
+=== #18 (line 19)
+SELECT count(*), sum(k), count(k) FROM js_a a FULL JOIN js_b b USING (k);
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 14806 | 4676452 | 13924
+tag: SELECT 1
+
+=== #19 (line 20)
+SELECT count(*), sum(a.id), sum(b.id) FROM js_a a, js_b b WHERE a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 13410 | 33311337 | 19431437
+tag: SELECT 1
+
+=== #20 (line 21)
+SELECT count(*), sum(a.id), sum(b.id) FROM js_a a, js_b b WHERE a.id = b.id AND a.n = b.v;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 181 | 262535 | 262535
+tag: SELECT 1
+
+=== #21 (line 22)
+SELECT count(*), sum(a.id), sum(b.id) FROM js_a a, js_b b WHERE a.k = b.k AND a.n > 5 AND b.v < 4 AND a.n + b.v = 9;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 246 | 608702 | 360102
+tag: SELECT 1
+
+=== #22 (line 23)
+SELECT count(*), sum(a.id), sum(c.w) FROM js_a a, js_c c WHERE a.n = c.id;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 15000 | 37507500 | 736044
+tag: SELECT 1
+
+=== #23 (line 24)
+SELECT count(*), sum(a.id), sum(c.w) FROM js_c c, js_a a WHERE a.n = c.id AND a.t LIKE 't1%';
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 3300 | 8211300 | 162099
+tag: SELECT 1
+
+=== #24 (line 25)
+SELECT count(*), sum(a.id), sum(b.id), sum(c.w) FROM js_a a JOIN js_b b ON a.id = b.id JOIN js_c c ON c.id = b.v;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 9000 | 13504500 | 13504500 | 453036
+tag: SELECT 1
+
+=== #25 (line 26)
+SELECT count(*), sum(a.id), sum(b.id), sum(c.w) FROM js_a a, js_b b, js_c c WHERE a.id = b.id AND c.id = b.v;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 9000 | 13504500 | 13504500 | 453036
+tag: SELECT 1
+
+=== #26 (line 27)
+SELECT count(*), sum(a.id), sum(b.id), sum(c.w) FROM js_a a, js_c c, js_b b WHERE a.id = b.id AND c.id = b.v AND a.n = 4;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 693 | 1038807 | 1038807 | 34896
+tag: SELECT 1
+
+=== #27 (line 28)
+SELECT count(*), sum(a.id), sum(c.w) FROM js_a a LEFT JOIN js_b b ON a.id = b.id LEFT JOIN js_c c ON c.id = b.v WHERE coalesce(c.w, 0) < 30;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 4824 | 12237708 | 23972
+tag: SELECT 1
+
+=== #28 (line 29)
+SELECT count(*), sum(x.id), sum(y.id) FROM js_a x JOIN js_a y ON x.id = y.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 4539 | 1561465 | 11346765
+tag: SELECT 1
+
+=== #29 (line 30)
+SELECT a.t, count(*), sum(b.v) FROM js_a a JOIN js_b b ON a.k = b.k GROUP BY a.t ORDER BY 2 DESC, 1 LIMIT 5;
+--
+columns: t (text 25) | count (int8 20) | sum (int8 20)
+row: t17 | 275 | 2565
+row: t24 | 275 | 2029
+row: t0 | 274 | 2686
+row: t10 | 274 | 1841
+row: t31 | 274 | 1979
+tag: SELECT 5
+
+=== #30 (line 31)
+SELECT a.id, b.id FROM js_a a JOIN js_b b ON a.k = b.k ORDER BY a.id DESC, b.id LIMIT 6;
+--
+columns: id (int4 23) | id (int4 23)
+row: 5000 | 100
+row: 5000 | 1000
+row: 5000 | 1900
+row: 4999 | 99
+row: 4999 | 999
+row: 4999 | 1899
+tag: SELECT 6
+
+=== #31 (line 32)
+SELECT count(*) FROM (SELECT a.id FROM js_a a JOIN js_b b ON a.k = b.k LIMIT 2500) s;
+--
+columns: count (int8 20)
+row: 2500
+tag: SELECT 1
+
+=== #32 (line 33)
+SELECT count(*) FROM (SELECT a.id FROM js_a a JOIN js_b b ON a.k = b.k OFFSET 100 LIMIT 7) s;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #33 (line 34)
+SELECT count(*) FROM (SELECT DISTINCT a.t, b.v FROM js_a a JOIN js_b b ON a.k = b.k) s;
+--
+columns: count (int8 20)
+row: 784
+tag: SELECT 1
+
+=== #34 (line 35)
+SELECT count(*), sum(r) FROM (SELECT row_number() OVER (PARTITION BY b.v ORDER BY a.id, b.id) r FROM js_a a JOIN js_b b ON a.k = b.k) s;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 13410 | 5296267
+tag: SELECT 1
+
+=== #35 (line 36)
+SELECT count(*) FROM js_a a JOIN js_b b ON a.k = b.k WHERE EXISTS (SELECT 1 FROM js_c c WHERE c.id = a.n AND c.w > b.v * 5);
+--
+columns: count (int8 20)
+row: 13410
+tag: SELECT 1
+
+=== #36 (line 37)
+SELECT sum((SELECT max(c.w) FROM js_c c WHERE c.id = b.v)) FROM js_a a JOIN js_b b ON a.id = b.id;
+--
+columns: sum (int8 20)
+row: 271012
+tag: SELECT 1
+
+=== #37 (line 38)
+SELECT count(*), sum(s.m) FROM js_a a JOIN (SELECT k, max(v) m FROM js_b GROUP BY k) s ON s.k = a.k;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4546 | 45085
+tag: SELECT 1
+
+=== #38 (line 39)
+SELECT count(*), sum(g) FROM js_a a JOIN generate_series(1, 20) g ON g = a.n;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4616 | 29988
+tag: SELECT 1
+
+=== #39 (line 40)
+SELECT count(*), sum(g) FROM js_a a, LATERAL generate_series(1, a.n % 3) g;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4617 | 6156
+tag: SELECT 1
+
+=== #40 (line 41)
+SELECT count(*), sum(s.v) FROM js_a a CROSS JOIN LATERAL (SELECT b.v FROM js_b b WHERE b.id = a.id AND b.v > a.n) s;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1763 | 19019
+tag: SELECT 1
+
+=== #41 (line 43)
+SELECT count(*) FROM (SELECT 1 / (a.id - 4900) FROM js_a a JOIN js_b b ON a.k = b.k AND a.id < 4900) s;
+--
+columns: count (int8 20)
+row: 13094
+tag: SELECT 1
+
+=== #42 (line 44)
+SELECT count(*) FROM js_a a JOIN js_b b ON a.k = b.k WHERE a.n <> 0 AND 10 / a.n > 2;
+--
+columns: count (int8 20)
+row: 3097
+tag: SELECT 1
+
+=== #43 (line 45)
+SELECT sum(10 / a.n) FROM js_a a JOIN js_b b ON a.k = b.k;
+--
+ERROR 22012 division by zero
+
+=== #44 (line 47)
+SELECT count(*), sum(a.id) FROM js_a a JOIN js_b b ON a.k = b.k::bigint AND a.id = b.id;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 546 | 191289
+tag: SELECT 1
+
+=== #45 (line 48)
+SELECT count(*), sum(a.id) FROM js_a a JOIN js_b b ON a.k::numeric = b.k + 0.0;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 13410 | 33311337
+tag: SELECT 1
+
+=== #46 (line 49)
+SELECT count(*), sum(a.id) FROM js_a a JOIN js_b b ON a.t = 't' || b.v;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 300000 | 745777200
+tag: SELECT 1
+
+=== #47 (line 50)
+SELECT count(*), sum(a.id) FROM js_a a JOIN js_b b ON a.k < b.k AND a.id > 4990 AND b.id < 50;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 0 | NULL
+tag: SELECT 1
+
+=== #48 (line 52)
+CREATE TABLE js_none (id int, k int);
+--
+tag: CREATE TABLE
+
+=== #49 (line 53)
+SELECT count(*) FROM js_a a JOIN js_none z ON a.k = z.k;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #50 (line 54)
+SELECT count(*), count(z.k) FROM js_a a LEFT JOIN js_none z ON a.k = z.k;
+--
+columns: count (int8 20) | count (int8 20)
+row: 5000 | 0
+tag: SELECT 1
+
+=== #51 (line 55)
+SELECT count(*), count(z.k) FROM js_none z FULL JOIN js_a a ON a.k = z.k;
+--
+columns: count (int8 20) | count (int8 20)
+row: 5000 | 0
+tag: SELECT 1
+
+=== #52 (line 56)
+SELECT count(*) FROM js_none z, js_a a WHERE a.k = z.k;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #53 (line 57)
+CREATE TABLE js_bare ();
+--
+tag: CREATE TABLE
+
+=== #54 (line 58)
+INSERT INTO js_bare DEFAULT VALUES;
+--
+tag: INSERT 0 1
+
+=== #55 (line 59)
+INSERT INTO js_bare DEFAULT VALUES;
+--
+tag: INSERT 0 1
+
+=== #56 (line 60)
+SELECT count(*), sum(c.w) FROM js_bare, js_c c;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 240 | 14520
+tag: SELECT 1
+
+=== #57 (line 61)
+SELECT count(*) FROM js_bare x, js_bare y;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #58 (line 63)
+CREATE TABLE js_log (id int);
+--
+tag: CREATE TABLE
+
+=== #59 (line 64)
+CREATE FUNCTION js_note(i int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO js_log VALUES (i); RETURN (SELECT count(*) FROM js_log WHERE id < 3); END $$;
+--
+tag: CREATE FUNCTION
+
+=== #60 (line 65)
+SELECT count(*), sum(js_note(c.id)) FROM js_a a JOIN js_c c ON a.id = c.id;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 117 | 687
+tag: SELECT 1
+
+=== #61 (line 66)
+SELECT count(*) FROM js_log;
+--
+columns: count (int8 20)
+row: 117
+tag: SELECT 1
+
+=== #62 (line 67)
+SELECT count(*) FROM js_a a JOIN js_c c ON a.id = c.id AND js_note(a.id) > 0;
+--
+columns: count (int8 20)
+row: 117
+tag: SELECT 1
+
+=== #63 (line 68)
+SELECT count(*) > 100 FROM js_log;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #64 (line 69)
+DROP FUNCTION js_note(int);
+--
+tag: DROP FUNCTION
+
+=== #65 (line 71)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #66 (line 72)
+INSERT INTO js_a VALUES (6001, 1, 1, 'new');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #67 (line 73)
+DELETE FROM js_b WHERE id <= 100;
+--
+tag: DELETE 100
+transaction status: T
+
+=== #68 (line 74)
+SELECT count(*), sum(a.id), sum(b.id) FROM js_a a JOIN js_b b ON a.k = b.k;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 12790 | 31771382 | 19405582
+tag: SELECT 1
+transaction status: T
+
+=== #69 (line 75)
+INSERT INTO js_a SELECT a.id + 10000, b.k, b.v, a.t FROM js_a a JOIN js_b b ON a.id = b.id;
+--
+tag: INSERT 0 2900
+transaction status: T
+
+=== #70 (line 76)
+SELECT count(*), sum(id) FROM js_a;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 7901 | 46004951
+tag: SELECT 1
+transaction status: T
+
+=== #71 (line 77)
+UPDATE js_a SET n = b.v FROM js_b b WHERE b.id = js_a.id;
+--
+tag: UPDATE 2900
+transaction status: T
+
+=== #72 (line 78)
+SELECT sum(n) FROM js_a;
+--
+columns: sum (int8 20)
+row: 58929
+tag: SELECT 1
+transaction status: T
+
+=== #73 (line 79)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #74 (line 80)
+SELECT count(*), sum(n) FROM js_a;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5000 | 29988
+tag: SELECT 1
+
+=== #75 (line 81)
+DROP TABLE js_a, js_b, js_c, js_none, js_bare, js_log;
+--
+tag: DROP TABLE

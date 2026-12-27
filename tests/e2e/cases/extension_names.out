@@ -1,0 +1,246 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+SET client_min_messages = warning;
+--
+tag: SET
+
+=== #2 (line 3)
+CREATE SCHEMA ext_n;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 4)
+CREATE EXTENSION unaccent SCHEMA ext_n;
+--
+tag: CREATE EXTENSION
+
+=== #4 (line 5)
+CREATE EXTENSION pg_trgm SCHEMA ext_n;
+--
+tag: CREATE EXTENSION
+
+=== #5 (line 6)
+SELECT 'ext_n.unaccent'::regdictionary, 'english_stem'::regdictionary, 99999::oid::regdictionary, 0::oid::regdictionary;
+--
+columns: regdictionary (? 3769) | regdictionary (? 3769) | regdictionary (? 3769) | regdictionary (? 3769)
+row: ext_n.unaccent | english_stem | 99999 | -
+tag: SELECT 1
+
+=== #6 (line 7)
+SELECT 'unaccent'::regdictionary;
+--
+ERROR 42704 text search dictionary "unaccent" does not exist [position 8]
+
+=== #7 (line 8)
+SELECT 'public.unaccent'::regdictionary;
+--
+ERROR 42704 text search dictionary "public.unaccent" does not exist [position 8]
+
+=== #8 (line 9)
+CREATE TABLE ext_n.t (a text);
+--
+tag: CREATE TABLE
+
+=== #9 (line 10)
+CREATE INDEX t_gin ON ext_n.t USING gin (a ext_n.gin_trgm_ops);
+--
+tag: CREATE INDEX
+
+=== #10 (line 11)
+CREATE INDEX t_gist ON ext_n.t USING gist (a ext_n.gist_trgm_ops (siglen = 32));
+--
+tag: CREATE INDEX
+
+=== #11 (line 12)
+CREATE INDEX t_like ON ext_n.t (a text_pattern_ops);
+--
+tag: CREATE INDEX
+
+=== #12 (line 13)
+CREATE INDEX t_bad ON ext_n.t USING gin (a gin_trgm_ops);
+--
+ERROR 42704 operator class "gin_trgm_ops" does not exist for access method "gin"
+
+=== #13 (line 14)
+SELECT indexdef FROM pg_indexes WHERE schemaname = 'ext_n' ORDER BY 1;
+--
+columns: indexdef (text 25)
+row: CREATE INDEX t_gin ON ext_n.t USING gin (a ext_n.gin_trgm_ops)
+row: CREATE INDEX t_gist ON ext_n.t USING gist (a ext_n.gist_trgm_ops (siglen='32'))
+row: CREATE INDEX t_like ON ext_n.t USING btree (a text_pattern_ops)
+tag: SELECT 3
+
+=== #14 (line 15)
+SELECT c.opcname, n.nspname, pg_opclass_is_visible(c.oid) FROM pg_opclass c JOIN pg_namespace n ON n.oid = c.opcnamespace WHERE opcname IN ('gin_trgm_ops', 'gist_trgm_ops', 'text_pattern_ops') ORDER BY 1;
+--
+columns: opcname (name 19) | nspname (name 19) | pg_opclass_is_visible (bool 16)
+row: gin_trgm_ops | ext_n | f
+row: gist_trgm_ops | ext_n | f
+row: text_pattern_ops | pg_catalog | t
+row: text_pattern_ops | pg_catalog | t
+tag: SELECT 4
+
+=== #15 (line 16)
+SELECT f.opfname, n.nspname, pg_opfamily_is_visible(f.oid) FROM pg_opfamily f JOIN pg_namespace n ON n.oid = f.opfnamespace WHERE opfname IN ('gin_trgm_ops', 'gist_trgm_ops') ORDER BY 1;
+--
+columns: opfname (name 19) | nspname (name 19) | pg_opfamily_is_visible (bool 16)
+row: gin_trgm_ops | ext_n | f
+row: gist_trgm_ops | ext_n | f
+tag: SELECT 2
+
+=== #16 (line 17)
+SELECT dictname, dictnamespace::regnamespace, oid::regdictionary, 'simple'::text::regdictionary FROM pg_ts_dict WHERE dictname = 'unaccent';
+--
+columns: dictname (name 19) | dictnamespace (? 4089) | oid (? 3769) | regdictionary (? 3769)
+row: unaccent | ext_n | ext_n.unaccent | simple
+tag: SELECT 1
+
+=== #17 (line 18)
+SELECT tmplname, tmplnamespace::regnamespace FROM pg_ts_template WHERE tmplname = 'unaccent';
+--
+columns: tmplname (name 19) | tmplnamespace (? 4089)
+row: unaccent | ext_n
+tag: SELECT 1
+
+=== #18 (line 19)
+CREATE TEXT SEARCH CONFIGURATION ext_n.plain (COPY = simple);
+--
+tag: CREATE TEXT SEARCH CONFIGURATION
+
+=== #19 (line 20)
+ALTER TEXT SEARCH CONFIGURATION ext_n.plain ALTER MAPPING FOR word WITH unaccent, simple;
+--
+ERROR 42704 text search dictionary "unaccent" does not exist
+
+=== #20 (line 21)
+ALTER TEXT SEARCH CONFIGURATION ext_n.plain ALTER MAPPING FOR word WITH ext_n.unaccent, simple;
+--
+tag: ALTER TEXT SEARCH CONFIGURATION
+
+=== #21 (line 22)
+SELECT mapseqno, mapdict::regdictionary FROM pg_ts_config_map WHERE mapcfg = 'ext_n.plain'::regconfig AND maptokentype = 2 ORDER BY 1;
+--
+columns: mapseqno (int4 23) | mapdict (? 3769)
+row: 1 | ext_n.unaccent
+row: 2 | simple
+tag: SELECT 2
+
+=== #22 (line 23)
+SELECT alias, token, dictionaries, dictionary, lexemes FROM ts_debug('ext_n.plain', 'été');
+--
+columns: alias (text 25) | token (text 25) | dictionaries (? 3770) | dictionary (? 3769) | lexemes (? 1009)
+row: word | été | {ext_n.unaccent,simple} | ext_n.unaccent | {ete}
+tag: SELECT 1
+
+=== #23 (line 24)
+SELECT ext_n.unaccent('ext_n.unaccent', 'é');
+--
+columns: unaccent (text 25)
+row: e
+tag: SELECT 1
+
+=== #24 (line 25)
+SELECT ext_n.unaccent('unaccent', 'é');
+--
+ERROR 42704 text search dictionary "unaccent" does not exist [position 23]
+
+=== #25 (line 26)
+SET search_path = ext_n;
+--
+tag: SET
+
+=== #26 (line 27)
+SELECT 'unaccent'::regdictionary, ts_lexize('unaccent', 'é'), unaccent('unaccent', 'é');
+--
+columns: regdictionary (? 3769) | ts_lexize (? 1009) | unaccent (text 25)
+row: unaccent | {e} | e
+tag: SELECT 1
+
+=== #27 (line 28)
+SELECT indexdef FROM pg_indexes WHERE schemaname = 'ext_n' ORDER BY 1;
+--
+columns: indexdef (text 25)
+row: CREATE INDEX t_gin ON ext_n.t USING gin (a gin_trgm_ops)
+row: CREATE INDEX t_gist ON ext_n.t USING gist (a gist_trgm_ops (siglen='32'))
+row: CREATE INDEX t_like ON ext_n.t USING btree (a text_pattern_ops)
+tag: SELECT 3
+
+=== #28 (line 29)
+SELECT opcname, pg_opclass_is_visible(oid) FROM pg_opclass WHERE opcname LIKE '%trgm%' ORDER BY 1;
+--
+columns: opcname (name 19) | pg_opclass_is_visible (bool 16)
+row: gin_trgm_ops | t
+row: gist_trgm_ops | t
+tag: SELECT 2
+
+=== #29 (line 30)
+SELECT mapseqno, mapdict::regdictionary FROM pg_ts_config_map WHERE mapcfg = 'plain'::regconfig AND maptokentype = 2 ORDER BY 1;
+--
+columns: mapseqno (int4 23) | mapdict (? 3769)
+row: 1 | unaccent
+row: 2 | simple
+tag: SELECT 2
+
+=== #30 (line 31)
+SET search_path = '';
+--
+tag: SET
+
+=== #31 (line 32)
+SELECT ts_lexize('unaccent', 'é');
+--
+ERROR 42704 text search dictionary "unaccent" does not exist [position 18]
+
+=== #32 (line 33)
+SELECT ts_lexize('ext_n.unaccent', 'é');
+--
+columns: ts_lexize (? 1009)
+row: {e}
+tag: SELECT 1
+
+=== #33 (line 34)
+CREATE TABLE ext_n.u (a text, b text[] DEFAULT ts_lexize('ext_n.unaccent', 'é'));
+--
+tag: CREATE TABLE
+
+=== #34 (line 35)
+ALTER EXTENSION unaccent SET SCHEMA public;
+--
+tag: ALTER EXTENSION
+
+=== #35 (line 36)
+INSERT INTO ext_n.u VALUES ('x');
+--
+tag: INSERT 0 1
+
+=== #36 (line 37)
+SELECT * FROM ext_n.u;
+--
+columns: a (text 25) | b (? 1009)
+row: x | {e}
+tag: SELECT 1
+
+=== #37 (line 38)
+SELECT mapseqno, mapdict::regdictionary FROM pg_ts_config_map WHERE mapcfg = 'ext_n.plain'::regconfig AND maptokentype = 2 ORDER BY 1;
+--
+columns: mapseqno (int4 23) | mapdict (? 3769)
+row: 1 | public.unaccent
+row: 2 | simple
+tag: SELECT 2
+
+=== #38 (line 39)
+RESET search_path;
+--
+tag: RESET
+
+=== #39 (line 40)
+DROP SCHEMA ext_n CASCADE;
+--
+tag: DROP SCHEMA
+
+=== #40 (line 41)
+DROP EXTENSION unaccent;
+--
+tag: DROP EXTENSION

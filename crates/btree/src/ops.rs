@@ -25,6 +25,9 @@ pub enum BtreeOp {
     SetFree { free: u32 },
 }
 
+/// What an encoded `InitLeaf` has before the page.
+pub const LEAF: &[u8] = &[33];
+
 fn image(out: &mut Vec<u8>, tag: u8, p: &Page) {
     out.push(tag);
     out.extend_from_slice(p);

@@ -1,6 +1,8 @@
 //! TLS 1.3 for PostgreSQL. No PSK, early data or client authentication.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use crypto::{Hash, Secret, Aead, PrivateKey, Transcript};
 
@@ -88,6 +90,9 @@ pub struct Stream {
     tx: Option<Traffic>,
     input: Vec<u8>,
     pos: usize,
+    /// Where the socket writes what is read ahead. It stays as long as it is,
+    /// so it isn't filled with zeros for every read.
+    room: Vec<u8>,
     output: Vec<u8>,
     pending: Vec<u8>,
     prefix: Vec<u8>,
@@ -95,18 +100,77 @@ pub struct Stream {
     done: bool,
     failed: bool,
     eof: bool,
+    /// Whether to read more plaintext than was asked for.
+    ahead: bool,
+    /// The read timeout that `quiet` has set on the socket. The other reads
+    /// go on when it ends them.
+    standing: Option<Duration>,
+    /// How often in a row `glimpse` found nothing, and how many times it is
+    /// still left out because of that.
+    missed: u32,
+    skips: u32,
+    /// Counts the stream while its peer keeps sending.
+    lively: Option<Lively>,
 }
+
+/// How many streams look for their next message without sleeping.
+static LOOKING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many streams have had a message lately. It changes only as one falls
+/// silent or speaks up again, so all can read it for every message.
+static LIVELY: AtomicUsize = AtomicUsize::new(0);
+
+/// A stream that is counted in `LIVELY` for as long as this exists.
+struct Lively;
+
+impl Lively {
+    fn new() -> Lively {
+        LIVELY.fetch_add(1,Ordering::Relaxed);
+        Lively
+    }
+}
+
+impl Drop for Lively {
+    fn drop(&mut self) { LIVELY.fetch_sub(1,Ordering::Relaxed); }
+}
+
+/// For how long one looks at most, in microseconds. To sleep and wake up again
+/// takes about as long.
+const GLIMPSE: u64 = 50;
+
+/// How many streams may look at a time: a quarter of the processors, but one
+/// at least.
+fn lookers() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).checked_div(4).unwrap_or(1).max(1))
+}
+
+/// Whether more than about four clients for each processor keep sending. Then
+/// a processor has better things to do than to look for the next message: what
+/// one stream saves by not sleeping, the others wait for. With fewer clients
+/// looking pays, even where they are more than the processors: on eight, it
+/// did at 32 clients and no longer at 64.
+fn crowded() -> bool { LIVELY.load(Ordering::Relaxed) > lookers().saturating_mul(16) }
 
 impl Stream {
     pub fn new(raw: TcpStream) -> Self {
         Self { raw, peer:None, encrypted:false, verification:None, sni:None, suite:0, endpoint:None,
-            rx:None, tx:None, input:Vec::new(), pos:0, output:Vec::new(),
-            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false }
+            rx:None, tx:None, input:Vec::new(), pos:0, room:Vec::new(), output:Vec::new(),
+            pending:Vec::new(), prefix:Vec::new(), budget:None, done:false, failed:false, eof:false, ahead:false, standing:None, missed:0, skips:0, lively:None }
     }
 
     /// Probe a queued connection without consuming a byte or changing
     /// the blocking mode across an I/O operation. The session owns the socket.
-    pub fn disconnected(&self) -> io::Result<bool> { closed(&self.raw) }
+    pub fn disconnected(&self) -> io::Result<bool> {
+        // A client that sent more before it left still gets that done.
+        if self.ahead && !self.done && self.pos < self.input.len() { return Ok(false); }
+        closed(&self.raw)
+    }
+
+    /// Read what the client sent in one go from now on, not message by
+    /// message. Only once it's settled whether the connection is encrypted:
+    /// nothing sent before a handshake may count as part of the session.
+    pub fn read_ahead(&mut self) { self.ahead = true; }
 
     /// A second handle of the socket, only to watch with `closed` while the
     /// stream is in use elsewhere.
@@ -121,7 +185,7 @@ impl Stream {
             let left = limit.saturating_sub(Instant::try_now()?.duration_since(start)).max(Duration::from_millis(1));
             self.raw.set_read_timeout(Some(left))?;
             let result = self.raw.peek(&mut [0u8]);
-            self.raw.set_read_timeout(None)?;
+            self.set_read_timeout(None)?;
             match result {
                 Ok(_) => return Ok(true),
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
@@ -131,6 +195,87 @@ impl Stream {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Wait for more from the peer. True means that it said nothing for this
+    /// long; the reads after that wait without end. The timeout stays on the
+    /// socket from one call to the next, so asking before every message costs
+    /// no system call, or one with TLS.
+    pub fn quiet(&mut self, limit: Duration) -> io::Result<bool> {
+        if self.pos < self.input.len() || self.eof || self.failed || !self.done && !self.ahead { return Ok(false); }
+        if self.standing != Some(limit) {
+            self.raw.set_read_timeout(Some(limit))?;
+            self.standing = Some(limit);
+        }
+        if !self.done && self.glimpse()? { return Ok(false); }
+        loop {
+            let result = if self.done { self.raw.peek(&mut [0u8]).map(|_| true) } else { self.gather() };
+            match result {
+                Ok(_) => {
+                    if self.lively.is_none() { self.lively = Some(Lively::new()); }
+                    return Ok(false);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    self.lively = None;
+                    self.set_read_timeout(None)?;
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Look for the peer's next message for a moment instead of sleeping at
+    /// once, and say whether anything came (or the peer left). A client that
+    /// has just got its answer often sends the next statement before a
+    /// sleeping thread would be back on a processor, all the more so in a
+    /// virtual machine. Only a few streams do so at a time, they let other
+    /// threads go first, and one whose client takes its time soon stops trying.
+    fn glimpse(&mut self) -> io::Result<bool> {
+        if crowded() { return Ok(false); }
+        if self.skips > 0 { self.skips = self.skips.saturating_sub(1); return Ok(false); }
+        if LOOKING.fetch_add(1,Ordering::Relaxed) >= lookers() {
+            LOOKING.fetch_sub(1,Ordering::Relaxed);
+            return Ok(false);
+        }
+        let found = self.look(Duration::from_micros(GLIMPSE));
+        LOOKING.fetch_sub(1,Ordering::Relaxed);
+        if matches!(found, Ok(true)) { self.missed = 0; } else {
+            self.missed = self.missed.saturating_add(1).min(10);
+            self.skips = 1u32.checked_shl(self.missed).unwrap_or(1);
+        }
+        found
+    }
+
+    fn look(&mut self, span: Duration) -> io::Result<bool> {
+        self.raw.set_nonblocking(true)?;
+        let start = Instant::now();
+        let found = loop {
+            match self.gather() {
+                Ok(_) => break Ok(true),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => break Err(e),
+            }
+            if start.elapsed() >= span { break Ok(false); }
+            std::thread::yield_now();
+        };
+        self.raw.set_nonblocking(false)?;
+        found
+    }
+
+    /// Whether something that has arrived is still to be read.
+    pub fn buffered(&self) -> bool { self.pos < self.input.len() || self.eof || self.failed }
+
+    /// Give back the buffers that hold nothing.
+    pub fn slim(&mut self) {
+        if self.pos >= self.input.len() {
+            self.pos = 0;
+            self.input = Vec::new();
+        }
+        self.room = Vec::new();
+        if self.output.is_empty() { self.output = Vec::new(); }
+        if self.pending.is_empty() { self.pending = Vec::new(); }
     }
 
     pub fn verification(&self) -> Option<Verification> { self.verification }
@@ -145,7 +290,17 @@ impl Stream {
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.raw.local_addr() }
     pub fn set_nodelay(&self, yes: bool) -> io::Result<()> { self.raw.set_nodelay(yes) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> { self.raw.set_read_timeout(d) }
+    pub fn set_read_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
+        self.standing = None;
+        self.raw.set_read_timeout(d)
+    }
+
+    /// Take the timeout that `quiet` leaves off the socket again, for one who
+    /// waits on another handle of it.
+    pub fn steady(&mut self) -> io::Result<()> {
+        if self.standing.is_some() { self.set_read_timeout(None)?; }
+        Ok(())
+    }
     pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> { self.raw.set_write_timeout(d) }
 
     pub fn deadline(&mut self, timeout: Option<Duration>) -> io::Result<()> {
@@ -154,7 +309,7 @@ impl Stream {
     }
 
     pub fn accept(&mut self, id: &Identity, prefix: &[u8]) -> io::Result<()> {
-        if self.done || self.failed { return Err(invalid()); }
+        if self.done || self.failed || self.ahead { return Err(invalid()); }
         self.prefix.extend_from_slice(prefix);
         match self.server(id, !prefix.is_empty()) {
             Ok(()) => { self.done = true; self.encrypted = true; Ok(()) }

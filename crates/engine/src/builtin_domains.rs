@@ -10,11 +10,11 @@
 use super::*;
 use bind::Binder;
 
-/// (name, OID, array OID). `regoperator` is a cast only.
-const TYPES: [(&str,u32,u32);9] = [
+/// (name, OID, array OID).
+const TYPES: [(&str,u32,u32);12] = [
     ("oid",26,1028), ("name",19,1003), ("regproc",24,1008), ("regprocedure",2202,2207),
     ("regclass",2205,2210), ("regtype",2206,2211), ("regrole",4096,4097), ("regnamespace",4089,4090),
-    ("regcollation",4191,4192),
+    ("regcollation",4191,4192), ("char",18,1002), ("regoper",2203,2208), ("regoperator",2204,2209),
 ];
 
 /// The longest a `name` is, in bytes.
@@ -28,7 +28,17 @@ pub(crate) fn lookup(name: &str) -> Option<(u32,bool)> {
     TYPES.iter().find(|t| t.0 == scalar).map(|t| (t.1,array))
 }
 
+/// Whether the values of the type are held as text: `name` and `"char"`. The
+/// others are numbers.
+pub(crate) fn textual(id: u32) -> bool { matches!(id,18 | 19) }
+
+/// The type whose operators compare the values.
+fn compared(id: u32) -> u32 { if textual(id) { id } else { 26 } }
+
 pub(crate) fn is(id: u32) -> bool { TYPES.iter().any(|t| t.1 == id) }
+
+/// `id` if it is a domain that a user made, and 0 otherwise.
+pub(crate) fn user(id: u32) -> u32 { if is(id) { 0 } else { id } }
 
 /// Whether `oid` is one of these types or an array of one, on the wire.
 pub(crate) fn is_wire(oid: u32) -> bool { TYPES.iter().any(|t| t.1 == oid || t.2 == oid) }
@@ -36,17 +46,22 @@ pub(crate) fn is_wire(oid: u32) -> bool { TYPES.iter().any(|t| t.1 == oid || t.2
 /// Whether the engine reads a parameter of this type from text (`oid`, the
 /// `reg*` types and their arrays), and if so whether it is an array.
 pub fn converted_parameter(oid: u32) -> Option<bool> {
-    of_wire(oid).filter(|&(id,_)| id != 19).map(|(_,array)| array)
+    of_wire(oid).filter(|&(id,_)| !textual(id)).map(|(_,array)| array)
 }
 
 /// The scalar type behind a wire OID, and whether the OID is its array's.
 pub(crate) fn of_wire(oid: u32) -> Option<(u32,bool)> {
-    TYPES.iter().find_map(|t| (t.1 == oid).then_some((t.1,false)).or_else(|| (t.2 == oid).then_some((t.1,true))))
+    // Asked for each parameter and column of every statement.
+    for &(_,scalar,array) in &TYPES {
+        if scalar == oid { return Some((scalar,false)); }
+        if array == oid { return Some((scalar,true)); }
+    }
+    None
 }
 
 /// The type of the values.
 pub(crate) fn base(id: u32,array: bool) -> Type {
-    let ty = if id == 19 { Type::Text } else { Type::Int8 };
+    let ty = if textual(id) { Type::Text } else { Type::Int8 };
     if array { ty.array() } else { ty }
 }
 
@@ -74,14 +89,17 @@ pub(crate) fn wire_oid_or_next(domain: u32,array: bool) -> u32 {
 }
 
 pub(crate) fn size(oid: u32) -> i16 {
-    match of_wire(oid) { Some((19,false)) => 64, Some((_,false)) => 4, _ => -1 }
+    match of_wire(oid) { Some((19,false)) => 64, Some((18,false)) => 1, Some((_,false)) => 4, _ => -1 }
 }
 
 pub(crate) fn label(id: u32) -> Option<&'static str> { TYPES.iter().find(|t| t.1 == id).map(|t| t.0) }
 
+/// The name as SQL writes it, which `label` isn't for `"char"`.
+pub(crate) fn shown(id: u32) -> Option<&'static str> { if id == 18 { Some("\"char\"") } else { label(id) } }
+
 /// `oid` or `oid[]`: the name of a declared type.
 pub(crate) fn full_label(id: u32,array: bool) -> Option<String> {
-    label(id).map(|n| if array { format!("{}[]",n) } else { n.to_string() })
+    shown(id).map(|n| if array { format!("{}[]",n) } else { n.to_string() })
 }
 
 /// A branch of `CASE` or the like as PostgreSQL's `select_common_type` sees
@@ -117,6 +135,7 @@ impl Member {
         match self.shape() {
             (_,true) => b'A',
             (Ok(19),_) => b'S',
+            (Ok(18),_) => b'Z',
             (Ok(_),_) => b'N',
             (Err(t),_) if t.is_numeric() || matches!(t,Type::Money | Type::Regconfig | Type::Regdictionary) => b'N',
             (Err(t),_) if t.is_text() => b'S',
@@ -133,8 +152,9 @@ impl Member {
         let number = |t: Type| matches!(t,Type::Int2 | Type::Int4 | Type::Int8);
         let search = |t: Type| matches!(t,Type::Regconfig | Type::Regdictionary);
         match (from,to) {
-            (Ok(f),Ok(t)) => f == t || f != 19 && t != 19 && (f == 26 || t == 26 || matches!((f,t),(24,2202) | (2202,24))),
-            (Ok(19),Err(t)) => t == Type::Text,
+            (Ok(f),Ok(t)) => f == t || !textual(f) && !textual(t) && (f == 26 || t == 26 || matches!((f,t),(24,2202) | (2202,24))),
+            (Ok(18 | 19),Err(t)) => t == Type::Text,
+            (Err(_),Ok(18)) => false,
             (Err(f),Ok(19)) => f.is_text(),
             (Err(f),Ok(t)) => number(f) || search(f) && t == 26,
             (Ok(f),Err(t)) => f == 26 && search(t),
@@ -144,7 +164,7 @@ impl Member {
 
     fn name(self) -> String {
         match self {
-            Member::Domain(id,array) => format!("{}{}",TYPES.iter().find(|t| t.1 == id).map_or("oid",|t| t.0),if array { "[]" } else { "" }),
+            Member::Domain(id,array) => format!("{}{}",shown(id).unwrap_or("oid"),if array { "[]" } else { "" }),
             Member::Plain(t) => t.name().to_string(),
         }
     }
@@ -176,7 +196,7 @@ pub(crate) fn select(members: &[(Option<Member>,usize)],context: &str) -> Result
 
 /// The function of the call that converts to the type, which also gives an
 /// expression its wire type.
-fn call(id: u32,array: bool) -> Option<String> { full_label(id,array).map(|n| format!("cast_{}",n)) }
+fn call(id: u32,array: bool) -> Option<String> { label(id).map(|n| format!("cast_{}{}",n,if array { "[]" } else { "" })) }
 
 fn truncated(s: &str) -> String {
     let mut end = s.len().min(NAME_BYTES);
@@ -186,14 +206,21 @@ fn truncated(s: &str) -> String {
 
 fn out_of_range() -> SqlError { SqlError::new("22003","OID out of range".to_string()) }
 
-/// `oidin`: decimal digits with an optional sign, a negative number meaning
-/// the bits of a signed 32-bit one. `None` if the text isn't a number.
+/// `oidin`: a number with an optional sign, a negative one meaning the bits
+/// of a signed 32-bit one. As in C, 0x starts a hexadecimal and 0 an octal
+/// number. `None` if the text isn't a number.
 fn oid_input(s: &str) -> Option<Result<u32,SqlError>> {
     let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
     let digits = t.strip_prefix(|c| c == '-' || c == '+').unwrap_or(t);
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    let (digits,base) = match digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        Some(hex) => (hex,16),
+        None if digits.len() > 1 && digits.starts_with('0') => (digits,8),
+        None => (digits,10),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(base)) { return None; }
     let range = || SqlError::new("22003",format!("value \"{}\" is out of range for type oid",s));
-    Some(t.parse::<i64>().ok()
+    let sign = if t.starts_with('-') { -1 } else { 1 };
+    Some(i64::from_str_radix(digits,base).ok().and_then(|n| n.checked_mul(sign))
         .and_then(|n| u32::try_from(n).ok().or_else(|| i32::try_from(n).ok().map(|n| n as u32)))
         .ok_or_else(range))
 }
@@ -201,16 +228,53 @@ fn oid_input(s: &str) -> Option<Result<u32,SqlError>> {
 /// The input type of the GIN classes for a column declared with `domain`, and
 /// the name of its type. An array of one is indexed by its elements.
 pub(crate) fn gin_input(domain: u32,ty: Type) -> Option<(u32,&'static str)> {
-    let name = label(domain).filter(|_| ty.element().is_none())?;
-    Some((if domain == 19 { 19 } else { 26 },name))
+    let name = shown(domain).filter(|_| ty.element().is_none())?;
+    Some((compared(domain),name))
 }
 
 impl Engine {
+    /// `gin_input`, and for a column of the user's own enum or composite type
+    /// the input type of the classes for all of those.
+    pub(crate) fn class_input(&self,domain: u32,ty: Type) -> Option<(u32,String)> {
+        if let Some((oid,name)) = gin_input(domain,ty) { return Some((oid,name.to_string())); }
+        let Type::Named(id) = ty else { return None; };
+        let kind = match self.objects.types.get(&id).map(|t| &t.kind)? {
+            crate::named::Data::Enum(_) => 3500,
+            crate::named::Data::Composite(_) => 2249,
+            _ => return None,
+        };
+        Some((kind,self.type_name(ty)))
+    }
+
+    /// The wire type of a column or field declared with the type `domain`: a
+    /// user's domain over one of these types shows as the type itself.
+    pub(crate) fn domain_wire(&self,domain: u32,ty: Type) -> Option<u32> {
+        if domain == 0 || is(domain) { return column_wire(domain,ty); }
+        let chain = self.domain_chain(domain);
+        let (_,_,base) = chain.first()?;
+        let array = base.ty.element().is_some();
+        // An array of the domain has a type of its own.
+        (is(base.parent) && array == ty.element().is_some()).then(|| wire_oid(base.parent,array))
+    }
+
+    /// `b`, which has the type `domain`, so that it shows as one.
+    pub(crate) fn shown_in(&self,b: Bound,domain: u32) -> Bound {
+        match self.domain_wire(domain,b.ty) { Some(oid) => shown_as(b,oid), None => b }
+    }
+
     fn builtin_scalar(&self,id: u32,v: &Value) -> Result<Value,SqlError> {
         if v.is_null() { return Ok(Value::Null); }
         if id == 19 {
             let s = match v { Value::Text(s) => s.clone(), other => self.settings.format(other).unwrap_or_default() };
             return Ok(Value::Text(truncated(&s)));
+        }
+        if id == 18 {
+            let byte = match v {
+                Value::Int4(n) => i8::try_from(*n).map_err(|_| SqlError::new("22003","\"char\" out of range".to_string()))? as u8,
+                Value::Text(s) => types::char_type::code(s),
+                other => types::char_type::code(&types::format_text(other).unwrap_or_default()),
+            };
+            return Ok(Value::Text(types::char_type::written(byte)));
         }
         let oid = match v {
             Value::Int4(n) => *n as u32,
@@ -222,7 +286,7 @@ impl Engine {
                 match oid_input(&s) {
                     Some(n) => n?,
                     None if id == 26 => return Err(self.unfound(id,&s)),
-                    None if s == "-" => 0,
+                    None if s == "-" && !matches!(id,2203 | 2204) => 0,
                     None => self.reg_oid(label(id).unwrap_or_default(),&s).ok_or_else(|| self.unfound(id,&s))?,
                 }
             }
@@ -249,12 +313,12 @@ impl Engine {
     /// The names that a `reg*` value or array of them prints as.
     pub(crate) fn builtin_names(&self,oid: u32,v: &Value) -> Result<Value,SqlError> {
         let Some((id,_)) = of_wire(oid) else {
-            return Ok(match v { Value::Int8(n) => Value::Text(self.reg_name(oid,*n as u32)), other => other.clone() });
+            return Ok(match v { Value::Int8(n) => Value::Text(self.reg_shown(oid,*n as u32)), other => other.clone() });
         };
         Ok(match v {
-            Value::Int8(n) => Value::Text(self.reg_name(id,*n as u32)),
+            Value::Int8(n) => Value::Text(self.reg_shown(id,*n as u32)),
             Value::Array(_,a) => types::arrays::map(a,Type::Text,|x| Ok::<Value,SqlError>(match x {
-                Value::Int8(n) => Value::Text(self.reg_name(id,*n as u32)),
+                Value::Int8(n) => Value::Text(self.reg_shown(id,*n as u32)),
                 other => other.clone(),
             }))?,
             other => other.clone(),
@@ -288,7 +352,7 @@ impl Engine {
 /// `pg_typeof` and some catalog columns hold a `reg*` value as its name: its
 /// number, for a cast to one.
 pub(crate) fn numbered(b: Bound) -> Bound {
-    let reg = b.wire().and_then(of_wire).filter(|&(id,array)| !array && id != 26 && id != 19);
+    let reg = b.wire().and_then(of_wire).filter(|&(id,array)| !array && id != 26 && !textual(id));
     match reg.and_then(|(id,_)| call(id,false)) {
         Some(name) if b.ty == Type::Text => {
             let pos = b.pos;
@@ -299,12 +363,14 @@ pub(crate) fn numbered(b: Bound) -> Bound {
 }
 
 /// Which types PostgreSQL has a cast from: numbers and text to the OID types,
-/// and anything to `name` when asked for.
+/// text and the code of a character to `"char"`, and anything to `name` when
+/// asked for.
 fn castable(from: Type,id: u32,explicit: bool) -> bool {
     let from = from.element().unwrap_or(from);
     if from == Type::Unknown { return true; }
     match id {
         19 => true,
+        18 => from.is_text() || explicit && from == Type::Int4,
         26 => matches!(from,Type::Int2 | Type::Int4 | Type::Int8 | Type::Regconfig | Type::Regdictionary) || explicit && from.is_text(),
         _ => matches!(from,Type::Int2 | Type::Int4 | Type::Int8) || from.is_text(),
     }
@@ -324,7 +390,7 @@ impl Binder<'_> {
         let b = self.beside_vector(other,b);
         if matches!(b.kind,Kind::Call(..)) { return Ok(b); }
         let Some((id,array)) = other.wire().and_then(of_wire) else { return Ok(b); };
-        let id = if id == 19 { 19 } else { 26 };
+        let id = compared(id);
         let pos = b.pos;
         // Left as a constant or parameter, which an index can be searched with.
         if let (Some(db),Kind::Const(v)) = (self.engine,&b.kind) {
@@ -346,7 +412,7 @@ impl Binder<'_> {
         if target.ty != Type::Unknown { return Ok(()); }
         let Some((id,elements)) = other.wire().and_then(of_wire) else { return Ok(()); };
         if elements == many { return Ok(()); }
-        let id = if id == 19 { 19 } else { 26 };
+        let id = compared(id);
         let pos = target.pos;
         if let Kind::Param(n) = target.kind {
             db.infer(n,wire_oid(id,many),pos)?;
@@ -383,9 +449,9 @@ impl Binder<'_> {
     pub(crate) fn nullif_left(&mut self,l: Bound,r: &Bound) -> Result<Bound,SqlError> {
         let (left,right) = (bound_member(&l),bound_member(r));
         let number = |m: Option<Member>| matches!(m,Some(Member::Plain(Type::Int2 | Type::Int4 | Type::Int8)));
-        let object = |m: Option<Member>| matches!(m,Some(Member::Domain(id,false)) if id != 19);
+        let object = |m: Option<Member>| matches!(m,Some(Member::Domain(id,false)) if !textual(id));
         let id = match (left,right) {
-            (None,Some(Member::Domain(19,false))) => 19,
+            (None,Some(Member::Domain(id @ (18 | 19),false))) => id,
             (None,_) if object(right) => 26,
             _ if object(left) && (right.is_none() || number(right) || object(right)) => 26,
             _ if object(right) && number(left) => 26,
@@ -395,12 +461,27 @@ impl Binder<'_> {
         Ok(self.builtin_coerce(l.clone(),id,false,false)?.unwrap_or(l))
     }
 
+    /// `b` as the built-in type under the user's domain `domain`, if it has one.
+    pub(crate) fn based(&mut self,b: Bound,domain: u32,ty: Type,explicit: bool) -> Result<Bound,SqlError> {
+        if domain == 0 { return Ok(b); }
+        let Some((id,array)) = self.engine.and_then(|db| db.domain_wire(domain,ty)).and_then(of_wire) else { return Ok(b); };
+        let same = b.clone();
+        Ok(self.builtin_coerce(b,id,array,explicit)?.unwrap_or(same))
+    }
+
     /// `b` as a value of the built-in type `id`; `None` if there is no such
     /// cast. A literal is converted now, so that its error has its place, and
     /// a parameter of unknown type takes this one.
     pub(crate) fn builtin_coerce(&mut self,mut b: Bound,id: u32,array: bool,explicit: bool) -> Result<Option<Bound>,SqlError> {
         let Some(name) = call(id,array) else { return Ok(Some(b)); };
         if b.wire() == Some(wire_oid(id,array)) { return Ok(Some(b)); }
+        // Of the others only a `name` comes from a `"char"`, and only a cast
+        // turns a `name` into one.
+        match b.wire().and_then(of_wire) {
+            Some((18,_)) if id != 19 => return Ok(None),
+            Some((19,_)) if id == 18 && !explicit => return Ok(None),
+            _ => {}
+        }
         if id == 19 { b = bind::named(b); }
         if id == 26 { b = numbered(b); }
         // A `char(n)` loses its padding on the way to a `name`.

@@ -8,7 +8,7 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     }
 }
 
-fn scratch(name: &str) -> String {
+pub(crate) fn scratch(name: &str) -> String {
     format!("{}/{}", ok(std::env::var("TEST_TMPDIR")), name)
 }
 
@@ -86,7 +86,7 @@ fn undo_keys_of_user_types() {
         name: "idx".to_string(), unique: true,
         columns: vec![column(types::Type::Named(16999)), column(types::Type::Int4.array())],
     };
-    let key = |rank: u32| vec![Value::Enum(16999, rank, "a".to_string()), Value::Null];
+    let key = |rank: u32| vec![Value::Enum(16999, rank, "a".into()), Value::Null];
     let mut tx = ok(db.begin());
     let index = ok(tx.build_index(spec.clone(), &[(key(1), tid)]));
     ok(tx.commit());
@@ -148,9 +148,44 @@ fn codec() {
         }
         if let Ok(values) = decode_row(&bytes) {
             assert!(ok(encode_row(&values)) == bytes);
+            assert!(ok(codec::decode_wanted(&bytes, &vec![false; values.len()])).len() == values.len());
         }
         if let Some(tail) = bytes.get(5..) {
             let _ = decode_row(tail);
+        }
+    }
+}
+
+#[test]
+fn wanted_values() {
+    let list = types::receive(types::Type::Array(23), &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 7]);
+    let values = vec![Value::Null, Value::Bool(true), Value::Int4(-5), Value::Int8(6), Value::Text("seven".to_string()),
+        Value::Bpchar("x ".to_string()), Value::Float8(1.5), Value::Numeric(Decimal { mantissa: -1234, scale: 2 }),
+        Value::Enum(20000, 3, "ok".into()), Value::record(0, vec![(types::Type::Int4, Value::Int4(1))], None), Value::Money(9),
+        Value::Xid(4), Value::Xid8(5), Value::Lsn(6), Value::Tid(1, 2), Value::Citext("C".to_string()), Value::Xml("<a/>".to_string()), ok(list)];
+    let bytes = ok(encode_row(&values));
+    for i in 0..values.len() {
+        let mut keep = vec![false; values.len()];
+        if let Some(k) = keep.get_mut(i) { *k = true; }
+        let some = ok(codec::decode_wanted(&bytes, &keep));
+        assert!(some.len() == values.len());
+        for (j, value) in some.iter().enumerate() {
+            assert!(if j == i { Some(value) == values.get(j) } else { value.is_null() });
+        }
+    }
+    // A row from before the last columns were added ends where it did, unless
+    // nothing that it could lack is wanted.
+    let short = ok(encode_row(&[Value::Int4(1), Value::Int4(2)]));
+    assert!(ok(codec::decode_wanted(&short, &[true, false, false, true])).len() == 2);
+    assert!(ok(codec::decode_wanted(&short, &[true, false, false, false])) == vec![Value::Int4(1), Value::Null, Value::Null, Value::Null]);
+    assert!(ok(codec::decode_wanted(&short, &[false; 3])) == vec![Value::Null; 3]);
+    // Nothing of an earlier row shows, longer or shorter.
+    let long = ok(encode_row(&[Value::Text("a".to_string()), Value::Text("b".to_string()), Value::Bool(true), Value::Int8(9)]));
+    for keep in [&[][..], &[true, false, true, false], &[false, true, false, true], &[true, true, false, false]] {
+        let mut row = vec![Value::Int8(7); 6];
+        for bytes in [&short, &long, &short, &short, &long, &long] {
+            ok(codec::decode_into(bytes, keep, &mut row));
+            assert!(row == ok(codec::decode_wanted(bytes, keep)));
         }
     }
 }
@@ -276,16 +311,111 @@ fn replay_compensations_before_data_sync() {
     ok(db.checkpoint());
     drop(tx);
     drop(db);
-    // Simulate another crash with forced CLR groups but the last page
+    // Simulate another crash with forced CLR groups but all pages
     // still in the restart cache, before publishing any new checkpoint.
     {
         let files = ok(DataFiles::open(&dir));
         let mut present = ok(inventory(&dir, &files));
-        let mut handler = recovery::Restart::new(&files, &mut present);
+        let mut handler = recovery::Restart::new(&files, &mut present, 128);
         let report = ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
         assert!(report.undone == 301);
     }
     check(&open(&dir), rel, tid);
+}
+
+/// Restart itself is killed, with some of its pages written back and others
+/// only in its memory. The next one has to end in the same state.
+#[test]
+fn restart_dies_between_two_pages() {
+    for most in [1, 2, 5, 1000] {
+        let dir = scratch(&format!("half_{}", most));
+        let db = open(&dir);
+        let (rel, tid) = setup(&db);
+        ok(db.checkpoint());
+        // Longer rows, for many pages that are all changed several times.
+        let long = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(700))];
+        let mut tx = ok(db.begin());
+        let mut rows: Vec<(Tid, Vec<Value>)> = (0..100).map(|n| (ok(tx.insert(rel, &long(n))), long(n))).collect();
+        ok(tx.commit());
+        for turn in 1..4 {
+            let mut tx = ok(db.begin());
+            for (at, held) in rows.iter_mut().step_by(7) {
+                *held = long(turn);
+                *at = ok(tx.update(rel, *at, held));
+            }
+            ok(tx.commit());
+        }
+        rows.push((tid, row(1)));
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        // One more that never commits.
+        let mut tx = ok(db.begin());
+        for (at, _) in &rows { ok(tx.delete(rel, *at)); }
+        ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+        drop(tx);
+        drop(db);
+        for _ in 0..2 {
+            let files = ok(DataFiles::open(&dir));
+            let mut present = ok(inventory(&dir, &files));
+            let mut handler = recovery::Restart::new(&files, &mut present, most);
+            ok(wal::recover_with_segment_size(&dir, 4096, &mut handler));
+        }
+        let db = open(&dir);
+        let tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)) == rows);
+    }
+}
+
+/// The server decides how much log to keep, and asks at every commit. Nothing
+/// goes that recovery needs, whatever is asked for.
+#[test]
+fn prune_waits_for_the_checkpoint() {
+    let dir = scratch("prune");
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, tid) = setup(&db);
+    let fill = || { let mut tx = ok(db.begin()); for n in 0..200 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
+    let first = || ok(fs::read_dir(format!("{}/wal", dir))).map(|e| ok(ok(e).file_name().into_string())).min();
+    let start = first();
+    fill();
+    assert!(ok(db.prune(u64::MAX)) == ok(ok(Control::read(&dir)).ok_or(())).redo_lsn);
+    let kept = first();
+    fill();
+    ok(db.prune(u64::MAX));
+    assert!(first() == kept);
+    ok(db.checkpoint());
+    // A standby still needs the old ones.
+    ok(db.prune(0));
+    assert!(first() == kept);
+    let redo = ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    assert!(ok(db.prune(u64::MAX)) == redo);
+    assert!(first() > kept && first() >= start && first() <= Some(format!("{:016X}", redo)));
+    drop(db);
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 401);
+}
+
+/// A checkpoint beside an open transaction leaves the start of recovery where
+/// it was, so it may not put off the next one that moves it.
+#[test]
+fn a_fuzzy_checkpoint_puts_nothing_off() {
+    let dir = scratch("put-off");
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true };
+    let db = ok(Store::open_managed(&dir, options, || Ok(None)));
+    let (rel, _) = setup(&db);
+    while ok(db.tend()) {}
+    let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;
+    let start = redo();
+    let mut tx = ok(db.begin());
+    for n in 0..400 { ok(tx.insert(rel, &row(n))); }
+    ok(db.checkpoint_soon());
+    assert!(redo() == start);
+    ok(tx.commit());
+    assert!(ok(db.tend()));
+    let next = redo();
+    assert!(next > start && !ok(db.tend()));
+    ok(db.checkpoint_soon());
+    assert!(redo() > next);
 }
 
 #[test]
@@ -322,6 +452,55 @@ fn checkpoint_then_more_work_and_torn_page() {
     let db = open(&dir);
     let tx = ok(db.begin());
     assert!(ok(tx.get(rel, tid)) == Some(row(8)));
+}
+
+#[test]
+fn checkpoints_beside_writers() {
+    let dir = scratch("tended");
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true };
+    let db = ok(Store::open(&dir, options));
+    assert!(!ok(db.tend()));
+    let (rel, tid) = setup(&db);
+    let done = Arc::new(AtomicBool::new(false));
+    let (other, stop) = (db.clone(), done.clone());
+    let worker = std::thread::spawn(move || {
+        let mut made = 0;
+        while !stop.load(Ordering::Acquire) {
+            if ok(other.tend()) { made += 1; }
+        }
+        made
+    });
+    let mut rows = vec![(tid, row(1))];
+    for n in 0..400 {
+        let mut tx = ok(db.begin());
+        let spare = ok(tx.create_relation());
+        for _ in 0..20 { ok(tx.insert(spare, &row(n))); }
+        rows.push((ok(tx.insert(rel, &row(n))), row(n)));
+        ok(tx.commit());
+        let mut tx = ok(db.begin());
+        ok(tx.drop_relation(spare));
+        ok(tx.commit());
+        let mut tx = ok(db.begin());
+        ok(tx.insert(rel, &row(-1)));
+        ok(tx.delete(rel, tid));
+        ok(tx.abort());
+    }
+    done.store(true, Ordering::Release);
+    assert!(ok(worker.join().map_err(|_| "worker")) > 2);
+    let control = ok(Control::read(&dir));
+    assert!(control.map_or(false, |c| !c.clean_shutdown && c.redo_lsn == c.checkpoint_lsn));
+    // One that is left open when the server is killed.
+    let mut tx = ok(db.begin());
+    ok(tx.delete(rel, tid));
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    drop(tx);
+    drop(db);
+    let db = ok(Store::open(&dir, options));
+    let mut tx = ok(db.begin());
+    rows.sort_by_key(|r| r.0);
+    assert!(ok(tx.scan(rel)) == rows);
+    ok(tx.abort());
+    ok(db.close());
 }
 
 #[test]
@@ -401,7 +580,7 @@ fn shared_leaves_are_charged_once() {
 /// file, and every root still reads exactly its own rows.
 #[test]
 fn images_outgrow_the_budget() {
-    let db = open(&scratch("outgrown"));
+    let db = roomy(&scratch("outgrown"));
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     ok(tx.catalog_put(rel, b"table"));
@@ -749,12 +928,17 @@ fn catalog_index_follows_undo() {
 fn definer(db: &Store, root: &SnapshotGuard) -> Txn {
     let mut tx = Txn::reader(root.clone());
     tx.attach_sequencer(Some(db.sequencer()));
-    tx.participate(locks::Client { manager: Arc::default(), pid: 1, timeout: 0, deadlock: 0,
+    let manager: Arc<locks::Manager> = Arc::default();
+    manager.publish(Some(root.clone()));
+    tx.participate(locks::Client { manager, pid: 1, timeout: 0, deadlock: 0,
         repeatable: false, check: None }, true);
     tx.statement(1, 1 << 20);
     tx.define_privately(true);
     tx
 }
+
+/// Lock an older table as a statement does before it changes it.
+fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 
 fn image(db: &Store, csn: Csn) -> SnapshotGuard {
     let mut tx = ok(db.begin());
@@ -790,6 +974,7 @@ fn private_definitions() {
     let lost = ok(tx.create_relation());
     ok(tx.catalog_put(lost, b"lost"));
     ok(tx.catalog_put(rel, b"changed"));
+    ok(alter(&tx, old));
     ok(tx.catalog_put(old, b"changed"));
     let second = ok(tx.insert(rel, &row(2)));
     assert!(ok(tx.membership(rel, index, &[Value::Int4(2)], second, true)));
@@ -830,6 +1015,881 @@ fn private_definitions() {
     ok(tx.check_index(index));
     let rows = ok(tx.scan(rel));
     assert!(rows.len() == 1 && rows.first().map(|r| r.1.clone()) == Some(row(1)));
+}
+
+/// A large private set goes on to a newer root without its edits being
+/// staged again, also where someone else changed the same relation.
+#[test]
+fn large_sets_move_on() {
+    let db = open(&scratch("move_on"));
+    let (rel, first) = setup(&db);
+    let (other, theirs) = setup(&db);
+    let budget = Budget::new(1 << 22);
+    let mut tx = ok(db.begin());
+    let Some(base) = ok(tx.prepare_image(None,&budget,1,1)) else { panic!("no base"); };
+    ok(tx.commit());
+    // The next root, after someone changed the row at `tid` of `to`.
+    let next = |prior: &SnapshotGuard, to: u32, tid: Tid, csn: Csn| {
+        let mut tx = ok(db.begin());
+        tx.statement(1,budget.limit());
+        let tid = ok(tx.update(to,tid,&row(-9)));
+        let Some(root) = ok(tx.prepare_image(Some(prior),&budget,csn,1)) else { panic!("no root"); };
+        ok(tx.commit());
+        (root,tid)
+    };
+    let mut tx = definer(&db, &base);
+    let made = ok(tx.create_relation());
+    ok(tx.catalog_put(made, b"made"));
+    let mut mine = Vec::new();
+    for n in 0..200 {
+        mine.push((ok(tx.insert(rel, &row(n))),row(n)));
+        ok(tx.insert(made, &row(n)));
+    }
+    let mine_too = ok(tx.scan(made));
+    // What the transaction sees after `add` more rows of its own.
+    let same = |tx: &Txn, mine: &Vec<(Tid,Vec<Value>)>, old: Vec<(Tid,Vec<Value>)>| {
+        let mut all = old;
+        all.extend(mine.iter().cloned());
+        assert!(ok(tx.scan(rel)) == all);
+        assert!(ok(tx.scan(made)) == mine_too);
+        assert!(ok(tx.catalog_scan()).len() == 3);
+    };
+    let (second,theirs) = next(&base,other,theirs,2);
+    ok(tx.repin(second.clone()));
+    same(&tx,&mine,vec![(first,row(1))]);
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    // The older root still has none of it.
+    assert!(ok(Txn::reader(second.clone()).scan(rel)) == vec![(first,row(1))]);
+    for n in 200..300 { mine.push((ok(tx.insert(rel, &row(n))),row(n))); }
+    let Some((gone,_)) = mine.pop() else { panic!("no row"); };
+    ok(tx.delete(rel,gone));
+    same(&tx,&mine,vec![(first,row(1))]);
+    // Now the same relation has a new version of its first row.
+    let (third,first) = next(&second,rel,first,3);
+    ok(tx.repin(third.clone()));
+    same(&tx,&mine,vec![(first,row(-9))]);
+    let mark = tx.mark();
+    let (fourth,theirs) = next(&third,other,theirs,4);
+    ok(tx.delete(rel,first));
+    ok(tx.repin(fourth));
+    same(&tx,&mine,Vec::new());
+    assert!(ok(tx.scan(other)) == vec![(theirs,row(-9))]);
+    ok(tx.rollback_to(mark));
+    same(&tx,&mine,vec![(first,row(-9))]);
+    ok(install(&db, &tx, &mut []));
+    let tx = ok(db.begin());
+    assert!(ok(tx.scan(rel)).len() == mine.len() + 1);
+    assert!(ok(tx.scan(made)).len() == 200);
+}
+
+/// A private index holds every row at once. Equal keys follow the rows to
+/// the addresses that they get at the install, and later rows join them.
+#[test]
+fn private_index() {
+    let dir = scratch("private_index");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let root = image(&db, 1);
+    let mut tx = definer(&db, &root);
+    let rel = ok(tx.create_relation());
+    // Room for the rows and three sets of keys.
+    tx.statement(2, 1 << 24);
+    let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut rows = Vec::new();
+    for n in 0..700i32 {
+        let key = if n % 50 == 0 { Value::Null } else { Value::Int4((700 - n) / 3) };
+        rows.push((vec![key], ok(tx.insert(rel, &row(n)))));
+    }
+    // Moved rows and deleted ones change the order of the addresses.
+    for (_, tid) in rows.iter().take(100) { ok(tx.update(rel, *tid, &row(9000))); }
+    let clash = tx.index_heap(rel, spec("one", true), &rows, || Ok(()));
+    assert!(matches!(clash, Err(e) if e.code == "23505"));
+    let nulls: Vec<_> = rows.iter().filter(|r| r.0.iter().any(|v| v.is_null())).cloned().collect();
+    let sparse = ok(tx.index_heap(rel, spec("nulls", true), &nulls, || Ok(())));
+    let index = ok(tx.index_heap(rel, spec("many", false), &rows, || Ok(())));
+    let count = |tx: &Txn, index: u32| {
+        let mut n = 0;
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |_, _| { n += 1; Ok(true) }));
+        n
+    };
+    assert!(count(&tx, index) == 700 && count(&tx, sparse) == 14);
+    let last = ok(tx.insert(rel, &row(1)));
+    assert!(ok(tx.membership(rel, index, &[Value::Int4(5)], last, true)));
+    // Someone else's commit makes the image anew.
+    let mut other = ok(db.begin());
+    let _ = ok(other.create_relation());
+    ok(other.commit());
+    ok(tx.repin(image(&db, 2)));
+    assert!(count(&tx, index) == 701);
+    ok(install(&db, &tx, &mut []));
+    drop(tx);
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(index, spec("many", false)));
+    ok(tx.open_index(sparse, spec("nulls", true)));
+    ok(tx.check_index(index));
+    ok(tx.check_index(sparse));
+    assert!(count(&tx, index) == 701 && count(&tx, sparse) == 14);
+    let heap: BTreeSet<Tid> = ok(tx.scan(rel)).into_iter().map(|r| r.0).collect();
+    let mut found = BTreeSet::new();
+    ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+        |_, tid| { found.insert(tid); Ok(true) }));
+    assert!(found == heap);
+}
+
+/// A private set with many new rows is installed page by page. It gives the
+/// same rows, index entries and next image as single edits would, follows
+/// savepoints, and leaves nothing behind when it's undone or cut off.
+#[test]
+fn runs_of_new_rows() {
+    let dir = scratch("runs_of_rows");
+    let db = roomy(&dir);
+    let (old, _) = setup(&db);
+    let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut first = Vec::new();
+    for n in -300..0 { first.push(ok(tx.insert(rel, &row(n)))); }
+    let keys: Vec<_> = (-300..0).zip(&first).map(|(n, tid)| (vec![Value::Int4(n)], *tid)).collect();
+    let one = ok(tx.build_index(spec("one", true), &keys));
+    let many = ok(tx.build_index(spec("many", false), &keys));
+    // Slots to take again.
+    for (key, tid) in keys.iter().skip(20).step_by(2) {
+        for index in [one, many] { assert!(ok(tx.index_edit(index, key, *tid, false))); }
+        ok(tx.delete(rel, *tid));
+    }
+    ok(tx.commit());
+    let content = |tx: &Txn| {
+        let mut rows = ok(tx.scan(rel));
+        for index in [one, many] {
+            if !tx.read_view() { ok(tx.check_index(index)); }
+            let mut tids = Vec::new();
+            ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+                |_, tid| { tids.push(tid); Ok(true) }));
+            tids.sort_unstable();
+            assert!(tids == rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
+        rows.sort_by_key(|r| match r.1.first() { Some(Value::Int4(n)) => *n, _ => 0 });
+        rows.into_iter().map(|r| r.1).collect::<Vec<_>>()
+    };
+    let before = content(&ok(db.begin()));
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut reader = ok(db.begin());
+    let Some(root) = ok(reader.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(reader.commit());
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 28);
+    let add = |tx: &mut Txn, n: i32, values: &[Value]| {
+        let tid = ok(tx.insert(rel, values));
+        assert!(ok(tx.membership(rel, one, &[Value::Int4(n)], tid, true)));
+        assert!(ok(tx.membership(rel, many, &[Value::Int4(n % 7)], tid, true)));
+        tid
+    };
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text("w".repeat(n as usize % 300))];
+    let mut expected = before.clone();
+    let mut mark = None;
+    for n in 1..=4000 {
+        if n == 2500 { mark = Some((tx.mark(), expected.clone())); }
+        let values = if n == 1000 { vec![Value::Int4(n), Value::Text("x".repeat(30_000))] } else { wide(n) };
+        let tid = add(&mut tx, n, &values);
+        if n % 900 == 0 {
+            // A row of the run changes, another one goes.
+            ok(tx.update(rel, tid, &[Value::Int4(n), Value::Text("later".to_string())]));
+            expected.push(vec![Value::Int4(n), Value::Text("later".to_string())]);
+        } else if n % 901 == 0 {
+            for (index, key) in [(one, n), (many, n % 7)] {
+                assert!(ok(tx.membership(rel, index, &[Value::Int4(key)], tid, false)));
+            }
+            ok(tx.delete(rel, tid));
+        } else { expected.push(values); }
+    }
+    let Some((mark, half)) = mark else { panic!("no mark"); };
+    let mut writer = ok(db.begin());
+    let start = writer.mark();
+    let mut marks = [mark];
+    ok(tx.replay(&mut writer, &mut marks));
+    assert!(content(&writer) == expected);
+    // Cut off now, nothing of it is left.
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let copy = format!("{}-cut", dir);
+    duplicate(&dir, &copy);
+    let other = roomy(&copy);
+    let reader = ok(other.begin());
+    ok(reader.open_index(one, spec("one", true)));
+    ok(reader.open_index(many, spec("many", false)));
+    assert!(content(&reader) == before);
+    drop(reader);
+    // Back to the savepoint, to the start, and all of it again.
+    for mark in marks { ok(writer.rollback_to(mark)); }
+    assert!(content(&writer) == half);
+    ok(writer.rollback_to(start));
+    assert!(content(&writer) == before);
+    ok(tx.replay(&mut writer, &mut []));
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    assert!(content(&Txn::reader(next)) == expected);
+    let mut late = ok(db.begin());
+    ok(late.insert(old, &row(3)));
+    ok(late.abort());
+    drop(tx);
+    drop(db);
+    let db = roomy(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(one, spec("one", true)));
+    ok(tx.open_index(many, spec("many", false)));
+    assert!(content(&tx) == expected);
+}
+
+/// A private set that removes many rows is installed page by page. Rows in
+/// several parts, new rows between the removed ones, savepoints, undo and a
+/// cut give what single edits would.
+#[test]
+fn runs_of_removed_rows() {
+    let dir = scratch("runs_removed");
+    let db = roomy(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str, unique: bool| btree::Spec { name: name.to_string(), unique,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut rows = Vec::new();
+    for n in 0..5000 {
+        let width = if n % 1000 == 7 { 30_000 } else { n as usize % 200 };
+        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text("w".repeat(width))]))));
+    }
+    let keys = |by: i32| {
+        let mut keys: Vec<_> = rows.iter().map(|(n, tid)| (n % by, *tid)).collect();
+        keys.sort_unstable();
+        keys.into_iter().map(|(n, tid)| (vec![Value::Int4(n)], tid)).collect::<Vec<_>>()
+    };
+    let one = ok(tx.build_index(spec("one", true), &keys(1_000_000)));
+    let many = ok(tx.build_index(spec("many", false), &keys(7)));
+    ok(tx.commit());
+    let content = |tx: &Txn| {
+        let rows = ok(tx.scan(rel));
+        for index in [one, many] {
+            if !tx.read_view() { ok(tx.check_index(index)); }
+            let mut tids = Vec::new();
+            ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+                |_, tid| { tids.push(tid); Ok(true) }));
+            tids.sort_unstable();
+            assert!(tids == rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        }
+        let mut names: Vec<i32> = rows.iter().map(|r| match r.1.first() { Some(Value::Int4(n)) => *n, _ => -1 }).collect();
+        names.sort_unstable();
+        names
+    };
+    let before = content(&ok(db.begin()));
+    assert!(before.len() == 5000);
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut reader = ok(db.begin());
+    let Some(root) = ok(reader.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(reader.commit());
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 28);
+    let mut mark = None;
+    let mut half = Vec::new();
+    let mut expected = Vec::new();
+    for (n, tid) in &rows {
+        if *n == 3000 {
+            mark = Some(tx.mark());
+            half = expected.clone();
+            half.extend(3000..5000);
+            half.sort_unstable();
+        }
+        // A few stay, and a new row now and then ends a run.
+        if n % 10 == 9 && *n < 2000 { expected.push(*n); continue; }
+        for (index, key) in [(one, *n), (many, n % 7)] {
+            assert!(ok(tx.membership(rel, index, &[Value::Int4(key)], *tid, false)));
+        }
+        ok(tx.delete(rel, *tid));
+        if n % 700 == 0 {
+            let name = 10_000 + n;
+            let tid = ok(tx.insert(rel, &row(name)));
+            assert!(ok(tx.membership(rel, one, &[Value::Int4(name)], tid, true)));
+            assert!(ok(tx.membership(rel, many, &[Value::Int4(name % 7)], tid, true)));
+            expected.push(name);
+        }
+    }
+    expected.sort_unstable();
+    let Some(mark) = mark else { panic!("no mark"); };
+    let mut writer = ok(db.begin());
+    let start = writer.mark();
+    let mut marks = [mark];
+    ok(tx.replay(&mut writer, &mut marks));
+    assert!(content(&writer) == expected);
+    // Cut off now, everything is back.
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let copy = format!("{}-cut", dir);
+    duplicate(&dir, &copy);
+    let other = roomy(&copy);
+    let reader = ok(other.begin());
+    ok(reader.open_index(one, spec("one", true)));
+    ok(reader.open_index(many, spec("many", false)));
+    assert!(content(&reader) == before);
+    drop(reader);
+    for mark in marks { ok(writer.rollback_to(mark)); }
+    assert!(content(&writer) == half);
+    ok(writer.rollback_to(start));
+    assert!(content(&writer) == before);
+    ok(tx.replay(&mut writer, &mut []));
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    assert!(content(&Txn::reader(next)) == expected);
+    drop(tx);
+    drop(db);
+    let db = roomy(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(one, spec("one", true)));
+    ok(tx.open_index(many, spec("many", false)));
+    assert!(content(&tx) == expected);
+}
+
+/// A cleared table has a new file: its new rows, savepoints, undo and a cut
+/// give what removing each row would, privately and on the serialized path.
+#[test]
+fn cleared_tables() {
+    let dir = scratch("cleared");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = btree::Spec { name: "one".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut keys = Vec::new();
+    for n in 0..3000 { keys.push((vec![Value::Int4(n)], ok(tx.insert(rel, &row(n))))); }
+    let index = ok(tx.build_index(spec.clone(), &keys));
+    ok(tx.commit());
+    let content = |tx: &Txn| {
+        let rows = ok(tx.scan(rel));
+        if !tx.read_view() { ok(tx.check_index(index)); }
+        let mut tids = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |_, tid| { tids.push(tid); Ok(true) }));
+        tids.sort_unstable();
+        assert!(tids == rows.iter().map(|r| r.0).collect::<Vec<_>>());
+        let mut names: Vec<i32> = rows.iter().map(|r| match r.1.first() { Some(Value::Int4(n)) => *n, _ => -1 }).collect();
+        names.sort_unstable();
+        names
+    };
+    let before = content(&ok(db.begin()));
+    let fill = |tx: &mut Txn, from: i32, count: i32| {
+        let mut keys = Vec::new();
+        for n in from..from + count { keys.push((ok(spec.key(&[Value::Int4(n)])), ok(tx.insert(rel, &row(n))))); }
+        ok(tx.refill_index(rel, index, keys, || Ok(())));
+    };
+    // By the writer itself.
+    let mut tx = ok(db.begin());
+    let start = tx.mark();
+    assert!(ok(tx.clear_table(rel, &[index])));
+    assert!(content(&tx).is_empty());
+    fill(&mut tx, 5000, 100);
+    let mark = tx.mark();
+    assert!(ok(tx.clear_table(rel, &[index])));
+    fill(&mut tx, 7000, 5);
+    assert!(content(&tx) == (7000..7005).collect::<Vec<_>>());
+    ok(tx.rollback_to(mark));
+    assert!(content(&tx) == (5000..5100).collect::<Vec<_>>());
+    ok(tx.rollback_to(start));
+    assert!(content(&tx) == before);
+    ok(tx.abort());
+    // In a private set, whose image follows without reading the store.
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut reader = ok(db.begin());
+    let Some(root) = ok(reader.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(reader.commit());
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 28);
+    // Without a lock on the table it can't.
+    assert!(!ok(tx.clear_table(rel, &[index])));
+    ok(tx.alter_lock(rel, &[index], locks::EXCLUSIVE, "t"));
+    assert!(ok(tx.clear_table(rel, &[index])));
+    assert!(content(&tx).is_empty());
+    fill(&mut tx, 9000, 400);
+    let expected = content(&tx);
+    assert!(expected == (9000..9400).collect::<Vec<_>>());
+    assert!(content(&Txn::reader(root.clone())) == before);
+    let mut writer = ok(db.begin());
+    let start = writer.mark();
+    ok(tx.replay(&mut writer, &mut []));
+    assert!(content(&writer) == expected);
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let copy = format!("{}-cut", dir);
+    duplicate(&dir, &copy);
+    let other = open(&copy);
+    let reader = ok(other.begin());
+    ok(reader.open_index(index, spec.clone()));
+    assert!(content(&reader) == before);
+    drop(reader);
+    ok(writer.rollback_to(start));
+    assert!(content(&writer) == before);
+    ok(tx.replay(&mut writer, &mut []));
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    assert!(content(&Txn::reader(next)) == expected);
+    drop(tx);
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(index, spec.clone()));
+    assert!(content(&tx) == expected);
+}
+
+/// Rows and pairs added together leave the same as one by one, in tables of
+/// others and one's own, also after going back to a savepoint.
+#[test]
+fn many_like_one_by_one() {
+    let dir = scratch("many_rows");
+    let db = open(&dir);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let old = ok(tx.create_relation());
+    let tid = ok(tx.insert(old, &row(-1)));
+    let index = ok(tx.build_index(spec("one"), &[(vec![Value::Int4(-1)], tid)]));
+    let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 28), 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let mut single = definer(&db, &root);
+    let mut many = definer(&db, &root);
+    let mut made = Vec::new();
+    for tx in [&mut single, &mut many] {
+        tx.statement(1, 1 << 28);
+        let rel = ok(tx.create_relation());
+        made.push((rel, ok(tx.index_heap(rel, spec("two"), &[], || Ok(())))));
+    }
+    let content = |tx: &Txn, rel: u32, index: u32| {
+        let rows = ok(tx.scan(rel));
+        let mut keys = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |key, tid| { keys.push((key.to_vec(), tid)); Ok(true) }));
+        assert!(rows.len() == keys.len());
+        (rows, keys)
+    };
+    let add = |single: &mut Txn, many: &mut Txn, from: i32, to: i32| {
+        for n in 0..2 {
+            let (a, b) = if n == 0 { ((old, index), (old, index)) } else { (made[0], made[1]) };
+            let rows: Vec<Vec<Value>> = (from..to).map(|n| row(if n % 2 == 0 { n } else { 100_000 - n })).collect();
+            let key = |r: &Vec<Value>| r.iter().take(1).cloned().collect::<Vec<_>>();
+            for r in &rows {
+                let tid = ok(single.insert(a.0, r));
+                assert!(ok(single.membership(a.0, a.1, &key(r), tid, true)));
+            }
+            let encoded: Vec<_> = rows.iter().map(|r| ok(many.encoded_key(b.1, &key(r)))).collect();
+            assert!(many.gathers(b.0));
+            let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, Arc::new(k.clone()))).collect();
+            assert!(ok(many.lock_free_keys(&locks, 0)) == locks.len());
+            let lacks = |tx: &Txn, keys: &[Vec<u8>]| {
+                let mut keys: Vec<&Vec<u8>> = keys.iter().collect();
+                keys.sort();
+                ok(tx.lacks_keys(b.1, &keys))
+            };
+            for k in &encoded { assert!(!ok(many.has_key(b.1, k))); }
+            assert!(lacks(&many, &encoded) && lacks(&many, &[]));
+            let tids = ok(many.insert_many(b.0, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
+            let pairs = encoded.iter().zip(&rows).zip(&tids).map(|((k, r), tid)| (k.clone(), Arc::new(key(r)), *tid)).collect();
+            ok(many.pair_many(b.0, b.1, pairs));
+            for k in &encoded {
+                assert!(ok(many.has_key(b.1, k)));
+                // Alone, and behind keys that nobody has.
+                assert!(!lacks(&many, std::slice::from_ref(k)));
+                assert!(!lacks(&many, &[ok(many.encoded_key(b.1, &[Value::Int4(-5)])), k.clone(), ok(many.encoded_key(b.1, &[Value::Int4(-7)]))]));
+            }
+        }
+    };
+    let same = |single: &Txn, many: &Txn| {
+        assert!(content(single, old, index) == content(many, old, index));
+        assert!(content(single, made[0].0, made[0].1) == content(many, made[1].0, made[1].1));
+    };
+    add(&mut single, &mut many, 0, 700);
+    same(&single, &many);
+    let marks = (single.mark(), many.mark());
+    let before = content(&many, old, index);
+    add(&mut single, &mut many, 700, 703);
+    add(&mut single, &mut many, 703, 2703);
+    same(&single, &many);
+    ok(single.rollback_to(marks.0));
+    ok(many.rollback_to(marks.1));
+    same(&single, &many);
+    assert!(content(&many, old, index) == before);
+    add(&mut single, &mut many, 5000, 5400);
+    same(&single, &many);
+    let expected = content(&many, old, index).0.len();
+    let mut writer = ok(db.begin());
+    ok(many.replay(&mut writer, &mut []));
+    ok(writer.check_index(index));
+    assert!(ok(writer.scan(old)).len() == expected);
+    ok(writer.commit());
+}
+
+/// The writer on the serialized path adds rows and pairs together too: in
+/// their order, also around long rows, and a savepoint takes them back.
+#[test]
+fn many_on_the_serialized_path() {
+    let dir = scratch("many_stored");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: name == "one",
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let one = ok(tx.index_heap(rel, spec("one"), &[], || Ok(())));
+    let two = ok(tx.index_heap(rel, spec("two"), &[], || Ok(())));
+    assert!(tx.gathers(rel));
+    let key = |n: i32| vec![Value::Int4(n)];
+    let made = |from: i32, to: i32| (from..to).map(|n| {
+        let size = if n % 250 == 3 { 30_000 } else { n as usize % 300 };
+        vec![Value::Int4(n), Value::Text("w".repeat(size))]
+    }).collect::<Vec<Vec<Value>>>();
+    let add = |tx: &mut Txn, from: i32, to: i32| {
+        let rows = made(from, to);
+        let keys: Vec<_> = (from..to).map(|n| ok(tx.encoded_key(one, &key(n)))).collect();
+        for k in &keys { assert!(!ok(tx.has_key(one, k))); }
+        let tids = ok(tx.insert_many(rel, &rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>()));
+        assert!(tids.len() == rows.len());
+        for (row, tid) in rows.iter().zip(&tids) { assert!(ok(tx.get(rel, *tid)).as_ref() == Some(row)); }
+        let pairs = keys.iter().zip(from..to).zip(&tids).map(|((k, n), tid)| (k.clone(), Arc::new(key(n)), *tid)).collect();
+        ok(tx.pair_many(rel, one, pairs));
+        let mut pairs = Vec::new();
+        for (n, tid) in (from..to).zip(&tids) { pairs.push((ok(tx.encoded_key(two, &key(n % 7))), Arc::new(key(n % 7)), *tid)); }
+        ok(tx.pair_many(rel, two, pairs));
+        for k in &keys { assert!(ok(tx.has_key(one, k))); }
+    };
+    let same = |tx: &Txn, until: i32| {
+        let rows = ok(tx.scan(rel));
+        for index in [one, two] {
+            ok(tx.check_index(index));
+            let mut tids = Vec::new();
+            ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+                |_, tid| { tids.push(tid); Ok(true) }));
+            tids.sort_unstable();
+            let mut all: Vec<Tid> = rows.iter().map(|r| r.0).collect();
+            all.sort_unstable();
+            assert!(tids == all);
+        }
+        let mut rows: Vec<Vec<Value>> = rows.into_iter().map(|r| r.1).collect();
+        rows.sort_by_key(|r| match r.first() { Some(Value::Int4(n)) => *n, _ => 0 });
+        assert!(rows == made(0, until));
+    };
+    add(&mut tx, 0, 900);
+    same(&tx, 900);
+    let mark = tx.mark();
+    add(&mut tx, 900, 901);
+    add(&mut tx, 901, 2300);
+    same(&tx, 2300);
+    ok(tx.rollback_to(mark));
+    same(&tx, 900);
+    add(&mut tx, 900, 1500);
+    same(&tx, 1500);
+    ok(tx.commit());
+    let mut tx = ok(db.begin());
+    add(&mut tx, 1500, 1800);
+    ok(tx.abort());
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    ok(tx.open_index(one, spec("one")));
+    ok(tx.open_index(two, spec("two")));
+    same(&tx, 1500);
+}
+
+/// A load that will outgrow the private set is denied early, one that fits
+/// goes on.
+#[test]
+fn loads_that_do_not_fit() {
+    let db = open(&scratch("foreseen"));
+    let (rel, _) = setup(&db);
+    let root = image(&db, 1);
+    let mut tx = definer(&db, &root);
+    tx.statement(1, 1 << 24);
+    ok(tx.insert(rel, &row(0)));
+    let before = tx.staged_bytes();
+    for n in 1..=1000 { ok(tx.insert(rel, &row(n))); }
+    ok(tx.foresee(before, 1000, 1000));
+    ok(tx.foresee(before, 1000, 2000));
+    ok(tx.foresee(before, 0, 1_000_000));
+    assert!(!tx.denied());
+    assert!(matches!(tx.foresee(before, 1000, 1_000_000), Err(e) if e.code == "53200"));
+    assert!(tx.denied());
+    // The writer on the serialized path has no such limit.
+    drop(tx);
+    let mut tx = ok(db.begin());
+    let before = tx.staged_bytes();
+    ok(tx.insert(rel, &row(1)));
+    ok(tx.foresee(before, 1, 1_000_000_000));
+    ok(tx.abort());
+}
+
+/// An index built from encoded keys, on both paths, and one that is cancelled.
+#[test]
+fn index_from_encoded_keys() {
+    let dir = scratch("encoded_keys");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = btree::Spec { name: "one".to_string(), unique: true,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let root = image(&db, 1);
+    let mut private = definer(&db, &root);
+    private.statement(1, 1 << 24);
+    let mut made = Vec::new();
+    let fill = |tx: &mut Txn| {
+        let rel = ok(tx.create_relation());
+        let mut keys = Vec::new();
+        for n in 0..1500 { keys.push((ok(spec.key(&[Value::Int4(n)])), ok(tx.insert(rel, &row(n))))); }
+        (rel, keys)
+    };
+    let whole = |tx: &Txn, index: u32, keys: &Vec<(Vec<u8>, Tid)>| {
+        let mut found = Vec::new();
+        ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+            |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }));
+        assert!(&found == keys);
+    };
+    let (rel, keys) = fill(&mut private);
+    let index = ok(private.index_keys(rel, spec.clone(), keys.clone(), || Ok(())));
+    assert!(!private.denied());
+    whole(&private, index, &keys);
+    ok(install(&db, &private, &mut []));
+    drop(private);
+    made.push(index);
+    let mut tx = ok(db.begin());
+    let (rel, keys) = fill(&mut tx);
+    let start = tx.mark();
+    let mut calls = 0;
+    let result = tx.index_keys(rel, spec.clone(), keys.clone(), || {
+        calls += 1;
+        if calls == 3 { Err(SqlError::new("57014", "cancelled".to_string())) } else { Ok(()) }
+    });
+    assert!(matches!(result, Err(e) if e.code == "57014"));
+    ok(tx.rollback_to(start));
+    let index = ok(tx.index_keys(rel, spec.clone(), keys.clone(), || Ok(())));
+    whole(&tx, index, &keys);
+    made.push(index);
+    ok(tx.commit());
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    for index in made {
+        ok(tx.open_index(index, spec.clone()));
+        ok(tx.check_index(index));
+    }
+    whole(&tx, index, &keys);
+}
+
+const FILLED: i32 = 16_000;
+
+/// Keys of 300 bytes, so that the index has more leaves than are logged
+/// together.
+fn wide_key(n: i32) -> Vec<Value> { vec![Value::Text(format!("{:0300}", n))] }
+
+fn filled_spec(wide: bool) -> btree::Spec {
+    let ty = if wide { types::Type::Text } else { types::Type::Int4 };
+    btree::Spec { name: format!("filled {}", wide), unique: wide, columns: vec![btree::Column { ty, desc: false, nulls_first: false }] }
+}
+
+/// For many rows. With `open`, about each page and each few records of the
+/// log wait for the disk.
+fn roomy(path: &str) -> Store {
+    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+}
+
+fn pairs_of(tx: &Txn, index: u32) -> Vec<(Vec<u8>, Tid)> {
+    let mut found = Vec::new();
+    ok(tx.range(index, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward,
+        |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }));
+    found
+}
+
+/// A new row with its pairs in both indexes.
+fn add_filled(tx: &mut Txn, (rel, wide, narrow): (u32, u32, u32), n: i32) -> Tid {
+    let tid = ok(tx.insert(rel, &row(n)));
+    assert!(ok(tx.membership(rel, wide, &wide_key(n), tid, true)));
+    assert!(ok(tx.membership(rel, narrow, &[Value::Int4(n % 9)], tid, true)));
+    tid
+}
+
+/// A table with two indexes, and the start of a commit that brings many rows.
+/// Returns the store, the three relations, the private transaction and the
+/// transaction that has installed it with this many helpers.
+fn filled(dir: &str, helpers: usize) -> (Store, (u32, u32, u32), SnapshotGuard, Txn, u64) {
+    let db = roomy(dir);
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let all = (rel, ok(tx.index_heap(rel, filled_spec(true), &[], || Ok(()))), ok(tx.index_heap(rel, filled_spec(false), &[], || Ok(()))));
+    let Some(root) = ok(tx.prepare_image(None, &Budget::new(1 << 30), 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let mut private = definer(&db, &root);
+    private.statement(1, 1 << 30);
+    // Not in the order of the keys.
+    for n in 0..FILLED { let _ = add_filled(&mut private, all, (n * 7) % FILLED); }
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    duplicate(dir, &format!("{}-before", dir));
+    let from = ok(db.inner.wal.end_lsn());
+    let mut writer = ok(db.begin());
+    writer.helpers = helpers;
+    let start = writer.mark();
+    ok(private.replay(&mut writer, &mut []));
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let _ = fs::remove_dir_all(format!("{}-log", dir));
+    duplicate(&format!("{}/wal", dir), &format!("{}-log", dir));
+    // Taken back and done again, it's the same.
+    let whole = |tx: &Txn| {
+        assert!(ok(tx.scan(rel)).len() == FILLED as usize);
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            let pairs = pairs_of(tx, index);
+            assert!(pairs.len() == FILLED as usize && pairs.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+        }
+    };
+    whole(&writer);
+    ok(writer.rollback_to(start));
+    assert!(ok(writer.scan(rel)).is_empty() && pairs_of(&writer, all.1).is_empty() && pairs_of(&writer, all.2).is_empty());
+    ok(private.replay(&mut writer, &mut []));
+    whole(&writer);
+    (db, all, root, writer, from)
+}
+
+/// The files of the log, without what comes before `from`: commits have
+/// their time in them.
+fn log_of(dir: &str, from: u64) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for item in ok(fs::read_dir(format!("{}-log", dir))) {
+        let item = ok(item);
+        let name = ok(item.file_name().into_string());
+        let mut bytes = ok(fs::read(item.path()));
+        let start = ok(u64::from_str_radix(&name, 16));
+        for b in bytes.iter_mut().take(from.saturating_sub(start) as usize) { *b = 0; }
+        out.push((name, bytes));
+    }
+    out.sort();
+    out
+}
+
+/// An index without pairs that gets many is built from its leaves up when
+/// they are installed. Threads that help don't change the log. Wherever a
+/// crash cuts it off, the index is empty again and can be filled.
+#[test]
+fn new_indexes_are_filled_at_once() {
+    let (alone, helped) = (scratch("filled_alone"), scratch("filled_helped"));
+    let (db, _, _, mut writer, first) = filled(&alone, 0);
+    ok(writer.commit());
+    drop(db);
+    let (db, all, root, mut writer, from) = filled(&helped, 3);
+    assert!(from == first && log_of(&helped, from) == log_of(&alone, from));
+    let log = log_of(&helped, 0);
+    // The next image has the same pairs as the pages.
+    let budget = Budget::new(1 << 28).shadowed();
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let stored = ok(db.begin());
+    let reader = Txn::reader(next);
+    for index in [all.1, all.2] { assert!(pairs_of(&reader, index) == pairs_of(&stored, index)); }
+    drop(reader);
+    drop(stored);
+    drop(db);
+    let db = roomy(&helped);
+    let tx = ok(db.begin());
+    ok(tx.open_index(all.1, filled_spec(true)));
+    ok(tx.open_index(all.2, filled_spec(false)));
+    for index in [all.1, all.2] {
+        ok(tx.check_index(index));
+        assert!(pairs_of(&tx, index).len() == FILLED as usize);
+    }
+    drop(tx);
+    drop(db);
+    // The log as far as it had got, from nothing of the load to all but its decision.
+    let end: usize = log.iter().map(|(name, bytes)| {
+        let used = bytes.len().saturating_sub(bytes.iter().rev().take_while(|b| **b == 0).count());
+        if used == 0 { 0 } else { ok(usize::from_str_radix(name, 16)).saturating_add(used) }
+    }).max().unwrap_or(0);
+    let from = from as usize;
+    assert!(end > from + (1 << 22));
+    let most = 24;
+    for step in 0..=most {
+        // Most cuts are near the end, where the metapages are.
+        let left = (end - from) * (most - step) * (most - step) / (most * most);
+        let cut = end - left;
+        let copy = format!("{}-cut{}", helped, step);
+        duplicate(&format!("{}-before", helped), &copy);
+        for (name, bytes) in &log {
+            let at = ok(usize::from_str_radix(name, 16));
+            let mut bytes = bytes.clone();
+            for b in bytes.iter_mut().skip(cut.saturating_sub(at)) { *b = 0; }
+            if at < cut { ok(fs::write(format!("{}/wal/{}", copy, name), bytes)); }
+        }
+        let db = roomy(&copy);
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(all.1, filled_spec(true)));
+        ok(tx.open_index(all.2, filled_spec(false)));
+        assert!(ok(tx.scan(all.0)).is_empty());
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            assert!(pairs_of(&tx, index).is_empty());
+        }
+        for n in 0..40 { let _ = add_filled(&mut tx, all, n); }
+        for index in [all.1, all.2] {
+            ok(tx.check_index(index));
+            assert!(pairs_of(&tx, index).len() == 40);
+        }
+        ok(tx.commit());
+        drop(db);
+        ok(fs::remove_dir_all(&copy));
+    }
+}
+
+/// The image after an index was built has the pairs that the build knew,
+/// with what the transaction changed later, and not those of an index that
+/// it dropped again.
+#[test]
+fn images_share_the_keys_of_a_build() {
+    let dir = scratch("shared_keys");
+    let db = open(&dir);
+    let _ = setup(&db);
+    let spec = |name: &str| btree::Spec { name: name.to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    let mut keys = Vec::new();
+    for n in 0..3000 { keys.push((ok(spec("a").key(&[Value::Int4(n % 1000)])), ok(tx.insert(rel, &row(n))))); }
+    ok(tx.commit());
+    keys.sort();
+    let budget = Budget::new(1 << 26).shadowed();
+    let mut tx = ok(db.begin());
+    let Some(root) = ok(tx.prepare_image(None, &budget, 1, 1)) else { panic!("no image"); };
+    ok(tx.commit());
+    let build = |tx: &mut Txn| {
+        let kept = ok(tx.index_keys(rel, spec("kept"), keys.clone(), || Ok(())));
+        let gone = ok(tx.index_keys(rel, spec("gone"), keys.clone(), || Ok(())));
+        for n in 0..20 {
+            let tid = ok(tx.insert(rel, &row(n)));
+            assert!(ok(tx.membership(rel, kept, &[Value::Int4(n * 50)], tid, true)));
+        }
+        ok(tx.drop_relation(gone));
+        kept
+    };
+    // On the serialized path, and in a private transaction.
+    let mut writer = ok(db.begin());
+    writer.statement(1, 1 << 26);
+    let first = build(&mut writer);
+    let Some(next) = ok(writer.prepare_image(Some(&root), &budget, 2, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let mut private = definer(&db, &next);
+    private.statement(2, 1 << 26);
+    ok(alter(&private, rel));
+    let second = build(&mut private);
+    let mut writer = ok(db.begin());
+    ok(private.replay(&mut writer, &mut []));
+    let Some(last) = ok(writer.prepare_image(Some(&next), &budget, 3, 1)) else { panic!("no image"); };
+    ok(writer.commit());
+    let stored = ok(db.begin());
+    let reader = Txn::reader(last);
+    for index in [first, second] {
+        ok(stored.check_index(index));
+        let pairs = pairs_of(&stored, index);
+        assert!(pairs.len() == 3020 && pairs == pairs_of(&reader, index));
+    }
 }
 
 /// A sequence made privately counts without the store's counters. A later
@@ -890,13 +1950,67 @@ fn private_names() {
     assert!(matches!(claim(&two, 2200, "t"), Err(e) if e.code == "55P03") && !two.outdated());
     ok(install(&db, &one, &mut []));
     manager.publish(Some(image(&db, 2)));
-    manager.end(1);
+    manager.end(1,true);
     ok(claim(&two, 2200, "unrelated"));
     assert!(!two.outdated() && !two.denied());
     assert!(matches!(claim(&two, 2200, "t"), Err(e) if e.code == "XX000"));
     assert!(two.outdated() && two.denied());
     two.again();
     assert!(!two.outdated() && !two.denied());
+}
+
+/// An older table is changed under its lock. Who comes later waits, and then
+/// starts over; a savepoint that is rolled back gives the lock up.
+#[test]
+fn private_alterations() {
+    let db = open(&scratch("private_alter"));
+    let (rel, tid) = setup(&db);
+    let root = image(&db, 1);
+    let manager: Arc<locks::Manager> = Arc::default();
+    manager.publish(Some(root.clone()));
+    let start = |pid: u32, repeatable: bool| {
+        let mut tx = definer(&db, &root);
+        tx.participate(locks::Client { manager: manager.clone(), pid, timeout: 20, deadlock: 0, repeatable, check: None }, true);
+        tx
+    };
+    // Without the lock the change is refused, and goes to the other path.
+    let mut one = start(1, false);
+    assert!(matches!(one.catalog_put(rel, b"one"), Err(e) if e.code == "25006") && one.denied());
+    one.again();
+    let mark = one.mark();
+    ok(alter(&one, rel));
+    assert!(one.alters(rel) && one.altered().contains(&rel));
+    ok(one.rollback_to(mark));
+    assert!(!one.alters(rel) && one.altered().is_empty());
+    ok(start(2, false).relation(rel, locks::ROW_EXCLUSIVE, locks::WAIT, "table"));
+    assert!(matches!(alter(&one, rel), Err(e) if e.code == "55P03"));
+    manager.end(2,true);
+    one.again();
+    // A comment keeps nobody out and is no news.
+    let quiet = start(3, true);
+    ok(quiet.alter_lock(rel, &[], locks::MAINTAIN, "table"));
+    assert!(quiet.alters(rel) && quiet.altered().is_empty());
+    assert!(matches!(alter(&quiet, rel), Err(e) if e.code == "25006") && quiet.denied());
+    manager.end(3,true);
+    ok(alter(&one, rel));
+    ok(one.delete(rel, tid));
+    ok(one.drop_relation(rel));
+    ok(one.catalog_delete(rel));
+    let two = start(2, false);
+    assert!(matches!(two.relation(rel, locks::ACCESS, locks::WAIT, "table"), Err(e) if e.code == "55P03"));
+    assert!(!two.outdated());
+    ok(install(&db, &one, &mut []));
+    manager.publish(Some(image(&db, 2)));
+    manager.alter(&one.altered(), 2);
+    manager.end(1,true);
+    // Whoever read the table's definition before that commit runs again.
+    assert!(two.relation(rel, locks::ACCESS, locks::WAIT, "table").is_err() && two.outdated());
+    // A kept snapshot still has the table, but can't write to it.
+    let kept = start(4, true);
+    ok(kept.relation(rel, locks::ACCESS, locks::WAIT, "table"));
+    assert!(matches!(kept.relation(rel, locks::ROW_EXCLUSIVE, locks::WAIT, "table"), Err(e) if e.code == "40001"));
+    assert!(ok(kept.scan(rel)).len() == 1);
+    assert!(!ok(db.begin()).has_relation(rel));
 }
 
 /// Two transactions that change one definition: the second one to commit
@@ -907,12 +2021,15 @@ fn private_definitions_conflict() {
     let (rel, _) = setup(&db);
     let root = image(&db, 1);
     let mut one = definer(&db, &root);
+    ok(alter(&one, rel));
     ok(one.catalog_put(rel, b"one"));
     let mut two = definer(&db, &root);
+    ok(alter(&two, rel));
     ok(two.catalog_put(rel, b"two"));
     ok(install(&db, &one, &mut []));
     assert!(matches!(two.repin(image(&db, 2)), Err(e) if e.code == "XX000"));
     let mut two = definer(&db, &root);
+    ok(alter(&two, rel));
     ok(two.catalog_delete(rel));
     assert!(matches!(install(&db, &two, &mut []), Err(e) if e.code == "XX000"));
     let tx = ok(db.begin());
@@ -1217,4 +2334,111 @@ fn rewrite_compacts_or_leaves_all() {
     let db = open(&dir);
     let (after, smaller) = rows(&db);
     assert!(after == before && smaller < size);
+}
+
+/// An image that is made while others commit ends as the store is: rows that
+/// move, come and go, long ones, and tables made, emptied and dropped.
+#[test]
+fn first_images_beside_commits() {
+    let db = roomy(&scratch("first_images"));
+    let spec = btree::Spec { name: "one".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
+    let mut tx = ok(db.begin());
+    let mut tables = Vec::new();
+    for _ in 0..4 {
+        let rel = ok(tx.create_relation());
+        ok(tx.catalog_put(rel, b"table"));
+        let rows: Vec<(i32, Tid)> = (0..2000).map(|n| (n, ok(tx.insert(rel, &wide(n))))).collect();
+        let keys: Vec<_> = rows.iter().map(|(n, tid)| (vec![Value::Int4(*n)], *tid)).collect();
+        let index = ok(tx.build_index(spec.clone(), &keys));
+        tables.push((rel, index, rows));
+    }
+    ok(tx.commit());
+    let budget = Budget::new(1 << 28).shadowed();
+    let mut seed = 5u64;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % below
+    };
+    for round in 0..4u64 {
+        let Some(mut first) = ok(First::new(&db, &budget, round * 1000 + 1)) else { panic!("no room"); };
+        let mut reads = 0;
+        loop {
+            let mut reader = ok(first.reader(&db));
+            let mut pieces = Vec::new();
+            let mut changes = Vec::new();
+            while let Some(piece) = ok(reader.read()) {
+                pieces.push(piece);
+                reads += 1;
+                if round == 0 || reads > 120 { continue; }
+                let mut tx = ok(db.begin());
+                tx.statement(1, budget.limit());
+                let at = random(tables.len());
+                let whole = random(12);
+                let Some((rel, index, rows)) = tables.get_mut(at) else { panic!("no table"); };
+                if round == 3 && whole == 0 {
+                    assert!(ok(tx.clear_table(*rel, &[*index])));
+                    rows.clear();
+                }
+                for _ in 0..random(20) {
+                    let n = random(5000) as i32;
+                    let key = |n: i32| vec![Value::Int4(n)];
+                    if rows.is_empty() || random(3) == 0 {
+                        let tid = ok(tx.insert(*rel, &wide(n)));
+                        assert!(ok(tx.index_edit(*index, &key(n), tid, true)));
+                        rows.push((n, tid));
+                        continue;
+                    }
+                    let (old, tid) = rows.swap_remove(random(rows.len()));
+                    assert!(ok(tx.index_edit(*index, &key(old), tid, false)));
+                    if random(2) == 0 { ok(tx.delete(*rel, tid)); continue; }
+                    let to = ok(tx.update(*rel, tid, &wide(n)));
+                    assert!(ok(tx.index_edit(*index, &key(n), to, true)));
+                    rows.push((n, to));
+                }
+                // Undone changes are in no list and in no page.
+                if random(5) == 0 {
+                    let mark = tx.mark();
+                    for n in 0..5 { ok(tx.insert(*rel, &wide(n))); }
+                    ok(tx.rollback_to(mark));
+                }
+                if round == 3 && random(15) == 0 {
+                    let rel = ok(tx.create_relation());
+                    ok(tx.catalog_put(rel, b"table"));
+                    for n in 0..10 { ok(tx.insert(rel, &wide(n))); }
+                }
+                changes.push(tx.take_changes());
+                ok(tx.commit());
+            }
+            for piece in pieces { ok(first.take(ok(piece.make()))); }
+            for one in changes { assert!(ok(first.follow(one))); }
+            if ok(first.left(&db)) == 0 { break; }
+        }
+        let guard = ok(first.finish(&db));
+        // This compares it with the store.
+        let mut tx = ok(db.begin());
+        let Some(root) = ok(tx.prepare_image(Some(&guard), &budget, round * 1000 + 2, 1)) else { panic!("no image"); };
+        ok(tx.commit());
+        drop(guard);
+        let reader = Txn::reader(root.clone());
+        for (rel, _, rows) in &tables {
+            let mut ids = std::collections::BTreeSet::new();
+            let mut held = ok(reader.scan(*rel));
+            for (tid, _) in &held { assert!(ids.insert(format!("{:?}", ok(root.row_id(*rel, *tid)).unwrap()))); }
+            held.sort_by_key(|row| row.0);
+            let mut want: Vec<_> = rows.iter().map(|(n, tid)| (*tid, wide(*n))).collect();
+            want.sort_by_key(|row| row.0);
+            assert!(held == want);
+        }
+        assert!(ok(reader.catalog_scan()) == ok(ok(db.begin()).catalog_scan()));
+    }
+    assert!(budget.live() == 0);
+    // Changes that don't fit their list are noticed.
+    let Some(mut first) = ok(First::new(&db, &budget, 9999)) else { panic!("no room"); };
+    let mut tx = ok(db.begin());
+    tx.statement(1, 100);
+    for (rel, _, _) in &tables { ok(tx.insert(*rel, &wide(3))); }
+    assert!(!ok(first.follow(tx.take_changes())));
+    ok(tx.abort());
 }

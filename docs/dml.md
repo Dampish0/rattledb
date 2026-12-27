@@ -84,7 +84,8 @@ on a cluster with a synchronous standby, until the standby has the WAL
 through the covering record; a standby promoted after acknowledging the
 commit never reissues those values. A standby reads the counter heap
 directly, so it shows the logged-ahead value with log_cnt 0 as
-PostgreSQL does, and refuses nextval and setval with `25006`; read-only
+PostgreSQL does (the exact value until the first nextval after the
+transaction that made the sequence), and refuses nextval and setval with `25006`; read-only
 transactions also raise `25006`. setval logs the requested state with
 log_cnt 0 and drops the session's cached range. Session-local currval
 and lastval are shared with nested routines and survive rollback.
@@ -121,6 +122,11 @@ counter is rejected. DEFAULT requests generation. Direct values fail with
 of a SELECT to export them. BEFORE ROW triggers run before generation, so
 constraints, excluded and RETURNING see the recomputed values.
 
+`ALTER COLUMN ... SET EXPRESSION AS (...)` replaces the expression and
+recomputes every row, rebuilds the indexes on the column and checks its
+constraints again. `DROP EXPRESSION [IF EXISTS]` makes it an ordinary column
+that keeps its values.
+
 A partial index contains only rows whose predicate evaluates to true.
 Updates remove the old entry and reconsider the new row. The same key
 projection drives initial builds, uniqueness checks and startup audits.
@@ -130,6 +136,15 @@ The engine accepts fillfactor as metadata and uses its normal page layout.
 ALTER TABLE supports compound actions, ADD COLUMN IF NOT EXISTS, DROP
 COLUMN IF EXISTS, ALTER COLUMN TYPE with USING, and RENAME CONSTRAINT.
 A type change evaluates USING against each old tuple and rebuilds indexes.
+ADD COLUMN leaves the rows as they are if all get the same value: no default,
+or one without volatile functions, whose value is computed once and kept with
+the column ([stored form](catalog.md#persistence-and-visibility)). The rows
+are written again for a generated or identity column, a default that calls a
+volatile function or any user-defined one, a column of a user-defined type
+with a default or of a domain, and a value of more than 2,000 bytes. DROP
+COLUMN always writes them again, and `atthasmissing` is false afterwards.
+VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
+it into the rows.
 REINDEX and type changes allocate replacement tree OIDs.
 
 ### Assigning to a part of a column
@@ -183,11 +198,22 @@ hides the statement's own writes from them. Functions follow their
 volatility, except that a STABLE function called in RETURNING sees the
 statement's rows, where PostgreSQL's doesn't.
 
+The sub-queries and STABLE functions of a VALUES list are answered before the
+first row is written; an error among them comes at the turn of its row. So a
+`nextval` in a sub-query that reads a table comes before those of earlier
+rows, where PostgreSQL takes them in the order of the rows. A sub-query over
+no table keeps that order.
+
 INSERT, UPDATE and DELETE support RETURNING expressions, including binary
 portals and PL/pgSQL INTO. UPDATE FROM and DELETE USING materialize the
 source using the SELECT join executor. Each target row uses the first
 match in execution order. Make the match unique for deterministic results.
 A bare star includes joined inputs. Use target_alias.* for only the target.
+
+`COPY (INSERT ... RETURNING ...) TO` sends the rows that the statement
+returns, also for UPDATE, DELETE, MERGE and a WITH that contains one. The
+statement runs like it does alone. Without RETURNING, or with rules that
+make several queries of it or none, it fails with 0A000.
 
 ## Persistence
 
@@ -238,7 +264,9 @@ DROP CONSTRAINT and ALTER COLUMN SET or DROP NOT NULL. NOT VALID skips
 the initial scan. Validation scans existing rows.
 
 Foreign keys require REFERENCES on the parent table or every referenced
-column, plus a primary key or a matching unique index. They
+column, plus a primary key or a matching unique index. A column may have
+another type than its key if both are whole numbers, both are text, or the
+key is `numeric` and the column a whole number. They
 support composite keys, MATCH SIMPLE and FULL, NO ACTION, RESTRICT,
 CASCADE, SET NULL and SET DEFAULT. DELETE actions may name a subset
 of columns for SET NULL or SET DEFAULT. Checks run at statement end.
@@ -270,6 +298,8 @@ TABLE_NAME and CONSTRAINT_NAME for row constraint violations.
 
 TRUNCATE CASCADE emits a notice for each additional table. All target
 tables must pass TRUNCATE checks before the first BEFORE trigger fires.
+Tables of more than a few pages get new, empty files
+([store](store.md#many-rows-at-once)).
 See [query execution](query.md#ctes-and-from) for data-modifying CTEs.
 
 ## Rows written twice

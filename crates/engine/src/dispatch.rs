@@ -7,6 +7,7 @@ impl Engine {
     /// the next statement sees the restored table and index definitions.
     pub fn execute(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
         self.runtime.take_notices();
+        self.frames.clear();
         self.stmt_start = micros()?;
         self.patterns = std::sync::Mutex::new(regex::Cache::new(32));
         self.zone_memo = std::sync::Mutex::new(None);
@@ -52,6 +53,7 @@ impl Engine {
         if self.snapshot_denied() {
             result = Err(SqlError::new("25006", "cannot execute a write in a snapshot reader".to_string()));
         }
+        self.frames.clear();
         self.absorb();
         self.memory.clear();
         if self.runtime.changed() {
@@ -111,6 +113,18 @@ impl Engine {
     pub fn error_notices(&self) -> Vec<Notice> { self.runtime.take_notices() }
 
     pub(crate) fn run(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
+        let opened = self.open_local(statement)?;
+        let before = self.local_edits(statement);
+        let result = self.run_allowed(statement);
+        if opened { self.define_privately(false)?; }
+        if let Some(before) = before {
+            let tx = self.tx()?;
+            if tx.definition_edits() != before { return Err(private_ddl::not_private(&tx)); }
+        }
+        result
+    }
+
+    fn run_allowed(&mut self, statement: &Statement) -> Result<QueryResult, SqlError> {
         // What a nested statement held is given back; a caller that keeps its
         // rows counts them again.
         let _memory = memory::scope(&self.memory);
@@ -123,7 +137,9 @@ impl Engine {
         self.keep_private(statement)?;
         if matches!(statement, Statement::ViewOwner(..) | Statement::Owner(..) | Statement::TypeDdl(..) | Statement::DropType(..) | Statement::View(_) | Statement::Refresh(..) | Statement::AlterView(..) | Statement::DropView(..) | Statement::Temporary(..) | Statement::TableAs(..) | Statement::CreateSchema(..) | Statement::DropSchema(..) | Statement::RenameSchema(..) | Statement::Comment(..) | Statement::Routine(_) | Statement::CreateTable(_) | Statement::DropTable(_)
             | Statement::Alter(..) | Statement::Sequence { .. } | Statement::AlterSequence(..) | Statement::DropSequence(_) | Statement::CreateIndex(_) | Statement::DropIndex(..)
-            | Statement::Reindex(_) | Statement::Cluster(_) | Statement::Statistics(_)) {
+            | Statement::Reindex(_) | Statement::Cluster(_) | Statement::Statistics(_) | Statement::Extension { .. })
+            // Only what a DO block runs may change definitions.
+            && !Self::turns(statement) {
             self.invalidate();
         }
         let standby = self.replication.as_ref().map_or(false, |node| node.standby());
@@ -173,6 +189,7 @@ impl Engine {
             self.settings.note_query();
         }
         if !self.objects.events.is_empty() { return self.run_watched(statement); }
+        if let Some(result) = self.execute_kept(statement)? { return Ok(result); }
         self.run_statement(statement)
     }
 
@@ -193,7 +210,7 @@ impl Engine {
                 for (n,only) in names {
                     self.known_schema(n)?;
                     let t = self.lookup(n)?;
-                    self.table_right(t,if *mode == 0 { "select" } else { "update" },&[])?;
+                    self.require_lock(t,*mode)?;
                     for t in self.below(t,*only) { self.tx()?.relation(t.oid,*mode,u8::from(*nowait),&t.name)?; }
                 }
                 Ok(QueryResult::command("LOCK TABLE".to_string()))
@@ -249,6 +266,7 @@ impl Engine {
             Statement::DeclareCursor(d) => self.declare_cursor(d),
             Statement::Fetch { name, direction, is_move } => self.temporary.cursors.fetch(name, *direction, *is_move),
             Statement::CloseCursor(name) => self.close_cursor(name.as_deref()),
+            Statement::Copy(sql::CopyStatement { source: sql::CopySource::Change(s), input: false, .. }) => self.copy_change(s),
             Statement::Prepare(..) | Statement::Execute(..) | Statement::Deallocate(_) | Statement::Copy(_) =>
                 Err(SqlError::new("0A000", String::from("statement needs a session"))),
             Statement::Explain(e) => self.explain(e),
@@ -284,7 +302,11 @@ impl Engine {
                 Ok(result)
             }
             Statement::Commit | Statement::Rollback | Statement::Chain(_) | Statement::TwoPhase(..) | Statement::Existing(_) => Err(no_transaction()),
-            Statement::Checkpoint => self.checkpoint(),
+            Statement::Checkpoint => {
+                let done = self.may_checkpoint()?;
+                if let Some(store) = &self.store { store.checkpoint()?; }
+                Ok(done)
+            }
         }?;
         if settles { self.settle_comments(anchors)?; }
         Ok(result)
@@ -292,14 +314,12 @@ impl Engine {
 }
 
 impl Engine {
-    /// `CHECKPOINT`: what the store does by itself as the log grows. It is
-    /// fuzzy, so writers go on while it flushes.
-    fn checkpoint(&mut self) -> Result<QueryResult,SqlError> {
+    /// What CHECKPOINT answers, if the user may run it.
+    pub fn may_checkpoint(&self) -> Result<QueryResult,SqlError> {
         if !self.sec().has(self.uid(),roles::CHECKPOINT,"usage") {
             return Err(roles::denied("permission denied to execute CHECKPOINT command".to_string())
                 .with_detail("Only roles with privileges of the \"pg_checkpoint\" role may execute this command.".to_string()));
         }
-        if let Some(store) = &self.store { store.checkpoint()?; }
         Ok(QueryResult::command("CHECKPOINT".to_string()))
     }
 }

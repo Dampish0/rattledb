@@ -197,7 +197,7 @@ fn populate(db: &Engine, record: &Value, h: &Value, declared: u32) -> Res<Value>
         .ok_or_else(|| error("0A000", "rattleDB populates only a named composite type"))?;
     let row = db.populate_row(&json::Json::parse(&h.json(false))?, &fields, base)?;
     let row = fields.iter().zip(row).map(|(f, v)| (f.ty, v)).collect();
-    Ok(Value::Record(oid, row, names))
+    Ok(Value::record(oid, row, names))
 }
 
 /// Runs one of hstore's functions or operators, or `None` if the call is not
@@ -207,7 +207,7 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Option<Res<Value>> 
     use Value::{Array as A, Bool as B, Hstore as H, Null, Record, Text as T};
     Some(match (name, a) {
         ("#=", [record, h, Value::Int4(oid)]) => populate(db, record, h, *oid as u32),
-        ("hstore", [Record(oid, fields, names)]) => Ok(db.record_hstore(*oid, fields, names)),
+        ("hstore", [Record(oid, fields, names)]) => Ok(db.record_hstore(*oid, fields.as_slice(), names)),
         ("hstore", [T(key), value]) => Ok(H(Hstore::new(vec![(key.clone(), types::format_text(value))]))),
         ("hstore", [A(_, keys), values]) => zipped(keys, values),
         ("hstore", [A(_, items)]) => types::hstore_from_array(items).map(H),
@@ -236,8 +236,8 @@ pub(crate) fn apply(db: &Engine, name: &str, a: &[Value]) -> Option<Res<Value>> 
         ("hstore_to_matrix", [H(h)]) => matrix(h, true),
         ("hstore_to_json", [H(h)]) => json::Json::parse(&h.json(false)).map(Value::Json),
         ("hstore_to_json_loose", [H(h)]) => json::Json::parse(&h.json(true)).map(Value::Json),
-        ("hstore_to_jsonb", [H(h)]) => json::Jsonb::parse(&h.json(false)).map(Value::Jsonb),
-        ("hstore_to_jsonb_loose", [H(h)]) => json::Jsonb::parse(&h.json(true)).map(Value::Jsonb),
+        ("hstore_to_jsonb", [H(h)]) => json::Jsonb::parse(&h.json(false)).map(Value::jsonb),
+        ("hstore_to_jsonb_loose", [H(h)]) => json::Jsonb::parse(&h.json(true)).map(Value::jsonb),
         ("hstore", [Null, _] | [_]) if a.first() == Some(&Null) => Ok(Null),
         _ => return None,
     })

@@ -9,6 +9,10 @@ use crate::scratch::Scratch;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use types::Value;
 
+#[path = "first.rs"]
+mod first;
+pub use first::{First, Made, Piece, Reader};
+
 pub type TransactionId = u64;
 pub type CommandId = u64;
 pub type Csn = u64;
@@ -25,7 +29,8 @@ fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_st
 
 #[derive(Clone)]
 struct Index {
-    spec: Spec,
+    /// Shared, as each commit copies the list of the indexes.
+    spec: Arc<Spec>,
     pairs: Pages<Pair>,
 }
 
@@ -33,15 +38,43 @@ struct Index {
 /// A move is one edit even if the heap logged two before-images.
 #[derive(Clone)]
 pub enum Edit {
-    Row(u32, Option<Tid>, Option<(Tid,Vec<u8>)>),
+    Row(u32, Option<Tid>, Option<(Tid,Arc<Vec<u8>>)>),
     Pair(u32, Vec<u8>, Tid, bool),
     /// A new empty heap, or a new empty index. Only private sets hold this
     /// and the two below: the installer's image reads the store instead.
-    Create(u32, Option<Arc<Spec>>),
+    Create(u32),
+    /// A new index with all its entries, in order.
+    Fill(u32, Arc<Spec>, Arc<crate::leaves::Keys>),
     Drop(u32),
+    /// All rows of a heap go at once: it has a new empty file.
+    Clear(u32),
+    /// These entries, in order, in place of all that an index had.
+    Refill(u32, Arc<crate::leaves::Keys>),
+    /// Many new rows of a heap at once, with the pairs of its indexes. Only
+    /// the installer's journal holds this.
+    Load(u32, Box<crate::leaves::Fresh>),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
 }
+
+impl Edit {
+    fn relation(&self) -> u32 {
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
+            | Edit::Load(r,_) | Edit::Define(r,..) => *r }
+    }
+}
+
+/// Rows and index entries that leave an image together.
+#[derive(Default)]
+struct Gone {
+    rows: BTreeMap<u32,Vec<Tid>>,
+    pairs: BTreeMap<u32,Vec<(Vec<u8>,Tid)>>,
+}
+
+/// Fewer edits than this go into an image one by one.
+const FEW: usize = 32;
+/// The most that wait to go in together, since they are all in memory twice.
+const TOGETHER: usize = 16_384;
 
 /// Catalog entries by key.
 pub(crate) type Definitions = BTreeMap<u32,Arc<Vec<u8>>>;
@@ -59,7 +92,9 @@ impl Journal {
     pub fn push(&mut self, edit: Edit) {
         if self.limit == 0 || self.overflow { return; }
         let bytes = match &edit {
-            Edit::Row(_,_,Some((_,v))) | Edit::Pair(_,v,..) => v.len(),
+            Edit::Row(_,_,Some((_,v))) => v.len(),
+            Edit::Pair(_,v,..) => v.len(),
+            // What they say is in the image only.
             _ => 0,
         };
         self.bytes = self.bytes.saturating_add(96).saturating_add(bytes);
@@ -101,9 +136,11 @@ struct Image {
     cut: u64,
     rows: BTreeMap<u32,Pages<Row>>,
     indexes: BTreeMap<u32,Index>,
-    sizes: BTreeMap<u32,i64>,
+    /// Every statement that writes forks the image, and hardly any commit
+    /// changes these two.
+    sizes: Arc<BTreeMap<u32,i64>>,
     /// The physical file that each committed relation was read from.
-    files: BTreeMap<u32,u32>,
+    files: Arc<BTreeMap<u32,u32>>,
     /// The catalog entries of this database and the cluster's.
     catalog: Arc<Definitions>,
     /// Logical size of the complete image, shared leaves included.
@@ -180,6 +217,15 @@ impl Image {
 
     fn apply(&mut self, edit: &Edit, limit: usize) -> Result<(),SqlError> {
         match edit {
+            // A new version in the old one's place changes its leaf once.
+            Edit::Row(rel,Some(tid),Some((to,bytes))) if tid == to => {
+                let old = self.rows.get(rel).ok_or_else(corrupt)?.get(tid)?.ok_or_else(corrupt)?;
+                let row = (*tid,(old.1.0,self.number()?,bytes.clone()));
+                let weight = row.weight();
+                self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
+                self.bytes = self.bytes.checked_sub(old.weight()).ok_or_else(corrupt)?;
+                self.charge(weight,limit)?;
+            }
             Edit::Row(rel,old,new) => {
                 let id = if let Some(tid) = old {
                     let row = self.rows.get_mut(rel).ok_or_else(corrupt)?
@@ -190,7 +236,7 @@ impl Image {
                     RowId { incarnation: *rel, generation: self.generation, slot: self.number()? }
                 };
                 if let Some((tid,bytes)) = new {
-                    let row = (*tid,(id,self.number()?,Arc::new(bytes.clone())));
+                    let row = (*tid,(id,self.number()?,bytes.clone()));
                     let weight = row.weight();
                     let old = self.rows.get_mut(rel).ok_or_else(corrupt)?.change(tid,Some(row),&self.home)?;
                     if old.is_some() { return Err(corrupt()); }
@@ -207,15 +253,33 @@ impl Image {
                 if *add { self.charge(weight,limit)?; }
                 else { self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?; }
             }
-            Edit::Create(rel,spec) => {
-                if self.sizes.insert(*rel,0).is_some() { return Err(corrupt()); }
-                match spec {
-                    Some(spec) => { self.indexes.insert(*rel,Index { spec: (**spec).clone(), pairs: Pages::default() }); }
-                    None => { self.rows.insert(*rel,Pages::default()); }
-                }
+            Edit::Create(rel) => {
+                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
+                self.rows.insert(*rel,Pages::default());
                 self.charge(512,limit)?;
             }
+            Edit::Fill(rel,spec,keys) => {
+                if Arc::make_mut(&mut self.sizes).insert(*rel,0).is_some() { return Err(corrupt()); }
+                let pairs = keys.pages(&self.home)?;
+                let size = pairs.bytes().saturating_add(512);
+                self.indexes.insert(*rel,Index { spec: spec.clone(), pairs });
+                self.charge(size,limit)?;
+            }
             Edit::Drop(rel) => self.remove(*rel),
+            Edit::Clear(rel) => {
+                let rows = std::mem::take(self.rows.get_mut(rel).ok_or_else(corrupt)?);
+                self.bytes = self.bytes.saturating_sub(rows.bytes());
+                Arc::make_mut(&mut self.sizes).insert(*rel,0);
+            }
+            Edit::Refill(rel,keys) => {
+                let pairs = keys.pages(&self.home)?;
+                let size = pairs.bytes();
+                let index = self.indexes.get_mut(rel).ok_or_else(corrupt)?;
+                let old = std::mem::replace(&mut index.pairs,pairs);
+                self.bytes = self.bytes.saturating_sub(old.bytes());
+                Arc::make_mut(&mut self.sizes).insert(*rel,0);
+                self.charge(size,limit)?;
+            }
             Edit::Define(key,before,after) => {
                 let entries = Arc::make_mut(&mut self.catalog);
                 let found = match after {
@@ -224,13 +288,196 @@ impl Image {
                 };
                 if found != *before { return Err(locks::changed()); }
             }
+            // It takes `lay`.
+            Edit::Load(..) => return Err(corrupt()),
         }
         Ok(())
     }
 
+    /// Take in new rows with their pairs, as `apply_all` does with `known`.
+    fn lay(&mut self, rel: u32, fresh: &mut crate::leaves::Fresh, limit: usize) -> Result<(),SqlError> {
+        if self.sizes.contains_key(&rel) {
+            for part in &mut fresh.rows {
+                for row in Arc::make_mut(&mut part.items) {
+                    row.1.0 = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                    row.1.1 = self.number()?;
+                }
+            }
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.lay(&fresh.rows,self.next,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        for (index,parts) in &fresh.pairs {
+            if !self.sizes.contains_key(index) { continue; }
+            let weight = self.indexes.get_mut(index).ok_or_else(corrupt)?.pairs.lay(parts,0,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        Ok(())
+    }
+
+    /// Apply edits, additions together and removals together: a leaf that gets
+    /// or loses many of them is copied once. With `known`, those of relations
+    /// that the image doesn't have are left out: it reads them from the store
+    /// afterwards. A new index that was filled at once needn't be read.
+    fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
+        if edits.len() < FEW {
+            for (_,edit) in edits {
+                if !known || matches!(edit,Edit::Fill(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+            }
+            return Ok(());
+        }
+        let mut rows: BTreeMap<u32,Vec<Row>> = BTreeMap::new();
+        let mut pairs: BTreeMap<u32,Vec<Pair>> = BTreeMap::new();
+        let mut gone = Gone::default();
+        for part in edits.chunks(TOGETHER) {
+            for (_,edit) in part {
+                let rel = edit.relation();
+                if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { continue; }
+                match edit {
+                    Edit::Row(_,Some(tid),None) => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        gone.rows.entry(rel).or_default().push(*tid);
+                        continue;
+                    }
+                    Edit::Pair(_,key,tid,false) => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        gone.pairs.entry(rel).or_default().push((key.clone(),*tid));
+                        continue;
+                    }
+                    _ => self.take(&mut gone)?,
+                }
+                match edit {
+                    Edit::Row(_,None,Some((tid,bytes))) => {
+                        let id = RowId { incarnation: rel, generation: self.generation, slot: self.number()? };
+                        rows.entry(rel).or_default().push((*tid,(id,self.number()?,bytes.clone())));
+                    }
+                    Edit::Pair(_,key,tid,true) => pairs.entry(rel).or_default().push(((key.clone(),*tid),())),
+                    _ => {
+                        self.add(&mut rows,&mut pairs,limit)?;
+                        self.apply(edit,limit)?;
+                    }
+                }
+            }
+            self.add(&mut rows,&mut pairs,limit)?;
+            self.take(&mut gone)?;
+        }
+        Ok(())
+    }
+
+    /// Take out what `gone` holds.
+    fn take(&mut self, gone: &mut Gone) -> Result<(),SqlError> {
+        for (rel,mut tids) in std::mem::take(&mut gone.rows) {
+            tids.sort_unstable();
+            let weight = self.rows.get_mut(&rel).ok_or_else(corrupt)?.cut(&tids,&self.home)?;
+            self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
+        }
+        for (rel,mut keys) in std::mem::take(&mut gone.pairs) {
+            keys.sort_unstable();
+            let weight = self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.cut(&keys,&self.home)?;
+            self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, rows: &mut BTreeMap<u32,Vec<Row>>, pairs: &mut BTreeMap<u32,Vec<Pair>>, limit: usize) -> Result<(),SqlError> {
+        for (rel,mut new) in std::mem::take(rows) {
+            new.sort_by(|a,b| a.0.cmp(&b.0));
+            let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.rows.get_mut(&rel).ok_or_else(corrupt)?.merge(new,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        for (rel,mut new) in std::mem::take(pairs) {
+            new.sort_by(|a,b| a.0.cmp(&b.0));
+            let weight = new.iter().fold(0usize, |n,e| n.saturating_add(e.weight()));
+            self.indexes.get_mut(&rel).ok_or_else(corrupt)?.pairs.merge(new,&self.home)?;
+            self.charge(weight,limit)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `rel` is here exactly what it is in `other`.
+    fn holds(&self, other: &Image, rel: u32) -> bool {
+        self.sizes.get(&rel) == other.sizes.get(&rel) && self.files.get(&rel) == other.files.get(&rel)
+            && match (self.rows.get(&rel),other.rows.get(&rel)) {
+                (Some(a),Some(b)) => a.same(b),
+                (None,None) => true,
+                _ => false,
+            }
+            && match (self.indexes.get(&rel),other.indexes.get(&rel)) {
+                (Some(a),Some(b)) => a.pairs.same(&b.pairs),
+                (None,None) => true,
+                _ => false,
+            }
+    }
+
+    /// Take from `own` what it changed since it was `base`, without making
+    /// each edit again. Where others have changed the same relation, their
+    /// changes go into its pages instead. That is right only if they are no
+    /// more than `most` and nobody changed the same row: otherwise the answer
+    /// is no, and this image is of no use any more.
+    fn adopt(&mut self, base: &Image, own: &Image, most: usize) -> Result<bool,SqlError> {
+        if self.generation != base.generation { return Ok(false); }
+        let defined = !Arc::ptr_eq(&own.catalog,&base.catalog);
+        if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return Ok(false); }
+        let gone = base.sizes.keys().filter(|r| !own.sizes.contains_key(*r));
+        let mut edited = Vec::new();
+        for rel in own.sizes.keys().chain(gone) {
+            if own.holds(base,*rel) { continue; }
+            if self.holds(base,*rel) { edited.push(*rel); }
+            else if !self.blend(base,own,*rel,most)? { return Ok(false); }
+        }
+        for rel in edited {
+            carry(&mut self.rows,&own.rows,rel);
+            carry(&mut self.indexes,&own.indexes,rel);
+            carry(Arc::make_mut(&mut self.sizes),&own.sizes,rel);
+            carry(Arc::make_mut(&mut self.files),&own.files,rel);
+        }
+        if defined { self.catalog = own.catalog.clone(); }
+        self.bytes = self.bytes.saturating_add(own.bytes).saturating_sub(base.bytes);
+        // The next row or version gets a number that none of these has.
+        self.next = self.next.max(own.next);
+        Ok(true)
+    }
+
+    /// Put the edits of `own` and what this image has since `base` together
+    /// in one relation that both have changed.
+    fn blend(&mut self, base: &Image, own: &Image, rel: u32, most: usize) -> Result<bool,SqlError> {
+        let (size,file) = (base.sizes.get(&rel),base.files.get(&rel));
+        if size.is_none() || own.sizes.get(&rel) != size || own.files.get(&rel) != file
+            || !self.sizes.contains_key(&rel) || self.files.get(&rel) != file { return Ok(false); }
+        match (base.rows.get(&rel),own.rows.get(&rel),self.rows.get_mut(&rel)) {
+            (Some(base),Some(own),Some(new)) => {
+                let mut pages = own.clone();
+                if !pages.blend(base,new,most,&self.home)? { return Ok(false); }
+                *new = pages;
+            }
+            (None,None,None) => {}
+            _ => return Ok(false),
+        }
+        match (base.indexes.get(&rel),own.indexes.get(&rel),self.indexes.get_mut(&rel)) {
+            (Some(base),Some(own),Some(new)) => {
+                let mut pages = own.pairs.clone();
+                if !pages.blend(&base.pairs,&new.pairs,most,&self.home)? { return Ok(false); }
+                new.pairs = pages;
+            }
+            (None,None,None) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Note where a relation is and how much space it takes. False if it
+    /// wasn't here before.
+    fn locate(&mut self, rel: u32, phys: u32, size: i64) -> bool {
+        if self.files.get(&rel) != Some(&phys) { Arc::make_mut(&mut self.files).insert(rel,phys); }
+        match self.sizes.get(&rel) {
+            Some(old) if *old == size => true,
+            _ => Arc::make_mut(&mut self.sizes).insert(rel,size).is_some(),
+        }
+    }
+
     fn remove(&mut self, rel: u32) {
-        self.sizes.remove(&rel);
-        self.files.remove(&rel);
+        Arc::make_mut(&mut self.sizes).remove(&rel);
+        Arc::make_mut(&mut self.files).remove(&rel);
         if let Some(rows) = self.rows.remove(&rel) {
             self.bytes = self.bytes.saturating_sub(rows.bytes());
         }
@@ -240,7 +487,8 @@ impl Image {
         self.bytes = self.bytes.saturating_sub(512);
     }
 
-    /// Directory memory is never shared between roots.
+    /// What each root has for itself. Leaves and twigs are charged once
+    /// however many roots share them.
     fn directory(&self) -> usize {
         let pages = self.rows.values().map(|p| p.len())
             .chain(self.indexes.values().map(|i| i.pairs.len()))
@@ -249,8 +497,16 @@ impl Image {
     }
 }
 
+/// Make the entry of `rel` in `to` the one in `from`.
+fn carry<T: Clone>(to: &mut BTreeMap<u32,T>, from: &BTreeMap<u32,T>, rel: u32) {
+    match from.get(&rel) {
+        Some(v) => { to.insert(rel,v.clone()); }
+        None => { to.remove(&rel); }
+    }
+}
+
 /// A root is retained exactly while it is published or borrowed. The
-/// meter charges each leaf once, plus every root's own directory and
+/// meter charges each leaf and twig once, plus every root's own maps and
 /// change list, so retention stays bounded even when every connected
 /// client pins a different cut.
 #[derive(Clone)]
@@ -283,6 +539,10 @@ impl Budget {
         let cache = Arc::new(Cache::new(meter.clone(),share.clone(),scratch));
         Self { total, share, meter, private, cache, shadow }
     }
+
+    /// Compare every image with the store.
+    #[cfg(test)]
+    pub(crate) fn shadowed(mut self) -> Self { self.shadow = true; self }
 
     /// Let images outgrow the budget: what isn't in use goes to a file at
     /// `path`, which takes at most `cap` bytes.
@@ -338,6 +598,27 @@ struct Root {
     charge: usize,
     logical: usize,
     changes: ChangeBatch,
+    /// Which transactions ran when it was published.
+    moment: crate::running::Moment,
+}
+
+impl Root {
+    /// The finished image with its list of changes, which takes `listed` bytes.
+    fn new(mut image: Image, changes: ChangeBatch, listed: usize, budget: &Budget, db: &Shared, s: &State, space: u32) -> Result<Root,SqlError> {
+        image.publish();
+        image.cut = image.next;
+        if budget.shadow { image.check(s,space)?; }
+        let charge = image.directory().checked_add(listed).ok_or_else(full)?;
+        let logical = image.bytes.checked_add(listed).ok_or_else(full)?;
+        let moment = crate::running::Moment::of(db,s,changes.xid,space);
+        // From here the root's drop returns its own charge.
+        budget.meter.add(charge);
+        let root = Root { image, charge, logical, changes, moment };
+        // The directory counts against the cluster cap too.
+        if !budget.cache.trim() { return Err(full()); }
+        budget.meter.note_peak();
+        Ok(root)
+    }
 }
 
 impl Drop for Root {
@@ -349,6 +630,7 @@ pub struct SnapshotGuard(Arc<Root>);
 
 impl SnapshotGuard {
     pub fn changes(&self) -> &ChangeBatch { &self.0.changes }
+    pub(crate) fn moment(&self) -> &crate::running::Moment { &self.0.moment }
     /// Logical size, counting leaves shared with other roots.
     pub fn bytes(&self) -> usize { self.0.logical }
     /// The physical file behind `rel` when this image read it.
@@ -393,6 +675,27 @@ impl SnapshotGuard {
         Ok(found)
     }
 
+    /// Whether an index has none of `keys`, which are in order. New keys
+    /// mostly lie between two old ones or after them all, so one look goes
+    /// for many.
+    pub(crate) fn lacks(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool,SqlError> {
+        let Some(index) = self.0.image.indexes.get(&index) else { return Ok(true); };
+        let mut left = keys;
+        while let Some(first) = left.first() {
+            let mut before = left.len();
+            let mut found = false;
+            index.pairs.walk(Some(&((*first).clone(),(0,0))),false,|((k,_),_)| {
+                if k < *first { return Ok(true); }
+                before = left.partition_point(|key| *key < k);
+                found = left.get(before).map_or(false,|key| *key == k);
+                Ok(false)
+            })?;
+            if found { return Ok(false); }
+            left = left.get(before.max(1)..).unwrap_or_default();
+        }
+        Ok(true)
+    }
+
     /// A new meter for one transaction's private write set.
     pub(crate) fn private_meter(&self) -> Arc<Meter> {
         Arc::new(Meter::new(0,Some(self.0.image.private.clone())))
@@ -410,7 +713,7 @@ impl SnapshotGuard {
         let changes = ChangeBatch { xid:0, csn:prior.csn, end:prior.end, schema:prior.schema,
             reset:false, edits:Vec::new() };
         image.home.meter.add(charge);
-        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes })))
+        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone() })))
     }
 
     /// No other guard or reader shares this root, so it can be staged.
@@ -418,6 +721,15 @@ impl SnapshotGuard {
 
     pub(crate) fn stage(&mut self,edit:&Edit,limit:usize) -> Result<(),SqlError> {
         Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.apply(edit,limit)
+    }
+
+    pub(crate) fn stage_all(&mut self,edits:&[(CommandId,Edit)],limit:usize) -> Result<(),SqlError> {
+        Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.apply_all(edits,limit,false)
+    }
+
+    /// Take over what `own`, a fork of `base` with edits, changed. See `Image::adopt`.
+    pub(crate) fn follow_up(&mut self,base:&Self,own:&Self,most:usize) -> Result<bool,SqlError> {
+        Arc::get_mut(&mut self.0).ok_or_else(corrupt)?.image.adopt(&base.0.image,&own.0.image,most)
     }
 
     pub(crate) fn encoded_key(&self,rel:u32,key:&[Value]) -> Result<Vec<u8>,SqlError> {
@@ -431,8 +743,10 @@ impl SnapshotGuard {
     /// Every version has its own number, even one that a no-op UPDATE
     /// made. A move keeps the ID.
     pub(crate) fn follow(&self, prior:&Self,rel:u32,tid:Tid) -> Result<Option<(Tid,bool)>,SqlError> {
-        let old = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)?.ok_or_else(corrupt)?.1;
+        let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
+        let old = before.get(&tid)?.ok_or_else(corrupt)?.1;
         let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
+        if rows.same(before) { return Ok(Some((tid,false))); }
         if let Some((_,now)) = rows.get(&tid)? {
             if now.0 == old.0 { return Ok(Some((tid,now.1 != old.1))); }
         }
@@ -465,9 +779,13 @@ impl SnapshotGuard {
         self.0.image.sizes.get(&rel).copied().ok_or_else(corrupt)
     }
 
-    pub(crate) fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> {
+    pub(crate) fn get(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>,SqlError> {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.get(&tid)?
-            .map(|(_,(_,_,v))| decode_row(&v)).transpose()
+            .map(|(_,(_,_,v))| crate::codec::decode_wanted(&v,keep)).transpose()
+    }
+
+    pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,Row>,SqlError> {
+        Ok(self.0.image.rows.get(&rel).ok_or_else(corrupt)?.finder())
     }
 
     pub(crate) fn stamp(&self, rel: u32, tid: Tid) -> Result<u32,SqlError> {
@@ -479,10 +797,27 @@ impl SnapshotGuard {
 
     /// Sequence heaps are read through crate::sequence, never the image.
     pub(crate) fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(),SqlError>
-    where F: FnMut(Tid,Vec<Value>) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?
-            .scan(|(tid,(_,_,bytes))| visit(*tid,decode_row(bytes)?))
+    where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes))
     }
+
+    /// `visit` for one part of the rows. See [`crate::leaves::Pages::scan_part`].
+    pub(crate) fn visit_part<F>(&self, rel: u32, part: usize, of: usize, mut visit: F) -> Result<(),SqlError>
+    where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes))
+    }
+
+    /// The leaves with the rows of one part. See [`crate::leaves::Pages::scan_part`].
+    pub(crate) fn leaves<F>(&self, rel: u32, part: usize, of: usize, visit: F) -> Result<(),SqlError>
+    where F: FnMut(&Arc<crate::leaves::Leaf<crate::leaves::Row>>) -> Result<bool,SqlError> {
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.leaves_part(part,of,visit)
+    }
+
+    /// In how many leaves the rows of the relation are.
+    pub fn leaf_count(&self, rel: u32) -> usize { self.0.image.rows.get(&rel).map_or(0, |r| r.leaf_count()) }
+
+    /// About how many rows the relation has, from what they weigh.
+    pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.bytes() / 240) }
 
     pub(crate) fn range_pred(&self, rel: u32, lo: Bound, hi: Bound) -> Result<crate::ssi::RangePred,SqlError> {
         let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
@@ -535,7 +870,7 @@ impl SnapshotGuard {
     }
 
     /// One tuple of this root, as `Txn::get` reads a reader's.
-    pub fn read_row(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> { self.get(rel,tid) }
+    pub fn read_row(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>,SqlError> { self.get(rel,tid,&[]) }
 
     /// One index range of this root, as `Txn::range` reads a reader's.
     pub fn read_range<F>(&self, rel: u32, lo: Bound, hi: Bound, dir: Direction, visit: F) -> Result<(),SqlError>
@@ -546,8 +881,9 @@ impl SnapshotGuard {
 
 impl Txn {
     /// Build while holding the installer lease. Existing memberships are
-    /// updated logically. Newly created heaps and bulk-built indexes need
-    /// a complete scan. A drop removes the whole incarnation.
+    /// updated logically, and an index that was built from its keys takes
+    /// those. A newly created heap needs a complete scan. A drop removes the
+    /// whole incarnation.
     pub fn prepare_image(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
         -> Result<Option<SnapshotGuard>,SqlError> {
         if budget.limit() == 0 || self.journal.overflow { return Ok(None); }
@@ -568,7 +904,7 @@ impl Txn {
         let live = |rel: &u32| s.names.phys(space,*rel).is_some();
         let mut image = match prior {
             Some(root) => root.0.image.clone(),
-            None => Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: BTreeMap::new(), files: BTreeMap::new(), catalog: Arc::default(),
+            None => Image { rows: BTreeMap::new(), indexes: BTreeMap::new(), sizes: Arc::default(), files: Arc::default(), catalog: Arc::default(),
                 generation: csn, next: 0, cut: 0, bytes: 0,
                 home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() },
         };
@@ -578,24 +914,32 @@ impl Txn {
             if budget.hopeless(size) { return Err(full()); }
         }
         let reset = prior.map_or(true, |r| r.changes().schema != schema);
-        for (rel,_) in image.sizes.clone() {
-            if !live(&rel) { image.remove(rel); }
+        for rel in image.sizes.clone().keys() {
+            if !live(rel) { image.remove(*rel); }
         }
         if reset || self.local_write || self.shared_write {
             image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
         }
+        let mut edits = self.journal.edits.as_mut_slice();
+        while let Some(n) = edits.iter().position(|(_,e)| matches!(e,Edit::Load(..))) {
+            let (some,rest) = edits.split_at_mut_checked(n).ok_or_else(corrupt)?;
+            image.apply_all(some,limit,true)?;
+            let Some(((_,load),rest)) = rest.split_first_mut() else { return Err(corrupt()); };
+            if let Edit::Load(rel,fresh) = load { image.lay(*rel,fresh,limit)?; }
+            edits = rest;
+        }
+        image.apply_all(edits,limit,true)?;
+        // An index may have been built and dropped again.
         for (_,edit) in &self.journal.edits {
-            let rel = match edit { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Create(r,_) | Edit::Drop(r) | Edit::Define(r,..) => r };
-            if image.sizes.contains_key(rel) { image.apply(edit,limit)?; }
+            if matches!(edit,Edit::Fill(..)) && !live(&edit.relation()) { image.remove(edit.relation()); }
         }
         for (rel,phys) in s.names.space(space) {
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
             let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
-            image.files.insert(rel,phys);
-            if image.sizes.insert(rel,size).is_some() { continue; }
+            if image.locate(rel,phys,size) { continue; }
             image.charge(512,limit)?;
             if let Some(tree) = s.trees.get(&phys) {
-                let spec = tree.specification().clone();
+                let spec = Arc::new(tree.specification().clone());
                 let mut pairs = Builder::new();
                 tree.range_isolated(Bound::Unbounded,Bound::Unbounded,Direction::Forward,|key,tid| {
                     pairs.add(((key.to_vec(),tid),()),&image.home)?;
@@ -616,19 +960,75 @@ impl Txn {
                 image.rows.insert(rel,rows);
             }
         }
-        image.publish();
-        image.cut = image.next;
-        if budget.shadow { image.check(&s,space)?; }
-        let charge = image.directory().checked_add(self.journal.bytes).ok_or_else(full)?;
-        let logical = image.bytes.checked_add(self.journal.bytes).ok_or_else(full)?;
         let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
-        // From here the root's drop returns its own charge.
-        budget.meter.add(charge);
-        let mut root = Root { image, charge, logical, changes };
-        // The directory counts against the cluster cap too.
-        if !budget.cache.trim() { return Err(full()); }
-        budget.meter.note_peak();
+        let mut root = Root::new(image,changes,self.journal.bytes,budget,db,&s,space)?;
         root.changes.edits = std::mem::take(&mut self.journal.edits);
+        // Nobody needs all keys of a new index, or all rows of a load, beside
+        // those in the image.
+        root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..) | Edit::Refill(..) | Edit::Load(..)));
         Ok(SnapshotGuard(Arc::new(root)))
+    }
+}
+
+/// What a transaction changed in rows and indexes, for the image that will
+/// show its commit.
+pub struct Changes {
+    edits: Vec<(CommandId,Edit)>,
+    bytes: usize,
+    /// Whether that is all it changed.
+    whole: bool,
+    /// Whether it changed more rows than it could list.
+    lost: bool,
+}
+
+impl Txn {
+    /// Take the changes along before the commit ends this transaction.
+    pub fn take_changes(&mut self) -> Changes {
+        let whole = !self.journal.overflow && !self.local_write && !self.shared_write;
+        let lost = self.journal.overflow || self.journal.limit == 0;
+        Changes { edits: std::mem::take(&mut self.journal.edits), bytes: self.journal.bytes, whole, lost }
+    }
+}
+
+/// An image in the making that shows several commits at once. What all of them
+/// share, such as a leaf that each one adds a row to, is copied only once.
+/// Definitions can't change in it.
+pub struct Draft {
+    image: Image,
+    budget: Budget,
+    edits: Vec<(CommandId,Edit)>,
+    bytes: usize,
+}
+
+impl Draft {
+    /// Begin with what `prior` shows, if that can be read.
+    pub fn new(prior: &SnapshotGuard, budget: &Budget) -> Option<Draft> {
+        if budget.limit() == 0 || budget.cache.failed() { return None; }
+        Some(Draft { image: prior.0.image.clone(), budget: budget.clone(), edits: Vec::new(), bytes: 0 })
+    }
+
+    /// Take in the changes of the next commit. If this fails, the draft is of
+    /// no use any more.
+    pub fn add(&mut self, mut changes: Changes) -> Result<(),SqlError> {
+        if !changes.whole || changes.edits.iter().any(|(_,e)| !self.image.sizes.contains_key(&e.relation())) { return Err(corrupt()); }
+        self.image.apply_all(&changes.edits,self.budget.limit(),true)?;
+        self.bytes = self.bytes.checked_add(changes.bytes).ok_or_else(full)?;
+        self.edits.append(&mut changes.edits);
+        Ok(())
+    }
+
+    /// The image as of commit `csn` of transaction `xid`, the last one added,
+    /// whose record ends at `end`. The caller holds the installer lease, and
+    /// the store has these commits and no others that `prior` hadn't.
+    pub fn finish(self, store: &Store, xid: TransactionId, csn: Csn, schema: u64, end: u64) -> Result<SnapshotGuard,SqlError> {
+        let Draft { mut image, budget, edits, bytes } = self;
+        let db = &store.inner;
+        let s = db.lock()?;
+        for (rel,phys) in s.names.space(store.space()) {
+            let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
+            if !image.locate(rel,phys,size) { return Err(corrupt()); }
+        }
+        let changes = ChangeBatch { xid, csn, end, schema, reset: false, edits };
+        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,bytes,&budget,db,&s,store.space())?)))
     }
 }

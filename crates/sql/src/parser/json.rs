@@ -83,8 +83,8 @@ impl<'a> Parser<'a> {
     /// `FORMAT JSON`, giving the words that say which `ENCODING` was named.
     fn format_json(&mut self) -> Result<Option<&'static str>, SqlError> {
         if !(self.is_kw("format") && self.is_kw_n(1, "json")) { return Ok(None); }
-        self.bump();
-        self.bump();
+        self.skip();
+        self.skip();
         if self.eat_kw("encoding") {
             let name = self.label()?;
             return match name.to_ascii_lowercase().as_str() {
@@ -99,7 +99,7 @@ impl<'a> Parser<'a> {
     /// `RETURNING type [FORMAT JSON]`, as a cast of NULL.
     fn json_returning(&mut self) -> Result<Option<Expr>, SqlError> {
         if !self.is_kw("returning") { return Ok(None); }
-        self.bump();
+        self.skip();
         let at = self.start();
         let type_name = self.type_name()?;
         self.format_json()?;
@@ -110,7 +110,7 @@ impl<'a> Parser<'a> {
     fn unique_keys(&mut self) -> Result<bool, SqlError> {
         if !(self.is_kw("with") || self.is_kw("without")) || !self.is_kw_n(1, "unique") { return Ok(false); }
         let with = self.bump().kind;
-        self.bump();
+        self.skip();
         self.eat_kw("keys");
         Ok(matches!(with, TokenKind::Word { text, .. } if text == "with"))
     }
@@ -119,8 +119,8 @@ impl<'a> Parser<'a> {
     fn null_clause(&mut self) -> Result<Option<bool>, SqlError> {
         if !(self.is_kw("null") || self.is_kw("absent")) || !self.is_kw_n(1, "on") { return Ok(None); }
         let absent = self.is_kw("absent");
-        self.bump();
-        self.bump();
+        self.skip();
+        self.skip();
         self.expect_kw("null")?;
         Ok(Some(absent))
     }
@@ -252,7 +252,7 @@ impl<'a> Parser<'a> {
     fn behavior(&mut self) -> Result<Option<(&'static str, Option<Expr>)>, SqlError> {
         let words = ["error", "null", "true", "false", "unknown"];
         if let Some(w) = words.into_iter().find(|w| self.is_kw(w)) {
-            self.bump();
+            self.skip();
             return Ok(Some((w, None)));
         }
         if self.eat_kw("empty") {
@@ -308,7 +308,7 @@ impl<'a> Parser<'a> {
         let mut found = false;
         if self.is_kw("with") || self.is_kw("without") {
             let with = self.eat_kw("with");
-            if !with { self.bump(); }
+            if !with { self.skip(); }
             let conditional = with && self.eat_kw("conditional");
             if with && !conditional { self.eat_kw("unconditional"); }
             self.eat_kw("array");
@@ -319,7 +319,7 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("keep") || self.is_kw("omit") {
             let omit = self.eat_kw("omit");
-            if !omit { self.bump(); }
+            if !omit { self.skip(); }
             self.expect_kw("quotes")?;
             if self.eat_kw("on") {
                 self.expect_kw("scalar")?;
@@ -359,7 +359,7 @@ impl<'a> Parser<'a> {
     fn table_path(&mut self) -> Result<Expr, SqlError> {
         let at = self.start();
         let TokenKind::String(path) = self.peek().kind.clone() else { return Err(self.unexpected()); };
-        self.bump();
+        self.skip();
         if self.op().is_some() {
             return Err(SqlError::at("0A000", String::from("only string constants are supported in JSON_TABLE path specification"), at));
         }
@@ -401,7 +401,7 @@ impl<'a> Parser<'a> {
         loop {
             let at = self.start();
             if self.is_kw("nested") && (matches!(self.peek_n(1).kind, TokenKind::String(_)) || self.is_kw_n(1, "path")) {
-                self.bump();
+                self.skip();
                 self.eat_kw("path");
                 let mut args = vec![self.table_path()?];
                 if self.eat_kw("as") {

@@ -38,6 +38,8 @@ pub struct Argument {
     pub declared: Declared,
     pub mode: String,
     pub default: String,
+    /// Where the default starts in the statement.
+    pub default_at: usize,
     pub bindings: Vec<u32>,
 }
 
@@ -139,6 +141,9 @@ pub struct Routine {
     pub table_result: bool,
     pub sql_body: bool,
     pub body_bindings: Vec<Vec<u32>>,
+    /// The names that a relation's columns had before one was renamed or
+    /// added: what an SQL-standard body calls them. Nothing without a change.
+    pub known: std::collections::BTreeMap<u32, Vec<String>>,
     pub name: String,
     pub args: Vec<Argument>,
     pub outputs: Vec<(String, Type)>,
@@ -168,6 +173,9 @@ pub struct Routine {
     /// The bytes of the name, and where the option clauses start.
     pub name_span: (usize, usize),
     pub options_at: usize,
+    /// Where the body starts in the statement that was parsed: its string, or
+    /// its first token without one.
+    pub body_at: usize,
     /// The column definition list of the call that runs, for a function
     /// that returns `record`. It is never stored.
     pub columns: Vec<Expected>,
@@ -322,8 +330,10 @@ impl Cursor<'_> {
             if mode != "out" && args.iter().any(|a: &Argument| a.mode == "variadic") {
                 return Err(err("42P13", "VARIADIC parameter must be the last input parameter"));
             }
-            let default = if self.eat("default") || self.eat("=") { self.expr(&[",",")"])? } else { String::new() };
-            args.push(Argument { name, ty, declared, mode, default, bindings:Vec::new() });
+            let given = self.eat("default") || self.eat("=");
+            let default_at = self.at(self.i);
+            let default = if given { self.expr(&[",",")"])? } else { String::new() };
+            args.push(Argument { name, ty, declared, mode, default, default_at, bindings:Vec::new() });
             if !self.eat(",") { break; }
         }
         self.need(")").map_err(|mut e| { e.position = Some(self.at(self.i)); e })?;
@@ -381,12 +391,13 @@ impl Cursor<'_> {
         while self.word(0) != "" {
             if self.option(&mut options, false)? { continue; }
             match self.word(0) {
-                "as" => { self.bump(); f.body = self.string()?; }
+                "as" => { self.bump(); f.body_at = self.at(self.i); f.body = self.string()?; }
                 "language" => { self.bump(); f.language = self.name_or_string()?; }
                 "return" => {
                     f.sql_body = true;
                     if f.language.is_empty() { f.language = "sql".to_string(); }
                     self.bump();
+                    f.body_at = self.at(self.i);
                     f.body = format!("SELECT {}", self.expr(&[])?);
                 }
                 "begin" => {
@@ -398,6 +409,7 @@ impl Cursor<'_> {
                     let end = self.i.saturating_sub(1);
                     self.i = end;
                     self.need("end")?;
+                    f.body_at = self.at(start);
                     f.body = self.part(start, end);
                 }
                 _ => return Err(self.bad()),

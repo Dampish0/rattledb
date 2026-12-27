@@ -208,7 +208,7 @@ impl Engine {
                             let given = targets.get(..values.len()).unwrap_or(&targets);
                             self.table_right(table,"insert",given)?;
                             written[0].extend(given.iter().filter_map(|&i|table.columns.get(i)).map(|c|c.name.clone()));
-                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding)?
+                            self.insert_row_bounds(table,Some(scope),"VALUES",values,&targets,columns.as_deref(),*overriding,&mut dml::Defaults::new())?
                         }
                         None => {
                             self.table_right(table,"insert",&[])?;
@@ -224,7 +224,7 @@ impl Engine {
             let mut scope = full.clone();
             let action = scope.columns.len();
             scope.columns.push(join::Slot { wire: None, name: "#merge_action".to_string(), table: String::new(),
-                ty: Type::Text, typmod: -1, origin: None });
+                ty: Type::Text, typmod: -1, origin: None, domain: 0 });
             scope.names.insert("#merge".to_string(),vec![action]);
             // `*` lists the source's columns before the target's.
             let mut visible = source_visible;
@@ -293,7 +293,7 @@ impl Engine {
         -> Result<Option<&'a Action>,SqlError> {
         for c in plan.clauses.iter().filter(|c|c.matched == matched) {
             match &c.condition {
-                Some(b) if !is_true(&eval(&Execution::new(self),b,row,&[])?) => {}
+                Some(b) if !holds(&Execution::new(self),b,row,&[])? => {}
                 _ => return Ok(Some(&c.action)),
             }
         }
@@ -306,7 +306,7 @@ impl Engine {
     }
 
     fn merge_matches(&self, plan: &MergePlan, row: &[Value]) -> Result<bool,SqlError> {
-        Ok(is_true(&eval(&Execution::new(self),&plan.on,row,&[])?))
+        holds(&Execution::new(self),&plan.on,row,&[])
     }
 
     /// Decide what happens to target row `i`, joined with `source` (all
@@ -351,7 +351,7 @@ impl Engine {
                     held = Some(mode);
                     tid = Some((oid,id));
                     if let Some(newer) = replacement {
-                        let Some(newer) = events.shown(self,oid,newer)? else { return Ok(false); };
+                        let Some(newer) = events.shown(self,oid,part.completed(newer))? else { return Ok(false); };
                         old = newer;
                         if let Some(f) = &state.select {
                             if !f.passes(self,&old)? { return Ok(false); }
@@ -452,7 +452,8 @@ impl Engine {
                 }
             }
         }
-        let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0)?;
+        if table.view.is_none() { self.lock_parts(table,self.below(table,s.table.only).into_iter())?; }
+        let sources = join::scan(&Execution::new(self),&plan.inputs,&[],None,0,Vec::new())?;
         let probe = self.merge_probe(&plan,s.table.only);
         if probe.is_none() {
             let rows = if let Some(view) = &table.view {
@@ -495,7 +496,8 @@ impl Engine {
                     for tid in ids {
                         if let Some(&i) = found.get(&tid) { list.push(i); continue; }
                         if self.unseen(Some(tid))? { continue; }
-                        let row = self.tx()?.get(tid.0,tid.1)?.ok_or_else(no_transaction)?;
+                        let part = self.trigger_table(tid.0)?;
+                        let row = self.tx()?.get(tid.0,tid.1)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?;
                         if let Some(f) = &state.select { if !f.passes(self,&row)? { continue; } }
                         found.insert(tid,state.targets.len());
                         list.push(state.targets.len());

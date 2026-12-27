@@ -86,18 +86,10 @@ fn turn_over(db: &mut Engine, turn: &mut dyn Turn, commit: bool, chain: bool) ->
 struct Kept {
     stack: functions_user::CallStack,
     stmt_start: i64,
-    locals: Vec<String>,
+    locals: functions_user::Locals,
     params: Option<params::Parameters>,
     runtime: Runtime,
     plans: Plans,
-}
-
-/// The program of a `DO` in the statement `src`, where an error has its position.
-pub(super) fn program(body: &str, src: &str) -> Result<plpgsql::Program, SqlError> {
-    plpgsql::parse(body).map_err(|mut e| {
-        e.position = e.position.and_then(|p| src.find(body).and_then(|at| at.checked_add(p)));
-        e
-    })
 }
 
 /// Run the body of a `DO`.
@@ -149,7 +141,7 @@ impl Engine {
         let Utility::Do(body) = plpgsql::parse_utility(src)? else {
             return Err(SqlError::new("42601", "expected a DO block".to_string()));
         };
-        let program = program(&body, src)?;
+        let program = self.block_program(&body, src)?;
         let marker = 0u8;
         let saved = self.stack;
         self.stack = saved.enter(&marker)?;
@@ -161,7 +153,7 @@ impl Engine {
     /// Run the procedure that `b` calls. It may end transactions if there is
     /// a `turn`, unless it changes settings or the role for its duration.
     fn perform(&mut self, b: &Bound, turn: Option<&mut dyn Turn>, guard: Guard) -> Result<Vec<Row>, SqlError> {
-        let (id, values, types) = self.call_arguments(&Execution::new(self), b, &[], &[])?;
+        let (id, values, types, _) = self.beside_rows(b.queries(), || self.call_arguments(&Execution::new(self), b, &[], &[]))?;
         let plain = self.objects.functions.get(&id).map_or(false, |f| f.config.is_empty() && !f.definer && f.language == "plpgsql");
         let Some(turn) = turn.filter(|_| plain) else { return self.invoke_with(id, values, types, Vec::new(), Default::default()); };
         let marker = 0u8;
@@ -190,7 +182,8 @@ impl Engine {
             });
             let source = named.or_else(|| sources.get(i));
             // A variable of another type would need a cast, and isn't a target.
-            let target = source.and_then(|s| self.variable(s)).filter(|(_,ty)| a.declared.poly != 0 || ty.map_or(true,|oid| oid == a.ty.oid()));
+            let declared = self.domain_wire(a.declared.domain,a.ty).unwrap_or_else(|| a.ty.oid());
+            let target = source.and_then(|s| self.variable(s)).filter(|(_,ty)| a.declared.poly != 0 || ty.map_or(true,|oid| oid == declared));
             targets.push(target.map(|(name,_)| name).ok_or_else(|| {
                 let label = if a.name.is_empty() { i.saturating_add(1).to_string() } else { format!("\"{}\"", a.name) };
                 SqlError::new("42601", format!("procedure parameter {} is an output parameter but corresponding argument is not writable", label))
@@ -211,7 +204,7 @@ impl Engine {
         };
         let place = match &e.kind {
             ExprKind::Param(n) => Some((*n as usize).checked_sub(1)?),
-            _ => Some(self.locals.iter().position(|l| l == &name)?),
+            _ => Some(self.locals.names.iter().position(|l| l == &name)?),
         };
         let ty = place.and_then(|i| self.params.as_ref()?.oid(i));
         Some((name,ty))
@@ -232,6 +225,7 @@ impl Engine {
     pub fn execute_turning(&mut self, statement: &Statement, params: Option<(&[u32], Vec<Value>)>, turn: &mut dyn Turn)
         -> Result<QueryResult, SqlError> {
         self.runtime.take_notices();
+        self.frames.clear();
         self.stmt_start = micros()?;
         self.patterns = std::sync::Mutex::new(regex::Cache::new(32));
         self.zone_memo = std::sync::Mutex::new(None);
@@ -246,6 +240,7 @@ impl Engine {
             Ok(result)
         });
         self.params = None;
+        self.frames.clear();
         self.memory.clear();
         if result.is_ok() { self.settings.settle(); } else {
             self.settings.discard_live();
@@ -329,6 +324,7 @@ impl Spi for Session<'_> {
     fn portal(&mut self) { Spi::portal(self.db); }
 
     fn query(&mut self, text: &str, vars: &[Var], dynamic: bool) -> Result<Rows, SqlError> { Spi::query(self.db, text, vars, dynamic) }
+    fn value(&mut self, text: &str, vars: &[Var]) -> Result<(Type, Value), SqlError> { Spi::value(self.db, text, vars) }
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows, SqlError> {
         Spi::place(self.db, base, path, value, vars)
     }

@@ -72,7 +72,7 @@ def beside_writers(root):
     try:
         a, b = connect(), connect()
         rows(a, "create table big (k int, v text, w text)")
-        rows(a, "insert into big select g, md5(g::text), repeat('x', 100) from generate_series(1, 400000) g")
+        rows(a, "insert into big select g, md5(g::text), repeat('x', 100) from generate_series(1, 1500000) g")
         rows(a, "create table small (k int primary key, v int); insert into small values (1, 1)")
 
         # A writer is done long before the ANALYZE that started first. Now and
@@ -85,7 +85,7 @@ def beside_writers(root):
                 done.append((a.query("analyze big"), time.monotonic() - began))
             worker = threading.Thread(target=analyze)
             worker.start()
-            time.sleep(.05)
+            time.sleep(.02)
             began = time.monotonic()
             rows(b, f"update small set v = {attempt}")
             took = time.monotonic() - began
@@ -98,7 +98,7 @@ def beside_writers(root):
         else:
             raise AssertionError(f"(write, ANALYZE) seconds: {times}")
         rows(b, "insert into big values (0, 'new', 'row')")
-        assert reltuples(b, "big") in ("400000", "400001")
+        assert reltuples(b, "big") in ("1500000", "1500001")
 
         # A transaction that keeps its snapshot goes on writing.
         for level in ("repeatable read", "serializable"):
@@ -121,7 +121,13 @@ def beside_writers(root):
         assert error["C"] == "42P01", error
         rows(a, "set statement_timeout = 1")
         assert a.query("analyze big").results[0].error["C"] == "57014"
-        rows(a, "reset statement_timeout")
+        # RESET itself still runs under the limit of 1 ms.
+        for _ in range(100):
+            error = a.query("reset statement_timeout").results[0].error
+            if not error:
+                break
+            assert error["C"] == "57014", error
+        assert not error, error
         rows(b, "insert into small values (3, 3)")
         a.close()
         b.close()
@@ -168,10 +174,19 @@ def automatic(root):
 
         # Nor does it stand in the way of a change of definitions.
         rows(c, "insert into t select g, 'x' from generate_series(1, 100000) g")
+        # A busy machine is slow to change that many rows by itself: the same
+        # change of a table that is never analyzed says how slow.
+        rows(c, "create table still (k int, v text) with (autovacuum_enabled = off)")
+        rows(c, "insert into still select k, v from t")
         time.sleep(1)
         began = time.monotonic()
         rows(c, "alter table t add column w int")
-        assert time.monotonic() - began < 10
+        beside = time.monotonic() - began
+        began = time.monotonic()
+        rows(c, "alter table still add column w int")
+        alone = time.monotonic() - began
+        assert beside < max(10, 3 * alone), (beside, alone)
+        rows(c, "drop table still")
         rows(c, "drop table few")
 
         result = subprocess.run([BIN, "basebackup", "--from", f"127.0.0.1:{PORT}", "--data", root / "standby"],

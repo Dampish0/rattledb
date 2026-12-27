@@ -8,9 +8,12 @@ use sqlbase::SqlError;
 
 mod calendar;
 mod fields;
+pub use fields::Field;
 mod template;
 mod template_input;
 pub use template_input::to_date;
+mod standard;
+pub use standard::Zoned;
 mod construct;
 mod arithmetic;
 mod interval;
@@ -38,6 +41,9 @@ const DAY: i64 = HOUR * 24;
 const UNIX: i64 = 946_684_800 * SECOND;
 const JULIAN: i64 = 2451545;
 const END_DATE: i64 = 2145031949;
+/// The first and the last day that a date can be, as days since 2000:
+/// `-JULIAN` and `END_DATE - 1`.
+pub const DATES: (i64, i64) = (-2_451_545, 2_145_031_948);
 const END_TS: i64 = 9223371331200000000;
 
 type Res<T> = Result<T, SqlError>;
@@ -255,6 +261,12 @@ impl Temporal {
             T(n) | Ts(n) | Tz(n) => n as i128,
             I(m,d,t) => (m as i128 * 30 + d as i128) * DAY as i128 + t as i128,
         }
+    }
+
+    /// A number that is ordered like the values of one kind, though different
+    /// intervals may share one.
+    pub fn start(self) -> u64 {
+        (self.span().max(i64::MIN as i128).min(i64::MAX as i128) as i64 as u64) ^ (1u64 << 63)
     }
 
     /// Ascending, bytewise comparable key for a column of one kind. Not a wire value.

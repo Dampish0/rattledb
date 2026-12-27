@@ -1,0 +1,593 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema ldm;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = ldm;
+--
+tag: SET
+
+=== #3 (line 4)
+set timezone = 'Asia/Kolkata';
+--
+tag: SET
+
+=== #4 (line 5)
+create table s as select n as a, n * 10000000000 as b, case when n % 11 = 0 then null when n % 7 = 0 then E'tab\t"q",\\ line\n' || n when n % 13 = 0 then '' when n % 17 = 0 then '\N' else 'text ' || n end as c, (n / 7.0)::numeric(10,2) as d, n % 3 = 0 as e, timestamptz '2024-01-01 00:00+00' + n * interval '1 hour' as f from generate_series(-100, 24000) n;
+--
+tag: SELECT 24101
+
+=== #5 (line 6)
+copy s to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 24101
+
+=== #6 (line 7)
+copy s to '/tmp/rattledb_ldm.csv' csv header force quote b, c;
+--
+tag: COPY 24101
+
+=== #7 (line 8)
+copy s to '/tmp/rattledb_ldm.bin' binary;
+--
+tag: COPY 24101
+
+=== #8 (line 9)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.txt')), md5(pg_read_binary_file('/tmp/rattledb_ldm.csv')), md5(pg_read_binary_file('/tmp/rattledb_ldm.bin'));
+--
+columns: md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: 6292de429e80074ecd22a154ed0aac06 | eafd586fef83286dab8fb85893eafcc4 | c4c17bc6cb2b8c89f806e801609e3adc
+tag: SELECT 1
+
+=== #9 (line 10)
+copy s (c, a) to '/tmp/rattledb_ldm.part' (format csv, delimiter ';', quote '''', escape '\', null 'text 1', force_quote *);
+--
+tag: COPY 24101
+
+=== #10 (line 11)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.part'));
+--
+columns: md5 (text 25)
+row: 815beed15daf619085c6f3c94c85d8f1
+tag: SELECT 1
+
+=== #11 (line 12)
+copy s (c, a) to '/tmp/rattledb_ldm.part' (delimiter '|', null '', header, encoding 'latin1');
+--
+tag: COPY 24101
+
+=== #12 (line 13)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.part'));
+--
+columns: md5 (text 25)
+row: 31321e3c548152051476d35233fa8b8e
+tag: SELECT 1
+
+=== #13 (line 14)
+create table t(like s, primary key (a));
+--
+tag: CREATE TABLE
+
+=== #14 (line 15)
+create index t_c on t(c, a);
+--
+tag: CREATE INDEX
+
+=== #15 (line 16)
+copy t from '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 24101
+
+=== #16 (line 17)
+select count(*), sum(a), count(c), md5(string_agg(t::text, '|' order by a)) = (select md5(string_agg(s::text, '|' order by a)) from s) as same from t;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20) | same (bool 16)
+row: 24101 | 288006950 | 21910 | t
+tag: SELECT 1
+
+=== #17 (line 18)
+truncate t;
+--
+tag: TRUNCATE TABLE
+
+=== #18 (line 19)
+copy t from '/tmp/rattledb_ldm.csv' csv header;
+--
+tag: COPY 24101
+
+=== #19 (line 20)
+select count(*), sum(a), count(c), md5(string_agg(t::text, '|' order by a)) = (select md5(string_agg(s::text, '|' order by a)) from s) as same from t;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20) | same (bool 16)
+row: 24101 | 288006950 | 21910 | t
+tag: SELECT 1
+
+=== #20 (line 21)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #21 (line 22)
+truncate t;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #22 (line 23)
+copy t from '/tmp/rattledb_ldm.bin' binary;
+--
+tag: COPY 24101
+transaction status: T
+
+=== #23 (line 24)
+select count(*), sum(a), count(c), md5(string_agg(t::text, '|' order by a)) = (select md5(string_agg(s::text, '|' order by a)) from s) as same from t;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20) | same (bool 16)
+row: 24101 | 288006950 | 21910 | t
+tag: SELECT 1
+transaction status: T
+
+=== #24 (line 25)
+rollback;
+--
+tag: ROLLBACK
+
+=== #25 (line 26)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #26 (line 27)
+select count(*) from t where c = 'text 23999';
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #27 (line 28)
+select count(*), min(c), max(c) from t where c >= 'text 2' and c < 'text 3';
+--
+columns: count (int8 20) | min (text 25) | max (text 25)
+row: 3462 | text 2 | text 2999
+tag: SELECT 1
+
+=== #28 (line 29)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #29 (line 31)
+create table w(a int primary key, b text);
+--
+tag: CREATE TABLE
+
+=== #30 (line 32)
+copy (select case when n = 17003 then 'bad' else n::text end, case when n % 5 = 0 then E'two\nlines' else 'x' end from generate_series(1, 20000) n) to '/tmp/rattledb_ldm.bad' csv;
+--
+tag: COPY 20000
+
+=== #31 (line 33)
+copy w from '/tmp/rattledb_ldm.bad' csv;
+--
+ERROR 22P02 invalid input syntax for type integer: "bad"
+
+=== #32 (line 34)
+select count(*) from w;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #33 (line 35)
+copy w from '/tmp/rattledb_ldm.bad' (format csv, on_error ignore);
+--
+notice: NOTICE 00000 1 row was skipped due to data type incompatibility
+tag: COPY 19999
+
+=== #34 (line 36)
+select count(*), sum(a) from w;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 19999 | 199992997
+tag: SELECT 1
+
+=== #35 (line 37)
+truncate w;
+--
+tag: TRUNCATE TABLE
+
+=== #36 (line 38)
+copy (select n, 'x' from generate_series(1, 15000) n union all select 9000, 'again' union all select 40000, 'y') to '/tmp/rattledb_ldm.dup';
+--
+tag: COPY 15002
+
+=== #37 (line 39)
+copy w from '/tmp/rattledb_ldm.dup';
+--
+ERROR 23505 duplicate key value violates unique constraint "w_pkey" [DETAIL: Key (a)=(9000) already exists.]
+
+=== #38 (line 40)
+copy (select case when n = 14500 then 14400 else n end, 'x' from generate_series(1, 20000) n) to '/tmp/rattledb_ldm.dup';
+--
+tag: COPY 20000
+
+=== #39 (line 41)
+copy w from '/tmp/rattledb_ldm.dup';
+--
+ERROR 23505 duplicate key value violates unique constraint "w_pkey" [DETAIL: Key (a)=(14400) already exists.]
+
+=== #40 (line 42)
+copy (select case when n in (12100, 15100) then null else n end, 'x' from generate_series(1, 20000) n) to '/tmp/rattledb_ldm.null';
+--
+tag: COPY 20000
+
+=== #41 (line 43)
+copy w from '/tmp/rattledb_ldm.null';
+--
+ERROR 23502 null value in column "a" of relation "w" violates not-null constraint
+
+=== #42 (line 44)
+copy w (a) from '/tmp/rattledb_ldm.null';
+--
+ERROR 22P04 extra data after last expected column
+
+=== #43 (line 45)
+select count(*) from w;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #44 (line 46)
+alter table w add column c int default 7, add check (a <> 13500);
+--
+tag: ALTER TABLE
+
+=== #45 (line 47)
+copy w (a, b) from '/tmp/rattledb_ldm.dup';
+--
+ERROR 23514 new row for relation "w" violates check constraint "w_a_check"
+
+=== #46 (line 48)
+copy w (a, b) from '/tmp/rattledb_ldm.dup' where a < 13500;
+--
+tag: COPY 13499
+
+=== #47 (line 49)
+select count(*), sum(c) from w;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 13499 | 94493
+tag: SELECT 1
+
+=== #48 (line 50)
+truncate w;
+--
+tag: TRUNCATE TABLE
+
+=== #49 (line 51)
+alter table w drop constraint w_a_check;
+--
+tag: ALTER TABLE
+
+=== #50 (line 52)
+create table seen(n serial, a int);
+--
+tag: CREATE TABLE
+
+=== #51 (line 53)
+create function note() returns trigger language plpgsql as $$ begin if new.a = 11500 then raise exception 'stop at %', new.a; end if; insert into ldm.seen(a) values (new.a); return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #52 (line 54)
+create trigger r after insert on w for each row when (new.a % 500 = 0) execute function note();
+--
+tag: CREATE TRIGGER
+
+=== #53 (line 55)
+copy (select n, 'x' from generate_series(1, 11000) n) to '/tmp/rattledb_ldm.trig';
+--
+tag: COPY 11000
+
+=== #54 (line 56)
+copy w (a, b) from '/tmp/rattledb_ldm.trig';
+--
+tag: COPY 11000
+
+=== #55 (line 57)
+select count(*), sum(a), max(n) from seen;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 22 | 126500 | 22
+tag: SELECT 1
+
+=== #56 (line 58)
+copy (select n, 'x' from generate_series(11001, 20000) n) to '/tmp/rattledb_ldm.trig';
+--
+tag: COPY 9000
+
+=== #57 (line 59)
+copy w (a, b) from '/tmp/rattledb_ldm.trig';
+--
+ERROR P0001 stop at 11500
+
+=== #58 (line 60)
+select count(*), max(a) from w;
+--
+columns: count (int8 20) | max (int4 23)
+row: 11000 | 11000
+tag: SELECT 1
+
+=== #59 (line 61)
+select a from seen order by n desc limit 3;
+--
+columns: a (int4 23)
+row: 11000
+row: 10500
+row: 10000
+tag: SELECT 3
+
+=== #60 (line 63)
+create table k as select n % 2 = 0 as a, decode(lpad(to_hex(n), 6, '0'), 'hex') as b, (-n)::smallint as c, (n / 3.0)::float4 as d, (n / 7.0)::float8 as e, ('v' || n)::varchar(9) as f, ('c' || n % 50)::char(6) as g, ('{"a": ' || n || '}')::json as h, ('{"b":[' || n || ',null]}')::jsonb as i, date '2000-02-28' + n as j, time '00:00' + n * interval '1 min' as k, timetz '10:00+02' + n * interval '1 min' as l, timestamp '1999-12-31 23:00' + n * interval '1 s' as m, n * interval '1 hour 3 s' as n, ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid as o from generate_series(1, 4000) n;
+--
+tag: SELECT 4000
+
+=== #61 (line 64)
+insert into k select from generate_series(1, 3);
+--
+tag: INSERT 0 3
+
+=== #62 (line 65)
+insert into k(b, d, e, f, g, j, m) values ('', 'nan', '-infinity', '', '', 'infinity', '-infinity');
+--
+tag: INSERT 0 1
+
+=== #63 (line 66)
+copy k to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 4004
+
+=== #64 (line 67)
+copy k to '/tmp/rattledb_ldm.csv' csv;
+--
+tag: COPY 4004
+
+=== #65 (line 68)
+copy k to '/tmp/rattledb_ldm.bin' binary;
+--
+tag: COPY 4004
+
+=== #66 (line 69)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.txt')), md5(pg_read_binary_file('/tmp/rattledb_ldm.csv')), md5(pg_read_binary_file('/tmp/rattledb_ldm.bin'));
+--
+columns: md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: eb9485567e225212637170e73bc730b9 | 09865b5a295696f6ec2172d5efd15f9e | 30623f6a47bb654dbc3ecc15d97c0204
+tag: SELECT 1
+
+=== #67 (line 70)
+set datestyle = 'German, DMY';
+--
+tag: SET
+
+=== #68 (line 71)
+set intervalstyle = 'iso_8601';
+--
+tag: SET
+
+=== #69 (line 72)
+set bytea_output = 'escape';
+--
+tag: SET
+
+=== #70 (line 73)
+set extra_float_digits = 0;
+--
+tag: SET
+
+=== #71 (line 74)
+copy k to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 4004
+
+=== #72 (line 75)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.txt'));
+--
+columns: md5 (text 25)
+row: ce7ee82bbb45a52934ab26620424ba97
+tag: SELECT 1
+
+=== #73 (line 76)
+create table none();
+--
+tag: CREATE TABLE
+
+=== #74 (line 77)
+insert into none select from generate_series(1, 3);
+--
+tag: INSERT 0 3
+
+=== #75 (line 78)
+copy none to '/tmp/rattledb_ldm.part';
+--
+tag: COPY 3
+
+=== #76 (line 79)
+select pg_read_file('/tmp/rattledb_ldm.part');
+--
+columns: pg_read_file (text 25)
+row: "\n\n\n"
+tag: SELECT 1
+
+=== #77 (line 80)
+create table empty(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #78 (line 81)
+copy empty to '/tmp/rattledb_ldm.txt' (header);
+--
+tag: COPY 0
+
+=== #79 (line 82)
+copy empty to '/tmp/rattledb_ldm.bin' binary;
+--
+tag: COPY 0
+
+=== #80 (line 83)
+select pg_read_file('/tmp/rattledb_ldm.txt'), length(pg_read_binary_file('/tmp/rattledb_ldm.bin'));
+--
+columns: pg_read_file (text 25) | length (int4 23)
+row: "a\tb\n" | 21
+tag: SELECT 1
+
+=== #81 (line 85)
+create table p(a int, b text, c int, e int generated always as (a + 1) stored);
+--
+tag: CREATE TABLE
+
+=== #82 (line 86)
+alter table p drop column b;
+--
+tag: ALTER TABLE
+
+=== #83 (line 87)
+insert into p(a, c) select n, n from generate_series(1, 2000) n;
+--
+tag: INSERT 0 2000
+
+=== #84 (line 88)
+alter table p add column d text default 'later';
+--
+tag: ALTER TABLE
+
+=== #85 (line 89)
+insert into p(a, c) select n, n from generate_series(2001, 3000) n;
+--
+tag: INSERT 0 1000
+
+=== #86 (line 90)
+copy p to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 3000
+
+=== #87 (line 91)
+select md5(pg_read_binary_file('/tmp/rattledb_ldm.txt'));
+--
+columns: md5 (text 25)
+row: 00379269226844a516795ff355af9d0e
+tag: SELECT 1
+
+=== #88 (line 92)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #89 (line 93)
+delete from p where a % 2 = 0;
+--
+tag: DELETE 1500
+transaction status: T
+
+=== #90 (line 94)
+insert into p(a) values (9999);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #91 (line 95)
+copy p(d, a) to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 1501
+transaction status: T
+
+=== #92 (line 96)
+rollback;
+--
+tag: ROLLBACK
+
+=== #93 (line 97)
+select length(pg_read_binary_file('/tmp/rattledb_ldm.txt'));
+--
+columns: length (int4 23)
+row: 15956
+tag: SELECT 1
+
+=== #94 (line 98)
+create role ldm_reader;
+--
+tag: CREATE ROLE
+
+=== #95 (line 99)
+grant usage on schema ldm to ldm_reader;
+--
+tag: GRANT
+
+=== #96 (line 100)
+grant select on p, t to ldm_reader;
+--
+tag: GRANT
+
+=== #97 (line 101)
+grant pg_write_server_files to ldm_reader;
+--
+tag: GRANT ROLE
+
+=== #98 (line 102)
+alter table p enable row level security;
+--
+tag: ALTER TABLE
+
+=== #99 (line 103)
+create policy few on p for select using (a % 1000 = 0);
+--
+tag: CREATE POLICY
+
+=== #100 (line 104)
+set role ldm_reader;
+--
+tag: SET
+
+=== #101 (line 105)
+copy p(a, d) to '/tmp/rattledb_ldm.txt';
+--
+tag: COPY 3
+
+=== #102 (line 106)
+copy t(a) to '/tmp/rattledb_ldm.part' (header);
+--
+tag: COPY 24101
+
+=== #103 (line 107)
+reset role;
+--
+tag: RESET
+
+=== #104 (line 108)
+select pg_read_file('/tmp/rattledb_ldm.txt'), length(pg_read_binary_file('/tmp/rattledb_ldm.part'));
+--
+columns: pg_read_file (text 25) | length (int4 23)
+row: "1000\tlater\n2000\tlater\n3000\tlater\n" | 133290
+tag: SELECT 1
+
+=== #105 (line 109)
+reset role;
+--
+tag: RESET
+
+=== #106 (line 110)
+drop schema ldm cascade;
+--
+notice: NOTICE 00000 drop cascades to 9 other objects
+tag: DROP SCHEMA
+
+=== #107 (line 111)
+drop role ldm_reader;
+--
+tag: DROP ROLE

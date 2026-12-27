@@ -1,0 +1,1101 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table ac (id int primary key, a text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into ac select g, 'r' || g from generate_series(1, 5) g;
+--
+tag: INSERT 0 5
+
+=== #3 (line 4)
+alter table ac add b int;
+--
+tag: ALTER TABLE
+
+=== #4 (line 5)
+alter table ac add c int default 7;
+--
+tag: ALTER TABLE
+
+=== #5 (line 6)
+alter table ac add d varchar(3) default 'abc', add e numeric(6,2) default 1.239, add f int[] default '{1,2}';
+--
+tag: ALTER TABLE
+
+=== #6 (line 7)
+insert into ac (id, a) values (6, 'r6');
+--
+tag: INSERT 0 1
+
+=== #7 (line 8)
+insert into ac values (7, 'r7', 1, 2, 'x', 3, '{}');
+--
+tag: INSERT 0 1
+
+=== #8 (line 9)
+select * from ac order by id;
+--
+columns: id (int4 23) | a (text 25) | b (int4 23) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007)
+row: 1 | r1 | NULL | 7 | abc | 1.24 | {1,2}
+row: 2 | r2 | NULL | 7 | abc | 1.24 | {1,2}
+row: 3 | r3 | NULL | 7 | abc | 1.24 | {1,2}
+row: 4 | r4 | NULL | 7 | abc | 1.24 | {1,2}
+row: 5 | r5 | NULL | 7 | abc | 1.24 | {1,2}
+row: 6 | r6 | NULL | 7 | abc | 1.24 | {1,2}
+row: 7 | r7 | 1 | 2 | x | 3.00 | {}
+tag: SELECT 7
+
+=== #9 (line 10)
+select attname, atthasdef, atthasmissing, attmissingval from pg_attribute where attrelid = 'ac'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | atthasdef (bool 16) | atthasmissing (bool 16) | attmissingval (? 2277)
+row: id | f | f | NULL
+row: a | f | f | NULL
+row: b | f | f | NULL
+row: c | t | t | {7}
+row: d | t | t | {abc}
+row: e | t | t | {1.24}
+row: f | t | t | "{\"{1,2}\"}"
+tag: SELECT 7
+
+=== #10 (line 12)
+alter table ac alter c set default 8;
+--
+tag: ALTER TABLE
+
+=== #11 (line 13)
+insert into ac (id) values (8);
+--
+tag: INSERT 0 1
+
+=== #12 (line 14)
+alter table ac alter c drop default;
+--
+tag: ALTER TABLE
+
+=== #13 (line 15)
+insert into ac (id) values (9);
+--
+tag: INSERT 0 1
+
+=== #14 (line 16)
+select id, c from ac order by id;
+--
+columns: id (int4 23) | c (int4 23)
+row: 1 | 7
+row: 2 | 7
+row: 3 | 7
+row: 4 | 7
+row: 5 | 7
+row: 6 | 7
+row: 7 | 2
+row: 8 | 8
+row: 9 | NULL
+tag: SELECT 9
+
+=== #15 (line 17)
+select c, count(*) from ac group by c order by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 2 | 1
+row: 7 | 6
+row: 8 | 1
+row: NULL | 1
+tag: SELECT 4
+
+=== #16 (line 18)
+select id from ac where c = 7 order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 5
+row: 6
+tag: SELECT 6
+
+=== #17 (line 19)
+select id from ac where b is null and d = 'abc' order by id desc;
+--
+columns: id (int4 23)
+row: 9
+row: 8
+row: 6
+row: 5
+row: 4
+row: 3
+row: 2
+row: 1
+tag: SELECT 8
+
+=== #18 (line 21)
+update ac set a = a || '!' where id = 1;
+--
+tag: UPDATE 1
+
+=== #19 (line 22)
+update ac set c = c + 1 where id = 2 returning *;
+--
+columns: id (int4 23) | a (text 25) | b (int4 23) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007)
+row: 2 | r2 | NULL | 8 | abc | 1.24 | {1,2}
+tag: UPDATE 1
+
+=== #20 (line 23)
+delete from ac where id = 3 returning *;
+--
+columns: id (int4 23) | a (text 25) | b (int4 23) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007)
+row: 3 | r3 | NULL | 7 | abc | 1.24 | {1,2}
+tag: DELETE 1
+
+=== #21 (line 24)
+insert into ac (id, a) values (4, 'new') on conflict (id) do update set a = excluded.a || ac.c returning *;
+--
+columns: id (int4 23) | a (text 25) | b (int4 23) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007)
+row: 4 | new7 | NULL | 7 | abc | 1.24 | {1,2}
+tag: INSERT 0 1
+
+=== #22 (line 25)
+merge into ac using (values (5, 'm'), (10, 'n')) v(id, a) on ac.id = v.id when matched and ac.c = 7 then update set a = v.a || ac.d when not matched then insert (id, a) values (v.id, v.a);
+--
+tag: MERGE 2
+
+=== #23 (line 26)
+select * from ac order by id;
+--
+columns: id (int4 23) | a (text 25) | b (int4 23) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007)
+row: 1 | r1! | NULL | 7 | abc | 1.24 | {1,2}
+row: 2 | r2 | NULL | 8 | abc | 1.24 | {1,2}
+row: 4 | new7 | NULL | 7 | abc | 1.24 | {1,2}
+row: 5 | mabc | NULL | 7 | abc | 1.24 | {1,2}
+row: 6 | r6 | NULL | 7 | abc | 1.24 | {1,2}
+row: 7 | r7 | 1 | 2 | x | 3.00 | {}
+row: 8 | NULL | NULL | 8 | abc | 1.24 | {1,2}
+row: 9 | NULL | NULL | NULL | abc | 1.24 | {1,2}
+row: 10 | n | NULL | NULL | abc | 1.24 | {1,2}
+tag: SELECT 9
+
+=== #24 (line 27)
+select ac::text from ac where id in (4, 5) order by id;
+--
+columns: ac (text 25)
+row: "(4,new7,,7,abc,1.24,\"{1,2}\")"
+row: "(5,mabc,,7,abc,1.24,\"{1,2}\")"
+tag: SELECT 2
+
+=== #25 (line 29)
+create index ac_c on ac (c);
+--
+tag: CREATE INDEX
+
+=== #26 (line 30)
+create index ac_d on ac (d) where e > 1;
+--
+tag: CREATE INDEX
+
+=== #27 (line 31)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #28 (line 32)
+select id from ac where c = 7 order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 4
+row: 5
+row: 6
+tag: SELECT 4
+
+=== #29 (line 33)
+select id, d from ac where d = 'abc' and e > 1 order by id;
+--
+columns: id (int4 23) | d (varchar 1043)
+row: 1 | abc
+row: 2 | abc
+row: 4 | abc
+row: 5 | abc
+row: 6 | abc
+row: 8 | abc
+row: 9 | abc
+row: 10 | abc
+tag: SELECT 8
+
+=== #30 (line 34)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #31 (line 35)
+create unique index ac_u on ac (c);
+--
+ERROR 23505 could not create unique index "ac_u" [DETAIL: Key (c)=(7) is duplicated.]
+
+=== #32 (line 36)
+alter table ac add constraint ac_check check (c < 8);
+--
+ERROR 23514 check constraint "ac_check" of relation "ac" is violated by some row
+
+=== #33 (line 37)
+alter table ac add constraint ac_check check (c < 9 or c is null);
+--
+tag: ALTER TABLE
+
+=== #34 (line 38)
+alter table ac alter b set not null;
+--
+ERROR 23502 column "b" of relation "ac" contains null values
+
+=== #35 (line 39)
+alter table ac alter e set not null;
+--
+tag: ALTER TABLE
+
+=== #36 (line 40)
+delete from ac where id = 9;
+--
+tag: DELETE 1
+
+=== #37 (line 41)
+alter table ac alter c set not null;
+--
+ERROR 23502 column "c" of relation "ac" contains null values
+
+=== #38 (line 43)
+create table ac_parent (k int primary key);
+--
+tag: CREATE TABLE
+
+=== #39 (line 44)
+insert into ac_parent values (2), (8);
+--
+tag: INSERT 0 2
+
+=== #40 (line 45)
+alter table ac add constraint ac_fk foreign key (c) references ac_parent;
+--
+ERROR 23503 insert or update on table "ac" violates foreign key constraint "ac_fk"
+
+=== #41 (line 46)
+insert into ac_parent values (7);
+--
+tag: INSERT 0 1
+
+=== #42 (line 47)
+alter table ac add constraint ac_fk foreign key (c) references ac_parent on update cascade;
+--
+tag: ALTER TABLE
+
+=== #43 (line 48)
+update ac_parent set k = 6 where k = 7;
+--
+tag: UPDATE 1
+
+=== #44 (line 49)
+select id, c from ac order by id;
+--
+columns: id (int4 23) | c (int4 23)
+row: 1 | 6
+row: 2 | 8
+row: 4 | 6
+row: 5 | 6
+row: 6 | 6
+row: 7 | 2
+row: 8 | 8
+row: 10 | NULL
+tag: SELECT 8
+
+=== #45 (line 51)
+create function ac_note() returns trigger language plpgsql as $$ begin raise notice '% -> %', old, new; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #46 (line 52)
+create trigger ac_note before update on ac for each row execute function ac_note();
+--
+tag: CREATE TRIGGER
+
+=== #47 (line 53)
+alter table ac add g bigint default 99;
+--
+tag: ALTER TABLE
+
+=== #48 (line 54)
+update ac set a = 'last' where id = 7;
+--
+notice: NOTICE 00000 (7,r7,1,2,x,3.00,{},99) -> (7,last,1,2,x,3.00,{},99)
+tag: UPDATE 1
+
+=== #49 (line 55)
+drop trigger ac_note on ac;
+--
+tag: DROP TRIGGER
+
+=== #50 (line 57)
+create view ac_view as select id, g, a from ac where g = 99;
+--
+tag: CREATE VIEW
+
+=== #51 (line 58)
+update ac_view set a = 'by view' where id = 8 returning *;
+--
+columns: id (int4 23) | g (int8 20) | a (text 25)
+row: 8 | 99 | by view
+tag: UPDATE 1
+
+=== #52 (line 59)
+drop view ac_view;
+--
+tag: DROP VIEW
+
+=== #53 (line 61)
+alter table ac drop b;
+--
+tag: ALTER TABLE
+
+=== #54 (line 62)
+select * from ac order by id;
+--
+columns: id (int4 23) | a (text 25) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007) | g (int8 20)
+row: 1 | r1! | 6 | abc | 1.24 | {1,2} | 99
+row: 2 | r2 | 8 | abc | 1.24 | {1,2} | 99
+row: 4 | new7 | 6 | abc | 1.24 | {1,2} | 99
+row: 5 | mabc | 6 | abc | 1.24 | {1,2} | 99
+row: 6 | r6 | 6 | abc | 1.24 | {1,2} | 99
+row: 7 | last | 2 | x | 3.00 | {} | 99
+row: 8 | by view | 8 | abc | 1.24 | {1,2} | 99
+row: 10 | n | NULL | abc | 1.24 | {1,2} | 99
+tag: SELECT 8
+
+=== #55 (line 63)
+alter table ac add h text default 'h', add i int default 3;
+--
+tag: ALTER TABLE
+
+=== #56 (line 64)
+alter table ac drop h;
+--
+tag: ALTER TABLE
+
+=== #57 (line 65)
+select * from ac order by id;
+--
+columns: id (int4 23) | a (text 25) | c (int4 23) | d (varchar 1043) | e (numeric 1700) | f (? 1007) | g (int8 20) | i (int4 23)
+row: 1 | r1! | 6 | abc | 1.24 | {1,2} | 99 | 3
+row: 2 | r2 | 8 | abc | 1.24 | {1,2} | 99 | 3
+row: 4 | new7 | 6 | abc | 1.24 | {1,2} | 99 | 3
+row: 5 | mabc | 6 | abc | 1.24 | {1,2} | 99 | 3
+row: 6 | r6 | 6 | abc | 1.24 | {1,2} | 99 | 3
+row: 7 | last | 2 | x | 3.00 | {} | 99 | 3
+row: 8 | by view | 8 | abc | 1.24 | {1,2} | 99 | 3
+row: 10 | n | NULL | abc | 1.24 | {1,2} | 99 | 3
+tag: SELECT 8
+
+=== #58 (line 67)
+alter table ac add j int default 41;
+--
+tag: ALTER TABLE
+
+=== #59 (line 68)
+alter table ac alter j type text using (j + 1)::text;
+--
+tag: ALTER TABLE
+
+=== #60 (line 69)
+alter table ac add k smallint default 5;
+--
+tag: ALTER TABLE
+
+=== #61 (line 70)
+alter table ac alter a type varchar(20);
+--
+tag: ALTER TABLE
+
+=== #62 (line 71)
+select id, a, i, j, k from ac order by id;
+--
+columns: id (int4 23) | a (varchar 1043) | i (int4 23) | j (text 25) | k (int2 21)
+row: 1 | r1! | 3 | 42 | 5
+row: 2 | r2 | 3 | 42 | 5
+row: 4 | new7 | 3 | 42 | 5
+row: 5 | mabc | 3 | 42 | 5
+row: 6 | r6 | 3 | 42 | 5
+row: 7 | last | 3 | 42 | 5
+row: 8 | by view | 3 | 42 | 5
+row: 10 | n | 3 | 42 | 5
+tag: SELECT 8
+
+=== #63 (line 73)
+alter table ac add l int default 10;
+--
+tag: ALTER TABLE
+
+=== #64 (line 74)
+alter table ac add m int generated always as (l * 2) stored;
+--
+tag: ALTER TABLE
+
+=== #65 (line 75)
+select id, l, m from ac order by id;
+--
+columns: id (int4 23) | l (int4 23) | m (int4 23)
+row: 1 | 10 | 20
+row: 2 | 10 | 20
+row: 4 | 10 | 20
+row: 5 | 10 | 20
+row: 6 | 10 | 20
+row: 7 | 10 | 20
+row: 8 | 10 | 20
+row: 10 | 10 | 20
+tag: SELECT 8
+
+=== #66 (line 76)
+create sequence ac_seq;
+--
+tag: CREATE SEQUENCE
+
+=== #67 (line 77)
+alter table ac add n int default 1;
+--
+tag: ALTER TABLE
+
+=== #68 (line 78)
+alter table ac add o int default nextval('ac_seq');
+--
+tag: ALTER TABLE
+
+=== #69 (line 79)
+select count(distinct o), min(o), max(o), sum(n) from ac;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23) | sum (int8 20)
+row: 8 | 1 | 8 | 8
+tag: SELECT 1
+
+=== #70 (line 80)
+alter table ac add p float default random();
+--
+tag: ALTER TABLE
+
+=== #71 (line 81)
+select count(distinct p) = count(*) from ac;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #72 (line 82)
+alter table ac add q timestamptz default now();
+--
+tag: ALTER TABLE
+
+=== #73 (line 83)
+select count(distinct q) from ac;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #74 (line 84)
+alter table ac add r int default 4, add s serial, add t int generated by default as identity;
+--
+tag: ALTER TABLE
+
+=== #75 (line 85)
+select count(distinct s), min(s), max(s), count(distinct t), min(r) from ac;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23) | count (int8 20) | min (int4 23)
+row: 8 | 1 | 8 | 8 | 4
+tag: SELECT 1
+
+=== #76 (line 86)
+drop table ac, ac_parent;
+--
+tag: DROP TABLE
+
+=== #77 (line 88)
+create table ac (id int);
+--
+tag: CREATE TABLE
+
+=== #78 (line 89)
+alter table ac add b varchar(3) default 'abcd';
+--
+ERROR 22001 value too long for type character varying(3)
+
+=== #79 (line 90)
+alter table ac add b numeric(3,2) default 100;
+--
+ERROR 22003 numeric field overflow
+
+=== #80 (line 91)
+alter table ac add b int default 1/0;
+--
+ERROR 22012 division by zero
+
+=== #81 (line 92)
+alter table ac add b smallint default 40000;
+--
+ERROR 22003 smallint out of range
+
+=== #82 (line 93)
+alter table ac add b int not null;
+--
+tag: ALTER TABLE
+
+=== #83 (line 94)
+alter table ac drop b;
+--
+tag: ALTER TABLE
+
+=== #84 (line 95)
+insert into ac values (1), (2);
+--
+tag: INSERT 0 2
+
+=== #85 (line 96)
+alter table ac add b int not null;
+--
+ERROR 23502 column "b" of relation "ac" contains null values
+
+=== #86 (line 97)
+alter table ac add b int default null not null;
+--
+ERROR 23502 column "b" of relation "ac" contains null values
+
+=== #87 (line 98)
+alter table ac add b int not null default 3;
+--
+tag: ALTER TABLE
+
+=== #88 (line 99)
+alter table ac add c int default 5 check (c > 5);
+--
+ERROR 23514 check constraint "ac_c_check" of relation "ac" is violated by some row
+
+=== #89 (line 100)
+alter table ac add c int default 5 unique;
+--
+ERROR 23505 could not create unique index "ac_c_key" [DETAIL: Key (c)=(5) is duplicated.]
+
+=== #90 (line 101)
+alter table ac add c int default 5 check (c > 4);
+--
+tag: ALTER TABLE
+
+=== #91 (line 102)
+select * from ac order by id;
+--
+columns: id (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 3 | 5
+row: 2 | 3 | 5
+tag: SELECT 2
+
+=== #92 (line 104)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #93 (line 105)
+alter table ac add d int default 1;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #94 (line 106)
+insert into ac values (3, 3, 9, 2);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #95 (line 107)
+select * from ac order by id;
+--
+columns: id (int4 23) | b (int4 23) | c (int4 23) | d (int4 23)
+row: 1 | 3 | 5 | 1
+row: 2 | 3 | 5 | 1
+row: 3 | 3 | 9 | 2
+tag: SELECT 3
+transaction status: T
+
+=== #96 (line 108)
+rollback;
+--
+tag: ROLLBACK
+
+=== #97 (line 109)
+select * from ac order by id;
+--
+columns: id (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 3 | 5
+row: 2 | 3 | 5
+tag: SELECT 2
+
+=== #98 (line 110)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #99 (line 111)
+alter table ac add d int default 1;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #100 (line 112)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #101 (line 113)
+alter table ac add e int default 2;
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #102 (line 114)
+insert into ac values (4, 4, 8, 4, 4);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #103 (line 115)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #104 (line 116)
+alter table ac add e text default 'two';
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #105 (line 117)
+insert into ac values (5, 5, 8, 5, 'five');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #106 (line 118)
+commit;
+--
+tag: COMMIT
+
+=== #107 (line 119)
+select * from ac order by id;
+--
+columns: id (int4 23) | b (int4 23) | c (int4 23) | d (int4 23) | e (text 25)
+row: 1 | 3 | 5 | 1 | two
+row: 2 | 3 | 5 | 1 | two
+row: 5 | 5 | 8 | 5 | five
+tag: SELECT 3
+
+=== #108 (line 120)
+drop table ac;
+--
+tag: DROP TABLE
+
+=== #109 (line 122)
+create type ac_mood as enum ('sad', 'ok');
+--
+tag: CREATE TYPE
+
+=== #110 (line 123)
+create domain ac_small as int check (value < 10);
+--
+tag: CREATE DOMAIN
+
+=== #111 (line 124)
+create type ac_pair as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #112 (line 125)
+create table ac (id int);
+--
+tag: CREATE TABLE
+
+=== #113 (line 126)
+insert into ac values (1), (2);
+--
+tag: INSERT 0 2
+
+=== #114 (line 127)
+alter table ac add m ac_mood default 'ok', add n ac_mood, add s ac_small default 3, add p ac_pair default row(1, 'y'), add l text default repeat('x', 5000);
+--
+tag: ALTER TABLE
+
+=== #115 (line 128)
+alter table ac add z ac_small default 11;
+--
+ERROR 23514 value for domain ac_small violates check constraint "ac_small_check"
+
+=== #116 (line 129)
+create domain ac_some as int not null;
+--
+tag: CREATE DOMAIN
+
+=== #117 (line 130)
+alter table ac add z ac_some;
+--
+ERROR 23502 domain ac_some does not allow null values
+
+=== #118 (line 131)
+alter table ac add z ac_some default 4;
+--
+tag: ALTER TABLE
+
+=== #119 (line 132)
+alter table ac drop z;
+--
+tag: ALTER TABLE
+
+=== #120 (line 133)
+drop domain ac_some;
+--
+tag: DROP DOMAIN
+
+=== #121 (line 134)
+alter table ac add j jsonb default '{"a": [1, 2]}', add u uuid default '00000000-0000-0000-0000-000000000001', add r int4range default '[1,5)', add t interval default '1 day';
+--
+tag: ALTER TABLE
+
+=== #122 (line 135)
+select id, m::text, n::text, s, p::text, length(l), j, u, r, t from ac order by id;
+--
+columns: id (int4 23) | m (text 25) | n (text 25) | s (int4 23) | p (text 25) | length (int4 23) | j (? 3802) | u (? 2950) | r (? 3904) | t (? 1186)
+row: 1 | ok | NULL | 3 | "(1,y)" | 5000 | "{\"a\": [1, 2]}" | 00000000-0000-0000-0000-000000000001 | [1,5) | 1 day
+row: 2 | ok | NULL | 3 | "(1,y)" | 5000 | "{\"a\": [1, 2]}" | 00000000-0000-0000-0000-000000000001 | [1,5) | 1 day
+tag: SELECT 2
+
+=== #123 (line 136)
+drop table ac;
+--
+tag: DROP TABLE
+
+=== #124 (line 137)
+create temp table ac (id int);
+--
+tag: CREATE TABLE
+
+=== #125 (line 138)
+insert into ac values (1);
+--
+tag: INSERT 0 1
+
+=== #126 (line 139)
+alter table ac add b text default 'temp';
+--
+tag: ALTER TABLE
+
+=== #127 (line 140)
+select * from ac;
+--
+columns: id (int4 23) | b (text 25)
+row: 1 | temp
+tag: SELECT 1
+
+=== #128 (line 141)
+update ac set id = 2;
+--
+tag: UPDATE 1
+
+=== #129 (line 142)
+select * from ac;
+--
+columns: id (int4 23) | b (text 25)
+row: 2 | temp
+tag: SELECT 1
+
+=== #130 (line 143)
+drop table ac;
+--
+tag: DROP TABLE
+
+=== #131 (line 145)
+create table ac (id int);
+--
+tag: CREATE TABLE
+
+=== #132 (line 146)
+create table ac_child (own text) inherits (ac);
+--
+tag: CREATE TABLE
+
+=== #133 (line 147)
+insert into ac values (1);
+--
+tag: INSERT 0 1
+
+=== #134 (line 148)
+insert into ac_child values (2, 'c');
+--
+tag: INSERT 0 1
+
+=== #135 (line 149)
+alter table ac add b int default 6;
+--
+tag: ALTER TABLE
+
+=== #136 (line 150)
+select tableoid::regclass, * from ac order by id;
+--
+columns: tableoid (? 2205) | id (int4 23) | b (int4 23)
+row: ac | 1 | 6
+row: ac_child | 2 | 6
+tag: SELECT 2
+
+=== #137 (line 151)
+select * from ac_child;
+--
+columns: id (int4 23) | own (text 25) | b (int4 23)
+row: 2 | c | 6
+tag: SELECT 1
+
+=== #138 (line 152)
+update ac set b = b + 1;
+--
+tag: UPDATE 2
+
+=== #139 (line 153)
+select tableoid::regclass, * from ac order by id;
+--
+columns: tableoid (? 2205) | id (int4 23) | b (int4 23)
+row: ac | 1 | 7
+row: ac_child | 2 | 7
+tag: SELECT 2
+
+=== #140 (line 154)
+drop table ac cascade;
+--
+notice: NOTICE 00000 drop cascades to table ac_child
+tag: DROP TABLE
+
+=== #141 (line 155)
+create table ac (id int, k int) partition by range (id);
+--
+tag: CREATE TABLE
+
+=== #142 (line 156)
+create table ac_low partition of ac for values from (0) to (10);
+--
+tag: CREATE TABLE
+
+=== #143 (line 157)
+create table ac_high (id int, k int);
+--
+tag: CREATE TABLE
+
+=== #144 (line 158)
+insert into ac_high values (15, 5);
+--
+tag: INSERT 0 1
+
+=== #145 (line 159)
+alter table ac_high add w int default 8;
+--
+tag: ALTER TABLE
+
+=== #146 (line 160)
+alter table ac add w int default 1;
+--
+tag: ALTER TABLE
+
+=== #147 (line 161)
+alter table ac attach partition ac_high for values from (10) to (20);
+--
+tag: ALTER TABLE
+
+=== #148 (line 162)
+insert into ac values (1, 1, 1);
+--
+tag: INSERT 0 1
+
+=== #149 (line 163)
+alter table ac add v text default 'v';
+--
+tag: ALTER TABLE
+
+=== #150 (line 164)
+select tableoid::regclass, * from ac order by id;
+--
+columns: tableoid (? 2205) | id (int4 23) | k (int4 23) | w (int4 23) | v (text 25)
+row: ac_low | 1 | 1 | 1 | v
+row: ac_high | 15 | 5 | 8 | v
+tag: SELECT 2
+
+=== #151 (line 165)
+update ac set id = 16 where id = 1;
+--
+tag: UPDATE 1
+
+=== #152 (line 166)
+select tableoid::regclass, * from ac order by id;
+--
+columns: tableoid (? 2205) | id (int4 23) | k (int4 23) | w (int4 23) | v (text 25)
+row: ac_high | 15 | 5 | 8 | v
+row: ac_high | 16 | 1 | 1 | v
+tag: SELECT 2
+
+=== #153 (line 167)
+drop table ac;
+--
+tag: DROP TABLE
+
+=== #154 (line 169)
+create table ac as select g as id from generate_series(1, 200) g;
+--
+tag: SELECT 200
+
+=== #155 (line 170)
+alter table ac add b int default 12;
+--
+tag: ALTER TABLE
+
+=== #156 (line 171)
+analyze ac;
+--
+tag: ANALYZE
+
+=== #157 (line 172)
+select null_frac, n_distinct, most_common_vals from pg_stats where tablename = 'ac' and attname = 'b';
+--
+columns: null_frac (float4 700) | n_distinct (float4 700) | most_common_vals (? 2277)
+row: 0 | 1 | {12}
+tag: SELECT 1
+
+=== #158 (line 173)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #159 (line 174)
+declare c cursor for select * from ac order by id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #160 (line 175)
+fetch 2 from c;
+--
+columns: id (int4 23) | b (int4 23)
+row: 1 | 12
+row: 2 | 12
+tag: FETCH 2
+transaction status: T
+
+=== #161 (line 176)
+commit;
+--
+tag: COMMIT
+
+=== #162 (line 177)
+select * from ac where id < 3 order by id for update;
+--
+columns: id (int4 23) | b (int4 23)
+row: 1 | 12
+row: 2 | 12
+tag: SELECT 2
+
+=== #163 (line 178)
+create table ac_copy (like ac including all);
+--
+tag: CREATE TABLE
+
+=== #164 (line 179)
+insert into ac_copy select * from ac where id < 3;
+--
+tag: INSERT 0 2
+
+=== #165 (line 180)
+select * from ac_copy order by id;
+--
+columns: id (int4 23) | b (int4 23)
+row: 1 | 12
+row: 2 | 12
+tag: SELECT 2
+
+=== #166 (line 181)
+select attname, atthasmissing from pg_attribute where attrelid = 'ac_copy'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | atthasmissing (bool 16)
+row: id | f
+row: b | f
+tag: SELECT 2
+
+=== #167 (line 182)
+create materialized view ac_view as select * from ac where id < 3;
+--
+tag: SELECT 2
+
+=== #168 (line 183)
+select * from ac_view order by id;
+--
+columns: id (int4 23) | b (int4 23)
+row: 1 | 12
+row: 2 | 12
+tag: SELECT 2
+
+=== #169 (line 184)
+vacuum ac;
+--
+tag: VACUUM
+
+=== #170 (line 185)
+select sum(b) from ac;
+--
+columns: sum (int8 20)
+row: 2400
+tag: SELECT 1
+
+=== #171 (line 186)
+truncate ac;
+--
+tag: TRUNCATE TABLE
+
+=== #172 (line 187)
+insert into ac values (1);
+--
+tag: INSERT 0 1
+
+=== #173 (line 188)
+select * from ac;
+--
+columns: id (int4 23) | b (int4 23)
+row: 1 | 12
+tag: SELECT 1
+
+=== #174 (line 189)
+drop table ac, ac_copy cascade;
+--
+notice: NOTICE 00000 drop cascades to materialized view ac_view
+tag: DROP TABLE
+
+=== #175 (line 190)
+drop type ac_mood, ac_pair;
+--
+tag: DROP TYPE
+
+=== #176 (line 191)
+drop domain ac_small;
+--
+tag: DROP DOMAIN
+
+=== #177 (line 192)
+drop sequence ac_seq;
+--
+tag: DROP SEQUENCE
+
+=== #178 (line 193)
+drop function ac_note;
+--
+tag: DROP FUNCTION

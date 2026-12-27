@@ -1,0 +1,24 @@
+-- A grouping expression whose parts are grouping expressions of other sets.
+create schema gexp;
+set search_path = gexp;
+create table few(k int, m text);
+insert into few values (1, 'a'), (2, 'b'), (3, 'A'), (null, 'c');
+select k, k % 2 as odd, count(*) from few group by grouping sets ((k), (k % 2)) order by 1, 2, 3;
+select k % 2 as odd, count(*) from few group by grouping sets ((k), (k % 2)) order by 1, 2;
+select k % 2 as odd, count(*) from few group by grouping sets ((k % 2), (k)) order by 1, 2;
+select k, k % 2 + 1 as next, count(*) from few group by grouping sets ((k), (k % 2)) order by 1, 2, 3;
+select k, k % 2 as odd, grouping(k, k % 2), count(*) from few group by cube (k, (k % 2)) order by 3, 1, 2, 4;
+select m, upper(m), k, count(*) from few group by grouping sets ((m), (upper(m)), (k)) order by 1, 2, 3, 4;
+select upper(m) || '!' as loud, count(*) from few group by grouping sets ((m), (upper(m))) having upper(m) is not null order by 1, 2;
+select k % 2 as odd, sum(count(*)) over (order by k % 2) from few group by grouping sets ((k), (k % 2)) order by 1, 2;
+select k + 1, k, sum(k) from few group by rollup (k + 1, k) order by 1, 2, 3;
+select abs(k % 2), count(*) from few group by grouping sets ((k), (k % 2), (abs(k % 2))) order by 1, 2;
+select case when k % 2 = 1 then 'odd' end, count(*) from few group by grouping sets ((k), (k % 2)) order by 1, 2;
+select k, (select few.k + 1) as next, count(*) from few group by rollup (k) order by 1, 2, 3;
+select k, (select max(o.m) from few o where o.k = few.k) as top, count(*) from few group by rollup (k) order by 1, 2, 3;
+select k, m, (select few.k + 1) as next, count(*) from few group by grouping sets ((k), (m)) order by 1, 2, 3;
+select k, m, (select max(o.m) from few o where o.k = few.k) as top from few group by grouping sets ((k), (m)) order by 1, 2, 3;
+select k, m, exists (select from few o where o.k = few.k) as here from few group by grouping sets ((k), (m)) order by 1, 2, 3;
+select k % 2 as odd, (select few.k % 2 + 10) as more from few group by grouping sets ((k), (k % 2)) order by 1, 2;
+reset search_path;
+drop schema gexp cascade;

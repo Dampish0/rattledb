@@ -1,11 +1,11 @@
 //! A single opaque slot lets storage validate and evict index blocks.
 //! The storage flags distinguish nodes (2) and metapages (3).
 
-use storage::{heap_page, page, Page, PAGE_SIZE};
+use storage::{heap_page, page, Page, Tid, PAGE_SIZE};
 use types::SqlError;
 use crate::corrupt;
 
-const NODE: u8 = 2;
+pub(crate) const NODE: u8 = 2;
 const META: u8 = 3;
 pub(crate) const MAX_HEIGHT: u8 = 32;
 pub(crate) const MAX_KEY: usize = 2700;
@@ -37,11 +37,25 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn bytes(&mut self) -> Result<Vec<u8>, SqlError> {
+        Ok(self.key()?.to_vec())
+    }
+
+    fn key(&mut self) -> Result<&'a [u8], SqlError> {
         let n = self.short()? as usize;
         if n == 0 || n > MAX_KEY {
             return Err(corrupt());
         }
-        Ok(self.take(n)?.to_vec())
+        self.take(n)
+    }
+
+    /// One entry of a node at this level: its key and its right child.
+    pub fn entry(&mut self, level: u8) -> Result<(&'a [u8], u32), SqlError> {
+        let key = self.key()?;
+        let child = if level == 0 { 0 } else { self.number()? };
+        if (level == 0 && key.len() <= 6) || (level > 0 && child == 0) {
+            return Err(corrupt());
+        }
+        Ok((key, child))
     }
 
     pub fn end(&self) -> Result<(), SqlError> {
@@ -67,13 +81,7 @@ fn payload(p: &Page, kind: u8) -> Result<Cursor<'_>, SqlError> {
 }
 
 fn pack(kind: u8, data: &[u8]) -> Result<Box<Page>, SqlError> {
-    let mut p = Box::new([0; PAGE_SIZE]);
-    heap_page::init(&mut p);
-    if heap_page::insert(&mut p, data)? != Some(0) {
-        return Err(corrupt());
-    }
-    *p.get_mut(13).ok_or_else(corrupt)? = kind;
-    Ok(p)
+    heap_page::single(kind, &[data])
 }
 
 /// The level of a page that waits to be used again.
@@ -239,6 +247,64 @@ impl Item {
     }
 }
 
+/// A leaf with these pairs, which have to rise. The caller has seen to it
+/// that they fit.
+pub(crate) fn leaf(left: u32, right: u32, pairs: &[(&[u8], Tid)]) -> Result<Box<Page>, SqlError> {
+    let mut data = Head { level: 0, left, right, first: 0, count: 0 }.bytes(pairs.len());
+    data.reserve(CAPACITY);
+    let mut before: Option<&(&[u8], Tid)> = None;
+    for pair in pairs {
+        if before.map_or(false, |b| b >= pair) {
+            return Err(crate::invalid("bulk input must be strictly sorted by key and TID"));
+        }
+        let (key, tid) = pair;
+        let len = u16::try_from(key.len().saturating_add(6)).map_err(|_| corrupt())?;
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(key);
+        data.extend_from_slice(&tid.0.to_be_bytes());
+        data.extend_from_slice(&tid.1.to_be_bytes());
+        before = Some(pair);
+    }
+    pack(NODE, &data)
+}
+
+/// What a node says before its entries.
+pub(crate) struct Head {
+    pub level: u8,
+    pub left: u32,
+    pub right: u32,
+    pub first: u32,
+    pub count: usize,
+}
+
+impl Head {
+    /// Also returns the entries.
+    pub fn read(p: &Page) -> Result<(Head, Cursor<'_>), SqlError> {
+        let mut c = payload(p, NODE)?;
+        let level = c.byte()?;
+        let left = c.number()?;
+        let right = c.number()?;
+        let first = c.number()?;
+        let count = c.short()? as usize;
+        if level >= MAX_HEIGHT || (level == 0) != (first == 0)
+            || (level > 0 && (left != 0 || right != 0)) || count > CAPACITY / 7 {
+            return Err(corrupt());
+        }
+        Ok((Head { level, left, right, first, count }, c))
+    }
+
+    /// The stored form, before `count` entries.
+    pub fn bytes(&self, count: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(15);
+        data.push(self.level);
+        for n in [self.left, self.right, self.first] {
+            data.extend_from_slice(&n.to_le_bytes());
+        }
+        data.extend_from_slice(&(count as u16).to_le_bytes());
+        data
+    }
+}
+
 pub(crate) struct Node {
     pub level: u8,
     pub left: u32,
@@ -253,28 +319,17 @@ impl Node {
     }
 
     pub fn read(p: &Page) -> Result<Node, SqlError> {
-        let mut c = payload(p, NODE)?;
-        let level = c.byte()?;
-        let left = c.number()?;
-        let right = c.number()?;
-        let first = c.number()?;
-        let count = c.short()? as usize;
-        if level >= MAX_HEIGHT || (level == 0) != (first == 0)
-            || (level > 0 && (left != 0 || right != 0)) || count > CAPACITY / 7 {
-            return Err(corrupt());
-        }
-        let mut items: Vec<Item> = Vec::with_capacity(count);
-        for _ in 0..count {
-            let key = c.bytes()?;
-            let child = if level == 0 { 0 } else { c.number()? };
-            if (level == 0 && key.len() <= 6) || (level > 0 && child == 0)
-                || items.last().map_or(false, |prev| prev.key >= key) {
+        let (head, mut c) = Head::read(p)?;
+        let mut items: Vec<Item> = Vec::with_capacity(head.count);
+        for _ in 0..head.count {
+            let (key, child) = c.entry(head.level)?;
+            if items.last().map_or(false, |prev| prev.key.as_slice() >= key) {
                 return Err(corrupt());
             }
-            items.push(Item { key, child });
+            items.push(Item { key: key.to_vec(), child });
         }
         c.end()?;
-        Ok(Node { level, left, right, first, items })
+        Ok(Node { level: head.level, left: head.left, right: head.right, first: head.first, items })
     }
 
     pub fn used(&self) -> usize {
@@ -282,12 +337,9 @@ impl Node {
     }
 
     pub fn image(&self) -> Result<Box<Page>, SqlError> {
-        let mut data = Vec::with_capacity(PAGE_SIZE);
-        data.push(self.level);
-        for n in [self.left, self.right, self.first] {
-            data.extend_from_slice(&n.to_le_bytes());
-        }
-        data.extend_from_slice(&(self.items.len() as u16).to_le_bytes());
+        let head = Head { level: self.level, left: self.left, right: self.right, first: self.first, count: 0 };
+        let mut data = head.bytes(self.items.len());
+        data.reserve(self.used());
         for item in &self.items {
             put(&mut data, &item.key);
             if self.level > 0 {
@@ -317,7 +369,10 @@ impl Node {
 
     /// Balance bytes, keeping at least one key on either side. An inner
     /// pivot moves up and its downlink becomes the new leftmost downlink.
-    pub fn split(&self, block: u32) -> Result<(usize, Vec<u8>, Node), SqlError> {
+    /// Where keys arrive in rising order, the left side stays nine tenths
+    /// full instead, since it won't get any more. `Before` is for leaves:
+    /// many keys will come from that one on, and it goes to the right side.
+    pub fn split(&self, block: u32, place: Divide<'_>) -> Result<(usize, Vec<u8>, Node), SqlError> {
         let total = self.used();
         let mut best = total;
         let mut used = 0;
@@ -326,12 +381,21 @@ impl Node {
             if i > 0 && (self.level == 0 || i + 1 < self.items.len()) {
                 let right = total - used - if self.level == 0 { 0 } else { item.size() };
                 let cost = used.max(right);
-                if cost < best {
+                let better = if matches!(place, Divide::Rising) { used <= CAPACITY / 10 * 9 } else { cost < best };
+                if better {
                     cut = i;
                     best = cost;
                 }
             }
             used += item.size();
+        }
+        let mut first = None;
+        if let Divide::Before(key) = place {
+            let below = self.items.iter().take_while(|i| i.key.as_slice() < key).count();
+            if below > 0 && below < self.items.len() {
+                cut = below;
+                first = Some(key);
+            }
         }
         if cut == 0 {
             return Err(corrupt());
@@ -341,7 +405,7 @@ impl Node {
         let sep = if self.level == 0 {
             right.left = block;
             right.right = self.right;
-            separator(&self.items.get(cut - 1).ok_or_else(corrupt)?.key, &pivot.key)?
+            separator(&self.items.get(cut - 1).ok_or_else(corrupt)?.key, first.unwrap_or(&pivot.key))?
         } else {
             pivot.key.clone()
         };
@@ -351,6 +415,10 @@ impl Node {
         Ok((cut, sep, right))
     }
 }
+
+/// Where to divide a full node.
+#[derive(Clone, Copy)]
+pub enum Divide<'a> { Middle, Rising, Before(&'a [u8]) }
 
 /// Any shorter prefix of right is also a prefix of left.
 pub(crate) fn separator(left: &[u8], right: &[u8]) -> Result<Vec<u8>, SqlError> {

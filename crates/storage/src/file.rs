@@ -15,18 +15,31 @@ const EXTENT: u64 = 1024 * 1024;
 /// the file system can serve several of them with one write of its journal.
 const SYNCS: usize = 8;
 
-struct Relation {
+/// A file and its cursor. Its lock is held while a page is read or written,
+/// which may wait for the disk.
+struct Handle {
     file: File,
-    pages: u32,
-    allocated: u64,
     /// Whether the file may hold changes that no sync has covered. A file
     /// that was found at startup may: a killed server left them behind.
     unsynced: bool,
 }
 
+impl Handle {
+    fn shared(file: File) -> Arc<Mutex<Handle>> { Arc::new(Mutex::new(Handle { file, unsynced: true })) }
+}
+
+struct Relation {
+    /// Whoever holds this lock doesn't ask for that of the relations.
+    handle: Arc<Mutex<Handle>>,
+    pages: u32,
+    allocated: u64,
+}
+
 /// Own the directory lock for as long as any relation can be accessed.
 pub struct DataFiles {
     base: String,
+    /// Locked for a moment only, never while a page is read or written: every
+    /// change of a row asks how many pages there are.
     relations: Mutex<BTreeMap<u32, Relation>>,
     _lock: File,
 }
@@ -49,6 +62,10 @@ fn too_large() -> SqlError {
 
 fn offset(n: u32) -> u64 {
     n as u64 * PAGE_SIZE as u64
+}
+
+fn open(handle: &Mutex<Handle>) -> Result<MutexGuard<'_, Handle>, SqlError> {
+    handle.lock().map_err(|_| internal())
 }
 
 fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError> {
@@ -87,7 +104,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
-        files.insert(rel, Relation { file, pages: 0, allocated: 0, unsynced: true });
+        files.insert(rel, Relation { handle: Handle::shared(file), pages: 0, allocated: 0 });
         Ok(())
     }
 
@@ -121,7 +138,7 @@ impl DataFiles {
         if pages > u32::MAX as u64 {
             return Err(too_large());
         }
-        files.insert(rel, Relation { file, pages: pages as u32, allocated, unsynced: true });
+        files.insert(rel, Relation { handle: Handle::shared(file), pages: pages as u32, allocated });
         Ok(())
     }
 
@@ -140,48 +157,78 @@ impl DataFiles {
 
     /// Reserve one zero block and return its number. Grow the backing file
     /// in 1 MiB increments. Unwritten trailing reservations vanish on restart.
-    pub fn extend(&self, rel: u32) -> Result<u32, SqlError> {
+    pub fn extend(&self, rel: u32) -> Result<u32, SqlError> { self.extend_by(rel, 1) }
+
+    /// The same for `count` blocks in a row. Returns the first.
+    pub fn extend_by(&self, rel: u32, count: u32) -> Result<u32, SqlError> {
         let mut files = self.files()?;
         let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
         let n = r.pages;
-        let next = n.checked_add(1).ok_or_else(too_large)?;
-        if offset(next) > r.allocated {
+        let next = n.checked_add(count).ok_or_else(too_large)?;
+        if count > 0 && offset(next) > r.allocated {
             let size = ((offset(next) - 1) / EXTENT + 1) * EXTENT;
-            r.unsynced = true;
-            r.file.set_len(size).map_err(io_error)?;
+            let mut h = open(&r.handle)?;
+            h.unsynced = true;
+            h.file.set_len(size).map_err(io_error)?;
+            drop(h);
             r.allocated = size;
         }
         r.pages = next;
         Ok(n)
     }
 
+    /// The file with block `n`. A file never gets shorter, so the block stays
+    /// there. If the relation is dropped meanwhile, the file that is read or
+    /// written is one without a name.
+    fn holding(&self, rel: u32, n: u32) -> Result<Arc<Mutex<Handle>>, SqlError> {
+        let files = self.files()?;
+        let r = files.get(&rel).ok_or_else(|| missing(rel))?;
+        if n >= r.pages { return Err(invalid(rel, n)); }
+        Ok(r.handle.clone())
+    }
+
     /// Reject bad CRCs and malformed layouts before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
-        let mut files = self.files()?;
-        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
-        if n >= r.pages {
-            return Err(invalid(rel, n));
-        }
+        let handle = self.holding(rel, n)?;
         let mut p = Box::new([0; PAGE_SIZE]);
-        read(&mut r.file, rel, n, &mut p)?;
+        let mut h = open(&handle)?;
+        read(&mut h.file, rel, n, &mut p)?;
+        // Checking takes longer than reading, and others wait for the file.
+        drop(h);
         if !page::checksum_ok(&p) || ops::validate(&p).is_err() {
             return Err(invalid(rel, n));
         }
         Ok(p)
     }
 
+    /// The bytes of `count` pages from `first` on, as the file has them. The
+    /// caller checks each page.
+    pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32) -> Result<Vec<u8>, SqlError> {
+        let (handle, end) = {
+            let files = self.files()?;
+            let r = files.get(&rel).ok_or_else(|| missing(rel))?;
+            let end = first.checked_add(count).filter(|end| *end <= r.pages).ok_or_else(|| invalid(rel, first))?;
+            (r.handle.clone(), end)
+        };
+        let size = usize::try_from(offset(end).saturating_sub(offset(first))).map_err(|_| too_large())?;
+        let mut bytes = vec![0; size];
+        let mut h = open(&handle)?;
+        h.file.seek(SeekFrom::Start(offset(first))).map_err(io_error)?;
+        h.file.read_exact(&mut bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, first) } else { io_error(e) }
+        })?;
+        Ok(bytes)
+    }
+
     /// Write a checksummed copy. The buffer pool enforces WAL ordering.
     pub fn write_page(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
         let mut image = *p;
         page::set_checksum(&mut image);
-        let mut files = self.files()?;
-        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
-        if n >= r.pages {
-            return Err(invalid(rel, n));
-        }
-        r.unsynced = true;
-        r.file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
-        r.file.write_all(&image).map_err(io_error)
+        let handle = self.holding(rel, n)?;
+        let mut h = open(&handle)?;
+        h.unsynced = true;
+        h.file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
+        h.file.write_all(&image).map_err(io_error)
     }
 
     pub fn sync(&self, rel: u32) -> Result<(), SqlError> {
@@ -219,7 +266,13 @@ impl DataFiles {
 
     /// The relations whose files have writes that no sync has covered.
     fn unsynced(&self) -> Result<Vec<u32>, SqlError> {
-        Ok(self.files()?.iter().filter(|(_, r)| r.unsynced).map(|(&rel, _)| rel).collect())
+        // A page that is being written right now may keep us waiting.
+        let handles: Vec<(u32, Arc<Mutex<Handle>>)> = self.files()?.iter().map(|(&rel, r)| (rel, r.handle.clone())).collect();
+        let mut list = Vec::new();
+        for (rel, handle) in handles {
+            if open(&handle)?.unsynced { list.push(rel); }
+        }
+        Ok(list)
     }
 
     fn sync_list(&self, list: &[u32]) -> Result<(), SqlError> {
@@ -230,29 +283,28 @@ impl DataFiles {
     /// Sync one file while others are read and written. `listed` allows it to
     /// have been dropped since. A failure leaves the file marked.
     fn sync_file(&self, rel: u32, listed: bool) -> Result<(), SqlError> {
-        let file = {
-            let mut files = self.files()?;
-            let r = match files.get_mut(&rel) {
-                Some(r) => r,
-                None if listed => return Ok(()),
-                None => return Err(missing(rel)),
-            };
-            match r.file.try_clone() {
-                Ok(file) => {
-                    // A write from here on marks it again.
-                    r.unsynced = false;
-                    file
-                }
-                // No descriptor to spare: the others wait meanwhile.
-                Err(_) => {
-                    r.file.sync_data().map_err(io_error)?;
-                    r.unsynced = false;
-                    return Ok(());
-                }
+        let handle = match self.files()?.get(&rel) {
+            Some(r) => r.handle.clone(),
+            None if listed => return Ok(()),
+            None => return Err(missing(rel)),
+        };
+        let mut h = open(&handle)?;
+        let file = match h.file.try_clone() {
+            Ok(file) => {
+                // A write from here on marks it again.
+                h.unsynced = false;
+                file
+            }
+            // No descriptor to spare: the others wait meanwhile.
+            Err(_) => {
+                h.file.sync_data().map_err(io_error)?;
+                h.unsynced = false;
+                return Ok(());
             }
         };
+        drop(h);
         if let Err(e) = file.sync_data() {
-            if let Some(r) = self.files()?.get_mut(&rel) { r.unsynced = true; }
+            open(&handle)?.unsynced = true;
             return Err(io_error(e));
         }
         Ok(())

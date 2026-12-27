@@ -53,8 +53,13 @@ Security barriers and rewrite rules are unsupported.
 
 A heap and ordinary indexes store the snapshot. An unpopulated view
 rejects reads until a refresh with data. CONCURRENTLY requires a populated
-view and a unique index. Refresh replaces rows and maintains indexes
-under the single writer reservation. Readers wait during the refresh.
+view and a unique index. A refresh keeps those waiting who read the view, and
+CONCURRENTLY only those who change it, until its transaction ends; everybody
+else goes on (see [locks](locks.md#changing-a-table)). CONCURRENTLY writes only
+the rows that are different, and fails with `21000` if the query gives a row
+without a NULL twice. In PostgreSQL a refresh that waited for another one has
+the rows of the time when it began to wait; here it has those of the time when
+it goes on.
 
 ## CREATE TABLE AS
 
@@ -100,7 +105,15 @@ catalog tuple. The engine allows new labels within the creating transaction.
 Domains use the base wire representation. Column assignment, casts, COPY
 and procedural scalar assignments check the domain. Domain expressions
 use the built-in scalar expression binder with a single VALUE slot.
-Validation of an added constraint scans existing table rows.
+Validation of an added constraint scans existing table rows. It can't look into
+arrays, composite values or ranges, so `ADD CONSTRAINT` and `SET NOT NULL` are
+refused while a table column holds the domain in one (0A000).
+
+A column of a view, and of `CREATE TABLE AS` or `SELECT INTO`, keeps the domain
+of the column it shows, also through subqueries, joins, `GROUP BY` and `UNION`,
+and of a cast to a domain. The new table then has the domain's constraints.
+Anything computed has the base type. A view made by 0.3.0 or earlier has the
+base type until `CREATE OR REPLACE VIEW` runs again.
 
 Composite fields, domain bases and arrays can be other user types:
 enums, domains (including a domain over a domain, whose constraints all
@@ -111,14 +124,25 @@ before. Field access and expansion work on named results, including
 functions, and on table row types ([whole rows](query.md#qualified-names)).
 A field's type modifier applies when a value is converted to the type: a written
 cast cuts a string that is too long, an assignment or text input refuses it.
-Composite indexes are incomplete.
+Composite values and enums can be [index keys](indexes.md#btree-operator-classes).
+
+The row type of a table, view or materialized view, and an array of it, can be
+a column type too: `CREATE TABLE log(before par, history par[])`. Stored rows
+follow the table. A column added to it is empty in them, a dropped one leaves
+them, and a renamed one keeps its value. `ADD COLUMN` with a default and
+`ALTER COLUMN ... TYPE` are refused while a column has the type (0A000), a type
+can't contain itself (42P16), and dropping the table lists the columns that use
+it (2BP01).
+
+`(value).*` in a view stands for the fields that the type has at that moment:
+fields added later don't join the view.
 
 `ALTER TYPE` and `ALTER DOMAIN` rename and move types (`RENAME TO`,
 `SET SCHEMA`). `ALTER TYPE ... ADD | DROP | ALTER | RENAME ATTRIBUTE` changes
 a composite type. While a table column holds its values, `ADD` and `DROP` rewrite
-those tables, `RENAME` changes nothing stored and is refused (0A000) if a view
-uses the name, and `ALTER ATTRIBUTE ... TYPE` is refused (0A000), as in
-PostgreSQL. Type definitions refer to other types by OID.
+those tables, and `ALTER ATTRIBUTE ... TYPE` is refused (0A000), as in
+PostgreSQL. `RENAME` changes nothing stored. Views that use the field follow it
+and keep their own column names, and `DROP` lists them (2BP01). Type definitions refer to other types by OID.
 
 Dropping a type, domain or table follows the
 [dependency rules](dml.md#sequences) of sequences and functions: routines,
@@ -130,15 +154,22 @@ removes just those. An enum can be replaced in one transaction: drop the default
 new type, `ALTER COLUMN ... TYPE ... USING col::text::new`, drop the old type,
 rename the new one and set the default again.
 
-Reading or writing an enum, composite, range or multirange as text is stable,
-not immutable, so an index expression or predicate and a partition key that do
-it are refused (42P17).
+Text conversions that depend on a setting or a catalog are stable, not
+immutable: those of dates, timestamps, intervals, `money`, ranges, enums,
+composite types, any array and, from text, `time`, `xml` and `reg*`. An index
+expression or predicate, a partition key and a generated column that use one,
+or a function such as `format`, `concat`, `to_char` or `array_to_string`, are
+refused (42P17). As in PostgreSQL, the conversion of a generated value to its
+column's type isn't checked. Definitions that an older version accepted keep
+working.
 
 ## Object identifier types
 
 `regtype` input, `to_regtype` and `to_regtypemod` read a type as SQL writes
 it: `character varying(10)`, `decimal[]`, `timestamp(3) with time zone`. A
 value cast to `oid`, `int4` or `int8` gives its number.
+`pg_input_is_valid(text, type)` and `pg_input_error_info` read the type the
+same way and convert the text as a column of that type does.
 
 `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole`,
 `regnamespace`, `regcollation`, `oid[]` and `name[]` (and the other arrays of these) work as

@@ -55,7 +55,7 @@ pub(super) fn laid(lens: &Lens, full: &Row, seen: Row) -> Row {
     row
 }
 
-fn inner(b: &mut Bound) -> Vec<&mut Bound> {
+pub(super) fn inner(b: &mut Bound) -> Vec<&mut Bound> {
     use Kind::*;
     match &mut b.kind {
         Extra(_) | Held(..) | Param(_) | Const(_) | NumericLiteral(_) | Agg(_) | OuterAgg(_) | WireColumn(..) | Column(_) | ArrayQuery(_) | Scalar(_) | Exists(_) => Vec::new(),

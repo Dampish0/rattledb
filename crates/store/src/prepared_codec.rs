@@ -39,13 +39,24 @@ fn get_bytes<'a>(input: &mut Input<'a>) -> Result<&'a [u8], SqlError> {
 
 fn get_tid(input: &mut Input<'_>) -> Result<Tid, SqlError> { Ok((input.word()?, input.short()?)) }
 
+/// The record has no form of its own for an update that keeps keys. It takes
+/// the entries out and puts them back in, wherever the row is by then.
+fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) {
+    let Change::Rewrite(rel, tid, row, keys) = change else { log.push((command, change.clone())); return; };
+    let mut pairs = Vec::with_capacity(keys.len());
+    for (index, key) in keys { pairs.push((*index, Arc::new(key.clone()))); }
+    for (index, key) in &pairs { log.push((command, Change::Pair(*rel, *index, *tid, key.clone(), false))); }
+    log.push((command, Change::Row(*rel, *tid, false, Some(row.clone()))));
+    for (index, key) in pairs { log.push((command, Change::Pair(*rel, index, *tid, key, true))); }
+}
+
 fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
     match change {
         Change::Row(rel, tid, insert, row) => {
             out.push(u8::from(*insert) | if row.is_some() { 2 } else { 0 });
             put_word(out, *rel);
             put_tid(out, *tid);
-            if let Some(row) = row { put_bytes(out, &encode_row(row)?)?; }
+            if let Some(row) = row { put_bytes(out, row)?; }
         }
         Change::Pair(heap, index, tid, key, add) => {
             out.push(4 | u8::from(*add));
@@ -54,7 +65,8 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             put_tid(out, *tid);
             put_bytes(out, &encode_row(key)?)?;
         }
-        Change::Create(..) | Change::Drop(_) | Change::Define(..) => return Err(SqlError::new("0A000",
+        Change::Rewrite(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
+            | Change::Define(..) => return Err(SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions".to_string())),
     }
     Ok(())
@@ -66,13 +78,17 @@ fn get_change(input: &mut Input<'_>) -> Result<Change, SqlError> {
     match kind {
         0..=3 => {
             let tid = get_tid(input)?;
-            let row: Option<Vec<Value>> = if kind & 2 != 0 { Some(decode_row(get_bytes(input)?)?) } else { None };
+            let row = if kind & 2 != 0 {
+                let bytes = get_bytes(input)?;
+                decode_row(bytes)?;
+                Some(Arc::new(bytes.to_vec()))
+            } else { None };
             Ok(Change::Row(rel, tid, kind & 1 != 0, row))
         }
         4 | 5 => {
             let index = input.word()?;
             let tid = get_tid(input)?;
-            Ok(Change::Pair(rel, index, tid, decode_row(get_bytes(input)?)?, kind == 5))
+            Ok(Change::Pair(rel, index, tid, Arc::new(decode_row(get_bytes(input)?)?), kind == 5))
         }
         _ => Err(corrupt()),
     }
@@ -129,8 +145,10 @@ pub(super) fn encode(r: &Record) -> Result<Vec<u8>, SqlError> {
     put_long(&mut out, r.at as u64);
     put_long(&mut out, r.xid);
     out.push(u8::from(r.serialized));
-    put_count(&mut out, r.log.len())?;
-    for (command, change) in &r.log {
+    let mut log = Vec::with_capacity(r.log.len());
+    for (command, change) in &r.log { spell_out(*command, change, &mut log); }
+    put_count(&mut out, log.len())?;
+    for (command, change) in &log {
         put_long(&mut out, *command);
         put_change(&mut out, change)?;
     }
@@ -167,9 +185,10 @@ mod tests {
         let row = vec![Value::Int4(7), Value::Text("a".repeat(9000)), Value::Null];
         let record = Record { gid: "it's".to_string(), owner: 10, database: 5, at: -3, xid: 1 << 40,
             serialized: true,
-            log: vec![(1, Change::Row(16400, (1, u16::MAX), true, Some(row.clone()))),
-                (2, Change::Pair(16400, 16401, (1, u16::MAX), vec![Value::Int4(7)], true)),
-                (3, Change::Row(16400, (0, 4), false, None))],
+            log: vec![(1, Change::Row(16400, (1, u16::MAX), true, Some(Arc::new(encode_row(&row).unwrap_or_default())))),
+                (2, Change::Pair(16400, 16401, (1, u16::MAX), Arc::new(vec![Value::Int4(7)]), true)),
+                (3, Change::Row(16400, (0, 4), false, None)),
+                (4, Change::Rewrite(16400, (0, 5), Arc::new(encode_row(&row).unwrap_or_default()), vec![(16401, vec![Value::Int4(7)])]))],
             locks: vec![(Lock::Schema, 0), (Lock::Writers, 0), (Lock::Table(16400), 2),
                 (Lock::Row { rel: 16400, tid: (0, 4), key: Some((16401, vec![1, 2])) }, 1),
                 (Lock::Row { rel: 16400, tid: (0, 5), key: None }, 6),
@@ -177,9 +196,9 @@ mod tests {
         let bytes = encode(&record).unwrap_or_default();
         let back = decode(&bytes);
         assert!(back.as_ref().map_or(false, |r| r.gid == "it's" && r.at == -3 && r.xid == 1 << 40
-            && r.log.len() == 3 && r.locks.len() == 7 && encode(r).map_or(false, |b| b == bytes)));
+            && r.log.len() == 6 && r.locks.len() == 7 && encode(r).map_or(false, |b| b == bytes)));
         assert!(back.map_or(false, |r| matches!(r.log.first(),
-            Some((1, Change::Row(16400, (1, u16::MAX), true, Some(values)))) if *values == row)));
+            Some((1, Change::Row(16400, (1, u16::MAX), true, Some(bytes)))) if decode_row(bytes).as_ref() == Ok(&row))));
         for end in 0..bytes.len().min(64) {
             assert!(decode(bytes.get(..end).unwrap_or_default()).is_err());
         }

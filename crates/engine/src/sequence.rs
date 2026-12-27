@@ -413,12 +413,15 @@ impl Engine {
             Alter::Reset(_) => "RESET",
             Alter::Default(_,Some(_)) => "ALTER COLUMN ... SET DEFAULT",
             Alter::Default(_,None) => "ALTER COLUMN ... DROP DEFAULT",
+            Alter::SetExpression(..) => "ALTER COLUMN ... SET EXPRESSION",
+            Alter::DropExpression(..) => "ALTER COLUMN ... DROP EXPRESSION",
             Alter::ColumnType(..) => "ALTER COLUMN ... SET DATA TYPE",
             Alter::NotNull(_,true) => "ALTER COLUMN ... SET NOT NULL",
             Alter::NotNull(_,false) => "ALTER COLUMN ... DROP NOT NULL",
             Alter::PrimaryKey { .. } | Alter::Unique { .. } | Alter::Constraint(..) | Alter::UsingIndex { .. } => "ADD CONSTRAINT",
             Alter::DropConstraint(..) => "DROP CONSTRAINT",
             Alter::Cluster(Some(_)) => "CLUSTER ON",
+            Alter::AccessMethod(_) => "SET ACCESS METHOD",
             Alter::Cluster(None) => "SET WITHOUT CLUSTER",
             Alter::Replica(_) => "REPLICA IDENTITY",
             Alter::Attach(..) => "ATTACH PARTITION",
@@ -504,9 +507,9 @@ impl Engine {
             let mut reads = false;
             for c in &t.columns {
                 if gone.column.as_ref().map_or(false,|(oid,name)| *oid == t.oid && *name == c.name) { continue; }
-                let column = |add: &mut dyn FnMut(u32,Dependent,String,&str)| {
+                let column = |add: &mut dyn FnMut(u32,Dependent,String,&str),array: bool| {
                     let label = format!("column {} of table {}",c.name,table);
-                    add(t.oid,Dependent::Column { table: t.oid,column: c.name.clone() },label.clone(),on);
+                    add(t.oid,Dependent::Column { table: t.oid,column: c.name.clone() },label.clone(),&of(array));
                     let mut relations = Vec::new();
                     for (oid,label,parent) in self.view_dependents(t.oid,label,Some(&c.name)) {
                         relations.push((oid,label.clone()));
@@ -514,12 +517,12 @@ impl Engine {
                     }
                     for (id,label,parent) in self.policy_dependents(&relations) { add(t.oid,Dependent::Policy { id },label,&parent); }
                 };
-                if uses(&c.ty,c.domain).is_some() {
-                    if t.view.is_none() { column(&mut add); } else { reads = true; }
+                if let Some(array) = uses(&c.ty,c.domain) {
+                    if t.view.is_none() { column(&mut add,array); } else { reads = true; }
                     continue;
                 }
                 if let Some(e) = &c.generated {
-                    if names(e)? { column(&mut add); continue; }
+                    if names(e)? { column(&mut add,false); continue; }
                 }
                 if let Some(e) = &c.default {
                     if names(e)? {
@@ -629,7 +632,7 @@ impl Engine {
             if !declared.is_empty()
                 || self.objects.aggregates.get(&id).map_or(false,|a| a.support.iter().any(|&x| wanted(x)))
                 || f.args.iter().map(|a| &a.bindings).chain(&f.body_bindings).any(|b| b.iter().any(|&x| wanted(x))) {
-                add(if array { 0 } else { id },Dependent::Function { id },self.routine_label(id),&of(array));
+                add(id,Dependent::Function { id },self.routine_label(id),&of(array));
             }
         }
         for (&id,o) in &self.objects.operators {
@@ -662,7 +665,7 @@ impl Engine {
                 add(t.oid,Dependent::EventTrigger { name: name.clone() },format!("event trigger {}",name),on);
             }
         }
-        found.sort_by_key(|(at,_)| *at);
+        found.sort_by_key(|((at,n),f)| (!f.on.ends_with("[]"),*at,*n));
         Ok(found.into_iter().map(|(_,f)| f).collect())
     }
 
@@ -708,19 +711,17 @@ impl Engine {
         Ok(groups.into_iter().rev().flatten().collect())
     }
 
-    /// The routines and types that use a relation's row type, which goes
-    /// with the relation.
+    /// The routines that use a relation and the types that use its row type,
+    /// which goes with it.
     pub(super) fn row_type_dependents(&mut self, table: &Table, cascade: bool, gone: &Gone,
                                       out: &mut views::Cascade) -> Result<(),SqlError> {
         // The relation is out of the catalog by now; its type's name isn't.
         self.tables.insert(table.key(),table.clone());
-        let found = self.dependents_of(&[table.oid],gone);
+        let found = self.relation_users(table.oid,&format!("{} {}",table.kind(),table.name),gone);
         self.tables.remove(&table.key());
-        let mut found = found?;
-        // Views are reported with the foreign keys, by `dependents`.
-        found.retain(|f| !matches!(f.what,Dependent::View { .. }));
-        for f in &found { out.add(f.label.clone(),&f.on); }
-        if cascade { self.remove_dependents(found)?; }
+        let found = found?;
+        for (at,f) in &found { out.add_at(*at,f.label.clone(),&f.on); }
+        if cascade { self.remove_dependents(found.into_iter().map(|(_,f)| f).collect())?; }
         Ok(())
     }
 
@@ -907,6 +908,12 @@ impl Engine {
             if let Some(text)=edits.remove(&token.start) {
                 out.push_str(src.get(at..token.start).ok_or_else(invalid)?);
                 match token.kind {
+                    // The pin of an operator follows it.
+                    _ if text.starts_with(' ') => {
+                        out.push_str(src.get(token.start..token.end).ok_or_else(invalid)?);
+                        out.push_str(&text);
+                        at=token.end;
+                    }
                     // The pin of a type takes the place of its whole name.
                     _ if text.starts_with("\"#type:") => { out.push_str(&text); at=plpgsql::type_end(src,token.start)?; }
                     sql::lexer::TokenKind::String(_) => { out.push_str(&format!("'{}'",text)); at=token.end; }
@@ -930,7 +937,10 @@ impl Engine {
         // Over a domain it hides the domain's own default.
         let nothing = match &e.kind {
             sql::ExprKind::Null => true,
-            sql::ExprKind::Cast { operand, .. } => matches!(operand.kind,sql::ExprKind::Null),
+            sql::ExprKind::Cast { operand, .. } if matches!(operand.kind,sql::ExprKind::Null) => {
+                self.check_default(&ColumnDef { default:Some(e.clone()),..c.clone() })?;
+                true
+            }
             _ => false,
         };
         c.default = if nothing && c.domain == 0 { None } else { Some(e) };

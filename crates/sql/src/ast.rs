@@ -202,6 +202,8 @@ pub enum Alter {
     UsingIndex { name: Option<String>, index: Ident, primary: bool, mode: Option<bool>, position: usize },
     /// `SET UNLOGGED` (true) or `SET LOGGED`.
     Persistence(bool),
+    /// `SET ACCESS METHOD m`, or `DEFAULT` as `None`.
+    AccessMethod(Option<String>),
     /// `CLUSTER ON i`, or `SET WITHOUT CLUSTER` as `None`.
     Cluster(Option<Ident>),
     PrimaryKey { name: Option<String>, columns: Vec<Ident>, include: Vec<Ident>, mode: Option<bool>, position: usize },
@@ -211,6 +213,10 @@ pub enum Alter {
     Constraint(Constraint, bool),
     Validate(Ident),
     Default(Ident, Option<Expr>),
+    /// `ALTER COLUMN c SET EXPRESSION AS (e)`.
+    SetExpression(Ident, Expr),
+    /// `ALTER COLUMN c DROP EXPRESSION`, with `IF EXISTS` true.
+    DropExpression(Ident, bool),
     Identity(Ident, IdentityChange),
     NotNull(Ident, bool),
     Add(ColumnDef),
@@ -320,9 +326,12 @@ pub struct RangeDef {
 #[derive(Debug,Clone,PartialEq)]
 pub enum DomainAction {
     Default(Option<Expr>),
-    NotNull(bool),
+    /// `NOT NULL`, whose constraint may have a name, or `NULL`.
+    NotNull(bool,Option<String>),
     Check(Option<String>,Expr),
     Drop(String,bool),
+    /// `RENAME CONSTRAINT a TO b`.
+    Rename(String,String),
     /// `COLLATE` of `CREATE DOMAIN`.
     Collate(Ident),
 }
@@ -586,6 +595,8 @@ pub struct Insert {
     pub returning: Vec<SelectItem>,
     pub handed: Vec<Handed>,
     pub table: QualifiedName,
+    /// As `known` of a [`TableRef`], for the target.
+    pub known: Vec<String>,
     pub columns: Option<Vec<Ident>>,
     /// For a query as the source: the targets that are only a part of their
     /// column, one place per column, or nothing if there are none.
@@ -896,6 +907,17 @@ pub enum UnaryOp {
     Other(String),
 }
 
+impl UnaryOp {
+    pub fn symbol(&self) -> &str {
+        match self {
+            UnaryOp::Not => "NOT",
+            UnaryOp::Minus => "-",
+            UnaryOp::Plus => "+",
+            UnaryOp::Other(s) => s.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryOp {
     And,
@@ -1071,6 +1093,8 @@ impl ExprKind {
 pub struct CopyStatement {
     pub source: CopySource,
     pub input: bool,
+    /// Where the data comes from or goes to.
+    pub end: CopyEnd,
     pub binary: bool,
     pub csv: bool,
     pub header: CopyHeader,
@@ -1091,6 +1115,17 @@ pub struct CopyStatement {
     pub filter: Option<Expr>,
 }
 
+/// The other side of a COPY.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyEnd {
+    /// The client's connection: STDIN or STDOUT.
+    Client,
+    /// A file of the server.
+    File(String),
+    /// A program that the server would run.
+    Program(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CopyHeader {
     No,
@@ -1103,6 +1138,8 @@ pub enum CopyHeader {
 pub enum CopySource {
     Table(QualifiedName, Option<Vec<Ident>>),
     Query(Box<Select>),
+    /// A statement that writes, for the rows of its RETURNING.
+    Change(Box<Statement>),
 }
 
 /// The statements on extended statistics objects.

@@ -29,6 +29,13 @@ impl Engine {
     }
 }
 
+/// A value as an error shows a row's: at most 64 bytes of it.
+pub(crate) fn shortened(text: String) -> String {
+    if text.len() <= 64 { return text; }
+    let end = (0..=64).rev().find(|&n| text.is_char_boundary(n)).unwrap_or(0);
+    format!("{}...",text.get(..end).unwrap_or_default())
+}
+
 impl Visibility {
     pub(crate) fn key(&self,keys:&[usize]) -> bool {
         self.all || keys.iter().all(|i|self.readable.contains(i))
@@ -40,7 +47,7 @@ impl Visibility {
         for (i,(c,v)) in t.columns.iter().zip(row).enumerate() {
             if self.all || self.readable.contains(&i) || self.written.contains(&i) {
                 names.push(c.name.clone());
-                values.push(display(v));
+                values.push(shortened(display(v)));
             }
         }
         if values.is_empty() { return error; }

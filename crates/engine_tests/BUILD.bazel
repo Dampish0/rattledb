@@ -8,6 +8,7 @@ rattle_library(
         "//crates/engine",
         "//crates/sql",
         "//crates/store",
+        "//crates/syscat",
         "//crates/types",
         "@rattle//library/std",
     ],

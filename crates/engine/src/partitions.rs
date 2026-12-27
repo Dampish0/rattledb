@@ -229,7 +229,7 @@ impl Node {
         let e = SqlError::new("23514",format!("no partition of relation \"{}\" found for row",t.name))
             .with_constraint(db.space_name(t.schema),&t.name,"");
         if !shown { return Ok(e); }
-        let values: Vec<_> = self.key.values(db,row)?.iter().map(|v| db.settings.format(v).unwrap_or_else(|| "null".to_string())).collect();
+        let values: Vec<_> = self.key.values(db,row)?.iter().map(|v| crate::visibility::shortened(db.settings.format(v).unwrap_or_else(|| "null".to_string()))).collect();
         Ok(e.with_detail(format!("Partition key of the failing row contains ({}) = ({}).",key_columns(db,t,&self.key).join(", "),values.join(", "))))
     }
 
@@ -359,6 +359,9 @@ impl Router {
         if !self.admits(db,row)? { return Err(db.outside(db.trigger_table(self.start)?,row,visible)); }
         let (at,lost) = self.descend(db,row)?;
         let Some(node) = lost else { return Ok(at); };
+        // One that another transaction is adding counts, if it commits.
+        let last = db.trigger_table(at)?;
+        db.tx()?.relation(at,locks::ROW_EXCLUSIVE,locks::WAIT,&last.name)?;
         let shown = visible.key(&node.key.columns().into_iter().collect::<Vec<_>>());
         Err(node.homeless(db,db.trigger_table(at)?,row,shown)?)
     }
@@ -535,6 +538,24 @@ impl Engine {
         all
     }
 
+    /// Lock the partitions whose rows a statement on `t` is about to look
+    /// for and change, with the partitioned tables between. Rows can only
+    /// move to a table that this statement doesn't know with a change of the
+    /// partition they were in. Then it starts over, instead of finding them
+    /// deleted.
+    pub(super) fn lock_parts<'a>(&'a self, t: &Table, parts: impl Iterator<Item=&'a Table>) -> Result<(),SqlError> {
+        let mut locked = BTreeSet::new();
+        for part in parts {
+            let mut way: Vec<&Table> = self.above(part).into_iter().take_while(|p| p.oid != t.oid).collect();
+            way.reverse();
+            way.push(part);
+            for p in way {
+                if p.oid != t.oid && locked.insert(p.oid) { self.tx()?.relation(p.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&p.name)?; }
+            }
+        }
+        Ok(())
+    }
+
     /// The parent of a partition or of a partition's index.
     pub(super) fn up(&self, oid: u32) -> Option<u32> {
         for t in self.tables.values() {
@@ -594,14 +615,13 @@ impl Engine {
         Node::new(t,t.part.key.as_ref().ok_or_else(no_transaction)?,&self.partitions(t))
     }
 
-    /// The tables under a partitioned table that can hold rows passing `filter`.
-    pub(super) fn matching<'a>(&'a self, engine: &Execution, t: &'a Table, filter: Option<&Bound>) -> Result<Vec<&'a Table>,SqlError> {
-        let tests = access::terms(filter);
+    /// The tables under a partitioned table that can hold rows passing all of `tests`.
+    pub(super) fn matching<'a>(&'a self, engine: &Execution, t: &'a Table, tests: &[&Bound]) -> Result<Vec<&'a Table>,SqlError> {
         let mut all = Vec::new();
         let mut work = vec![t];
         while let Some(t) = work.pop() {
             if t.part.key.is_none() { all.push(t); continue; }
-            let kept = self.node(t)?.prune(engine,&tests)?;
+            let kept = self.node(t)?.prune(engine,tests)?;
             let mut next: Vec<_> = self.partitions(t).into_iter().filter(|c| kept.contains(&c.oid)).collect();
             next.reverse();
             work.extend(next);
@@ -691,7 +711,7 @@ impl Engine {
                 let ty = found.1.ty;
                 KeyPart { slot:index::EXPR,expr:Some(found),ty }
             };
-            if matches!(part.ty,Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || part.ty.geo().is_some() {
+            if part.ty.unordered() {
                 let method = if by.strategy == Strategy::Hash { "hash" } else { "btree" };
                 let mut e = SqlError::new("42704",format!("data type {} has no default operator class for access method \"{}\"",part.ty.name(),method));
                 e.hint = Some(format!("You must specify a {} operator class or define a default {} operator class for the data type.",method,method));

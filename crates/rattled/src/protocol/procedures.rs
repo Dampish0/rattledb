@@ -32,8 +32,8 @@ impl Turning<'_, '_> {
 impl engine::Turn for Turning<'_, '_> {
     fn turn(&mut self, db: &mut Engine, commit: bool, chain: bool) -> Result<(), SqlError> {
         if commit { db.finish_turn()?; }
-        let chained = if chain { Some(db.settings.characteristics()) } else { None };
-        self.batch.settings = db.settings.clone();
+        let chained = if chain { Some(db.settings().characteristics()) } else { None };
+        self.batch.settings = db.settings().clone();
         let hollow = db.hollow();
         self.batch.give_back(std::mem::replace(db, hollow));
         self.batch.finish(commit, Some(self.stream))?;
@@ -51,6 +51,15 @@ impl Session<'_> {
 
     pub(super) fn run_turning(&mut self, stream: &Arc<TcpStream>, out: &mut Vec<u8>, statement: &Statement, text: &str,
                               params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+        // Definitions may change before it starts, but not what it is.
+        self.batch.turning = true;
+        let result = self.run_turns(stream, out, statement, text, params);
+        self.batch.turning = false;
+        result
+    }
+
+    fn run_turns(&mut self, stream: &Arc<TcpStream>, out: &mut Vec<u8>, statement: &Statement, text: &str,
+                 params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
         self.batch.note_statement(statement, stream, text, None)?;
         let mut db = self.batch.lend()?;
         let mut turning = Turning { batch: &mut self.batch, stream, statement, text };
@@ -60,7 +69,7 @@ impl Session<'_> {
         if result.is_err() { error_notices(out, &db, &self.text); }
         // A transaction that could not end or begin has left the engine there.
         if !self.batch.lent() { return Ok(result?); }
-        if result.is_ok() { self.batch.settings = db.settings.clone(); }
+        if result.is_ok() { self.batch.settings = db.settings().clone(); }
         self.batch.give_back(db);
         Ok(result?)
     }

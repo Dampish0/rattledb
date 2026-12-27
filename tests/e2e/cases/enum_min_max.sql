@@ -1,0 +1,27 @@
+-- min and max of an enum go by the order of its labels.
+create type size as enum ('small', 'medium', 'big');
+create table shirts (id int, s size, t text);
+insert into shirts values (1, 'medium', 'a'), (2, 'big', 'a'), (3, null, 'a'), (4, 'small', 'b'), (5, null, 'c');
+select min(s)::text, max(s)::text from shirts;
+select t, min(s)::text, max(s)::text from shirts group by t order by t;
+select min(s)::text from shirts where false;
+select max(distinct s)::text, max(s) filter (where id = 1)::text from shirts;
+select max(s) = 'big', pg_typeof(max(s))::text, pg_typeof(min(s))::text from shirts;
+select id, max(s) over (order by id)::text, min(s) over (order by id rows 1 preceding)::text from shirts order by id;
+select t from shirts group by t having max(s) >= 'medium' order by t;
+alter type size add value 'tiny' before 'small';
+alter type size add value 'large' after 'medium';
+insert into shirts values (6, 'tiny', 'd'), (7, 'large', 'd');
+select min(s)::text, max(s)::text from shirts;
+select max(s)::text from shirts where t = 'd';
+create view tops as select t, max(s) m from shirts group by t;
+select t, m::text from tops order by t;
+select max('big'::size)::text;
+select max(array[s])::text from shirts where s is not null;
+create type pair as (a int, b int);
+select max(row(1, 2)::pair);
+select max(true);
+drop view tops;
+drop table shirts;
+drop type size;
+drop type pair;

@@ -8,6 +8,8 @@ mod dispatch;
 mod event_changes;
 mod event_objects;
 mod event_triggers;
+mod exports;
+pub use exports::{Export, Exports};
 mod json_deparse;
 mod json_eval;
 mod json_sql;
@@ -26,11 +28,13 @@ mod builtin_domains;
 mod large_objects;
 mod lo_catalog;
 mod lo_functions;
+pub mod server_files;
 mod random;
 mod parameters;
 mod tables;
 mod visibility;
 mod object_visibility;
+mod operator_names;
 mod conflict;
 mod changes;
 mod commands;
@@ -38,6 +42,15 @@ mod settle;
 mod transition;
 mod current_of;
 mod sequence;
+mod series;
+mod sorting;
+mod hashing;
+mod send;
+mod column_size;
+mod file_functions;
+mod object_names;
+mod utility;
+mod input_check;
 mod constraints;
 mod correlated;
 mod constraint_triggers;
@@ -46,6 +59,7 @@ mod views;
 mod literals;
 mod named;
 mod rows;
+mod row_types;
 mod record_call;
 mod regtype;
 mod convalidated;
@@ -83,7 +97,9 @@ mod partitions;
 mod persistence;
 mod methods;
 mod exclusion;
+mod refill;
 mod stored;
+mod stored_fields;
 mod stored_types;
 mod access;
 mod explain;
@@ -97,17 +113,22 @@ mod places;
 mod snapshot;
 mod prepared;
 mod private_ddl;
-pub use private_ddl::may_define;
+pub use private_ddl::{may_define,may_define_locally};
+mod ahead;
 mod copy;
-pub use params::{parameter_type, Description, Schema};
+pub use params::{parameter_type, Description, Kept, Schema};
 pub use builtin_domains::{converted_parameter,element_parameter};
 pub use builtins::encoding;
-pub use snapshot::Effects;
+pub use snapshot::{Effects, Verdict};
 
+pub use exclusion::{end_exclusion, hand_over_exclusion};
 /// Exclusion constraint keys announced by transactions in progress; zero
 /// once every session has ended. Reported at shutdown for leak checks.
 pub fn exclusion_announcements() -> usize { am::registry::len() }
-pub use copy::CopyTarget;
+pub use ahead::ahead;
+pub use copy::{CopyTarget, Fields, COPY_TEXT, Copied, CopyRows};
+pub use trigger::{Maker, Ready, COPY_ROWS};
+pub use query::parallel::Crew;
 mod catalog;
 mod comments;
 mod objects;
@@ -127,6 +148,9 @@ mod stats;
 mod alter;
 mod attach;
 mod inherit;
+mod inline;
+mod shared;
+mod frames;
 mod inherit_ddl;
 mod maintain;
 pub use maintain::{Sample as AnalyzeSample, Target as AnalyzeTarget};
@@ -136,6 +160,7 @@ pub use cursors::Cursors;
 mod signals;
 pub use signals::Signals;
 mod prepared_list;
+mod quick;
 mod functions;
 mod scalar;
 mod search;
@@ -145,23 +170,32 @@ mod typed_tables;
 mod search_triggers;
 mod extensions;
 mod tablefunc;
+mod extension_members;
 mod extension_schemas;
 mod geometry;
 mod ranges_user;
 mod held;
 mod in_list;
+mod given;
 mod hstore_ext;
 mod ltree_ext;
 mod extras;
 mod arrays;
+mod by_column;
 mod settings;
 mod call_names;
 mod polymorphic;
 mod routine_alter;
+mod catalog_names;
+mod overlaps;
+mod routine_check;
+mod routine_reads;
 mod routine_options;
 mod signature;
+mod volatility;
+mod domain_columns;
 mod srf;
-pub use settings::{Settings, TRANSACTION_TIMEOUT, micros};
+pub use settings::{Basis, Limits, Reported, Settings, TRANSACTION_TIMEOUT, micros};
 mod join;
 use query::Execution;
 use dml::InsertPlan;
@@ -179,10 +213,10 @@ use types::{codes, format_text, SqlError, Type, Value};
 use bind::{column_name, leftmost, resolve_type, Binder, Bound, Coercion, Kind};
 use join::Scope;
 use catalog::{display, ColumnDef, Row, Table};
-use eval::{eval, AggState};
+use eval::{eval, holds, AggState};
 
 /// The `server_version` reported to clients: the PostgreSQL version rattleDB speaks, then rattleDB's own.
-pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.3.0-alpha)";
+pub const SERVER_VERSION: &str = "17.11 (rattleDB 0.5.0-alpha)";
 
 /// PostgreSQL's limit on the columns of a table.
 const MAX_COLUMNS: usize = 1600;
@@ -234,7 +268,7 @@ impl QueryResult {
 }
 
 pub struct Engine {
-    pub settings: Settings,
+    pub(crate) settings: Settings,
     patterns: std::sync::Mutex<regex::Cache>,
     /// The last zone named in timezone() or date_trunc() this statement.
     zone_memo: std::sync::Mutex<Option<(String,types::Zone)>>,
@@ -261,11 +295,16 @@ pub struct Engine {
     defining_view: std::cell::Cell<bool>,
     /// The error of a concurrent index build, raised once its invalid index is committed.
     failed_build: Option<SqlError>,
+    /// The cluster's exported snapshots, and the generation of this session's definitions.
+    exports: Option<(std::sync::Arc<Exports>,(u64,u64))>,
     bindings: RefCell<Option<views::Bindings>>,
     literals: RefCell<Option<literals::Literals>>,
     reach: RefCell<query::Reach>,
     subplans: std::cell::Cell<u64>,
-    spaces: namespace::Spaces,
+    /// Whether a plan bound since this was cleared has a value in it that
+    /// holds for the running statement only, like that of `now()`.
+    momentary: std::cell::Cell<bool>,
+    spaces: shared::Shared<namespace::Spaces>,
     virtuals: std::sync::Arc<BTreeMap<String,Table>>,
     started: i64,
     tables: table_map::Tables,
@@ -276,12 +315,14 @@ pub struct Engine {
     counters: counters::Counters,
     reserved: BTreeSet<String>,
     batch: RefCell<Option<Txn>>,
-    objects: functions_user::Catalog,
+    objects: shared::Shared<functions_user::Catalog>,
     runtime: functions_user::Runtime,
     stack: functions_user::CallStack,
-    locals: Vec<String>,
+    locals: functions_user::Locals,
     sql_arguments: bool,
     plans: Plans,
+    /// What earlier calls of routines left for the next ones.
+    frames: frames::Frames,
     explicit: bool,
     /// The statement is one of several in a simple Query message.
     implicit_block: bool,
@@ -316,6 +357,8 @@ struct Target {
     name: String,
     /// The table's OID and the column's number, for a column taken straight from a table.
     origin: Option<(u32, i16)>,
+    /// The user's domain that the column has or is an array of, or 0.
+    domain: u32,
     /// The collation that a view or `CREATE TABLE AS` column of this gets, or 0.
     collation: u32,
 }
@@ -323,7 +366,7 @@ struct Target {
 impl Target {
     /// The type a query around this one sees, where that isn't the one the values have.
     fn seen(&self) -> Option<u32> {
-        self.bound.wire().or_else(|| self.wire.map(|w| w.0).filter(|&oid| oid == 2204 || builtin_domains::is_wire(oid)))
+        self.bound.wire().or_else(|| self.wire.map(|w| w.0).filter(|&oid| builtin_domains::is_wire(oid)))
     }
 }
 
@@ -456,7 +499,7 @@ fn fit_modifier(value: &mut Value, modifier: Option<usize>, explicit: bool) -> R
         Value::Bpchar(s) => *value = types::bpchar(s, n, explicit)?,
         Value::Bit(s) => *s = types::fit_bits(s, n, false, explicit)?,
         Value::Varbit(s) => *s = types::fit_bits(s, n, true, explicit)?,
-        Value::Timetz(t,_) => *t = types::temporal_modify(t, i32::try_from(n).unwrap_or(-1))?,
+        Value::Timetz(t) => t.0 = types::temporal_modify(&t.0, i32::try_from(n).unwrap_or(-1))?,
         Value::Temporal(t) => *t = types::temporal_modify(t, i32::try_from(n).unwrap_or(-1))?,
         Value::Text(s) if s.chars().count() > n => {
             if !explicit && !s.chars().skip(n).all(|c| c == ' ') {

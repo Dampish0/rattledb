@@ -202,13 +202,13 @@ fn replace(db: &Engine, old: Value, ty: Type, steps: &[&str], subs: &[Value], va
     let Some((step, rest)) = steps.split_first() else { return Ok(value.clone()); };
     if let Some(n) = step.strip_prefix('.') {
         let mut parts = match old {
-            Value::Record(_, parts, _) => parts,
+            Value::Record(_, parts, _) => *parts,
             _ => db.row_columns(ty.oid()).ok_or_else(crate::no_transaction)?.into_iter().map(|c| (c.ty, Value::Null)).collect(),
         };
         let part = n.parse::<usize>().ok().and_then(|i| parts.get_mut(i)).ok_or_else(crate::no_transaction)?;
         let inner = std::mem::replace(&mut part.1, Value::Null);
         part.1 = replace(db, inner, part.0, rest, subs, value)?;
-        return Ok(Value::Record(ty.oid(), parts, None));
+        return Ok(Value::record(ty.oid(), parts, None));
     }
     let axes = step.strip_prefix('[').unwrap_or("");
     let width = axes.chars().fold(0usize, |n, c| n.saturating_add(match c { 'a' => 0, 'b' => 2, _ => 1 }));

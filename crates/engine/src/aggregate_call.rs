@@ -89,7 +89,7 @@ impl State {
         match (call.arguments, value) {
             (0, _) => {}
             (1, v) => row.push(v),
-            (_, Value::Record(_, fields, _)) => row.extend(fields.into_iter().map(|(_, v)| v)),
+            (_, Value::Record(_, fields, _)) => row.extend((*fields).into_iter().map(|(_, v)| v)),
             _ => return Err(crate::scalar::bad()),
         }
         if call.strict {
@@ -142,7 +142,7 @@ impl Engine {
         for (i, &ty) in columns.iter().enumerate() {
             let slot = format!("#agg{}", i.saturating_add(1));
             text = text.replace(&format!("${}", i.saturating_add(1)), &format!("\"{}\"", slot));
-            scope.columns.push(Slot { wire: None, name: slot, table: String::new(), ty, typmod: -1, origin: None });
+            scope.columns.push(Slot { wire: None, name: slot, table: String::new(), ty, typmod: -1, origin: None, domain: 0 });
             scope.visible.push(i);
         }
         let Some(Statement::Select(s)) = sql::parse(&format!("SELECT ({})", text))?.pop()

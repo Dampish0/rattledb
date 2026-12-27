@@ -18,6 +18,10 @@ pub struct State {
     pub resolving: Option<Option<u64>>,
     /// That commit is durable.
     pub resolved: bool,
+    /// The stand-in that a PREPARE gave the exclusion keys to.
+    heir: Option<u32>,
+    /// The transaction that is ending had exported snapshots.
+    pub exported: bool,
 }
 
 impl Shared {
@@ -38,7 +42,14 @@ impl Shared {
                     PreparedLock::Schema => Resource::Schema,
                     PreparedLock::Writers => Resource::Writers,
                     PreparedLock::Table(rel) => Resource::Table(*rel),
-                    PreparedLock::Key(index, key) => Resource::Key(*index, key.clone()),
+                    PreparedLock::Key(index, key) => {
+                        // The keys that it announced for an exclusion
+                        // constraint are gone: keep all writers out instead.
+                        if let Some(table) = space.lock().schema.exclusion_table(*index) {
+                            grants.push((Resource::Table(table), locks::SHARE));
+                        }
+                        Resource::Key(*index, std::sync::Arc::new(key.clone()))
+                    }
                     PreparedLock::Advisory(a, b, c) => Resource::Advisory(*a, *b, *c),
                     PreparedLock::Row { rel, tid, key } => {
                         rows.push(Pinned { rel: *rel, tid: *tid, key: key.clone(), mode: *mode });
@@ -48,6 +59,8 @@ impl Shared {
                 grants.push((resource, *mode));
             }
             space.locks.stand_in(holder, record.xid, grants, rows)?;
+            // Without an image every statement would wait for its locks.
+            self.image_now(&space)?;
         }
         Ok(())
     }
@@ -68,7 +81,9 @@ impl<'a> Batch<'a> {
     /// The commit decision of a PREPARE.
     pub(super) fn decide_prepare(&mut self, gid: &str, stream: Option<&Arc<TcpStream>>) -> Result<(u64, u64), SqlError> {
         let result = self.record_prepared(gid, stream);
+        let heir = self.two_phase.heir.take();
         if result.is_err() {
+            if let Some(holder) = heir { engine::end_exclusion(holder); }
             if let Some(db) = &mut self.db { db.end_batch(false)?; }
         }
         result
@@ -81,6 +96,9 @@ impl<'a> Batch<'a> {
         let pid = self.settings.pid;
         let db = self.db.as_mut().ok_or_else(missing)?;
         db.check_preparable()?;
+        if self.two_phase.exported {
+            return Err(SqlError::new("0A000", "cannot PREPARE a transaction that has exported snapshots".to_string()));
+        }
         if max == 0 {
             return Err(SqlError::new("55000", "prepared transactions are disabled".to_string())
                 .with_hint("Set \"max_prepared_transactions\" to a nonzero value.".to_string()));
@@ -109,7 +127,7 @@ impl<'a> Batch<'a> {
                 return Err(SqlError::new("0A000",
                     "cannot PREPARE a transaction whose deferred triggers need the serialized path".to_string()));
             }
-            self.lease = Some(self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?);
+            self.lease = Some(self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?);
         }
         let prior = {
             let root = self.space.lock();
@@ -139,6 +157,9 @@ impl<'a> Batch<'a> {
             at: engine::micros()?, xid, serialized: physical, log, locks: held };
         let covered = db.take_sequence_lsn();
         self.begin_lsn = self.space.store.position()?;
+        // Rivals for an exclusion constraint go on waiting.
+        engine::hand_over_exclusion(pid, reservation.holder);
+        self.two_phase.heir = Some(reservation.holder);
         // A physical writer gives its changes back before the record.
         db.end_batch(false)?;
         let mut tx = self.space.store.begin()?;
@@ -184,7 +205,7 @@ impl<'a> Batch<'a> {
         }
         drop(root);
         let db = self.db.as_mut().ok_or_else(missing)?;
-        db.settings = self.settings.clone();
+        *db.settings_mut() = self.settings.clone();
         db.refresh_identity()
     }
 
@@ -212,7 +233,15 @@ impl<'a> Batch<'a> {
         if commit {
             let done = self.commit_record(&claim, stream);
             if std::mem::take(&mut self.two_phase.resolved) {
-                self.release_prepared(&mut claim);
+                // Who waits for a table that it truncated has to start over.
+                let mut tables = std::collections::BTreeSet::new();
+                for (lock, mode) in &claim.record.locks {
+                    if let (PreparedLock::Table(rel), locks::EXCLUSIVE) = (lock, *mode) { tables.insert(*rel); }
+                }
+                if let (false, Ok(Some(image))) = (tables.is_empty(), self.space.locks.latest()) {
+                    self.space.locks.alter(&tables, image.changes().csn);
+                }
+                self.release_prepared(&mut claim, true);
             }
             done
         } else {
@@ -220,15 +249,16 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn release_prepared(&self, claim: &mut store::Claim) {
+    fn release_prepared(&self, claim: &mut store::Claim, committed: bool) {
         claim.resolved();
-        self.space.locks.end(claim.holder);
+        self.space.locks.end(claim.holder, committed);
+        engine::end_exclusion(claim.holder);
     }
 
     /// Replay the log as this session's transaction and commit it.
     fn commit_record(&mut self, claim: &store::Claim, stream: &Arc<TcpStream>) -> Result<(), SqlError> {
         let client = self.client(stream);
-        let lease = self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
+        let lease = self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
         self.bind_session()?;
         self.begin_lsn = self.space.store.position()?;
         self.command = advance(self.command)?;
@@ -256,7 +286,7 @@ impl<'a> Batch<'a> {
 
     fn discard_record(&mut self, claim: &mut store::Claim, stream: &Arc<TcpStream>) -> Result<(), SqlError> {
         let client = self.client(stream);
-        let lease = self.shared.gate.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
+        let lease = self.shared.enter(|| client.check.as_ref().map_or(Ok(()), |c| c.check()))?;
         let before = self.space.store.position()?;
         let mut tx = self.space.store.begin()?;
         if let Err(e) = tx.delete_prepared(&claim.keys).and_then(|_| tx.commit()) {
@@ -268,7 +298,7 @@ impl<'a> Batch<'a> {
             Err(e) => { for s in self.shared.all() { s.lock().offline = true; } return Err(e); }
         };
         if let Some(id) = claim.ssi { self.space.locks.ssi.abort(id); }
-        self.release_prepared(claim);
+        self.release_prepared(claim, false);
         drop(lease);
         let canceled = || -> Result<bool, SqlError> { Ok(self.cancel.load(Ordering::Relaxed) || self.settings.expired()?) };
         if end > before && !self.shared.node.wait(end, canceled)? {

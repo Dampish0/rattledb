@@ -1,5 +1,6 @@
 //! `x IN (a, b, …)` over constants, and `x = ANY (array)` and
-//! `x <> ALL (array)` over a constant array.
+//! `x <> ALL (array)` over a constant array or one that a sub-query makes
+//! once for the statement.
 //!
 //! A long list is looked up rather than compared item by item: its values
 //! are kept for the statement, as those of an `IN (SELECT …)` are. An index
@@ -57,11 +58,12 @@ fn plain(tests: &[Bound]) -> bool {
     true
 }
 
-fn keyed(a: Type, b: Type) -> bool {
+/// Whether equal values of the two types, and no others, have equal keys.
+pub(crate) fn keyed(a: Type, b: Type) -> bool {
     use Type::*;
     let whole = |t: Type| matches!(t, Int2 | Int4 | Int8);
     whole(a) && whole(b) || a == b && matches!(a, Bool | Numeric | Float4 | Float8 | Text | Bpchar | Citext | Uuid | Bytea
-        | Date | Time | Timestamp | Timestamptz | Money)
+        | Date | Time | Timestamp | Timestamptz | Money | Lsn | Xid8)
 }
 
 /// Whether `b` has one value for the whole statement, whatever the row.
@@ -77,12 +79,22 @@ fn fixed(b: &Bound) -> bool {
     }
 }
 
-/// `x = ANY (array)` and `x <> ALL (array)` as lists, if the array is
-/// constant. Anything else stays as it is.
+/// Whether `b` is an array that is the same for every row: a constant, or
+/// what a sub-query that reads nothing around it returns.
+fn settled(b: &Bound) -> bool {
+    match &b.kind {
+        Kind::Cast { operand, .. } => settled(operand),
+        Kind::ArrayQuery(plan) | Kind::Scalar(plan) => plan.alone(),
+        _ => fixed(b),
+    }
+}
+
+/// `x = ANY (array)` and `x <> ALL (array)` as lists, if the array is the
+/// same for every row. Anything else stays as it is.
 pub(crate) fn quantified(b: Bound) -> Bound {
     let negated = match &b.kind {
         Kind::Call(name, args) if name == ANY || name == ALL => match args.as_slice() {
-            [_, array] if fixed(array) => Some(name == ALL),
+            [_, array] if settled(array) => Some(name == ALL),
             _ => None,
         },
         _ => None,
@@ -113,7 +125,11 @@ pub(crate) fn tests<'b>(engine: &Execution, tests: &'b [Bound]) -> Option<Cow<'b
     let Some((x, items)) = array(tests) else { return Some(Cow::Borrowed(tests)); };
     let ty = items.ty.element()?;
     let found = if matches!(items.kind, Kind::Call(..)) { eval::eval(engine, items, &[], &[]).ok()? } else { access::literal(engine, items, items.ty)? };
-    let Value::Array(_, found) = found else { return None; };
+    let found = match found {
+        Value::Array(_, found) => found,
+        Value::Null => return Some(Cow::Owned(Vec::new())),
+        _ => return None,
+    };
     // An index on a narrower integer still finds the values.
     let x = match &x.kind {
         Kind::Cast { operand, truncate: None } if keyed(Type::Int8, operand.ty) && keyed(Type::Int8, x.ty) => &**operand,
@@ -137,6 +153,8 @@ fn members(engine: &Execution, tests: &[Bound]) -> Result<Option<Members>, SqlEr
             Ok(Value::Array(_, items)) => for v in items.unnest() {
                 found.add(engine, v.as_ref().unwrap_or(&Value::Null))?;
             },
+            // A sub-query isn't run again only to fail again.
+            Err(e) if items.queries() => return Err(e),
             _ => return Ok(None),
         }
         return Ok(Some(found));

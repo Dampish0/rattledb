@@ -1,0 +1,88 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select 'a' ~<~ 'b', 'a' ~<=~ 'a', 'a' ~>~ 'b', 'a' ~>=~ 'a', 'B' ~<~ 'a';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | f | t | t
+tag: SELECT 1
+
+=== #2 (line 3)
+select 'abc' ^@ 'ab', 'abc' ^@ 'bc', 'abc' ^@ '', null ^@ 'a', 'abc'::varchar ^@ 'ab'::text;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | f | t | NULL | t
+tag: SELECT 1
+
+=== #3 (line 4)
+select 'a'::char(3) ~<~ 'b'::char(3), 'a '::char(3) ~>=~ 'a'::char(2), 'x'::varchar ~>~ 'w';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t
+tag: SELECT 1
+
+=== #4 (line 5)
+select 1 ~<~ 2;
+--
+ERROR 42883 operator does not exist: integer ~<~ integer [position 10]
+
+=== #5 (line 6)
+select 5 ^@ 5;
+--
+ERROR 42883 operator does not exist: integer ^@ integer [position 10]
+
+=== #6 (line 7)
+create table named(id int primary key, name text);
+--
+tag: CREATE TABLE
+
+=== #7 (line 8)
+insert into named values (1, 'anna'), (2, 'bertil'), (3, 'annika'), (4, null);
+--
+tag: INSERT 0 4
+
+=== #8 (line 9)
+select id from named where name ^@ 'ann' order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 3
+tag: SELECT 2
+
+=== #9 (line 10)
+select id from named where name ~>=~ 'ann' and name ~<~ 'ano' order by id;
+--
+columns: id (int4 23)
+row: 1
+row: 3
+tag: SELECT 2
+
+=== #10 (line 11)
+create view starting as select id from named where name ^@ 'an' and name ~<~ 'annb';
+--
+tag: CREATE VIEW
+
+=== #11 (line 12)
+select pg_get_viewdef('starting'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id\n   FROM named\n  WHERE ((name ^@ 'an'::text) AND (name ~<~ 'annb'::text));"
+tag: SELECT 1
+
+=== #12 (line 13)
+select * from starting order by id;
+--
+columns: id (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #13 (line 14)
+drop view starting;
+--
+tag: DROP VIEW
+
+=== #14 (line 15)
+drop table named;
+--
+tag: DROP TABLE

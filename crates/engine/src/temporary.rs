@@ -36,9 +36,34 @@ impl Temporary {
     /// Whether the session's end may have permanent definitions to drop, so
     /// that it has to run `DISCARD TEMP`.
     pub fn referenced(&self) -> bool { self.referenced.get() }
+    /// Whether a name without a schema, or in `pg_temp`, is one of these.
+    pub(super) fn has_table(&self, name: &QualifiedName) -> bool {
+        local_name(name).map_or(false, |key| self.tables.contains_key(&key))
+    }
+    pub(super) fn has_sequence(&self, name: &QualifiedName) -> bool {
+        local_name(name).map_or(false, |key| self.sequences.contains_key(&key))
+    }
+    pub(super) fn has_index(&self, name: &QualifiedName) -> bool {
+        local_name(name).is_some() && self.tables.values().any(|t| t.indexes.iter().any(|x| x.spec.name == name.name))
+    }
     pub fn cursors(&self) -> cursors::Cursors { self.cursors.clone() }
     pub fn statements(&self) -> prepared_list::PreparedList { self.statements.clone() }
     pub fn signals(&self) -> signals::Signals { self.signals.clone() }
+}
+
+fn local_name(name: &QualifiedName) -> Option<String> {
+    if name.schema.as_ref().map_or(true, |s| s == "pg_temp") { Some(namespace::key(TEMP,&name.name)) } else { None }
+}
+
+impl Temporary {
+    /// Make this what a new call starts with when the session has no temporary
+    /// objects. `from` is the caller's. A call that made any isn't kept, so all
+    /// that's about them is still as it was, which is empty.
+    pub(super) fn refit(&mut self, from: &Temporary) {
+        if self.large.mark() != 0 { self.large = large_objects::Descriptors::default(); }
+        self.cursors.follow(&from.cursors);
+        self.signals.follow(&from.signals);
+    }
 }
 
 /// What a routine did to the temporary objects outside of the transaction.
@@ -56,6 +81,7 @@ pub(super) const TEMP: u32 = u32::MAX;
 
 impl Engine {
     pub(super) fn restore_counters(&mut self) {
+        if !self.spaces.contains_key(&TEMP) { return; }
         for seq in self.objects.sequences.values_mut().filter(|s|s.schema==TEMP) {
             seq.local = self.temporary.counters.get(&seq.heap).cloned();
         }
@@ -91,6 +117,7 @@ impl Engine {
     }
 
     pub(super) fn absorb(&mut self) {
+        if self.returned.get_mut().is_none() { return; }
         let Some(r) = self.returned.get_mut().take() else { return; };
         self.temporary.counters = r.counters;
         self.temporary.actions = r.actions;
@@ -109,17 +136,22 @@ impl Engine {
     }
 
     fn unmount(&mut self) {
-        if self.spaces.remove(&TEMP).is_some() {
-            for t in self.tables.values().filter(|t|t.schema==TEMP) { self.objects.security.acls.remove(&t.oid); }
+        // A look first: taking it out makes a copy of what is shared.
+        if self.spaces.contains_key(&TEMP) {
+            self.spaces.remove(&TEMP);
+            let objects: &mut functions_user::Catalog = &mut self.objects;
+            for t in self.tables.values().filter(|t|t.schema==TEMP) { objects.security.acls.remove(&t.oid); }
             self.tables.retain(|_,t| t.schema != TEMP);
-            for s in self.objects.sequences.values().filter(|s|s.schema==TEMP) { self.objects.security.acls.remove(&s.id); }
-            self.objects.sequences.retain(|_,s|s.schema!=TEMP);
+            for s in objects.sequences.values().filter(|s|s.schema==TEMP) { objects.security.acls.remove(&s.id); }
+            objects.sequences.retain(|_,s|s.schema!=TEMP);
         }
     }
 
+    /// Borrow the session's storage. `local` gets the engine's empty one, which
+    /// `detach_into` puts back: this happens for every statement.
     pub fn attach(&mut self, local: &mut Temporary) {
         self.mount(local);
-        self.temporary = std::mem::take(local);
+        std::mem::swap(&mut self.temporary,local);
         self.counters.put_local(std::mem::take(&mut self.temporary.counts));
         if let Some(tx) = self.batch.get_mut().as_mut() { tx.temp = std::mem::take(&mut self.temporary.data); }
     }
@@ -128,6 +160,13 @@ impl Engine {
         self.unmount();
         self.temporary.counts = self.counters.take_local();
         std::mem::take(&mut self.temporary)
+    }
+
+    /// Give the storage back to `local`, which holds the empty one of `attach`.
+    pub fn detach_into(&mut self, local: &mut Temporary) {
+        self.unmount();
+        self.temporary.counts = self.counters.take_local();
+        std::mem::swap(&mut self.temporary,local);
     }
 
     pub(super) fn finish_temporary(&mut self, mut data: store::Temporary, commit: bool) -> Result<(),SqlError> {
@@ -265,6 +304,7 @@ impl Engine {
         if let Some(a)=action { self.temporary.actions.insert(t.oid,a); }
         if let Some(plan) = plan {
             t.columns = views::columns(&plan,cols)?;
+            self.domain_sizes(&mut t.columns);
             for c in &t.columns { crate::system_columns::reserved(&c.name)?; self.type_usage(c.ty,c.domain)?; }
             t.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
             if data { result.tag = format!("SELECT {}",self.populate(&t,&plan)?); }

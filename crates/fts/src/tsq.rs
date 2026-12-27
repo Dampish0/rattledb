@@ -101,7 +101,7 @@ fn is_or(chars: &[char], at: usize) -> bool {
     let after = at.saturating_add(2);
     letter(at, 'o') && letter(at.saturating_add(1), 'r')
         && chars.get(after).is_some_and(|c| !c.is_alphanumeric() && *c != '-' && *c != '_')
-        && chars.iter().skip(after).any(|c| !c.is_whitespace())
+        && chars.get(after..).unwrap_or(&[]).iter().any(|c| !c.is_whitespace())
 }
 
 /// `websearch_to_tsquery`: words, `"phrases"`, `or` and `-`, which never fails.
@@ -161,7 +161,7 @@ pub fn web(config: Config, text: &str, notices: &mut Vec<Notice>) -> Query {
         {
             end = end.saturating_add(1);
         }
-        let word: String = chars.iter().take(end).skip(start).collect();
+        let word: String = chars.get(start..end).unwrap_or(&[]).iter().collect();
         at = if quoted && chars.get(end).is_some() { end.saturating_add(1) } else { end };
         if word.is_empty() {
             continue;

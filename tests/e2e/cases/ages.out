@@ -1,0 +1,139 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE ages (i int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+INSERT INTO ages VALUES (1);
+--
+tag: INSERT 0 1
+
+=== #3 (line 4)
+SELECT age(xmin) BETWEEN 0 AND 1000 FROM ages;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #4 (line 5)
+SELECT pg_typeof(age(xmin)), age('1'::xid), age('2'::xid), age('0'::xid), age(NULL::xid) FROM ages;
+--
+columns: pg_typeof (? 2206) | age (int4 23) | age (int4 23) | age (int4 23) | age (int4 23)
+row: integer | 2147483647 | 2147483647 | 2147483647 | NULL
+tag: SELECT 1
+
+=== #5 (line 6)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #6 (line 7)
+SELECT age(pg_current_xact_id()::xid), age(xmin) > 0 FROM ages;
+--
+columns: age (int4 23) | ?column? (bool 16)
+row: 0 | t
+tag: SELECT 1
+transaction status: T
+
+=== #7 (line 8)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #8 (line 9)
+SELECT age((pg_snapshot_xmax(pg_current_snapshot()))::xid) BETWEEN 0 AND 1000;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #9 (line 10)
+SELECT age(1);
+--
+ERROR 42883 function age(integer) does not exist [position 8]
+
+=== #10 (line 11)
+SELECT age(timestamp '2024-03-01', timestamp '2024-01-31'), age(date '2024-03-01', date '2024-03-01');
+--
+columns: age (? 1186) | age (? 1186)
+row: 1 mon 1 day | 00:00:00
+tag: SELECT 1
+
+=== #11 (line 12)
+SELECT c.relname FROM pg_class c WHERE c.relname = 'ages' AND age(c.relfrozenxid) > 2000000000;
+--
+columns: relname (name 19)
+tag: SELECT 0
+
+=== #12 (line 13)
+SELECT oid::regprocedure, prorettype::regtype FROM pg_proc WHERE proname = 'age' ORDER BY oid;
+--
+columns: oid (? 2202) | prorettype (? 2206)
+row: age(xid) | integer
+row: age(timestamp with time zone,timestamp with time zone) | interval
+row: age(timestamp with time zone) | interval
+row: age(timestamp without time zone,timestamp without time zone) | interval
+row: age(timestamp without time zone) | interval
+tag: SELECT 5
+
+=== #13 (line 14)
+SELECT pg_lsn('0/0'), pg_lsn('16/B374D848'), pg_lsn(5), pg_lsn(5.0);
+--
+columns: pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220)
+row: 0/0 | 16/B374D848 | 0/5 | 0/5
+tag: SELECT 1
+
+=== #14 (line 15)
+SELECT pg_wal_lsn_diff('0/10', pg_lsn('0/0'))::float, pg_wal_lsn_diff(pg_current_wal_lsn(), pg_lsn('0/0')) > 0;
+--
+columns: pg_wal_lsn_diff (float8 701) | ?column? (bool 16)
+row: 16 | t
+tag: SELECT 1
+
+=== #15 (line 16)
+SELECT pg_lsn('zero');
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "zero" [position 15]
+
+=== #16 (line 17)
+SELECT pg_lsn('5'::text);
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "5"
+
+=== #17 (line 18)
+PREPARE at AS SELECT pg_lsn($1);
+--
+tag: PREPARE
+
+=== #18 (line 19)
+EXECUTE at('1/2');
+--
+ERROR 22P02 invalid input syntax for type numeric: "1/2" [position 12]
+
+=== #19 (line 20)
+SELECT parameter_types FROM pg_prepared_statements WHERE name = 'at';
+--
+columns: parameter_types (? 2211)
+row: {numeric}
+tag: SELECT 1
+
+=== #20 (line 21)
+DEALLOCATE at;
+--
+tag: DEALLOCATE
+
+=== #21 (line 22)
+SELECT 13668::regproc, 13669::regprocedure, 13670::regprocedure;
+--
+columns: regproc (? 24) | regprocedure (? 2202) | regprocedure (? 2202)
+row: plpgsql_call_handler | plpgsql_inline_handler(internal) | plpgsql_validator(oid)
+tag: SELECT 1
+
+=== #22 (line 23)
+DROP TABLE ages;
+--
+tag: DROP TABLE

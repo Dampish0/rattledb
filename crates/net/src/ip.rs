@@ -49,7 +49,7 @@ fn ipv4(s: &str, mask: Option<u8>, kind: Kind) -> Option<Inet> {
         };
         mask.unwrap_or(if class == 4 { 4 } else { class.max(n * 8) })
     };
-    Some(Inet { addr: addr as u128, width: 32, bits })
+    Some(Inet::new(addr as u128, bits, 32))
 }
 
 /// Decode one side of ::, allowing dotted decimal only at the very end.
@@ -84,7 +84,7 @@ fn ipv6(s: &str, bits: u8) -> Option<Inet> {
         if n != 8 { return None; }
         v
     };
-    Some(Inet { addr, bits, width: 128 })
+    Some(Inet::new(addr, bits, 128))
 }
 
 fn v4_text(addr: u32, count: usize) -> String {
@@ -147,7 +147,7 @@ impl Inet {
     }
 
     pub fn host(self) -> String {
-        if self.width == 32 { v4_text(self.addr as u32, 4) } else { v6_text(self.addr, 128, false) }
+        if self.width == 32 { v4_text(self.addr() as u32, 4) } else { v6_text(self.addr(), 128, false) }
     }
 
     /// The explicit text cast always includes the mask.
@@ -163,9 +163,9 @@ impl Inet {
         if kind == Kind::Inet { return self.format(kind); }
         let v = self.network();
         let host = if v.width == 32 {
-            v4_text(v.addr as u32, ((v.bits as usize + 7) / 8).max(1))
+            v4_text(v.addr() as u32, ((v.bits as usize + 7) / 8).max(1))
         } else {
-            v6_text(v.addr, v.bits as usize, true)
+            v6_text(v.addr(), v.bits as usize, true)
         };
         format!("{}/{}", host, v.bits)
     }

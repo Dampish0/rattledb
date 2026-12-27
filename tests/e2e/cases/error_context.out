@@ -1,0 +1,48 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+create function jc(x text) returns jsonb language plpgsql as $$ begin return x::jsonb; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #2 (line 2)
+select jc('{"a":');
+--
+ERROR 22P02 invalid input syntax for type json
+
+=== #3 (line 3)
+create function jd(x text) returns text language plpgsql as $$ declare d text; c text; v jsonb; begin v := x; return 'ok'; exception when others then get stacked diagnostics d = pg_exception_detail, c = pg_exception_context; return d || '|' || c; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 4)
+select jd('{"a":'), jd('1');
+--
+columns: jd (text 25) | jd (text 25)
+row: "The input string ended unexpectedly.|JSON data, line 1: {\"a\":\nPL/pgSQL function jd(text) line 1 at assignment" | ok
+tag: SELECT 1
+
+=== #5 (line 5)
+create function je(x text) returns text language plpgsql as $$ declare d text; c text; begin begin perform jc(x); exception when others then get stacked diagnostics d = pg_exception_detail; return d; end; return 'ok'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 6)
+select je('{"a":'), je('{}');
+--
+columns: je (text 25) | je (text 25)
+row: The input string ended unexpectedly. | ok
+tag: SELECT 1
+
+=== #7 (line 7)
+select * from pg_input_error_info('{"a":','json');
+--
+columns: message (text 25) | detail (text 25) | hint (text 25) | sql_error_code (text 25)
+row: invalid input syntax for type json | The input string ended unexpectedly. | NULL | 22P02
+tag: SELECT 1
+
+=== #8 (line 8)
+drop function jc, jd, je;
+--
+tag: DROP FUNCTION

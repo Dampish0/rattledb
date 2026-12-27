@@ -37,11 +37,12 @@ changes to indexes and definitions.
 * Plain INSERT, UPDATE and DELETE, upserts, sequence calls and serial
   defaults, locking SELECT and LOCK TABLE use private write sets.
   Disjoint writers can execute statements and remain open together.
-  So do the triggers and referential actions of those statements.
-  So does DDL that makes [new objects](locks.md#new-objects). COPY, MERGE,
-  effectful routines called by a query and other DDL take the installer
-  for the rest of the transaction.
-  See
+  So do the triggers and referential actions of those statements, DO, CALL
+  and functions called without FROM that only change rows.
+  So does DDL that makes [new objects](locks.md#new-objects) or [changes a
+  table](locks.md#changing-a-table), and work on [temporary
+  objects](locks.md#temporary-objects). Routines that write while a query reads
+  rows and other DDL take the installer for the rest of the transaction. See
   [locking](locks.md#what-runs-privately) for the exact list,
   the write-set allowance, waits and SQL support.
 * The protocol uses SQL lexer tokens for BEGIN and START options because
@@ -94,13 +95,16 @@ ownership, allowing earlier writers to commit. An engine that must
 switch execution paths replays its private changes under exclusive
 writer admission. The switch translates savepoint marks as it goes.
 
-The server gate issues checked FIFO tickets under a short mutex. Each
-queued ticket has one condition variable. Only the head can claim a free
-lease. A timed wait checks cancellation, statement timeout and socket EOF
+The server gate issues checked tickets under a short mutex. Each
+queued ticket has one condition variable, and tickets are served in
+order. A session that finds the lease free takes it even if others wait,
+because waking one of them takes longer than most commits; after 16 such
+turns the head of the queue goes first. A timed wait checks cancellation, statement timeout and socket EOF
 outside the gate mutex. Removing a waiter passes a pending wakeup to
 the new head. The session owns the lease through rollback or local
-publication. A failed connection drops the batch and undoes its writes.
-The installer releases the gate before synchronous replication waits.
+publication, except in a [group commit](#group-commit). A failed connection
+drops the batch and undoes its writes. The installer releases the gate
+before synchronous replication waits.
 Backup boundaries, standby replay and promotion use the same gate.
 
 ## Two-phase commit
@@ -125,7 +129,7 @@ holds their row locks. The records are read and their locks taken before
 the server accepts connections, and again when a standby is promoted.
 
 A transaction on the private path keeps its log as it is. One that went
-to the serialized path (`TRUNCATE`, `DO`, a very large write) has its
+to the serialized path (`DO`, a very large write) has its
 physical changes undone at PREPARE and keeps the same logical log, built
 from its command journal. It holds exclusive writer admission until it
 is finished, so every other writer of the database waits. It also gets a
@@ -156,15 +160,69 @@ Its COW pages hold the transaction's own changes. Inserts take local
 TIDs with a slot outside the physical page range. Updates keep their
 local TID. An RC refresh applies the transaction's ordered edits to
 the new root. A rollback to a savepoint truncates the edits and
-reconstructs the surviving overlay. Commit translates every temporary
+reconstructs the surviving overlay. When a refresh finds at least 32 edits,
+the changes that others made since are added to the overlay instead, unless
+they touch a relation that the transaction changed too. The same holds for
+the view that unique keys are checked against. A new index is one edit with all its
+sorted keys, and commit writes it in bulk. Commit translates every temporary
 TID and subsequent move as it applies the row values and index keys
 to a single store transaction. SQL expressions do not run again.
+An UPDATE that keeps the key of an index leaves its entry alone; the edit
+names the key, and commit moves the entry only if the row has to go to
+another place. Two keys are the same only if their stored bytes are, so not
+`1.0` and `1.00`. General exclusion constraints always check the new row.
+PREPARE TRANSACTION writes such an edit as the entry's removal and addition,
+as before, so its record keeps its format.
 Uncommitted private changes have no WAL or recovery state.
+At least 32 new rows of one statement and table in a row (COPY, INSERT with
+many rows or a SELECT) are installed as a run (`store/src/run.rs`): the rows
+page by page, then the pairs of each index in key order, up to 16,384 under
+one hold of the state lock. Each page is logged once. Up to 512 new pages of
+a table or of a new index are made and logged at a time. The thread that
+commits and up to `max_parallel_workers_per_gather` others fill them and encode
+their log records, checksums included; the records are appended by the one
+thread, in the order that they would have without help.
 
-A candidate root copies the directory and uses copy-on-write sorted
-leaves of up to 128 entries. Heap leaves map TIDs to IDs and encoded rows.
+An index that has no pairs yet and gets at least 1,000 is built from its
+leaves up instead. First the undo records of all pairs are logged, then the new
+leaves, the levels above them, and last the metapage. Until then nothing refers
+to the new blocks, so a crash before it leaves an empty index, and undoing
+pairs that aren't there changes nothing.
+
+The new image takes
+their additions together too, so it copies a leaf once, not once per row.
+The private overlay takes them together as well (`store/src/many.rs`). COPY and
+INSERT with a SELECT, where no trigger or function could notice, gather their
+rows, check and reserve the unique keys of all of them, then add the rows and
+the pairs of each index at once (`engine/src/trigger/gather.rs`). A load that
+has to wait for another transaction's key first takes the free keys before it
+and checks their rows, in order, as if it had added them one by one. So it
+never waits with the key of an old row, which its deleter would need. A
+statement on the serialized path gathers its rows in the same way and writes
+them as an installed run.
+
+A relation's entries are in sorted copy-on-write leaves of up to 128
+entries, and its leaves in twigs of up to 128 leaves (`store/src/leaves.rs`).
+A candidate root copies the leaves and twigs that it changes and shares the
+rest, so a commit costs about the same in a small and in a large table. Heap
+leaves map TIDs to IDs and encoded rows.
+
+Even the copy of a leaf or of a list is put off. Everything in it counts its
+references, and with many sessions on many processors that counting is what
+costs. So a changed leaf shares the entries of the old one and notes up to 16
+changes beside them. A longer list of leaves or twigs is shared as a whole too,
+with up to 32 replaced parts beside it. Whoever needs all entries of a leaf in
+order, such as a scan, puts the notes in their places first. A look by address
+or key doesn't. What such a list keeps in memory of the leaves that were
+replaced stays charged, and is limited to an eighth of its own parts and to as
+many changes as it has parts.
+
 Index leaves order encoded keys and TIDs using the physical tree's key
-codec and prefix rules. New and bulk-built relations enter by full scan.
+codec and prefix rules. New tables enter by full scan. An index that was built
+from sorted keys enters with those keys: the image, the private overlay and the
+build share them in parts of 64, so they are in memory once and nobody reads
+the new pages. If the same transaction drops the index again, the image lets
+go of it.
 Drops retire the entire relation. A change batch carries the transaction
 ID, decision CSN, exclusive WAL end, catalog version and ordered command
 edits. Even an empty decision has a watermark. A reset requires a complete
@@ -181,6 +239,49 @@ store's cluster-wide allocator ([sequences](dml.md#durability-and-replication)),
 so values taken by aborted transactions are never reissued. A newly
 created sequence stays private until commit.
 
+## Group commit
+
+A commit that only wrote rows doesn't hold the lease while its WAL record is
+forced to disk (`rattled/src/settle.rs`). Under the lease it installs its
+rows, logs its decision and puts its sealed root in a queue. Then it gives
+the lease back, so the next commit can be installed on top of it, and one
+sync covers all that have been logged by then. What needs no order happens
+outside the lease: the pages of the changed rows are loaded before it, and the
+transaction's private copies are freed after it. After the sync the queued
+roots are published in the order of the log.
+
+Until then nobody sees the commit: readers get the last published root, its
+transaction ID counts as running, and the session keeps its row and table
+locks. No session gets an answer, or reads a row, that a crash could take
+back. A serializable transaction gets its commit number under the lease and
+counts as unfinished until its root is published.
+
+A session that finds the lease free takes it and commits alone. While one
+holds it, those of a database that also want to
+commit a few changed rows (up to 256 row and index entries) put their
+transactions in a line (`rattled/src/group.rs`). The first in line waits at the
+gate for all of them. Then it installs up to 32 one after the other, each with
+a decision of its own in the log, and makes one image that shows them all. That
+costs the lease one handover for the group instead of one for each commit, and
+the lists of leaves that several commits change are copied once. The next group
+forms meanwhile. Each transaction still fails or commits alone: a serialization
+failure of one, or definitions that changed under it, are answered to its
+session and leave the others as they are. A session that waits in the line can
+be cancelled until somebody begins to install its transaction. Larger
+transactions, those with definitions of their own, and all commits while the
+database has no image, or little memory left for the next one, take the lease
+themselves.
+
+The log can have several syncs at work at the same time, on disks where that
+pays ([WAL](wal.md#durability)). So a commit that comes during a sync need not
+wait for its end first. Commits are published in the order of the log anyway.
+
+Every other holder of the lease first waits for the queue to empty: changes
+of definitions, VACUUM, ANALYZE, a transaction on the serialized path,
+PREPARE and COMMIT PREPARED, notifications, backups, promotion. If the sync
+fails, nobody knows which of the queued commits survive, so the server stops
+serving until it has been restarted and has recovered.
+
 ## Transaction IDs
 
 A transaction gets its ID at its first write: its first private edit,
@@ -190,19 +291,48 @@ write set installs under that same ID at commit, so WAL, checkpoints,
 replication and `xid=` recovery targets see the ID the client saw.
 backend_xid reports it from then on. The `_if_assigned` forms never
 assign. Readers and transactions that never wrote have none. IDs are
-issued in first-write order but decided in commit order; installation
-stays serial, so the WAL still holds one transaction's records at a
+issued in first-write order but decided in commit order; the installation
+of rows stays serial, so the WAL still holds one transaction's records at a
 time and PITR stops exactly at the target's decision
 ([backup](backup.md)). An ID that wrote nothing durable can be issued
 again after a crash, as in PostgreSQL. A transaction falling back to
 serialized execution keeps its ID. Deviations: an ID that only locked
 rows or was only read back logs no decision, so it is no `xid=` target
-([backup](backup.md)); pg_current_xact_id
-returns bigint, not xid8; a standby raises `XX000` "cannot assign
+([backup](backup.md)); a standby raises `XX000` "cannot assign
 TransactionIds during recovery"; backend_xmin
 is not available. See [system columns](query.md#system-columns) for xmin.
 
-A reader registers and takes an Arc guard under that same mutex. All
+pg_current_snapshot() tells which transactions count as finished
+(`store/src/running.rs`). The cluster keeps the next ID and the set of IDs in
+progress under a lock of their own, so nobody waits for the installer to get
+an ID. One enters when it is drawn and leaves when its session has published or dropped
+its work, and the installer's when its commit is published. Each image also carries
+that set as it was when the image was published. A transaction reading the
+newest image takes the set as it is now; one reading an older image takes that
+image's. So an ID that counts as finished is never missing from the rows the
+same snapshot reads, which is what outbox readers rely on. The reverse can
+happen for a moment: a row whose transaction still counts as running.
+pg_xact_status() answers from the same set and a list of the last 65,536
+rollbacks. Neither is stored: after a start or a promotion the outcome of
+older transactions is NULL. A standby refuses pg_current_snapshot() (0A000),
+as the primary doesn't send its set.
+
+`COPY ... TO` reads its snapshot like a query, so `pg_dump` works beside
+writers and doesn't hold them up. Only if its own query writes, or calls code
+that may, does it run alone under the installer lease.
+
+`pg_export_snapshot()` puts the image that the statement reads, and the
+definitions that go with it, on a list for the whole cluster
+(`engine/src/exports.rs`) until the transaction ends. `SET TRANSACTION
+SNAPSHOT` takes both over (`rattled/src/importing.rs`), so parallel `pg_dump
+-j` works. The importer counts as a reader of its own and shares the
+exporter's lock on the definitions without queueing, so a waiting `ALTER
+TABLE` can't get in between and stop both. Unlike PostgreSQL, it also sees the
+definitions as they were at the export, and a transaction that has changed
+definitions can't export (0A000). The lists of exported snapshots are in
+memory only.
+
+A reader takes an Arc guard under that same mutex, once per statement. All
 row accesses then borrow its session-local transaction, including index
 fetches, subqueries, joins, nested SQL and policy evaluation. Reader
 transactions have no live store owner. The installer route handles
@@ -237,6 +367,43 @@ Standbys keep serialized read transactions and replay whole WAL prefixes
 under the lease. Reload invalidates the schema generation. Promotion
 bootstraps a new primary image. No old reader crosses replay or promotion.
 
+## The first image
+
+The server listens as soon as the definitions of all databases are read. A
+database whose relations take up to 32 MB gets its image before that, and so
+does one with prepared transactions. The image of a larger one is made in the
+background, one database after the other. Until it is there, single statements
+take the way of a database without an image: one after the other, under the
+installer lease. `BEGIN` waits for the image, up to a minute, because a block
+would keep everyone else out until it ends. So does a change of definitions
+that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
+without one it locks all definitions, and if an open block has read by then,
+everyone would wait behind it for that block. A database that `CREATE DATABASE`
+copied from a large one gets its image in the same way, and so do all large
+ones after a promotion.
+
+The background thread copies pages in runs of 1 MB, for at most 5 ms or 4 MB
+at a time, under the installer lease, and gives way to commits in between. If
+it had to wait more than 40 ms for the lease, because statements take long, it
+goes on for as long as it waited, up to 1 GB or a quarter of the budget. Up
+to eight threads check the pages and build leaves from them, without the
+lease. What is committed from the first copy on is kept as a list of changed
+rows and index entries. The image takes them in, in the order of the commits,
+after all pages are read, and for the last time under the lease under which it
+is published. Each entry of the list says what an address or an index key
+holds after the commit, so it doesn't matter whether the copy of that page
+shows it already. Three things make the thread read again:
+
+- A relation that was created, emptied, filled or replaced meanwhile is read
+  again as a whole.
+- If a commit can't list its changes, or the lists take more than a quarter of
+  the budget, the image begins anew. The fourth time it keeps the lease until
+  it is done.
+- If the budget and the scratch file have no room, the database goes on
+  without an image, and commits retry as described below.
+
+A stop doesn't wait for an image.
+
 ## Budget and reclamation
 
 `RATTLEDB_SNAPSHOT_BYTES` defaults to an eighth of the machine's memory,
@@ -264,10 +431,10 @@ installation journal. Private SQL values, replay logs and lock tables
 are outside this estimate. Private write sets have their own pool and
 per-transaction allowance (see [locking](locks.md#what-runs-privately));
 exceeding it moves the transaction to the serialized path rather than
-failing. Each leaf charges a shared meter once while any root references
-it, and each root charges its unshared directory and journal. A new root
+failing. Each leaf and twig charges a shared meter once while any root
+references it, and each root charges its own maps and journal. A new root
 that shares most leaves with a pinned old one costs only the changed
-leaves. This is still an estimate, not RSS. Candidate construction and
+ones. This is still an estimate, not RSS. Candidate construction and
 temporary SQL memory are separate. If coverage exceeds the budget and the
 scratch file, the new decision disables the snapshot route. Previously pinned readers keep
 their images. Any other failure to build an image also disables the
@@ -321,12 +488,37 @@ history before each run, so history covers only the last one).
 | 16 | 166.1 | 179.8 | 4.51 | 80.53 |
 
 Other statements took 0.6 to 1.2 ms. `END` is the WAL fsync (about
-4 ms here) inside the installer lease. With more clients, teller and
-branch UPDATEs wait for the previous writer's row lock, held until its
+4 ms here), then still inside the installer lease. With more clients, teller
+and branch UPDATEs wait for the previous writer's row lock, held until its
 flush returns, as in PostgreSQL; with one branch row that bounds
-throughput near 1 / 5.4 ms. Group commit cannot lift that bound (it
-would help workloads without a hot row), needs the flush moved out of
-the lease with image publication ordered behind it, and is not built.
+throughput near 1 / 5.4 ms. [Group commit](#group-commit) can't lift that
+bound. It helps where the clients write different rows (`pgbench -N`).
+
+There it does (`pgbench -N`, scale 5, 8 s each, on the disk of an 8-core
+cloud machine, one after the other on 2026-12-26, TPS; the build with group
+commit is a test build without proofs):
+
+| Clients | Before | Group commit | PostgreSQL 17.12 |
+|---|---|---|---|
+| 1 | 108 | 162 | 230 |
+| 4 | 125 | 600 | 738 |
+| 16 | 129 | 1,740 | 3,059 |
+| 32 | 132 | 2,489 | 5,244 |
+
+Since then sessions also install in groups and syncs overlap. Old and new
+build in turn, median of 5 to 6 runs of 2 s, 8 shared cores of a PC, scale 5,
+the log in memory (TPS; other work on the PC made single runs differ by a
+third; both are test builds without proofs):
+
+| Clients | Before | After | Before, 3 ms more per sync | After |
+|---|---|---|---|---|
+| 4 | 7,007 | 7,623 | 618 | 895 |
+| 16 | 13,330 | 19,183 | 2,407 | 3,105 |
+| 32 | 12,986 | 22,858 | 4,525 | 5,460 |
+
+One client is as fast as before: it waits for a sync of its own in each
+commit. The delayed syncs run side by side without slowing each other. A real
+disk may not allow that, and then they stay one after the other.
 
 ## Serializable snapshot isolation
 
@@ -351,13 +543,15 @@ they read the same CSN snapshot as `REPEATABLE READ`.
   next step. A commit also dooms the active pivots that it would leave
   unsafe. DETAIL and HINT are PostgreSQL's.
 * **Commit order.** `stage_commit` makes the last check before the WAL,
-  under the installer lease. The transaction counts as unfinished until
+  under the installer lease, and takes the commit's number, so that the
+  order holds within a group. The transaction counts as unfinished until
   `finalize_commit`, which runs under the same lock that publishes the
   new CSN: a transaction that begins then either sees the commit or
   finds it tracked.
 * **After an error** the transaction fails at every later step, so
-  `ROLLBACK TO SAVEPOINT` cannot go on without protection. A transaction
-  that is no longer tracked fails too.
+  `ROLLBACK TO SAVEPOINT` cannot go on without protection. PostgreSQL
+  sometimes lets it, when only the statement that failed had read the
+  table. A transaction that is no longer tracked fails too.
 * **Differences.** Row locks are per tuple, not per heap page, so
   disjoint rows never conflict. A database tracks at most 10,000
   transactions; beyond that the one with the oldest snapshot fails with
@@ -387,5 +581,4 @@ sums across all four tables at both scales:
 
 Wave 3 must persist identities and generations in a versioned format
 before replacing the bridge or sending logical edits to replicas.
-Write scaling beyond a single commit `fdatasync` per installer lease
-awaits group commit (M4).
+The installation of rows is serial across all databases of a cluster.

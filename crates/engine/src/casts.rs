@@ -264,6 +264,29 @@ impl Binder<'_> {
         Err(missing)
     }
 
+    /// Whether a value of `from` becomes one of the user's type `to` in this
+    /// context when no CREATE CAST says so: strings only by a written cast,
+    /// rows only into their own type or that of a parent table.
+    pub(super) fn reaches(db: &Engine, from: Type, to: Type, coercion: Coercion) -> bool {
+        if from == to || from == Type::Unknown { return true; }
+        if let (Some(a), Some(b)) = (from.element(), to.element()) { return Self::reaches(db, a, b, coercion); }
+        let Type::Named(target) = to.element().unwrap_or(to) else { return true; };
+        // A range becomes its multirange when that is written.
+        if let Some(named::Data::Multirange(range)) = db.objects.types.get(&target).map(|t| &t.kind) {
+            if from == Type::Named(*range) { return coercion == Coercion::Explicit; }
+        }
+        let own = db.row_relation(target).is_some() || db.objects.types.get(&target)
+            .map_or(false, |t| !matches!(t.kind, named::Data::Domain(_)));
+        if target < 16384 || !own { return true; }
+        if from.is_text() { return coercion == Coercion::Explicit; }
+        if from.element().is_some() || to.element().is_some() { return false; }
+        match from {
+            Type::Named(2249) => db.has_fields(to),
+            Type::Named(id) => db.row_descends(id, target),
+            _ => false,
+        }
+    }
+
     /// The conversion of `b` by a user's cast: `None` when there's no cast,
     /// and `Some(None)` when there is one that doesn't apply here.
     pub(super) fn user_conversion(&mut self, b: &Bound, to: Type, coercion: Coercion, pos: usize)

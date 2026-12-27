@@ -277,7 +277,7 @@ pub fn rank_cd(weights: &[f32; 4], vector: &Vector, query: &Query, method: i32) 
     let mut from = 0usize;
     let mut budget = COVER_BUDGET;
     while let Some((first, last)) = document.cover(from, &mut budget) {
-        let sum = weight_at.iter().take(last.saturating_add(1)).skip(first)
+        let sum = weight_at.get(first..last.saturating_add(1).min(weight_at.len())).unwrap_or(&[]).iter()
             .fold(0f64, |sum, &w| sum + inverse.get(usize::from(w)).copied().unwrap_or(0.0));
         let count = last.saturating_sub(first);
         let density = count.saturating_add(1) as f64 / sum;

@@ -63,6 +63,25 @@ fn number(s: &str) -> u32 { s.parse().unwrap_or(0) }
 
 fn field(oid: u32, n: usize) -> Option<&'static str> { builtin::fields(metadata::TYPES,oid)?.split('|').nth(n) }
 
+/// The built-in type with this name in `pg_type`.
+fn named_type(name: &str) -> Option<u32> {
+    metadata::TYPES.lines().find_map(|l| {
+        let mut part = l.split('|');
+        let oid = part.next()?;
+        (part.next()? == name).then(|| number(oid))
+    }).filter(|oid| *oid < 10000)
+}
+
+/// The rows of `pg_proc` with this name: OID, parameters and result.
+fn named_functions(name: &str) -> Vec<(u32,Vec<u32>,u32)> {
+    metadata::PROCS.lines().chain(syscat::builtin_objects::procs()).filter_map(|l| {
+        let mut part = l.split('|');
+        let oid = part.next()?;
+        if part.next()? != name { return None; }
+        Some((number(oid),part.next()?.split_whitespace().map(number).collect(),number(part.next()?)))
+    }).collect()
+}
+
 impl Engine {
     /// The type under a domain, and the modifier that the domain gives it.
     pub(super) fn under(&self, oid: u32) -> (u32,i32) {
@@ -78,6 +97,7 @@ impl Engine {
 
     /// The element type of an array type, or 0.
     pub(super) fn element_of(&self, oid: u32) -> u32 {
+        if let Some(t) = self.row_array_of(oid) { return t.oid; }
         if oid > 16384 && !self.objects.types.contains_key(&oid) {
             let id = oid.saturating_sub(1);
             return if self.objects.types.contains_key(&id) { id } else { 0 };
@@ -93,6 +113,7 @@ impl Engine {
     /// The array type over a type, or 0.
     pub(super) fn array_over(&self, oid: u32) -> u32 {
         if self.objects.types.contains_key(&oid) { return types::array_oid(oid); }
+        if self.tables.of(oid).is_some() { return super::row_array(oid); }
         field(oid,6).map(number).or_else(|| added().into_iter().find(|t| t.oid() == oid).map(|t| t.array().oid())).unwrap_or(0)
     }
 
@@ -251,6 +272,14 @@ impl Engine {
         self.choose(&[l,right],list)
     }
 
+    /// The parameter types of the built-in function for arguments of these types.
+    pub(crate) fn builtin_parameters(&self, name: &str, input: &[u32]) -> Option<Vec<Type>> {
+        let found = self.builtin_function(name,input)?;
+        let mut types = Vec::new();
+        for oid in found.args { types.push(plain(oid)?); }
+        Some(types)
+    }
+
     /// The built-in function for arguments of these types.
     pub(super) fn builtin_function(&self, name: &str, input: &[u32]) -> Option<Found> {
         let mut list = Vec::new();
@@ -274,6 +303,36 @@ impl Engine {
             list.push(Candidate { args,result: number(result),flags: flags.to_string(),packed,pack });
         }
         self.choose(input,list)
+    }
+
+    /// Whether the catalog has a built-in function or type of this name.
+    pub(crate) fn has_catalog_name(&self, name: &str) -> bool {
+        named_type(name).is_some() || !named_functions(name).is_empty()
+    }
+
+    /// The type that a call `type(argument)` casts to. PostgreSQL reads it as
+    /// a cast when no function takes exactly this argument and the cast needs
+    /// none.
+    pub(crate) fn coerced_by_name(&self, name: &str, input: &[u32]) -> Option<u32> {
+        let (to,[from]) = (named_type(name)?,input) else { return None; };
+        let from = *from;
+        if named_functions(name).iter().any(|f| f.1 == [from]) { return None; }
+        if from == UNKNOWN { return Some(to); }
+        match self.pathway(from,to)?.0 {
+            How::Relabel => Some(to),
+            How::Text if self.category(from) != 'C' || self.category(to) != 'S' => Some(to),
+            _ => None,
+        }
+    }
+
+    /// The function of the catalog that a call by this name reaches, and the
+    /// types it takes.
+    pub(crate) fn catalog_function(&self, name: &str, input: &[u32]) -> Option<(u32,Vec<u32>)> {
+        let all: Vec<_> = named_functions(name).into_iter().filter(|f| f.1.len() == input.len()).collect();
+        let list = all.iter().map(|f| Candidate { args: f.1.clone(),result: f.2,flags: String::new(),packed: false,pack: None }).collect();
+        let found = self.choose(input,list)?;
+        let own = all.iter().find(|f| f.1 == found.args).or(if all.len() == 1 { all.first() } else { None })?;
+        Some((own.0,found.args))
     }
 
     /// PostgreSQL's `select_common_type`.

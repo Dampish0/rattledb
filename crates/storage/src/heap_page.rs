@@ -45,6 +45,18 @@ fn pointer(slot: u16) -> usize {
     HEADER_SIZE + slot as usize * LINE
 }
 
+/// Where the row of a slot starts, its length and its state, in one read:
+/// a change of a row looks at every line pointer of the page.
+fn line(p: &Page, slot: u16) -> (u16, u16, u16) {
+    let at = pointer(slot);
+    let mut bytes = [0; LINE];
+    if let Some(src) = p.get(at..at.saturating_add(LINE)) {
+        bytes.copy_from_slice(src);
+    }
+    let v = u64::from_le_bytes(bytes);
+    (v as u16, (v >> 16) as u16, (v >> 32) as u16)
+}
+
 fn state(p: &Page, slot: u16) -> u16 {
     page::word(p, pointer(slot) + 4)
 }
@@ -57,31 +69,52 @@ fn set_line(p: &mut Page, slot: u16, off: u16, len: u16, kind: u16) {
 }
 
 fn bounds(p: &Page, slot: u16, h: Header) -> Result<std::ops::Range<usize>, SqlError> {
-    let at = pointer(slot);
-    let start = page::word(p, at) as usize;
-    let end = start + page::word(p, at + 2) as usize;
+    let (off, len, _) = line(p, slot);
+    span(off, len, h)
+}
+
+fn span(off: u16, len: u16, h: Header) -> Result<std::ops::Range<usize>, SqlError> {
+    let start = off as usize;
+    let end = start + len as usize;
     if start < h.upper as usize || end > PAGE_SIZE {
         return Err(corrupt());
     }
     Ok(start..end)
 }
 
+/// Mark the bytes from `start` to `end`, one bit each. False if one was
+/// marked before or is outside of the page. Every change of a row checks its
+/// whole page, so this goes by words.
+fn claim(used: &mut [u64; PAGE_SIZE / 64], start: usize, end: usize) -> bool {
+    let mut at = start;
+    while at < end {
+        let bit = at % 64;
+        let n = (64 - bit).min(end - at);
+        let mask = (u64::MAX >> ((64 - n) % 64)) << bit;
+        let Some(word) = used.get_mut(at / 64) else { return false };
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        at += n;
+    }
+    true
+}
+
 /// Check every pointer, including overlap, before trusting a disk or WAL image.
 pub fn validate(p: &Page) -> Result<(), SqlError> {
     let h = layout(p)?;
-    let mut used = [false; PAGE_SIZE];
+    let mut used = [0u64; PAGE_SIZE / 64];
     for slot in 0..count(h) {
-        match state(p, slot) {
+        let (off, len, kind) = line(p, slot);
+        match kind {
             NORMAL => {
-                for bit in used.get_mut(bounds(p, slot, h)?).ok_or_else(corrupt)? {
-                    if *bit {
-                        return Err(corrupt());
-                    }
-                    *bit = true;
+                let row = span(off, len, h)?;
+                if !claim(&mut used, row.start, row.end) {
+                    return Err(corrupt());
                 }
             }
-            UNUSED | DEAD if page::word(p, pointer(slot)) == 0
-                && page::word(p, pointer(slot) + 2) == 0 => {}
+            UNUSED | DEAD if off == 0 && len == 0 => {}
             _ => return Err(corrupt()),
         }
     }
@@ -133,14 +166,18 @@ fn candidate(p: &Page, h: Header) -> u16 {
 pub(crate) fn capacity(p: &Page) -> Result<Option<usize>, SqlError> {
     let h = layout(p)?;
     let mut lower = h.lower as usize;
-    if candidate(p, h) == count(h) {
-        lower += LINE;
-    }
+    let mut full = true;
     let mut total = 0;
     for slot in 0..count(h) {
-        if state(p, slot) == NORMAL {
-            total += page::word(p, pointer(slot) + 2) as usize;
+        let (_, len, kind) = line(p, slot);
+        if kind == NORMAL {
+            total += len as usize;
+        } else {
+            full = false;
         }
+    }
+    if full {
+        lower += LINE;
     }
     Ok(PAGE_SIZE.checked_sub(lower + total))
 }
@@ -172,10 +209,39 @@ pub(crate) fn insert_at(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<Option<
     Ok(Some(slot))
 }
 
+/// A page with one row, given in pieces. `flags` say who owns the page.
+pub fn single(flags: u8, pieces: &[&[u8]]) -> Result<Box<Page>, SqlError> {
+    let len = pieces.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
+    check_size(len)?;
+    let mut p = Box::new([0; PAGE_SIZE]);
+    let upper = PAGE_SIZE.saturating_sub(len);
+    let mut at = upper;
+    for piece in pieces {
+        page::put(&mut p, at, piece);
+        at = at.saturating_add(piece.len());
+    }
+    set_line(&mut p, 0, upper as u16, len as u16, NORMAL);
+    page::set_header(&mut p, Header {
+        lsn: 0, page_type: HEAP, flags, lower: (HEADER_SIZE + LINE) as u16, upper: upper as u16,
+    });
+    Ok(p)
+}
+
 pub fn delete(p: &mut Page, slot: u16) -> Result<(), SqlError> {
     validate(p)?;
     get(p, slot)?.ok_or_else(corrupt)?;
     set_line(p, slot, 0, 0, DEAD);
+    Ok(())
+}
+
+/// Delete several rows. One that isn't there is an error, and the page is of
+/// no use then.
+pub(crate) fn delete_all(p: &mut Page, slots: &[u16]) -> Result<(), SqlError> {
+    validate(p)?;
+    for slot in slots {
+        get(p, *slot)?.ok_or_else(corrupt)?;
+        set_line(p, *slot, 0, 0, DEAD);
+    }
     Ok(())
 }
 
@@ -246,6 +312,59 @@ pub fn restore(p: &mut Page, slot: u16, prior: u16, row: Option<&[u8]>) -> Resul
     Ok(())
 }
 
+/// Take back a run of inserts, which filled the vacant slots `used` and
+/// appended all from `slots` on. Repeating it is harmless.
+pub fn vacate(p: &mut Page, slots: u16, used: &[u16]) -> Result<(), SqlError> {
+    if page::header(p)?.page_type == page::FREE && slots == 0 && used.is_empty() {
+        return Ok(());
+    }
+    validate(p)?;
+    let mut h = layout(p)?;
+    if count(h) < slots || used.iter().any(|slot| *slot >= slots) {
+        return Err(corrupt());
+    }
+    for slot in used { set_line(p, *slot, 0, 0, DEAD); }
+    h.lower = u16::try_from(pointer(slots)).map_err(|_| corrupt())?;
+    page::set_header(p, h);
+    Ok(())
+}
+
+/// Put in tuples from the first on while they fit, each in the lowest vacant
+/// slot. The slots taken, in rising order. The page must be packed.
+pub(crate) fn fill(p: &mut Page, rows: &[&[u8]]) -> Result<Vec<u16>, SqlError> {
+    validate(p)?;
+    let mut taken = Vec::new();
+    let mut slot = 0u16;
+    for bytes in rows {
+        let end = count(layout(p)?);
+        while slot < end && state(p, slot) == NORMAL { slot = slot.saturating_add(1); }
+        if insert_at(p, slot, bytes)?.is_none() { break; }
+        taken.push(slot);
+    }
+    Ok(taken)
+}
+
+/// How many of these tuples, from the first on, a new page takes.
+pub fn fitting(rows: &[&[u8]]) -> usize {
+    let mut used = HEADER_SIZE;
+    rows.iter().take_while(|row| {
+        used = used.saturating_add(LINE).saturating_add(row.len());
+        used <= PAGE_SIZE
+    }).count()
+}
+
+/// A new page with exactly these tuples, in slots from zero on.
+pub fn filled(rows: &[&[u8]]) -> Result<Box<Page>, SqlError> {
+    let mut p = Box::new([0; PAGE_SIZE]);
+    init(&mut p);
+    for (slot, bytes) in rows.iter().enumerate() {
+        check_size(bytes.len())?;
+        let slot = u16::try_from(slot).map_err(|_| corrupt())?;
+        insert_at(&mut p, slot, bytes)?.ok_or_else(corrupt)?;
+    }
+    Ok(p)
+}
+
 /// Preserve the TID, packing on growth only. False means a page move is needed.
 pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, SqlError> {
     check_size(bytes.len())?;
@@ -263,6 +382,21 @@ pub fn update_in_place(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<bool, Sq
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claims_each_byte_once() {
+        for (start, end) in [(0, 1), (0, 64), (63, 65), (5, 200), (64, 128), (100, 100), (8000, 8192)] {
+            let mut used = [0; PAGE_SIZE / 64];
+            assert!(claim(&mut used, start, end));
+            let marked = used.iter().fold(0usize, |n, w| n + w.count_ones() as usize);
+            assert!(marked == end - start);
+            for at in 0..PAGE_SIZE {
+                let mut copy = used;
+                assert!(claim(&mut copy, at, at + 1) == (at < start || at >= end));
+            }
+        }
+        assert!(!claim(&mut [0; PAGE_SIZE / 64], 8190, 8193));
+    }
 
     #[test]
     fn fill_reuse_and_pack() {
@@ -285,6 +419,27 @@ mod tests {
         assert!(get(&p, 0) == Ok(Some(b"new".as_slice())));
         page::put(&mut p, pointer(0), &[0, 0]);
         assert!(validate(&p).is_err());
+    }
+
+    #[test]
+    fn filled_and_taken_back() {
+        let mut p = [0; PAGE_SIZE];
+        assert!(vacate(&mut p, 0, &[]).is_ok());
+        init(&mut p);
+        for i in 0..3 { assert!(insert(&mut p, b"first") == Ok(Some(i))); }
+        assert!(delete(&mut p, 1).is_ok() && compact(&mut p).is_ok());
+        let rows: Vec<&[u8]> = vec![&[7; 2000]; 6];
+        assert!(fill(&mut p, &rows) == Ok(vec![1, 3, 4, 5]));
+        assert!(validate(&p).is_ok() && slots(&p) == Ok(6));
+        for _ in 0..2 {
+            assert!(vacate(&mut p, 3, &[1]).is_ok());
+            assert!(validate(&p).is_ok() && slots(&p) == Ok(3));
+            assert!(get(&p, 0) == Ok(Some(b"first".as_slice())) && get(&p, 1) == Ok(None));
+            assert!(get(&p, 2) == Ok(Some(b"first".as_slice())));
+        }
+        assert!(vacate(&mut p, 4, &[]).is_err() && vacate(&mut p, 3, &[3]).is_err());
+        assert!(compact(&mut p).is_ok());
+        assert!(fill(&mut p, &rows) == Ok(vec![1, 3, 4, 5]));
     }
 
     #[test]

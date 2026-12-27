@@ -1,0 +1,366 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table cc_t(a int primary key, b text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into cc_t values (1,'one'),(2,'two'),(3,'three');
+--
+tag: INSERT 0 3
+
+=== #3 (line 4)
+copy (update cc_t set a = a + 10 where a < 3 returning a, b) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 2
+
+=== #4 (line 5)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "11\tone\n12\ttwo\n"
+tag: SELECT 1
+
+=== #5 (line 6)
+copy (insert into cc_t values (5,'five') returning a, a * 2 as twice, b) to '/tmp/rattledb_cc.txt' (format csv, header);
+--
+tag: COPY 1
+
+=== #6 (line 7)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "a,twice,b\n5,10,five\n"
+tag: SELECT 1
+
+=== #7 (line 8)
+copy (delete from cc_t where a = 3 returning *) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 1
+
+=== #8 (line 9)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "3\tthree\n"
+tag: SELECT 1
+
+=== #9 (line 10)
+copy (merge into cc_t using (values (5),(6)) v(k) on a = k
+  when matched then update set b = 'V' when not matched then insert values (k,'six')
+  returning merge_action(), a, b) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 2
+
+=== #10 (line 13)
+select string_agg(l, ';' order by l) from regexp_split_to_table(pg_read_file('/tmp/rattledb_cc.txt'), '\n') l;
+--
+columns: string_agg (text 25)
+row: ";INSERT\t6\tsix;UPDATE\t5\tV"
+tag: SELECT 1
+
+=== #11 (line 14)
+copy (with gone as (delete from cc_t where a = 11 returning a, b) select b, a from gone) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 1
+
+=== #12 (line 15)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "one\t11\n"
+tag: SELECT 1
+
+=== #13 (line 16)
+copy (with gone as (delete from cc_t where a = 12 returning b) insert into cc_t select 7, b from gone returning a, b) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 1
+
+=== #14 (line 17)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "7\ttwo\n"
+tag: SELECT 1
+
+=== #15 (line 18)
+copy (with x as (select 1 as n) select n from x) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 1
+
+=== #16 (line 19)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "1\n"
+tag: SELECT 1
+
+=== #17 (line 20)
+copy (update cc_t set b = b where false returning a) to '/tmp/rattledb_cc.txt' (format csv, header);
+--
+tag: COPY 0
+
+=== #18 (line 21)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "a\n"
+tag: SELECT 1
+
+=== #19 (line 22)
+copy (update cc_t set b = 'bin' where a = 7 returning a, b) to '/tmp/rattledb_cc.txt' (format binary);
+--
+tag: COPY 1
+
+=== #20 (line 23)
+select encode(pg_read_binary_file('/tmp/rattledb_cc.txt'), 'hex');
+--
+columns: encode (text 25)
+row: 5047434f50590aff0d0a000000000000000000000200000004000000070000000362696effff
+tag: SELECT 1
+
+=== #21 (line 24)
+select * from cc_t order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 5 | V
+row: 6 | six
+row: 7 | bin
+tag: SELECT 3
+
+=== #22 (line 26)
+copy (insert into cc_t values (8,'no')) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #23 (line 27)
+copy (update cc_t set b = 'no') to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #24 (line 28)
+copy (delete from cc_t) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #25 (line 29)
+copy (with x as (select 1) delete from cc_t) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #26 (line 30)
+copy (merge into cc_t using (values (5)) v(k) on a = k when matched then delete) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #27 (line 31)
+copy (truncate cc_t) to '/tmp/rattledb_cc.txt';
+--
+ERROR 42601 syntax error at or near "truncate" [position 7]
+
+=== #28 (line 32)
+copy (create table cc_u(a int)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 42601 syntax error at or near "create" [position 7]
+
+=== #29 (line 33)
+copy (insert into cc_t values (5,'twice') returning a) to '/tmp/rattledb_cc.txt';
+--
+ERROR 23505 duplicate key value violates unique constraint "cc_t_pkey" [DETAIL: Key (a)=(5) already exists.]
+
+=== #30 (line 34)
+copy (insert into cc_t values (8,'no') returning nothing) to '/tmp/rattledb_cc.txt';
+--
+ERROR 42703 column "nothing" does not exist [position 50]
+
+=== #31 (line 35)
+copy (delete from cc_t returning a) from '/tmp/rattledb_cc.txt';
+--
+ERROR 42601 syntax error at or near "from" [position 37]
+
+=== #32 (line 36)
+copy (delete from cc_t returning a) to '/tmp/rattledb_cc.txt' where a = 1;
+--
+ERROR 42601 syntax error at or near "where" [position 63]
+
+=== #33 (line 37)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #34 (line 38)
+copy (delete from cc_t returning a) to '/tmp/rattledb_cc.txt';
+--
+ERROR 25006 cannot execute DELETE in a read-only transaction
+transaction status: E
+
+=== #35 (line 39)
+rollback;
+--
+tag: ROLLBACK
+
+=== #36 (line 41)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #37 (line 42)
+copy (delete from cc_t returning a) to '/tmp/rattledb_cc.txt';
+--
+tag: COPY 3
+transaction status: T
+
+=== #38 (line 43)
+select count(*) from cc_t;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #39 (line 44)
+rollback;
+--
+tag: ROLLBACK
+
+=== #40 (line 45)
+select count(*) from cc_t;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #41 (line 46)
+create function cc_f() returns trigger language plpgsql as $$ begin raise notice 'row %', new.a; new.b := upper(new.b); return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #42 (line 47)
+create trigger cc_g before insert on cc_t for each row execute function cc_f();
+--
+tag: CREATE TRIGGER
+
+=== #43 (line 48)
+copy (insert into cc_t values (9,'nine') returning b) to '/tmp/rattledb_cc.txt';
+--
+notice: NOTICE 00000 row 9
+tag: COPY 1
+
+=== #44 (line 49)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "NINE\n"
+tag: SELECT 1
+
+=== #45 (line 51)
+create table cc_a(a int); create table cc_n(a int); create table cc_c(a int); create table cc_m(a int); create table cc_i(a int);
+--
+tag: CREATE TABLE
+tag: CREATE TABLE
+tag: CREATE TABLE
+tag: CREATE TABLE
+tag: CREATE TABLE
+
+=== #46 (line 52)
+create rule r as on insert to cc_a do also select 1;
+--
+tag: CREATE RULE
+
+=== #47 (line 53)
+create rule r as on insert to cc_n do instead nothing;
+--
+tag: CREATE RULE
+
+=== #48 (line 54)
+create rule r as on insert to cc_c where new.a > 0 do instead insert into cc_t values (30,'x');
+--
+tag: CREATE RULE
+
+=== #49 (line 55)
+create rule r as on insert to cc_m do instead (insert into cc_t values (31,'x'); delete from cc_t where a = 31);
+--
+tag: CREATE RULE
+
+=== #50 (line 56)
+create rule r as on insert to cc_i do instead insert into cc_t values (new.a + 100,'ruled') returning a;
+--
+tag: CREATE RULE
+
+=== #51 (line 57)
+copy (insert into cc_a values (1)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 DO ALSO rules are not supported for COPY
+
+=== #52 (line 58)
+copy (insert into cc_a values (1) returning a) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 DO ALSO rules are not supported for COPY
+
+=== #53 (line 59)
+copy (insert into cc_n values (1)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 DO INSTEAD NOTHING rules are not supported for COPY
+
+=== #54 (line 60)
+copy (insert into cc_n values (1) returning a) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 cannot perform INSERT RETURNING on relation "cc_n"
+
+=== #55 (line 61)
+copy (insert into cc_c values (1)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 conditional DO INSTEAD rules are not supported for COPY
+
+=== #56 (line 62)
+copy (insert into cc_m values (1)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 multi-statement DO INSTEAD rules are not supported for COPY
+
+=== #57 (line 63)
+copy (insert into cc_m values (1) returning a) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 cannot perform INSERT RETURNING on relation "cc_m"
+
+=== #58 (line 64)
+copy (insert into cc_i values (1)) to '/tmp/rattledb_cc.txt';
+--
+ERROR 0A000 COPY query must have a RETURNING clause
+
+=== #59 (line 65)
+copy (insert into cc_i values (2) returning a) to '/tmp/rattledb_cc.txt';
+--
+notice: NOTICE 00000 row 102
+tag: COPY 1
+
+=== #60 (line 66)
+select pg_read_file('/tmp/rattledb_cc.txt');
+--
+columns: pg_read_file (text 25)
+row: "102\n"
+tag: SELECT 1
+
+=== #61 (line 67)
+select * from cc_t order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 5 | V
+row: 6 | six
+row: 7 | bin
+row: 9 | NINE
+row: 102 | RULED
+tag: SELECT 5
+
+=== #62 (line 68)
+drop table cc_t, cc_a, cc_n, cc_c, cc_m, cc_i;
+--
+tag: DROP TABLE
+
+=== #63 (line 69)
+drop function cc_f();
+--
+tag: DROP FUNCTION

@@ -1,16 +1,20 @@
 //! Each connection owns its statements, portals and store batch. Only
 //! materialized values and metadata survive suspension, never a heap pin.
-use crate::analyzing;
+use crate::{analyzing, checkpointer};
+use crate::batch::vacuuming;
 use crate::encoding;
+use crate::repeated::{self, Form, Known, Repeated};
 use super::*;
 use engine::{Column, Description, QueryResult};
 use sql::Statement;
 use types::Value;
 use wire::Frontend;
-use std::time::Duration;
+use crate::lookout::{Lookout, Woken};
+use std::time::{Duration, Instant};
 
-/// How often an idle listening session looks at its mailbox.
-const POLL_MS: u64 = 10;
+/// An idle session gives back the memory that it only keeps for the next
+/// statement once its client has been silent for this long.
+fn quiet_time() -> Duration { Duration::from_secs(5) }
 /// How long a write of notifications may make no progress before the client
 /// counts as not reading.
 const DELIVERY_SECONDS: u64 = 30;
@@ -36,8 +40,29 @@ impl From<io::Error> for Failure {
 
 pub(super) type Response = Result<(), Failure>;
 
+/// The messages that a client may send after its login.
+const TAGS: &[u8] = b"QXSHBPDECdcfF";
+
+/// The first message in `bytes`, if it's a valid one that is all there.
+fn whole(bytes: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let header: [u8; 5] = bytes.get(..5)?.try_into().ok()?;
+    let (tag, length) = wire::message_header(header).ok()?;
+    if !TAGS.contains(&tag) { return None; }
+    Some((tag, bytes.get(5..length.checked_add(5)?)?.to_vec()))
+}
+
 /// Validate lengths before allocating. Grow only as bytes arrive.
 pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
+    // Nearly always the whole message has arrived with one read.
+    let arrived = match stream.arrived() {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => &[],
+        Err(e) => return Err(e.into()),
+    };
+    if let Some((tag, body)) = whole(arrived) {
+        stream.consume(body.len().saturating_add(5));
+        return Ok((tag, body));
+    }
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let (tag, length) = match wire::message_header(header) {
@@ -47,7 +72,7 @@ pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
             return Err(Failure::End);
         }
     };
-    if !b"QXSHBPDECdcfF".contains(&tag) {
+    if !TAGS.contains(&tag) {
         fatal(stream, "08P01", &format!("invalid frontend message type {}", tag))?;
         return Err(Failure::End);
     }
@@ -58,7 +83,7 @@ pub(super) fn frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Failure> {
 
 fn error_notices(out:&mut Vec<u8>,db:&engine::Engine,text:&str) {
     for n in db.error_notices() {
-        if db.settings.hears(n.severity) { wire::diagnostic(out,b'N',&diagnostic(n.severity,&n.error,text),n.error.context.as_deref()); }
+        if db.settings().hears(n.severity) { wire::diagnostic(out,b'N',&diagnostic(n.severity,&n.error,text),n.error.context.as_deref()); }
     }
 }
 
@@ -135,14 +160,52 @@ fn leading(text: &str, database: &str, error: SqlError) -> Result<(Vec<Statement
     Err(error)
 }
 
+/// What a prepared statement runs with.
+struct Supplied<'p> {
+    types: &'p [u32],
+    values: Vec<Value>,
+    /// The statement itself, unless it's only explained.
+    of: Option<&'p Prepared>,
+    /// The client sent no parameters but this text with constants, which `of`
+    /// has parameters for. Its plan must be one that was made for them.
+    form: Option<&'p Form>,
+}
+
 struct Prepared {
     text: String,
     statement: Option<Statement>,
     desc: Description,
     runs: Arc<std::sync::atomic::AtomicU64>,
+    /// The columns found last, and what they depend on. Clients bind the same
+    /// statement again and again, mostly without any change in between.
+    found: Mutex<Option<(batch::Footing,Columns)>>,
+    /// The statement's plan, and what it depends on.
+    plan: Mutex<Option<(batch::Footing,Arc<engine::Kept>)>>,
 }
 
 impl Prepared {
+    fn found(&self) -> std::sync::MutexGuard<'_,Option<(batch::Footing,Columns)>> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where the plan for the statement that `batch` has begun is or goes.
+    fn kept(&self, batch: &batch::Batch) -> Option<Arc<engine::Kept>> {
+        if !matches!(self.statement,Some(Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))) { return None; }
+        let mut slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((footing,kept)) = slot.as_ref() {
+            if batch.stands_on(footing) { return Some(kept.clone()); }
+        }
+        let kept: Arc<engine::Kept> = Default::default();
+        *slot = Some((batch.footing()?,kept.clone()));
+        Some(kept)
+    }
+
+    /// The plan, if what it depends on is still as it was.
+    fn standing(&self, batch: &batch::Batch) -> Option<Arc<engine::Kept>> {
+        let slot = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().filter(|(footing,_)| batch.stands_on(footing)).map(|(_,kept)| kept.clone())
+    }
+
     fn check_columns(&self, columns: &Option<Vec<Column>>) -> Result<(), SqlError> {
         let same = match (&self.desc.columns, columns) {
             (None, None) => true,
@@ -160,8 +223,11 @@ impl Prepared {
     }
 }
 
+/// What a statement returns, shared by all portals that run it.
+type Columns = Arc<Option<Vec<Column>>>;
+
 struct Portal {
-    columns: Option<Vec<Column>>,
+    columns: Columns,
     prepared: Arc<Prepared>,
     values: Vec<Value>,
     formats: Vec<i16>,
@@ -186,6 +252,12 @@ struct Session<'a> {
     context: Option<String>,
     /// What of the output is in the client's encoding.
     border: encoding::Border,
+    /// What `charset` found, and the parameters it comes from.
+    spoken: Option<(engine::Basis, Option<engine::encoding::Charset>)>,
+    /// What simple queries have run before but for their constants.
+    repeated: Repeated<Arc<Prepared>>,
+    /// Watches the socket and the mailbox once the session listens.
+    lookout: Option<Arc<Lookout>>,
 }
 
 fn absent(name: &str) -> SqlError {
@@ -212,8 +284,11 @@ fn describe(out: &mut Vec<u8>, columns: &Option<Vec<Column>>, formats: &[i16]) {
 /// A binary array of `oid`, `reg*` or `name`. It's read as the array of
 /// `integer` or `text` with the same layout; an `oid` has no sign.
 fn builtin_array(element: u32, bytes: &[u8]) -> Result<Value, Failure> {
-    let name = element == 19;
-    let (header,array,held) = if name { (25u32,1009,types::Type::Text) } else { (23,1007,types::Type::Int8) };
+    let (header,array,held) = match element {
+        18 => (17u32,1001,types::Type::Text),
+        19 => (25,1009,types::Type::Text),
+        _ => (23,1007,types::Type::Int8),
+    };
     let mut copy = bytes.to_vec();
     match copy.get_mut(8..12) {
         Some(at) if *at == element.to_be_bytes() => at.copy_from_slice(&header.to_be_bytes()),
@@ -224,6 +299,7 @@ fn builtin_array(element: u32, bytes: &[u8]) -> Result<Value, Failure> {
     let Value::Array(_,a) = &value else { return Ok(value); };
     Ok(types::arrays::map(a,held,|x| match x {
         Value::Int4(n) => Ok(Value::Int8(i64::from(*n as u32))),
+        Value::Bytea(b) => Ok(Value::Text(types::char_type::written(b.first().copied().unwrap_or(0)))),
         Value::Text(s) if s.len() > 63 => Err(SqlError::new("42622", "identifier too long".to_string())),
         other => Ok(other.clone()),
     })?)
@@ -253,10 +329,11 @@ fn sized(e: SqlError, oid: u32, bytes: &[u8], format: i16, i: usize) -> SqlError
 /// The binary form of an array of `oid`, `reg*` or `name`, the reverse of
 /// `builtin_array`.
 fn builtin_array_bytes(element: u32, value: &Value) -> Result<Vec<u8>, Failure> {
-    let held = if element == 19 { types::Type::Text } else { types::Type::Int4 };
+    let held = match element { 18 => types::Type::Bytea, 19 => types::Type::Text, _ => types::Type::Int4 };
     let narrowed = match value {
         Value::Array(_,a) => types::arrays::map(a,held,|x| Ok(match x {
             Value::Int8(n) => Value::Int4(*n as u32 as i32),
+            Value::Text(s) if element == 18 => Value::Bytea(vec![types::char_type::code(s)]),
             other => other.clone(),
         }))?,
         other => other.clone(),
@@ -319,8 +396,8 @@ pub(super) fn binary_field(result: &QueryResult, index: usize, i: usize, oid: u3
     })
 }
 
-fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<String>], formats: &[i16], latin1: bool) -> Response {
-    if !latin1 && (formats.is_empty() || formats == [0]) {
+fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<String>], formats: &[i16], set: Option<engine::encoding::Charset>) -> Response {
+    if set.is_none() && (formats.is_empty() || formats == [0]) {
         let fields: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_ref().map(|s| s.as_bytes())).collect();
         wire::put_data_row(out, &fields);
         return Ok(());
@@ -334,12 +411,12 @@ fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<S
             Some(s) => Some(s.as_bytes().to_vec()),
         });
     }
-    if latin1 {
+    if let Some(set) = set {
         for (i, v) in encoded.iter_mut().enumerate() {
             let Some(bytes) = v else { continue };
             let column = result.columns.as_ref().and_then(|cols| cols.get(i));
             let (oid, size) = column.map_or((0, 0), |c| (c.type_oid, c.type_size));
-            *bytes = encoding::value(oid, size, wire::format_at(formats, i), bytes)?;
+            *bytes = encoding::value(set, oid, size, wire::format_at(formats, i), bytes)?;
         }
     }
     let fields: Vec<Option<&[u8]>> = encoded.iter().map(|v| v.as_deref()).collect();
@@ -348,6 +425,17 @@ fn row(out: &mut Vec<u8>, result: &QueryResult, index: usize, values: &[Option<S
 }
 
 impl<'a> Session<'a> {
+    /// What the client speaks, if that has to be converted. Every message asks
+    /// more than once, so the answer is kept until a parameter changes.
+    fn charset(&mut self) -> Option<engine::encoding::Charset> {
+        if let Some((basis, set)) = &self.spoken {
+            if self.batch.settings.unmoved(basis) { return *set; }
+        }
+        let set = encoding::charset(&self.batch.settings);
+        self.spoken = Some((self.batch.settings.basis(), set));
+        set
+    }
+
     /// What depends on the session's temporary objects is dropped durably
     /// when it ends, however it ends.
     fn leave(&mut self, stream:&mut Arc<TcpStream>) {
@@ -379,20 +467,30 @@ impl<'a> Session<'a> {
 
     /// Rebind SELECT against the current catalog for fresh origins and
     /// column names. A change to the promised wire types requires a new Parse.
-    fn columns(&mut self, p: &Prepared) -> Result<Option<Vec<Column>>, SqlError> {
+    fn columns(&mut self, p: &Prepared) -> Result<Columns, SqlError> {
         if let Some(stmt @ (Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Call(_) | Statement::Explain(_))) = &p.statement {
+            if let Some((footing,columns)) = p.found().as_ref() {
+                if self.batch.stands_on(footing) { return Ok(columns.clone()); }
+            }
             let desc = self.batch.describe(stmt, &p.desc.parameters)?;
             p.check_columns(&desc.columns)?;
-            return Ok(desc.columns);
+            let columns = Arc::new(desc.columns);
+            *p.found() = self.batch.footing().map(|f| (f,columns.clone()));
+            return Ok(columns);
         }
         // The cursor as it is now; there is no promised row type to keep.
         if let Some(Statement::Fetch { name, is_move: false, .. }) = &p.statement {
-            return Ok(self.batch.cursors().columns(name));
+            return Ok(Arc::new(self.batch.cursors().columns(name)));
         }
-        Ok(p.desc.columns.clone())
+        Ok(Arc::new(p.desc.columns.clone()))
     }
 
     fn check(&self, stmt: &Statement) -> Result<(), SqlError> {
+        if let (b'E', Statement::RollbackTo(name)) = (self.batch.status, stmt) {
+            if !self.batch.recoverable() {
+                return Err(SqlError::new("3B001", format!("savepoint \"{}\" does not exist", name)));
+            }
+        }
         if self.batch.status == b'E' && !matches!(stmt, Statement::Commit | Statement::Rollback | Statement::Chain(_) | Statement::RollbackTo(_) | Statement::TwoPhase(sql::TwoPhase::Prepare, _)) {
             return Err(SqlError::new("25P02", String::from("current transaction is aborted, commands ignored until end of transaction block")));
         }
@@ -420,7 +518,7 @@ impl<'a> Session<'a> {
             prepared: engine::micros().unwrap_or(0), parameters: desc.parameters.clone(),
             results: desc.columns.as_ref().map(|c| c.iter().map(|c| c.type_oid).collect()),
             from_sql, runs: Arc::clone(&runs) });
-        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs }));
+        self.statements.insert(name, Arc::new(Prepared { text: self.text.clone(), statement, desc, runs, found: Mutex::new(None), plan: Mutex::new(None) }));
         Ok(())
     }
 
@@ -436,7 +534,7 @@ impl<'a> Session<'a> {
                 b.values.len(), b.statement, oids.len())).into());
         }
         let columns = self.columns(&p)?;
-        let count = columns.as_ref().map_or(0, |c| c.len());
+        let count = (*columns).as_ref().map_or(0, |c| c.len());
         if b.results.len() > 1 && b.results.len() != count {
             return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count)).into());
         }
@@ -452,8 +550,8 @@ impl<'a> Session<'a> {
                 Some(bytes) => {
                     let format = wire::format_at(&b.formats, i);
                     let converted;
-                    let bytes = if encoding::latin1(&self.batch.settings) {
-                        converted = encoding::parameter(oid, format, bytes).map_err(|e| placed(e, &b.portal, i, None))?;
+                    let bytes = if let Some(set) = self.charset() {
+                        converted = encoding::parameter(set, oid, format, bytes).map_err(|e| placed(e, &b.portal, i, None))?;
                         &converted
                     } else { bytes };
                     let clock = self.batch.settings.clock()?;
@@ -495,9 +593,10 @@ impl<'a> Session<'a> {
     /// Runs one statement and, while `pg_stat_statements` is installed, records
     /// it with its time and row count. Failed statements are not recorded.
     fn run(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement,
-           source: &str, params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+           source: &str, params: Option<Supplied>) -> Result<QueryResult, Failure> {
         let started = if self.batch.statements_on() { Some(std::time::Instant::now()) } else { None };
         let prepared = match stmt { Statement::Execute(id, _) => self.statements.get(id).map(|p| p.text.clone()), _ => None };
+        let repeats = params.as_ref().map_or(false, |p| p.form.is_some());
         let mut result = self.run_statement(stream, out, stmt, source, params);
         // A concurrent index build commits its invalid index, then fails.
         if result.is_ok() {
@@ -507,14 +606,14 @@ impl<'a> Session<'a> {
             }
         }
         if let (Some(t), Ok(r)) = (started, &result) {
-            let text = prepared.as_deref().unwrap_or(source);
+            let text = prepared.as_deref().unwrap_or(if repeats { &self.text } else { source });
             self.batch.record_statement(text, prepared.is_some(), &r.tag, t.elapsed().as_secs_f64() * 1000.0);
         }
         result
     }
 
     fn run_statement(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement,
-           source: &str, params: Option<(&[u32], Vec<Value>)>) -> Result<QueryResult, Failure> {
+           source: &str, params: Option<Supplied>) -> Result<QueryResult, Failure> {
         self.check(stmt)?;
         self.batch.settings.start()?;
         let tag = match stmt {
@@ -623,11 +722,17 @@ impl<'a> Session<'a> {
                 let inner = p.statement.clone().ok_or_else(|| absent(id))?;
                 let explain = Statement::Explain(Box::new(sql::Explain { statement: inner, ..(**e).clone() }));
                 let oids = p.desc.parameters.as_slice();
-                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some((oids, Vec::new())))?;
+                let (result,_) = self.execute(stream, out, &explain, &sql, None, Some(args), Some(Supplied { types: oids, values: Vec::new(), of: None, form: None }))?;
                 return Ok(result);
             }
             Statement::Maintenance { vacuum: false, spec, .. } if analyzing::beside_writers(&self.batch) => {
                 return Ok(analyzing::command(&mut self.batch, stream, stmt, spec)?);
+            }
+            Statement::Maintenance { vacuum: true, spec, .. } if vacuuming::plain(&self.batch, spec) => {
+                return Ok(vacuuming::command(&mut self.batch, stream, stmt, spec)?);
+            }
+            Statement::Checkpoint if analyzing::beside_writers(&self.batch) => {
+                return Ok(checkpointer::command(&mut self.batch, stream)?);
             }
             Statement::Execute(id, args) => {
                 let (p, sql) = self.executed(id, args, source)?;
@@ -637,21 +742,23 @@ impl<'a> Session<'a> {
                 if matches!(inner, Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite | Statement::Commit | Statement::Rollback | Statement::Chain(_)) {
                     return Err(SqlError::new("0A000", String::from("cannot EXECUTE transaction control")).into());
                 }
-                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some((oids.as_slice(), Vec::new())))?;
+                let (result,_) = self.execute(stream, out, inner, &sql, None, Some(args), Some(Supplied { types: oids.as_slice(), values: Vec::new(), of: Some(&*p), form: None }))?;
                 p.check_columns(&result.columns)?;
                 return Ok(result);
             }
             Statement::Copy(spec) => {
                 let mode = isolation(stmt,source)?;
                 self.batch.note_statement(stmt, stream, source, mode)?;
-                if spec.input && self.batch.acquire()?.settings.read_only() {
-                    return Err(SqlError::new("25006", "cannot execute COPY FROM in a read-only transaction".to_string()).into());
+                self.batch.acquire()?.copy_allowed(spec)?;
+                if matches!(spec.end, sql::CopyEnd::Program(_)) {
+                    return Err(SqlError::new("0A000", "COPY with an external program is not supported".to_string())
+                        .with_detail("rattleDB never starts other programs.".to_string()).into());
                 }
                 let mut context = None;
                 let result = if spec.input {
                     self.copy_from(stream, out, stmt, source, mode, spec, &mut context)
                 } else {
-                    copy::output(socket(stream)?, out, &mut self.batch, spec)
+                    self.copy_to(stream, out, stmt, source, mode, spec)
                 };
                 // COPY converts what it frames, and flushes on the way.
                 self.border.done(out);
@@ -678,16 +785,51 @@ impl<'a> Session<'a> {
     /// Make the transaction that has just begun deferrable.
     fn defer(&mut self) -> Result<(), SqlError> {
         self.batch.settings.set_deferrable();
-        self.batch.acquire()?.settings.set_deferrable();
+        self.batch.acquire()?.settings_mut().set_deferrable();
         Ok(())
     }
 
+    /// Read a query's rows first, on a snapshot or, if that reached a write,
+    /// under the installer lease. Then send them. The rows of a stored table
+    /// are sent while they are read, which can't reach a write.
+    fn copy_to(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
+               mode: Option<&str>, spec: &sql::CopyStatement) -> Result<usize, Failure> {
+        let set = copy::converts(&self.batch, spec)?;
+        if matches!(spec.source, sql::CopySource::Change(_)) {
+            self.batch.rerun();
+            let (result, _) = self.execute(stream, out, stmt, text, mode, None, None)?;
+            for notice in result.notices.iter().filter(|n| self.batch.settings.hears(n.severity)) {
+                wire::put_notice(out, &diagnostic(notice.severity, &notice.error, &self.text));
+            }
+            return copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result);
+        }
+        let mut retried = false;
+        loop {
+            let db = self.batch.acquire()?;
+            let result = db.copy_source(&spec.source, spec.binary);
+            db.clear_probe();
+            if result.is_err() && !retried && db.snapshot_denied() {
+                drop(db.error_notices());
+                retried = true;
+                self.batch.force_lease();
+                self.batch.note_statement(stmt, stream, text, mode)?;
+                continue;
+            }
+            return match result? {
+                engine::Copied::All(result) => copy::output(socket(stream)?, out, &mut self.batch, spec, set, &result),
+                engine::Copied::Table(rows) => copy::send_table(socket(stream)?, out, &mut self.batch, spec, set, &rows),
+            };
+        }
+    }
+
     /// Read the client's rows, then write them as one statement: on the
-    /// newest snapshot, and again under the installer lease if that is refused.
+    /// newest snapshot, again if it waited for a table that then changed, and
+    /// under the installer lease if a private write is refused.
     fn copy_from(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                  mode: Option<&str>, spec: &sql::CopyStatement, context: &mut Option<String>) -> Result<usize, Failure> {
         let mut rows = copy::receive(socket(stream)?, out, &mut self.batch, spec, context)?;
         let mut retried = false;
+        let mut reruns = 0u32;
         loop {
             if !retried { self.batch.rerun(); }
             self.batch.note_statement(stmt, stream, text, mode)?;
@@ -697,12 +839,17 @@ impl<'a> Session<'a> {
             db.clear_probe();
             if result.is_err() && !retried && db.snapshot_denied() {
                 drop(db.error_notices());
-                retried = true;
-                self.batch.force_lease();
+                if db.outdated() && reruns < 64 {
+                    reruns = reruns.saturating_add(1);
+                    db.again();
+                } else {
+                    retried = true;
+                    self.batch.force_lease();
+                }
                 continue;
             }
             error_notices(out,db,&self.text);
-            if result.is_ok() { self.batch.settings = db.settings.clone(); }
+            if result.is_ok() { self.batch.settings = db.settings().clone(); }
             return result;
         }
     }
@@ -712,19 +859,28 @@ impl<'a> Session<'a> {
     /// and the statement reruns once under the installer lease. Results
     /// are materialized first, so nothing from the first run was sent.
     fn execute(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
-               mode: Option<&str>, args: Option<&[sql::Expr]>, params: Option<(&[u32], Vec<Value>)>)
+               mode: Option<&str>, args: Option<&[sql::Expr]>, params: Option<Supplied>)
         -> Result<(QueryResult, bool), Failure> {
-        if args.is_none() && self.turns(stmt) { return Ok((self.run_turning(stream, out, stmt, text, params)?, false)); }
+        if args.is_none() && self.turns(stmt) && !self.batch.codes(stmt, text) { return Ok((self.run_turning(stream, out, stmt, text, params.map(|p| (p.types,p.values)))?, false)); }
         let mut retried = false;
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;
         loop {
             self.batch.note_statement(stmt, stream, text, mode)?;
-            let db = self.batch.acquire()?;
+            self.batch.acquire()?;
+            let form = params.as_ref().and_then(|p| p.form);
+            let kept = params.as_ref().and_then(|p| p.of)
+                .and_then(|p| if form.is_some() { p.standing(&self.batch) } else { p.kept(&self.batch) });
+            // Its constants may mean something else now.
+            let anew = if form.is_some() && kept.is_none() { sql::parse_in(&self.text, Some(&self.batch.settings.database))?.pop() } else { None };
+            let db = self.batch.acquired()?;
             let result = match (&params, args) {
-                (Some((oids, _)), Some(args)) =>
-                    db.arguments(args, oids).and_then(|values| db.execute_params(stmt, oids, values)),
-                (Some((oids, values)), None) => db.execute_params(stmt, oids, values.clone()),
+                _ if anew.is_some() => anew.as_ref().map_or_else(|| Err(absent("")), |stmt| db.execute(stmt)),
+                (Some(p), None) if form.is_some() => db.execute_params(stmt, p.types, p.values.clone(), kept)
+                    .map_err(|e| match form { Some(f) => f.placed(e), None => e }),
+                (Some(p), Some(args)) =>
+                    db.arguments(args, p.types).and_then(|values| db.execute_params(stmt, p.types, values, kept)),
+                (Some(p), None) => db.execute_params(stmt, p.types, p.values.clone(), kept),
                 (None, _) => db.execute(stmt),
             };
             db.clear_probe();
@@ -743,7 +899,7 @@ impl<'a> Session<'a> {
             if result.is_err() { error_notices(out,db,&self.text); }
             let result = result?;
             let block = db.in_block();
-            self.batch.settings = db.settings.clone();
+            self.batch.adopt_settings();
             return Ok((result, block));
         }
     }
@@ -757,13 +913,13 @@ impl<'a> Session<'a> {
             if simple && result.columns.is_some() { describe(out, &result.columns, formats); }
         }
         // Before the commit below, so that an untranslatable message aborts.
-        let latin1 = encoding::latin1(&self.batch.settings);
-        self.border.seal(out, latin1)?;
+        let set = self.charset();
+        self.border.seal(out, set)?;
         let max = if limit <= 0 { usize::MAX } else { limit as usize };
         let mut count = 0usize;
-        for values in result.rows.iter().skip(*next).take(max) {
+        for values in result.rows.get(*next..).unwrap_or(&[]).iter().take(max) {
             self.batch.check_cancel()?;
-            row(out, result, next.saturating_add(count), values, formats, latin1)?;
+            row(out, result, next.saturating_add(count), values, formats, set)?;
             self.border.done(out);
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
@@ -788,7 +944,7 @@ impl<'a> Session<'a> {
     /// The client's text as `standard_conforming_strings = on` would write it.
     fn conforming(&mut self, text: String, out: &mut Vec<u8>) -> Result<String, SqlError> {
         let settings = &self.batch.settings;
-        if settings.value("standard_conforming_strings") != Some("off") { return Ok(text); }
+        if settings.conforms() { return Ok(text); }
         let found = sql::conforming::conforming(&text);
         let (new, warnings) = match found {
             Ok(found) => found,
@@ -800,6 +956,50 @@ impl<'a> Session<'a> {
         Ok(new)
     }
 
+    /// Run the query in `text` with the plan of an earlier one that differed
+    /// only in constants. False if there is none; then nothing has happened.
+    fn repeat(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Result<bool, Failure> {
+        if self.batch.status == b'E' { return Ok(false); }
+        let Some(form) = repeated::form(&self.text) else { return Ok(false); };
+        let p = match self.repeated.find(&form) {
+            None => { self.repeated.note(&form, Known::Seen); return Ok(false); }
+            Some(Known::Unfit) => return Ok(false),
+            Some(Known::Ready(p)) => p.clone(),
+            Some(Known::Seen) => {
+                // Not while the session has definitions of its own.
+                let Some(footing) = self.batch.footing() else { return Ok(false); };
+                let known = match self.parameterized(&form, footing) { Some(p) => Known::Ready(Arc::new(p)), None => Known::Unfit };
+                let ready = match &known { Known::Ready(p) => Some(p.clone()), _ => None };
+                self.repeated.note(&form, known);
+                let Some(p) = ready else { return Ok(false); };
+                p
+            }
+        };
+        let Some(stmt) = &p.statement else { return Ok(false); };
+        let types = p.desc.parameters.as_slice();
+        let clock = self.batch.settings.clock()?;
+        let Some(values) = form.values(types, clock) else { return Ok(false); };
+        self.batch.implicit_block = false;
+        let result = self.run(stream, out, stmt, form.query(), Some(Supplied { types, values, of: Some(&*p), form: Some(&form) }));
+        match p.standing(&self.batch) {
+            Some(kept) if kept.lasts() => {}
+            Some(_) => self.repeated.note(&form, Known::Unfit),
+            None => self.repeated.note(&form, Known::Seen),
+        }
+        let result = result?;
+        self.emit(stream, out, &result, &[], &mut 0, 0, true, true)?;
+        Ok(true)
+    }
+
+    /// The query of `form` as a prepared statement that depends on `footing`.
+    fn parameterized(&mut self, form: &Form, footing: batch::Footing) -> Option<Prepared> {
+        let statement = form.parsed(&self.batch.settings.database)?;
+        let desc = self.batch.describe(&statement, &form.declared()).ok()?;
+        if !form.suits(&desc.parameters) || !self.batch.stands_on(&footing) { return None; }
+        Some(Prepared { text: String::new(), statement: Some(statement), desc, runs: Default::default(), found: Mutex::new(None),
+            plan: Mutex::new(Some((footing,Default::default()))) })
+    }
+
     fn dispatch(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, msg: Frontend) -> Response {
         match msg {
             Frontend::Query(text) => {
@@ -807,6 +1007,7 @@ impl<'a> Session<'a> {
                 self.portals.remove("");
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
+                if self.repeat(stream, out)? { return Ok(()); }
                 let (statements, texts, deferred) = match sql::parse_in(&self.text, Some(&self.batch.settings.database)) {
                     Ok(statements) => {
                         // Classify each statement by its own text. If the lexical
@@ -874,11 +1075,14 @@ impl<'a> Session<'a> {
                 };
                 let prepared = &p.prepared;
                 self.registry.running(self.batch.settings.pid, &prepared.text);
-                self.text = prepared.text.clone();
+                // Its memory serves again, unless a huge statement left it behind.
+                if self.text.capacity() > 65536 { self.text = String::new(); }
+                self.text.clear();
+                self.text.push_str(&prepared.text);
                 let mut keep = true;
                 if let Some(stmt) = &prepared.statement {
                     if p.result.is_none() {
-                        let params = (prepared.desc.parameters.as_slice(), std::mem::take(&mut p.values));
+                        let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared), form: None };
                         prepared.runs.fetch_add(1,Ordering::Relaxed);
                         self.batch.capture_portal = limit > 0;
                         let result = self.run(stream, out, stmt, &prepared.text, Some(params));
@@ -921,26 +1125,31 @@ impl<'a> Session<'a> {
 
     fn exchange(&mut self, stream: &mut Arc<TcpStream>) -> Response {
         let mut out = socket(stream)?.batch();
-        let mut reported = self.batch.settings.clone();
+        let mut reported = self.batch.settings.reported();
         self.border.done(&out);
         loop {
-            if std::mem::take(&mut self.ready) { self.idle(stream)?; }
+            if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
             let (tag, body) = frame(socket(stream)?)?;
             if self.skip && tag != b'S' && tag != b'X' { continue; }
             self.batch.cancel.store(false, Ordering::Relaxed);
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             self.context = None;
-            let body = if encoding::latin1(&self.batch.settings) { encoding::request(tag, body) } else { body };
-            let decoded = wire::decode(tag, &body);
-            drop(body);
+            let body = match self.charset() {
+                Some(set) => encoding::request(set, tag, body),
+                None => Ok(body),
+            };
+            let decoded = match body {
+                Ok(body) => wire::decode(tag, &body).map_err(Failure::from),
+                Err(e) => Err(Failure::from(e)),
+            };
             let result = match decoded {
                 Ok(msg) => self.dispatch(stream, &mut out, msg),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(e),
             };
             if self.stopped.load(Ordering::Acquire) { return Err(Failure::End); }
             let result = result.and_then(|()| {
-                let latin1 = encoding::latin1(&self.batch.settings);
-                Ok(self.border.seal(&mut out, latin1)?)
+                let set = self.charset();
+                Ok(self.border.seal(&mut out, set)?)
             });
             let failed = match result {
                 Ok(()) => false,
@@ -959,14 +1168,14 @@ impl<'a> Session<'a> {
                     let mut error = if self.batch.recoverable() { error } else {
                         self.finish(stream,false, &mut out).err().unwrap_or(error)
                     };
-                    if let Some((detail,context)) = error.detail.as_deref().and_then(|d| d.split_once("\nCONTEXT:  ")) {
-                        self.context = Some(context.to_string());
-                        error.detail = Some(detail.to_string());
+                    // COPY says where it was after what the error itself says.
+                    if let Some(place) = self.context.take() {
+                        error.context = Some(match error.context.take() { Some(inner) => format!("{}\n{}", inner, place), None => place });
                     }
                     if self.batch.status == b'T' { self.batch.status = b'E'; }
-                    wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref().or(self.context.as_deref()));
-                    let latin1 = encoding::latin1(&self.batch.settings);
-                    if let Err(e) = self.border.seal(&mut out, latin1) {
+                    wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &error, &self.text), error.context.as_deref());
+                    let set = self.charset();
+                    if let Err(e) = self.border.seal(&mut out, set) {
                         wire::diagnostic(&mut out, b'E', &diagnostic("ERROR", &e, ""), None);
                         self.border.done(&out);
                     }
@@ -975,19 +1184,23 @@ impl<'a> Session<'a> {
                 }
                 Err(other) => return Err(other),
             };
-            for (name, value) in self.batch.settings.changes(&reported) {
-                wire::put_parameter_status(&mut out, name, &value);
+            if self.batch.settings.moved(&reported) {
+                for (name, value) in self.batch.settings.changes(&reported) {
+                    wire::put_parameter_status(&mut out, name, &value);
+                }
+                reported = self.batch.settings.reported();
             }
-            reported = self.batch.settings.clone();
             // A setting that the client's encoding can't spell goes unreported.
-            let latin1 = encoding::latin1(&self.batch.settings);
-            let _ = self.border.seal(&mut out, latin1);
+            let set = self.charset();
+            let _ = self.border.seal(&mut out, set);
             let mut delivering = false;
             if matches!(tag, b'Q' | b'S' | b'F') {
                 // Outside a transaction block, what has arrived goes out
                 // before the client hears that the session is ready.
                 if self.batch.status == b'I' { delivering = self.deliver(stream, &mut out)?; }
-                self.registry.idle(self.batch.settings.pid, self.batch.status, self.batch.writer_xid(),
+                // Without a transaction there is no ID to look for.
+                let xid = if self.batch.status == b'I' { None } else { self.batch.writer_xid() };
+                self.registry.idle(self.batch.settings.pid, self.batch.status, xid,
                     self.batch.settings.application_name());
                 wire::put_ready_for_query(&mut out, self.batch.status);
                 self.ready = true;
@@ -1005,19 +1218,18 @@ impl<'a> Session<'a> {
 impl Session<'_> {
     /// Wait for the next request under the idle and transaction timeouts.
     /// Without one the read that follows does the waiting, unless the session
-    /// listens: then it looks at its mailbox between short waits.
+    /// listens: then its lookout also wakes it for its mailbox.
     ///
     /// No notification is lost when it arrives as the session goes idle: it
-    /// stays in the mailbox, which is looked at again before every wait, so
-    /// one that comes between a look and the wait after it is sent `POLL_MS`
-    /// later.
-    fn idle(&mut self, stream: &mut Arc<TcpStream>) -> Response {
+    /// rings the lookout, which remembers that until the next wait.
+    fn idle(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         let patience = self.batch.settings.patience(self.batch.status != b'I')?;
-        let poll = Duration::from_millis(POLL_MS);
         let mut waited = Duration::ZERO;
+        let mut slim = false;
         loop {
             let pid = self.batch.settings.pid;
-            let listening = match self.batch.hub().waiting(pid) {
+            let mail = if self.batch.listened { self.batch.hub().waiting(pid, self.lookout.as_ref()) } else { notify::Waiting::Never };
+            let listening = match mail {
                 notify::Waiting::Never => false,
                 notify::Waiting::Nothing => true,
                 notify::Waiting::Queued if self.batch.status != b'I' => true,
@@ -1031,14 +1243,33 @@ impl Session<'_> {
                     true
                 }
             };
+            if listening && self.lookout.is_none() {
+                self.lookout = Some(Lookout::start(socket(stream)?.watcher()?)?);
+                // Mail may have come before the mailbox knew of it.
+                continue;
+            }
             let left = patience.map(|(limit,..)| limit.saturating_sub(waited));
-            if !listening && left.is_none() { return Ok(()); }
+            if !listening && left.is_none() {
+                if socket(stream)?.quiet(quiet_time())? { self.slim(stream, out)?; }
+                return Ok(());
+            }
             let slice = match left {
-                Some(left) if !listening || left < poll => left,
-                _ => poll,
+                Some(left) if slim || left < quiet_time() => Some(left),
+                _ if slim => None,
+                _ => Some(quiet_time()),
             };
-            if socket(stream)?.wait(slice)? { return Ok(()); }
-            waited = waited.saturating_add(slice);
+            if let (true, Some(lookout)) = (listening, &self.lookout) {
+                if socket(stream)?.buffered() { return Ok(()); }
+                socket(stream)?.steady()?;
+                let start = Instant::try_now()?;
+                match lookout.wait(slice) {
+                    Woken::Client => return Ok(()),
+                    Woken::Mail => { waited = waited.saturating_add(start.elapsed()); continue; }
+                    Woken::Late => {}
+                }
+            } else if socket(stream)?.wait(slice.unwrap_or(quiet_time()))? { return Ok(()); }
+            waited = waited.saturating_add(slice.unwrap_or_default());
+            if !slim { self.slim(stream, out)?; slim = true; }
             if let Some((limit,code,message)) = patience {
                 if waited < limit { continue; }
                 fatal(socket(stream)?,code,message)?;
@@ -1047,18 +1278,31 @@ impl Session<'_> {
         }
     }
 
+    /// Give back what is only kept so that the next statement needn't ask for
+    /// it: empty buffers, and the memory that this thread has freed.
+    fn slim(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
+        *out = socket(stream)?.batch();
+        self.border.done(out);
+        self.text = String::new();
+        self.repeated.clear();
+        socket(stream)?.slim();
+        std::alloc::release_kept();
+        Ok(())
+    }
+
     /// Append the queued notifications to `out`, and say whether there were
     /// any. A session whose queue overflowed is ended instead.
     fn deliver(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Result<bool,Failure> {
-        let Some(queued) = self.batch.hub().drain(self.batch.settings.pid) else {
+        let queued = if self.batch.listened { self.batch.hub().drain(self.batch.settings.pid) } else { Some(Vec::new()) };
+        let Some(queued) = queued else {
             socket(stream)?.set_write_timeout(Some(Duration::from_secs(DELIVERY_SECONDS)))?;
             socket(stream)?.flush_batch(out,false)?;
             fatal(socket(stream)?,"54000","terminating connection because its notification queue is full")?;
             return Err(Failure::End);
         };
         for n in &queued { wire::put_notification(out, n.sender, &n.channel, &n.payload); }
-        let latin1 = encoding::latin1(&self.batch.settings);
-        if let Err(e) = self.border.seal(out, latin1) {
+        let set = self.charset();
+        if let Err(e) = self.border.seal(out, set) {
             socket(stream)?.flush_batch(out,false)?;
             fatal(socket(stream)?,e.code,&e.message)?;
             return Err(Failure::End);
@@ -1081,14 +1325,18 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     let mut session = Session { registry, stopped,
         batch: batch::Batch::new(shared, space, cancel, admin), skip: false, ready: true,
         portals: BTreeMap::new(), statements: BTreeMap::new(), chained: None, text: String::new(), context: None,
-        border: encoding::Border::default(),
+        border: encoding::Border::default(), spoken: None, repeated: Repeated::new(), lookout: None,
     };
     session.batch.settings = settings;
     session.batch.settings.database = database.to_string();
     session.batch.settings.pid = pid;
-    session.batch.settings.port = stream.local_addr()?.port() as i32;
+    let own = stream.local_addr()?;
+    session.batch.settings.port = own.port() as i32;
+    session.batch.settings.server_addr = own.ip().to_string();
+    socket(stream).map_err(|_| io::Error::from(io::ErrorKind::Other))?.read_ahead();
     // Batch::drop aborts on Terminate, EOF and short writes, even in COPY.
     let ended = session.exchange(stream);
+    if let Some(lookout) = &session.lookout { lookout.end(); }
     session.leave(stream);
     match ended {
         Err(Failure::Connection(error)) => Err(error),

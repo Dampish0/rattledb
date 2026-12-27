@@ -78,7 +78,33 @@ impl Table {
 
     /// Snapshot the original TIDs before any update can move a tuple.
     pub fn scan(&self, tx: &Txn, cancel: Option<&AtomicBool>) -> Result<Vec<(Tid, Row)>, SqlError> {
-        tx.scan_checked(self.oid, || crate::params::check_cancel(cancel))
+        let rows = tx.scan_checked(self.oid, || crate::params::check_cancel(cancel))?;
+        if self.settings.filled.is_empty() { return Ok(rows); }
+        Ok(rows.into_iter().map(|(tid, row)| (tid, self.completed(row))).collect())
+    }
+
+    /// The first column that a stored row may lack.
+    fn grown(&self) -> usize { self.columns.len().saturating_sub(self.settings.filled.len()) }
+
+    /// A stored row with the columns that `ADD COLUMN` gave the table after
+    /// it was written. Everything that reads rows from the store needs it.
+    pub fn completed(&self, mut row: Row) -> Row {
+        self.complete(&mut row);
+        row
+    }
+
+    /// `completed` in place.
+    pub fn complete(&self, row: &mut Row) {
+        if row.len() < self.columns.len() {
+            if let Some(rest) = row.len().checked_sub(self.grown()).and_then(|from| self.settings.filled.get(from..)) {
+                row.extend(rest.iter().cloned());
+            }
+        }
+    }
+
+    /// `pg_attribute.attmissingval` of the column at `n`.
+    pub fn missing_value(&self, n: usize) -> Option<&Value> {
+        self.settings.filled.get(n.checked_sub(self.grown())?).filter(|v| !v.is_null())
     }
 
     pub fn insert(&self, tx: &mut Txn, db: &Engine, row: &index::Keyed, visible:&super::Visibility) -> Result<Tid, SqlError> {
@@ -89,9 +115,15 @@ impl Table {
     }
 
     pub fn update(&self, tx: &mut Txn, db: &Engine, tid: Tid, old: &index::Keyed, row: &index::Keyed, visible:&super::Visibility) -> Result<Tid, SqlError> {
-        self.edit_indexes(tx, tid, old, false, db,visible)?;
-        let new_tid = tx.update(self.oid, tid, row.row)?;
-        self.edit_indexes(tx, new_tid, row, true, db,visible)?;
+        // An index keeps the entry of a row whose key stays. Only a private
+        // set can do that: it moves the entry if the row has to move.
+        let changed = if tx.private_writer() && !tx.temp.contains(self.oid) { self.keys_changed(old,row)? } else { Vec::new() };
+        self.edit_changed(tx, tid, old, false, db,visible,&changed)?;
+        let new_tid = if changed.contains(&false) {
+            let keys = self.physical_keys(row,|n| changed.get(n) == Some(&false))?;
+            tx.rewrite(self.oid, tid, row.row, keys)?
+        } else { tx.update(self.oid, tid, row.row)? };
+        self.edit_changed(tx, new_tid, row, true, db,visible,&changed)?;
         let same_page = tid.0 == new_tid.0;
         let keys_kept = self.indexes.iter().all(|x| x.keys.iter().chain(&x.extra.include)
             .all(|&k| k != crate::index::EXPR && old.row.get(k) == row.row.get(k)));
@@ -101,7 +133,8 @@ impl Table {
 
     /// Adding or dropping a column preserves surviving keys but may move a tuple.
     pub fn rewrite(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
-        let new_tid = tx.update(self.oid, tid, row.row)?;
+        let keys = if tx.private_writer() { self.physical_keys(row,|_| true)? } else { Vec::new() };
+        let new_tid = tx.rewrite(self.oid, tid, row.row, keys)?;
         if new_tid != tid {
             self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
             self.edit_indexes(tx, new_tid, row, true, db,&super::Visibility::default())?;
@@ -110,10 +143,15 @@ impl Table {
     }
 
     pub fn delete(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
-        self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
-        tx.delete(self.oid, tid)?;
+        self.remove(tx, db, tid, row)?;
         db.counters.deleted(self.oid);
         Ok(())
+    }
+
+    /// `delete` for a row that isn't counted as deleted.
+    pub fn remove(&self, tx: &mut Txn, db: &Engine, tid: Tid, row: &index::Keyed) -> Result<(), SqlError> {
+        self.edit_indexes(tx, tid, row, false, db,&super::Visibility::default())?;
+        tx.delete(self.oid, tid)
     }
 
     pub fn column_index(&self, name: &str) -> Option<usize> {

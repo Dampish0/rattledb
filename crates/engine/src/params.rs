@@ -7,6 +7,34 @@ use std::sync::atomic::AtomicBool;
 pub(super) struct Parameters {
     oids: Mutex<Vec<u32>>,
     values: Vec<Value>,
+    /// How many of them `$n` may name, where that's known.
+    count: Option<usize>,
+    /// Where the statement's plan is, or goes. The statement that takes it is
+    /// the one that these are for, not one inside of it.
+    kept: Option<Arc<Kept>>,
+    /// The values are the engine's own already, of types that nobody defined.
+    ready: bool,
+}
+
+/// The plan of a prepared statement, from one execution to the next. Its owner
+/// starts a new one when definitions, the settings or the user change.
+#[derive(Default)]
+pub struct Kept(Mutex<Holds>);
+
+#[derive(Default, Clone)]
+enum Holds {
+    #[default]
+    Empty,
+    Plan(Arc<functions_user::Prepared>),
+    /// Every execution has to bind the statement itself.
+    Unfit,
+}
+
+impl Kept {
+    /// Whether the plan can serve again, as far as is known.
+    pub fn lasts(&self) -> bool { !matches!(*self.slot(),Holds::Unfit) }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_,Holds> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 }
 
 #[derive(Clone)]
@@ -63,8 +91,30 @@ pub(super) fn check_cancel(flag: Option<&AtomicBool>) -> Result<(), SqlError> {
 
 impl Parameters {
     pub(super) fn new(oids: Vec<u32>, values: Vec<Value>) -> Parameters {
-        Parameters { oids: Mutex::new(oids), values }
+        Parameters { oids: Mutex::new(oids), values, count: None, kept: None, ready: false }
     }
+
+    /// The same for another engine.
+    pub(super) fn copy(&self) -> Parameters {
+        let oids = self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Parameters { oids: Mutex::new(oids), values: self.values.clone(), count: self.count, kept: None, ready: self.ready }
+    }
+
+    /// Only the first `n` are for `$n`.
+    pub(super) fn counted(mut self, n: usize) -> Parameters {
+        self.count = Some(n);
+        self
+    }
+
+    /// Say that every value that will be read can be taken as it is.
+    pub(super) fn readied(&mut self) { self.ready = true; }
+
+    /// Give the parameter `$i+1`, if there is one, another value.
+    pub(super) fn set(&mut self, i: usize, value: Value) {
+        if let Some(v) = self.values.get_mut(i) { *v = value; }
+    }
+
+    fn types(&self) -> Vec<u32> { self.oids.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// The type of `$i+1`.
     pub(super) fn oid(&self, i: usize) -> Option<u32> {
@@ -109,13 +159,13 @@ impl Schema {
 impl Engine {
     /// Publish at DDL commit. No row or index contents enter this snapshot.
     pub fn schema(&self) -> Schema {
-        Schema(Engine { temporary: Temporary::default(),returned: RefCell::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
-            defining_view: std::cell::Cell::new(false),failed_build: None,bindings: RefCell::new(None),literals:RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),
+        Schema(Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
+            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals:RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
             settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: Mutex::new(regex::Cache::new(32)), zone_memo: Mutex::new(None),
             spaces: self.spaces.clone(), virtuals: self.virtuals.clone(), started: self.started,
-            tables: self.tables.clone(), objects: self.objects.clone(), store: None, replication: None, reserved:self.reserved.clone(), admin: false, changed_catalog:false, counters: self.counters.share(), batch: RefCell::new(None), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false,
-            runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(), locals: Vec::new(), sql_arguments: false, plans: Plans::default(),
+            tables: self.tables.clone(), objects: self.objects.clone(), store: None, replication: None, reserved: self.reserved.clone(), admin: false, changed_catalog:false, counters: self.counters.share(), batch: RefCell::new(None), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false,
+            runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(), locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(),
             stale: false, dirty: false, params: None, cancel: None, memory: Default::default(),
         })
     }
@@ -131,11 +181,12 @@ impl Engine {
     }
 
     pub(super) fn result_type(&self, b: &Bound) -> (u32, i16) {
-        if let Some(t) = self.objects.types.get(&b.ty.oid()) {
-            if matches!(t.kind,named::Data::Enum(_)) { return (b.ty.oid(),4); }
+        let own = self.type_oid(b.ty);
+        if let Some(t) = self.objects.types.get(&own) {
+            if matches!(t.kind,named::Data::Enum(_)) { return (own,4); }
         }
         if matches!(&b.kind, Kind::Call(name,_) if matches!(name.as_str(),"setseed"|"pg_sleep"|"pg_stat_reset"|"pg_stat_clear_snapshot"|"pg_stat_force_next_flush"|"pg_stat_reset_single_table_counters"|"pg_stat_reset_shared"|"brin_desummarize_range")) { return (2278,4); }
-        if matches!(&b.kind, Kind::Call(name,_) if crate::signals::void(name) || name == "lo_put") { return (2278,4); }
+        if matches!(&b.kind, Kind::Call(name,_) if crate::signals::void(name) || matches!(name.as_str(),"lo_put" | "pg_sleep_for" | "pg_sleep_until")) { return (2278,4); }
         if let Kind::User(oid, _) = b.kind {
             if self.objects.functions.get(&oid).map_or(false, |f| f.outputs.is_empty()) { return (2278, 4); }
         }
@@ -151,7 +202,13 @@ impl Engine {
                 }
             }
         }
-        (b.ty.oid(), b.ty.size())
+        (own, b.ty.size())
+    }
+
+    /// The parameter that a statement writes as `$n`.
+    pub(super) fn numbered_parameter(&self, n: usize, pos: usize) -> Result<Bound, SqlError> {
+        if self.params.as_ref().and_then(|p| p.count).is_some_and(|count| n > count) { return Err(missing(n,pos)); }
+        self.parameter(n,pos)
     }
 
     pub(super) fn parameter(&self, n: usize, pos: usize) -> Result<Bound, SqlError> {
@@ -210,8 +267,15 @@ impl Engine {
         let p = self.params.as_ref().ok_or_else(|| missing(n,pos))?;
         let i = n.saturating_sub(1);
         let value = p.values.get(i).ok_or_else(|| missing(n,pos))?;
+        if p.ready { return Ok(value.clone()); }
         let oid = p.oids.lock().unwrap_or_else(|e| e.into_inner()).get(i).copied().unwrap_or(0);
         self.client_value(oid,value)
+    }
+
+    /// Whether no definition of this database matters for the value of `$n`.
+    pub(super) fn built_in_parameter(&self, n: usize) -> bool {
+        self.params.as_ref().and_then(|p| p.oid(n.saturating_sub(1)))
+            .map_or(false,|oid| self.user_parameter(oid).is_none() && crate::builtin_domains::of_wire(oid).is_none())
     }
 
     /// A value of the type `oid` as the engine keeps it. One from a client is
@@ -254,6 +318,7 @@ impl Engine {
         };
         if let Some(found) = of(oid) { return Some(found); }
         if self.row_columns(oid).is_some() { return Some((Type::Named(oid),0)); }
+        if let Some(t) = self.row_array_of(oid) { return Some((Type::Array(t.oid),0)); }
         let element = oid.checked_sub(1)?;
         if let Some((ty,domain)) = of(element) { return Some((ty.array(),domain)); }
         self.row_columns(element).map(|_| (Type::Array(element),0))
@@ -267,7 +332,7 @@ impl Engine {
             Err(e) => (Type::Named(self.relation_type(&t.name).ok_or(e)?),None,0),
         };
         let ty = if t.dimensions > 0 { ty.array() } else { ty };
-        Ok(if domain == 0 { ty.oid() } else { crate::builtin_domains::wire_oid_or_next(domain,t.dimensions > 0 || ty.element().is_some() && crate::builtin_domains::is(domain)) })
+        Ok(if domain == 0 { self.type_oid(ty) } else { crate::builtin_domains::wire_oid_or_next(domain,t.dimensions > 0 || ty.element().is_some() && crate::builtin_domains::is(domain)) })
     }
 
     /// Bind without evaluating even a constant or opening a scan.
@@ -334,11 +399,45 @@ impl Engine {
         Ok(None)
     }
 
-    pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>) -> Result<QueryResult, SqlError> {
-        self.params = Some(Parameters::new(oids.to_vec(), values));
+    pub fn execute_params(&mut self, s: &Statement, oids: &[u32], values: Vec<Value>, kept: Option<Arc<Kept>>) -> Result<QueryResult, SqlError> {
+        self.params = Some(Parameters { kept, ..Parameters::new(oids.to_vec(), values) });
         let result = self.execute(s);
         self.params = None;
         result
+    }
+
+    /// Run a prepared statement by the plan from its last execution, or by a
+    /// new one that the next may use. None if it has to be bound as usual.
+    pub(super) fn execute_kept(&mut self, s: &Statement) -> Result<Option<QueryResult>, SqlError> {
+        let Some(kept) = self.params.as_mut().and_then(|p| p.kept.take()) else { return Ok(None); };
+        let slot = kept.slot().clone();
+        let plan = match slot {
+            Holds::Plan(plan) => plan,
+            Holds::Unfit => return Ok(None),
+            Holds::Empty => {
+                let types = self.params.as_ref().map(Parameters::types);
+                self.momentary.set(false);
+                let plan = self.prepare_spi(s.clone())?;
+                // A plan with the value of `now()` in it is for this time only.
+                let lasts = !self.momentary.get() && types == self.params.as_ref().map(Parameters::types);
+                *kept.slot() = if lasts { Holds::Plan(plan.clone()) } else { Holds::Unfit };
+                plan
+            }
+        };
+        let binary = self.params.is_some();
+        Ok(Some(match &*plan {
+            functions_user::Prepared::Select(plan) => {
+                let _memory = memory::scope(&self.memory);
+                self.select_by(plan,binary)?
+            }
+            functions_user::Prepared::Insert(s,plan) => self.insert_bound(s,plan)?,
+            functions_user::Prepared::Update(s,filter,values) => self.update_bound(s,filter,values)?,
+            functions_user::Prepared::Delete(s,filter) => self.delete_bound(s,filter)?,
+            functions_user::Prepared::Command(_) | functions_user::Prepared::Body(_) => {
+                *kept.slot() = Holds::Unfit;
+                return Ok(None);
+            }
+        }))
     }
 
     /// SQL EXECUTE permits expressions and uses assignment coercion.
@@ -348,14 +447,15 @@ impl Engine {
         for (i, (expr, &oid)) in args.iter().zip(oids).enumerate() {
             let b = binder.bind(expr)?;
             let (ty,domain) = match self.user_parameter(oid) { Some(found) => found, None => (parameter_type(oid)?,0) };
-            let from = b.ty;
+            let from = binder.label(&b);
             let cast = match crate::builtin_domains::of_wire(oid) {
                 Some((id,array)) => binder.builtin_coerce(b,id,array,false)?,
                 None => binder.try_coerce(b, ty, None, Coercion::Assignment, expr.position)?,
             };
             let cast = cast
                 .ok_or_else(|| SqlError::at("42804", format!("parameter ${} of type {} cannot be coerced to the expected type {}",
-                    i.saturating_add(1), from.name(), ty.name()), expr.position))?;
+                    i.saturating_add(1), from, self.declared_type(ty,domain)), bind::leftmost(expr))
+                    .with_hint("You will need to rewrite or cast the expression.".to_string()))?;
             let value = eval(&Execution::new(self), &cast, &[], &[])?;
             self.check_typed(domain, ty, &value)?;
             values.push(value);

@@ -55,8 +55,6 @@ pub(super) struct Rule {
 pub(super) struct Rules {
     /// By the rule's own OID.
     pub list: BTreeMap<u32, Arc<Rule>>,
-    /// The relations and events whose actions are running.
-    pub active: Vec<(u32, u8)>,
 }
 
 pub(super) use rewrite::Original;

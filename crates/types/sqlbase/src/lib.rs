@@ -69,6 +69,17 @@ impl SqlError {
         self
     }
 
+    /// Adds the `place` where it was raised, unless it names one already. The
+    /// line of a JSON text comes before the place.
+    pub fn within(mut self, place: impl FnOnce() -> String) -> SqlError {
+        self.context = match self.context {
+            None => Some(place()),
+            Some(data) if data.starts_with("JSON data, line ") && !data.contains('\n') => Some(format!("{}\n{}", data, place())),
+            placed => placed,
+        };
+        self
+    }
+
     pub fn with_detail(mut self, detail: String) -> SqlError {
         self.detail = Some(detail);
         self

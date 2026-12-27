@@ -620,6 +620,7 @@ pg_cancel_backend 23:16
 pg_char_to_encoding 19:23
 pg_client_encoding :19
 pg_collation_actual_version 26:25
+pg_database_collation_actual_version 26:25
 pg_collation_for 2276:25
 pg_collation_is_visible 26:16
 pg_column_compression 2276:25

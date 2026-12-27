@@ -20,6 +20,13 @@ JOIN pg_attribute a ON a.attrelid=c.oid
 WHERE c.oid='inventory.part'::regclass ORDER BY a.attnum;
 ```
 
+Catalog tables aren't stored: a query builds their rows from the definitions
+its transaction sees. It builds only rows that can match when a number or name
+column is compared for equality with a constant, a parameter, an `IN` or
+`= ANY` list, a value of an outer query, or a column of up to 1,000 rows
+already joined. So a driver that asks for one table's columns doesn't pay for
+those of all others. A query that reads `ctid` builds them all.
+
 `CREATE SCHEMA` takes the objects to make in it: tables, sequences, views,
 indexes, triggers and grants, in any order. They belong to the schema's owner,
 are found there first, and are made in PostgreSQL's order (sequences, tables,
@@ -56,7 +63,7 @@ nothing of it is stored.
 | 125 | Domain definition and changes |
 | 126 | Composite definition |
 | 140 | Role attributes, optional SCRAM verifier, expiry and settings |
-| 141 | Membership edge, grantor and ADMIN, INHERIT and SET bits |
+| 141 | Membership edge, grantor and ADMIN, INHERIT and SET bits. With the OID 10226, 10227 or 10228 and role 0: that built-in membership of `pg_monitor` was revoked. A server up to 0.3.0 refuses a directory with such a record |
 | 142 | Object ACL, owner OID and row security flags |
 | 143 | Policy target, command, roles and expressions |
 | 144 | Default ACL for a creator, schema and object kind |
@@ -228,6 +235,7 @@ data comes after that of the first byte:
 | Flag | Data |
 |---:|---|
 | 1 | Foreign keys that `DISABLE TRIGGER ALL` turned off on this table: a u16 count of (u32 constraint OID, u8 1 on the referenced table, 0 on the referencing one). `ENABLE TRIGGER ALL` removes them |
+| 2 | Columns that older rows lack: a u32 length and an encoded row with the values of the last columns. A stored row that ends before them has these values there. The next change that writes all rows again removes it |
 
 Older servers refuse such a record with `XX001`.
 
@@ -273,12 +281,32 @@ they had, so an old directory opens unchanged and is only rewritten when a
 trigger changes. A server from before version 5 refuses such a record with
 XX001 `invalid table definition in rattleDB catalog` and doesn't open the
 directory. Enable the trigger normally or disable it before going back.
+Version 6 is only written for a routine with an SQL-standard body, once a column
+of a relation that it uses is renamed. It is version 3 with a list between the
+bindings and the SQL: a u16 count, then for each relation its OID, a u16 count
+and the names by which the body knows the columns, each with a length byte.
+The body then goes on working without a change to its text. Routines of older
+servers keep versions 2 and 3 until such a rename; a server from before version
+6 doesn't open a directory that has one. `CREATE OR REPLACE FUNCTION` with the
+new names goes back to version 3.
 
 A stored table expression calls a user function as `#user:OID:RESULT:ARGS:PACK`,
 with `:ORDER` for named arguments. For a user operator the order, possibly
 empty, is followed by `:` and the operator's OID, and the function may be a
 built-in one. Older servers refuse that form. Expressions written before it
 have no operator OID and open as before.
+The flag byte after a function's name is 0 for a plain call, 1 for DISTINCT
+and 2 for a built-in one that syntax such as `OVERLAPS` stands for.
+In text, a user operator is followed by its pin,
+`"#op:SYMBOL:OID:RESULT:ARGS:PACK:ORDER:OPERATOR"`: in views, policies, rules,
+domains, defaults of arguments, SQL-standard bodies and `WHEN` of triggers. So
+the search_path of a later session or of the start doesn't change them.
+Definitions without pins open as before and look at the search_path: create
+them again to pin their operators, and for a domain drop its constraint or
+default and set it again. Servers before 0.4 can't open a definition with
+such a pin or the flag 2. `x op ANY (...)` and `ALL` have no pin.
+A prefix operator other than `+`, `-` and `NOT` is stored as code 3 and its
+symbol; servers before 0.4 refuse that code too.
 These names, and `#type:OID` for types, go past a schema's USAGE, so SQL
 that a user writes can't hold them (42939): `sql::parse` refuses them, and
 only `sql::parse_stored`, for the source of a definition, reads them.
@@ -337,7 +365,10 @@ The newest ones are 42 (`money`, [builtins](builtins.md#money)), 43 to 49
 [range or multirange made by CREATE TYPE](range.md#range-types-made-by-create-type):
 the OIDs of range, multirange and subtype, then each range's flags and its two
 bounds as a row. 53 is [`xml`](xml.md): its length
-and text. A server from before a tag refuses a row that holds it.
+and text. 57 is `pg_lsn` and 58 `xid8`: the number in eight bytes, little
+endian. 59 is `pg_snapshot` and 60 `txid_snapshot`: a length, then the bytes
+of the type's binary format.
+A server from before a tag refuses a row that holds it.
 
 ## Query execution
 
@@ -351,14 +382,16 @@ extended Parse includes namespaces. Inside a transaction the writer sees
 its uncommitted changes.
 
 The [operations views](backup.md) pg_stat_activity, pg_stat_replication,
-pg_stat_wal_receiver and pg_stat_archiver take live samples. Their rows
+pg_stat_wal_receiver, pg_stat_archiver and pg_replication_slots take live samples. Their rows
 are independent of transaction snapshots. No new catalog record tags
 are required. The [WAL upgrade](wal.md) retains the legacy commit reader.
 krait.control is version 2 since the operations work; the first start
 upgrades it and earlier builds then refuse the directory (no downgrade,
 see [control file versions](wal.md#control-file-versions)).
 
-`pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys.
+`pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys,
+and the CHECKs and NOT NULL of domains. A domain's constraint has the OID
+`0x80000000 | domain << 8 | place`, and its NOT NULL is place 255.
 Stored columns have attgenerated = 's' and a pg_attrdef entry. For indexes,
 indkey contains zero for expression positions and ends with the included
 columns. indnkeyatts excludes those columns. indexprs and indpred expose
@@ -374,6 +407,8 @@ for total size. There is no separate PostgreSQL TOAST relation.
 PostgreSQL's kinds (`n`, `a`, `i`, `P`, `S`), and `pg_rewrite` one for each
 view. Nothing is stored for them: the rows are worked out from the
 definitions when they are read. pg_dump takes its order of objects from them.
+An SQL-standard function body needs the relations and columns that it names,
+so dropping one of those lists the function or, with CASCADE, takes it too.
 A view needs the columns that its query reads, found by binding the query
 again; `DROP COLUMN` and `ALTER COLUMN ... TYPE` go by the same columns.
 `pg_rewrite.ev_action` holds no node tree, so use `pg_get_viewdef` or
@@ -509,8 +544,14 @@ directory that does (XX001).
 under its OIDs, for the types that rattleDB has, and `pg_proc` lists the
 functions behind them
 ([`builtin_objects.rs`](../crates/syscat/src/builtin_objects.rs), taken from a
-reference server). The rows are for tools to read: nothing resolves or runs
-through them, so a listed function can't always be called by name.
+reference server). A call that no other function takes is looked up here: `date(t)`
+runs as `t::date` and `int4pl(1, 2)` as `1 + 2`
+([`catalog_names.rs`](../crates/engine/src/catalog_names.rs)). A listed function
+that is behind neither a cast nor an operator still may not be callable, such as
+the functions that `pg_aggregate` names for the built-in aggregates
+([`aggregates.rs`](../crates/syscat/src/aggregates.rs)); the functions that are,
+but have no operator or cast, are in
+[`callable.rs`](../crates/syscat/src/callable.rs).
 
 `pg_type` names each type's functions (`typinput`, `typreceive`, `typsend`,
 `typmodin`, `typanalyze`, `typsubscript` and the rest) as PostgreSQL does, also

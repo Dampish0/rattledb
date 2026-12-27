@@ -1,8 +1,16 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
+mod batch;
+pub use batch::Batch;
 mod codec;
 mod index;
 mod recovery;
+mod many;
+mod renew;
+mod run;
+mod prebuilt;
+mod removals;
+mod checkpoint;
 mod replication;
 mod txn;
 mod spaces;
@@ -19,26 +27,29 @@ pub use private::Change;
 mod leaves;
 mod scratch;
 mod sequence;
+pub mod running;
 mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
 mod snapshot;
-pub use snapshot::{Budget, ChangeBatch, CommandId, Csn, Edit, RowId, SnapshotGuard, TransactionId};
+pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Made, Piece, Reader, RowId, SnapshotGuard, TransactionId};
 mod temp;
 mod vacuum;
+pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
 
 #[cfg(test)]
 mod tests;
 
-pub use codec::{decode_row, encode_row};
+pub use codec::{decode_row, encode_row, unstamped_row};
 pub use storage::Tid;
-pub use txn::{Mark, Txn};
+pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
 use codec::Input;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use storage::{BufferPool, DataFiles, Heap, WalFlush};
@@ -64,6 +75,12 @@ fn io(e: std::io::Error) -> SqlError {
     SqlError::new("58030", format!("store I/O error: {}", e))
 }
 
+/// How much log comes together before a checkpoint. The first change of a page
+/// after one logs the whole page, so with little log between them nearly every
+/// small commit to a large table logs several. With more, recovery takes
+/// longer: about a second for each 64 MiB of small commits.
+const DISTANCE: u64 = 256 * 1024 * 1024;
+
 /// Segment size must remain fixed for the life of a cluster. A zero
 /// checkpoint threshold selects explicit checkpoints only.
 #[derive(Clone, Copy)]
@@ -77,7 +94,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options { frames: 256, segment_size: wal::DEFAULT_SEGMENT_SIZE,
-            synchronous_commit: true, checkpoint_bytes: 16 * 1024 * 1024 }
+            synchronous_commit: true, checkpoint_bytes: DISTANCE }
     }
 }
 
@@ -95,7 +112,6 @@ struct State {
     heaps: BTreeMap<u32, Arc<Heap>>,
     names: Names,
     next_rel: u32,
-    next_xid: u64,
     active: Option<(u64, u64)>,
     failed: bool,
     replica: bool,
@@ -109,6 +125,11 @@ struct State {
     /// Set when the clean-shutdown checkpoint settles the counters: no
     /// counter may move after its exact value was written.
     settled: bool,
+    /// A checkpoint waits for the writer to finish; no other begins first.
+    tending: bool,
+    /// How many wait for `Shared::available`. Waking nobody takes a system
+    /// call too, and every commit would make one with the state locked.
+    stalled: usize,
     /// Where the system heap's rows are, once something asked.
     entries: Option<entries::Entries>,
 }
@@ -122,9 +143,17 @@ struct Shared {
     state: Mutex<State>,
     available: Condvar,
     checkpointer: Mutex<()>,
+    /// Where recovery would start: the redo position in the control file. It
+    /// moves only once that file is on disk.
+    redo: AtomicU64,
+    /// No log before this position is left to delete.
+    pruned: AtomicU64,
+    /// Someone calls `Store::tend`, so writers needn't stop for checkpoints.
+    attended: AtomicBool,
     /// The directory was initialized by this open.
     created: bool,
     prepared: Mutex<prepared::Registry>,
+    running: Arc<running::Running>,
 }
 
 impl Shared {
@@ -145,63 +174,6 @@ impl Shared {
     fn unlink(&self, rel: u32) -> Result<(), SqlError> {
         self.pool.discard_relation(rel)?;
         self.pool.files().drop_relation(rel)
-    }
-
-    fn snapshot(&self, s: &mut State) -> Result<(u64, Kind), SqlError> {
-        let at = self.wal.end_lsn()?;
-        self.pool.set_redo_lsn(at);
-        s.horizon = at;
-        for tree in s.trees.values() { tree.set_redo_lsn(at)?; }
-        if s.active.is_none() {
-            self.pool.flush_all()?;
-            self.pool.sync_files(&|rel| s.heaps.contains_key(&rel))?;
-            s.base = at;
-            s.dirty.clear();
-        }
-        for (key, end) in self.pool.dirty_pages() {
-            s.dirty.entry(key).or_insert(end);
-        }
-        let dirty_pages = s.dirty.iter().map(|(&(r, n), &end)| (r, n, end)).collect();
-        let active_xids = s.active.iter().copied().collect();
-        Ok((at, Kind::Checkpoint { redo_lsn: s.base, dirty_pages, active_xids,
-            next_xid: s.next_xid, next_rel: s.next_rel }))
-    }
-
-    fn checkpoint(&self, close: bool) -> Result<(), SqlError> {
-        let _serial = self.checkpointer.lock().map_err(|_| offline())?;
-        loop {
-            let mut s = self.lock()?;
-            if close && s.active.is_some() {
-                return Err(SqlError::new("25001", "transaction still active".to_string()));
-            }
-            if s.replica { return Ok(()); }
-            if close { sequence::settle(self, &mut s)?; }
-            let (at, snapshot) = match self.snapshot(&mut s) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    s.failed = true;
-                    return Err(e);
-                }
-            };
-            // The WAL append compares the observed end. A concurrent edit
-            // can win here, and can continue throughout checkpoint sync.
-            drop(s);
-            let result = if self.managed {
-                wal::checkpoint(&self.wal, at, snapshot)
-            } else {
-                wal::checkpoint_and_prune(&self.wal, at, snapshot)
-            };
-            match result {
-                Err(e) if e.code == "40001" => continue,
-                Err(e) => return Err(e),
-                Ok(end) => self.lock()?.checkpoint = end,
-            }
-            if close {
-                let commit_time = self.wal.last_commit()?;
-                Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: true, commit_time }.write(&self.dir)?;
-            }
-            return Ok(());
-        }
     }
 }
 
@@ -276,7 +248,7 @@ impl Store {
             files.create(SYSTEM)?;
             present.insert(SYSTEM);
         }
-        let mut handler = recovery::Restart::new(&files, &mut present);
+        let mut handler = recovery::Restart::new(&files, &mut present, options.frames);
         handler.replica = received.is_some();
         let report = wal::recover_with_segment_size(dir, options.segment_size, &mut handler)?;
         handler.flush()?;
@@ -289,13 +261,17 @@ impl Store {
         let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
-        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, next_xid: report.next_xid, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, entries: None };
+        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
+            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
-            available: Condvar::new(), checkpointer: Mutex::new(()), created: control.is_none(),
+            available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
+            running: Arc::default(),
         }), space: DEFAULT_SPACE };
+        store.inner.running.reach(report.next_xid);
+        store.inner.running.follow(received.is_some());
+        store.inner.running.forget(report.next_xid);
         store.inner.sync_base()?;
         // Never admit a new writer until every deferred pair has been installed
         // and a checkpoint has retired its replay record.
@@ -316,7 +292,8 @@ impl Store {
         Ok(store)
     }
 
-    /// Wait for exclusive access. Automatic checkpointing runs between batches.
+    /// Wait for exclusive access. Unless someone calls `tend` often enough,
+    /// automatic checkpointing runs between batches.
     pub fn begin(&self) -> Result<Txn, SqlError> { self.begin_as(0) }
 
     /// Begin the physical writer under a transaction ID that a private
@@ -329,20 +306,22 @@ impl Store {
             if s.failed {
                 return Err(offline());
             }
-            if s.active.is_some() {
+            if s.active.is_some() || s.tending {
+                s.stalled = s.stalled.saturating_add(1);
                 s = self.inner.available.wait(s).map_err(|_| offline())?;
+                s.stalled = s.stalled.saturating_sub(1);
                 continue;
             }
-            let limit = self.inner.options.checkpoint_bytes;
-            if !s.replica && limit != 0 && self.inner.wal.end_lsn()?.saturating_sub(s.checkpoint) >= limit {
+            if !s.replica && self.inner.overdue(&s)? {
                 drop(s);
                 self.checkpoint()?;
                 s = self.inner.lock()?;
                 continue;
             }
-            let reuse = early != 0 && early < s.next_xid;
-            let xid = if reuse { early } else { assign(&mut s)? };
+            let reuse = early != 0 && early < self.inner.running.next();
+            let xid = if reuse { early } else { self.inner.running.draw()? };
             s.active = Some((xid, 0));
+            self.inner.running.install(xid);
             let tx = Txn::new(self.inner.clone(), xid, self.space);
             // The ID stays visibly assigned (backend_xid) before any write.
             if reuse { tx.early.set(xid); }
@@ -371,23 +350,10 @@ impl Store {
     /// Whether this open created the cluster directory.
     pub fn created(&self) -> bool { self.inner.created }
 
-    /// Publish a fuzzy checkpoint, including any active undo chain.
-    pub fn checkpoint(&self) -> Result<(), SqlError> {
-        self.inner.checkpoint(false)
-    }
-
     /// Quiesce first. Force data and WAL and publish a clean control file.
     pub fn close(self) -> Result<(), SqlError> {
         self.inner.checkpoint(true)
     }
-}
-
-/// The next transaction ID. A standby's physical writer (replay, local
-/// bookkeeping) still draws them; only sessions are refused early IDs.
-fn assign(s: &mut State) -> Result<u64, SqlError> {
-    let xid = s.next_xid;
-    s.next_xid = xid.checked_add(1).ok_or_else(|| SqlError::new("54000", "xid exhausted".to_string()))?;
-    Ok(xid)
 }
 
 /// Reconstruct both relation membership and fresh heap handles from the

@@ -53,8 +53,23 @@ CURRENT` are checked at CREATE (22023, 42704) and apply for the length of each
 call. A value set by the clause, by `set_config` or by `SET LOCAL` ends with
 the call. A plain `SET` of the same name inside the body outlives it, as in
 PostgreSQL. `pg_proc.proconfig` and `pg_get_functiondef` show the clauses.
-With `check_function_bodies = off`, CREATE doesn't parse the body and each
-call reports its errors.
+
+### What CREATE checks in a body
+
+`CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` refuse the mistakes that
+PostgreSQL refuses there, with its SQLSTATE, message and position:
+
+* SQL bodies: every statement is planned, so unknown tables, columns and
+  functions are found, and the last one has to give the declared result (42P13).
+  A body with polymorphic arguments is only parsed.
+* PL/pgSQL bodies: the syntax of every statement and expression, unknown
+  variables, labels, conditions and types, assignments to constants, what
+  `RETURN` may give, and the parameters of `RAISE`. As in PostgreSQL, tables,
+  columns and functions inside are looked up when a statement runs.
+
+With `check_function_bodies = off`, CREATE doesn't read the body and each call
+reports its errors. SQL that rattleDB doesn't support (0A000) is reported by
+the call too, unless it's the syntax of an SQL body.
 
 `ALTER FUNCTION | PROCEDURE | ROUTINE` renames, moves to a schema, changes the
 owner, and takes `SET`, `RESET [ALL]`, volatility, strictness, `SECURITY`,
@@ -101,9 +116,26 @@ search_path, overload or rename of a schema doesn't change it, while CREATE
 OR REPLACE does take effect. Generated columns and indexes require IMMUTABLE
 functions.
 
-PostgreSQL inlines simple SQL functions before it checks that; here the
-declared volatility decides. Exclusion constraints can't call user functions
+Where the call of a simple SQL function becomes its body (see below), the body
+decides instead of the declaration. Exclusion constraints can't call user functions
 (0A000).
+
+## Simple SQL functions
+
+A call of an SQL function whose body is one `SELECT` of one expression, or
+`RETURN expression`, is replaced by that expression when the statement is
+planned, as in PostgreSQL. It then costs what the expression costs, an index on
+the expression can serve it, and several threads can evaluate it. Changing the
+function takes effect with the next statement. A call stays a call if the
+function is `SECURITY DEFINER`, returns a set, has `SET` clauses, or takes or
+gives anything but the common built-in types; if the body has a query, an
+aggregate, a volatile function or a function call that itself stays; if it is
+declared IMMUTABLE and the body isn't; or if an argument that the body uses more than once is volatile or has
+more than a few operators. An argument that it doesn't use isn't computed. `EXPLAIN` shows
+which it is. PostgreSQL also replaces bodies with volatile functions in them.
+
+A call also stays where the body leaves out an argument that reads a column:
+a grouped query still has to check that column.
 
 ## Functions that return record
 
@@ -136,7 +168,9 @@ EXISTS`. None can be dropped. `COMMENT ON LANGUAGE` is kept.
 
 * DECLARE with defaults, CONSTANT, NOT NULL, table.column%TYPE,
   table%ROWTYPE, var%TYPE (also with `[]`), RECORD and every user type.
-  Use := or = for assignment.
+  A variable can be named with its block's label or its routine's name:
+  `outer_block.n`, `f.x`.
+  Use := or = for assignment. `name ALIAS FOR $1` gives a variable another name.
 * A variable of a composite or row type, NEW, OLD and a record work both
   field by field and as a whole value: `to_jsonb(NEW)`, `f(r)`,
   `INSERT INTO log SELECT NEW.*`, `NEW IS DISTINCT FROM OLD`, `SELECT INTO r`,
@@ -172,9 +206,9 @@ transaction ends, and a name not given is `<unnamed portal n>`.
 
 `refcursor` is stored and reported as `text` (OID 25, not 1790), so any text
 variable can name a cursor. A bound cursor's query sees the variables declared
-up to the cursor. Mistakes that PostgreSQL finds when it compiles a body (wrong
-cursor arguments, `FETCH ALL ... INTO`, an unknown cursor variable) are raised
-when the statement runs, without a position.
+up to the cursor. Wrong cursor arguments and `FETCH ALL ... INTO`, which
+PostgreSQL finds at CREATE, are raised when the statement runs, without a
+position.
 
 `UPDATE` and `DELETE ... WHERE CURRENT OF` take a cursor's name or a
 `refcursor` variable; see [queries](query.md#where-current-of). A null
@@ -194,7 +228,21 @@ to typed parameters. Expressions run as SELECTs. Dynamic statements
 receive only USING values. A per-session cache holds up to 512 static
 plans keyed by catalog generation, effective search path, SQL text and variable names and types.
 Record shapes participate in the key. DDL and undo invalidate plans.
-SQL-language bodies and dynamic EXECUTE are planned at invocation.
+A plan in which binding computed a value for one statement only, such as `now()` or
+`current_setting(...)` in a comparison, isn't kept: the next call binds anew.
+A SQL-language function keeps its parsed body and the plan of each statement in the same
+way. A statement is planned again if one before it changed a definition, a setting or the
+role. Commands other than SELECT, INSERT, UPDATE and DELETE, statements that write in a
+SQL-standard body, and dynamic EXECUTE are planned at each invocation.
+
+Each call runs in an engine of its own (`Engine::callee`), which shares the catalog, the
+settings and the store with its caller. When a call ends well, `frames.rs` keeps its engine,
+and `Engine::refit` brings it to the state of a new one for the next call of the same
+statement. A call that failed or changed definitions leaves nothing, and a session with
+temporary objects makes a new engine for each call. An engine also remembers the
+expressions that ran in it: one with the same text, variables, definitions and settings is
+evaluated without looking up its plan or starting a query, and one that only computes with
+built-in types skips what a call of a routine would need.
 
 Declarations use the SQL type grammar. An assignment to a local, a
 column%TYPE variable, a %ROWTYPE field or a trigger's NEW field enforces
@@ -345,10 +393,9 @@ EACH ROW [WHEN (...)] EXECUTE FUNCTION f()` makes a row trigger whose time
   keep writing. If one does what a private transaction can't, such as `CREATE
   TABLE`, all of them run again on the serialized path. Only that second run
   has any effect.
-* `TRUNCATE`, `DROP TABLE`, `ALTER TABLE` and `CREATE INDEX` fail with 55006
-  while events of the table wait. A deferred foreign key that still has rows to
-  check doesn't stop them, as it does in PostgreSQL: it is checked at the commit,
-  also after `DISABLE TRIGGER ALL`.
+* `TRUNCATE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX` and `CLUSTER` fail
+  with 55006 while events of the table wait, or rows that a deferred foreign
+  key still has to check. `SET CONSTRAINTS ALL IMMEDIATE` settles both.
 * `pg_constraint` has a row of type `t` for each. Only `DROP TRIGGER` removes it.
 
 `ALTER TRIGGER ... RENAME TO` and `ALTER TABLE ... RENAME CONSTRAINT` change

@@ -48,12 +48,27 @@ pub(super) fn code(right:&str) -> &str {
     }
 }
 
+/// Built-in functions that PostgreSQL doesn't let everyone call, and who may: `pg_monitor`,
+/// `pg_read_all_stats`, or only superusers.
+const RESTRICTED: &[(u32,&[u32])] = &[
+    (0,&[764,765,767,2172,2274,2307,2621,2622,2623,2624,2625,2739,2848,3071,3072,3098,3293,3295,3297,3307,3329,3400,3401,3436,
+        3775,3776,3777,3826,3827,3828,4543,6003,6004,6005,6006,6007,6008,6009,6010,6011,6012,6013,6014,6170,6208,6209,6230,
+        6232,6250,6305]),
+    (3373,&[3353,3354,3800,3801,5029,5030,5031,6270,6271,6272]),
+    (3375,&[2282,5052]),
+];
+
+/// Who may call a restricted built-in function, 0 for superusers only.
+fn restricted(id:u32) -> Option<u32> {
+    RESTRICTED.iter().find(|(_,ids)|ids.contains(&id)).map(|(to,_)|*to)
+}
+
 fn base_public(id:u32,kind:&str,right:&str) -> bool {
     match kind {
         "schema" => matches!(id,11|2200|13317) && right=="usage",
         // initdb revokes TEMP on the templates from PUBLIC.
         "database" => right=="connect" || right=="temp" && !matches!(id,1|4),
-        "function"|"procedure"|"routine" => right=="execute",
+        "function"|"procedure"|"routine" => right=="execute" && restricted(id).is_none(),
         "table" => id<16384 && !matches!(id,1260|2613|12005) && right=="select",
         "type" => right=="usage",
         _ => false,
@@ -152,7 +167,7 @@ impl Engine {
             }
         }
         let mut old:Vec<_>=self.tables.values().map(|t|(t.oid,"table",t.owner.clone())).collect();
-        for (&id,n) in &self.spaces {
+        for (&id,n) in self.spaces.iter() {
             if id>=16384 || id==2200 && n.owner!="pg_database_owner" {
                 old.push((id,"schema",n.owner.clone()));
             }
@@ -222,6 +237,39 @@ impl Engine {
     pub(super) fn allowed(&self,who:u32,id:u32,kind:&str,right:&str,col:&str,option:bool) -> bool {
         if !rights(kind).contains(&right) { return false; }
         if self.sec().admin(who) { return true; }
+        self.granted(who,id,kind,right,col,option) || !option && self.predefined(who,id,kind,right)
+    }
+
+    /// What the predefined roles `pg_read_all_data`, `pg_write_all_data` and `pg_maintain` allow
+    /// on every object. Nobody writes to the system catalogs that way.
+    fn predefined(&self,who:u32,id:u32,kind:&str,right:&str) -> bool {
+        let has=|role:u32| self.sec().has(who,role,"usage");
+        match (kind,right) {
+            ("schema","usage") => has(roles::READ_DATA) || has(roles::WRITE_DATA),
+            ("table"|"column"|"sequence","select") => has(roles::READ_DATA),
+            ("table"|"column","insert"|"update"|"delete") | ("sequence","update") => id>=16384 && has(roles::WRITE_DATA),
+            ("table","maintain") => has(roles::MAINTAIN),
+            ("function","execute") => restricted(id).map_or(false,|to| to!=0 && has(to)),
+            _ => false,
+        }
+    }
+
+    /// The right MAINTAIN on a relation, for the commands that need it.
+    pub(super) fn require_maintain(&self,id:u32,kind:&str,name:&str) -> Result<(),SqlError> {
+        if self.allowed(self.uid(),id,"table","maintain","",false) { return Ok(()); }
+        Err(denied(format!("permission denied for {} {}",kind,name)))
+    }
+
+    /// `LOCK TABLE`: a right to change the table allows every mode, SELECT and INSERT the weak ones.
+    pub(super) fn require_lock(&self,t:&Table,mode:u8) -> Result<(),SqlError> {
+        let any=|rights:&[&str]| rights.iter().any(|r| self.allowed(self.uid(),t.oid,"table",r,"",false));
+        if any(&["maintain","update","delete","truncate"]) || mode<=locks::ACCESS && any(&["select"])
+            || mode<=locks::ROW_EXCLUSIVE && any(&["insert"]) { return Ok(()); }
+        Err(denied(format!("permission denied for {} {}",t.kind(),t.name)))
+    }
+
+    /// The grants on the object itself and what its owner may do.
+    fn granted(&self,who:u32,id:u32,kind:&str,right:&str,col:&str,option:bool) -> bool {
         if matches!(id,1260|2613|12005) { return false; }
         if let Some(a)=self.stored_acl(id,kind) { return a.permits(self.sec(),who,right,col,option); }
         if id==temporary::TEMP && kind=="schema" {
@@ -307,11 +355,44 @@ impl Engine {
             Some(functions_user::inputs(&args))
         } else { None };
         let ids=self.candidates(&raw)?;
+        let first=raw.replace('\0',".");
         let mut found=ids.into_iter().filter(|id|self.objects.functions.get(id).map_or(false,|f|
             (kind=="routine" || f.procedure==(kind=="procedure")) &&
             args.as_ref().map_or(true,|a|*a==functions_user::inputs(&f.args))));
-        let id=found.next().ok_or_else(||SqlError::new("42883",format!("{} {} does not exist",kind,raw.replace('\0',"."))))?;
+        let Some(id)=found.next() else {
+            return match self.fixed_routine(&raw,args.as_deref()) {
+                Some(id) if kind=="procedure"=>Err(SqlError::new("42809",format!("{} is not a procedure",self.reg_name(2202,id)))),
+                Some(id)=>Ok(id),
+                None=>Err(SqlError::new("42883",format!("{} {} does not exist",kind,first))),
+            };
+        };
         if found.next().is_some() { return Err(SqlError::new("42725","function name is not unique".to_string())); }
+        Ok(id)
+    }
+
+    /// A built-in function by its name and, unless only one has that name, its argument types.
+    fn fixed_routine(&self,raw:&str,args:Option<&[u32]>) -> Option<u32> {
+        let name=match raw.split_once('\0') { Some(("pg_catalog",n))=>n,Some(_)=>return None,None=>raw };
+        let mut found=system::proc_lines().filter_map(|line|{
+            let mut f=line.split('|');
+            let id:u32=f.next()?.parse().ok()?;
+            if f.next()!=Some(name) { return None; }
+            let own:Vec<u32>=f.next()?.split_whitespace().filter_map(|a|a.parse().ok()).collect();
+            args.map_or(true,|a|a==own.as_slice()).then_some(id)
+        });
+        let id=found.next();
+        if found.next().is_some() { None } else { id }
+    }
+
+    /// The type that GRANT names: one of the user's, or a built-in one.
+    fn granted_type(&self,n:&QualifiedName) -> Result<u32,SqlError> {
+        let e=match self.named_oid(n) { Ok(id)=>return Ok(id),Err(e)=>e };
+        if n.schema.as_deref().unwrap_or("pg_catalog")!="pg_catalog" { return Err(e); }
+        let Some(id)=builtin::type_named(n.name.strip_prefix('_').unwrap_or(&n.name)) else { return Err(e); };
+        if n.name.starts_with('_') {
+            return Err(SqlError::new("0LP01","cannot set privileges of array types".to_string())
+                .with_hint("Set the privileges of the element type instead.".to_string()));
+        }
         Ok(id)
     }
 
@@ -346,21 +427,22 @@ impl Engine {
             let id=match self.sec().acls.values().find(|a|a.defaults && a.schema==schema && a.owner==owner && a.kind==kind) {
                 Some(a)=>a.id,None=>self.allocate_security()?,
             };
-            ids.push(id);
+            ids.push((id,kind));
         } else if all {
             c.need("in")?;
             c.need("schema")?;
             for n in names(c)? {
                 let schema=self.required_schema(&n)?;
                 self.require(schema,"schema",&n,"usage")?;
-                if kind=="sequence" { ids.extend(self.objects.sequences.values().filter(|s|s.schema==schema).map(|s|s.id)); }
-                if kind=="table" { ids.extend(self.tables.values().filter(|t|t.schema==schema).map(|t|t.oid)); }
+                if kind=="sequence" { ids.extend(self.objects.sequences.values().filter(|s|s.schema==schema).map(|s|(s.id,kind))); }
+                if kind=="table" { ids.extend(self.tables.values().filter(|t|t.schema==schema).map(|t|(t.oid,kind))); }
                 if matches!(kind,"function"|"procedure") {
-                    ids.extend(self.objects.functions.iter().filter(|(_,f)|f.schema==schema && f.procedure==(kind=="procedure")).map(|(&id,_)|id));
+                    ids.extend(self.objects.functions.iter().filter(|(_,f)|f.schema==schema && f.procedure==(kind=="procedure")).map(|(&id,_)|(id,kind)));
                 }
             }
         } else {
             loop {
+                let mut kind=kind;
                 let id=match kind {
                     "large object"=>c.large_object_id()?,
                     "database"=>{
@@ -369,7 +451,7 @@ impl Engine {
                     }
                     "schema"=>self.required_schema(&c.id()?)?,
                     "function"|"procedure"|"routine"=>self.routine_oid(c,kind)?,
-                    "type"=>self.named_oid(&qualified(c)?)?,
+                    "type"=>self.granted_type(&qualified(c)?)?,
                     "sequence"=>{
                         let n=qualified(c)?;
                         self.known_schema(&n)?;
@@ -378,10 +460,16 @@ impl Engine {
                         self.objects.sequences.get(&namespace::key(schema,&n.name)).ok_or_else(||
                             SqlError::new("42P01",format!("relation \"{}\" does not exist",n.name)))?.id
                     }
-                    "table"=>self.ddl_table(&qualified(c)?)?.oid,
+                    "table"=>{
+                        let n=qualified(c)?;
+                        match self.objects.sequences.get(&namespace::key(self.resolve_schema(&n),&n.name)) {
+                            Some(s) if self.ddl_table(&n).is_err()=>{ kind="sequence"; s.id }
+                            _=>self.ddl_table(&n)?.oid,
+                        }
+                    }
                     _=>return Err(SqlError::new("0A000",format!("{} grants require a catalog object",kind))),
                 };
-                ids.push(id);
+                ids.push((id,kind));
                 if !c.eat(",") { break; }
             }
         }
@@ -392,8 +480,7 @@ impl Engine {
         let who=self.granted_by(c)?;
         let cascade=c.eat("cascade");
         if !cascade { c.eat("restrict"); }
-        let mut notices=Vec::new();
-        for id in ids {
+        for (id,kind) in ids {
             let mut a=if let Some((owner,schema))=defaults {
                 self.sec().acls.get(&id).cloned().unwrap_or_else(||{
                     let mut a=Acl::new(id,owner,kind);
@@ -404,53 +491,123 @@ impl Engine {
             } else if kind=="large object" { self.large_acl(id)? } else { self.acl(id,kind) };
             if a.owner==0 { return Err(denied("assign an owner before granting privileges".to_string())); }
             let by=if self.sec().has(who,a.owner,"usage") { a.owner } else { who };
-            for (p,cols) in &requested {
-                for col in cols {
-                    let available=rights(if col.is_empty() {kind} else {"column"});
-                    if !col.is_empty() && !self.tables.values().any(|t|t.oid==id && t.column_index(col).is_some()) {
-                        return Err(SqlError::new("42703",format!("column \"{}\" does not exist",col)));
-                    }
-                    if p!="all" && !available.contains(&p.as_str()) {
-                        return Err(SqlError::new("0LP01",format!("invalid privilege type {} for {}",p.to_ascii_uppercase(),kind)));
-                    }
-                    for &right in available {
-                        if p!="all" && p!=right { continue; }
-                        if by!=a.owner && !a.permits(self.sec(),by,right,col,true) {
-                            // A grantor who holds some privilege, but no
-                            // option to pass it on, is only warned.
-                            if kind=="large object" && rights(kind).iter().any(|&r|a.permits(self.sec(),by,r,col,false)) {
-                                let (code,done)=if revoke { ("01006","could be revoked") } else { ("01007","were granted") };
-                                notices.push(SqlError::new(code,format!("no privileges {} for \"large object {}\"",done,id)));
-                                continue;
-                            }
-                            let name=if kind=="large object" { format!("large object {}",id) } else if kind=="database" { self.sec().databases.get(&id).map(|d|d.name.clone()).unwrap_or_default() } else { self.object_name(id) };
-                            return Err(denied(format!("permission denied for {} {}",kind,name)));
-                        }
-                        for n in &recipients {
-                            let to=self.grantee(n)?;
-                            if to==0 && option { return Err(SqlError::new("0LP01","grant options can only be granted to roles".to_string())); }
-                            if revoke {
-                                for g in &mut a.items {
-                                    if g.by==by && g.to==to && g.right==right && (col.is_empty() || g.column==*col) {
-                                        g.option=false;
-                                        if !only { g.right.clear(); }
-                                    }
-                                }
-                                a.items.retain(|g|!g.right.is_empty());
-                            } else { a.add(by,to,right,col,option); }
-                        }
-                    }
-                    if col.is_empty() { a.explicit=true; }
-                }
+            let fixed=defaults.is_none() && id<16384 && matches!(kind,"function"|"routine"|"type");
+            if fixed && by==a.owner {
+                return Err(SqlError::new("0A000",format!("changing privileges of a built-in {} is not supported",if kind=="type" {"type"} else {"function"})));
             }
+            for (col,wanted,every) in self.levels(id,kind,&requested,revoke,by==a.owner)? {
+                let given=self.passable(&a,(who,by),(id,kind),&col,(&wanted,every),revoke)?;
+                for n in &recipients {
+                    let to=self.grantee(n)?;
+                    if to==0 && option { return Err(SqlError::new("0LP01","grant options can only be granted to roles".to_string())); }
+                    for &right in &given {
+                        if !revoke { a.add(by,to,right,&col,option); continue; }
+                        for g in &mut a.items {
+                            if g.by==by && g.to==to && g.right==right && g.column==col {
+                                g.option=false;
+                                if !only { g.right.clear(); }
+                            }
+                        }
+                    }
+                    a.items.retain(|g|!g.right.is_empty());
+                }
+                if col.is_empty() { a.explicit=true; }
+            }
+            // Only the warnings: nobody else may pass on these rights.
+            if fixed { continue; }
             if revoke { a.prune(self.sec(),cascade)?; }
             if a.defaults && a.schema!=0 && a.items.is_empty() { self.remove_acl(id)?; }
             else if kind=="large object" { self.put_large_acl(&a)?; }
             else { self.put_acl(a)?; }
         }
-        let mut result=QueryResult::command(if defaults.is_some() {"ALTER DEFAULT PRIVILEGES"} else if revoke {"REVOKE"} else {"GRANT"}.to_string());
-        for notice in notices { result=result.with_notice("WARNING",notice); }
-        Ok(result)
+        Ok(QueryResult::command(if defaults.is_some() {"ALTER DEFAULT PRIVILEGES"} else if revoke {"REVOKE"} else {"GRANT"}.to_string()))
+    }
+}
+
+/// One GRANT or REVOKE on a column, or on the object if the name is empty: the rights named, and
+/// whether they are all that there are.
+type Level=(String,Vec<&'static str>,bool);
+
+impl Engine {
+    /// The rights that a statement names, the object's own first, then its columns' in their order.
+    fn levels(&self,id:u32,kind:&str,requested:&[(String,Vec<String>)],revoke:bool,owner:bool) -> Result<Vec<Level>,SqlError> {
+        let table=self.tables.values().find(|t|t.oid==id && kind=="table");
+        let mut found:Vec<Level>=Vec::new();
+        for (p,cols) in requested {
+            for col in cols {
+                if !col.is_empty() && table.map_or(true,|t|t.column_index(col).is_none()) {
+                    return Err(SqlError::new("42703",format!("column \"{}\" of relation \"{}\" does not exist",col,self.bare_name(id,kind))));
+                }
+                let available=rights(if col.is_empty() {kind} else {"column"});
+                if p!="all" && !available.contains(&p.as_str()) {
+                    return Err(SqlError::new("0LP01",format!("invalid privilege type {} for {}",p.to_ascii_uppercase(),if col.is_empty() {kind} else {"column"})));
+                }
+                for &right in available {
+                    if p=="all" || p==right { note(&mut found,col,right); }
+                }
+            }
+        }
+        if let Some(t)=table {
+            // Revoking a right on a table revokes it on every column.
+            let whole:Vec<_>=found.iter().filter(|l|revoke && l.0.is_empty()).flat_map(|l|l.1.iter().copied())
+                .filter(|r|rights("column").contains(r)).collect();
+            let hidden:&[&str]=if owner || t.view.as_ref().map_or(false,|v|!v.materialized) { &[] } else { &["tableoid","cmax","xmax","cmin","xmin","ctid"] };
+            for &right in &whole {
+                for name in hidden.iter().copied().chain(t.columns.iter().map(|c|c.name.as_str())) { note(&mut found,name,right); }
+            }
+            let place=|name:&str| t.column_index(name).map_or(0,|i|i.saturating_add(1));
+            // The sort is stable: system columns stay in the order above.
+            found.sort_by_key(|l|(!l.0.is_empty(),place(&l.0)));
+        }
+        for l in &mut found {
+            l.2=if l.0.is_empty() { requested.iter().any(|(p,cols)|p=="all" && cols.iter().any(|c|c.is_empty())) } else { l.1.len()==rights("column").len() };
+        }
+        Ok(found)
+    }
+
+    /// The rights among those wanted that `by` may pass on. As in PostgreSQL, whoever may pass on
+    /// none or not all of them is warned, and refused only without any right to the object.
+    fn passable(&self,a:&Acl,(who,by):(u32,u32),(id,kind):(u32,&str),col:&str,(wanted,every):(&[&'static str],bool),revoke:bool) -> Result<Vec<&'static str>,SqlError> {
+        if by==a.owner { return Ok(wanted.to_vec()); }
+        let given:Vec<_>=wanted.iter().copied().filter(|r|a.permits(self.sec(),by,r,col,true)).collect();
+        let place=if col.is_empty() { String::new() } else { format!("column \"{}\" of relation ",col) };
+        let name=self.bare_name(id,kind);
+        let any=|r:&&str| a.permits(self.sec(),who,r,col,false) || self.predefined(who,id,kind,r);
+        if given.is_empty() && !rights(kind).iter().any(any) {
+            let kind=if kind=="procedure" { "function" } else { kind };
+            return Err(denied(if col.is_empty() { format!("permission denied for {} {}",kind,name) }
+                else { format!("permission denied for {}\"{}\"",place,name) }));
+        }
+        let how=if given.is_empty() { "no" } else if every || given.len()==wanted.len() { return Ok(given); } else { "not all" };
+        let (code,done)=if revoke { ("01006","could be revoked") } else { ("01007","were granted") };
+        self.warn(SqlError::new(code,format!("{} privileges {} for {}\"{}\"",how,done,place,name)));
+        Ok(given)
+    }
+
+    /// The name of an object without its schema or arguments.
+    fn bare_name(&self,id:u32,kind:&str) -> String {
+        match kind {
+            "large object" => format!("large object {}",id),
+            "database" => self.sec().databases.get(&id).map(|d|d.name.clone()).unwrap_or_default(),
+            "table" => self.tables.values().find(|t|t.oid==id).map(|t|t.name.clone()).unwrap_or_default(),
+            "sequence" => self.objects.sequences.values().find(|s|s.id==id).map(|s|s.name.clone()).unwrap_or_default(),
+            "function"|"procedure"|"routine" => match self.objects.functions.get(&id) {
+                Some(f)=>f.name.clone(),
+                None=>self.reg_name(24,id),
+            },
+            "type"|"domain" => match self.objects.types.get(&id) {
+                Some(t)=>t.name.clone(),
+                None=>builtin::pg_type_name(id).unwrap_or_else(||self.object_name(id)),
+            },
+            _ => self.object_name(id),
+        }
+    }
+}
+
+fn note(found:&mut Vec<Level>,col:&str,right:&'static str) {
+    match found.iter_mut().find(|l|l.0==col) {
+        Some(l)=>if !l.1.contains(&right) { l.1.push(right); },
+        None=>found.push((col.to_string(),vec![right],false)),
     }
 }
 
@@ -483,7 +640,7 @@ impl Engine {
         for s in self.objects.extended.values() {
             if s.owner==owner { v.push((s.oid,"statistics object".to_string())); }
         }
-        for (&id,_) in &self.spaces {
+        for (&id,_) in self.spaces.iter() {
             if !matches!(id,11|99|13317) && self.owner_id(id)==owner { v.push((id,"schema".to_string())); }
         }
         v
@@ -523,7 +680,7 @@ impl Engine {
         for t in self.tables.values_mut() {
             if owned.contains(&t.oid) { t.owner=new.to_string(); t.save(tx)?; }
         }
-        for (&id,n) in &mut self.spaces {
+        for (&id,n) in self.spaces.iter_mut() {
             if owned.contains(&id) { n.owner=new.to_string(); n.save(tx,id)?; }
         }
         Ok(())

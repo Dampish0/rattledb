@@ -66,7 +66,7 @@ pub(super) fn builtin_symbol(name: &str) -> Option<(&'static str, bool)> {
     }
     let (kind, what) = ["int2", "int4", "int8", "float4", "float8", "numeric_", "interval_", "text", "bool", "date_",
         "timestamp_", "timestamptz_", "uuid_", "enum_", "record_", "array_", "bytea", "jsonb_", "int24", "int42",
-        "int48", "int84"].iter().filter_map(|p| name.strip_prefix(p).map(|rest| (*p, rest)))
+        "int48", "int84", "pg_lsn_", "xid8"].iter().filter_map(|p| name.strip_prefix(p).map(|rest| (*p, rest)))
         .find(|(_, rest)| matches!(*rest, "pl" | "add" | "mi" | "sub" | "mul" | "div" | "mod" | "eq" | "ne" | "lt"
             | "le" | "gt" | "ge"))?;
     let _ = kind;

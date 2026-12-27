@@ -1,0 +1,761 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema by_expression;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = by_expression;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t (id int, k int, n numeric(10,2), m numeric(12,4), f float8, x text, d date, e date, ts timestamp, z timestamptz, o bool, b bigint, free numeric);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+set timezone = 'Europe/Stockholm';
+--
+tag: SET
+
+=== #5 (line 6)
+insert into t select g, g % 7, case when g % 13 = 0 then null else (g % 997) / 4.0 end, (g % 501) / 8.0, case when g % 19 = 0 then null else (g % 64) / 8.0 end, case when g % 17 = 0 then null else 'Word ' || g % 23 end, case g % 500 when 1 then 'infinity' when 2 then '-infinity' when 3 then null else date '2020-01-30' + g % 800 end, date '2020-06-01' + g % 90, timestamp '2021-01-01' + g * interval '7 hours', timestamptz '2021-03-27 00:00+01' + g * interval '20 minutes', case g % 3 when 0 then true when 1 then false end, case when g % 11 = 0 then null else g * 1000000007::bigint end, case when g % 2 = 0 then g / 10.0 else g end from generate_series(1, 6000) g;
+--
+tag: INSERT 0 6000
+
+=== #6 (line 8)
+select date_trunc('month', d) m, count(*), sum(id) from t group by 1 order by 1 nulls first;
+--
+columns: m (timestamptz 1184) | count (int8 20) | sum (int8 20)
+row: NULL | 12 | 33036
+row: -infinity | 12 | 33024
+row: 2020-01-01 00:00:00+01 | 13 | 40806
+row: 2020-02-01 00:00:00+01 | 228 | 645302
+row: 2020-03-01 00:00:00+01 | 248 | 705808
+row: 2020-04-01 00:00:00+02 | 240 | 690360
+row: 2020-05-01 00:00:00+02 | 245 | 713430
+row: 2020-06-01 00:00:00+02 | 240 | 705000
+row: 2020-07-01 00:00:00+02 | 248 | 736064
+row: 2020-08-01 00:00:00+02 | 242 | 725740
+row: 2020-09-01 00:00:00+02 | 240 | 727080
+row: 2020-10-01 00:00:00+02 | 248 | 758880
+row: 2020-11-01 00:00:00+01 | 237 | 731214
+row: 2020-12-01 00:00:00+01 | 248 | 774008
+row: 2021-01-01 00:00:00+01 | 248 | 781696
+row: 2021-02-01 00:00:00+01 | 224 | 712656
+row: 2021-03-01 00:00:00+01 | 219 | 633971
+row: 2021-04-01 00:00:00+02 | 210 | 596715
+row: 2021-05-01 00:00:00+02 | 217 | 623224
+row: 2021-06-01 00:00:00+02 | 204 | 594513
+row: 2021-07-01 00:00:00+02 | 217 | 636461
+row: 2021-08-01 00:00:00+02 | 217 | 643188
+row: 2021-09-01 00:00:00+02 | 207 | 619839
+row: 2021-10-01 00:00:00+02 | 217 | 656425
+row: 2021-11-01 00:00:00+01 | 210 | 641655
+row: 2021-12-01 00:00:00+01 | 215 | 662660
+row: 2022-01-01 00:00:00+01 | 213 | 662379
+row: 2022-02-01 00:00:00+01 | 196 | 616714
+row: 2022-03-01 00:00:00+01 | 217 | 689192
+row: 2022-04-01 00:00:00+02 | 56 | 178948
+row: infinity | 12 | 33012
+tag: SELECT 31
+
+=== #7 (line 9)
+select date_trunc('week', ts), count(*) from t group by 1 order by 1 limit 8;
+--
+columns: date_trunc (timestamp 1114) | count (int8 20)
+row: 2020-12-28 00:00:00 | 10
+row: 2021-01-04 00:00:00 | 24
+row: 2021-01-11 00:00:00 | 24
+row: 2021-01-18 00:00:00 | 24
+row: 2021-01-25 00:00:00 | 24
+row: 2021-02-01 00:00:00 | 24
+row: 2021-02-08 00:00:00 | 24
+row: 2021-02-15 00:00:00 | 24
+tag: SELECT 8
+
+=== #8 (line 10)
+select date_trunc('hour', z), count(*) from t group by 1 order by 1 limit 6;
+--
+columns: date_trunc (timestamptz 1184) | count (int8 20)
+row: 2021-03-27 00:00:00+01 | 2
+row: 2021-03-27 01:00:00+01 | 3
+row: 2021-03-27 02:00:00+01 | 3
+row: 2021-03-27 03:00:00+01 | 3
+row: 2021-03-27 04:00:00+01 | 3
+row: 2021-03-27 05:00:00+01 | 3
+tag: SELECT 6
+
+=== #9 (line 11)
+select extract(year from d), extract(quarter from d), count(*) from t group by 1, 2 order by 1 nulls first, 2 nulls first;
+--
+columns: extract (numeric 1700) | extract (numeric 1700) | count (int8 20)
+row: NULL | NULL | 12
+row: -Infinity | NULL | 12
+row: 2020 | 1 | 489
+row: 2020 | 2 | 725
+row: 2020 | 3 | 730
+row: 2020 | 4 | 733
+row: 2021 | 1 | 691
+row: 2021 | 2 | 631
+row: 2021 | 3 | 641
+row: 2021 | 4 | 642
+row: 2022 | 1 | 626
+row: 2022 | 2 | 56
+row: Infinity | NULL | 12
+tag: SELECT 13
+
+=== #10 (line 12)
+select extract(dow from ts) w, count(*), max(id) from t group by 1 order by 1;
+--
+columns: w (numeric 1700) | count (int8 20) | max (int4 23)
+row: 0 | 1000 | 5986
+row: 1 | 750 | 5989
+row: 2 | 1000 | 5993
+row: 3 | 750 | 5996
+row: 4 | 750 | 5999
+row: 5 | 1000 | 6000
+row: 6 | 750 | 5982
+tag: SELECT 7
+
+=== #11 (line 13)
+select date_part('hour', ts), count(*) from t group by 1 order by 1;
+--
+columns: date_part (float8 701) | count (int8 20)
+row: 0 | 250
+row: 1 | 250
+row: 2 | 250
+row: 3 | 250
+row: 4 | 250
+row: 5 | 250
+row: 6 | 250
+row: 7 | 250
+row: 8 | 250
+row: 9 | 250
+row: 10 | 250
+row: 11 | 250
+row: 12 | 250
+row: 13 | 250
+row: 14 | 250
+row: 15 | 250
+row: 16 | 250
+row: 17 | 250
+row: 18 | 250
+row: 19 | 250
+row: 20 | 250
+row: 21 | 250
+row: 22 | 250
+row: 23 | 250
+tag: SELECT 24
+
+=== #12 (line 14)
+select extract(epoch from e), count(*) from t group by 1 order by 1 limit 4;
+--
+columns: extract (numeric 1700) | count (int8 20)
+row: 1590969600 | 66
+row: 1591056000 | 67
+row: 1591142400 | 67
+row: 1591228800 | 67
+tag: SELECT 4
+
+=== #13 (line 15)
+select upper(x), count(*), min(id) from t group by 1 order by upper(x) collate "C" nulls first;
+--
+columns: upper (text 25) | count (int8 20) | min (int4 23)
+row: NULL | 352 | 17
+row: WORD 0 | 245 | 23
+row: WORD 1 | 246 | 1
+row: WORD 10 | 245 | 10
+row: WORD 11 | 245 | 11
+row: WORD 12 | 246 | 12
+row: WORD 13 | 246 | 13
+row: WORD 14 | 246 | 14
+row: WORD 15 | 246 | 15
+row: WORD 16 | 245 | 16
+row: WORD 17 | 245 | 40
+row: WORD 18 | 246 | 18
+row: WORD 19 | 246 | 19
+row: WORD 2 | 246 | 2
+row: WORD 20 | 246 | 20
+row: WORD 21 | 245 | 21
+row: WORD 22 | 244 | 22
+row: WORD 3 | 246 | 3
+row: WORD 4 | 245 | 4
+row: WORD 5 | 245 | 5
+row: WORD 6 | 246 | 6
+row: WORD 7 | 246 | 7
+row: WORD 8 | 246 | 8
+row: WORD 9 | 246 | 9
+tag: SELECT 24
+
+=== #14 (line 16)
+select length(x), count(*) from t group by 1 order by 1 nulls first;
+--
+columns: length (int4 23) | count (int8 20)
+row: NULL | 352
+row: 6 | 2457
+row: 7 | 3191
+tag: SELECT 3
+
+=== #15 (line 17)
+select k + 1, k * 2, count(*) from t group by 1, 2 order by 1;
+--
+columns: ?column? (int4 23) | ?column? (int4 23) | count (int8 20)
+row: 1 | 0 | 857
+row: 2 | 2 | 858
+row: 3 | 4 | 857
+row: 4 | 6 | 857
+row: 5 | 8 | 857
+row: 6 | 10 | 857
+row: 7 | 12 | 857
+tag: SELECT 7
+
+=== #16 (line 18)
+select case when k < 3 then 'low' when k = 3 then 'mid' end, count(*), sum(n) from t group by 1 order by 1 nulls first;
+--
+columns: case (text 25) | count (int8 20) | sum (numeric 1700)
+row: NULL | 2571 | 294682.50
+row: low | 2572 | 294786.50
+row: mid | 857 | 97868.50
+tag: SELECT 3
+
+=== #17 (line 19)
+select w, n from (select case when x like 'Word 1%' then x else 'other' end w, count(*) n from t group by 1) q order by w collate "C";
+--
+columns: w (text 25) | n (int8 20)
+row: Word 1 | 246
+row: Word 10 | 245
+row: Word 11 | 245
+row: Word 12 | 246
+row: Word 13 | 246
+row: Word 14 | 246
+row: Word 15 | 246
+row: Word 16 | 245
+row: Word 17 | 245
+row: Word 18 | 246
+row: Word 19 | 246
+row: other | 3298
+tag: SELECT 12
+
+=== #18 (line 20)
+select w, n from (select coalesce(x, 'none') w, count(*) n from t group by 1) q order by w collate "C" limit 5;
+--
+columns: w (text 25) | n (int8 20)
+row: Word 0 | 245
+row: Word 1 | 246
+row: Word 10 | 245
+row: Word 11 | 245
+row: Word 12 | 246
+tag: SELECT 5
+
+=== #19 (line 21)
+select o is true, count(*) from t group by 1 order by 1;
+--
+columns: ?column? (bool 16) | count (int8 20)
+row: f | 4000
+row: t | 2000
+tag: SELECT 2
+
+=== #20 (line 22)
+select id % 5, count(*) from t group by 1 order by 1;
+--
+columns: ?column? (int4 23) | count (int8 20)
+row: 0 | 1200
+row: 1 | 1200
+row: 2 | 1200
+row: 3 | 1200
+row: 4 | 1200
+tag: SELECT 5
+
+=== #21 (line 23)
+select d - e, count(*) from t where d > '2020-03-01' and d < '2020-08-01' group by 1 order by 1 limit 5;
+--
+columns: ?column? (int4 23) | count (int8 20)
+row: -173 | 8
+row: -163 | 18
+row: -153 | 28
+row: -143 | 38
+row: -123 | 58
+tag: SELECT 5
+
+=== #22 (line 25)
+select sum(case when k = 1 then n else 0 end), sum(case when k = 1 then n end), sum(case when k = 1 then n when k = 2 then m else 0 end), avg(case when k > 3 then m else 1.5 end) from t;
+--
+columns: sum (numeric 1700) | sum (numeric 1700) | sum (numeric 1700) | avg (numeric 1700)
+row: 98261.75 | 98261.75 | 124959.7500 | 14.2208125000000000
+tag: SELECT 1
+
+=== #23 (line 26)
+select sum(case when k = 9 then n else 0 end), sum(case when k = 9 then n end), sum(case when true then 1 else 0 end) from t;
+--
+columns: sum (numeric 1700) | sum (numeric 1700) | sum (int8 20)
+row: 0 | NULL | 6000
+tag: SELECT 1
+
+=== #24 (line 27)
+select k, sum(case when o then 1 else 0 end), count(case when o then 1 end), avg(case when o then f else -1 end) from t group by k order by k;
+--
+columns: k (int4 23) | sum (int8 20) | count (int8 20) | avg (float8 701)
+row: 0 | 285 | 285 | 0.6091152019002375
+row: 1 | 286 | 286 | 0.5911921708185054
+row: 2 | 286 | 286 | 0.5629453681710214
+row: 3 | 286 | 286 | 0.5898159144893111
+row: 4 | 285 | 285 | 0.5874406175771971
+row: 5 | 286 | 286 | 0.5755641330166271
+row: 6 | 286 | 286 | 0.5739311163895487
+tag: SELECT 7
+
+=== #25 (line 28)
+select sum(case when k = 0 then 0 else 100 / k end) from t;
+--
+columns: sum (int8 20)
+row: 209208
+tag: SELECT 1
+
+=== #26 (line 29)
+select sum(case when k = 1 then 100 / k else 100 / (k - k) end) from t where k = 1;
+--
+columns: sum (int8 20)
+row: 85800
+tag: SELECT 1
+
+=== #27 (line 30)
+select sum(case when k = 1 then 1 else 100 / (k - k) end) from t;
+--
+ERROR 22012 division by zero
+
+=== #28 (line 31)
+select sum(coalesce(n, 0)), sum(coalesce(n, m)), avg(coalesce(n, 0.125)), max(coalesce(x, 'zz')), min(coalesce(f, -5)) from t;
+--
+columns: sum (numeric 1700) | sum (numeric 1700) | avg (numeric 1700) | max (text 25) | min (float8 701)
+row: 687337.50 | 701756.2500 | 114.5658541666666667 | zz | -5
+tag: SELECT 1
+
+=== #29 (line 32)
+select max(length(x)), min(length(x)), sum(length(x)), max(upper(x)), min(lower(x)) from t;
+--
+columns: max (int4 23) | min (int4 23) | sum (int8 20) | max (text 25) | min (text 25)
+row: 7 | 6 | 37079 | WORD 9 | word 0
+tag: SELECT 1
+
+=== #30 (line 33)
+select max(d + 7), min(d - 7), max(e + k), max(e - date '2020-01-01'), sum(e - date '2020-01-01') from t;
+--
+columns: max (date 1082) | min (date 1082) | max (date 1082) | max (int4 23) | sum (int8 20)
+row: infinity | -infinity | 2020-09-04 | 241 | 1178160
+tag: SELECT 1
+
+=== #31 (line 34)
+select max(d - e) from t;
+--
+ERROR 22008 cannot subtract infinite dates
+
+=== #32 (line 35)
+select max(d - e) from t where isfinite(d);
+--
+columns: max (int4 23)
+row: 657
+tag: SELECT 1
+
+=== #33 (line 36)
+select max(d + 2147483647) from t where isfinite(d);
+--
+ERROR 22008 date out of range
+
+=== #34 (line 37)
+select stddev(f), variance(f), stddev_pop(f), var_pop(f), avg(f) from t;
+--
+columns: stddev (float8 701) | variance (float8 701) | stddev_pop (float8 701) | var_pop (float8 701) | avg (float8 701)
+row: 2.3067494925732714 | 5.321093221487046 | 2.306546603308393 | 5.320157233233486 | 3.929507475813544
+tag: SELECT 1
+
+=== #35 (line 38)
+select k, round(stddev(f)::numeric, 9), round(var_pop(f)::numeric, 9) from t group by k order by k;
+--
+columns: k (int4 23) | round (numeric 1700) | round (numeric 1700)
+row: 0 | 2.309600619 | 5.327685738
+row: 1 | 2.303747001 | 5.300722263
+row: 2 | 2.301948350 | 5.292440384
+row: 3 | 2.304383758 | 5.303644868
+row: 4 | 2.309144952 | 5.325583719
+row: 5 | 2.313883454 | 5.347462971
+row: 6 | 2.312716642 | 5.342071248
+tag: SELECT 7
+
+=== #36 (line 39)
+select stddev(f), var_samp(f), stddev_pop(f) from t where id = 5;
+--
+columns: stddev (float8 701) | var_samp (float8 701) | stddev_pop (float8 701)
+row: NULL | NULL | 0
+tag: SELECT 1
+
+=== #37 (line 40)
+select stddev(f) from t where id < 0;
+--
+columns: stddev (float8 701)
+row: NULL
+tag: SELECT 1
+
+=== #38 (line 41)
+select count(*) filter (where k = 1), sum(n) filter (where k = 1), avg(f) filter (where o), max(x) filter (where k = 2 and o), stddev(f) filter (where k = 100) from t;
+--
+columns: count (int8 20) | sum (numeric 1700) | avg (float8 701) | max (text 25) | stddev (float8 701)
+row: 858 | 98261.75 | 3.9284300791556728 | Word 9 | NULL
+tag: SELECT 1
+
+=== #39 (line 42)
+select k, count(*) filter (where o), sum(n) filter (where n > 100), min(d) filter (where d > '2021-01-01') from t group by k order by k;
+--
+columns: k (int4 23) | count (int8 20) | sum (numeric 1700) | min (date 1082)
+row: 0 | 285 | 83054.00 | 2021-01-02
+row: 1 | 286 | 82405.75 | 2021-01-02
+row: 2 | 286 | 81768.00 | 2021-01-02
+row: 3 | 286 | 81883.25 | 2021-01-02
+row: 4 | 285 | 81998.50 | 2021-01-02
+row: 5 | 286 | 82409.25 | 2021-01-02
+row: 6 | 286 | 82709.25 | 2021-01-02
+tag: SELECT 7
+
+=== #40 (line 43)
+select count(*) filter (where 1 / (k - 9) = 1) from t;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #41 (line 44)
+select count(*) filter (where 1 / (k - 6) = 1) from t;
+--
+ERROR 22012 division by zero
+
+=== #42 (line 45)
+select sum(id) filter (where null), count(x) filter (where not o) from t;
+--
+columns: sum (int8 20) | count (int8 20)
+row: NULL | 1883
+tag: SELECT 1
+
+=== #43 (line 47)
+select count(*) from t where d + k > e;
+--
+columns: count (int8 20)
+row: 4664
+tag: SELECT 1
+
+=== #44 (line 48)
+select count(*) from t where d < e;
+--
+columns: count (int8 20)
+row: 1362
+tag: SELECT 1
+
+=== #45 (line 49)
+select count(*) from t where d <> e;
+--
+columns: count (int8 20)
+row: 5988
+tag: SELECT 1
+
+=== #46 (line 50)
+select count(*) from t where n = m;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #47 (line 51)
+select count(*) from t where n > m and n < m + 10;
+--
+columns: count (int8 20)
+row: 305
+tag: SELECT 1
+
+=== #48 (line 52)
+select count(*) from t where n > id;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #49 (line 53)
+select count(*) from t where f > k;
+--
+columns: count (int8 20)
+row: 3452
+tag: SELECT 1
+
+=== #50 (line 54)
+select count(*) from t where id % 7 = k;
+--
+columns: count (int8 20)
+row: 6000
+tag: SELECT 1
+
+=== #51 (line 55)
+select count(*) from t where extract(month from d) = 2;
+--
+columns: count (int8 20)
+row: 648
+tag: SELECT 1
+
+=== #52 (line 56)
+select count(*) from t where date_trunc('month', ts) = '2021-02-01';
+--
+columns: count (int8 20)
+row: 96
+tag: SELECT 1
+
+=== #53 (line 57)
+select count(*) from t where date_trunc('day', z) = '2021-03-28';
+--
+columns: count (int8 20)
+row: 69
+tag: SELECT 1
+
+=== #54 (line 58)
+select count(*) from t where coalesce(n, 0) = 0;
+--
+columns: count (int8 20)
+row: 467
+tag: SELECT 1
+
+=== #55 (line 59)
+select count(*) from t where case when k = 1 then n > 10 else o end;
+--
+columns: count (int8 20)
+row: 2471
+tag: SELECT 1
+
+=== #56 (line 60)
+select count(*) from t where k * 2 = 6 or n + 1 > 240;
+--
+columns: count (int8 20)
+row: 1050
+tag: SELECT 1
+
+=== #57 (line 61)
+select count(*) from t where (d - e) between -5 and 5;
+--
+ERROR 22008 cannot subtract infinite dates
+
+=== #58 (line 62)
+select count(*) from t where 10 / (k - 3) > 2;
+--
+ERROR 22012 division by zero
+
+=== #59 (line 63)
+select count(*) from t where k <> 3 and 10 / (k - 3) > 2;
+--
+columns: count (int8 20)
+row: 2571
+tag: SELECT 1
+
+=== #60 (line 64)
+select count(*) from t where b + 9223372036854775807 > 0;
+--
+ERROR 22003 bigint out of range
+
+=== #61 (line 66)
+select count(*) from t where n > 1.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 5493
+tag: SELECT 1
+
+=== #62 (line 67)
+select count(*) from t where n >= 1.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 5493
+tag: SELECT 1
+
+=== #63 (line 68)
+select count(*) from t where n < 1.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 46
+tag: SELECT 1
+
+=== #64 (line 69)
+select count(*) from t where n <= 1.49999999999999999999999999;
+--
+columns: count (int8 20)
+row: 39
+tag: SELECT 1
+
+=== #65 (line 70)
+select count(*) from t where n = 1.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #66 (line 71)
+select count(*) from t where n <> 1.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 5539
+tag: SELECT 1
+
+=== #67 (line 72)
+select count(*) from t where n > -0.00000000000000000000000001;
+--
+columns: count (int8 20)
+row: 5539
+tag: SELECT 1
+
+=== #68 (line 73)
+select count(*) from t where n < -0.00000000000000000000000001;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #69 (line 74)
+select count(*) from t where n - 100 < -98.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 39
+tag: SELECT 1
+
+=== #70 (line 75)
+select count(*) from t where n - 100 >= -98.50000000000000000000000001;
+--
+columns: count (int8 20)
+row: 5500
+tag: SELECT 1
+
+=== #71 (line 76)
+select count(*) from t where n = 1.50000000000000000000000000;
+--
+columns: count (int8 20)
+row: 7
+tag: SELECT 1
+
+=== #72 (line 77)
+select count(*) from t where id > 5999.99999999999999999999999999;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #73 (line 79)
+select count(*) from t where n > (select avg(n) from t);
+--
+columns: count (int8 20)
+row: 2768
+tag: SELECT 1
+
+=== #74 (line 80)
+select count(*), sum(id) from t where free > (select avg(free) from t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2175 | 8319375
+tag: SELECT 1
+
+=== #75 (line 81)
+select k, count(*) from t where n < (select avg(n) from t) group by k order by k;
+--
+columns: k (int4 23) | count (int8 20)
+row: 0 | 393
+row: 1 | 396
+row: 2 | 398
+row: 3 | 398
+row: 4 | 398
+row: 5 | 395
+row: 6 | 393
+tag: SELECT 7
+
+=== #76 (line 82)
+select count(*) from t where id = (select max(id) from t);
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #77 (line 83)
+select count(*) from t where id = (select id from t where id < 0);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #78 (line 84)
+select count(*) from t where id = (select id from t);
+--
+ERROR 21000 more than one row returned by a subquery used as an expression
+
+=== #79 (line 85)
+select count(*) from t where id = (select 1 / 0);
+--
+ERROR 22012 division by zero
+
+=== #80 (line 86)
+select count(*) from t where id < 0 and k = (select 1 / (id - id) from t limit 1);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #81 (line 87)
+select count(*) from t where d > (select min(e) from t) and x < (select max(x) from t);
+--
+columns: count (int8 20)
+row: 4491
+tag: SELECT 1
+
+=== #82 (line 88)
+select count(*) from t a where n > (select avg(n) from t b where b.k = a.k);
+--
+columns: count (int8 20)
+row: 2767
+tag: SELECT 1
+
+=== #83 (line 89)
+select count(*) from t where k in (select k from t where id < 4);
+--
+columns: count (int8 20)
+row: 2572
+tag: SELECT 1
+
+=== #84 (line 91)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #85 (line 92)
+update t set n = 1000 where id <= 20;
+--
+tag: UPDATE 20
+transaction status: T
+
+=== #86 (line 93)
+select sum(case when n > 500 then 1 else 0 end), count(*) filter (where n = 1000) from t;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 20 | 20
+tag: SELECT 1
+transaction status: T
+
+=== #87 (line 94)
+select count(*) from t where n > (select avg(n) from t);
+--
+columns: count (int8 20)
+row: 2711
+tag: SELECT 1
+transaction status: T
+
+=== #88 (line 95)
+rollback;
+--
+tag: ROLLBACK
+
+=== #89 (line 96)
+drop schema by_expression cascade;
+--
+notice: NOTICE 00000 drop cascades to table t
+tag: DROP SCHEMA

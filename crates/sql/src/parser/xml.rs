@@ -59,8 +59,8 @@ impl<'a> Parser<'a> {
                 let mut first = true;
                 while self.eat(&TokenKind::Comma) {
                     if first && self.is_kw("xmlattributes") && self.peek_n(1).kind == TokenKind::LParen {
-                        self.bump();
-                        self.bump();
+                        self.skip();
+                        self.skip();
                         self.xml_named(&mut attributes, "attribute")?;
                     } else {
                         content.push(self.expr()?);
@@ -92,8 +92,8 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Comma)?;
                 self.expect_kw("version")?;
                 let version = if self.is_kw("no") && self.is_kw_n(1, "value") {
-                    self.bump();
-                    self.bump();
+                    self.skip();
+                    self.skip();
                     self.node(ExprKind::Null, position)?
                 } else {
                     self.expr()?

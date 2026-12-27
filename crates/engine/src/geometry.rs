@@ -256,10 +256,11 @@ impl crate::bind::Binder<'_> {
         let expected = if axes.chars().all(|c| c == 'i') { element } else { ty };
         let target = args.first().and_then(|b| b.kind.column_slot())
             .and_then(|i| self.scope.and_then(|s| s.columns.get(i))).map_or_else(String::new, |c| c.name.clone());
-        let (from, pos) = (new.ty, new.pos);
+        let (from, pos) = (self.label(&new), new.pos);
         let Some(new) = self.try_coerce(new, expected, None, crate::bind::Coercion::Assignment, pos)? else {
             return Err(SqlError::at(codes::DATATYPE_MISMATCH, format!(
-                "subscripted assignment to \"{}\" requires type {} but expression is of type {}", target, expected.name(), from.name()), at)
+                "subscripted assignment to \"{}\" requires type {} but expression is of type {}", target,
+                self.engine.map_or_else(|| expected.name().to_string(), |db| db.type_name(expected)), from), at)
                 .with_hint("You will need to rewrite or cast the expression.".to_string()));
         };
         if axes != "i" { return Err(out_of_range("wrong number of array subscripts")); }
@@ -294,10 +295,11 @@ pub(crate) fn apply(name: &str, args: &[Value]) -> Result<Value, SqlError> {
     types::geometry::call(name.strip_prefix("#geo").unwrap_or(name), args)
 }
 
-/// Whether values of `ty` can't be told equal: the geometric types and xml have
+/// Whether values of `ty` can't be told equal: the geometric types, xml and snapshots have
 /// no equality, so nothing may group them or drop their duplicates.
 pub(crate) fn equality(ty: Type, at: usize) -> Result<(), SqlError> {
-    if ty != Type::Xml && ty.element() != Some(Type::Xml) && ty.geo().is_none() && ty.element().and_then(Type::geo).is_none() {
+    let without = |t: Type| matches!(t, Type::Xml | Type::Snapshot | Type::TxidSnapshot) || t.geo().is_some();
+    if !without(ty) && !ty.element().map_or(false, without) {
         return Ok(());
     }
     Err(SqlError::at("42883", format!("could not identify an equality operator for type {}", ty.name()), at))

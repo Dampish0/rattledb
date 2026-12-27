@@ -1,0 +1,177 @@
+-- What a call of a routine ran in is kept for the next call. Nothing that one call did may be seen by another.
+create schema kc;
+create schema kc2;
+set search_path = kc;
+create table t (id int primary key, v int, w text);
+insert into t select g, g * 2, 'w' || g from generate_series(1,20) g;
+create table kc2.t (id int primary key, v int, w text);
+insert into kc2.t select g, g * 100, 'other' || g from generate_series(1,20) g;
+create table log (n serial primary key, what text);
+-- Variables, FOUND and ROW_COUNT start anew.
+create function vars(x int) returns text language plpgsql as $$ declare a int; b text := 'b' || x; r record; begin if x = 1 then a := 5; select * into r from t where id = 1; end if; return concat_ws(',', a, b, found, r is null); end $$;
+select g, vars(g) from generate_series(1,4) g order by g;
+create function noticed(x int) returns int language plpgsql as $$ begin if x % 2 = 0 then raise notice 'even %', x; end if; return x; end $$;
+select sum(noticed(g)) from generate_series(1,5) g;
+-- Records take the shape of each query.
+create function shapes(x int) returns text language plpgsql as $$ declare r record; begin if x % 2 = 0 then select id, w into r from t where id = x; else select v into r from t where id = x; end if; return r::text; end $$;
+select g, shapes(g) from generate_series(1,6) g order by g;
+create function typed(x anyelement) returns text language plpgsql as $$ declare y x%type; begin y := x; return pg_typeof(y) || ':' || y || ':' || (x = y); end $$;
+select typed(1), typed('a'::text), typed(1.50), typed(2), typed('2024-01-02'::date), typed('b'::text);
+-- Settings: SET LOCAL and set_config last as long as in PostgreSQL, a function's own SET doesn't.
+create function peek() returns text language plpgsql as $$ begin return concat_ws(',', current_setting('kc.x', true), current_setting('search_path')); end $$;
+create function own(x int) returns text language plpgsql set search_path = kc2, kc set kc.x = 'own' as $$ begin return (select w from t where id = x) || ' ' || peek(); end $$;
+create function put(x int) returns text language plpgsql as $$ begin if x = 2 then perform set_config('kc.x', 'put' || x, true); end if; return peek(); end $$;
+create function put_local(x int) returns text language plpgsql set kc.x = 'function' as $$ begin set local kc.x = 'local'; return peek(); end $$;
+select g, own(g), peek() from generate_series(1,3) g order by g;
+begin;
+select g, put(g) from generate_series(1,3) g order by g;
+select peek(), put_local(1), peek(), put_local(2);
+rollback;
+select peek();
+create function path_sensitive(x int) returns text language plpgsql as $$ declare r text; begin select w into r from t where id = x; return r; end $$;
+create function path_two(x int) returns text language sql as $$ select 1; select w from t where id = x $$;
+select path_sensitive(3), path_two(3);
+set search_path = kc2, kc;
+select path_sensitive(3), path_two(3);
+set search_path = kc;
+select path_sensitive(3), path_two(3);
+create function moves(x int) returns text language sql as $$ select set_config('search_path', case when x % 2 = 0 then 'kc2, kc' else 'kc' end, true); select w from t where id = x $$;
+begin;
+select moves(1);
+select moves(2);
+select moves(3);
+select moves(4), moves(5), moves(6);
+rollback;
+-- Dates in the form of the moment.
+create function dated(d date) returns text language plpgsql as $$ begin return 'on ' || d; end $$;
+select dated('2024-03-04');
+set datestyle = 'German';
+select dated('2024-03-04');
+reset datestyle;
+select dated('2024-03-04');
+-- SECURITY DEFINER ends with the call.
+create role kc_owner;
+grant usage, create on schema kc to kc_owner;
+create function who() returns text language plpgsql as $$ begin return current_user; end $$;
+create function definer() returns text language plpgsql security definer set search_path = kc as $$ begin return current_user || '/' || who(); end $$;
+alter function definer() owner to kc_owner;
+select g, definer(), who() = session_user as same from generate_series(1,3) g order by g;
+-- Errors inside blocks undo what the block did, and nothing else.
+create function caught(x int) returns text language plpgsql as $$ declare m text; begin insert into log(what) values ('out' || x); begin insert into log(what) values ('in' || x); perform 10 / (x % 3); exception when division_by_zero then get stacked diagnostics m = message_text; return m; end; return 'fine'; end $$;
+select g, caught(g) from generate_series(1,6) g order by g;
+select what, count(*) from log group by what order by what;
+create function fails(x int) returns int language plpgsql as $$ begin if x = 3 then raise exception 'no %', x using errcode = 'P0042'; end if; return x; end $$;
+select sum(fails(g)) from generate_series(1,5) g;
+select sum(fails(g)) from generate_series(4,8) g;
+create function tries(x int) returns text language plpgsql as $$ begin return fails(x)::text; exception when others then return sqlstate || ' ' || sqlerrm; end $$;
+select g, tries(g) from generate_series(1,5) g order by g;
+-- Numbers that don't fit, at a place that worked before.
+create function adds(x int) returns int language plpgsql as $$ begin return x + 1; end $$;
+select sum(adds(g)) from generate_series(1,3) g;
+select adds(g) from (values (1),(2147483647)) v(g);
+select adds(null), adds(5);
+-- Cursors stay open for the transaction, not for the next call's variable.
+create function opens(x int) returns int language plpgsql as $$ declare c cursor for select v from t where id >= x order by id; r int; begin open c; fetch c into r; fetch c into r; close c; return r; end $$;
+select g, opens(g) from generate_series(1,4) g order by g;
+create function leaves(x int) returns boolean language plpgsql as $$ declare c refcursor; begin open c for select v from t where id = x; return c is not null; end $$;
+select g, leaves(g) from generate_series(1,3) g order by g;
+-- Recursion, with one function in several states at once.
+create function fib(n int) returns int language plpgsql as $$ declare a int; b int; begin if n < 2 then return n; end if; a := fib(n - 1); b := fib(n - 2); return a + b; end $$;
+select fib(12);
+create function even(n int) returns boolean language plpgsql as $$ begin return n = 0 or odd(n - 1); end $$;
+create function odd(n int) returns boolean language plpgsql as $$ begin return n <> 0 and even(n - 1); end $$;
+select g, even(g) from generate_series(7,10) g order by g;
+create function deep(n int) returns int language plpgsql as $$ declare mine int := n; below int; begin if n > 0 then below := deep(n - 1); end if; return mine + coalesce(below, 0); end $$;
+select deep(60), deep(3), deep(60);
+-- Definitions that change between calls, and during them.
+create function reads(x int) returns text language plpgsql as $$ declare r record; begin select * into r from t where id = x; return r::text; end $$;
+create function reads_two(x int) returns text language sql as $$ select 1; select t::text from t where id = x $$;
+select reads(2), reads_two(2);
+alter table t add column extra int default 7;
+select reads(2), reads_two(2);
+alter table t drop column v;
+select reads(2), reads_two(2);
+create or replace function adds(x int) returns int language plpgsql as $$ begin return x + 100; end $$;
+select adds(1);
+create or replace function adds(x int) returns int language sql as $$ select 1; select x + 1000 $$;
+select adds(1), adds(2);
+create function makes(x int) returns bigint language plpgsql as $$ begin execute format('create table made%s (a int)', x); execute format('insert into made%s values (1),(2)', x); return (select count(*) from t) + x; end $$;
+select g, makes(g) from generate_series(1,3) g order by g;
+create function hides(x int) returns text language plpgsql as $$ begin return (select w from t where id = x); end $$;
+create function hides_two(x int) returns text language sql as $$ select 1; select w from t where id = x $$;
+select hides(1), hides_two(1);
+create temp table t (id int, w text);
+insert into t values (1,'temporary');
+select hides(1), hides_two(1), hides(1), hides_two(1);
+drop table pg_temp.t;
+select hides(1), hides_two(1);
+-- SQL functions of several statements.
+create table counted (k int primary key, n int);
+create function counts(k int) returns int language sql as $$ insert into counted values (k, 1) on conflict (k) do update set n = counted.n + 1; select n from counted c where c.k = counts.k $$;
+select g, counts(g % 3) from generate_series(0,7) g order by g;
+create function clears(x int) returns bigint language sql as $$ delete from counted where k = x; update counted set n = n + 10; select sum(n) from counted $$;
+select clears(0);
+select clears(1);
+create function returned(x int) returns int language sql as $$ select 1; insert into counted values (x, x * 2) returning n $$;
+select returned(5), returned(6);
+select returned(6);
+create function nothing(x int) returns void language sql as $$ update counted set n = 0 where k = x; delete from counted where k = x + 1 $$;
+select nothing(5);
+select * from counted order by k;
+create function atomics(x int) returns bigint language sql begin atomic; update counted set n = n + x; select sum(n) from counted; end;
+select atomics(1);
+select atomics(2);
+create function stamps() returns boolean language sql as $$ select 1; select now() = transaction_timestamp() and max(now()) = now() from t $$;
+select stamps();
+select stamps();
+create function of_setting() returns text language sql as $$ select 1; select max(current_setting('kc.y', true)) from t $$;
+set kc.y = 'one';
+select of_setting();
+set kc.y = 'two';
+select of_setting(), of_setting();
+create function sets_rows(x int) returns setof text language sql as $$ select 1; select w from t where id <= x order by id $$;
+select sets_rows(2);
+select g, sets_rows(g) from generate_series(1,2) g order by 1, 2;
+-- Triggers.
+create table a (id int, v int, w text);
+create table b (w text, id int, v int);
+create function doubles() returns trigger language plpgsql as $$ begin new.v := new.id * 2; if new.w is null then new.w := tg_table_name || ' ' || tg_op; end if; if new.id = 3 then return null; end if; return new; end $$;
+create trigger d before insert or update on a for each row execute function doubles();
+create trigger d before insert on b for each row execute function doubles();
+insert into a select g, 0 from generate_series(1,5) g;
+insert into b (id) select g from generate_series(1,5) g;
+insert into a (id, w) values (9, 'given');
+update a set id = id + 1 where id > 4;
+select * from a order by id;
+select * from b order by id;
+create function news() returns trigger language plpgsql as $$ begin insert into log(what) select tg_table_name || ' ' || count(*) from fresh; return null; end $$;
+create trigger n after insert on a referencing new table as fresh for each statement execute function news();
+create trigger n after insert on b referencing new table as fresh for each statement execute function news();
+truncate log;
+insert into a (id) values (20), (21);
+insert into b (id) values (20);
+insert into a (id) values (22);
+select what from log order by n;
+-- Many calls in one statement that each plan queries anew.
+create function dynamic(x int) returns int language plpgsql as $$ declare r int; begin execute 'select max(c) from (select (select $1) as c, count(*) from t group by (select $1), 1) q' into r using x; execute 'update counted set n = (select $1) where k = 1' using x; return r; end $$;
+select sum(dynamic(g)) from generate_series(1,5000) g;
+select count(*) from counted where k = 1;
+-- A setting that the caller changed is none that the called function set.
+create function inner_own(x int) returns text language plpgsql set kc.z = 'own' as $$ begin if x > 2 then perform set_config('kc.q', 'q' || x, false); end if; return concat_ws(',', current_setting('kc.z', true), current_setting('kc.q', true)); end $$;
+create function outer_sets(x int) returns text language plpgsql as $$ declare a text; b text; begin perform set_config('kc.z', 'outer' || x, false); a := inner_own(x); perform set_config('kc.q', 'mine' || x, false); b := inner_own(x); return concat_ws('|', a, b, current_setting('kc.z'), current_setting('kc.q')); end $$;
+select g, outer_sets(g) from generate_series(1,4) g order by g;
+select current_setting('kc.z'), current_setting('kc.q');
+begin;
+select g, outer_sets(g), set_config('kc.z', 'between' || g, true), inner_own(g) from generate_series(1,4) g order by g;
+rollback;
+select current_setting('kc.z'), current_setting('kc.q');
+-- Expressions with queries in them see the rows as they are at each step.
+create function counts_up(n int) returns text language plpgsql as $$ declare s text := ''; i int := 0; begin while i < n loop i := i + 1; insert into log(what) values ('step'); s := s || (select count(*) from log where what = 'step') || case when exists (select 1 from log where what = 'step' and i = 2) then '!' else '.' end; if i in (select 3) then s := s || 'three'; end if; end loop; return s; end $$;
+select counts_up(4);
+select counts_up(2), counts_up(1);
+create function picks(x int) returns int[] language plpgsql as $$ declare a int[]; i int; begin for i in 1..3 loop a := array(select g * i from generate_series(1,x) g order by g) || coalesce(a, '{}'); end loop; return a; end $$;
+select picks(2), picks(3);
+create function moment() returns boolean language plpgsql as $$ declare a timestamptz; b timestamptz; begin for i in 1..3 loop a := clock_timestamp(); perform pg_sleep(0.002); b := clock_timestamp(); if b <= a or now() <> transaction_timestamp() then return false; end if; end loop; return true; end $$;
+select moment(), moment();
+drop schema kc, kc2 cascade;
+drop role kc_owner;

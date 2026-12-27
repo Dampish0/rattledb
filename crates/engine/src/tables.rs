@@ -94,7 +94,7 @@ impl Engine {
         let mut table = Table { unlogged: s.unlogged, generated:Vec::new(), rules: Vec::new(), view: None, schema, owner: self.sec().name(self.uid()).to_string(), comments: BTreeMap::new(), key_name, name: name.clone(), oid, columns, primary_key, indexes: Vec::new(), part: Default::default(), settings };
         self.like_names(&mut table,&origins);
         self.descend_from(&mut table,lineage)?;
-        self.settle_generated(&mut table)?;
+        self.settle_generated(&mut table,|_| true)?;
         table.bind_generated()?;
         for (_,b) in &table.generated {
             if constraints::references(b).is_empty() { eval(&Execution::new(self),b,&[],&[])?; }
@@ -138,6 +138,15 @@ impl Engine {
         let whole = |n: usize| s.names.get(n).and_then(|n| self.tables.get(&namespace::key(self.resolve_schema(n),&n.name)))
             .map_or(false,|t| t.part.key.is_some());
         let s = &DropTable { names: self.with_heirs(&self.with_partitions(&s.names,|n| !whole(n)),s.cascade,&mut others), ..s.clone() };
+        let mut locked = Vec::new();
+        for name in &s.names {
+            let Some(t) = self.tables.get(&namespace::key(self.resolve_schema(name),&name.name)) else { continue; };
+            // Without the right to drop it, it isn't locked either.
+            let owner = |oid| self.sec().has(self.uid(),self.owner_id(oid),"usage");
+            if t.kind() != kind || !owner(t.oid) && !owner(t.schema) { continue; }
+            locked.extend(self.parent(t).into_iter().chain(std::iter::once(t)).map(|t| (t,locks::EXCLUSIVE)));
+        }
+        self.change_partitions(&locked)?;
         // What a dropped table owns goes too; report what else depends on
         // those sequences, then on views, then on foreign keys.
         let mut gone = sequence::Gone::default();

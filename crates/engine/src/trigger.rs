@@ -5,6 +5,13 @@ use partitions::{Router,Spot};
 use plpgsql::{Trigger, Var};
 use std::sync::Arc;
 
+mod gather;
+mod removal;
+pub(super) use gather::settled;
+pub use gather::ROWS as COPY_ROWS;
+mod ready;
+pub use ready::{Maker, Ready};
+
 /// What BEFORE ROW triggers and the row's checks decided.
 #[derive(Clone,Copy,PartialEq)]
 enum Fate {
@@ -58,6 +65,8 @@ pub(super) struct Events {
     memo: query::SharedMemo,
     result: QueryResult,
     count: usize,
+    waiting: gather::Waiting,
+    bounds: constraints::Bounds,
 }
 
 /// What `WHEN` may read of the old and the new row.
@@ -199,7 +208,7 @@ impl Engine {
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0 };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
         self.take_images()?;
         if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(table.oid)?); }
         // The statements of one WITH fire these triggers once.
@@ -244,6 +253,9 @@ impl Engine {
     /// What a statement that names a table above the partition `oid` does in it.
     fn leaf_events(&self, root:&Events, oid:u32, op:&'static str) -> Result<Events,SqlError> {
         let table = self.trigger_table(oid)?;
+        // As in PostgreSQL, the partitioned tables on the way are in use too.
+        let between: Vec<&Table> = self.above(table).into_iter().take_while(|t| oid != root.named && t.oid != root.named).collect();
+        for t in between.into_iter().rev() { self.tx()?.relation(t.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&t.name)?; }
         let (triggers,handed) = self.firing(table,op,&root.cols)?;
         let moved = op == "DELETE" && root.op != op;
         let lens = inherit::lens(self.trigger_table(root.named)?,table);
@@ -258,7 +270,7 @@ impl Engine {
             leaves:BTreeMap::new(),touched:BTreeSet::new(),conflict:None,at:None,who:root.who,reads:root.reads,visible,
             checks:if op == "DELETE" { Vec::new() } else { root.checks.clone() },
             projection:if moved { None } else { root.projection.clone() },memo:root.memo.clone(),
-            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0 })
+            result:QueryResult { columns:root.result.columns.clone(),..QueryResult::command(String::new()) },count:0,waiting:gather::Waiting::default(),bounds:Default::default() })
     }
 
     /// An update takes a row out of `leaf`. A key that refers to part of the
@@ -310,7 +322,7 @@ impl Engine {
                 if let Some(values)=source { row.extend(values.iter().cloned()); }
                 else { row.extend(table.columns.iter().map(|_|Value::Null)); }
             }
-            if !is_true(&eval(&Execution::new(self),b,&row,&[])?) { return Ok(None); }
+            if !holds(&Execution::new(self),b,&row,&[])? { return Ok(None); }
         }
         let ty = Type::Named(system::relations::row_type(table.oid));
         let record = |name: &str, row: Option<&Row>| {
@@ -451,7 +463,7 @@ impl Events {
             if let Some(row) = new.take() {
                 let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
                 let row = check_row(table,row,&self.visible)?;
-                db.checks(table,&row,&self.visible)?;
+                db.checks(table,&row,&self.visible,&self.bounds)?;
                 *new = Some(row);
             }
         }
@@ -554,7 +566,10 @@ impl Events {
         mut view:Option<(&views::Projection,&mut Row)>) -> Result<bool,SqlError> {
         let mut leaf = self.leaf(db,oid,self.op)?;
         if !leaf.free(db,(oid,tid),true)? { self.collect(oid,leaf); return Ok(false); }
-        let full = db.tx()?.get(oid,tid)?.ok_or_else(no_transaction)?;
+        let full = {
+            let part = db.trigger_table(oid)?;
+            db.tx()?.get(oid,tid)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?
+        };
         let mut new = new.map(|row| inherit::laid(&leaf.lens,&full,row));
         let fate = leaf.store(db,Some(tid),&mut Some(full),&mut new,source,&mut view)?;
         self.collect(oid,leaf);
@@ -675,14 +690,15 @@ impl Events {
                 _ => continue,
             };
             {
-                let old = db.tx()?.get(oid,id)?.ok_or_else(no_transaction)?;
+                let part = db.trigger_table(oid)?;
+                let old = db.tx()?.get(oid,id)?.map(|r| part.completed(r)).ok_or_else(no_transaction)?;
                 let mut input = Vec::new();
                 for row in [&old,excluded] {
                     if let Some((projection,_))=view { input.extend(projection.image(db,row)?); } else { input.extend(row.iter().cloned()); }
                 }
                 let execution = Execution::new(db);
                 if let Some(f) = &c.filter {
-                    if !is_true(&eval(&execution,f,&input,&[])?) { return Ok(None); }
+                    if !holds(&execution,f,&input,&[])? { return Ok(None); }
                 }
                 let table = db.trigger_table(self.named)?;
                 let using = db.row_filter_as(table,"update",false,u.who)?;
@@ -728,9 +744,7 @@ impl Events {
         // RETURNING may name system columns; a removed row's `xmin` is read first.
         let system = self.projection.as_ref().map_or(0,|p| p.system_columns());
         let mut removed = None;
-        let (changed,live) = if self.route.is_some() || self.instead {
-            (new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?,None)
-        } else {
+        let live = if self.route.is_some() || self.instead { None } else {
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let before = old.as_ref().map(|row|table.keyed(db,row)).transpose()?;
             let after = new.as_ref().map(|row|table.keyed(db,row)).transpose()?;
@@ -750,8 +764,18 @@ impl Events {
             let oid = table.oid;
             drop(slot);
             db.note_write(oid,tid,live)?;
-            (new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?,live)
+            live
         };
+        self.follow(db,(tid,live,removed),old,new,source,update)?;
+        Ok(live)
+    }
+
+    /// What follows from a written row: AFTER ROW triggers, transition
+    /// tables, RETURNING and foreign keys. `at` is where the row was, where
+    /// it is and the stamp of a removed one.
+    fn follow(&mut self, db: &mut Engine, at: (Option<store::Tid>,Option<store::Tid>,Option<u32>), old: Option<Row>, new: Option<Row>,
+        source: &[Value], update: Option<&Events>) -> Result<(),SqlError> {
+        let (tid,live,removed) = at;
         self.count = self.count.saturating_add(1);
         let (triggers,op,foreign,keep) = match update {
             Some(u) => (&u.triggers,u.op,u.foreign,u.keep),
@@ -776,6 +800,8 @@ impl Events {
             }
         }
         if let Some(p) = &self.projection {
+            let system = p.system_columns();
+            let changed = new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?;
             let mut input = inherit::through(&self.lens,changed.clone());
             if system != 0 {
                 let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
@@ -800,7 +826,7 @@ impl Events {
             let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
             self.edits.push((oid,live.map(|tid| (oid,tid)),old));
         }
-        Ok(live)
+        Ok(())
     }
 
     /// Hand over what the rows written so far leave to do.

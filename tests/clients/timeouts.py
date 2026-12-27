@@ -3,6 +3,7 @@
 Runs unchanged against PostgreSQL 17: timeouts.py [port] [user]."""
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 
@@ -108,4 +109,40 @@ with connect() as c:
 
 with connect() as c:
     ok(c.query('drop table timeout_t'))
+# A client may be silent for longer than an idle session keeps its buffers (5 s in rattleDB): between
+# statements, within a message, in a COPY, and as a listener. Nothing is lost or ended by that.
+def message(kind, body):
+    return kind + struct.pack('>I', len(body) + 4) + body
+
+
+with connect() as plain, connect() as copier, connect() as listener, connect() as last:
+    for c in (plain, copier, listener):
+        assert len(ok(c.query("select repeat('x', 1000) from generate_series(1, 5000)"))[0].rows) == 5000
+    ok(copier.query('drop table if exists timeout_t; create table timeout_t (i int)'))
+    ok(listener.query('listen timeout_quiet'))
+    half = message(b'Q', b"select 'whole'\0")
+    plain.sock.sendall(half[:3])
+    copier.sock.sendall(message(b'Q', b'copy timeout_t from stdin\0'))
+    assert copier._read_message()[0] == 'G'
+    copier.sock.sendall(message(b'd', b'1\n') + message(b'd', b'2\n')[:4])
+    time.sleep(6)
+    plain.sock.sendall(half[3:8])
+    time.sleep(6)
+    plain.sock.sendall(half[8:])
+    kinds = []
+    while not kinds or kinds[-1] != 'Z':
+        kinds.append(plain._read_message()[0])
+    assert kinds == ['T', 'D', 'C', 'Z'], kinds
+    copier.sock.sendall(message(b'd', b'2\n')[4:] + message(b'c', b''))
+    assert [copier._read_message()[0] for _ in range(2)] == ['C', 'Z']
+    assert ok(copier.query('select sum(i) from timeout_t'))[0].rows == [['3']]
+    ok(last.query("notify timeout_quiet, 'awake'"))
+    kind, body = listener._read_message()
+    assert kind == 'A' and (body.int32(), body.cstring(), body.cstring()) == (last.backend_pid, 'timeout_quiet', 'awake')
+    assert ok(listener.query('select 1'))[0].rows == [['1']]
+    # With a timeout as well, the listener hears and is ended in time.
+    ok(listener.query("set idle_session_timeout = '7s'"))
+    ended(listener, *IDLE, 6.5, 9.0)
+    ok(copier.query('drop table timeout_t'))
+
 print('idle session, idle transaction and transaction timeouts passed')

@@ -96,11 +96,14 @@ SELECT pg_current_wal_lsn();
 SELECT rattledb_replication_status();
 ```
 
-Recovery and promotion return boolean. LSNs are uppercase hexadecimal
-`X/Y` text. The replay timestamp is decimal text in microseconds since
-2000-01-01 UTC, sampled locally on replay of a range containing a commit
-or abort. It is NULL before such a range. Receive and replay positions
-are NULL outside recovery. Current WAL position raises 55000 in recovery.
+Recovery and promotion return boolean. Positions are `pg_lsn` values, so
+they compare in log order and `a - b` or `pg_wal_lsn_diff(a, b)` gives the
+bytes between them. `pg_current_wal_insert_lsn()` and
+`pg_current_wal_flush_lsn()` equal `pg_current_wal_lsn()`.
+`pg_walfile_name(lsn)` names the 1 MB segment that standard tools receive.
+The replay timestamp is a `timestamptz`, sampled locally on replay of a
+range containing a commit or abort. It is NULL before such a range. Receive and replay positions
+are NULL outside recovery. Current WAL positions raise 55000 in recovery.
 Use `pg_stat_replication` and `pg_stat_wal_receiver` for live rows.
 The legacy status function returns one
 tab-separated line per sender in this order.
@@ -123,7 +126,12 @@ its advancing flush position in the primary's `krait.replication`. Use a
 dedicated slot per standby. Names are 1–63 lowercase ASCII letters, digits
 or underscores. Create before the backup. Drop after disconnect with
 `SELECT pg_drop_replication_slot('east')`. Both SQL functions return the
-current published LSN as text. Slot management is outside SQL rollback.
+current published LSN. Slot management is outside SQL rollback.
+
+`pg_replication_slots` lists the slots: whether a standby uses it, the
+oldest WAL position it still needs (`restart_lsn`) and, with a limit, how
+much more may be written before it's lost (`safe_wal_size`).
+`inactive_since` is always NULL.
 
 The default slot retention is unlimited. `--max-slot-wal-keep MB` measures
 bytes behind the published end in MiB. Crossing the limit invalidates and
@@ -131,7 +139,10 @@ logs the slot. The next connection fails. After removing the cause, drop
 and recreate the slot and rebuild the standby. An unslotted replica whose
 next segment has been pruned also needs a fresh backup. Pruning removes
 whole 64 MiB segments only below both the checkpoint redo horizon and
-every remaining pin. Active connections and backups can still retain WAL.
+every remaining pin. A commit looks for such segments only once one of the two
+has moved past the end of a segment. The server makes a checkpoint for each
+256 MiB of WAL, so expect up to that much and more in `wal/` even without
+standbys. Active connections and backups can still retain WAL.
 Slots are local to the primary. Recreate them after promotion.
 
 ## Promotion and fencing
@@ -169,13 +180,17 @@ History rows expose a filename and bytea text with parent, fork LSN and
 branch ID per line. A prefix request streams continuously through forks.
 There is no cascading replication or PostgreSQL WAL interoperability.
 
-The primary publishes durable ends only between transactions. XLogData
+The primary publishes durable ends only between transactions. A sender
+that has been idle for 250 ms also publishes what no commit followed, such
+as a sequence change. XLogData
 uses CopyBoth and standard big-endian w headers with start, sampled end
 and send time. Each chunk carries up to 64 KiB of [rattleDB WAL](wal.md).
 The sampled end stays fixed for a range. Send an r status per chunk and
 on requested k keepalives. The sender accepts h feedback but has no MVCC
 horizon to adjust. An incomplete range lives in `krait.receive` and is
-replaced on reconnect. Budget scratch space for a full catch-up range.
+replaced on reconnect. A backlog goes out in ranges of about 16 MB, or one
+transaction if that is longer, and the standby answers queries between them.
+Budget scratch space for the longest transaction's log.
 
 A complete range takes the same exclusive reservation as a SQL batch.
 The receiver validates and appends records, forces WAL, then persists the
@@ -185,6 +200,9 @@ the WAL redo loop and the store Restart handler, including compensation,
 allocation, heap and B+tree records. Primary restart finishes deferred
 index inverses and logs their physical changes before publishing. The
 standby never generates its own checkpoint or compensation WAL.
+A checkpoint that the primary took while a transaction was open, as
+`CHECKPOINT` in a transaction block does, is no restart point for the standby.
+It keeps the one before, and the log since then.
 
 Replay discards cached frames, refreshes the system registry and reloads
 definitions and tree handles before releasing readers. A streamed

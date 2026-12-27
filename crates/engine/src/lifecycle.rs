@@ -3,6 +3,11 @@
 use super::*;
 
 impl Engine {
+    /// The session's settings. Other crates can't use the field: `exports` holds
+    /// definitions, which hold an engine, and the prover stops at such a type.
+    pub fn settings(&self) -> &Settings { &self.settings }
+    pub fn settings_mut(&mut self) -> &mut Settings { &mut self.settings }
+
     /// Store::open completes recovery before we inspect any definitions or keys.
     pub fn open(dir: &str, options: Options) -> Result<Engine, SqlError> {
         Engine::from_store(Store::open(dir, options)?, None)
@@ -17,11 +22,11 @@ impl Engine {
     pub fn with_logins(store:Store,replication:Option<std::sync::Arc<repl::Node>>,reserved:BTreeSet<String>) -> Result<Engine,SqlError> {
         let tx = store.begin()?;
         let (tables, spaces, objects) = definition::load(&tx, None)?;
-        let mut engine = Engine { temporary: Temporary::default(),returned: RefCell::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
-            defining_view: std::cell::Cell::new(false),failed_build: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),settings: Settings::new(""), tx_start: 0, stmt_start: 0,
+        let mut engine = Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
+            defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),settings: Settings::new(""), tx_start: 0, stmt_start: 0,
             patterns: std::sync::Mutex::new(regex::Cache::new(32)), zone_memo: std::sync::Mutex::new(None), replication, reserved, admin: false, changed_catalog:false, counters: counters::Counters::default(),
-            tables: tables.into(), spaces, virtuals: std::sync::Arc::new(system::definitions()), started: micros()?, objects, runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(),
-            locals: Vec::new(), sql_arguments: false, plans: Plans::default(), store: Some(store), batch: RefCell::new(Some(tx)), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false, stale: false, dirty: false, params: None, cancel: None, memory: Default::default() };
+            tables: tables.into(), spaces: spaces.into(), virtuals: std::sync::Arc::new(system::definitions()), started: micros()?, objects: objects.into(), runtime: functions_user::Runtime::default(), stack: functions_user::CallStack::default(),
+            locals: functions_user::Locals::default(), sql_arguments: false, plans: Plans::default(), store: Some(store), batch: RefCell::new(Some(tx)), changes:RefCell::new(changes::Changes::default()),images:RefCell::default(),journal:Default::default(),transitions:Default::default(),event: None,timing:constraints::Timing::default(),savepoints: Vec::new(), explicit: false, implicit_block: false, stale: false, dirty: false, params: None, cancel: None, memory: Default::default() };
         engine.counters.set_database(engine.store()?.space());
         // Cluster-wide entries move to the shared partition before any
         // upgrade below rewrites a role.
@@ -65,8 +70,8 @@ impl Engine {
         let tx = self.store()?.begin()?;
         let (tables, spaces, objects) = definition::load(&tx, None)?;
         self.tables = tables.into();
-        self.spaces = spaces;
-        self.objects = objects;
+        self.spaces = spaces.into();
+        self.objects = objects.into();
         self.restore_counters();
         self.current();
         self.stale = false;
@@ -95,8 +100,8 @@ impl Engine {
         }
         let (tables, spaces, objects) = definition::load(&self.tx()?, self.cancel.as_deref())?;
         self.tables = tables.into();
-        self.spaces = spaces;
-        self.objects = objects;
+        self.spaces = spaces.into();
+        self.objects = objects.into();
         self.restore_counters();
         self.current();
         self.stale = false;
@@ -138,14 +143,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Final success waits for the synchronous commit barrier. Exclusion
-    /// announcements are dropped only after the outcome is published.
+    /// Final success waits for the synchronous commit barrier. After a commit
+    /// the caller publishes the rows and then calls [`end_exclusion`].
     pub fn end_batch(&mut self, commit: bool) -> Result<(), SqlError> {
         let result = self.end_transaction(commit);
         self.temporary.cursors.end(commit && result.is_ok());
         self.temporary.signals.end(commit && result.is_ok());
-        exclusion::finish(self);
+        if !commit || result.is_err() { end_exclusion(self.settings.pid); }
         result
+    }
+
+    /// The commit that follows leaves the sync of the log to the caller, who
+    /// lets nobody see it before. Returns the transaction's ID.
+    pub fn commit_later(&mut self) -> u64 {
+        self.batch.get_mut().as_mut().map_or(0, |tx| tx.commit_later())
     }
 
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<(), SqlError> {
@@ -186,7 +197,7 @@ impl Engine {
 
     /// Cached SPI plans skip run(), so check permissions again at execution.
     pub(crate) fn check_write(&self, name: &str) -> Result<(), SqlError> {
-        let private = (matches!(name,"INSERT"|"UPDATE"|"DELETE"|"MERGE") && !self.reading.nested || matches!(name,"nextval()"|"setval()"))
+        let private = (matches!(name,"INSERT"|"UPDATE"|"DELETE"|"MERGE") && !self.confined() || matches!(name,"nextval()"|"setval()"))
             && self.tx()?.private_writer()
             || !matches!(name,"INSERT"|"UPDATE"|"DELETE"|"MERGE"|"nextval()"|"setval()") && self.tx()?.defining();
         if !name.is_empty() && !private { self.tx()?.deny(); }

@@ -44,7 +44,17 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
 - `sweep(from, append)` frees the empty leaves below one inner page and says
   where to go on ([Pages used again](#pages-used-again)). Only VACUUM calls it.
 - `rebuild(pairs, append)` is `bulk_build` from encoded keys, as `range` gives
-  them, with new TIDs. It accepts equal keys: they were checked at insertion.
+  them. It accepts equal keys: the caller has checked them, at insertion or,
+  for a new index, after sorting them.
+- `fill(pairs, most, pages)` does the same for new pairs and those of a tree
+  that has at most `most`, two levels and no free pages, which `room_to_fill`
+  finds out. The old tree's blocks become free pages. The caller has logged the
+  new pairs' undo.
+- These three hand their pages to a `NewPages`. `leaves` gets up to 512 leaves
+  whose blocks are already reserved and returns each page with the end of its log
+  record, so that the caller can have several threads encode them. `append`
+  logs the levels above and the metapage, one record at a time.
+- `has(key)` says whether any pair has this encoded key.
 - `lookup(&[Value])` returns all matching `Vec<Tid>` in TID order.
   `Tid` is storage's (u32, u16). Apply visibility in the caller.
 - `range(lower, upper, direction, visit)` takes `Bound::Unbounded`,
@@ -107,6 +117,12 @@ a slot number physically. Arrange logical pair undo or MVCC cleanup in
 the engine, including when a full image replaces a delta. A failed append
 must not publish the failing edit. Prior successful structural edits stand.
 
+`insert_run(pairs, append)` adds sorted pairs and descends once per leaf
+instead of once per pair. Each leaf is logged as Insert records, or as one
+image when that is shorter. When keys arrive in rising order, the leaf at the
+right edge splits at 90 %, not in the middle, so such an index stays dense.
+`delete_run` is its inverse; a pair that isn't there is no error.
+
 ## Incomplete splits
 
 Splits redistribute existing entries before logging any user insertion.
@@ -145,8 +161,9 @@ A leaf goes in one plan, which is logged and finished like a split's:
 A split first logs SetFree with the second page of the list, then writes the
 page. A crash between the two loses that one page until the index is rebuilt.
 
-- Each step holds the structure latch exclusively, for the leaves of one inner
-  page (at most a few hundred). Others can work on the index between steps.
+- `emptied` tells first where there is something to free. Each step of `sweep`
+  holds the structure latch exclusively and frees at most as many leaves of one
+  inner page as the caller says. Others can work on the index between steps.
 - The first child of an inner page stays, as its range has no left neighbor
   under the same parent, and so do inner pages. After a queue has moved on,
   one inner page and one leaf stay per few hundred freed leaves.
@@ -175,6 +192,8 @@ the absent-link sentinel. Traversal is iterative with at most 32 levels.
 Each logical column is prefix-free. A separate marker orders NULLs.
 Descending inverts payload bytes. C text escapes NUL as 00 FF and ends
 in 00 00. Numeric compares sign, decimal point position and padded digits.
+A composite value holds the key of each field in turn, with 02 for a NULL
+field, and ends with 00.
 All indexes suffix the key with a big-endian TID for version ordering
 (its round trip is proved: [proofs.md](proofs.md)).
 A leaf split keeps the shortest prefix of the right minimum exceeding the
@@ -191,6 +210,9 @@ Scans release a leaf before visiting rows or following either link.
 Hash, GIN and GiST indexes are ordinary non-unique trees of derived keys
 built through the same interface; this crate knows nothing about them.
 See [indexes](indexes.md).
+Lookups and edits of one entry work on the stored bytes (`btree/src/raw.rs`):
+they walk a page's entries without copying the keys, and build the new page
+from the bytes before and behind the entry. A scan copies the leaf once.
 Do not reenter this index from visit. Concurrent ordinary leaf edits can
 be seen between pages. The caller supplies isolation. No latch upgrade,
 sibling pin pair, reverse parent acquisition or recursive pin is needed.

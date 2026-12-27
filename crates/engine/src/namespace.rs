@@ -21,7 +21,11 @@ pub(super) fn builtins() -> Spaces {
 }
 
 pub(super) fn key(id: u32, name: &str) -> String {
-    if id == 2200 { name.to_string() } else { format!("{}\0{}",id,name) }
+    if id == 2200 { return name.to_string(); }
+    let mut key = id.to_string();
+    key.push('\0');
+    key.push_str(name);
+    key
 }
 
 pub(super) fn display_name(n: &QualifiedName) -> String {
@@ -170,7 +174,7 @@ impl Engine {
         if n.schema.is_none() && self.transitions.contains(&n.name) {
             return Err(SqlError::new("0A000",format!("relation \"{}\" cannot be the target of a modifying statement",n.name)));
         }
-        let table = self.lookup(n)?;
+        let table = self.find_table(n)?;
         if table.oid < 16384 {
             let kind = if system::layout(table.oid).map(|p| p.0) == Some("v") { "view" } else { "table" };
             return Err(SqlError::new("42501",format!("permission denied for {} {}",kind,table.name)));
@@ -219,7 +223,7 @@ impl Engine {
             let [login,session,_] = self.settings.identities;
             self.settings.identities = [login,session,owner];
             self.settings.user = self.sec().name(owner).to_string();
-            self.settings.is_superuser = self.sec().admin(owner);
+            self.objects.security.mark(&mut self.settings,owner);
             self.settings.restricted = true;
             self.settings.maintaining = false;
         }

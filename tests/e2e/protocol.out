@@ -1433,6 +1433,252 @@ C 554e4c495354454e00
 C 524553455400
 S 636c69656e745f656e636f64696e67005554463800
 Z 49
+-- win1252 session
+C 53455400
+T [('client_encoding', False, 0, 25, -1, -1, 0)]
+D 00010000000757494e31323532
+C 53484f5700
+S 636c69656e745f656e636f64696e670057494e3132353200
+Z 49
+-- win1252 table
+C 435245415445205441424c4500
+C 494e534552542030203100
+Z 49
+-- win1252 rows
+T [('\\x80', True, 1, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('octet_length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000400000005802093e99400000001350000000231320000001a5c78653238326163323065323830396363336139653238303964
+C 53454c454354203100
+Z 49
+-- win1252 no such character
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"'}
+Z 49
+-- win1252 no such character in a name
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x9d in encoding "WIN1252" has no equivalent in encoding "UTF8"'}
+Z 49
+-- win1252 after it
+T [('?column?', False, 0, 25, -1, -1, 0)]
+D 000100000001fe
+C 53454c454354203100
+Z 49
+-- win1252 notice and error
+N {'S': 'NOTICE', 'C': '00000', 'M': 'table "\\x9c" does not exist, skipping'}
+C 44524f50205441424c4500
+E {'S': 'ERROR', 'C': 'P0001', 'M': '\\x99', 'D': '\\x85', 'W': 'PL/pgSQL function inline_code_block line 1 at RAISE'}
+Z 49
+-- win1252 untranslatable
+T [('chr', False, 0, 25, -1, -1, 0)]
+D 00010000000180
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xd0 0xb6 in encoding "UTF8" has no equivalent in encoding "WIN1252"'}
+Z 49
+-- win1252 text parameter
+1
+2
+T [('text', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0)]
+D 00020000000280ff0000000132
+C 53454c454354203100
+Z 49
+-- win1252 bad text parameter
+1
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x8d in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 zero byte
+1
+E {'S': 'ERROR', 'C': '22021', 'M': 'invalid byte sequence for encoding "WIN1252": 0x00', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 binary parameters
+1
+2
+D 00040000000180000000190000000100000000000000190000000100000001000000018000000004012280220000000180
+C 53454c454354203100
+Z 49
+-- win1252 bad binary parameter
+1
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x90 in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'unnamed portal parameter $1'}
+Z 49
+-- win1252 notification
+C 4c495354454e00
+T [('pg_notify', False, 0, 2278, 4, -1, 0)]
+D 000100000000
+C 53454c454354203100
+A self 'proto_ch' '\\x80'
+Z 49
+-- win1252 copy out
+H 0000010000
+d 740a
+d 802093e9940a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy in
+G 0000010000
+C 434f5059203100
+Z 49
+-- win1252 copy bad
+G 0000010000
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0x81 in encoding "WIN1252" has no equivalent in encoding "UTF8"', 'W': 'COPY proto_win, line 2'}
+Z 49
+-- win1252 copy latin2
+G 0000010000
+C 434f5059203100
+Z 49
+-- win1252 copy to win1250
+H 0000010000
+d b9800a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy to koi8r
+H 0000010000
+d d60a
+c
+C 434f5059203100
+Z 49
+-- win1252 copy to koi8r, lacking
+H 0000010000
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "KOI8R"'}
+Z 49
+-- win1252 cleanup
+C 44524f50205441424c4500
+C 554e4c495354454e00
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1251 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353100
+Z 49
+-- win1251 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002c6b900000001320000000c5c7864303936653238343936
+C 53454c454354203100
+Z 49
+-- win1251 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1251"'}
+Z 49
+-- win1251 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- koi8r session
+C 53455400
+S 636c69656e745f656e636f64696e67004b4f49385200
+Z 49
+-- koi8r text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002d68000000001320000000c5c7864306236653239343830
+C 53454c454354203100
+Z 49
+-- koi8r lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "KOI8R"'}
+Z 49
+-- koi8r end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- latin9 session
+C 53455400
+S 636c69656e745f656e636f64696e67004c4154494e3900
+Z 49
+-- latin9 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002a4bd00000001320000000c5c7865323832616363353933
+C 53454c454354203100
+Z 49
+-- latin9 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "LATIN9"'}
+Z 49
+-- latin9 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- iso_8859_7 session
+C 53455400
+S 636c69656e745f656e636f64696e670049534f5f383835395f3700
+Z 49
+-- iso_8859_7 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002e1a400000001320000000c5c7863656231653238326163
+C 53454c454354203100
+Z 49
+-- iso_8859_7 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "ISO_8859_7"'}
+Z 49
+-- iso_8859_7 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1255 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353500
+Z 49
+-- win1255 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002e0a400000001320000000c5c7864373930653238326161
+C 53454c454354203100
+Z 49
+-- win1255 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1255"'}
+Z 49
+-- win1255 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win874 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e38373400
+Z 49
+-- win874 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002a18000000001320000000e5c78653062383831653238326163
+C 53454c454354203100
+Z 49
+-- win874 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN874"'}
+Z 49
+-- win874 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win1258 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e3132353800
+Z 49
+-- win1258 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002d0fe00000001320000000c5c7863343930653238326162
+C 53454c454354203100
+Z 49
+-- win1258 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1258"'}
+Z 49
+-- win1258 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
+-- win866 session
+C 53455400
+S 636c69656e745f656e636f64696e670057494e38363600
+Z 49
+-- win866 text
+T [('?column?', False, 0, 25, -1, -1, 0), ('length', False, 0, 23, 4, -1, 0), ('convert_to', False, 0, 17, -1, -1, 0)]
+D 000300000002b08000000001320000000c5c7865323936393164303930
+C 53454c454354203100
+Z 49
+-- win866 lacking
+T [('text', False, 0, 25, -1, -1, 0), ('chr', False, 0, 25, -1, -1, 0)]
+E {'S': 'ERROR', 'C': '22P05', 'M': 'character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN866"'}
+Z 49
+-- win866 end
+C 524553455400
+S 636c69656e745f656e636f64696e67005554463800
+Z 49
 -- error fields setup
 N {'S': 'NOTICE', 'C': '00000', 'M': 'schema "proto_orm" does not exist, skipping'}
 C 44524f5020534348454d4100
@@ -2788,4 +3034,263 @@ Z 49
 -- options cleanup
 C 44524f50205441424c4500
 C 44524f5020444f4d41494e00
+Z 49
+-- together setup
+C 435245415445205441424c4500
+C 43524541544520494e44455800
+C 43524541544520494e44455800
+C 494e534552542030203100
+Z 49
+-- together same key
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(2) already exists.', 'W': 'COPY proto_many, line 3', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together stored key
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_many, line 2', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together second index
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_b_key"', 'D': 'Key (b)=(a) already exists.', 'W': 'COPY proto_many, line 2', 's': 'public', 't': 'proto_many', 'n': 'proto_many_b_key'}
+Z 49
+-- together two in a row
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_many, line 2', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together expression
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_low"', 'D': 'Key (lower(b))=(a) already exists.', 'W': 'COPY proto_many, line 3', 's': 'public', 't': 'proto_many', 'n': 'proto_many_low'}
+Z 49
+-- together partial
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_part"', 'D': 'Key (c)=(60) already exists.', 'W': 'COPY proto_many, line 4', 's': 'public', 't': 'proto_many', 'n': 'proto_many_part'}
+Z 49
+-- together nulls
+G 000003000000000000
+C 434f5059203300
+Z 49
+-- together later value
+G 000003000000000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_many, line 2, column c: "x"'}
+Z 49
+-- together later check
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23514', 'M': 'new row for relation "proto_many" violates check constraint "proto_many_c_check"', 'D': 'Failing row contains (3, b, 100).', 'W': 'COPY proto_many, line 2: "3\tb\t100"', 's': 'public', 't': 'proto_many', 'n': 'proto_many_c_check'}
+Z 49
+-- together later null
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23502', 'M': 'null value in column "a" of relation "proto_many" violates not-null constraint', 'D': 'Failing row contains (null, b, 1).', 'W': 'COPY proto_many, line 2: "\\N\tb\t1"', 's': 'public', 't': 'proto_many', 'c': 'a'}
+Z 49
+-- together later row full
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(10) already exists.', 'W': 'COPY proto_many, line 3', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together last of the full
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(10) already exists.', 'W': 'COPY proto_many, line 1000', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together first after the full
+G 000003000000000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_many, line 1002, column a: "x"'}
+Z 49
+-- together long rows
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(10) already exists.', 'W': 'COPY proto_many, line 3', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together fewer long rows
+G 000003000000000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_many, line 54, column a: "x"'}
+Z 49
+-- together across
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(500) already exists.', 'W': 'COPY proto_many, line 1492', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together many
+G 000003000000000000
+C 434f5059203235303000
+Z 49
+-- together many left
+T [('count', False, 0, 20, 8, -1, 0), ('min', False, 0, 23, 4, -1, 0), ('max', False, 0, 23, 4, -1, 0), ('sum', False, 0, 20, 8, -1, 0)]
+D 00040000000432353034000000013100000004323530390000000733313438373630
+C 53454c454354203100
+T [('b', True, 2, 25, -1, -1, 0), ('c', True, 3, 23, 4, -1, 0)]
+D 0002000000056b313737370000000131
+C 53454c454354203100
+T [('a', True, 1, 23, 4, -1, 0)]
+D 00010000000432353039
+C 53454c454354203100
+Z 49
+-- together binary
+G 010003000100010001
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(3000) already exists.', 'W': 'COPY proto_many, line 3', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 49
+-- together block
+C 424547494e00
+C 44454c4554452035303900
+Z 54
+-- together own deleted
+G 000003000000000000
+C 434f50592031303000
+Z 54
+-- together savepoint
+C 53415645504f494e5400
+Z 54
+-- together own copied
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(2050) already exists.', 'W': 'COPY proto_many, line 11', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 45
+-- together back
+C 524f4c4c4241434b00
+T [('count', False, 0, 20, 8, -1, 0)]
+D 00010000000432303935
+C 53454c454354203100
+Z 54
+-- together own again
+G 000003000000000000
+C 434f505920313000
+Z 54
+-- together commit
+C 434f4d4d495400
+T [('count', False, 0, 20, 8, -1, 0), ('max', False, 0, 23, 4, -1, 0)]
+D 000200000004323130350000000432313130
+C 53454c454354203100
+Z 49
+-- together serializable
+C 424547494e00
+Z 54
+-- together serializable
+G 000003000000000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_many_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_many, line 2', 's': 'public', 't': 'proto_many', 'n': 'proto_many_pkey'}
+Z 45
+-- together end
+C 524f4c4c4241434b00
+C 435245415445205441424c4500
+Z 49
+-- together temporary
+G 00000200000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_temp_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_temp, line 3', 's': 'pg_temp', 't': 'proto_temp', 'n': 'proto_temp_pkey'}
+Z 49
+-- together temporary value
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_temp, line 3, column a: "x"'}
+Z 49
+-- together tables
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 435245415445205441424c4500
+C 43524541544520494e44455800
+C 435245415445205441424c4500
+C 4352454154452046554e4354494f4e00
+C 435245415445205441424c4500
+C 435245415445205452494747455200
+C 435245415445205441424c4500
+C 435245415445205452494747455200
+C 4352454154452046554e4354494f4e00
+Z 49
+-- together foreign
+G 00000200000000
+E {'S': 'ERROR', 'C': '23503', 'M': 'insert or update on table "proto_child" violates foreign key constraint "proto_child_a_fkey"', 'D': 'Key (a)=(999999) is not present in table "proto_many".', 's': 'public', 't': 'proto_child', 'n': 'proto_child_a_fkey'}
+Z 49
+-- together nulls as one
+G 00000200000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_child_b_key"', 'D': 'Key (b)=(null) already exists.', 'W': 'COPY proto_child, line 2', 's': 'public', 't': 'proto_child', 'n': 'proto_child_b_key'}
+Z 49
+-- together constant default
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_child_b_key"', 'D': 'Key (b)=(5) already exists.', 'W': 'COPY proto_child, line 2', 's': 'public', 't': 'proto_child', 'n': 'proto_child_b_key'}
+Z 49
+-- together volatile default
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_chance_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_chance, line 3: "1"', 's': 'public', 't': 'proto_chance', 'n': 'proto_chance_pkey'}
+Z 49
+-- together unused default
+G 00000200000000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type double precision: "x"', 'W': 'COPY proto_chance, line 4, column b: "x"'}
+Z 49
+-- together sequence
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_serial_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_serial, line 3', 's': 'public', 't': 'proto_serial', 'n': 'proto_serial_pkey'}
+Z 49
+-- together sequence value
+G 0000010000
+E {'S': 'ERROR', 'C': '22P02', 'M': 'invalid input syntax for type integer: "x"', 'W': 'COPY proto_serial, line 4, column a: "x"'}
+Z 49
+-- together sequence after
+T [('nextval', False, 0, 20, 8, -1, 0)]
+D 00010000000138
+C 53454c454354203100
+Z 49
+-- together partitions
+G 00000200000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_low_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_parts, line 3', 's': 'public', 't': 'proto_low', 'n': 'proto_low_pkey'}
+Z 49
+-- together partition
+G 00000200000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_low_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_low, line 3', 's': 'public', 't': 'proto_low', 'n': 'proto_low_pkey'}
+Z 49
+-- together outside
+G 00000200000000
+E {'S': 'ERROR', 'C': '23514', 'M': 'new row for relation "proto_low" violates partition constraint', 'D': 'Failing row contains (11, c).', 'W': 'COPY proto_low, line 3: "11\tc"', 's': 'public', 't': 'proto_low'}
+Z 49
+-- together key fails
+G 00000200000000
+E {'S': 'ERROR', 'C': '22012', 'M': 'division by zero', 'W': 'COPY proto_div, line 2'}
+Z 49
+-- together key fails after
+G 00000200000000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_div_pkey"', 'D': 'Key (a)=(1) already exists.', 'W': 'COPY proto_div, line 2', 's': 'public', 't': 'proto_div', 'n': 'proto_div_pkey'}
+Z 49
+-- together after trigger
+G 0000010000
+C 434f5059203300
+Z 49
+-- together after trigger same
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_after_pkey"', 'D': 'Key (a)=(4) already exists.', 'W': 'COPY proto_after, line 3', 's': 'public', 't': 'proto_after', 'n': 'proto_after_pkey'}
+Z 49
+-- together before trigger
+G 0000010000
+C 434f5059203300
+Z 49
+-- together before trigger same
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_before_pkey"', 'D': 'Key (a)=(4) already exists.', 'W': 'COPY proto_before, line 3: "4"', 's': 'public', 't': 'proto_before', 'n': 'proto_before_pkey'}
+Z 49
+-- together user filter
+G 0000010000
+E {'S': 'ERROR', 'C': '23505', 'M': 'duplicate key value violates unique constraint "proto_after_pkey"', 'D': 'Key (a)=(6) already exists.', 'W': 'COPY proto_after, line 3: "6"', 's': 'public', 't': 'proto_after', 'n': 'proto_after_pkey'}
+Z 49
+-- together filter
+G 0000010000
+C 434f5059203100
+Z 49
+-- together log
+T [('t', True, 2, 25, -1, -1, 0)]
+D 00010000000b414654455220524f572031
+D 00010000000b414654455220524f572032
+D 00010000000b414654455220524f572033
+D 00010000000c4245464f524520524f572031
+D 00010000000c4245464f524520524f572032
+D 00010000000c4245464f524520524f572033
+D 00010000000b414654455220524f572037
+C 53454c454354203700
+T [('a', True, 1, 23, 4, -1, 0)]
+D 00010000000131
+D 00010000000132
+D 00010000000133
+D 00010000000137
+C 53454c454354203400
+T [('a', True, 1, 23, 4, -1, 0)]
+D 00010000000131
+D 00010000000132
+D 00010000000133
+C 53454c454354203300
+Z 49
+-- together cleanup
+C 44524f50205441424c4500
+C 44524f502046554e4354494f4e00
 Z 49

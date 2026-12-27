@@ -13,6 +13,9 @@ pub(super) struct Settings {
     pub replica: Replica,
     /// Foreign keys that `DISABLE TRIGGER ALL` turned off here.
     pub silent: key_triggers::Silent,
+    /// The values of the last columns in the rows that are older than them
+    /// and so end before them. Writing all rows again empties it.
+    pub filled: Vec<types::Value>,
 }
 
 /// The index of `Index` is the one marked in its `Extra`, if it still exists.

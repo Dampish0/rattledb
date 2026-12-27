@@ -6,7 +6,7 @@
 //! transactions neither acquire SIREAD locks nor trigger 40001 here.
 //! All mutations and conflict checks run under one short mutex; there is
 //! no blocking wait in SSI. Commits are ordered by the installer lease,
-//! calling `stage_commit` before WAL publish and `finalize_commit` (or
+//! calling `stage_commit_at` before WAL publish and `finalize_commit` (or
 //! `abort`) after it.
 use crate::snapshot::{Csn, RowId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,9 +180,10 @@ struct Sxact {
     /// Writes nothing: declared so, or committed without a write.
     read_only: bool,
     /// Past the last check that can fail it. Without a `commit_csn` it is
-    /// pending: its WAL flush is under way, and the installer lease
-    /// allows only one such transaction.
+    /// pending: prepared, or its WAL flush is under way.
     committed: bool,
+    /// The CSN that a pending commit gets once it is published.
+    place: Option<Csn>,
     commit_csn: Option<Csn>,
     /// Must fail at its next read, write or commit.
     doomed: bool,
@@ -199,8 +200,8 @@ struct Sxact {
 }
 
 impl Sxact {
-    /// Its place in commit order. A pending commit follows every finished one.
-    fn order(&self) -> Csn { self.commit_csn.unwrap_or(Csn::MAX) }
+    /// Its place in commit order. A prepared one follows all others.
+    fn order(&self) -> Csn { self.commit_csn.or(self.place).unwrap_or(Csn::MAX) }
 
     fn has_any_read(&self) -> bool {
         !self.relations.is_empty()
@@ -398,7 +399,7 @@ impl Manager {
         let id = s.next_id;
         s.txns.insert(id, Sxact {
             id, pid, snapshot_csn, read_only,
-            committed: false, commit_csn: None, doomed: false, earliest_out: None,
+            committed: false, place: None, commit_csn: None, doomed: false, earliest_out: None,
             in_conflicts: BTreeSet::new(), out_conflicts: BTreeSet::new(),
             relations: BTreeSet::new(), tuples: BTreeMap::new(),
             index_all: BTreeSet::new(), ranges: BTreeMap::new(),
@@ -461,6 +462,11 @@ impl Manager {
     /// replace what `check_write` collected. Each active pivot that this
     /// commit turns into a dangerous structure is doomed.
     pub fn stage_commit(&self, id: u64, writes: WriteSet) -> Result<(), SqlError> {
+        self.stage_commit_at(id, writes, None)
+    }
+
+    /// Several commits can be pending, in the order of the `csn` they get.
+    pub fn stage_commit_at(&self, id: u64, writes: WriteSet, csn: Option<Csn>) -> Result<(), SqlError> {
         let mut s = self.lock();
         s.active(id, Reason::DoomedCommit)?;
         if !writes.is_empty() { s.check_readers(id, &writes)?; }
@@ -475,6 +481,7 @@ impl Manager {
         }
         if let Some(tx) = s.txns.get_mut(&id) {
             tx.committed = true;
+            tx.place = csn;
             tx.read_only |= writes.is_empty();
             tx.earliest_out = earliest_out;
             tx.writes = writes;
@@ -492,7 +499,7 @@ impl Manager {
     }
 
     /// Commit a transaction that wrote nothing. It needs no lease and never
-    /// becomes pending, so the writer that holds the lease stays the only one.
+    /// becomes pending.
     pub fn commit_read_only(&self, id: u64, csn: Csn) -> Result<(), SqlError> {
         let mut s = self.lock();
         let tx = s.active(id, Reason::DoomedCommit)?;
@@ -809,6 +816,23 @@ mod tests {
         let t1 = m.begin(4, 2, false);
         assert!(m.read_tuple(t1, 10, rid(10, 2)).is_ok());
         assert!(refused(m.stage_commit(pivot, ws_tuple(10, 2))));
+    }
+
+    /// reader --rw--> pivot --rw--> t3, where t3 and then the pivot wait for
+    /// their sync together. t3 is forgotten, but not that it came first.
+    #[test]
+    fn two_pending_commits_keep_their_order() {
+        let m = Manager::default();
+        let t3 = m.begin(1, 1, false);
+        let pivot = m.begin(2, 1, false);
+        assert!(m.read_tuple(pivot, 10, rid(10, 1)).is_ok());
+        assert!(m.stage_commit_at(t3, ws_tuple(10, 1), Some(2)).is_ok());
+        assert!(m.stage_commit_at(pivot, ws_tuple(10, 2), Some(3)).is_ok());
+        m.finalize_commit(t3, 2);
+        let reader = m.begin(3, 2, false);
+        m.finalize_commit(pivot, 3);
+        assert!(m.tracked() == 2);
+        assert!(refused(m.read_tuple(reader, 10, rid(10, 2))));
     }
 
     /// A transaction that was aborted here cannot go on unprotected.

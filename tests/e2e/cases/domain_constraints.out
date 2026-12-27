@@ -1,0 +1,380 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create schema dz;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+set search_path to dz;
+--
+tag: SET
+
+=== #3 (line 5)
+create domain a1 as int constraint foo not null;
+--
+tag: CREATE DOMAIN
+
+=== #4 (line 6)
+create domain a2 as int not null check (value > 0);
+--
+tag: CREATE DOMAIN
+
+=== #5 (line 7)
+create domain a3 as varchar(5)[];
+--
+tag: CREATE DOMAIN
+
+=== #6 (line 8)
+create domain a4 as numeric(6, 2);
+--
+tag: CREATE DOMAIN
+
+=== #7 (line 9)
+create domain a5 as varchar(7) collate "C";
+--
+tag: CREATE DOMAIN
+
+=== #8 (line 10)
+create domain a6 as a4;
+--
+tag: CREATE DOMAIN
+
+=== #9 (line 11)
+create domain a7 as timestamp(3);
+--
+tag: CREATE DOMAIN
+
+=== #10 (line 12)
+create domain a8 as interval day to second(2);
+--
+tag: CREATE DOMAIN
+
+=== #11 (line 13)
+create type e1 as enum ('x');
+--
+tag: CREATE TYPE
+
+=== #12 (line 14)
+create domain a9 as e1;
+--
+tag: CREATE DOMAIN
+
+=== #13 (line 15)
+create domain b1 as e1[];
+--
+tag: CREATE DOMAIN
+
+=== #14 (line 16)
+create domain b2 as oid;
+--
+tag: CREATE DOMAIN
+
+=== #15 (line 17)
+create domain b3 as a6[];
+--
+tag: CREATE DOMAIN
+
+=== #16 (line 18)
+create domain b4 as text default 'q';
+--
+tag: CREATE DOMAIN
+
+=== #17 (line 19)
+create domain b5 as bit(3);
+--
+tag: CREATE DOMAIN
+
+=== #18 (line 20)
+create domain b6 as name;
+--
+tag: CREATE DOMAIN
+
+=== #19 (line 21)
+select conname, contype, convalidated, conrelid, conindid, conparentid, conislocal, coninhcount, conkey, conbin is null as bare, contypid::regtype::text, pg_get_constraintdef(oid), condeferrable from pg_constraint where connamespace = 'dz'::regnamespace order by 1;
+--
+columns: conname (name 19) | contype (char 18) | convalidated (bool 16) | conrelid (oid 26) | conindid (oid 26) | conparentid (oid 26) | conislocal (bool 16) | coninhcount (int2 21) | conkey (? 1005) | bare (bool 16) | contypid (text 25) | pg_get_constraintdef (text 25) | condeferrable (bool 16)
+row: a2_check | c | t | 0 | 0 | 0 | t | 0 | NULL | f | a2 | CHECK ((VALUE > 0)) | f
+row: a2_not_null | n | t | 0 | 0 | 0 | t | 0 | NULL | t | a2 | NOT NULL | f
+row: foo | n | t | 0 | 0 | 0 | t | 0 | NULL | t | a1 | NOT NULL | f
+tag: SELECT 3
+
+=== #20 (line 22)
+select typname, typbasetype::regtype::text, typtypmod, typndims, typnotnull, format_type(typbasetype, typtypmod) from pg_type where typnamespace = 'dz'::regnamespace and typtype = 'd' order by 1;
+--
+columns: typname (name 19) | typbasetype (text 25) | typtypmod (int4 23) | typndims (int4 23) | typnotnull (bool 16) | format_type (text 25)
+row: a1 | integer | -1 | 0 | t | integer
+row: a2 | integer | -1 | 0 | t | integer
+row: a3 | character varying[] | 9 | 1 | f | character varying(5)[]
+row: a4 | numeric | 393222 | 0 | f | numeric(6,2)
+row: a5 | character varying | 11 | 0 | f | character varying(7)
+row: a6 | a4 | -1 | 0 | f | a4
+row: a7 | timestamp without time zone | 3 | 0 | f | timestamp(3) without time zone
+row: a8 | interval | 470286338 | 0 | f | interval day to second(2)
+row: a9 | e1 | -1 | 0 | f | e1
+row: b1 | e1[] | -1 | 1 | f | e1[]
+row: b2 | oid | -1 | 0 | f | oid
+row: b3 | a6[] | -1 | 1 | f | a6[]
+row: b4 | text | -1 | 0 | f | text
+row: b5 | bit | 3 | 0 | f | bit(3)
+row: b6 | name | -1 | 0 | f | name
+tag: SELECT 15
+
+=== #21 (line 23)
+alter domain a1 drop constraint foo;
+--
+tag: ALTER DOMAIN
+
+=== #22 (line 24)
+alter domain a2 drop constraint a2_not_null;
+--
+tag: ALTER DOMAIN
+
+=== #23 (line 25)
+alter domain a2 add constraint bar not null;
+--
+tag: ALTER DOMAIN
+
+=== #24 (line 26)
+alter domain a2 add constraint bar not null;
+--
+tag: ALTER DOMAIN
+
+=== #25 (line 27)
+alter domain a2 set not null;
+--
+tag: ALTER DOMAIN
+
+=== #26 (line 28)
+alter domain a2 add constraint baz not null;
+--
+tag: ALTER DOMAIN
+
+=== #27 (line 29)
+comment on constraint bar on domain a2 is 'renamed below';
+--
+tag: COMMENT
+
+=== #28 (line 30)
+alter domain a2 rename constraint bar to bax;
+--
+tag: ALTER DOMAIN
+
+=== #29 (line 31)
+select conname, contypid::regtype::text, obj_description(oid, 'pg_constraint') from pg_constraint where connamespace = 'dz'::regnamespace order by 1;
+--
+columns: conname (name 19) | contypid (text 25) | obj_description (text 25)
+row: a2_check | a2 | NULL
+row: bax | a2 | renamed below
+tag: SELECT 2
+
+=== #30 (line 32)
+alter domain a2 rename constraint bar to bay;
+--
+ERROR 42704 constraint "bar" for domain a2 does not exist
+
+=== #31 (line 33)
+alter domain a2 rename constraint bax to a2_check;
+--
+ERROR 42710 constraint "a2_check" for domain a2 already exists
+
+=== #32 (line 34)
+alter domain a2 rename constraint a2_check to positive;
+--
+tag: ALTER DOMAIN
+
+=== #33 (line 35)
+select null::a2;
+--
+ERROR 23502 domain a2 does not allow null values
+
+=== #34 (line 36)
+select 0::a2;
+--
+ERROR 23514 value for domain a2 violates check constraint "positive"
+
+=== #35 (line 37)
+alter domain a2 drop not null;
+--
+tag: ALTER DOMAIN
+
+=== #36 (line 38)
+select null::a2 is null as allowed;
+--
+columns: allowed (bool 16)
+row: t
+tag: SELECT 1
+
+=== #37 (line 39)
+alter domain a1 add constraint a1_check not null;
+--
+tag: ALTER DOMAIN
+
+=== #38 (line 40)
+alter domain a1 add check (value > 1);
+--
+tag: ALTER DOMAIN
+
+=== #39 (line 41)
+alter domain a1 add constraint a1_check check (value > 1);
+--
+ERROR 42710 constraint "a1_check" for domain "a1" already exists
+
+=== #40 (line 42)
+select conname, contypid::regtype::text, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'dz'::regnamespace order by 1;
+--
+columns: conname (name 19) | contypid (text 25) | pg_get_constraintdef (text 25)
+row: a1_check | a1 | NOT NULL
+row: a1_check1 | a1 | CHECK ((VALUE > 1))
+row: positive | a2 | CHECK ((VALUE > 0))
+tag: SELECT 3
+
+=== #41 (line 43)
+alter domain a1 drop constraint nope;
+--
+ERROR 42704 constraint "nope" of domain "a1" does not exist
+
+=== #42 (line 44)
+alter domain a1 drop constraint if exists nope;
+--
+notice: NOTICE 00000 constraint "nope" of domain "a1" does not exist, skipping
+tag: ALTER DOMAIN
+
+=== #43 (line 45)
+create domain c1 as int constraint x not null constraint y check (value > 1) constraint z null;
+--
+ERROR 42601 conflicting NULL/NOT NULL constraints
+
+=== #44 (line 46)
+create domain c1 as int null not null;
+--
+ERROR 42601 conflicting NULL/NOT NULL constraints
+
+=== #45 (line 47)
+create domain c1 as int constraint x not null constraint x check (value > 1);
+--
+ERROR 42710 constraint "x" for domain "c1" already exists
+
+=== #46 (line 48)
+create domain c1 as int not null constraint c1_not_null check (value > 1);
+--
+ERROR 42710 constraint "c1_not_null" for domain "c1" already exists
+
+=== #47 (line 49)
+create domain c1 as int constraint c1_not_null check (value > 1) not null;
+--
+tag: CREATE DOMAIN
+
+=== #48 (line 50)
+select conname, contype from pg_constraint where contypid = 'c1'::regtype order by 1;
+--
+columns: conname (name 19) | contype (char 18)
+row: c1_not_null | c
+row: c1_not_null1 | n
+tag: SELECT 2
+
+=== #49 (line 51)
+select domain_name::text, data_type::text, character_maximum_length::int, character_octet_length::int, collation_schema::text, collation_name::text, numeric_precision::int, numeric_precision_radix::int, numeric_scale::int, datetime_precision::int, interval_type::text, domain_default::text, udt_schema::text, udt_name::text, dtd_identifier::text from information_schema.domains where domain_schema = 'dz' order by domain_name;
+--
+columns: domain_name (text 25) | data_type (text 25) | character_maximum_length (int4 23) | character_octet_length (int4 23) | collation_schema (text 25) | collation_name (text 25) | numeric_precision (int4 23) | numeric_precision_radix (int4 23) | numeric_scale (int4 23) | datetime_precision (int4 23) | interval_type (text 25) | domain_default (text 25) | udt_schema (text 25) | udt_name (text 25) | dtd_identifier (text 25)
+row: a1 | integer | NULL | NULL | NULL | NULL | 32 | 2 | 0 | NULL | NULL | NULL | pg_catalog | int4 | 1
+row: a2 | integer | NULL | NULL | NULL | NULL | 32 | 2 | 0 | NULL | NULL | NULL | pg_catalog | int4 | 1
+row: a3 | character varying[] | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | _varchar | 1
+row: a4 | numeric | NULL | NULL | NULL | NULL | 6 | 10 | 2 | NULL | NULL | NULL | pg_catalog | numeric | 1
+row: a5 | character varying | 7 | 28 | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | varchar | 1
+row: a6 | USER-DEFINED | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | dz | a4 | 1
+row: a7 | timestamp without time zone | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 3 | NULL | NULL | pg_catalog | timestamp | 1
+row: a8 | interval | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 2 | DAY TO SECOND(2) | NULL | pg_catalog | interval | 1
+row: a9 | USER-DEFINED | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | dz | e1 | 1
+row: b1 | USER-DEFINED | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | dz | _e1 | 1
+row: b2 | oid | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | oid | 1
+row: b3 | USER-DEFINED | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | dz | _a6 | 1
+row: b4 | text | NULL | 1073741824 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | 'q'::text | pg_catalog | text | 1
+row: b5 | bit | 3 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | bit | 1
+row: b6 | name | NULL | NULL | pg_catalog | C | NULL | NULL | NULL | NULL | NULL | NULL | pg_catalog | name | 1
+row: c1 | integer | NULL | NULL | NULL | NULL | 32 | 2 | 0 | NULL | NULL | NULL | pg_catalog | int4 | 1
+tag: SELECT 16
+
+=== #50 (line 52)
+select constraint_name::text, domain_name::text, is_deferrable::text from information_schema.domain_constraints where domain_schema = 'dz' order by 1;
+--
+columns: constraint_name (text 25) | domain_name (text 25) | is_deferrable (text 25)
+row: a1_check | a1 | NO
+row: a1_check1 | a1 | NO
+row: c1_not_null | c1 | NO
+row: c1_not_null1 | c1 | NO
+row: positive | a2 | NO
+tag: SELECT 5
+
+=== #51 (line 53)
+select constraint_name::text, check_clause::text from information_schema.check_constraints where constraint_schema = 'dz' order by 1;
+--
+columns: constraint_name (text 25) | check_clause (text 25)
+row: a1_check | VALUE IS NOT NULL
+row: a1_check1 | "(VALUE > 1)"
+row: c1_not_null | "(VALUE > 1)"
+row: c1_not_null1 | VALUE IS NOT NULL
+row: positive | "(VALUE > 0)"
+tag: SELECT 5
+
+=== #52 (line 54)
+create table p (a int primary key, b int, unique (b, a));
+--
+tag: CREATE TABLE
+
+=== #53 (line 55)
+create table k (x int references p, y int, z int, constraint q foreign key (y, z) references p (b, a), constraint lt check (x < y));
+--
+tag: CREATE TABLE
+
+=== #54 (line 56)
+select table_name::text, column_name::text, constraint_name::text from information_schema.constraint_column_usage where table_schema = 'dz' order by 1, 2, 3;
+--
+columns: table_name (text 25) | column_name (text 25) | constraint_name (text 25)
+row: k | x | lt
+row: k | y | lt
+row: p | a | k_x_fkey
+row: p | a | p_b_a_key
+row: p | a | p_pkey
+row: p | a | q
+row: p | b | p_b_a_key
+row: p | b | q
+tag: SELECT 8
+
+=== #55 (line 57)
+select table_name::text, constraint_name::text from information_schema.constraint_table_usage where table_schema = 'dz' order by 1, 2;
+--
+columns: table_name (text 25) | constraint_name (text 25)
+row: p | k_x_fkey
+row: p | p_b_a_key
+row: p | p_pkey
+row: p | q
+tag: SELECT 4
+
+=== #56 (line 58)
+create table w (i int generated always as identity, t text, v varchar(4), n a1, m b4, o varchar[]);
+--
+tag: CREATE TABLE
+
+=== #57 (line 59)
+select column_name::text, is_nullable::text, identity_cycle::text, character_maximum_length::int, character_octet_length::int, numeric_precision::int from information_schema.columns where table_schema = 'dz' and table_name = 'w' order by ordinal_position;
+--
+columns: column_name (text 25) | is_nullable (text 25) | identity_cycle (text 25) | character_maximum_length (int4 23) | character_octet_length (int4 23) | numeric_precision (int4 23)
+row: i | NO | NO | NULL | NULL | 32
+row: t | YES | NO | NULL | 1073741824 | NULL
+row: v | YES | NO | 4 | 16 | NULL
+row: n | NO | NO | NULL | NULL | 32
+row: m | YES | NO | NULL | 1073741824 | NULL
+row: o | YES | NO | NULL | NULL | NULL
+tag: SELECT 6
+
+=== #58 (line 60)
+set client_min_messages to warning;
+--
+tag: SET
+
+=== #59 (line 61)
+drop schema dz cascade;
+--
+tag: DROP SCHEMA

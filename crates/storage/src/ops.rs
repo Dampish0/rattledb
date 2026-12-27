@@ -13,7 +13,13 @@ pub enum PageOp {
     FullImage(Box<Page>),
     /// Idempotent logical undo, retaining the old line pointer count.
     Restore { slot: u16, slots: u16, tuple: Option<Vec<u8>> },
+    /// Idempotent undo of a run of inserts, which filled the vacant slots
+    /// `used` and appended all from `slots` on.
+    Vacate { slots: u16, used: Vec<u16> },
 }
+
+/// What the payload of a `FullImage` has before the page.
+pub const IMAGE: &[u8] = &[6];
 
 impl PageOp {
     /// Append one payload. Lengths allow the decoder to reject even a
@@ -46,6 +52,13 @@ impl PageOp {
                 } else {
                     out.extend_from_slice(&u16::MAX.to_le_bytes());
                 }
+            }
+            PageOp::Vacate { slots, used } => {
+                out.push(8);
+                out.extend_from_slice(&slots.to_le_bytes());
+                // Counted, so that a record cut short is refused.
+                out.extend_from_slice(&(used.len() as u16).to_le_bytes());
+                for slot in used { out.extend_from_slice(&slot.to_le_bytes()); }
             }
         }
     }
@@ -87,6 +100,14 @@ impl PageOp {
                 };
                 Ok(PageOp::Restore { slot, slots, tuple })
             }
+            [8, a, b, c, d, list @ ..] => {
+                let mut used = Vec::new();
+                for pair in list.chunks(2) {
+                    match pair { [x, y] => used.push(u16::from_le_bytes([*x, *y])), _ => return Err(corrupt()) }
+                }
+                if used.len() != u16::from_le_bytes([*c, *d]) as usize { return Err(corrupt()); }
+                Ok(PageOp::Vacate { slots: u16::from_le_bytes([*a, *b]), used })
+            }
             _ => Err(corrupt()),
         }
     }
@@ -127,6 +148,7 @@ pub fn apply(p: &mut Page, op: &PageOp, lsn: u64) -> Result<(), SqlError> {
         PageOp::Restore { slot, slots, tuple } => {
             heap_page::restore(p, *slot, *slots, tuple.as_deref())?;
         }
+        PageOp::Vacate { slots, used } => heap_page::vacate(p, *slots, used)?,
         PageOp::FullImage(image) => {
             validate(image)?;
             p.copy_from_slice(image.as_slice());
@@ -157,6 +179,8 @@ mod tests {
     fn replay() {
         round_trip(&PageOp::Restore { slot: 1, slots: 2, tuple: Some(b"old".to_vec()) });
         round_trip(&PageOp::Restore { slot: 0, slots: 0, tuple: None });
+        round_trip(&PageOp::Vacate { slots: 7, used: vec![] });
+        round_trip(&PageOp::Vacate { slots: 700, used: vec![0, 5, 513] });
         let mut original = [0; PAGE_SIZE];
         heap_page::init(&mut original);
         assert!(heap_page::insert(&mut original, b"a") == Ok(Some(0)));

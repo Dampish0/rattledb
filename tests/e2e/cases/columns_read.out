@@ -1,0 +1,640 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+CREATE TABLE cr (id int, a int, b text, c numeric, d date, e int[], f jsonb, g boolean, h text COLLATE "C");
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+INSERT INTO cr SELECT i, i % 3, 'b' || i, i / 2.0, date '2026-01-01' + i, ARRAY[i, i + 1], jsonb_build_object('k', i), i % 2 = 0, 'h' || (9 - i) FROM generate_series(1, 8) i;
+--
+tag: INSERT 0 8
+
+=== #3 (line 4)
+INSERT INTO cr (id) VALUES (9);
+--
+tag: INSERT 0 1
+
+=== #4 (line 5)
+CREATE TABLE cs (id int, x text, y int, z text);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+INSERT INTO cs VALUES (1, 'one', 10, 'p'), (2, 'two', 20, 'q'), (3, 'three', 30, 'r'), (11, 'eleven', 1, 's');
+--
+tag: INSERT 0 4
+
+=== #6 (line 7)
+SELECT count(*) FROM cr;
+--
+columns: count (int8 20)
+row: 9
+tag: SELECT 1
+
+=== #7 (line 8)
+SELECT count(b) FROM cr;
+--
+columns: count (int8 20)
+row: 8
+tag: SELECT 1
+
+=== #8 (line 9)
+SELECT id FROM cr WHERE c > 3 ORDER BY id;
+--
+columns: id (int4 23)
+row: 7
+row: 8
+tag: SELECT 2
+
+=== #9 (line 10)
+SELECT id FROM cr WHERE f @> '{"k": 4}';
+--
+columns: id (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #10 (line 11)
+SELECT id FROM cr WHERE 5 = ANY (e) ORDER BY id;
+--
+columns: id (int4 23)
+row: 4
+row: 5
+tag: SELECT 2
+
+=== #11 (line 12)
+SELECT id FROM cr WHERE a = 1 AND g ORDER BY id;
+--
+columns: id (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #12 (line 13)
+SELECT id FROM cr ORDER BY h NULLS FIRST;
+--
+columns: id (int4 23)
+row: 9
+row: 8
+row: 7
+row: 6
+row: 5
+row: 4
+row: 3
+row: 2
+row: 1
+tag: SELECT 9
+
+=== #13 (line 14)
+SELECT id FROM cr ORDER BY h DESC LIMIT 3;
+--
+columns: id (int4 23)
+row: 9
+row: 1
+row: 2
+tag: SELECT 3
+
+=== #14 (line 15)
+SELECT DISTINCT a FROM cr ORDER BY a;
+--
+columns: a (int4 23)
+row: 0
+row: 1
+row: 2
+row: NULL
+tag: SELECT 4
+
+=== #15 (line 16)
+SELECT DISTINCT ON (a) a, b FROM cr ORDER BY a, c DESC;
+--
+columns: a (int4 23) | b (text 25)
+row: 0 | b6
+row: 1 | b7
+row: 2 | b8
+row: NULL | NULL
+tag: SELECT 4
+
+=== #16 (line 17)
+SELECT count(*) FROM cr GROUP BY a ORDER BY a;
+--
+columns: count (int8 20)
+row: 2
+row: 3
+row: 3
+row: 1
+tag: SELECT 4
+
+=== #17 (line 18)
+SELECT a FROM cr GROUP BY a HAVING sum(c) > 5 ORDER BY 1;
+--
+columns: a (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #18 (line 19)
+SELECT a, sum(c) FROM cr GROUP BY ROLLUP (a) ORDER BY a, 2;
+--
+columns: a (int4 23) | sum (numeric 1700)
+row: 0 | 4.5000000000000000
+row: 1 | 6.00000000000000000000
+row: 2 | 7.50000000000000000000
+row: NULL | 18.00000000000000000000
+row: NULL | NULL
+tag: SELECT 5
+
+=== #19 (line 20)
+SELECT count(*) FILTER (WHERE d > date '2026-01-05') FROM cr;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #20 (line 21)
+SELECT string_agg(b, ',' ORDER BY h) FROM cr;
+--
+columns: string_agg (text 25)
+row: b8,b7,b6,b5,b4,b3,b2,b1
+tag: SELECT 1
+
+=== #21 (line 22)
+SELECT string_agg(b, h ORDER BY id) FROM cr;
+--
+columns: string_agg (text 25)
+row: b1h7b2h6b3h5b4h4b5h3b6h2b7h1b8
+tag: SELECT 1
+
+=== #22 (line 23)
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY c) FROM cr;
+--
+columns: percentile_disc (numeric 1700)
+row: 2.0000000000000000
+tag: SELECT 1
+
+=== #23 (line 24)
+SELECT rank('h4') WITHIN GROUP (ORDER BY h) FROM cr;
+--
+columns: rank (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #24 (line 25)
+SELECT id, row_number() OVER (PARTITION BY a ORDER BY h) FROM cr ORDER BY id;
+--
+columns: id (int4 23) | row_number (int8 20)
+row: 1 | 3
+row: 2 | 3
+row: 3 | 2
+row: 4 | 2
+row: 5 | 2
+row: 6 | 1
+row: 7 | 1
+row: 8 | 1
+row: 9 | 1
+tag: SELECT 9
+
+=== #25 (line 26)
+SELECT id, sum(c) OVER (ORDER BY d ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM cr ORDER BY id;
+--
+columns: id (int4 23) | sum (numeric 1700)
+row: 1 | 0.50000000000000000000
+row: 2 | 1.50000000000000000000
+row: 3 | 2.50000000000000000000
+row: 4 | 3.5000000000000000
+row: 5 | 4.5000000000000000
+row: 6 | 5.5000000000000000
+row: 7 | 6.5000000000000000
+row: 8 | 7.5000000000000000
+row: 9 | 4.0000000000000000
+tag: SELECT 9
+
+=== #26 (line 27)
+SELECT id, count(*) FILTER (WHERE g) OVER (ORDER BY id) FROM cr ORDER BY id;
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 0
+row: 2 | 1
+row: 3 | 1
+row: 4 | 2
+row: 5 | 2
+row: 6 | 3
+row: 7 | 3
+row: 8 | 4
+row: 9 | 4
+tag: SELECT 9
+
+=== #27 (line 28)
+SELECT id, lag(b, 1, h) OVER (ORDER BY id) FROM cr ORDER BY id;
+--
+columns: id (int4 23) | lag (text 25)
+row: 1 | h8
+row: 2 | b1
+row: 3 | b2
+row: 4 | b3
+row: 5 | b4
+row: 6 | b5
+row: 7 | b6
+row: 8 | b7
+row: 9 | b8
+tag: SELECT 9
+
+=== #28 (line 29)
+SELECT id, CASE WHEN g THEN b ELSE h END FROM cr ORDER BY id;
+--
+columns: id (int4 23) | h (text 25)
+row: 1 | h8
+row: 2 | b2
+row: 3 | h6
+row: 4 | b4
+row: 5 | h4
+row: 6 | b6
+row: 7 | h2
+row: 8 | b8
+row: 9 | NULL
+tag: SELECT 9
+
+=== #29 (line 30)
+SELECT cr::text FROM cr WHERE id = 2;
+--
+columns: cr (text 25)
+row: "(2,2,b2,1.00000000000000000000,2026-01-03,\"{2,3}\",\"{\"\"k\"\": 2}\",t,h7)"
+tag: SELECT 1
+
+=== #30 (line 31)
+SELECT to_jsonb(cr) FROM cr WHERE id = 3;
+--
+columns: to_jsonb (? 3802)
+row: "{\"a\": 0, \"b\": \"b3\", \"c\": 1.5000000000000000, \"d\": \"2026-01-04\", \"e\": [3, 4], \"f\": {\"k\": 3}, \"g\": false, \"h\": \"h6\", \"id\": 3}"
+tag: SELECT 1
+
+=== #31 (line 32)
+SELECT count(cr) FROM cr;
+--
+columns: count (int8 20)
+row: 9
+tag: SELECT 1
+
+=== #32 (line 33)
+SELECT cr IS NULL FROM cr WHERE id = 9;
+--
+columns: ?column? (bool 16)
+row: f
+tag: SELECT 1
+
+=== #33 (line 34)
+SELECT id, (SELECT x FROM cs WHERE cs.id = cr.a) FROM cr ORDER BY id;
+--
+columns: id (int4 23) | x (text 25)
+row: 1 | one
+row: 2 | two
+row: 3 | NULL
+row: 4 | one
+row: 5 | two
+row: 6 | NULL
+row: 7 | one
+row: 8 | two
+row: 9 | NULL
+tag: SELECT 9
+
+=== #34 (line 35)
+SELECT id FROM cr WHERE EXISTS (SELECT 1 FROM cs WHERE cs.y = cr.id * 10) ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+tag: SELECT 3
+
+=== #35 (line 36)
+SELECT id FROM cr WHERE (a, g) IN (SELECT id, true FROM cs) ORDER BY id;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+row: 8
+tag: SELECT 3
+
+=== #36 (line 37)
+SELECT cr.id FROM cr JOIN cs ON cs.id = cr.a ORDER BY cr.id;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 4
+row: 5
+row: 7
+row: 8
+tag: SELECT 6
+
+=== #37 (line 38)
+SELECT cr.id, z FROM cr JOIN cs ON cs.id = cr.a AND cs.y > cr.c * 5 ORDER BY 1, 2;
+--
+columns: id (int4 23) | z (text 25)
+row: 1 | p
+row: 2 | q
+row: 5 | q
+tag: SELECT 3
+
+=== #38 (line 39)
+SELECT cr.id, x FROM cr LEFT JOIN cs ON cs.id = cr.a AND length(cr.b) = 2 ORDER BY 1;
+--
+columns: id (int4 23) | x (text 25)
+row: 1 | one
+row: 2 | two
+row: 3 | NULL
+row: 4 | one
+row: 5 | two
+row: 6 | NULL
+row: 7 | one
+row: 8 | two
+row: 9 | NULL
+tag: SELECT 9
+
+=== #39 (line 40)
+SELECT cr.id, x FROM cr RIGHT JOIN cs ON cs.id = cr.a ORDER BY 1, 2;
+--
+columns: id (int4 23) | x (text 25)
+row: 1 | one
+row: 2 | two
+row: 4 | one
+row: 5 | two
+row: 7 | one
+row: 8 | two
+row: NULL | eleven
+row: NULL | three
+tag: SELECT 8
+
+=== #40 (line 41)
+SELECT id, b, x FROM cr FULL JOIN cs USING (id) ORDER BY id;
+--
+columns: id (int4 23) | b (text 25) | x (text 25)
+row: 1 | b1 | one
+row: 2 | b2 | two
+row: 3 | b3 | three
+row: 4 | b4 | NULL
+row: 5 | b5 | NULL
+row: 6 | b6 | NULL
+row: 7 | b7 | NULL
+row: 8 | b8 | NULL
+row: 9 | NULL | NULL
+row: 11 | NULL | eleven
+tag: SELECT 10
+
+=== #41 (line 42)
+SELECT count(*) FROM cr NATURAL JOIN cs;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #42 (line 43)
+SELECT x FROM cr, cs WHERE cr.a = cs.id AND cr.c = 1 ORDER BY x;
+--
+columns: x (text 25)
+row: two
+tag: SELECT 1
+
+=== #43 (line 44)
+SELECT k.z FROM cr, cs, cs k WHERE cr.a = k.id AND k.y = cs.y AND cr.id = 5;
+--
+columns: z (text 25)
+row: q
+tag: SELECT 1
+
+=== #44 (line 45)
+SELECT cr.id, l.x FROM cr, LATERAL (SELECT x FROM cs WHERE cs.y = cr.c * 10 LIMIT 1) l ORDER BY 1;
+--
+columns: id (int4 23) | x (text 25)
+row: 2 | one
+row: 4 | two
+row: 6 | three
+tag: SELECT 3
+
+=== #45 (line 46)
+SELECT cr.id, l FROM cr, LATERAL unnest(cr.e) l WHERE cr.id < 3 ORDER BY 1, 2;
+--
+columns: id (int4 23) | l (int4 23)
+row: 1 | 1
+row: 1 | 2
+row: 2 | 2
+row: 2 | 3
+tag: SELECT 4
+
+=== #46 (line 47)
+SELECT cr.id, k.x FROM cr LEFT JOIN (cs JOIN cs k USING (id)) ON cs.id = cr.a ORDER BY 1;
+--
+columns: id (int4 23) | x (text 25)
+row: 1 | one
+row: 2 | two
+row: 3 | NULL
+row: 4 | one
+row: 5 | two
+row: 6 | NULL
+row: 7 | one
+row: 8 | two
+row: 9 | NULL
+tag: SELECT 9
+
+=== #47 (line 48)
+SELECT id, unnest(e) FROM cr WHERE id < 3 ORDER BY 1, 2;
+--
+columns: id (int4 23) | unnest (int4 23)
+row: 1 | 1
+row: 1 | 2
+row: 2 | 2
+row: 2 | 3
+tag: SELECT 4
+
+=== #48 (line 49)
+SELECT t.id FROM (SELECT id, b, h FROM cr) t WHERE t.h = 'h2';
+--
+columns: id (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #49 (line 50)
+WITH w AS (SELECT * FROM cr) SELECT id FROM w WHERE b = 'b6';
+--
+columns: id (int4 23)
+row: 6
+tag: SELECT 1
+
+=== #50 (line 51)
+SELECT id FROM cr WHERE a = 2 UNION ALL SELECT id FROM cs WHERE z = 's' ORDER BY 1;
+--
+columns: id (int4 23)
+row: 2
+row: 5
+row: 8
+row: 11
+tag: SELECT 4
+
+=== #51 (line 52)
+SELECT xmin IS NOT NULL, id FROM cr WHERE b = 'b1';
+--
+columns: ?column? (bool 16) | id (int4 23)
+row: t | 1
+tag: SELECT 1
+
+=== #52 (line 53)
+SELECT tableoid::regclass, count(*) FROM cr WHERE h = 'h1' GROUP BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20)
+row: cr | 1
+tag: SELECT 1
+
+=== #53 (line 54)
+SELECT id FROM cr WHERE b = 'b7' FOR UPDATE;
+--
+columns: id (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #54 (line 55)
+CREATE FUNCTION cr_b(cr) RETURNS text LANGUAGE sql AS 'SELECT $1.b || $1.h';
+--
+tag: CREATE FUNCTION
+
+=== #55 (line 56)
+SELECT cr_b(cr) FROM cr WHERE id = 4;
+--
+columns: cr_b (text 25)
+row: b4h5
+tag: SELECT 1
+
+=== #56 (line 57)
+SELECT cr.cr_b FROM cr WHERE a = 0 ORDER BY id;
+--
+columns: cr_b (text 25)
+row: b3h6
+row: b6h3
+tag: SELECT 2
+
+=== #57 (line 58)
+CREATE TABLE cr_child (extra text) INHERITS (cr);
+--
+tag: CREATE TABLE
+
+=== #58 (line 59)
+INSERT INTO cr_child VALUES (20, 1, 'child', 2, NULL, NULL, NULL, true, 'hc', 'x');
+--
+tag: INSERT 0 1
+
+=== #59 (line 60)
+SELECT id FROM cr WHERE h > 'h7' ORDER BY id;
+--
+columns: id (int4 23)
+row: 1
+row: 20
+tag: SELECT 2
+
+=== #60 (line 61)
+SELECT count(*), sum(c) FROM cr WHERE g;
+--
+columns: count (int8 20) | sum (numeric 1700)
+row: 5 | 12.00000000000000000000
+tag: SELECT 1
+
+=== #61 (line 62)
+UPDATE cr SET a = 7 FROM cs WHERE cs.id = cr.id AND cs.z = 'q' RETURNING cr.id, cr.b, cs.x;
+--
+columns: id (int4 23) | b (text 25) | x (text 25)
+row: 2 | b2 | two
+tag: UPDATE 1
+
+=== #62 (line 63)
+DELETE FROM cr USING cs WHERE cs.id = cr.id AND cs.x = 'three' RETURNING cr.*;
+--
+columns: id (int4 23) | a (int4 23) | b (text 25) | c (numeric 1700) | d (date 1082) | e (? 1007) | f (? 3802) | g (bool 16) | h (text 25)
+row: 3 | 0 | b3 | 1.5000000000000000 | 2026-01-04 | {3,4} | "{\"k\": 3}" | f | h6
+tag: DELETE 1
+
+=== #63 (line 64)
+SELECT * FROM cr WHERE id = 2;
+--
+columns: id (int4 23) | a (int4 23) | b (text 25) | c (numeric 1700) | d (date 1082) | e (? 1007) | f (? 3802) | g (bool 16) | h (text 25)
+row: 2 | 7 | b2 | 1.00000000000000000000 | 2026-01-03 | {2,3} | "{\"k\": 2}" | t | h7
+tag: SELECT 1
+
+=== #64 (line 65)
+SELECT x.tableoid::regclass, x.extname, n.nspname FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace WHERE x.extname = 'plpgsql';
+--
+columns: tableoid (? 2205) | extname (name 19) | nspname (name 19)
+row: pg_extension | plpgsql | pg_catalog
+tag: SELECT 1
+
+=== #65 (line 66)
+SELECT c.tableoid::regclass, c.relname, n.nspname FROM pg_class c, pg_namespace n WHERE n.oid = c.relnamespace AND c.relname = 'cs';
+--
+columns: tableoid (? 2205) | relname (name 19) | nspname (name 19)
+row: pg_class | cs | public
+tag: SELECT 1
+
+=== #66 (line 67)
+CREATE TABLE ck (a int, b text, c int);
+--
+tag: CREATE TABLE
+
+=== #67 (line 68)
+CREATE TABLE ck1 (c int, b text, a int);
+--
+tag: CREATE TABLE
+
+=== #68 (line 69)
+ALTER TABLE ck1 INHERIT ck;
+--
+tag: ALTER TABLE
+
+=== #69 (line 70)
+INSERT INTO ck1 VALUES (200, 'two', 2);
+--
+tag: INSERT 0 1
+
+=== #70 (line 71)
+INSERT INTO ck VALUES (1, 'one', 100), (11, 'eleven', 1100);
+--
+tag: INSERT 0 2
+
+=== #71 (line 72)
+SELECT c FROM ck ORDER BY c;
+--
+columns: c (int4 23)
+row: 100
+row: 200
+row: 1100
+tag: SELECT 3
+
+=== #72 (line 73)
+SELECT a, x FROM ck JOIN cs ON cs.id = ck.a ORDER BY a;
+--
+columns: a (int4 23) | x (text 25)
+row: 1 | one
+row: 2 | two
+row: 11 | eleven
+tag: SELECT 3
+
+=== #73 (line 74)
+SELECT ck.c, x FROM cs JOIN ck ON cs.id = ck.a ORDER BY 1;
+--
+columns: c (int4 23) | x (text 25)
+row: 100 | one
+row: 200 | two
+row: 1100 | eleven
+tag: SELECT 3
+
+=== #74 (line 75)
+DROP TABLE ck CASCADE;
+--
+notice: NOTICE 00000 drop cascades to table ck1
+tag: DROP TABLE
+
+=== #75 (line 76)
+DROP TABLE cr CASCADE;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP TABLE
+
+=== #76 (line 77)
+DROP TABLE cs;
+--
+tag: DROP TABLE

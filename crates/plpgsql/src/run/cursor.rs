@@ -9,9 +9,7 @@ impl<S: Spi> Frame<'_, S> {
     fn cursor_index(&mut self, name: &str) -> Result<usize> {
         let ty = Self::var(&mut self.vars, name)?.ty;
         if ty != Type::Text { return Err(err("42804", &format!("variable \"{}\" must be of type cursor or refcursor", name))); }
-        let index = name.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|i| i.checked_sub(1))
-            .or_else(|| self.vars.iter().rposition(|v| v.name == name));
-        index.ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", name)))
+        Self::place_of(&self.vars, name).ok_or_else(|| err("42601", &format!("\"{}\" is not a known variable", name)))
     }
 
     pub(super) fn bound_cursor(&self, index: usize) -> Option<Arc<Bound>> {
@@ -142,14 +140,10 @@ impl<S: Spi> Frame<'_, S> {
                               name: &str, index: usize, args: &[(Option<String>, String)]) -> Result<Flow> {
         let Some(cursor) = self.bound_cursor(index) else { return Ok(Flow::Next); };
         let unnamed = self.vars.get(index).map_or(true, |v| v.value.is_null());
-        let portal = self.open_bound(name, index, &cursor, args).map_err(|mut e| {
-            if e.context.is_none() {
-                e.context = Some(format!("PL/pgSQL function {} line {} at FOR over cursor", self.signature, self.line));
-            }
-            e
-        })?;
+        let portal = self.open_bound(name, index, &cursor, args).map_err(|e| e.within(|| format!("PL/pgSQL function {} line {} at FOR over cursor", self.signature, self.line)))?;
         if let Some(record) = names.first() {
-            let v = self.spi.declare(record, "record")?;
+            let mut v = self.spi.declare(record, "record")?;
+            v.label = labelled(label);
             self.vars.push(v);
         }
         self.spi.pin(&portal, true);

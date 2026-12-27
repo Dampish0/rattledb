@@ -8,6 +8,9 @@ pub use fts;
 pub use xml;
 pub mod spans;
 pub mod money;
+pub mod lsn;
+pub mod xids;
+pub mod char_type;
 pub mod geometry;
 pub mod arrays;
 pub use builtins::uuid::Uuid;
@@ -78,8 +81,16 @@ pub enum Type {
     Unknown,
     /// A transaction id, as `xmin` shows it.
     Xid,
+    /// A transaction id with its epoch, which never wraps around.
+    Xid8,
+    /// Which transactions had finished at one moment, and its older form
+    /// whose IDs are `bigint`.
+    Snapshot,
+    TxidSnapshot,
     /// A row's physical address, as `ctid` shows it.
     Tid,
+    /// A position in the write-ahead log.
+    Lsn,
     /// The citext extension's case-insensitive string.
     Citext,
     /// A document prepared for full-text search.
@@ -133,12 +144,21 @@ pub fn element_oid(oid: u32) -> u32 {
 }
 
 impl Type {
+    /// Whether values can't be sorted, as there is no operator class for it.
+    pub fn unordered(self) -> bool {
+        matches!(self, Type::Json | Type::JsonPath | Type::Xid | Type::Xml | Type::Snapshot | Type::TxidSnapshot) || self.geo().is_some()
+    }
+
     fn meta(self) -> Meta {
         match self {
             Type::Bool => (16, 1000, 1, "bool", "boolean", "_bool", "boolean[]"),
             Type::Bytea => (17, 1001, -1, "bytea", "bytea", "_bytea", "bytea[]"),
             Type::Tid => (27, 1010, 6, "tid", "tid", "_tid", "tid[]"),
             Type::Xid => (28, 1011, 4, "xid", "xid", "_xid", "xid[]"),
+            Type::Xid8 => (5069, 271, 8, "xid8", "xid8", "_xid8", "xid8[]"),
+            Type::Snapshot => (5038, 5039, -1, "pg_snapshot", "pg_snapshot", "_pg_snapshot", "pg_snapshot[]"),
+            Type::TxidSnapshot => (2970, 2949, -1, "txid_snapshot", "txid_snapshot", "_txid_snapshot", "txid_snapshot[]"),
+            Type::Lsn => (3220, 3221, 8, "pg_lsn", "pg_lsn", "_pg_lsn", "pg_lsn[]"),
             Type::Bit => (1560, 1561, -1, "bit", "bit", "_bit", "bit[]"),
             Type::Varbit => (1562, 1563, -1, "varbit", "bit varying", "_varbit", "bit varying[]"),
             Type::Point => (600, 1017, 16, "point", "point", "_point", "point[]"),
@@ -226,6 +246,10 @@ impl Type {
             25 => Type::Text,
             27 => Type::Tid,
             28 => Type::Xid,
+            5069 => Type::Xid8,
+            5038 => Type::Snapshot,
+            2970 => Type::TxidSnapshot,
+            3220 => Type::Lsn,
             114 => Type::Json,
             142 => Type::Xml,
             650 => Type::Cidr,
@@ -337,6 +361,10 @@ impl Type {
             1231 => Some(Type::Array(1700)),
             2951 => Some(Type::Array(2950)),
             3643 => Some(Type::Array(3614)),
+            3221 => Some(Type::Array(3220)),
+            271 => Some(Type::Array(5069)),
+            5039 => Some(Type::Array(5038)),
+            2949 => Some(Type::Array(2970)),
             3645 => Some(Type::Array(3615)),
             3735 => Some(Type::Array(3734)),
             3770 => Some(Type::Array(3769)),
@@ -424,6 +452,10 @@ pub fn lookup_type(name: &str) -> Result<Option<Type>, SqlError> {
         "regconfig" => Type::Regconfig,
         "regdictionary" => Type::Regdictionary,
         "xid" => Type::Xid,
+        "xid8" => Type::Xid8,
+        "pg_snapshot" => Type::Snapshot,
+        "txid_snapshot" => Type::TxidSnapshot,
+        "pg_lsn" => Type::Lsn,
         "tid" => Type::Tid,
         "smallint" | "int2" => Type::Int2,
         "real" | "float4" => Type::Float4,
@@ -465,9 +497,10 @@ pub fn lookup_type(name: &str) -> Result<Option<Type>, SqlError> {
 }
 
 /// The field names of an anonymous record; `None` shows as `f1`, `f2`, ...
-pub type FieldNames = Option<std::sync::Arc<[String]>>;
+pub type FieldNames = Option<std::sync::Arc<Vec<String>>>;
 
-/// A SQL value.
+/// A SQL value. Queries hold millions of them, so each takes 32 bytes: a
+/// variant that needs more than 24 is boxed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -485,9 +518,9 @@ pub enum Value {
     TsQuery(Box<fts::Query>),
     Number(Numeric),
     Temporal(Temporal),
-    Timetz(Temporal, Zone),
+    Timetz(Box<(Temporal, Zone)>),
     Json(Json),
-    Jsonb(Jsonb),
+    Jsonb(Box<Jsonb>),
     JsonPath(JsonPath),
     Int2(i16),
     Float4(f32),
@@ -509,6 +542,10 @@ pub enum Value {
     Xml(String),
     Geo(Box<builtins::geo::Geo>),
     Xid(u32),
+    Xid8(u64),
+    Lsn(u64),
+    /// The flag tells a `txid_snapshot`.
+    Snapshot(bool, Box<xids::Snapshot>),
     /// Block and 1-based line pointer.
     Tid(u32,u16),
     Range(Type, Box<spans::Span>),
@@ -517,15 +554,56 @@ pub enum Value {
     /// Keep the typed fields until output so sorting respects field types.
     SearchRecord(Vec<Value>),
     /// Declaration order is independent of the label's lexical order.
-    Enum(u32,u32,String),
+    Enum(u32,u32,std::sync::Arc<str>),
     /// A composite value: its type oid, its fields and, only for an anonymous
     /// record that has them, the field names JSON shows.
-    Record(u32,Vec<(Type,Value)>,FieldNames),
+    Record(u32,Box<Vec<(Type,Value)>>,FieldNames),
 }
 
+/// How much larger than its text the memory may be that a value keeps for it.
+const SPARE: usize = 64;
+
 impl Value {
+    #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    /// Makes this a copy of `other`. In a row that is written again and again
+    /// a value mostly has the type of the one before it, and then this needs
+    /// no new memory for a text, and has nothing to drop.
+    #[inline]
+    pub fn refill(&mut self, other: &Value) {
+        match (&mut *self, other) {
+            (Value::Null, Value::Null) => {}
+            (Value::Int4(old), Value::Int4(new)) => *old = *new,
+            (Value::Int8(old), Value::Int8(new)) => *old = *new,
+            (Value::Float8(old), Value::Float8(new)) => *old = *new,
+            (Value::Text(_), Value::Text(new)) => self.write_text(new),
+            _ => *self = other.clone(),
+        }
+    }
+
+    /// Makes this the text `new`, in the memory of the one it is if that
+    /// isn't far too much.
+    #[inline]
+    pub fn write_text(&mut self, new: &str) {
+        match self {
+            Value::Text(old) if old.capacity() / 2 <= new.len().saturating_add(SPARE) => {
+                old.clear();
+                old.push_str(new);
+            }
+            _ => *self = Value::Text(new.to_string()),
+        }
+    }
+
+    pub fn jsonb(doc: Jsonb) -> Value { Value::Jsonb(Box::new(doc)) }
+
+    pub fn timetz(time: Temporal, zone: Zone) -> Value { Value::Timetz(Box::new((time, zone))) }
+
+    /// A record of the type `oid`; see `Record`.
+    pub fn record(oid: u32, fields: Vec<(Type,Value)>, names: FieldNames) -> Value {
+        Value::Record(oid, Box::new(fields), names)
     }
 }
 

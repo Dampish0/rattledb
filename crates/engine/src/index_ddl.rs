@@ -62,7 +62,13 @@ impl Engine {
                         else { relation_missing(&name.name) });
                 };
                 if t.kind() == "view" { return Err(not_a_table(&name.name)); }
-                self.require_owner(t.oid, "table", &t.name)?;
+                self.require_maintain(t.oid, t.kind(), &t.name)?;
+                if t.part.key.is_some() {
+                    self.standalone("REINDEX TABLE").map_err(|mut e| {
+                        e.context = Some(format!("while reindexing partitioned table \"{}.{}\"", self.space_name(t.schema), t.name));
+                        e
+                    })?;
+                }
                 if t.indexes.is_empty() {
                     let message = if s.concurrently {
                         format!("table \"{}\" has no indexes that can be reindexed concurrently", t.name)
@@ -74,7 +80,7 @@ impl Engine {
             (ReindexKind::Schema, Some(name)) => {
                 self.standalone("REINDEX SCHEMA")?;
                 let id = self.required_schema(&name.name)?;
-                self.require_owner(id, "schema", &name.name)?;
+                self.owner_or_maintainer(id, "schema", &name.name)?;
                 self.tables.iter().filter(|(_, t)| t.schema == id).map(|(k, _)| k.clone()).collect()
             }
             (kind, name) => {
@@ -86,10 +92,10 @@ impl Engine {
                 if name.as_ref().map_or(false, |n| n.name != current) {
                     return Err(SqlError::new("0A000", "can only reindex the currently open database".to_string()));
                 }
+                self.owner_or_maintainer(self.sec().database, "database", &current)?;
                 // The catalogs are held in memory: there is nothing to rebuild.
                 if system { Vec::new() } else {
-                    self.tables.iter().filter(|(_, t)| self.require_owner(t.oid, "table", &t.name).is_ok())
-                        .map(|(k, _)| k.clone()).collect()
+                    self.tables.keys().cloned().collect()
                 }
             }
         };
@@ -115,6 +121,12 @@ impl Engine {
             self.tables.insert(key, t);
         }
         Ok(result)
+    }
+
+    /// `REINDEX` of a schema or database is for its owner and for `pg_maintain`.
+    fn owner_or_maintainer(&self, id: u32, kind: &str, name: &str) -> Result<(), SqlError> {
+        if self.sec().has(self.uid(), roles::MAINTAIN, "usage") { return Ok(()); }
+        self.require_owner(id, kind, name)
     }
 
     /// The index of `t` that may be its clustering order, with PostgreSQL's refusals.
@@ -159,10 +171,12 @@ impl Engine {
                 else { relation_missing(&name.name) });
         };
         if t.kind() == "view" { return Err(not_a_table(&name.name)); }
-        self.require_owner(t.oid, "table", &t.name)?;
+        self.require_maintain(t.oid, t.kind(), &t.name)?;
+        self.guard_events(&t,"CLUSTER")?;
         match &s.index {
             Some(index) => {
                 self.cluster_on(&mut t, Some(&index.name))?;
+                if t.part.key.is_some() { self.standalone("CLUSTER")?; }
                 t.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
                 self.tables.insert(key, t);
             }

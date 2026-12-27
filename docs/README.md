@@ -2,7 +2,7 @@
 
 New here? Start with the [quick start](../README.md#quick-start), then [Running a server](operations.md).
 
-These guides describe `main`. For a release, open the same folder at its tag, for example [v0.3.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.3.0-alpha/docs).
+These guides describe `main`. For a release, open the same folder at its tag, for example [v0.5.0-alpha](https://github.com/Dampish0/rattledb/tree/v0.5.0-alpha/docs).
 
 ## Operate
 
@@ -16,6 +16,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 | [Native TLS 1.3](tls.md) | The built-in listener, still experimental |
 | [Settings](settings.md) | `SET`, per-role and per-database settings, server limits |
 | [Databases](databases.md) | Several databases in one cluster |
+| [Performance](performance.md) | Measurements beside PostgreSQL 17, with the method |
 | [Backup and recovery](backup.md) | Base backups, WAL archiving, point-in-time recovery |
 | [Replication and failover](replication.md) | Standbys, synchronous commit and promotion |
 | [Statistics and VACUUM](statistics.md) | `ANALYZE`, `pg_stat_*` views and `pg_stat_statements` |
@@ -26,6 +27,8 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 |---|---|
 | [Compatibility report](compat.md) | Measured results and every known difference from PostgreSQL 17 |
 | [Queries](query.md) | Joins, CTEs, window functions, grouping sets |
+| [Columns as arrays](columns.md) | Which conditions, groups and aggregates are computed column by column |
+| [Parallel scans](parallel.md) | Which queries read a table with several threads, and the settings for it |
 | [Data changes](dml.md) | Sequences, identity and generated columns, constraints, upserts |
 | [Views, temporary objects and types](objects.md) | Views, session tables, enums, domains, composites |
 | [Schemas and catalog](catalog.md) | Namespaces, `pg_catalog` and stored formats |

@@ -49,19 +49,47 @@ segments and syncs before reuse.
 Segments are named `wal/{start:016X}`. Default size is 64 MiB. Keep a custom
 size (1 KiB to 1 GiB) fixed across Wal and Reader `with_segment_size` calls
 and `recover_with_segment_size(dir, size, handler)`. New files are extended
-with set_len (zero-filled, potentially sparse). M2 retains history because
+with set_len (zero-filled, potentially sparse). A write that reaches a new
+1 MiB piece of the file fills it with zeros first, so that the syncs after it
+have no new blocks to record. M2 retains history because
 active undo chains and compensation records can reach behind redo. Delete
 obsolete segments once retention tracking exists. No recycling.
 
 ## Durability
 
-The flush leader takes the pending bytes under a mutex and releases it
-before I/O. A batch holding only one commit or abort decision (either commit tag,
-recognised by kind) gets a 75 microsecond batching window. Other
-threads can append while the leader writes. Each batch syncs each touched
-segment once, syncs the directory for new names, advances flushed_lsn and
-broadcasts on a condition variable. Waiters recheck their own end. Pending
-bytes and the current batch are each bounded by the record cap.
+The flush leader takes the pending bytes under a mutex and releases it before
+I/O, so other threads can append while it writes. A segment that is full by
+then is synced at once, and so is the directory after a new name. Then the
+leader syncs the newest segment. When the sync is done, it names the next
+leader, for all whose records it didn't write, and it tells each waiter what
+became of its records: they are on disk, or the write failed. Nobody else is
+woken: a broadcast would have all of them queue for the mutex, only for most
+to go back to sleep. Pending bytes and the current batch are each bounded by
+the record cap.
+
+So several syncs can be at work at once, up to eight (`wal/src/pace.rs`). With
+one at a time, whoever commits during a sync waits for the rest of it and then
+for its own. Many disks, above all those behind a network, do several at once
+as fast as one, so there the next sync begins a quarter of a sync after the
+last. Other disks do them one after the other. The log measures how long a sync
+takes alone and beside others, and overlaps them only while that costs less
+than half a sync. It tries the other way for 8 of 256 syncs. A disk that syncs
+in less than 200 microseconds always gets one at a time. Hardly anybody commits
+during such a short one, so there a batch that holds only one commit or abort
+decision waits 75 microseconds for others.
+
+`flushed_lsn` moves over the syncs in the order of the log, whichever ends
+first, so no commit is answered while a record before it can still be lost.
+Each sync at work has the segment open for itself, because Linux reports a
+failed write only once for each open file.
+
+An append that finds no room among the pending bytes writes them to the file,
+but doesn't wait for a sync: `flushed_lsn` stays where it was, and whoever needs
+those records on disk still calls `flush_to`, which syncs them. So a load
+isn't held up every 4 MiB. Such a write does sync once more than 16 MiB came
+together, and always when it fills a segment. So only the newest segment can
+hold bytes that aren't synced, and a crash loses at most its end, where
+recovery stops as after any torn batch.
 
 On any batch write or sync error, stop serving and investigate the storage
 failure. All further work on that handle fails, including earlier waiters.
@@ -80,11 +108,13 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    Include every append through at. Choose a redo **start boundary** at or
    before the oldest dirty record's start and all unsynced logical changes
    and inverses. With none outstanding, use at. Zero is conservative.
-3. Release the lock. Serialize checkpoint attempts. Call
-   `checkpoint(&wal, at, Kind::Checkpoint { ... })`. Retry from a new
-   snapshot on 40001. Writers can continue during the flush. Only after it
-   succeeds does the checkpoint replace krait.control via a synced temporary
-   file, rename and directory fsync. Unpublished checkpoints are ignored.
+3. Serialize checkpoint attempts. `begin_checkpoint(&wal, at,
+   Kind::Checkpoint { ... }, prune)` appends the record under that lock, so
+   that no writer gets in between; it waits for no disk. Retry from a new
+   snapshot on 40001. Release the lock and call `finish_checkpoint`. Writers
+   can continue meanwhile. Only after its flush succeeds does the checkpoint
+   replace krait.control via a synced temporary file, rename and directory
+   fsync. Unpublished checkpoints are ignored.
 4. Control stores magic, version, both start pointers, a clean flag and CRC32C.
    Missing means scan from zero. Version 2 (37 bytes) adds the commit
    time of the last commit through the checkpoint, so archive recovery can
@@ -92,6 +122,22 @@ shutdown. Drop does no I/O. Before writing any page, flush to its page LSN.
    that value and the records after it. The flag is advisory. Only set it via
    `Control::write` after quiescing and syncing everything. Clear before
    accepting writes. Recovery always checks WAL regardless of the flag.
+
+The server has a thread for checkpoints, one for each 256 MiB of WAL
+(`Store::tend`). It writes back and syncs the dirty pages twice beside the
+writers, then waits until no writer is active and keeps the next one out only
+for the pages changed since. A writer makes a checkpoint itself only when
+1 GiB has come together. Both count from where recovery would start.
+`CHECKPOINT` works the same way (`Store::checkpoint_soon`), but waits for at
+most a second. While one transaction stays active longer, and in a transaction
+block, the checkpoint is fuzzy, and recovery still starts at the one before.
+
+That distance decides how much a small commit logs. The first change of a page
+after a checkpoint carries the whole page, so with 16 MiB between checkpoints
+a commit that updates one random row of a large table logged about 8 kB, and
+500 bytes with 256 MiB. In return recovery has more to read: about 4 seconds
+for 256 MiB of such commits. (PostgreSQL makes a checkpoint for each 1 GB, or
+every 5 minutes.)
 
 ### Control file versions
 
@@ -119,13 +165,22 @@ length"), instead of opening a directory whose catalog, archive, backup or
 WAL state they cannot honour. Restore an earlier build only from a backup
 taken by that build.
 
+The records of runs of rows and pairs ([row store](store.md)) are new in
+0.5.0. They travel inside Logical and PageRedo records, whose format stays the
+same. A standby or a restored copy of an older build stops at the first one
+instead of guessing, so upgrade the standbys before the primary.
+
 ## Recovery
 
 Analysis seeds the transaction and dirty tables from control's checkpoint,
 then scans to the valid end. Redo repeats history, including losers. It
 scans from redo_lsn for logical actions and CLRs and delivers page changes
 starting at the minimum rec_lsn. Check the page LSN and skip changes already
-applied. Make logical changes repeatable. Account for opaque catalog ID
+applied. The store keeps the pages that redo changes in memory, as many as its
+pool has frames, and writes them back when it needs the room and at the end:
+small commits change the same pages again and again, in no order. A crash
+meanwhile does no harm, since the next recovery starts at the same checkpoint.
+Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 
 Only if losers remain, index their record boundaries for backwards lookup,

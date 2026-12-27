@@ -57,6 +57,22 @@ fn prefix(index: &index::Index, key: &[usize]) -> bool {
     index.eligible() && index.keys.len() >= key.len() && index.keys.iter().take(key.len()).all(|i| key.contains(i))
 }
 
+/// A key's value in the type of the column on the other side. None if that
+/// type has no such value, so no row there can have it.
+fn as_key(value: Value, ty: Type) -> Option<Value> {
+    match (value,ty) {
+        (Value::Int2(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v as i64))),
+        (Value::Int4(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v as i64))),
+        (Value::Int8(v),Type::Numeric) => Some(Value::Number(types::Numeric::from_i64(v))),
+        (Value::Number(v),Type::Int2 | Type::Int4 | Type::Int8) => {
+            let n = v.to_i64().ok()?;
+            if types::compare(&Value::Number(v),&Value::Int8(n)).ok()? != Some(Ordering::Equal) { return None; }
+            access::compatible(Value::Int8(n),ty)
+        }
+        (v,_) => access::compatible(v,ty),
+    }
+}
+
 pub(super) fn same(a: &[Value], b: &[Value]) -> Result<bool,SqlError> {
     for (x,y) in a.iter().zip(b) {
         if x.is_null() && y.is_null() { continue; }
@@ -83,6 +99,25 @@ pub(super) fn references(expr: &Bound) -> BTreeSet<usize> {
         stack.extend(b.children());
     }
     found
+}
+
+/// The checks of the table that a statement writes, bound at the first row.
+/// They are bound again if a trigger changes a function meanwhile.
+#[derive(Default)]
+pub(super) struct Bounds(RefCell<(usize,BTreeMap<u32,std::sync::Arc<Bound>>)>);
+
+impl Bounds {
+    fn get(&self, db: &Engine, t: &Table, oid: u32, expr: &sql::Expr) -> Result<std::sync::Arc<Bound>,SqlError> {
+        if let Ok(known) = self.0.try_borrow() {
+            if known.0 == db.edits { if let Some(b) = known.1.get(&oid) { return Ok(b.clone()); } }
+        }
+        let bound = std::sync::Arc::new(db.row_check(oid,t,expr)?);
+        if let Ok(mut known) = self.0.try_borrow_mut() {
+            if known.0 != db.edits { *known = (db.edits,BTreeMap::new()); }
+            known.1.insert(oid,bound.clone());
+        }
+        Ok(bound)
+    }
 }
 
 fn missing(name: &str, table: &Table) -> SqlError {
@@ -130,7 +165,10 @@ impl Engine {
                     self.creation_schema(parent)?
                 } else { self.resolve_schema(parent) };
                 let p = if parent.name == t.name && schema == t.schema { &*t } else { self.ddl_table(parent)? };
-                if p.oid != t.oid { persistence::reference_allowed(t,p)?; }
+                if p.oid != t.oid {
+                    persistence::reference_allowed(t,p)?;
+                    self.change_table(p,locks::DEFINE,false)?;
+                }
                 let cols: Vec<_> = columns.iter().map(|c| c.name.clone()).collect();
                 let mut labels: Vec<_> = keys.iter().map(|c| c.name.clone()).collect();
                 if labels.is_empty() {
@@ -189,28 +227,45 @@ impl Engine {
         let i = t.rules.iter().position(|r| r.name == name).ok_or_else(|| missing(name,t))?;
         let rule = t.rules.get(i).ok_or_else(no_transaction)?;
         if rule.valid { return Ok(()); }
-        // A check may call a function, which needs the transaction.
+        if let Test::Check(expr) = &rule.test {
+            let violated = || SqlError::new("23514",format!("check constraint \"{}\" of relation \"{}\" is violated by some row",name,t.name))
+                .with_constraint(self.space_name(t.schema),&t.name,name);
+            let bound = self.row_check(rule.oid,t,expr)?;
+            let exec = Execution::new(self);
+            if bound.can_call() {
+                // The function needs the transaction.
+                let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
+                for (_,row) in rows {
+                    self.check_cancel()?;
+                    if matches!(eval(&exec,&bound,&row,&[])?,Value::Bool(false)) { return Err(violated()); }
+                }
+            } else {
+                let mut keep = vec![false; t.columns.len()];
+                if !query::mark_columns(&bound,&mut keep) { keep.clear(); }
+                self.tx()?.visit_wanted(t.oid,&keep,|_,row| {
+                    params::check_cancel(self.cancel.as_deref())?;
+                    t.complete(row);
+                    if matches!(eval(&exec,&bound,row,&[])?,Value::Bool(false)) { return Err(violated()); }
+                    Ok(true)
+                })?;
+            }
+            t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
+            return Ok(());
+        }
         let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
         for (_,row) in rows {
             self.check_cancel()?;
-            match &rule.test {
-                Test::Check(expr) => {
-                    if matches!(eval(&Execution::new(self),&self.row_check(rule.oid,t,expr)?,&row,&[])?,Value::Bool(false)) {
-                        return Err(SqlError::new("23514",format!("check constraint \"{}\" of relation \"{}\" is violated by some row",name,t.name))
-                            .with_constraint(self.space_name(t.schema),&t.name,name));
-                    }
-                }
-                Test::Foreign(f) => self.check_foreign(t,&row,f,name)?,
-            }
+            if let Test::Foreign(f) = &rule.test { self.check_foreign(t,&row,f,name)?; }
         }
         t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
         Ok(())
     }
 
-    pub(super) fn checks(&self, t: &Table, row: &[Value], visible:&Visibility) -> Result<(),SqlError> {
+    /// Test the checks of `t` on a new row. `known` is the statement's own.
+    pub(super) fn checks(&self, t: &Table, row: &[Value], visible:&Visibility, known: &Bounds) -> Result<(),SqlError> {
         for rule in &t.rules {
             if let Test::Check(expr) = &rule.test {
-                if matches!(eval(&Execution::new(self),&self.row_check(rule.oid,t,expr)?,row,&[])?,Value::Bool(false)) {
+                if matches!(eval(&Execution::new(self),&*known.get(self,t,rule.oid,expr)?,row,&[])?,Value::Bool(false)) {
                     return Err(visible.failure(SqlError::new("23514",format!("new row for relation \"{}\" violates check constraint \"{}\"",t.name,rule.name))
                         .with_constraint(self.space_name(t.schema),&t.name,&rule.name),t,row));
                 }
@@ -255,7 +310,7 @@ impl Engine {
                 let n = key.iter().position(|i| *i == slot).ok_or_else(no_transaction)?;
                 let ty = t.columns.get(slot).ok_or_else(no_transaction)?.ty;
                 let v = values.get(n).ok_or_else(no_transaction)?;
-                let Some(v) = access::compatible(v.clone(),ty) else { return Ok(rows); };
+                let Some(v) = as_key(v.clone(),ty) else { return Ok(rows); };
                 probe.push(v);
             }
             let probed = tx.range(ix.oid,btree::Bound::Included(&probe),btree::Bound::Included(&probe),btree::Direction::Forward,|_,tid| {
@@ -263,13 +318,13 @@ impl Engine {
                 if parent {
                     let Some((id,replacement)) = tx.lock_row(t.oid,tid,locks::KEY_SHARE,locks::WAIT,&t.name)?
                         else { return Ok(true); };
-                    if let Some(row) = replacement {
+                    if let Some(row) = replacement.map(|r| t.completed(r)) {
                         if !same(&project(t,columns,&row)?,values)? { return Ok(true); }
                         rows.push(((t.oid,id),row));
                         return Ok(false);
                     }
                 }
-                rows.push(((t.oid,tid),tx.get(t.oid,tid)?.ok_or_else(no_transaction)?));
+                rows.push(((t.oid,tid),tx.get(t.oid,tid)?.map(|r| t.completed(r)).ok_or_else(no_transaction)?));
                 Ok(!parent)
             });
             // A probe on the latest view that had to leave private
@@ -280,6 +335,7 @@ impl Engine {
             if parent { return Err(SqlError::new("42830","missing referenced index".to_string())); }
             tx.visit(t.oid,|tid,row| {
                 self.check_cancel()?;
+                let row = t.completed(row);
                 if same(&project(t,columns,&row)?,values)? { rows.push(((t.oid,tid),row)); }
                 Ok(true)
             })?;
@@ -357,7 +413,7 @@ impl Engine {
         let [login,session,_]=saved.identities;
         self.settings.identities=[login,session,owner];
         self.settings.user=self.sec().name(owner).to_string();
-        self.settings.is_superuser=self.sec().admin(owner);
+        self.objects.security.mark(&mut self.settings,owner);
         self.settings.restricted=true;
         // PostgreSQL's action is itself a trigger function.
         self.settings.trigger_depth=self.settings.trigger_depth.saturating_add(1);
@@ -432,7 +488,10 @@ impl Engine {
         }
         for (oid,tid,old) in edits {
             let (t,incoming) = known.get(oid).ok_or_else(no_transaction)?;
-            let new = match tid { Some((oid,id)) => self.tx()?.get(*oid,*id)?, None => None };
+            let new = match tid {
+                Some((oid,id)) => { let part = self.trigger_table(*oid)?; self.tx()?.get(*oid,*id)?.map(|r| part.completed(r)) }
+                None => None,
+            };
             if let Some(prev) = old {
                 for Referring { parent,child,rule,key:f,.. } in incoming {
                     let key = project(t,&f.keys,prev)?;
@@ -450,7 +509,7 @@ impl Engine {
                         if matches!(action,Action::NoAction) {
                             let r = c.rules.iter().find(|r|&r.name==rule).ok_or_else(no_transaction)?;
                             if self.timing.deferred(r.oid,initial) {
-                                self.timing.foreign(r.oid,initial,true,key);
+                                self.timing.foreign(Some(t.oid),r.oid,initial,true,key);
                                 continue;
                             }
                         }
@@ -505,7 +564,9 @@ impl Engine {
                         }
                         if let Some(mode) = f.mode {
                             if self.timing.deferred(rule.oid,mode) {
-                                self.timing.foreign(rule.oid,mode,false,project(t,&f.columns,&row)?);
+                                let key = project(t,&f.columns,&row)?;
+                                let on = Some(t.oid).filter(|_| old.is_none() || !key.iter().any(Value::is_null));
+                                self.timing.foreign(on,rule.oid,mode,false,key);
                                 continue;
                             }
                         }
@@ -579,7 +640,8 @@ impl Engine {
             let c = t.columns.get(a).ok_or_else(no_transaction)?;
             let k = parent.columns.get(b).ok_or_else(no_transaction)?;
             let (x,y) = (c.ty,k.ty);
-            if x != y && !(x.is_text() && y.is_text()) && !matches!((x,y),(Type::Int4,Type::Int8)|(Type::Int8,Type::Int4)) {
+            let whole = |t: Type| matches!(t,Type::Int2 | Type::Int4 | Type::Int8);
+            if x != y && !(x.is_text() && y.is_text()) && !(whole(x) && (whole(y) || y == Type::Numeric)) {
                 return Err(SqlError::new("42804",format!("foreign key constraint \"{}\" cannot be implemented",name))
                     .with_detail(format!("Key columns \"{}\" and \"{}\" are of incompatible types: {} and {}.",
                         c.name,k.name,self.type_name(x),self.type_name(y))));
@@ -770,6 +832,12 @@ pub struct Moment {
 impl Timing {
     fn state(&self) -> std::sync::MutexGuard<'_,Pending> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// Make this what `from.share()` gives.
+    pub fn follow(&mut self, from: &Timing) {
+        shared::follow(&mut self.state,&from.state);
+        self.exclusion.set(None);
+    }
+
     /// For the engine of a called routine.
     pub fn share(&self) -> Timing { Timing { state:self.state.clone(),exclusion:Default::default() } }
 
@@ -794,7 +862,7 @@ impl Timing {
 
     pub fn waiting(&self) -> bool { self.state().queue.waiting() }
 
-    pub fn holds(&self,wanted:impl Fn(&constraint_triggers::Deferral) -> bool) -> bool { self.state().queue.holds(wanted) }
+    pub fn holds(&self,table:u32) -> bool { self.state().queue.holds(table) }
 
     /// Queue an event of a trigger that is deferred now. Gives the variables
     /// back when it is not.
@@ -814,10 +882,20 @@ impl Timing {
 
     pub fn mark(&self,id:u32,initial:bool) { self.state().constraints.insert(id,initial); }
 
-    fn foreign(&self,oid:u32,initial:bool,parent:bool,key:Row) {
+    /// `parent` says which side of the key changed, and `table` whose row it
+    /// was, unless the change needs no check in PostgreSQL.
+    fn foreign(&self,table:Option<u32>,oid:u32,initial:bool,parent:bool,key:Row) {
         let mut state = self.state();
+        if let Some(table) = table { state.queue.check(table,oid,initial); }
         state.constraints.insert(oid,initial);
         state.foreign.entry(oid).or_default().push((parent,key));
+    }
+
+    /// After the checks that were due have passed.
+    fn checked(&self) {
+        let mut state = self.state();
+        let Pending { modes,queue,.. } = &mut *state;
+        queue.checked(|id,initial| !modes.deferred(id,initial));
     }
 
     fn deferred(&self,id:u32,initial:bool) -> bool { self.state().modes.deferred(id,initial) }
@@ -904,6 +982,7 @@ impl Engine {
         }
         let saved = std::mem::replace(&mut self.timing.state().modes,next);
         if let Err(e) = self.recheck(false).and_then(|_| self.fire_events(false)) { self.timing.state().modes = saved; return Err(e); }
+        self.timing.checked();
         let mut result = QueryResult::command("SET CONSTRAINTS".to_string());
         if !self.explicit {
             result = result.with_notice("WARNING",SqlError::new("25P01","SET CONSTRAINTS can only be used in transaction blocks".to_string()));

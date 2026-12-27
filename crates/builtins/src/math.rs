@@ -42,6 +42,8 @@ pub fn unary(name: &str, x: f64) -> Result<f64> {
     let y = match name {
         "pi" => PI,
         "cbrt" => x.cbrt(),
+        "erf" => crate::erf::erf(x),
+        "erfc" => crate::erf::erfc(x),
         "degrees" => x / RAD,
         "radians" => x * RAD,
         "sin" | "cos" | "tan" | "cot" | "sind" | "cosd" | "tand" | "cotd"

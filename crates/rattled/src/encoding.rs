@@ -1,8 +1,8 @@
-//! The `client_encoding` border. The engine only sees UTF8: what a LATIN1
-//! client sends is converted as it arrives, and what it is sent as it leaves.
-//! SQL_ASCII converts nothing, and UTF8 input is checked where it is decoded.
+//! The `client_encoding` border. The engine only sees UTF8: what a client with
+//! another encoding sends is converted as it arrives, and what it is sent as
+//! it leaves. SQL_ASCII converts nothing, and UTF8 input is checked where it is decoded.
 use crate::SqlError;
-use engine::encoding::{self, Encoding};
+use engine::encoding::{self, Charset, Encoding};
 
 /// Arrays, records and their members nest at most this deep.
 const DEPTH: usize = 8;
@@ -11,24 +11,27 @@ const TEXTUAL: [u32;9] = [19, 25, 114, 705, 1042, 1043, 2275, 3802, 4072];
 /// Arrays of those, and of records.
 const ARRAYS: [u32;10] = [143, 199, 1003, 1009, 1014, 1015, 1263, 2287, 3807, 4073];
 
-/// Whether the session's client speaks LATIN1.
-pub fn latin1(settings: &engine::Settings) -> bool {
-    settings.value("client_encoding") == Some("LATIN1")
+/// What the session's client speaks, if that has to be converted.
+pub fn charset(settings: &engine::Settings) -> Option<Charset> {
+    match settings.value("client_encoding") {
+        None | Some("UTF8" | "SQL_ASCII") => None,
+        Some(name) => Encoding::parse(name).and_then(Encoding::charset),
+    }
 }
 
 /// A value bound for the server.
-fn decode(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+fn decode(set: Charset, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     if let Some(at) = bytes.iter().position(|&b| b == 0) {
-        return Err(encoding::invalid(Encoding::Latin1, bytes.get(at..).unwrap_or(&[])));
+        return Err(encoding::invalid(Encoding::Single(set), bytes.get(at..).unwrap_or(&[])));
     }
-    Ok(encoding::latin1_to_utf8(bytes))
+    set.to_utf8(bytes)
 }
 
 /// A value bound for the client. What isn't UTF8 text, such as the bytes that
 /// an earlier conversion made, goes as it is.
-pub fn encode(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+pub fn encode(set: Charset, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     match std::str::from_utf8(bytes) {
-        Ok(text) => encoding::utf8_to_latin1(text),
+        Ok(text) => set.from_utf8(text),
         Err(_) => Ok(bytes.to_vec()),
     }
 }
@@ -40,7 +43,7 @@ pub fn int(bytes: &[u8], at: usize) -> Option<i32> {
 
 /// Appends the member whose length is at `at`, converted; gives where the next
 /// one starts, or `None` if the bytes aren't laid out as expected.
-fn member(out: &mut Vec<u8>, oid: u32, bytes: &[u8], at: usize, send: bool, depth: usize) -> Result<Option<usize>, SqlError> {
+fn member(set: Charset, out: &mut Vec<u8>, oid: u32, bytes: &[u8], at: usize, send: bool, depth: usize) -> Result<Option<usize>, SqlError> {
     let Some(length) = int(bytes, at) else { return Ok(None) };
     let start = at.saturating_add(4);
     if length == -1 {
@@ -51,7 +54,7 @@ fn member(out: &mut Vec<u8>, oid: u32, bytes: &[u8], at: usize, send: bool, dept
     let Some(value) = bytes.get(start..end) else { return Ok(None) };
     // A member of a user type is taken for an enum label.
     let size = if oid >= 16384 { 4 } else { 0 };
-    let converted = binary(oid, size, value, send, depth.saturating_add(1))?;
+    let converted = binary(set, oid, size, value, send, depth.saturating_add(1))?;
     out.extend_from_slice(&i32::try_from(converted.len()).unwrap_or(i32::MAX).to_be_bytes());
     out.extend_from_slice(&converted);
     Ok(Some(end))
@@ -59,7 +62,7 @@ fn member(out: &mut Vec<u8>, oid: u32, bytes: &[u8], at: usize, send: bool, dept
 
 /// The array or record `bytes` with its text members converted, or `None` if
 /// it isn't laid out as one.
-fn container(array: bool, bytes: &[u8], send: bool, depth: usize) -> Result<Option<Vec<u8>>, SqlError> {
+fn container(set: Charset, array: bool, bytes: &[u8], send: bool, depth: usize) -> Result<Option<Vec<u8>>, SqlError> {
     let mut out = Vec::new();
     let mut at;
     let mut count = 0usize;
@@ -90,7 +93,7 @@ fn container(array: bool, bytes: &[u8], send: bool, depth: usize) -> Result<Opti
             at = at.saturating_add(4);
             oid as u32
         };
-        let Some(next) = member(&mut out, oid, bytes, at, send, depth)? else { return Ok(None) };
+        let Some(next) = member(set, &mut out, oid, bytes, at, send, depth)? else { return Ok(None) };
         at = next;
     }
     Ok(if at == bytes.len() { Some(out) } else { None })
@@ -98,43 +101,43 @@ fn container(array: bool, bytes: &[u8], send: bool, depth: usize) -> Result<Opti
 
 /// A value in binary format, converted toward the client if `send`. `size` is
 /// the type's `typlen`, which tells a user's enum (4) from a composite (-1).
-fn binary(oid: u32, size: i16, bytes: &[u8], send: bool, depth: usize) -> Result<Vec<u8>, SqlError> {
-    let convert = |b: &[u8]| if send { encode(b) } else { decode(b) };
+fn binary(set: Charset, oid: u32, size: i16, bytes: &[u8], send: bool, depth: usize) -> Result<Vec<u8>, SqlError> {
+    let convert = |b: &[u8]| if send { encode(set, b) } else { decode(set, b) };
     // An xml value declares the encoding that it is in.
     if oid == 142 {
         return match std::str::from_utf8(bytes) {
-            Ok(text) if send => encode(types::labelled_xml(text, "LATIN1").as_bytes()),
+            Ok(text) if send => encode(set, types::labelled_xml(text, set.title()).as_bytes()),
             _ => Ok(bytes.to_vec()),
         };
     }
     if TEXTUAL.contains(&oid) || (oid >= 16384 && size == 4) { return convert(bytes); }
     let array = ARRAYS.contains(&oid);
     if depth < DEPTH && (array || oid == 2249 || (oid >= 16384 && size == -1)) {
-        if let Some(converted) = container(array, bytes, send, depth)? { return Ok(converted); }
+        if let Some(converted) = container(set, array, bytes, send, depth)? { return Ok(converted); }
     }
     Ok(bytes.to_vec())
 }
 
 /// A bound parameter of type `oid`, as UTF8.
-pub fn parameter(oid: u32, format: i16, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+pub fn parameter(set: Charset, oid: u32, format: i16, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     match format {
-        0 => decode(bytes),
-        1 => binary(oid, 0, bytes, false, 0),
+        0 => decode(set, bytes),
+        1 => binary(set, oid, 0, bytes, false, 0),
         _ => Ok(bytes.to_vec()),
     }
 }
 
-/// A result value of type `oid`, in LATIN1. All text formats are text.
-pub fn value(oid: u32, size: i16, format: i16, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
-    if format == 1 { binary(oid, size, bytes, true, 0) } else { encode(bytes) }
+/// A result value of type `oid`, for the client. All text formats are text.
+pub fn value(set: Charset, oid: u32, size: i16, format: i16, bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
+    if format == 1 { binary(set, oid, size, bytes, true, 0) } else { encode(set, bytes) }
 }
 
 /// Appends the zero-terminated string at the start of `bytes`, converted, and
 /// gives what follows it.
-fn string<'a>(out: &mut Vec<u8>, bytes: &'a [u8], send: bool) -> Result<&'a [u8], SqlError> {
+fn string<'a>(set: Charset, out: &mut Vec<u8>, bytes: &'a [u8], send: bool) -> Result<&'a [u8], SqlError> {
     let Some(nul) = bytes.iter().position(|&b| b == 0) else { return Ok(bytes) };
     let text = bytes.get(..nul).unwrap_or(&[]);
-    let converted = if send { encode(text)? } else { encoding::latin1_to_utf8(text) };
+    let converted = if send { encode(set, text)? } else { set.to_utf8(text)? };
     out.extend_from_slice(&converted);
     out.push(0);
     Ok(bytes.get(nul.saturating_add(1)..).unwrap_or(&[]))
@@ -142,12 +145,12 @@ fn string<'a>(out: &mut Vec<u8>, bytes: &'a [u8], send: bool) -> Result<&'a [u8]
 
 /// A frontend message body with its strings in UTF8. Parameter values wait
 /// until their types are known.
-pub fn request(tag: u8, body: Vec<u8>) -> Vec<u8> {
+pub fn request(set: Charset, tag: u8, body: Vec<u8>) -> Result<Vec<u8>, SqlError> {
     let strings = match tag {
-        b'Q' | b'd' | b'f' => return encoding::latin1_to_utf8(&body),
+        b'Q' | b'd' | b'f' => return set.to_utf8(&body),
         b'P' | b'B' => 2,
         b'D' | b'C' | b'E' => 1,
-        _ => return body,
+        _ => return Ok(body),
     };
     let mut out = Vec::with_capacity(body.len());
     let mut rest = body.as_slice();
@@ -158,18 +161,15 @@ pub fn request(tag: u8, body: Vec<u8>) -> Vec<u8> {
         }
     }
     for _ in 0..strings {
-        rest = match string(&mut out, rest, false) {
-            Ok(rest) => rest,
-            Err(_) => return body,
-        };
+        rest = string(set, &mut out, rest, false)?;
     }
     out.extend_from_slice(rest);
-    out
+    Ok(out)
 }
 
-/// One backend message with its strings in LATIN1. Rows and COPY data are
+/// One backend message with its strings converted. Rows and COPY data are
 /// converted before they are framed, and other messages have no text.
-fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, SqlError> {
+fn message(set: Charset, tag: u8, body: &[u8]) -> Result<Vec<u8>, SqlError> {
     let mut out = Vec::with_capacity(body.len());
     let mut rest = body;
     match tag {
@@ -177,7 +177,7 @@ fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, SqlError> {
             out.extend_from_slice(rest.get(..2).unwrap_or(&[]));
             rest = rest.get(2..).unwrap_or(&[]);
             while !rest.is_empty() {
-                rest = string(&mut out, rest, true)?;
+                rest = string(set, &mut out, rest, true)?;
                 out.extend_from_slice(rest.get(..18).unwrap_or(&[]));
                 rest = rest.get(18..).unwrap_or(&[]);
             }
@@ -186,17 +186,17 @@ fn message(tag: u8, body: &[u8]) -> Result<Vec<u8>, SqlError> {
             while let Some((&code, after)) = rest.split_first() {
                 out.push(code);
                 rest = after;
-                if code != 0 { rest = string(&mut out, rest, true)?; }
+                if code != 0 { rest = string(set, &mut out, rest, true)?; }
             }
         }
         b'S' => {
-            rest = string(&mut out, rest, true)?;
-            string(&mut out, rest, true)?;
+            rest = string(set, &mut out, rest, true)?;
+            string(set, &mut out, rest, true)?;
         }
         b'A' => {
             out.extend_from_slice(rest.get(..4).unwrap_or(&[]));
-            rest = string(&mut out, rest.get(4..).unwrap_or(&[]), true)?;
-            string(&mut out, rest, true)?;
+            rest = string(set, &mut out, rest.get(4..).unwrap_or(&[]), true)?;
+            string(set, &mut out, rest, true)?;
         }
         _ => out.extend_from_slice(rest),
     }
@@ -217,18 +217,19 @@ impl Border {
     }
 
     /// Converts the messages appended since the last call. A message with a
-    /// character that LATIN1 lacks is dropped with all after it, and the error
+    /// character that the encoding lacks is dropped with all after it, and the error
     /// is for the client instead.
-    pub fn seal(&mut self, out: &mut Vec<u8>, latin1: bool) -> Result<(), SqlError> {
+    pub fn seal(&mut self, out: &mut Vec<u8>, set: Option<Charset>) -> Result<(), SqlError> {
         let from = self.sealed.min(out.len());
         self.sealed = out.len();
-        if !latin1 || from >= out.len() { return Ok(()); }
+        let Some(set) = set else { return Ok(()) };
+        if from >= out.len() { return Ok(()); }
         let tail = out.split_off(from);
         let mut rest = tail.as_slice();
         while let Some((&tag, after)) = rest.split_first() {
             let length = int(after, 0).and_then(|n| usize::try_from(n).ok());
             let Some(body) = length.and_then(|n| after.get(4..n)) else { break };
-            let converted = match message(tag, body) {
+            let converted = match message(set, tag, body) {
                 Ok(converted) => converted,
                 Err(error) => {
                     self.sealed = out.len();
@@ -250,27 +251,32 @@ impl Border {
 mod tests {
     use super::*;
 
+    fn latin1() -> Charset {
+        let Some(set) = Encoding::parse("latin1").and_then(Encoding::charset) else { panic!("LATIN1 is a charset") };
+        set
+    }
+
     #[test]
     fn converts_request_strings_only() {
-        assert!(request(b'P', b"\xe9\0\xe9\0\x00\x01\xe9".to_vec()) == b"\xc3\xa9\0\xc3\xa9\0\x00\x01\xe9");
-        assert!(request(b'D', b"S\xe9\0".to_vec()) == b"S\xc3\xa9\0");
+        assert!(request(latin1(), b'P', b"\xe9\0\xe9\0\x00\x01\xe9".to_vec()).is_ok_and(|b| b == b"\xc3\xa9\0\xc3\xa9\0\x00\x01\xe9"));
+        assert!(request(latin1(), b'D', b"S\xe9\0".to_vec()).is_ok_and(|b| b == b"S\xc3\xa9\0"));
     }
 
     #[test]
     fn seals_messages_and_stops_at_the_untranslatable() {
         let mut out = b"S\x00\x00\x00\x09a\0\xc3\xa9\0".to_vec();
         let mut border = Border::default();
-        assert!(border.seal(&mut out, true).is_ok());
+        assert!(border.seal(&mut out, Some(latin1())).is_ok());
         assert!(out == b"S\x00\x00\x00\x08a\0\xe9\0");
         out.extend_from_slice(b"S\x00\x00\x00\x0ab\0\xe2\x82\xac\0");
-        assert!(border.seal(&mut out, true).is_err());
+        assert!(border.seal(&mut out, Some(latin1())).is_err());
         assert!(out == b"S\x00\x00\x00\x08a\0\xe9\0");
     }
 
     #[test]
     fn converts_text_array_members() {
         let array = b"\0\0\0\x01\0\0\0\0\0\0\0\x19\0\0\0\x01\0\0\0\x01\0\0\0\x01\xe9";
-        let decoded = parameter(1009, 1, array);
+        let decoded = parameter(latin1(), 1009, 1, array);
         assert!(decoded.is_ok_and(|v| v.ends_with(b"\0\0\0\x02\xc3\xa9")));
     }
 }

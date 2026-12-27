@@ -63,19 +63,19 @@ pub(crate) fn evaluate(engine: &Execution, values: &[Bound], test: &Bound, row: 
     let mut found = Vec::new();
     for v in values { found.push(eval::eval(engine, v, row, aggregates)?); }
     let before = {
-        let mut held = engine.held.try_borrow_mut().map_err(|_| no_transaction())?;
+        let mut held = engine.held.get().try_borrow_mut().map_err(|_| no_transaction())?;
         let before = held.len();
         held.extend(found.into_iter().rev());
         before
     };
     let result = eval::eval(engine, test, row, aggregates);
-    engine.held.try_borrow_mut().map_err(|_| no_transaction())?.truncate(before);
+    engine.held.get().try_borrow_mut().map_err(|_| no_transaction())?.truncate(before);
     result
 }
 
 /// Value `i` of the innermost [`Kind::Once`]. Its first value is on top.
 pub(crate) fn value(engine: &Execution, i: usize) -> Result<Value, SqlError> {
-    let held = engine.held.try_borrow().map_err(|_| no_transaction())?;
+    let held = engine.held.get().try_borrow().map_err(|_| no_transaction())?;
     held.iter().rev().nth(i).cloned().ok_or_else(no_transaction)
 }
 

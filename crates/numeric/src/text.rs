@@ -61,13 +61,55 @@ fn radix(input: &str, neg: bool, s: &str, base: u32) -> Result<Numeric, SqlError
     }
     append_chunk(&mut groups, factor, value);
     groups.reverse();
-    Numeric::finite(neg, groups.len() as i32 - 1, 0, groups).checked()
+    Numeric::finite(neg, groups.len() as i32 - 1, 0, &groups).checked()
+}
+
+/// An ordinary number of at most 18 digits, such as `-12.50`. Anything else
+/// goes the long way, which also makes the errors.
+fn plain(input: &str) -> Option<Numeric> {
+    let (neg, s) = match input.strip_prefix('-') { Some(rest) => (true, rest), None => (false, input) };
+    let mut value = 0u64;
+    let mut digits = 0usize;
+    let mut point = None;
+    for b in s.bytes() {
+        if b == b'.' && point.is_none() {
+            point = Some(digits);
+            continue;
+        }
+        if !b.is_ascii_digit() || digits >= 18 { return None; }
+        value = value.checked_mul(10)?.checked_add(u64::from(b.saturating_sub(b'0')))?;
+        digits = digits.saturating_add(1);
+    }
+    if digits == 0 { return None; }
+    let scale = digits.saturating_sub(point.unwrap_or(digits));
+    // Zeroes that fill the last group after the point.
+    let pad = match scale % 4 { 1 => 1000u64, 2 => 100, 3 => 10, _ => 1 };
+    let whole = if scale == 0 { value } else { value / 10u64.checked_pow(u32::try_from(scale).ok()?)? };
+    let part = if scale == 0 { 0 } else { value % 10u64.checked_pow(u32::try_from(scale).ok()?)? }.checked_mul(pad)?;
+    // Five groups before the point and, since `scale` is below 20, at most
+    // five after it.
+    let mut groups = [0u16; 10];
+    let mut rest = whole;
+    for group in groups.iter_mut().take(5).rev() {
+        *group = (rest % 10_000) as u16;
+        rest /= 10_000;
+    }
+    let mut rest = part;
+    for group in groups.iter_mut().skip(5).take(scale.saturating_add(3) / 4).rev() {
+        *group = (rest % 10_000) as u16;
+        rest /= 10_000;
+    }
+    Some(Numeric::finite(neg, 4, i32::try_from(scale).ok()?, &groups))
 }
 
 impl Numeric {
     /// Parse numeric_in syntax. Keep only a bounded window after the first
     /// nonzero digit, even when the input contains arbitrarily many zeroes.
     pub fn parse(input: &str) -> Result<Self, SqlError> {
+        match plain(input) { Some(n) => Ok(n), None => Self::parse_any(input) }
+    }
+
+    pub(crate) fn parse_any(input: &str) -> Result<Self, SqlError> {
         let s = input.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}'));
         if s.eq_ignore_ascii_case("nan") {
             return Ok(Self::empty(Nan));
@@ -150,12 +192,12 @@ impl Numeric {
             n += 1;
         }
         groups.push(g);
-        Ok(Self::finite(neg, weight, scale as i32, groups))
+        Ok(Self::finite(neg, weight, scale as i32, &groups))
     }
 
     /// Plain decimal output with exactly dscale fractional digits.
     pub fn to_string(&self) -> String {
-        match self.kind {
+        match self.kind() {
             Nan => return String::from("NaN"),
             PlusInf => return String::from("Infinity"),
             MinusInf => return String::from("-Infinity"),

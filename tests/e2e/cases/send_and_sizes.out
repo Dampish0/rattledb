@@ -1,0 +1,582 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+select pg_column_size('abc'),pg_column_size('abc'::text),pg_column_size(array['a','b']::text[]),pg_column_size('[1.5,2]'::numrange),pg_column_size('{[1,2],[5,7]}'::int4multirange),pg_column_size('[1,)'::int4range),pg_column_size('empty'::int4range),pg_column_size(row(1::smallint,2::bigint,null,'a'::text,3));
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 4 | 7 | 40 | 21 | 36 | 13 | 9 | 48
+tag: SELECT 1
+
+=== #2 (line 4)
+select pg_column_size(array[[1,2],[3,4]]),pg_column_size(array[1.5,2]),pg_column_size(array['a'::name]),pg_column_size(1e-30),pg_column_size(1e100::numeric),pg_column_size('[1,5)'::int8range),pg_column_size('{}'::int4multirange),pg_column_size('(1,2)'::point),pg_column_size('((1,2),(3,4))'::path),pg_column_size('((1,2),(3,4))'::polygon);
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 48 | 44 | 88 | 8 | 8 | 25 | 12 | 16 | 48 | 72
+tag: SELECT 1
+
+=== #3 (line 5)
+select pg_column_size('a b'::tsvector),pg_column_size('a:1,2 b:3'::tsvector),pg_column_size('a&b'::tsquery),pg_column_size('a <-> b'::tsquery),pg_column_size('::1'::inet),pg_column_size(row(row(1,2),3)),pg_column_size(array[row(1,2)]),pg_column_size('<a/>'::xml),pg_column_size(5::money);
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 18 | 30 | 48 | 48 | 22 | 60 | 56 | 8 | 8
+tag: SELECT 1
+
+=== #4 (line 6)
+select pg_column_size('{"a":1}'::jsonb),pg_column_size('[1,2,3]'::jsonb),pg_column_size('"a"'::jsonb),pg_column_size('{}'::jsonb),pg_column_size('{"ab":"cde","x":[1,null,true,"q"],"yy":{"k":1.5}}'::jsonb),pg_column_size('12'::jsonb),pg_column_size('null'::jsonb),pg_column_size('[[],{}]'::jsonb), pg_column_size('["a",1,"b",2]'::jsonb);
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 28 | 44 | 13 | 8 | 98 | 20 | 12 | 24 | 48
+tag: SELECT 1
+
+=== #5 (line 7)
+select pg_column_size(1), pg_column_size(null), pg_column_size(array[1,2]::numeric[]),pg_column_size(array[true,false,true]),pg_column_size(true),pg_column_size(now()),pg_column_size('1 day'::interval),pg_column_size('10:00+01'::timetz),pg_column_size('NaN'::numeric),pg_column_size(repeat('x',200));
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 4 | NULL | 40 | 27 | 1 | 8 | 16 | 12 | 6 | 204
+tag: SELECT 1
+
+=== #6 (line 8)
+create type sz as enum('a','b');
+--
+tag: CREATE TYPE
+
+=== #7 (line 9)
+create type cz as (a int, b text);
+--
+tag: CREATE TYPE
+
+=== #8 (line 10)
+create table t(i int, t text, n numeric, a int[], b bytea, e sz, c cz, j jsonb, r numrange, m int4multirange, o oid, nm name, ta text[], x text, ch "char", rc regclass, oa oid[], check (pg_column_size(t) < 100));
+--
+tag: CREATE TABLE
+
+=== #9 (line 11)
+insert into t values(1,'abc',1.5,'{1,2}','\x01','a',(1,'x'),'{"a":1}','[1.5,2]','{[1,2],[5,7]}',1,'n','{a,NULL,ccc}',repeat('x',200),'a','pg_class','{1,2}');
+--
+tag: INSERT 0 1
+
+=== #10 (line 12)
+select pg_column_size(i),pg_column_size(t),pg_column_size(n),pg_column_size(a),pg_column_size(b),pg_column_size(e),pg_column_size(c),pg_column_size(j),pg_column_size(r),pg_column_size(m),pg_column_size(o),pg_column_size(nm),pg_column_size(ta),pg_column_size(x),pg_column_size(t||''),pg_column_size(ch),pg_column_size(rc),pg_column_size(oa) from t;
+--
+columns: pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23) | pg_column_size (int4 23)
+row: 4 | 4 | 7 | 29 | 2 | 4 | 27 | 25 | 18 | 33 | 4 | 64 | 45 | 204 | 7 | 1 | 4 | 29
+tag: SELECT 1
+
+=== #11 (line 13)
+select sum(pg_column_size(t.*)) from t;
+--
+columns: sum (int8 20)
+row: 537
+tag: SELECT 1
+
+=== #12 (line 14)
+insert into t(t) values(repeat('y',100));
+--
+ERROR 23514 new row for relation "t" violates check constraint "t_t_check"
+
+=== #13 (line 15)
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='t'::regclass;
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK ((pg_column_size(t) < 100))
+tag: SELECT 1
+
+=== #14 (line 16)
+create view pcs as select pg_column_size(t) s from t;
+--
+tag: CREATE VIEW
+
+=== #15 (line 17)
+select * from pcs;
+--
+columns: s (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #16 (line 18)
+select pg_get_viewdef('pcs'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT pg_column_size(t) AS s\n   FROM t;"
+tag: SELECT 1
+
+=== #17 (line 19)
+create index on t(pg_column_size(t));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #18 (line 20)
+select pg_column_size();
+--
+ERROR 42883 function pg_column_size() does not exist [position 8]
+
+=== #19 (line 21)
+select pg_column_size(1,2);
+--
+ERROR 42883 function pg_column_size(integer, integer) does not exist [position 8]
+
+=== #20 (line 22)
+select int4send(null),int8send(5),int8send(5::int2),int4send('7'),textsend('x'::varchar),textsend('x'),record_send(row(1)),pg_lsn_send('16/B374D848'),charsend('a'),namesend('n'),oidsend(5),boolsend(true),byteasend('\x01');
+--
+columns: int4send (bytea 17) | int8send (bytea 17) | int8send (bytea 17) | int4send (bytea 17) | textsend (bytea 17) | textsend (bytea 17) | record_send (bytea 17) | pg_lsn_send (bytea 17) | charsend (bytea 17) | namesend (bytea 17) | oidsend (bytea 17) | boolsend (bytea 17) | byteasend (bytea 17)
+row: NULL | "\\x0000000000000005" | "\\x0000000000000005" | "\\x00000007" | "\\x78" | "\\x78" | "\\x00000001000000170000000400000001" | "\\x00000016b374d848" | "\\x61" | "\\x6e" | "\\x00000005" | "\\x01" | "\\x01"
+tag: SELECT 1
+
+=== #21 (line 23)
+select int4send(5::bigint);
+--
+ERROR 42883 function int4send(bigint) does not exist [position 8]
+
+=== #22 (line 24)
+select int2send(3);
+--
+ERROR 42883 function int2send(integer) does not exist [position 8]
+
+=== #23 (line 25)
+select int2send(3::int2),float4send(1),float8send(1),numeric_send(1.5),date_send('2026-01-01'),time_send('10:00'),timetz_send('10:00+01'),timestamp_send('2026-01-01'),interval_send('1 day'),uuid_send('00000000-0000-0000-0000-000000000001');
+--
+columns: int2send (bytea 17) | float4send (bytea 17) | float8send (bytea 17) | numeric_send (bytea 17) | date_send (bytea 17) | time_send (bytea 17) | timetz_send (bytea 17) | timestamp_send (bytea 17) | interval_send (bytea 17) | uuid_send (bytea 17)
+row: "\\x0003" | "\\x3f800000" | "\\x3ff0000000000000" | "\\x000200000000000100011388" | "\\x00002519" | "\\x0000000861c46800" | "\\x0000000861c46800fffff1f0" | "\\x0002ea470ae86000" | "\\x00000000000000000000000100000000" | "\\x00000000000000000000000000000001"
+tag: SELECT 1
+
+=== #24 (line 26)
+select json_send('{"a": 1}'),jsonb_send('{"a": 1}'),inet_send('1.2.3.4'),cidr_send('1.2.3.0/24'),macaddr_send('08:00:2b:01:02:03'),bit_send(B'101'),varbit_send(B'101'),cash_send(5::money),point_send('(1,2)'),xidsend('5'::xid),tidsend('(1,2)'::tid),regclasssend('pg_class'::regclass),tsvectorsend('a'),tsquerysend('a&b');
+--
+columns: json_send (bytea 17) | jsonb_send (bytea 17) | inet_send (bytea 17) | cidr_send (bytea 17) | macaddr_send (bytea 17) | bit_send (bytea 17) | varbit_send (bytea 17) | cash_send (bytea 17) | point_send (bytea 17) | xidsend (bytea 17) | tidsend (bytea 17) | regclasssend (bytea 17) | tsvectorsend (bytea 17) | tsquerysend (bytea 17)
+row: "\\x7b2261223a20317d" | "\\x017b2261223a20317d" | "\\x0220000401020304" | "\\x0218010401020300" | "\\x08002b010203" | "\\x00000003a0" | "\\x00000003a0" | "\\x00000000000001f4" | "\\x3ff00000000000004000000000000000" | "\\x00000005" | "\\x000000010002" | "\\x000004eb" | "\\x0000000161000000" | "\\x00000003020201000062000100006100"
+tag: SELECT 1
+
+=== #25 (line 27)
+select array_send(array[1,2]),range_send('[1,3)'::int4range),multirange_send('{[1,3)}'::int4multirange),enum_send('a'::sz),bpcharsend('a'::char(3)),jsonpath_send('$.a'),xml_send('<a/>');
+--
+columns: array_send (bytea 17) | range_send (bytea 17) | multirange_send (bytea 17) | enum_send (bytea 17) | bpcharsend (bytea 17) | jsonpath_send (bytea 17) | xml_send (bytea 17)
+row: "\\x000000010000000000000017000000020000000100000004000000010000000400000002" | "\\x0200000004000000010000000400000003" | "\\x00000001000000110200000004000000010000000400000003" | "\\x61" | "\\x612020" | "\\x01242e226122" | "\\x3c612f3e"
+tag: SELECT 1
+
+=== #26 (line 28)
+select array_send(1);
+--
+ERROR 42883 function array_send(integer) does not exist [position 8]
+
+=== #27 (line 29)
+select range_send(1);
+--
+ERROR 42883 function range_send(integer) does not exist [position 8]
+
+=== #28 (line 30)
+select enum_send(1);
+--
+ERROR 42883 function enum_send(integer) does not exist [position 8]
+
+=== #29 (line 31)
+select record_send(1);
+--
+ERROR 42883 function record_send(integer) does not exist [position 8]
+
+=== #30 (line 32)
+select '\x616263'::bytea like '\x61%'::bytea,'\x616263'::bytea like 'a%','\x616263'::bytea not like 'b%','abc'::bytea like 'a_c','abc'::bytea like 'a\\_c'::bytea,'a_c'::bytea like 'a#_c'::bytea escape '#';
+--
+ERROR 22023 invalid hexadecimal digit: "%" [position 31]
+
+=== #31 (line 33)
+select 'abc'::bytea like 'abc'::text;
+--
+ERROR 42883 operator does not exist: bytea ~~ text [position 21]
+
+=== #32 (line 34)
+select 'abc'::bytea ilike 'abc';
+--
+ERROR 42883 operator does not exist: bytea ~~* unknown [position 21]
+
+=== #33 (line 35)
+select '\xff00'::bytea like '\xff_'::bytea, null::bytea like 'a';
+--
+ERROR 22023 invalid hexadecimal digit: "_" [position 29]
+
+=== #34 (line 36)
+select regexp_match('a','(','g');
+--
+ERROR 22023 regexp_match() does not support the "global" option
+
+=== #35 (line 37)
+select regexp_match('a','(','z');
+--
+ERROR 22023 invalid regular expression option: "z"
+
+=== #36 (line 38)
+select regexp_like('a','(','g');
+--
+ERROR 22023 regexp_like() does not support the "global" option
+
+=== #37 (line 39)
+select regexp_count('a','(',0,'z');
+--
+ERROR 22023 invalid value for parameter "start": 0
+
+=== #38 (line 40)
+select regexp_count('a','(',1,'g');
+--
+ERROR 22023 regexp_count() does not support the "global" option
+
+=== #39 (line 41)
+select regexp_instr('a','(',0,0);
+--
+ERROR 22023 invalid value for parameter "start": 0
+
+=== #40 (line 42)
+select regexp_instr('a','(',1,0,5);
+--
+ERROR 22023 invalid value for parameter "n": 0
+
+=== #41 (line 43)
+select regexp_instr('a','(',1,1,5,'z',-1);
+--
+ERROR 22023 invalid value for parameter "endoption": 5
+
+=== #42 (line 44)
+select regexp_instr('a','(',1,1,0,'z',-1);
+--
+ERROR 22023 invalid value for parameter "subexpr": -1
+
+=== #43 (line 45)
+select regexp_instr('a','(',1,1,0,'g');
+--
+ERROR 22023 regexp_instr() does not support the "global" option
+
+=== #44 (line 46)
+select regexp_substr('a','(',0);
+--
+ERROR 22023 invalid value for parameter "start": 0
+
+=== #45 (line 47)
+select regexp_substr('a','(',1,0,'z');
+--
+ERROR 22023 invalid value for parameter "n": 0
+
+=== #46 (line 48)
+select regexp_substr('a','(',1,1,'z',-1);
+--
+ERROR 22023 invalid value for parameter "subexpr": -1
+
+=== #47 (line 49)
+select regexp_substr('a','(',1,1,'g',1);
+--
+ERROR 22023 regexp_substr() does not support the "global" option
+
+=== #48 (line 50)
+select regexp_replace('a','(','b',0);
+--
+ERROR 22023 invalid value for parameter "start": 0
+
+=== #49 (line 51)
+select regexp_replace('a','(','b',1,-1);
+--
+ERROR 22023 invalid value for parameter "n": -1
+
+=== #50 (line 52)
+select regexp_replace('a','(','b',1,1,'z');
+--
+ERROR 22023 invalid regular expression option: "z"
+
+=== #51 (line 53)
+select regexp_split_to_array('a','(','g');
+--
+ERROR 22023 regexp_split_to_array() does not support the "global" option
+
+=== #52 (line 54)
+select * from regexp_split_to_table('a','(','g');
+--
+ERROR 22023 regexp_split_to_table() does not support the "global" option
+
+=== #53 (line 55)
+select regexp_matches('a','(','z');
+--
+ERROR 22023 invalid regular expression option: "z"
+
+=== #54 (line 56)
+select regexp_match('a','a','g');
+--
+ERROR 22023 regexp_match() does not support the "global" option
+
+=== #55 (line 57)
+select erf(0.5),erfc(0.5),erf(1),erf(-2),erfc(3),erf(0.9),erfc(0.9),erfc(27),erf('NaN'),erfc('NaN'),erf('Infinity'),erfc('-Infinity'),erf(null),erf(0),erf(1e-300),erfc(1e-20),erf(1.2),erf(-1.2),erfc(-1.2),erfc(-3),erfc(-7),erf(4),erfc(30);
+--
+columns: erf (float8 701) | erfc (float8 701) | erf (float8 701) | erf (float8 701) | erfc (float8 701) | erf (float8 701) | erfc (float8 701) | erfc (float8 701) | erf (float8 701) | erfc (float8 701) | erf (float8 701) | erfc (float8 701) | erf (float8 701) | erf (float8 701) | erf (float8 701) | erfc (float8 701) | erf (float8 701) | erf (float8 701) | erfc (float8 701) | erfc (float8 701) | erfc (float8 701) | erf (float8 701) | erfc (float8 701)
+row: 0.5204998778130465 | 0.4795001221869535 | 0.8427007929497149 | -0.9953222650189527 | 2.2090496998585438e-05 | 0.7969082124228322 | 0.20309178757716786 | 5.23705e-319 | NaN | NaN | 1 | 2 | NULL | 0 | 1.1283791670955126e-300 | 1 | 0.9103139782296353 | -0.9103139782296353 | 1.9103139782296354 | 1.9999779095030015 | 2 | 0.9999999845827421 | 0
+tag: SELECT 1
+
+=== #56 (line 58)
+select 'PT'::interval;
+--
+columns: interval (? 1186)
+row: 00:00:00
+tag: SELECT 1
+
+=== #57 (line 59)
+select 'P'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "P" [position 8]
+
+=== #58 (line 60)
+select 'P1D'::interval;
+--
+columns: interval (? 1186)
+row: 1 day
+tag: SELECT 1
+
+=== #59 (line 61)
+select 'P1DT'::interval;
+--
+columns: interval (? 1186)
+row: 1 day
+tag: SELECT 1
+
+=== #60 (line 62)
+select '-PT'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "-PT" [position 8]
+
+=== #61 (line 63)
+select 'PT-'::interval;
+--
+ERROR 22007 invalid input syntax for type interval: "PT-" [position 8]
+
+=== #62 (line 64)
+select '2026-01-01 00:00+00'::timestamptz at time zone '<X>-2';
+--
+columns: timezone (timestamp 1114)
+row: 2026-01-01 02:00:00
+tag: SELECT 1
+
+=== #63 (line 65)
+select '2026-01-01 00:00+00'::timestamptz at time zone '<>-3';
+--
+columns: timezone (timestamp 1114)
+row: 2026-01-01 03:00:00
+tag: SELECT 1
+
+=== #64 (line 66)
+select '2026-01-01 00:00+00'::timestamptz at time zone 'X-2';
+--
+columns: timezone (timestamp 1114)
+row: 2026-01-01 02:00:00
+tag: SELECT 1
+
+=== #65 (line 67)
+select '2026-01-01 00:00+00'::timestamptz at time zone '<a b>3';
+--
+columns: timezone (timestamp 1114)
+row: 2025-12-31 21:00:00
+tag: SELECT 1
+
+=== #66 (line 68)
+select '2026-01-01 00:00+00'::timestamptz at time zone '<a>3<b>4';
+--
+columns: timezone (timestamp 1114)
+row: 2025-12-31 21:00:00
+tag: SELECT 1
+
+=== #67 (line 69)
+select '2026-01-01 00:00+00'::timestamptz at time zone 'a.b/c3';
+--
+columns: timezone (timestamp 1114)
+row: 2025-12-31 21:00:00
+tag: SELECT 1
+
+=== #68 (line 70)
+select '2026-01-01 00:00+00'::timestamptz at time zone 'nosuch';
+--
+ERROR 22023 time zone "nosuch" not recognized
+
+=== #69 (line 71)
+select '2026-01-01 00:00 X-2'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #70 (line 72)
+select '2026-01-01 00:00 <X>-2'::timestamptz;
+--
+ERROR 22007 invalid input syntax for type timestamp with time zone: "2026-01-01 00:00 <X>-2" [position 8]
+
+=== #71 (line 73)
+select '2026-01-01 00:00 abcd5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 05:00:00+00
+tag: SELECT 1
+
+=== #72 (line 74)
+set timezone='<X>-2';
+--
+tag: SET
+
+=== #73 (line 75)
+select '2026-01-01 00:00+00'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184)
+row: 2026-01-01 02:00:00+02
+tag: SELECT 1
+
+=== #74 (line 76)
+select to_char('2026-01-01 00:00+00'::timestamptz,'TZ OF');
+--
+columns: to_char (text 25)
+row: X +02
+tag: SELECT 1
+
+=== #75 (line 77)
+set timezone='UTC';
+--
+tag: SET
+
+=== #76 (line 78)
+select '2026-02-28 13:14'::time,'2026-02-28 13:14:15'::time,'131415'::time,'1314'::time;
+--
+columns: time (time 1083) | time (time 1083) | time (time 1083) | time (time 1083)
+row: 13:14:00 | 13:14:15 | 13:14:15 | 13:14:00
+tag: SELECT 1
+
+=== #77 (line 79)
+select '2026-02-28 131415'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28 131415" [position 8]
+
+=== #78 (line 80)
+select '2026-02-28T131415'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28T131415" [position 8]
+
+=== #79 (line 81)
+select '131415 2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "131415 2026-02-28" [position 8]
+
+=== #80 (line 82)
+select '2026-02-28 131415+02'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28 131415+02" [position 8]
+
+=== #81 (line 83)
+select '2026-02-28 131415'::timestamp,'20260228T131415'::timestamp;
+--
+columns: timestamp (timestamp 1114) | timestamp (timestamp 1114)
+row: 2026-02-28 13:14:15 | 2026-02-28 13:14:15
+tag: SELECT 1
+
+=== #82 (line 84)
+select 'a'::tsvector @@@ 'a'::tsquery, 'a'::tsquery @@@ 'a'::tsvector,'a'::tsvector @@@ 'a','a' @@@ 'a'::tsquery;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t | t
+tag: SELECT 1
+
+=== #83 (line 85)
+select 'a'::text @@@ 'a'::tsquery;
+--
+ERROR 42883 operator does not exist: text @@@ tsquery [position 18]
+
+=== #84 (line 86)
+select '[1,2]'::numrange @> 1::integer;
+--
+ERROR 42883 operator does not exist: numrange @> integer [position 26]
+
+=== #85 (line 87)
+select '[1,2]'::int4range @> 1::bigint;
+--
+ERROR 42883 operator does not exist: int4range @> bigint [position 27]
+
+=== #86 (line 88)
+select 1 <@ '[1,2]'::numrange;
+--
+ERROR 42883 operator does not exist: integer <@ numrange [position 10]
+
+=== #87 (line 89)
+select '[2026-01-01,2026-02-01]'::tsrange @> '2026-01-01'::date;
+--
+ERROR 42883 operator does not exist: tsrange @> date [position 43]
+
+=== #88 (line 90)
+select '[1,2]'::numrange @> '3';
+--
+ERROR 22P02 malformed range literal: "3" [position 29]
+
+=== #89 (line 91)
+select '3' <@ '[1,2]'::numrange;
+--
+ERROR 22P02 malformed range literal: "3" [position 8]
+
+=== #90 (line 92)
+select '{[1,2]}'::int4multirange @> 1,'[1,2]'::int4range @> 1,1 <@ '[1,2]'::int4range,'[1,2]'::numrange @> 1.5,'[1,2]'::int4range @> null;
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t | t | NULL
+tag: SELECT 1
+
+=== #91 (line 93)
+select '[1,2]'::int4range && 1;
+--
+ERROR 42883 operator does not exist: int4range && integer [position 27]
+
+=== #92 (line 94)
+select '[1,2]'::int4range = 1;
+--
+ERROR 42883 operator does not exist: int4range = integer [position 27]
+
+=== #93 (line 95)
+select '[1,2]'::int4range << 1;
+--
+ERROR 42883 operator does not exist: int4range << integer [position 27]
+
+=== #94 (line 96)
+select id from (values (3),(1),(2)) v(id) where id in (2,3);
+--
+columns: id (int4 23)
+row: 3
+row: 2
+tag: SELECT 2
+
+=== #95 (line 97)
+create table up(id int primary key,v text);
+--
+tag: CREATE TABLE
+
+=== #96 (line 98)
+insert into up values(3,'c'),(1,'a'),(2,'b');
+--
+tag: INSERT 0 3
+
+=== #97 (line 99)
+select * from up where id in (1,2,3);
+--
+columns: id (int4 23) | v (text 25)
+row: 3 | c
+row: 1 | a
+row: 2 | b
+tag: SELECT 3
+
+=== #98 (line 100)
+update up set v=v||'x' where id in (1,2,3) returning id;
+--
+columns: id (int4 23)
+row: 3
+row: 1
+row: 2
+tag: UPDATE 3
+
+=== #99 (line 101)
+drop view pcs;
+--
+tag: DROP VIEW
+
+=== #100 (line 102)
+drop table t, up;
+--
+tag: DROP TABLE
+
+=== #101 (line 103)
+drop type sz, cz;
+--
+tag: DROP TYPE

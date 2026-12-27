@@ -104,8 +104,8 @@ pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError>
             (Type::TsQuery, Value::TsQuery(v)) => v.key(&mut out),
             (Type::Numeric, Value::Number(n)) => out.extend_from_slice(&n.key()),
             (ty, Value::Temporal(t)) if ty == types::type_of(value) => out.extend_from_slice(&t.key()),
-            (Type::Timetz, Value::Timetz(t, zone)) => {
-                let (utc, west) = types::timetz_key(t, zone);
+            (Type::Timetz, Value::Timetz(t)) => {
+                let (utc, west) = types::timetz_key(&t.0, &t.1);
                 out.extend_from_slice(&(utc ^ i128::MIN).to_be_bytes());
                 out.extend_from_slice(&(west ^ i32::MIN).to_be_bytes());
             }
@@ -121,6 +121,7 @@ pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError>
             (Type::Uuid,Value::Uuid(v)) => out.extend_from_slice(&v.key()),
             (Type::Inet,Value::Inet(v)) | (Type::Cidr,Value::Cidr(v)) => out.extend_from_slice(&v.key()),
             (Type::Macaddr,Value::Macaddr(v)) => out.extend_from_slice(&v.key()),
+            (Type::Lsn,Value::Lsn(v)) | (Type::Xid8,Value::Xid8(v)) => out.extend_from_slice(&v.to_be_bytes()),
             (Type::Macaddr8,Value::Macaddr8(v)) => out.extend_from_slice(&v.key()),
             // PostgreSQL's order: the bytes, then the shorter string first.
             (Type::Bit | Type::Varbit,Value::Bit(b) | Value::Varbit(b)) => {
@@ -166,6 +167,16 @@ pub fn encode(columns: &[Column], values: &[Value]) -> Result<Vec<u8>, SqlError>
                 out.push(a.shape().len() as u8);
                 for (n,_) in a.shape() { out.extend_from_slice(&n.to_be_bytes()); }
                 for (_,lo) in a.shape() { out.extend_from_slice(&(*lo ^ i32::MIN).to_be_bytes()); }
+            }
+            // Field by field, NULL after every value and a shorter row first:
+            // the order of `types::ops::compare`.
+            (Type::Named(_),Value::Record(_,fields,_)) => {
+                for (_,x) in fields.iter() {
+                    if x.is_null() { out.push(2); continue; }
+                    let column = Column::new(types::type_of(x),false);
+                    out.extend_from_slice(&encode(std::slice::from_ref(&column),std::slice::from_ref(x))?);
+                }
+                out.push(0);
             }
             _ => return Err(SqlError::new("42804", "wrong index key type".to_string())),
         }

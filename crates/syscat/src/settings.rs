@@ -48,8 +48,18 @@ use Kind::*;
 
 /// Find a parameter by name, ignoring case.
 pub fn find(name: &str) -> Option<&'static Setting> {
-    let order = |s: &Setting| s.name.bytes().map(|b| b.to_ascii_lowercase()).cmp(name.bytes().map(|b| b.to_ascii_lowercase()));
-    SETTINGS.binary_search_by(order).ok().and_then(|i| SETTINGS.get(i))
+    SETTINGS.binary_search_by(|s| order(s.name.as_bytes(), name.as_bytes())).ok().and_then(|i| SETTINGS.get(i))
+}
+
+/// How two names sort without regard to case. Every statement asks for some
+/// parameters, so this is a plain loop.
+fn order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b) {
+        if x == y { continue; }
+        let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if x != y { return x.cmp(&y); }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Every parameter, sorted by lower-case name.
@@ -394,7 +404,7 @@ static SETTINGS: [Setting; 230] = [
         "Sets the planner's estimate of the cost of a sequentially fetched disk page.", "", Free),
     row("server_encoding", Text, "internal", "", "UTF8", ("", ""), "", "Preset Options",
         "Shows the server (database) character set encoding.", "", Server),
-    row("server_version", Text, "internal", "", "17.11 (rattleDB 0.3.0-alpha)", ("", ""), "", "Preset Options",
+    row("server_version", Text, "internal", "", "17.11 (rattleDB 0.5.0-alpha)", ("", ""), "", "Preset Options",
         "Shows the server version.", "", Server),
     row("server_version_num", Int, "internal", "", "170011", ("170011", "170011"), "", "Preset Options",
         "Shows the server version as an integer.", "", Server),

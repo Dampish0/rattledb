@@ -1,0 +1,232 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 1)
+create schema where_stops;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 2)
+set search_path = where_stops;
+--
+tag: SET
+
+=== #3 (line 3)
+create table q (kind text, val text, a int, b int, f float8);
+--
+tag: CREATE TABLE
+
+=== #4 (line 4)
+insert into q values ('n', '5', 1, 2, '-0'), (null, 'abc', null, 0, '-0'), ('t', 'x', 7, 0, '-0');
+--
+tag: INSERT 0 3
+
+=== #5 (line 5)
+select val from q where kind = 'n' and val::int > 2;
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #6 (line 6)
+select val from q where a > 0 and a < 5 and 10 / b > 1;
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #7 (line 7)
+select count(*) from q where a < 5 and 10 / b > 1 group by a;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #8 (line 8)
+select q.val from q join q r on q.a = r.a and q.kind = 'n' and q.val::int > 2;
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #9 (line 9)
+select q.val, r.val from q left join q r on q.a < 5 and 10 / q.b > 1 and r.a = q.a order by 1, 2;
+--
+columns: val (text 25) | val (text 25)
+row: 5 | 5
+row: abc | NULL
+row: x | NULL
+tag: SELECT 3
+
+=== #10 (line 10)
+select a from q group by a having max(a) < 5 and 10 / max(b) > 1;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #11 (line 11)
+select val from q where not (a > 5 or 10 / b < 1);
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #12 (line 12)
+select val from q where not (not (a < 5 and 10 / b > 1));
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #13 (line 13)
+select val from q where null and 10 / b > 1;
+--
+columns: val (text 25)
+tag: SELECT 0
+
+=== #14 (line 14)
+select val from q where (null and 10 / b > 1) or b = 2;
+--
+columns: val (text 25)
+row: 5
+tag: SELECT 1
+
+=== #15 (line 15)
+select val from q where a is null and 10 / b > 1;
+--
+ERROR 22012 division by zero
+
+=== #16 (line 16)
+select count(*) from q where a < 5 or a is null or 10 / b > 1;
+--
+ERROR 22012 division by zero
+
+=== #17 (line 17)
+select a < 5 and 10 / b > 1 from q order by 1;
+--
+ERROR 22012 division by zero
+
+=== #18 (line 18)
+select val from q z where exists (select from q where q.a < z.a and 10 / (q.b - 1) > 1) order by 1;
+--
+columns: val (text 25)
+row: x
+tag: SELECT 1
+
+=== #19 (line 19)
+update q set b = b where a < 5 and 10 / b > 1 returning val;
+--
+columns: val (text 25)
+row: 5
+tag: UPDATE 1
+
+=== #20 (line 20)
+delete from q where a < 0 and 10 / b > 1;
+--
+tag: DELETE 0
+
+=== #21 (line 21)
+merge into q using (values (1), (7)) s(x) on q.a < 5 and 10 / q.b > 1 and q.a = s.x when matched and q.a < 5 and 10 / q.b > 1 then update set val = 'merged' when not matched then insert (kind, val, a, b) values ('m', 'new', s.x + 100, 1);
+--
+tag: MERGE 2
+
+=== #22 (line 22)
+select kind, val, a, b from q order by a, kind;
+--
+columns: kind (text 25) | val (text 25) | a (int4 23) | b (int4 23)
+row: n | merged | 1 | 2
+row: t | x | 7 | 0
+row: m | new | 107 | 1
+row: NULL | abc | NULL | 0
+tag: SELECT 4
+
+=== #23 (line 23)
+create index q_part on q (a) where a < 5 and 10 / b > 1;
+--
+tag: CREATE INDEX
+
+=== #24 (line 24)
+insert into q values ('i', 'y', null, 0, 1);
+--
+tag: INSERT 0 1
+
+=== #25 (line 25)
+create view small as select * from q where a < 5 and 10 / b > 1 with check option;
+--
+tag: CREATE VIEW
+
+=== #26 (line 26)
+insert into small values ('v', 'z', null, 0, 1);
+--
+ERROR 44000 new row violates check option for view "small"
+
+=== #27 (line 27)
+insert into small values ('v', 'z', 2, 1, 1);
+--
+tag: INSERT 0 1
+
+=== #28 (line 28)
+select kind from small order by 1;
+--
+columns: kind (text 25)
+row: n
+row: v
+tag: SELECT 2
+
+=== #29 (line 29)
+create function noted() returns trigger language plpgsql as $$ begin raise notice 'fired for %', new.val; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #30 (line 30)
+create trigger noted before insert on q for each row when (new.a < 5 and 10 / new.b > 1) execute function noted();
+--
+tag: CREATE TRIGGER
+
+=== #31 (line 31)
+insert into q values ('t', 'none', null, 0, 1), ('t', 'one', 3, 1, 1);
+--
+notice: NOTICE 00000 fired for one
+tag: INSERT 0 2
+
+=== #32 (line 32)
+select avg(f), sum(f), avg(f::float4), max(f) from q where f = 0;
+--
+columns: avg (float8 701) | sum (float8 701) | avg (float8 701) | max (float8 701)
+row: 0 | -0 | 0 | -0
+tag: SELECT 1
+
+=== #33 (line 33)
+insert into q select 'many', 'v' || g, case when g % 7 > 0 then g end, g % 7, g from generate_series(1, 3000) g;
+--
+notice: NOTICE 00000 fired for v1
+notice: NOTICE 00000 fired for v2
+notice: NOTICE 00000 fired for v3
+notice: NOTICE 00000 fired for v4
+tag: INSERT 0 3000
+
+=== #34 (line 34)
+select count(*), sum(f) from q where kind = 'many' and a < 2000 and 10 / b > 2;
+--
+columns: count (int8 20) | sum (float8 701)
+row: 858 | 857571
+tag: SELECT 1
+
+=== #35 (line 35)
+select b, count(*) from q where a > 100 and 7000 / b > 1000 group by b order by b;
+--
+columns: b (int4 23) | count (int8 20)
+row: 1 | 415
+row: 2 | 414
+row: 3 | 415
+row: 4 | 415
+row: 5 | 414
+row: 6 | 414
+tag: SELECT 6
+
+=== #36 (line 36)
+drop schema where_stops cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP SCHEMA

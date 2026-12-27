@@ -35,7 +35,7 @@ impl Parser<'_> {
             return Ok(self.element_text());
         }
         if !matches!(self.keyword_n(1), Some("table" | "temp" | "temporary" | "unlogged" | "sequence" | "unique" | "index" | "view" | "or")) {
-            self.bump();
+            self.skip();
             return Err(self.unexpected());
         }
         self.cte_count = 0;
@@ -50,7 +50,7 @@ impl Parser<'_> {
             Statement::TableAs(..) => {
                 // Only CREATE TABLE with columns is one of the elements.
                 self.pos = start;
-                while !self.at_eof() && !self.is_kw("as") { self.bump(); }
+                while !self.at_eof() && !self.is_kw("as") { self.skip(); }
                 return Err(self.unexpected());
             }
             _ => None,
@@ -72,7 +72,7 @@ impl Parser<'_> {
             if self.is(&TokenKind::LParen) { depth = depth.saturating_add(1); }
             if self.is(&TokenKind::RParen) { depth = depth.saturating_sub(1); }
             end = end.max(self.peek().end);
-            self.bump();
+            self.skip();
             if self.at_eof() || self.is(&TokenKind::Semicolon) { break; }
             let next = self.is_kw("grant") && !with
                 || self.is_kw("create") && !self.is_kw_n(1, "on") && !matches!(self.peek_n(1).kind, TokenKind::Comma | TokenKind::LParen);

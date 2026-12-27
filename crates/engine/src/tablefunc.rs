@@ -213,7 +213,7 @@ pub(crate) fn rows(db: &Engine, call: &srf::Function, args: &[Value]) -> Result<
     let names: types::FieldNames = Some(call.record.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into());
     let id = routines().into_iter().find(|f| f.name == name)
         .and_then(|f| match f.gives { Gives::Row(n) => Some(row_type(n)), _ => None }).ok_or_else(scalar::bad)?;
-    Ok(out.into_iter().map(|row| vec![Value::Record(id, call.record.iter().map(|f| f.ty).zip(row).collect(), names.clone())]).collect())
+    Ok(out.into_iter().map(|row| vec![Value::record(id, call.record.iter().map(|f| f.ty).zip(row).collect(), names.clone())]).collect())
 }
 
 fn keep(db: &Engine, out: &mut Vec<Row>, row: Row) -> Result<(), SqlError> {
@@ -282,6 +282,7 @@ impl Engine {
         self.check_cancel()?;
         let mut child = self.callee(stack);
         child.reading.nested = true;
+        child.reading.apart = false;
         let mut slot = self.batch.try_borrow_mut().map_err(|_| no_transaction())?;
         *child.batch.get_mut() = slot.take();
         let result = child.refresh().and_then(|_| child.read_statements(text));

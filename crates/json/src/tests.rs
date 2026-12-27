@@ -102,11 +102,11 @@ fn evaluate(op: &str, a: &str, b: &str, c: &str) -> Res<String> {
         let silent = c == "true";
         return Ok(match op {
             "print" => p.to_string(),
-            "query" => rows(p.query(&v, vars, silent)?.iter().map(Jsonb::to_string).collect()),
-            "query_first" => nullable(p.query_first(&v, vars, silent)?.map(|x| x.to_string())),
-            "query_array" => p.query_array(&v, vars, silent)?.to_string(),
-            "exists" | "@?" => nullable(p.exists(&v, vars, silent)?.map(truth)),
-            _ => nullable(p.matches(&v, vars, silent)?.map(truth)),
+            "query" => rows(p.query(&v, vars, silent, None)?.iter().map(Jsonb::to_string).collect()),
+            "query_first" => nullable(p.query_first(&v, vars, silent, None)?.map(|x| x.to_string())),
+            "query_array" => p.query_array(&v, vars, silent, None)?.to_string(),
+            "exists" | "@?" => nullable(p.exists(&v, vars, silent, None)?.map(truth)),
+            _ => nullable(p.matches(&v, vars, silent, None)?.map(truth)),
         });
     }
     if op == "json" { return Ok(Json::parse(a)?.text); }
@@ -184,6 +184,7 @@ pub(super) fn check(cases: &[(&str, &str, &str, &str, &str)]) {
             Err(e) => {
                 let mut s = format!("{} {}", e.code, e.message);
                 if let Some(d) = e.detail { s.push('\n'); s.push_str(&d); }
+                if let Some(c) = e.context { s.push_str("\nCONTEXT:  "); s.push_str(&c); }
                 s
             }
         };

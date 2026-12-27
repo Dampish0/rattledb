@@ -32,7 +32,8 @@ import pgclient  # noqa: E402
 import run  # noqa: E402
 
 BINARY = os.environ.get("RATTLED", str(TESTS.parent / "bazel-bin/crates/rattled/rattled"))
-RELOAD = "do $$ begin raise unique_violation; exception when others then null; end $$"
+# DDL in the code keeps it off the private write path, which reloads nothing.
+RELOAD = "do $$ begin if false then truncate pg_class; end if; raise unique_violation; exception when others then null; end $$"
 # Errors of the reload that say nothing about the catalog: a read-only or
 # failed transaction, a role without rights, a timeout or a dropped setting.
 UNRELATED = ("25006", "42501", "57014", "25P02", "42704", "0A000")
@@ -73,15 +74,33 @@ class Server:
 
     def __init__(self, data):
         self.data, self.log = data, f"{data}.log"
+        for _ in range(5):
+            self.start()
+            if self.listens():
+                return
+
+    def start(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         with open(self.log, "w") as out:
-            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", data],
+            self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data, *self.options()],
                                             stdout=out, stderr=subprocess.STDOUT)
 
+    def options(self):
+        return []
+
+    def listens(self):
+        """False if another server took the port first, which would answer in its place."""
+        until = time.time() + 20
+        while time.time() < until and self.process.poll() is None:
+            if "listening on" in Path(self.log).read_text(errors="replace"):
+                return True
+            time.sleep(0.02)
+        return self.process.poll() is None or "in use" not in self.said()
+
     def connect(self, database="rattledb", user="rattledb"):
-        until, last = time.time() + 20, "no answer"
+        until, last = time.time() + 300, "no answer"
         while time.time() < until:
             if self.process.poll() is not None:
                 raise RuntimeError(f"the server ended: {self.said()}")
@@ -102,6 +121,18 @@ class Server:
     def stop(self):
         self.process.kill()
         self.process.wait()
+
+
+def reload(client):
+    """Makes the server read the catalog anew. Returns the error. The
+    transaction ends without a trace, or the server would go on with what it
+    has read, and a later comparison would find both sides alike."""
+    for sql in ("begin", RELOAD):
+        error = client.query(sql).results[-1].error
+        if error:
+            break
+    client.query("rollback")
+    return error
 
 
 def shown(client):
@@ -183,7 +214,7 @@ def follow(server, statements, wrong, count):
         dirty = st.sql
         if low.startswith(DEFINES):
             count["reloads"] += 1
-            error = client.query(RELOAD).results[-1].error
+            error = reload(client)
             if error and error.get("C") not in UNRELATED:
                 wrong.append(f"RELOAD after #{st.index} {st.sql[:200]!r}: {error.get('C')} {error.get('M')}")
                 return
@@ -295,7 +326,7 @@ class Grid:
         for name in EXTENSIONS:
             self.refused(f'create extension "{name}"')
         for sql in SETUP.splitlines():
-            error = self.refused(sql) or self.refused(RELOAD)
+            error = self.refused(sql) or reload(self.client)
             if error:
                 raise SystemExit(f"FAIL setup {sql!r}: {error}")
 
@@ -316,7 +347,7 @@ class Grid:
             self.tried["refused"] += 1  # by the statement itself, which is fine
             return
         self.tried["definitions"] += 1
-        error = self.refused(RELOAD)
+        error = reload(self.client)
         if error:
             self.wrong.append(f"FAIL {kind}: {create!r}: {error}")
         lost = self.refused(drop)

@@ -6,7 +6,32 @@ use super::*;
 const LONG_JUNCTION: usize = 100;
 
 impl<'a> Parser<'a> {
+    /// A literal or parameter that is a whole expression, as most are in the
+    /// lists of VALUES and IN. There's nothing in it for the precedence levels.
+    fn lone(&mut self) -> Result<Option<Expr>, SqlError> {
+        let signed = matches!(&self.peek().kind, TokenKind::Op(o) if o == "-");
+        if !matches!(self.peek_n(if signed { 2 } else { 1 }).kind, TokenKind::Comma | TokenKind::RParen) { return Ok(None); }
+        let position = self.start();
+        let kind = match &self.peek_n(if signed { 1 } else { 0 }).kind {
+            TokenKind::Number(n) if signed => ExprKind::Number(format!("-{}", n)),
+            _ if signed => return Ok(None),
+            TokenKind::Number(n) => ExprKind::Number(n.clone()),
+            TokenKind::String(s) => ExprKind::String(s.clone()),
+            TokenKind::Word { text, quoted: false } => match text.as_str() {
+                "null" => ExprKind::Null,
+                "true" => ExprKind::Bool(true),
+                "false" => ExprKind::Bool(false),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        if signed { self.skip(); }
+        self.skip();
+        self.node(kind, position).map(Some)
+    }
+
     pub(super) fn expr(&mut self) -> Result<Expr, SqlError> {
+        if let Some(e) = self.lone()? { return Ok(e); }
         self.enter()?;
         let result = self.or_expr();
         self.leave();
@@ -21,7 +46,7 @@ impl<'a> Parser<'a> {
         let first = self.and_expr()?;
         let mut rest = Vec::new();
         while self.is_kw("or") {
-            let position = self.bump().start;
+            let position = self.passed();
             rest.push((position, self.and_expr()?));
         }
         self.junction(&BinaryOp::Or, first, rest)
@@ -31,7 +56,7 @@ impl<'a> Parser<'a> {
         let first = self.not_expr()?;
         let mut rest = Vec::new();
         while self.is_kw("and") {
-            let position = self.bump().start;
+            let position = self.passed();
             rest.push((position, self.not_expr()?));
         }
         self.junction(&BinaryOp::And, first, rest)
@@ -57,13 +82,48 @@ impl<'a> Parser<'a> {
 
     pub(super) fn not_expr(&mut self) -> Result<Expr, SqlError> {
         if self.is_kw("not") {
-            let position = self.bump().start;
+            let position = self.passed();
             self.enter()?;
             let operand = self.not_expr();
             self.leave();
             return self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(operand?) }, position);
         }
         self.is_expr()
+    }
+
+    /// `NFC NORMALIZED` or `NORMALIZED` alone, where `last` is that last word: the form if it is written.
+    fn normal_form(&mut self, last: &str) -> Option<Option<String>> {
+        if self.eat_kw(last) { return Some(None); }
+        let form = self.keyword().filter(|w| matches!(*w, "nfc" | "nfd" | "nfkc" | "nfkd"))?.to_ascii_uppercase();
+        // The caller reports what follows instead.
+        self.skip();
+        if self.eat_kw(last) { Some(Some(form)) } else { None }
+    }
+
+    /// Whether the call whose parenthesis was just read names a schema. Then
+    /// the keyword functions are ordinary ones, their arguments between commas.
+    fn qualified_call(&self) -> bool {
+        self.pos.checked_sub(3).and_then(|at| self.tokens.get(at)).is_some_and(|t| t.kind == TokenKind::Dot)
+    }
+
+    /// `normalize(x)` and `normalize(x, NFD)`, whose form is a word of the grammar.
+    fn normalize_call(&mut self, position: usize) -> Result<Expr, SqlError> {
+        let ordinary = self.qualified_call();
+        let mut args = vec![self.expr()?];
+        if self.eat(&TokenKind::Comma) {
+            let at = self.start();
+            let form = self.keyword().filter(|w| matches!(*w, "nfc" | "nfd" | "nfkc" | "nfkd")).map(|w| w.to_ascii_uppercase());
+            if let Some(form) = form {
+                self.skip();
+                args.push(self.node(ExprKind::String(form), at)?);
+            } else if ordinary {
+                args.push(self.expr()?);
+            } else {
+                return Err(self.unexpected());
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.node(ExprKind::Function { name: "normalize".to_string(), args, star: false, distinct: false, builtin: true }, position)
     }
 
     pub(super) fn is_expr(&mut self) -> Result<Expr, SqlError> {
@@ -84,7 +144,10 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("distinct") {
                     self.expect_kw("from")?;
                     let right = self.comparison()?;
-                    ExprKind::IsDistinctFrom { left: operand, right: Box::new(right), negated }
+                    // The tests don't associate where an operand ends them.
+                    if matches!(self.keyword(), Some("is" | "isnull" | "notnull")) { return Err(self.unexpected()); }
+                    left = self.node(ExprKind::IsDistinctFrom { left: operand, right: Box::new(right), negated }, position)?;
+                    continue;
                 } else if self.eat_kw("json") {
                     let test = self.is_json(*operand, position)?;
                     left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
@@ -92,6 +155,13 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("document") {
                     let test = self.node(ExprKind::Function { name: "#xmlisdocument".to_string(), args: vec![*operand],
                         star: false, distinct: false, builtin: false }, position)?;
+                    left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
+                    continue;
+                } else if let Some(form) = self.normal_form("normalized") {
+                    let mut args = vec![*operand];
+                    if let Some(form) = form { args.push(self.node(ExprKind::String(form), position)?); }
+                    let test = self.node(ExprKind::Function { name: "is_normalized".to_string(), args,
+                        star: false, distinct: false, builtin: true }, position)?;
                     left = if negated { self.node(ExprKind::Unary { op: UnaryOp::Not, operand: Box::new(test) }, position)? } else { test };
                     continue;
                 } else {
@@ -105,6 +175,8 @@ impl<'a> Parser<'a> {
             } else {
                 return Ok(left);
             }
+            // `x IS NULL = y` compares the test's result.
+            left = self.compared(left)?;
         }
     }
 
@@ -123,14 +195,18 @@ impl<'a> Parser<'a> {
     /// Comparisons don't associate: `a < b < c` is a syntax error, as in PostgreSQL.
     pub(super) fn comparison(&mut self) -> Result<Expr, SqlError> {
         let left = self.like_expr()?;
-        let op = match self.comparison_op() {
-            Some(op) => op,
-            None => return Ok(left),
+        self.compared(left)
+    }
+
+    /// `left` with the comparison that follows it, if one does.
+    fn compared(&mut self, mut left: Expr) -> Result<Expr, SqlError> {
+        let (op, position) = loop {
+            let Some(op) = self.comparison_op() else { return Ok(left); };
+            let position = self.passed();
+            if !matches!(self.keyword(), Some("any" | "some" | "all")) { break (op, position); }
+            // Its parenthesis ends a quantified comparison, so another may follow.
+            left = self.quantified(left, op, position)?;
         };
-        let position = self.bump().start;
-        if matches!(self.keyword(), Some("any" | "some" | "all")) {
-            return self.quantified(left, op, position);
-        }
         let right = self.like_expr()?;
         if self.comparison_op().is_some() {
             return Err(self.unexpected());
@@ -141,7 +217,7 @@ impl<'a> Parser<'a> {
     /// `left op ANY|SOME|ALL (array or subquery)`, at the quantifier keyword.
     pub(super) fn quantified(&mut self, left: Expr, op: BinaryOp, position: usize) -> Result<Expr, SqlError> {
         let all = self.is_kw("all");
-        self.bump();
+        self.skip();
         self.expect(&TokenKind::LParen)?;
         if !self.query_start() && self.parenthesised_query().is_none() {
             let rhs = self.expr()?;
@@ -159,13 +235,13 @@ impl<'a> Parser<'a> {
             && matches!(self.keyword_n(1), Some("like") | Some("ilike") | Some("between") | Some("in") | Some("similar"));
         let position = self.start();
         if negated {
-            self.bump();
+            self.skip();
         }
         let operand = Box::new(left);
         let kind = match self.keyword() {
             Some("like") | Some("ilike") => {
                 let case_insensitive = self.is_kw("ilike");
-                self.bump();
+                self.skip();
                 if matches!(self.keyword(), Some("any" | "some" | "all")) {
                     let symbol = match (negated, case_insensitive) {
                         (false, false) => "~~",
@@ -180,7 +256,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Like { operand, pattern, escape, negated, case_insensitive }
             }
             Some("between") => {
-                self.bump();
+                self.skip();
                 let symmetric = if self.eat_kw("symmetric") {
                     true
                 } else {
@@ -193,7 +269,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Between { operand, low, high, negated, symmetric }
             }
             Some("in") => {
-                self.bump();
+                self.skip();
                 self.expect(&TokenKind::LParen)?;
                 if self.query_start() || self.parenthesised_query().is_some() {
                     let query = self.subquery()?;
@@ -211,7 +287,7 @@ impl<'a> Parser<'a> {
                 ExprKind::InList { operand, list, negated }
             }
             Some("similar") => {
-                self.bump();
+                self.skip();
                 self.expect_kw("to")?;
                 let mut args = vec![*operand, self.other_expr()?];
                 if self.eat_kw("escape") { args.push(self.other_expr()?); }
@@ -227,11 +303,11 @@ impl<'a> Parser<'a> {
         let mut left = self.additive()?;
         loop {
             if self.is_kw("operator") && self.peek_n(1).kind == TokenKind::LParen {
-                let position = self.bump().start;
-                self.bump();
+                let position = self.passed();
+                self.skip();
                 let schema = self.operator_schema()?;
                 let op = self.op().ok_or_else(|| self.unexpected())?.to_string();
-                self.bump();
+                self.skip();
                 self.expect(&TokenKind::RParen)?;
                 // OPERATOR() keeps the precedence of other operators but means the built-in one.
                 let op = match op.as_str() {
@@ -260,7 +336,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => return Ok(left),
             };
-            let position = self.bump().start;
+            let position = self.passed();
             let op = if op == "||" { BinaryOp::Concat } else { BinaryOp::Other(op) };
             if op != BinaryOp::Concat && matches!(self.keyword(), Some("any" | "some" | "all")) {
                 left = self.quantified(left, op, position)?;
@@ -279,7 +355,7 @@ impl<'a> Parser<'a> {
                 Some("-") => BinaryOp::Sub,
                 _ => return Ok(left),
             };
-            let position = self.bump().start;
+            let position = self.passed();
             let right = self.multiplicative()?;
             left = self.binary(op, left, right, position)?;
         }
@@ -294,7 +370,7 @@ impl<'a> Parser<'a> {
                 Some("%") => BinaryOp::Mod,
                 _ => return Ok(left),
             };
-            let position = self.bump().start;
+            let position = self.passed();
             // pg_trgm's `word % ANY (words)`.
             if op == BinaryOp::Mod && matches!(self.keyword(), Some("any" | "some" | "all")) {
                 left = self.quantified(left, op, position)?;
@@ -308,7 +384,7 @@ impl<'a> Parser<'a> {
     pub(super) fn power(&mut self) -> Result<Expr, SqlError> {
         let mut left = self.unary()?;
         while self.is_op("^") {
-            let position = self.bump().start;
+            let position = self.passed();
             let right = self.unary()?;
             left = self.binary(BinaryOp::Pow, left, right, position)?;
         }
@@ -329,8 +405,8 @@ impl<'a> Parser<'a> {
         let written = self.is_kw("operator") && self.peek_n(1).kind == TokenKind::LParen;
         let start = self.start();
         if written {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             schema = self.operator_schema()?;
         }
         let op = match self.op() {
@@ -342,7 +418,7 @@ impl<'a> Parser<'a> {
             _ if written => return Err(self.unexpected()),
             _ => return self.postfix(),
         };
-        let position = self.bump().start;
+        let position = self.passed();
         let position = if written { self.expect(&TokenKind::RParen)?; start } else { position };
         self.enter()?;
         // A sign holds only what follows it. Any other prefix operator, and
@@ -404,13 +480,15 @@ impl<'a> Parser<'a> {
         // Only a name, a parameter or something in parentheses takes a
         // subscript or a field.
         let open = self.is(&TokenKind::LParen);
+        let start = self.start();
         let mut expr = self.primary()?;
+        if self.is_kw("overlaps") && row_at(&expr, start) { expr = self.overlaps(expr)?; }
         let mut parts = open || matches!(expr.kind, ExprKind::Column { .. } | ExprKind::Param(_));
         loop {
             if !parts && (self.is(&TokenKind::LBracket) || self.is(&TokenKind::Dot)) { return Ok(expr); }
             if self.is(&TokenKind::DoubleColon) {
                 parts = false;
-                let position = self.bump().start;
+                let position = self.passed();
                 let type_name = self.type_name()?;
                 expr = self.node(ExprKind::Cast { operand: Box::new(expr), type_name }, position)?;
             } else if self.is(&TokenKind::LBracket) {
@@ -419,13 +497,13 @@ impl<'a> Parser<'a> {
                 expr = self.node(ExprKind::Function { name,args,star:false,distinct:false,builtin:false },at)?;
             } else if self.eat(&TokenKind::Dot) {
                 let at = self.start();
-                let field = if self.is_op("*") { self.bump(); "*".to_string() } else { self.label()? };
+                let field = if self.is_op("*") { self.skip(); "*".to_string() } else { self.label()? };
                 expr = self.node(ExprKind::Function { name:format!("#field{}",field),args:vec![expr],star:false,distinct:false,builtin:false },at)?;
             } else if self.is_kw("collate") {
                 expr = self.collated(expr)?;
             } else if self.is_kw("at") && self.is_kw_n(1, "time") {
-                let position = self.bump().start;
-                self.bump();
+                let position = self.passed();
+                self.skip();
                 self.expect_kw("zone")?;
                 let zone = self.primary()?;
                 expr = self.node(ExprKind::Function { name: "timezone".to_string(),
@@ -436,12 +514,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `row OVERLAPS row`, at the keyword.
+    fn overlaps(&mut self, left: Expr) -> Result<Expr, SqlError> {
+        let position = self.passed();
+        let start = self.start();
+        if !self.is(&TokenKind::LParen) && !self.is_kw("row") { return Err(self.unexpected()); }
+        let right = self.primary()?;
+        if !row_at(&right, start) { return Err(self.unexpected()); }
+        let mut all = Vec::new();
+        for (row, side) in [(left, "left"), (right, "right")] {
+            let ExprKind::Function { args, .. } = row.kind else { return Err(self.unexpected()); };
+            if args.len() != 2 {
+                return Err(SqlError::at("42601", format!("wrong number of parameters on {} side of OVERLAPS expression", side), row.position));
+            }
+            all.extend(args);
+        }
+        self.node(ExprKind::Function { name: "overlaps".to_string(), args: all, star: false, distinct: false, builtin: true }, position)
+    }
+
     /// Normalize SQL's keyword forms into ordinary calls. POSITION takes
     /// the haystack first internally, just like strpos.
     pub(super) fn special_call(&mut self, name: &str, position: usize) -> Result<Expr, SqlError> {
         let mut args = Vec::new();
         let mut function = name;
-        if name == "extract" {
+        let ordinary = self.qualified_call();
+        if ordinary && name == "extract" && !matches!(&self.peek_n(1).kind, TokenKind::Word { text, quoted: false } if text == "from") {
+            args.push(self.expr()?);
+            self.expect(&TokenKind::Comma)?;
+            args.push(self.expr()?);
+        } else if name == "extract" {
             let at = self.start();
             let field = self.copy_value()?;
             args.push(self.node(ExprKind::String(field), at)?);
@@ -449,16 +550,28 @@ impl<'a> Parser<'a> {
             args.push(self.expr()?);
         } else if name == "overlay" {
             args.push(self.expr()?);
-            self.expect_kw("placing")?;
-            args.push(self.expr()?);
-            self.expect_kw("from")?;
-            args.push(self.expr()?);
-            if self.eat_kw("for") { args.push(self.expr()?); }
+            if self.eat(&TokenKind::Comma) {
+                // The call of a function of that name.
+                args.push(self.expr()?);
+                while self.eat(&TokenKind::Comma) { args.push(self.expr()?); }
+            } else {
+                self.expect_kw("placing")?;
+                args.push(self.expr()?);
+                self.expect_kw("from")?;
+                args.push(self.expr()?);
+                if self.eat_kw("for") { args.push(self.expr()?); }
+            }
         } else if name == "position" {
             let needle = self.other_expr()?;
-            self.expect_kw("in")?;
-            args.push(self.expr()?);
-            args.push(needle);
+            if ordinary && self.eat(&TokenKind::Comma) {
+                // The function takes the text first.
+                args.push(needle);
+                args.push(self.expr()?);
+            } else {
+                self.expect_kw("in")?;
+                args.push(self.expr()?);
+                args.push(needle);
+            }
         } else if name == "trim" {
             function = if self.eat_kw("leading") { "ltrim" }
                 else if self.eat_kw("trailing") { "rtrim" }
@@ -499,6 +612,7 @@ impl<'a> Parser<'a> {
         if matches!(name.as_str(), "extract" | "substring" | "trim" | "position" | "overlay") {
             return self.special_call(&name, position);
         }
+        if name == "normalize" { return self.normalize_call(position); }
         if name.starts_with("xml") {
             if let Some(e) = self.xml_call(&name, position)? { return Ok(e); }
         }
@@ -510,7 +624,7 @@ impl<'a> Parser<'a> {
         let mut star = false;
         let mut distinct = false;
         if self.is_op("*") {
-            self.bump();
+            self.skip();
             star = true;
             self.expect(&TokenKind::RParen)?;
         } else if !self.eat(&TokenKind::RParen) {
@@ -576,7 +690,7 @@ impl<'a> Parser<'a> {
             else if self.peek_n(1).kind == TokenKind::Colon && named(2) && self.peek_n(1).end == self.peek_n(2).start { 3 }
             else { 0 };
         if width == 0 || !quoted && is_reserved(&text) { return self.expr(); }
-        for _ in 0..width { self.bump(); }
+        for _ in 0..width { self.skip(); }
         let value = self.expr()?;
         self.node(ExprKind::Function { name: format!("\0named:{}", text), args: vec![value], star: false, distinct: false,builtin:false }, at)
     }
@@ -636,7 +750,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn case_expr(&mut self) -> Result<Expr, SqlError> {
-        let position = self.bump().start;
+        let position = self.passed();
         let operand = if self.is_kw("when") { None } else { Some(Box::new(self.expr()?)) };
         let mut whens = Vec::new();
         while self.eat_kw("when") {
@@ -676,7 +790,7 @@ impl<'a> Parser<'a> {
         if type_name.name == "bit" && self.tokens.get(self.pos.saturating_sub(1)).is_some_and(|t| t.kind != TokenKind::RParen) {
             type_name.modifiers.clear();
         }
-        let string_position = self.bump().start;
+        let string_position = self.passed();
         // `interval '1' year`
         if type_name.name == "interval" && type_name.modifiers.is_empty() {
             type_name.modifiers = self.interval_fields()?;
@@ -690,16 +804,16 @@ impl<'a> Parser<'a> {
         let position = token.start;
         let (text, quoted) = match token.kind {
             TokenKind::Number(n) => {
-                self.bump();
+                self.skip();
                 return self.node(ExprKind::Number(n), position);
             }
             TokenKind::String(s) => {
-                self.bump();
+                self.skip();
                 return self.node(ExprKind::String(s), position);
             }
             TokenKind::Word { ref text, quoted: false } if text == "collation" && self.is_kw_n(1, "for") => {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 self.expect(&TokenKind::LParen)?;
                 let operand = self.expr()?;
                 self.expect(&TokenKind::RParen)?;
@@ -707,18 +821,18 @@ impl<'a> Parser<'a> {
                     args: vec![operand], star: false, distinct: false,builtin:false }, position);
             }
             TokenKind::BitString(s) => {
-                self.bump();
+                self.skip();
                 let operand = self.node(ExprKind::String(s), position)?;
                 let type_name = crate::TypeName { dimensions: 0, name: String::from("bit"), modifiers: Vec::new(), position };
                 return self.node(ExprKind::Cast { operand: Box::new(operand), type_name }, position);
             }
             TokenKind::Param(n) => {
-                self.bump();
+                self.skip();
                 let index = n.parse::<usize>().map_err(|_| SqlError::at("22023", String::from("parameter number too large"), position))?;
                 return self.node(ExprKind::Param(index), position);
             }
             TokenKind::LParen => {
-                self.bump();
+                self.skip();
                 if self.query_start() || self.parenthesised_query() == Some(true) {
                     let q = self.subquery()?;
                     return self.node(ExprKind::Scalar(q), position);
@@ -740,16 +854,16 @@ impl<'a> Parser<'a> {
         if !quoted {
             match text.as_str() {
                 "null" => {
-                    self.bump();
+                    self.skip();
                     return self.node(ExprKind::Null, position);
                 }
                 "true" | "false" => {
-                    self.bump();
+                    self.skip();
                     return self.node(ExprKind::Bool(text == "true"), position);
                 }
                 "case" => return self.case_expr(),
                 "cast" => {
-                    self.bump();
+                    self.skip();
                     self.expect(&TokenKind::LParen)?;
                     let operand = self.expr()?;
                     self.expect_kw("as")?;
@@ -758,13 +872,13 @@ impl<'a> Parser<'a> {
                     return self.node(ExprKind::Cast { operand: Box::new(operand), type_name }, position);
                 }
                 "exists" => {
-                    self.bump();
+                    self.skip();
                     self.expect(&TokenKind::LParen)?;
                     let q = self.subquery()?;
                     return self.node(ExprKind::Exists(q), position);
                 }
                 "array" => {
-                    self.bump();
+                    self.skip();
                     if self.eat(&TokenKind::LParen) {
                         let query = self.subquery()?;
                         return self.node(ExprKind::ArrayQuery(query),position);
@@ -772,7 +886,7 @@ impl<'a> Parser<'a> {
                     return self.array_items(position);
                 }
                 "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" => {
-                    self.bump();
+                    self.skip();
                     let mut args = Vec::new();
                     if text != "current_date" {
                         let start = self.peek_n(1).start;
@@ -781,22 +895,22 @@ impl<'a> Parser<'a> {
                     return self.node(ExprKind::Function { name: text, args,
                         star: false, distinct: false,builtin:false }, position);
                 }
-                "current_user" | "session_user" | "user" | "current_role" | "current_catalog" => {
-                    self.bump();
+                "current_user" | "session_user" | "system_user" | "user" | "current_role" | "current_catalog" => {
+                    self.skip();
                     return self.node(ExprKind::Function { name: text, args: Vec::new(), star: false, distinct: false,builtin:false }, position);
                 }
                 "current_schema" if self.peek_n(1).kind != TokenKind::LParen => {
-                    self.bump();
+                    self.skip();
                     return self.node(ExprKind::Function { name: text, args: Vec::new(), star: false, distinct: false,builtin:false }, position);
                 }
                 "coalesce" | "nullif" | "greatest" | "least" if self.peek_n(1).kind == TokenKind::LParen => {
-                    self.bump();
+                    self.skip();
                     return self.function_call(text, position);
                 }
                 // PostgreSQL's grammar gives it no argument list.
                 "merge_action" if self.peek_n(1).kind == TokenKind::LParen => {
-                    self.bump();
-                    self.bump();
+                    self.skip();
+                    self.skip();
                     self.expect(&TokenKind::RParen)?;
                     return self.node(ExprKind::Function { name: text, args: Vec::new(), star: false, distinct: false,builtin:false }, position);
                 }
@@ -819,12 +933,12 @@ impl<'a> Parser<'a> {
 
         // A function call, possibly qualified with `pg_catalog.`.
         if self.peek_n(1).kind == TokenKind::LParen {
-            self.bump();
+            self.skip();
             return self.function_call(text, position);
         }
         if self.peek_n(1).kind == TokenKind::Dot && self.peek_n(3).kind == TokenKind::LParen {
-            self.bump();
-            self.bump();
+            self.skip();
+            self.skip();
             let name = self.label()?;
             if text != "pg_catalog" { return self.function_call(format!("{}\0{}",text,name), position); }
             let mut call = self.function_call(name, position)?;
@@ -837,7 +951,7 @@ impl<'a> Parser<'a> {
         if !quoted && is_type_func_keyword(&text) {
             return Err(self.unexpected());
         }
-        self.bump();
+        self.skip();
         if !self.eat(&TokenKind::Dot) {
             return self.node(ExprKind::Column { table: None, name: text }, position);
         }
@@ -858,10 +972,10 @@ impl<'a> Parser<'a> {
         let mut dots = 0usize;
         while self.peek_n(dots.saturating_mul(2).saturating_add(1)).kind == TokenKind::Dot { dots = dots.saturating_add(1); }
         if dots < 2 || self.peek_n(dots.saturating_mul(2).saturating_add(1)).kind != TokenKind::LParen { return Ok(None); }
-        self.bump();
+        self.skip();
         let mut parts = Vec::new();
         for _ in 0..dots {
-            self.bump();
+            self.skip();
             parts.push(self.label()?);
         }
         let ([schema, name], true) = (parts.as_slice(), dots == 2) else {
@@ -879,7 +993,7 @@ impl<'a> Parser<'a> {
     /// The part of a column reference after a dot.
     fn column_label(&mut self) -> Result<String, SqlError> {
         if self.is_op("*") {
-            self.bump();
+            self.skip();
             return Ok(String::from(crate::WHOLE_ROW));
         }
         self.label()
@@ -893,4 +1007,9 @@ pub(super) fn written_builtin(call: &mut Expr) {
         ExprKind::Modified(inner, _) => if let ExprKind::Function { builtin, .. } = &mut inner.kind { *builtin = true; },
         _ => {}
     }
+}
+
+/// Whether this is a row written out from here on, not one in further parentheses.
+fn row_at(e: &Expr, start: usize) -> bool {
+    e.position == start && matches!(&e.kind, ExprKind::Function { name, .. } if name == "row")
 }

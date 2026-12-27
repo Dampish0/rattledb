@@ -78,7 +78,7 @@ impl Engine {
                 (out, Column::Query(Query::read(form, words, out, Some(column.clone())), column_path, defaults))
             };
             let typmod = out.modifier.and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_add(4)).unwrap_or(-1);
-            slots.push(join::Slot { wire: None, name: column.clone(), table: alias.to_string(), ty: out.ty, typmod, origin: None });
+            slots.push(join::Slot { wire: None, name: column.clone(), table: alias.to_string(), ty: out.ty, typmod, origin: None, domain: 0 });
             columns.push((index, made));
         }
         let mut nested = Vec::new();
@@ -136,7 +136,7 @@ impl Walk<'_, '_> {
     /// Appends the rows of one path under `parent`. The parser bounds the depth.
     fn node(&self, node: &Node, doc: &json::Jsonb, parent: &[Value], out: &mut Vec<Row>) -> Result<(), SqlError> {
         let db = self.engine.engine;
-        let items = match node.path.query(doc, self.vars, false) {
+        let items = match node.path.query(doc, self.vars, false, Some(db.clock()?)) {
             Ok(items) => items,
             Err(e) if self.strict => return Err(e),
             Err(_) => return Ok(()),

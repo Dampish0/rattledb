@@ -4,6 +4,9 @@
 use super::*;
 use store::{SnapshotGuard, Budget, Csn};
 
+/// How many edits are worth another thread when they are installed.
+const HELPED: usize = 5000;
+
 impl Engine {
     pub fn pin(&mut self, root: SnapshotGuard) -> Result<(),SqlError> {
         if let Some(tx) = self.batch.get_mut().as_mut() {
@@ -20,7 +23,9 @@ impl Engine {
     /// A snapshot transaction has never mutated either temporary or
     /// persistent storage. Its marks all denote the same empty undo stack.
     /// The image argument is kept for callers; counters no longer follow it.
-    pub fn install(&mut self, _root: Option<SnapshotGuard>) -> Result<(),SqlError> {
+    /// Returns the private transaction that is no longer needed: freeing its
+    /// copies takes time, which the caller has once others may install again.
+    pub fn install(&mut self, _root: Option<SnapshotGuard>) -> Result<Option<Txn>,SqlError> {
         if self.batch.get_mut().is_none() {
             self.begin_batch()?;
         } else {
@@ -29,16 +34,33 @@ impl Engine {
             let old = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
             if !old.read_view() { return Err(no_transaction()); }
             let mut marks: Vec<_> = self.savepoints.iter().map(|(_,m,_,_,_)|*m).collect();
+            // Others wait for a large load to be over.
+            let crew = Crew::hired((old.edit_count() / HELPED).min(self.settings.whole("max_parallel_workers_per_gather")),
+                self.settings.whole("max_parallel_workers"));
+            writer.helpers = crew.size();
+            writer.take_prebuilt(old);
             if let Err(e) = old.replay(&mut writer,&mut marks) {
                 writer.abort()?;
                 return Err(e);
             }
             writer.temp = std::mem::take(&mut old.temp);
             writer.attach_ssi(old.ssi_session());
+            writer.inherit_altered(old);
             for ((_,mark,_,_,_),physical) in self.savepoints.iter_mut().zip(marks) { *mark = physical; }
-            *old = writer;
+            return Ok(Some(std::mem::replace(old,writer)));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Bring what COMMIT will change to memory and make the pages of a load,
+    /// before others wait for it.
+    pub fn warm(&mut self) {
+        let Ok(store) = self.store().cloned() else { return; };
+        let (few,limit) = (self.settings.whole("max_parallel_workers_per_gather"),self.settings.whole("max_parallel_workers"));
+        let Some(tx) = self.batch.get_mut().as_mut() else { return; };
+        store.warm(tx);
+        let crew = Crew::hired((tx.edit_count() / HELPED).min(few),limit);
+        tx.prebuild(&store,crew.size());
     }
 
     pub fn pending(&self) -> bool { self.tx().map_or(false, |t|t.pending()) }
@@ -52,9 +74,21 @@ impl Engine {
         let tx = self.tx()?;
         let xid = if name.ends_with("_if_assigned") { tx.xid_if_assigned() } else { Some(tx.assign_xid()?) };
         match xid {
+            Some(x) if !name.starts_with("txid") => Ok(Value::Xid8(x)),
             Some(x) => Ok(Value::Int8(i64::try_from(x).map_err(|_| no_transaction())?)),
             None => Ok(Value::Null),
         }
+    }
+
+    /// `pg_current_snapshot()`, or `txid_current_snapshot()` if `old`.
+    pub(super) fn current_snapshot(&self, old: bool) -> Result<Value,SqlError> {
+        Ok(Value::Snapshot(old,Box::new(self.tx()?.finished()?)))
+    }
+
+    /// `pg_xact_status(xid8)` and `txid_status(bigint)`.
+    pub(super) fn xact_status(&self, xid: Option<&Value>) -> Result<Value,SqlError> {
+        let xid = match xid { Some(Value::Xid8(x)) => *x, Some(Value::Int8(x)) => *x as u64, _ => return Ok(Value::Null) };
+        Ok(self.tx()?.status_of(xid)?.map_or(Value::Null, |s| Value::Text(s.to_string())))
     }
 
     pub fn participate(&mut self,client:store::locks::Client,write:bool) -> Result<(),SqlError> {
@@ -96,6 +130,17 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_image(prior,budget,csn,schema)
     }
 
+    /// What the installed transaction changed, for a `store::Draft`.
+    pub fn take_changes(&mut self) -> Result<store::Changes,SqlError> {
+        Ok(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.take_changes())
+    }
+
+    /// Whether the transaction has changes, but no more than `most`, and all
+    /// of them in the files that the tables had.
+    pub fn changed_little(&self, most: usize) -> bool {
+        self.tx().map_or(false, |t| t.pending() && t.edit_count() <= most && !t.renewed())
+    }
+
     /// Rebind only committed catalog objects, preserving the transaction
     /// clock, settings, marks, connection identity and private namespace.
     pub fn rebind(&mut self, schema: &Schema) {
@@ -132,9 +177,17 @@ const CALLS: &[&str] = &["nextval","setval","pg_switch_wal","pg_create_restore_p
 const STATEMENTS: &[&str] = &["truncate","create","drop","alter","grant","revoke","comment","refresh","lock","vacuum","analyze",
     "reindex","cluster","execute","call","do","copy","notify","listen","unlisten"];
 
+/// The members of `EFFECTS` that a private write set can hold, or that lead to
+/// code which is classified by itself. What dynamic SQL does shows when it
+/// runs; the words of its text count as well.
+const ROWS: &[&str] = &["insert","update","delete","merge","share","lock","do","call","execute","notify","listen","unlisten","nextval","setval"];
+
 /// The first words of statements that contain no other statement than the
 /// data-modifying ones in a WITH list.
-const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","lock","declare"];
+const QUERIES: &[&str] = &["select","with","values","table","insert","update","delete","merge","copy","copy to","lock","declare"];
+
+/// Those of them that keep a view of their own while they call a routine.
+const CALLERS: &[&str] = &["select","with","values","table","insert"];
 
 fn words(text: &str) -> Option<BTreeSet<String>> { scan(text).map(|(words,_)| words) }
 
@@ -153,13 +206,87 @@ fn scan(text: &str) -> Option<(BTreeSet<String>,String)> {
         TokenKind::Word { text, .. } if !matches!(text.as_str(),"explain" | "analyze" | "analyse" | "verbose") => Some(text.clone()),
         _ => None,
     }).unwrap_or_default();
+    let first = if first == "copy" && copies_out(&tokens) { String::from("copy to") } else { first };
     Some((tokens.into_iter().enumerate().filter_map(|(n,t)| match t.kind {
         TokenKind::Word { text, .. } if n >= options || !matches!(text.as_str(),"analyze" | "analyse") => Some(text),
         _ => None,
     }).collect(),first))
 }
 
+/// Whether a COPY sends rows: its own TO, not one in a query or a column list.
+fn copies_out(tokens: &[sql::lexer::Token]) -> bool {
+    use sql::lexer::TokenKind;
+    let mut depth = 0usize;
+    for t in tokens {
+        match &t.kind {
+            TokenKind::LParen => depth = depth.saturating_add(1),
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            TokenKind::Word { text, quoted: false } if depth == 0 && text == "from" => return false,
+            TokenKind::Word { text, quoted: false } if depth == 0 && text == "to" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn effect_word(w: &str) -> bool { EFFECTS.contains(&w) }
+
+/// Whether a word of code can do more than change rows.
+fn heavy_word(w: &str) -> bool { effect_word(w) && !ROWS.contains(&w) }
+
+/// The heavy words that work on a temporary table needs.
+const LOCAL: &[&str] = &["create","drop","alter","truncate","analyze"];
+
+/// Whether code can do more than change rows and temporary objects. Code that
+/// mentions a temporary object is taken to make, change and drop only those.
+/// The engine refuses anything else there, and the code runs again alone.
+fn heavy_code(all: &BTreeSet<String>) -> bool {
+    let local = all.contains("temp") || all.contains("temporary");
+    all.iter().any(|w| heavy_word(w) && !(local && LOCAL.contains(&w.as_str())))
+}
+
+/// Every word that code could use, also in its strings and comments.
+fn code(text: &str) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for w in text.split(|c: char| !plain(c)).filter(|w| !w.is_empty()) {
+        all.insert(w.to_lowercase());
+        all.insert(w.to_string());
+    }
+    all
+}
+
+/// Whether code could end its transaction. `ON COMMIT DROP`, `DELETE` and
+/// `PRESERVE` of a temporary table don't.
+fn ends(text: &str) -> bool {
+    // Each word, and whether only white space separates it from the one before.
+    let mut words: Vec<(String,bool)> = Vec::new();
+    let (mut word,mut near) = (String::new(),true);
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if plain(c) { word.push(c); continue; }
+        if !word.is_empty() {
+            words.push((std::mem::take(&mut word).to_lowercase(),near));
+            near = true;
+        }
+        near &= c.is_whitespace();
+    }
+    let is = |n: usize, any: &[&str]| words.get(n).map_or(false,|(w,near)| *near && any.contains(&w.as_str()));
+    words.iter().enumerate().any(|(n,(w,near))| w == "rollback" || w == "commit" && !(*near
+        && n.checked_sub(1).and_then(|p| words.get(p)).map_or(false,|(p,_)| p == "on")
+        && is(n.saturating_add(1),&["drop","delete","preserve"])))
+}
+
+fn plain(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+
+/// `names` and every node that uses one of them, directly or through others.
+fn reach(nodes: &[(String,BTreeSet<String>)], mut names: BTreeSet<String>) -> BTreeSet<String> {
+    loop {
+        let before = names.len();
+        for (name,all) in nodes {
+            if !names.contains(name) && all.iter().any(|w| names.contains(w)) { names.insert(name.clone()); }
+        }
+        if names.len() == before { return names; }
+    }
+}
 
 /// Whether a word of a query can reach a write.
 fn query_effect(w: &str) -> bool { effect_word(w) && !STATEMENTS.contains(&w) }
@@ -172,11 +299,29 @@ fn unqualified(name: &str) -> String { name.rsplit('.').next().unwrap_or(name).t
 /// effectful policy taints every statement.
 pub struct Effects {
     names: BTreeSet<String>,
+    /// Those of them that can do more than change rows.
+    heavy: BTreeSet<String>,
+    /// Routines that can reach a COMMIT or ROLLBACK.
+    ending: BTreeSet<String>,
     /// Tables whose defaults, checks, generated columns or index keys can
     /// reach a write: reading them is safe, but writing rows is not.
     written: BTreeSet<String>,
     global: bool,
-    cache: std::sync::Mutex<BTreeMap<String,bool>>,
+}
+
+/// How a statement can run beside others, by the words of its text.
+#[derive(Clone, Copy, Default)]
+pub struct Verdict {
+    /// On a published snapshot, as it writes nothing. The store and engine
+    /// independently deny reader writes; the session then reruns the
+    /// statement under the installer.
+    pub read: bool,
+    /// On a snapshot with a private write set. Calls and views that could do
+    /// more keep to the serialized path. Counters are cluster-wide and
+    /// non-transactional, so nextval and setval are safe here too, and so is
+    /// ON CONFLICT ... DO. A list of expressions that reads no table may call
+    /// what changes rows.
+    pub private: bool,
 }
 
 impl Schema {
@@ -246,6 +391,22 @@ impl Schema {
             }
             if !grew { break; }
         }
+        let (mut routines,mut heavy,mut ending) = (Vec::new(),BTreeSet::new(),BTreeSet::new());
+        for (oid,f) in db.objects.functions.iter() {
+            let name = unqualified(&f.name);
+            let mut all = code(&f.body);
+            for a in &f.args { all.extend(code(&a.default)); }
+            if let Some(a) = db.objects.aggregates.get(oid) {
+                all.extend(a.support.iter().filter_map(|id| db.objects.functions.get(id)).map(|f| unqualified(&f.name)));
+            }
+            if heavy_code(&all) { heavy.insert(name.clone()); }
+            if ends(&f.body) || f.args.iter().any(|a| ends(&a.default)) { ending.insert(name.clone()); }
+            routines.push((name,all));
+        }
+        // What isn't a routine keeps to the serialized path.
+        heavy.extend(names.iter().filter(|n| !routines.iter().any(|(r,_)| &r == n)).cloned());
+        let heavy = reach(&routines,heavy);
+        let ending = reach(&routines,ending);
         // Policies name their functions by pins.
         let policy = |c: &policies::Clause| match words(&c.src) {
             Some(w) => c.calls.iter().filter_map(|id| db.objects.functions.get(id)).any(|f| names.contains(&unqualified(&f.name))) || w.iter().any(|x| query_effect(x) || names.contains(x) || names.contains(&db.called_name(x))),
@@ -261,45 +422,48 @@ impl Schema {
             let domains = t.columns.iter().filter_map(|c| db.objects.types.get(&c.domain)).any(|d| names.contains(&unqualified(&d.name)));
             if domains || t.expressions().any(|e| self.called(e).iter().any(|f| names.contains(f))) { written.insert(unqualified(&t.name)); }
         }
-        Effects { names, written, global, cache: std::sync::Mutex::new(BTreeMap::new()) }
+        Effects { names, heavy, ending, written, global }
     }
 }
 
 impl Effects {
-    /// DML and locking SELECT have their own snapshot execution paths.
-    /// Keep potentially effectful calls and views on the legacy route.
-    /// Counters are cluster-wide and non-transactional, so nextval and
-    /// setval are safe on the private path too, and so is ON CONFLICT ...
-    /// DO (a DO statement is not a data statement and never gets here).
-    pub fn private_safe(&self,source:&str) -> bool {
-        !self.global && scan(source).map_or(false, |(w,first)| !w.is_empty() && !w.iter().any(|x|
-            self.names.contains(x) || self.written.contains(x) || ((if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do"))))
+    /// How a statement with this text can run, decided before evaluating
+    /// anything. Empty or unlexable text never runs beside others.
+    pub fn verdict(&self, source: &str) -> Verdict {
+        if self.global { return Verdict::default(); }
+        let Some((w,first)) = scan(source).filter(|(w,_)| !w.is_empty()) else { return Verdict::default(); };
+        let query = QUERIES.contains(&first.as_str());
+        let acts = |x: &String| if query { query_effect(x) } else { effect_word(x) };
+        // COPY and LOCK contain no other statement, but act themselves,
+        // except a COPY that sends rows.
+        let read = !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x| acts(x) || self.names.contains(x));
+        let private = if CALLERS.contains(&first.as_str()) && w.iter().any(|x| self.names.contains(x)) {
+            // What such a query calls for its rows may change rows, but the
+            // query can't change or lock any itself, except those that an
+            // INSERT adds once it has its input.
+            let reads = first == "select" && !w.contains("from");
+            !w.iter().any(|x| self.heavy.contains(x) || query_effect(x) && (heavy_word(x)
+                || !reads && matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"share") && *x != first)
+                || first == "insert" && self.written.contains(x))
+        } else {
+            !w.iter().any(|x| self.names.contains(x) || self.written.contains(x) || (acts(x)
+                && !matches!(x.as_str(),"insert"|"update"|"delete"|"merge"|"copy"|"share"|"lock"|"nextval"|"setval"|"do")))
+        };
+        Verdict { read, private }
     }
 
-    /// Decide before evaluating anything whether a statement can run on a
-    /// snapshot. Empty or unlexable text never can. The store and engine
-    /// independently deny reader writes; the session then reruns the
-    /// statement under the installer.
-    pub fn read_safe(&self, source: &str) -> bool {
-        if self.global { return false; }
-        let cacheable = source.len() <= 4096;
-        if cacheable {
-            if let Ok(cache) = self.cache.lock() {
-                if let Some(&safe) = cache.get(source) { return safe; }
-            }
-        }
-        let safe = match scan(source) {
-            // COPY and LOCK contain no other statement, but act themselves.
-            Some((w,first)) => !w.is_empty() && !STATEMENTS.contains(&first.as_str()) && !w.iter().any(|x|
-                (if QUERIES.contains(&first.as_str()) { query_effect(x) } else { effect_word(x) }) || self.names.contains(x)),
-            None => false,
-        };
-        if cacheable {
-            if let Ok(mut cache) = self.cache.lock() {
-                if cache.len() >= 1024 { cache.clear(); }
-                cache.insert(source.to_string(),safe);
-            }
-        }
-        safe
+    pub fn read_safe(&self, source: &str) -> bool { self.verdict(source).read }
+
+    pub fn private_safe(&self, source: &str) -> bool { self.verdict(source).private }
+
+    /// Whether a DO or CALL can run on a snapshot with a private write set: it
+    /// only changes rows and doesn't end its transaction. Like a trigger, it
+    /// runs again under the installer if it turns out to do more.
+    pub fn code_safe(&self, source: &str) -> bool {
+        let all = code(source);
+        // A name with other characters isn't one word there.
+        let split = |names: &BTreeSet<String>| names.iter().any(|n| !n.chars().all(plain));
+        !self.global && !split(&self.ending) && !ends(source)
+            && !heavy_code(&all) && !all.iter().any(|w| self.heavy.contains(w) || self.ending.contains(w))
     }
 }

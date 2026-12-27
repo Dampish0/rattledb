@@ -24,6 +24,8 @@ pub(super) fn bind(b: &mut Binder, name: &str, args: Vec<Bound>, params: Vec<Typ
 
 pub(super) fn operator(op: &str, a: Type, b: Type) -> Option<Signature> {
     use Type::*;
+    // Most conditions compare, and none of these is below.
+    if matches!(op,"=" | "<" | ">" | "<=" | ">=" | "<>") { return None; }
     let same = |t| (vec![a,b],t);
     Some(match (op,a,b) {
         ("~" | "~*" | "!~" | "!~*",_,_) => (vec![Text,Text],Bool),
@@ -100,6 +102,9 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("factorial",1) => (vec![Int8],Numeric),
         ("scale" | "min_scale",1) => (vec![Numeric],Int4),
         ("trim_scale",1) => (vec![Numeric],Numeric),
+        // Whole numbers fit both forms, of which `float8` is preferred.
+        ("width_bucket",4) if args.iter().take(3).any(|a| matches!(a.ty,Float4 | Float8)) || args.iter().take(3).all(|a| a.ty != Numeric) =>
+            (vec![Float8,Float8,Float8,Int4],Int4),
         ("width_bucket",4) => (vec![Numeric,Numeric,Numeric,Int4],Int4),
         ("pg_sleep",1) => (vec![Float8],Text),
         ("random",0) => (vec![],Float8),
@@ -111,14 +116,24 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("random_normal",0..=2) => (vec![Float8;n],Float8),
         ("setseed",1) => (vec![Float8],Text),
         _ if crate::signals::volatile(name) => return crate::signals::signature(name,n),
+        _ if crate::file_functions::is_function(name) => return crate::file_functions::signature(name,n),
         _ if crate::lo_functions::is_function(name) => return crate::lo_functions::signature(name,n),
+        _ if crate::utility::is_function(name) => return crate::utility::signature(name,&args.iter().map(|a| a.ty).collect::<Vec<_>>()),
         ("now" | "current_timestamp" | "clock_timestamp" | "transaction_timestamp" | "statement_timestamp",0) => (vec![],Timestamptz),
         ("localtimestamp",0) => (vec![],Timestamp),
         ("current_date",0) => (vec![],Date),
         ("localtime",0) => (vec![],Time),
         ("current_time",0) => (vec![],Timetz),
+        // The session's zone.
+        ("timezone",1) => match ty(0) {
+            Time | Timetz => (vec![Timetz],Timetz),
+            Timestamp => (vec![Timestamp],Timestamptz),
+            _ => (vec![Timestamptz],Timestamp),
+        },
         ("timezone",2) if matches!(ty(1),Time | Timetz) => (vec![if ty(0) == Interval { Interval } else { Text },Timetz],Timetz),
         ("timezone",2) => (vec![if ty(0) == Interval { Interval } else { Text },stamp(ty(1))],if ty(1) == Timestamp { Timestamptz } else { Timestamp }),
+        // Only `extract` knows which fields a date has.
+        ("date_part",2) if ty(1) == Date => (vec![Text,Timestamp],Float8),
         ("extract" | "date_part",2) => (vec![Text,ty(1)], if name == "extract" { Numeric } else { Float8 }),
         // A `time` is cast to `interval`; there is no three-argument form.
         ("date_trunc",2) if ty(1) == Time => (vec![Text,Interval],Interval),
@@ -126,7 +141,9 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
             let t = if ty(1) == Interval { Interval } else { stamp(ty(1)) };
             optional(vec![Text,t,Text],t)
         }
+        ("date_add" | "date_subtract",2..=3) => optional(vec![Timestamptz,Interval,Text],Timestamptz),
         ("date_bin",3) => { let t = stamp(ty(1)); (vec![Interval,t,t],t) }
+        ("age",1) if ty(0) == Xid => (vec![Xid],Int4),
         ("age",1..=2) => (vec![stamp(ty(0));n],Interval),
         ("make_date",3) => (vec![Int4;3],Date),
         ("make_time",3) => (vec![Int4,Int4,Float8],Time),
@@ -136,7 +153,14 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("to_timestamp",1) => (vec![Float8],Timestamptz),
         ("to_timestamp",2) => (vec![Text,Text],Timestamptz),
         ("to_date",2) => (vec![Text,Text],Date),
-        ("to_char",2) => (vec![match ty(0) { Date => Timestamptz, Int8 => Numeric, t => t },Text],Text),
+        ("to_char",2) => (vec![match ty(0) {
+            Date => Timestamptz,
+            Int2 => Float8,
+            Time => Interval,
+            t @ (Int4 | Int8 | Numeric | Float4 | Float8 | Timestamp | Timestamptz | Interval) => t,
+            _ => return None,
+        },Text],Text),
+        ("to_number",2) => (vec![Text,Text],Numeric),
         ("justify_interval" | "justify_hours" | "justify_days",1) => (vec![Interval],Interval),
         ("isfinite",1) if ty(0).temporal().is_some() => (vec![ty(0)],Bool),
         ("row_to_json",1 | 2) if matches!(ty(0),Named(_)) => (optional(vec![Unknown,Bool],Json)),
@@ -148,11 +172,12 @@ pub(super) fn signature(name: &str, args: &[Bound]) -> Option<Signature> {
         ("json_typeof",1) => (vec![Json],Text),
         ("jsonb_array_length",1) => (vec![Jsonb],Int4),
         ("json_array_length",1) => (vec![Json],Int4),
+        ("json_strip_nulls",1) => (vec![Json],Json),
         ("jsonb_strip_nulls",1) => (vec![Jsonb],Jsonb),
         ("jsonb_set" | "jsonb_insert",3..=4) | ("jsonb_set_lax",3..=5) =>
             optional(vec![Jsonb,Array(25),Jsonb,Bool,Text],Jsonb),
-        ("jsonb_path_exists" | "jsonb_path_match",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Bool),
-        ("jsonb_path_query_first" | "jsonb_path_query_array",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Jsonb),
+        ("jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_exists_tz" | "jsonb_path_match_tz",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Bool),
+        ("jsonb_path_query_first" | "jsonb_path_query_array" | "jsonb_path_query_first_tz" | "jsonb_path_query_array_tz",2..=4) => optional(vec![Jsonb,JsonPath,Jsonb,Bool],Jsonb),
         _ => return None,
     })
 }
@@ -164,6 +189,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
     if let Some(code) = name.strip_prefix("#ext#set@") { return crate::places::apply(db,code,a,ty); }
     if name.starts_with("#xml") { return crate::xml_sql::apply(name,a,db.settings.zone); }
     if crate::geometry::takes(name,a) { return crate::geometry::apply(name,a); }
+    if let (Some(spec),[v]) = (name.strip_prefix(crate::column_size::CALL),a) { return crate::column_size::apply(db,spec,v); }
     if let Some(op) = name.strip_prefix("#ext") { return crate::extras::apply(op,a,ty,db.settings.zone); }
     if let Some(f) = crate::search::called(name) { return crate::search::apply(db,f,a); }
     if let Some(f) = name.strip_prefix("#x:") { return crate::extensions::apply(db,f,a); }
@@ -179,7 +205,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
         let columns = db.row_columns(ty.oid()).ok_or_else(bad)?;
         let base = match base { Record(_,parts,_) => Some(parts.as_slice()), _ => None };
         let values = db.populate_row(doc,&columns,base)?;
-        return Ok(Record(ty.oid(),columns.iter().map(|c| c.ty).zip(values).collect(),None));
+        return Ok(Value::record(ty.oid(),columns.iter().map(|c| c.ty).zip(values).collect(),None));
     }
     if name.starts_with("json_build_") || name.starts_with("jsonb_build_") {
         let data = a.iter().map(|v| db.datum(v)).collect::<Result<Vec<_>,_>>()?;
@@ -187,27 +213,27 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
         return Ok(match name {
             "json_build_array" => Json(json::Json::build_array(&items)?),
             "json_build_object" => Json(json::Json::build_object(&items)?),
-            "jsonb_build_array" => Jsonb(json::Jsonb::build_array(&items)?),
-            _ => Jsonb(json::Jsonb::build_object(&items)?),
+            "jsonb_build_array" => Value::jsonb(json::Jsonb::build_array(&items)?),
+            _ => Value::jsonb(json::Jsonb::build_object(&items)?),
         });
     }
+    if matches!(name,"num_nulls" | "num_nonnulls") {
+        let nulls = name == "num_nulls";
+        return Ok(Int4(i32::try_from(a.iter().filter(|v| v.is_null() == nulls).count()).unwrap_or(i32::MAX)));
+    }
+    if name == "overlaps" { return crate::overlaps::apply(db,a); }
     if crate::signals::volatile(name) { return db.signal_function(name,a); }
+    if name == "pg_current_logfile" { return db.file_function(name,a); }
+    if name == "similar_escape" { return db.utility_function(name,a); }
     if a.iter().enumerate().any(|(i,v)| v.is_null() && !(name == "jsonb_set_lax" && i == 2)) { return Ok(Null); }
+    if crate::file_functions::is_function(name) { return db.file_function(name,a); }
     if crate::lo_functions::is_function(name) { return db.large_object_function(name,a); }
+    if crate::utility::is_function(name) { return db.utility_function(name,a); }
     match (name,a) {
         ("random" | "random_normal" | "setseed",_) => db.random_function(name,a),
-        ("pg_sleep",[Float8(seconds)]) => {
-            if !seconds.is_finite() { return Err(SqlError::new("22003","sleep duration out of range".to_string())); }
-            let mut left = (*seconds * 1000000.0) as u64;
-            while left != 0 {
-                db.check_cancel()?;
-                let part = left.min(10000);
-                std::thread::sleep(std::time::Duration::from_micros(part));
-                left = left.saturating_sub(part);
-            }
-            Ok(Text(String::new()))
-        }
+        ("pg_sleep",[Float8(seconds)]) => db.sleep(*seconds),
         ("factorial",[Int8(x)]) => Ok(Number(types::Numeric::factorial(*x)?)),
+        ("width_bucket",[Float8(x),Float8(lo),Float8(hi),Int4(n)]) => Ok(Int4(numeric::Numeric::float8_bucket(*x,*lo,*hi,*n)?)),
         ("width_bucket",[Number(x),Number(lo),Number(hi),Int4(n)]) => Ok(Int4(x.width_bucket(lo,hi,*n)?)),
         ("scale",[Number(x)]) => Ok(x.scale().map(Int4).unwrap_or(Null)),
         ("min_scale",[Number(x)]) => Ok(x.min_scale().map(Int4).unwrap_or(Null)),
@@ -237,6 +263,10 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
         }
         ("to_char",[Number(x),Text(fmt)]) => Ok(Text(x.to_char(fmt)?)),
         ("to_char",[Int4(x),Text(fmt)]) => Ok(Text(numeric::Numeric::int4_to_char(*x,fmt)?)),
+        ("to_char",[Int8(x),Text(fmt)]) => Ok(Text(numeric::Numeric::int8_to_char(*x,fmt)?)),
+        ("to_char",[Float4(x),Text(fmt)]) => Ok(Text(numeric::Numeric::float4_to_char(*x,fmt)?)),
+        ("to_char",[Float8(x),Text(fmt)]) => Ok(Text(numeric::Numeric::float8_to_char(*x,fmt)?)),
+        ("to_number",[Text(x),Text(fmt)]) => Ok(numeric::Numeric::to_number(x,fmt)?.map(Number).unwrap_or(Null)),
         ("~" | "~*" | "!~" | "!~*" | "similar" | "!similar" | "substring",_) => pattern(db,name,a),
         _ if name.starts_with("regexp_") => pattern(db,name,a),
         _ if name.starts_with("json") || name.starts_with("to_json") || matches!(name,"row_to_json" | "array_to_json")
@@ -244,6 +274,14 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value
             document(db,name,a),
         _ => temporal(db,name,a,ty),
     }
+}
+
+/// What `extract` gives for a field.
+pub(super) fn field(field: datetime::Field) -> Res<Value> {
+    Ok(Value::Number(match field {
+        datetime::Field::Units(n,scale) => types::Numeric::of_units(n,scale),
+        datetime::Field::Infinite(negative) => types::Numeric::parse(if negative { "-Infinity" } else { "Infinity" })?,
+    }))
 }
 
 fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
@@ -257,38 +295,56 @@ fn temporal(db: &Engine, name: &str, a: &[Value], ty: Type) -> Res<Value> {
         ("current_time",[]) => {
             let clock = db.clock()?;
             let zone = clock.parse(types::TimeKind::Timestamptz,"now")?.timetz_zone(clock);
-            return Ok(Timetz(clock.parse(types::TimeKind::Time,"now")?,zone));
+            return Ok(Value::timetz(clock.parse(types::TimeKind::Time,"now")?,zone));
         }
         ("clock_timestamp",[]) => types::Clock::new(z,micros()?)?.parse(types::TimeKind::Timestamptz,"now")?,
         ("statement_timestamp",[]) => types::Clock::new(z,db.stmt_start)?.parse(types::TimeKind::Timestamptz,"now")?,
         ("+",[Temporal(x),Int4(n)]) | ("+",[Int4(n),Temporal(x)]) => x.add_days(*n)?,
         ("-",[Temporal(x),Int4(n)]) => x.sub_days(*n)?,
-        ("+",[Temporal(d),Timetz(t,zone)]) | ("+",[Timetz(t,zone),Temporal(d)]) => {
-            if ty == Type::Timetz { return Ok(Timetz(t.add(*d,z)?,*zone)); }
+        ("+",[Temporal(d),Timetz(t)]) | ("+",[Timetz(t),Temporal(d)]) => {
+            let (t,zone) = t.as_ref();
+            if ty == Type::Timetz { return Ok(Value::timetz(t.add(*d,z)?,*zone)); }
             return Ok(d.add(*t,*zone)?.cast(types::TimeKind::Timestamptz,*zone)?.map(Temporal).unwrap_or(Null));
         }
-        ("-",[Timetz(t,zone),Temporal(d)]) => return Ok(Timetz(t.sub(*d,z)?,*zone)),
+        ("-",[Timetz(t),Temporal(d)]) => return Ok(Value::timetz(t.0.sub(*d,z)?,t.1)),
         ("+",[Temporal(x),Temporal(y)]) => x.add(*y,z)?,
         ("-",[Temporal(x),Temporal(y)]) if ty == Type::Int4 => return Ok(Int4(x.days_since(*y)?)),
         ("-",[Temporal(x),Temporal(y)]) => x.sub(*y,z)?,
         ("*",[Temporal(x),Float8(n)]) | ("*",[Float8(n),Temporal(x)]) => x.mul(*n)?,
         ("/",[Temporal(x),Float8(n)]) => x.div(*n)?,
-        ("timezone",[zone,Timetz(x,from)]) => {
+        ("timezone",[zone,Timetz(x)]) => {
             let zone = match zone { Text(name) => named_zone(db,name)?, Temporal(step) => step.displacement()?, _ => return Err(bad()) };
-            let (x,zone) = x.timetz_in(*from,zone,db.clock()?)?;
-            return Ok(Timetz(x,zone));
+            let (x,zone) = x.0.timetz_in(x.1,zone,db.clock()?)?;
+            return Ok(Value::timetz(x,zone));
         }
+        ("timezone",[Timetz(x)]) => {
+            let (x,zone) = x.0.timetz_in(x.1,z,db.clock()?)?;
+            return Ok(Value::timetz(x,zone));
+        }
+        ("timezone",[Temporal(x)]) => x.timezone(z)?,
+        // Neither a zone nor a field changes infinity, so PostgreSQL does not read them.
+        ("timezone",[_,Temporal(x)]) if !x.isfinite() => x.timezone(types::Zone::UTC)?,
+        ("date_trunc",[Text(_),Temporal(x),..]) if !x.isfinite() => *x,
         ("timezone",[Text(zone),Temporal(x)]) => x.timezone(named_zone(db,zone)?)?,
         ("timezone",[Temporal(step),Temporal(x)]) => x.timezone(step.displacement()?)?,
+        // An ID below 3 is older than any other.
+        ("age",[Xid(x)]) => return Ok(Int4(if *x < 3 { i32::MAX } else { (db.tx()?.newest_xid()? as u32).wrapping_sub(*x) as i32 })),
         ("age",[Temporal(x)]) => db.clock()?.age(*x)?,
         ("age",[Temporal(x),Temporal(y)]) => x.age(*y,z)?,
         ("date_bin",[Temporal(step),Temporal(x),Temporal(origin)]) => x.date_bin(*step,*origin)?,
+        ("date_add" | "date_subtract",[Temporal(x),Temporal(step),rest @ ..]) => {
+            let zone = match rest { [Text(zone)] => named_zone(db,zone)?, _ => z };
+            if name == "date_add" { x.add(*step,zone)? } else { x.sub(*step,zone)? }
+        }
         ("date_trunc",[Text(field),Temporal(x)]) => x.date_trunc(field,z)?,
         ("date_trunc",[Text(field),Temporal(x),Text(zone)]) => x.date_trunc(field,named_zone(db,zone)?)?,
         ("date_part",[Text(field),Temporal(x)]) => return Ok(x.date_part(field,z)?.map(Float8).unwrap_or(Null)),
-        ("extract",[Text(field),Temporal(x)]) => return Ok(match x.extract(field,z)? {
-            Some((v,_)) => Number(types::Numeric::parse(&v)?), None => Null,
-        }),
+        ("extract" | "date_part",[Text(field),Timetz(t)]) => {
+            let (t,zone) = t.as_ref();
+            let (text,float) = t.zoned_part(field,*zone)?;
+            return Ok(if name == "extract" { Number(types::Numeric::parse(&text)?) } else { Float8(float) });
+        }
+        ("extract",[Text(name),Temporal(x)]) => return x.field(name,z)?.map_or(Ok(Null),field),
         ("to_char",[Temporal(x),Text(fmt)]) => return Ok(x.to_char(fmt,z)?.map(Text).unwrap_or(Null)),
         ("to_timestamp",[Text(s),Text(fmt)]) => db.clock()?.to_timestamp(s,fmt)?,
         ("to_timestamp",[Float8(n)]) => datetime::to_timestamp(*n)?,
@@ -334,12 +390,12 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
     let option = |i: usize,default| match a.get(i) { Some(Bool(v)) => *v, _ => default };
     Ok(match (name,a) {
         ("to_json",[v]) => Json(db.json_value(v,false)?),
-        ("to_jsonb",[v]) => Jsonb(json::Jsonb::parse(db.json_value(v,false)?.as_str())?),
+        ("to_jsonb",[v]) => Value::jsonb(json::Jsonb::parse(db.json_value(v,false)?.as_str())?),
         ("row_to_json" | "array_to_json",[v,..]) => Json(db.json_value(v,option(1,false))?),
         ("json_object" | "jsonb_object",[Array(_,k),..]) => {
             let values = if a.len() == 2 { Some(path.as_slice()) } else { None };
             if name == "json_object" { Json(json::Json::object(&refs(k),values)?) }
-            else { Jsonb(json::Jsonb::object(&refs(k),values)?) }
+            else { Value::jsonb(json::Jsonb::object(&refs(k),values)?) }
         }
         ("->" | "->>" | "#>" | "#>>",[x,k]) => {
             if keys.len() != path.len() { return Ok(Null); }
@@ -354,7 +410,7 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
                 Jsonb(j) => {
                     let part = match k { Int4(i) => j.element(*i), Text(s) => j.field(s), _ => j.path(&keys) };
                     match part {
-                        None => Null, Some(v) if text => v.text().map(Text).unwrap_or(Null), Some(v) => Jsonb(v.clone()),
+                        None => Null, Some(v) if text => v.text().map(Text).unwrap_or(Null), Some(v) => Value::jsonb(v.clone()),
                     }
                 }
                 _ => return Err(bad()),
@@ -365,32 +421,34 @@ fn document(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
         ("?",[Jsonb(j),Text(k)]) => Bool(j.exists(k)),
         ("?|",[Jsonb(j),_]) => Bool(j.exists_any(&keys)),
         ("?&",[Jsonb(j),_]) => Bool(j.exists_all(&keys)),
-        ("||",[Jsonb(j),Jsonb(k)]) => Jsonb(j.concat(k)?),
-        ("-",[Jsonb(j),Int4(i)]) => Jsonb(j.delete_index(*i)?),
-        ("-",[Jsonb(j),Text(k)]) => Jsonb(j.delete(&[k.as_str()])?),
-        ("-",[Jsonb(j),Array(..)]) => Jsonb(j.delete(&keys)?),
-        ("#-",[Jsonb(j),_]) => Jsonb(j.delete_path(&path)?),
+        ("||",[Jsonb(j),Jsonb(k)]) => Value::jsonb(j.concat(k)?),
+        ("-",[Jsonb(j),Int4(i)]) => Value::jsonb(j.delete_index(*i)?),
+        ("-",[Jsonb(j),Text(k)]) => Value::jsonb(j.delete(&[k.as_str()])?),
+        ("-",[Jsonb(j),Array(..)]) => Value::jsonb(j.delete(&keys)?),
+        ("#-",[Jsonb(j),_]) => Value::jsonb(j.delete_path(&path)?),
         ("jsonb_typeof",[Jsonb(j)]) => Text(j.kind().to_string()),
         ("json_typeof",[Json(j)]) => Text(j.kind().to_string()),
         ("jsonb_pretty",[Jsonb(j)]) => Text(j.pretty()),
         ("jsonb_array_length",[Jsonb(j)]) => Int4(i32::try_from(j.array_length()?).map_err(|_| bad())?),
         ("json_array_length",[Json(j)]) => Int4(i32::try_from(j.array_length()?).map_err(|_| bad())?),
-        ("jsonb_strip_nulls",[Jsonb(j)]) => Jsonb(j.strip_nulls()),
-        ("jsonb_set",[Jsonb(j),_,Jsonb(v),..]) => Jsonb(j.set(&path,v,option(3,true))?),
-        ("jsonb_insert",[Jsonb(j),_,Jsonb(v),..]) => Jsonb(j.insert(&path,v,option(3,false))?),
+        ("json_strip_nulls",[Json(j)]) => Json(j.without_nulls()?),
+        ("jsonb_strip_nulls",[Jsonb(j)]) => Value::jsonb(j.strip_nulls()),
+        ("jsonb_set",[Jsonb(j),_,Jsonb(v),..]) => Value::jsonb(j.set(&path,v,option(3,true))?),
+        ("jsonb_insert",[Jsonb(j),_,Jsonb(v),..]) => Value::jsonb(j.insert(&path,v,option(3,false))?),
         ("jsonb_set_lax",[Jsonb(j),_,v,..]) => {
-            let value = match v { Jsonb(k) => Some(k), _ => None };
+            let value = match v { Jsonb(k) => Some(k.as_ref()), _ => None };
             let treatment = match a.get(4) { Some(Text(s)) => Some(s.as_str()), _ => Some("use_json_null") };
-            Jsonb(j.set_lax(&path,value,option(3,true),treatment)?)
+            Value::jsonb(j.set_lax(&path,value,option(3,true),treatment)?)
         }
         (_,[Jsonb(j),JsonPath(p),..]) => {
-            let vars = match a.get(2) { Some(Jsonb(v)) => Some(v), _ => None };
+            let vars = match a.get(2) { Some(Jsonb(v)) => Some(v.as_ref()), _ => None };
             let silent = option(3,name.starts_with('@'));
-            match name {
-                "@?" | "jsonb_path_exists" => p.exists(j,vars,silent)?.map(Bool).unwrap_or(Null),
-                "@@" | "jsonb_path_match" => p.matches(j,vars,silent)?.map(Bool).unwrap_or(Null),
-                "jsonb_path_query_first" => p.query_first(j,vars,silent)?.map(Jsonb).unwrap_or(Null),
-                _ => Jsonb(p.query_array(j,vars,silent)?),
+            let zones = if name.ends_with("_tz") { Some(db.clock()?) } else { None };
+            match name.strip_suffix("_tz").unwrap_or(name) {
+                "@?" | "jsonb_path_exists" => p.exists(j,vars,silent,zones)?.map(Bool).unwrap_or(Null),
+                "@@" | "jsonb_path_match" => p.matches(j,vars,silent,zones)?.map(Bool).unwrap_or(Null),
+                "jsonb_path_query_first" => p.query_first(j,vars,silent,zones)?.map(Value::jsonb).unwrap_or(Null),
+                _ => Value::jsonb(p.query_array(j,vars,silent,zones)?),
             }
         }
         _ => return Err(bad()),
@@ -427,7 +485,20 @@ fn pattern(db: &Engine, name: &str, a: &[Value]) -> Res<Value> {
         _ if similar => { pat = regex::similar_to_escape(&pat,s(2))?; "" }
         _ => s(2).unwrap_or(""),
     };
-    let re = compile(db,&pat,flags)?;
+    let re = match compile(db,&pat,flags) {
+        Ok(re) => re,
+        Err(e) => {
+            let (start,nth,end,group) = match name {
+                "regexp_replace" => (i(3),i(4),None,None),
+                "regexp_count" => (i(2),None,None,None),
+                "regexp_instr" => (i(2),i(3),i(4),i(6)),
+                "regexp_substr" => (i(2),i(3),None,i(5)),
+                _ => (None,None,None,None),
+            };
+            if name.starts_with("regexp_") { regex::check(name,flags,start,nth,end,group)?; }
+            return Err(e);
+        }
+    };
     let mut m = re.on(s(0).ok_or_else(bad)?,|| db.check_cancel().is_err())?;
     let start = i(2).unwrap_or(1);
     let nth = i(3).unwrap_or(1);

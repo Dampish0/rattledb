@@ -42,7 +42,7 @@ pub(crate) fn index_columns(db: &Engine,t: &Table,x: &Index,order: bool,pretty: 
             if c != inherited && ty.is_text() { name.push_str(" COLLATE "); name.push_str(&db.collation_label(c)); }
         }
         if order {
-            if let Some(c) = methods::shown_class(t,x,n) { name.push(' '); name.push_str(&c); }
+            if let Some(c) = methods::shown_class(db,t,x,n) { name.push(' '); name.push_str(&c); }
             if col.desc { name.push_str(" DESC"); }
             if col.nulls_first != col.desc { name.push_str(if col.nulls_first { " NULLS FIRST" } else { " NULLS LAST" }); }
         }
@@ -156,7 +156,7 @@ pub(crate) fn settled(db: &Engine, place: Place, e: &sql::Expr, facts: &literals
     let mut reader = Reader::new(db,facts,tokens,BTreeSet::new());
     let node = match place {
         Place::Table(t) => reader.stored(Some(t),&[(t.name.as_str(),t.name.as_str())],&[],None,e,None),
-        Place::Default(t,n) => reader.stored(None,&[],&[],None,e,Some(query_tree::column_type(t,n,t.columns.get(n)?))),
+        Place::Default(t,n) => reader.stored(None,&[],&[],None,e,Some(query_tree::column_type(db,t,n,t.columns.get(n)?))),
         Place::Policy(t,name,own) => reader.stored(Some(t),&[(if name.is_empty() { &t.name } else { name },t.name.as_str())],own,None,e,Some((16,-1))),
         Place::Trigger(t) => reader.stored(Some(t),&[("old","old"),("new","new")],&[],None,e,Some((16,-1))),
         Place::Domain(ty) => reader.stored(None,&[],&[],Some(ty),e,Some((16,-1))),
@@ -242,6 +242,8 @@ pub(crate) fn expression(db: &Engine,e: &sql::Expr) -> Option<String> {
                 let suffix = if type_name.name.ends_with("[]") { "[]" } else { "" };
                 format!("{}{}",db.reg_name(2206,p.oid),suffix)
             });
+            let plain = db.plain_type(type_name).filter(|_| type_name.modifiers.is_empty()).and_then(|t| builtin::format_type(t.0.oid(),None));
+            let pinned = pinned.or(plain);
             let name = if type_name.name == "bit" && type_name.modifiers.is_empty() { "\"bit\"" }
                 else { pinned.as_deref().unwrap_or(&type_name.name) };
             // A bit literal keeps its prefix until here; PostgreSQL prints its bits.
@@ -296,6 +298,9 @@ pub(crate) fn expression(db: &Engine,e: &sql::Expr) -> Option<String> {
                     out.push(']');
                 }
                 out
+            } else if let Some(field) = name.strip_prefix("#field") {
+                let base = expression(db,args.first()?)?;
+                if field == "*" { format!("({}).*",base) } else { format!("({}).{}",base,quote(field)) }
             } else if bind::now_precision(name,args).is_some() {
                 format!("{}({})",name.to_ascii_uppercase(),expression(db,args.first()?)?)
             } else if name.starts_with("current_") { name.to_ascii_uppercase() }
@@ -379,6 +384,7 @@ pub(crate) fn default_sql(db:&Engine,t: &Table,n: usize,c: &ColumnDef,pretty: bo
 /// that allocated OIDs do not reach (they count up from 16384): the top
 /// bit set, the domain OID and the check's position. The mapping is
 /// one-to-one; a domain OID of 2^23 or more, or a 256th check, gets none.
+/// The last position is that of NOT NULL (see [`REQUIRED`]).
 pub(crate) fn domain_check_oid(domain: u32, index: usize) -> Option<u32> {
     let index = u32::try_from(index).ok().filter(|i| *i < 256)?;
     if domain >= 1 << 23 { return None; }

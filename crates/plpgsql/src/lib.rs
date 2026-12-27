@@ -16,14 +16,16 @@ pub use casts::{CastDef, CastMethod};
 mod events;
 pub use events::{EventTriggerChange, EventTriggerDef};
 mod errors;
+mod conditions;
 pub use options::{Options, Config, Setting};
 pub use objects::{LanguageDef, ObjectCommand, Target};
 pub use operators::{OperatorChange, OperatorDef, OperatorRef};
 pub use aggregates::{AggregateDef, AggregateRef, SUPPORT};
 pub use ddl::{Alteration, polymorphic_name, parse_utility, Utility, Routine, Argument, Declared, TypePin, TYPE_PIN, type_end, Trigger, Expected};
-pub use parser::{Cursor, parse, Program};
+pub use parser::{Cursor, parse, parse_checked, Program, Returns, Subject, Typed};
 pub use run::execute;
 
+use std::sync::Arc;
 use types::{SqlError, Type, Value};
 type Result<T> = std::result::Result<T, SqlError>;
 
@@ -43,11 +45,15 @@ pub struct Var {
     pub fields: Option<Vec<Var>>,
     pub constant: bool,
     pub required: bool,
+    /// The variable that this is another name for, counted from 1, or 0.
+    pub alias: usize,
+    /// The block, loop or routine that it belongs to, if that has a name.
+    pub label: Option<Arc<String>>,
 }
 
 impl Var {
     pub fn new(name: &str, ty: Type, value: Value) -> Var {
-        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false }
+        Var { domain:0,name: name.to_string(), ty, value, modifier: None, fields: None, constant: false, required: false, alias: 0, label: None }
     }
 
     pub fn modified(mut self, modifier: Option<usize>) -> Self {
@@ -73,7 +79,7 @@ impl Var {
         if self.value.is_null() { return Value::Null; }
         let oid = self.ty.oid();
         let names = if oid == 2249 { Some(fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>().into()) } else { None };
-        Value::Record(oid, fields.iter().map(|f| (f.ty, f.value.clone())).collect(), names)
+        Value::record(oid, fields.iter().map(|f| (f.ty, f.value.clone())).collect(), names)
     }
 
     pub fn text(name: &str, value: &str) -> Var {
@@ -120,6 +126,9 @@ pub trait Spi {
     fn hold(&mut self, _rows: &[Vec<Value>]) -> Result<usize> { Ok(0) }
     fn release(&mut self, _bytes: usize) {}
     fn query(&mut self, sql: &str, vars: &[Var], dynamic: bool) -> Result<Rows>;
+    /// The value of the expression `sql` and its type: the first column of the
+    /// first row of `SELECT sql`, or else NULL.
+    fn value(&mut self, sql: &str, vars: &[Var]) -> Result<(Type, Value)>;
     /// The value of the variable `base` once `path`, the text of its fields and
     /// subscripts, is assigned the expression `value`.
     fn place(&mut self, base: &str, path: &str, value: &str, vars: &[Var]) -> Result<Rows>;

@@ -6,7 +6,9 @@ rattle_library(
     large = True,
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/datetime",
         "//crates/numeric",
+        "//crates/regex",
         "//crates/types/sqlbase",
         "@rattle//library/std",
     ],

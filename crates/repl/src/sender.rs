@@ -1,5 +1,6 @@
 //! WAL senders pin a restart position from registration through disconnect.
-//! They sample the published end once per range, even if writes continue.
+//! They sample the published end once per range, even if writes continue,
+//! and send a long backlog in several ranges.
 use super::*;
 use transport::*;
 
@@ -71,7 +72,7 @@ fn status(node: &Node, pid: u32, sock: &mut TcpStream) -> Result<bool, SqlError>
     }
 }
 
-fn stream(node: &Node, sock: &mut TcpStream, pid: u32, app: &str, args: &[&str]) -> Result<(), SqlError> {
+fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &str, args: &[&str]) -> Result<(), SqlError> {
     let addr = sock.peer_addr().map_err(io)?.ip().to_string();
     let mut s = node.lock()?;
     let history = &s.meta.history;
@@ -103,9 +104,12 @@ fn stream(node: &Node, sock: &mut TcpStream, pid: u32, app: &str, args: &[&str])
                 std::thread::sleep(Duration::from_micros(500));
                 continue;
             }
+            // A counter change has no commit after it that would offer it.
+            host.offer()?;
             keepalive(sock, end, true)?;
             if !status(node, pid, sock)? { break; }
         }
+        let end = ranges::cut(&node.dir, at, end)?;
         while at < end {
             at = data(sock, &node.dir, at, end)?;
             node.lock()?.peers.get_mut(&pid).ok_or_else(bad)?.sent = at;
@@ -176,7 +180,7 @@ fn command(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &s
                 standard::stream(node, sock, pid, id, slot, at)?;
             } else {
                 if standby { return Err(error("cascading replication is not supported")); }
-                stream(node, sock, pid, app, args)?;
+                stream(node, host, sock, pid, app, args)?;
             }
             send(sock, b'C', b"START_REPLICATION\0")
         }

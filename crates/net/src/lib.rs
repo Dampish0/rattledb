@@ -33,12 +33,20 @@ pub enum Kind { Inet, Cidr }
 /// cidr implicitly converts to inet for comparison and arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Inet {
-    addr: u128,
+    /// The address as bytes: a `u128` would align every SQL value to 16 bytes.
+    raw: [u8; 16],
     bits: u8,
     width: u8,
 }
 
 impl Inet {
+    fn new(addr: u128, bits: u8, width: u8) -> Self { Self { raw: addr.to_be_bytes(), bits, width } }
+
+    fn addr(self) -> u128 { u128::from_be_bytes(self.raw) }
+
+    /// Another address with the same mask and family.
+    fn at(self, addr: u128) -> Self { Self::new(addr, self.bits, self.width) }
+
     pub fn family(self) -> i32 { if self.width == 32 { 4 } else { 6 } }
     pub fn masklen(self) -> i32 { self.bits as i32 }
     pub fn inet_same_family(self, rhs: Self) -> bool { self.width == rhs.width }
@@ -50,16 +58,16 @@ impl Inet {
     }
 
     /// The cidr(inet) cast and network() clear the same bits.
-    pub fn network(self) -> Self { Self { addr: self.addr & self.mask(self.bits), ..self } }
+    pub fn network(self) -> Self { self.at(self.addr() & self.mask(self.bits)) }
     pub fn cidr(self) -> Self { self.network() }
 
     pub fn netmask(self) -> Self {
-        Self { addr: self.mask(self.bits), bits: self.width, ..self }
+        Self::new(self.mask(self.bits), self.width, self.width)
     }
 
     pub fn hostmask(self) -> Self { self.netmask().complement() }
 
-    pub fn broadcast(self) -> Self { Self { addr: self.addr | self.hostmask().addr, ..self } }
+    pub fn broadcast(self) -> Self { self.at(self.addr() | self.hostmask().addr()) }
 
     pub fn set_masklen(self, bits: i32, kind: Kind) -> Res<Self> {
         if bits < -1 || bits > self.width as i32 {
@@ -73,7 +81,7 @@ impl Inet {
     /// Zero padding the network makes its integer order equivalent to
     /// comparing the common bits, with mask length breaking ties.
     fn order(self) -> (u8, u128, u8, u128) {
-        (self.width, self.network().addr, self.bits, self.addr)
+        (self.width, self.network().addr(), self.bits, self.addr())
     }
 
     /// Ascending unsigned-byte key, including family and host tie-breaks.
@@ -86,8 +94,8 @@ impl Inet {
     }
 
     fn octets(self) -> Vec<u8> {
-        if self.width == 32 { (self.addr as u32).to_be_bytes().to_vec() }
-        else { self.addr.to_be_bytes().to_vec() }
+        if self.width == 32 { (self.addr() as u32).to_be_bytes().to_vec() }
+        else { self.raw.to_vec() }
     }
 
     /// The family byte is PostgreSQL's portable PGSQL_AF_INET or INET6.
@@ -114,13 +122,13 @@ impl Inet {
         }
         let mut addr = 0u128;
         for b in parts { addr = (addr << 8) | b as u128; }
-        let v = Self { width, bits, addr };
+        let v = Self::new(addr, bits, width);
         if kind == Kind::Cidr && v.network() != v { return Err(binary()); }
         Ok(v)
     }
 
     pub fn overlaps(self, rhs: Self) -> bool {
-        self.inet_same_family(rhs) && (self.addr ^ rhs.addr) & self.mask(self.bits.min(rhs.bits)) == 0
+        self.inet_same_family(rhs) && (self.addr() ^ rhs.addr()) & self.mask(self.bits.min(rhs.bits)) == 0
     }
 
     /// << or <<=, with the arguments reversed for >> or >>=.
@@ -139,28 +147,28 @@ impl Inet {
             return Err(SqlError::new("22023", "cannot merge addresses from different families".to_string()));
         }
         let mut bits = self.bits.min(rhs.bits);
-        while bits > 0 && (self.addr ^ rhs.addr) & self.mask(bits) != 0 { bits -= 1; }
+        while bits > 0 && (self.addr() ^ rhs.addr()) & self.mask(bits) != 0 { bits -= 1; }
         Ok(Self { bits, ..self }.network())
     }
 
-    pub fn complement(self) -> Self { Self { addr: self.addr ^ self.max_addr(), ..self } }
+    pub fn complement(self) -> Self { self.at(self.addr() ^ self.max_addr()) }
 
     pub fn bitand(self, rhs: Self) -> Res<Self> {
         self.require_family(rhs, "AND")?;
-        Ok(Self { addr: self.addr & rhs.addr, bits: self.bits.max(rhs.bits), ..self })
+        Ok(Self::new(self.addr() & rhs.addr(), self.bits.max(rhs.bits), self.width))
     }
 
     pub fn bitor(self, rhs: Self) -> Res<Self> {
         self.require_family(rhs, "OR")?;
-        Ok(Self { addr: self.addr | rhs.addr, bits: self.bits.max(rhs.bits), ..self })
+        Ok(Self::new(self.addr() | rhs.addr(), self.bits.max(rhs.bits), self.width))
     }
 
     pub fn add(self, n: i64) -> Res<Self> {
         let delta = n.unsigned_abs() as u128;
-        let addr = if n < 0 { self.addr.checked_sub(delta) } else { self.addr.checked_add(delta) };
+        let addr = if n < 0 { self.addr().checked_sub(delta) } else { self.addr().checked_add(delta) };
         let addr = addr.ok_or_else(overflow)?;
         if addr > self.max_addr() { return Err(overflow()); }
-        Ok(Self { addr, ..self })
+        Ok(self.at(addr))
     }
 
     /// PostgreSQL negates the offset in int8 width, even for INT64_MIN.
@@ -170,7 +178,7 @@ impl Inet {
         self.require_family(rhs, "subtract")?;
         // PostgreSQL forms a two's-complement 128-bit difference and
         // rejects it unless the upper bits sign-extend the int8 result.
-        let delta = self.addr.wrapping_sub(rhs.addr) as i128;
+        let delta = self.addr().wrapping_sub(rhs.addr()) as i128;
         i64::try_from(delta).map_err(|_| overflow())
     }
 }

@@ -12,6 +12,10 @@ check at startup.
 One more session uses a table as a queue, with keys so long that few fit on an
 index page: it adds rows at the end and takes the oldest away. VACUUM must hand
 the emptied index pages to later rows, so the index stays small.
+
+The last one loads thousands of rows at a time into a table, and takes them out
+again in ranges, all at once or with TRUNCATE, or has ALTER TABLE write the
+table anew, while VACUUM looks for its free room and its empty index pages.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -130,13 +134,72 @@ def queued(c, allowed):
     raise AssertionError((held[:1], held[-1:], len(held), allowed))
 
 
+def loads(state, seed):
+    """Load, remove and rewrite many rows until the server is gone."""
+    rng, done, allowed = random.Random(seed), 0, [state]
+    try:
+        with connect(timeout=120) as c:
+            while True:
+                first, end = allowed[0]
+                what = rng.choice(["load", "load", "load", "delete", "all", "truncate", "alter"])
+                sql, new = [], (first, end)
+                if what == "load":
+                    n = rng.choice([300, 1200, 5000])
+                    sql, new = [f"insert into l select n, n % 7, 'row ' || n from generate_series({end}, {end + n - 1}) n"], (first, end + n)
+                elif what == "delete":
+                    n = rng.randint(first, end)
+                    sql, new = [f"delete from l where id < {n}"], (n, end)
+                elif what == "alter":
+                    sql = [f"alter table l alter k type {rng.choice(['int', 'bigint'])}"]
+                else:
+                    n = rng.choice([0, 1500])
+                    sql, new = ["delete from l" if what == "all" else "truncate l"], (end, end + n)
+                    if n:
+                        sql.append(f"insert into l select n, n % 7, 'row ' || n from generate_series({end}, {end + n - 1}) n")
+                try:
+                    query(c, "begin", "T")
+                    for one in sql:
+                        query(c, one, "T")
+                    if rng.random() < .15:
+                        query(c, "rollback")
+                        continue
+                    allowed.append(new)
+                    query(c, "commit")
+                except AssertionError as e:
+                    if e.args[0][1].get("C") not in RETRY:
+                        raise
+                    query(c, "rollback")
+                    allowed = allowed[:1]
+                    continue
+                allowed = [new]
+                done += 1
+    except LOST:
+        return allowed, done
+
+
+def loaded(c, allowed):
+    """Which of the allowed states the loaded table holds, in every index."""
+    what = "select count(*), min(id), max(id), sum(k), count(*) filter (where t = 'row ' || id and k = id % 7) from l"
+    heap = query(c, what + " where id + 0 >= 0").rows[0]
+    query(c, "set enable_seqscan = off")
+    assert query(c, what + " where id >= 0").rows[0] == heap, "the loaded table's key differs"
+    by_k = [int(query(c, f"select count(*) from l where k = {k}").rows[0][0]) for k in range(7)]
+    query(c, "set enable_seqscan = on")
+    count = int(heap[0])
+    assert sum(by_k) == count and int(heap[4]) == count, ("the loaded table's index differs", by_k, heap)
+    for first, end in allowed:
+        if count == end - first and (count == 0 or [int(n) for n in heap[1:3]] == [first, end - 1]):
+            return first, end
+    raise AssertionError((heap, allowed))
+
+
 def vacuum(seed):
     rng, done = random.Random(seed), [0, 0]
     try:
         with connect(timeout=120) as c:
             while True:
                 full = rng.random() < .6
-                query(c, "vacuum full v" if full else rng.choice(["vacuum v", "vacuum q"]))
+                query(c, "vacuum full v" if full else rng.choice(["vacuum v", "vacuum q", "vacuum l", "vacuum analyze l"]))
                 done[full] += 1
                 time.sleep(rng.uniform(0, .05))
     except LOST:
@@ -191,13 +254,15 @@ def run(root, rounds):
     seed = int(os.environ.get("RATTLEDB_SEED", random.randrange(1 << 30)))
     print("seed", seed, flush=True)
     rng = random.Random(seed)
-    total = plain = full = reads = passed = 0
-    line = (0, 0)
+    total = plain = full = reads = passed = many = 0
+    line = heap = (0, 0)
     with server(root), connect() as c:
         query(c, "create table v(id int primary key, k int, t text)")
         query(c, "create index v_k on v(k)")
         query(c, "create table q(id text primary key, n int)")
-    with ThreadPoolExecutor(WRITERS + 3) as pool:
+        query(c, "create table l(id int primary key, k int, t text)")
+        query(c, "create index l_k on l(k)")
+    with ThreadPoolExecutor(WRITERS + 4) as pool:
         for turn in range(rounds):
             buffers = "2" if turn % 2 else "64"
             with server(root, env=CHECKED, buffers=buffers) as proc:
@@ -205,8 +270,9 @@ def run(root, rounds):
                 cleaner = pool.submit(vacuum, rng.random())
                 watcher = pool.submit(reader, rng.random())
                 moving = pool.submit(queue, line, rng.random())
+                loading = pool.submit(loads, heap, rng.random())
                 time.sleep(rng.uniform(.3, 4))
-                early = [w for w in [*work, cleaner, watcher, moving] if w.done()]
+                early = [w for w in [*work, cleaner, watcher, moving, loading] if w.done()]
                 if early:
                     early[0].result()
                 proc.send_signal(signal.SIGKILL)
@@ -214,6 +280,8 @@ def run(root, rounds):
                 results = [w.result() for w in work]
                 ends, moved = moving.result()
                 passed += moved
+                left, changed = loading.result()
+                many += changed
                 done = cleaner.result()
                 plain, full, reads = plain + done[0], full + done[1], reads + watcher.result()
                 assert not early, "a session ended before the kill"
@@ -223,6 +291,7 @@ def run(root, rounds):
                     states[n] = found(c, n, allowed)
                 indexes(c)
                 line = queued(c, ends)
+                heap = loaded(c, left)
                 if turn % 3 == 0:
                     query(c, "vacuum full v")
                     for n in range(WRITERS):
@@ -233,8 +302,8 @@ def run(root, rounds):
         size = int(query(c, "select pg_relation_size('q_pkey')").rows[0][0])
     files = sum(p.stat().st_size for p in (root / "db" / "base").iterdir())
     print(f"{rounds} kills, {total} transactions, {plain} VACUUM, {full} VACUUM FULL, {reads} snapshots read twice")
-    print(f"data files {files} bytes; {passed} rows went through the queue, whose index has {size}")
-    assert total > rounds and full > 0
+    print(f"data files {files} bytes; {passed} rows went through the queue, whose index has {size}; {many} loads and removals")
+    assert total > rounds and full > 0 and many > 0
     # Without reuse the index would hold about 700 bytes for each row that passed.
     assert passed < 20000 or size < passed * 350, "emptied index pages are not used again"
 

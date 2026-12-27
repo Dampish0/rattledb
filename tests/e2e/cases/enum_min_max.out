@@ -1,0 +1,165 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create type size as enum ('small', 'medium', 'big');
+--
+tag: CREATE TYPE
+
+=== #2 (line 3)
+create table shirts (id int, s size, t text);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into shirts values (1, 'medium', 'a'), (2, 'big', 'a'), (3, null, 'a'), (4, 'small', 'b'), (5, null, 'c');
+--
+tag: INSERT 0 5
+
+=== #4 (line 5)
+select min(s)::text, max(s)::text from shirts;
+--
+columns: min (text 25) | max (text 25)
+row: small | big
+tag: SELECT 1
+
+=== #5 (line 6)
+select t, min(s)::text, max(s)::text from shirts group by t order by t;
+--
+columns: t (text 25) | min (text 25) | max (text 25)
+row: a | medium | big
+row: b | small | small
+row: c | NULL | NULL
+tag: SELECT 3
+
+=== #6 (line 7)
+select min(s)::text from shirts where false;
+--
+columns: min (text 25)
+row: NULL
+tag: SELECT 1
+
+=== #7 (line 8)
+select max(distinct s)::text, max(s) filter (where id = 1)::text from shirts;
+--
+columns: max (text 25) | max (text 25)
+row: big | medium
+tag: SELECT 1
+
+=== #8 (line 9)
+select max(s) = 'big', pg_typeof(max(s))::text, pg_typeof(min(s))::text from shirts;
+--
+columns: ?column? (bool 16) | pg_typeof (text 25) | pg_typeof (text 25)
+row: t | size | size
+tag: SELECT 1
+
+=== #9 (line 10)
+select id, max(s) over (order by id)::text, min(s) over (order by id rows 1 preceding)::text from shirts order by id;
+--
+columns: id (int4 23) | max (text 25) | min (text 25)
+row: 1 | medium | medium
+row: 2 | big | medium
+row: 3 | big | big
+row: 4 | big | small
+row: 5 | big | small
+tag: SELECT 5
+
+=== #10 (line 11)
+select t from shirts group by t having max(s) >= 'medium' order by t;
+--
+columns: t (text 25)
+row: a
+tag: SELECT 1
+
+=== #11 (line 12)
+alter type size add value 'tiny' before 'small';
+--
+tag: ALTER TYPE
+
+=== #12 (line 13)
+alter type size add value 'large' after 'medium';
+--
+tag: ALTER TYPE
+
+=== #13 (line 14)
+insert into shirts values (6, 'tiny', 'd'), (7, 'large', 'd');
+--
+tag: INSERT 0 2
+
+=== #14 (line 15)
+select min(s)::text, max(s)::text from shirts;
+--
+columns: min (text 25) | max (text 25)
+row: tiny | big
+tag: SELECT 1
+
+=== #15 (line 16)
+select max(s)::text from shirts where t = 'd';
+--
+columns: max (text 25)
+row: large
+tag: SELECT 1
+
+=== #16 (line 17)
+create view tops as select t, max(s) m from shirts group by t;
+--
+tag: CREATE VIEW
+
+=== #17 (line 18)
+select t, m::text from tops order by t;
+--
+columns: t (text 25) | m (text 25)
+row: a | big
+row: b | small
+row: c | NULL
+row: d | large
+tag: SELECT 4
+
+=== #18 (line 19)
+select max('big'::size)::text;
+--
+columns: max (text 25)
+row: big
+tag: SELECT 1
+
+=== #19 (line 20)
+select max(array[s])::text from shirts where s is not null;
+--
+columns: max (text 25)
+row: {big}
+tag: SELECT 1
+
+=== #20 (line 21)
+create type pair as (a int, b int);
+--
+tag: CREATE TYPE
+
+=== #21 (line 22)
+select max(row(1, 2)::pair);
+--
+ERROR 42883 function max(pair) does not exist [position 8]
+
+=== #22 (line 23)
+select max(true);
+--
+ERROR 42883 function max(boolean) does not exist [position 8]
+
+=== #23 (line 24)
+drop view tops;
+--
+tag: DROP VIEW
+
+=== #24 (line 25)
+drop table shirts;
+--
+tag: DROP TABLE
+
+=== #25 (line 26)
+drop type size;
+--
+tag: DROP TYPE
+
+=== #26 (line 27)
+drop type pair;
+--
+tag: DROP TYPE

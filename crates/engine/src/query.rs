@@ -3,7 +3,14 @@
 use super::*;
 use bind::AggSpec;
 use std::sync::{Arc, Mutex};
-use std::collections::btree_map::Entry;
+
+pub(super) mod parallel;
+mod sink;
+mod vector;
+mod first;
+mod mates;
+mod ranked;
+mod gathered;
 
 /// A CTE is evaluated at first use, once per invocation of its enclosing
 /// query. The defining name's offset identifies it even under shadowing.
@@ -26,6 +33,18 @@ pub(crate) struct Reach {
     weight: usize,
 }
 
+impl Reach {
+    /// Make this a new one. What is outside of all queries adds up otherwise.
+    pub fn renew(&mut self) {
+        let Reach { near, ctes, fixed, lifts, weight } = self;
+        *near = None;
+        if !ctes.is_empty() { ctes.clear(); }
+        if !fixed.is_empty() { fixed.clear(); }
+        if !lifts.is_empty() { lifts.clear(); }
+        *weight = 0;
+    }
+}
+
 fn nearest(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     match (a, b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) }
 }
@@ -44,36 +63,36 @@ impl PartialEq for Fixed {
 /// The values of a subquery or a list that `IN` tests.
 #[derive(Default)]
 pub(crate) struct Members {
-    keys: BTreeSet<Vec<u8>>,
+    keys: crate::hashing::Set,
     null: bool,
 }
 
 impl Members {
     pub fn add(&mut self, engine: &Execution, v: &Value) -> Result<(), SqlError> {
         if v.is_null() { self.null = true; return Ok(()); }
-        let mut key = Vec::new();
-        catalog::encode_key_part(v, &mut key);
-        engine.engine.memory.keep(key.len().saturating_add(KEY))?;
-        self.keys.insert(key);
-        Ok(())
+        let bytes = self.keys.add(v);
+        engine.engine.memory.keep(bytes.saturating_add(KEY))
     }
 
     /// Whether `v` is one of them; `None` if NULLs leave it open.
     pub fn contains(&self, v: &Value) -> Option<bool> {
         if self.keys.is_empty() && !self.null { return Some(false); }
         if v.is_null() { return None; }
-        let mut key = Vec::new();
-        catalog::encode_key_part(v, &mut key);
-        if self.keys.contains(&key) { Some(true) } else if self.null { None } else { Some(false) }
+        if self.keys.has(v) { Some(true) } else if self.null { None } else { Some(false) }
     }
 }
+
+/// Something that several threads read, with a count that only one of them
+/// changes: every row takes it and gives it back, and threads that did that
+/// with the same count would wait for each other.
+pub(crate) type Mine<T> = Arc<Arc<T>>;
 
 /// The results of a statement's [`Fixed`] subqueries, which PostgreSQL
 /// computes in its InitPlans and hashed SubPlans.
 #[derive(Default)]
 pub(crate) struct Memo {
-    rows: BTreeMap<u64, Arc<Vec<Row>>>,
-    members: BTreeMap<u64, Arc<Members>>,
+    pub(super) rows: BTreeMap<u64, Arc<Vec<Row>>>,
+    members: BTreeMap<u64, Mine<Members>>,
     /// Of the lists in [`crate::in_list`]; `None` for one to compare with.
     pub(super) lists: BTreeMap<u64, Arc<Option<Members>>>,
     /// The rows of a query as keys; `None` if one holds a NULL.
@@ -82,6 +101,42 @@ pub(crate) struct Memo {
 }
 pub(crate) type SharedMemo = Arc<Mutex<Memo>>;
 
+/// What an execution shares with its copies, made when it's first needed: an
+/// expression such as `x + 1` needs none of it.
+pub(crate) struct Later<T>(std::sync::OnceLock<T>);
+
+impl<T: Default> Later<T> {
+    pub fn get(&self) -> &T { self.0.get_or_init(T::default) }
+}
+
+impl<T: Default> Default for Later<T> {
+    fn default() -> Self { Later(std::sync::OnceLock::new()) }
+}
+
+impl<T> From<T> for Later<T> {
+    fn from(value: T) -> Self { Later(std::sync::OnceLock::from(value)) }
+}
+
+impl<T: Clone + Default> Clone for Later<T> {
+    fn clone(&self) -> Self { Later::from(self.get().clone()) }
+}
+
+impl Memo {
+    /// What another thread needs to answer `IN`, `EXISTS` and subqueries with
+    /// one row as this one does.
+    pub(super) fn answers(&self) -> Memo {
+        let mut memo = Memo::default();
+        for (id, m) in &self.members { memo.members.insert(*id, Arc::new(Arc::clone(m))); }
+        for (id, seen) in &self.matches {
+            if let correlated::Seen::Known(k) = seen { memo.matches.insert(*id, correlated::Seen::Known(Arc::new(Arc::clone(k)))); }
+        }
+        for (id, rows) in &self.rows {
+            if rows.len() <= 1 { memo.rows.insert(*id, Arc::new(rows.to_vec())); }
+        }
+        memo
+    }
+}
+
 /// How deeply queries, set operations and views nest in one plan. The
 /// session's stack is checked as well, since the cost of a level varies.
 const MAX_PLANS: usize = 600;
@@ -89,23 +144,33 @@ const MAX_PLANS: usize = 600;
 #[derive(Clone)]
 pub(crate) struct Execution<'a> {
     pub engine: &'a Engine,
+    /// The grouping expressions that the current grouping set doesn't have.
     pub missing: Vec<Bound>,
+    /// If there are any, those that it has and that aren't just a column.
+    pub present: Vec<Bound>,
     pub outer: Row,
+    /// EXPLAIN only shows the plan: no sub-query runs for it.
+    pub planning: bool,
     working: BTreeMap<usize,Arc<Vec<Row>>>,
     work_budget: Option<Arc<Mutex<usize>>>,
     /// With the outer aggregates where it was defined, if it reads any.
     ctes: BTreeMap<usize, (&'a Plan, &'a [Value], CachedRows, Option<Arc<Row>>)>,
-    memo: SharedMemo,
+    memo: Later<SharedMemo>,
     /// See [`crate::held`]. Every evaluation takes off what it puts on.
-    pub(crate) held: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+    pub(crate) held: Later<std::rc::Rc<std::cell::RefCell<Vec<Value>>>>,
 }
 
 impl<'a> Execution<'a> {
-    pub fn new(engine: &'a Engine) -> Execution<'a> { Self::sharing(engine, SharedMemo::default()) }
+    pub fn new(engine: &'a Engine) -> Execution<'a> { Self::with(engine, Later::default()) }
+
+    /// For a plan that is only shown.
+    pub fn planning(engine: &'a Engine) -> Execution<'a> { Execution { planning:true, ..Self::new(engine) } }
 
     /// An execution that shares the subquery results of others.
-    pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> {
-        Execution { held: Default::default(), memo, engine, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), ctes: BTreeMap::new() }
+    pub fn sharing(engine: &'a Engine, memo: SharedMemo) -> Execution<'a> { Self::with(engine, Later::from(memo)) }
+
+    fn with(engine: &'a Engine, memo: Later<SharedMemo>) -> Execution<'a> {
+        Execution { held: Default::default(), memo, engine, planning:false, outer:Vec::new(), work_budget:None, working: BTreeMap::new(),missing: Vec::new(), present: Vec::new(), ctes: BTreeMap::new() }
     }
 
     /// The same, with an allowance of its own for the rows it makes.
@@ -121,7 +186,7 @@ impl<'a> Execution<'a> {
     }
 
     pub(super) fn memo(&self) -> Result<std::sync::MutexGuard<'_, Memo>, SqlError> {
-        self.memo.lock().map_err(|_| no_transaction())
+        self.memo.get().lock().map_err(|_| no_transaction())
     }
 
     /// Count a row that the statement keeps. A branching recursive join can
@@ -278,8 +343,8 @@ impl Plan {
     /// A plan that gives `targets` of the rows of `inputs` that pass `filter`.
     pub(super) fn reading(inputs: Vec<join::Input>, width: usize, filter: Option<Bound>, targets: Vec<Target>) -> Plan {
         Plan { pulled:false,marks:Vec::new(),group_srfs:Vec::new(),lifted:false,outer_slots:Vec::new(),with_ties:false,inputs,ctes:Vec::new(),
-            recursive:None,inline:false,fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
-            windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new() }
+            recursive:None,inline:false,traits:Traits(None),fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
+            windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new(),within:Vec::new() }
     }
 
     /// What the first source carries of the system columns, as a DML
@@ -347,6 +412,10 @@ fn bind_distinct(
     let mismatch = |e: &sql::Expr| SqlError::at(codes::INVALID_COLUMN_REFERENCE,
         String::from("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"), leftmost(e));
     for (i, k) in sort.iter().enumerate() {
+        // Sorting by the same value once more changes nothing.
+        if sort.iter().take(i).any(|earlier| earlier.bound == k.bound) {
+            continue;
+        }
         match keys.iter().zip(expressions.iter()).find(|(b, _)| **b == k.bound) {
             Some((_, e)) if skipped => return Err(mismatch(e)),
             Some(_) => indices.push(i),
@@ -363,23 +432,35 @@ fn bind_distinct(
     Ok(Some(indices))
 }
 
-struct Group {
-    extras:Row,
-    row: Row,
-    states: Vec<AggState>,
-}
-
-impl Group {
-    fn new(row: &[Value], specs: &[AggSpec]) -> Group {
-        Group { extras:Vec::new(),row: row.to_vec(), states: specs.iter().map(AggState::new).collect() }
-    }
-}
-
 /// The bytes of a key's place in a tree, besides the key.
 pub(crate) const KEY: usize = 48;
 
 /// Why a view that only DELETE can write is refused.
 pub(super) const NO_COLUMNS: &str = "Views that have no updatable columns are not automatically updatable.";
+
+/// What a plan that runs more than once needn't ask itself again. A copy
+/// knows nothing, since it may be about to change.
+#[derive(Debug)]
+pub(super) struct Traits(Option<Box<Trait>>);
+
+#[derive(Debug)]
+struct Trait {
+    /// Whether it may write large objects, and whether it calls anything.
+    large: bool,
+    calls: bool,
+    /// The columns that it reads of its input, as `columns_read` says.
+    reads: Vec<bool>,
+    /// Whether the filter has sub-queries.
+    queries: bool,
+    /// The columns that a filter reads which can be tested while the rest of
+    /// the row isn't decoded.
+    tested: Option<Vec<bool>>,
+}
+
+impl Clone for Traits { fn clone(&self) -> Traits { Traits(None) } }
+
+/// They follow from the rest of the plan.
+impl PartialEq for Traits { fn eq(&self, _: &Traits) -> bool { true } }
 
 /// A group retains one representative row. Binding proves every non-aggregate
 /// expression has the same value throughout the group.
@@ -392,7 +473,8 @@ pub(crate) struct Plan {
     ctes: Vec<(usize, Plan)>,
     recursive: Option<Recursive>,
     inline: bool,
-    fixed: Fixed,
+    traits: Traits,
+    pub(super) fixed: Fixed,
     /// Tells the queries of a statement apart.
     pub(super) id: Fixed,
     set: Option<Box<SetPlan>>,
@@ -418,9 +500,92 @@ pub(crate) struct Plan {
     /// Lists to evaluate one after the other over a row of `targets`. Only a
     /// RETURNING list has any. See [`sql::Handed`].
     pub(super) handed: Vec<Plan>,
+    /// Comparisons that the query around it makes with the numbers of the
+    /// only window call. Rows for which one isn't true may be left out.
+    within: Vec<(bind::CmpOp,Bound)>,
+}
+
+/// Mark the columns that `b` reads in `read`. False if that isn't plain to
+/// see, as with a sub-query, which can read them too.
+///
+/// This one doesn't look into sub-queries. [`mark_all`] does.
+pub(super) fn mark_columns(b: &Bound, read: &mut [bool]) -> bool {
+    if b.plan().is_some() || matches!(b.kind, Kind::Rows { .. }) { return false; }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_columns(x, read))
+}
+
+/// Like [`mark_columns`] for a condition whose subqueries are
+/// [`correlated::settled`], if the rest of it is repeatable and calls nothing.
+fn mark_known(b: &Bound, read: &mut [bool]) -> bool {
+    if matches!(b.kind, Kind::Scalar(_)) { return true; }
+    if !steady(b) || b.writes_large() || matches!(b.kind, Kind::Rows { .. }) { return false; }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_known(x, read))
+}
+
+/// Like [`mark_columns`], also for what `EXISTS` and `IN` read of the row.
+fn mark_all(b: &Bound, read: &mut [bool]) -> bool {
+    match &b.kind {
+        Kind::Exists(plan) | Kind::Quantified { plan, .. } => if !plan.mark_around(read) { return false; },
+        _ => if b.plan().is_some() || matches!(b.kind, Kind::Rows { .. }) { return false; },
+    }
+    if let Some(i) = b.kind.column_slot() {
+        if let Some(read) = read.get_mut(i) { *read = true; }
+    }
+    b.children().into_iter().all(|x| mark_all(x, read))
 }
 
 impl Plan {
+    /// Marks what this sub-query reads of the row around it. False if that
+    /// isn't plain to see.
+    fn mark_around(&self, read: &mut [bool]) -> bool {
+        if self.alone() { return true; }
+        if !self.one_block() || self.base_input().is_none() { return false; }
+        let mut pending: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.limit).collect();
+        while let Some(b) = pending.pop() {
+            if let Some(plan) = b.plan() { if !plan.alone() { return false; } }
+            if let Some(read) = b.kind.column_slot().and_then(|i| i.checked_sub(self.width)).and_then(|i| read.get_mut(i)) { *read = true; }
+            pending.extend(b.children());
+        }
+        true
+    }
+
+    /// Whether it only filters the rows of its FROM list and makes one row
+    /// of each, up to its LIMIT.
+    pub(super) fn one_block(&self) -> bool {
+        self.joins_only() && self.marks.is_empty() && !self.pulled && !self.lifted && !self.with_ties && self.outer_slots.is_empty()
+            && self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && self.group.is_empty() && self.sets.is_empty()
+            && self.aggregates.is_empty() && self.having.is_none() && self.distinct.is_none() && self.offset.is_none()
+    }
+
+    /// Whether it does nothing but read one table: nobody can tell if it runs
+    /// although no row needs its answer.
+    pub(super) fn only_reads(&self) -> bool {
+        self.joins_only() && self.base_input().is_some() && self.srfs.is_empty() && self.group_srfs.is_empty() && self.windows.is_empty()
+            && self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having).chain(&self.limit).chain(&self.offset)
+                .chain(self.sort.iter().map(|k| &k.bound)).all(tidy)
+            && self.aggregates.iter().all(|a| a.user.is_none() && a.arg.iter().chain(&a.direct).chain(&a.separator).chain(&a.filter)
+                .chain(a.order.iter().map(|k| &k.bound)).all(tidy))
+    }
+
+    pub(super) fn unlimited(&self) -> bool { self.limit.is_none() }
+
+    /// Whether its LIMIT leaves at least one of the rows that there are, as
+    /// [`Plan::for_exists`] has it.
+    pub(super) fn leaves_one(&self) -> bool {
+        self.limit.as_ref().map_or(true, |b| matches!(b.kind, Kind::Const(Value::Int8(n)) if n > 0))
+    }
+
+    /// The only source, if it is a stored table.
+    fn base_input(&self) -> Option<&join::Input> {
+        match self.inputs.as_slice() { [input] if input.stored() => Some(input), _ => None }
+    }
+
     /// The slots of its row that its list reads.
     pub(crate) fn listed(&self) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
@@ -432,6 +597,17 @@ impl Plan {
 
     /// How many queries it holds, itself included.
     pub(crate) fn weight(&self) -> usize { self.fixed.1 }
+
+    /// The expression that this works out, if it does nothing else.
+    pub(super) fn expression(&self) -> Option<&Bound> {
+        let [t] = self.targets.as_slice() else { return None; };
+        let more = self.filter.is_some() || self.limit.is_some() || self.offset.is_some() || self.distinct.is_some() || self.with_ties
+            || !self.marks.is_empty() || !self.sets.is_empty() || !self.group_srfs.is_empty() || !self.handed.is_empty() || self.extra != 0;
+        (!more && self.tableless()).then_some(&t.bound)
+    }
+
+    /// The first thing that it selects.
+    pub(super) fn leading(&self) -> Option<&Bound> { self.targets.first().map(|t| &t.bound) }
 
     /// Whether this is a list of expressions that reads no table, as in
     /// `SELECT f(1), 2`, so that nothing is being read when it calls `f`.
@@ -488,6 +664,7 @@ impl Plan {
     /// Push only simple comparisons on projected slots. Recheck the outer
     /// expression as usual and never cross a grouping or row-count boundary.
     fn push_filter(&mut self, outer: &Bound) {
+        self.push_ranks(outer);
         if self.read_only().is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return; }
         let map = |b: &Bound| -> Option<Bound> {
             match b.kind {
@@ -515,6 +692,24 @@ impl Plan {
         }
     }
 
+    /// Notes how `outer` limits what `row_number()` and its like give. Those
+    /// numbers only grow in a partition, so the rest of it isn't needed then.
+    fn push_ranks(&mut self, outer: &Bound) {
+        let [call] = self.windows.as_slice() else { return; };
+        if call.ranks().is_none() || self.distinct.is_some() || self.limit.is_some() || self.offset.is_some() || !self.srfs.is_empty()
+            || !self.marks.is_empty() || self.set.is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return; }
+        let slot = call.at();
+        let numbers = |b: &Bound| b.kind.column_slot().and_then(|i| self.targets.get(i)).map_or(false,|t| matches!(t.bound.kind,Kind::Extra(n) if n == slot));
+        let fixed = |b: &Bound| matches!(b.kind,Kind::Const(_) | Kind::Param(_) | Kind::NumericLiteral(_));
+        let mut found = Vec::new();
+        for term in access::terms(Some(outer)).into_iter().take(32) {
+            let Kind::Cmp(op,a,b) = &term.kind else { continue; };
+            if numbers(a) && fixed(b) { found.push((*op,Bound::clone(b))); }
+            else if numbers(b) && fixed(a) { found.push((by_column::reversed(*op),Bound::clone(a))); }
+        }
+        self.within = found;
+    }
+
     /// EXISTS only needs the presence of a row. Its target expressions are
     /// never evaluated, but a global aggregate still produces its empty group.
     pub fn for_exists(&mut self) {
@@ -529,15 +724,24 @@ impl Plan {
     }
 
     fn project(&self, engine: &Execution, row: &[Value], finished: &[Value]) -> Result<(Row, Row), SqlError> {
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(self.targets.len());
         for t in &self.targets { values.push(eval(engine, &t.bound, row, finished)?); }
-        let mut keys = Vec::new();
-        for k in &self.sort { keys.push(eval(engine, &k.bound, row, finished)?); }
-        Ok((values, keys))
+        Ok((values, self.sort_keys(engine, row, finished)?))
     }
 
-    /// Expand target SRFs together. The longest determines cardinality.
-    fn emit(&self, db: &Execution, row: &[Value], finished: &mut Row, output: &mut Vec<(Row,Row)>) -> Result<(),SqlError> {
+    fn sort_keys(&self, engine: &Execution, row: &[Value], finished: &[Value]) -> Result<Row, SqlError> {
+        let mut keys = Vec::with_capacity(self.sort.len());
+        for k in &self.sort { keys.push(eval(engine, &k.bound, row, finished)?); }
+        Ok(keys)
+    }
+
+    /// `generate_series` if this query reads nothing else.
+    fn series(&self) -> Option<&srf::Function> {
+        match (self.inputs.as_slice(),&self.set) { ([input],None) => input.series(), _ => None }
+    }
+
+    /// Adds what `row` gives to `output`, which needs no more than `enough` rows.
+    fn emit(&self, db: &Execution, row: &[Value], finished: &mut Row, output: &mut Vec<(Row,Row)>, enough: usize) -> Result<(),SqlError> {
         if self.srfs.is_empty() {
             let item = self.project(db,row,finished)?;
             db.charge(&item.0)?;
@@ -545,18 +749,16 @@ impl Plan {
             return Ok(());
         }
         let mut sets = Vec::new();
-        let mut n = 0usize;
-        for (slot,f) in &self.srfs {
-            let rows = f.rows(db,row,finished)?;
-            n = n.max(rows.len());
-            sets.push((*slot,rows));
-        }
-        for i in 0..n {
+        for (slot,f) in &self.srfs { sets.push((*slot,f.lazy(db,row,finished)?)); }
+        while output.len() < enough {
             db.engine.check_cancel()?;
-            for (slot,rows) in &sets {
-                let v = rows.get(i).and_then(|r| r.first()).cloned().unwrap_or(Value::Null);
-                window::put(finished,*slot,v)?;
+            let mut more = false;
+            for (slot,rows) in sets.iter_mut() {
+                let v = rows.next(db.engine)?;
+                more |= v.is_some();
+                window::put(finished,*slot,v.unwrap_or(Value::Null))?;
             }
+            if !more { break; }
             let item = self.project(db,row,finished)?;
             db.charge(&item.0)?;
             output.push(item);
@@ -571,7 +773,8 @@ impl Plan {
             depth += 6;
         }
         let base = self.base(engine)?;
-        let path = match base { Some((t,only)) => self.path(&Execution::new(engine),t,only)?, None => access::Path::default() };
+        let mut path = match base { Some((t,only)) => self.path(&Execution::planning(engine),t,only,&[])?, None => access::Path::default() };
+        if let Some((t,_)) = base.filter(|(t,_)| t.oid >= 16384 && self.limit.is_none()) { path.settle(&Execution::planning(engine),t)?; }
         if !self.sort.is_empty() && !path.ordered {
             if let Some((table,_)) = base { explain::sort(engine, lines, depth, table, &self.sort); }
             else { explain::node(lines, depth, "Sort"); }
@@ -602,37 +805,56 @@ impl Plan {
     }
 
     /// Only a plain base relation can pass its ordering through projection.
-    fn base<'a>(&self, engine: &'a Engine) -> Result<Option<(&'a Table,bool)>, SqlError> {
+    pub(super) fn base<'a>(&self, engine: &'a Engine) -> Result<Option<(&'a Table,bool)>, SqlError> {
         match self.inputs.as_slice() {
             [input] => input.base(engine),
             _ => Ok(None),
         }
     }
 
-    fn path<'a>(&self, engine: &Execution<'a>, table: &'a Table, only: bool) -> Result<access::Path<'a>, SqlError> {
+    pub(super) fn path<'a>(&self, engine: &Execution<'a>, table: &'a Table, only: bool, outer: &[Value]) -> Result<access::Path<'a>, SqlError> {
         let ordered = self.limit.is_some() && self.sets.is_empty() && self.windows.is_empty() && self.srfs.is_empty();
-        access::Path::over(engine, table, self.filter.as_ref(), if ordered { &self.sort } else { &[] }, only)
+        access::Path::beside(engine, table, self.filter.as_ref(), if ordered { &self.sort } else { &[] }, only, self.width, outer)
     }
 
     /// Whether its rows come from its own FROM list and nowhere else.
     pub(super) fn joins_only(&self) -> bool { self.set.is_none() && self.recursive.is_none() && self.ctes.is_empty() }
 
+    /// The expressions of a query over no table, such as `SELECT nextval('s')`.
+    pub(super) fn without_table(&self) -> Option<Vec<&Bound>> {
+        if !self.joins_only() || !self.inputs.is_empty() || !self.windows.is_empty() || !self.srfs.is_empty()
+            || !self.group_srfs.is_empty() || !self.aggregates.is_empty() { return None; }
+        Some(self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
+            .chain(&self.limit).chain(&self.offset).collect())
+    }
+
     /// Whether it reads nothing of the queries around it.
     pub fn alone(&self) -> bool { self.fixed.0.is_some() }
 
     /// The values of a subquery that depends on no outer row, to be looked up.
-    pub fn members(&self, engine: &Execution, from: Type, ty: Type) -> Result<Option<Arc<Members>>, SqlError> {
+    pub fn members(&self, engine: &Execution, from: Type, ty: Type) -> Result<Option<Mine<Members>>, SqlError> {
         let Some(id) = self.fixed.0 else { return Ok(None); };
         if let Some(found) = engine.memo()?.members.get(&id) { return Ok(Some(found.clone())); }
         let mut members = Members::default();
         let mark = engine.engine.memory.mark();
+        // A number stays the same as one of this type.
+        let same = crate::hashing::numbered(from) && (ty == from || ty == Type::Int8) && self.targets.first().map_or(false,|t| t.bound.ty == from);
+        let gathered = if same { self.gathered(engine)? } else { None };
+        engine.engine.memory.release(mark);
+        if let Some(g) = gathered {
+            members.null = g.null;
+            engine.engine.memory.keep(members.keys.take(g.numbers))?;
+            let members = Arc::new(Arc::new(members));
+            engine.memo()?.members.insert(id, members.clone());
+            return Ok(Some(members));
+        }
         let rows = self.execute(engine,&[])?;
         engine.engine.memory.release(mark);
         for r in rows {
             let v = types::cast_in(r.first().unwrap_or(&Value::Null), from, ty, engine.engine.clock()?)?;
             members.add(engine, &v)?;
         }
-        let members = Arc::new(members);
+        let members = Arc::new(Arc::new(members));
         engine.memo()?.members.insert(id, members.clone());
         Ok(Some(members))
     }
@@ -702,7 +924,7 @@ impl Plan {
         }
         row.extend_from_slice(outer);
         if let Some(f) = &self.filter {
-            if !is_true(&eval(e,f,&row,&[])?) { return Ok(None); }
+            if !holds(e,f,&row,&[])? { return Ok(None); }
         }
         Ok(Some(row))
     }
@@ -772,7 +994,8 @@ impl Plan {
             tables.extend(db.below(db.input_table(mark.oid)?,mark.only).iter().map(|t| t.oid));
         }
         let command = db.locking_command(tables)?;
-        let result = self.lock_found(e,outer,offset,limit,Some(command));
+        // The rows are locked and read again in the newest view.
+        let result = db.in_one_view(|| self.lock_found(e,outer,offset,limit,Some(command)));
         db.journal.end();
         result
     }
@@ -804,7 +1027,7 @@ impl Plan {
         let load = |n:usize,filter:Option<&Bound>| -> Result<Vec<(partitions::Spot,Row)>,SqlError> {
             let Some(Some((t,_,_))) = filters.get(n) else { return Err(scalar::bad()); };
             let only = self.marks.get(n).map_or(false,|m| m.only);
-            let path = if ordered { self.path(e,t,only)? } else { access::Path::over(e,t,filter,&[],only)? };
+            let path = if ordered { self.path(e,t,only,outer)? } else { access::Path::over(e,t,filter,&[],only)? };
             let mut rows = Vec::new();
             let system = self.marks.get(n).map_or(0,|m| m.system);
             path.scan(db,t,!db.objects.functions.is_empty(),|part,tid,mut row| {
@@ -840,7 +1063,7 @@ impl Plan {
                 let Some((id,replacement)) = db.tx()?.lock_row(part.oid,*tid,mark.mode,mark.how,&part.name)?
                     else { continue 'candidate; };
                 if let Some(new) = replacement {
-                    let mut new = db.seen(t.oid,part.oid,new)?;
+                    let mut new = db.seen(t.oid,part.oid,part.completed(new))?;
                     for op in ["select","update"] {
                         if let Some(f) = db.row_filter_as(t,op,false,mark.who)? {
                             if !f.passes(db,&new)? { continue 'candidate; }
@@ -887,6 +1110,67 @@ impl Plan {
         Ok(rows)
     }
 
+    /// Whether something it computes for a row could write: then nothing must
+    /// be in the middle of being read.
+    fn may_write(&self, db: &Engine) -> bool {
+        if let Some(known) = &self.traits.0 { return (known.large || !db.objects.functions.is_empty()) && known.calls; }
+        (self.may_write_large() || !db.objects.functions.is_empty()) && self.may_call()
+    }
+
+    fn may_write_large(&self) -> bool {
+        self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound)).chain(&self.filter).any(Bound::writes_large)
+    }
+
+    /// Note what follows from the plan as it is, before it runs many times.
+    pub(super) fn settle_traits(&mut self) {
+        let mut reads = vec![false; self.width];
+        let tested = self.filter.as_ref().map_or(false,|f| repeatable(f) && !f.can_call() && mark_columns(f,&mut reads));
+        self.traits = Traits(Some(Box::new(Trait { large: self.may_write_large(),calls: self.may_call(),reads: self.columns_read(self.width),
+            queries: self.filter.as_ref().map_or(false,|f| f.queries()),tested: tested.then_some(reads) })));
+    }
+
+    fn may_call(&self) -> bool {
+        self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
+            || self.filter.as_ref().map_or(false, Bound::can_call) || self.group.iter().any(Bound::can_call)
+            || self.aggregates.iter().any(|a| a.user.is_some() || a.arg.as_ref().map_or(false, Bound::can_call)
+                || a.separator.as_ref().map_or(false, Bound::can_call)
+                || a.filter.as_ref().map_or(false, Bound::can_call)
+                || a.order.iter().any(|k| k.bound.can_call()))
+    }
+
+    /// Which of the first `width` columns of its input it reads. Empty for
+    /// all of them, and where that isn't plain to see.
+    fn columns_read(&self, width: usize) -> Vec<bool> {
+        if let Some(known) = self.traits.0.as_ref().filter(|_| width == self.width) { return known.reads.clone(); }
+        if self.pulled || !self.marks.is_empty() || !self.srfs.is_empty() || !self.group_srfs.is_empty() { return Vec::new(); }
+        let mut pending: Vec<&Bound> = self.targets.iter().map(|t| &t.bound).chain(&self.filter).chain(&self.group).chain(&self.having)
+            .chain(self.sort.iter().map(|k| &k.bound)).collect();
+        for w in &self.windows { pending.extend(w.expressions()); }
+        for a in self.aggregates.iter().chain(self.windows.iter().filter_map(|w| w.agg.as_ref())) {
+            if a.user.is_some() { return Vec::new(); }
+            pending.extend(a.arg.iter().chain(&a.direct).chain(&a.separator).chain(&a.filter).chain(a.order.iter().map(|k| &k.bound)));
+        }
+        let mut out = vec![false; width];
+        if pending.into_iter().all(|b| mark_all(b, &mut out)) { out } else { Vec::new() }
+    }
+
+    /// The table and the places of its columns in a row, if this is nothing
+    /// but some columns of all rows of a stored table.
+    pub(super) fn stored_columns<'a>(&self, engine: &Execution<'a>) -> Result<Option<(&'a Table,Vec<usize>)>, SqlError> {
+        let db = engine.engine;
+        if !self.plain() || self.filter.is_some() || self.limit.is_some() || self.with_ties || self.extra != 0 || self.lifted
+            || !self.group.is_empty() || !self.aggregates.is_empty() || self.having.is_some() || !self.group_srfs.is_empty()
+            || !self.handed.is_empty() || self.inputs.iter().any(|i| i.system_columns() != 0) { return Ok(None); }
+        let Some(slots) = self.targets.iter().map(|t| t.bound.kind.column_slot()).collect::<Option<Vec<usize>>>() else { return Ok(None); };
+        for input in &self.inputs { input.access(db)?; }
+        let Some((table,only)) = self.base(db)? else { return Ok(None); };
+        if table.oid < 16384 || counters::is_local(table.oid) || slots.iter().any(|&i| i >= table.columns.len()) { return Ok(None); }
+        let path = self.path(engine,table,only,&[])?;
+        if !path.whole() || path.reads() != (None,None) { return Ok(None); }
+        let who = self.inputs.first().and_then(|i| i.principal()).ok_or_else(no_transaction)?;
+        Ok(if db.row_filter_as(table,"select",false,who)?.is_some() { None } else { Some((table,slots)) })
+    }
+
     /// Whether it only filters and projects the rows of one table.
     fn plain(&self) -> bool {
         self.inputs.len() == 1 && self.inputs.first().map_or(false,join::Input::stored) && self.ctes.is_empty()
@@ -895,14 +1179,33 @@ impl Plan {
             && self.offset.is_none()
     }
 
+    /// Whether the order in which it gets the rows of its FROM list says
+    /// nothing about the result but how groups and equal sort keys follow
+    /// each other.
+    fn any_order(&self) -> bool {
+        let sorted = !self.sort.is_empty() && self.distinct.is_none();
+        self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && !self.lifted
+            && if self.sets.is_empty() { sorted } else { self.aggregates.iter().all(|a| eval::merges(a) && a.func != bind::AggFunc::Any) }
+    }
+
     fn produce(&self, engine: &Execution, outer: &[Value]) -> Result<Vec<Row>, SqlError> {
         engine.engine.stack.check()?;
+        // A subquery sees NULL in the columns that the grouping set around it lacks.
+        let masked: Row;
+        let outer = if engine.missing.is_empty() { outer } else {
+            masked = outer.iter().enumerate().map(|(n,v)| {
+                let lacks = engine.missing.iter().any(|b| matches!(&b.kind,Kind::Column(i) | Kind::WireColumn(i,_) if *i == n));
+                if lacks { Value::Null } else { v.clone() }
+            }).collect();
+            &masked
+        };
         let mut nested;
         let engine = if self.ctes.is_empty() && engine.missing.is_empty() {
             engine
         } else {
             nested = engine.clone();
             nested.missing.clear();
+            nested.present.clear();
             for (id, plan) in &self.ctes {
                 let lifted = plan.lifted.then(|| Arc::new(engine.outer.clone()));
                 nested.ctes.insert(*id, (plan, outer, Arc::new(Mutex::new(None)), lifted));
@@ -923,23 +1226,19 @@ impl Plan {
         if limit == 0 { return Ok(Vec::new()); }
         if !self.marks.is_empty() { return self.locking(engine,outer,offset,limit); }
         let grouped = !self.sets.is_empty();
-        let mut groups = BTreeMap::new();
-        let mut pending = Vec::new();
         let mut contexts = Vec::new();
-        for (id,set) in self.sets.iter().enumerate() {
-            if set.is_empty() {
-                let mut empty = vec![Value::Null; self.width];
-                empty.extend_from_slice(outer);
-                groups.insert((id,Vec::new()),Group::new(&empty,&self.aggregates));
-            }
+        for set in &self.sets {
             let mut context = engine.clone();
             context.missing = self.group.iter().enumerate().filter(|(_,key)| !set.iter().any(|&i| self.group.get(i) == Some(*key))).map(|(_,b)| b.clone()).collect();
+            if !context.missing.is_empty() {
+                context.present = set.iter().filter_map(|&i| self.group.get(i))
+                    .filter(|b| !matches!(b.kind,Kind::Column(_) | Kind::WireColumn(..))).cloned().collect();
+            }
             contexts.push(context);
         }
-        let mut output = Vec::new();
         let kept = self.matching(engine,outer)?;
         let base = if kept.is_some() { None } else { self.base(engine.engine)? };
-        let path = match base { Some((t,only)) => self.path(engine,t,only)?, None => access::Path::default() };
+        let mut path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
         let sort = !self.sort.is_empty() && !path.ordered;
         let early = !self.with_ties && !grouped && self.windows.is_empty() && !sort && self.distinct.is_none();
         // Volatile targets such as nextval must see the final order and
@@ -949,102 +1248,58 @@ impl Plan {
             && self.windows.is_empty() && self.srfs.is_empty()
             && self.targets.iter().any(|t| !repeatable(&t.bound))
             && self.sort.iter().all(|k| repeatable(&k.bound));
-        let mut consume = |mut input: Row| -> Result<bool, SqlError> {
-            engine.engine.check_cancel()?;
-            input.extend_from_slice(outer);
-            let row = &input;
-            if let Some(f) = &self.filter {
-                if !is_true(&eval(engine, f, row, &[])?) { return Ok(true); }
-            }
-            if grouped {
-                let mut expand = |extras:&[Value]| -> Result<(),SqlError> {
-                let mut values = Vec::new();
-                for b in &self.group { values.push(eval(engine,b,row,extras)?); }
-                for (id,set) in self.sets.iter().enumerate() {
-                    let mut key = Vec::new();
-                    for i in set {
-                        catalog::encode_key_part(values.get(*i).ok_or_else(scalar::bad)?,&mut key);
-                    }
-                    let g = match groups.entry((id,key)) {
-                        Entry::Occupied(found) => found.into_mut(),
-                        Entry::Vacant(free) => {
-                            let states = self.aggregates.len().saturating_mul(std::mem::size_of::<AggState>());
-                            engine.hold(memory::row_bytes(row).saturating_add(free.key().1.len())
-                                .saturating_add(states).saturating_add(KEY))?;
-                            free.insert(Group::new(row, &self.aggregates))
-                        }
-                    };
-                    if !extras.is_empty() { g.extras = extras.to_vec(); }
-                    for (spec, state) in self.aggregates.iter().zip(g.states.iter_mut()) {
-                        state.step(engine, spec, row,extras)?;
-                    }
-                }
-                Ok(())
-                };
-                if self.group_srfs.is_empty() { expand(&[])?; }
-                else {
-                    let mut sets = Vec::new();
-                    let mut count = 0usize;
-                    for (slot,f) in &self.group_srfs {
-                        let rows = f.rows(engine,row,&[])?;
-                        count = count.max(rows.len());
-                        sets.push((*slot,rows));
-                    }
-                    let mut extra = vec![Value::Null;self.extra];
-                    for n in 0..count {
-                        engine.engine.check_cancel()?;
-                        for (slot,rows) in &sets {
-                            let v = rows.get(n).and_then(|r|r.first()).cloned().unwrap_or(Value::Null);
-                            window::put(&mut extra,*slot,v)?;
-                        }
-                        expand(&extra)?;
-                    }
-                }
-            } else if !self.windows.is_empty() {
-                engine.charge(row)?;
-                pending.push(window::Input { row:input,finished:vec![Value::Null;self.extra],set:0,keys:Vec::new() });
-            } else if late {
-                let mut keys = Vec::new();
-                for k in &self.sort { keys.push(eval(engine,&k.bound,row,&[])?); }
-                engine.charge(row)?;
-                if !keys.is_empty() { engine.hold(memory::row_bytes(&keys))?; }
-                output.push((input,keys));
-            } else if self.srfs.is_empty() {
-                let item = self.project(engine,row,&[])?;
-                engine.charge(&item.0)?;
-                if !item.1.is_empty() { engine.hold(memory::row_bytes(&item.1))?; }
-                output.push(item);
-            } else {
-                self.emit(engine,row,&mut vec![Value::Null;self.extra],&mut output)?;
-            }
-            Ok(!early || output.len() < offset.saturating_add(limit))
-        };
+        let enough = if early { offset.saturating_add(limit) } else { usize::MAX };
+        // Of groups, too, only the first may matter in the end.
+        let first = (sort && limit != usize::MAX && !self.with_ties && grouped && self.distinct.is_none()
+            && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit));
+        let quiet = self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Agg(_)) || join::quiet(&t.bound));
+        let shape = sink::Shape { late,enough,sort,
+            top: (sort && limit != usize::MAX && !self.with_ties && !grouped && self.distinct.is_none()
+                && self.windows.is_empty() && self.srfs.is_empty()).then(|| offset.saturating_add(limit)),
+            first: first.filter(|_| quiet) };
+        let sink = RefCell::new(sink::Sink::new(self,shape,outer));
+        let mut take = |row: &mut Row| sink.try_borrow_mut().map_err(|_| no_transaction())?.take(engine,outer,row);
         if let Some(rows) = kept {
-            for row in rows.iter() { if !consume(row.clone())? { break; } }
+            for row in rows.iter() { if !take(&mut row.clone())? { break; } }
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
             if table.oid < 16384 {
-                let mut rows = engine.engine.system_rows(table)?;
+                // The places of rows count all of them.
+                let sought = if system != 0 { system::Sought::default() }
+                    else { system::Sought::of_terms(engine,table,&access::terms(self.filter.as_ref()),outer) };
+                let mut rows = engine.engine.catalog_rows(table,&sought)?;
                 if system != 0 { system_columns::computed(table,&mut rows); }
-                for row in rows { if !consume(row)? { break; } }
+                for mut row in rows { if !take(&mut row)? { break; } }
             } else {
-                let large = self.targets.iter().map(|t| &t.bound).chain(self.sort.iter().map(|k| &k.bound))
-                    .chain(&self.filter).any(Bound::writes_large);
-                let calls = (large || !engine.engine.objects.functions.is_empty()) && (
-                    self.srfs.iter().any(|(_,f)| f.can_call()) || self.targets.iter().any(|t| t.bound.can_call()) || self.sort.iter().any(|k| k.bound.can_call())
-                    || self.filter.as_ref().map_or(false, Bound::can_call) || self.group.iter().any(Bound::can_call)
-                    || self.aggregates.iter().any(|a| a.user.is_some() || a.arg.as_ref().map_or(false, Bound::can_call)
-                        || a.separator.as_ref().map_or(false, Bound::can_call)
-                        || a.filter.as_ref().map_or(false, Bound::can_call)
-                        || a.order.iter().any(|k| k.bound.can_call())));
+                let calls = self.may_write(engine.engine);
                 let who=self.inputs.first().and_then(|i|i.principal()).ok_or_else(no_transaction)?;
                 let policy=engine.engine.row_filter_as(table,"select",false,who)?;
                 let calls = calls || policy.as_ref().map_or(false,|f| f.can_call());
-                path.scan(engine.engine, table, calls, |part, tid, mut row| {
-                    if let Some(f)=&policy { if !f.passes(engine.engine,&row)? { return Ok(true); } }
-                    if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,&mut row)?; }
-                    consume(row)
-                })?;
+                if policy.is_none() && path.parts.is_empty() { path.wanted = self.columns_read(table.columns.len()); }
+                if shape.enough == usize::MAX && !calls { path.settle(engine,table)?; }
+                // The filter alone is tested on rows that aren't decoded any further.
+                let mut reads = vec![false; table.columns.len()];
+                let traits = self.traits.0.as_ref().filter(|_| table.columns.len() == self.width);
+                let queries = traits.map_or_else(|| self.filter.as_ref().map_or(false,|f| f.queries()),|t| t.queries);
+                let known = queries && !calls && policy.is_none() && system == 0 && by_column::worth(engine,table)
+                    && self.filter.as_ref().map_or(Ok(false),|f| correlated::settled(engine,f))?;
+                let test = self.filter.as_ref().filter(|f| policy.is_none() && system == 0 && if known { mark_known(f,&mut reads) }
+                    else if let Some(t) = traits { if let Some(own) = &t.tested { reads.clone_from(own); } t.tested.is_some() }
+                    else { repeatable(f) && !f.can_call() && mark_columns(f,&mut reads) });
+                if queries && !calls && shape.enough == usize::MAX && path.whole() && path.reads() == (None,None)
+                    && engine.engine.tx()?.about(table.oid).map_or(false,|n| n >= correlated::LOOKUPS) { correlated::expected(engine,self.filter.as_ref())?; }
+                let scan = parallel::Scan { plan: self,shape,table,path: &path,outer,test,reads: &reads };
+                if calls || policy.is_some() || system != 0 || !scan.shared(engine,&sink)? {
+                    scan.read(engine,calls,|part,tid,row| {
+                        if let Some(f)=&policy { if !f.passes(engine.engine,row)? { return Ok(true); } }
+                        if system != 0 { system_columns::extend(&engine.engine.tx()?,part,system,tid,row)?; }
+                        take(row)
+                    })?;
+                }
+            }
+        } else if let Some(f) = self.series() {
+            if let Some(mut series) = f.series(engine,outer,&[])? {
+                while let Some(v) = series.next(engine.engine)? { if !take(&mut vec![v])? { break; } }
             }
         } else {
             let demand = if early && self.filter.is_none() && self.srfs.is_empty() && self.inputs.len() == 1 {
@@ -1052,17 +1307,33 @@ impl Plan {
             } else { None };
             let source = match &self.set {
                 Some(set) => set.execute(engine, outer)?,
+                None if demand.is_none() && !self.may_write(engine.engine) => {
+                    let share = |table: &Table,path: &access::Path,job: &join::Job| parallel::spread(engine,self,shape,outer,table,path,job,&sink);
+                    let meet = |m: &join::Meeting| parallel::met(engine,self,shape,outer,m,&sink);
+                    let share = parallel::divides(self,shape,engine.engine).then_some(join::Share { rows: &share,columns: grouped.then_some(&meet) });
+                    join::stream(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),share,enough == usize::MAX && self.any_order(),&mut take)?;
+                    Vec::new()
+                }
                 None => match demand.and_then(|id| engine.ctes.get(&id)) {
                     Some((plan,base,_,None)) if plan.recursive.is_some() && limit != usize::MAX && engine.working.is_empty() => {
                         let rec = plan.recursive.as_ref().ok_or_else(scalar::bad)?;
                         rec.execute(plan.set.as_ref().ok_or_else(scalar::bad)?,engine,base,offset.saturating_add(limit))?
                     }
-                    _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0)?,
+                    _ => join::scan(engine, &self.inputs, outer, self.filter.as_ref(), 0, self.columns_read(self.width))?,
                 },
             };
-            for row in source { if !consume(row)? { break; } }
+            for mut row in source { if !take(&mut row)? { break; } }
         }
-        for ((id,_), g) in groups {
+        let sink::Sink { groups,mut pending,mut output,sorted,arranged,.. } = sink.into_inner();
+        // Their order is the one that people see who don't ask for another.
+        let mut ordered = Vec::new();
+        for (id,found) in groups.into_iter().enumerate() {
+            let mut found = found.list;
+            found.sort_by(|a,b| a.0.cmp(&b.0));
+            for (_,g) in found { ordered.push((id,g)); }
+        }
+        let mut top = first.map(sorting::Top::new);
+        for (id,g) in ordered {
             engine.engine.check_cancel()?;
             let context = contexts.get(id).ok_or_else(scalar::bad)?;
             let mut finished = Vec::new();
@@ -1072,10 +1343,19 @@ impl Plan {
             if g.extras.is_empty() { finished.resize(finished.len().saturating_add(self.extra),Value::Null); }
             else { finished.extend(g.extras); }
             if let Some(h) = &self.having {
-                if !is_true(&eval(context,h,&g.row,&finished)?) { continue; }
+                if !holds(context,h,&g.row,&finished)? { continue; }
             }
-            if self.windows.is_empty() {
-                self.emit(context,&g.row,&mut finished,&mut output)?;
+            if let Some(top) = &mut top {
+                // Nobody sees the groups that come after the last one asked for.
+                if quiet && top.last().is_some() && top.misses(&self.sort_keys(context,&g.row,&finished)?,&self.sort) { continue; }
+                self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;
+                if top.full(output.len()) {
+                    let mut bytes = 0usize;
+                    for (row,_) in top.cut(&mut output,&self.sort) { bytes = bytes.saturating_add(memory::row_bytes(&row)); }
+                    engine.engine.memory.sub(bytes);
+                }
+            } else if self.windows.is_empty() {
+                self.emit(context,&g.row,&mut finished,&mut output,usize::MAX)?;
             } else {
                 engine.hold(memory::row_bytes(&g.row).saturating_add(memory::row_bytes(&finished)))?;
                 pending.push(window::Input { row:g.row,finished,set:id,keys:Vec::new() });
@@ -1083,17 +1363,19 @@ impl Plan {
         }
         if !self.windows.is_empty() {
             if contexts.is_empty() { contexts.push(engine.clone()); }
-            for call in &self.windows { call.run(&contexts,&mut pending)?; }
+            // Only the threads that read the rows have arranged them.
+            let mut known = (arranged != 0 && arranged == pending.len()).then_some(sorted);
+            for call in &self.windows { call.run(&contexts,&mut pending,known.take(),self.extra)?; }
         }
         for mut r in pending {
-            self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output)?;
+            self.emit(contexts.get(r.set).unwrap_or(engine),&r.row,&mut r.finished,&mut output,usize::MAX)?;
         }
         if sort {
-            output.sort_by(|a, b| compare_keys(&a.1, &b.1, &self.sort));
+            output = sorting::sort(output, &self.sort);
             engine.engine.check_cancel()?;
         }
         if let Some(indices) = &self.distinct {
-            let mut seen = BTreeSet::new();
+            let mut seen = std::collections::HashSet::new();
             let mut kept = 0usize;
             output.retain(|(row, keys)| {
                 let mut key = Vec::new();
@@ -1293,7 +1575,7 @@ impl Engine {
             for (i, t) in targets.iter().enumerate() {
                 namespace.visible.push(i);
                 namespace.columns.push(join::Slot { wire: t.seen(),
-                    name: t.name.clone(), table: String::new(), ty: t.bound.ty, typmod: t.bound.typmod, origin: None,
+                    name: t.name.clone(), table: String::new(), ty: t.bound.ty, typmod: t.bound.typmod, origin: None, domain: t.domain,
                 });
             }
         }
@@ -1318,7 +1600,7 @@ impl Engine {
                         if schema.is_none() && scope.map_or(Ok(None), |s| s.entry(None, name, *position))?.is_none() {
                             let fields = self.local_star(name)?;
                             if !fields.is_empty() {
-                                targets.extend(fields.into_iter().map(|(name, bound)| Target { bound, name, origin:None, wire:None, collation: 100 }));
+                                targets.extend(fields.into_iter().map(|(name, bound)| Target { bound, name, origin:None, domain:0, wire:None, collation: 100 }));
                                 continue;
                             }
                         }
@@ -1355,7 +1637,7 @@ impl Engine {
                             let bound = binder.column_at(i, *position)?;
                             let wire = column.origin.and_then(|(id,n)| system::wire(id,n)).or_else(|| column_wire(&bound));
                             let collation = self.derived_collation(None,&bound,&collations::Read { columns: &namespace.columns, aggregates: &binder.aggregates, windows: &binder.windows });
-                            targets.push(Target { bound, name: column.name.clone(), origin: column.origin,wire,collation });
+                            targets.push(Target { bound, name: column.name.clone(), origin: column.origin,domain: column.domain,wire,collation });
                         }
                     }
                 }
@@ -1363,11 +1645,16 @@ impl Engine {
                     if let ExprKind::Function { name,args,.. } = &expr.kind {
                         if name == "#field*" {
                             let row = binder.bind(args.first().ok_or_else(no_transaction)?)?;
-                            for (name, bound) in binder.fields(&row)? {
-                                targets.push(Target { bound, name, origin:None, wire:None, collation: 100 });
+                            let fields = binder.fields(&row)?;
+                            self.note_spread(expr.position, fields.iter().map(|f| f.0.clone()).collect());
+                            for (name, bound) in fields {
+                                self.note_field(expr.position, &name, &row);
+                                let wire = builtin::wire(&bound).or_else(|| column_wire(&bound));
+                                targets.push(Target { bound, name, origin:None, domain:0, wire, collation: 100 });
                             }
                             continue;
                         }
+                        if alias.is_none() && name.starts_with("#field") { self.note_label(expr.position); }
                     }
                     let bound = binder.bind(expr)?;
                     let bound = if resolve_unknown && bound.ty == Type::Unknown { binder.coerce_implicit(bound, Type::Text)? } else { bound };
@@ -1375,6 +1662,7 @@ impl Engine {
                         Kind::Column(i) | Kind::WireColumn(i,_) if !matches!(expr.kind,ExprKind::Cast { .. }) => namespace.columns.get(i).and_then(|c| c.origin),
                         _ => None,
                     };
+                    let domain = self.domain_of(&bound,expr,&namespace.columns);
                     let name = match (alias, &bound.kind) {
                         (Some(a), _) => a.clone(),
                         (None, Kind::Scalar(plan)) => plan.targets.first().map_or_else(|| column_name(expr), |t| t.name.clone()),
@@ -1392,7 +1680,7 @@ impl Engine {
                             .or_else(|| column_wire(&bound)),
                     };
                     let collation = self.derived_collation(Some(expr),&bound,&collations::Read { columns: &namespace.columns, aggregates: &binder.aggregates, windows: &binder.windows });
-                    targets.push(Target { bound, name, origin,wire,collation });
+                    targets.push(Target { bound, name, origin,domain,wire,collation });
                 }
             }
         }
@@ -1418,7 +1706,7 @@ impl Engine {
         let mut sort = Vec::new();
         for item in &s.order_by {
             let bound = resolve_key(&mut binder, &item.expr, &targets)?;
-            if matches!(bound.ty,Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || bound.ty.geo().is_some() {
+            if bound.ty.unordered() {
                 let mut e = SqlError::at("42883",format!("could not identify an ordering operator for type {}",bound.ty.name()),item.expr.position);
                 e.hint = Some("Use an explicit ordering operator or modify the query.".to_string());
                 return Err(e);
@@ -1504,18 +1792,23 @@ impl Engine {
         }
         if !aggregates.is_empty() || !sets.is_empty() || having.is_some() {
             if sets.is_empty() { sets.push(Vec::new()); }
+            // A primary key says what a table's other columns are only where
+            // every grouping set has it. Older versions let views through.
+            let keys: Vec<&Bound> = group.iter().enumerate().filter(|(n,_)| sets.iter().all(|s| s.contains(n))).map(|(_,b)| b).collect();
+            let identified;
+            let namespace = if sets.len() < 2 || self.rebinding() { &namespace } else { identified = namespace.identified(&keys); &identified };
             for w in &windows {
-                for b in w.expressions() { check_group(b,&group,&namespace,width,None)?; }
+                for b in w.expressions() { check_group(b,&group,namespace,width,None)?; }
             }
             for (_,f) in &srfs {
-                for b in f.arguments() { check_group(b,&group,&namespace,width,None)?; }
+                for b in f.arguments() { check_group(b,&group,namespace,width,None)?; }
             }
             for a in &aggregates {
-                if let Some(b) = &a.direct { check_group(b,&group,&namespace,width,None)?; }
+                if let Some(b) = &a.direct { check_group(b,&group,namespace,width,None)?; }
             }
-            for t in &targets { check_group(&t.bound, &group, &namespace, width, None)?; }
-            for k in &sort { check_group(&k.bound, &group, &namespace, width, None)?; }
-            if let Some(h) = &having { check_group(h, &group, &namespace, width, None)?; }
+            for t in &targets { check_group(&t.bound, &group, namespace, width, None)?; }
+            for k in &sort { check_group(&k.bound, &group, namespace, width, None)?; }
+            if let Some(h) = &having { check_group(h, &group, namespace, width, None)?; }
         }
         let mut filter = filter;
         if let Some(b) = &mut filter { access::fold(self,b); }
@@ -1535,7 +1828,7 @@ impl Engine {
             }
             if marks.iter().all(|m| m.mode == 0) { marks.clear(); }
         }
-        Ok(Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new() })
+        Ok(Plan { pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() })
     }
 
     pub(super) fn result_columns(&self, plan: &Plan) -> Vec<Column> {
@@ -1557,12 +1850,12 @@ impl Engine {
             for ((col,v),formatted) in columns.iter().zip(r).zip(&mut out) {
                 if matches!(col.type_oid,22|30) { *formatted = system::vector_text(v); }
                 if let Value::Int8(n) = v {
-                    if matches!(col.type_oid,24|2202|2204|2205|2206|4089|4096|4191) {
-                        *formatted = Some(self.reg_name(col.type_oid,*n as u32));
+                    if matches!(col.type_oid,24|2202|2203|2204|2205|2206|4089|4096|4191) {
+                        *formatted = Some(self.reg_shown(col.type_oid,*n as u32));
                     }
                 }
                 // An array of `reg*` prints each element's name.
-                if matches!(v,Value::Array(..)) && builtin_domains::of_wire(col.type_oid).map_or(false,|(id,_)| id != 26 && id != 19) {
+                if matches!(v,Value::Array(..)) && builtin_domains::of_wire(col.type_oid).map_or(false,|(id,_)| id != 26 && !builtin_domains::textual(id)) {
                     if let Ok(names) = self.builtin_names(col.type_oid,v) { *formatted = self.settings.format(&names); }
                 }
             }
@@ -1578,8 +1871,12 @@ impl Engine {
         // COPY reaches here outside of `run`.
         let _memory = memory::scope(&self.memory);
         let plan = self.plan(s, None, None)?;
-        let values = plan.execute(&Execution::new(self), &[])?;
-        let columns = self.result_columns(&plan);
+        self.select_by(&plan,binary)
+    }
+
+    pub(super) fn select_by(&self, plan: &Plan, binary: bool) -> Result<QueryResult, SqlError> {
+        let values = self.beside_rows(!plan.tableless(), || plan.execute(&Execution::new(self), &[]))?;
+        let columns = self.result_columns(plan);
         let rows = self.text_rows(&columns, &values);
         self.memory.add(memory::text_bytes(&rows))?;
         let tag = format!("SELECT {}", rows.len());
@@ -1635,6 +1932,7 @@ impl Engine {
             // The arms' collation, unless they name two that differ.
             let collation = column.iter().map(|t| t.collation).reduce(collations::merged).unwrap_or(0);
             let ty = bind::common_type(&bounds, name)?;
+            let domain = column.iter().map(|t| t.domain).reduce(|a,b| if a == b { a } else { 0 }).unwrap_or(0);
             let (mut typmod, mut pos, mut called) = (-1, 0, String::new());
             for (n,t) in column.iter_mut().enumerate() {
                 if n == 0 {
@@ -1651,7 +1949,7 @@ impl Engine {
             if !(s.all && s.op == sql::SetOp::Union) { crate::geometry::equality(ty,pos)?; }
             types.push(ty);
             let bound = Bound { kind: Kind::Column(i), ty, typmod, pos };
-            targets.push(Target { bound, name: called, origin: None,wire,collation });
+            targets.push(Target { bound, name: called, origin: None,domain,wire,collation });
         }
         Ok((SetPlan { op: s.op, all: s.all, left, right, rows, types }, targets))
     }
@@ -1883,6 +2181,9 @@ fn tuple_key<'a>(engine: &Execution, parts: impl Iterator<Item = &'a Bound>, inp
     Ok(Some(key))
 }
 
+/// Whether nothing happens when it's evaluated, except that it can fail.
+fn tidy(b: &Bound) -> bool { repeatable(b) && !b.can_call() }
+
 pub(crate) fn repeatable(b: &Bound) -> bool {
     steady(b) && b.children().iter().all(|c| repeatable(c))
 }
@@ -1892,7 +2193,7 @@ pub(crate) fn steady(b: &Bound) -> bool {
     match &b.kind {
         Kind::User(..) | Kind::Func(bind::Func::Replication(_),_) | Kind::Scalar(_) | Kind::ArrayQuery(_) |
         Kind::Quantified { .. } | Kind::Exists(_) | Kind::Rows { plan: Some(_), .. } => false,
-        Kind::Call(name,_) if crate::signals::volatile(name) || crate::lo_functions::is_function(name) || crate::extensions::volatile(name)
+        Kind::Call(name,_) if crate::signals::volatile(name) || crate::file_functions::outside(name) || crate::extensions::volatile(name)
             || crate::search::volatile(name) => false,
         Kind::Call(name,_) if matches!(name.as_str(),"pg_sleep"|"clock_timestamp"|"random"|"random_normal"|"setseed"|"#extgen_random_uuid"|"set_config"|"nextval"|"setval"|"currval"|"lastval"|"txid_current"|"pg_current_xact_id"|"txid_current_if_assigned"|"pg_current_xact_id_if_assigned"|"pg_stat_reset"|"pg_stat_reset_single_table_counters"|"pg_stat_reset_shared"|"pg_stat_force_next_flush"|"pg_stat_statements_reset") => false,
         _ => true,
@@ -1909,7 +2210,7 @@ fn slots(c: &sql::Cte, plan: &Plan) -> Result<Vec<join::Slot>,SqlError> {
     for (i,t) in plan.targets.iter().enumerate() {
         slots.push(join::Slot { wire: t.seen(),
             name: c.columns.get(i).map_or_else(|| t.name.clone(), |a| a.name.clone()),
-            table: c.name.name.clone(), ty:t.bound.ty, typmod:t.bound.typmod,origin:t.origin,
+            table: c.name.name.clone(), ty:t.bound.ty, typmod:t.bound.typmod,origin:t.origin,domain:t.domain,
         });
     }
     Ok(slots)
@@ -1993,7 +2294,7 @@ impl Engine {
             }
             let mut rec = Recursive { id:c.name.position, search:None,cycle:None };
             let generated = |id: &sql::Ident,ty,wire| join::Slot { wire,
-                name:id.name.clone(), table:c.name.name.clone(), ty, typmod:-1, origin:None,
+                name:id.name.clone(), table:c.name.name.clone(), ty, typmod:-1, origin:None, domain:0,
             };
             if let Some(s) = &c.search {
                 rec.search = Some((s.breadth,recursive_keys(&s.keys,&cols)?));

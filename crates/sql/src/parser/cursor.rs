@@ -3,7 +3,7 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(super) fn declare_cursor(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let name = self.col_id()?.name;
         let (mut binary, mut scroll, mut no_scroll, mut asensitive, mut insensitive) = (false, false, false, false, false);
         loop {
@@ -13,8 +13,8 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("scroll") {
                 scroll = true;
             } else if self.is_kw("no") && self.is_kw_n(1, "scroll") {
-                self.bump();
-                self.bump();
+                self.skip();
+                self.skip();
                 no_scroll = true;
             } else if self.eat_kw("asensitive") {
                 asensitive = true;
@@ -47,13 +47,13 @@ impl<'a> Parser<'a> {
     /// A signed `integer` constant.
     fn fetch_count(&mut self) -> Result<i64, SqlError> {
         let negative = self.is_op("-");
-        if negative || self.is_op("+") { self.bump(); }
+        if negative || self.is_op("+") { self.skip(); }
         let n = match &self.peek().kind {
             TokenKind::Number(n) => n.parse::<i32>().ok(),
             _ => None,
         };
         let Some(n) = n else { return Err(self.unexpected()); };
-        self.bump();
+        self.skip();
         Ok(if negative { -i64::from(n) } else { i64::from(n) })
     }
 
@@ -63,20 +63,20 @@ impl<'a> Parser<'a> {
 
     pub(super) fn fetch_cursor(&mut self, is_move: bool) -> Result<Statement, SqlError> {
         use FetchDirection::{Absolute, Backward, Forward, Relative};
-        self.bump();
+        self.skip();
         // A direction word that ends the statement is the cursor's name.
         let last = matches!(self.peek_n(1).kind, TokenKind::Eof | TokenKind::Semicolon);
         let word = if last { None } else { self.keyword().map(String::from) };
         let direction = match word.as_deref() {
-            Some("next") => { self.bump(); Forward(Some(1)) }
-            Some("prior") => { self.bump(); Backward(Some(1)) }
-            Some("first") => { self.bump(); Absolute(1) }
-            Some("last") => { self.bump(); Absolute(-1) }
-            Some("absolute") => { self.bump(); Absolute(self.fetch_count()?) }
-            Some("relative") => { self.bump(); Relative(self.fetch_count()?) }
-            Some("all") => { self.bump(); Forward(None) }
+            Some("next") => { self.skip(); Forward(Some(1)) }
+            Some("prior") => { self.skip(); Backward(Some(1)) }
+            Some("first") => { self.skip(); Absolute(1) }
+            Some("last") => { self.skip(); Absolute(-1) }
+            Some("absolute") => { self.skip(); Absolute(self.fetch_count()?) }
+            Some("relative") => { self.skip(); Relative(self.fetch_count()?) }
+            Some("all") => { self.skip(); Forward(None) }
             Some(w @ ("forward" | "backward")) => {
-                self.bump();
+                self.skip();
                 let n = if self.eat_kw("all") { None }
                     else if self.at_count() { Some(self.fetch_count()?) }
                     else { Some(1) };
@@ -91,7 +91,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn close_cursor(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let name = if self.eat_kw("all") { None } else { Some(self.col_id()?.name) };
         Ok(Statement::CloseCursor(name))
     }

@@ -87,7 +87,7 @@ impl Parser<'_> {
         self.expect_kw("explain")?;
         let mut choices = Vec::new();
         if self.is(&TokenKind::LParen) && !self.explains_query() {
-            self.bump();
+            self.skip();
             loop {
                 choices.push(self.explain_option()?);
                 if !self.eat(&TokenKind::Comma) { break; }
@@ -119,9 +119,9 @@ impl Parser<'_> {
             else { self.col_id()?.name };
         let value = match self.peek().kind.clone() {
             TokenKind::Comma | TokenKind::RParen => None,
-            TokenKind::Word { text, .. } => { self.bump(); Some(Setting::Word(text)) }
-            TokenKind::String(text) => { self.bump(); Some(Setting::Word(text)) }
-            TokenKind::Number(text) => { self.bump(); Some(Setting::Number(text)) }
+            TokenKind::Word { text, .. } => { self.skip(); Some(Setting::Word(text)) }
+            TokenKind::String(text) => { self.skip(); Some(Setting::Word(text)) }
+            TokenKind::Number(text) => { self.skip(); Some(Setting::Number(text)) }
             _ => return Err(self.unexpected()),
         };
         Ok(Choice { name, value, position })
@@ -130,7 +130,7 @@ impl Parser<'_> {
     fn explained(&mut self) -> Result<Statement, SqlError> {
         // Of what CREATE makes, only relations with a query's rows.
         let at = self.pos;
-        if self.is_kw("create") { self.bump(); }
+        if self.is_kw("create") { self.skip(); }
         let refused = self.unexpected();
         self.pos = at;
         match self.keyword() {

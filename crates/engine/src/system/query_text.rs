@@ -3,7 +3,7 @@
 
 use super::*;
 use super::query_tree::*;
-use super::resolve::{How,UNKNOWN};
+use super::resolve::{How,RECORD,UNKNOWN};
 use sql::JoinKind;
 
 /// The step of the indentation, and how far it goes before it starts over.
@@ -608,6 +608,10 @@ impl<'a> Printer<'a> {
                 self.put(&format!(" IS {}",text));
                 self.close();
             }
+            Form::Cast { explicit,arg,.. } if arg.ty == RECORD && matches!(arg.kind,Form::Row(_)) => {
+                self.expr(arg,true)?;
+                if *explicit { let ty = self.label(e.ty,e.typmod)?; self.put(&format!("::{}",ty)); }
+            }
             Form::Cast { explicit: false,arg,.. } if !implicit => self.part(arg,false,Around::Other)?,
             Form::Cast { arg,.. } => {
                 if matches!(arg.kind,Form::Const(_) | Form::Null) && arg.ty == e.ty && arg.typmod == -1 { self.constant(arg,-1)?; }
@@ -727,6 +731,23 @@ impl<'a> Printer<'a> {
                 self.put(" AT TIME ZONE ");
                 self.part(a,false,Around::Other)?;
                 self.put(")");
+            }
+            Shape::Normalized(form) => {
+                self.put("(");
+                self.part(a,false,Around::Other)?;
+                self.put(" IS ");
+                if !form.is_empty() { self.put(form); self.put(" "); }
+                self.put("NORMALIZED)");
+            }
+            Shape::Normalize(form) => {
+                self.put("NORMALIZE(");
+                self.expr(a,false)?;
+                if !form.is_empty() { self.put(", "); self.put(form); }
+                self.put(")");
+            }
+            Shape::Overlaps => {
+                for (e,word) in args.iter().zip(["((",", ",") OVERLAPS (",", "]) { self.put(word); self.expr(e,false)?; }
+                self.put("))");
             }
             Shape::Extract => {
                 let Form::Const(field) = &a.kind else { return None; };

@@ -22,9 +22,9 @@ pg_dump.
 
 ## Rules
 
-[Rules](rules.md) behave as in PostgreSQL, except that rule DDL doesn't stop
-readers, an action's own result set isn't sent, and functions in actions are
-found by name in the creator's `search_path`; the page lists the rest.
+[Rules](rules.md) behave as in PostgreSQL, except that an action's own
+result set isn't sent, and functions in actions are found by name in the
+creator's `search_path`; the page lists the rest.
 `tests/e2e/cases/rules.sql` records it.
 
 ## Index access methods
@@ -61,36 +61,28 @@ are in [inheritance.md](inheritance.md#differences).
 
 The frameworks' own test suites run twice on the same machine with the same
 settings, once against PostgreSQL 17 and once against rattleDB. A gap is a
-test that passes on PostgreSQL and not on rattleDB. SQLAlchemy and Django
-ran on 0.2.0-alpha on 2026-12-25, Prisma and Rails on 0.3.0-alpha on
-2026-12-26. SQLAlchemy ran its `dialect/postgresql`, `sql`, `orm`, `engine`
+test that passes on PostgreSQL and not on rattleDB. All four ran on a build
+of 0.5.0-alpha on 2026-12-27. SQLAlchemy ran its `dialect/postgresql`, `sql`, `orm`, `engine`
 and `base` tests, Django everything, Prisma and Rails their PostgreSQL tests.
 
 | Suite | PostgreSQL passes | rattleDB passes of those |
 |---|---:|---:|
-| SQLAlchemy 2.1.10 | 33,110 | 33,107 |
-| Django 6.1.4 | 14,293 | 14,280 |
-| Prisma 7.10.1 | 1,338 | 1,281 |
-| Rails 8.1.4.1 Active Record | 10,158 | 10,148 |
+| SQLAlchemy 2.1.10 | 33,110 | 33,108 |
+| Django 6.1.4 | 14,294 | 14,285 |
+| Prisma 7.10.1 | 1,338 | 1,337 |
+| Rails 8.1.4.1 Active Record | 10,158 | 10,150 |
 
-Of the 57 gaps in Prisma, 55 have one cause: its `typedSql` generator cannot
-read the parameters and results of an enum type (`incorrect binary data
-format`). One expects updated rows in the order of insertion, without an
-`ORDER BY`, and one creates a row with a `citext` column.
+The gap in Prisma is a `citext` column. Its driver adapter for `pg` knows
+neither that type nor, from its number, that it is an added one: it takes only
+OIDs from 16384 for those, and rattleDB's extension types have fixed OIDs
+below that.
 
-Of the 10 gaps in Rails, 6 need foreign tables. Two block themselves until
-something ends one of their sessions: they change the schema of one database
-while a transaction that did the same in a second database is still open, and
-rattleDB lets [one such transaction](locks.md#what-runs-privately) run at a
-time on the whole server. The run ended the idle session after two minutes;
-one of the two then passed, and counts as a gap. The others write to
+Of the 8 gaps in Rails, 6 need foreign tables. The others write to
 `pg_depend` and go on after a serialization failure inside a savepoint.
 
-Most of the gaps in SQLAlchemy and Django need collations rattleDB doesn't
-have: `en_US` and the ICU ones (2 in SQLAlchemy, 7 in Django). The others are
-a type lookup on a materialized view, a foreign data wrapper, two extension
-tests, the order of ties in `ORDER BY field[1]`, the line count of a UNION's
-EXPLAIN and one constraint test whose result is missing from the log.
+The gaps in SQLAlchemy and all but two of the 9 in Django need collations
+rattleDB doesn't have: `en_US` and the ICU ones. The other two are a foreign
+data wrapper and the order of ties in `ORDER BY field[1]`.
 
 The order of ties is not a gap that can be closed: neither server promises
 one, and PostgreSQL's is that of its unstable quicksort over the nine rows.
@@ -119,10 +111,8 @@ Known differences, kept out of those files:
 | Whole row of a table in an error message (`upper(t)`, `max(t)`, `t + 1`) | names the row type | says `record` |
 | `pg_typeof` of a `record` variable, or of a domain variable | the row type, the domain | `record`, the base type |
 | `t.f` for a built-in function `f` other than `count`, `to_json`, `to_jsonb` and `row_to_json` | accepted | 42703 |
-| `RENAME ATTRIBUTE` that a view uses | the view follows | 0A000 |
 | `DROP TYPE` of a type that a `CHECK` or an index names only after `RETURNING` | not always recorded: it can drop the type and then fail with `cache lookup failed` | 2BP01 |
 | A SQL function returning `record` whose columns don't match the call | 42P13 or 22001 with a `during startup` context, before its statements run | the same error without the context, after they ran (and are rolled back) |
-| `lo_import`, `lo_export` of server files ([large objects](large_objects.md)) | accepted for a superuser | 0A000 |
 | Collations that don't compare bytes (`en_US`, ICU, nondeterministic) | accepted | 42704, or 0A000 for `CREATE COLLATION` ([settings](settings.md#collations)) |
 | Conflicting implicit collations, and explicit ones across `CASE`, `UNION` or function arguments | 42P22, 42P21 | accepted |
 | `gist_hstore_ops` | GiST index | 0A000 |
@@ -143,32 +133,35 @@ Known differences, kept out of those files:
 | `DROP OPERATOR` of one that only a table expression stored before rattleDB recorded operators uses, or a quantified `x op ANY (...)` in a CHECK, default or index | refused (2BP01) | accepted: the stored expression holds only the function or the written name |
 | `DROP OPERATOR` of one that only a SQL-standard function body or an argument default uses | refused (2BP01) | accepted |
 | `ALTER OPERATOR ... SET SCHEMA` of one that a view uses | the view follows | accepted: the view looks the written name up again |
-| `regoperator` | reads names too | print only |
 | A built-in function over a type with an implicit cast (`abs(money2)`) | takes it | 42883 |
-| Errors in SQL inside a PL/pgSQL body | at CREATE | at the call |
-| Columns and result types of a quoted SQL body | checked at CREATE | at the call |
-| `(SELECT ... FROM (SELECT ... WHERE a = outer.b) s)` | correlates | 42P01 |
 | `pg_temp.x` in CREATE TYPE, DOMAIN, FUNCTION | temporary object | refused |
 | `pg_get_viewdef` of a view with SQL/JSON aggregates, `row(t.*)`, a SEARCH or CYCLE clause or a VARIADIC argument | prints the parsed query | prints the source text |
 | `AT TIME ZONE`, `TRIM` and `SUBSTRING ... FROM` in a stored CHECK, default or index expression, printed back | SQL syntax | the plain function call |
-| `COPY ... (ENCODING ...)` with an encoding other than UTF8, LATIN1 and SQL_ASCII | converts | 22023 |
+| `COPY ... (ENCODING ...)` and `convert*` with an encoding of several bytes, such as EUC_JP or GBK | converts | 0A000 |
 | A system column in COPY's WHERE | accepted | 42703 |
-| A server file or program in COPY | superusers | 0A000 |
+| `COPY ... PROGRAM` | superusers | 0A000 |
+| COPY with a server file inside a function | runs | 0A000 |
 | `XMLTABLE`, `XMLSERIALIZE ... INDENT`, the `table_to_xml` family, XPath's `namespace` axis and `id()` ([XML](xml.md#xpath)) | supported | 0A000, or 42883 for the family |
-| `'z'::"char"` | type `"char"` | bpchar |
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
-| Columns of type `"char"` | one byte, type 18 | text of any length, reported as `bpchar` |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
 | `COALESCE`, `CASE`, `ARRAY[...]` or `UNION` over different string types (`varchar` and `text`, `char` and `varchar`) | the first type unless only it converts to the other | `text`; `char` loses its padding |
 | An error in the text of an enum, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
 | `coalesce(name_column, "char_column")` | 42804 | the `name` value |
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
-| pg_attribute system columns (ctid, xmin, ...) | listed | absent (the columns themselves are readable) |
+| A `"char"` value of 128 to 255 in `ORDER BY`, `<` and `>` | sorts after ASCII | sorts as its text, `\377` |
+| `"char" \|\| 'text'` | 42725, ambiguous | joins them |
+| `pg_current_snapshot()` and `txid_current_snapshot()` on a standby | the transactions the primary runs | 0A000; the primary doesn't send them |
+| `pg_export_snapshot()` in a transaction that has created or changed tables, functions or other definitions | exports the state without them | 0A000 |
+| `pg_export_snapshot()` inside a PL/pgSQL block with `EXCEPTION` | 25001 | exports |
+| `pg_xact_status()` and `txid_status()` of a transaction from before the server started or was promoted | its outcome while the commit log keeps it | NULL, as for one that is too old |
+| `information_schema.tables` and `columns` | list the system catalogs too | list the user's relations only |
+| `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |
-| Domain NOT NULL as a pg_constraint row | `NOT NULL` row | absent |
+| An SQL-standard body with `INSERT`, `UPDATE`, `DELETE` or `MERGE` inside `WITH`, after one of its columns or tables is renamed | keeps working; the relations count as dependencies | 42703 or 42P01 at the next call; they don't |
+| `pg_constraint.conbin` | a node tree | the expression as SQL text |
 | `select` of a constant that a domain's check refuses | the row description, then the error | the error alone |
 | tzdata | as built | host files under `--timezone-dir` |
 | SQL/JSON in a stored expression's text (`pg_get_constraintdef`, `pg_get_indexdef`, column defaults) | shows the types that literals and the context item are cast to, as in `JSON_VALUE('1'::text, …) = 'x'::mood` | leaves those casts out |
@@ -177,9 +170,9 @@ Known differences, kept out of those files:
 | The path name `AS name` in JSON_TABLE | appears in plans and view text | only checked for duplicates |
 | `JSON_SERIALIZE` of a `jsonb` value | returns the value's binary form as text | returns its JSON text |
 | SQL/JSON nested about 200 calls or `NESTED PATH`s deep, or `IS JSON` on a document about 100 levels deep | accepted | 54001 from the parser; `IS JSON` says false |
-| `json_agg_strict`, `json_object_agg_strict`, `_unique` and `_unique_strict` | listed in `pg_proc` | work, but aren't listed |
 | `PREPARE` of a statement that the role may not run | accepted; `EXECUTE` fails | 42501 already at `PREPARE` |
 | `PREPARE TRANSACTION` when a deferred trigger's function changes the schema | accepted | 0A000 |
+| `'jan-5 2026'::date`, `'10:20 2026-01-01 abc3'::timestamptz` (a made-up zone name after a date that follows the time) | 22007 | accepted |
 | A function called in an UPDATE changes a row that the statement has already passed | both changes apply | 27000, because every row's new values are computed before the first is written |
 | A function called in a `SELECT … FOR UPDATE` changes a row that the query has already found | the row is in the result | it is left out: rows are locked after all of them are found |
 | MERGE on a row that an earlier query of the same WITH deleted | 21000 | takes the row as not matched |
@@ -187,33 +180,44 @@ Known differences, kept out of those files:
 | AFTER ROW triggers of a writer in a WITH and of the query that reads its rows | fire in turns, row by row | the writer's fire first |
 | `login` event triggers | run at login | `CREATE EVENT TRIGGER ... ON login` returns `0A000` |
 | `CREATE LANGUAGE ... HANDLER` other than PL/pgSQL's own, and replacing PL/pgSQL without `TRUSTED`, `INLINE` or `VALIDATOR` | changes the languages | error `0A000` |
-| A user operator in a policy clause without a subquery | accepted | 42883 at CREATE POLICY |
+| A user operator before `ANY` or `ALL` in a stored definition | the operator found at creation | looked up in the search_path of each use |
+| `pg_type.typdefault` of a default with a user operator whose schema is not in the search_path | the text printed at creation | printed with `OPERATOR(schema.op)` |
 | Deferrable UNIQUE and exclusion constraints under `session_replication_role = replica` or `DISABLE TRIGGER ALL` | not checked, since internal triggers do it | enforced |
 | The internal triggers of foreign keys in `pg_trigger` | listed | not listed; `ENABLE` and `DISABLE TRIGGER ALL` do switch the keys |
 | `DROP TABLE a, b` in `pg_event_trigger_dropped_objects()` | lists `b` first | lists `a` first |
 | `time(7)` and the like in a column definition | warns twice | warns once |
 | A quoted name that starts with `#user:` or `#type:` | accepted | 42939; stored definitions use these |
-| `client_encoding` other than UTF8, LATIN1 and SQL_ASCII | converts | 22023 |
+| `client_encoding` with several bytes for a character, such as EUC_JP, SJIS or GBK | converts | 0A000 (22023 at login) |
 | `CREATE INDEX ... USING` an index access method made with `CREATE ACCESS METHOD` | builds the index | 42704 |
 | `default_table_access_method` naming such a method, as `pg_dump` writes for its tables | accepted | refused; only `heap` |
-| `ALTER TABLE ... SET ACCESS METHOD` | rewrites | not supported |
+| `ALTER TABLE ... SET ACCESS METHOD` | rewrites the table | records the method: every table method stores rows the same way |
 | Column default of an interval type, printed back | `'...'::interval day to second` | the text as written, `::interval` |
-| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a composite field of these types; a domain over them; `RAISE` of a `reg*` variable | `42883`; own type; own type and input rules; prints the name | accepted; `bigint` or `text`; `bigint` or `text`; prints the number |
-| A `CHECK`, default, generated column or index expression with a prefix operator other than `+`, `-` and `NOT`, as in `CHECK (@ x < 5)` or `CHECK (~i < 0)` | accepted | the statement is refused with `XX001` |
+| `oid`, `name` and `reg*` values ([how they are stored](objects.md#object-identifier-types)): arithmetic and `sum` on `oid`; a `reg*` field in the text of a whole row; an untyped literal for a `reg*` field in `ROW(...)::t`; `pg_typeof` of a domain over them; `RAISE` of a `reg*` variable | `42883`; prints the name; read by its input rules; names the domain; prints the name | accepted; prints the number; `22P02`; names the base type; prints the number |
 | `CREATE CAST` from `oid`, `name` or a `reg*` type | makes the cast | warns that the source is a domain and ignores the cast |
-| `CALL p(x)` in PL/pgSQL with an `oid`, `name` or `reg*` variable for an `INOUT` parameter | sets the variable | `42601`, not writable |
-| `DROP EXTENSION pg_trgm` while a table definition uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that constraint or index too |
-| Row type of a relation as an array column (`orm_mv[]`) | accepted | 42704; the array type is only listed in `pg_type` |
+| `DROP EXTENSION pg_trgm` while a view uses `<->` on geometric or text search types | drops it | `2BP01`; with `CASCADE` it drops that view too |
+| Row type of a system catalog as a column type (`c pg_namespace`) | accepted | 42704 |
+| `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
+| `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |
+| `SET EXPRESSION` and `DROP EXPRESSION` on one column in the same statement | 55000 in either order | runs them as written |
+| A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
+| An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
+| `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
+| Foreign keys that reference a partitioned table, in `pg_constraint` | one more row for each partition | one row |
+| `ROW(1, 'x'::text)` in a stored default, printed back | keeps the cast | `ROW(1, 'x')` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |
+| An index or constraint over `date(x)`, `int4pl(a, b)` and other functions behind a cast or operator, printed back | the call | the cast or operator, such as `(x)::date` |
 | `char(n) ~ 'x$'` | matches against the padded value | strips the padding first (`LIKE` keeps it) |
-| Type of `current_user`, `current_catalog` and the like | `name` | `text`, also from `SELECT * FROM current_user` |
 | The notice of `DROP EXTENSION ... CASCADE` | every object dropped | those that use the extension itself |
 | `TABLESAMPLE` | its own row choice | another; the same seed still repeats |
 | Extended statistics | dependencies and MCV lists, used by the planner | `n_distinct` only, not used by the planner |
 | `pg_depend` for a user operator in a view | the operator | its function |
-| Counters of `pg_stat_io` | counted | 0 where PostgreSQL has a number; `stats_reset` is NULL |
-| Built-in rows of `pg_operator` | 799 | 753: not those of types that rattleDB lacks |
-| Built-in rows of `pg_conversion` | 128 | the two between UTF8 and LATIN1, with `conproc` 0 |
+| Counters of `pg_stat_io`, `pg_stat_slru`, `pg_statio_*` and of the views about WAL receivers, recovery conflicts and progress | counted | 0 or no rows; `stats_reset` is NULL |
+| `pg_jit_available()`; `icu_unicode_version()`; `pg_collation_actual_version` and `pg_database_collation_actual_version` | depend on the build | false; NULL; NULL |
+| `pg_split_walfile_name` | segments of 16 MB by default | segments of 1 MB, as its WAL file names have |
+| `pg_tablespace_size('pg_global')` | the shared catalogs | 0 |
+| The domains `information_schema.cardinal_number`, `character_data`, `sql_identifier`, `time_stamp` and `yes_or_no` | types | 42704 |
+| `information_schema.sql_features`, `sql_implementation_info`, `sql_parts` and `sql_sizing`; `pg_shmem_allocations`, `pg_backend_memory_contexts` | present | 42P01 |
+| Built-in rows of `pg_conversion` | 128 | the 68 between UTF8, encodings with one byte for a character and each other, with `conproc` 0 |
 | Descriptions of built-in operators and casts' functions, as `\do+` shows | present | NULL |
 | A view or `CREATE TABLE AS` column computed in a subquery or CTE and passed through, and the `pg_depend` row of a column collation | the collation of the expression | the default |
 | `CREATE TABLE x AS` a query of `pg_class` | the query doesn't see `x` | it does; a materialized view's query doesn't, where PostgreSQL's does |
@@ -235,11 +239,11 @@ operation has no `Subquery Scan` nodes.
 | Case | PostgreSQL 17 | rattleDB |
 |---|---|---|
 | `PREPARE TRANSACTION` after DDL | accepted | 0A000, and rolls back |
-| `PREPARE TRANSACTION` after a `DO` | prepares it | `0A000` |
-| A prepared transaction that ran `CALL`, `TRUNCATE` or another statement on the serialized path | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
+| A prepared transaction with a statement that ran on the [serialized path](locks.md#what-runs-privately) | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
 | A prepared transaction that wrote rows, then DDL, VACUUM FULL or a serialized write of the database | waits only on the tables it uses | waits for any table |
 | SSI conflicts of a prepared serializable transaction after a restart | still checked | forgotten; its row locks remain |
+| A prepared transaction that wrote to a table with an exclusion constraint, after a restart | blocks the values it wrote | every other writer of that table waits |
 | A standby read of a table a prepared transaction truncated | waits for its lock | reads the committed rows |
 | `DROP DATABASE` of one with prepared transactions and other sessions | names both in DETAIL | reports the sessions first |
 
@@ -252,14 +256,16 @@ SKIP LOCKED. Plain INSERT, UPDATE and DELETE, ON CONFLICT upserts,
 sequence calls and serial or identity defaults, locking SELECT and
 LOCK TABLE run privately, with the triggers and referential actions
 they cause, and so does DDL that makes
-[new objects](locks.md#new-objects), comments, grants, revokes and replaces
-functions and views, as do MERGE and COPY FROM; effectful routines and other
-DDL serialize writers (the
+[new objects](locks.md#new-objects), [changes a
+table](locks.md#changing-a-table), comments, grants, revokes and replaces
+functions and views, as do MERGE and COPY FROM, and DO, CALL and `SELECT f()`
+if the code only changes rows; routines that write while a query reads rows,
+that contain DDL, COMMIT or ROLLBACK, and other DDL serialize writers (the
 [full list](locks.md#what-runs-privately)), also those of other databases,
 until their transaction ends. Two transactions that have both
 written or defined something and then both need that serialized path can't
 both go on: one gets `40P01`, also where PostgreSQL has no conflict, as
-between two migrations that each alter or drop older tables. A REPEATABLE
+between two migrations that each add a column to a partitioned table or drop functions. A REPEATABLE
 READ transaction that writes after another committed a private GRANT,
 COMMENT or replacement gets `40001`, where PostgreSQL goes on. Two transactions that create the
 same name get `42P07` or `42710` where PostgreSQL raises `23505`. Upserts wait for
@@ -267,8 +273,7 @@ in-progress conflicting writers and raise `21000` and RR `40001` as
 PostgreSQL does. [COPY FROM](locks.md#copy-from) reads all of the data
 before it writes, so it reports a bad row only at the end. nextval is cluster-wide and never reissues a value
 after rollback or crash. Transactions get their ID at the first write
-(txid_current, backend_xid); pg_current_xact_id returns bigint, not
-xid8. pg_locks and Lock wait events follow PostgreSQL's
+(txid_current, backend_xid). pg_locks and Lock wait events follow PostgreSQL's
 transactionid/tuple shape. A stale RR upgrade to serialized execution
 can still raise `40001` on unrelated changes. SERIALIZABLE runs
 concurrently with predicate-locking [SSI](mvcc.md#serializable-snapshot-isolation),
@@ -278,8 +283,8 @@ Such a failure inside a savepoint ends the whole transaction: after
 ROLLBACK TO SAVEPOINT every statement gets `40001` again, where PostgreSQL
 sometimes lets the transaction go on.
 
-The [isolation runner](../tests/isolation/run.py) matched all 7,280
-steps in 781 schedules recorded on PostgreSQL 17.11, including
+The [isolation runner](../tests/isolation/run.py) matched all 8,996
+steps in 920 schedules recorded on PostgreSQL 17.11, including
 sequences, MERGE against concurrent writers, upserts in both orders under RC and RR, 13 SERIALIZABLE/SSI
 schedules, transaction IDs and wait events. The admission test also
 drained 1,000 jobs exactly once across eight workers. The
@@ -332,6 +337,27 @@ no slot and have no limit of their own (`max_wal_senders`), `reserved_connection
 is not there, and a socket that has not logged in is turned away when newer
 ones need its place.
 
+## PostgreSQL's command-line tools
+
+`psql`, `createdb`, `dropdb`, `createuser`, `dropuser`, `pg_dump` in every
+format, `pg_dumpall`, `pg_restore`, `pgbench`, `vacuumdb`, `reindexdb`,
+`clusterdb`, `vacuumlo`, `oid2name`, `pg_basebackup` and `pg_receivewal` of
+PostgreSQL 17 work. These don't:
+
+| Tool | Why |
+|---|---|
+| `pg_recvlogical` | there is no logical replication |
+| `pg_amcheck` | there is no `amcheck` extension |
+| `pg_waldump`, `pg_controldata`, `pg_checksums`, `pg_resetwal`, `pg_rewind`, `pg_upgrade` | they read PostgreSQL's own files; the data directory here has another format |
+| `pg_dump --quote-all-identifiers` | the setting `quote_all_identifiers` can't be turned on |
+
+Monitoring queries on `pg_stat_*`, `pg_locks` and `pg_settings` work. The
+views `pg_shmem_allocations` and `pg_backend_memory_contexts` and the
+functions `pg_control_*()`, `pg_walfile_name_offset()`,
+`pg_stat_reset_shared()` without an argument, `pg_stat_get_db_*()`,
+`pg_is_wal_replay_paused()`, `pg_promote()`, `pg_xact_commit_timestamp()`,
+`pg_filenode_relation()` and `pg_safe_snapshot_blocking_pids()` are missing.
+
 ## Migration and tool statements
 
 SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
@@ -345,13 +371,12 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
 - A built-in type that a user type hides, with `pg_catalog` last on the path,
   is still shown without its schema.
 - CONCURRENTLY takes the ordinary locks. CLUSTER moves no rows and, with
-  VERBOSE, sends no INFO. REINDEX SYSTEM does nothing, and REINDEX DATABASE
-  skips tables the role does not own.
+  VERBOSE, sends no INFO. REINDEX SYSTEM does nothing.
 - `VACUUM` finds the free room of a table's pages and shrinks no file: empty
   pages at the end of a heap stay (PostgreSQL cuts them off). Index pages
   that became empty are used again, apart from inner pages and the first leaf
   under each ([btree](btree.md#pages-used-again)). `VACUUM FULL` rewrites the
-  table and its indexes. Both hold off writers, and `VACUUM FULL` waits for every open
+  table and its indexes. It holds off writers of all tables, and waits for every open
   transaction of the database, not just those that used the table
   ([space](statistics.md#analyze-and-vacuum)).
 - [EXPLAIN](explain.md) takes every option and format, but has no costs and
@@ -427,9 +452,8 @@ The `advisory_locks` and `notify` cases, isolation schedules under
 See [roles](roles.md) for SQL grants, role authentication, ownership, row
 policies and remaining differences. These additions use tags 140 through 144
 independently of the table definition format. The PostgreSQL 17 recordings
-in `roles`, `role_matrix` and `role_security` exercise 690 statements. The managed durable regression run matched 3,372
-of 3,919 statements. Comparing by file and statement number found no
-changed passes relative to w9-trunk.
+in `roles`, `role_matrix`, `role_security`, `predefined_roles`,
+`role_membership_options` and `grant_options` exercise 1,095 statements.
 
 ## Full-text search
 

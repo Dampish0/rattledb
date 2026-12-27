@@ -28,6 +28,9 @@ MODES = [
     (3, "index-fuzz", "crash/indexes.py", ["fuzz", "1000"], 3600),
     (3, "index-crash", "crash/indexes.py", ["crash", "100"], 3600),
     (2, "replication", "replication/run.py", [], 3600),
+    (3, "pages", "crash/pages.py", ["15", "5"], 1800),
+    (2, "pages-standby", "crash/pages.py", ["standby", "8", "5"], 1800),
+    (2, "group", "crash/group.py", ["15", "3"], 1800),
 ]
 
 # Keep every harness temporary directory; the runner decides what to delete.

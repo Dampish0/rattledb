@@ -1,105 +1,50 @@
-//! Small, non-backtracking LIKE_REGEX subset. Each pass tracks the text
-//! boundaries reachable after consuming one more pattern atom.
+//! LIKE_REGEX of SQL/JSON paths: PostgreSQL's regular expressions with the
+//! flags that XQuery has.
 use super::*;
+use regex::Regex;
+use std::sync::Arc;
 
-enum Atom {
-    Any,
-    Char(char),
-    Class(bool, Vec<(char, char)>),
-    Digit,
-    Space,
-    Word,
+/// A pattern as it was written, and compiled.
+#[derive(Clone)]
+pub(super) struct Pattern {
+    pub text: String,
+    /// The flags in the order PostgreSQL writes them, each once.
+    pub flags: String,
+    regex: Arc<Regex>,
 }
 
-fn compile(pattern: &str, flags: &str) -> Res<(bool, Vec<(Atom, char)>, bool)> {
-    for f in flags.chars() {
-        if !"ismq".contains(f) {
-            return Err(err("42601", "invalid input syntax for type jsonpath")
-                .with_detail(format!("Unrecognized flag character \"{}\" in LIKE_REGEX predicate.", f)));
-        }
-    }
-    let literal = flags.contains('q');
-    let mut chars = pattern.chars().peekable();
-    let mut atoms = Vec::new();
-    let start = !literal && chars.peek() == Some(&'^');
-    if start { chars.next(); }
-    while let Some(c) = chars.next() {
-        if literal { atoms.push((Atom::Char(c), ' ')); continue; }
-        let atom = match c {
-            '$' if chars.peek().is_none() => return Ok((start, atoms, true)),
-            '.' => Atom::Any,
-            '\\' => match chars.next() {
-                Some('d') => Atom::Digit,
-                Some('s') => Atom::Space,
-                Some('w') => Atom::Word,
-                Some(c) => Atom::Char(c),
-                None => return Err(err("2201B", "invalid regular expression: invalid escape \\ sequence")),
+impl std::fmt::Debug for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
+}
+
+impl Pattern {
+    pub fn new(text: String, flags: &str) -> Res<Pattern> {
+        for f in flags.chars() {
+            if !"ismxq".contains(f) {
+                return Err(err("42601", "invalid input syntax for type jsonpath")
+                    .with_detail(format!("Unrecognized flag character \"{}\" in LIKE_REGEX predicate.", f)));
             }
-            '[' => {
-                let negative = chars.peek() == Some(&'^');
-                if negative { chars.next(); }
-                let mut ranges = Vec::new();
-                let bad = || err("2201B", "invalid regular expression: brackets [] not balanced");
-                loop {
-                    let lo = chars.next().ok_or_else(bad)?;
-                    if lo == ']' { break; }
-                    let mut hi = lo;
-                    if chars.peek() == Some(&'-') {
-                        chars.next();
-                        if chars.peek() == Some(&']') { ranges.push(('-', '-')); }
-                        else { hi = chars.next().ok_or_else(bad)?; }
-                    }
-                    if lo > hi { return Err(err("2201B", "invalid regular expression: invalid character range")); }
-                    ranges.push((lo, hi));
-                }
-                Atom::Class(negative, ranges)
-            }
-            '(' | ')' | '|' | '{' | '}' => return Err(err("0A000", "unsupported regular expression construct")),
-            '*' | '+' | '?' => return Err(err("2201B", "invalid regular expression: quantifier operand invalid")),
-            _ => Atom::Char(c),
-        };
-        let quantifier = if matches!(chars.peek(), Some('*' | '+' | '?')) {
-            chars.next().unwrap_or(' ')
-        } else { ' ' };
-        atoms.push((atom, quantifier));
-    }
-    Ok((start, atoms, false))
-}
-
-pub(super) fn validate(pattern: &str, flags: &str) -> Res<()> {
-    compile(pattern, flags).map(|_| ())
-}
-
-fn accepts(atom: &Atom, c: char, flags: &str) -> bool {
-    let fold = |ch: char| if flags.contains('i') { ch.to_ascii_lowercase() } else { ch };
-    match atom {
-        Atom::Any => c != '\n' || flags.contains('s'),
-        Atom::Char(ch) => fold(*ch) == fold(c),
-        Atom::Digit => c.is_ascii_digit(),
-        Atom::Space => c.is_ascii_whitespace(),
-        Atom::Word => c == '_' || c.is_ascii_alphanumeric(),
-        Atom::Class(neg, ranges) => *neg != ranges.iter().any(|(lo, hi)| {
-            fold(c) >= fold(*lo) && fold(c) <= fold(*hi)
-        }),
-    }
-}
-
-pub(super) fn matches(text: &str, pattern: &str, flags: &str) -> Res<bool> {
-    let (start, atoms, end) = compile(pattern, flags)?;
-    let multi = flags.contains('m');
-    let mut row = vec![true];
-    for c in text.chars() { row.push(!start || (multi && c == '\n')); }
-    for (atom, q) in &atoms {
-        let optional = *q == '*' || *q == '?';
-        let repeat = *q == '*' || *q == '+';
-        let mut next = vec![optional && row.first() == Some(&true)];
-        for (i, c) in text.chars().enumerate() {
-            let from = row.get(i) == Some(&true) || (repeat && next.last() == Some(&true));
-            next.push((optional && row.get(i + 1) == Some(&true)) || (from && accepts(atom, c, flags)));
         }
-        row = next;
+        let has = |f: char| flags.contains(f);
+        if has('x') && !has('q') {
+            return Err(err("0A000", "XQuery \"x\" flag (expanded regular expressions) is not implemented"));
+        }
+        let mut options = String::new();
+        if has('i') { options.push('i'); }
+        // XQuery's dot leaves newlines out unless s is given; ^ and $ see
+        // the lines only with m. None of it matters in a literal text.
+        match (has('q'), has('s'), has('m')) {
+            (true, _, _) => options.push('q'),
+            (_, false, true) => options.push('n'),
+            (_, false, false) => options.push('p'),
+            (_, true, true) => options.push('w'),
+            (_, true, false) => {}
+        }
+        let regex = Arc::new(Regex::compile(&text, &options)?);
+        Ok(Pattern { text, flags: "ismxq".chars().filter(|f| has(*f)).collect(), regex })
     }
-    if !end { return Ok(row.contains(&true)); }
-    Ok(row.last() == Some(&true) || (multi && text.chars().enumerate()
-        .any(|(i, c)| c == '\n' && row.get(i) == Some(&true))))
+
+    pub fn matches(&self, text: &str) -> Res<bool> {
+        self.regex.on(text, || false)?.regexp_like()
+    }
 }

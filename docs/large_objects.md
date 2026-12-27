@@ -49,7 +49,7 @@ MVCC, savepoints, the WAL, replication, crash recovery, `CREATE DATABASE
 
 | Case | PostgreSQL | rattleDB |
 |---|---|---|
-| `lo_import`, `lo_export` by a superuser | read and write server files | 0A000, as server-side `COPY` is. psql's `\lo_import` and `\lo_export` don't use them |
+| `GRANT EXECUTE` on `lo_import` or `lo_export` | lets the role use server files | superusers only |
 | `loread` or `lo_get` of 1 GB or more | XX000 memory error | 54000 |
 | `GRANT ... ON ALL LARGE OBJECTS`, `ALTER DEFAULT PRIVILEGES ... ON LARGE OBJECTS` | not in 17 | not supported |
 | `REVOKE EXECUTE` on a built-in large object function | takes effect | not checked |

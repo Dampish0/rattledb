@@ -293,7 +293,7 @@ pub(crate) fn assignment_cast(from: Type, to: Type) -> bool {
 
 fn explicit_cast(from: Type, to: Type) -> bool {
     use Type::*;
-    crate::geometry::cast(from, to).is_some() || matches!(from, Text | Varchar | Bpchar | Citext) || matches!((from, to), (Hstore, Json | Jsonb) | (Array(25), Hstore)) || matches!((from, to), (Int4 | Int8, Bit) | (Bit, Int4 | Int8)) || matches!((from, to), (Int2 | Int4 | Int8, Regconfig | Regdictionary) | (Regconfig | Regdictionary, Int4 | Int8)) || matches!((from, to), (Int4, Bool) | (Bool, Int4) | (Jsonb, Bool | Numeric | Int2 | Int4 | Int8 | Float4 | Float8))
+    crate::geometry::cast(from, to).is_some() || matches!(from, Text | Varchar | Bpchar | Citext) || matches!((from, to), (Xid8, Xid) | (Hstore, Json | Jsonb) | (Array(25), Hstore)) || matches!((from, to), (Int4 | Int8, Bit) | (Bit, Int4 | Int8)) || matches!((from, to), (Int2 | Int4 | Int8, Regconfig | Regdictionary) | (Regconfig | Regdictionary, Int4 | Int8)) || matches!((from, to), (Int4, Bool) | (Bool, Int4) | (Jsonb, Bool | Numeric | Int2 | Int4 | Int8 | Float4 | Float8))
 }
 
 /// A value of an object-name type such as `regclass`, which is held as a
@@ -301,13 +301,19 @@ fn explicit_cast(from: Type, to: Type) -> bool {
 pub(crate) fn named(b: Bound) -> Bound {
     let wire = match &b.kind { Kind::WireColumn(_, oid) => Some(*oid), _ => crate::builtin::wire(&b).map(|w| w.0) };
     match wire {
-        Some(oid) if (oid == 2204 || crate::builtin_domains::is_wire(oid)) && b.ty.element().unwrap_or(b.ty) == Type::Int8 => {
+        Some(oid) if crate::builtin_domains::is_wire(oid) && b.ty.element().unwrap_or(b.ty) == Type::Int8 => {
             let pos = b.pos;
             let ty = if b.ty.element().is_some() { Type::Text.array() } else { Type::Text };
             Bound::new(Kind::Call(format!("regout_{}", oid), vec![b]), ty, pos)
         }
         _ => b,
     }
+}
+
+/// The function that finds a search configuration or dictionary by its name.
+fn named_input(ty: Type) -> String {
+    let name = if ty == Type::Regdictionary { "#ts:i:regdictionary_in" } else { "#ts:i:regconfig_in" };
+    name.to_string()
 }
 
 pub(crate) fn cast_allowed(from: Type, to: Type, coercion: Coercion) -> bool {
@@ -332,8 +338,9 @@ pub(crate) fn leftmost(expr: &Expr) -> usize {
             | ExprKind::Between { operand, .. }
             | ExprKind::Quantified { operand, .. }
             | ExprKind::InList { operand, .. }
-            | ExprKind::Like { operand, .. }
-            | ExprKind::Cast { operand, .. } => Some(operand),
+            | ExprKind::Like { operand, .. } => Some(operand),
+            // A cast of ROW(...) is at its `::`.
+            ExprKind::Cast { operand, .. } if !matches!(&operand.kind, ExprKind::Function { name, .. } if name == "row") => Some(operand),
             _ => None,
         };
         match first {
@@ -501,8 +508,10 @@ fn figure_name(expr: &Expr) -> (Option<String>, u8) {
         ExprKind::Function { name, .. } if name.starts_with("#xml") => (name.strip_prefix('#').map(String::from),2),
         ExprKind::Function { name, .. } => (Some(name.split_once('\0').map_or_else(
             || name.trim_start_matches(sql::WRITTEN), |p| p.1).to_string()), 2),
-        // A bit string literal is a cast only inside the server.
-        ExprKind::Cast { operand, type_name } if type_name.name == "bit" && operand.position == expr.position => (None, 0),
+        // A bit string literal is a cast only inside the server. Stored
+        // expressions have no positions, so the operand has to be a literal.
+        ExprKind::Cast { operand, type_name } if type_name.name == "bit" && operand.position == expr.position
+            && matches!(operand.kind, ExprKind::String(_)) => (None, 0),
         ExprKind::Cast { operand, type_name } => {
             let (inner, strength) = figure_name(operand);
             if strength >= 2 {
@@ -512,7 +521,10 @@ fn figure_name(expr: &Expr) -> (Option<String>, u8) {
                 _ if crate::builtin_domains::lookup(&type_name.name).is_some() => String::from(crate::builtin_domains::lookup(&type_name.name)
                     .and_then(|(id,_)| crate::builtin_domains::label(id)).unwrap_or_default()),
                 Ok(Some(ty)) => String::from(ty.element().unwrap_or(ty).internal_name()),
-                _ => crate::builtin::object(&type_name.name).map_or_else(|| type_name.name.clone(),|n| n.name),
+                _ => {
+                    let name = type_name.name.trim_end_matches("[]");
+                    crate::builtin::object(name).map_or_else(|| name.to_string(),|n| n.name)
+                }
             };
             (Some(name), 1)
         }
@@ -645,7 +657,7 @@ impl<'a> Binder<'a> {
         for lift in lifts {
             plan.outer_slots.push(match lift {
                 Lift::Next(_,at) if !self.aggregates_allowed || self.in_aggregate =>
-                    return Err(SqlError::at("42803",format!("aggregate functions are not allowed in {}",self.clause),at)),
+                    return Err(SqlError::at("42803",format!("aggregate functions are not allowed in {}",self.clauses()),at)),
                 Lift::Next(spec,_) => {
                     self.aggregates.push(spec);
                     OuterSlot::Own(self.aggregates.len().saturating_sub(1))
@@ -743,7 +755,7 @@ impl<'a> Binder<'a> {
             ExprKind::Param(_) if self.clause=="trigger WHEN condition" =>
                 Err(SqlError::at("42P02","there is no parameter in a trigger WHEN condition".to_string(),at)),
             ExprKind::Param(n) => match self.engine {
-                Some(engine) => engine.parameter(*n, pos),
+                Some(engine) => engine.numbered_parameter(*n, pos),
                 None => Err(crate::params::missing(*n, pos)),
             },
             ExprKind::Null => Ok(Bound::new(Kind::Const(Value::Null), Type::Unknown, pos)),
@@ -772,10 +784,15 @@ impl<'a> Binder<'a> {
             ExprKind::Binary { op, left, right } => {
                 let l = self.bind(left)?;
                 if let (Some(cells), ExprKind::Scalar(query)) = (crate::row_compare::cells(&l), &right.kind) {
-                    return self.row_query(cells.to_vec(), op, None, query, at, pos);
+                    let found = self.row_query(cells.to_vec(), op, None, query, at, pos);
+                    if let Some(db) = self.engine { db.forget_pins(at); }
+                    return found;
                 }
                 let r = self.bind(right)?;
-                if let Some(found) = self.row_test(op.symbol(), &l, &r, at, pos)? { return Ok(found); }
+                if let Some(found) = self.row_test(op.symbol(), &l, &r, at, pos)? {
+                    if let Some(db) = self.engine { db.forget_pins(at); }
+                    return Ok(found);
+                }
                 if !matches!(op, BinaryOp::And | BinaryOp::Or) { crate::collations::conflict(left, right)?; }
                 self.binary(op, l, r, at, pos)
             }
@@ -863,7 +880,7 @@ impl<'a> Binder<'a> {
                 if let (ExprKind::Param(n), Some(engine)) = (&operand.kind, self.engine) {
                     let declared = engine.declared_oid(*n);
                     if let Some(oid) = crate::params::wire_alias(&type_name.name).filter(|&oid| matches!(declared,0|705) || declared == oid) {
-                        let b = engine.parameter(*n, pos)?;
+                        let b = engine.numbered_parameter(*n, pos)?;
                         if b.ty == Type::Unknown { engine.infer(*n, oid, pos)?; }
                         return self.cast(Bound { ty: engine.parameter(*n, pos)?.ty, ..b },
                             crate::parameter_type(oid)?, None, at, pos);
@@ -876,9 +893,9 @@ impl<'a> Binder<'a> {
                         if type_name.name.starts_with("reg") && !type_name.name.ends_with("[]") { db.stored_literal(&type_name.name,operand,&mut arg)?; }
                     }
                     if let Some((id,array)) = crate::builtin_domains::lookup(&type_name.name) {
-                        let from = arg.ty;
+                        let from = self.label(&arg);
                         return self.builtin_coerce(arg,id,array,true)?.ok_or_else(|| SqlError::at(codes::CANNOT_COERCE,
-                            format!("cannot cast type {} to {}", from.name(), type_name.name), at));
+                            format!("cannot cast type {} to {}", from, crate::builtin_domains::full_label(id,array).unwrap_or_default()), at));
                     }
                     return Ok(Bound::new(Kind::Call(format!("cast_{}",type_name.name),vec![arg]),ty,pos));
                 }
@@ -890,8 +907,10 @@ impl<'a> Binder<'a> {
                 if domain != 0 {
                     let mut b = self.bind(operand)?;
                     self.infer_domain(&mut b,domain,ty)?;
+                    let b = self.based(b,domain,ty,true)?;
                     let value = self.cast(b,ty,max_length,at,pos)?;
-                    return Ok(Bound::new(Kind::Call(format!("#domain{}",domain),vec![value]),ty,pos));
+                    let value = Bound::new(Kind::Call(format!("#domain{}",domain),vec![value]),ty,pos);
+                    return Ok(match self.engine { Some(db) => db.shown_in(value,domain), None => value });
                 }
                 if let (Some(t),ExprKind::Function { name,args,.. }) = (ty.element(),&operand.kind) {
                     if name == "array" {
@@ -902,7 +921,8 @@ impl<'a> Binder<'a> {
                 if matches!(&operand.kind, ExprKind::Function { name, .. } if name == "#xmlserialize") {
                     return self.xml_serialize(operand, ty, max_length, at, pos);
                 }
-                let b = self.bind(operand)?;
+                let mut b = self.bind(operand)?;
+                if let Some(db) = self.engine { db.widen_row(&mut b, ty); }
                 if ty == Type::Text {
                     if let Some(i) = b.kind.column_slot() {
                         let wire = self.scope.and_then(|s| s.columns.get(i)).and_then(|c| c.origin)
@@ -939,14 +959,17 @@ impl<'a> Binder<'a> {
                 self.cast(b, ty, Some(n), at, pos)
             }
             ExprKind::Function { name, .. } if name.starts_with(crate::record_call::READY) => self.ready_part(name),
-            ExprKind::Function { name, args, star, distinct, builtin } =>
+            ExprKind::Function { name, args, star, distinct, builtin } => {
+                let before = self.call_mark();
                 self.function(name, args, *star, *distinct, *builtin, at, pos, &sql::Options::default()).map(crate::in_list::quantified).or_else(|e| {
+                    // Not for an error of a call inside an argument.
+                    if e.code != "42883" || e.position != Some(at) || *star || *distinct { return Err(e); }
                     match args.as_slice() {
-                        // Not for an error of a call inside the argument.
-                        [arg] if e.code == "42883" && e.position == Some(at) && !*star && !*distinct => self.call_field(name,arg,at,e),
+                        [arg] => self.call_field(name,arg,at,e),
                         _ => Err(e),
-                    }
-                }),
+                    }.or_else(|e| self.catalog_call(name,args,before,at,e))
+                })
+            }
             ExprKind::Case { operand, whens, else_result } => {
                 let old = self.srfs.len();
                 let mut values = Vec::new();
@@ -1140,12 +1163,14 @@ impl<'a> Binder<'a> {
             // Several OUT parameters make an unnamed row type.
             Kind::User(..) => self.engine.and_then(|db| db.output_fields(row)),
             Kind::Extra(slot) if row.ty.oid() == 2249 => self.srfs.iter().find(|(s,_)| s == slot)
-                .map(|(_,f)| f.record.iter().map(|c| (c.name.clone(),c.ty)).collect()),
+                .map(|(_,f)| f.record.clone()),
             _ => None,
         };
-        match declared.or_else(|| self.engine.and_then(|db| db.row_fields(row.ty.oid()))) {
-            Some(fields) => Ok(fields.into_iter().enumerate().map(|(i, (name, ty))|
-                (name, Bound::new(Kind::Call(format!("#attr{}", i), vec![row.clone()]), ty, row.pos))).collect()),
+        match declared.or_else(|| self.engine.and_then(|db| db.row_columns(row.ty.oid()))) {
+            Some(fields) => Ok(fields.into_iter().enumerate().map(|(i, f)| {
+                let b = Bound::new(Kind::Call(format!("#attr{}", i), vec![row.clone()]), f.ty, row.pos);
+                (f.name, self.engine.map_or_else(|| b.clone(), |db| db.shown_in(b.clone(), f.domain)))
+            }).collect()),
             // A `record` that a function returns has no fields outside FROM.
             None if matches!(row.kind,Kind::User(..)) && row.ty.oid() == 2249 =>
                 Err(SqlError::new("42809", "record type has not been registered".to_string())),
@@ -1246,6 +1271,7 @@ impl<'a> Binder<'a> {
         }
         if matches!(to.element().unwrap_or(to),Type::Named(_)) && b.ty != to {
             if let Some(db) = self.engine {
+                if !Self::reaches(db, b.ty, to, coercion) { return Ok(None); }
                 if let Kind::Const(v) = &b.kind {
                     let value = if coercion == Coercion::Explicit { db.named_cast(to,v) } else { db.named_value(to,v) }
                         .map_err(|e| e.or_at(b.pos))?;
@@ -1309,7 +1335,11 @@ impl<'a> Binder<'a> {
                         Some(db) => db.search_object(to, s).map_err(|e| e.or_at(b.pos))?,
                         None => match parse_text(to, s) {
                             Ok(value) => value,
-                            Err(_) => return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![Bound { ty: Type::Text, ..b }]), to, pos))),
+                            Err(_) => {
+                                // A stored text, which keeps what it named.
+                                let call = if to == Type::Regdictionary { "#ts:i:regdictionary_kept".to_string() } else { named_input(to) };
+                                return Ok(Some(Bound::new(Kind::Call(call, vec![Bound { ty: Type::Text, ..b }]), to, pos)));
+                            }
                         },
                     },
                     Value::Text(s) => {
@@ -1331,7 +1361,7 @@ impl<'a> Binder<'a> {
                     (Value::Text(s), Some(n)) => Value::Text(s.chars().take(n).collect()),
                     (Value::Bit(s), Some(n)) => Value::Bit(types::fit_bits(&s, n, false, true)?),
                     (Value::Varbit(s), Some(n)) => Value::Varbit(types::fit_bits(&s, n, true, true)?),
-                    (Value::Timetz(t,z), Some(_)) => Value::Timetz(types::temporal_modify(&t, typmod)?, z),
+                    (Value::Timetz(t), Some(_)) => Value::timetz(types::temporal_modify(&t.0, typmod)?, t.1),
                     (Value::Temporal(t), Some(_)) => Value::Temporal(types::temporal_modify(&t, typmod)?),
                     (v, _) => v,
                 };
@@ -1344,13 +1374,13 @@ impl<'a> Binder<'a> {
                 return Ok(Some(Bound { kind: Kind::Const(value), ty: to, typmod, pos }));
             }
         }
-        if to == Type::Regconfig && b.ty.is_text() {
-            return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![b]), to, pos)));
+        if matches!(to, Type::Regconfig | Type::Regdictionary) && b.ty.is_text() {
+            return Ok(Some(Bound::new(Kind::Call(named_input(to), vec![b]), to, pos)));
         }
         // A number is named by the database that runs the cast.
-        if to == Type::Regconfig && matches!(b.ty, Type::Int2 | Type::Int4 | Type::Int8) && cast_allowed(b.ty, to, coercion) {
+        if matches!(to, Type::Regconfig | Type::Regdictionary) && matches!(b.ty, Type::Int2 | Type::Int4 | Type::Int8) && cast_allowed(b.ty, to, coercion) {
             let text = Bound::new(Kind::Cast { operand: Box::new(b), truncate: None }, Type::Text, pos);
-            return Ok(Some(Bound::new(Kind::Call("#ts:i:regconfig_in".to_string(), vec![text]), to, pos)));
+            return Ok(Some(Bound::new(Kind::Call(named_input(to), vec![text]), to, pos)));
         }
         if b.ty == to && truncate.is_none() {
             return Ok(Some(Bound { typmod: if max_length.is_some() { typmod } else { b.typmod }, pos, ..b }));
@@ -1386,9 +1416,15 @@ impl<'a> Binder<'a> {
             Type::Int4 | Type::Int8 => crate::builtin_domains::numbered(b),
             _ => b,
         };
-        let from = b.ty;
+        let from = self.label(&b);
         // `x::oid::int8`: the value stays, but is no `oid` any more.
         let seen = b.wire().or_else(|| crate::builtin::wire(&b).map(|w| w.0));
+        // A `"char"` has its code as an integer, and is no other type's text.
+        if seen == Some(18) && !to.is_text() {
+            if to == Type::Int4 { return Ok(Bound::new(Kind::Call("cast_charcode".to_string(),vec![b]),to,pos)); }
+            return Err(SqlError::at(codes::CANNOT_COERCE,
+                format!("cannot cast type \"char\" to {}", self.engine.map_or_else(|| to.name().to_string(), |db| db.type_name(to))), at));
+        }
         let vector = matches!(seen,Some(22|30));
         if vector && to == Type::Text { return Ok(Bound::new(Kind::Call("vector_text".to_string(),vec![b]),to,pos)); }
         let relabels = b.ty == to && (vector || seen.map_or(false,crate::builtin_domains::is_wire));
@@ -1397,7 +1433,7 @@ impl<'a> Binder<'a> {
         }
         // A `ROW(...)` of the wrong width is refused here, where PostgreSQL points.
         if let (Kind::Call(name, items), Some(db)) = (&b.kind, self.engine) {
-            if name == "#row" {
+            if name == "#row" && b.ty.oid() == 2249 {
                 if let Some(fields) = db.row_fields(to.oid()).filter(|f| f.len() != items.len()) {
                     let detail = if items.len() < fields.len() { "few" } else { "many" };
                     return Err(SqlError::at(codes::CANNOT_COERCE,
@@ -1410,7 +1446,7 @@ impl<'a> Binder<'a> {
             Some(b) => Ok(b),
             None => Err(SqlError::at(
                 codes::CANNOT_COERCE,
-                format!("cannot cast type {} to {}", from.name(), to.name()),
+                format!("cannot cast type {} to {}", from, self.engine.map_or_else(|| to.name().to_string(), |db| db.type_name(to))),
                 at,
             )),
         }
@@ -1432,12 +1468,41 @@ impl<'a> Binder<'a> {
 
     /// Converts a value for a column in `INSERT` or `UPDATE`.
     pub fn assign(&mut self, b: Bound, column: &ColumnDef) -> Result<Bound, SqlError> {
+        self.assign_what(b, column, "expression")
+    }
+
+    /// The clause, as an error names all the expressions of its kind.
+    fn clauses(&self) -> &'static str {
+        match self.clause {
+            "trigger WHEN condition" => "trigger WHEN conditions",
+            "index expression" => "index expressions",
+            "index predicate" => "index predicates",
+            "partition key expression" => "partition key expressions",
+            "column generation expression" => "column generation expressions",
+            other => other,
+        }
+    }
+
+    /// The type of `b` as an error names it.
+    pub(crate) fn label(&self, b: &Bound) -> String { self.label_of(b.ty, b.wire()) }
+
+    fn label_of(&self, ty: Type, wire: Option<u32>) -> String {
+        match (self.engine, wire) {
+            (Some(db), Some(oid)) => db.column_label(oid),
+            (Some(db), None) => db.type_name(ty),
+            (None, _) => ty.name().to_string(),
+        }
+    }
+
+    /// `assign` of what an error calls `what`.
+    pub(crate) fn assign_what(&mut self, b: Bound, column: &ColumnDef, what: &str) -> Result<Bound, SqlError> {
         let mut b = b;
         self.infer_domain(&mut b,column.domain,column.ty)?;
-        let (from, pos) = (b.ty, b.pos);
+        let (ty, wire, pos) = (b.ty, b.wire(), b.pos);
         let coerced = if crate::builtin_domains::is(column.domain) {
             self.builtin_coerce(b, column.domain, column.ty.element().is_some(), false)?
         } else {
+            let b = self.based(b,column.domain,column.ty,false)?;
             self.try_coerce(b, column.ty, column.max_length, Coercion::Assignment, pos)?
         };
         match coerced {
@@ -1445,14 +1510,16 @@ impl<'a> Binder<'a> {
             None => Err(SqlError::at(
                 codes::DATATYPE_MISMATCH,
                 format!(
-                    "column \"{}\" is of type {} but expression is of type {}",
+                    "column \"{}\" is of type {} but {} is of type {}",
                     column.name,
-                    crate::builtin_domains::full_label(column.domain, column.ty.element().is_some())
+                    self.engine.map(|db| db.declared_type(column.ty, column.domain))
+                        .or_else(|| crate::builtin_domains::full_label(column.domain, column.ty.element().is_some()))
                         .unwrap_or_else(|| column.ty.name().to_string()),
-                    from.name()
+                    what,
+                    self.label_of(ty, wire)
                 ),
                 pos,
-            )),
+            ).with_hint("You will need to rewrite or cast the expression.".to_string())),
         }
     }
 
@@ -1480,6 +1547,19 @@ impl<'a> Binder<'a> {
             (false, true) => "~~*",
             (true, true) => "!~~*",
         };
+        if !case_insensitive && matches!((a.ty, p.ty), (Type::Bytea, Type::Bytea | Type::Unknown) | (Type::Unknown, Type::Bytea)) {
+            let a = self.coerce_implicit(a, Type::Bytea)?;
+            let p = self.coerce_implicit(p, Type::Bytea)?;
+            let escape = match escape {
+                Some(e) => {
+                    let b = self.bind(e)?;
+                    if !matches!(b.ty, Type::Bytea | Type::Unknown) { return Err(not_exist_function("like_escape", &[p, b], at)); }
+                    Some(Box::new(self.coerce_implicit(b, Type::Bytea)?))
+                }
+                None => None,
+            };
+            return Ok(Bound::new(Kind::Like { operand: Box::new(a), pattern: Box::new(p), escape, negated, case_insensitive }, Type::Bool, pos));
+        }
         if !a.ty.is_text() || !p.ty.is_text() {
             return Err(not_exist_operator(a.ty, symbol, p.ty, at));
         }
@@ -1532,9 +1612,25 @@ impl<'a> Binder<'a> {
         if let symbol @ ("~~" | "!~~" | "~~*" | "!~~*") = op.symbol() {
             return self.like(l, r, None, symbol.starts_with('!'), symbol.ends_with('*'), at, pos);
         }
+        if l.ty.is_text() && r.ty.is_text() {
+            // The operators of the pattern classes compare bytes, as the ordinary ones do here.
+            let c = match op.symbol() {
+                "~<~" => Some(CmpOp::Lt),
+                "~<=~" => Some(CmpOp::LtEq),
+                "~>~" => Some(CmpOp::Gt),
+                "~>=~" => Some(CmpOp::GtEq),
+                _ => None,
+            };
+            if let Some(c) = c { return self.compare(c, op.symbol(), l, r, at); }
+            if op.symbol() == "^@" {
+                return crate::scalar::bind(self, "#extstarts_with", vec![l, r], vec![Type::Text; 2], Type::Bool, at);
+            }
+        }
         let db = self.engine;
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));
-        if let Some((params,ty)) = crate::extras::operator(op.symbol(),l.ty,r.ty,&family) {
+        // A view stored by an older version may hold what is refused now.
+        let strict = db.map_or(true,|db| !db.rebinding());
+        if let Some((params,ty)) = crate::extras::operator(op.symbol(),l.ty,r.ty,strict,&family) {
             let name = match (op.symbol(),params.as_slice()) {
                 ("||",[Type::Array(_),Type::Array(_)]) => "array_cat",
                 ("||",[Type::Array(_),_]) => "array_append",
@@ -1542,6 +1638,9 @@ impl<'a> Binder<'a> {
                 _ => op.symbol(),
             };
             return crate::scalar::bind(self,&format!("#ext{}",name),vec![l,r],params,ty,at);
+        }
+        if matches!(op.symbol(),"@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-") && family(l.ty).or(family(r.ty)).is_some() {
+            return Err(not_exist_operator(l.ty,op.symbol(),r.ty,at));
         }
         if let Some(found) = crate::search::operator(self, op.symbol(), &l, &r, at)? { return Ok(found); }
         if let Some(found) = crate::extensions::operator(self, op.symbol(), &l, &r, at)? { return Ok(found); }
@@ -1644,6 +1743,7 @@ impl<'a> Binder<'a> {
         pos: usize,
     ) -> Result<Bound, SqlError> {
         use Type::*;
+        if l.ty == Lsn || r.ty == Lsn { return self.log_position(op, symbol, l, r, at, pos); }
         // Against `money` an unknown literal is money too, except as a factor.
         let literal = if op == ArithmeticOp::Mul { Float8 } else { Money };
         let (l, r) = match (l.ty, r.ty) {
@@ -1672,6 +1772,23 @@ impl<'a> Binder<'a> {
         Ok(Bound::new(Kind::Arith(op, Box::new(l), Box::new(r)), result, pos))
     }
 
+    /// The operators of `pg_lsn`: the bytes between two positions, and a
+    /// position moved by a number of bytes.
+    fn log_position(&mut self, op: ArithmeticOp, symbol: &str, l: Bound, r: Bound, at: usize, pos: usize)
+        -> Result<Bound, SqlError> {
+        use Type::*;
+        let number = |t: Type| matches!(t, Int2 | Int4 | Int8 | Numeric);
+        let (left, right, ty) = match (op, l.ty, r.ty) {
+            (ArithmeticOp::Sub, Lsn | Unknown, Lsn | Unknown) => (Lsn, Lsn, Numeric),
+            (ArithmeticOp::Add | ArithmeticOp::Sub, Lsn, t) if t == Unknown || number(t) => (Lsn, Numeric, Lsn),
+            (ArithmeticOp::Add, t, Lsn) if t == Unknown || number(t) => (Numeric, Lsn, Lsn),
+            _ => return Err(not_exist_operator(l.ty, symbol, r.ty, at)),
+        };
+        let l = self.coerce_implicit(l, left)?;
+        let r = self.coerce_implicit(r, right)?;
+        Ok(Bound::new(Kind::Arith(op, Box::new(l), Box::new(r)), ty, pos))
+    }
+
     /// The operators of `money`: with itself, and scaled by a number.
     fn money(&mut self, op: ArithmeticOp, symbol: &str, l: Bound, r: Bound, at: usize, pos: usize)
         -> Result<Bound, SqlError> {
@@ -1693,7 +1810,7 @@ impl<'a> Binder<'a> {
     /// Resolves the operand types of a comparison, PostgreSQL's way.
     pub(super) fn comparison_operands(&mut self, l: Bound, r: Bound, symbol: &str, at: usize) -> Result<(Bound, Bound), SqlError> {
         use Type::*;
-        if matches!(l.ty, Json | JsonPath | Xml) || matches!(r.ty, Json | JsonPath | Xml) {
+        if matches!(l.ty, Json | JsonPath | Xml | Snapshot | TxidSnapshot) || matches!(r.ty, Json | JsonPath | Xml | Snapshot | TxidSnapshot) {
             return Err(not_exist_operator(l.ty,symbol,r.ty,at));
         }
         if l.ty.element() == Some(Xml) && r.ty.element() == Some(Xml) {
@@ -1905,10 +2022,12 @@ impl<'a> Binder<'a> {
         }
         if let Some(pin) = self.engine.map_or_else(||crate::literals::Pin::read(name).filter(|p|p.operator != 0 && p.oid < 16384),|db|db.fitting_operator(name)) {
             let args = args.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>,_>>()?;
+            if let Some(db) = self.engine { db.operator_used(&pin,at)?; }
             return self.pinned_operator(&pin,args,at);
         }
         if let Some(pin) = self.engine.map_or_else(||crate::literals::Pin::read(name),|db|db.fitting(name)) {
             let args = args.iter().map(|e| self.bind(e)).collect::<Result<Vec<_>,_>>()?;
+            if let (Some(db),true) = (self.engine,pin.operator != 0) { db.operator_used(&pin,at)?; }
             return self.pinned_call(&pin,args,at);
         }
         if args.iter().any(|a| crate::call_names::label(a).is_some()) && !name.contains('\0')
@@ -1970,10 +2089,15 @@ impl<'a> Binder<'a> {
             return Ok(Bound::new(Kind::Call("#row".to_string(),fields),Type::Named(2249),pos));
         }
         if let Some(path) = name.strip_prefix("#put\0") { return self.put(path, args, at); }
+        if let (Some(part), [arg]) = (crate::stored_fields::Part::read(name), args) {
+            let row = self.bind(arg)?;
+            return Ok(part.of(row));
+        }
         if let (Some(field), [arg]) = (name.strip_prefix("#field"), args) {
             let mut row = self.bind(arg)?;
             row.pos = crate::record_call::origin(arg);
             let again = if self.callable_as_field(field) { Some(row.clone()) } else { None };
+            if let Some(db) = self.engine { db.note_field(at, field, &row); }
             return match (self.field(row, field), again) {
                 (Err(missing), Some(row)) => self.field_call(row,field,at)?.ok_or(missing),
                 (found, _) => found,
@@ -2008,7 +2132,7 @@ impl<'a> Binder<'a> {
             }
             if self.in_window { return Err(SqlError::at("42P20","window function calls cannot be nested".to_string(),at)); }
             if !matches!(self.clause,"SELECT"|"ORDER BY"|"DISTINCT ON") {
-                return Err(SqlError::at("42P20",format!("window functions are not allowed in {}",if self.clause=="trigger WHEN condition" { "trigger WHEN conditions" } else { self.clause }),at));
+                return Err(SqlError::at("42P20",format!("window functions are not allowed in {}",self.clauses()),at));
             }
             self.in_window = true;
         }
@@ -2087,6 +2211,16 @@ impl<'a> Binder<'a> {
         if let (true,Some(b)) = (fixed,bound.first()) {
             return Err(SqlError::at("42804",format!("cannot subscript type {} because it does not support subscripting",self.engine.map_or_else(|| b.ty.name().to_string(),|db| db.type_name(b.ty))),b.pos));
         }
+        if let (true,Some(a),Some(new)) = (name.starts_with("#set"),bound.first(),bound.last()) {
+            let expected = if name.chars().skip(4).any(|c| c != 'i') { a.ty } else { a.ty.element().unwrap_or(a.ty) };
+            let how = Coercion::Assignment;
+            if matches!(expected.element().unwrap_or(expected),Type::Named(_)) && self.try_coerce(new.clone(),expected,None,how,at)?.is_none() {
+                let target = a.kind.column_slot().and_then(|i| self.scope.and_then(|s| s.columns.get(i))).map_or("",|c| c.name.as_str());
+                return Err(SqlError::at(codes::DATATYPE_MISMATCH,format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}",
+                    target,self.engine.map_or_else(|| expected.name().to_string(),|db| db.type_name(expected)),self.label(new)),at)
+                    .with_hint("You will need to rewrite or cast the expression.".to_string()));
+            }
+        }
         if let Some(symbol) = name.strip_prefix("#any").or_else(|| name.strip_prefix("#all")) {
             self.beside_any(&mut bound)?;
             self.quantified_operands(symbol, &mut bound, at)?;
@@ -2119,7 +2253,10 @@ impl<'a> Binder<'a> {
                         }
                         user = Some((db,oid,values,call.ty));
                     }
-                    kind => return Ok(Bound { kind, ..call }),
+                    kind => {
+                        let call = Bound { kind, ..call };
+                        return Ok(db.inlined(&call,self.clause,at).unwrap_or(call));
+                    }
                 }
             }
         }
@@ -2127,9 +2264,11 @@ impl<'a> Binder<'a> {
             if let Some(db) = self.engine {
                 if db.user_call(name,&bound,builtin)? {
                     let call = db.bind_user(self, name, args, bound, at, false)?;
-                    if !db.returns_set(&call) { return Ok(call); }
+                    if !db.returns_set(&call) { return Ok(db.inlined(&call,self.clause,at).unwrap_or(call)); }
                     let ty = call.ty;
-                    return self.set_target(crate::srf::Function::user(call,at),ty,pos);
+                    let domain = db.called(&call)?.results.first().map_or(0,|d| d.domain);
+                    let target = self.set_target(crate::srf::Function::user(call,at),ty,pos)?;
+                    return Ok(db.shown_in(target,domain));
                 }
             }
         }
@@ -2242,8 +2381,7 @@ impl<'a> Binder<'a> {
             if !self.aggregates_allowed {
                 return Err(SqlError::at(
                     codes::GROUPING_ERROR,
-                    format!("aggregate functions are not allowed in {}",if self.clause=="trigger WHEN condition" { "trigger WHEN conditions" }
-                        else if self.clause=="index expression" { "index expressions" } else { self.clause }),
+                    format!("aggregate functions are not allowed in {}",self.clauses()),
                     at,
                 ));
             }
@@ -2261,7 +2399,7 @@ impl<'a> Binder<'a> {
             return match (name,argument) {
                 // The `reg*` types have only `oid`'s.
                 ("any_value",Some((id,array))) => Ok(self.builtin_coerce(value,id,array,true)?.ok_or_else(crate::scalar::bad)?),
-                ("min"|"max",Some((id,false))) if id != 19 => Ok(self.builtin_coerce(value,26,false,true)?.ok_or_else(crate::scalar::bad)?),
+                ("min"|"max",Some((id,false))) if !crate::builtin_domains::textual(id) => Ok(self.builtin_coerce(value,26,false,true)?.ok_or_else(crate::scalar::bad)?),
                 ("array_agg",Some((id,false))) => Ok(self.builtin_coerce(value,id,true,true)?.ok_or_else(crate::scalar::bad)?),
                 _ => Ok(value),
             };
@@ -2281,6 +2419,17 @@ impl<'a> Binder<'a> {
         }
         if name == "pg_typeof" && bound.len() == 1 {
             let b = bound.pop().ok_or_else(crate::scalar::bad)?;
+            let b = match (&b.kind,args.first().map(|e| &e.kind)) {
+                (_,Some(ExprKind::Cast { .. })) => b,
+                (Kind::Column(i),_) => match self.scope.and_then(|s| s.columns.get(*i)).map_or(0,|c| c.domain) {
+                    0 => b,
+                    domain => {
+                        let (ty,at) = (b.ty,b.pos);
+                        Bound::new(Kind::Call(format!("#declared{}",domain),vec![b]),ty,at)
+                    }
+                },
+                _ => b,
+            };
             return Ok(Bound::new(Kind::TypeOf(Box::new(b)),Type::Text,pos));
         }
         let (space,local) = crate::extension_schemas::split(name);
@@ -2310,6 +2459,10 @@ impl<'a> Binder<'a> {
             bound = bound.into_iter().map(named).collect();
         }
         let db = self.engine;
+        if name == "pg_column_size" && bound.len() == 1 {
+            let call = bound.first().map_or_else(String::new,|b| crate::column_size::call(db,b));
+            return Ok(Bound::new(Kind::Call(call,bound),Type::Int4,pos));
+        }
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));
         if let Some((params,ty)) = crate::extras::signature(name,&bound,&family) {
             return crate::scalar::bind(self,&format!("#ext{}",name),bound,params,ty,at);
@@ -2319,12 +2472,12 @@ impl<'a> Binder<'a> {
             if name == "pg_partition_root" { bound = crate::builtin::relation_args(self.engine,bound)?; }
             if name.starts_with("brin_") {
                 // The index is a `regclass`; the block number beside it isn't.
-                let rest = bound.split_off(1.min(bound.len()));
-                bound = crate::builtin::relation_args(self.engine,bound)?;
-                bound.extend(rest);
+                bound = crate::builtin::first_named(self.engine,"regclass",bound)?;
             }
             return Ok(Bound::new(Kind::Call(name.to_string(),bound),ty,pos));
         }
+        if crate::utility::takes_relation(name) { bound = crate::builtin::first_named(self.engine,"regclass",bound)?; }
+        if name == "pg_basetype" { bound = crate::builtin::first_named(self.engine,"regtype",bound)?; }
         match (name, bound.len()) {
             ("lower", 1) | ("upper", 1) | ("length", 1) => {
                 let arg = bound.pop();
@@ -2370,7 +2523,14 @@ impl<'a> Binder<'a> {
                 Ok(Bound::new(Kind::Call(name.to_string(), args), ty, pos))
             }
             ("txid_current" | "pg_current_xact_id" | "txid_current_if_assigned" | "pg_current_xact_id_if_assigned", 0) =>
-                Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()), Type::Int8, pos)),
+                Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()), if name.starts_with("txid") { Type::Int8 } else { Type::Xid8 }, pos)),
+            ("pg_current_snapshot" | "txid_current_snapshot", 0) => Ok(Bound::new(Kind::Call(name.to_string(), Vec::new()),
+                if name.starts_with("txid") { Type::TxidSnapshot } else { Type::Snapshot }, pos)),
+            ("pg_xact_status" | "txid_status", 1) => {
+                let mut args = Vec::new();
+                for b in bound { args.push(self.coerce_implicit(b, if name == "txid_status" { Type::Int8 } else { Type::Xid8 })?); }
+                Ok(Bound::new(Kind::Call(name.to_string(), args), Type::Text, pos))
+            }
             ("pg_cancel_backend", 1) | ("pg_terminate_backend", 1 | 2) => {
                 let func = if name == "pg_cancel_backend" { "pg_cancel_backend" } else { "pg_terminate_backend" };
                 let mut args = Vec::new();
@@ -2382,24 +2542,28 @@ impl<'a> Binder<'a> {
             ("pg_reload_conf", 0) => Ok(Bound::new(Kind::Func(Func::Replication("pg_reload_conf"), Vec::new()), Type::Bool, pos)),
             ("pg_create_restore_point", 1) |
             ("pg_switch_wal" | "pg_is_in_recovery" | "pg_promote" | "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn"
-                | "pg_last_xact_replay_timestamp" | "pg_current_wal_lsn" | "rattledb_replication_status", 0)
-            | ("pg_create_physical_replication_slot" | "pg_drop_replication_slot", 1) => {
+                | "pg_last_xact_replay_timestamp" | "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn"
+                | "rattledb_replication_status", 0)
+            | ("pg_create_physical_replication_slot" | "pg_drop_replication_slot" | "pg_walfile_name", 1) => {
                 let (func, ty) = match name {
                     "pg_is_in_recovery" => ("pg_is_in_recovery", Type::Bool),
-                    "pg_switch_wal" => ("pg_switch_wal", Type::Text),
-                    "pg_create_restore_point" => ("pg_create_restore_point", Type::Text),
+                    "pg_switch_wal" => ("pg_switch_wal", Type::Lsn),
+                    "pg_create_restore_point" => ("pg_create_restore_point", Type::Lsn),
                     "pg_promote" => ("pg_promote", Type::Bool),
-                    "pg_last_wal_receive_lsn" => ("pg_last_wal_receive_lsn", Type::Text),
-                    "pg_last_wal_replay_lsn" => ("pg_last_wal_replay_lsn", Type::Text),
-                    "pg_last_xact_replay_timestamp" => ("pg_last_xact_replay_timestamp", Type::Text),
-                    "pg_current_wal_lsn" => ("pg_current_wal_lsn", Type::Text),
-                    "pg_create_physical_replication_slot" => ("pg_create_physical_replication_slot", Type::Text),
-                    "pg_drop_replication_slot" => ("pg_drop_replication_slot", Type::Text),
+                    "pg_last_wal_receive_lsn" => ("pg_last_wal_receive_lsn", Type::Lsn),
+                    "pg_last_wal_replay_lsn" => ("pg_last_wal_replay_lsn", Type::Lsn),
+                    "pg_last_xact_replay_timestamp" => ("pg_last_xact_replay_timestamp", Type::Timestamptz),
+                    "pg_current_wal_lsn" => ("pg_current_wal_lsn", Type::Lsn),
+                    "pg_current_wal_insert_lsn" => ("pg_current_wal_insert_lsn", Type::Lsn),
+                    "pg_current_wal_flush_lsn" => ("pg_current_wal_flush_lsn", Type::Lsn),
+                    "pg_walfile_name" => ("pg_walfile_name", Type::Text),
+                    "pg_create_physical_replication_slot" => ("pg_create_physical_replication_slot", Type::Lsn),
+                    "pg_drop_replication_slot" => ("pg_drop_replication_slot", Type::Lsn),
                     _ => ("rattledb_replication_status", Type::Text),
                 };
                 if bound.len() == 1 {
                     let arg = bound.pop().ok_or_else(|| not_exist_function(name, &[], at))?;
-                    bound.push(self.coerce_implicit(arg, Type::Text)?);
+                    bound.push(self.coerce_implicit(arg, if name == "pg_walfile_name" { Type::Lsn } else { Type::Text })?);
                 }
                 Ok(Bound::new(Kind::Func(Func::Replication(func), bound), ty, pos))
             }
@@ -2414,7 +2578,7 @@ impl<'a> Binder<'a> {
                 self.common_domain(&mut bound,&order,context)?;
                 let ty = common_type(&bound, context)?;
                 let of = ty.element().unwrap_or(ty);
-                if name != "coalesce" && (matches!(of, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || of.geo().is_some()) {
+                if name != "coalesce" && of.unordered() {
                     return Err(SqlError::new("42883", format!("could not identify a comparison function for type {}", ty.name())));
                 }
                 let mut coerced = Vec::new();
@@ -2440,6 +2604,9 @@ impl<'a> Binder<'a> {
                 let ty = l.ty;
                 Ok(Bound::new(Kind::NullIf { value: Box::new(l), other: Box::new(r) }, ty, pos))
             }
+            ("num_nulls" | "num_nonnulls", 1..) =>
+                Ok(Bound::new(Kind::Call(name.to_string(), bound), Type::Int4, pos)),
+            ("overlaps", _) => crate::overlaps::bind(self, bound, builtin, at),
             _ => crate::functions::bind(self, name, bound, at),
         }
     }
@@ -2544,9 +2711,10 @@ impl<'a> Binder<'a> {
             "min" | "max" => {
                 let func = if name == "min" { AggFunc::Min } else { AggFunc::Max };
                 let arg = match arg.ty {
-                    Int2 | Float4 | Money | Array(_) | Inet | Int4 | Int8 | Float8 | Numeric | Text | Bpchar | Citext | Date | Timestamp | Timestamptz | Interval | Time | Timetz | Tid => arg,
+                    Int2 | Float4 | Money | Array(_) | Inet | Int4 | Int8 | Float8 | Numeric | Text | Bpchar | Citext | Date | Timestamp | Timestamptz | Interval | Time | Timetz | Tid | Lsn | Xid8 => arg,
                     Cidr => self.coerce_implicit(arg,Inet)?,
                     Varchar | Unknown => self.coerce_implicit(arg, Text)?,
+                    Named(_) if self.engine.map_or(false,|db| db.is_enum(arg.ty)) => arg,
                     _ => return Err(not_exist_function(name, &[arg], at)),
                 };
                 let ty = arg.ty;

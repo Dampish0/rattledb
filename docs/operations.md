@@ -55,7 +55,7 @@ committed transaction, but the next start has more to recover.
 | Snapshot images: tables that readers use without waiting for writers | An eighth of the machine's memory or of the container's limit, at least 256 MB | `RATTLEDB_SNAPSHOT_BYTES`, in bytes |
 | Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
-| Buffer pool: pages read from disk | 128 MB | `--buffers`, in pages of 8 kB |
+| Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
 
 The first two are the ones that matter. **While a database fits in the
 snapshot pool and its scratch file together, readers and writers don't wait
@@ -77,6 +77,10 @@ may take half of the machine, or of the container's limit; a statement that
 needs more [fails with `53200`](query.md#memory) and the others go on.
 `RATTLEDB_QUERY_MEMORY` sets another limit in bytes. See also
 [MVCC](mvcc.md#budget-and-reclamation).
+
+A connection that has been idle for 5 seconds gives back what its statements
+only left behind for the next one. `tests/bench/connections.py` measures what
+idle connections hold.
 
 ## Maintenance
 
@@ -114,12 +118,17 @@ ALTER ROLE shop_app SET idle_in_transaction_session_timeout = '1min';
 | Which tables need ANALYZE? | `SELECT relname, n_mod_since_analyze, last_analyze, last_autoanalyze FROM pg_stat_user_tables` |
 | Does archiving work? | `SELECT * FROM pg_stat_archiver` |
 | Are the standbys connected and current? | `SELECT * FROM pg_stat_replication` |
+| Which slot holds back WAL? | `SELECT slot_name, active, restart_lsn, wal_status FROM pg_replication_slots` |
 | How large is a database? | `SELECT pg_size_pretty(pg_database_size('shop'))` |
 
 `pg_cancel_backend(pid)` stops a statement and `pg_terminate_backend(pid)`
 a session ([details](backup.md#observe-sessions-and-intervene)). Counters
 start at zero after a restart. Watch the free disk space: a failed archive
 or an unused replication slot keeps WAL until it is fixed or dropped.
+
+Transaction IDs are 64-bit and nothing needs freezing, so `datfrozenxid` and
+`relfrozenxid` are NULL, and so is their `age()`. There is no wraparound to
+watch for.
 
 ## Upgrades
 

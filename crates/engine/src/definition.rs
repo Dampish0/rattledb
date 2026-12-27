@@ -94,6 +94,9 @@ const REPLICA: u8 = 16;
 const DETAILS: u8 = 32;
 /// Foreign keys whose triggers are off. In the second byte.
 const SILENT_KEYS: u8 = 1;
+/// Rows may end before the last columns, whose values there follow as a row.
+/// In the second byte.
+const FILLED: u8 = 2;
 /// Columns or index keys have a `COLLATE`: (column, collation) pairs, then
 /// (index OID, key, collation) triples.
 const COLLATED: u8 = 64;
@@ -388,7 +391,8 @@ impl Table {
             .chain(self.indexes.iter().flat_map(|x| x.extra.deduplicate.iter().map(move |d| (x.oid,DEDUPLICATE_KEY,d.code()))))
             .collect();
         let flags = flags | if classes.is_empty() && broken.is_empty() { 0 } else { INDEX_DETAILS };
-        let more = if self.settings.silent.is_empty() { 0 } else { SILENT_KEYS };
+        let more = if self.settings.silent.is_empty() { 0 } else { SILENT_KEYS } |
+            if self.settings.filled.is_empty() { 0 } else { FILLED };
         if flags != 0 || more != 0 {
             if more == 0 { w.0.extend_from_slice(&[TRAILER_VERSION, flags]); }
             else { w.0.extend_from_slice(&[LONG_TRAILER, flags, more]); }
@@ -422,6 +426,7 @@ impl Table {
                 w.short(self.settings.silent.len())?;
                 for &(key,referenced) in &self.settings.silent { w.oid(key); w.flag(referenced); }
             }
+            if more & FILLED != 0 { w.row(&self.settings.filled)?; }
         }
         tx.catalog_put(self.oid, &w.0)
     }
@@ -540,10 +545,12 @@ impl Writer {
             String(s) => { self.0.push(3); self.text(s)?; }
             Unary { op, operand } => {
                 self.0.push(4);
-                self.0.push(match op {
-                    UnaryOp::Not => 0, UnaryOp::Minus => 1, UnaryOp::Plus => 2,
-                    UnaryOp::Other(_) => return Err(invalid()),
-                });
+                match op {
+                    UnaryOp::Not => self.0.push(0),
+                    UnaryOp::Minus => self.0.push(1),
+                    UnaryOp::Plus => self.0.push(2),
+                    UnaryOp::Other(symbol) => { self.0.push(3); self.text(symbol)?; }
+                }
                 self.expr(operand, d)?;
             }
             Binary { op, left, right } => {
@@ -599,11 +606,12 @@ impl Writer {
                 for n in &type_name.modifiers { self.0.extend_from_slice(&n.to_le_bytes()); }
                 self.expr(operand, d)?;
             }
-            Function { name, args, star, distinct, .. } => {
+            Function { name, args, star, distinct, builtin } => {
                 self.0.push(13);
                 self.text(name)?;
                 self.flag(*star);
-                self.flag(*distinct);
+                // 2 is for what syntax of its own calls, such as OVERLAPS.
+                self.0.push(if *builtin { 2 } else { u8::from(*distinct) });
                 self.short(args.len())?;
                 for arg in args { self.expr(arg, d)?; }
             }
@@ -960,7 +968,7 @@ impl<'a> Reader<'a> {
             if !matches!(trailer,TRAILER_VERSION | LONG_TRAILER) { return Err(invalid()); }
             let flags = self.byte()?;
             let more = if trailer == LONG_TRAILER { self.byte()? } else { 0 };
-            if more & !SILENT_KEYS != 0 { return Err(invalid()); }
+            if more & !(SILENT_KEYS | FILLED) != 0 { return Err(invalid()); }
             if flags & !(UNLOGGED | CLUSTERED | PARTITIONED | OPTIONS | REPLICA | DETAILS | COLLATED | INDEX_DETAILS) != 0 { return Err(invalid()); }
             unlogged = flags & UNLOGGED != 0;
             if flags & CLUSTERED != 0 {
@@ -1017,6 +1025,10 @@ impl<'a> Reader<'a> {
                     let side = (self.word()?,self.flag()?);
                     base.settings.silent.insert(side);
                 }
+            }
+            if more & FILLED != 0 {
+                base.settings.filled = self.row()?;
+                if base.settings.filled.len() > base.columns.len() { return Err(invalid()); }
             }
         }
         if !self.0.is_empty() || (base.primary_key.is_empty() && base.key_name.is_some()) { return Err(invalid()); }
@@ -1138,6 +1150,11 @@ impl<'a> Reader<'a> {
             4 => {
                 let op = match self.byte()? {
                     0 => UnaryOp::Not, 1 => UnaryOp::Minus, 2 => UnaryOp::Plus,
+                    3 => match self.binary()? {
+                        BinaryOp::Other(symbol) => UnaryOp::Other(symbol),
+                        // A symbol that also stands between two operands.
+                        known => UnaryOp::Other(known.symbol().to_string()),
+                    },
                     _ => return Err(invalid()),
                 };
                 Unary { op, operand: self.boxed(d)? }
@@ -1172,7 +1189,11 @@ impl<'a> Reader<'a> {
                 let table = self.text()?;
                 Column { table: if table.is_empty() { None } else { Some(table) }, name:self.text()? }
             }
-            13 => Function { name: self.text()?, star: self.flag()?, distinct: self.flag()?, args: self.list(d)?, builtin: false },
+            13 => {
+                let (name, star, form) = (self.text()?, self.flag()?, self.byte()?);
+                if form > 2 { return Err(invalid()); }
+                Function { name, star, distinct: form == 1, args: self.list(d)?, builtin: form == 2 }
+            }
             14 => {
                 let operand = self.optional(d)?;
                 let mut whens = Vec::new();
@@ -1223,7 +1244,7 @@ impl Security {
         if matches!(tag,DATABASE|DB_SETTING) { return self.load_database(id,tag,r).map(|_| true); }
         if !(140..=144).contains(&tag) { return Ok(false); }
         let version=r.byte()?;
-        if version!=1 && !(matches!(tag,140|143) && version==2 || tag==143 && version==3) || id<16384 && !(tag==140 && id==10) { return Err(invalid()); }
+        if version!=1 && !(matches!(tag,140|143) && version==2 || tag==143 && version==3) || id<16384 && !(tag==140 && id==10 || tag==141 && super::roles::starting(id)) { return Err(invalid()); }
         match tag {
             140 => {
                 let mut role=Role { external:version==2,name:r.text()?,login:r.flag()?,admin:r.flag()?,createdb:r.flag()?,
@@ -1238,7 +1259,8 @@ impl Security {
             }
             141 => {
                 let m=Member { role:r.word()?,member:r.word()?,grantor:r.word()?,admin:r.flag()?,inherit:r.flag()?,set:r.flag()? };
-                self.members.insert(id,m);
+                // No role: a membership that every cluster starts with was taken away.
+                if m.role==0 { self.members.remove(&id); } else { self.members.insert(id,m); }
             }
             142|144 => {
                 let mut a=Acl { id,object:r.word()?,owner:r.word()?,kind:r.text()?,schema:r.word()?,
@@ -1341,6 +1363,14 @@ impl Engine {
         w.text(&r.password)?;
         w.short(r.config.len())?;
         for (k,v) in &r.config { w.text(k)?; w.text(v)?; }
+        self.security_record(id,w)
+    }
+
+    /// Records that a membership every cluster starts with is gone.
+    pub(super) fn save_ended_member(&mut self,id:u32) -> Result<(),SqlError> {
+        let mut w=Writer(vec![141,1]);
+        for _ in 0..3 { w.oid(0); }
+        for _ in 0..3 { w.flag(false); }
         self.security_record(id,w)
     }
 

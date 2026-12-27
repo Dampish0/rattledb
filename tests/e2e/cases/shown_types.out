@@ -1,0 +1,388 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema sh;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path to sh, public;
+--
+tag: SET
+
+=== #3 (line 4)
+create function f4(out a regclass, out b regtype) language sql as $$ select 'pg_class'::regclass, 'int4'::regtype $$;
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 5)
+create function f5() returns setof regproc language sql as $$ select 'now'::regproc $$;
+--
+tag: CREATE FUNCTION
+
+=== #5 (line 6)
+create function f6() returns table(o oid, p regprocedure, ns regnamespace) language sql as $$ select 1::oid, 'abs(int)'::regprocedure, 'public'::regnamespace $$;
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 7)
+create function f9() returns setof name[] language sql as $$ select '{a,b}'::name[] $$;
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 8)
+create procedure p1(inout o oid, inout n name) language plpgsql as $$ begin o := 9; n := n || 'x'; end $$;
+--
+tag: CREATE PROCEDURE
+
+=== #8 (line 9)
+select * from f4();
+--
+columns: a (? 2205) | b (? 2206)
+row: pg_class | integer
+tag: SELECT 1
+
+=== #9 (line 10)
+select (f4()).a, (f4()).b;
+--
+columns: a (? 2205) | b (? 2206)
+row: pg_class | integer
+tag: SELECT 1
+
+=== #10 (line 11)
+select a from f4();
+--
+columns: a (? 2205)
+row: pg_class
+tag: SELECT 1
+
+=== #11 (line 12)
+select f5(), pg_typeof(f5());
+--
+columns: f5 (? 24) | pg_typeof (? 2206)
+row: now | regproc
+tag: SELECT 1
+
+=== #12 (line 13)
+select * from f5();
+--
+columns: f5 (? 24)
+row: now
+tag: SELECT 1
+
+=== #13 (line 14)
+select * from f6();
+--
+columns: o (oid 26) | p (? 2202) | ns (? 4089)
+row: 1 | abs(integer) | public
+tag: SELECT 1
+
+=== #14 (line 15)
+select f9();
+--
+columns: f9 (? 1003)
+row: {a,b}
+tag: SELECT 1
+
+=== #15 (line 16)
+call p1('1', 'a');
+--
+columns: o (oid 26) | n (name 19)
+row: 9 | ax
+tag: CALL
+
+=== #16 (line 17)
+do $$ declare v oid := 1; w name := 'b'; begin call p1(v, w); raise notice '% %', v, w; end $$;
+--
+notice: NOTICE 00000 9 bx
+tag: DO
+
+=== #17 (line 18)
+do $$ declare v int := 1; w name := 'b'; begin call p1(v, w); raise notice '% %', v, w; end $$;
+--
+ERROR 42601 procedure parameter "o" is an output parameter but corresponding argument is not writable
+
+=== #18 (line 19)
+create domain tag as name check (value <> 'no');
+--
+tag: CREATE DOMAIN
+
+=== #19 (line 20)
+create domain num as oid default 5;
+--
+tag: CREATE DOMAIN
+
+=== #20 (line 21)
+create domain nums as oid[];
+--
+tag: CREATE DOMAIN
+
+=== #21 (line 22)
+create domain nums2 as nums;
+--
+tag: CREATE DOMAIN
+
+=== #22 (line 23)
+create domain rel as regclass;
+--
+tag: CREATE DOMAIN
+
+=== #23 (line 24)
+select 'x'::tag, 7::num, '{1,2}'::nums, '{3}'::nums2, 'pg_type'::rel;
+--
+columns: tag (name 19) | num (oid 26) | nums (? 1028) | nums2 (? 1028) | rel (? 2205)
+row: x | 7 | {1,2} | {3} | pg_type
+tag: SELECT 1
+
+=== #24 (line 25)
+select 'no'::tag;
+--
+ERROR 23514 value for domain tag violates check constraint "tag_check"
+
+=== #25 (line 26)
+create table holds(id int, t tag, n num, l nums, r rel, m nums2);
+--
+tag: CREATE TABLE
+
+=== #26 (line 27)
+insert into holds values (1, 'yes', default, '{1,2}', 'pg_class', '{4}');
+--
+tag: INSERT 0 1
+
+=== #27 (line 28)
+select * from holds;
+--
+columns: id (int4 23) | t (name 19) | n (oid 26) | l (? 1028) | r (? 2205) | m (? 1028)
+row: 1 | yes | 5 | {1,2} | pg_class | {4}
+tag: SELECT 1
+
+=== #28 (line 29)
+select t, r, h.n from holds h where n = 5 and t = 'yes';
+--
+columns: t (name 19) | r (? 2205) | n (oid 26)
+row: yes | pg_class | 5
+tag: SELECT 1
+
+=== #29 (line 30)
+select r::oid = 'pg_class'::regclass::oid, r::text, t || '!' from holds;
+--
+columns: ?column? (bool 16) | r (text 25) | ?column? (text 25)
+row: t | pg_class | yes!
+tag: SELECT 1
+
+=== #30 (line 31)
+select typname, typbasetype::regtype from pg_type where typnamespace = 'sh'::regnamespace and typtype = 'd' order by 1;
+--
+columns: typname (name 19) | typbasetype (? 2206)
+row: num | oid
+row: nums | oid[]
+row: nums2 | nums
+row: rel | regclass
+row: tag | name
+tag: SELECT 5
+
+=== #31 (line 32)
+create type pair as (o oid, n name, c regclass, a oid[], l int);
+--
+tag: CREATE TYPE
+
+=== #32 (line 33)
+create function pairs() returns setof pair language sql as $$ select 1::oid, 'a'::name, 'pg_class'::regclass, '{1,2}'::oid[], 3 $$;
+--
+tag: CREATE FUNCTION
+
+=== #33 (line 34)
+create function one_pair() returns pair language sql as $$ select 1::oid, 'a'::name, 'pg_type'::regclass, '{1}'::oid[], 3 $$;
+--
+tag: CREATE FUNCTION
+
+=== #34 (line 35)
+select * from pairs();
+--
+columns: o (oid 26) | n (name 19) | c (? 2205) | a (? 1028) | l (int4 23)
+row: 1 | a | pg_class | {1,2} | 3
+tag: SELECT 1
+
+=== #35 (line 36)
+select c, (one_pair()).n, (one_pair()).c from pairs();
+--
+columns: c (? 2205) | n (name 19) | c (? 2205)
+row: pg_class | a | pg_type
+tag: SELECT 1
+
+=== #36 (line 37)
+select (one_pair()).*;
+--
+columns: o (oid 26) | n (name 19) | c (? 2205) | a (? 1028) | l (int4 23)
+row: 1 | a | pg_type | {1} | 3
+tag: SELECT 1
+
+=== #37 (line 38)
+create function kinds() returns setof tag language sql as $$ select 'k'::tag $$;
+--
+tag: CREATE FUNCTION
+
+=== #38 (line 39)
+select * from kinds();
+--
+columns: kinds (name 19)
+row: k
+tag: SELECT 1
+
+=== #39 (line 40)
+select kinds();
+--
+columns: kinds (name 19)
+row: k
+tag: SELECT 1
+
+=== #40 (line 41)
+select relname, oid from pg_class where oid = (select c from pairs());
+--
+columns: relname (name 19) | oid (oid 26)
+row: pg_class | 1259
+tag: SELECT 1
+
+=== #41 (line 42)
+create view shown as select c, n, o from pairs();
+--
+tag: CREATE VIEW
+
+=== #42 (line 43)
+select * from shown;
+--
+columns: c (? 2205) | n (name 19) | o (oid 26)
+row: pg_class | a | 1
+tag: SELECT 1
+
+=== #43 (line 44)
+select attname, atttypid::regtype from pg_attribute where attrelid = 'shown'::regclass order by attnum;
+--
+columns: attname (name 19) | atttypid (? 2206)
+row: c | regclass
+row: n | name
+row: o | oid
+tag: SELECT 3
+
+=== #44 (line 45)
+create table made as select * from f6();
+--
+tag: SELECT 1
+
+=== #45 (line 46)
+select * from made;
+--
+columns: o (oid 26) | p (? 2202) | ns (? 4089)
+row: 1 | abs(integer) | public
+tag: SELECT 1
+
+=== #46 (line 48)
+create table prefixed(id int, p path check (@-@ p > 0), i int check (~i < 0), g float8 generated always as (|/ 16.0::float8 + ||/ 27.0::float8) stored, a int check (@ a < 5));
+--
+tag: CREATE TABLE
+
+=== #47 (line 49)
+create index prefixed_i on prefixed ((~i)) where @ a > 1;
+--
+tag: CREATE INDEX
+
+=== #48 (line 50)
+insert into prefixed(id, p, i, a) values (1, '((0,0),(1,1))', 3, -4);
+--
+tag: INSERT 0 1
+
+=== #49 (line 51)
+insert into prefixed(id, i) values (2, -3);
+--
+ERROR 23514 new row for relation "prefixed" violates check constraint "prefixed_i_check"
+
+=== #50 (line 52)
+insert into prefixed(id, a) values (3, -9);
+--
+ERROR 23514 new row for relation "prefixed" violates check constraint "prefixed_a_check"
+
+=== #51 (line 53)
+select id, g from prefixed;
+--
+columns: id (int4 23) | g (float8 701)
+row: 1 | 4.358898943540674
+tag: SELECT 1
+
+=== #52 (line 54)
+create function again() returns text language plpgsql as $$ begin raise unique_violation; exception when unique_violation then return 'read'; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #53 (line 55)
+select again();
+--
+columns: again (text 25)
+row: read
+tag: SELECT 1
+
+=== #54 (line 56)
+insert into prefixed(id, a) values (4, 9);
+--
+ERROR 23514 new row for relation "prefixed" violates check constraint "prefixed_a_check"
+
+=== #55 (line 57)
+select id, g, i from prefixed;
+--
+columns: id (int4 23) | g (float8 701) | i (int4 23)
+row: 1 | 4.358898943540674 | 3
+tag: SELECT 1
+
+=== #56 (line 59)
+create extension pg_trgm;
+--
+tag: CREATE EXTENSION
+
+=== #57 (line 60)
+create table shapes(id int, a box check (a <-> box '((0,0),(1,1))' < 100), b point, c point, check (b <-> c < 5));
+--
+tag: CREATE TABLE
+
+=== #58 (line 61)
+create table words(id int, t text check (t <-> 'word' < 0.9));
+--
+tag: CREATE TABLE
+
+=== #59 (line 62)
+drop extension pg_trgm;
+--
+ERROR 2BP01 cannot drop extension pg_trgm because other objects depend on it
+
+=== #60 (line 63)
+drop extension pg_trgm cascade;
+--
+notice: NOTICE 00000 drop cascades to constraint words_t_check on table words
+tag: DROP EXTENSION
+
+=== #61 (line 64)
+insert into shapes(id, a) values (1, '((900,900),(901,901))');
+--
+ERROR 23514 new row for relation "shapes" violates check constraint "shapes_a_check"
+
+=== #62 (line 65)
+insert into shapes(id, b, c) values (2, '(0,0)', '(9,9)');
+--
+ERROR 23514 new row for relation "shapes" violates check constraint "shapes_check"
+
+=== #63 (line 66)
+insert into words values (1, 'other');
+--
+tag: INSERT 0 1
+
+=== #64 (line 67)
+select 1 end, 2 case, 3 user;
+--
+columns: end (int4 23) | case (int4 23) | user (int4 23)
+row: 1 | 2 | 3
+tag: SELECT 1
+
+=== #65 (line 68)
+drop schema sh cascade;
+--
+notice: NOTICE 00000 drop cascades to 21 other objects
+tag: DROP SCHEMA

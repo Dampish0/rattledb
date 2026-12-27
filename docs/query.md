@@ -22,12 +22,41 @@ expression can supply an index endpoint. Binding folds immutable operands
 such as `md5('5')::uuid`. A stable operand such as `now() - interval '1 day'`
 keeps the original expression for EXPLAIN. The value comes from the current
 execution's plan. The complete predicate remains a scan recheck.
+Operands that need more are computed when the read starts (`given.rs`):
+`$1 + 1`, stable and immutable user functions, `CASE`, a subquery that reads
+nothing around it, and in a correlated subquery the outer row's columns. They
+serve indexes and partition pruning alike; one that fails is left to the row
+that needs it. A `date`, `timestamp` or `timestamptz` key also serves a
+comparison with another of these types. A constant false or NULL conjunct
+reads nothing.
 Clock reads that change per call, UUID generation and replication functions
 are excluded from folding.
 
 Expression keys match the bound expression tree without source positions.
 For a partial index the planner requires every predicate conjunct in the
 query. A weaker filter falls back to another index or a sequential scan.
+
+A sequential scan decodes only the columns that the query reads anywhere:
+output, filter, joins, grouping, sorting, aggregates and windows
+(`Plan::columns_read`). The others are stepped over and stay NULL in memory.
+It decodes all of them for a query with a sub-query in an expression, a
+set-returning or user-defined aggregate function, a lateral item or a row
+lock, for tables with row-level security, and for partitioned tables.
+Rows that an index finds are decoded the same way.
+
+The scan first decodes the columns of the WHERE clause alone and tests it, and
+the rest only for rows that pass (`Txn::sift`). It stops doing so when more
+than a quarter of the first 64 rows pass. A clause with a volatile or
+user-defined function is tested on the whole row, once.
+Many conditions, groups and aggregates are computed on [arrays of a column's
+values](columns.md) instead of row by row.
+[Several threads](parallel.md) read large tables and join them.
+
+ORDER BY with a LIMIT keeps at most twice the rows asked for, plus a few
+(`sorting.rs` `Top`): a row whose keys come after those of the last row kept is
+dropped at once. The expressions of the output are still evaluated for every
+row, as in PostgreSQL, so an error in one shows. WITH TIES, DISTINCT, window
+functions and set-returning functions need all the rows.
 [EXPLAIN](explain.md) uses the same path selection as execution.
 FETCH FIRST or NEXT WITH TIES requires ORDER BY and extends the requested
 page through the last peer group using all sort keys and NULL ordering.
@@ -45,7 +74,9 @@ GROUPING SETS, ROLLUP and CUBE expand to a bounded list of alternatives.
 Keys are bound after target expansion to resolve aliases and ordinals.
 GROUP BY DISTINCT removes repeated sets after resolution. The map key
 includes the grouping set number so real NULL values, omitted columns and
-duplicate grouping sets stay separate. An empty set starts with one group,
+duplicate grouping sets stay separate. An expression that is a key of a set keeps
+its value there even if a column in it is no key of that set; the column by
+itself is NULL, also inside a correlated subquery. An empty set starts with one group,
 even on empty input. GROUPING reads the omitted keys, with its last
 argument in the low bit.
 
@@ -119,9 +150,13 @@ WITH ORDINALITY numbers the zipped result from one.
 
 A subquery that reads no outer column runs once per statement. One that
 equates a column of its own with an outer value, as in `EXISTS (SELECT 1
-FROM b WHERE b.aid = a.id)`, reads its tables twice at most: from the second
-outer row on, the rows that pass its own conditions are kept by the equated
-values, and the subquery runs over those that match. This covers EXISTS, IN,
+FROM b WHERE b.aid = a.id)`, uses an index on that column for up to 1,000 outer
+rows. Without an index, or after that, it reads its tables once more: the rows
+that pass its own conditions are kept by the equated values, and the subquery
+runs over those that match. An EXISTS or NOT EXISTS that asks its rows for
+nothing but such equalities, besides conditions on one side alone, doesn't run
+for them at all: only the values are kept (`correlated.rs` `Known`). Whole
+numbers of different sizes are equated like those of one size. This covers EXISTS, IN,
 scalar, ARRAY and LATERAL subqueries over tables, views and CTEs. A subquery
 whose WHERE calls a volatile or user-defined function, that locks rows, or
 whose rows need more than 128 MB is still read for every outer row.
@@ -130,19 +165,56 @@ whose rows need more than 128 MB is still read for every outer row.
 are the same thing here (`in_list.rs`). An index on `x` serves both, and they
 prune partitions. With nine items or more, and a type whose values compare byte
 by byte once normalized, the items become a set the first time a row needs them,
-so a scan costs one lookup per row and not one comparison per item.
+so a scan costs one lookup per row and not one comparison per item. The same
+holds for an array from a sub-query that reads nothing around it, as in
+`x = ANY (ARRAY(SELECT …))`: it runs once, when a row first needs it, and
+always as a scan of `x`'s table, since planning never runs a query.
 
 Tables in a FROM list are joined in the written order, with one exception: with
 three or more and no LATERAL among them, `join.rs` `linked` takes the next table
 that an equality in WHERE links to those already joined. `FROM a, b, c WHERE
-a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`. Explicit JOINs
-keep their order, no statistics are used, and EXPLAIN shows the written order.
+a.x = c.x AND c.y = b.y` thus never pairs all rows of `a` and `b`.
 
-Conditions in WHERE that cannot fail and always give the same value are applied
-as soon as their columns are there (`join.rs` `narrowed`): for `a LEFT JOIN b …
-WHERE a.id = 5` before the join, with an index of `a` if one fits. A later RIGHT
-or FULL JOIN puts them off, since it can turn the columns to NULL. The whole
-WHERE is still applied at the end.
+Large tables may be joined in another order, also those of explicit JOINs
+(`join/order.rs`). That takes two to six stored tables without children, one of
+them with 20,000 rows or more, only inner joins with plain comparisons in ON,
+and a query that groups or sorts all the rows: groups and equal sort keys may
+then follow each other differently. The order is chosen when the query runs,
+from the size of the tables, their unique indexes and a guess of what each
+condition leaves. No statistics of ANALYZE are used. It replaces the written one
+only if it promises to save a quarter of the work, and EXPLAIN shows the written
+order.
+
+An equality on an indexed column looks each left row up in the index. With at
+least 1,000 left rows, and no more than four times as many in the table, the
+table is read once and its keys are hashed instead (`Step::hashes`). Both
+give the rows in the same order. EXPLAIN shows the index either way.
+
+For an inner join whose right table has 20,000 rows or more, at least four
+times as many as come from the left, the left rows are held instead and the
+right table is read past them (`Flow::turned`), unless few enough are left to
+look each up in the index. The rows then come in the right table's order.
+
+Rows of the last join go straight on to grouping, sorting or the output, and a
+LIMIT without ORDER BY ends it early (`join.rs` `Pairing`, `Emit`). When the
+first table is a stored one, its rows aren't collected either: the right side
+is hashed after the first 1,000 of them, and the rest is joined as it is read
+(`Flow`). Further joins take each row from the one before (`Stage`), as long
+as hashing suits them by the rule above, for the size of the first table. In a
+FROM list that has to be so for all of them; otherwise, and before a join that
+looks its rows up, the joined rows are collected. A query that calls a
+user-defined function or writes large objects collects them before going on,
+because such a function may write while the tables are still being read.
+UPDATE … FROM, DELETE … USING and MERGE always collect.
+Terms of ON that read one side only leave out its rows before any are paired
+(`Step::one_sided`), on the right side only for inner and LEFT joins.
+
+Conditions in WHERE that always give the same value are applied as soon as their
+columns are there (`join.rs` `narrowed`). A row for which one fails is kept: a
+later join may still drop it, and otherwise the whole WHERE reports the error.
+For `a LEFT JOIN b … WHERE a.id = 5` that is before the join, with an index of
+`a` if one fits. A later RIGHT or FULL JOIN puts them off, since it can turn the
+columns to NULL. The whole WHERE is still applied at the end.
 
 ## SELECT INTO
 
@@ -272,7 +344,7 @@ limit if that is lower. No statement gets more than three quarters of it. When t
 total is reached, statements that hold less than 16 MB still run.
 
 The count is an estimate from the sizes of the values, for the rows that a
-statement keeps: rows of scans and joins, results, sorts, groups and what
+statement keeps: rows of joins that have to wait, results, sorts, groups and what
 their aggregates collect, keys of joins, DISTINCT and set operations, windows,
 subquery and CTE results, rows that a write keeps for triggers, RETURNING or
 its own second pass, the rows of PL/pgSQL's query loops and `RETURN NEXT`, and
@@ -282,7 +354,10 @@ counts what that holds only while it runs.
 Not counted: the rows that a transaction has written and not yet committed,
 PL/pgSQL variables, the state of a user-defined aggregate, the rows of a table
 while a join reads it from storage, and a result while it is sent to a slow
-client. `work_mem` does not apply. `WITH RECURSIVE` also has its own limit of
+client. `work_mem` does not apply. The rows of a `generate_series` that stands
+alone in FROM, and of set-returning functions in a select list, are made one by
+one as the query reads them, so a long series needs no memory; any other
+function in FROM holds its rows. `WITH RECURSIVE` also has its own limit of
 128 MB, with the error "recursive query exceeded working memory limit".
 
 ## TABLESAMPLE

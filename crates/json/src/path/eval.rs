@@ -3,7 +3,8 @@ use super::*;
 type Seq = Vec<Jsonb>;
 
 fn suppressible(e: &SqlError) -> bool {
-    e.code.starts_with("2203") || matches!(e.code, "22003" | "22012" | "22P02")
+    e.code.starts_with("2203") || matches!(e.code, "22003" | "22012" | "22P02" | "22008" | "22009")
+        || e.code == "22007" && !e.message.starts_with("invalid datetime format separator")
 }
 
 fn integer(n: i64) -> Jsonb { node(Num(Numeric::from_i64(n))) }
@@ -42,7 +43,7 @@ fn positions(v: &mut Jsonb, mut pos: usize) -> usize {
 }
 
 impl JsonPath {
-    fn run(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<(Seq, bool)> {
+    fn run(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<(Seq, bool)> {
         if let Some(v) = vars {
             if !matches!(v.v, Obj(_)) {
                 return Err(invalid("\"vars\" argument is not an object")
@@ -51,7 +52,8 @@ impl JsonPath {
         }
         let mut root = value.clone();
         positions(&mut root, 0);
-        let mut env = Eval { root: &root, vars, strict: self.strict, budget: 128 * 1024 * 1024, stopped: false };
+        let mut env = Eval { root: &root, vars, strict: self.strict, zones,
+            budget: 128 * 1024 * 1024, stopped: false };
         match env.eval(&self.expr, &root, 0, silent) {
             Ok(values) => Ok((values, env.stopped)),
             Err(e) if silent && suppressible(&e) => Ok((Vec::new(), true)),
@@ -59,31 +61,38 @@ impl JsonPath {
         }
     }
 
+    /// The items as the path has them, which can be dates and times.
+    pub fn items(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Vec<Jsonb>> {
+        Ok(self.run(value, vars, silent, zones)?.0)
+    }
+
     /// jsonb_path_query. None for vars means an empty parameter object.
-    pub fn query(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<Vec<Jsonb>> {
-        Ok(self.run(value, vars, silent)?.0)
+    /// `zones` is for the functions ending in _tz: with it dates and times
+    /// with and without a zone can be converted and compared.
+    pub fn query(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Vec<Jsonb>> {
+        Ok(self.items(value, vars, silent, zones)?.into_iter().map(Jsonb::plain).collect())
     }
 
     /// jsonb_path_query_array.
-    pub fn query_array(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<Jsonb> {
-        node(Arr(self.query(value, vars, silent)?)).checked()
+    pub fn query_array(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Jsonb> {
+        node(Arr(self.query(value, vars, silent, zones)?)).checked()
     }
 
     /// jsonb_path_query_first.
-    pub fn query_first(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<Option<Jsonb>> {
-        Ok(self.query(value, vars, silent)?.into_iter().next())
+    pub fn query_first(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Option<Jsonb>> {
+        Ok(self.query(value, vars, silent, zones)?.into_iter().next())
     }
 
     /// jsonb_path_exists. For @? use None and true.
-    pub fn exists(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<Option<bool>> {
-        let (values, stopped) = self.run(value, vars, silent)?;
+    pub fn exists(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Option<bool>> {
+        let (values, stopped) = self.run(value, vars, silent, zones)?;
         if stopped && (self.strict || values.is_empty()) { return Ok(None); }
         Ok(Some(!values.is_empty()))
     }
 
     /// jsonb_path_match. For @@ use None and true.
-    pub fn matches(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool) -> Res<Option<bool>> {
-        let values = self.query(value, vars, silent)?;
+    pub fn matches(&self, value: &Jsonb, vars: Option<&Jsonb>, silent: bool, zones: Option<Session>) -> Res<Option<bool>> {
+        let values = self.query(value, vars, silent, zones)?;
         if let Some(b) = truth(&values) { return Ok(Some(b)); }
         if silent || (values.len() == 1 && matches!(values.first().map(|x| &x.v), Some(Null))) {
             return Ok(None);
@@ -96,6 +105,7 @@ struct Eval<'a> {
     root: &'a Jsonb,
     vars: Option<&'a Jsonb>,
     strict: bool,
+    zones: Option<Session>,
     budget: usize,
     stopped: bool,
 }
@@ -126,6 +136,7 @@ impl Eval<'_> {
                 let unwrap = !self.strict && match step {
                     Field(_) | Members | Filter(_) => true,
                     Method(name, _) => name != "size" && name != "type",
+                    Template(_) => true,
                     _ => false,
                 };
                 for v in &seq {
@@ -206,7 +217,7 @@ impl Eval<'_> {
                     for x in items(a, !self.strict) {
                         for b in &right {
                             for y in items(b, !self.strict && op != "starts with") {
-                                match compare(x, op, y) {
+                                match compare(x, op, y, self.zones)? {
                                     None if self.strict => return Ok(None),
                                     None => unknown = true,
                                     Some(true) if !self.strict => return Ok(Some(true)),
@@ -219,12 +230,12 @@ impl Eval<'_> {
                 }
                 if unknown && !found { Ok(None) } else { Ok(Some(found)) }
             }
-            Regex(x, pattern, flags) => {
+            Regex(x, pattern) => {
                 let mut result = Some(false);
                 for v in &self.eval(x, at, last, false)? {
                     for item in items(v, !self.strict) {
                         if let Str(s) = &item.v {
-                            if crate::pattern::matches(s, pattern, flags)? {
+                            if pattern.matches(s)? {
                                 if !self.strict { return Ok(Some(true)); }
                                 result = Some(true);
                             }
@@ -299,6 +310,14 @@ impl Eval<'_> {
                     }
                 } else { return Err(err("2203C", "jsonpath item method .keyvalue() can only be applied to an object")); }
             }
+            Template(template) => {
+                let Str(s) = &v.v else { return Err(unreadable("datetime")); };
+                self.push(out, &node(When(Box::new(Zoned::read(s, template)?))))?;
+            }
+            Method(name, args) if matches!(name.as_str(), "datetime" | "date" | "time" | "time_tz" | "timestamp" | "timestamp_tz") => {
+                let moment = moment(v, name, args.first().copied(), self.zones)?;
+                self.push(out, &node(When(Box::new(moment))))?;
+            }
             Method(name, args) => self.push(out, &method(v, name, args, self.strict)?)?,
         }
         Ok(())
@@ -332,7 +351,54 @@ fn single_number(seq: &[Jsonb], unwrap: bool) -> Option<Numeric> {
     if let Num(n) = &a.first()?.v { Some(n.clone()) } else { None }
 }
 
-fn compare(a: &Jsonb, op: &str, b: &Jsonb) -> Option<bool> {
+/// The error for an item that is no string.
+fn unreadable(name: &str) -> SqlError {
+    SqlError::new("22031", format!("jsonpath item method .{}() can only be applied to a string", name))
+}
+
+/// `.datetime()` without a template, `.date()` and the others like it.
+fn moment(v: &Jsonb, name: &str, digits: Option<i32>, zones: Option<Session>) -> Res<Zoned> {
+    let Str(s) = &v.v else { return Err(unreadable(name)); };
+    let read = Zoned::read_iso(s);
+    let found = match name {
+        "datetime" => read,
+        _ => {
+            let (kind, zoned) = match name {
+                "date" => (TimeKind::Date, false),
+                "time" => (TimeKind::Time, false),
+                "time_tz" => (TimeKind::Time, true),
+                "timestamp" => (TimeKind::Timestamp, false),
+                _ => (TimeKind::Timestamptz, true),
+            };
+            match read { Some(t) => t.convert(kind, zoned, zones)?, None => None }
+        }
+    };
+    let Some(t) = found else {
+        let e = SqlError::new("22031", format!("{} format is not recognized: \"{}\"", name, s));
+        return Err(if name == "datetime" {
+            e.with_hint("Use a datetime template argument to specify the input data format.".to_string())
+        } else { e });
+    };
+    match digits { Some(n) => t.rounded(n), None => Ok(t) }
+}
+
+fn compare(a: &Jsonb, op: &str, b: &Jsonb, zones: Option<Session>) -> Res<Option<bool>> {
+    if let (When(x), When(y)) = (&a.v, &b.v) {
+        if op == "starts with" { return Ok(None); }
+        return Ok(x.compare(**y, zones)?.map(|order| match op {
+            "==" => order == Ordering::Equal,
+            "!=" => order != Ordering::Equal,
+            "<=" => order != Ordering::Greater,
+            ">=" => order != Ordering::Less,
+            "<" => order == Ordering::Less,
+            _ => order == Ordering::Greater,
+        }));
+    }
+    Ok(simple(a, op, b))
+}
+
+/// Compares items that aren't both dates or times.
+fn simple(a: &Jsonb, op: &str, b: &Jsonb) -> Option<bool> {
     if op == "starts with" {
         if let (Str(x), Str(y)) = (&a.v, &b.v) { return Some(x.starts_with(y.as_str())); }
         return None;
@@ -345,7 +411,7 @@ fn compare(a: &Jsonb, op: &str, b: &Jsonb) -> Option<bool> {
             _ => false,
         });
     }
-    if a.kind() != b.kind() || matches!(a.v, Arr(_) | Obj(_)) { return None; }
+    if a.kind() != b.kind() || matches!(a.v, Arr(_) | Obj(_) | When(_)) || matches!(b.v, When(_)) { return None; }
     Some(match op {
         "==" => a == b,
         "!=" => a != b,
@@ -362,7 +428,7 @@ fn wrong(name: &str, allowed: &str) -> SqlError {
 
 fn method(v: &Jsonb, name: &str, args: &[i32], strict: bool) -> Res<Jsonb> {
     match name {
-        "type" => return Ok(node(Str(v.kind().to_string()))),
+        "type" => return Ok(node(Str(v.as_moment().map_or(v.kind(), Zoned::type_name).to_string()))),
         "size" => {
             if let Arr(a) = &v.v { return Ok(integer(a.len() as i64)); }
             if strict { return Err(err("22039", "jsonpath item method .size() can only be applied to an array")); }
@@ -380,12 +446,11 @@ fn method(v: &Jsonb, name: &str, args: &[i32], strict: bool) -> Res<Jsonb> {
             return Err(wrong(name, "a numeric value"));
         }
         "string" => {
-            if matches!(v.v, Bool(_) | Num(_) | Str(_)) {
+            if matches!(v.v, Bool(_) | Num(_) | Str(_) | When(_)) {
                 return Ok(node(Str(v.text().unwrap_or_default())));
             }
             return Err(wrong(name, "a boolean, string, numeric, or datetime value"));
         }
-        "datetime" => return Err(err("0A000", "jsonpath item method .datetime() is not supported")),
         _ => {}
     }
     let ty = match name {

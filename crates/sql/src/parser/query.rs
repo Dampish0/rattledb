@@ -18,7 +18,7 @@ impl<'a> Parser<'a> {
     pub(super) fn target(&mut self) -> Result<SelectItem, SqlError> {
         let position = self.start();
         if self.is_op("*") {
-            self.bump();
+            self.skip();
             return Ok(SelectItem::Wildcard { position });
         }
         if let TokenKind::Word { text, quoted } = self.peek().kind.clone() {
@@ -49,7 +49,7 @@ impl<'a> Parser<'a> {
         } else {
             match self.peek().kind.clone() {
                 TokenKind::Word { text, quoted } if quoted || !is_bare_label_excluded(&text) => {
-                    self.bump();
+                    self.skip();
                     Some(text)
                 }
                 _ => None,
@@ -65,12 +65,12 @@ impl<'a> Parser<'a> {
         let rows = !dml && self.is_kw("rows") && self.is_kw_n(1,"from");
         let mut rows_from = Vec::new();
         let mut item_columns = Vec::new();
-        if rows { self.bump(); self.bump(); self.expect(&TokenKind::LParen)?; }
+        if rows { self.skip(); self.skip(); self.expect(&TokenKind::LParen)?; }
         let position = self.start();
         let derived = if !dml && self.eat(&TokenKind::LParen) { Some(self.subquery()?) } else { None };
         // The functions written without parentheses, as PostgreSQL takes in FROM.
         let bare = !dml && derived.is_none() && matches!(self.keyword(), Some("current_date" | "current_time" | "current_timestamp"
-            | "localtime" | "localtimestamp" | "current_user" | "session_user" | "user" | "current_role" | "current_catalog"
+            | "localtime" | "localtimestamp" | "current_user" | "session_user" | "system_user" | "user" | "current_role" | "current_catalog"
             | "current_schema"));
         let only = derived.is_none() && self.eat_kw("only");
         let enclosed = only && self.eat(&TokenKind::LParen);
@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
             self.qualified_name()?
         };
         if enclosed { self.expect(&TokenKind::RParen)?; }
-        if derived.is_none() && !only && self.is_op("*") { self.bump(); }
+        if derived.is_none() && !only && self.is_op("*") { self.skip(); }
         let function = if let Some(call) = called {
             let ord = self.eat_kw("with");
             if ord { self.expect_kw("ordinality")?; }
@@ -115,7 +115,7 @@ impl<'a> Parser<'a> {
         } else { None };
         // `f() AS (a int)` names no alias.
         let unnamed = function.is_some() && self.is_kw("as") && self.peek_n(1).kind == TokenKind::LParen;
-        if unnamed { self.bump(); }
+        if unnamed { self.skip(); }
         let alias = if unnamed { None } else { self.table_alias(dml)? };
         let mut column_types = Vec::new();
         let columns = if unnamed {
@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word { text, quoted }
                 if quoted || !(is_reserved(&text) || is_type_func_keyword(&text) || (dml && text == "set")) =>
             {
-                self.bump();
+                self.skip();
                 Some(text)
             }
             _ => None,
@@ -239,7 +239,7 @@ impl<'a> Parser<'a> {
     fn join_operand(&mut self) -> Result<FromItem, SqlError> {
         if !self.at_joined_table() { return Ok(FromItem { first: self.table_ref(false)?, joins: Vec::new() }); }
         let position = self.start();
-        self.bump();
+        self.skip();
         self.enter()?;
         let inner = self.at_joined_table();
         let item = self.from_item()?;
@@ -405,10 +405,10 @@ impl<'a> Parser<'a> {
             // `TABLE t` is short for `SELECT * FROM t`.
             // Nothing in the text stands for the columns.
             let position = usize::MAX;
-            self.bump();
+            self.skip();
             let only = self.eat_kw("only");
             let name = self.qualified_name()?;
-            if !only && self.is_op("*") { self.bump(); }
+            if !only && self.is_op("*") { self.skip(); }
             return Ok(Select {
                 items: vec![SelectItem::Wildcard { position }],
                 from: vec![FromItem {
@@ -480,9 +480,9 @@ impl<'a> Parser<'a> {
     fn into_target(&mut self) -> Result<(), SqlError> {
         let named = |p: &Self| matches!(p.peek_n(1).kind, TokenKind::Word { .. });
         let temporary = matches!(self.keyword(), Some("temp" | "temporary")) && named(self);
-        if temporary { self.bump(); }
+        if temporary { self.skip(); }
         let unlogged = !temporary && self.is_kw("unlogged") && named(self);
-        if unlogged { self.bump(); }
+        if unlogged { self.skip(); }
         self.eat_kw("table");
         let name = self.qualified_name()?;
         if self.query_depth > self.grouped { return Err(into_refused(name.position)); }
@@ -502,9 +502,9 @@ impl<'a> Parser<'a> {
         let mut prefix = Vec::new();
         loop {
             let nested = if self.is_kw("grouping") && self.is_kw_n(1,"sets") {
-                self.bump(); self.bump(); Some("sets")
+                self.skip(); self.skip(); Some("sets")
             } else if matches!(self.keyword(),Some("rollup"|"cube")) && self.peek_n(1).kind == TokenKind::LParen {
-                if self.eat_kw("cube") { Some("cube") } else { self.bump(); Some("rollup") }
+                if self.eat_kw("cube") { Some("cube") } else { self.skip(); Some("rollup") }
             } else { None };
             let mut next = if let Some(kind) = nested {
                 self.expect(&TokenKind::LParen)?;
@@ -515,7 +515,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen)?;
                 v
             } else if self.is(&TokenKind::LParen) && self.peek_n(1).kind == TokenKind::RParen {
-                self.bump(); self.bump();
+                self.skip(); self.skip();
                 shape.push(Grouping::Keys(Vec::new()));
                 vec![Vec::new()]
             } else {
@@ -578,7 +578,7 @@ impl<'a> Parser<'a> {
                 Some("intersect") if upper => SetOp::Intersect,
                 _ => break,
             };
-            let at = self.bump().start;
+            let at = self.passed();
             let all = self.eat_kw("all");
             if !all { self.eat_kw("distinct"); }
             let right = if upper { self.branch()? } else { self.set_expr(true)? };

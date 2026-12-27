@@ -130,7 +130,7 @@ impl Engine {
         let table = self.trigger_table(self.transitions.table)?;
         let name = r.alias.as_ref().unwrap_or(&r.name.name).clone();
         let columns = table.columns.iter().map(|c| join::Slot { wire:None,name:c.name.clone(),table:name.clone(),
-            ty:c.ty,typmod:c.typmod(),origin:None }).collect();
+            ty:c.ty,typmod:c.typmod(),origin:None,domain:builtin_domains::user(c.domain) }).collect();
         let mut scope = join::Scope::default();
         scope.add(name,r,columns)?;
         Ok(Some(scope))

@@ -9,9 +9,9 @@ pub fn send(v: &Value) -> Result<Vec<u8>, SqlError> {
     Ok(match v {
         Value::Number(x) => x.send(),
         Value::Temporal(x) => x.send(),
-        Value::Timetz(x,z) => {
-            let mut out = x.send();
-            out.extend_from_slice(&(-z.seconds()).to_be_bytes());
+        Value::Timetz(x) => {
+            let mut out = x.0.send();
+            out.extend_from_slice(&(-x.1.seconds()).to_be_bytes());
             out
         }
         Value::Json(x) => x.as_str().as_bytes().to_vec(),
@@ -29,7 +29,7 @@ pub fn send(v: &Value) -> Result<Vec<u8>, SqlError> {
         Value::Float8(v) => v.to_be_bytes().to_vec(),
         Value::Record(_,fields,_) => {
             let mut out = i32::try_from(fields.len()).map_err(|_| invalid())?.to_be_bytes().to_vec();
-            for (ty,v) in fields {
+            for (ty,v) in fields.iter() {
                 out.extend_from_slice(&ty.oid().to_be_bytes());
                 if v.is_null() { out.extend_from_slice(&(-1i32).to_be_bytes()); }
                 else {
@@ -43,7 +43,8 @@ pub fn send(v: &Value) -> Result<Vec<u8>, SqlError> {
         Value::TsVector(v) => v.send(),
         Value::TsQuery(v) => v.send(),
         Value::Enum(3734 | 3769, oid, _) => oid.to_be_bytes().to_vec(),
-        Value::Enum(_,_,s) | Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) => s.as_bytes().to_vec(),
+        Value::Enum(_,_,s) => s.as_bytes().to_vec(),
+        Value::Text(s) | Value::Bpchar(s) | Value::Citext(s) => s.as_bytes().to_vec(),
         Value::Bytea(v) => builtins::bytea::send(v),
         Value::Uuid(v) => v.send().to_vec(),
         Value::Inet(v) => v.send(NetKind::Inet),
@@ -59,6 +60,8 @@ pub fn send(v: &Value) -> Result<Vec<u8>, SqlError> {
         Value::Xml(s) => xml::output(s).into_bytes(),
         Value::Geo(g) => g.send(),
         Value::Xid(v) => v.to_be_bytes().to_vec(),
+        Value::Snapshot(_,s) => s.send(),
+        Value::Lsn(v) | Value::Xid8(v) => v.to_be_bytes().to_vec(),
         Value::Tid(block,line) => {
             let mut out = block.to_be_bytes().to_vec();
             out.extend_from_slice(&line.to_be_bytes());
@@ -81,14 +84,17 @@ fn bad_xml(bytes: &[u8]) -> SqlError {
 
 /// An xml value declares its own encoding, whatever the client's is: UTF8
 /// unless it says otherwise.
-fn xml_text(bytes: &[u8]) -> Vec<u8> {
+fn xml_text(bytes: &[u8]) -> Result<Vec<u8>, SqlError> {
     let end = bytes.windows(2).position(|w| w == b"?>").map_or(0,|at| at.saturating_add(2));
     let head = bytes.get(..end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
-    let latin1 = match xml::declaration(head) {
-        Ok(Some(d)) => d.encoding.and_then(builtins::encoding::Encoding::parse) == Some(builtins::encoding::Encoding::Latin1),
-        _ => false,
+    let declared = match xml::declaration(head) {
+        Ok(Some(d)) => d.encoding.and_then(builtins::encoding::Encoding::parse),
+        _ => None,
     };
-    if latin1 { builtins::encoding::latin1_to_utf8(bytes) } else { bytes.to_vec() }
+    match declared.and_then(builtins::encoding::Encoding::charset) {
+        Some(set) => set.to_utf8(bytes),
+        None => Ok(bytes.to_vec()),
+    }
 }
 
 /// An xml value for a client whose encoding isn't UTF8.
@@ -97,7 +103,7 @@ pub fn labelled_xml(text: &str, encoding: &str) -> String { xml::labelled(text,e
 pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
     match ty {
         Type::Xml => {
-            let text = xml_text(bytes);
+            let text = xml_text(bytes)?;
             if std::str::from_utf8(&text).is_err() { return Err(bad_xml(&text)); }
             parse_text(ty,utf8(&text)?)
         }
@@ -105,10 +111,10 @@ pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
         Type::Timetz => {
             let t = Temporal::recv(TimeKind::Time,bytes.get(..8).ok_or_else(invalid)?)?;
             let off = i32::from_be_bytes(bytes.get(8..).ok_or_else(invalid)?.try_into().map_err(|_| invalid())?);
-            Ok(Value::Timetz(t,Zone::east(off.checked_neg().ok_or_else(invalid)?)?))
+            Ok(Value::timetz(t,Zone::east(off.checked_neg().ok_or_else(invalid)?)?))
         }
         Type::Json => Json::parse(utf8(bytes)?).map(Value::Json),
-        Type::Jsonb => Jsonb::recv(bytes).map(Value::Jsonb),
+        Type::Jsonb => Jsonb::recv(bytes).map(Value::jsonb),
         Type::JsonPath if bytes.first() == Some(&1) =>
             JsonPath::parse(utf8(bytes.get(1..).ok_or_else(invalid)?)?).map(Value::JsonPath),
         Type::TsVector => fts::Vector::receive(bytes).map(|v| Value::TsVector(Box::new(v))),
@@ -117,6 +123,11 @@ pub fn receive(ty: Type, bytes: &[u8]) -> Result<Value, SqlError> {
             u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
         Type::Bool if bytes.len() == 1 => Ok(Value::Bool(bytes.first() != Some(&0))),
         Type::Xid => Ok(Value::Xid(u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        Type::Xid8 => Ok(Value::Xid8(u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        Type::Snapshot | Type::TxidSnapshot => crate::xids::Snapshot::receive(bytes)
+            .map(|s| Value::Snapshot(ty == Type::TxidSnapshot,Box::new(s)))
+            .ok_or_else(|| SqlError::new("22P03","invalid external pg_snapshot data".to_string())),
+        Type::Lsn => Ok(Value::Lsn(u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))),
         Type::Tid => {
             let (block,line) = (bytes.get(..4).ok_or_else(invalid)?,bytes.get(4..).ok_or_else(invalid)?);
             Ok(Value::Tid(u32::from_be_bytes(block.try_into().map_err(|_| invalid())?),
@@ -176,5 +187,5 @@ pub fn record(id: u32, mut bytes: &[u8]) -> Result<Value,SqlError> {
         fields.push((ty,value));
     }
     if !bytes.is_empty() { return Err(invalid()); }
-    Ok(Value::Record(id,fields,None))
+    Ok(Value::record(id,fields,None))
 }

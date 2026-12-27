@@ -24,6 +24,9 @@ enum Undo {
     Definition(u32,Vec<u8>),
     Row(u32,Tid,Option<Row>,Option<u32>),
     Pair(u32,Vec<u8>,Tid,bool),
+    /// All rows of a heap, with their `xmin`s, or all entries of an index.
+    Rows(u32,BTreeMap<Tid,Row>,BTreeMap<Tid,u32>),
+    Pairs(u32,Pairs),
 }
 
 #[derive(Default)]
@@ -51,6 +54,10 @@ impl Temporary {
     pub fn untouch(&self) { self.used.set(false); }
     /// Whether the transaction in progress used a temporary relation.
     pub fn touched(&self) -> bool { self.used.get() || !self.undo.is_empty() }
+    /// Whether the transaction in progress changed a temporary definition.
+    pub fn redefined(&self) -> bool {
+        self.undo.iter().any(|u| matches!(u,Undo::Create(_) | Undo::Drop(..) | Undo::Definition(..)))
+    }
     pub(super) fn mark(&self) -> usize { self.undo.len() }
     pub fn commit(&mut self) { self.undo.clear(); }
     pub fn create(&mut self) -> Result<u32,SqlError> {
@@ -91,6 +98,16 @@ impl Temporary {
             if let Some((_,pairs)) = &mut rel.index { pairs.clear(); }
         }
     }
+    /// Take everything out of a heap or an index, so that it can come back.
+    pub(super) fn wipe(&mut self,id: u32) -> Result<(),SqlError> {
+        let rel = self.objects.get_mut(&id).ok_or_else(corrupt)?;
+        let old = match &mut rel.index {
+            Some((_,pairs)) => Undo::Pairs(id,std::mem::take(pairs)),
+            None => Undo::Rows(id,std::mem::take(&mut rel.rows),std::mem::take(&mut rel.stamps)),
+        };
+        self.undo.push(old);
+        Ok(())
+    }
     pub(super) fn rows(&self,id: u32) -> Option<&BTreeMap<Tid,Row>> {
         self.objects.get(&id).map(|r| &r.rows)
     }
@@ -112,9 +129,10 @@ impl Temporary {
         self.undo.push(Undo::Row(id,key,old,stamp));
         Ok(key)
     }
-    pub fn build(&mut self,spec: Spec,rows: &[(Row,Tid)]) -> Result<u32,SqlError> {
+    /// A new index with these entries: keys as `Spec::key` encodes them.
+    pub fn build(&mut self,spec: Spec,keys: Vec<(Vec<u8>,Tid)>) -> Result<u32,SqlError> {
         let mut pairs = Pairs::new();
-        for (row,tid) in rows { pairs.entry(spec.key(row)?).or_default().insert(*tid); }
+        for (key,tid) in keys { pairs.entry(key).or_default().insert(tid); }
         let oid = self.create()?;
         self.objects.get_mut(&oid).ok_or_else(corrupt)?.index = Some((spec,pairs));
         Ok(oid)
@@ -165,6 +183,14 @@ impl Temporary {
                 Undo::Pair(id,key,tid,add) => {
                     let (_,pairs) = self.objects.get_mut(&id).and_then(|r| r.index.as_mut()).ok_or_else(corrupt)?;
                     if !change(pairs,&key,tid,add) { return Err(corrupt()); }
+                }
+                Undo::Rows(id,rows,stamps) => {
+                    let rel = self.objects.get_mut(&id).ok_or_else(corrupt)?;
+                    rel.rows = rows;
+                    rel.stamps = stamps;
+                }
+                Undo::Pairs(id,pairs) => {
+                    self.objects.get_mut(&id).and_then(|r| r.index.as_mut()).ok_or_else(corrupt)?.1 = pairs;
                 }
             }
         }

@@ -148,7 +148,7 @@ impl Engine {
         let mut table = Table { unlogged: s.unlogged, generated: Vec::new(), rules: Vec::new(), view: None, schema,
             owner: self.sec().name(self.uid()).to_string(), comments: Default::default(), key_name, name, oid, columns,
             primary_key, indexes: Vec::new(), part: Default::default(), settings };
-        self.settle_generated(&mut table)?;
+        self.settle_generated(&mut table,|_| true)?;
         table.bind_generated()?;
         if let Some(by) = &s.partition { table.part.key = Some(self.bind_key(&table, by)?); }
         if !table.primary_key.is_empty() {

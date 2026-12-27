@@ -97,7 +97,7 @@ impl Filter {
 
     fn judge(&self,db:&Engine,row:&Row) -> Result<Option<String>,SqlError> {
         let exec=Execution::sharing(db,self.memo.clone());
-        let test=|b:&Bound| eval(&exec,b,row,&[]).map(|v|is_true(&v));
+        let test=|b:&Bound| holds(&exec,b,row,&[]);
         let mut allowed=false;
         for b in &self.allow { if test(b)? { allowed=true; break; } }
         if !allowed { return Ok(Some(String::new())); }
@@ -333,6 +333,7 @@ impl Engine {
         if table.view.is_some() || table.schema==temporary::TEMP {
             return Err(SqlError::new("42809","policies require a permanent table".to_string()));
         }
+        self.change_table(table,locks::EXCLUSIVE,false)?;
         if row {
             let mut a=self.acl(table.oid,"table");
             if c.eat("enable") { a.enabled=true; }
@@ -431,9 +432,19 @@ impl Engine {
     /// Refuse policies whose subqueries lead back to a table that's being
     /// filtered, before a row is read, as PostgreSQL's rewriter does.
     fn policy_cycle(&self,table:u32,op:&str,who:u32,active:&mut Vec<u32>,done:&mut BTreeSet<(u32,u32)>) -> Result<(),SqlError> {
-        let inputs:BTreeSet<u32>=self.applicable(table,op,who).flat_map(|p|p.clauses())
-            .flat_map(|c|c.dependencies.iter().copied()).collect();
-        if inputs.is_empty() { return Ok(()); }
+        // WITH CHECK says nothing about the rows that are read or deleted. As
+        // in PostgreSQL, a query in it still counts for a table that's reached
+        // again, if the policy has a USING as well.
+        let reads=op.eq_ignore_ascii_case("select") || op.eq_ignore_ascii_case("delete");
+        let mut inputs:BTreeSet<u32>=BTreeSet::new();
+        let mut queries=false;
+        for p in self.applicable(table,op,who) {
+            if reads && p.using.is_empty() { continue; }
+            queries|=p.clauses().iter().any(|c|!c.dependencies.is_empty());
+            inputs.extend(p.using.dependencies.iter().copied());
+            if !reads { inputs.extend(p.check.dependencies.iter().copied()); }
+        }
+        if !queries { return Ok(()); }
         if active.contains(&table) {
             return Err(SqlError::new("42P17",format!("infinite recursion detected in policy for relation \"{}\"",self.reg_name(2205,table))));
         }

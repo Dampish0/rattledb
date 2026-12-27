@@ -1,0 +1,214 @@
+//! The locks that almost every statement takes: weak modes on tables, on the
+//! definitions and on the place among the writers. They don't conflict with
+//! each other, so a session notes them in a list of its own and leaves the
+//! common lock table alone, whose mutex all sessions would have to share.
+//!
+//! Whoever wants a mode that conflicts with them says so first, in `strong`.
+//! From then on nobody takes one of these locks here. Then it moves those that
+//! are here to the common table, and goes on there as ever.
+//!
+//! A session's part also counts its grants, light ones and others, for
+//! savepoints. Lock the common table before a session's part, never after.
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+/// Sessions are divided over this many mutexes.
+const PARTS: usize = 64;
+/// Resources with the same number share a counter.
+const KINDS: usize = 256;
+
+/// Whether `mode` on `r` can be noted here.
+pub(super) fn light(r:&Resource,mode:u8) -> bool { mode <= ROW_EXCLUSIVE && number(r).is_some() }
+
+/// Whether `mode` on `r` conflicts with a light one.
+pub(super) fn heavy(r:&Resource,mode:u8) -> bool { mode >= SHARE && number(r).is_some() }
+
+fn number(r:&Resource) -> Option<usize> {
+    match r {
+        Resource::Schema => Some(0),
+        Resource::Writers => Some(1),
+        Resource::Table(oid) => Some((*oid as usize % KINDS.saturating_sub(2)).saturating_add(2)),
+        _ => None,
+    }
+}
+
+/// A light lock that a session has.
+pub(super) struct Noted {
+    pub(super) resource: Resource,
+    pub(super) mode: u8,
+    /// Its place among the session's grants.
+    pub(super) at: usize,
+    /// Whether the common table has it too.
+    pub(super) moved: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Held {
+    pub(super) noted: Vec<Noted>,
+    /// How many grants the transaction has had, as savepoints count them.
+    pub(super) count: usize,
+    /// Whether the common table has anything else of the transaction.
+    pub(super) common: bool,
+}
+
+impl Held {
+    fn has(&self,r:&Resource,mode:u8) -> bool { self.noted.iter().any(|n| n.mode == mode && n.resource == *r) }
+
+    fn note(&mut self,r:&Resource,mode:u8,moved:bool) {
+        self.noted.push(Noted { resource:r.clone(),mode,at:self.count,moved });
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Whether the end of the transaction concerns the common table.
+    pub(super) fn is_common(&self) -> bool { self.common || self.noted.iter().any(|n| n.moved) }
+}
+
+/// Two sessions that run on different processors don't share a cache line, nor
+/// two lines next to each other, which processors fetch together.
+#[derive(Default)]
+struct Part {
+    held: Mutex<BTreeMap<u32,Held>>,
+    _apart: [u64;13],
+}
+
+pub(super) struct Light {
+    strong: Vec<AtomicUsize>,
+    parts: Vec<Part>,
+}
+
+impl Default for Light {
+    fn default() -> Light {
+        Light { strong:(0..KINDS).map(|_| AtomicUsize::new(0)).collect(), parts:(0..PARTS).map(|_| Part::default()).collect() }
+    }
+}
+
+impl Light {
+    /// `f` on the part that has `pid`. There always is one.
+    fn part<T: Default>(&self,pid:u32,f:impl FnOnce(&mut BTreeMap<u32,Held>) -> T) -> T {
+        match self.parts.get(pid as usize % PARTS) {
+            Some(part) => f(&mut part.held.lock().unwrap_or_else(|e|e.into_inner())),
+            None => T::default(),
+        }
+    }
+
+    /// Somebody wants a mode on `r` that conflicts with light ones, or has it.
+    /// Say so before looking for them.
+    pub(super) fn oppose(&self,r:&Resource) {
+        if let Some(n) = number(r).and_then(|n| self.strong.get(n)) { n.fetch_add(1,Ordering::SeqCst); }
+    }
+
+    pub(super) fn relent(&self,r:&Resource) {
+        if let Some(n) = number(r).and_then(|n| self.strong.get(n)) { n.fetch_sub(1,Ordering::SeqCst); }
+    }
+
+    fn opposed(&self,r:&Resource) -> bool {
+        number(r).and_then(|n| self.strong.get(n)).map_or(true,|n| n.load(Ordering::SeqCst) != 0)
+    }
+
+    /// Take a light lock, unless somebody opposes it: then the common table
+    /// decides. True if `pid` has it now, or had it already.
+    pub(super) fn take(&self,pid:u32,r:&Resource,mode:u8) -> bool {
+        self.part(pid,|all| {
+            if all.get(&pid).map_or(false,|held| held.has(r,mode)) { return true; }
+            if self.opposed(r) { return false; }
+            all.entry(pid).or_default().note(r,mode,false);
+            true
+        })
+    }
+
+    pub(super) fn has_noted(&self,pid:u32,r:&Resource,mode:u8) -> bool {
+        self.part(pid,|all| all.get(&pid).map_or(false,|held| held.has(r,mode)))
+    }
+
+    /// Whether `pid` has a light lock on `r` in any mode.
+    pub(super) fn touches(&self,pid:u32,r:&Resource) -> bool {
+        self.part(pid,|all| all.get(&pid).map_or(false,|held| held.noted.iter().any(|n| n.resource == *r)))
+    }
+
+    /// Note a light lock that the common table has granted.
+    pub(super) fn granted(&self,pid:u32,r:&Resource,mode:u8) {
+        self.part(pid,|all| {
+            let held = all.entry(pid).or_default();
+            if !held.has(r,mode) { held.note(r,mode,true); }
+        })
+    }
+
+    /// Count another grant, which the common table keeps. Returns its place.
+    pub(super) fn counted(&self,pid:u32,more:usize) -> usize {
+        self.part(pid,|all| {
+            let held = all.entry(pid).or_default();
+            held.common = true;
+            let at = held.count;
+            held.count = at.saturating_add(more);
+            at
+        })
+    }
+
+    /// The common table has something of `pid` that is no grant.
+    pub(super) fn known(&self,pid:u32) { self.part(pid,|all| all.entry(pid).or_default().common = true) }
+
+    pub(super) fn count(&self,pid:u32) -> usize { self.part(pid,|all| all.get(&pid).map_or(0,|held| held.count)) }
+
+    /// Go back to `count` grants. Returns the light ones that go, and whether
+    /// the common table may have others.
+    pub(super) fn back(&self,pid:u32,count:usize) -> (Vec<Noted>,bool) {
+        self.part(pid,|all| {
+            let Some(held) = all.get_mut(&pid) else { return (Vec::new(),false) };
+            // They are in the order of their places.
+            let mut gone = Vec::new();
+            while held.noted.last().map_or(false,|n| n.at >= count) {
+                if let Some(n) = held.noted.pop() { gone.push(n); }
+            }
+            held.count = held.count.min(count);
+            (gone,held.common)
+        })
+    }
+
+    /// The light locks that `pid` gives up on `r`.
+    pub(super) fn drop_noted(&self,pid:u32,r:&Resource) -> Vec<Noted> {
+        self.part(pid,|all| {
+            let Some(held) = all.get_mut(&pid) else { return Vec::new() };
+            let mut gone = Vec::new();
+            for n in std::mem::take(&mut held.noted) {
+                if n.resource == *r { gone.push(n); } else { held.noted.push(n); }
+            }
+            gone
+        })
+    }
+
+    pub(super) fn leave(&self,pid:u32) -> Option<Held> { self.part(pid,|all| all.remove(&pid)) }
+
+    /// All that `held` lists is in the common table under the name of `owner`.
+    pub(super) fn stand(&self,owner:u32,held:Held) { self.part(owner,|all| { all.insert(owner,held); }) }
+
+    /// The common table takes over the light locks on `r`: call this with it
+    /// locked, after `oppose`.
+    pub(super) fn hand(&self,r:&Resource) -> Vec<(u32,u8)> {
+        let mut found = Vec::new();
+        for part in &self.parts {
+            for (pid,held) in part.held.lock().unwrap_or_else(|e|e.into_inner()).iter_mut() {
+                for n in &mut held.noted {
+                    if !n.moved && n.resource == *r { n.moved = true; found.push((*pid,n.mode)); }
+                }
+            }
+        }
+        found
+    }
+
+    /// The light locks of `pid`, with their places.
+    pub(super) fn noted_of(&self,pid:u32) -> Vec<(usize,(Resource,u8))> {
+        self.part(pid,|all| all.get(&pid).map_or_else(Vec::new,|held|
+            held.noted.iter().map(|n| (n.at,(n.resource.clone(),n.mode))).collect()))
+    }
+
+    /// The light locks that only this list has.
+    pub(super) fn apart(&self) -> Vec<(Resource,u32,u8,bool)> {
+        let mut rows = Vec::new();
+        for part in &self.parts {
+            for (pid,held) in part.held.lock().unwrap_or_else(|e|e.into_inner()).iter() {
+                for n in &held.noted { if !n.moved { rows.push((n.resource.clone(),*pid,n.mode,true)); } }
+            }
+        }
+        rows
+    }
+}

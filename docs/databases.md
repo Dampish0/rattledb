@@ -202,8 +202,13 @@ database (`2BP01`, DETAIL "N objects in database d").
 
 rattled keeps one *space* per database: published image, definitions,
 effect summary, reader counts and lock manager. Spaces load at start and
-on CREATE DATABASE, under the installer lease; DROP marks a space dropped
-so its remaining sessions get `3D000` at their next statement. The
+on CREATE DATABASE, under the installer lease; the image of a large one
+[follows in the background](mvcc.md#the-first-image). DROP marks a space dropped
+so its remaining sessions get `3D000` at their next statement. One lock
+guards what a space has published. A query in READ COMMITTED normally does
+without it: the sessions are divided into 32 groups, and each keeps a view of
+the published state until something else is published
+(`crates/rattled/src/views.rs`). The
 installer lease and the WAL are shared. Each space's image draws from its
 own meter, whose parent is the cluster meter. The cluster meter caps the
 total at `RATTLEDB_SNAPSHOT_BYTES` ([default](mvcc.md#budget-and-reclamation)) and refuses any charge beyond it. Before

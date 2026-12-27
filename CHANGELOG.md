@@ -4,6 +4,85 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [0.5.0-alpha] - 2026-12-27
+
+This release is about speed. It includes everything planned for 0.4.0, which was not published on its own.
+
+### Added
+
+- In READ COMMITTED, `CREATE TABLE ... PARTITION OF`, `ATTACH PARTITION`, `DETACH PARTITION` and `DROP TABLE` of a partition no longer hold up every other writer until the transaction ends, only those who use the same partitioned table.
+- In READ COMMITTED, `REFRESH MATERIALIZED VIEW` no longer holds up every other writer until the transaction ends. With `CONCURRENTLY` it also lets readers of the view go on, and writes only the rows that changed.
+- A query or the input of an `INSERT` that calls a function for its rows, such as `SELECT note(id) FROM t`, no longer holds up every other writer if the function only changes rows. Sub-queries of such a query don't see the function's changes any more, as in PostgreSQL.
+- `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `CREATE INDEX` on larger tables with wide rows no longer hold up writers of other tables.
+- Several threads read large tables for one query, find the matches of a hash join and count distinct values, within `max_parallel_workers_per_gather` and `max_parallel_workers`.
+- In READ COMMITTED, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE` and `CREATE INDEX` on ordinary tables, temporary tables, and `DO`, `CALL` and functions that only change rows no longer hold up every other writer until the transaction ends, only those who use the same tables.
+- `pg_dump` works while other sessions write, and `pg_dump -j` works.
+- All 15 predefined roles of PostgreSQL 17, and `COPY` and the file functions on the server's files.
+- The types `pg_lsn`, `xid8`, `pg_snapshot` and `"char"`, and row types as column types.
+- Client encodings with one byte per character, among them `WIN1252`, which `psql` on Windows asks for.
+- Every number template in `to_char` and `to_number`, the date methods of SQL/JSON paths, and functions behind casts and operators by name, such as `date(created_at)`.
+
+### Changed
+
+- Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other. One session installs the changes of several that wait, and on disks that do several writes at once as fast as one, a commit no longer waits for the end of the previous write.
+- Updates and inserts of single rows in large tables cost the server less processor time, above all with many clients at once.
+- Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
+- That includes expressions: arithmetic, `CASE`, `COALESCE`, `date_trunc`, `extract`, functions of one column with few different values, `FILTER`, and the variance and deviation of `double precision`. A sub-query that doesn't depend on the row counts as a constant.
+- So are `ORDER BY ... LIMIT`, percentiles, sums of `numeric` columns without a declared scale, `length`, expressions of several columns, `row_number()`, `rank()` and `dense_rank()` as the only window function of a query on one table, and groups over a join of two tables on a unique whole number: 2 to 30 times faster in our measurements. A query that asks for `r <= 3` around `row_number()` gets no more rows than that of each partition.
+- The server answers right after a start, also with large databases (10 to 20 ms with 6 million rows). It used to read all rows first, 2 to 3 seconds for 6 million of them. Now it reads them in the background, with several threads. Until that is done, statements run one after the other and `BEGIN` waits.
+- `count(DISTINCT x)`, `LIKE` and `IN` on text columns, and the subqueries of `EXISTS` and `IN` on whole numbers work on the same arrays: 2 to 10 times faster in our measurements. So do queries with very many groups, whose first ones by a sum or count are found without making the others. A percentile of many values takes about 40 % less.
+- Small commits write much less to the log: checkpoints come after 256 MiB of it instead of 16 MiB, so the whole-page copies that follow each one are rare. Recovery after a crash reads more log, but handles each record several times faster.
+- Scans decode only the columns that a query reads, and test the filter before the rest of a row.
+- `ORDER BY ... LIMIT` keeps only the rows that can still be among the first.
+- Joins of many rows hash the keys instead of looking up each one in the index, and pass their rows on without collecting them. Of the side that waits, which is the smaller one of an inner join, they keep only the columns that matter, and several threads read it.
+- Long ranges of an index are read faster and by several threads, or the whole table is read where that takes less time.
+- Sorting for window functions, `LIKE`, `count(DISTINCT ...)`, `GROUP BY` and sums of `numeric` are faster and need less memory.
+- `ALTER TABLE ... ADD COLUMN` with a constant or stable default no longer writes the table's rows again.
+- An `UPDATE` leaves the entries of an index alone whose key it doesn't change.
+- A prepared statement keeps its plan until a definition, a setting, the user or the search path changes, and reading requests from the client takes fewer system calls.
+- Small statements, such as a read or an update by primary key, cost the server less: what the parameters say is looked up once and not for every message, and a change of a row checks its page faster.
+- Many clients that read at the same time no longer wait for each other: a query finds the newest committed state without the one lock that all statements of a database took.
+- A simple query that a session repeats with other constants, such as `SELECT name FROM users WHERE id = 17`, keeps its plan like a prepared statement and costs the server about half. Clients that send their next statement at once are answered faster, and sessions that only read no longer wait for each other's locks.
+- A partial index also serves a prepared statement whose parameter has the value that its predicate asks for.
+- `INSERT ... VALUES` with many rows, `INSERT ... SELECT` and `COPY` write their rows and index entries together, and long `VALUES` lists are parsed faster.
+- Grouping, hash joins, window functions, `ORDER BY ... LIMIT` and `min` and `max` of text take a third to a half less processor time.
+- `EXISTS`, `NOT EXISTS` and `IN` over a sub-query that asks for equal values look each row up in a set of them, with several threads for a large table.
+- Large tables of inner joins are joined in the order that promises the least work, also with explicit `JOIN ... ON`, if the query groups or sorts the rows.
+- Joins and sub-queries that compare an `integer` with a `bigint` or `smallint` hash the values like those of one type, instead of comparing each pair.
+- A function in SQL that is one query keeps its plan for the session, and one that is one simple expression becomes part of the query that calls it.
+- Calls of PL/pgSQL functions, row triggers and longer functions in SQL cost several times less, and so do loops, assignments and conditions in PL/pgSQL. Functions in SQL with several statements keep their plans too.
+- Large loads are faster: a `COPY` that needs the serialized path moves there early and writes its rows together there too, `CREATE INDEX` and `ADD PRIMARY KEY` read only the key's columns and encode each key once, `ANALYZE` decodes only the rows of its sample, and the log no longer waits for the disk every 4 MB.
+- Connecting costs the server less, most of all when many clients connect at once, since the threads of ended sessions serve the next ones. A session that has been idle for 5 seconds gives back the memory that large results left behind, and an idle one that listens to a channel no longer wakes up a hundred times a second.
+- Loading and unloading use several threads: `COPY FROM` and `CREATE INDEX` take about half as long as before, and so does `COPY TO`, which sends a table's rows while it reads them instead of collecting them in memory first. `max_parallel_maintenance_workers` now limits the threads that build an index.
+- `VACUUM` and `VACUUM ANALYZE` run beside writers and take a fraction of the time. `VACUUM FULL` still holds writers off.
+- A large `COPY` or `INSERT ... SELECT` holds other sessions' commits up for about 10 to 25 ms instead of 100 or more, since most of its work is done before its turn comes.
+- `TRUNCATE` and the forms of `ALTER TABLE` that write every row take a fraction of the time, since the table gets a new file. `DELETE` of many rows is several times faster.
+- `ADD CHECK`, `SET NOT NULL` and loads into a table with CHECK constraints are several times faster.
+- Queries on the system catalogs read only the rows they need.
+- Joins on computed values look up equal values instead of comparing every pair of rows.
+- Indexes and partition pruning work with expressions that have one value for the whole query, such as `$1 + 1` or `now() - interval '1 day'`.
+- Text search reads long documents in linear time: 17,000 words took over 10 s, now 0.1 s.
+- A transaction that adds many rows to a table with a primary key no longer slows down with every commit of other sessions: `COPY` of 10,000 rows beside one busy writer took 40 s.
+
+### Fixed
+
+- `CHECKPOINT` shortens recovery. It counted itself as an open transaction, so recovery still started where it did before, while the next automatic checkpoint came later. It also no longer waits for other sessions' open transactions.
+- A standby follows checkpoints that the primary takes while a transaction is open. One `CHECKPOINT` on the primary, or an automatic one at such a moment, stopped a streaming standby with `invalid store data`, and it didn't recover.
+- A PL/pgSQL function that compares a column with `now()`, `current_setting(...)` or a similar function in `WHERE` uses the present value in every call. Within a session it kept the one from its first call.
+- Schema changes get their turn beside many writers. `ALTER TABLE` and similar commands could wait for 30 seconds and longer while other sessions kept writing.
+- Two sessions that inserted conflicting values at the same moment could both commit under an exclusion constraint.
+- `pg_dump` works in a database with `pg_stat_statements`, and writes `CREATE EXTENSION` instead of each function and type of the extension. Its dumps of indexes with `pg_trgm`'s operator classes and of configurations with `unaccent` restore.
+- A sub-query or stable function in a later row of `INSERT ... VALUES` no longer sees the rows that the same statement inserted before it.
+- A grouping set made of an expression, such as `GROUPING SETS ((k), (k % 2))`, shows that expression's value. It came out as NULL when a column in it was a key of another set.
+- A row-level security policy can query its own table in `WITH CHECK`.
+- `age(xid)`, which `vacuumdb --min-xid-age` and monitoring tools call, and `pg_lsn('0/0')`.
+- `ALTER TABLE ... DROP COLUMN ... CASCADE` also drops what depends on the generated columns made of that column.
+- A domain whose `CHECK` or `DEFAULT` uses a user-defined operator works after a restart.
+- Columns of a domain type keep it in views and `CREATE TABLE AS`.
+- `WHERE kind = 'n' AND val::int > 2` no longer fails on a row whose `kind` is NULL: like PostgreSQL, a condition stops at the first part that isn't true. The same goes for `ON`, `HAVING`, `WHEN` and policies.
+- `min` and `max` of an enum.
+- A primary key in some grouping sets but not in all of them no longer lets a query use the table's other columns ungrouped.
+
 ## [0.3.0-alpha] - 2026-12-26
 
 ### Added
@@ -48,6 +127,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.1.0-alpha

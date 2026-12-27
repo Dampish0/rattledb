@@ -8,6 +8,9 @@ pub(super) fn timestamp() -> Result<u64, SqlError> {
     u64::try_from(elapsed.as_micros()).ok().and_then(|n| n.checked_sub(946684800000000)).ok_or_else(offline)
 }
 
+/// How many pages a standby has in memory for replay, beside the pool: 8 MiB.
+const REPLAYED: usize = 1024;
+
 impl Store {
     pub fn writer_xid(&self) -> Option<u64> {
         self.inner.lock().ok()?.active.and_then(|(xid, last)| if last == 0 { None } else { Some(xid) })
@@ -17,8 +20,8 @@ impl Store {
     /// and the next transaction ID. At a replica's received position no
     /// transaction is open, so every lower ID was decided before it.
     pub fn consistent(&self) -> Result<(Option<u64>, u64), SqlError> {
-        let s = self.inner.lock()?;
-        Ok((self.inner.wal.last_commit()?, s.next_xid))
+        let _state = self.inner.lock()?;
+        Ok((self.inner.wal.last_commit()?, self.inner.running.next()))
     }
 
     /// The caller holds the installer. Preserve contiguous record framing
@@ -64,6 +67,17 @@ impl Store {
         self.inner.wal.end_lsn()
     }
 
+    /// Bring the commits up to `lsn` to disk, together with those that others
+    /// have logged meanwhile. After a failure only recovery can tell which
+    /// of them survive, so nobody may go on.
+    pub fn settle(&self, lsn: u64) -> Result<(), SqlError> {
+        self.inner.wal.flush_to(lsn).map_err(|e| {
+            if let Ok(mut s) = self.inner.state.lock() { s.failed = true; }
+            self.inner.available.notify_all();
+            SqlError::new("08007", "transaction resolution unknown".to_string()).with_detail(e.message)
+        })
+    }
+
     /// Abort can leave buffered records. Never advertise those before sync.
     pub fn durable(&self) -> Result<u64, SqlError> {
         let end = self.position()?;
@@ -72,9 +86,14 @@ impl Store {
     }
 
     pub fn prune(&self, keep: u64) -> Result<u64, SqlError> {
-        let c = Control::read(&self.inner.dir)?.ok_or_else(corrupt)?;
-        let before = c.redo_lsn.min(keep);
-        self.inner.wal.prune(before)?;
+        let db = &self.inner;
+        let before = db.redo.load(Ordering::Acquire).min(keep);
+        let size = db.options.segment_size.max(1);
+        // While a checkpoint is due, every commit asks.
+        if before / size > db.pruned.load(Ordering::Acquire) / size {
+            db.wal.prune(before)?;
+            db.pruned.store(before, Ordering::Release);
+        }
         Ok(before)
     }
 
@@ -83,6 +102,8 @@ impl Store {
     pub fn promote(&self) -> Result<(), SqlError> {
         let mut s = self.inner.lock()?;
         s.replica = false;
+        self.inner.running.follow(false);
+        self.inner.running.forget(self.inner.running.next());
         Ok(())
     }
 
@@ -107,16 +128,17 @@ impl Store {
             input.read_exact(bytes.get_mut(4..).ok_or_else(corrupt)?).map_err(io)?;
             let rec = wal::Record::decode(&bytes)?;
             if rec.xid != 0 {
-                s.next_xid = s.next_xid.max(rec.xid.checked_add(1).ok_or_else(corrupt)?);
+                self.inner.running.reach(rec.xid.checked_add(1).ok_or_else(corrupt)?);
                 if active.is_some() && active != Some(rec.xid) { return Err(corrupt()); }
                 active = Some(rec.xid);
             }
             match &rec.kind {
                 Kind::Commit | Kind::CommitAt(_) | Kind::Abort => { active = None; decision = true; }
                 Kind::Checkpoint { redo_lsn, next_xid, next_rel, active_xids, .. } => {
-                    if !active_xids.is_empty() || *redo_lsn != at { return Err(corrupt()); }
-                    checkpoint = Some(at);
-                    s.next_xid = s.next_xid.max(*next_xid);
+                    // One taken while a transaction was open needs the log from
+                    // before it. The replica goes on from its last one then.
+                    if active_xids.is_empty() && *redo_lsn == at { checkpoint = Some(at); }
+                    self.inner.running.reach(*next_xid);
                     s.next_rel = s.next_rel.max(*next_rel);
                 }
                 _ => {}
@@ -138,7 +160,7 @@ impl Store {
         s.trees.clear();
         let mut present: BTreeSet<u32> = s.heaps.keys().copied().collect();
         for &rel in &present { db.pool.discard_relation(rel)?; }
-        let mut handler = recovery::Restart::new(db.pool.files(), &mut present);
+        let mut handler = recovery::Restart::new(db.pool.files(), &mut present, REPLAYED);
         handler.replica = true;
         wal::replay_range(&db.dir, db.options.segment_size, from, from, &mut handler, end)?;
         handler.flush()?;
@@ -161,6 +183,7 @@ impl Store {
             // recovery always rescans from this checkpoint.
             let commit_time = db.wal.last_commit()?;
             Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: false, commit_time }.write(&db.dir)?;
+            db.redo.store(at, Ordering::Release);
             s.base = at;
             s.checkpoint = at;
             db.wal.prune(at.min(keep))?;

@@ -180,6 +180,7 @@ impl Engine {
                     || c.default.as_ref().map_or(false, |e| self.volatile(e));
                 if computed && table.column_index(&c.name.name).is_none() { 2 } else { 0 }
             }
+            A::SetExpression(..) => 2,
             A::ColumnType(column, to, using, _) => {
                 let Some(old) = table.column_index(&column.name).and_then(|i| table.columns.get(i)) else { return Ok(0); };
                 let (ty, modifier, domain) = self.expression_type(to)?;
@@ -249,7 +250,7 @@ impl Engine {
         };
         let space = |id: u32| if id == temporary::TEMP { "pg_temp".to_string() } else { self.space_name(id).to_string() };
         let dotted = |schema: &str, name: &str| format!("{}.{}", quote(schema), quote(name));
-        for (&oid, s) in &self.spaces {
+        for (&oid, s) in self.spaces.iter() {
             if oid == 11 || oid == temporary::TEMP { continue; }
             all.insert((NAMESPACE, oid, String::new()),
                 plain("schema", None, Some(&s.name), quote(&s.name), vec![s.name.clone()]));
@@ -270,7 +271,7 @@ impl Engine {
             types(&mut all, oid, &schema, &t.name, 0);
             let named::Data::Domain(d) = &t.kind else { continue; };
             let identity = dotted(&schema, &t.name);
-            for check in d.checks.keys() {
+            for check in d.checks.keys().chain(std::iter::once(&d.rule).filter(|_| d.required)) {
                 let mut o = plain("domain constraint", Some(&schema), None, format!("{} on {}", quote(check), identity),
                     vec![identity.clone()]);
                 o.args = vec![check.clone()];

@@ -144,7 +144,8 @@ class ManagedRattled:
             f'--listen 0.0.0.0:{self.port} --autovacuum off --data "$TEST_TMPDIR/{self.data}"\n'
         ).encode())
         self.process.stdin.close()
-        for _ in range(50):
+        # A busy machine may take a while to start it.
+        for _ in range(600):
             if self.process.poll() is not None:
                 raise RuntimeError("rattled exited during startup")
             try:

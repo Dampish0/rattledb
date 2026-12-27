@@ -70,14 +70,26 @@ impl Traffic {
     }
 }
 
-pub(super) fn exact(raw: &mut TcpStream, budget: Option<(Instant,Duration)>, mut dst: &mut [u8]) -> T<()> {
+/// One read, that a standing timeout (see `Stream::quiet`) doesn't end.
+fn patient(raw: &mut TcpStream, standing: Option<Duration>, dst: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match raw.read(dst) {
+            Err(e) if standing.is_some() && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn exact(raw: &mut TcpStream, budget: Option<(Instant,Duration)>, dst: &mut [u8]) -> T<()> { exact_in(raw,budget,None,dst) }
+
+fn exact_in(raw: &mut TcpStream, budget: Option<(Instant,Duration)>, standing: Option<Duration>, mut dst: &mut [u8]) -> T<()> {
     while !dst.is_empty() {
         if let Some((start,total)) = budget {
             let elapsed = Instant::try_now().map_err(|_| CLOSED)?.duration_since(start);
             let d = total.checked_sub(elapsed).filter(|d| !d.is_zero()).ok_or(CLOSED)?;
             raw.set_read_timeout(Some(d)).map_err(|_| CLOSED)?;
         }
-        let n = raw.read(dst).map_err(|_| CLOSED)?;
+        let n = patient(raw,standing,dst).map_err(|_| CLOSED)?;
         if n == 0 { return Err(CLOSED); }
         dst = dst.get_mut(n..).ok_or(INTERNAL)?;
     }
@@ -178,11 +190,11 @@ impl Stream {
             let n = self.prefix.len();
             hdr.get_mut(..n).ok_or(INTERNAL)?.copy_from_slice(&self.prefix);
             self.prefix.clear();
-            exact(&mut self.raw,self.budget,hdr.get_mut(n..).ok_or(INTERNAL)?)?;
+            exact_in(&mut self.raw,self.budget,self.standing,hdr.get_mut(n..).ok_or(INTERNAL)?)?;
             let [mut kind,_,_,hi,lo] = hdr;
             let len = size(kind,u16::from_be_bytes([hi,lo]),self.rx.is_some())?;
             self.input.resize(len,0);
-            exact(&mut self.raw,self.budget,&mut self.input)?;
+            exact_in(&mut self.raw,self.budget,self.standing,&mut self.input)?;
             if kind == 20 {
                 // A compatibility CCS is only legal between whole handshake
                 // messages, including during the HelloRetryRequest flight.
@@ -278,17 +290,57 @@ impl Stream {
     }
 }
 
+/// How much plaintext one read asks for.
+const AHEAD: usize = 8192;
+
+impl Stream {
+    /// Get more plaintext if all has been read. False at the end of the stream.
+    fn refill(&mut self) -> io::Result<bool> {
+        if self.pos < self.input.len() { return Ok(true); }
+        if self.done {
+            return match self.application() {
+                Ok(()) => Ok(true),
+                Err(_) if self.eof => Ok(false),
+                Err(e) => Err(self.fail(e)),
+            };
+        }
+        loop {
+            match self.gather() {
+                Err(e) if self.standing.is_some() && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Read ahead without TLS, once all that came before has been taken.
+    pub(super) fn gather(&mut self) -> io::Result<bool> {
+        self.pos = 0;
+        self.input.clear();
+        if self.room.len() != AHEAD { self.room.resize(AHEAD,0); }
+        let got = self.raw.read(&mut self.room)?;
+        self.input.extend_from_slice(self.room.get(..got).ok_or_else(invalid)?);
+        Ok(got != 0)
+    }
+
+    /// What has arrived and is still to be read, after waiting for some. Empty
+    /// at the end of the stream, or if nothing is read ahead.
+    pub fn arrived(&mut self) -> io::Result<&[u8]> {
+        if self.failed { return Err(invalid()); }
+        if self.eof || !self.done && !self.ahead || !self.refill()? { return Ok(&[]); }
+        self.input.get(self.pos..).ok_or_else(invalid)
+    }
+
+    /// Count the first `n` bytes of `arrived` as read.
+    pub fn consume(&mut self, n: usize) { self.pos = self.pos.saturating_add(n).min(self.input.len()); }
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.eof || buf.is_empty() { return Ok(0); }
         if self.failed { return Err(invalid()); }
-        if !self.done { return self.raw.read(buf); }
-        if self.pos >= self.input.len() {
-            if let Err(e) = self.application() {
-                if self.eof { return Ok(0); }
-                return Err(self.fail(e));
-            }
-        }
+        if !self.done && !self.ahead { return patient(&mut self.raw,self.standing,buf); }
+        if self.pos >= self.input.len() && !self.done && buf.len() >= AHEAD { return patient(&mut self.raw,self.standing,buf); }
+        if !self.refill()? { return Ok(0); }
         let src = self.input.get(self.pos..).ok_or_else(invalid)?;
         let n = buf.len().min(src.len());
         buf.get_mut(..n).ok_or_else(invalid)?.copy_from_slice(src.get(..n).ok_or_else(invalid)?);

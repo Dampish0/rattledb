@@ -43,17 +43,20 @@ pub(super) fn unit(s: &str) -> &str {
         "millisecond" | "ms" | "msec" | "msecs" => "milliseconds",
         "microsecond" | "us" | "usec" | "usecs" => "microseconds",
         "j" | "jd" => "julian",
-        "quarters" => "quarter",
+        "qtr" => "quarter",
         _ => s,
     }
 }
 
 struct Parts<'a> {
     src: &'a str,
+    years: i128,
     months: i128,
     days: i128,
     time: i128,
     seen: u32,
+    /// There was a time of day such as `10:20`.
+    clock: bool,
 }
 
 fn unsigned(s: &str) -> &str {
@@ -62,6 +65,9 @@ fn unsigned(s: &str) -> &str {
 
 impl Parts<'_> {
     fn bad(&self) -> SqlError { syntax(Interval,self.src) }
+
+    /// Whether the time is more microseconds than an interval holds.
+    fn long(&self) -> bool { self.time < i64::MIN as i128 || self.time > i64::MAX as i128 }
 
     fn mark(&mut self, mask: u32) -> Res<()> {
         if self.seen & mask != 0 { return Err(self.bad()); }
@@ -90,11 +96,16 @@ impl Parts<'_> {
             "milliseconds" => (10,1000), "microseconds" => (11,1),
             _ => return Err(self.bad()),
         };
-        self.mark(1 << bit)?;
+        // PostgreSQL finds a sum that is too large before a repeated unit.
+        // But it reads from the end, so a time of day before the unit is only repeated.
+        let again = self.seen & (1 << bit) != 0;
+        if again && self.clock && bit > 6 { return Err(self.bad()); }
+        self.seen |= 1 << bit;
         let whole = n * scale as i128;
         let frac = f * scale as f64;
         if bit < 4 {
-            self.months += whole + frac.round_ties_even() as i128;
+            self.years += n * (scale as i128 / 12);
+            self.months += frac.round_ties_even() as i128;
         } else if bit <= 6 {
             let remainder = if bit == 4 {
                 self.months += whole;
@@ -112,6 +123,10 @@ impl Parts<'_> {
             } else { frac.round_ties_even() as i128 };
             self.time += whole + extra;
         }
+        let wide = |v: i128| v < i32::MIN as i128 || v > i32::MAX as i128;
+        let alone = if bit < 4 { n * (scale as i128 / 12) } else if bit <= 6 { whole } else { 0 };
+        if wide(alone) || wide(self.years) || wide(self.months) || wide(self.days) || self.long() { return Err(overflow(self.src)); }
+        if again { return Err(self.bad()); }
         Ok(())
     }
 
@@ -121,10 +136,12 @@ impl Parts<'_> {
             let raw = unsigned(word);
             let sign = if word.starts_with('-') { -1 } else { 1 };
             if raw.contains(':') {
-                self.mark(7 << 7)?;
+                self.clock = true;
                 let us = parse::clock(raw,None,q == "minute to second").ok_or_else(|| self.bad())?;
                 if us < 0 { return Err(overflow(self.src)); }
                 self.time += sign * us;
+                if self.long() { return Err(overflow(self.src)); }
+                self.mark(7 << 7)?;
             } else if let Some((a,b)) = raw.split_once('-') {
                 let m = b.parse::<i32>().map_err(|_| self.bad())?;
                 if m < 0 || m > 11 { return Err(overflow(self.src)); }
@@ -183,32 +200,52 @@ impl Parts<'_> {
     }
 }
 
+/// `1y2mon` with a space where the next number starts. Only after the units
+/// that are also words of a date: `10ms5us` stays wrong, as in PostgreSQL.
+fn apart(s: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() && matches!(word.as_str(),"d" | "h" | "m" | "s" | "y" | "mon" | "dec") { out.push(' '); }
+        if c.is_ascii_alphabetic() { word.push(c); } else { word.clear(); }
+        out.push(c);
+    }
+    out
+}
+
 /// Parse an interval with a SQL field qualifier such as "day" or "hour to second".
 /// An empty qualifier selects the full interval range.
 pub fn parse_interval(src: &str, qualifier: &str) -> Res<Temporal> {
     if src.len() > 128 || qualifier.len() > 32 { return Err(syntax(Interval,src)); }
     // Only the ISO 8601 form is read as it stands.
     let lower = src.trim().to_ascii_lowercase();
-    let text = if lower.starts_with('p') { lower } else { parse::spaced(&lower) };
+    let text = if lower.starts_with('p') { lower } else { apart(&parse::spaced(&lower)) };
     let q = qualifier.trim().to_ascii_lowercase();
-    let mut p = Parts { src,months:0,days:0,time:0,seen:0 };
+    let mut p = Parts { src,years:0,months:0,days:0,time:0,seen:0,clock:false };
     let s = text.as_str();
     if matches!(s,"infinity" | "+infinity" | "-infinity") { return infinite(Interval,s.starts_with('-')); }
     if let Some(iso) = s.strip_prefix('p').filter(|_| src.trim_start().starts_with(['p','P'])) {
         if let Some((a,b)) = iso.split_once('t') {
             if !a.is_empty() { p.iso(a,false)?; }
-            p.iso(b,true)?;
+            if b.is_empty() { p.seen |= 1; } else { p.iso(b,true)?; }
         } else { p.iso(iso,false)?; }
     } else {
         let body = s.strip_prefix('@').unwrap_or(s).trim();
         if let Some(v) = body.strip_suffix("ago") {
             p.standard(v,&q)?;
+            p.years = -p.years;
             p.months = -p.months;
             p.days = -p.days;
             p.time = -p.time;
         } else { p.standard(body,&q)?; }
     }
     if p.seen == 0 { return Err(p.bad()); }
+    // As in PostgreSQL, a field that is too large by itself is one mistake and
+    // years that are too many months are another.
+    let wide = |v: i128| v < i32::MIN as i128 || v > i32::MAX as i128;
+    if wide(p.years) || wide(p.months) { return Err(overflow(src)); }
+    p.months += p.years * 12;
+    if wide(p.months) { return Err(range(Interval)); }
     match q.as_str() {
         "year" | "year to month" | "month" => {
             if q == "year" { p.months = p.months / 12 * 12; }

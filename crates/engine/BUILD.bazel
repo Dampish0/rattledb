@@ -6,7 +6,7 @@ rattle_library(
     const_eval = True,
     visibility = ["//visibility:public"],
     deps = [
-        "//crates/btree", "//crates/auth", "//crates/am",
+        "//crates/btree", "//crates/columns", "//crates/auth", "//crates/am",
         "//crates/repl",
         "//crates/plpgsql",
         "//crates/sql",

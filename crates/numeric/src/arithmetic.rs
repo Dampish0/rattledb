@@ -26,14 +26,14 @@ impl Numeric {
         }
         let scale = places.max(0);
         let keep = (self.weight + 1) * 4 + places;
-        if self.is_zero() || keep >= self.digits.len() as i32 * 4 {
+        if self.is_zero() || keep >= self.digits().len() as i32 * 4 {
             return Self { dscale: scale, ..self.clone() };
         }
         if keep < 0 {
             return Self::zero(scale);
         }
         let n = ((keep + 3) / 4) as usize;
-        let mut digits = self.digits.get(..n).unwrap_or_default().to_vec();
+        let mut digits = self.digits().get(..n).unwrap_or_default().to_vec();
         let unit = match keep % 4 {
             1 => 1000,
             2 => 100,
@@ -49,7 +49,7 @@ impl Numeric {
             }
         }
         let carry = nearest && up && increment(&mut digits, unit);
-        Self::finite(self.negative(), self.weight + if carry { 1 } else { 0 }, scale, digits)
+        Self::finite(self.negative(), self.weight + if carry { 1 } else { 0 }, scale, &digits)
     }
 
     /// Round halves away from zero. Negative places round left of the point.
@@ -82,6 +82,11 @@ impl Numeric {
         if !(-1000..=1000).contains(&s) {
             return Err(SqlError::new("22023", format!("NUMERIC scale {} must be between -1000 and 1000", s)));
         }
+        self.fit(p, s)
+    }
+
+    /// Round to `s` decimals and refuse more than `p` digits in all.
+    pub(super) fn fit(&self, p: i32, s: i32) -> Result<Self, SqlError> {
         let x = self.quantize(s, true);
         if x.is_nan() || x.is_zero() || (x.is_finite() && x.exponent() < p - s) {
             return Ok(x);
@@ -98,7 +103,7 @@ impl Numeric {
 
     pub(super) fn sum(&self, rhs: &Self) -> Self {
         if !self.is_finite() || !rhs.is_finite() {
-            if self.is_nan() || rhs.is_nan() || (!self.is_finite() && !rhs.is_finite() && self.kind != rhs.kind) {
+            if self.is_nan() || rhs.is_nan() || (!self.is_finite() && !rhs.is_finite() && self.kind() != rhs.kind()) {
                 return Self::empty(Nan);
             }
             return if self.is_finite() { rhs.clone() } else { self.clone() };
@@ -108,7 +113,7 @@ impl Numeric {
         if b.is_zero() {
             return Self { dscale: scale, ..a.clone() };
         }
-        let sign = if a.kind == b.kind { 1 } else { -1 };
+        let sign = if a.kind() == b.kind() { 1 } else { -1 };
         let mut carry = 0;
         let low = a.low().min(b.low());
         let mut out = Vec::with_capacity((a.weight - low + 2) as usize);
@@ -121,7 +126,7 @@ impl Numeric {
             out.push(1);
         }
         out.reverse();
-        Self::finite(a.negative(), a.weight + carry, scale, out)
+        Self::finite(a.negative(), a.weight + carry, scale, &out)
     }
 
     /// Addition retains the larger input scale.
@@ -148,10 +153,10 @@ impl Numeric {
         if self.is_zero() || rhs.is_zero() {
             return Self::zero(scale);
         }
-        let mut columns = vec![0u64; self.digits.len() + rhs.digits.len()];
-        for (i, a) in self.digits.iter().enumerate() {
+        let mut columns = vec![0u64; self.digits().len() + rhs.digits().len()];
+        for (i, a) in self.digits().iter().enumerate() {
             if *a != 0 {
-                for (col, b) in columns.iter_mut().skip(i + 1).zip(rhs.digits.iter()) {
+                for (col, b) in columns.iter_mut().skip(i + 1).zip(rhs.digits().iter()) {
                     *col += *a as u64 * *b as u64;
                 }
             }
@@ -164,7 +169,7 @@ impl Numeric {
             carry /= 10000;
         }
         groups.reverse();
-        Self::finite(neg, self.weight + rhs.weight + 1, scale, groups)
+        Self::finite(neg, self.weight + rhs.weight + 1, scale, &groups)
     }
 
     /// Multiply exactly, rounding only at PostgreSQL's display-scale limit.
@@ -204,7 +209,7 @@ impl Numeric {
         }
         let n = count as usize;
         let mut result = Vec::with_capacity(n);
-        if rhs.digits.len() == 1 {
+        if rhs.digits().len() == 1 {
             let mut carry = 0;
             let divisor = rhs.digit(0);
             for i in 0..n {
@@ -223,7 +228,7 @@ impl Numeric {
                 result.push(divide_group(window, &b)?);
             }
         }
-        Ok(Self::finite(neg, w, scale, result).quantize(scale, nearest))
+        Ok(Self::finite(neg, w, scale, &result).quantize(scale, nearest))
     }
 
     /// SQL /, choosing at least 16 significant digits by leading groups.
@@ -258,7 +263,7 @@ impl Numeric {
 fn normalized(x: &Numeric, factor: i32, leading: bool) -> Vec<i32> {
     let mut carry = 0;
     let mut out = Vec::new();
-    for d in x.digits.iter().rev() {
+    for d in x.digits().iter().rev() {
         carry += *d as i32 * factor;
         out.push(carry % BASE);
         carry /= BASE;

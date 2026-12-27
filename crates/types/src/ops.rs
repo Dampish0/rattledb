@@ -84,6 +84,9 @@ pub fn type_of(value: &Value) -> Type {
         Value::Xml(_) => Type::Xml,
         Value::Geo(g) => Type::of_geo(g.kind()),
         Value::Xid(_) => Type::Xid,
+        Value::Xid8(_) => Type::Xid8,
+        Value::Snapshot(old,_) => if *old { Type::TxidSnapshot } else { Type::Snapshot },
+        Value::Lsn(_) => Type::Lsn,
         Value::Tid(..) => Type::Tid,
 
         Value::Timetz(..) => Type::Timetz,
@@ -157,6 +160,7 @@ pub fn arithmetic(op: ArithmeticOp, a: &Value, b: &Value) -> Result<Value, SqlEr
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::Money(_), _) | (_, Value::Money(_)) => crate::money::arithmetic(op, a, b),
+        (Value::Lsn(_), _) | (_, Value::Lsn(_)) => crate::lsn::arithmetic(op, a, b),
         (Value::Int2(x),Value::Int2(y)) => builtins::numbers::int2(op.symbol(),*x,*y).map(Value::Int2),
         (Value::Float4(x),Value::Float4(y)) => builtins::numbers::real(op.symbol(),*x,*y).map(Value::Float4),
         (Value::Int4(x), Value::Int4(y)) => {
@@ -251,9 +255,22 @@ pub fn timetz_key(t: &crate::Temporal, zone: &crate::Zone) -> (i128, i32) {
 ///
 /// Text compares by bytes, which is PostgreSQL's order under the "C" collation.
 pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
+    // Sorts and joins mostly compare these, millions of times.
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
+        (Value::Int4(x), Value::Int4(y)) => Ok(Some(x.cmp(y))),
+        (Value::Int8(x), Value::Int8(y)) => Ok(Some(x.cmp(y))),
+        (Value::Number(x), Value::Number(y)) => Ok(Some(x.cmp(y))),
+        (Value::Temporal(x), Value::Temporal(y)) => Ok(Some(x.cmp(y))),
+        _ => compare_any(a, b),
+    }
+}
+
+/// `compare` for values of all types.
+fn compare_any(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
     let ordering = match (a, b) {
         (Value::Null, _) | (_, Value::Null) => return Ok(None),
-        (Value::Timetz(x,z),Value::Timetz(y,w)) => timetz_key(x,z).cmp(&timetz_key(y,w)),
+        (Value::Timetz(x),Value::Timetz(y)) => timetz_key(&x.0,&x.1).cmp(&timetz_key(&y.0,&y.1)),
         (Value::Temporal(x), Value::Temporal(y)) => x.cmp(y),
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
         (Value::TsVector(x), Value::TsVector(y)) => x.compare(y),
@@ -261,7 +278,7 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         (Value::Enum(a,x,_),Value::Enum(b,y,_)) if a == b => x.cmp(y),
         // An anonymous row compares with a row of any type.
         (Value::Record(a,x,_),Value::Record(b,y,_)) if a == b || *a == 2249 || *b == 2249 => {
-            for ((_,l),(_,r)) in x.iter().zip(y) {
+            for ((_,l),(_,r)) in x.iter().zip(y.iter()) {
                 let ord = compare(l,r)?.unwrap_or_else(|| l.is_null().cmp(&r.is_null()));
                 if ord != Ordering::Equal { return Ok(Some(ord)); }
             }
@@ -296,13 +313,16 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         // SQL has no comparison of xml values; this only keeps sorting total.
         (Value::Xml(x),Value::Xml(y)) => x.cmp(y),
         (Value::Xid(x),Value::Xid(y)) => x.cmp(y),
+        (Value::Xid8(x),Value::Xid8(y)) => x.cmp(y),
+        (Value::Lsn(x),Value::Lsn(y)) => x.cmp(y),
+        // The same for these.
+        (Value::Snapshot(_,x),Value::Snapshot(_,y)) => (x.xmin,x.xmax,&x.xip).cmp(&(y.xmin,y.xmax,&y.xip)),
         // `xid = integer` compares the integer's 32 bits, as PostgreSQL does.
         (Value::Xid(x),Value::Int4(y)) => x.cmp(&(*y as u32)),
         (Value::Int4(x),Value::Xid(y)) => (*x as u32).cmp(y),
         (Value::Tid(a,b),Value::Tid(c,d)) => (a,b).cmp(&(c,d)),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Bpchar(x), Value::Bpchar(y)) => x.trim_end_matches(' ').cmp(y.trim_end_matches(' ')),
-        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Bpchar(x), Value::Bpchar(y)) => if x == y { Ordering::Equal } else { unpadded(x).cmp(unpadded(y)) },
         // The same folding as SQL's lower().
         (Value::Citext(x), Value::Citext(y)) =>
             x.bytes().map(|b| b.to_ascii_lowercase()).cmp(y.bytes().map(|b| b.to_ascii_lowercase())),
@@ -320,6 +340,14 @@ pub fn compare(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
         },
     };
     Ok(Some(ordering))
+}
+
+/// A `char(n)` without the blanks that pad it, which take no part in a
+/// comparison. The order of UTF-8 bytes is that of the characters.
+fn unpadded(s: &str) -> &[u8] {
+    let bytes = s.as_bytes();
+    let end = bytes.iter().rposition(|b| *b != b' ').map_or(0, |n| n.saturating_add(1));
+    bytes.get(..end).unwrap_or(bytes)
 }
 
 /// Rounds to the nearest integer, with ties to even, as C's `rint` does by default.
@@ -394,6 +422,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
             let target = Type::scalar(oid).ok_or_else(|| cannot_cast(from,to))?;
             crate::arrays::map(a,target,|v| cast_in(v,*t,target,clock))
         }
+        (Value::Xid8(x),Type::Xid) => Ok(Value::Xid(*x as u32)),
         (Value::Money(c),Type::Numeric) => crate::money::to_numeric(*c).map(Value::Number),
         (Value::Number(n),Type::Money) => crate::money::from_numeric(n).map(Value::Money),
         (Value::Int4(n),Type::Money) => crate::money::from_integer(i64::from(*n)).map(Value::Money),
@@ -407,7 +436,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         },
         (Value::Macaddr(x),Type::Macaddr8) => Ok(Value::Macaddr8(x.expand())),
         (Value::Hstore(h),Type::Json) => json::Json::parse(&h.json(false)).map(Value::Json),
-        (Value::Hstore(h),Type::Jsonb) => json::Jsonb::parse(&h.json(false)).map(Value::Jsonb),
+        (Value::Hstore(h),Type::Jsonb) => json::Jsonb::parse(&h.json(false)).map(Value::jsonb),
         (Value::Array(Type::Text,a),Type::Hstore) => crate::hstore_from_array(a).map(Value::Hstore),
         (Value::Bit(x),Type::Varbit) => Ok(Value::Varbit(x.clone())),
         (Value::Varbit(x),Type::Bit) => Ok(Value::Bit(x.clone())),
@@ -450,9 +479,9 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         (Value::Number(d), Type::Int4) => d.to_i32().map(Value::Int4),
         (Value::Number(d), Type::Int8) => d.to_i64().map(Value::Int8),
         (Value::Number(d), Type::Float8) => d.to_f64().map(Value::Float8),
-        (Value::Timetz(t,_), Type::Time) => Ok(Value::Temporal(*t)),
+        (Value::Timetz(t), Type::Time) => Ok(Value::Temporal(t.0)),
         (Value::Temporal(t), Type::Timetz) => Ok(t.cast(crate::TimeKind::Time,clock.zone)?
-            .map(|v| Value::Timetz(v,t.timetz_zone(clock))).unwrap_or(Value::Null)),
+            .map(|v| Value::timetz(v,t.timetz_zone(clock))).unwrap_or(Value::Null)),
         (Value::Temporal(t), _) => Ok(t.cast(to.temporal().ok_or_else(|| cannot_cast(from, to))?, clock.zone)?
             .map(Value::Temporal).unwrap_or(Value::Null)),
         // An OID names a configuration or dictionary whether or not one has it.
@@ -462,7 +491,7 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         }
         (Value::Enum(_, oid, _), Type::Int4) => Ok(Value::Int4(*oid as i32)),
         (Value::Enum(_, oid, _), Type::Int8) => Ok(Value::Int8(i64::from(*oid))),
-        (Value::Json(j), Type::Jsonb) => json::Jsonb::parse(j.as_str()).map(Value::Jsonb),
+        (Value::Json(j), Type::Jsonb) => json::Jsonb::parse(j.as_str()).map(Value::jsonb),
         (Value::Jsonb(j), Type::Json) => json::Json::parse(&j.to_string()).map(Value::Json),
         (Value::Jsonb(j), _) => match j.kind() {
             "null" => Ok(Value::Null),
@@ -507,10 +536,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refilled_value_is_the_other_one() {
+        let long = "long ".repeat(100);
+        let all = [Value::Null,Value::Int4(-5),Value::Int8(1 << 40),Value::Float8(0.5),Value::Bool(true),Value::Text(String::new()),
+            Value::Text(String::from("short")),Value::Text(long)];
+        for from in &all {
+            for to in &all {
+                let mut v = from.clone();
+                v.refill(to);
+                assert!(v == *to);
+            }
+        }
+        // A short text doesn't keep the memory of a long one.
+        let mut v = Value::Text("x".repeat(10_000));
+        v.write_text("y");
+        assert!(matches!(&v,Value::Text(t) if t == "y" && t.capacity() < 1_000));
+    }
+
+    #[test]
     fn value_stays_small() {
-        // A timetz carries its Zone inline; POSIX rules held by value must not grow every Value.
+        // Scans, sorts and joins hold millions of values.
         let size = std::mem::size_of::<Value>();
-        assert!(size <= 80, "size_of::<Value>() = {}", size);
+        assert!(size <= 32, "size_of::<Value>() = {}", size);
     }
 
     #[test]

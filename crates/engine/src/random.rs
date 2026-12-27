@@ -106,6 +106,20 @@ fn between(state: &mut (u64,u64),low: i64,high: i64) -> Result<i64,SqlError> {
 }
 
 impl Engine {
+    /// `wanted` of the numbers below `count`, each at most once, in a random order.
+    pub(super) fn random_places(&self,count: usize,wanted: usize) -> Result<Vec<usize>,SqlError> {
+        let mut places: Vec<usize> = (0..count).collect();
+        self.draw(|state| {
+            let last = count.saturating_sub(1);
+            for i in 0..wanted.min(count) {
+                let from = i.saturating_add(usize::try_from(below(state,last.saturating_sub(i) as u64)).unwrap_or(0));
+                if from < places.len() && i < places.len() { places.swap(i,from); }
+            }
+        })?;
+        places.truncate(wanted);
+        Ok(places)
+    }
+
     fn draw<T>(&self,f: impl FnOnce(&mut (u64,u64)) -> T) -> Result<T,SqlError> {
         let mut state = self.settings.prng.lock().map_err(|_| SqlError::new("XX000","random state lost".to_string()))?;
         if *state == (0,0) {

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -41,7 +42,9 @@ def server(root, stop=signal.SIGTERM, env=None, buffers="2"):
         proc = subprocess.Popen([*cmd, root / "db", *archive], stdout=out, stderr=out,
                                 env=None if env is None else {**os.environ, **env})
         try:
-            deadline = time.monotonic() + 60
+            # With two buffers, taking back many index pairs syncs the log for
+            # almost every page: 15,000 took 36 s on a busy machine.
+            deadline = time.monotonic() + 300
             while proc.poll() is None and time.monotonic() < deadline:
                 if b"listening on" in log.read_bytes():
                     break
@@ -655,6 +658,7 @@ def verify(c, committed, pending, audit=False, copied=()):
     assert query(c, "select has_table_privilege('ledger_reader','ledger','SELECT')").rows == [['t']]
     assert query(c, "select has_table_privilege('ledger_reader','ledger','DELETE')").rows == [['f']]
     assert query(c, "select count(*) from pg_namespace where nspname='abandoned'").rows == [["0"]]
+    assert query(c, "select count(*) from pg_roles where rolname='abandoned_role'").rows == [["0"]]
     assert query(c, "select * from durable.marker").rows == [["1"]]
     assert query(c, "select * from typed").rows == [
         ["123456789012345678901234567890123456789.460", "2024-01-01 00:00:00+00", '{"a": 2}']]
@@ -755,11 +759,10 @@ def crash(root, n, audit=False):
                         copied.append(i)
                 else:
                     query(c, "create schema abandoned; create table abandoned.docs(x int); create table transient(i int); insert into transient values(1)", "T")
-                    if mode == 1:
-                        # Until it changes an older object the block keeps its
-                        # writes to itself, and the UPDATE would touch no page.
-                        query(c, "alter table total add extra int", "T")
-                    operations = ["alter table payload add extra int default 7",
+                    # A block keeps its changes to itself until COMMIT and would
+                    # touch no page. After CREATE ROLE it writes them at once.
+                    query(c, "create role abandoned_role", "T")
+                    operations = ["alter table payload alter i type bigint",
                                   "update payload set v=repeat('z',800)", "truncate payload"]
                     mid[mode] += interrupt(proc, c, operations[mode])
             if i % 10 == 0:
@@ -769,8 +772,9 @@ def crash(root, n, audit=False):
             error(c, "insert into ledger values(2)", "23505")
     if n >= 7:
         assert copies and before_sync and sync_races
-    if n >= 100:
-        assert all(mid), mid
+    # Even a short run must have interrupted some page work.
+    # TRUNCATE takes new files, so it's often done before the kill.
+    assert all(mid[:2]) if n >= 100 else any(mid) or n < 30, mid
     print("pre-Sync kills", before_sync, "Sync races", sync_races, "interrupted COPY", copies, "answered", len(copied))
     print(n, "kills passed,", acks, "ACKs,", len(committed) - acks, "unacknowledged commits")
 
@@ -977,6 +981,120 @@ def readers(root):
     print("old readers, partial writer, restart and index passed")
 
 
+def first_images(root, rounds=8):
+    """A database of 70 MB answers at once after a start, while its image is made in the background. Sessions log
+    in, change rows and definitions meanwhile, and the server is stopped or killed at any time of it. Each image
+    is compared with the store."""
+    import threading
+    root.mkdir()
+    n = 150000
+    held = {}  # the rows of `big` that differ from the first ones: id -> v, or None if it's gone
+    with server(root, buffers="4000"), connect(120) as c:
+        query(c, f"create table big(id int primary key, v int, pad text); "
+                 f"insert into big select g, 0, repeat('p', 300) from generate_series(1,{n}) g; create index on big(v, id); "
+                 "create table long(id int primary key, body text); "
+                 "insert into long select g, repeat(md5(g::text), 1500) from generate_series(1,60) g; "
+                 "create table log(k serial, what text); create view seen as select count(*) from log")
+    def work(seed, seconds, lock, done):
+        rng, end = random.Random(seed), time.monotonic() + seconds
+        try:
+            while time.monotonic() < end:
+                with connect(60) as w:
+                    for _ in range(rng.randrange(1, 12)):
+                        # Each session has ids of its own.
+                        i = rng.randrange(1, n // 4) * 4 + seed % 4
+                        v = rng.randrange(1, 1 << 30)
+                        what = rng.randrange(12)
+                        if what < 6:
+                            sql, new = f"update big set v = {v}, pad = pad || 'u' where id = {i}", v
+                            if held.get(i, 0) is None:
+                                sql = f"insert into big values({i},{v},'new')"
+                        elif what < 9:
+                            sql, new = f"delete from big where id = {i}", None
+                        elif what == 9:
+                            query(w, f"begin; delete from big where id between {i} and {i + 50}", "T")
+                            query(w, "rollback")
+                            continue
+                        elif what == 10 and seed % 3 == 0:
+                            query(w, "vacuum big")
+                            continue
+                        elif what == 10:
+                            t = f"side{seed}"
+                            query(w, f"drop table if exists {t}; create table {t}(id int primary key, b text); "
+                                     f"insert into {t} select g, 'x' from generate_series(1,500) g; create index on {t}(b)")
+                            query(w, f"truncate {t}; insert into {t} values(1,'after')")
+                            assert query(w, f"select * from {t}").rows == [["1", "after"]]
+                            continue
+                        else:
+                            query(w, f"insert into log(what) values('{seed}'); update long set body = body || 'z' where id = {seed % 60 + 1}")
+                            assert query(w, "select count(*) > 0 from log").rows == [["t"]]
+                            continue
+                        with lock:
+                            unsure[i] = (held.get(i, 0), new)
+                        query(w, sql)
+                        with lock:
+                            held[i] = new
+                            unsure.pop(i)
+                        if new is not None:
+                            assert query(w, f"select v from big where id = {i}").rows == [[str(new)]], i
+            done.append(seed)
+        except (OSError, pgclient.ProtocolError):
+            pass  # the server is gone
+        except BaseException as e:
+            done.append(repr(e))
+    unsure = {}
+    for turn in range(rounds):
+        env = {"RATTLEDB_SNAPSHOT_CHECK": "1"} if turn % 3 != 2 else None
+        with server(root, buffers="4000", env=env) as proc:
+            with connect(60) as c:
+                assert query(c, "select 1").rows == [["1"]]
+                # What is unsure since the kill is one or the other.
+                for i, both in list(unsure.items()):
+                    rows = query(c, f"select v from big where id = {i}").rows
+                    now = int(rows[0][0]) if rows else None
+                    assert now in both, (i, now, both)
+                    held[i] = now
+                unsure.clear()
+            lock, done = threading.Lock(), []
+            stops = turn % 2 == 0
+            seconds = random.uniform(.5, 2.5) if stops else 60
+            threads = [threading.Thread(target=work, args=(turn * 4 + s, seconds, lock, done)) for s in range(4)]
+            for t in threads:
+                t.start()
+            if stops:
+                # A block doesn't keep others out, whatever its client does. It waits for the image, so the
+                # sessions above have to be at work by now.
+                with connect(60) as c, connect(20) as o:
+                    query(c, "begin; select 1", "T")
+                    query(o, f"update big set v = v where id = {n}")
+                    query(c, "commit")
+            else:
+                time.sleep(random.uniform(.05, 2.5))
+                proc.kill()
+                assert proc.wait(30) == -signal.SIGKILL
+            for t in threads:
+                t.join(120)
+            assert (len(done) == 4 if stops else True) and all(isinstance(d, int) for d in done), done
+            if stops:
+                with connect(60) as c:
+                    query(c, "set enable_seqscan = off")
+                    gone = sum(v is None for v in held.values())
+                    want = [[str(n - gone), str(sum(v or 0 for v in held.values()))]]
+                    assert query(c, "select count(*), sum(v) from big").rows == want
+                    assert query(c, "select count(*) from (select v, id from big where v >= 0 order by v, id) q").rows == [want[0][:1]]
+                    query(c, "vacuum big")
+            log = (root / "log").read_text()
+            assert "disabled" not in log and "offline" not in log and "panicked" not in log, log
+    # Stopped before the image is there.
+    for _ in range(3):
+        with server(root, buffers="4000"):
+            with connect() as c:
+                query(c, "select 1")
+            stop = time.monotonic()
+        assert time.monotonic() - stop < 3, "the stop waits for the image"
+    print("first images beside commits, definitions, stops and kills passed,", len(held), "rows changed")
+
+
 def copy_rows(conn, table, data):
     """COPY FROM inside a block."""
     conn._send(b"Q", f"copy {table} from stdin\0".encode())
@@ -1112,6 +1230,58 @@ def bulk(root):
         query(c, "commit")
         assert query(o, "select k,v from small order by k").rows == [["1","8"],["2","8"]]
     print("bulk insert/update autocommit, in blocks, savepoints, RR and concurrent writers passed")
+
+
+def killed_loads(root, rounds=9):
+    """Kill while a COPY into an empty table with two indexes, a CREATE INDEX
+    or an INSERT ... SELECT commits: all of it is there or nothing, all of it
+    if it was acknowledged, and the indexes have just the rows of the table."""
+    rows = 30000
+    data = "".join(f"{n * 7 % rows}\t{n % 11}\t{'x' * (n % 90)}\n" for n in range(rows))
+    whole = [[str(rows), str(rows * (rows - 1) // 2)]]
+    keeps, waits = 0, [.05]
+    root.mkdir()
+    for r in range(rounds):
+        kind, at = ("copy", "index", "select")[r % 3], root / f"r{r}"
+        at.mkdir()
+        with server(at, buffers="300") as proc, connect(120) as c:
+            query(c, "create table src(a int, b int, c text); create table t(a int primary key, b int, c text); create index tb on t(b)")
+            query(c, "begin", "T")
+            copy_rows(c, "src", data)
+            query(c, "commit")
+            started = time.monotonic()
+            query(c, "create table try as select * from src; create index on try(c, a)")
+            waits.append(time.monotonic() - started)
+            if kind == "copy":
+                query(c, "begin", "T")
+                copy_rows(c, "t", data)
+                c._send(b"Q", b"commit\0")
+            else:
+                c._send(b"Q", {"index": b"create index si on src(c, a)\0", "select": b"insert into t select * from src\0"}[kind])
+            time.sleep(random.uniform(0, max(waits)))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = bool(received_tag(c))
+        with server(at, buffers="300"), connect(120) as c:
+            query(c, "set enable_seqscan = off")
+            assert query(c, "select count(*), sum(a) from src").rows == whole
+            made = query(c, "select count(*) from pg_class where relname = 'si'").rows == [["1"]]
+            if not made:
+                query(c, "create index si on src(c, a)")
+            assert query(c, "select count(*), sum(a) from (select a from src where c >= '' order by c, a) s").rows == whole
+            seen = query(c, "select count(*), coalesce(sum(a), 0) from t").rows
+            assert seen in ([["0", "0"]], whole), seen
+            assert query(c, "select count(*), coalesce(sum(a), 0) from t where a >= 0").rows == seen
+            assert query(c, "select count(*), coalesce(sum(a), 0) from t where b >= 0").rows == seen
+            kept = made if kind == "index" else seen == whole
+            assert kept or not done, (kind, done)
+            keeps += kept
+            if seen != whole:
+                query(c, "insert into t select * from src")
+            assert query(c, "select count(*), sum(a) from t where b >= 0").rows == whole
+            error(c, "insert into t values (5, 0, '')", "23505")
+        shutil.rmtree(at)
+    print(f"{rounds} kills during loads and index builds passed, {keeps} were kept")
 
 
 def concurrent(root):
@@ -1692,6 +1862,7 @@ if __name__ == "__main__":
         elif mode == "restart":
             restart(root)
             search_names(root / "names")
+            first_images(root / "first")
         elif mode == "dml":
             dml(root, int(sys.argv[2]) if len(sys.argv) > 2 else 30)
         elif mode == "analyze":
@@ -1704,6 +1875,7 @@ if __name__ == "__main__":
             concurrent(root)
         elif mode == "bulk":
             bulk(root)
+            killed_loads(root / "loads")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
         elif mode == "upserts":

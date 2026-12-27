@@ -1,0 +1,458 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create schema od;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+set search_path = od, public;
+--
+tag: SET
+
+=== #3 (line 5)
+create function od.lt(int, int) returns bool language sql immutable as 'select $1 < $2';
+--
+tag: CREATE FUNCTION
+
+=== #4 (line 6)
+create function od.twice(int) returns int language sql immutable as 'select $1 * 2';
+--
+tag: CREATE FUNCTION
+
+=== #5 (line 7)
+create operator od.===> (leftarg = int, rightarg = int, function = od.lt);
+--
+tag: CREATE OPERATOR
+
+=== #6 (line 8)
+create operator od.!! (rightarg = int, function = od.twice);
+--
+tag: CREATE OPERATOR
+
+=== #7 (line 9)
+create domain public.op_dm as int check (value ===> 10);
+--
+tag: CREATE DOMAIN
+
+=== #8 (line 10)
+create domain public.op_dd as int default (!! 3);
+--
+tag: CREATE DOMAIN
+
+=== #9 (line 11)
+create domain public.op_dq as int check (value operator(od.===>) 10 and not value ===> 0);
+--
+tag: CREATE DOMAIN
+
+=== #10 (line 12)
+create domain public.op_da as int;
+--
+tag: CREATE DOMAIN
+
+=== #11 (line 13)
+alter domain public.op_da add constraint z check ((value + 1) ===> 10);
+--
+tag: ALTER DOMAIN
+
+=== #12 (line 14)
+create table public.op_t(a int, b int check (b ===> 10), d public.op_dd, n int default (!! 4), g int generated always as (!! a) stored);
+--
+tag: CREATE TABLE
+
+=== #13 (line 15)
+create table public.op_p(a int);
+--
+tag: CREATE TABLE
+
+=== #14 (line 16)
+insert into public.op_p values (1), (20);
+--
+tag: INSERT 0 2
+
+=== #15 (line 17)
+create policy p1 on public.op_p using (a ===> 10);
+--
+tag: CREATE POLICY
+
+=== #16 (line 18)
+create policy p2 on public.op_p as restrictive using (a ===> (select 15));
+--
+tag: CREATE POLICY
+
+=== #17 (line 19)
+alter table public.op_p enable row level security;
+--
+tag: ALTER TABLE
+
+=== #18 (line 20)
+create role operator_paths_r;
+--
+tag: CREATE ROLE
+
+=== #19 (line 21)
+grant select on public.op_p to operator_paths_r;
+--
+tag: GRANT
+
+=== #20 (line 22)
+create view public.op_v as select a, a ===> 10 as x, !! a as y, 1 + 2 ===> 3 * 4 as z from public.op_p where a ===> 30 or !! a ===> 50;
+--
+tag: CREATE VIEW
+
+=== #21 (line 23)
+create view public.op_j as select l.a, r.a as b from public.op_p l join public.op_p r on l.a ===> r.a;
+--
+tag: CREATE VIEW
+
+=== #22 (line 24)
+create function public.op_df(x int default (!! 5), y bool default (3 ===> 2)) returns text language sql as 'select x::text || y::text';
+--
+tag: CREATE FUNCTION
+
+=== #23 (line 25)
+create function public.op_at(x int) returns bool language sql begin atomic select x ===> 10 and not x ===> 2; end;
+--
+tag: CREATE FUNCTION
+
+=== #24 (line 26)
+create function public.op_re(x int) returns int language sql return !! x + (select max(a) from public.op_p where a ===> 10);
+--
+tag: CREATE FUNCTION
+
+=== #25 (line 27)
+create function public.op_tf() returns trigger language plpgsql as 'begin raise notice ''fired for %'', new.a; return new; end';
+--
+tag: CREATE FUNCTION
+
+=== #26 (line 28)
+create trigger op_tr before insert on public.op_t for each row when (new.a ===> 2 and !! new.a ===> 100) execute function public.op_tf();
+--
+tag: CREATE TRIGGER
+
+=== #27 (line 29)
+reset search_path;
+--
+tag: RESET
+
+=== #28 (line 30)
+select 1 ===> 2;
+--
+ERROR 42883 operator does not exist: integer ===> integer [position 10]
+
+=== #29 (line 31)
+select op_df(), op_at(5), op_at(1), op_at(20), op_re(3);
+--
+columns: op_df (text 25) | op_at (bool 16) | op_at (bool 16) | op_at (bool 16) | op_re (int4 23)
+row: 10false | t | f | f | 8
+tag: SELECT 1
+
+=== #30 (line 32)
+insert into op_t(a) values (0), (5);
+--
+notice: NOTICE 00000 fired for 0
+tag: INSERT 0 2
+
+=== #31 (line 33)
+delete from op_t;
+--
+tag: DELETE 2
+
+=== #32 (line 34)
+select 5::op_dm;
+--
+columns: op_dm (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #33 (line 35)
+select 20::op_dm;
+--
+ERROR 23514 value for domain op_dm violates check constraint "op_dm_check"
+
+=== #34 (line 36)
+select 5::op_dq;
+--
+columns: op_dq (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #35 (line 37)
+select 20::op_dq;
+--
+ERROR 23514 value for domain op_dq violates check constraint "op_dq_check"
+
+=== #36 (line 38)
+select (-1)::op_dq;
+--
+ERROR 23514 value for domain op_dq violates check constraint "op_dq_check"
+
+=== #37 (line 39)
+select 20::op_da;
+--
+ERROR 23514 value for domain op_da violates check constraint "z"
+
+=== #38 (line 40)
+insert into op_t(a) values (1) returning *;
+--
+notice: NOTICE 00000 fired for 1
+columns: a (int4 23) | b (int4 23) | d (int4 23) | n (int4 23) | g (int4 23)
+row: 1 | NULL | 6 | 8 | 2
+tag: INSERT 0 1
+
+=== #39 (line 41)
+insert into op_t(a, b) values (1, 20);
+--
+notice: NOTICE 00000 fired for 1
+ERROR 23514 new row for relation "op_t" violates check constraint "op_t_b_check"
+
+=== #40 (line 42)
+select * from op_v order by 1;
+--
+columns: a (int4 23) | x (bool 16) | y (int4 23) | z (bool 16)
+row: 1 | t | 2 | t
+row: 20 | f | 40 | t
+tag: SELECT 2
+
+=== #41 (line 43)
+select * from op_j;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 20
+tag: SELECT 1
+
+=== #42 (line 44)
+set role operator_paths_r;
+--
+tag: SET
+
+=== #43 (line 45)
+select * from op_p;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #44 (line 46)
+reset role;
+--
+tag: RESET
+
+=== #45 (line 48)
+create schema od2;
+--
+tag: CREATE SCHEMA
+
+=== #46 (line 49)
+create function od2.gt(int, int) returns bool language sql immutable as 'select $1 > $2';
+--
+tag: CREATE FUNCTION
+
+=== #47 (line 50)
+create operator od2.===> (leftarg = int, rightarg = int, function = od2.gt);
+--
+tag: CREATE OPERATOR
+
+=== #48 (line 51)
+set search_path = od2, public;
+--
+tag: SET
+
+=== #49 (line 52)
+select 5 ===> 2;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #50 (line 53)
+select op_df(), op_at(5), op_at(1), op_at(20), op_re(3);
+--
+columns: op_df (text 25) | op_at (bool 16) | op_at (bool 16) | op_at (bool 16) | op_re (int4 23)
+row: 10false | t | f | f | 8
+tag: SELECT 1
+
+=== #51 (line 54)
+select 5::op_dm;
+--
+columns: op_dm (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #52 (line 55)
+select 20::op_dm;
+--
+ERROR 23514 value for domain op_dm violates check constraint "op_dm_check"
+
+=== #53 (line 56)
+select * from op_v order by 1;
+--
+columns: a (int4 23) | x (bool 16) | y (int4 23) | z (bool 16)
+row: 1 | t | 2 | t
+row: 20 | f | 40 | t
+tag: SELECT 2
+
+=== #54 (line 57)
+select * from op_j;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 20
+tag: SELECT 1
+
+=== #55 (line 58)
+set role operator_paths_r;
+--
+tag: SET
+
+=== #56 (line 59)
+select * from op_p;
+--
+columns: a (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #57 (line 60)
+reset role;
+--
+tag: RESET
+
+=== #58 (line 61)
+reset search_path;
+--
+tag: RESET
+
+=== #59 (line 62)
+alter table op_p rename column a to renamed;
+--
+tag: ALTER TABLE
+
+=== #60 (line 63)
+select * from op_v order by 1;
+--
+columns: a (int4 23) | x (bool 16) | y (int4 23) | z (bool 16)
+row: 1 | t | 2 | t
+row: 20 | f | 40 | t
+tag: SELECT 2
+
+=== #61 (line 64)
+select op_df(), op_at(5), op_at(1), op_at(20), op_re(3);
+--
+columns: op_df (text 25) | op_at (bool 16) | op_at (bool 16) | op_at (bool 16) | op_re (int4 23)
+row: 10false | t | f | f | 8
+tag: SELECT 1
+
+=== #62 (line 65)
+insert into op_t(a) values (1), (5);
+--
+notice: NOTICE 00000 fired for 1
+tag: INSERT 0 2
+
+=== #63 (line 66)
+create or replace function op_at(x int) returns bool language sql begin atomic select x ===> 10; end;
+--
+ERROR 42883 operator does not exist: integer ===> integer [position 89]
+
+=== #64 (line 67)
+select op_at(5), op_at(20);
+--
+columns: op_at (bool 16) | op_at (bool 16)
+row: t | f
+tag: SELECT 1
+
+=== #65 (line 68)
+drop schema od2 cascade;
+--
+notice: NOTICE 00000 drop cascades to 2 other objects
+tag: DROP SCHEMA
+
+=== #66 (line 69)
+select conname, pg_get_constraintdef(oid) from pg_constraint where conname like 'op\_%' or conname = 'z' order by 1;
+--
+columns: conname (name 19) | pg_get_constraintdef (text 25)
+row: op_dm_check | CHECK ((VALUE OPERATOR(od.===>) 10))
+row: op_dq_check | CHECK (((VALUE OPERATOR(od.===>) 10) AND (NOT (VALUE OPERATOR(od.===>) 0))))
+row: op_t_b_check | CHECK ((b OPERATOR(od.===>) 10))
+row: z | CHECK (((VALUE + 1) OPERATOR(od.===>) 10))
+tag: SELECT 4
+
+=== #67 (line 70)
+select pg_get_function_arguments('op_df'::regproc);
+--
+columns: pg_get_function_arguments (text 25)
+row: x integer DEFAULT (OPERATOR(od.!!) 5), y boolean DEFAULT (3 OPERATOR(od.===>) 2)
+tag: SELECT 1
+
+=== #68 (line 71)
+select pg_get_triggerdef(oid) from pg_trigger where tgname = 'op_tr';
+--
+columns: pg_get_triggerdef (text 25)
+row: CREATE TRIGGER op_tr BEFORE INSERT ON public.op_t FOR EACH ROW WHEN (((new.a OPERATOR(od.===>) 2) AND ((OPERATOR(od.!!) new.a) OPERATOR(od.===>) 100))) EXECUTE FUNCTION op_tf()
+tag: SELECT 1
+
+=== #69 (line 72)
+set search_path = od, public;
+--
+tag: SET
+
+=== #70 (line 73)
+select typname, typdefault from pg_type where typname = 'op_dd';
+--
+columns: typname (name 19) | typdefault (text 25)
+row: op_dd | "(!! 3)"
+tag: SELECT 1
+
+=== #71 (line 74)
+select pg_get_viewdef('op_v'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT renamed AS a,\n    (renamed ===> 10) AS x,\n    (!! renamed) AS y,\n    ((1 + 2) ===> (3 * 4)) AS z\n   FROM op_p\n  WHERE ((renamed ===> 30) OR ((!! renamed) ===> 50));"
+tag: SELECT 1
+
+=== #72 (line 75)
+select pg_get_function_arguments('op_df'::regproc);
+--
+columns: pg_get_function_arguments (text 25)
+row: x integer DEFAULT (!! 5), y boolean DEFAULT (3 ===> 2)
+tag: SELECT 1
+
+=== #73 (line 76)
+reset search_path;
+--
+tag: RESET
+
+=== #74 (line 77)
+drop function op_df, op_at, op_re;
+--
+tag: DROP FUNCTION
+
+=== #75 (line 78)
+drop view op_v, op_j;
+--
+tag: DROP VIEW
+
+=== #76 (line 79)
+drop table op_t, op_p;
+--
+tag: DROP TABLE
+
+=== #77 (line 80)
+drop function op_tf;
+--
+tag: DROP FUNCTION
+
+=== #78 (line 81)
+drop domain op_dm, op_dd, op_dq, op_da;
+--
+tag: DROP DOMAIN
+
+=== #79 (line 82)
+drop role operator_paths_r;
+--
+tag: DROP ROLE
+
+=== #80 (line 83)
+drop schema od cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP SCHEMA

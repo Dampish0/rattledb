@@ -1,0 +1,213 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+SELECT (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS (DATE '2000-01-15', DATE '2000-03-01') AS a,
+  (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS (DATE '2000-02-01', DATE '2000-03-01') AS touching,
+  (DATE '2000-02-01', DATE '2000-01-01') OVERLAPS (DATE '2000-01-15', DATE '2000-01-10') AS backwards,
+  (DATE '2000-01-01', DATE '2000-01-01') OVERLAPS (DATE '2000-01-01', DATE '2000-01-01') AS points,
+  ROW(DATE '2000-01-01', INTERVAL '10 days') OVERLAPS ROW(DATE '2000-01-05', INTERVAL '1 day') AS lengths;
+--
+columns: a (bool 16) | touching (bool 16) | backwards (bool 16) | points (bool 16) | lengths (bool 16)
+row: t | f | t | t | t
+tag: SELECT 1
+
+=== #2 (line 7)
+SELECT a, b, c, d, (a, b) OVERLAPS (c, d) AS hit FROM (VALUES
+  (NULL, NULL, 1, 2), (1, NULL, 1, 2), (1, NULL, 2, 3), (2, NULL, 1, 3), (3, NULL, 1, 2), (NULL, 3, 1, 2), (NULL, 1, 1, 2),
+  (1, 2, 1, NULL), (1, 5, 3, NULL), (1, 2, 3, NULL), (5, 9, 3, NULL), (1, 2, NULL, NULL), (1, NULL, 1, NULL)) v(p, q, r, s),
+  LATERAL (SELECT TIMESTAMP '2000-01-01' + p * INTERVAL '1 day', TIMESTAMP '2000-01-01' + q * INTERVAL '1 day',
+    TIMESTAMP '2000-01-01' + r * INTERVAL '1 day', TIMESTAMP '2000-01-01' + s * INTERVAL '1 day') x(a, b, c, d);
+--
+columns: a (timestamp 1114) | b (timestamp 1114) | c (timestamp 1114) | d (timestamp 1114) | hit (bool 16)
+row: NULL | NULL | 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL
+row: 2000-01-02 00:00:00 | NULL | 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL
+row: 2000-01-02 00:00:00 | NULL | 2000-01-03 00:00:00 | 2000-01-04 00:00:00 | NULL
+row: 2000-01-03 00:00:00 | NULL | 2000-01-02 00:00:00 | 2000-01-04 00:00:00 | t
+row: 2000-01-04 00:00:00 | NULL | 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL
+row: NULL | 2000-01-04 00:00:00 | 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL
+row: NULL | 2000-01-02 00:00:00 | 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL
+row: 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | 2000-01-02 00:00:00 | NULL | NULL
+row: 2000-01-02 00:00:00 | 2000-01-06 00:00:00 | 2000-01-04 00:00:00 | NULL | t
+row: 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | 2000-01-04 00:00:00 | NULL | NULL
+row: 2000-01-06 00:00:00 | 2000-01-10 00:00:00 | 2000-01-04 00:00:00 | NULL | NULL
+row: 2000-01-02 00:00:00 | 2000-01-03 00:00:00 | NULL | NULL | NULL
+row: 2000-01-02 00:00:00 | NULL | 2000-01-02 00:00:00 | NULL | NULL
+tag: SELECT 13
+
+=== #3 (line 12)
+SELECT (TIME '10:00', TIME '11:00') OVERLAPS (TIME '10:30', INTERVAL '1 hour') AS a,
+  (TIME '23:00', INTERVAL '2 hours') OVERLAPS (TIME '00:30', TIME '00:40') AS wraps,
+  (TIMETZ '10:00+00', TIMETZ '11:00+00') OVERLAPS (TIMETZ '10:30+02', TIMETZ '12:30+02') AS zones,
+  (TIMESTAMPTZ '2000-01-01', INTERVAL '-1 day') OVERLAPS (TIMESTAMPTZ '1999-12-31 12:00', NULL::timestamptz) AS back,
+  (NULL::timestamp, INTERVAL '1 day') OVERLAPS (TIMESTAMP '2000-01-01', INTERVAL '1 day') AS unknown_start,
+  ('2000-01-01', '2000-01-02') OVERLAPS ('2000-01-01', TIMESTAMP '2000-01-02') AS literals,
+  (TIMESTAMP '-infinity', TIMESTAMP 'infinity') OVERLAPS (TIMESTAMP '2000-01-01', INTERVAL '1 day') AS endless;
+--
+columns: a (bool 16) | wraps (bool 16) | zones (bool 16) | back (bool 16) | unknown_start (bool 16) | literals (bool 16) | endless (bool 16)
+row: t | f | t | t | NULL | t | t
+tag: SELECT 1
+
+=== #4 (line 19)
+SELECT (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS (DATE '2000-01-01', DATE '2000-02-01');
+--
+columns: overlaps (bool 16)
+row: t
+tag: SELECT 1
+
+=== #5 (line 20)
+SELECT (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS (DATE '2000-01-01', DATE '2000-02-01')::text || '!' AS cast_after,
+  NOT (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS (DATE '2000-01-01', DATE '2000-02-01') AS negated;
+--
+columns: cast_after (text 25) | negated (bool 16)
+row: true! | f
+tag: SELECT 1
+
+=== #6 (line 22)
+SELECT overlaps(DATE '2000-01-01', DATE '2000-02-01', DATE '2000-01-01', DATE '2000-02-01');
+--
+columns: overlaps (bool 16)
+row: t
+tag: SELECT 1
+
+=== #7 (line 23)
+SELECT pg_catalog.overlaps(TIME '10:00', TIME '11:00', TIME '10:00', INTERVAL '1 hour');
+--
+columns: overlaps (bool 16)
+row: t
+tag: SELECT 1
+
+=== #8 (line 24)
+SELECT (1, 2) OVERLAPS (3, 4);
+--
+ERROR 42883 function pg_catalog.overlaps(integer, integer, integer, integer) does not exist [position 15]
+
+=== #9 (line 25)
+SELECT ('a', 'b') OVERLAPS ('c', 'd');
+--
+ERROR 42725 function pg_catalog.overlaps(unknown, unknown, unknown, unknown) is not unique [position 19]
+
+=== #10 (line 26)
+SELECT (TIMETZ '10:00', INTERVAL '1 hour') OVERLAPS (TIMETZ '10:00', INTERVAL '1 hour');
+--
+ERROR 42883 function pg_catalog.overlaps(time with time zone, interval, time with time zone, interval) does not exist [position 44]
+
+=== #11 (line 27)
+SELECT (1, 2, 3) OVERLAPS (3, 4);
+--
+ERROR 42601 wrong number of parameters on left side of OVERLAPS expression [position 8]
+
+=== #12 (line 28)
+SELECT (1, 2) OVERLAPS (3, 4, 5);
+--
+ERROR 42601 wrong number of parameters on right side of OVERLAPS expression [position 24]
+
+=== #13 (line 29)
+SELECT ROW(1) OVERLAPS ROW(2);
+--
+ERROR 42601 wrong number of parameters on left side of OVERLAPS expression [position 8]
+
+=== #14 (line 30)
+SELECT ROW() OVERLAPS (1, 2);
+--
+ERROR 42601 wrong number of parameters on left side of OVERLAPS expression [position 8]
+
+=== #15 (line 31)
+SELECT (DATE '2000-01-01', DATE '2000-02-01') OVERLAPS 1;
+--
+ERROR 42601 syntax error at or near "1" [position 56]
+
+=== #16 (line 32)
+SELECT ((1, 2)) OVERLAPS (3, 4);
+--
+ERROR 42601 syntax error at or near "OVERLAPS" [position 17]
+
+=== #17 (line 33)
+SELECT overlaps(1, 2);
+--
+ERROR 42883 function overlaps(integer, integer) does not exist [position 8]
+
+=== #18 (line 34)
+SELECT "overlaps"(TIME '10:00', TIME '11:00', '10:30', '12:00');
+--
+ERROR 42725 function overlaps(time without time zone, time without time zone, unknown, unknown) is not unique [position 8]
+
+=== #19 (line 35)
+CREATE TABLE ov_stays (id int, since date, till date, CHECK ((since, till) OVERLAPS (DATE '2000-01-01', INTERVAL '1 year')));
+--
+tag: CREATE TABLE
+
+=== #20 (line 36)
+INSERT INTO ov_stays VALUES (1, '2000-01-10', '2000-01-20'), (2, '2000-01-15', '2000-01-25'), (3, '2000-03-01', NULL);
+--
+tag: INSERT 0 3
+
+=== #21 (line 37)
+INSERT INTO ov_stays VALUES (4, '2005-01-10', '2005-01-20');
+--
+ERROR 23514 new row for relation "ov_stays" violates check constraint "ov_stays_check"
+
+=== #22 (line 38)
+SELECT a.id, b.id FROM ov_stays a JOIN ov_stays b ON a.id < b.id AND (a.since, a.till) OVERLAPS (b.since, b.till) ORDER BY 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 1 | 2
+tag: SELECT 1
+
+=== #23 (line 39)
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ov_stays'::regclass;
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK (((since, till) OVERLAPS ('2000-01-01'::date, '1 year'::interval)))
+tag: SELECT 1
+
+=== #24 (line 40)
+CREATE VIEW ov_view AS SELECT id, (since, till) OVERLAPS (DATE '2000-01-15', INTERVAL '3 days') AS mid,
+  overlaps(since, till, since, till) AS named, ROW(TIME '10:00', TIME '11:00') OVERLAPS (TIME '10:30', INTERVAL '1 hour') FROM ov_stays;
+--
+tag: CREATE VIEW
+
+=== #25 (line 42)
+SELECT pg_get_viewdef('ov_view');
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id,\n    ((since, till) OVERLAPS ('2000-01-15'::date, '3 days'::interval)) AS mid,\n    \"overlaps\"((since)::timestamp with time zone, (till)::timestamp with time zone, (since)::timestamp with time zone, (till)::timestamp with time zone) AS named,\n    (('10:00:00'::time without time zone, '11:00:00'::time without time zone) OVERLAPS ('10:30:00'::time without time zone, '01:00:00'::interval)) AS \"overlaps\"\n   FROM ov_stays;"
+tag: SELECT 1
+
+=== #26 (line 43)
+SELECT * FROM ov_view ORDER BY id;
+--
+columns: id (int4 23) | mid (bool 16) | named (bool 16) | overlaps (bool 16)
+row: 1 | t | t | t
+row: 2 | t | t | t
+row: 3 | NULL | NULL | t
+tag: SELECT 3
+
+=== #27 (line 44)
+SELECT oid, pronargs, proargtypes::text, prosrc, provolatile, proisstrict FROM pg_proc WHERE proname = 'overlaps' ORDER BY oid;
+--
+columns: oid (oid 26) | pronargs (int2 21) | proargtypes (text 25) | prosrc (text 25) | provolatile (char 18) | proisstrict (bool 16)
+row: 1271 | 4 | 1266 1266 1266 1266 | overlaps_timetz | i | f
+row: 1304 | 4 | 1184 1184 1184 1184 | overlaps_timestamp | i | f
+row: 1305 | 4 | 1184 1186 1184 1186 | "" | s | f
+row: 1306 | 4 | 1184 1184 1184 1186 | "" | s | f
+row: 1307 | 4 | 1184 1186 1184 1184 | "" | s | f
+row: 1308 | 4 | 1083 1083 1083 1083 | overlaps_time | i | f
+row: 1309 | 4 | 1083 1186 1083 1186 | "" | i | f
+row: 1310 | 4 | 1083 1083 1083 1186 | "" | i | f
+row: 1311 | 4 | 1083 1186 1083 1083 | "" | i | f
+row: 2041 | 4 | 1114 1114 1114 1114 | overlaps_timestamp | i | f
+row: 2042 | 4 | 1114 1186 1114 1186 | "" | i | f
+row: 2043 | 4 | 1114 1114 1114 1186 | "" | i | f
+row: 2044 | 4 | 1114 1186 1114 1114 | "" | i | f
+tag: SELECT 13
+
+=== #28 (line 45)
+DROP VIEW ov_view;
+--
+tag: DROP VIEW
+
+=== #29 (line 46)
+DROP TABLE ov_stays;
+--
+tag: DROP TABLE

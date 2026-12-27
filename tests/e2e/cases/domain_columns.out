@@ -1,0 +1,430 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema dcl;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = dcl;
+--
+tag: SET
+
+=== #3 (line 4)
+create domain dom as int check (value < 50);
+--
+tag: CREATE DOMAIN
+
+=== #4 (line 5)
+create domain dvc as varchar(5);
+--
+tag: CREATE DOMAIN
+
+=== #5 (line 6)
+create domain darr as int[];
+--
+tag: CREATE DOMAIN
+
+=== #6 (line 7)
+create table dt(id int primary key, d dom, v dvc, a darr, da dom[]);
+--
+tag: CREATE TABLE
+
+=== #7 (line 8)
+create view dv as select id, d, v, a, da, d+1 e, coalesce(d,1) c, d::dom dd, 5::dom five, (select d from dt x limit 1) sub, max(d) over () mx, case when true then d end cs, nullif(d,1) nf, a[1] a1, da[1] da1 from dt;
+--
+tag: CREATE VIEW
+
+=== #8 (line 9)
+select attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid='dv'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: id | integer
+row: d | dom
+row: v | dvc
+row: a | darr
+row: da | dom[]
+row: e | integer
+row: c | integer
+row: dd | dom
+row: five | dom
+row: sub | dom
+row: mx | integer
+row: cs | integer
+row: nf | integer
+row: a1 | integer
+row: da1 | dom
+tag: SELECT 15
+
+=== #9 (line 10)
+create view dv2 as select * from dv;
+--
+tag: CREATE VIEW
+
+=== #10 (line 11)
+select attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid='dv2'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: id | integer
+row: d | dom
+row: v | dvc
+row: a | darr
+row: da | dom[]
+row: e | integer
+row: c | integer
+row: dd | dom
+row: five | dom
+row: sub | dom
+row: mx | integer
+row: cs | integer
+row: nf | integer
+row: a1 | integer
+row: da1 | dom
+tag: SELECT 15
+
+=== #11 (line 12)
+create view dv3 as select d from dt union select d from dt;
+--
+tag: CREATE VIEW
+
+=== #12 (line 13)
+create view dv4 as select d from dt union all select 5;
+--
+tag: CREATE VIEW
+
+=== #13 (line 14)
+create view dv5 as select s.d, t.d d2 from (select d from dt) s join dt t using (d);
+--
+tag: CREATE VIEW
+
+=== #14 (line 15)
+create view dv6 as with q as (select d from dt) select * from q;
+--
+tag: CREATE VIEW
+
+=== #15 (line 16)
+create view dv7 as select d from dt group by d;
+--
+tag: CREATE VIEW
+
+=== #16 (line 17)
+create view dv8 as values (5::dom);
+--
+tag: CREATE VIEW
+
+=== #17 (line 18)
+select attrelid::regclass, attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid::regclass::text ~ '^dv[3-8]' and attnum>0 order by 1,attnum;
+--
+columns: attrelid (? 2205) | attname (name 19) | format_type (text 25)
+row: dv3 | d | dom
+row: dv4 | d | integer
+row: dv5 | d | dom
+row: dv5 | d2 | dom
+row: dv6 | d | dom
+row: dv7 | d | dom
+row: dv8 | column1 | dom
+tag: SELECT 7
+
+=== #18 (line 19)
+create table ct as select d, v, a, d::dom dd from dt;
+--
+tag: SELECT 0
+
+=== #19 (line 20)
+select attname, format_type(atttypid,atttypmod) from pg_attribute where attrelid='ct'::regclass and attnum>0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: d | dom
+row: v | dvc
+row: a | darr
+row: dd | dom
+tag: SELECT 4
+
+=== #20 (line 21)
+insert into ct(d) values (60);
+--
+ERROR 23514 value for domain dom violates check constraint "dom_check"
+
+=== #21 (line 22)
+select column_name, data_type, domain_name, character_maximum_length from information_schema.columns where table_name='dv' order by ordinal_position;
+--
+columns: column_name (name 19) | data_type (varchar 1043) | domain_name (name 19) | character_maximum_length (int4 23)
+row: id | integer | NULL | NULL
+row: d | integer | dom | NULL
+row: v | character varying | dvc | 5
+row: a | ARRAY | darr | NULL
+row: da | ARRAY | NULL | NULL
+row: e | integer | NULL | NULL
+row: c | integer | NULL | NULL
+row: dd | integer | dom | NULL
+row: five | integer | dom | NULL
+row: sub | integer | dom | NULL
+row: mx | integer | NULL | NULL
+row: cs | integer | NULL | NULL
+row: nf | integer | NULL | NULL
+row: a1 | integer | NULL | NULL
+row: da1 | integer | dom | NULL
+tag: SELECT 15
+
+=== #22 (line 23)
+alter domain dom add constraint k check (value > 0);
+--
+ERROR 0A000 cannot alter type "dom" because column "dt.da" uses it
+
+=== #23 (line 24)
+alter domain dom set not null;
+--
+ERROR 0A000 cannot alter type "dom" because column "dt.da" uses it
+
+=== #24 (line 25)
+drop domain dvc;
+--
+ERROR 2BP01 cannot drop type dvc because other objects depend on it
+
+=== #25 (line 26)
+drop domain dvc cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: DROP DOMAIN
+
+=== #26 (line 27)
+create or replace view dv7 as select d+0 as d from dt group by d;
+--
+ERROR 42P16 cannot change data type of view column "d" from dom to integer
+
+=== #27 (line 28)
+create or replace view dv7 as select d from dt group by d;
+--
+tag: CREATE VIEW
+
+=== #28 (line 29)
+insert into dv2(id,d) values (5,60);
+--
+ERROR 42P01 relation "dv2" does not exist [position 13]
+
+=== #29 (line 30)
+insert into dv5(d) values (60);
+--
+ERROR 55000 cannot insert into view "dv5"
+
+=== #30 (line 31)
+create view ups as select id, d from dt;
+--
+tag: CREATE VIEW
+
+=== #31 (line 32)
+insert into ups values (5,60);
+--
+ERROR 23514 value for domain dom violates check constraint "dom_check"
+
+=== #32 (line 33)
+insert into ups values (5,40);
+--
+tag: INSERT 0 1
+
+=== #33 (line 34)
+select * from ups;
+--
+columns: id (int4 23) | d (int4 23)
+row: 5 | 40
+tag: SELECT 1
+
+=== #34 (line 35)
+select pg_typeof(d) from ups;
+--
+columns: pg_typeof (? 2206)
+row: dom
+tag: SELECT 1
+
+=== #35 (line 36)
+alter table dt drop column v cascade;
+--
+ERROR 42703 column "v" of relation "dt" does not exist
+
+=== #36 (line 37)
+alter table dt alter column d type int;
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #37 (line 38)
+drop view dv, dv2, dv3, dv4, dv5, dv6, dv7, ups;
+--
+ERROR 42P01 view "dv" does not exist
+
+=== #38 (line 39)
+alter table dt alter column d type int;
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #39 (line 40)
+create domain base as int;
+--
+tag: CREATE DOMAIN
+
+=== #40 (line 41)
+create domain over_base as base check (value < 9);
+--
+tag: CREATE DOMAIN
+
+=== #41 (line 42)
+create domain list as int[];
+--
+tag: CREATE DOMAIN
+
+=== #42 (line 43)
+create type mood as enum ('a', 'b');
+--
+tag: CREATE TYPE
+
+=== #43 (line 44)
+create domain feeling as mood;
+--
+tag: CREATE DOMAIN
+
+=== #44 (line 45)
+create table m(a base, b over_base, c varchar(4), d feeling, e list, f base[], g mood, h oid, i name, j feeling[]);
+--
+tag: CREATE TABLE
+
+=== #45 (line 46)
+select column_name, data_type, numeric_precision, domain_schema, domain_name, udt_schema, udt_name from information_schema.columns where table_schema = 'dcl' and table_name = 'm' order by ordinal_position;
+--
+columns: column_name (name 19) | data_type (varchar 1043) | numeric_precision (int4 23) | domain_schema (name 19) | domain_name (name 19) | udt_schema (name 19) | udt_name (name 19)
+row: a | integer | 32 | dcl | base | pg_catalog | int4
+row: b | USER-DEFINED | NULL | dcl | over_base | dcl | base
+row: c | character varying | NULL | NULL | NULL | pg_catalog | varchar
+row: d | USER-DEFINED | NULL | dcl | feeling | dcl | mood
+row: e | ARRAY | NULL | dcl | list | pg_catalog | _int4
+row: f | ARRAY | NULL | NULL | NULL | dcl | _base
+row: g | USER-DEFINED | NULL | NULL | NULL | dcl | mood
+row: h | oid | NULL | NULL | NULL | pg_catalog | oid
+row: i | name | NULL | NULL | NULL | pg_catalog | name
+row: j | ARRAY | NULL | NULL | NULL | dcl | _feeling
+tag: SELECT 10
+
+=== #46 (line 47)
+create view mv as select m.*, f[1] as f1, e[1] as e1, j[1] as j1 from m;
+--
+tag: CREATE VIEW
+
+=== #47 (line 48)
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'mv'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: a | base
+row: b | over_base
+row: c | character varying(4)
+row: d | feeling
+row: e | list
+row: f | base[]
+row: g | mood
+row: h | oid
+row: i | name
+row: j | feeling[]
+row: f1 | base
+row: e1 | integer
+row: j1 | feeling
+tag: SELECT 13
+
+=== #48 (line 49)
+alter domain base set default 4;
+--
+tag: ALTER DOMAIN
+
+=== #49 (line 50)
+alter domain base add constraint positive check (value > 0);
+--
+ERROR 0A000 cannot alter type "base" because column "m.f" uses it
+
+=== #50 (line 51)
+alter domain base set not null;
+--
+ERROR 0A000 cannot alter type "base" because column "m.f" uses it
+
+=== #51 (line 52)
+alter domain feeling set not null;
+--
+ERROR 0A000 cannot alter type "feeling" because column "m.j" uses it
+
+=== #52 (line 53)
+alter domain over_base set not null;
+--
+tag: ALTER DOMAIN
+
+=== #53 (line 54)
+create domain part as int;
+--
+tag: CREATE DOMAIN
+
+=== #54 (line 55)
+create type pair as (x part, y int);
+--
+tag: CREATE TYPE
+
+=== #55 (line 56)
+create table holder(p pair);
+--
+tag: CREATE TABLE
+
+=== #56 (line 57)
+alter domain part add check (value > 0);
+--
+ERROR 0A000 cannot alter type "part" because column "holder.p" uses it
+
+=== #57 (line 58)
+alter domain part set default 4;
+--
+tag: ALTER DOMAIN
+
+=== #58 (line 59)
+create domain num as numeric(6,2);
+--
+tag: CREATE DOMAIN
+
+=== #59 (line 60)
+create table n(v num);
+--
+tag: CREATE TABLE
+
+=== #60 (line 61)
+insert into n values (1.239);
+--
+tag: INSERT 0 1
+
+=== #61 (line 62)
+create table n2 as select v, v + 1 as w from n;
+--
+tag: SELECT 1
+
+=== #62 (line 63)
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'n2'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | format_type (text 25)
+row: v | num
+row: w | numeric
+tag: SELECT 2
+
+=== #63 (line 64)
+insert into n2 values (7.126, 7.126);
+--
+tag: INSERT 0 1
+
+=== #64 (line 65)
+select * from n2;
+--
+columns: v (numeric 1700) | w (numeric 1700)
+row: 1.24 | 2.24
+row: 7.13 | 7.126
+tag: SELECT 2
+
+=== #65 (line 66)
+reset search_path;
+--
+tag: RESET
+
+=== #66 (line 67)
+drop schema dcl cascade;
+--
+notice: NOTICE 00000 drop cascades to 24 other objects
+tag: DROP SCHEMA

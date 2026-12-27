@@ -118,6 +118,7 @@ impl Engine {
 
     /// Store the comment of a table, column or index in the table record.
     fn comment_table(&mut self, mut table: Table, oid: u32, column: usize, value: &str) -> Result<(), SqlError> {
+        self.change_table(&table, locks::MAINTAIN, false)?;
         if value.is_empty() { table.comments.remove(&(oid, column)); }
         else { table.comments.insert((oid, column), value.to_string()); }
         table.save(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?)?;
@@ -232,7 +233,8 @@ impl Engine {
     /// `pg_constraint` OID and name.
     fn constraint(&self, owner: u32, sub: u32) -> Option<(u32, String)> {
         if let Some(named::Data::Domain(d)) = self.objects.types.get(&owner).map(|t| &t.kind) {
-            return d.checks.keys().enumerate().find(|(_, name)| hash(name) == sub)
+            return d.checks.keys().enumerate().chain(std::iter::once((system::REQUIRED, &d.rule)).filter(|_| d.required))
+                .find(|(_, name)| hash(name) == sub)
                 .and_then(|(i, name)| system::domain_check_oid(owner, i).map(|oid| (oid, name.clone())));
         }
         let table = self.tables.of(owner)?;
@@ -408,6 +410,14 @@ impl Engine {
         }).collect()
     }
 
+    /// The comment of a domain's constraint goes with its new name.
+    pub(super) fn move_constraint_comment(&mut self, domain: u32, old: &str, new: &str) -> Result<(), SqlError> {
+        let (from, to) = ((CONSTRAINT, domain, hash(old)), (CONSTRAINT, domain, hash(new)));
+        let Some(text) = self.objects.comments.get(&from).map(|c| c.1.clone()) else { return Ok(()); };
+        self.set_comment(from, "")?;
+        self.set_comment(to, &text)
+    }
+
     /// Move the comments of renamed constraints and shifted fields, then drop
     /// every comment whose object is gone.
     pub(super) fn settle_comments(&mut self, anchors: Vec<(Target3, u32, String)>) -> Result<(), SqlError> {
@@ -496,7 +506,7 @@ impl Engine {
             }
         }
         if of_shared { return; }
-        for (&oid, s) in &self.spaces {
+        for (&oid, s) in self.spaces.iter() {
             if s.comment.is_empty() { continue; }
             rows.push(&[("objoid", id(oid)), ("classoid", id(NAMESPACE)), ("objsubid", number(0)), ("description", Value::Text(s.comment.clone()))]);
         }

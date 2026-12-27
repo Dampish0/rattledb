@@ -7,8 +7,11 @@ pub mod file;
 pub mod buffer;
 pub mod heap;
 mod free_space;
+mod copied;
 
-pub use heap::{Append, Heap, LoggedOp, Tid};
+pub use heap::{Append, Heap, LoggedOp, Part, RunLog, Tid};
+
+pub use copied::Copied;
 
 pub use buffer::{BufferPool, ReadGuard, WalFlush, WriteGuard};
 

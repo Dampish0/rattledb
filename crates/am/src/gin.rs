@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn jsonb() {
-        let d = Value::Jsonb(types::Jsonb::parse(r#"{"a":[1,"b"]}"#).unwrap());
+        let d = Value::jsonb(types::Jsonb::parse(r#"{"a":[1,"b"]}"#).unwrap());
         let row = entries(Class::JsonbOps, &d).unwrap();
         let Some(Need::All(q)) = query(Class::JsonbOps, "?", &Value::Text("a".to_string())).unwrap() else { panic!() };
         assert!(q.iter().all(|e| row.contains(e)));

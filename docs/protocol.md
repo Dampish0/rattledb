@@ -25,12 +25,33 @@ multiple. A later Execute completes with the number delivered in that call.
 
 The first Execute materializes the engine result. Suspension limits delivery,
 so a large query can still use memory proportional to its entire result.
-Describe and Bind refresh SELECT metadata. Execution rebinds against the
-transaction's current catalog. A dropped relation can give 42P01. A change
-in column count, type or type modifier gives 0A000 (cached plan must not
-change result type). SQL EXECUTE checks the same result contract. Transaction
-control prepared over the wire must be run through Bind and Execute.
-Plan caching and constant folding at Bind remain future work.
+Describe, Bind and Execute answer by the transaction's current catalog. A
+dropped relation can give 42P01. A change in column count, type or type
+modifier gives 0A000 (cached plan must not change result type). SQL EXECUTE
+checks the same result contract. Transaction control prepared over the wire
+must be run through Bind and Execute.
+
+A prepared SELECT, INSERT, UPDATE or DELETE keeps its result columns and its
+plan for the next execution, by the protocol or by SQL EXECUTE. Both are made
+anew when the version of the database's or the cluster's catalog, a setting,
+the user or the role is another one than before, when the transaction has
+definitions of its own, and in a session with temporary tables. A plan with a
+value for one statement only, such as `now()` in a comparison, isn't kept.
+Access paths and the order of joins are chosen at each execution, with the
+parameter values, so there is no generic plan that suits some values badly.
+
+A simple Query that a session has sent before with other constants runs the
+same way from its second time on (`crates/rattled/src/repeated.rs`): neither
+parsed nor planned, with its constants as parameters. That is so for a SELECT
+of one table or view, up to 960 bytes long, without a locking clause, whose
+constants are whole numbers without a sign, or strings, that `=`, `<>`, `<`,
+`<=`, `>` or `>=` compares with a column in WHERE. A string has to be a `text`,
+`varchar` or `uuid` there. Constants in other places are part of the text, and
+have to be the same. A query with a comment, an `E''` or `$$` string, a cast of
+such a constant or a name that begins with `pg_` always runs as usual, and so
+does each one while the session has temporary tables. A session keeps up to
+128 of them, until it has been idle for five seconds. Views and messages show
+the text as it was sent, and errors point into it.
 
 ## Error and notice fields
 
@@ -91,8 +112,9 @@ payload shorter than 8000. On a standby LISTEN and NOTIFY give 25006.
 Nothing is written to disk and nothing is replicated.
 
 Delivery is a `NotificationResponse` carrying the sender's process ID, the
-channel and the payload. An idle session is sent it within about 10 ms,
-without asking. A session in a transaction block is sent it when the block
+channel and the payload. An idle session is sent it at once,
+without asking: a second small thread watches its socket meanwhile, so that
+neither has to wake up without a reason (`crates/rattled/src/lookout.rs`). A session in a transaction block is sent it when the block
 ends, before ReadyForQuery. A session that listens to a channel also gets its
 own notifications.
 
@@ -144,7 +166,7 @@ parameters use wider values internally and retain their OIDs and binary
 widths for direct projection. Operations on them use the engine types.
 Numeric parameter binary input is outside the results-only numeric scope.
 
-COPY accepts table columns for STDIN and STDOUT, or a SELECT for STDOUT. All
+COPY accepts table columns in both directions, or a query for COPY TO. All
 options of PostgreSQL 17 work, in parentheses and in the older syntax:
 HEADER (also MATCH), DELIMITER, NULL, DEFAULT, ENCODING, ON_ERROR,
 LOG_VERBOSITY, and QUOTE, ESCAPE and the three FORCE options for CSV. FREEZE
@@ -153,8 +175,52 @@ drops the rows that don't match before they reach a trigger. COPY FROM
 assembles one logical record at a time across CopyData boundaries and
 inserts into the session's heap transaction under one statement mark.
 CopyFail, bad fields, constraints and disconnect roll back the load. COPY TO
-reads through the same transaction, materializes the query and emits one
-CopyData per record. Server files and programs are unsupported.
+reads through the same transaction and emits one CopyData per record. It
+materializes a query first. The rows of a stored table are sent while they are
+read, so they don't have to fit into memory: the table is cut into parts of 16
+leaves of the snapshot, the next few parts are read and written in the
+format of the COPY by up to `max_parallel_workers_per_gather` threads, and
+the session sends them in order. An error in a row comes after the rows before
+it, as in PostgreSQL. A table with a row security policy for the user, with
+children, or with a column of another type than the numbers, strings, `bytea`,
+`json`, `jsonb`, `boolean`, `uuid`, dates and times is copied as a query.
+
+As in PostgreSQL, COPY FROM adds up to 1,000 rows or 64 kB of text at a time,
+so a bad value in a later row is reported before a duplicate key in an earlier
+one of the same batch. The threads that `max_parallel_workers_per_gather`
+allows split the next few batches into fields, parse the values and encode rows and
+keys ahead of the session (`engine/src/ahead.rs`), which checks and adds one batch
+after the other. If anything about a batch is out of the ordinary, such as a bad
+value or a key that exists, the session does all of that batch itself, row by
+row, so errors, their lines and the triggers' order stay the same.
+A BEFORE ROW or INSTEAD OF trigger, a partitioned
+table, or a volatile default or WHERE makes it go row by row; `nextval` does
+not. A simple SQL function in the WHERE counts as what its body does.
+
+### Server files
+
+`COPY t FROM '/path'` and `COPY t TO '/path'` read and write files on the
+server's machine, with the rights of the operating system user that runs
+`rattled`. They need superuser rights or membership in
+`pg_read_server_files` or `pg_write_server_files`. The name for COPY TO must
+be absolute; for COPY FROM, a relative name starts at the data directory.
+COPY TO replaces an existing file once the query has run, and an error while
+it writes leaves the file incomplete. Errors carry PostgreSQL's SQLSTATEs
+(58P01 for a missing file, 42501 without the right). `COPY ... PROGRAM` is
+refused with 0A000: rattled never starts other programs. COPY isn't
+available inside functions.
+
+`pg_read_file`, `pg_read_binary_file`, `pg_ls_dir` and `pg_stat_file` read and
+list files the same way, with PostgreSQL's arguments, results and errors. Only
+superusers may call them. Members of `pg_monitor` may also call
+`pg_ls_waldir()`, `pg_ls_logdir()`, `pg_ls_tmpdir()`,
+`pg_ls_archive_statusdir()`, `pg_ls_logicalsnapdir()`,
+`pg_ls_logicalmapdir()`, `pg_ls_replslotdir(slot)` and
+`pg_current_logfile()`. The log goes to standard error and never to a file of
+the server's, so `pg_current_logfile()` is NULL and `pg_rotate_logfile()`
+gives false with a warning. The data directory has rattled's own layout: it
+has no `PG_VERSION`, the write-ahead log is in `wal`, and
+the folders of the archiver and of logical decoding are always empty.
 
 ON_ERROR ignore skips a row when a type refuses one of its values or a
 domain's constraint does, and ends with a notice of how many. Any other
@@ -169,26 +235,33 @@ and is reported before any row is written.
 
 ## Client encoding
 
-The server stores and works in UTF8. `client_encoding` is `UTF8`, `LATIN1`
-(also `ISO_8859_1`) or `SQL_ASCII`, set at startup, by `SET`, `SET NAMES` or
-`set_config`; other names give `22023`.
+The server stores and works in UTF8. `client_encoding` is set at startup, by
+`SET`, `SET NAMES` or `set_config`, with PostgreSQL's spellings:
 
-Under `LATIN1` the session converts at the protocol border: query text,
-statement and portal names, text and binary parameters, `COPY` data both
+- `UTF8` and `SQL_ASCII`, which convert nothing; input must be UTF8.
+- The encodings with one byte for a character: `LATIN1` to `LATIN10`,
+  `ISO_8859_5` to `ISO_8859_8`, `WIN1250` to `WIN1258`, `WIN866`, `WIN874`,
+  `KOI8R` and `KOI8U`. `psql` on Windows asks for the one of its console.
+
+With one of the second kind the session converts at the protocol border: query
+text, statement and portal names, text and binary parameters, `COPY` data both
 ways, column names, row values, notices, errors and notification payloads.
-A character that LATIN1 lacks gives `22P05` in place of the message that
-holds it (rows sent before it stand); in a notification it closes the
-connection. `SQL_ASCII` converts nothing, and input must still be UTF8.
+A character that the encoding lacks gives `22P05` in place of the message
+that holds it (rows sent before it stand); in a notification it closes the
+connection. A byte without a character in what the client sends is `22P05`.
 A binary `xml` value is read in the encoding that its declaration names, or
-UTF8, whatever `client_encoding` is, and is sent declared as `LATIN1`.
+UTF8, whatever `client_encoding` is, and is sent declared as the client's.
 
-`convert`, `convert_from` and `convert_to` accept `UTF8`, `LATIN1` and
-`SQL_ASCII`. `pg_client_encoding()` gives the session's encoding.
+`convert`, `convert_from`, `convert_to`, `length(bytea, name)` and `COPY`'s
+`ENCODING` accept the same encodings. Between two of them `convert` has the
+14 direct pairs that PostgreSQL has, and gives `42883` for others.
+`crates/builtins/src/encoding/pages.rs` holds the tables, recorded from
+PostgreSQL 17.
 
 Differences from PostgreSQL:
 
-- PostgreSQL has many more encodings. `pg_char_to_encoding` returns -1 for
-  them.
+- The encodings with several bytes for a character (`EUC_JP`, `SJIS`, `BIG5`,
+  `GBK`, `GB18030`, `UHC` and others) are `0A000`; at login `22023`.
 - Not converted: the startup packet's user, database and application name,
   the parameter values reported at startup, fatal errors at login, and the
   fast-path function call's arguments and result.
@@ -206,6 +279,11 @@ lock acquisition. Blocking socket I/O can delay cancellation.
 
 After ReadyForQuery the session waits for the next message no longer than
 its [idle and transaction timeouts](settings.md#timeouts) allow, then sends a
-FATAL error and closes.
+FATAL error and closes. It first looks for the message for up to 50
+microseconds without sleeping, since many clients answer sooner than a
+sleeping thread is back (`Stream::glimpse` in `crates/tls`). At most a quarter
+of the processors do so at a time, other threads go first, and a session whose
+client takes longer soon tries it only once in a thousand statements. While
+more than about four clients for each processor keep sending, none does.
 
 See [client checks](../tests/clients/README.md) for reproduction commands.

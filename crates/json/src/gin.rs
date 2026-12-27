@@ -47,6 +47,7 @@ fn scalar(v: &Value, out: &mut Vec<u8>) {
         Bool(true) => out.push(b't'),
         Num(n) => { out.push(b'N'); out.extend_from_slice(&n.key()); }
         Str(s) => { out.push(b'S'); out.extend_from_slice(s.as_bytes()); }
+        When(t) => { out.push(b'S'); out.extend_from_slice(t.iso().as_bytes()); }
         Arr(_) | Obj(_) => {}
     }
 }

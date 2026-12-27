@@ -1,0 +1,522 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema ut1;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path=ut1;
+--
+tag: SET
+
+=== #3 (line 4)
+create type pair as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #4 (line 5)
+create type mood as enum('sad','ok');
+--
+tag: CREATE TYPE
+
+=== #5 (line 6)
+create type fr as range(subtype=float8);
+--
+tag: CREATE TYPE
+
+=== #6 (line 7)
+create domain dom as text;
+--
+tag: CREATE DOMAIN
+
+=== #7 (line 8)
+create type pair2 as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #8 (line 9)
+create table a(m mood, p pair, r fr, ms mood[], d dom, t text, i int, m2 mood, tm timestamp, j json, i4 int4range, p2 pair2);
+--
+tag: CREATE TABLE
+
+=== #9 (line 10)
+insert into a(m) select 'ok'::text;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #10 (line 11)
+insert into a(m) select 'ok'::varchar;
+--
+ERROR 42804 column "m" is of type mood but expression is of type character varying [position 25]
+
+=== #11 (line 12)
+insert into a(m) values ('ok'::text);
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 26]
+
+=== #12 (line 13)
+insert into a(m) select 1;
+--
+ERROR 42804 column "m" is of type mood but expression is of type integer [position 25]
+
+=== #13 (line 14)
+insert into a(p) select '(1,a)'::text;
+--
+ERROR 42804 column "p" is of type pair but expression is of type text [position 25]
+
+=== #14 (line 15)
+insert into a(p) select 5;
+--
+ERROR 42804 column "p" is of type pair but expression is of type integer [position 25]
+
+=== #15 (line 16)
+insert into a(p) select '(1,a)'::pair2;
+--
+ERROR 42804 column "p" is of type pair but expression is of type pair2 [position 25]
+
+=== #16 (line 17)
+insert into a(r) select int4range(1,3);
+--
+ERROR 42804 column "r" is of type fr but expression is of type int4range [position 25]
+
+=== #17 (line 18)
+insert into a(r) select 'x'::text;
+--
+ERROR 42804 column "r" is of type fr but expression is of type text [position 25]
+
+=== #18 (line 19)
+insert into a(ms) select array['ok'];
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type text[] [position 26]
+
+=== #19 (line 20)
+insert into a(ms) select '{ok}'::text;
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type text [position 26]
+
+=== #20 (line 21)
+insert into a(ms) select array['ok'::text];
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type text[] [position 26]
+
+=== #21 (line 22)
+insert into a(t) select 'ok'::mood;
+--
+tag: INSERT 0 1
+
+=== #22 (line 23)
+insert into a(t) select '(1,a)'::pair;
+--
+tag: INSERT 0 1
+
+=== #23 (line 24)
+insert into a(i) select 'ok'::mood;
+--
+ERROR 42804 column "i" is of type integer but expression is of type mood [position 25]
+
+=== #24 (line 25)
+insert into a(d) select 'ok'::mood;
+--
+tag: INSERT 0 1
+
+=== #25 (line 26)
+insert into a(d) select 5;
+--
+tag: INSERT 0 1
+
+=== #26 (line 27)
+insert into a(i) select '4'::text;
+--
+ERROR 42804 column "i" is of type integer but expression is of type text [position 25]
+
+=== #27 (line 28)
+insert into a(tm) select '4'::text;
+--
+ERROR 42804 column "tm" is of type timestamp without time zone but expression is of type text [position 26]
+
+=== #28 (line 29)
+insert into a(j) select '4'::text;
+--
+ERROR 42804 column "j" is of type json but expression is of type text [position 25]
+
+=== #29 (line 30)
+insert into a(i4) select '[1,2)'::text;
+--
+ERROR 42804 column "i4" is of type int4range but expression is of type text [position 26]
+
+=== #30 (line 31)
+insert into a(i) select true;
+--
+ERROR 42804 column "i" is of type integer but expression is of type boolean [position 25]
+
+=== #31 (line 32)
+insert into a(t) select true;
+--
+tag: INSERT 0 1
+
+=== #32 (line 33)
+insert into a(i) select '{1}'::int[];
+--
+ERROR 42804 column "i" is of type integer but expression is of type integer[] [position 25]
+
+=== #33 (line 34)
+insert into a(t) select '{1}'::int[];
+--
+tag: INSERT 0 1
+
+=== #34 (line 35)
+insert into a(m) select '{ok}'::mood[];
+--
+ERROR 42804 column "m" is of type mood but expression is of type mood[] [position 25]
+
+=== #35 (line 36)
+insert into a(ms) select 'ok'::mood;
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type mood [position 26]
+
+=== #36 (line 37)
+insert into a(ms) select '{1}'::int[];
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type integer[] [position 26]
+
+=== #37 (line 38)
+update a set m = 'sad';
+--
+tag: UPDATE 6
+
+=== #38 (line 39)
+update a set m='ok'::text;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 16]
+
+=== #39 (line 40)
+update a set (m,t) = (select 'ok'::text,'5'::mood);
+--
+ERROR 22P02 invalid input value for enum mood: "5" [position 41]
+
+=== #40 (line 41)
+update a set m = (select 'ok'::text);
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 18]
+
+=== #41 (line 42)
+update a set m = (select 'ok');
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 18]
+
+=== #42 (line 43)
+select 'ok'::text::mood::text, ('ok'::text)::mood::text;
+--
+columns: text (text 25) | text (text 25)
+row: ok | ok
+tag: SELECT 1
+
+=== #43 (line 44)
+select 1::text::mood;
+--
+ERROR 22P02 invalid input value for enum mood: "1"
+
+=== #44 (line 45)
+select '(1,a)'::text::pair::text;
+--
+columns: text (text 25)
+row: "(1,a)"
+tag: SELECT 1
+
+=== #45 (line 46)
+select '{ok}'::text::mood[]::text;
+--
+columns: text (text 25)
+row: {ok}
+tag: SELECT 1
+
+=== #46 (line 47)
+select array['ok'::text]::mood[]::text;
+--
+columns: array (text 25)
+row: {ok}
+tag: SELECT 1
+
+=== #47 (line 48)
+select '(1,a)'::pair::pair2;
+--
+ERROR 42846 cannot cast type pair to pair2 [position 21]
+
+=== #48 (line 49)
+select int4range(1,2)::fr;
+--
+ERROR 42846 cannot cast type int4range to fr [position 22]
+
+=== #49 (line 50)
+select 'x'::mood::int;
+--
+ERROR 22P02 invalid input value for enum mood: "x" [position 8]
+
+=== #50 (line 51)
+select 5::pair;
+--
+ERROR 42846 cannot cast type integer to pair [position 9]
+
+=== #51 (line 52)
+select '(1,a)'::pair::int;
+--
+ERROR 42846 cannot cast type pair to integer [position 21]
+
+=== #52 (line 53)
+select '{1}'::int[]::int;
+--
+ERROR 42846 cannot cast type integer[] to integer [position 20]
+
+=== #53 (line 54)
+select 'ok'::mood::dom::text;
+--
+columns: text (text 25)
+row: ok
+tag: SELECT 1
+
+=== #54 (line 55)
+create function f(mood) returns int language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #55 (line 56)
+select f('ok'::text);
+--
+ERROR 42883 function f(text) does not exist [position 8]
+
+=== #56 (line 57)
+select f('ok');
+--
+columns: f (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #57 (line 58)
+select f(1);
+--
+ERROR 42883 function f(integer) does not exist [position 8]
+
+=== #58 (line 59)
+create function g() returns mood language sql as $$ select 'ok'::text $$;
+--
+ERROR 42P13 return type mismatch in function declared to return mood
+
+=== #59 (line 60)
+create function g() returns mood language sql as $$ select 'ok' $$;
+--
+ERROR 42P13 return type mismatch in function declared to return mood
+
+=== #60 (line 61)
+select g()::text;
+--
+ERROR 42883 function g() does not exist [position 8]
+
+=== #61 (line 62)
+create function g1(x text) returns mood language sql as $$ select x $$;
+--
+ERROR 42P13 return type mismatch in function declared to return mood
+
+=== #62 (line 63)
+do $$ declare m mood; p pair; begin m := 'ok'::text; p := '(1,a)'::text; raise notice '% %', m, p; m := 5; end $$;
+--
+notice: NOTICE 00000 ok (1,a)
+ERROR 22P02 invalid input value for enum mood: "5"
+
+=== #63 (line 64)
+create function h(x text) returns mood language plpgsql as $$ begin return x; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #64 (line 65)
+select h('ok')::text;
+--
+columns: h (text 25)
+row: ok
+tag: SELECT 1
+
+=== #65 (line 66)
+select h('no')::text;
+--
+ERROR 22P02 invalid input value for enum mood: "no"
+
+=== #66 (line 67)
+prepare q(mood) as select $1::text;
+--
+tag: PREPARE
+
+=== #67 (line 68)
+execute q('ok'::text);
+--
+ERROR 42804 parameter $1 of type text cannot be coerced to the expected type mood [position 11]
+
+=== #68 (line 69)
+execute q('ok');
+--
+columns: text (text 25)
+row: ok
+tag: SELECT 1
+
+=== #69 (line 70)
+insert into a(m) select x from (values('ok')) v(x);
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #70 (line 71)
+insert into a(m) values ('ok'),(null);
+--
+tag: INSERT 0 2
+
+=== #71 (line 72)
+insert into a(m) select case when true then 'ok' end;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #72 (line 73)
+insert into a(m) select coalesce(null,'ok');
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #73 (line 74)
+insert into a(m) select coalesce('ok'::text,'sad');
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #74 (line 75)
+insert into a(m) values (coalesce('ok',null));
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 26]
+
+=== #75 (line 76)
+insert into a(p) values ((1,'x'));
+--
+tag: INSERT 0 1
+
+=== #76 (line 77)
+insert into a(p) values (null);
+--
+tag: INSERT 0 1
+
+=== #77 (line 78)
+insert into a(ms) values (array['ok']);
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type text[] [position 27]
+
+=== #78 (line 79)
+insert into a(ms) values (array['ok','sad']::text[]);
+--
+ERROR 42804 column "ms" is of type mood[] but expression is of type text[] [position 27]
+
+=== #79 (line 80)
+insert into a(m) select null;
+--
+tag: INSERT 0 1
+
+=== #80 (line 81)
+insert into a(m) select null::text;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #81 (line 82)
+insert into a(p.x) values (4);
+--
+tag: INSERT 0 1
+
+=== #82 (line 83)
+insert into a(p.x) values ('4'::text);
+--
+ERROR 42804 subfield "x" is of type integer but expression is of type text [position 15]
+
+=== #83 (line 84)
+insert into a(ms[1]) values ('ok');
+--
+tag: INSERT 0 1
+
+=== #84 (line 85)
+insert into a(ms[1]) values ('ok'::text);
+--
+ERROR 42804 subscripted assignment to "ms" requires type mood but expression is of type text [position 15]
+
+=== #85 (line 86)
+insert into a(m) select 'ok' union all select 'sad';
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #86 (line 87)
+insert into a(m) select 'ok' union all select null;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #87 (line 88)
+insert into a(m) (select 'ok' limit 1);
+--
+tag: INSERT 0 1
+
+=== #88 (line 89)
+with z as (select 'ok') insert into a(m) select * from z;
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 49]
+
+=== #89 (line 90)
+insert into a(m) select min('ok');
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 25]
+
+=== #90 (line 91)
+select (case when true then 'ok'::mood else 'sad' end)::text;
+--
+columns: text (text 25)
+row: ok
+tag: SELECT 1
+
+=== #91 (line 92)
+create table df(m mood default 'ok'::text);
+--
+ERROR 42804 column "m" is of type mood but default expression is of type text
+
+=== #92 (line 93)
+create table df(m mood default 'ok');
+--
+tag: CREATE TABLE
+
+=== #93 (line 94)
+create table df2(p pair default row(1,'a'));
+--
+tag: CREATE TABLE
+
+=== #94 (line 95)
+create table df3(m mood default null::text);
+--
+ERROR 42804 column "m" is of type mood but default expression is of type text
+
+=== #95 (line 96)
+merge into a using (select 'ok'::text x) s on false when not matched then insert (m) values (s.x);
+--
+ERROR 42804 column "m" is of type mood but expression is of type text [position 94]
+
+=== #96 (line 97)
+insert into a(m) values ('ok') on conflict do nothing;
+--
+tag: INSERT 0 1
+
+=== #97 (line 98)
+insert into a(p) values ('(1,a)'::pair2);
+--
+ERROR 42804 column "p" is of type pair but expression is of type pair2 [position 26]
+
+=== #98 (line 99)
+insert into a(p2) select p from a;
+--
+ERROR 42804 column "p2" is of type pair2 but expression is of type pair [position 26]
+
+=== #99 (line 100)
+update a set p2=p;
+--
+ERROR 42804 column "p2" is of type pair2 but expression is of type pair [position 17]
+
+=== #100 (line 101)
+drop schema ut1 cascade;
+--
+notice: NOTICE 00000 drop cascades to 10 other objects
+tag: DROP SCHEMA

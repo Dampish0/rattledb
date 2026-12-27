@@ -172,8 +172,13 @@ pub(super) fn leave(db: &Engine, saved: (Option<u64>,u64), token: Option<u64>) {
     db.timing.exclusion.set(token);
 }
 
-/// The transaction ended: drop all of the session's announcements.
-pub(super) fn finish(db: &Engine) { am::registry::finish(db.settings.pid); }
+/// Drop the announcements of `pid`: its transaction was rolled back, or its
+/// rows are visible to everyone. If they went when the commit is durable, a
+/// rival that looks before the rows are published would find neither.
+pub fn end_exclusion(pid: u32) { am::registry::finish(pid); }
+
+/// PREPARE TRANSACTION: rivals wait for the lock owner `holder` instead.
+pub fn hand_over_exclusion(pid: u32, holder: u32) { am::registry::adopt(pid,holder); }
 
 /// Announce the key of a row this transaction deletes or replaces, so a
 /// conflicting inserter waits for the outcome, as PostgreSQL waits on xmax.
@@ -216,7 +221,7 @@ pub(super) fn validate(db: &Engine, table: &Table, index: &Index, building: bool
     let mut failure = None;
     tx.visit(table.oid,|tid,row| {
         db.check_cancel()?;
-        let Some(key) = index.key(db,&row)? else { return Ok(true); };
+        let Some(key) = index.key(db,&table.completed(row))? else { return Ok(true); };
         if let Some(other) = first_conflict(db,tx,table,index,access,&key,Some(tid))? {
             failure = Some(violation(db,table,index,&key,&other,&visible,building));
             return Ok(false);

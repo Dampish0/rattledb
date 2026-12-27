@@ -252,7 +252,7 @@ pub fn export_locks(held: Vec<(Resource, u8)>, image: Option<&SnapshotGuard>,
             Resource::Table(rel) => out.push((Lock::Table(rel), mode)),
             // Nothing of that name was defined, or PREPARE had refused.
             Resource::Name(..) => {}
-            Resource::Key(index, key) => out.push((Lock::Key(index, key), mode)),
+            Resource::Key(index, key) => out.push((Lock::Key(index, Arc::unwrap_or_clone(key)), mode)),
             Resource::Advisory(a, b, c) => out.push((Lock::Advisory(a, b, c), mode)),
             // The strongest mode of a row is all that needs keeping.
             Resource::Row(rel, generation, slot) => {
@@ -315,7 +315,7 @@ impl Txn {
             Ok(())
         })?;
         if found.len() != wanted.len() { return Err(corrupt()); }
-        for tid in found { self.edit(&db, &mut s, SYSTEM, SYSTEM, Some(tid), None)?; }
+        for tid in found { self.edit(&db, &mut s, SYSTEM, Some(tid), None)?; }
         Ok(())
     }
 
@@ -349,7 +349,7 @@ impl Txn {
                     let row = match new {
                         Some((tid, bytes)) => {
                             names.insert((*rel, *tid), name);
-                            Some(decode_row(bytes)?)
+                            Some(bytes.clone())
                         }
                         None => None,
                     };
@@ -367,10 +367,11 @@ impl Txn {
                         if p == phys && t == *tid && a == *add && spec.key(&key)? == *bytes { break key; }
                     };
                     let name = names.get(&(heap, *tid)).copied().unwrap_or(*tid);
-                    Change::Pair(heap, *index, name, key, *add)
+                    Change::Pair(heap, *index, name, Arc::new(key), *add)
                 }
                 // Only a private set holds these.
-                Edit::Create(..) | Edit::Drop(_) | Edit::Define(..) => return Err(corrupt()),
+                Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
+                    | Edit::Load(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));
         }
@@ -379,7 +380,7 @@ impl Txn {
 
     /// Apply a prepared transaction's log to this physical writer.
     pub fn replay_log(&mut self, log: &Log) -> Result<(), SqlError> {
-        let mut moved = BTreeMap::new();
+        let mut moved = crate::run::Moved::default();
         for (command, change) in log {
             self.journal.command = *command;
             self.apply_change(&mut moved, change)?;

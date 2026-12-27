@@ -60,8 +60,8 @@ pub(super) fn expression(db: &Engine, table: &Table, b: &Bound, depth: usize) ->
             };
             // A constant has the type of the column it is compared with.
             let side = |x: &Bound, other: &Bound| match (&x.kind,other.wire()) {
-                (Kind::Const(v),Some(oid @ (19 | 26))) if !v.is_null() =>
-                    format!("'{}'::{}",display(v).replace('\'',"''"),if oid == 19 { "name" } else { "oid" }),
+                (Kind::Const(v),Some(oid @ (18 | 19 | 26))) if !v.is_null() =>
+                    format!("'{}'::{}",display(v).replace('\'',"''"),match oid { 18 => "\"char\"", 19 => "name", _ => "oid" }),
                 _ => child(x),
             };
             format!("({} {} {})", side(a,c), sign, side(c,a))
@@ -106,7 +106,7 @@ pub(super) fn computed(lines: &mut Vec<String>, depth: usize, table: &Table, pat
 
 pub fn scan(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, path: &access::Path,
     filter: Option<&Bound>, only: bool) {
-    if path.parts.is_empty() && table.part.key.is_none() || only { return single(db,lines,depth,table,path,filter,&table.name); }
+    if !path.nothing && (path.parts.is_empty() && table.part.key.is_none() || only) { return single(db,lines,depth,table,path,filter,&table.name); }
     if path.parts.is_empty() {
         node(lines,depth,"Result");
         lines.push(format!("{}  One-Time Filter: false"," ".repeat(depth)));
@@ -215,7 +215,7 @@ impl Engine {
             None => None,
         };
         node(lines, 0, &format!("{} on {}", command, table.name));
-        let path = access::Path::over(&Execution::new(self), table, filter.as_ref(), &[], target.only)?;
+        let path = access::Path::over(&Execution::planning(self), table, filter.as_ref(), &[], target.only)?;
         for (n,(t,_)) in path.parts.iter().enumerate() {
             lines.push(format!("  {} on {}",command,part(table,t,n,path.parts.len() > 1)));
         }

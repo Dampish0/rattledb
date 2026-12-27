@@ -3,20 +3,26 @@
 mod key;
 mod suffix;
 mod node;
+mod raw;
 mod ops;
 mod tree;
 mod scan;
+mod part;
 mod bulk;
+mod run;
 mod unlink;
 mod verify;
 
 #[cfg(test)]
 mod tests;
 
+pub use bulk::{distinct, outline, Leaf, NewPages};
 pub use key::{Column, Spec, encode};
-pub use ops::{BtreeOp, apply};
+pub use ops::{BtreeOp, apply, LEAF};
+pub use part::Part;
+pub use run::NewPair;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};
-pub use unlink::Swept;
+pub use unlink::{Look, Swept};
 pub use storage::Tid;
 use types::SqlError;
 

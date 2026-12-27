@@ -82,7 +82,36 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Where `v` ends if it starts at `at` in PostgreSQL's stored form: a header
+/// and an entry of four bytes per key and item, then the keys and the items.
+/// Numbers and nested documents start at a multiple of four.
+fn stored_end(v: &Jsonb, at: usize) -> usize {
+    let aligned = at.saturating_add(3) / 4 * 4;
+    match &v.v {
+        Str(s) => at.saturating_add(s.len()),
+        Num(n) => aligned.saturating_add(n.send().len().saturating_sub(2)),
+        Arr(items) => {
+            let mut end = aligned.saturating_add(items.len().saturating_mul(4)).saturating_add(4);
+            for item in items { end = stored_end(item, end); }
+            end
+        }
+        Obj(pairs) => {
+            let mut end = aligned.saturating_add(pairs.len().saturating_mul(8)).saturating_add(4);
+            for (key, _) in pairs { end = end.saturating_add(key.len()); }
+            for (_, item) in pairs { end = stored_end(item, end); }
+            end
+        }
+        _ => at,
+    }
+}
+
 impl Jsonb {
+    /// The bytes that PostgreSQL needs to store the document uncompressed,
+    /// with a length word of four. A lone scalar is held in an array.
+    pub fn stored_size(&self) -> usize {
+        stored_end(self, if matches!(&self.v, Arr(_) | Obj(_)) { 4 } else { 12 })
+    }
+
     /// PostgreSQL jsonb_send payload without its length word.
     pub fn send(&self) -> Vec<u8> {
         let mut out = vec![1];
@@ -119,6 +148,7 @@ impl Jsonb {
         out.push(self.tag(false));
         match &self.v {
             Str(s) => blob(out, s.as_bytes())?,
+            When(t) => blob(out, t.iso().as_bytes())?,
             Num(n) => blob(out, &n.send())?,
             Arr(a) => {
                 length(out, a.len())?;
@@ -138,7 +168,7 @@ impl Jsonb {
     fn tag(&self, root: bool) -> u8 {
         match &self.v {
             Null => 1,
-            Str(_) => 2,
+            Str(_) | When(_) => 2,
             Num(_) => 3,
             Bool(false) => 4,
             Bool(true) => 5,
@@ -159,6 +189,7 @@ impl Jsonb {
         out.push(self.tag(root));
         match &self.v {
             Str(s) => { out.extend_from_slice(s.as_bytes()); out.push(0); }
+            When(t) => { out.extend_from_slice(t.iso().as_bytes()); out.push(0); }
             Num(n) => out.extend_from_slice(&n.key()),
             Arr(a) => {
                 out.extend_from_slice(&(a.len() as u64).to_be_bytes());
@@ -181,6 +212,7 @@ impl Jsonb {
         if order != Ordering::Equal { return order; }
         match (&self.v, &rhs.v) {
             (Str(a), Str(b)) => a.cmp(b),
+            (When(_), Str(_)) | (Str(_), When(_)) | (When(_), When(_)) => self.text().cmp(&rhs.text()),
             (Num(a), Num(b)) => a.cmp(b),
             (Arr(a), Arr(b)) => {
                 if a.len() != b.len() { return a.len().cmp(&b.len()); }

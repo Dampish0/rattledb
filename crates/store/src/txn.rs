@@ -1,5 +1,7 @@
 //! The only transactional WAL chain consists of logical slot changes and
 //! CLRs. All physiological records are redo-only (xid zero).
+use crate::leaves::Keys;
+use crate::snapshot::Edit;
 use crate::{codec, corrupt, decode_row, encode_row, recovery, spaces::Ddl, Shared, State, Tid, SYSTEM, SHARED_SPACE};
 use std::sync::Arc;
 use storage::{apply, Heap};
@@ -16,6 +18,20 @@ pub(crate) struct Step {
 enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
+    /// A run of new pairs, with the addresses and values it came from.
+    Pairs(Vec<u8>, Vec<(Tid, Arc<Vec<Value>>)>),
+}
+
+impl Step {
+    pub(crate) fn page(start: u64, prev: u64, before: recovery::Before) -> Step {
+        Step { start, prev, before: Undo::Heap(before), ddl: None }
+    }
+    pub(crate) fn pair(start: u64, prev: u64, undo: Vec<u8>) -> Step {
+        Step { start, prev, before: Undo::Pair(undo), ddl: None }
+    }
+    pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
+        Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
+    }
 }
 
 /// Statement boundary. The anchor rejects a stale mark from a discarded branch.
@@ -42,6 +58,8 @@ pub struct Txn {
     /// A snapshot transaction's ID, assigned at its first write; for the
     /// physical writer, whether txid_current() exposed its ID.
     pub(crate) early: std::cell::Cell<u64>,
+    /// What `finished` said, until the next snapshot.
+    pub(crate) seen: std::cell::RefCell<Option<types::xids::Snapshot>>,
     pub(crate) journal: crate::snapshot::Journal,
     pub(crate) owner: Option<Arc<Shared>>,
     pub(crate) xid: u64,
@@ -53,14 +71,24 @@ pub struct Txn {
     pub(crate) local_write: bool,
     /// Commit synchronously even for an asynchronous writer.
     pub(crate) force_sync: bool,
+    /// The caller syncs the log and shows the commit after that.
+    later: bool,
     pub(crate) last: u64,
     pub(crate) steps: Vec<Step>,
-    failed: bool,
+    pub(crate) failed: bool,
     /// Sticky: a snapshot reader reached a write path. Its statement
     /// result is void even if a procedural handler caught the error.
     denied: std::cell::Cell<bool>,
     /// Definitions have moved on: the statement runs again on new ones.
     pub(crate) outdated: std::cell::Cell<bool>,
+    /// The commit whose definitions the running statement uses.
+    pub(crate) known: crate::Csn,
+    /// It reads only this part of each relation, of so many.
+    pub(crate) part: Option<(usize,usize)>,
+    /// How many other threads may help to put a private set into the store.
+    pub helpers: usize,
+    /// What was made of its private set before the installer lease.
+    pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -75,20 +103,88 @@ pub(crate) fn heap(s: &State, rel: u32) -> Result<Arc<Heap>, SqlError> {
     s.heaps.get(&rel).cloned().ok_or_else(missing)
 }
 
+/// How many rows of a scan are tested before it judges whether that helps.
+const SAMPLE: usize = 64;
+
+/// A row as a scan finds it.
+enum Stored<'a> {
+    /// Of a temporary table.
+    Row(&'a [Value]),
+    Bytes(&'a [u8]),
+}
+
+impl Stored<'_> {
+    fn values(&self, keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
+        match self {
+            Stored::Row(values) => {
+                row.clear();
+                row.extend_from_slice(values);
+                Ok(())
+            }
+            Stored::Bytes(bytes) => codec::decode_into(bytes, keep, row),
+        }
+    }
+}
+
+/// Reads many rows of one relation by their addresses.
+pub struct Getter<'a> {
+    tx: &'a Txn,
+    rel: u32,
+    finder: Option<crate::leaves::Finder<'a,crate::leaves::Row>>,
+}
+
+impl Getter<'_> {
+    /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
+    /// no such row.
+    pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
+        let Some(finder) = &mut self.finder else {
+            let Some(found) = self.tx.get_wanted(self.rel, tid, keep)? else { return Ok(false); };
+            *row = found;
+            return Ok(true);
+        };
+        let Some((_, (id, _, bytes))) = finder.seek(&tid)? else { return Ok(false); };
+        if tid.1 != u16::MAX {
+            if let Some(s) = &self.tx.ssi { s.read_tuple(self.rel, *id)?; }
+        }
+        codec::decode_into(bytes, keep, row)?;
+        Ok(true)
+    }
+}
+
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
-            sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
-            local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false) }
+            sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
+            local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None }
     }
 
     /// Readers deliberately have no capability to access the live store.
     pub fn reader(root: crate::SnapshotGuard) -> Txn {
+        let known = root.changes().csn;
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
-            sequencer: None, early: std::cell::Cell::new(0), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
-            shared_write: false, local_write: false, force_sync: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false) }
+            sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
+            shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None }
+    }
+
+    /// What this transaction reads from, its own changes included, for
+    /// readers that finish before it goes on. `None` if that is the store.
+    pub fn seen_from(&self) -> Option<crate::SnapshotGuard> { self.snapshot.clone() }
+
+    /// A reader of part `part` of `of` of the rows of any relation. Numbered
+    /// from 0, the parts one after the other are all rows in their order.
+    pub fn part_reader(root: crate::SnapshotGuard, part: usize, of: usize) -> Txn {
+        let mut tx = Self::reader(root);
+        tx.part = Some((part,of));
+        tx
+    }
+
+    /// Which of `n` things in a list a `part_reader` has to deal with.
+    pub fn share(&self, n: usize) -> std::ops::Range<usize> {
+        let Some((part,of)) = self.part else { return 0..n; };
+        let edge = |part: usize| if part >= of { n } else { n.saturating_mul(part) / of.max(1) };
+        edge(part)..edge(part.saturating_add(1))
     }
 
     pub fn attach_ssi(&mut self, session: Option<crate::ssi::Session>) {
@@ -111,6 +207,7 @@ impl Txn {
     pub fn statement(&mut self, command: crate::CommandId, limit: usize) {
         self.journal.command = command;
         self.journal.limit = limit;
+        if self.owner.is_some() { *self.seen.get_mut() = None; }
     }
 
     pub fn read_view(&self) -> bool { self.snapshot.is_some() }
@@ -131,6 +228,15 @@ impl Txn {
         }
     }
     pub fn pending(&self) -> bool { !self.private.edits.is_empty() }
+    /// How many edits that is. Each pair of a new index counts as one.
+    pub fn edit_count(&self) -> usize {
+        self.private.edits.iter().fold(0usize, |n, (_, e)| n.saturating_add(match e { Edit::Fill(_, _, keys) | Edit::Refill(_, keys) => keys.len(), _ => 1 }))
+    }
+
+    /// Whether a table got a new file, which `edit_count` doesn't show.
+    pub fn renewed(&self) -> bool {
+        self.private.edits.iter().any(|(_, e)| matches!(e, Edit::Clear(_) | Edit::Refill(..)))
+    }
 
     /// Record that a reader attempted a write. Only a writer clears it,
     /// by replacing this handle.
@@ -144,9 +250,22 @@ impl Txn {
         self.last != 0 || !self.steps.is_empty() || !self.journal.edits.is_empty() || self.journal.overflowed()
     }
 
+    /// The committed image that it reads: its own, or the newest one for the
+    /// writer that has the store to itself.
+    pub fn image(&self) -> Result<Option<crate::SnapshotGuard>,SqlError> {
+        if let Some(root) = &self.snapshot { return Ok(Some(root.clone())); }
+        match &self.locks { Some(l) => l.manager.latest(), None => Ok(None) }
+    }
+
     pub fn repin(&mut self, root: crate::SnapshotGuard) -> Result<(),SqlError> {
         if self.snapshot.is_none() { return Err(invalid()); }
-        self.rebase(root)
+        let known = root.changes().csn;
+        if !self.locks.as_ref().map_or(false, |l| l.repeatable) { *self.seen.get_mut() = None; }
+        self.join_view();
+        self.rebase(root)?;
+        self.known = known;
+        self.refreshed();
+        Ok(())
     }
 
     pub(crate) fn shared(&self) -> Result<Arc<Shared>, SqlError> {
@@ -155,7 +274,7 @@ impl Txn {
         self.owner.clone().ok_or_else(invalid)
     }
 
-    pub(crate) fn edit(&mut self, db: &Shared, s: &mut State, rel: u32, logical: u32, target: Option<Tid>, row: Option<&[u8]>)
+    pub(crate) fn edit(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, row: Option<&[u8]>)
         -> Result<Tid, SqlError> {
         // A failed edit leaves these forgotten.
         let entries = if rel == SYSTEM { s.entries.take() } else { None };
@@ -182,22 +301,37 @@ impl Txn {
             entries.follow(target, tid, row)?;
             s.entries = Some(entries);
         }
-        if rel != SYSTEM && self.journal.limit != 0 {
-            self.journal.push(crate::Edit::Row(logical,target,row.map(|v| (tid,v.to_vec()))));
+        Ok(tid)
+    }
+
+    /// The same for a row of a table, with a note for the next image.
+    fn edit_row(&mut self, rel: u32, target: Option<Tid>, row: Option<Arc<Vec<u8>>>) -> Result<Tid, SqlError> {
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let tid = self.edit(&db, &mut s, phys, target, row.as_ref().map(|r| r.as_slice()))?;
+        if phys != SYSTEM && self.journal.limit != 0 {
+            self.journal.push(crate::Edit::Row(rel,target,row.map(|v| (tid,v))));
         }
         Ok(tid)
     }
 
+    /// An encoded row of a private set.
+    pub(crate) fn put_bytes(&mut self, rel: u32, target: Option<Tid>, row: &Arc<Vec<u8>>) -> Result<Tid, SqlError> {
+        let row = codec::restamp(row, self.row_xid()?)?;
+        self.edit_row(rel, target, Some(row))
+    }
+
     /// Change one tuple, logging how to undo it first.
-    fn edit_tuple(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>)
+    pub(crate) fn edit_tuple(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>)
         -> Result<Tid, SqlError> {
         let mut previous = None;
         let result = heap(s, rel)?.edit(target, tuple, &mut |tid, page, op| {
             if previous != Some(tid) {
                 let before = recovery::Before::capture(rel, tid, page)?;
-                let start = db.wal.end_lsn()?;
                 let prev = self.last;
-                self.last = db.wal.append(&Record::new(self.xid, prev, before.logical()))?;
+                let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, before.logical()))?;
+                self.last = end;
                 self.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
                 previous = Some(tid);
             }
@@ -245,10 +379,7 @@ impl Txn {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,None,Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,None,Some(row)); }
         let bytes = self.row_bytes(rel,row)?;
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, None, Some(&bytes))
+        self.edit_row(rel, None, Some(Arc::new(bytes)))
     }
 
     /// Always keep the returned TID. A growing tuple may move.
@@ -256,25 +387,22 @@ impl Txn {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,Some(tid),Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,Some(tid),Some(row)); }
         let bytes = self.row_bytes(rel,row)?;
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, Some(tid), Some(&bytes))
+        self.edit_row(rel, Some(tid), Some(Arc::new(bytes)))
     }
 
     /// A missing tuple gives 02000.
     pub fn delete(&mut self, rel: u32, tid: Tid) -> Result<(), SqlError> {
         if self.temp.contains(rel) { return self.temp.edit(rel,Some(tid),None,0).map(|_| ()); }
         if self.private.enabled { return self.stage(rel,Some(tid),None).map(|_|()); }
-        let db = self.shared()?;
-        let mut s = db.lock()?;
-        let phys = self.resolve(&s, rel)?;
-        self.edit(&db, &mut s, phys, rel, Some(tid), None)?;
+        self.edit_row(rel, Some(tid), None)?;
         Ok(())
     }
 
     /// Read the transaction's current version of a tuple.
-    pub fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>, SqlError> {
+    pub fn get(&self, rel: u32, tid: Tid) -> Result<Option<Vec<Value>>, SqlError> { self.get_wanted(rel, tid, &[]) }
+
+    /// `get` for a reader that uses some columns only, as with [`Txn::visit_wanted`].
+    pub fn get_wanted(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>, SqlError> {
         if let Some(rows) = self.temp.rows(rel) { return Ok(rows.get(&tid).cloned()); }
         if let Some(view) = &self.snapshot {
             if tid.1 != u16::MAX {
@@ -282,7 +410,7 @@ impl Txn {
                     if let Some(id) = view.row_id(rel, tid)? { s.read_tuple(rel, id)?; }
                 }
             }
-            return view.get(rel,tid);
+            return view.get(rel,tid,keep);
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
@@ -290,22 +418,94 @@ impl Txn {
         let db = self.shared()?;
         let s = db.lock()?;
         match crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)? {
-            Some(bytes) => Ok(Some(decode_row(&bytes)?)),
+            Some(bytes) => Ok(Some(codec::decode_wanted(&bytes, keep)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
+        let finder = match &self.snapshot {
+            Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
+            _ => None,
+        };
+        Ok(Getter { tx: self, rel, finder })
     }
 
     /// No state lock or heap pin survives a callback. Subqueries can scan
     /// the same table. Heap::scan propagates our private stop signal.
     pub fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
     where F: FnMut(Tid, Vec<Value>) -> Result<bool, SqlError> {
+        self.visit_wanted(rel, &[], |tid, row| visit(tid, std::mem::take(row)))
+    }
+
+    /// `visit` for a reader that uses some columns only. `keep` is empty, or
+    /// names every column that the relation has. Those that it says no to may
+    /// be NULL, which saves decoding them. The next row goes where the last
+    /// one was, so `visit` takes out what it wants to hold on to.
+    pub fn visit_wanted<F>(&self, rel: u32, keep: &[bool], mut visit: F) -> Result<(), SqlError>
+    where F: FnMut(Tid, &mut Vec<Value>) -> Result<bool, SqlError> {
+        let mut values = Vec::new();
+        self.visit_stored(rel, |tid, row| {
+            row.values(keep, &mut values)?;
+            visit(tid, &mut values)
+        })
+    }
+
+    /// `visit_wanted` for a reader that takes few of the rows and doesn't have
+    /// to look at them to know which: it gets those that `pick` returns
+    /// something for, with that. The others aren't decoded.
+    pub fn visit_picked<T, P, F>(&self, rel: u32, keep: &[bool], mut pick: P, mut visit: F) -> Result<(), SqlError>
+    where P: FnMut() -> Result<Option<T>, SqlError>, F: FnMut(T, &mut Vec<Value>) -> Result<(), SqlError> {
+        let mut values = Vec::new();
+        self.visit_stored(rel, |_, row| {
+            if let Some(place) = pick()? {
+                row.values(keep, &mut values)?;
+                visit(place, &mut values)?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// `visit_wanted` for a reader that has no use for the rows that fail
+    /// `test`, which gets the columns in `reads`. The others of a row are
+    /// decoded once it passed. All of `reads` is in `keep`. Rows that pass may
+    /// come untested, so `visit` has to test them again.
+    pub fn sift<T, F>(&self, rel: u32, reads: &[bool], keep: &[bool], mut test: T, mut visit: F) -> Result<(), SqlError>
+    where T: FnMut(&mut Vec<Value>) -> Result<bool, SqlError>, F: FnMut(Tid, &mut Vec<Value>) -> Result<bool, SqlError> {
+        let (mut few, mut values) = (Vec::new(), Vec::new());
+        let (mut tested, mut passed) = (0usize, 0usize);
+        self.visit_stored(rel, |tid, row| {
+            // Where most rows pass, reading them twice is the slower way.
+            if tested < SAMPLE || passed <= tested / 4 {
+                tested = tested.saturating_add(1);
+                row.values(reads, &mut few)?;
+                if !test(&mut few)? { return Ok(true); }
+                passed = passed.saturating_add(1);
+            }
+            row.values(keep, &mut values)?;
+            visit(tid, &mut values)
+        })
+    }
+
+    /// About how many rows a relation has. `None` where that isn't known
+    /// without counting.
+    pub fn about(&self, rel: u32) -> Option<usize> {
+        match self.temp.rows(rel) {
+            Some(rows) => Some(rows.len()),
+            None => self.snapshot.as_ref().and_then(|view| view.about(rel)),
+        }
+    }
+
+    fn visit_stored<F>(&self, rel: u32, mut visit: F) -> Result<(), SqlError>
+    where F: FnMut(Tid, Stored) -> Result<bool, SqlError> {
         if let Some(rows) = self.temp.rows(rel) {
-            for (&tid,row) in rows { if !visit(tid,row.clone())? { break; } }
+            for (&tid,row) in rows { if !visit(tid,Stored::Row(row))? { break; } }
             return Ok(());
         }
         if let Some(view) = &self.snapshot {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
-            return view.visit(rel,visit);
+            let each = |tid: Tid, bytes: &[u8]| visit(tid,Stored::Bytes(bytes));
+            return match self.part { Some((part,of)) => view.visit_part(rel,part,of,each), None => view.visit(rel,each) };
         }
         if rel != SYSTEM {
             if let Some(s) = &self.ssi { s.read_relation(rel)?; }
@@ -316,7 +516,7 @@ impl Txn {
         drop(s);
         let mut stopped = false;
         let result = crate::spill::scan(&h, |tid, bytes| {
-            if visit(tid, decode_row(bytes)?)? { return Ok(()); }
+            if visit(tid, Stored::Bytes(bytes))? { return Ok(()); }
             stopped = true;
             Err(invalid())
         });
@@ -356,14 +556,58 @@ impl Txn {
     pub fn index_heap<F>(&mut self, heap: u32, spec: btree::Spec, rows: &[(Vec<Value>, Tid)], mut check: F)
         -> Result<u32, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
-        if !self.private.definitions || !self.created(heap) { return self.build_index_checked(spec, rows, check); }
+        if !self.private.definitions || !self.created(heap) && !self.alters(heap) { return self.build_index_checked(spec, rows, check); }
         check()?;
-        let rel = self.create_private(Some(spec))?;
-        for (key, tid) in rows {
-            check()?;
-            self.membership(heap, rel, key, *tid, true)?;
+        self.fill_private(heap, spec, rows, check)
+    }
+
+    /// `index_heap` for keys as the tree holds them, in the order of the keys
+    /// and then of the addresses. That no two of a unique index are equal has
+    /// been checked, so that nothing is encoded, sorted or compared twice.
+    pub fn index_keys<F>(&mut self, heap: u32, spec: btree::Spec, keys: Vec<(Vec<u8>, Tid)>, mut check: F)
+        -> Result<u32, SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        check()?;
+        let keys = Keys::new(keys);
+        if self.private.definitions {
+            if self.created(heap) || self.alters(heap) { return self.fill_keys(heap, spec, keys, check); }
+            self.deny();
         }
+        let rel = self.create_relation()?;
+        self.load_index(rel, spec, Arc::new(keys), check)?;
         Ok(rel)
+    }
+
+    /// `fill_index` with keys as the tree holds them, in order. That no two
+    /// of a unique index are equal has been checked.
+    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, mut check: F)
+        -> Result<(), SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let phys = self.resolve(&s, rel)?;
+        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec.clone())?);
+        tree.set_redo_lsn(s.horizon)?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
+        s.trees.insert(phys, tree);
+        // The next image takes the keys as they are instead of reading them.
+        self.journal.push(Edit::Fill(rel, Arc::new(spec), keys));
+        Ok(())
+    }
+
+    /// Put an index of these entries into a new file of `rel`.
+    pub(crate) fn refill_stored<F>(&mut self, rel: u32, keys: Arc<Keys>, mut check: F) -> Result<(), SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        let spec = self.tree(rel)?.1.specification().clone();
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let (_, phys) = self.replace_file(&db, &mut s, rel)?;
+        let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
+        tree.set_redo_lsn(s.horizon)?;
+        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check })?;
+        s.trees.insert(phys, tree);
+        self.journal.push(Edit::Refill(rel, keys));
+        Ok(())
     }
 
     /// Make the empty relation `rel` an index of these rows.
@@ -375,16 +619,13 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.bulk_build(rows, None, &mut |r, n, op| {
-            check()?;
-            crate::index::append(&db, &mut s, r, n, op)
-        })?;
+        tree.bulk_build(rows, None, &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, ready: Default::default(), check: &mut check })?;
         s.trees.insert(phys, tree);
         Ok(())
     }
 
     /// The physical relation and its open tree.
-    fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
+    pub(crate) fn tree(&self, rel: u32) -> Result<(u32, Arc<btree::Btree>), SqlError> {
         let db = self.shared()?;
         let s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
@@ -438,9 +679,9 @@ impl Txn {
         let db = self.shared()?;
         let mut s = db.lock()?;
         let payload = crate::index::pair(phys, tree.specification(), key, tid, !insert)?;
-        let start = db.wal.end_lsn()?;
         let prev = self.last;
-        self.last = db.wal.append(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
+        let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
+        self.last = end;
         self.steps.push(Step { start, prev, before: Undo::Pair(payload), ddl: None });
         s.active = Some((self.xid, self.last));
         let mut log = |r, n, op: &btree::BtreeOp| crate::index::append(&db, &mut s, r, n, op);
@@ -468,7 +709,7 @@ impl Txn {
             if !self.temp.contains(rel) {
                 if let Some(s) = &self.ssi { s.read_relation(rel)?; }
                 let mut out = Vec::new();
-                view.visit(rel, |tid,row| { check()?; out.push((tid,row)); Ok(true) })?;
+                view.visit(rel, |tid,bytes| { check()?; out.push((tid,decode_row(bytes)?)); Ok(true) })?;
                 return Ok(out);
             }
         }
@@ -493,9 +734,17 @@ impl Txn {
 
     /// The index edits of the undo stack, oldest first.
     pub(crate) fn pair_steps(&self) -> impl Iterator<Item=Result<crate::index::PairEdit,SqlError>> + '_ {
-        self.steps.iter().filter_map(|step| match &step.before {
-            Undo::Pair(payload) => Some(crate::index::parse_pair(payload)),
-            Undo::Heap(_) => None,
+        self.steps.iter().flat_map(|step| match &step.before {
+            Undo::Pair(payload) => vec![crate::index::parse_pair(payload)],
+            Undo::Pairs(payload, from) => match crate::index::relation(payload) {
+                Ok(rel) => {
+                    let mut pairs = Vec::with_capacity(from.len());
+                    for (tid, key) in from.iter() { pairs.push(Ok((rel, *tid, true, (**key).clone()))); }
+                    pairs
+                }
+                Err(e) => vec![Err(e)],
+            },
+            Undo::Heap(_) => Vec::new(),
         })
     }
 
@@ -540,13 +789,17 @@ impl Txn {
                     s.dirty.entry((b.rel, b.tid.0)).or_insert(end);
                     heap = Some((pin, op));
                 }
-                Undo::Pair(bytes) => crate::index::inverse(db, s, bytes)?,
+                Undo::Pair(bytes) | Undo::Pairs(bytes, _) => crate::index::inverse(db, s, bytes)?,
             }
             let clr = Kind::Compensation { original_start: step.start, undo_next_lsn: step.prev };
             self.last = db.wal.append(&Record::new(self.xid, self.last, clr))?;
             s.active = Some((self.xid, self.last));
             if let Some((mut pin, op)) = heap {
                 apply(pin.page_mut()?, &op, self.last)?;
+            }
+            if let Undo::Heap(b) = &step.before {
+                // The table finds the room again that this gave back.
+                if let Some(heap) = s.heaps.get(&b.rel) { heap.relearn(b.tid.0); }
             }
             if let Some(ddl) = &step.ddl { ddl.undo(db, s)?; }
             self.steps.pop();
@@ -558,9 +811,10 @@ impl Txn {
     pub fn rollback_to(&mut self, mark: Mark) -> Result<(), SqlError> {
         if self.snapshot.is_some() {
             if let Some(l) = &self.locks {
-                if self.outdated.get() { l.manager.rewind_to_names(l.pid,mark.locks); }
+                if self.outdated.get() && !self.yielded() { l.manager.rewind_to_names(l.pid,mark.locks); }
                 else { l.manager.rewind(l.pid,mark.locks); }
             }
+            self.unlocked();
             self.rewind_private(mark.intents)?;
             return self.temp.rollback(mark.temporary);
         }
@@ -583,7 +837,7 @@ impl Txn {
         self.owner = None;
         self.steps.clear();
         s.active = None;
-        db.available.notify_all();
+        if s.stalled > 0 { db.available.notify_all(); }
     }
 
     /// A drop forces synchronous commit even for an async writer. Cleanup
@@ -593,7 +847,7 @@ impl Txn {
         if self.snapshot.take().is_some() { return Ok(()); }
         let db = self.shared()?;
         let mut s = db.lock()?;
-        let sync = db.options.synchronous_commit || self.force_sync
+        let sync = !self.later && (db.options.synchronous_commit || self.force_sync)
             || self.steps.iter().any(|st| st.ddl.as_ref().map_or(false, |d| d.dropped().is_some()));
         if self.steps.iter().any(|st| st.ddl.as_ref().map_or(false, |d| d.created())) {
             // A committed relation must have its file after a power loss.
@@ -626,8 +880,15 @@ impl Txn {
                 }
             }
         }
+        if self.later { db.running.defer(self.xid, self.space); }
         self.finish(&db, &mut s);
         Ok(())
+    }
+
+    /// Have `commit` only log its decision. `Store::settle` brings it to disk.
+    pub fn commit_later(&mut self) -> u64 {
+        self.later = true;
+        self.xid
     }
 
     /// Restore the original TIDs, logging all inverses before Abort.

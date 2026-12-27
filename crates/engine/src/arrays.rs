@@ -21,7 +21,7 @@ pub fn typmod(t: Type,a: &Array<Value>,n: usize,explicit: bool) -> Res<Value> {
             }
             Value::Text(v.chars().take(n).collect())
         }
-        Value::Timetz(v,z) => Value::Timetz(types::temporal_modify(v, i32::try_from(n).unwrap_or(-1))?,*z),
+        Value::Timetz(v) => Value::timetz(types::temporal_modify(&v.0, i32::try_from(n).unwrap_or(-1))?,v.1),
         Value::Temporal(v) => Value::Temporal(types::temporal_modify(v, i32::try_from(n).unwrap_or(-1))?),
         _ => x.clone(),
     }))
@@ -58,6 +58,15 @@ pub fn signature(name: &str,args: &[Bound]) -> Option<(Vec<Type>,Type)> {
     let x = args.first()?.ty;
     let y = args.get(1).map_or(Unknown,|a| a.ty);
     if name == "string_to_array" && matches!(n,2 | 3) { return Some((vec![Text;n],Array(25))); }
+    // An array as the element is refused by `functions::bind`.
+    if name == "array_fill" && matches!(n,2 | 3) && x != Unknown && x.element().is_none() {
+        return Some((vec![x,Array(23),Array(23)].into_iter().take(n).collect(),x.array()));
+    }
+    if name == "width_bucket" && n == 2 {
+        let t = y.element()?;
+        let common = if x == Unknown { t } else { bind::unify(t,x)? };
+        return Some((vec![common,common.array()],Int4));
+    }
     if (name.starts_with("#any") || name.starts_with("#all")) && n == 2 {
         let t = if y == Unknown { x } else { y.element()? };
         let common = if x == Unknown { t } else { bind::unify(x,t)? };
@@ -105,6 +114,65 @@ pub fn signature(name: &str,args: &[Bound]) -> Option<(Vec<Type>,Type)> {
         }
         _ => return None,
     })
+}
+
+/// The numbers of a one-dimensional `integer[]` argument of `array_fill`.
+fn numbers(v: &Value,what: &str) -> Res<Vec<i32>> {
+    let null = |m: &str| SqlError::new("22004",m.to_string());
+    let Value::Array(_,a) = v else { return Err(null("dimension array or low bound array cannot be null")); };
+    if a.shape().len() > 1 {
+        return Err(SqlError::new("2202E","wrong number of array subscripts".to_string())
+            .with_detail(format!("{} array must be one dimensional.",what)));
+    }
+    let mut out = Vec::new();
+    for x in a.unnest() {
+        match x {
+            Some(Value::Int4(n)) => out.push(*n),
+            _ => return Err(null("dimension values cannot be null")),
+        }
+    }
+    Ok(out)
+}
+
+fn fill(args: &[Value],ty: Type) -> Res<Value> {
+    let value = args.first().ok_or_else(bad)?;
+    let sizes = args.get(1).ok_or_else(bad)?;
+    let lows = args.get(2);
+    if sizes.is_null() || lows.map_or(false,|v| v.is_null()) {
+        return Err(SqlError::new("22004","dimension array or low bound array cannot be null".to_string()));
+    }
+    let sizes = numbers(sizes,"Dimension")?;
+    let mut dims: Vec<array::Dim> = Vec::new();
+    match lows {
+        Some(v) => {
+            let lows = numbers(v,"Dimension")?;
+            if lows.len() != sizes.len() {
+                return Err(SqlError::new("2202E","wrong number of array subscripts".to_string())
+                    .with_detail("Low bound array has different size than dimensions array.".to_string()));
+            }
+            for (n,low) in sizes.iter().zip(&lows) { dims.push((*n,*low)); }
+        }
+        None => for n in &sizes { dims.push((*n,1)); },
+    }
+    Ok(Value::Array(ty.element().ok_or_else(bad)?,Box::new(array::Array::fill(item(value.clone()),&dims)?)))
+}
+
+/// How many of the sorted thresholds are not above the value.
+fn bucket(value: &Value,a: &array::Array<Value>) -> Res<Value> {
+    if a.shape().len() > 1 {
+        return Err(SqlError::new("2202E","thresholds must be one-dimensional array".to_string()));
+    }
+    let bounds: Vec<&Option<Value>> = a.unnest().collect();
+    if bounds.iter().any(|x| x.is_none()) {
+        return Err(SqlError::new("22004","thresholds array must not contain NULLs".to_string()));
+    }
+    let (mut left,mut right) = (0,bounds.len());
+    while left < right {
+        let middle = left.midpoint(right);
+        let Some(Some(bound)) = bounds.get(middle) else { break; };
+        if types::compare(value,bound)? == Some(std::cmp::Ordering::Less) { right = middle; } else { left = middle.saturating_add(1); }
+    }
+    Ok(Value::Int4(i32::try_from(left).map_err(|_| bad())?))
 }
 
 pub fn unnest(args: &[Value]) -> Res<Vec<Row>> {
@@ -177,8 +245,12 @@ pub fn apply(name: &str,args: &[Value],ty: Type) -> Res<Value> {
             None => Ok(Null),
         };
     }
+    if name == "array_fill" { return fill(args,ty); }
     let first = args.first().ok_or_else(bad)?;
     let second = args.get(1).unwrap_or(&Null);
+    if name == "width_bucket" {
+        return match (first.is_null(),second) { (false,Array(_,a)) => bucket(first,a), _ => Ok(Null) };
+    }
     if name.starts_with("#any") || name.starts_with("#all") {
         use std::cmp::Ordering::*;
         let a = match second { Array(_,a) => a, _ => return Ok(Null) };

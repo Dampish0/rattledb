@@ -46,10 +46,77 @@ fn invalid() -> SqlError {
     SqlError::new("XX001", "index does not match heap".to_string())
 }
 
+/// A pair of an index that is being built.
+struct Entry {
+    /// The first bytes of the key, zeros after its end. They settle most
+    /// comparisons without a look at the key, which is somewhere else.
+    head: u64,
+    /// As the tree holds it.
+    key: Vec<u8>,
+    tid: Tid,
+    /// Whether one of its values is NULL.
+    nulls: bool,
+    /// The values, if a user function made one of them. The others are read
+    /// again in the rare case that a message has to name them.
+    values: Option<Box<Row>>,
+}
+
+impl Entry {
+    /// The order of the tree.
+    fn order(&self, other: &Entry) -> std::cmp::Ordering {
+        self.head.cmp(&other.head).then_with(|| self.key.cmp(&other.key)).then(self.tid.cmp(&other.tid))
+    }
+
+    fn same_key(&self, other: &Entry) -> bool { self.head == other.head && self.key == other.key }
+}
+
+fn head(key: &[u8]) -> u64 {
+    let mut first = [0; 8];
+    for (to,from) in first.iter_mut().zip(key) { *to = *from; }
+    u64::from_be_bytes(first)
+}
+
+/// All entries of these lists in order, each of which is in order.
+fn merged(mut parts: Vec<Vec<Entry>>) -> Vec<Entry> {
+    parts.retain(|p| !p.is_empty());
+    let count = parts.iter().fold(0usize,|n,p| n.saturating_add(p.len()));
+    let apart = parts.windows(2).all(|w| match w {
+        [a,b] => matches!((a.last(),b.first()),(Some(a),Some(b)) if a.order(b).is_le()),
+        _ => true,
+    });
+    let mut parts = parts.into_iter();
+    // The rows of many a table are in the order of the key anyway.
+    if apart {
+        let mut all = parts.next().unwrap_or_default();
+        for part in parts { all.extend(part); }
+        return all;
+    }
+    let mut all = Vec::with_capacity(count);
+    let mut left: Vec<(Entry,std::vec::IntoIter<Entry>)> = Vec::new();
+    for part in parts {
+        let mut rest = part.into_iter();
+        if let Some(first) = rest.next() { left.push((first,rest)); }
+    }
+    loop {
+        let mut least: Option<(usize,&Entry)> = None;
+        for (n,(entry,_)) in left.iter().enumerate() {
+            if least.map_or(true,|(_,l)| entry.order(l).is_lt()) { least = Some((n,entry)); }
+        }
+        let Some(n) = least.map(|(n,_)| n) else { return all; };
+        match left.get_mut(n).and_then(|(entry,rest)| rest.next().map(|next| std::mem::replace(entry,next))) {
+            Some(entry) => all.push(entry),
+            None => all.push(left.remove(n).0),
+        }
+    }
+}
+
 impl Index {
     /// Btree keys that must be distinct. A general exclusion constraint
     /// is owned but checked by `exclusion`.
     pub fn unique(&self) -> bool { self.extra.access.is_none() && (self.spec.unique || self.owner != Owner::None) }
+
+    /// Whether two rows with this key would be duplicates of each other.
+    pub fn distinct(&self, key: &[Value]) -> bool { self.extra.options.nulls_equal || !key.iter().any(Value::is_null) }
 
     /// Whether it was declared UNIQUE, though an invalid one enforces nothing.
     pub fn declared_unique(&self) -> bool { self.unique() || self.extra.invalid }
@@ -60,7 +127,7 @@ impl Index {
     }
 
     /// The tree's physical key: a btree's logical key, or one per access method entry.
-    fn physical(&self, table: &Table, key: &[Value]) -> Result<Vec<Row>,SqlError> {
+    pub(super) fn physical(&self, table: &Table, key: &[Value]) -> Result<Vec<Row>,SqlError> {
         match &self.extra.access {
             None => Ok(vec![key.to_vec()]),
             Some(access) => access.entries(&methods::types(table,self),key),
@@ -94,16 +161,20 @@ impl Index {
             }
             return Ok(());
         }
-        db.tx()?.visit(table.oid,|tid,row| {
+        // An expression may read any column, a plain key only its own.
+        let plain = self.extra.predicate.is_none() && self.extra.expressions.is_empty();
+        let keep: Vec<bool> = if plain { (0..table.columns.len()).map(|n| self.keys.contains(&n)).collect() } else { Vec::new() };
+        db.tx()?.visit_wanted(table.oid,&keep,|tid,row| {
             params::check_cancel(db.cancel.as_deref())?;
-            if let Some(key) = self.key(db,&row)? { each(tid,key)?; }
+            table.complete(row);
+            if let Some(key) = self.key(db,row)? { each(tid,key)?; }
             Ok(true)
         })
     }
 
     pub fn key(&self,db:&Engine,row:&[Value]) -> Result<Option<Row>,SqlError> {
         if let Some((_,p)) = &self.extra.predicate {
-            if !is_true(&eval(&Execution::new(db),p,row,&[])?) { return Ok(None); }
+            if !holds(&Execution::new(db),p,row,&[])? { return Ok(None); }
         }
         let mut values = Vec::new();
         for (n,&i) in self.keys.iter().enumerate() {
@@ -114,7 +185,7 @@ impl Index {
         Ok(Some(values))
     }
 
-    fn duplicate(&self, table: &Table, key: &[Value], db: &Engine, building: bool, visible:&Visibility) -> SqlError {
+    pub(super) fn duplicate(&self, table: &Table, key: &[Value], db: &Engine, building: bool, visible:&Visibility) -> SqlError {
         let message = if building {
             format!("could not create unique index \"{}\"", self.spec.name)
         } else {
@@ -139,35 +210,72 @@ impl Index {
             .with_detail(format!("Key ({})=({}) {}.", names.join(", "), values.join(", "), reason))
     }
 
-    /// Keep only sort bytes, projected keys and row locators during construction.
-    fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid, Row)>, SqlError> {
-        let mut entries = Vec::new();
+    fn new_entry(&self, tid: Tid, key: Row, routines: bool) -> Result<Entry, SqlError> {
+        let nulls = key.iter().any(Value::is_null);
+        let bytes = self.spec.key(&key)?;
+        Ok(Entry { head: head(&bytes), key: bytes, tid, nulls, values: routines.then(|| Box::new(key)) })
+    }
+
+    /// The values of an entry of a btree.
+    fn entry_values(&self, table: &Table, db: &Engine, entry: &Entry) -> Result<Row, SqlError> {
+        if let Some(values) = &entry.values { return Ok(values.as_ref().clone()); }
+        let row = db.tx()?.get(table.oid, entry.tid)?.ok_or_else(invalid)?;
+        self.key(db,&table.completed(row))?.ok_or_else(invalid)
+    }
+
+    /// The pairs of all rows that `db` reads, in the order of the tree.
+    /// Gives up once `over` says that nobody needs them.
+    fn sorted(&self, table: &Table, db: &Engine, over: &dyn Fn() -> bool) -> Result<Vec<Entry>, SqlError> {
+        let routines = self.routines();
+        let mut entries: Vec<Entry> = Vec::new();
         self.visit(db, table, |tid, key| {
-            for physical in self.physical(table,&key)? {
-                entries.push((self.spec.key(&physical)?, tid, physical));
+            if self.extra.access.is_none() {
+                entries.push(self.new_entry(tid,key,routines)?);
+                return if over() { Err(invalid()) } else { Ok(()) };
             }
+            for physical in self.physical(table,&key)? { entries.push(self.new_entry(tid,physical,routines)?); }
             Ok(())
         })?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        entries.sort_unstable_by(Entry::order);
+        Ok(entries)
+    }
+
+    /// Whether other threads can make the keys.
+    fn portable(&self, db: &Engine) -> bool {
+        self.extra.access.is_none() && self.spec.columns.iter().all(|c| query::parallel::plain(c.ty))
+            && self.extra.expressions.values().chain(&self.extra.predicate).all(|(_,b)| db.portable(b))
+    }
+
+    /// All pairs in the order of the tree, checked: no two of a unique index
+    /// are equal. Keeps only encoded keys and row locators during construction.
+    pub(super) fn entries(&self, table: &Table, db: &Engine, visible:&Visibility) -> Result<Vec<(Vec<u8>, Tid)>, SqlError> {
+        let mut parts = Vec::new();
+        // Each thread sorts the pairs of the rows that it reads.
+        let shared = self.portable(db) && query::parallel::maintained(&Execution::new(db),table,&|e: &Execution,turn: &query::parallel::Turn| {
+            match self.sorted(table,e.engine,&|| turn.over()) { Ok(part) => (Ok(()),part), Err(e) => (Err(e),Vec::new()) }
+        },|part| { parts.push(part); Ok(()) })?;
+        let entries = if shared { merged(parts) } else { self.sorted(table,db,&|| false)? };
         params::check_cancel(db.cancel.as_deref())?;
         if self.unique() {
             for (prev, next) in entries.iter().zip(entries.iter().skip(1)) {
-                if prev.0 == next.0 && (self.extra.options.nulls_equal || !next.2.iter().any(Value::is_null)) {
-                    return Err(self.duplicate(table, &prev.2, db, true,visible));
+                if prev.same_key(next) && (self.extra.options.nulls_equal || !next.nulls) {
+                    let values = self.entry_values(table,db,prev)?;
+                    return Err(self.duplicate(table, &values, db, true,visible));
                 }
             }
         }
         // An index build can report a duplicate before ALTER validates NOT NULL.
         if self.owner == Owner::Primary {
-            for (_, _, key) in &entries {
-                for (value, &i) in key.iter().zip(&self.keys) {
+            if let Some(first) = entries.iter().find(|e| e.nulls) {
+                let values = self.entry_values(table,db,first)?;
+                for (value, &i) in values.iter().zip(&self.keys) {
                     if value.is_null() {
                         return Err(db.contains_null(table,&table.columns.get(i).ok_or_else(invalid)?.name));
                     }
                 }
             }
         }
-        Ok(entries)
+        Ok(entries.into_iter().map(|e| (e.key, e.tid)).collect())
     }
 
     pub fn validate_unique(&self,db:&Engine,t:&Table) -> Result<(),SqlError> {
@@ -187,8 +295,8 @@ impl Index {
             let current = db.tx()?;
             let latest = current.constraint_view(t.oid)?;
             let tx = latest.as_ref().unwrap_or(&current);
-            if !self.routines() { return tx.visit(t.oid,|_,row|check(&row)); }
-            tx.visit(t.oid,|_,row| { rows.push(row); Ok(true) })?;
+            if !self.routines() { return tx.visit(t.oid,|_,row|check(&t.completed(row))); }
+            tx.visit(t.oid,|_,row| { rows.push(t.completed(row)); Ok(true) })?;
         }
         for row in rows { check(&row)?; }
         Ok(())
@@ -200,7 +308,7 @@ impl Index {
         let mut entries = self.entries(table, db, &Visibility::default())?.into_iter();
         let tx = db.tx()?;
         tx.range(self.oid, btree::Bound::Unbounded, btree::Bound::Unbounded, btree::Direction::Forward, |k, t| {
-            let (key, tid, _) = entries.next().ok_or_else(invalid)?;
+            let (key, tid) = entries.next().ok_or_else(invalid)?;
             if k != key || t != tid { return Err(invalid()); }
             Ok(true)
         })?;
@@ -217,9 +325,26 @@ pub struct Keyed<'a> {
     keys: Vec<Option<Row>>,
 }
 
+impl Keyed<'_> {
+    /// The row's key in the table's `n`th index.
+    pub fn key(&self, n: usize) -> Option<&Row> { self.keys.get(n)?.as_ref() }
+}
+
 impl Table {
     pub fn keyed<'a>(&self,db:&Engine,row:&'a [Value]) -> Result<Keyed<'a>,SqlError> {
         Ok(Keyed { row,keys:self.indexes.iter().map(|x|x.key(db,row)).collect::<Result<_,_>>()? })
+    }
+
+    /// The keys of a row as its indexes hold them, each with the index, for
+    /// the indexes at the places that `wanted` picks.
+    pub(crate) fn physical_keys(&self,row:&Keyed,wanted:impl Fn(usize) -> bool) -> Result<Vec<(u32,Row)>,SqlError> {
+        let mut all = Vec::new();
+        for (n,(index,key)) in self.indexes.iter().zip(&row.keys).enumerate() {
+            let Some(key) = key.as_ref().filter(|_|wanted(n)) else { continue; };
+            if index.extra.access.is_none() { all.push((index.oid,key.clone())); continue; }
+            for physical in index.physical(self,key)? { all.push((index.oid,physical)); }
+        }
+        Ok(all)
     }
 
     /// Serialize contenders on comparable encoded keys. Reserve deleted
@@ -246,9 +371,39 @@ impl Table {
         Ok(())
     }
 
+    /// For each index, whether an update from `old` to `new` changes what it
+    /// holds for the row. Equal keys can still look different, such as 1.0
+    /// and 1.00, so this compares the bytes that are stored.
+    pub(crate) fn keys_changed(&self,old:&Keyed,new:&Keyed) -> Result<Vec<bool>,SqlError> {
+        let mut out = Vec::with_capacity(self.indexes.len());
+        for (index,(a,b)) in self.indexes.iter().zip(old.keys.iter().zip(&new.keys)) {
+            out.push(match (a,b) {
+                (None,None) => false,
+                (Some(a),Some(b)) if index.extra.access.is_none() => index.spec.key(a)? != index.spec.key(b)?,
+                // An exclusion constraint has to look at the value itself, of
+                // which the entries hold only a part.
+                (Some(a),Some(b)) if !index.extra.options.exclude => {
+                    let (a,b) = (index.physical(self,a)?,index.physical(self,b)?);
+                    let mut same = a.len() == b.len();
+                    for (a,b) in a.iter().zip(&b) { same = same && index.spec.key(a)? == index.spec.key(b)?; }
+                    !same
+                }
+                _ => true,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn edit_indexes(&self, tx: &mut Txn, tid: Tid, row: &Keyed, insert: bool, db: &Engine,visible:&Visibility) -> Result<(), SqlError> {
-        for (index,key) in self.indexes.iter().zip(&row.keys) {
+        self.edit_changed(tx,tid,row,insert,db,visible,&[])
+    }
+
+    /// `edit_indexes` without the indexes that `changed` says no to.
+    pub(crate) fn edit_changed(&self, tx: &mut Txn, tid: Tid, row: &Keyed, insert: bool, db: &Engine,visible:&Visibility,changed:&[bool])
+        -> Result<(), SqlError> {
+        for (n,(index,key)) in self.indexes.iter().zip(&row.keys).enumerate() {
             let Some(key) = key else { continue; };
+            if changed.get(n) == Some(&false) { continue; }
             if let Some(access) = &index.extra.access {
                 if insert && index.extra.options.exclude { exclusion::insert(db,tx,self,index,access,key,visible)?; }
                 for physical in index.physical(self,key)? {
@@ -284,6 +439,13 @@ impl Table {
         }
         tx.drop_relation(index.oid)
     }
+}
+
+/// Refuse a type whose values have no order.
+fn ordered(ty: Type) -> Result<(), SqlError> {
+    if !ty.unordered() { return Ok(()); }
+    Err(SqlError::new("42704", format!("data type {} has no default operator class for access method \"btree\"", ty.name()))
+        .with_hint("You must specify an operator class for the index or define a default operator class for the data type.".to_string()))
 }
 
 impl Engine {
@@ -374,10 +536,9 @@ impl Engine {
             }
             for (i,index) in table.indexes.clone().into_iter().enumerate() {
                 if small.is_empty() && !index.spec.columns.iter().any(|c| c.ty == Type::Array(25)) { continue; }
-                let entries = index.entries(&table,self,&Visibility::default())?;
-                let rows: Vec<_> = entries.into_iter().map(|(_,tid,key)| (key,tid)).collect();
+                let keys = index.entries(&table,self,&Visibility::default())?;
                 let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
-                let tree = tx.build_index(index.spec.clone(),&rows)?;
+                let tree = tx.index_keys(table.oid,index.spec.clone(),keys,|| Ok(()))?;
                 tx.drop_relation(index.oid)?;
                 if let Some(comment) = table.comments.remove(&(index.oid,0)) {
                     table.comments.insert((tree,0),comment);
@@ -436,8 +597,9 @@ impl Engine {
                     None => table.columns.get(i).map(|c| (c.ty,c.domain)).ok_or_else(invalid)?,
                 };
                 columns.push((ty,false,false));
-                declared.push(builtin_domains::gin_input(domain,ty));
+                declared.push(self.class_input(domain,ty));
             }
+            let declared: Vec<_> = declared.iter().map(|d| d.as_ref().map(|(oid,name)| (*oid,name.as_str()))).collect();
             self.user_range_method(&spec,&columns)?;
             let resolved = methods::resolve(&spec,&columns,&declared,false,!extra.include.is_empty(),self.class_extensions())?;
             if let Some(a) = &resolved { self.classes_reached(&spec,a)?; }
@@ -502,10 +664,7 @@ impl Engine {
                 continue;
             }
             let c = table.columns.get(i).ok_or_else(invalid)?;
-            if !general && (matches!(c.ty, Type::Json | Type::JsonPath | Type::Xid | Type::Xml) || c.ty.geo().is_some()) {
-                return Err(SqlError::new("42704", format!(
-                    "data type {} has no default operator class for access method \"btree\"", c.ty.name())));
-            }
+            if !general { ordered(c.ty)?; }
             keys.push(i);
             columns.push(btree::Column { ty: c.ty, desc, nulls_first });
         }
@@ -539,14 +698,13 @@ impl Engine {
         if general && index.routines() {
             return Err(SqlError::new("0A000","exclusion constraints on user-defined functions are not supported".to_string()));
         }
-        let entries = self.maintaining(table.oid, |db| index.entries(table, db, &db.visibility(table,&[])))?;
-        let rows: Vec<_> = entries.into_iter().map(|(_, tid, key)| (key, tid)).collect();
+        let keys = self.maintaining(table.oid, |db| index.entries(table, db, &db.visibility(table,&[])))?;
         // Like PostgreSQL, building an index is one sequential scan of the table.
-        self.counters.scan_now(table.oid, crate::settings::micros().unwrap_or(0), i64::try_from(rows.len()).unwrap_or(i64::MAX));
+        self.counters.scan_now(table.oid, crate::settings::micros().unwrap_or(0), i64::try_from(keys.len()).unwrap_or(i64::MAX));
         let cancel = self.cancel.clone();
         let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
-        index.oid = if table.schema == temporary::TEMP { tx.temp.build(index.spec.clone(),&rows)? }
-            else { tx.index_heap(table.oid, index.spec.clone(), &rows, || params::check_cancel(cancel.as_deref()))? };
+        index.oid = if table.schema == temporary::TEMP { tx.temp.build(index.spec.clone(),keys)? }
+            else { tx.index_keys(table.oid, index.spec.clone(), keys, || params::check_cancel(cancel.as_deref()))? };
         if general && index.extra.options.exclude { exclusion::validate(self,table,&index,true)?; }
         table.indexes.push(index);
         Ok(())
@@ -555,6 +713,7 @@ impl Engine {
     pub fn create_index(&mut self, s: &sql::CreateIndex) -> Result<QueryResult, SqlError> {
         let mut table = self.ddl_table(&s.table)?.clone();
         self.require_owner(table.oid,"table",&table.name)?;
+        self.index_table(&table)?;
         self.guard_events(&table,"CREATE INDEX")?;
         if table.kind() == "view" {
             return Err(SqlError::new("42809",format!("cannot create index on relation \"{}\"",table.name))
@@ -591,7 +750,7 @@ impl Engine {
                 Some((_,b)) => (b.ty,b.wire().unwrap_or(0)),
                 None => table.columns.get(i).map(|c| (c.ty,c.domain)).ok_or_else(invalid)?,
             };
-            declared.push(builtin_domains::gin_input(domain,ty));
+            declared.push(self.class_input(domain,ty));
             if let Some((name,at)) = collate {
                 if !collations::collatable(ty) { return Err(SqlError::new("42804",format!("collations are not supported by type {}",self.type_name(ty)))); }
                 extra.collations.insert(keys.len(),self.collation_oid(&name).map_err(|e| e.or_at(at))?);
@@ -602,12 +761,17 @@ impl Engine {
         let btree_only = |a: &sql::Access| a.method == "btree" && a.opclasses.iter().all(Option::is_none);
         if let Some(spec) = s.access.as_ref().filter(|a| !btree_only(a)) {
             self.user_range_method(spec,&columns)?;
+            let declared: Vec<_> = declared.iter().map(|d| d.as_ref().map(|(oid,name)| (*oid,name.as_str()))).collect();
             let resolved = methods::resolve(spec,&columns,&declared,s.unique || s.nulls_equal,!s.include.is_empty(),self.class_extensions())?;
             if let Some(a) = &resolved { self.classes_reached(spec,a)?; }
             if let Some(a) = &resolved { methods::check_enums(self,spec,a,&columns)?; }
             extra.access = resolved.map(std::sync::Arc::new);
             extra.classes = self.btree_classes(spec,&columns)?;
             if extra.access.is_none() { parameters::class_parameters(spec)?; }
+        }
+        // Not in `build`, which also makes an older version's indexes again.
+        if extra.access.is_none() {
+            for (_,b) in extra.expressions.values() { ordered(b.ty)?; }
         }
         match s.access.as_ref().filter(|a| a.method == "btree") {
             Some(spec) => (extra.fillfactor,extra.deduplicate) = parameters::btree(&spec.options)?,
@@ -675,6 +839,7 @@ impl Engine {
             }
             if let Some(t)=self.tables.values().find(|t|t.schema==schema && t.indexes.iter().any(|x|&x.spec.name==name)) {
                 self.require_owner(t.oid,"index",name)?;
+                self.change_table(t,locks::EXCLUSIVE,false)?;
             }
             let found = self.tables.values_mut().find_map(|t| {
                 if t.schema != schema { return None; }
@@ -716,11 +881,10 @@ impl Engine {
         let mut x = t.indexes.get(n).ok_or_else(invalid)?.clone();
         // Rebuilding an invalid index checks it as the unique index it was to be.
         if x.extra.invalid { x.extra.invalid = false; x.spec.unique = true; }
-        let entries = self.maintaining(t.oid,|db| x.entries(t,db,&db.visibility(t,&[])))?;
-        let rows: Vec<_> = entries.into_iter().map(|(_,tid,key)|(key,tid)).collect();
+        let keys = self.maintaining(t.oid,|db| x.entries(t,db,&db.visibility(t,&[])))?;
         let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
-        let oid = if t.schema==temporary::TEMP { tx.temp.build(x.spec.clone(),&rows)? }
-            else { tx.index_heap(t.oid,x.spec.clone(),&rows,|| Ok(()))? };
+        let oid = if t.schema==temporary::TEMP { tx.temp.build(x.spec.clone(),keys)? }
+            else { tx.index_keys(t.oid,x.spec.clone(),keys,|| Ok(()))? };
         tx.drop_relation(x.oid)?;
         self.timing.rebuilt(x.oid,oid);
         if let Some(comment) = t.comments.remove(&(x.oid,0)) { t.comments.insert((oid,0),comment); }
@@ -736,7 +900,7 @@ impl Engine {
         let (mut t,n) = self.tables.values().filter(|t|t.schema==schema).find_map(|t|
             t.indexes.iter().position(|x|x.spec.name==name.name).map(|n|(t.clone(),n)))
             .ok_or_else(||SqlError::new("42P01",format!("relation \"{}\" does not exist",name.name)))?;
-        self.require_owner(t.oid,"index",&name.name)?;
+        if rename.is_some() { self.require_owner(t.oid,"index",&name.name)?; } else { self.require_maintain(t.oid,"index",&name.name)?; }
         let tag = if let Some(id) = rename {
             if self.relation_exists(schema,&id.name) { return Err(SqlError::new("42P07",format!("relation \"{}\" already exists",id.name))); }
             let x = t.indexes.get_mut(n).ok_or_else(invalid)?;

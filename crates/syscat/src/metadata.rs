@@ -104,6 +104,7 @@ pub const LAYOUT: &str = "826|11|pg_default_acl|r|oid:26 defaclrole:26 defaclnam
 12227|11|pg_stat_replication|v|pid:23 usesysid:26 usename:19 application_name:25 client_addr:869 client_hostname:25 client_port:23 backend_start:1184 backend_xmin:28 state:25 sent_lsn:3220 write_lsn:3220 flush_lsn:3220 replay_lsn:3220 write_lag:1186 flush_lag:1186 replay_lag:1186 sync_priority:23 sync_state:25 reply_time:1184
 12236|11|pg_stat_wal_receiver|v|pid:23 status:25 receive_start_lsn:3220 receive_start_tli:23 written_lsn:3220 flushed_lsn:3220 received_tli:23 last_msg_send_time:1184 last_msg_receipt_time:1184 latest_end_lsn:3220 latest_end_time:1184 slot_name:25 sender_host:25 sender_port:23 conninfo:25
 12266|11|pg_stat_database|v|datid:26 datname:19 numbackends:23 xact_commit:20 xact_rollback:20 blks_read:20 blks_hit:20 tup_returned:20 tup_fetched:20 tup_inserted:20 tup_updated:20 tup_deleted:20 conflicts:20 temp_files:20 temp_bytes:20 deadlocks:20 checksum_failures:20 checksum_last_failure:1184 blk_read_time:701 blk_write_time:701 session_time:701 active_time:701 idle_in_transaction_time:701 sessions:20 sessions_abandoned:20 sessions_fatal:20 sessions_killed:20 stats_reset:1184
+12257|11|pg_replication_slots|v|slot_name:19 plugin:19 slot_type:25 datoid:26 database:19 temporary:16 active:16 active_pid:23 xmin:28 catalog_xmin:28 restart_lsn:3220 confirmed_flush_lsn:3220 wal_status:25 safe_wal_size:20 two_phase:16 inactive_since:1184 conflicting:16 invalidation_reason:25 failover:16 synced:16
 12285|11|pg_stat_archiver|v|archived_count:20 last_archived_wal:25 last_archived_time:1184 failed_count:20 last_failed_wal:25 last_failed_time:1184 stats_reset:1184
 12249|11|pg_stat_ssl|v|pid:23 ssl:16 version:25 cipher:25 bits:23 client_dn:25 client_serial:1700 issuer_dn:25
 12222|11|pg_stat_activity|v|datid:26 datname:19 pid:23 leader_pid:23 usesysid:26 usename:19 application_name:25 client_addr:869 client_hostname:25 client_port:23 backend_start:1184 xact_start:1184 query_start:1184 state_change:1184 wait_event_type:25 wait_event:25 state:25 backend_xid:28 backend_xmin:28 query_id:20 query:25 backend_type:25
@@ -125,7 +126,87 @@ pub const LAYOUT: &str = "826|11|pg_default_acl|r|oid:26 defaclrole:26 defaclnam
 13530|13317|role_table_grants|v|grantor:19 grantee:19 table_catalog:19 table_schema:19 table_name:19 privilege_type:1043 is_grantable:1043 with_hierarchy:1043
 13534|13317|tables|v|table_catalog:19 table_schema:19 table_name:19 table_type:1043 self_referencing_column_name:19 reference_generation:1043 user_defined_type_catalog:19 user_defined_type_schema:19 user_defined_type_name:19 is_insertable_into:1043 is_typed:1043 commit_action:1043
 13429|13317|domains|v|domain_catalog:19 domain_schema:19 domain_name:19 data_type:1043 character_maximum_length:23 character_octet_length:23 character_set_catalog:19 character_set_schema:19 character_set_name:19 collation_catalog:19 collation_schema:19 collation_name:19 numeric_precision:23 numeric_precision_radix:23 numeric_scale:23 datetime_precision:23 interval_type:1043 interval_precision:23 domain_default:1043 udt_catalog:19 udt_schema:19 udt_name:19 scope_catalog:19 scope_schema:19 scope_name:19 maximum_cardinality:23 dtd_identifier:19
-13592|13317|views|v|table_catalog:19 table_schema:19 table_name:19 view_definition:1043 check_option:1043 is_updatable:1043 is_insertable_into:1043 is_trigger_updatable:1043 is_trigger_deletable:1043 is_trigger_insertable_into:1043";
+13592|13317|views|v|table_catalog:19 table_schema:19 table_name:19 view_definition:1043 check_option:1043 is_updatable:1043 is_insertable_into:1043 is_trigger_updatable:1043 is_trigger_deletable:1043 is_trigger_insertable_into:1043
+3596|11|pg_seclabel|r|objoid:26 classoid:26 objsubid:23 provider:25 label:25
+6000|11|pg_replication_origin|r|roident:26 roname:25
+6102|11|pg_subscription_rel|r|srsubid:26 srrelid:26 srsubstate:18 srsublsn:3220
+12010|11|pg_group|v|groname:19 grosysid:26 grolist:1028
+12063|11|pg_stats_ext_exprs|v|schemaname:19 tablename:19 statistics_schemaname:19 statistics_name:19 statistics_owner:19 expr:25 inherited:16 null_frac:700 avg_width:23 n_distinct:700 most_common_vals:2277 most_common_freqs:1021 histogram_bounds:2277 correlation:700 most_common_elems:2277 most_common_elem_freqs:1021 elem_count_histogram:1021
+12068|11|pg_publication_tables|v|pubname:19 schemaname:19 tablename:19 attnames:1003 rowfilter:25
+12110|11|pg_file_settings|v|sourcefile:25 sourceline:23 seqno:23 name:25 setting:25 applied:16 error:25
+12118|11|pg_ident_file_mappings|v|map_number:23 file_name:25 line_number:23 map_name:25 sys_name:25 pg_username:25 error:25
+12130|11|pg_config|v|name:25 setting:25
+12147|11|pg_stat_xact_all_tables|v|relid:26 schemaname:19 relname:19 seq_scan:20 seq_tup_read:20 idx_scan:20 idx_tup_fetch:20 n_tup_ins:20 n_tup_upd:20 n_tup_del:20 n_tup_hot_upd:20 n_tup_newpage_upd:20
+12157|11|pg_stat_xact_sys_tables|v|relid:26 schemaname:19 relname:19 seq_scan:20 seq_tup_read:20 idx_scan:20 idx_tup_fetch:20 n_tup_ins:20 n_tup_upd:20 n_tup_del:20 n_tup_hot_upd:20 n_tup_newpage_upd:20
+12166|11|pg_stat_xact_user_tables|v|relid:26 schemaname:19 relname:19 seq_scan:20 seq_tup_read:20 idx_scan:20 idx_tup_fetch:20 n_tup_ins:20 n_tup_upd:20 n_tup_del:20 n_tup_hot_upd:20 n_tup_newpage_upd:20
+12209|11|pg_statio_all_sequences|v|relid:26 schemaname:19 relname:19 blks_read:20 blks_hit:20
+12214|11|pg_statio_sys_sequences|v|relid:26 schemaname:19 relname:19 blks_read:20 blks_hit:20
+12218|11|pg_statio_user_sequences|v|relid:26 schemaname:19 relname:19 blks_read:20 blks_hit:20
+12232|11|pg_stat_slru|v|name:25 blks_zeroed:20 blks_hit:20 blks_read:20 blks_written:20 blks_exists:20 flushes:20 truncates:20 stats_reset:1184
+12240|11|pg_stat_recovery_prefetch|v|stats_reset:1184 prefetch:20 hit:20 skip_init:20 skip_new:20 skip_fpw:20 skip_rep:20 wal_distance:23 block_distance:23 io_depth:23
+12244|11|pg_stat_subscription|v|subid:26 subname:19 worker_type:25 pid:23 leader_pid:23 relid:26 received_lsn:3220 last_msg_send_time:1184 last_msg_receipt_time:1184 latest_end_lsn:3220 latest_end_time:1184
+12253|11|pg_stat_gssapi|v|pid:23 gss_authenticated:16 principal:25 encrypted:16 credentials_delegated:16
+12262|11|pg_stat_replication_slots|v|slot_name:25 spill_txns:20 spill_count:20 spill_bytes:20 stream_txns:20 stream_count:20 stream_bytes:20 total_txns:20 total_bytes:20 stats_reset:1184
+12271|11|pg_stat_database_conflicts|v|datid:26 datname:19 confl_tablespace:20 confl_lock:20 confl_snapshot:20 confl_bufferpin:20 confl_deadlock:20 confl_active_logicalslot:20
+12275|11|pg_stat_user_functions|v|funcid:26 schemaname:19 funcname:19 calls:20 total_time:701 self_time:701
+12280|11|pg_stat_xact_user_functions|v|funcid:26 schemaname:19 funcname:19 calls:20 total_time:701 self_time:701
+12289|11|pg_stat_bgwriter|v|buffers_clean:20 maxwritten_clean:20 buffers_alloc:20 stats_reset:1184
+12293|11|pg_stat_checkpointer|v|num_timed:20 num_requested:20 restartpoints_timed:20 restartpoints_req:20 restartpoints_done:20 write_time:701 sync_time:701 buffers_written:20 stats_reset:1184
+12301|11|pg_stat_wal|v|wal_records:20 wal_fpi:20 wal_bytes:1700 wal_buffers_full:20 wal_write:20 wal_sync:20 wal_write_time:701 wal_sync_time:701 stats_reset:1184
+12305|11|pg_stat_progress_analyze|v|pid:23 datid:26 datname:19 relid:26 phase:25 sample_blks_total:20 sample_blks_scanned:20 ext_stats_total:20 ext_stats_computed:20 child_tables_total:20 child_tables_done:20 current_child_table_relid:26
+12310|11|pg_stat_progress_vacuum|v|pid:23 datid:26 datname:19 relid:26 phase:25 heap_blks_total:20 heap_blks_scanned:20 heap_blks_vacuumed:20 index_vacuum_count:20 max_dead_tuple_bytes:20 dead_tuple_bytes:20 num_dead_item_ids:20 indexes_total:20 indexes_processed:20
+12315|11|pg_stat_progress_cluster|v|pid:23 datid:26 datname:19 relid:26 command:25 phase:25 cluster_index_relid:26 heap_tuples_scanned:20 heap_tuples_written:20 heap_blks_total:20 heap_blks_scanned:20 index_rebuild_count:20
+12320|11|pg_stat_progress_create_index|v|pid:23 datid:26 datname:19 relid:26 index_relid:26 command:25 phase:25 lockers_total:20 lockers_done:20 current_locker_pid:20 blocks_total:20 blocks_done:20 tuples_total:20 tuples_done:20 partitions_total:20 partitions_done:20
+12325|11|pg_stat_progress_basebackup|v|pid:23 phase:25 backup_total:20 backup_streamed:20 tablespaces_total:20 tablespaces_streamed:20
+12329|11|pg_stat_progress_copy|v|pid:23 datid:26 datname:19 relid:26 command:25 type:25 bytes_processed:20 bytes_total:20 tuples_processed:20 tuples_excluded:20 tuples_skipped:20
+12334|11|pg_user_mappings|v|umid:26 srvid:26 srvname:19 umuser:26 usename:19 umoptions:1009
+12339|11|pg_replication_origin_status|v|local_id:26 external_id:25 remote_lsn:3220 local_lsn:3220
+12343|11|pg_stat_subscription_stats|v|subid:26 subname:19 apply_error_count:20 sync_error_count:20 stats_reset:1184
+12347|11|pg_wait_events|v|type:25 name:25 description:25
+13337|13317|information_schema_catalog_name|v|catalog_name:19
+13351|13317|administrable_role_authorizations|v|grantee:19 role_name:19 is_grantable:1043
+13355|13317|attributes|v|udt_catalog:19 udt_schema:19 udt_name:19 attribute_name:19 ordinal_position:23 attribute_default:1043 is_nullable:1043 data_type:1043 character_maximum_length:23 character_octet_length:23 character_set_catalog:19 character_set_schema:19 character_set_name:19 collation_catalog:19 collation_schema:19 collation_name:19 numeric_precision:23 numeric_precision_radix:23 numeric_scale:23 datetime_precision:23 interval_type:1043 interval_precision:23 attribute_udt_catalog:19 attribute_udt_schema:19 attribute_udt_name:19 scope_catalog:19 scope_schema:19 scope_name:19 maximum_cardinality:23 dtd_identifier:19 is_derived_reference_attribute:1043
+13365|13317|check_constraint_routine_usage|v|constraint_catalog:19 constraint_schema:19 constraint_name:19 specific_catalog:19 specific_schema:19 specific_name:19
+13375|13317|collations|v|collation_catalog:19 collation_schema:19 collation_name:19 pad_attribute:1043
+13380|13317|collation_character_set_applicability|v|collation_catalog:19 collation_schema:19 collation_name:19 character_set_catalog:19 character_set_schema:19 character_set_name:19
+13385|13317|column_column_usage|v|table_catalog:19 table_schema:19 table_name:19 column_name:19 dependent_column:19
+13390|13317|column_domain_usage|v|domain_catalog:19 domain_schema:19 domain_name:19 table_catalog:19 table_schema:19 table_name:19 column_name:19
+13400|13317|column_udt_usage|v|udt_catalog:19 udt_schema:19 udt_name:19 table_catalog:19 table_schema:19 table_name:19 column_name:19
+13420|13317|domain_constraints|v|constraint_catalog:19 constraint_schema:19 constraint_name:19 domain_catalog:19 domain_schema:19 domain_name:19 is_deferrable:1043 initially_deferred:1043
+13425|13317|domain_udt_usage|v|udt_catalog:19 udt_schema:19 udt_name:19 domain_catalog:19 domain_schema:19 domain_name:19
+13453|13317|role_column_grants|v|grantor:19 grantee:19 table_catalog:19 table_schema:19 table_name:19 column_name:19 privilege_type:1043 is_grantable:1043
+13457|13317|routine_column_usage|v|specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19 table_catalog:19 table_schema:19 table_name:19 column_name:19
+13462|13317|routine_privileges|v|grantor:19 grantee:19 specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19 privilege_type:1043 is_grantable:1043
+13467|13317|role_routine_grants|v|grantor:19 grantee:19 specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19 privilege_type:1043 is_grantable:1043
+13471|13317|routine_routine_usage|v|specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19
+13476|13317|routine_sequence_usage|v|specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19 sequence_catalog:19 sequence_schema:19 sequence_name:19
+13481|13317|routine_table_usage|v|specific_catalog:19 specific_schema:19 specific_name:19 routine_catalog:19 routine_schema:19 routine_name:19 table_catalog:19 table_schema:19 table_name:19
+13539|13317|transforms|v|udt_catalog:19 udt_schema:19 udt_name:19 specific_catalog:19 specific_schema:19 specific_name:19 group_name:19 transform_type:1043
+13544|13317|triggered_update_columns|v|trigger_catalog:19 trigger_schema:19 trigger_name:19 event_object_catalog:19 event_object_schema:19 event_object_table:19 event_object_column:19
+13554|13317|udt_privileges|v|grantor:19 grantee:19 udt_catalog:19 udt_schema:19 udt_name:19 privilege_type:1043 is_grantable:1043
+13559|13317|role_udt_grants|v|grantor:19 grantee:19 udt_catalog:19 udt_schema:19 udt_name:19 privilege_type:1043 is_grantable:1043
+13563|13317|usage_privileges|v|grantor:19 grantee:19 object_catalog:19 object_schema:19 object_name:19 object_type:1043 privilege_type:1043 is_grantable:1043
+13568|13317|role_usage_grants|v|grantor:19 grantee:19 object_catalog:19 object_schema:19 object_name:19 object_type:1043 privilege_type:1043 is_grantable:1043
+13572|13317|user_defined_types|v|user_defined_type_catalog:19 user_defined_type_schema:19 user_defined_type_name:19 user_defined_type_category:1043 is_instantiable:1043 is_final:1043 ordering_form:1043 ordering_category:1043 ordering_routine_catalog:19 ordering_routine_schema:19 ordering_routine_name:19 reference_type:1043 data_type:1043 character_maximum_length:23 character_octet_length:23 character_set_catalog:19 character_set_schema:19 character_set_name:19 collation_catalog:19 collation_schema:19 collation_name:19 numeric_precision:23 numeric_precision_radix:23 numeric_scale:23 datetime_precision:23 interval_type:1043 interval_precision:23 source_dtd_identifier:19 ref_dtd_identifier:19
+13577|13317|view_column_usage|v|view_catalog:19 view_schema:19 view_name:19 table_catalog:19 table_schema:19 table_name:19 column_name:19
+13582|13317|view_routine_usage|v|table_catalog:19 table_schema:19 table_name:19 specific_catalog:19 specific_schema:19 specific_name:19
+13587|13317|view_table_usage|v|view_catalog:19 view_schema:19 view_name:19 table_catalog:19 table_schema:19 table_name:19
+13597|13317|data_type_privileges|v|object_catalog:19 object_schema:19 object_name:19 object_type:1043 dtd_identifier:19
+13602|13317|element_types|v|object_catalog:19 object_schema:19 object_name:19 object_type:1043 collection_type_identifier:19 data_type:1043 character_maximum_length:23 character_octet_length:23 character_set_catalog:19 character_set_schema:19 character_set_name:19 collation_catalog:19 collation_schema:19 collation_name:19 numeric_precision:23 numeric_precision_radix:23 numeric_scale:23 datetime_precision:23 interval_type:1043 interval_precision:23 udt_catalog:19 udt_schema:19 udt_name:19 scope_catalog:19 scope_schema:19 scope_name:19 maximum_cardinality:23 dtd_identifier:19
+13607|13317|_pg_foreign_table_columns|v|nspname:19 relname:19 attname:19 attfdwoptions:1009
+13612|13317|column_options|v|table_catalog:19 table_schema:19 table_name:19 column_name:19 option_name:19 option_value:1043
+13616|13317|_pg_foreign_data_wrappers|v|oid:26 fdwowner:26 fdwoptions:1009 foreign_data_wrapper_catalog:19 foreign_data_wrapper_name:19 authorization_identifier:19 foreign_data_wrapper_language:1043
+13620|13317|foreign_data_wrapper_options|v|foreign_data_wrapper_catalog:19 foreign_data_wrapper_name:19 option_name:19 option_value:1043
+13624|13317|foreign_data_wrappers|v|foreign_data_wrapper_catalog:19 foreign_data_wrapper_name:19 authorization_identifier:19 library_name:1043 foreign_data_wrapper_language:1043
+13628|13317|_pg_foreign_servers|v|oid:26 srvoptions:1009 foreign_server_catalog:19 foreign_server_name:19 foreign_data_wrapper_catalog:19 foreign_data_wrapper_name:19 foreign_server_type:1043 foreign_server_version:1043 authorization_identifier:19
+13632|13317|foreign_server_options|v|foreign_server_catalog:19 foreign_server_name:19 option_name:19 option_value:1043
+13636|13317|foreign_servers|v|foreign_server_catalog:19 foreign_server_name:19 foreign_data_wrapper_catalog:19 foreign_data_wrapper_name:19 foreign_server_type:1043 foreign_server_version:1043 authorization_identifier:19
+13640|13317|_pg_foreign_tables|v|foreign_table_catalog:19 foreign_table_schema:19 foreign_table_name:19 ftoptions:1009 foreign_server_catalog:19 foreign_server_name:19 authorization_identifier:19
+13645|13317|foreign_table_options|v|foreign_table_catalog:19 foreign_table_schema:19 foreign_table_name:19 option_name:19 option_value:1043
+13649|13317|foreign_tables|v|foreign_table_catalog:19 foreign_table_schema:19 foreign_table_name:19 foreign_server_catalog:19 foreign_server_name:19
+13653|13317|_pg_user_mappings|v|oid:26 umoptions:1009 umuser:26 authorization_identifier:19 foreign_server_catalog:19 foreign_server_name:19 srvowner:19
+13658|13317|user_mapping_options|v|authorization_identifier:19 foreign_server_catalog:19 foreign_server_name:19 option_name:19 option_value:1043
+13663|13317|user_mappings|v|authorization_identifier:19 foreign_server_catalog:19 foreign_server_name:19";
 
 // OID | name | SQL | kind | category | element | array | length | byval | align | storage | collation | delimiter | input | output
 pub const TYPES: &str = "16|bool|boolean|b|B|0|1000|1|t|c|p|0|,|boolin|boolout
@@ -478,7 +559,20 @@ pub const PROCS: &str = "78|char|23|18|f|i|t|f|i4tochar
 958|lo_tell|23|23|f|v|t|f|be_lo_tell
 964|lo_unlink|26|23|f|v|t|f|be_lo_unlink
 1004|lo_truncate|23 23|23|f|v|t|f|be_lo_truncate
+1271|overlaps|1266 1266 1266 1266|16|f|i|f|f|overlaps_timetz
+1304|overlaps|1184 1184 1184 1184|16|f|i|f|f|overlaps_timestamp
+1305|overlaps|1184 1186 1184 1186|16|f|s|f|f|
+1306|overlaps|1184 1184 1184 1186|16|f|s|f|f|
+1307|overlaps|1184 1186 1184 1184|16|f|s|f|f|
+1308|overlaps|1083 1083 1083 1083|16|f|i|f|f|overlaps_time
+1309|overlaps|1083 1186 1083 1186|16|f|i|f|f|
+1310|overlaps|1083 1083 1083 1186|16|f|i|f|f|
+1311|overlaps|1083 1186 1083 1083|16|f|i|f|f|
 1662|pg_get_triggerdef|26|25|f|s|t|f|pg_get_triggerdef
+2041|overlaps|1114 1114 1114 1114|16|f|i|f|f|overlaps_timestamp
+2042|overlaps|1114 1186 1114 1186|16|f|i|f|f|
+2043|overlaps|1114 1114 1114 1186|16|f|i|f|f|
+2044|overlaps|1114 1186 1114 1114|16|f|i|f|f|
 2098|pg_get_functiondef|26|25|f|s|t|f|pg_get_functiondef
 2162|pg_get_function_arguments|26|25|f|s|t|f|pg_get_function_arguments
 2165|pg_get_function_result|26|25|f|s|t|f|pg_get_function_result
@@ -618,6 +712,7 @@ pub const PROCS: &str = "78|char|23|18|f|i|t|f|i4tochar
 1774|to_char|20 25|25|f|s|t|f|int8_to_char
 1775|to_char|700 25|25|f|s|t|f|float4_to_char
 1776|to_char|701 25|25|f|s|t|f|float8_to_char
+1777|to_number|25 25|1700|f|s|t|f|numeric_to_number
 1778|to_timestamp|25 25|1184|f|s|t|f|to_timestamp
 1780|to_date|25 25|1082|f|s|t|f|to_date
 1922|has_table_privilege|19 25 25|16|f|s|t|f|has_table_privilege_name_name
@@ -1118,6 +1213,7 @@ pub const COMPOSITES: &str = "71|pg_type|1247|210
 1248|pg_database|1262|10052
 2842|pg_authid|1260|10057
 2843|pg_auth_members|1261|10058
+4066|pg_shseclabel|3592|10093
 6101|pg_subscription|6100|10112
 10001|pg_attrdef|2604|10000
 10003|pg_constraint|2606|10002
@@ -1131,8 +1227,11 @@ pub const COMPOSITES: &str = "71|pg_type|1247|210
 10019|pg_amproc|2603|10018
 10021|pg_language|2612|10020
 10023|pg_largeobject_metadata|2995|10022
+10025|pg_largeobject|2613|10024
 10027|pg_aggregate|2600|10026
+10029|pg_statistic|2619|10028
 10031|pg_statistic_ext|3381|10030
+10033|pg_statistic_ext_data|3429|10032
 10035|pg_rewrite|2618|10034
 10037|pg_trigger|2620|10036
 10039|pg_event_trigger|3466|10038
@@ -1142,10 +1241,12 @@ pub const COMPOSITES: &str = "71|pg_type|1247|210
 10047|pg_namespace|2615|10046
 10049|pg_conversion|2607|10048
 10051|pg_depend|2608|10050
+10054|pg_db_role_setting|2964|10053
 10056|pg_tablespace|1213|10055
 10060|pg_shdepend|1214|10059
 10062|pg_shdescription|2396|10061
 10064|pg_ts_config|3602|10063
+10066|pg_ts_config_map|3603|10065
 10068|pg_ts_dict|3600|10067
 10070|pg_ts_parser|3601|10069
 10072|pg_ts_template|3764|10071
@@ -1155,9 +1256,12 @@ pub const COMPOSITES: &str = "71|pg_type|1247|210
 10080|pg_user_mapping|1418|10079
 10082|pg_foreign_table|3118|10081
 10084|pg_policy|3256|10083
+10086|pg_replication_origin|6000|10085
 10088|pg_default_acl|826|10087
 10090|pg_init_privs|3394|10089
+10092|pg_seclabel|3596|10091
 10095|pg_collation|3456|10094
+10097|pg_parameter_acl|6243|10096
 10099|pg_partitioned_table|3350|10098
 10101|pg_range|3541|10100
 10103|pg_transform|3576|10102
@@ -1165,24 +1269,80 @@ pub const COMPOSITES: &str = "71|pg_type|1247|210
 10107|pg_publication|6104|10106
 10109|pg_publication_namespace|6237|10108
 10111|pg_publication_rel|6106|10110
+10114|pg_subscription_rel|6102|10113
 12002|pg_roles|12000|12001
+12007|pg_shadow|12005|12006
+12012|pg_group|12010|12011
+12016|pg_user|12014|12015
+12020|pg_policies|12018|12019
 12025|pg_rules|12023|12024
 12030|pg_views|12028|12029
 12035|pg_tables|12033|12034
+12040|pg_matviews|12038|12039
 12045|pg_indexes|12043|12044
 12050|pg_sequences|12048|12049
+12055|pg_stats|12053|12054
+12060|pg_stats_ext|12058|12059
+12065|pg_stats_ext_exprs|12063|12064
+12070|pg_publication_tables|12068|12069
 12075|pg_locks|12073|12074
+12079|pg_cursors|12077|12078
+12083|pg_available_extensions|12081|12082
+12087|pg_available_extension_versions|12085|12086
 12092|pg_prepared_xacts|12090|12091
 12097|pg_prepared_statements|12095|12096
-12116|pg_hba_file_rules|12114|12115
-12079|pg_cursors|12077|12078
 12101|pg_seclabels|12099|12100
+12106|pg_settings|12104|12105
+12112|pg_file_settings|12110|12111
+12116|pg_hba_file_rules|12114|12115
+12120|pg_ident_file_mappings|12118|12119
 12124|pg_timezone_abbrevs|12122|12123
 12128|pg_timezone_names|12126|12127
-12106|pg_settings|12104|12105
+12132|pg_config|12130|12131
+12144|pg_stat_all_tables|12142|12143
+12149|pg_stat_xact_all_tables|12147|12148
+12154|pg_stat_sys_tables|12152|12153
+12159|pg_stat_xact_sys_tables|12157|12158
+12163|pg_stat_user_tables|12161|12162
+12168|pg_stat_xact_user_tables|12166|12167
+12172|pg_statio_all_tables|12170|12171
+12177|pg_statio_sys_tables|12175|12176
+12181|pg_statio_user_tables|12179|12180
+12185|pg_stat_all_indexes|12183|12184
+12190|pg_stat_sys_indexes|12188|12189
+12194|pg_stat_user_indexes|12192|12193
+12198|pg_statio_all_indexes|12196|12197
+12203|pg_statio_sys_indexes|12201|12202
+12207|pg_statio_user_indexes|12205|12206
+12211|pg_statio_all_sequences|12209|12210
+12216|pg_statio_sys_sequences|12214|12215
+12220|pg_statio_user_sequences|12218|12219
+12224|pg_stat_activity|12222|12223
 12229|pg_stat_replication|12227|12228
+12234|pg_stat_slru|12232|12233
 12238|pg_stat_wal_receiver|12236|12237
-12287|pg_stat_archiver|12285|12286
-12268|pg_stat_database|12266|12267
+12242|pg_stat_recovery_prefetch|12240|12241
+12246|pg_stat_subscription|12244|12245
 12251|pg_stat_ssl|12249|12250
-12224|pg_stat_activity|12222|12223";
+12255|pg_stat_gssapi|12253|12254
+12259|pg_replication_slots|12257|12258
+12264|pg_stat_replication_slots|12262|12263
+12268|pg_stat_database|12266|12267
+12273|pg_stat_database_conflicts|12271|12272
+12277|pg_stat_user_functions|12275|12276
+12282|pg_stat_xact_user_functions|12280|12281
+12287|pg_stat_archiver|12285|12286
+12291|pg_stat_bgwriter|12289|12290
+12295|pg_stat_checkpointer|12293|12294
+12299|pg_stat_io|12297|12298
+12303|pg_stat_wal|12301|12302
+12307|pg_stat_progress_analyze|12305|12306
+12312|pg_stat_progress_vacuum|12310|12311
+12317|pg_stat_progress_cluster|12315|12316
+12322|pg_stat_progress_create_index|12320|12321
+12327|pg_stat_progress_basebackup|12325|12326
+12331|pg_stat_progress_copy|12329|12330
+12336|pg_user_mappings|12334|12335
+12341|pg_replication_origin_status|12339|12340
+12345|pg_stat_subscription_stats|12343|12344
+12349|pg_wait_events|12347|12348";

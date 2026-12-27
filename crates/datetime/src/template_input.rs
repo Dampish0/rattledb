@@ -10,14 +10,14 @@ use super::template::{nodes, separator, space, week_one, Field, Node, DAYS, MONT
 enum Weeks { Unknown, Gregorian, Iso }
 
 /// What the fields have said. Zero means nothing was said.
-struct Fields {
+pub(super) struct Fields {
     weeks: Weeks,
     hour: i64, minute: i64, second: i64, day_seconds: i64, millis: i64, micros: i64,
     pm: i64, twelve: bool,
     century: i64, year: i64, year_digits: i64, bc: i64,
     month: i64, week: i64, month_week: i64, day: i64, weekday: i64, yearday: i64, julian: i64,
-    precision: i32,
-    zone: Option<Zone>, zone_sign: i64, zone_hour: i64, zone_minute: i64,
+    pub precision: i32,
+    pub zone: Option<Zone>, pub zone_sign: i64, pub zone_hour: i64, pub zone_minute: i64,
 }
 
 struct Reader<'a> {
@@ -26,6 +26,9 @@ struct Reader<'a> {
     nodes: Vec<Node<'a>>,
     /// FX: spaces count.
     exact: bool,
+    /// Everything between the fields has to be as in the template, and
+    /// nothing may be missing or follow. Goes with `exact`.
+    strict: bool,
     /// Characters skipped beyond those that the template has.
     skipped: i64,
 }
@@ -164,7 +167,17 @@ impl<'a> Reader<'a> {
     }
 
     /// Takes a character that is no field.
-    fn literal(&mut self, node: Node) {
+    fn literal(&mut self, node: Node) -> Res<()> {
+        if self.strict {
+            let (c,what) = match node {
+                Node::Text(c) => (c,"character"),
+                Node::Space(c) | Node::Separator(c) => (c,"separator"),
+                Node::Field(_) => return Ok(()),
+            };
+            if self.peek() != Some(c) { return Err(SqlError::new("22007",format!("unmatched format {} \"{}\"",what,c))); }
+            self.step();
+            return Ok(());
+        }
         if matches!(node,Node::Text(_)) {
             if !self.exact && self.skipped > 0 { self.skipped = self.skipped.saturating_sub(1); } else { self.step(); }
         } else if self.exact {
@@ -174,6 +187,7 @@ impl<'a> Reader<'a> {
         } else {
             self.skipped = self.skipped.saturating_sub(1);
         }
+        Ok(())
     }
 
     fn read(&mut self, out: &mut Fields) -> Res<()> {
@@ -183,7 +197,7 @@ impl<'a> Reader<'a> {
             let f = match node { Node::Field(f) => Some(f), _ => None };
             if !self.exact && f.map_or(i == 0,|f| f.key != "FX") { self.skip_spaces(); }
             match f {
-                None => self.literal(node),
+                None => self.literal(node)?,
                 Some(f) => {
                     self.field(i,f,out)?;
                     if !self.exact {
@@ -193,6 +207,12 @@ impl<'a> Reader<'a> {
                 }
             }
             i = i.saturating_add(1);
+        }
+        if self.strict {
+            if i < self.nodes.len() { return Err(err("22007","input string is too short for datetime format")); }
+            if !self.rest().trim_start_matches(space).is_empty() {
+                return Err(err("22007","trailing characters remain in input string after datetime format"));
+            }
         }
         Ok(())
     }
@@ -347,7 +367,7 @@ impl<'a> Reader<'a> {
 }
 
 /// A date and time as the fields give it, not checked for its range.
-struct Read { day: i64, time: i64, fields: Fields }
+pub(super) struct Read { pub day: i64, pub time: i64, pub fields: Fields }
 
 /// The day of a year's day `n`, as month and day; month 13 is after the end.
 fn month_of(y: i64, n: i64) -> (i64,i64) {
@@ -360,11 +380,11 @@ fn month_of(y: i64, n: i64) -> (i64,i64) {
     (13,left)
 }
 
-fn read(src: &str, fmt: &str) -> Res<Read> {
+pub(super) fn read<'a>(src: &'a str, parts: Vec<Node<'a>>, strict: bool) -> Res<Read> {
     let mut f = Fields { weeks: Weeks::Unknown, hour: 0, minute: 0, second: 0, day_seconds: 0, millis: 0, micros: 0,
         pm: 0, twelve: false, century: 0, year: 0, year_digits: 0, bc: 0, month: 0, week: 0, month_week: 0, day: 0,
         weekday: 0, yearday: 0, julian: 0, precision: 0, zone: None, zone_sign: 0, zone_hour: 0, zone_minute: 0 };
-    Reader { src, at: 0, nodes: nodes(fmt)?, exact: false, skipped: 0 }.read(&mut f)?;
+    Reader { src, at: 0, nodes: parts, exact: strict, strict, skipped: 0 }.read(&mut f)?;
     let bad = || SqlError::new("22008",format!("date/time field value out of range: \"{}\"",src));
 
     let s = f.day_seconds;
@@ -440,14 +460,14 @@ fn read(src: &str, fmt: &str) -> Res<Read> {
 
 /// SQL `to_date(text, format)`.
 pub fn to_date(text: &str, fmt: &str) -> Res<Temporal> {
-    let read = read(text,fmt)?;
+    let read = read(text,nodes(fmt,false)?,false)?;
     date(read.day).map_err(|_| SqlError::new("22008",format!("date out of range: \"{}\"",text)))
 }
 
 impl Session {
     /// SQL `to_timestamp(text, format)`, a timestamptz.
     pub fn to_timestamp(self, text: &str, fmt: &str) -> Res<Temporal> {
-        let Read { day,time,fields: f } = read(text,fmt)?;
+        let Read { day,time,fields: f } = read(text,nodes(fmt,false)?,false)?;
         let zone = if f.zone_sign != 0 {
             Zone::east(i32::try_from(f.zone_sign*(f.zone_hour*3600 + f.zone_minute*60)).unwrap_or(0))?
         } else { f.zone.unwrap_or(self.zone) };

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// How much memory the rows of INSERT … SELECT take that are written together.
+const TOGETHER: usize = 1 << 20;
+
+/// The defaults of a table's columns that a statement has bound, by column.
+pub(crate) type Defaults = std::collections::BTreeMap<usize,Bound>;
+
+/// Whether `e` is a `record.*`, which stands for several values.
+fn whole_record(e: &sql::Expr) -> bool {
+    matches!(&e.kind,ExprKind::Column { table: Some(_), name } if name == sql::WHOLE_ROW)
+}
+
 /// SELECT produces typed rows before assignments, defaults and index edits.
 pub(crate) enum InsertPlan {
     Values(Vec<Vec<Bound>>),
@@ -13,7 +24,19 @@ impl Engine {
         self.tables.values().chain(self.virtuals.values()).find(|t|t.oid==id).ok_or_else(no_transaction)
     }
 
+    /// Find a table that the statement reads, writes or refers to. While it
+    /// defines something with it, nobody else changes the table.
     pub(crate) fn lookup(&self, name: &QualifiedName) -> Result<&Table, SqlError> {
+        let t = self.find_table(name)?;
+        if t.oid >= 16384 {
+            if let Ok(tx) = self.tx() { tx.refer(t.oid,&t.name)?; }
+        }
+        Ok(t)
+    }
+
+    /// Find a table that the statement changes. It has yet to lock it: with a
+    /// weaker lock first, two such statements would wait for each other.
+    pub(crate) fn find_table(&self, name: &QualifiedName) -> Result<&Table, SqlError> {
         if let Some(s)=&name.schema {
             // Stored view inputs were resolved to OIDs at definition time.
             if let Some(id)=self.space_id(s).filter(|_|self.view_role.get().is_none()) { self.require(id,"schema",s,"usage").map_err(|e|e.or_at(name.position))?; }
@@ -34,7 +57,7 @@ impl Engine {
         let targets = self.output_columns(table, s)?;
         let spread;
         let source = match &s.source {
-            InsertSource::Values(rows) => {
+            InsertSource::Values(rows) if rows.iter().flatten().any(whole_record) => {
                 spread = InsertSource::Values(rows.iter().map(|r| self.spread_record(r)).collect::<Result<_,_>>()?);
                 &spread
             }
@@ -98,6 +121,8 @@ impl Engine {
             }
             InsertSource::Values(rows) => {
                 let first_len = rows.first().map_or(0, |r| r.len());
+                let mut defaults = Defaults::new();
+                bound_rows.reserve(rows.len());
                 for values in rows {
                     if values.len() != first_len {
                         let position = values.first().map_or(0, leftmost);
@@ -108,7 +133,7 @@ impl Engine {
                         ));
                     }
                     let row = self.insert_row_bounds(table, None, "VALUES", values, &targets,
-                        s.columns.as_deref(), s.overriding)?;
+                        s.columns.as_deref(), s.overriding, &mut defaults)?;
                     bound_rows.push(row);
                 }
             }
@@ -123,7 +148,7 @@ impl Engine {
         let mut out = Vec::new();
         for e in values {
             let fields = match &e.kind {
-                ExprKind::Column { table: Some(table), name } if name == sql::WHOLE_ROW =>
+                ExprKind::Column { table: Some(table), .. } if whole_record(e) =>
                     self.local_star(table)?.into_iter().map(|(name, _)| (table.clone(), name)).collect(),
                 _ => Vec::new(),
             };
@@ -162,11 +187,20 @@ impl Engine {
         Ok(targets)
     }
 
-    /// Bind one VALUES row to the whole tuple, filling defaults. `scope` is
-    /// the source that MERGE's INSERT action may refer to.
+    /// The default of the column in `slot`, bound once for all rows of a statement.
+    fn kept_default(&self, column: &ColumnDef, slot: usize, kept: &mut Defaults) -> Result<Bound,SqlError> {
+        if let Some(b) = kept.get(&slot) { return Ok(b.clone()); }
+        let b = self.column_default(column)?;
+        kept.insert(slot,b.clone());
+        Ok(b)
+    }
+
+    /// Bind one VALUES row to the whole tuple, filling defaults, which the
+    /// rows of a statement share in `defaults`. `scope` is the source that
+    /// MERGE's INSERT action may refer to.
     pub(crate) fn insert_row_bounds(&self, table: &Table, scope: Option<&Scope>, clause: &'static str,
-        values: &[sql::Expr], targets: &[usize], columns: Option<&[sql::Ident]>, overriding: Option<bool>)
-        -> Result<Vec<Bound>,SqlError> {
+        values: &[sql::Expr], targets: &[usize], columns: Option<&[sql::Ident]>, overriding: Option<bool>,
+        defaults: &mut Defaults) -> Result<Vec<Bound>,SqlError> {
         let mut binder = Binder::query(self, scope, clause);
         let mut exprs: Vec<Option<Bound>> = Vec::new();
         for (i, e) in values.iter().enumerate() {
@@ -174,7 +208,14 @@ impl Engine {
                 exprs.push(None);
             } else {
                 binder.target = targets.get(i).and_then(|&n| table.columns.get(n)).map(|c| c.ty);
-                exprs.push(Some(binder.bind(e)?));
+                exprs.push(Some(binder.bind(e).map_err(|mut error| {
+                    // The parser's array in `a[1]` has no name here.
+                    if let Some(rest) = error.message.strip_prefix("subscripted assignment to \"\"") {
+                        let name = targets.get(i).and_then(|&n| table.columns.get(n)).map_or("",|c| c.name.as_str());
+                        error.message = format!("subscripted assignment to \"{}\"{}",name,rest);
+                    }
+                    error
+                })?));
             }
         }
         if let Some(extra) = values.get(targets.len()) {
@@ -202,18 +243,18 @@ impl Engine {
             let b = match expr {
                 Some(_) if self.override_identity(column, overriding)? => bind_default(column,None)?,
                 Some(b) => binder.assign(b, column)?,
-                None => self.column_default(column)?,
+                None => self.kept_default(column,index,defaults)?,
             };
             if let Some(slot) = given.get_mut(index) {
                 *slot = Some(b);
             }
         }
-        let mut row = Vec::new();
+        let mut row = Vec::with_capacity(given.len());
         for (index, slot) in given.into_iter().enumerate() {
             match slot {
                 Some(b) => row.push(b),
                 None => match table.columns.get(index) {
-                    Some(column) => row.push(self.column_default(column)?),
+                    Some(column) => row.push(self.kept_default(column,index,defaults)?),
                     None => {}
                 },
             }
@@ -255,22 +296,66 @@ impl Engine {
                 e
             })?)
         } else { None };
+        let listed = match plan {
+            InsertPlan::Values(rows) => given::listed(&Execution::new(self),rows)?,
+            InsertPlan::Select(..) => None,
+        };
+        let together = conflict.is_none() && match plan {
+            InsertPlan::Values(rows) => rows.len() > 1 && events.gathers_selected(self,rows)?,
+            InsertPlan::Select(_,bound) => events.gathers_selected(self,std::slice::from_ref(bound))?,
+        };
+        // What a query or an expression calls before a row is written may write.
+        if together {
+            match plan {
+                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[])?; },
+                InsertPlan::Select(plan,bound) => {
+                    for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input)?; }
+                }
+            }
+            events.flush(self)?;
+            return events.finish_insert(self,update);
+        }
         let mut affected = BTreeSet::new();
         // SELECT freezes its input before the first write. Evaluate defaults
         // per candidate, so a failed insert consumes only values it reached.
         let mut insert = |db: &mut Engine, bound: &[Bound], input: &[Value]| -> Result<(),SqlError> {
             db.check_cancel()?;
-            let execution = Execution::new(db);
-            let row = bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()?;
+            let row = db.new_row(bound,input)?;
             events.insert(db,row,conflict.as_ref(),update.as_mut(),&mut affected)
         };
         match plan {
-            InsertPlan::Values(rows) => for row in rows { insert(self,row,&[])?; },
+            InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { insert(self,row,&[])?; },
             InsertPlan::Select(plan,bound) => {
-                for input in plan.execute(&Execution::new(self),&[])? { insert(self,bound,&input)?; }
+                for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { insert(self,bound,&input)?; }
             }
         }
         events.finish_insert(self,update)
+    }
+
+    /// The values of a row to insert.
+    fn new_row(&self, bound: &[Bound], input: &[Value]) -> Result<Row,SqlError> {
+        let make = || {
+            let execution = Execution::new(self);
+            bound.iter().map(|b| eval(&execution,b,input,&[])).collect::<Result<Row,_>>()
+        };
+        if bound.iter().any(Bound::can_call) { self.beside_rows(true,make) } else { make() }
+    }
+
+    /// Make a row that waits to be written together with others.
+    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
+        self.check_cancel()?;
+        let done = match self.new_row(bound,input) {
+            Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // An error in a row before this one comes first.
+                events.flush(self)?;
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn bind_update(&self, s: &Update) -> Result<(Option<Bound>, Vec<(usize, Bound)>), SqlError> {
@@ -402,6 +487,7 @@ impl Engine {
         let (_,inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
         let plan = access::Path::over(&execution,table,filter.as_ref(),&[],target.only)?;
+        self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
             assignments.map_or(false, |a| a.iter().any(|(_,b)| b.can_call()));
         let policy = self.row_filter_as(table,op,false,self.relation_role())?;
@@ -425,10 +511,11 @@ impl Engine {
         let mut blank = vec![Value::Null; table.columns.len()];
         if system != 0 { system_columns::absent(&mut blank); }
         let ahead = blank.len();
-        let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead)?;
+        let mut sources = join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new())?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
-        let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],ahead,width,&sources)?;
+        let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
+        let mut key = Vec::new();
         let tables = self.members(table,target.only);
         // A row of a view is locked as the row of the table below it.
         let below: BTreeMap<u32,inherit::Member> = events.stored(self)?.into_iter().map(|t| (t.table.oid,t)).collect();
@@ -443,12 +530,12 @@ impl Engine {
             for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
             self.check_cancel()?;
             let target = read_row(&old,part,tid)?;
-            for source in lookup.of(&execution,&target)?.iter().filter_map(|&n| sources.get(n)) {
+            for source in lookup.of(&execution,&target,&mut key)?.filter_map(|n| sources.get(n)) {
                 self.check_cancel()?;
                 let mut input = target.clone();
                 input.extend(source.iter().cloned());
                 if let Some(f) = filter {
-                    if !is_true(&eval(&execution,f,&input,&[])?) { continue; }
+                    if !holds(&execution,f,&input,&[])? { continue; }
                 }
                 // Keep joined sources and subqueries at the statement cut.
                 // Only the target follows the row ID across a blocking wait.
@@ -461,13 +548,13 @@ impl Engine {
                         else { return Ok(true); };
                     tid = Some(id);
                     if let Some(row) = replacement {
-                        let Some(row) = events.shown(self,home,row)? else { return Ok(true); };
+                        let Some(row) = events.shown(self,home,held.completed(row))? else { return Ok(true); };
                         old = row;
                         for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
                         input = read_row(&old,part,tid)?;
                         input.extend(source.iter().cloned());
                         if let Some(f) = filter {
-                            if !is_true(&eval(&execution,f,&input,&[])?) { continue; }
+                            if !holds(&execution,f,&input,&[])? { continue; }
                         }
                     }
                 }
@@ -491,6 +578,10 @@ impl Engine {
             plan.scan(self,table,calls,|part,tid,row| collect(part,part.oid,Some(tid),row))?;
         }
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+        if assignments.is_none() && events.removes(self,pending.iter().map(|p| p.0))? {
+            events.remove_all(self,pending.into_iter().filter_map(|(spot,old,..)| spot.map(|(_,tid)| (tid,old))).collect())?;
+            return events.finish(self);
+        }
         for (tid,old,new,source) in pending {
             events.joined(self,tid,Some(old),new,&source)?;
         }

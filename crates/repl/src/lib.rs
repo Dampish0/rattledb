@@ -3,6 +3,7 @@
 mod control;
 mod transport;
 mod sender;
+mod ranges;
 mod receiver;
 mod backup;
 mod standard;
@@ -21,6 +22,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use tls::Stream as TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use store::Store;
@@ -30,6 +32,9 @@ use types::Value;
 /// rattled holds its normal reservation only for these operations, never
 /// across a network read or write.
 pub trait Host {
+    /// Offer standbys what was logged since the last commit, such as
+    /// sequence changes, unless a transaction is being installed.
+    fn offer(&self) -> Result<(), SqlError>;
     /// The stop position and the last commit timestamp through it.
     fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError>;
     fn snapshot(&self, pid: u32) -> Result<Snapshot, SqlError>;
@@ -108,6 +113,20 @@ pub struct Receiver {
     pub latest: u64,
 }
 
+/// One replication slot, for pg_replication_slots.
+pub struct Slot {
+    pub name: String,
+    pub temporary: bool,
+    /// The sender that uses it.
+    pub active: Option<u32>,
+    /// The oldest position it keeps, unless it lost that.
+    pub restart: Option<u64>,
+    /// Whether it fell too far behind to be used again.
+    pub lost: bool,
+    /// How many bytes may still be written before that happens.
+    pub spare: Option<i64>,
+}
+
 pub struct Sender {
     pub pid: u32,
     pub state: String,
@@ -150,6 +169,9 @@ pub struct Node {
     required: usize,
     cap: Option<u64>,
     state: Mutex<State>,
+    /// Set once this was found to be no standby. It never becomes one again,
+    /// so the statements that ask from then on needn't take the lock.
+    primary: AtomicBool,
     pub sessions: std::sync::Arc<dyn Sessions>,
 }
 
@@ -174,7 +196,7 @@ impl Node {
         let archived = archive::begin(dir, archive, end)?;
         let state = State { meta, end, pruned: 0, archived, stats: Stats::default(), receiver: None,
             peers: BTreeMap::new(), backups: BTreeMap::new(), temporary: BTreeMap::new(), transfer: None, serial: 0 };
-        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state) };
+        let node = Node { dir: dir.to_string(), required, cap, sessions, state: Mutex::new(state), primary: AtomicBool::new(false) };
         if promote {
             node.promote(&store)?;
             standard::retire(dir)?;
@@ -200,19 +222,57 @@ impl Node {
         }).collect())
     }
 
+    pub fn slots(&self) -> Result<Vec<Slot>, SqlError> {
+        let s = self.lock()?;
+        let mut slots = Vec::new();
+        for (name, &pos) in &s.meta.slots {
+            let lost = pos == u64::MAX;
+            let mut active = None;
+            for (&pid, p) in &s.peers {
+                if p.slot.as_deref() == Some(name.as_str()) { active = Some(pid); }
+            }
+            let left = self.cap.map(|limit| limit.saturating_sub(s.end.saturating_sub(pos)));
+            slots.push(Slot { name: name.clone(), temporary: false, active, restart: if lost { None } else { Some(pos) }, lost,
+                spare: if lost { None } else { left.and_then(|n| i64::try_from(n).ok()) } });
+        }
+        for (&pid, name) in &s.temporary {
+            slots.push(Slot { name: name.clone(), temporary: true, active: Some(pid),
+                restart: s.peers.get(&pid).map(|p| p.flush), lost: false, spare: None });
+        }
+        Ok(slots)
+    }
+
+    /// How far standbys may read the log.
+    pub fn offered(&self) -> Result<u64, SqlError> { Ok(self.lock()?.end) }
+
     /// Whether commits wait for synchronous standbys.
     pub fn synchronous(&self) -> bool { self.required > 0 }
 
     pub fn standby(&self) -> bool {
-        self.state.lock().map_or(true, |s| s.meta.received.is_some())
+        if self.primary.load(Ordering::Acquire) { return false; }
+        let standby = self.state.lock().map_or(true, |s| s.meta.received.is_some());
+        if !standby { self.primary.store(true, Ordering::Release); }
+        standby
     }
 
     /// Checkpoint pruning and sender registration share this lock. The
     /// checkpoint's own undo/redo horizon remains an independent upper bound.
     pub fn publish(&self, store: &Store) -> Result<u64, SqlError> {
         let end = store.durable()?;
-        let mut s = self.lock()?;
-        if s.meta.received.is_some() { return Ok(end); }
+        self.offer(store, self.lock()?, end)?;
+        Ok(end)
+    }
+
+    /// Let standbys read a commit that ends at `end` and is on disk, while
+    /// later ones are still being written.
+    pub fn advertise(&self, store: &Store, end: u64) -> Result<(), SqlError> {
+        let s = self.lock()?;
+        if end <= s.end { return Ok(()); }
+        self.offer(store, s, end)
+    }
+
+    fn offer(&self, store: &Store, mut s: MutexGuard<'_, State>, end: u64) -> Result<(), SqlError> {
+        if s.meta.received.is_some() { return Ok(()); }
         s.end = end;
         let mut keep = end.min(s.archived);
         for peer in s.peers.values() { keep = keep.min(peer.keep); }
@@ -231,7 +291,7 @@ impl Node {
         if keep / wal::DEFAULT_SEGMENT_SIZE > s.pruned / wal::DEFAULT_SEGMENT_SIZE {
             s.pruned = store.prune(keep)?;
         }
-        Ok(end)
+        Ok(())
     }
 
     /// Only actual flush reports count. Polling also bounds the time to
@@ -317,16 +377,16 @@ impl Node {
         match name {
             "pg_switch_wal" | "pg_create_restore_point" | "pg_promote" | "pg_create_physical_replication_slot" | "pg_drop_replication_slot" if !admin =>
                 return Err(SqlError::new("42501", "must be superuser to manage replication".to_string())),
-            "pg_switch_wal" => return Ok(Value::Text(lsn(store.mark_wal(None)?))),
+            "pg_switch_wal" => return Ok(Value::Lsn(store.mark_wal(None)?)),
             "pg_create_restore_point" => {
                 let Some(Value::Text(name)) = args.first() else { return Ok(Value::Null); };
-                return Ok(Value::Text(lsn(store.mark_wal(Some(name))?)));
+                return Ok(Value::Lsn(store.mark_wal(Some(name))?));
             }
             "pg_promote" => { self.promote(store)?; return Ok(Value::Bool(true)); }
             "pg_create_physical_replication_slot" | "pg_drop_replication_slot" => {
                 let slot = match args.first() { Some(Value::Text(s)) => s, _ => return Ok(Value::Null) };
                 let pos = self.slot(slot, name == "pg_create_physical_replication_slot")?;
-                return Ok(Value::Text(lsn(pos)));
+                return Ok(Value::Lsn(pos));
             }
             _ => {}
         }
@@ -334,11 +394,19 @@ impl Node {
         let standby = s.meta.received.is_some();
         match name {
             "pg_is_in_recovery" => Ok(Value::Bool(standby)),
-            "pg_current_wal_lsn" if standby => Err(error("recovery is in progress")),
-            "pg_current_wal_lsn" => Ok(Value::Text(lsn(store.position()?))),
+            "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" | "pg_walfile_name" if standby =>
+                Err(error("recovery is in progress")
+                    .with_hint(String::from("WAL control functions cannot be executed during recovery."))),
+            // A record is on disk before its commit answers, so the three agree.
+            "pg_current_wal_lsn" | "pg_current_wal_insert_lsn" | "pg_current_wal_flush_lsn" => Ok(Value::Lsn(store.position()?)),
+            "pg_walfile_name" => Ok(match args.first() {
+                Some(Value::Lsn(at)) => Value::Text(standard::filename(s.meta.history.timeline(), *at)),
+                _ => Value::Null,
+            }),
             "pg_last_wal_receive_lsn" | "pg_last_wal_replay_lsn" =>
-                Ok(s.meta.received.map_or(Value::Null, |v| Value::Text(lsn(v)))),
-            "pg_last_xact_replay_timestamp" if s.meta.timestamp != 0 => Ok(Value::Text(s.meta.timestamp.to_string())),
+                Ok(s.meta.received.map_or(Value::Null, Value::Lsn)),
+            "pg_last_xact_replay_timestamp" if s.meta.timestamp != 0 =>
+                types::Temporal::recv(types::TimeKind::Timestamptz, &s.meta.timestamp.to_be_bytes()).map(Value::Temporal),
             "pg_last_xact_replay_timestamp" => Ok(Value::Null),
             "rattledb_replication_status" => {
                 let mut out = String::new();

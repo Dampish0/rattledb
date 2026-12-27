@@ -36,7 +36,7 @@ whole WHERE clause, so an index scan returns exactly what a sequential
 scan returns. The planner uses a btree path whenever one serves a term or
 an ORDER BY. Otherwise it takes the access method index that serves the
 most WHERE terms. A partial index must have every predicate conjunct among
-the WHERE terms.
+the WHERE terms, where the value of a parameter counts as if it were written.
 
 The rows of opclasses, opfamilies, operators and procedures come from a
 live PostgreSQL 17 (`opclasses.rs`), with PG names and OIDs. The btree_gist
@@ -62,6 +62,7 @@ collation here compares bytes, so a pattern class's tree is the ordinary
 tree. `=`, `<` and friends use it, as does `LIKE 'abc%'`, which becomes a
 range over the prefix (`~>=~` and `~<~` in EXPLAIN for a pattern class).
 `bpchar` `LIKE` keeps the value's padding, as PostgreSQL's `bpcharlike`.
+Enums use `enum_ops` and composite types `record_ops`, for btree and hash.
 
 ## Invalid indexes
 
@@ -127,8 +128,8 @@ query compares are intersected. `length` (1-4096) and `col1`..`col32`
 `float8`, `inet`, `int2`, `int4`, `int8`, `interval`, `macaddr`,
 `macaddr8`, `money`, `numeric`, `text`, `time`, `timestamp`,
 `timestamptz`, `timetz`, `uuid`, `varbit` and `varchar`, and `name_ops`,
-`oid_ops` and `char_ops`. `oid_ops` also takes the `reg*` types. rattleDB
-has no `"char"` columns, so `char_ops` is only listed.
+`oid_ops` and `char_ops`, which is for `"char"`. `oid_ops` also takes the
+`reg*` types.
 
 - `=` `<` `<=` `>` `>=`, `BETWEEN` and `IN (...)` use the index. `IS NULL`
   and `<>` don't. NULLs have no entry; the other columns of the row do.
@@ -180,9 +181,9 @@ column, in GIN's layout `[int2 key column, bytea entry]`, as
 | `range_inclusion_ops`, `inet_inclusion_ops` (the inet default), `box_inclusion_ops` | none: the operators read the whole column |
 
 - Types: `bit`, `bpchar`, `box`, `bytea`, `date`, `float4`, `float8`, `inet`,
-  `int2`, `int4`, `int8`, `interval`, `macaddr`, `macaddr8`, `numeric`, ranges,
-  `text`, `time`, `timestamp`, `timestamptz`, `timetz`, `uuid`, `varbit`. The
-  classes of `char`, `name`, `oid`, `tid` and `pg_lsn` are missing.
+  `int2`, `int4`, `int8`, `interval`, `macaddr`, `macaddr8`, `numeric`, `pg_lsn`,
+  ranges, `text`, `time`, `timestamp`, `timestamptz`, `timetz`, `uuid`, `varbit`.
+  The classes of `char`, `name`, `oid` and `tid` are missing.
 - Several key columns. No UNIQUE, ordering, INCLUDE, exclusion or CLUSTER.
 - `pages_per_range` (1-131072) and `autosummarize` are checked and reported.
   `brin_summarize_new_values`, `brin_summarize_range` and
@@ -254,9 +255,13 @@ expression index stores it.
   lock timeouts (`55P03`) and cancels. Serialized transactions already
   exclude private writers and only check their own view. Temporary
   tables never announce.
-- The registry holds only keys of transactions in progress: commit,
-  rollback and disconnect drop a session's keys, and a savepoint, exception
-  block or failed statement rollback drops the keys it announced. Each
+- The registry holds only keys that others can't see in the data yet. A
+  commit drops a session's keys once its rows are visible to everyone, not
+  when they are durable. Rollback and disconnect drop them too, and a
+  savepoint, exception block or failed statement rollback drops the keys it
+  announced. `PREPARE TRANSACTION` passes them to the stand-in that holds its
+  locks. They don't survive a restart: until the prepared transaction is
+  finished, every other writer of that table then waits. Each
   announcement scans the index's other live announcements under one
   process-wide mutex.
   Deleting or replacing a row announces its old key without waiting, so
@@ -362,6 +367,6 @@ and set `pg_index.indisclustered`; heap order does not change.
 | `CREATE UNIQUE INDEX CONCURRENTLY` with duplicates | the error follows the commit of the invalid index | the same, after waiting for other transactions |
 | ON CONFLICT DO NOTHING with a hash/GiST exclusion constraint | `23P01` (`42704` for ON CONSTRAINT) | row skipped |
 | ALTER COLUMN TYPE under a hash/GIN/GiST index whose class rejects the new type | `0A000` | rebuilds with the new type's default class |
-| CONCURRENTLY (create, drop, reindex) | ordinary locks, which block writers | writers continue |
+| CONCURRENTLY (create, drop, reindex) | ordinary locks, which block writers of the table | writers continue |
 | CLUSTER | records the index, rows do not move, no INFO | rewrites the table |
 | GiST ranges with unbounded or infinite bounds | one class, scanned whole by each probe | R-tree pages |

@@ -235,7 +235,45 @@ def tail(wal, pos, wanted=None):
     return pos, pending
 
 
+class Rounds:
+    """0 to n-1; `again` repeats a round in which the server was done first."""
+    def __init__(self, n):
+        self.n, self.i, self.left, self.repeat = n, -1, 10 * n, False
+
+    def __iter__(self):
+        return self
+
+    def again(self):
+        self.left -= 1
+        assert self.left > 0, "never saw the operation"
+        self.repeat = True
+
+    def __next__(self):
+        self.i += not self.repeat
+        self.repeat = False
+        if self.i >= self.n:
+            raise StopIteration
+        return self.i
+
+
+COMMITTED = "committed"
+
+
+def committed(wal, pos):
+    """Whether a commit record was logged from here on."""
+    while pos + 26 <= len(wal):
+        length = struct.unpack_from("<I", wal, pos)[0]
+        if length < 26 or pos + length > len(wal):
+            return False
+        if wal[pos + 8] in (2, 7):
+            return True
+        pos += length
+    return False
+
+
 def kill_at(root, proc, c, statement, tag):
+    """Kill the server once the record appears; None if the answer came first,
+    COMMITTED if the kill was too late to stop the commit."""
     segment = root / "db/wal/0000000000000000"
     with segment.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as wal:
         start, _ = tail(wal, 0)
@@ -244,12 +282,21 @@ def kill_at(root, proc, c, statement, tag):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             pos, hit = tail(wal, pos, tag)
-            if hit or select.select([c.sock], [], [], 0)[0]:
+            answered = bool(select.select([c.sock], [], [], 0)[0])
+            if hit or answered:
                 break
         proc.kill()
         assert proc.wait(30) == -signal.SIGKILL
+        if not hit and answered:
+            reply = c.sock.recv(65536)
+            assert reply[:1] != b"E", reply
+            return None
         assert hit, ("missing WAL operation", tag)
-        return tail(wal, start)[1]
+        return COMMITTED if committed(wal, start) else tail(wal, start)[1]
+
+
+# READ COMMITTED builds an index when it commits, REPEATABLE READ at once.
+LEVEL = ["", " isolation level repeatable read"]
 
 
 def crash(root, n):
@@ -258,20 +305,31 @@ def crash(root, n):
     splits = 0
     values = ",".join(f"({i},repeat('x',650))" for i in range(96))
     more = ",".join(f"({i},repeat('y',650))" for i in range(100, 300))
-    for i in range(n):
+    rounds = Rounds(n)
+    for i in rounds:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)
             with server(work) as proc, connect() as c:
                 query(c, "create table t(i int primary key, v text); insert into t values " + values)
                 query(c, "create unique index tv on t(v,i)")
                 query(c, "create unique index tv_expr on t(lower(v),i) include(v) where i>0")
-                query(c, "begin; delete from t where i=12; update t set i=-1 where i=8", "T")
+                query(c, "begin" + LEVEL[i % 6 == 3] + "; delete from t where i=12; update t set i=-1 where i=8", "T")
                 if i % 3 == 0:
-                    kill_at(work, proc, c, "create index building on t(v desc,i)", 33)
+                    building = "create index building on t(v desc,i)"
+                    if i % 6 == 0:
+                        query(c, building, "T")
+                    pending = kill_at(work, proc, c, "commit" if i % 6 == 0 else building, 33)
                 else:
                     # Private edits reach the WAL only during installation.
                     query(c, "insert into t values " + more, "T")
-                    splits += kill_at(work, proc, c, "commit", 38 if i % 3 == 1 else 35)
+                    pending = kill_at(work, proc, c, "commit", 38 if i % 3 == 1 else 35)
+            if pending is COMMITTED:
+                with server(work), connect() as c:
+                    assert query(c, "select count(*) from t").rows == [["295" if i % 3 else "95"]]
+            if pending in (None, COMMITTED):
+                rounds.again()
+                continue
+            splits += pending if i % 3 else 0
             with server(work), connect() as c:
                 assert query(c, "select * from t order by i").rows == [[str(j), "x" * 650] for j in range(96)]
                 error(c, "drop index building", "42704")
@@ -299,7 +357,8 @@ def am_rows(lo, hi, tag):
 def amcrash(root, n):
     """SIGKILL during hash/GIN/GiST builds and private commits."""
     splits = 0
-    for i in range(n):
+    rounds = Rounds(n)
+    for i in rounds:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)
             # The server checks each index after every statement, so a loaded machine needs time.
@@ -309,12 +368,22 @@ def amcrash(root, n):
                              f"insert into {t} values " + am_rows(0, 400, "x"))
                 query(c, AM_INDEXES)
                 query(c, "alter table t add constraint tx exclude using gist (r with &&) where (i >= 5000)")
-                query(c, "begin; delete from t where i=12; update t set r='[1,2)' where i=8", "T")
+                query(c, "begin" + LEVEL[i % 6 == 3] + "; delete from t where i=12; update t set r='[1,2)' where i=8", "T")
                 if i % 3 == 0:
-                    kill_at(work, proc, c, "create index building on t using gin (j, arr)", 33)
+                    building = "create index building on t using gin (j, arr)"
+                    if i % 6 == 0:
+                        query(c, building, "T")
+                    pending = kill_at(work, proc, c, "commit" if i % 6 == 0 else building, 33)
                 else:
                     query(c, "insert into t values " + am_rows(400, 3000, "y"), "T")
-                    splits += kill_at(work, proc, c, "commit", 38 if i % 3 == 1 else 35)
+                    pending = kill_at(work, proc, c, "commit", 38 if i % 3 == 1 else 35)
+            if pending is COMMITTED:
+                with server(work), connect(120) as c:
+                    assert query(c, "select count(*) from t").rows == [["2999" if i % 3 else "399"]]
+            if pending in (None, COMMITTED):
+                rounds.again()
+                continue
+            splits += pending if i % 3 else 0
             with server(work), connect(120) as c:
                 assert query(c, "select count(*) from t").rows == [["400"]]
                 for probe in AM_PROBES:

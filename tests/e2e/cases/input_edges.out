@@ -1,0 +1,788 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select '2026-02-28T13:14:15Z'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28T13:14:15Z" [position 8]
+
+=== #2 (line 3)
+select '2026-02-28T13:14:15Z'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28T13:14:15Z" [position 8]
+
+=== #3 (line 4)
+select '2026-02-28T13:14:15+02'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28T13:14:15+02" [position 8]
+
+=== #4 (line 5)
+select '2026-02-28T13:14:15'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28T13:14:15" [position 8]
+
+=== #5 (line 6)
+select '2026-02-28 13:14:15Z'::time;
+--
+columns: time (time 1083)
+row: 13:14:15
+tag: SELECT 1
+
+=== #6 (line 7)
+select '2026-02-28 13:14:15 Europe/Oslo'::timetz;
+--
+columns: timetz (? 1266)
+row: 13:14:15+01
+tag: SELECT 1
+
+=== #7 (line 8)
+select 'T13:14:15Z'::time;
+--
+columns: time (time 1083)
+row: 13:14:15
+tag: SELECT 1
+
+=== #8 (line 9)
+select extract(timezone from 'infinity'::timestamptz), extract(timezone_hour from '-infinity'::timestamptz);
+--
+columns: extract (numeric 1700) | extract (numeric 1700)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #9 (line 10)
+select extract(timezone from 'infinity'::timestamp);
+--
+columns: extract (numeric 1700)
+row: NULL
+tag: SELECT 1
+
+=== #10 (line 11)
+select date_part('timezone', 'infinity'::timestamp);
+--
+columns: date_part (float8 701)
+row: NULL
+tag: SELECT 1
+
+=== #11 (line 12)
+select extract(timezone_minute from 'infinity'::date);
+--
+ERROR 0A000 unit "timezone_minute" not supported for type date
+
+=== #12 (line 13)
+select date_part('timezone', 'infinity'::date);
+--
+columns: date_part (float8 701)
+row: NULL
+tag: SELECT 1
+
+=== #13 (line 14)
+select extract(timezone from '2026-01-01'::timestamp);
+--
+ERROR 0A000 unit "timezone" not supported for type timestamp without time zone
+
+=== #14 (line 15)
+select extract(timezone from '2026-01-01'::date);
+--
+ERROR 0A000 unit "timezone" not supported for type date
+
+=== #15 (line 16)
+select extract(nope from 'infinity'::timestamp);
+--
+ERROR 22023 unit "nope" not recognized for type timestamp without time zone
+
+=== #16 (line 17)
+select extract(hour from 'infinity'::timestamp), extract(hour from 'infinity'::date);
+--
+ERROR 0A000 unit "hour" not supported for type date
+
+=== #17 (line 18)
+select '2026-059'::time;
+--
+columns: time (time 1083)
+row: 20:26:00
+tag: SELECT 1
+
+=== #18 (line 19)
+select '2026-059'::timetz;
+--
+columns: timetz (? 1266)
+row: 20:26:00-00:59
+tag: SELECT 1
+
+=== #19 (line 20)
+select '2026.059'::time;
+--
+columns: time (time 1083)
+row: 20:26:00.059
+tag: SELECT 1
+
+=== #20 (line 21)
+select make_timestamptz(2026,1,1,0,0,0,'<X>-2');
+--
+columns: make_timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #21 (line 22)
+select make_timestamptz(2026,1,1,0,0,0,'<+02>-2');
+--
+columns: make_timestamptz (timestamptz 1184)
+row: 2025-12-31 22:00:00+00
+tag: SELECT 1
+
+=== #22 (line 23)
+select '999999999 years'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #23 (line 24)
+select '178956971 years'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #24 (line 25)
+select '2147483648 days'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483648 days" [position 8]
+
+=== #25 (line 26)
+select '99999999999 hours'::interval;
+--
+ERROR 22015 interval field value out of range: "99999999999 hours" [position 8]
+
+=== #26 (line 27)
+select '9999999999999999999 hours'::interval;
+--
+ERROR 22015 interval field value out of range: "9999999999999999999 hours" [position 8]
+
+=== #27 (line 28)
+select '2147483647 weeks'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483647 weeks" [position 8]
+
+=== #28 (line 29)
+select '999999999999 months'::interval;
+--
+ERROR 22015 interval field value out of range: "999999999999 months" [position 8]
+
+=== #29 (line 30)
+select ''::jsonpath;
+--
+ERROR 22P02 invalid input syntax for type jsonpath: "" [position 8]
+
+=== #30 (line 31)
+select ' '::jsonpath;
+--
+ERROR 22P02 invalid input syntax for type jsonpath: " " [position 8]
+
+=== #31 (line 32)
+select '99-1-8'::time;
+--
+ERROR 22007 invalid input syntax for type time: "99-1-8" [position 8]
+
+=== #32 (line 33)
+select '2026-02-30'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-30" [position 8]
+
+=== #33 (line 34)
+select '2026-02-30'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-30" [position 8]
+
+=== #34 (line 35)
+select '2026-02-30 10:00'::time;
+--
+ERROR 22008 date/time field value out of range: "2026-02-30 10:00" [position 8]
+
+=== #35 (line 36)
+select '2026-13-01 10:00'::time;
+--
+ERROR 22008 date/time field value out of range: "2026-13-01 10:00" [position 8]
+
+=== #36 (line 37)
+select '2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28" [position 8]
+
+=== #37 (line 38)
+select '2026-02-28'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28" [position 8]
+
+=== #38 (line 39)
+select '25:00'::time;
+--
+ERROR 22008 date/time field value out of range: "25:00" [position 8]
+
+=== #39 (line 40)
+select '10:61'::time;
+--
+ERROR 22008 date/time field value out of range: "10:61" [position 8]
+
+=== #40 (line 41)
+select '10:00:61'::time;
+--
+ERROR 22008 date/time field value out of range: "10:00:61" [position 8]
+
+=== #41 (line 42)
+select 'infinity'::time;
+--
+ERROR 22007 invalid input syntax for type time: "infinity" [position 8]
+
+=== #42 (line 43)
+select 'now'::time is not null, 'today'::time;
+--
+ERROR 22007 invalid input syntax for type time: "today" [position 33]
+
+=== #43 (line 44)
+select 'epoch'::time;
+--
+ERROR 22007 invalid input syntax for type time: "epoch" [position 8]
+
+=== #44 (line 45)
+select 'allballs'::time;
+--
+columns: time (time 1083)
+row: 00:00:00
+tag: SELECT 1
+
+=== #45 (line 48)
+select '2026-02-28 T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28 T13:14:15" [position 8]
+
+=== #46 (line 49)
+select '20260228T131415'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228T131415" [position 8]
+
+=== #47 (line 50)
+select '20260228 131415'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228 131415" [position 8]
+
+=== #48 (line 51)
+select '20260228T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228T13:14:15" [position 8]
+
+=== #49 (line 52)
+select '20260228 13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "20260228 13:14:15" [position 8]
+
+=== #50 (line 53)
+select 'J2451187 T10:00'::timetz::text;
+--
+columns: text (text 25)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #51 (line 54)
+select 'J2451187 10:00'::timetz::text;
+--
+columns: text (text 25)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #52 (line 55)
+select 'J2451187T10:00'::timetz::text;
+--
+columns: text (text 25)
+row: 10:00:00+00
+tag: SELECT 1
+
+=== #53 (line 56)
+select '2026-02-28T1314'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28T1314" [position 8]
+
+=== #54 (line 57)
+select '2026-02-28T13'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28T13" [position 8]
+
+=== #55 (line 58)
+select '2026-02-28T'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-28T" [position 8]
+
+=== #56 (line 59)
+select 'T131415'::timetz::text;
+--
+columns: text (text 25)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #57 (line 60)
+select 'T1314'::timetz::text;
+--
+columns: text (text 25)
+row: 13:14:00+00
+tag: SELECT 1
+
+=== #58 (line 61)
+select 'T13'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "T13" [position 8]
+
+=== #59 (line 62)
+select 'T 13:14'::timetz::text;
+--
+columns: text (text 25)
+row: 13:14:00+00
+tag: SELECT 1
+
+=== #60 (line 63)
+select '13:14 2026-02-28'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "13:14 2026-02-28" [position 8]
+
+=== #61 (line 64)
+select '2026-Feb-28T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-Feb-28T13:14:15" [position 8]
+
+=== #62 (line 65)
+select 'Feb-28-2026T13:14:15'::timetz::text;
+--
+ERROR 22023 time zone "feb-28-2026t13:14:15" not recognized [position 8]
+
+=== #63 (line 66)
+select '28-Feb-2026T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "28-Feb-2026T13:14:15" [position 8]
+
+=== #64 (line 67)
+select '2026/02/28T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026/02/28T13:14:15" [position 8]
+
+=== #65 (line 68)
+select '2026.02.28T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026.02.28T13:14:15" [position 8]
+
+=== #66 (line 69)
+select '2026.02.28 13:14:15'::timetz::text;
+--
+columns: text (text 25)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #67 (line 70)
+select '2026-059T13:14:15'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-059T13:14:15" [position 8]
+
+=== #68 (line 71)
+select '2026-059 13:14:15'::timetz::text;
+--
+columns: text (text 25)
+row: 13:14:15+00
+tag: SELECT 1
+
+=== #69 (line 72)
+select '2026-05'::timetz::text;
+--
+columns: text (text 25)
+row: 20:26:00-05
+tag: SELECT 1
+
+=== #70 (line 73)
+select '2026-5'::timetz::text;
+--
+columns: text (text 25)
+row: 20:26:00-05
+tag: SELECT 1
+
+=== #71 (line 74)
+select '2026-0530'::timetz::text;
+--
+columns: text (text 25)
+row: 20:26:00-05:30
+tag: SELECT 1
+
+=== #72 (line 75)
+select '2026-05:30'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-05:30" [position 8]
+
+=== #73 (line 76)
+select '2026-1600'::timetz::text;
+--
+ERROR 22009 time zone displacement out of range: "2026-1600" [position 8]
+
+=== #74 (line 77)
+select '2026-15'::timetz::text;
+--
+columns: text (text 25)
+row: 20:26:00-15
+tag: SELECT 1
+
+=== #75 (line 78)
+select '2026-16'::timetz::text;
+--
+ERROR 22009 time zone displacement out of range: "2026-16" [position 8]
+
+=== #76 (line 79)
+select '1020-05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #77 (line 80)
+select '102030-05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:30-05
+tag: SELECT 1
+
+=== #78 (line 81)
+select '102030.5-05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:30.5-05
+tag: SELECT 1
+
+=== #79 (line 82)
+select '10-05'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "10-05" [position 8]
+
+=== #80 (line 83)
+select '1-05'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "1-05" [position 8]
+
+=== #81 (line 84)
+select '102-05'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "102-05" [position 8]
+
+=== #82 (line 85)
+select '10203-05'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "10203-05" [position 8]
+
+=== #83 (line 86)
+select '1020/05'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "1020/05" [position 8]
+
+=== #84 (line 87)
+select '1020.05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:00.05+00
+tag: SELECT 1
+
+=== #85 (line 88)
+select '2560-05'::timetz::text;
+--
+ERROR 22008 date/time field value out of range: "2560-05" [position 8]
+
+=== #86 (line 89)
+select '1060-05'::timetz::text;
+--
+ERROR 22008 date/time field value out of range: "1060-05" [position 8]
+
+=== #87 (line 90)
+select '2400-05'::timetz::text;
+--
+columns: text (text 25)
+row: 24:00:00-05
+tag: SELECT 1
+
+=== #88 (line 91)
+select '2026-05 UTC'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-05 UTC" [position 8]
+
+=== #89 (line 92)
+select '2026-05-'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-05-" [position 8]
+
+=== #90 (line 93)
+select '2026-Feb'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-Feb" [position 8]
+
+=== #91 (line 94)
+select '2026-02-03-04'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-02-03-04" [position 8]
+
+=== #92 (line 95)
+select '1020-05 2026-01-01'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "1020-05 2026-01-01" [position 8]
+
+=== #93 (line 96)
+select '2026-01-01 1020-05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #94 (line 97)
+select '2026-01-01 1020'::timetz::text;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "2026-01-01 1020" [position 8]
+
+=== #95 (line 98)
+select '2026-01-01 10:20-05'::timetz::text;
+--
+columns: text (text 25)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #96 (line 99)
+select '2026-05 pm'::timetz::text;
+--
+ERROR 22008 date/time field value out of range: "2026-05 pm" [position 8]
+
+=== #97 (line 100)
+select '0826-05 pm'::timetz::text;
+--
+columns: text (text 25)
+row: 20:26:00-05
+tag: SELECT 1
+
+=== #98 (line 101)
+select '2147483647 years'::interval::text;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #99 (line 102)
+select '2147483648 years'::interval::text;
+--
+ERROR 22015 interval field value out of range: "2147483648 years" [position 8]
+
+=== #100 (line 103)
+select '178956970 years 8 months'::interval::text;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #101 (line 104)
+select '178956970 years 7 months'::interval::text;
+--
+columns: text (text 25)
+row: 178956970 years 7 mons
+tag: SELECT 1
+
+=== #102 (line 105)
+select '2147483647 months 1 year'::interval::text;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #103 (line 106)
+select '999999999 decades'::interval::text;
+--
+ERROR 22015 interval field value out of range: "999999999 decades" [position 8]
+
+=== #104 (line 107)
+select '99999999 centuries'::interval::text;
+--
+ERROR 22015 interval field value out of range: "99999999 centuries" [position 8]
+
+=== #105 (line 108)
+select '999999999-1'::interval::text;
+--
+ERROR 22015 interval field value out of range: "999999999-1" [position 8]
+
+=== #106 (line 109)
+select '178956971-0'::interval::text;
+--
+ERROR 22015 interval field value out of range: "178956971-0" [position 8]
+
+=== #107 (line 110)
+select 'P999999999Y'::interval::text;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #108 (line 111)
+select 'P178956971Y'::interval::text;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #109 (line 112)
+select 'P9999999999Y'::interval::text;
+--
+ERROR 22015 interval field value out of range: "P9999999999Y" [position 8]
+
+=== #110 (line 113)
+select '2147483647 days 1 week'::interval::text;
+--
+ERROR 22015 interval field value out of range: "2147483647 days 1 week" [position 8]
+
+=== #111 (line 114)
+select '2562047789 hours'::interval::text;
+--
+ERROR 22015 interval field value out of range: "2562047789 hours" [position 8]
+
+=== #112 (line 115)
+select '2562047788 hours 1 hour'::interval::text;
+--
+ERROR 22015 interval field value out of range: "2562047788 hours 1 hour" [position 8]
+
+=== #113 (line 116)
+select '153722867281 minutes'::interval::text;
+--
+ERROR 22015 interval field value out of range: "153722867281 minutes" [position 8]
+
+=== #114 (line 117)
+select '0.5 years 178956970 years 9 months'::interval::text;
+--
+ERROR 22007 invalid input syntax for type interval: "0.5 years 178956970 years 9 months" [position 8]
+
+=== #115 (line 118)
+select extract(timezone from 'infinity'::timestamp), extract(timezone_hour from 'infinity'::timestamp), extract(timezone_minute from 'infinity'::timestamp);
+--
+columns: extract (numeric 1700) | extract (numeric 1700) | extract (numeric 1700)
+row: NULL | NULL | NULL
+tag: SELECT 1
+
+=== #116 (line 119)
+select date_part('timezone_hour','infinity'::timestamp), date_part('timezone_minute','-infinity'::timestamp);
+--
+columns: date_part (float8 701) | date_part (float8 701)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #117 (line 120)
+select date_part('timezone_hour','infinity'::date);
+--
+columns: date_part (float8 701)
+row: NULL
+tag: SELECT 1
+
+=== #118 (line 121)
+select extract(timezone from 'infinity'::date);
+--
+ERROR 0A000 unit "timezone" not supported for type date
+
+=== #119 (line 122)
+select extract(timezone_hour from 'infinity'::timestamptz);
+--
+columns: extract (numeric 1700)
+row: NULL
+tag: SELECT 1
+
+=== #120 (line 123)
+select extract(timezone from 'infinity'::interval);
+--
+ERROR 0A000 unit "timezone" not supported for type interval
+
+=== #121 (line 124)
+select extract(timezone_hour from 'infinity'::interval);
+--
+ERROR 0A000 unit "timezone_hour" not supported for type interval
+
+=== #122 (line 125)
+select '2026-02-30 10:00'::time;
+--
+ERROR 22008 date/time field value out of range: "2026-02-30 10:00" [position 8]
+
+=== #123 (line 126)
+select '2026-13-01 10:00'::time;
+--
+ERROR 22008 date/time field value out of range: "2026-13-01 10:00" [position 8]
+
+=== #124 (line 127)
+select '2026-02-28'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-28" [position 8]
+
+=== #125 (line 128)
+select '2026-02-30 pm'::time;
+--
+ERROR 22007 invalid input syntax for type time: "2026-02-30 pm" [position 8]
+
+=== #126 (line 129)
+select '1020-05:30'::timetz;
+--
+ERROR 22007 invalid input syntax for type time with time zone: "1020-05:30" [position 8]
+
+=== #127 (line 130)
+select '1020+05:30'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00+05:30
+tag: SELECT 1
+
+=== #128 (line 131)
+select '1020+05'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #129 (line 132)
+select '1020-05'::time;
+--
+columns: time (time 1083)
+row: 10:20:00
+tag: SELECT 1
+
+=== #130 (line 133)
+select 'J2451187 1020-05'::timetz;
+--
+columns: timetz (? 1266)
+row: 10:20:00-05
+tag: SELECT 1
+
+=== #131 (line 134)
+select '2026-05pm'::timetz;
+--
+ERROR 22008 date/time field value out of range: "2026-05pm" [position 8]
+
+=== #132 (line 135)
+select '30000000 decades'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #133 (line 136)
+select '-178956970 years -8 months'::interval;
+--
+columns: interval (? 1186)
+row: -178956970 years -8 mons
+tag: SELECT 1
+
+=== #134 (line 137)
+select '178956971 years ago'::interval;
+--
+ERROR 22008 interval out of range [position 8]
+
+=== #135 (line 138)
+select '2147483648 months'::interval;
+--
+ERROR 22015 interval field value out of range: "2147483648 months" [position 8]
+
+=== #136 (line 139)
+select 'P2147483648M'::interval;
+--
+ERROR 22015 interval field value out of range: "P2147483648M" [position 8]
+
+=== #137 (line 140)
+select '$['::jsonpath;
+--
+ERROR 42601 syntax error at end of jsonpath input [position 8]
+
+=== #138 (line 141)
+select E'\t'::jsonpath;
+--
+ERROR 22P02 invalid input syntax for type jsonpath: "	" [position 8]
+
+=== #139 (line 142)
+select 'strict'::jsonpath;
+--
+ERROR 42601 syntax error at end of jsonpath input [position 8]
+
+=== #140 (line 143)
+select '1500000 millennia'::interval;
+--
+ERROR 22008 interval out of range [position 8]

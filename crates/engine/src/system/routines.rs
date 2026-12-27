@@ -23,11 +23,22 @@ impl Engine {
         if name.is_empty() { ty } else { format!("{} {}",quote(name),ty) }
     }
 
+    /// An argument's default as PostgreSQL prints it, else as it was written.
+    pub(crate) fn default_text(&self, a: &plpgsql::Argument) -> String {
+        let printed = || {
+            let statement = sql::parse_stored(&format!("SELECT ({})",a.default)).ok()?.pop();
+            let Some(Statement::Select(s)) = statement else { return None; };
+            let [SelectItem::Expr { expr,.. }] = s.items.as_slice() else { return None; };
+            Some(stored(self,Place::Value(signature::declared_oid(a.ty,&a.declared)),expr,false)?.0)
+        };
+        printed().unwrap_or_else(|| a.default.clone())
+    }
+
     fn argument_text(&self, f: &plpgsql::Routine, defaults: bool) -> String {
         f.args.iter().map(|a| {
             let mut s = if a.mode=="in" && !f.procedure { String::new() } else { format!("{} ",a.mode.to_ascii_uppercase()) };
             s.push_str(&self.parameter_text(&a.name,a.ty,&a.declared));
-            if defaults && !a.default.is_empty() { s.push_str(" DEFAULT "); s.push_str(&a.default); }
+            if defaults && !a.default.is_empty() { s.push_str(" DEFAULT "); s.push_str(&self.default_text(a)); }
             s
         }).collect::<Vec<_>>().join(", ")
     }
@@ -67,8 +78,9 @@ impl Engine {
         sql.push_str(&routine_options::definition_lines(f));
         // Quote independently of the delimiter in the original DDL.
         let mut tag = format!("${}$",label);
-        while f.body.contains(&tag) { tag = format!("$_{}",tag.strip_prefix('$').unwrap_or("")); }
-        sql.push_str(&format!("AS {}{}{}\n",tag,f.body,tag));
+        let body = self.printed_body(f);
+        while body.contains(&tag) { tag = format!("$_{}",tag.strip_prefix('$').unwrap_or("")); }
+        sql.push_str(&format!("AS {}{}{}\n",tag,body,tag));
         Some(sql)
     }
 
@@ -78,6 +90,7 @@ impl Engine {
             self.check_cancel()?;
             // information_schema lists no aggregates.
             if f.language=="aggregate" && rows.table.name!="pg_proc" { continue; }
+            if rows.table.name=="pg_proc" && !(rows.takes_id("oid",oid) && rows.takes_name("proname",&f.name)) { continue; }
             let schema = self.space_name(f.schema);
             let specific = format!("{}_{}",f.name,oid);
             let mut params: Vec<_> = f.args.iter().map(|a| (a.name.as_str(),a.ty,a.mode.as_str(),a.default.as_str(),&a.declared)).collect();
@@ -92,7 +105,7 @@ impl Engine {
                         ("ordinal_position",num(i.saturating_add(1))),("parameter_mode",text(mode)),("is_result",yn(false)),
                         ("as_locator",yn(false)),("parameter_name",if name.is_empty() {N} else {text(name)}),
                         ("data_type",text(if ty.element().is_some() {"ARRAY"} else if udt.is_some() {"USER-DEFINED"}
-                            else {builtin_domains::label(declared.domain).unwrap_or_else(|| ty.name())})),
+                            else {builtin_domains::shown(declared.domain).unwrap_or_else(|| ty.name())})),
                         ("udt_catalog",text(db)),("udt_schema",text(udt.as_ref().map_or("pg_catalog",|u| &u.0))),
                         ("udt_name",text(&udt.as_ref().map_or_else(|| internal(*ty,declared.domain),|u| u.1.clone()))),
                         ("dtd_identifier",text(&i.saturating_add(1).to_string())),
@@ -113,11 +126,13 @@ impl Engine {
                 let (udt_schema,udt) = user.clone().unwrap_or_else(|| ("pg_catalog".to_string(),
                     metadata::TYPES.lines().find(|line| line.split('|').next().and_then(|n| n.parse::<u32>().ok())==Some(ret))
                         .and_then(|line| line.split('|').nth(1)).unwrap_or("").to_string()));
+                let of_result = |v: Value| if f.procedure { N } else { v };
                 rows.push(&[("specific_catalog",text(db)),("specific_schema",text(schema)),("specific_name",text(&specific)),
                     ("routine_catalog",text(db)),("routine_schema",text(schema)),("routine_name",text(&f.name)),
                     ("routine_type",text(if f.procedure {"PROCEDURE"} else {"FUNCTION"})),
                     ("data_type",if f.procedure {N} else {text(if ty.ends_with("[]") {"ARRAY"} else {&ty})}),
-                    ("type_udt_catalog",text(db)),("type_udt_schema",text(&udt_schema)),("type_udt_name",text(&udt)),
+                    ("type_udt_catalog",of_result(text(db))),("type_udt_schema",of_result(text(&udt_schema))),("type_udt_name",of_result(text(&udt))),
+                    ("dtd_identifier",of_result(text("0"))),("schema_level_routine",yn(true)),("max_dynamic_result_sets",I(0)),
                     ("routine_body",text(if f.language=="sql" {"SQL"} else {"EXTERNAL"})),
                     ("routine_definition",text(source)),("external_language",text(&f.language.to_ascii_uppercase())),
                     ("parameter_style",text("GENERAL")),("is_deterministic",yn(f.volatility=="immutable")),

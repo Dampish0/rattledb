@@ -132,7 +132,8 @@ fn scalar(p: &Params, sample: &[Value]) -> Result<ColumnStat, SqlError> {
     }
     out.width = (total_width as f64 / nonnull_cnt as f64) as i32;
     // Without equality there is nothing to count.
-    if p.ty == Type::Xml || p.ty.element() == Some(Type::Xml) { return Ok(out); }
+    let bare = |t: Type| matches!(t, Type::Xml | Type::Snapshot | Type::TxidSnapshot);
+    if bare(p.ty) || p.ty.element().map_or(false, bare) { return Ok(out); }
     let values_cnt = values.len();
     let totalrows = p.totalrows;
     let mut stadistinct: f64;

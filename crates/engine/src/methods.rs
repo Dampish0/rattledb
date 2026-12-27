@@ -7,7 +7,7 @@ use super::*;
 use am::Method;
 use index::Index;
 use store::Tid;
-pub(super) use syscat::methods::{Installed, catalog, extension_class, class, default_class, retyped, entry_class, gin_class, enum_class, handler_name, handler_oid, operator_oid,
+pub(super) use syscat::methods::{Installed, catalog, extension_class, class_owner, family_owner, class, default_class, retyped, entry_class, gin_class, enum_class, handler_name, handler_oid, operator_oid,
     reloptions, resolve, stored, Access};
 
 /// A bitmap probe: the intersection of groups, each the union (or, if
@@ -268,11 +268,11 @@ pub(super) fn types(table: &Table, index: &Index) -> Vec<Type> {
 
 /// The non-btree index serving the most WHERE terms; of two that serve as
 /// many, one that is not BRIN.
-pub(super) fn probe<'a>(engine: &Execution, table: &'a Table, tests: &[&Bound]) -> Option<(&'a Index,Probe,Vec<usize>)> {
+pub(super) fn probe<'a>(engine: &Execution, table: &'a Table, written: &[&Bound], tests: &[&Bound]) -> Option<(&'a Index,Probe,Vec<usize>)> {
     let mut best: Option<(&Index,Probe,Vec<usize>)> = None;
     for index in &table.indexes {
         let Some(access) = &index.extra.access else { continue; };
-        if !index.implied(tests) { continue; }
+        if !index.implied(written) { continue; }
         let types = types(table,index);
         let found = if access.entry_layout() { gin_probe(engine,index,access,&types,tests) } else {
             match access.method {
@@ -320,24 +320,44 @@ pub(super) fn index_cond(index: &Index, b: &Bound) -> Bound {
 
 /// What pg_get_indexdef shows of the operator class after key column `n`: a
 /// class that is not the column type's default, and any with parameters.
-pub(super) fn shown_class(table: &Table, index: &Index, n: usize) -> Option<String> {
-    if let Some(&c) = index.extra.classes.get(&n) { return class(c).map(|c| c.name.to_string()); }
+pub(super) fn shown_class(db: &Engine, table: &Table, index: &Index, n: usize) -> Option<String> {
+    if let Some(&c) = index.extra.classes.get(&n) { return class(c).map(|c| db.class_label(&c)); }
     let access = index.extra.access.as_ref()?;
     let oid = *access.classes.get(n)?;
     let c = class(oid)?;
     let params = access.class_options(n);
     if !params.is_empty() {
         let list: Vec<String> = params.iter().map(|(k,v)| format!("{}='{}'",k,v.replace('\'',"''"))).collect();
-        return Some(format!("{} ({})",c.name,list.join(", ")));
+        return Some(format!("{} ({})",db.class_label(&c),list.join(", ")));
     }
     // Only a column of these types takes one, and then by default.
-    if c.method == 2742 && matches!(c.intype,19 | 26) { return None; }
+    if c.method == 2742 && matches!(c.intype,19 | 26) || c.default && syscat::methods::user_class(&c) { return None; }
     let ty = *types(table,index).get(n)?;
     if default_class(c.method,ty).map(|d| d.oid) == Some(oid) { return None; }
-    Some(c.name.to_string())
+    Some(db.class_label(&c))
 }
 
 impl Engine {
+    /// A class's name, with its extension's schema where the session's path
+    /// does not reach that.
+    fn class_label(&self, c: &syscat::methods::Class) -> String {
+        match class_owner(c.oid) {
+            Some(ext) => self.extension_shown(ext,c.name),
+            None => c.name.to_string(),
+        }
+    }
+
+    /// The schema of the class or family in a catalog's `row`, if an
+    /// extension adds it.
+    pub(super) fn class_schema(&self, catalog: &str, row: &[(&str,Value)]) -> Option<u32> {
+        let oid = row.iter().find_map(|(name,v)| match v {
+            Value::Int8(n) if *name == "oid" => u32::try_from(*n).ok(),
+            _ => None,
+        })?;
+        let ext = match catalog { "pg_opclass" => class_owner(oid), "pg_opfamily" => family_owner(oid), _ => None }?;
+        Some(self.extension_schema(ext))
+    }
+
     /// `brin_summarize_new_values`, `brin_summarize_range` and
     /// `brin_desummarize_range`. Every row has its entry from the start, so
     /// there is nothing to summarize: PostgreSQL's errors, then no work.

@@ -20,6 +20,10 @@ const MAX_PENDING: usize = 64 << 20;
 #[derive(Clone, Default)]
 pub struct Signals(Arc<Mutex<State>>);
 
+impl Signals {
+    pub(super) fn follow(&mut self, from: &Signals) { crate::shared::follow(&mut self.0,&from.0); }
+}
+
 #[derive(Default)]
 struct State {
     /// Committed channels, in the order they were first listened to.
@@ -57,7 +61,7 @@ pub struct Mark {
 
 impl Signals {
     /// Whether the transaction has LISTEN, UNLISTEN or NOTIFY to carry out.
-    pub(super) fn pending_actions(&self) -> bool {
+    pub fn pending_actions(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).actions.is_empty()
     }
 }

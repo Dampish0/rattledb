@@ -1,5 +1,6 @@
 //! `VACUUM`: learn a heap's free space, free empty index pages, or write a table and its indexes
-//! again into new files. A rewrite is a drop and a create of relations that
+//! again into new files. The first two run beside writers: only to free pages does it take the
+//! writer's place, for a few pages at a time. A rewrite is a drop and a create of relations that
 //! keep their OIDs, made of records that exist: rollback, recovery, standbys
 //! and backups treat it like any other change of relations. See
 //! docs/store.md "VACUUM".
@@ -11,7 +12,7 @@ use storage::{apply, heap_page, page, Page, PageOp};
 use types::SqlError;
 use wal::Record;
 use crate::txn::{heap, missing};
-use crate::{corrupt, recovery, spaces, spill, Edit, Shared, State, Tid, Txn};
+use crate::{corrupt, recovery, spaces, spill, Edit, Shared, State, Store, Tid, Txn};
 
 /// Fills the pages of a new heap one after another, in memory. A page is
 /// logged once, whole and redo only: rollback drops the file.
@@ -56,19 +57,107 @@ impl Packer {
     }
 }
 
+/// How many index pages one step frees. Other sessions' commits wait for it.
+const STEP: u32 = 32;
+
+/// Pages of an index that `Store::sweep_index` can free: those below the
+/// inner page for this key, or below the first one.
+pub struct Emptied {
+    pub index: u32,
+    from: Option<Vec<u8>>,
+}
+
+impl Store {
+    /// Free some of the pages that `Txn::emptied` found, in a transaction of
+    /// its own that changes no row and no snapshot. Returns whether to come
+    /// again for more. An index that is gone by now has none. The caller has
+    /// the writer's place, so scans that take no latch cannot meet a page on
+    /// its way out.
+    pub fn sweep_index(&self, place: &Emptied) -> Result<bool, SqlError> {
+        let mut tx = self.begin()?;
+        let more = tx.sweep_step(place.index, place.from.as_deref()).map(|s| s.map_or(false, |s| s.more));
+        match more {
+            Ok(more) => tx.commit().map(|_| more),
+            Err(e) => {
+                tx.abort()?;
+                Err(e)
+            }
+        }
+    }
+}
+
 impl Txn {
-    /// Look at every page of a table, so that inserts find all its room.
-    /// Writes nothing.
+    /// Look at every page of a table that isn't known, so that inserts find
+    /// all its room. Writes nothing, and others can write meanwhile.
     pub fn survey_relation<F>(&self, rel: u32, mut check: F) -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(()); }
-        let db = self.shared()?;
+        let db = self.cluster()?;
         let found = {
             let s = db.lock()?;
-            let phys = self.resolve(&s, rel)?;
-            heap(&s, phys)?
+            self.stored_as(&s, rel).and_then(|phys| s.heaps.get(&phys).cloned().map(|heap| (phys, heap)))
         };
-        found.survey(&mut check)
+        // Without one it was dropped or rewritten after this snapshot.
+        let Some((phys, heap)) = found else { return Ok(()); };
+        loop {
+            check()?;
+            // A writer may need every buffer but the one that this takes, so
+            // they take turns.
+            let turn = db.lock()?;
+            // TRUNCATE and others can put a new file in its place at any time.
+            if !turn.heaps.contains_key(&phys) || !heap.survey()? { return Ok(()); }
+        }
+    }
+
+    /// The file behind `rel` as this transaction knows it.
+    fn stored_as(&self, s: &State, rel: u32) -> Option<u32> {
+        match &self.snapshot {
+            Some(view) => view.file(rel),
+            None => self.resolve(s, rel).ok(),
+        }
+    }
+
+    /// Where deletions left pages of an index empty, for `Store::sweep_index`.
+    /// Writes nothing, and others can write meanwhile.
+    pub fn emptied<F>(&self, rel: u32, mut check: F) -> Result<Vec<Emptied>, SqlError>
+    where F: FnMut() -> Result<(), SqlError> {
+        let mut found = Vec::new();
+        if self.temp.contains(rel) { return Ok(found); }
+        let db = self.cluster()?;
+        let tree = {
+            let s = db.lock()?;
+            self.stored_as(&s, rel).and_then(|phys| s.trees.get(&phys).cloned().map(|tree| (phys, tree)))
+        };
+        let Some((phys, tree)) = tree else { return Ok(found); };
+        let mut from: Option<Vec<u8>> = None;
+        let mut slot = 0;
+        loop {
+            check()?;
+            let look = {
+                // See `survey_relation`.
+                let turn = db.lock()?;
+                if !turn.trees.contains_key(&phys) { return Ok(Vec::new()); }
+                tree.emptied(from.as_deref(), slot)?
+            };
+            if let (false, Some(more)) = (look.found, look.more) {
+                slot = more;
+                continue;
+            }
+            if look.found { found.push(Emptied { index: rel, from }); }
+            if look.next.is_none() { return Ok(found); }
+            from = look.next;
+            slot = 0;
+        }
+    }
+
+    /// Free some of the empty pages below one inner page. None if the index
+    /// is gone.
+    fn sweep_step(&mut self, rel: u32, from: Option<&[u8]>) -> Result<Option<btree::Swept>, SqlError> {
+        let db = self.shared()?;
+        let mut s = db.lock()?;
+        let Ok(phys) = self.resolve(&s, rel) else { return Ok(None); };
+        let Some(tree) = s.trees.get(&phys).cloned() else { return Ok(None); };
+        tree.sweep(from, STEP, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op)).map(Some)
     }
 
     /// Free the pages of an index that deletions left empty, for its next page
@@ -78,18 +167,15 @@ impl Txn {
     pub fn sweep_index<F>(&mut self, rel: u32, mut check: F) -> Result<u32, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(0); }
-        let db = self.shared()?;
         // The statement runs again as a writer.
         if self.snapshot.is_some() { return Ok(0); }
         let mut freed = 0u32;
         let mut from: Option<Vec<u8>> = None;
         loop {
             check()?;
-            let mut s = db.lock()?;
-            let phys = self.resolve(&s, rel)?;
-            let tree = s.trees.get(&phys).cloned().ok_or_else(missing)?;
-            let step = tree.sweep(from.as_deref(), &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))?;
+            let step = self.sweep_step(rel, from.as_deref())?.ok_or_else(missing)?;
             freed = freed.saturating_add(step.freed);
+            if step.more { continue; }
             if step.next.is_none() { return Ok(freed); }
             from = step.next;
         }
@@ -97,7 +183,7 @@ impl Txn {
 
     /// Give an OID an empty file in place of the one it has, which goes when
     /// the transaction commits. Returns the old and the new physical number.
-    fn replace_file(&mut self, db: &Shared, s: &mut State, rel: u32) -> Result<(u32, u32), SqlError> {
+    pub(crate) fn replace_file(&mut self, db: &Shared, s: &mut State, rel: u32) -> Result<(u32, u32), SqlError> {
         let old = self.resolve(s, rel)?;
         let new = spaces::allocate(s)?;
         self.unregister(db, s, old)?;
@@ -151,10 +237,8 @@ impl Txn {
             self.journal.push(Edit::Drop(*index));
             let tree = Arc::new(btree::Btree::create(db.pool.clone(), target, spec.clone())?);
             tree.set_redo_lsn(s.horizon)?;
-            tree.rebuild(entries, &mut |r, n, op| {
-                check()?;
-                crate::index::append(&db, &mut s, r, n, op)
-            })?;
+            tree.rebuild(entries.iter().map(|(key, tid): &(Vec<u8>, Tid)| (key.as_slice(), *tid)),
+                &mut crate::index::Building { db: &db, state: &mut s, helpers: 0, ready: Default::default(), check: &mut check })?;
             if s.trees.insert(target, tree).is_some() { return Err(missing()); }
         }
         Ok(())

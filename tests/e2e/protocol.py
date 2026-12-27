@@ -300,11 +300,13 @@ def cases():
 
     yield from cursors()
     yield from latin1()
+    yield from charsets()
     yield from orm()
     yield from parameter_errors()
     yield from xml()
     yield from binary_copy()
     yield from copy_options()
+    yield from copy_together()
 
 
 def latin1():
@@ -340,6 +342,47 @@ def latin1():
     yield 'latin1 copy in', query(b'copy proto_latin from stdin'), (b'd', b'\xfc\xfe\n'), done
     yield 'latin1 copy back', query(b'copy proto_latin to stdout')
     yield 'latin1 cleanup', query(b"drop table proto_latin; unlisten *; reset client_encoding")
+
+
+def charsets():
+    """Other encodings with one byte for a character: WIN1252 is what psql on Windows asks for."""
+    def query(sql):
+        return b'Q', sql + b'\0'
+
+    def statement(sql, types=()):
+        return b'P', b'\0' + sql + b'\0' + vector('I', types)
+
+    yield 'win1252 session', query(b"set client_encoding = 'win1252'; show client_encoding")
+    yield 'win1252 table', query(b"create table proto_win(t text); insert into proto_win values ('\x80 \x93\xe9\x94')")
+    yield 'win1252 rows', query(b'select t as "\x80", length(t), octet_length(t), convert_to(t, \'utf8\') from proto_win')
+    yield 'win1252 no such character', query(b"select '\x81'")
+    yield 'win1252 no such character in a name', statement(b'select 1 as "\x9d"'), describe, sync
+    yield 'win1252 after it', query(b"select '\xfe'")
+    yield 'win1252 notice and error', query(b'drop table if exists "\x9c"; ' +
+        b"do $$begin raise exception '\x99' using detail = '\x85', hint = '\x8a'; end$$")
+    yield 'win1252 untranslatable', query(b"select chr(n) from (values (8364), (1078)) v(n)")
+    yield 'win1252 text parameter', statement(b'select $1::text, length($1)', [25]), bind([b'\x80\xff']), portal, execute(), sync
+    yield 'win1252 bad text parameter', statement(b'select $1::text', [25]), bind([b'a\x8d']), execute(), sync
+    yield 'win1252 zero byte', statement(b'select $1::text', [25]), bind([b'a\0']), execute(), sync
+    array = pack('!iiiiii', 1, 0, 25, 1, 1, 1) + b'\x80'
+    yield 'win1252 binary parameters', statement(b'select $1::text, $2::text[], $3::jsonb, $4::bytea', [25, 1009, 3802, 17]), \
+        bind([b'\x80', array, b'\x01"\x80"', b'\x80'], formats=[1], results=[1]), execute(), sync
+    yield 'win1252 bad binary parameter', statement(b'select $1::text', [25]), bind([b'\x90'], formats=[1]), execute(), sync
+    yield 'win1252 notification', query(b"listen proto_ch; select pg_notify('proto_ch', '\x80'); ")
+    yield 'win1252 copy out', query(b'copy proto_win to stdout with (header)')
+    yield 'win1252 copy in', query(b'copy proto_win from stdin'), (b'd', b'\x8a\x8e\n'), done
+    yield 'win1252 copy bad', query(b'copy proto_win from stdin'), (b'd', b'ok\n\x81\n'), done
+    yield 'win1252 copy latin2', query(b"copy proto_win from stdin with (encoding 'latin2')"), (b'd', b'\xb1\n'), done
+    yield 'win1252 copy to win1250', query(b"copy (select chr(261) || chr(8364)) to stdout with (encoding 'win1250')")
+    yield 'win1252 copy to koi8r', query(b"copy (select chr(1078)) to stdout with (encoding 'koi8r')")
+    yield 'win1252 copy to koi8r, lacking', query(b"copy (select chr(8364)) to stdout with (encoding 'koi8r')")
+    yield 'win1252 cleanup', query(b"drop table proto_win; unlisten *; reset client_encoding")
+    for name, sample in [('win1251', b'\xc6\xb9'), ('koi8r', b'\xd6\x80'), ('latin9', b'\xa4\xbd'), ('iso_8859_7', b'\xe1\xa4'),
+                         ('win1255', b'\xe0\xa4'), ('win874', b'\xa1\x80'), ('win1258', b'\xd0\xfe'), ('win866', b'\xb0\x80')]:
+        yield name + ' session', query(b"set client_encoding = '" + name.encode() + b"'")
+        yield name + ' text', query(b"select '" + sample + b"', length('" + sample + b"'), convert_to('" + sample + b"', 'utf8')")
+        yield name + ' lacking', query(b"select '\\xf09f9880'::bytea::text, chr(128512)")
+        yield name + ' end', query(b'reset client_encoding')
 
 
 def cursors():
@@ -542,6 +585,87 @@ def binary_copy():
     yield 'binary cleanup', simple('reset client_encoding; drop table proto_bin, proto_kinds; drop type proto_pair, proto_mood; drop domain proto_even')
 
 
+def copy_together():
+    """COPY writes up to 1000 rows or 64 kB of text together, so an error in
+    a later row comes before a duplicate key in an earlier one."""
+    def load(name, data, into='proto_many', tail=''):
+        return 'together ' + name, simple('copy %s from stdin %s' % (into, tail)), (b'd', data), done
+
+    def rows(first, last, width=0):
+        return b''.join(b'%d\tk%d%s\t1\n' % (n, n, b'x' * width) for n in range(first, last + 1))
+
+    yield 'together setup', simple(
+        'create table proto_many(a int primary key, b text unique, c int check (c < 100)); '
+        'create unique index proto_many_part on proto_many(c) where c > 50; create unique index proto_many_low on proto_many(lower(b)); '
+        "insert into proto_many values (1, 'one', 1)")
+    yield load('same key', b'2\ta\t1\n3\tb\t1\n2\tc\t1\n')
+    yield load('stored key', b'2\ta\t1\n1\tb\t1\n3\tc\t1\n')
+    yield load('second index', b'2\ta\t1\n3\ta\t1\n2\tc\t1\n')
+    yield load('two in a row', b'2\ta\t1\n1\tone\t1\n')
+    yield load('expression', b'2\ta\t1\n3\tb\t1\n4\tA\t1\n')
+    yield load('partial', b'2\ta\t60\n3\tb\t1\n4\tc\t1\n5\td\t60\n')
+    yield load('nulls', b'2\t\\N\t\\N\n3\t\\N\t51\n4\t\\N\t\\N\n')
+    yield load('later value', b'1\ta\t1\n3\tb\tx\n')
+    yield load('later check', b'1\ta\t1\n3\tb\t100\n')
+    yield load('later null', b'1\ta\t1\n\\N\tb\t1\n')
+    yield load('later row full', rows(10, 11) + rows(10, 1010) + b'x\n')
+    yield load('last of the full', rows(10, 1008) + b'10\ta\t1\nx\n')
+    yield load('first after the full', rows(10, 1009) + b'10\ta\t1\nx\n')
+    yield load('long rows', rows(10, 11) + rows(10, 90, 1000) + b'x\n')
+    yield load('fewer long rows', rows(10, 11) + rows(10, 60, 1000) + b'x\n')
+    yield load('across', rows(10, 1500) + rows(500, 500))
+    yield load('many', rows(10, 2509))
+    yield 'together many left', simple('select count(*), min(a), max(a), sum(a) from proto_many; select b, c from proto_many where a = 1777; '
+                                       "select a from proto_many where lower(b) = 'k2509'")
+    yield load('binary', b'PGCOPY\n\xff\r\n\0' + pack('!ii', 0, 0) + b''.join(
+        pack('!hii', 3, 4, n) + pack('!i', 1) + t + pack('!ii', 4, 1) for n, t in ((3000, b'q'), (3001, b'r'), (3000, b's'))) + pack('!h', -1), tail='binary')
+    yield 'together block', simple('begin; delete from proto_many where a > 2000')
+    yield load('own deleted', rows(2001, 2100))
+    yield 'together savepoint', simple('savepoint s')
+    yield load('own copied', rows(2101, 2110) + rows(2050, 2050))
+    yield 'together back', simple('rollback to s; select count(*) from proto_many')
+    yield load('own again', rows(2101, 2110))
+    yield 'together commit', simple('commit; select count(*), max(a) from proto_many')
+    yield 'together serializable', simple('begin isolation level serializable')
+    yield load('serializable', b'5000\tv\t1\n1\tw\t1\n')
+    yield 'together end', simple('rollback; create temp table proto_temp(a int primary key, b text)')
+    yield load('temporary', b'1\ta\n2\tb\n1\tc\n', 'proto_temp')
+    yield load('temporary value', b'1\ta\n1\tb\nx\tc\n', 'proto_temp')
+    yield 'together tables', simple(
+        'create table proto_child(a int references proto_many, b int default 5, unique nulls not distinct (b)); '
+        'create table proto_chance(a int primary key, b float default random()); create table proto_serial(a int primary key, b serial unique); '
+        'create table proto_parts(a int primary key, b text) partition by range (a); create table proto_low partition of proto_parts for values from (0) to (10); '
+        'create table proto_high partition of proto_parts for values from (10) to (20); '
+        'create table proto_div(a int primary key, b int); create index on proto_div((10 / b)); '
+        'create table proto_log(n serial, t text); create function proto_note() returns trigger language plpgsql as '
+        "$$ begin insert into proto_log(t) values (tg_when || ' ' || tg_level || ' ' || coalesce(new.a::text, '-')); return new; end $$; "
+        'create table proto_after(a int primary key); create trigger r after insert on proto_after for each row execute function proto_note(); '
+        'create table proto_before(a int primary key); create trigger r before insert on proto_before for each row execute function proto_note(); '
+        'create function proto_even_a(int) returns bool language plpgsql as $$ begin return $1 % 2 = 0; end $$')
+    yield load('foreign', b'1\t1\n2\t2\n999999\t3\n', 'proto_child')
+    yield load('nulls as one', b'1\t\\N\n10\t\\N\n', 'proto_child')
+    yield load('constant default', b'1\n10\n', 'proto_child(a)')
+    yield load('volatile default', b'1\n2\n1\nx\n', 'proto_chance(a)')
+    yield load('unused default', b'1\t1\n2\t1\n1\t1\n3\tx\n', 'proto_chance')
+    yield load('sequence', b'1\n2\n1\n4\n', 'proto_serial(a)')
+    yield load('sequence value', b'1\n2\n1\nx\n', 'proto_serial(a)')
+    yield 'together sequence after', simple('select nextval(\'proto_serial_b_seq\')')
+    yield load('partitions', b'1\ta\n11\tb\n1\tc\n', 'proto_parts')
+    yield load('partition', b'1\ta\n2\tb\n1\tc\n', 'proto_low')
+    yield load('outside', b'1\ta\n1\tb\n11\tc\n', 'proto_low')
+    yield load('key fails', b'1\t1\n2\t0\n3\t1\n', 'proto_div')
+    yield load('key fails after', b'1\t1\n1\t1\n3\t0\n', 'proto_div')
+    yield load('after trigger', b'1\n2\n3\n', 'proto_after')
+    yield load('after trigger same', b'4\n5\n4\n', 'proto_after')
+    yield load('before trigger', b'1\n2\n3\n', 'proto_before')
+    yield load('before trigger same', b'4\n5\n4\nx\n', 'proto_before')
+    yield load('user filter', b'6\n7\n6\nx\n', 'proto_after', 'where proto_even_a(a)')
+    yield load('filter', b'6\n7\n6\n', 'proto_after', 'where a > 6')
+    yield 'together log', simple('select t from proto_log order by n; select a from proto_after order by a; select a from proto_before order by a')
+    yield 'together cleanup', simple('drop table proto_child, proto_many, proto_chance, proto_serial, proto_parts, proto_div, proto_log, proto_after, proto_before, proto_temp; '
+                                     'drop function proto_note(), proto_even_a(int)')
+
+
 def copy_options():
     """The options of COPY in the text formats, and its WHERE clause."""
     def load(tail, data=b'', into='proto_opt'):
@@ -628,7 +752,9 @@ def transcript(conn, messages):
                 keys += 'H'
             if fields.get('M') == 'cached plan must not change result type':
                 keys += 'R'
-            yield kind + ' ' + repr({k: fields[k] for k in keys if k in fields})
+            # A session's temporary schema has any number.
+            fields['s'] = 'pg_temp' if fields.get('s', '').startswith('pg_temp_') else fields.get('s')
+            yield kind + ' ' + repr({k: fields[k] for k in keys if fields.get(k) is not None})
         elif kind == 'A':
             sender = 'self' if r.int32() == conn.backend_pid else 'other'
             yield 'A %s %r %r' % (sender, r.cstring(), r.cstring())

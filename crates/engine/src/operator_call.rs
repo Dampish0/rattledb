@@ -18,6 +18,18 @@ fn exact(parameter: &Option<Argument>, value: Option<Type>) -> bool {
     }
 }
 
+impl Engine {
+    /// Note the call of a user operator. One with a built-in function binds
+    /// to nothing that could change.
+    pub(super) fn operator_used(&self, pin: &literals::Pin, at: usize) -> Result<(), SqlError> {
+        self.note_call(at, pin);
+        let Some(f) = self.objects.functions.get(&pin.oid) else { return Ok(()); };
+        self.record_binding(pin.oid, true)?;
+        if !self.defining_view.get() { self.require(pin.oid, "function", &f.name, "execute")?; }
+        Ok(())
+    }
+}
+
 impl Binder<'_> {
     /// The call of a user operator that `symbol` means over these operands,
     /// or `None` for the built-in one, which also reports what's missing.
@@ -140,10 +152,8 @@ impl Binder<'_> {
         let pin = literals::Pin { oid: o.function, result: functions_user::result_type(f),
             arguments: f.args.iter().filter(|a| a.mode != "out").map(|a| a.ty).collect(), pack: None,
             order: Vec::new(), operator: id };
-        db.note_call(at, &pin);
         let call = self.pinned_call(&pin, operands, at)?;
-        db.record_binding(o.function, true)?;
-        if !db.defining_view.get() { db.require(o.function, "function", &f.name, "execute")?; }
+        db.operator_used(&pin, at)?;
         Ok(call)
     }
 

@@ -1,6 +1,6 @@
 //! Parse Spencer syntax. Keep quantifier preferences on the tree for submatch dissection.
 use crate::{complex, invalid, Result};
-use types::SqlError;
+use sqlbase::SqlError;
 
 const PAREN: &str = "parentheses () not balanced";
 const BRACKET: &str = "brackets [] not balanced";

@@ -1,5 +1,6 @@
 //! Session settings travel with the connection across writer reservations.
 use super::*;
+use shared::follow;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -19,10 +20,69 @@ impl Engine {
     }
 }
 
+/// The parameters with a value of the session's own. Every statement asks for
+/// the two that describe its transaction, so they are at hand as well.
+#[derive(Clone,Default)]
+struct Values {
+    all: BTreeMap<String,String>,
+    isolation: Option<&'static str>,
+    read_only: Option<bool>,
+}
+
+impl std::ops::Deref for Values {
+    type Target = BTreeMap<String,String>;
+    fn deref(&self) -> &BTreeMap<String,String> { &self.all }
+}
+
+impl Values {
+    fn put(&mut self, key: &str, value: String) {
+        self.all.insert(key.to_string(),value);
+        self.note(key);
+    }
+
+    fn drop_key(&mut self, key: &str) {
+        self.all.remove(key);
+        self.note(key);
+    }
+
+    fn note(&mut self, key: &str) {
+        let value = self.all.get(key).map(|v| v.as_str());
+        match key {
+            "transaction_isolation" => self.isolation = match value {
+                Some("read committed") => Some("read committed"),
+                Some("read uncommitted") => Some("read uncommitted"),
+                Some("repeatable read") => Some("repeatable read"),
+                Some("serializable") => Some("serializable"),
+                _ => None,
+            },
+            "transaction_read_only" => self.read_only = value.map(|v| v == "on"),
+            _ => {}
+        }
+    }
+}
+
+/// What a transaction found out from the parameters as it began. It holds for
+/// the next one if they are still the same.
+struct Begun {
+    values: Arc<Values>,
+    server: Arc<BTreeMap<String,String>>,
+    standby: bool,
+    /// The timeouts of a transaction, an idle session and an idle transaction.
+    limits: [u64;3],
+    application: String,
+    conforms: bool,
+    replica: bool,
+}
+
+/// The same for a text, in the memory that `to` has.
+fn retell(to: &mut String, from: &str) {
+    if to.as_str() != from { to.clear(); to.push_str(from); }
+}
+
 /// What SET changes, as COMMIT after a SET LOCAL returns to it.
 #[derive(Clone)]
 struct Saved {
-    values: Arc<BTreeMap<String,String>>,
+    values: Arc<Values>,
     zone: types::Zone,
     timeout: i64,
     lock_timeout: u64,
@@ -31,6 +91,7 @@ struct Saved {
     user: String,
     session: String,
     is_superuser: bool,
+    reads_settings: bool,
     touched: Arc<BTreeSet<String>>,
 }
 
@@ -46,8 +107,8 @@ impl Saved {
             if set.contains(name) || set.contains("all") || self.values.get(name) == mine.values.get(name) { continue; }
             let values = Arc::make_mut(&mut self.values);
             match mine.values.get(name) {
-                Some(v) => { values.insert(name.to_string(),v.clone()); }
-                None => { values.remove(name); }
+                Some(v) => values.put(name,v.clone()),
+                None => values.drop_key(name),
             }
             let (mut style,old) = (self.zone.style(),mine.zone.style());
             match name {
@@ -69,6 +130,7 @@ impl Saved {
             self.user = mine.user;
             self.session = mine.session;
             self.is_superuser = mine.is_superuser;
+            self.reads_settings = mine.reads_settings;
         }
     }
 }
@@ -88,6 +150,8 @@ pub struct Settings {
     /// What restricts it is maintenance of a table, not a function.
     pub(crate) maintaining: bool,
     pub(crate) is_superuser: bool,
+    /// Whether the role may see the parameters that only `pg_read_all_settings` shows.
+    pub(crate) reads_settings: bool,
     /// What this routine call has set for longer than itself, by a `SET` or
     /// `RESET` without `LOCAL`.
     touched: Arc<BTreeSet<String>>,
@@ -98,9 +162,15 @@ pub struct Settings {
     pub client_addr: String,
     pub client_port: u16,
     pub port: i32,
+    /// The server's address in this connection.
+    pub server_addr: String,
+    /// `method:user` of a login that proved who it is; empty for one that is trusted.
+    pub system_user: String,
+    /// The text of the running statement if the list of sessions has only its start.
+    pub query: Option<Arc<str>>,
     /// Values the session changed, as SHOW prints them. Built-in parameters
     /// use their listed spelling, custom ones lower case.
-    values: Arc<BTreeMap<String,String>>,
+    values: Arc<Values>,
     /// Clones across savepoints and nested calls share session-local values.
     pub(super) counters: std::sync::Arc<std::sync::Mutex<sequence::Session>>,
     /// Session defaults from the role and the startup packet, which RESET
@@ -127,6 +197,34 @@ pub struct Settings {
     ends: Option<i64>,
     standby: bool,
     queried: bool,
+    begun: Option<Arc<Begun>>,
+}
+
+/// What names in a statement resolve by, apart from the definitions.
+#[derive(Clone)]
+pub struct Basis { values: Arc<Values>, server: Arc<BTreeMap<String,String>>, identities: [u32;3] }
+
+/// What the client was last told about the settings.
+pub struct Reported { values: Arc<Values>, server: Arc<BTreeMap<String,String>>, session: String, is_superuser: bool }
+
+impl Reported {
+    fn value(&self, name: &str) -> Option<&str> { effective(&self.values,&self.server,name) }
+}
+
+fn effective<'a>(values: &'a BTreeMap<String,String>, server: &'a BTreeMap<String,String>, name: &str) -> Option<&'a str> {
+    values.get(name).or_else(|| server.get(name)).map(|v| v.as_str()).or_else(|| find(name).map(|s| s.default))
+}
+
+/// When the running statement and its transaction are out of time.
+#[derive(Clone,Copy)]
+pub struct Limits { deadline: Option<i64>, ends: Option<i64> }
+
+impl Limits {
+    pub fn expired(&self) -> Result<bool,SqlError> {
+        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
+            Some(end) => end, None => return Ok(false) } };
+        Ok(micros()? >= end)
+    }
 }
 
 /// Parameters whose changes the client hears about.
@@ -155,13 +253,20 @@ fn invalid_name(name: &str, detail: String) -> SqlError {
 }
 
 impl Settings {
-    pub fn application_name(&self) -> &str { self.value("application_name").unwrap_or("") }
+    pub fn application_name(&self) -> &str {
+        match self.noted() { Some(b) => &b.application, None => self.value("application_name").unwrap_or("") }
+    }
+
+    /// Whether `standard_conforming_strings` is on.
+    pub fn conforms(&self) -> bool {
+        match self.noted() { Some(b) => b.conforms, None => self.value("standard_conforming_strings") != Some("off") }
+    }
 
     pub fn new(application: &str) -> Self {
         let mut resets = BTreeMap::new();
         if !application.is_empty() { resets.insert("application_name".to_string(),application.to_string()); }
         let resets = Arc::new(resets);
-        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, counters: Arc::new(std::sync::Mutex::new(sequence::Session::default())), is_superuser:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: resets.clone(), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false }
+        Self { touched:Arc::default(), encrypted:false, cipher:String::new(), client_addr:String::new(), client_port:0, server_addr:String::new(), system_user:String::new(), query:None, counters: Arc::new(std::sync::Mutex::new(sequence::Session::default())), is_superuser:true, reads_settings:true, identities: [10;3], restricted: false, maintaining: false, trigger_depth: 0, session: "rattledb".to_string(), login: "rattledb".to_string(), user: "rattledb".to_string(), database: "rattledb".to_string(), pid: 1, port: 5432, values: Arc::new(Values { all: (*resets).clone(), isolation: None, read_only: None }), resets, server: Arc::new(BTreeMap::new()), known: Arc::default(), outer: None, live: Arc::default(), prng: Arc::default(), zone: types::Zone::UTC, timeout: 0, lock_timeout:0, deadlock_timeout:1000, deadline: None, ends: None, standby: false, queried: false, begun: None }
     }
 
     /// Report a server parameter, such as `data_directory`, with this value.
@@ -185,7 +290,7 @@ impl Settings {
     /// snapshots. Copy the map only when a setting actually changes.
     fn change(&mut self, key: &str, value: &str) {
         if self.values.get(key).map(|s| s.as_str()) == Some(value) { return; }
-        Arc::make_mut(&mut self.values).insert(key.to_string(),value.to_string());
+        Arc::make_mut(&mut self.values).put(key,value.to_string());
     }
 
     /// Recovery forces the current transaction read-only, even if a
@@ -193,6 +298,19 @@ impl Settings {
     pub fn begin(&mut self, standby: bool) {
         self.standby = standby;
         self.queried = false;
+        let known = self.noted().filter(|b| b.standby == standby).map(|b| b.limits);
+        let [limit,_,_] = known.unwrap_or_else(|| self.prepare_begin(standby));
+        self.ends = until(limit);
+    }
+
+    /// What the last transaction to begin found out, if it still holds. While
+    /// it's kept, a change of the parameters makes a copy of them.
+    fn noted(&self) -> Option<&Begun> {
+        self.begun.as_deref().filter(|b| Arc::ptr_eq(&b.values,&self.values) && Arc::ptr_eq(&b.server,&self.server))
+    }
+
+    /// Give the transaction its characteristics, and return the timeouts.
+    fn prepare_begin(&mut self, standby: bool) -> [u64;3] {
         let isolation = self.value("default_transaction_isolation").unwrap_or("read committed").to_string();
         self.change("transaction_isolation",&isolation);
         let deferrable = self.value("default_transaction_deferrable").unwrap_or("off").to_string();
@@ -200,7 +318,66 @@ impl Settings {
         self.change("in_hot_standby",if standby { "on" } else { "off" });
         let read_only = standby || self.value("default_transaction_read_only") == Some("on");
         self.change("transaction_read_only",if read_only { "on" } else { "off" });
-        self.ends = until(self.limit("transaction_timeout"));
+        let limits = [self.limit("transaction_timeout"),self.limit("idle_session_timeout"),self.limit("idle_in_transaction_session_timeout")];
+        self.begun = Some(Arc::new(Begun { values: self.values.clone(), server: self.server.clone(), standby, limits,
+            application: self.application_name().to_string(), conforms: self.conforms(),
+            replica: self.value("session_replication_role") == Some("replica") }));
+        limits
+    }
+
+    /// Become a copy of `from`.
+    pub fn take_over(&mut self, from: &Settings) {
+        self.repeat(from);
+        follow(&mut self.touched,&from.touched);
+        follow(&mut self.live,&from.live);
+    }
+
+    /// Take over all of `from` but `touched` and `live`. Most of it is the same
+    /// from one statement or call to the next, so this looks for differences
+    /// instead of copying it all.
+    fn repeat(&mut self, from: &Settings) {
+        let Settings { user, session, login, identities, restricted, trigger_depth, maintaining, is_superuser, reads_settings,
+            touched: _, database, pid, encrypted, cipher, client_addr, client_port, port, server_addr, system_user, query, values,
+            counters, resets, server, known, outer, live: _, prng, zone, timeout, lock_timeout, deadlock_timeout, deadline, ends,
+            standby, queried, begun } = from;
+        retell(&mut self.user,user);
+        retell(&mut self.session,session);
+        retell(&mut self.login,login);
+        self.identities = *identities;
+        self.restricted = *restricted;
+        self.trigger_depth = *trigger_depth;
+        self.maintaining = *maintaining;
+        self.is_superuser = *is_superuser;
+        self.reads_settings = *reads_settings;
+        retell(&mut self.database,database);
+        self.pid = *pid;
+        self.encrypted = *encrypted;
+        retell(&mut self.cipher,cipher);
+        retell(&mut self.client_addr,client_addr);
+        self.client_port = *client_port;
+        self.port = *port;
+        retell(&mut self.server_addr,server_addr);
+        retell(&mut self.system_user,system_user);
+        if self.query.is_some() || query.is_some() { self.query = query.clone(); }
+        follow(&mut self.values,values);
+        follow(&mut self.counters,counters);
+        follow(&mut self.resets,resets);
+        follow(&mut self.server,server);
+        follow(&mut self.known,known);
+        if self.outer.is_some() || outer.is_some() { self.outer = outer.clone(); }
+        follow(&mut self.prng,prng);
+        self.zone = *zone;
+        self.timeout = *timeout;
+        self.lock_timeout = *lock_timeout;
+        self.deadlock_timeout = *deadlock_timeout;
+        self.deadline = *deadline;
+        self.ends = *ends;
+        self.standby = *standby;
+        self.queried = *queried;
+        match (&mut self.begun,begun) {
+            (Some(to),Some(from)) => follow(to,from),
+            (to,from) => *to = from.clone(),
+        }
     }
 
     /// No transaction is open anymore, so none can run out of time.
@@ -218,7 +395,11 @@ impl Settings {
         let (name,code,message) = if open {
             ("idle_in_transaction_session_timeout","25P03","terminating connection due to idle-in-transaction timeout")
         } else { ("idle_session_timeout","57P05","terminating connection due to idle-session timeout") };
-        let idle = match self.limit(name) { 0 => None, n => Some((std::time::Duration::from_millis(n),code,message)) };
+        let limit = match self.noted() {
+            Some(b) => { let [_,session,transaction] = b.limits; if open { transaction } else { session } }
+            None => self.limit(name),
+        };
+        let idle = match limit { 0 => None, n => Some((std::time::Duration::from_millis(n),code,message)) };
         let left = match self.ends {
             Some(end) if open => std::time::Duration::from_micros(u64::try_from(end.saturating_sub(micros()?)).unwrap_or(0)),
             _ => return Ok(idle),
@@ -229,7 +410,7 @@ impl Settings {
     fn saved(&self) -> Saved {
         Saved { values: self.values.clone(), zone: self.zone, timeout: self.timeout, lock_timeout: self.lock_timeout,
             deadlock_timeout: self.deadlock_timeout, identities: self.identities, user: self.user.clone(),
-            session: self.session.clone(), is_superuser: self.is_superuser,
+            session: self.session.clone(), is_superuser: self.is_superuser, reads_settings: self.reads_settings,
             touched: self.touched.clone() }
     }
 
@@ -243,6 +424,7 @@ impl Settings {
         self.user = from.user;
         self.session = from.session;
         self.is_superuser = from.is_superuser;
+        self.reads_settings = from.reads_settings;
         self.touched = from.touched;
     }
 
@@ -278,6 +460,36 @@ impl Settings {
         next
     }
 
+    /// Make this what `from.frame()` gives for a new call, which has nothing
+    /// set yet.
+    pub(crate) fn refit(&mut self, from: &Settings) {
+        self.repeat(from);
+        // A copy of the settings, as an exception block makes one, has the
+        // same cell for them. That one is left alone.
+        match Arc::get_mut(&mut self.live) {
+            Some(own) => *own.get_mut().unwrap_or_else(|e| e.into_inner()) = None,
+            None => self.live = Arc::default(),
+        }
+        let now = from.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((now,outer)) = now {
+            self.restore(now);
+            self.outer = outer;
+        }
+        self.forget_touched();
+    }
+
+    /// Whether a routine that ended with the settings `after` left those of
+    /// its caller as they were.
+    pub(crate) fn unchanged(&self, after: &Settings) -> bool {
+        let same = match (&self.outer,&after.outer) {
+            (None,None) => true,
+            (Some(a),Some(b)) => Arc::ptr_eq(a,b),
+            _ => false,
+        };
+        same && Arc::ptr_eq(&self.values,&after.values) && after.touched.is_empty() && self.identities == after.identities
+            && self.live.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
     /// Make this the state after the running statement.
     pub(crate) fn set_live(&self, next: &Settings) {
         *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Some((next.saved(),next.outer.clone()));
@@ -309,7 +521,7 @@ impl Settings {
     }
 
     /// A new call starts with nothing set.
-    pub(crate) fn forget_touched(&mut self) { self.touched = Arc::default(); }
+    pub(crate) fn forget_touched(&mut self) { if !self.touched.is_empty() { self.touched = Arc::default(); } }
 
     /// For the parameters looked at for every row or name.
     fn set_or<'a>(&'a self, name: &str, default: &'a str) -> &'a str { self.values.get(name).map_or(default,|v| v.as_str()) }
@@ -317,7 +529,9 @@ impl Settings {
     pub(crate) fn search_path(&self) -> &str { self.set_or("search_path",SEARCH_PATH) }
     pub(crate) fn path_names(&self) -> Vec<String> { value::names(self.search_path()).unwrap_or_default() }
 
-    pub fn isolation(&self) -> &str { self.set_or("transaction_isolation","read committed") }
+    pub fn isolation(&self) -> &str {
+        match self.values.isolation { Some(level) => level, None => self.set_or("transaction_isolation","read committed") }
+    }
 
     /// Whether client_min_messages lets this message through.
     pub fn hears(&self, severity: &str) -> bool {
@@ -329,7 +543,12 @@ impl Settings {
 
     /// The current value of a built-in parameter without a unit.
     pub fn value(&self, name: &str) -> Option<&str> {
-        self.values.get(name).or_else(|| self.server.get(name)).map(|v| v.as_str()).or_else(|| find(name).map(|s| s.default))
+        effective(&self.values,&self.server,name)
+    }
+
+    /// The value of a built-in parameter that counts something.
+    pub(crate) fn whole(&self, name: &str) -> usize {
+        self.value(name).and_then(|v| v.parse().ok()).unwrap_or(0)
     }
 
     /// What SHOW prints for a built-in parameter.
@@ -375,7 +594,7 @@ impl Settings {
 
     /// Where the server keeps its files is not for every role.
     fn examine(&self, s: &Setting) -> Result<(),SqlError> {
-        if s.name != "data_directory" || self.is_superuser { return Ok(()); }
+        if s.name != "data_directory" || self.is_superuser || self.reads_settings { return Ok(()); }
         Err(SqlError::new("42501","permission denied to examine \"data_directory\"".to_string())
             .with_detail("Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter.".to_string()))
     }
@@ -420,7 +639,7 @@ impl Settings {
     }
 
     pub fn read_only(&self) -> bool {
-        self.standby || self.set_or("transaction_read_only","off") == "on"
+        self.standby || self.values.read_only.unwrap_or(false)
     }
 
     /// Outlives the statement, as what `begin` sets does.
@@ -452,10 +671,35 @@ impl Settings {
         Ok(())
     }
 
-    pub fn expired(&self) -> Result<bool,SqlError> {
-        let end = match (self.deadline,self.ends) { (Some(a),Some(b)) => a.min(b), (a,b) => match a.or(b) {
-            Some(end) => end, None => return Ok(false) } };
-        Ok(micros()? >= end)
+    pub fn limits(&self) -> Limits { Limits { deadline: self.deadline, ends: self.ends } }
+
+    pub fn expired(&self) -> Result<bool,SqlError> { self.limits().expired() }
+
+    pub fn basis(&self) -> Basis { Basis { values: self.values.clone(), server: self.server.clone(), identities: self.identities } }
+
+    /// Whether all parameters are surely as they were when `basis` was taken.
+    pub fn unmoved(&self, basis: &Basis) -> bool {
+        Arc::ptr_eq(&self.values,&basis.values) && Arc::ptr_eq(&self.server,&basis.server)
+    }
+
+    /// Whether a statement still means what it did when `basis` was taken.
+    pub fn rests_on(&self, basis: &Basis) -> bool {
+        self.identities == basis.identities && (Arc::ptr_eq(&self.values,&basis.values) || self.values.all == basis.values.all)
+            && (Arc::ptr_eq(&self.server,&basis.server) || self.server == basis.server)
+    }
+
+    pub fn reported(&self) -> Reported {
+        Reported { values: self.values.clone(), server: self.server.clone(), session: self.session.clone(), is_superuser: self.is_superuser }
+    }
+
+    /// Whether every setting is surely what it was.
+    fn shares(&self, old: &Reported) -> bool {
+        Arc::ptr_eq(&self.values,&old.values) && Arc::ptr_eq(&self.server,&old.server)
+    }
+
+    /// Whether `changes` could find anything. Asked after every message.
+    pub fn moved(&self, old: &Reported) -> bool {
+        self.is_superuser != old.is_superuser || self.session != old.session || !self.shares(old)
     }
 
     /// Whether the transaction, not just the statement, is out of time.
@@ -469,13 +713,13 @@ impl Settings {
         types::format_in(v,self.zone)
     }
 
-    pub fn changes(&self, old: &Self) -> Vec<(&'static str, String)> {
+    pub fn changes(&self, old: &Reported) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         if self.is_superuser!=old.is_superuser {
             out.push(("is_superuser",if self.is_superuser {"on"} else {"off"}.to_string()));
         }
         if self.session!=old.session { out.push(("session_authorization",self.session.clone())); }
-        if Arc::ptr_eq(&self.values,&old.values) { return out; }
+        if self.shares(old) { return out; }
         for name in REPORTED {
             if self.value(name) != old.value(name) {
                 if let Some(v) = self.value(name) { out.push((name,v.to_string())); }
@@ -533,7 +777,7 @@ impl Settings {
             self.known.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
             match input.map(|v| v.to_string()).or_else(|| self.resets.get(&key).cloned()) {
                 Some(v) => self.change(&key,&v),
-                None => { if self.values.contains_key(&key) { Arc::make_mut(&mut self.values).remove(&key); } }
+                None => { if self.values.contains_key(&key) { Arc::make_mut(&mut self.values).drop_key(&key); } }
             }
             return Ok(done);
         };
@@ -586,7 +830,13 @@ impl Settings {
                 value = types::search::config_setting(raw).ok_or_else(bad)?;
             }
             "client_encoding" => {
-                value = builtins::encoding::Encoding::parse(raw).ok_or_else(bad)?.name().to_string();
+                use builtins::encoding::{self, Encoding};
+                value = match (Encoding::parse(raw), encoding::number(raw).and_then(encoding::label)) {
+                    (Some(found), _) => found.name().to_string(),
+                    (None, Some(known)) => return Err(SqlError::new("0A000", bad().message)
+                        .with_detail(format!("Conversion between {} and UTF8 is not supported.", known))),
+                    (None, None) => return Err(bad()),
+                };
             }
             "statement_timeout" => self.timeout = i64::try_from(value::millis(s,&value)).unwrap_or(i64::MAX).saturating_mul(1000),
             "transaction_timeout" => match value::millis(s,&value) {
@@ -618,7 +868,7 @@ impl Settings {
             return Err(SqlError::new("0A000",format!("setting \"{}\" to \"{}\" is not supported yet",key,value)));
         }
         if input.is_some() || self.resets.contains_key(key) { self.change(key,&value); }
-        else if self.values.contains_key(key) { Arc::make_mut(&mut self.values).remove(key); }
+        else if self.values.contains_key(key) { Arc::make_mut(&mut self.values).drop_key(key); }
         Ok(done)
     }
 
@@ -647,7 +897,11 @@ impl Engine {
     /// Whether `session_replication_role` is `replica`: ordinary triggers,
     /// rules and foreign keys then leave the session's writes alone.
     pub(crate) fn replica(&self) -> Result<bool,SqlError> {
-        Ok(self.settings.current("session_replication_role")?.as_deref() == Some("replica"))
+        let set = &self.settings;
+        // A set_config of this statement isn't in what the transaction noted.
+        let live = set.live.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if let Some(b) = set.noted().filter(|_| !live) { return Ok(b.replica); }
+        Ok(set.current("session_replication_role")?.as_deref() == Some("replica"))
     }
 
     /// SET, RESET and SHOW, including the role, which needs the catalog.
@@ -656,6 +910,13 @@ impl Engine {
         let command = if local { "set" } else { command };
         if command == "show" { return s.run(command,name,None); }
         if matches!(name,"transaction"|"characteristics") {
+            // The session has taken over the snapshot of a statement by itself.
+            if input.is_some_and(|v| v.starts_with("snapshot=")) {
+                if self.stack.nested() {
+                    return Err(SqlError::new("25001","SET TRANSACTION SNAPSHOT must be called before any query".to_string()));
+                }
+                return Ok(QueryResult::command("SET".to_string()));
+            }
             for mode in input.unwrap_or("").split(';') {
                 if let Some((k,v)) = mode.split_once('=') { s.scoped(local,|s| s.run("set",k,Some(v)))?; }
             }

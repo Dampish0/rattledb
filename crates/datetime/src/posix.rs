@@ -102,6 +102,7 @@ pub(crate) struct Posix {
 struct Cursor<'a> {
     s: &'a [u8],
     at: usize,
+    any: bool,
 }
 
 impl<'a> Cursor<'a> {
@@ -125,6 +126,7 @@ impl<'a> Cursor<'a> {
 
     /// `std` or `dst` designation: three or more letters, or `<...>`.
     fn name(&mut self) -> Option<String> {
+        if self.any { return self.any_name(); }
         let start = self.at;
         if self.eat(b'<') {
             let body = self.at;
@@ -142,6 +144,20 @@ impl<'a> Cursor<'a> {
         }
         let text = self.s.get(start..self.at)?;
         if text.len() < 3 { return None; }
+        String::from_utf8(text.to_vec()).ok()
+    }
+
+    /// A name as PostgreSQL reads a zone's: anything in angle brackets, or
+    /// whatever comes before a digit, a sign or a comma.
+    fn any_name(&mut self) -> Option<String> {
+        let quoted = self.eat(b'<');
+        let start = self.at;
+        while let Some(c) = self.peek() {
+            if if quoted { c == b'>' } else { c.is_ascii_digit() || matches!(c, b',' | b'-' | b'+') } { break; }
+            self.at = self.at.saturating_add(1);
+        }
+        let text = self.s.get(start..self.at)?;
+        if if quoted { !self.eat(b'>') } else { text.is_empty() } { return None; }
         String::from_utf8(text.to_vec()).ok()
     }
 
@@ -179,8 +195,13 @@ impl<'a> Cursor<'a> {
 
 impl Posix {
     /// None unless the whole string is a valid TZ rule.
-    pub(crate) fn parse(text: &str) -> Option<Posix> {
-        let mut c = Cursor { s: text.as_bytes(), at: 0 };
+    pub(crate) fn parse(text: &str) -> Option<Posix> { Self::read(text, false) }
+
+    /// The same with names of any length and characters.
+    pub(crate) fn named(text: &str) -> Option<Posix> { Self::read(text, true) }
+
+    fn read(text: &str, any: bool) -> Option<Posix> {
+        let mut c = Cursor { s: text.as_bytes(), at: 0, any };
         let name = c.name()?;
         let offset = -c.clock(167)?;
         let offset = i32::try_from(offset).ok()?;

@@ -2,7 +2,7 @@
 //! A system PageRedo can survive without its following CLR, so restoring
 //! a slot also has to work when the slot already has its original value.
 use crate::{codec::Input, corrupt, FIRST_REL};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use storage::{apply, heap_page, page, DataFiles, Page, PageOp, Tid, PAGE_SIZE};
 use types::SqlError;
 use wal::{Kind, Record, RecoveryHandler};
@@ -14,7 +14,8 @@ pub(crate) fn page_record(rel: u32, page_no: u32, op: &PageOp) -> Kind {
 }
 
 /// Tag zero is a nontransactional reservation. Tags one and two describe
-/// a formerly vacant and a formerly occupied slot respectively.
+/// a formerly vacant and a formerly occupied slot respectively. Tag five
+/// describes a page before a run of inserts (3, 4 and 6 are crate::index's).
 pub(crate) fn allocation(rel: u32) -> Kind {
     let mut payload = vec![0];
     payload.extend_from_slice(&rel.to_le_bytes());
@@ -26,16 +27,34 @@ pub(crate) struct Before {
     pub tid: Tid,
     slots: u16,
     row: Option<Vec<u8>>,
+    /// Of a run, which `tid` gives the page of: the vacant slots it took.
+    run: Option<Vec<u16>>,
 }
 
 impl Before {
+    /// A page with `slots` slots before a run took `used` of them and more.
+    pub fn run(rel: u32, block: u32, slots: u16, used: &[u16]) -> Before {
+        Before { rel, tid: (block, 0), slots, row: None, run: Some(used.to_vec()) }
+    }
+
     pub fn capture(rel: u32, tid: Tid, p: &Page) -> Result<Before, SqlError> {
         let slots = heap_page::slots(p)?;
         let row = if tid.1 < slots { heap_page::get(p, tid.1)?.map(|r| r.to_vec()) } else { None };
-        Ok(Before { rel, tid, slots, row })
+        Ok(Before { rel, tid, slots, row, run: None })
     }
 
+    /// The tuple that was there.
+    pub fn row(&self) -> Option<&[u8]> { self.row.as_deref() }
+
     pub fn logical(&self) -> Kind {
+        if let Some(used) = &self.run {
+            let mut payload = vec![5];
+            payload.extend_from_slice(&self.rel.to_le_bytes());
+            payload.extend_from_slice(&self.tid.0.to_le_bytes());
+            payload.extend_from_slice(&self.slots.to_le_bytes());
+            for slot in used { payload.extend_from_slice(&slot.to_le_bytes()); }
+            return Kind::Logical { payload };
+        }
         let mut payload = vec![if self.row.is_some() { 2 } else { 1 }];
         payload.extend_from_slice(&self.rel.to_le_bytes());
         payload.extend_from_slice(&self.tid.0.to_le_bytes());
@@ -52,51 +71,107 @@ impl Before {
             let mut input = Input(payload);
             let tag = input.byte()?;
             let rel = input.word()?;
-            let tid = (input.word()?, input.short()?);
+            let block = input.word()?;
+            if tag == 5 {
+                let slots = input.short()?;
+                let mut used = Vec::new();
+                while !input.0.is_empty() { used.push(input.short()?); }
+                return Ok(Before::run(rel, block, slots, &used));
+            }
+            let tid = (block, input.short()?);
             let slots = input.short()?;
             let row = match tag {
                 1 if input.0.is_empty() => None,
                 2 if input.0.len() <= heap_page::MAX_TUPLE_SIZE => Some(input.0.to_vec()),
                 _ => return Err(corrupt()),
             };
-            return Ok(Before { rel, tid, slots, row });
+            return Ok(Before { rel, tid, slots, row, run: None });
         }
         Err(corrupt())
     }
 
     pub fn inverse(&self, p: &Page) -> Result<PageOp, SqlError> {
         let mut copy = Box::new(*p);
-        heap_page::restore(&mut copy, self.tid.1, self.slots, self.row.as_deref())?;
+        match &self.run {
+            Some(used) => heap_page::vacate(&mut copy, self.slots, used)?,
+            None => heap_page::restore(&mut copy, self.tid.1, self.slots, self.row.as_deref())?,
+        }
         Ok(PageOp::FullImage(copy))
+    }
+
+    /// The same without the page at hand.
+    fn blind(self) -> PageOp {
+        match self.run {
+            Some(used) => PageOp::Vacate { slots: self.slots, used },
+            None => PageOp::Restore { slot: self.tid.1, slots: self.slots, tuple: self.row },
+        }
     }
 }
 
-/// Keep the last redo page hot for runs of inserts. WAL through redo is
-/// durable on entry, and the recovery writer forces each CLR group first.
+/// A page that restart has in memory.
+struct Held {
+    page: Box<Page>,
+    /// The page's LSN in its file. One with another is written back.
+    stored: u64,
+    /// When it was last asked for, in the order of all requests.
+    used: u64,
+}
+
+/// Applies the log to the data files, with the pages of late in memory: a
+/// long log changes the same pages again and again, in no order. They may
+/// reach the files late and in any order, because WAL through redo is durable
+/// on entry, the recovery writer forces each CLR group first, and until the
+/// next checkpoint another restart starts from the same place.
 pub(crate) struct Restart<'a> {
     files: &'a DataFiles,
     present: &'a mut BTreeSet<u32>,
     pub replica: bool,
-    last: Option<(u32, u32, Box<Page>)>,
+    held: BTreeMap<(u32, u32), Held>,
+    /// How many pages may be in memory.
+    most: usize,
+    clock: u64,
     pub inverses: Vec<Vec<u8>>,
     pub next_rel: u32,
 }
 
 impl<'a> Restart<'a> {
-    pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>) -> Restart<'a> {
-        Restart { files, present, replica: false, last: None, inverses: Vec::new(), next_rel: FIRST_REL }
+    pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
+        Restart { files, present, replica: false, held: BTreeMap::new(), most, clock: 0,
+            inverses: Vec::new(), next_rel: FIRST_REL }
     }
 
-    pub fn flush(&mut self) -> Result<(), SqlError> {
-        if let Some((rel, n, p)) = self.last.take() {
-            self.files.write_page(rel, n, &p)?;
+    /// Bring every page to its file, and forget them all.
+    pub fn flush(&mut self) -> Result<(), SqlError> { self.retire(u64::MAX) }
+
+    /// Do that with the pages that nobody asked for since `until`, in the
+    /// order of the files.
+    fn retire(&mut self, until: u64) -> Result<(), SqlError> {
+        for (key, held) in std::mem::take(&mut self.held) {
+            if held.used > until {
+                self.held.insert(key, held);
+            } else if page::lsn(&held.page) != held.stored {
+                self.files.write_page(key.0, key.1, &held.page)?;
+            }
         }
         Ok(())
     }
 
+    /// Make room by giving up the half that was used least recently. Doing
+    /// that seldom and for many pages keeps the cost of each one small.
+    fn make_room(&mut self) -> Result<(), SqlError> {
+        if self.held.len() < self.most { return Ok(()); }
+        let mut used: Vec<u64> = self.held.values().map(|h| h.used).collect();
+        used.sort();
+        match used.get(used.len() / 2) {
+            Some(until) => self.retire(*until),
+            None => Ok(()),
+        }
+    }
+
     fn page(&mut self, rel: u32, n: u32, image: bool) -> Result<&mut Page, SqlError> {
-        if self.last.as_ref().map(|(r, b, _)| (*r, *b)) != Some((rel, n)) {
-            self.flush()?;
+        self.clock = self.clock.saturating_add(1);
+        if !self.held.contains_key(&(rel, n)) {
+            self.make_room()?;
             let pages = self.files.num_pages(rel)?;
             if n >= pages {
                 if !image { return Err(corrupt()); }
@@ -104,15 +179,17 @@ impl<'a> Restart<'a> {
                 // also leave unreachable, unwritten allocations behind.
                 for _ in pages..=n { self.files.extend(rel)?; }
             }
-            let p = match self.files.read_page(rel, n) {
+            let page = match self.files.read_page(rel, n) {
                 Err(e) if image && e.code == "XX001" => Box::new([0; PAGE_SIZE]),
                 other => other?,
             };
-            self.last = Some((rel, n, p));
+            let stored = page::lsn(&page);
+            self.held.insert((rel, n), Held { page, stored, used: 0 });
         }
-        Ok(self.last.as_mut().ok_or_else(corrupt)?.2.as_mut())
+        let held = self.held.get_mut(&(rel, n)).ok_or_else(corrupt)?;
+        held.used = self.clock;
+        Ok(held.page.as_mut())
     }
-
 }
 
 impl RecoveryHandler for Restart<'_> {
@@ -154,7 +231,7 @@ impl RecoveryHandler for Restart<'_> {
 
     fn compensation_redo(&mut self, record: &Record) -> Result<Option<Kind>, SqlError> {
         if let Kind::Logical { payload } = &record.kind {
-            if matches!(payload.first(), Some(3 | 4)) {
+            if matches!(payload.first(), Some(3 | 4 | 6)) {
                 let rel = crate::index::relation(payload)?;
                 self.inverses.push(payload.clone());
                 let mut redo = vec![43];
@@ -171,8 +248,8 @@ impl RecoveryHandler for Restart<'_> {
             }
             return Ok(None);
         }
-        let op = PageOp::Restore { slot: b.tid.1, slots: b.slots, tuple: b.row };
-        Ok(Some(page_record(b.rel, b.tid.0, &op)))
+        let (rel, block) = (b.rel, b.tid.0);
+        Ok(Some(page_record(rel, block, &b.blind())))
     }
 
     fn undo(&mut self, _: u64, _: &Record) -> Result<(), SqlError> {
@@ -181,16 +258,58 @@ impl RecoveryHandler for Restart<'_> {
 
     fn compensate(&mut self, clr: u64, _: u64, record: &Record) -> Result<(), SqlError> {
         if let Kind::Logical { payload } = &record.kind {
-            if matches!(payload.first(), Some(3 | 4)) { return Ok(()); }
+            if matches!(payload.first(), Some(3 | 4 | 6)) { return Ok(()); }
         }
         let b = Before::decode(record)?;
         if self.present.contains(&b.rel) && b.tid.0 < self.files.num_pages(b.rel)? {
             let p = self.page(b.rel, b.tid.0, false)?;
             if page::lsn(p) < clr {
-                let op = PageOp::Restore { slot: b.tid.1, slots: b.slots, tuple: b.row };
-                apply(p, &op, clr)?;
+                apply(p, &b.blind(), clr)?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redo(r: &mut Restart<'_>, lsn: u64, n: u32, op: &PageOp) {
+        r.redo(lsn, &Record::new(0, 0, page_record(20000, n, op))).unwrap();
+    }
+
+    /// More pages than fit, changed in turns: each gets all of its changes,
+    /// whether they came from memory or from the file.
+    #[test]
+    fn pages_come_and_go() {
+        let dir = crate::tests::scratch("restart_pages");
+        let files = DataFiles::open(&dir).unwrap();
+        files.create(20000).unwrap();
+        let mut present = BTreeSet::from([20000]);
+        for most in [1, 2, 3, 7, 100] {
+            let mut r = Restart::new(&files, &mut present, most);
+            let mut lsn = 1000 * most as u64;
+            for n in (0..10u32).rev() {
+                lsn += 1;
+                redo(&mut r, lsn, n, &PageOp::FullImage(heap_page::single(0, &[&[1]]).unwrap()));
+            }
+            for turn in 1..=5u16 {
+                for n in [0, 5, 0, 9, 3, 0, 8] {
+                    lsn += 1;
+                    let tuple = vec![turn as u8, n as u8, lsn as u8];
+                    redo(&mut r, lsn, n, &PageOp::Update { slot: 0, tuple });
+                    assert!(r.held.len() <= most);
+                }
+            }
+            r.flush().unwrap();
+            assert!(r.held.is_empty());
+            for (n, back) in [(8, 0), (0, 1), (3, 2), (9, 3), (5, 5)] {
+                let p = files.read_page(20000, n).unwrap();
+                assert!(page::lsn(&p) == lsn - back);
+                assert!(heap_page::get(&p, 0).unwrap() == Some(&[5, n as u8, (lsn - back) as u8][..]));
+            }
+            assert!(heap_page::get(&files.read_page(20000, 7).unwrap(), 0).unwrap() == Some(&[1][..]));
+        }
     }
 }

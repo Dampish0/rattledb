@@ -1,0 +1,175 @@
+//! Rows that lie next to one another, by column.
+//!
+//! A leaf of the committed image never changes, so the arrays made from its
+//! rows are kept with it for the next query, as long as memory isn't short.
+//! A row is only decoded when somebody asks for it.
+use crate::codec::{self, Input};
+use crate::leaves::{Leaf, Made, Row};
+use crate::{corrupt, SqlError, Tid, Txn};
+use columns::{Column, Maker};
+use std::sync::Arc;
+use types::{Type, Value};
+
+/// Some rows of one relation.
+pub struct Batch<'a> {
+    leaf: &'a Arc<Leaf<Row>>,
+    rows: Option<Arc<Vec<Row>>>,
+}
+
+impl Batch<'_> {
+    /// The columns with these numbers, which are in ascending order. None for
+    /// one that no array holds.
+    pub fn columns(&mut self, wanted: &[usize]) -> Result<Vec<Option<Arc<Column>>>,SqlError> {
+        if let Some(columns) = self.leaf.columns(wanted) { return Ok(columns); }
+        let columns = gather(self.rows()?,wanted)?;
+        self.leaf.keep(wanted,&columns);
+        Ok(columns)
+    }
+
+    fn rows(&mut self) -> Result<&[Row],SqlError> {
+        if self.rows.is_none() { self.rows = Some(Leaf::load(self.leaf,true)?); }
+        self.rows.as_ref().map(|r| r.as_slice()).ok_or_else(corrupt)
+    }
+
+    /// How many rows there are.
+    pub fn count(&mut self) -> Result<usize,SqlError> { Ok(self.rows()?.len()) }
+
+    /// Decodes the columns `keep` of row `n`, or all if that's empty, into `row`.
+    pub fn row(&mut self, n: usize, keep: &[bool], row: &mut Vec<Value>) -> Result<Tid,SqlError> {
+        let (tid,(_,_,bytes)) = self.rows()?.get(n).ok_or_else(corrupt)?;
+        codec::decode_into(bytes,keep,row)?;
+        Ok(*tid)
+    }
+}
+
+impl Txn {
+    /// Visits all rows of a relation in batches, while `visit` returns true.
+    /// False, and no visit, if they aren't there in that form.
+    pub fn batches<F>(&self, rel: u32, mut visit: F) -> Result<bool,SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
+        if self.temp.contains(rel) { return Ok(false); }
+        let Some(view) = &self.snapshot else { return Ok(false); };
+        self.read_relation(rel)?;
+        let (part,of) = self.part.unwrap_or((0,1));
+        view.leaves(rel,part,of,|leaf| visit(&mut Batch { leaf,rows: None }))?;
+        Ok(true)
+    }
+}
+
+/// The columns `wanted` of the rows.
+fn gather(rows: &[Row], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
+    let mut makers: Vec<Maker> = Vec::with_capacity(wanted.len());
+    for _ in wanted { makers.push(Maker::new()); }
+    if !wanted.is_empty() {
+        for (_,(_,_,bytes)) in rows { split(bytes,wanted,&mut makers)?; }
+    }
+    Ok(makers.into_iter().map(|m| m.done().map(Arc::new)).collect())
+}
+
+/// Gives the values of one row to the makers of their columns.
+fn split(bytes: &[u8], wanted: &[usize], makers: &mut [Maker]) -> Result<(),SqlError> {
+    let mut input = Input(bytes);
+    let count = match input.byte()? {
+        1 => input.word()? as usize,
+        2 => { input.word()?; usize::MAX }
+        _ => return Err(corrupt()),
+    };
+    let mut at = 0usize;
+    for (slot,maker) in wanted.iter().zip(makers.iter_mut()) {
+        while at < *slot && at < count && !input.0.is_empty() {
+            let tag = input.byte()?;
+            // This one, and those behind it, would have to be decoded.
+            if !codec::skip(&mut input,tag)? { return refuse(wanted,makers,at); }
+            at = at.saturating_add(1);
+        }
+        if at < *slot || at >= count || input.0.is_empty() { maker.gap(true); continue; }
+        let tag = input.byte()?;
+        at = at.saturating_add(1);
+        if !one(&mut input,tag,maker)? { return refuse(wanted,makers,at); }
+    }
+    Ok(())
+}
+
+/// No arrays for the columns from `at` on.
+fn refuse(wanted: &[usize], makers: &mut [Maker], at: usize) -> Result<(),SqlError> {
+    for (slot,maker) in wanted.iter().zip(makers.iter_mut()) { if *slot >= at { maker.refuse(); } }
+    Ok(())
+}
+
+/// One value. False if it has to be decoded to find its end.
+fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
+    match tag {
+        0 => maker.gap(false),
+        1 | 2 => maker.whole(Type::Bool,0,i64::from(tag == 2)),
+        3 => maker.whole(Type::Int4,0,i64::from(input.word()? as i32)),
+        4 => maker.whole(Type::Int8,0,input.long()? as i64),
+        5 => maker.float(f64::from_bits(input.long()?)),
+        6 | 8..=13 | 20 => {
+            let len = input.word()? as usize;
+            let bytes = input.take(len)?;
+            match tag {
+                6 => maker.word(Type::Text,bytes),
+                8 => maker.word(Type::Bpchar,bytes),
+                9 => maker.sent(Type::Numeric,bytes),
+                10 => maker.sent(Type::Date,bytes),
+                11 => maker.sent(Type::Time,bytes),
+                12 => maker.sent(Type::Timestamp,bytes),
+                13 => maker.sent(Type::Timestamptz,bytes),
+                _ => maker.sent(Type::Int2,bytes),
+            }
+        }
+        _ => {
+            maker.refuse();
+            return codec::skip(input,tag);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RowId;
+
+    fn rows(values: &[Vec<Value>]) -> Vec<Row> {
+        let mut out = Vec::new();
+        for v in values {
+            let Ok(bytes) = crate::encode_row(v) else { panic!("not encoded"); };
+            out.push(((1,out.len() as u16),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(bytes))));
+        }
+        out
+    }
+
+    #[test]
+    fn columns_have_the_values_of_the_rows() {
+        let number = |s: &str| types::parse_text(Type::Numeric,s).unwrap_or(Value::Null);
+        let day = types::parse_text(Type::Date,"2026-12-26").unwrap_or(Value::Null);
+        let all = [
+            vec![Value::Int4(-1),Value::Text("a".into()),number("1.50"),day.clone(),Value::Bool(true),Value::Int8(i64::MIN),Value::Float8(0.5)],
+            vec![Value::Null,Value::Text("b".into()),number("-0.25"),Value::Null,Value::Bool(false),Value::Int8(7),Value::Null],
+            // From before the last columns were added.
+            vec![Value::Int4(9),Value::Null],
+        ];
+        let Ok(made) = gather(&rows(&all),&[0,1,2,3,4,5,6]) else { panic!("corrupt"); };
+        assert!(made.len() == 7);
+        for (slot,column) in made.iter().enumerate() {
+            let mut maker = Maker::new();
+            for row in &all { match row.get(slot) { Some(v) => maker.value(v), None => maker.gap(true) } }
+            assert!(column.as_deref() == maker.done().as_ref(), "{}", slot);
+            assert!(column.is_some());
+        }
+        // Only some of them, and one that no row has.
+        let Ok(some) = gather(&rows(&all),&[1,4,8]) else { panic!("corrupt"); };
+        assert!(some.first() == made.get(1) && some.get(1) == made.get(4));
+        assert!(some.get(2).and_then(|c| c.as_ref()).map(|c| (c.absent,c.count(&[true; 3]))) == Some((true,0)));
+    }
+
+    #[test]
+    fn other_types_leave_the_rest_alone() {
+        let all = [vec![Value::Int4(1),Value::Bytea(vec![1,2]),Value::Int4(2)],vec![Value::Int4(3),Value::Null,Value::Int8(4)]];
+        let Ok(made) = gather(&rows(&all),&[0,1,2]) else { panic!("corrupt"); };
+        let there: Vec<bool> = made.iter().map(|c| c.is_some()).collect();
+        assert!(there == [true,false,false]);
+        assert!(gather(&[((1,1),(RowId { incarnation: 0,generation: 0,slot: 0 },0,Arc::new(vec![7])))],&[0]).is_err());
+    }
+}

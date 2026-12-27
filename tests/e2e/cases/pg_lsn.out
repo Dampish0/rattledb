@@ -1,0 +1,598 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select '16/b374d848'::pg_lsn, pg_lsn '0/0', 'FFFFFFFF/FFFFFFFF'::pg_lsn, '00000001/0000000a'::pg_lsn;
+--
+columns: pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220)
+row: 16/B374D848 | 0/0 | FFFFFFFF/FFFFFFFF | 1/A
+tag: SELECT 1
+
+=== #2 (line 3)
+select pg_typeof('0/1'::pg_lsn), 'pg_lsn'::regtype::oid, 'pg_lsn[]'::regtype::oid;
+--
+columns: pg_typeof (? 2206) | oid (oid 26) | oid (oid 26)
+row: pg_lsn | 3220 | 3221
+tag: SELECT 1
+
+=== #3 (line 4)
+select ''::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "" [position 8]
+
+=== #4 (line 5)
+select '0'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "0" [position 8]
+
+=== #5 (line 6)
+select '/0'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "/0" [position 8]
+
+=== #6 (line 7)
+select '0/'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "0/" [position 8]
+
+=== #7 (line 8)
+select ' 0/1'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: " 0/1" [position 8]
+
+=== #8 (line 9)
+select '0/1 '::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "0/1 " [position 8]
+
+=== #9 (line 10)
+select '-1/0'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "-1/0" [position 8]
+
+=== #10 (line 11)
+select '123456789/0'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "123456789/0" [position 8]
+
+=== #11 (line 12)
+select 'G/0'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "G/0" [position 8]
+
+=== #12 (line 13)
+select '0/1/2'::pg_lsn;
+--
+ERROR 22P02 invalid input syntax for type pg_lsn: "0/1/2" [position 8]
+
+=== #13 (line 14)
+select '0/20'::pg_lsn - '0/10'::pg_lsn, '0/10'::pg_lsn - '0/20'::pg_lsn, 'FFFFFFFF/FFFFFFFF'::pg_lsn - '0/0'::pg_lsn;
+--
+columns: ?column? (numeric 1700) | ?column? (numeric 1700) | ?column? (numeric 1700)
+row: 16 | -16 | 18446744073709551615
+tag: SELECT 1
+
+=== #14 (line 15)
+select pg_typeof('0/20'::pg_lsn - '0/10'::pg_lsn), pg_typeof('0/20'::pg_lsn - 1), pg_typeof(1 + '0/20'::pg_lsn);
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: numeric | pg_lsn | pg_lsn
+tag: SELECT 1
+
+=== #15 (line 16)
+select '0/10'::pg_lsn + 16, 16 + '0/10'::pg_lsn, '0/10'::pg_lsn - 16, '0/10'::pg_lsn + 1.5, '0/10'::pg_lsn + 2::smallint, '0/10'::pg_lsn + 4294967296;
+--
+columns: ?column? (? 3220) | ?column? (? 3220) | ?column? (? 3220) | ?column? (? 3220) | ?column? (? 3220) | ?column? (? 3220)
+row: 0/20 | 0/20 | 0/0 | 0/12 | 0/12 | 1/10
+tag: SELECT 1
+
+=== #16 (line 17)
+select '0/10'::pg_lsn - '0/4', '0/10'::pg_lsn + '4', '0/10' - '0/4'::pg_lsn, '4' + '0/10'::pg_lsn;
+--
+columns: ?column? (numeric 1700) | ?column? (? 3220) | ?column? (numeric 1700) | ?column? (? 3220)
+row: 12 | 0/14 | 12 | 0/14
+tag: SELECT 1
+
+=== #17 (line 18)
+select '0/10'::pg_lsn - null, '0/10'::pg_lsn + null, null - '0/10'::pg_lsn;
+--
+columns: ?column? (numeric 1700) | ?column? (? 3220) | ?column? (numeric 1700)
+row: NULL | NULL | NULL
+tag: SELECT 1
+
+=== #18 (line 19)
+select '0/10'::pg_lsn - 17;
+--
+ERROR 22023 pg_lsn out of range
+
+=== #19 (line 20)
+select 'FFFFFFFF/FFFFFFFF'::pg_lsn + 1;
+--
+ERROR 22023 pg_lsn out of range
+
+=== #20 (line 21)
+select '0/10'::pg_lsn + 'NaN'::numeric;
+--
+ERROR 0A000 cannot add NaN to pg_lsn
+
+=== #21 (line 22)
+select '0/10'::pg_lsn - 'NaN'::numeric;
+--
+ERROR 0A000 cannot subtract NaN from pg_lsn
+
+=== #22 (line 23)
+select '0/10'::pg_lsn + 'Infinity'::numeric;
+--
+ERROR 0A000 cannot convert infinity to pg_lsn
+
+=== #23 (line 24)
+select '0/10'::pg_lsn + 1.5::float8;
+--
+ERROR 42883 operator does not exist: pg_lsn + double precision [position 23]
+
+=== #24 (line 25)
+select '0/10'::pg_lsn + '0/1'::pg_lsn;
+--
+ERROR 42883 operator does not exist: pg_lsn + pg_lsn [position 23]
+
+=== #25 (line 26)
+select '0/10'::pg_lsn * 2;
+--
+ERROR 42883 operator does not exist: pg_lsn * integer [position 23]
+
+=== #26 (line 27)
+select -'0/10'::pg_lsn;
+--
+ERROR 42883 operator does not exist: - pg_lsn [position 8]
+
+=== #27 (line 28)
+select 5 - '0/10'::pg_lsn;
+--
+ERROR 42883 operator does not exist: integer - pg_lsn [position 10]
+
+=== #28 (line 29)
+select '0/10'::pg_lsn = '0/10', '0/10'::pg_lsn <> '0/11', '0/10'::pg_lsn < '1/0', '0/10'::pg_lsn > '1/0', '0/10'::pg_lsn <= '0/10', '0/10'::pg_lsn >= '0/11';
+--
+columns: ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: t | t | t | f | t | f
+tag: SELECT 1
+
+=== #29 (line 30)
+select '0/10'::pg_lsn = 16;
+--
+ERROR 42883 operator does not exist: pg_lsn = integer [position 23]
+
+=== #30 (line 31)
+select '0/10'::pg_lsn = '0/10'::text;
+--
+ERROR 42883 operator does not exist: pg_lsn = text [position 23]
+
+=== #31 (line 32)
+select '0/9'::pg_lsn < '0/10'::pg_lsn, '9/0'::pg_lsn < '10/0'::pg_lsn;
+--
+columns: ?column? (bool 16) | ?column? (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #32 (line 33)
+select '0/10'::text::pg_lsn, '0/10'::pg_lsn::text || 'x', '0/10'::pg_lsn::varchar(3);
+--
+columns: pg_lsn (? 3220) | ?column? (text 25) | varchar (varchar 1043)
+row: 0/10 | 0/10x | 0/1
+tag: SELECT 1
+
+=== #33 (line 34)
+select 16::pg_lsn;
+--
+ERROR 42846 cannot cast type integer to pg_lsn [position 10]
+
+=== #34 (line 35)
+select '0/10'::pg_lsn::numeric;
+--
+ERROR 42846 cannot cast type pg_lsn to numeric [position 22]
+
+=== #35 (line 36)
+select '0/10'::pg_lsn::bigint;
+--
+ERROR 42846 cannot cast type pg_lsn to bigint [position 22]
+
+=== #36 (line 37)
+select pg_lsn(23783416::numeric), pg_lsn(0), pg_lsn(1.5), pg_lsn(18446744073709551615);
+--
+columns: pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220) | pg_lsn (? 3220)
+row: 0/16AE7F8 | 0/0 | 0/2 | FFFFFFFF/FFFFFFFF
+tag: SELECT 1
+
+=== #37 (line 38)
+select pg_lsn(-1);
+--
+ERROR 22023 pg_lsn out of range
+
+=== #38 (line 39)
+select pg_lsn(18446744073709551616);
+--
+ERROR 22023 pg_lsn out of range
+
+=== #39 (line 40)
+select pg_lsn('NaN'::numeric);
+--
+ERROR 0A000 cannot convert NaN to pg_lsn
+
+=== #40 (line 41)
+select pg_lsn('-Infinity'::numeric);
+--
+ERROR 0A000 cannot convert infinity to pg_lsn
+
+=== #41 (line 42)
+select pg_wal_lsn_diff('0/20', '0/30'), pg_lsn_larger('0/1', '0/2'), pg_lsn_smaller('0/1', '0/2'), pg_lsn_cmp('0/1', '0/2'), pg_lsn_cmp('0/2', '0/2');
+--
+columns: pg_wal_lsn_diff (numeric 1700) | pg_lsn_larger (? 3220) | pg_lsn_smaller (? 3220) | pg_lsn_cmp (int4 23) | pg_lsn_cmp (int4 23)
+row: -16 | 0/2 | 0/1 | -1 | 0
+tag: SELECT 1
+
+=== #42 (line 43)
+select pg_lsn_hash('0/10'), pg_lsn_hash_extended('0/10', 1), pg_lsn_hash('12345678/9ABCDEF0'), pg_lsn_hash_extended('12345678/9ABCDEF0', 0);
+--
+columns: pg_lsn_hash (int4 23) | pg_lsn_hash_extended (int8 20) | pg_lsn_hash (int4 23) | pg_lsn_hash_extended (int8 20)
+row: -771555569 | -3662071942865897250 | -325855130 | 1258511144949373030
+tag: SELECT 1
+
+=== #43 (line 44)
+select pg_lsn_eq('0/1', '0/1'), pg_lsn_ne('0/1', '0/1'), pg_lsn_lt('0/1', '0/2'), pg_lsn_le('0/1', '0/2'), pg_lsn_gt('0/1', '0/2'), pg_lsn_ge('0/1', '0/2');
+--
+columns: pg_lsn_eq (bool 16) | pg_lsn_ne (bool 16) | pg_lsn_lt (bool 16) | pg_lsn_le (bool 16) | pg_lsn_gt (bool 16) | pg_lsn_ge (bool 16)
+row: t | f | t | t | f | f
+tag: SELECT 1
+
+=== #44 (line 45)
+select pg_lsn_mi('0/20', '0/10'), pg_lsn_pli('0/20', 1), pg_lsn_mii('0/20', 1), numeric_pl_pg_lsn(1, '0/20');
+--
+columns: pg_lsn_mi (numeric 1700) | pg_lsn_pli (? 3220) | pg_lsn_mii (? 3220) | numeric_pl_pg_lsn (? 3220)
+row: 16 | 0/21 | 0/1F | 0/21
+tag: SELECT 1
+
+=== #45 (line 46)
+select pg_lsn_send('16/B374D848');
+--
+columns: pg_lsn_send (bytea 17)
+row: "\\x00000016b374d848"
+tag: SELECT 1
+
+=== #46 (line 47)
+select greatest('0/1'::pg_lsn, '0/3', '0/2'), least('0/1'::pg_lsn, '0/3', '0/2'), coalesce(null, '0/1'::pg_lsn), nullif('0/1'::pg_lsn, '0/1');
+--
+columns: greatest (? 3220) | least (? 3220) | coalesce (? 3220) | nullif (? 3220)
+row: 0/3 | 0/1 | 0/1 | NULL
+tag: SELECT 1
+
+=== #47 (line 48)
+select to_json('0/1'::pg_lsn), to_jsonb(array['0/1', '1/0']::pg_lsn[]);
+--
+columns: to_json (? 114) | to_jsonb (? 3802)
+row: "\"0/1\"" | "[\"0/1\", \"1/0\"]"
+tag: SELECT 1
+
+=== #48 (line 49)
+create table wal_marks(id int primary key, at pg_lsn, seen pg_lsn[] default '{}');
+--
+tag: CREATE TABLE
+
+=== #49 (line 50)
+insert into wal_marks values (1, '0/9'), (2, '0/10', '{0/1,A/B}'), (3, '1/0'), (4, null), (5, '10/0'), (6, '0/10');
+--
+ERROR 42601 VALUES lists must all be the same length [position 43]
+
+=== #50 (line 51)
+select * from wal_marks order by at, id;
+--
+columns: id (int4 23) | at (? 3220) | seen (? 3221)
+tag: SELECT 0
+
+=== #51 (line 52)
+select at from wal_marks order by at desc nulls last, id;
+--
+columns: at (? 3220)
+tag: SELECT 0
+
+=== #52 (line 53)
+select max(at), min(at), count(distinct at), count(at) from wal_marks;
+--
+columns: max (? 3220) | min (? 3220) | count (int8 20) | count (int8 20)
+row: NULL | NULL | 0 | 0
+tag: SELECT 1
+
+=== #53 (line 54)
+select sum(at) from wal_marks;
+--
+ERROR 42883 function sum(pg_lsn) does not exist [position 8]
+
+=== #54 (line 55)
+select at, count(*) from wal_marks group by at order by at;
+--
+columns: at (? 3220) | count (int8 20)
+tag: SELECT 0
+
+=== #55 (line 56)
+select id from wal_marks where at in ('0/10', '10/0') order by id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #56 (line 57)
+select id from wal_marks where at between '0/10' and '1/0' order by id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #57 (line 58)
+select a.id, b.id from wal_marks a join wal_marks b using (at) order by 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+tag: SELECT 0
+
+=== #58 (line 59)
+select id, at - lag(at) over (order by at, id) from wal_marks order by at, id;
+--
+columns: id (int4 23) | ?column? (numeric 1700)
+tag: SELECT 0
+
+=== #59 (line 60)
+create index wal_marks_at on wal_marks(at);
+--
+tag: CREATE INDEX
+
+=== #60 (line 61)
+create index wal_marks_hash on wal_marks using hash(at);
+--
+tag: CREATE INDEX
+
+=== #61 (line 62)
+create index wal_marks_brin on wal_marks using brin(at);
+--
+tag: CREATE INDEX
+
+=== #62 (line 63)
+create index wal_marks_bloom on wal_marks using brin(at pg_lsn_bloom_ops);
+--
+tag: CREATE INDEX
+
+=== #63 (line 64)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #64 (line 65)
+select id from wal_marks where at = '0/10' order by id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #65 (line 66)
+select id from wal_marks where at > '0/9' and at < '10/0' order by at, id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #66 (line 67)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #67 (line 68)
+select indexdef from pg_indexes where tablename = 'wal_marks' order by indexname;
+--
+columns: indexdef (text 25)
+row: CREATE INDEX wal_marks_at ON public.wal_marks USING btree (at)
+row: CREATE INDEX wal_marks_bloom ON public.wal_marks USING brin (at pg_lsn_bloom_ops)
+row: CREATE INDEX wal_marks_brin ON public.wal_marks USING brin (at)
+row: CREATE INDEX wal_marks_hash ON public.wal_marks USING hash (at)
+row: CREATE UNIQUE INDEX wal_marks_pkey ON public.wal_marks USING btree (id)
+tag: SELECT 5
+
+=== #68 (line 69)
+select i.relname, o.opcname from pg_index x join pg_class i on i.oid = x.indexrelid join pg_opclass o on o.oid = x.indclass[0] where x.indrelid = 'wal_marks'::regclass order by 1;
+--
+columns: relname (name 19) | opcname (name 19)
+row: wal_marks_at | pg_lsn_ops
+row: wal_marks_bloom | pg_lsn_bloom_ops
+row: wal_marks_brin | pg_lsn_minmax_ops
+row: wal_marks_hash | pg_lsn_ops
+row: wal_marks_pkey | int4_ops
+tag: SELECT 5
+
+=== #69 (line 70)
+create unique index on wal_marks(at);
+--
+tag: CREATE INDEX
+
+=== #70 (line 71)
+update wal_marks set at = at + 1 where id = 6 returning at;
+--
+columns: at (? 3220)
+tag: UPDATE 0
+
+=== #71 (line 72)
+create unique index wal_marks_once on wal_marks(at);
+--
+tag: CREATE INDEX
+
+=== #72 (line 73)
+insert into wal_marks values (7, '0/9');
+--
+tag: INSERT 0 1
+
+=== #73 (line 74)
+alter table wal_marks add check (at < 'FF/0');
+--
+tag: ALTER TABLE
+
+=== #74 (line 75)
+insert into wal_marks values (8, 'FF/1');
+--
+ERROR 23514 new row for relation "wal_marks" violates check constraint "wal_marks_at_check"
+
+=== #75 (line 76)
+select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'wal_marks'::regclass and contype = 'c';
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK ((at < 'FF/0'::pg_lsn))
+tag: SELECT 1
+
+=== #76 (line 77)
+alter table wal_marks add column back text default '0/7';
+--
+tag: ALTER TABLE
+
+=== #77 (line 78)
+alter table wal_marks alter column back type pg_lsn using back::pg_lsn;
+--
+ERROR 42804 default for column "back" cannot be cast automatically to type pg_lsn
+
+=== #78 (line 79)
+alter table wal_marks alter column back drop default;
+--
+tag: ALTER TABLE
+
+=== #79 (line 80)
+select id, back from wal_marks order by id limit 2;
+--
+columns: id (int4 23) | back (text 25)
+row: 7 | 0/7
+tag: SELECT 1
+
+=== #80 (line 81)
+alter table wal_marks alter column back type bigint;
+--
+ERROR 42804 column "back" cannot be cast automatically to type bigint
+
+=== #81 (line 82)
+create view wal_gaps as select id, at - '0/1'::pg_lsn as gap, at + 1 as next from wal_marks;
+--
+tag: CREATE VIEW
+
+=== #82 (line 83)
+select pg_get_viewdef('wal_gaps'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id,\n    (at - '0/1'::pg_lsn) AS gap,\n    (at + (1)::numeric) AS next\n   FROM wal_marks;"
+tag: SELECT 1
+
+=== #83 (line 84)
+select * from wal_gaps order by id;
+--
+columns: id (int4 23) | gap (numeric 1700) | next (? 3220)
+row: 7 | 8 | 0/A
+tag: SELECT 1
+
+=== #84 (line 85)
+create domain low_lsn as pg_lsn check (value < '1/0');
+--
+tag: CREATE DOMAIN
+
+=== #85 (line 86)
+select '0/5'::low_lsn;
+--
+columns: low_lsn (? 3220)
+row: 0/5
+tag: SELECT 1
+
+=== #86 (line 87)
+select '2/0'::low_lsn;
+--
+ERROR 23514 value for domain low_lsn violates check constraint "low_lsn_check"
+
+=== #87 (line 88)
+do $$ declare a pg_lsn := '0/10'; begin a := a + 5; raise notice 'at %', a; end $$;
+--
+notice: NOTICE 00000 at 0/15
+tag: DO
+
+=== #88 (line 89)
+prepare after_lsn(pg_lsn) as select id from wal_marks where at > $1 order by id;
+--
+tag: PREPARE
+
+=== #89 (line 90)
+execute after_lsn('0/10');
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #90 (line 91)
+select pg_typeof(pg_current_wal_lsn()), pg_typeof(pg_current_wal_insert_lsn()), pg_typeof(pg_current_wal_flush_lsn()), pg_typeof(pg_last_wal_replay_lsn()), pg_typeof(pg_last_xact_replay_timestamp());
+--
+columns: pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: pg_lsn | pg_lsn | pg_lsn | pg_lsn | timestamp with time zone
+tag: SELECT 1
+
+=== #91 (line 92)
+select pg_current_wal_lsn() > '0/0', pg_wal_lsn_diff(pg_current_wal_insert_lsn(), pg_current_wal_lsn()) >= 0;
+--
+columns: ?column? (bool 16) | ?column? (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #92 (line 93)
+select pg_walfile_name('0/0'), pg_walfile_name('1/0'), pg_walfile_name(null);
+--
+columns: pg_walfile_name (text 25) | pg_walfile_name (text 25) | pg_walfile_name (text 25)
+row: 000000010000000000000000 | 000000010000000100000000 | NULL
+tag: SELECT 1
+
+=== #93 (line 94)
+select attrelid::regclass::text, attname, format_type(atttypid, atttypmod), attlen from pg_attribute where atttypid = 'pg_lsn'::regtype and attrelid::regclass::text in ('pg_stat_replication', 'pg_stat_wal_receiver', 'pg_replication_slots') order by 1, attnum;
+--
+columns: attrelid (text 25) | attname (name 19) | format_type (text 25) | attlen (int2 21)
+row: pg_replication_slots | restart_lsn | pg_lsn | 8
+row: pg_replication_slots | confirmed_flush_lsn | pg_lsn | 8
+row: pg_stat_replication | sent_lsn | pg_lsn | 8
+row: pg_stat_replication | write_lsn | pg_lsn | 8
+row: pg_stat_replication | flush_lsn | pg_lsn | 8
+row: pg_stat_replication | replay_lsn | pg_lsn | 8
+row: pg_stat_wal_receiver | receive_start_lsn | pg_lsn | 8
+row: pg_stat_wal_receiver | written_lsn | pg_lsn | 8
+row: pg_stat_wal_receiver | flushed_lsn | pg_lsn | 8
+row: pg_stat_wal_receiver | latest_end_lsn | pg_lsn | 8
+tag: SELECT 10
+
+=== #94 (line 95)
+select oprname, oprleft::regtype, oprright::regtype, oprresult::regtype, oprcode from pg_operator where 'pg_lsn'::regtype in (oprleft, oprright) order by oid;
+--
+columns: oprname (name 19) | oprleft (? 2206) | oprright (? 2206) | oprresult (? 2206) | oprcode (? 24)
+row: = | pg_lsn | pg_lsn | boolean | pg_lsn_eq
+row: <> | pg_lsn | pg_lsn | boolean | pg_lsn_ne
+row: < | pg_lsn | pg_lsn | boolean | pg_lsn_lt
+row: > | pg_lsn | pg_lsn | boolean | pg_lsn_gt
+row: <= | pg_lsn | pg_lsn | boolean | pg_lsn_le
+row: >= | pg_lsn | pg_lsn | boolean | pg_lsn_ge
+row: - | pg_lsn | pg_lsn | numeric | pg_lsn_mi
+row: + | pg_lsn | numeric | pg_lsn | pg_lsn_pli
+row: + | numeric | pg_lsn | pg_lsn | numeric_pl_pg_lsn
+row: - | pg_lsn | numeric | pg_lsn | pg_lsn_mii
+tag: SELECT 10
+
+=== #95 (line 96)
+select opcname, opcmethod, opcdefault from pg_opclass where opcintype = 'pg_lsn'::regtype order by oid;
+--
+columns: opcname (name 19) | opcmethod (oid 26) | opcdefault (bool 16)
+row: pg_lsn_ops | 403 | t
+row: pg_lsn_ops | 405 | t
+row: pg_lsn_minmax_ops | 3580 | t
+row: pg_lsn_minmax_multi_ops | 3580 | f
+row: pg_lsn_bloom_ops | 3580 | f
+tag: SELECT 5
+
+=== #96 (line 97)
+drop view wal_gaps;
+--
+tag: DROP VIEW
+
+=== #97 (line 98)
+drop domain low_lsn;
+--
+tag: DROP DOMAIN
+
+=== #98 (line 99)
+drop table wal_marks;
+--
+tag: DROP TABLE

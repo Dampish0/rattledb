@@ -12,6 +12,16 @@ pub(crate) fn row_type(relation: u32) -> u32 {
     0
 }
 
+/// The system relation whose row type is `oid`, or 0.
+pub(crate) fn of_row_type(oid: u32) -> u32 {
+    static ROWS: std::sync::OnceLock<BTreeMap<u32,u32>> = std::sync::OnceLock::new();
+    let rows = ROWS.get_or_init(|| metadata::COMPOSITES.lines().map(|line| {
+        let mut f = line.split('|');
+        (int(f.next().unwrap_or("")),int(f.nth(1).unwrap_or("")))
+    }).collect());
+    rows.get(&oid).copied().unwrap_or(0)
+}
+
 /// PostgreSQL implements both sides of an FK with internal triggers.
 /// psql and pg_dump use this flag to decide whether to query constraints.
 pub(crate) fn has_triggers(db:&Engine,t:&Table) -> bool {
@@ -37,6 +47,7 @@ pub(crate) fn class(db: &Engine,rows: &mut Rows,t: &Table,index: Option<&Index>)
             (t.oid,t.name.as_str(),kind,t.columns.len(),method)
         }
     };
+    if !rows.takes_id("oid",oid) || !rows.takes_name("relname",name) { return; }
     // ANALYZE and VACUUM leave the row count; an index shares its table's count.
     let (pages,tuples) = match db.objects.statistics.relations.get(&t.oid).or_else(|| db.temporary.stats.relations.get(&t.oid)) {
         Some(s) if matches!(kind,"r"|"i"|"m") => (if kind=="i" { s.relpages.min(1) } else { s.relpages },f64::from(s.reltuples)),
@@ -64,30 +75,27 @@ pub(crate) fn declared_type(db: &Engine,c: &ColumnDef) -> u32 { declared(db,c.ty
 
 /// The OID of a type or, if it is written as one, of the domain or its array.
 pub(crate) fn declared(db: &Engine,ty: Type,domain: u32) -> u32 {
-    if domain == 0 { return ty.oid(); }
+    if domain == 0 { return db.type_oid(ty); }
     if builtin_domains::is(domain) { return builtin_domains::wire_oid(domain,ty.element().is_some()); }
     let array = ty.element().is_some() && db.domain_chain(domain).first().map_or(false,|(_,_,d)| d.ty.element().is_none());
     domain.saturating_add(u32::from(array))
 }
 
-pub(crate) fn attribute(db: &Engine,rows: &mut Rows,oid: u32,n: usize,c: &ColumnDef,index: bool,lineage: (usize,bool)) {
+pub(crate) fn attribute(db: &Engine,rows: &mut Rows,oid: u32,n: usize,c: &ColumnDef,index: bool,lineage: (usize,bool),missing: Option<&Value>) {
     let at = n.saturating_add(1);
-    let (ty,len) = wire(oid,column_number(n)).unwrap_or_else(|| {
-        let ty = declared_type(db,c);
-        (ty,if builtin_domains::is_wire(ty) { builtin_domains::size(ty) } else { c.ty.size() })
-    });
-    let len = if matches!(db.objects.types.get(&ty).map(|t| &t.kind),Some(named::Data::Enum(_))) { 4 } else { len };
-    let align = match len { 1 => "c", 2 => "s", 8 => "d", _ => "i" };
+    let ty = wire(oid,column_number(n)).map_or_else(|| declared_type(db,c),|w| w.0);
+    let shape = physical::of(db,ty);
     let storage = match c.physical.storage {
         b'p' => "p", b'e' => "e", b'x' => "x", b'm' => "m",
-        _ => if matches!(ty,650|869|1700) { "m" } else if len < 0 { "x" } else { "p" },
+        _ => shape.storage,
     };
     rows.push(&[("attrelid",id(oid)),("attacl",db.acl_value(oid,"table",&c.name).unwrap_or(N)),("attname",text(&c.name)),("atttypid",id(ty)),("attnum",num(at)),
-        ("attlen",I(i32::from(len))),("attcacheoff",I(-1)),("atttypmod",I(c.typmod())),("attndims",I(i32::from(c.dimensions))),
-        ("attbyval",B(matches!(len,1|2|4|8))),("attalign",text(align)),("attstorage",text(storage)),
+        ("attlen",I(i32::from(shape.len))),("attcacheoff",I(-1)),("atttypmod",I(c.typmod())),("attndims",I(i32::from(c.dimensions))),
+        ("attbyval",B(shape.by_value)),("attalign",text(shape.align)),("attstorage",text(storage)),
         ("attcompression",text(match c.physical.compression { b'p' => "p", b'l' => "l", _ => "" })),("attoptions",parameters::shown(&c.physical.options)),("attnotnull",B(!index && c.not_null)),("atthasdef",B(!index && (c.default.is_some() || c.generated.is_some()) && c.identity.is_none())),
-        ("attidentity",text(match (index,c.identity) { (false,Some(true))=>"a",(false,Some(false))=>"d",_=>"" })),("attgenerated",text(if !index && c.generated.is_some() {"s"} else {""})),("attislocal",B(lineage.1)),("attinhcount",num(lineage.0)),
-        ("attcollation",id(if c.collation != 0 { c.collation } else if c.ty.is_text() { 100 } else { 0 }))]);
+        ("attidentity",text(match (index,c.identity) { (false,Some(true))=>"a",(false,Some(false))=>"d",_=>"" })),("atthasmissing",B(missing.is_some())),("attmissingval",missing.map_or(N,|v| activity::slot_text(std::slice::from_ref(v)))),
+        ("attgenerated",text(if !index && c.generated.is_some() {"s"} else {""})),("attislocal",B(lineage.1)),("attinhcount",num(lineage.0)),
+        ("attcollation",id(if ty == 18 { 0 } else if c.collation != 0 { c.collation } else if c.ty.is_text() { 100 } else { 0 }))]);
 }
 
 /// PostgreSQL 17 default B-tree operator classes, including the shared
@@ -100,7 +108,7 @@ pub(crate) fn opclass(ty:Type) -> u32 {
         16=>10003,17=>10006,20=>3124,21=>1979,23=>1978,25|1043=>3126,
         700=>10012,701=>3123,774=>10026,829=>10024,650|869=>10015,
         1042=>10004,1082=>3122,1083=>10038,1114=>3128,1184=>3127,
-        1186=>10022,1266=>10041,1700=>3125,2950=>10065,3802=>10088,
+        1186=>10022,1266=>10041,1700=>3125,2950=>10065,3802=>10088,3220=>10067,5069=>10053,
         _=>0,
     }
 }
@@ -119,6 +127,8 @@ pub(crate) fn indexes(db: &Engine,rows: &mut Rows,t: &Table,x: &Index) {
     let opts = &x.extra.options;
     match rows.table.name.as_str() {
         "pg_class" => class(db,rows,t,Some(x)),
+        "pg_attribute" if !rows.takes_id("attrelid",x.oid) => {}
+        "pg_index" if !rows.takes_id("indexrelid",x.oid) || !rows.takes_id("indrelid",t.oid) => {}
         "pg_attribute" => for ((n,&k),name) in x.keys.iter().chain(&x.extra.include).enumerate()
                 .zip(db.key_names(t,&x.keys,&x.extra)) {
             let mut column = match (t.columns.get(k),x.extra.expressions.get(&n)) {
@@ -128,7 +138,7 @@ pub(crate) fn indexes(db: &Engine,rows: &mut Rows,t: &Table,x: &Index) {
                 _ => continue,
             };
             column.name = name;
-            attribute(db,rows,x.oid,n,&column,true,(0,true));
+            attribute(db,rows,x.oid,n,&column,true,(0,true),None);
         }
         "pg_indexes" => rows.push(&[("schemaname",text(db.space_name(t.schema))),("tablename",text(&t.name)),
             ("indexname",name),("indexdef",text(&indexdef(db,t,x,false)))]),
@@ -165,51 +175,84 @@ pub(crate) fn indexes(db: &Engine,rows: &mut Rows,t: &Table,x: &Index) {
 }
 
 /// Whether an extension adds the type.
-fn added(ty: Type) -> bool { matches!(ty,Type::Citext | Type::Hstore) || crate::ltree_ext::owns(ty) }
+pub(super) fn added(ty: Type) -> bool { matches!(ty,Type::Citext | Type::Hstore) || crate::ltree_ext::owns(ty) }
 
 /// The schema and name of the user's type that `information_schema` reports
 /// for a column: an enum's, a composite's or a range's, also under a domain,
 /// and for an array the element's.
-fn own_type(db: &Engine,c: &ColumnDef) -> Option<(String,String)> {
+pub(super) fn own_type(db: &Engine,c: &ColumnDef) -> Option<(String,String)> {
     let oid = declared_type(db,c);
     let array = c.ty.element().is_some();
+    if let (0,Type::Named(id)) = (c.domain,c.ty.element().unwrap_or(c.ty)) {
+        if let Some(t) = db.tables.of(id) { return Some((db.space_name(t.schema).to_string(),t.name.clone())); }
+    }
     let mut found = if array { db.objects.types.get(&types::element_oid(oid)).or_else(|| db.objects.types.get(&oid)) }
         else { db.objects.types.get(&oid) }?;
-    // A domain reports its base type, an array of domains the domain.
-    if let (false,named::Data::Domain(d)) = (array,&found.kind) {
-        let Type::Named(base) = d.ty else { return None; };
-        found = db.objects.types.get(&base)?;
+    // A domain reports the type it is over, an array of domains the domain.
+    if let (Some(d),named::Data::Domain(domain)) = (domain_over(db,c),&found.kind) {
+        found = match (db.objects.types.get(&domain.parent),d.ty.element().unwrap_or(d.ty)) {
+            (Some(parent),_) => parent,
+            (None,Type::Named(base)) => db.objects.types.get(&base)?,
+            _ => return None,
+        };
     }
     Some((db.space_name(found.schema).to_string(),found.name.clone()))
+}
+
+/// The domain that a column has, but not the one it is an array of.
+fn domain_over<'a>(db: &'a Engine,c: &ColumnDef) -> Option<&'a named::Domain> {
+    match db.objects.types.get(&builtin_domains::user(c.domain)).map(|t| &t.kind) {
+        Some(named::Data::Domain(d)) if d.ty == c.ty => Some(d),
+        _ => None,
+    }
+}
+
+/// How large the values of a column can be, as the information schema tells.
+/// A domain over a domain, `nested`, says nothing about the base type.
+pub(super) fn measures(c: &ColumnDef,nested: bool) -> Vec<(&'static str,Value)> {
+    if nested { return Vec::new(); }
+    let (precision,scale,radix) = match c.ty {
+        Type::Int2 => (I(16),I(0),I(2)), Type::Float4 => (I(24),N,I(2)),
+        Type::Int4 => (I(32),I(0),I(2)), Type::Int8 => (I(64),I(0),I(2)),
+        Type::Float8 => (I(53),N,I(2)),
+        Type::Numeric => match c.max_length {
+            Some(raw) => { let (p,s) = bind::precision(raw); (I(p),I(s),I(10)) }
+            None => (N,N,I(10)),
+        }
+        _ => (N,N,N),
+    };
+    let typmod = c.typmod();
+    let (seconds,interval_type) = match c.ty {
+        t if bind::timed(t) => (I(if typmod < 0 { 6 } else { typmod }),N),
+        Type::Interval => {
+            let p = if typmod < 0 { types::INTERVAL_ANY_PRECISION } else { typmod & types::INTERVAL_ANY_PRECISION };
+            let mut words = if typmod < 0 { String::new() } else { types::interval_fields(typmod).to_ascii_uppercase() };
+            if !words.is_empty() && p != types::INTERVAL_ANY_PRECISION { words = format!("{}({})",words,p); }
+            (I(if p == types::INTERVAL_ANY_PRECISION { 6 } else { p }), if words.is_empty() { N } else { text(&words) })
+        }
+        Type::Date => (I(0),N),
+        _ => (N,N),
+    };
+    // An `oid` is stored as a number, but it isn't one to SQL.
+    let own = builtin_domains::is(c.domain);
+    let (precision,scale,radix) = if own { (N,N,N) } else { (precision,scale,radix) };
+    let string = c.ty.is_text() && !own;
+    let len = if string || c.ty.is_bits() { c.max_length } else { None };
+    let bytes = match len {
+        _ if !string => N,
+        Some(n) => n.checked_mul(4).map_or(N,num),
+        None => I(1 << 30),
+    };
+    vec![("datetime_precision",seconds),("interval_type",interval_type),("character_maximum_length",len.map_or(N,num)),
+        ("character_octet_length",bytes),("numeric_precision",precision),("numeric_scale",scale),("numeric_precision_radix",radix)]
 }
 
 pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]) {
     let updatable = t.view.as_ref().map(|_| db.updatable(t,false,16).1);
     for (n,c) in t.columns.iter().enumerate() {
-        let (precision,scale,radix) = match c.ty {
-            Type::Int2 => (I(16),I(0),I(2)), Type::Float4 => (I(24),N,I(2)),
-            Type::Int4 => (I(32),I(0),I(2)), Type::Int8 => (I(64),I(0),I(2)),
-            Type::Float8 => (I(53),N,I(2)),
-            Type::Numeric => match c.max_length {
-                Some(raw) => { let (p,s) = bind::precision(raw); (I(p),I(s),I(10)) }
-                None => (N,N,I(10)),
-            }
-            _ => (N,N,N),
-        };
-        let typmod = c.typmod();
-        let (seconds,interval_type) = match c.ty {
-            t if bind::timed(t) => (I(if typmod < 0 { 6 } else { typmod }),N),
-            Type::Interval => {
-                let p = if typmod < 0 { types::INTERVAL_ANY_PRECISION } else { typmod & types::INTERVAL_ANY_PRECISION };
-                let mut words = if typmod < 0 { String::new() } else { types::interval_fields(typmod).to_ascii_uppercase() };
-                if !words.is_empty() && p != types::INTERVAL_ANY_PRECISION { words = format!("{}({})",words,p); }
-                (I(if p == types::INTERVAL_ANY_PRECISION { 6 } else { p }), if words.is_empty() { N } else { text(&words) })
-            }
-            Type::Date => (I(0),N),
-            _ => (N,N),
-        };
         let own = own_type(db,c);
-        let len = if c.ty.is_text() || c.ty.is_bits() { c.max_length } else { None };
+        let over = domain_over(db,c);
+        let nested = over.map_or(false,|d| builtin_domains::user(d.parent) != 0);
         let mut fields = base.to_vec();
         if let Some(always) = c.identity {
             fields.push(("identity_generation",text(if always {"ALWAYS"} else {"BY DEFAULT"})));
@@ -217,25 +260,26 @@ pub(crate) fn columns(db:&Engine,rows: &mut Rows,t: &Table,base: &[(&str,Value)]
                 fields.extend([("identity_start",text(&s.start.to_string())),("identity_increment",text(&s.step.to_string())),
                     ("identity_maximum",text(&s.max.to_string())),("identity_minimum",text(&s.min.to_string())),("identity_cycle",yn(s.cycle))]);
             }
+        } else { fields.push(("identity_cycle",yn(false))); }
+        if let (Some(_),Some(t)) = (over,db.objects.types.get(&c.domain)) {
+            fields.extend([("domain_catalog",text(&db.settings.database)),("domain_schema",text(db.space_name(t.schema))),
+                ("domain_name",text(&t.name))]);
         }
         if let Some((space,name)) = db.collation_name(c.collation) {
             fields.extend([("collation_catalog",text(&db.settings.database)),("collation_schema",text(&space)),("collation_name",text(&name))]);
         }
         fields.extend([
             ("column_name",text(&c.name)),("ordinal_position",num(n.saturating_add(1))),
-            ("column_default",default_sql(db,t,n,c,false).map(Value::Text).unwrap_or(N)),("is_nullable",yn(!c.not_null)),
+            ("column_default",default_sql(db,t,n,c,false).map(Value::Text).unwrap_or(N)),("is_nullable",yn(!(c.not_null || over.map_or(false,|d| d.required)))),
             ("data_type",text(if c.ty.element().is_some() {"ARRAY"} else if added(c.ty) || own.is_some() {"USER-DEFINED"}
-                else {builtin_domains::label(c.domain).unwrap_or_else(|| c.ty.name())})),
+                else {builtin_domains::shown(c.domain).unwrap_or_else(|| c.ty.name())})),
             ("udt_name",text(&own.as_ref().map(|u| u.1.clone()).or_else(|| builtin_domains::label(c.domain).map(str::to_string))
                 .map_or_else(|| c.ty.internal_name().to_string(),|n| if c.ty.element().is_some() { format!("_{}",n) } else { n }))),
             ("udt_schema",text(own.as_ref().map_or(if added(c.ty.element().unwrap_or(c.ty)) {"public"} else {"pg_catalog"},|u| u.0.as_str()))),
-            ("datetime_precision",seconds),("interval_type",interval_type),
-            ("character_maximum_length",len.map(num).unwrap_or(N)),
-            ("character_octet_length",len.filter(|_| c.ty.is_text()).and_then(|n| n.checked_mul(4)).map(num).unwrap_or(N)),
-            ("numeric_precision",precision),("numeric_scale",scale),("numeric_precision_radix",radix),
             ("is_identity",yn(c.identity.is_some())),("is_generated",text(if c.generated.is_some() {"ALWAYS"} else {"NEVER"})),
             ("generation_expression",generated(db,t,c).map_or(N,Value::Text)),("is_updatable",yn(updatable.as_ref().map_or(true,|u| u.contains(&n)))),
             ("is_self_referencing",yn(false)),("dtd_identifier",text(&n.saturating_add(1).to_string()))]);
+        fields.extend(measures(c,nested));
         rows.push(&fields);
     }
 }
@@ -342,6 +386,13 @@ pub(crate) fn sequence_rows(db:&Engine, rows:&mut Rows, s:&sequence::Sequence) -
             ("relfilenode",id(s.heap)),("reltablespace",id(0)),("relpages",I(1)),("reltuples",Value::Float8(1.0)),
             ("relallvisible",I(0)),("reltoastrelid",id(0)),("relpersistence",text(if s.schema==temporary::TEMP {"t"} else if owner.map_or(false,|(t,..)| t.unlogged) {"u"} else {"p"})),("relnatts",I(3)),
             ("relchecks",I(0)),("relispopulated",B(true)),("relreplident",text("n")),("relrewrite",id(0))]),
+        "pg_attribute" if rows.takes_id("attrelid",s.id) => for (n,name,ty,len,align) in [(1,"last_value",20,8,"d"),(2,"log_cnt",20,8,"d"),(3,"is_called",16,1,"c")] {
+            rows.push(&[("attrelid",id(s.id)),("attname",text(name)),("atttypid",id(ty)),("attnum",I(n)),("attlen",I(len)),
+                ("attcacheoff",I(-1)),("atttypmod",I(-1)),("attndims",I(0)),("attbyval",B(true)),("attalign",text(align)),
+                ("attstorage",text("p")),("attcompression",text("")),("attnotnull",B(true)),("attidentity",text("")),
+                ("attgenerated",text("")),("attislocal",B(true)),("attinhcount",I(0)),("attcollation",id(0))]);
+            if n == 3 { physical::system_columns(rows,s.id); }
+        },
         "pg_sequence" => rows.push(&[("seqrelid",id(s.id)),("seqtypid",id(ty.oid())),("seqstart",L(s.start)),
             ("seqincrement",L(s.step)),("seqmax",L(s.max)),("seqmin",L(s.min)),("seqcache",L(s.cache)),("seqcycle",B(s.cycle))]),
         "pg_sequences" => {
@@ -374,9 +425,33 @@ pub(crate) fn ordinals(keys:&[usize]) -> Value {
     text(&format!("{{{}}}",keys.iter().map(|n| n.saturating_add(1).to_string()).collect::<Vec<_>>().join(",")))
 }
 
+/// The columns that a CHECK or foreign key uses, or for the latter also its
+/// table: to the information schema a foreign key uses what it references.
+fn usage(db: &Engine,rows: &mut Rows,t: &Table,r: &constraints::Rule) -> Result<(),SqlError> {
+    let (used,names) = match &r.test {
+        constraints::Test::Check(expr) => (t,constraints::references(&db.bound_check(t,expr)?).into_iter()
+            .filter_map(|i| t.columns.get(i)).map(|c| c.name.clone()).collect::<Vec<_>>()),
+        constraints::Test::Foreign(f) => (db.tables.get(&f.parent).ok_or_else(no_transaction)?,f.keys.clone()),
+    };
+    let database = text(&db.settings.database);
+    let row = [("table_catalog",database.clone()),("table_schema",text(db.space_name(used.schema))),("table_name",text(&used.name)),
+        ("constraint_catalog",database),("constraint_schema",text(db.space_name(t.schema))),("constraint_name",text(&r.name))];
+    if rows.table.name == "constraint_table_usage" {
+        if matches!(r.test,constraints::Test::Foreign(_)) { rows.push(&row); }
+        return Ok(());
+    }
+    for name in &names {
+        let mut row = row.to_vec();
+        row.push(("column_name",text(name)));
+        rows.push(&row);
+    }
+    Ok(())
+}
+
 /// pg_constraint and the information schema use the same ordinal mapping.
 pub(crate) fn rule_rows(db:&Engine, rows:&mut Rows, t:&Table) -> Result<(),SqlError> {
     let view = rows.table.name.as_str();
+    if view=="pg_constraint" && !rows.takes_id("conrelid",t.oid) { return Ok(()); }
     let schema = db.space_name(t.schema);
     let database = &db.settings.database;
     let base = [("constraint_catalog",text(database)),("constraint_schema",text(schema)),
@@ -397,6 +472,7 @@ pub(crate) fn rule_rows(db:&Engine, rows:&mut Rows, t:&Table) -> Result<(),SqlEr
             ("condeferrable",B(mode.is_some())),("condeferred",B(mode==Some(true))),
             ("is_deferrable",yn(mode.is_some())),("initially_deferred",yn(mode==Some(true))),("enforced",yn(true))]);
         if view=="table_constraints" { rows.push(&fields); continue; }
+        if matches!(view,"constraint_column_usage"|"constraint_table_usage") { usage(db,rows,t,r)?; continue; }
         let above = db.parent(t).and_then(|p| db.model(p,r)).map(|p| p.oid);
         let (count,own) = if t.part.inherits.is_empty() { (usize::from(above.is_some()),above.is_none()) }
             else if fk { (0,true) } else { db.rule_lineage(t,&r.name) };

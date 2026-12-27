@@ -98,6 +98,7 @@ impl Engine {
         let stamp = |n: u64| if n == 0 { N } else {
             types::Temporal::recv(types::TimeKind::Timestamptz, &n.to_be_bytes()).map(Value::Temporal).unwrap_or(N)
         };
+        let at = |s: &str| types::lsn::parse(s).map_or(N,Value::Lsn);
         let all = self.sec().has(self.uid(), 3375, "usage");
         if name == "pg_stat_archiver" {
             let s = node.archiver_stats()?;
@@ -110,11 +111,21 @@ impl Engine {
             if let Some(r) = node.receiver()? {
                 if !all { rows.push(&[("pid",I(2000000001))]); return Ok(()); }
                 rows.push(&[("pid",I(2000000001)),("status",text("streaming")),
-                    ("receive_start_lsn",Value::Text(repl::lsn(r.start))),("receive_start_tli",I(r.timeline as i32)),
-                    ("written_lsn",Value::Text(repl::lsn(r.written))),("flushed_lsn",Value::Text(repl::lsn(r.flushed))),
+                    ("receive_start_lsn",Value::Lsn(r.start)),("receive_start_tli",I(r.timeline as i32)),
+                    ("written_lsn",Value::Lsn(r.written)),("flushed_lsn",Value::Lsn(r.flushed)),
                     ("received_tli",I(r.timeline as i32)),("last_msg_send_time",stamp(r.sent)),
-                    ("last_msg_receipt_time",stamp(r.receipt)),("latest_end_lsn",Value::Text(repl::lsn(r.latest))),
+                    ("last_msg_receipt_time",stamp(r.receipt)),("latest_end_lsn",Value::Lsn(r.latest)),
                     ("slot_name",r.slot.map_or(N,Value::Text)),("sender_host",Value::Text(r.host)),("sender_port",I(r.port))]);
+            }
+            return Ok(());
+        }
+        if name == "pg_replication_slots" {
+            for s in node.slots()? {
+                rows.push(&[("slot_name",Value::Text(s.name)),("slot_type",text("physical")),("temporary",B(s.temporary)),
+                    ("active",B(s.active.is_some())),("active_pid",s.active.map_or(N,|pid| I(pid as i32))),
+                    ("restart_lsn",s.restart.map_or(N,Value::Lsn)),("wal_status",text(if s.lost { "lost" } else { "reserved" })),
+                    ("safe_wal_size",s.spare.map_or(N,Value::Int8)),("two_phase",B(false)),
+                    ("invalidation_reason",if s.lost { text("wal_removed") } else { N }),("conflicting",N),("failover",B(false)),("synced",B(false))]);
             }
             return Ok(());
         }
@@ -136,8 +147,8 @@ impl Engine {
             if name == "pg_stat_replication" {
                 let Some(p) = senders.iter().find(|p| p.pid == r.pid) else { continue; };
                 if visible {
-                    fields.extend_from_slice(&[("state",text(&p.state)),("sync_state",text(&p.sync)),("sent_lsn",text(&p.sent)),
-                        ("write_lsn",text(&p.write)),("flush_lsn",text(&p.flush)),("replay_lsn",text(&p.apply)),
+                    fields.extend_from_slice(&[("state",text(&p.state)),("sync_state",text(&p.sync)),("sent_lsn",at(&p.sent)),
+                        ("write_lsn",at(&p.write)),("flush_lsn",at(&p.flush)),("replay_lsn",at(&p.apply)),
                         ("reply_time",stamp(p.reply)),("sync_priority",I(if p.sync == "async" { 0 } else { 1 }))]);
                 }
             } else if visible {

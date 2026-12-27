@@ -20,7 +20,7 @@ pub fn reg_value(ty: Type, oid: u32) -> Value {
         None if oid == 0 => "-".to_string(),
         None => oid.to_string(),
     };
-    Value::Enum(ty.oid(), oid, label)
+    Value::Enum(ty.oid(), oid, label.into())
 }
 
 /// A written name's parts, in lower case unless quoted.

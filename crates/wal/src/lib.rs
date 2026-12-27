@@ -2,6 +2,7 @@
 //! Append, transaction links and page LSNs use exclusive record ends.
 
 mod control;
+mod pace;
 mod reader;
 mod record;
 mod recovery;
@@ -10,8 +11,8 @@ mod writer;
 
 pub use control::Control;
 pub use reader::Reader;
-pub use record::{Kind, Record, MAX_RECORD};
-pub use recovery::{replay_range, checkpoint, checkpoint_and_prune, recover, recover_with_segment_size, RecoveryHandler, RecoveryReport};
+pub use record::{Kind, PageFrame, Record, MAX_RECORD};
+pub use recovery::{replay_range, begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_with_segment_size, RecoveryHandler, RecoveryReport};
 pub use segment::DEFAULT_SEGMENT_SIZE;
 pub use writer::Wal;
 

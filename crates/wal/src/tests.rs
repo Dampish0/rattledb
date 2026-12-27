@@ -113,6 +113,63 @@ fn cross_segments() {
     assert!(ok(reader.next_record()).is_none());
 }
 
+/// A page that was encoded beforehand is the same record as one that is
+/// encoded when it's appended.
+#[test]
+fn pages_encoded_beforehand() {
+    let dir = scratch("frames");
+    let wal = ok(Wal::with_segment_size(&dir, 16384));
+    let mut expected = Vec::new();
+    for n in 0..200u32 {
+        let (head, body) = (vec![n as u8; (n % 5) as usize], vec![7; n as usize * 50]);
+        let payload = [head.as_slice(), body.as_slice()].concat();
+        let record = Record::new(0, 0, Kind::PageRedo { rel: 40, page_no: n, payload });
+        let frame = ok(PageFrame::new(40, n, &head, &body));
+        assert!(frame.bytes() == ok(record.encode()).as_slice());
+        expected.push((ok(wal.append_page(&frame)), record));
+    }
+    assert!(PageFrame::new(40, 1, &[], &vec![0; crate::record::MAX_RECORD]).is_err());
+    ok(wal.flush_to(ok(wal.end_lsn())));
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, 16384));
+    for pair in expected { assert!(ok(reader.next_record()) == Some(pair)); }
+    assert!(ok(reader.next_record()).is_none());
+}
+
+/// Records that make room for others reach the files, but count as flushed
+/// only after a sync, which a load doesn't wait for at every batch.
+#[test]
+fn room_without_a_sync() {
+    let dir = scratch("room");
+    let size = 64 * 1024 * 1024;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let mut ends = Vec::new();
+    let mut last = 0;
+    for i in 0..80 {
+        last = ok(wal.append(&logical(1, last, (1 << 20) + i)));
+        ends.push(last);
+        if i == 11 { assert!(ok(wal.flushed_lsn()) == 0 && ok(wal.sync_count()) == 0); }
+    }
+    let flushed = ok(wal.flushed_lsn());
+    assert!(flushed > 0 && flushed < last);
+    // One for each 16 MiB, and one for the segment that is full.
+    let calls = ok(wal.sync_count());
+    assert!(calls > 2 && calls < 8);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.flushed_lsn()) == last && ok(wal.sync_count()) == calls + 1);
+    ok(wal.flush_to(last));
+    assert!(ok(wal.sync_count()) == calls + 1);
+    drop(wal);
+    let reopened = ok(Wal::with_segment_size(&dir, size));
+    assert!(ok(reopened.flushed_lsn()) == last);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    let mut prev = 0;
+    for (i, end) in ends.into_iter().enumerate() {
+        assert!(ok(reader.next_record()) == Some((end, logical(1, prev, (1 << 20) + i))));
+        prev = end;
+    }
+    assert!(ok(reader.next_record()).is_none());
+}
+
 #[test]
 fn torn_tail() {
     let dir = scratch("torn");
@@ -160,6 +217,43 @@ fn shared_commits() {
     println!("4000 synchronous commits, {} segment sync_data calls", calls);
     assert!(ok(wal.flushed_lsn()) == 4000 * 26);
     assert!(calls > 0 && calls < 2000);
+}
+
+/// Threads that need a sync and threads that only need room hand the writing
+/// to each other. Nobody is forgotten, and nobody hears `Done` too early.
+#[test]
+fn commits_among_large_records() {
+    let dir = scratch("mixed");
+    let size = 64 * 1024 * 1024;
+    let wal = Arc::new(ok(Wal::with_segment_size(&dir, size)));
+    let mut threads = Vec::new();
+    for i in 0..8u64 {
+        let shared = Arc::clone(&wal);
+        threads.push(ok(std::thread::Builder::new().spawn(move || {
+            for j in 0..40 {
+                if i < 3 {
+                    ok(shared.append(&logical(i * 1000 + j + 1, 0, 700_000)));
+                } else {
+                    let end = ok(shared.commit(i * 1000 + j + 1, 0, true));
+                    assert!(ok(shared.flushed_lsn()) >= end);
+                }
+            }
+        })));
+    }
+    for handle in threads {
+        assert!(handle.join().is_ok());
+    }
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    assert!(ok(wal.flushed_lsn()) == end);
+    drop(wal);
+    let mut reader = ok(Reader::with_segment_size(&dir, 0, size));
+    let mut count = 0;
+    while let Some((at, _)) = ok(reader.next_record()) {
+        count += 1;
+        assert!(at <= end);
+    }
+    assert!(count == 8 * 40);
 }
 
 #[test]

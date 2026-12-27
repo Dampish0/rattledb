@@ -13,11 +13,17 @@ pub(super) struct Literals {
     text: BTreeMap<usize,(String,String)>,
     /// The pin of each user function and operator that's called.
     calls: BTreeMap<usize,String>,
+    /// The same of the operators alone, also by name: a BETWEEN has two at one place.
+    pins: BTreeMap<(usize,String),String>,
     /// The user operators that it uses, and the functions that it calls by name.
     operators: BTreeSet<u32>,
     direct: BTreeSet<u32>,
     /// The columns that each `*` or `t.*` stands for.
     stars: BTreeMap<usize,String>,
+    /// The fields that the `*` of each `(row).*` stands for.
+    spreads: BTreeMap<usize,Vec<String>>,
+    /// The fields that give a query's column its name.
+    labels: BTreeSet<usize>,
     /// The columns of the functions in FROM, with their types' OIDs.
     functions: BTreeMap<usize,Vec<(String,u32,i32)>>,
     /// The types that casts to user types name.
@@ -26,9 +32,17 @@ pub(super) struct Literals {
     reads: BTreeSet<(u32,i16)>,
     /// The OIDs of the types that its casts and literals have.
     has: BTreeSet<u32>,
+    /// What a call that only the catalog names stands for, over ready parts from the number on.
+    meanings: BTreeMap<usize,(usize,sql::Expr)>,
+    /// The fields of composite values that it reads, in order: the position,
+    /// the name, and the name of the stored call.
+    fields: Vec<(usize,String,String)>,
 }
 
 impl Literals {
+    pub fn fields(&self) -> &[(usize,String,String)] { &self.fields }
+    pub fn labels(&self) -> &BTreeSet<usize> { &self.labels }
+    pub fn into_fields(self) -> Vec<(usize,String,String)> { self.fields }
     pub fn operators(&self) -> &BTreeSet<u32> { &self.operators }
     pub fn direct(&self) -> &BTreeSet<u32> { &self.direct }
     pub fn call(&self,pos:usize) -> Option<&str> { self.calls.get(&pos).map(String::as_str) }
@@ -101,6 +115,11 @@ impl Pin {
     }
 }
 
+/// What follows an operator in stored text to say which user operator it is.
+fn operator_pin(symbol:&str,pin:&str) -> String {
+    format!(" \"{}{}:{}\" ",sql::lexer::OPERATOR_PIN,symbol,pin.strip_prefix(PIN).unwrap_or(pin))
+}
+
 /// The user functions that a stored expression calls.
 pub(super) fn calls(e:&sql::Expr) -> Vec<u32> {
     uses(e).into_iter().map(|u|u.0).filter(|&id|id>=16384).collect()
@@ -117,6 +136,34 @@ pub(super) fn uses(e:&sql::Expr) -> Vec<(u32,u32)> {
         views::children(e,&mut pending,&mut Vec::new());
     }
     found
+}
+
+impl Literals {
+    /// `text` with a pin after each of its user operators, or nothing if it
+    /// has none. When these were noted, `lead` bytes stood before the text.
+    pub(super) fn named(&self,text:&str,lead:usize) -> Result<Option<String>,SqlError> {
+        if self.pins.is_empty() { return Ok(None); }
+        let tokens=sql::lexer::tokenize(text)?;
+        let mut out=String::new();
+        let mut at=0usize;
+        for (i,token) in tokens.iter().enumerate() {
+            out.push_str(text.get(at..token.end).ok_or_else(no_transaction)?);
+            at=token.end;
+            self.follow(&mut out,&tokens,i,token.start.saturating_add(lead));
+        }
+        out.push_str(text.get(at..).ok_or_else(no_transaction)?);
+        Ok(Some(out).filter(|t|t!=text))
+    }
+
+    /// Write the pins of what was noted at `pos`, the token `i`, unless they
+    /// are there already.
+    fn follow(&self,out:&mut String,tokens:&[sql::lexer::Token],i:usize,pos:usize) {
+        if tokens.get(i.saturating_add(1)).map_or(false,|t|
+            matches!(&t.kind,sql::lexer::TokenKind::Word { text,quoted:true } if text.starts_with(sql::lexer::OPERATOR_PIN))) { return; }
+        for ((_,name),pin) in self.pins.range((pos,String::new())..(pos.saturating_add(1),String::new())) {
+            out.push_str(&operator_pin(name,pin));
+        }
+    }
 }
 
 impl Engine {
@@ -140,13 +187,45 @@ impl Engine {
         Ok(())
     }
 
+    /// Note what a field of a composite value is stored as.
+    pub(super) fn keep_field(&self,pos:usize,name:&str,stored:String) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.fields.push((pos,name.to_string(),stored)); }
+        }
+    }
+
+    /// Note a field that gives a query's column its name.
+    pub(super) fn note_label(&self,pos:usize) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.labels.insert(pos); }
+        }
+    }
+
+    /// Note the fields that the `*` of a `(row).*` stands for.
+    pub(super) fn note_spread(&self,pos:usize,names:Vec<String>) {
+        if names.is_empty() { return; }
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.spreads.insert(pos,names); }
+        }
+    }
+
     /// Note a call of a user function in the definition that's being written.
     pub(super) fn note_call(&self,pos:usize,pin:&Pin) {
         if let Ok(mut slot)=self.literals.try_borrow_mut() {
             if let Some(found)=slot.as_mut() {
                 found.calls.insert(pos,pin.write());
-                if pin.operator==0 { found.direct.insert(pin.oid); } else { found.operators.insert(pin.operator); }
+                if pin.operator==0 { found.direct.insert(pin.oid); return; }
+                found.operators.insert(pin.operator);
+                if let Some(o)=self.objects.operators.get(&pin.operator) { found.pins.insert((pos,o.name.clone()),pin.write()); }
             }
+        }
+    }
+
+    /// The operator at `pos` compares rows, so what was noted there are the
+    /// comparisons of their fields, which the definition doesn't name.
+    pub(super) fn forget_pins(&self,pos:usize) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.pins.retain(|k,_|k.0!=pos); }
         }
     }
 
@@ -180,6 +259,29 @@ impl Engine {
         let found=self.expression_type(t)?;
         self.note_type(t.position,found);
         Ok(found)
+    }
+
+    /// Note what a call that only the catalog names stands for.
+    pub(super) fn note_meaning(&self,pos:usize,first:usize,e:&sql::Expr) {
+        if let Ok(mut slot)=self.literals.try_borrow_mut() {
+            if let Some(found)=slot.as_mut() { found.meanings.insert(pos,(first,e.clone())); }
+        }
+    }
+
+    /// Replace the calls that only the catalog names with what they stand for,
+    /// as a stored expression has to bind without it.
+    fn pin_meanings(&self,e:&mut sql::Expr,bind:&impl Fn(&sql::Expr,Session) -> Result<Bound,SqlError>) {
+        if bind(e,None).is_ok() { return; }
+        let Ok((_,found))=self.noting(true,||bind(e,Some(self))) else { return; };
+        if found.meanings.is_empty() { return; }
+        let mut pending=vec![e];
+        while let Some(e)=pending.pop() {
+            if let Some((first,meaning))=found.meanings.get(&e.position) {
+                let args=match &mut e.kind { ExprKind::Function { args,.. }=>Some(std::mem::take(args)),_=>None };
+                if let Some(args)=args { *e=catalog_names::filled(meaning,*first,&args); }
+            }
+            views::children(e,&mut pending,&mut Vec::new());
+        }
     }
 
     /// Note the columns of a function in FROM.
@@ -279,31 +381,36 @@ impl Engine {
     pub(super) fn settle_expr(&self,e:&mut sql::Expr,bind:impl Fn(&sql::Expr,Session) -> Result<Bound,SqlError>)
         -> Result<BTreeMap<usize,String>,SqlError> {
         let mut edits=self.pin_casts(e);
+        self.pin_fields(e,&bind);
+        self.pin_meanings(e,&bind);
         if self.calls_user(e)? {
             let outer=self.defining_view.replace(true);
             let bound=self.noting(true,||bind(e,Some(self)));
             self.defining_view.set(outer);
-            let calls=bound?.1.calls;
+            let Literals { calls,pins,.. }=bound?.1;
             if calls.values().any(|c|Pin::read(c).map_or(false,|p|p.order.contains(&None))) {
                 return Err(SqlError::new("0A000",
                     "a stored expression can't skip a parameter by naming a later one".to_string()));
             }
             let mut pending=vec![&mut *e];
             while let Some(e)=pending.pop() {
-                if let Some(pin)=calls.get(&e.position) {
-                    // A user operator is stored as the call that it stands
-                    // for, which no search path reads differently. No source
-                    // is edited: text has no way to write such a call.
-                    let operands=match &e.kind {
-                        ExprKind::Binary { left,right,.. }=>Some(vec![(**left).clone(),(**right).clone()]),
-                        ExprKind::Unary { operand,.. }=>Some(vec![(**operand).clone()]),
-                        _=>None,
-                    };
-                    if let ExprKind::Function { name,.. }=&mut e.kind {
+                // A user operator is stored as the call that it stands for,
+                // which no search path reads differently.
+                let operator=match &e.kind {
+                    ExprKind::Binary { op,left,right }=>Some((op.symbol(),vec![(**left).clone(),(**right).clone()])),
+                    ExprKind::Unary { op,operand }=>Some((op.symbol(),vec![(**operand).clone()])),
+                    _=>None,
+                };
+                if let Some((symbol,args))=operator {
+                    let name=extension_schemas::operator_parts(symbol).1.to_string();
+                    if let Some(pin)=pins.get(&(e.position,name.clone())) {
+                        edits.entry(e.position).or_default().push_str(&operator_pin(&name,pin));
+                        e.kind=ExprKind::Function { name:pin.clone(),args,star:false,distinct:false,builtin:false };
+                    }
+                } else if let (Some(pin),ExprKind::Function { name,.. })=(calls.get(&e.position),&mut e.kind) {
+                    if !name.starts_with(PIN) {
                         *name=pin.clone();
                         edits.insert(e.position,pin.clone());
-                    } else if let Some(args)=operands {
-                        e.kind=ExprKind::Function { name:pin.clone(),args,star:false,distinct:false,builtin:false };
                     }
                 }
                 views::children(e,&mut pending,&mut Vec::new());
@@ -336,25 +443,38 @@ impl Engine {
     pub(super) fn settled(&self,t:&Table,e:&sql::Expr,clause:&'static str) -> Result<(sql::Expr,Bound),SqlError> {
         let mut e=e.clone();
         self.settle_expr(&mut e,|e,db|t.stored(e,clause,None,db))?;
-        // Without the database a user type is named `record` in an error.
-        let bound=t.stored(&e,clause,None,None).or_else(|error| match t.stored(&e,clause,None,Some(self)) {
-            Err(named) => Err(named),
-            Ok(_) => Err(error),
-        })?;
-        // Not in `stored`, which also reads definitions that older versions
-        // accepted.
+        let bound=self.stored_as(t,&e,clause,None)?;
         if matches!(clause,"index expression"|"index predicate"|"partition key expression")
-            && stored_types::text_conversion(&bound) { return Err(stored::volatility_error(clause)); }
+            && volatility::stable(&bound) { return Err(stored::volatility_error(clause)); }
         Ok((e,bound))
     }
 
-    pub(super) fn settle_generated(&self,t:&mut Table) -> Result<(),SqlError> {
+    /// `e` bound as it will be when it's read back, which is without the
+    /// database. Only with it are user types named in an error, and only it
+    /// knows which casts to them there are.
+    fn stored_as(&self,t:&Table,e:&sql::Expr,clause:&'static str,column:Option<&ColumnDef>) -> Result<Bound,SqlError> {
+        let named=t.stored(e,clause,column,Some(self));
+        match (t.stored(e,clause,column,None),named) {
+            (Ok(_),Err(error)) if error.code=="42846" => Err(error),
+            (Err(_),Err(error)) => Err(error),
+            (bound,_) => bound,
+        }
+    }
+
+    /// Of the generated columns, those that are `new` get the checks that
+    /// what an older version accepted may not pass.
+    pub(super) fn settle_generated(&self,t:&mut Table,new:impl Fn(usize) -> bool) -> Result<(),SqlError> {
         let mut done=Vec::new();
         for (i,c) in t.columns.iter().enumerate() {
             let Some(written)=c.generated.as_ref() else { continue; };
             let mut e=written.clone();
             // A rewritten operator changes the tree without an edit of the source.
             self.settle_expr(&mut e,|e,db|t.stored(e,"column generation expression",Some(c),db))?;
+            self.stored_as(t,&e,"column generation expression",Some(c))?;
+            // As in PostgreSQL, the conversion to the column's type may depend on settings.
+            if new(i) && t.stored(&e,"column generation expression",None,None).map_or(false,|b| volatility::stable(&b)) {
+                return Err(stored::volatility_error("column generation expression"));
+            }
             if e!=*written { done.push((i,e)); }
         }
         for (i,e) in done {
@@ -367,13 +487,16 @@ impl Engine {
     /// the whole statement, whose positions aren't those of the source.
     pub(super) fn settle_view(&self,src:&str,noted:Literals,bind:impl FnOnce(&sql::Select) -> Result<(),SqlError>)
         -> Result<String,SqlError> {
-        if noted.text.is_empty() && noted.stars.is_empty() { return Ok(src.to_string()); }
+        if noted.text.is_empty() && noted.stars.is_empty() && noted.spreads.is_empty() && noted.pins.is_empty() { return Ok(src.to_string()); }
         let Some(Statement::Select(s))=sql::parse_stored(src)?.pop() else { return Err(no_transaction()); };
         let ((),found)=self.noting(true,||bind(&s))?;
+        let tokens=sql::lexer::tokenize(src)?;
         let mut out=String::new();
+        // Where each token's text begins in the output.
+        let mut begins=Vec::new();
         let mut at=0;
         let mut star=false;
-        for token in sql::lexer::tokenize(src)? {
+        for (i,token) in tokens.iter().enumerate() {
             let mut edit=None;
             if let Some(list)=found.stars.get(&token.start) {
                 edit=Some(list.clone());
@@ -382,14 +505,53 @@ impl Engine {
             if let (Some((old,new)),sql::lexer::TokenKind::String(s))=(found.text.get(&token.start),&token.kind) {
                 if old==s { edit=Some(format!("'{}'",new)); }
             }
-            if let Some(text)=edit {
-                out.push_str(src.get(at..token.start).ok_or_else(no_transaction)?);
-                out.push_str(&text);
-                at=token.end;
-            } else if star { at=token.end; }
+            if !star || edit.is_some() { out.push_str(src.get(at..token.start).ok_or_else(no_transaction)?); }
+            begins.push(out.len());
+            if let Some(text)=edit { out.push_str(&text); }
+            else if !star {
+                out.push_str(src.get(token.start..token.end).ok_or_else(no_transaction)?);
+                found.follow(&mut out,&tokens,i,token.start);
+            }
+            at=token.end;
             if src.get(token.start..token.end)==Some("*") { star=false; }
+            let (Some(names),Some(first))=(found.spreads.get(&token.start),spread_base(&tokens,i)) else { continue; };
+            let Some(from)=begins.get(first).copied() else { continue; };
+            let Some(dot)=i.checked_sub(1).and_then(|n|begins.get(n)) else { continue; };
+            let base=out.get(from..*dot).ok_or_else(no_transaction)?.trim_end().to_string();
+            out.truncate(from);
+            let list:Vec<String>=names.iter().map(|n|format!("{}.{}",base,system::quote(n))).collect();
+            out.push_str(&list.join(", "));
         }
         out.push_str(src.get(at..).ok_or_else(no_transaction)?);
         Ok(out)
+    }
+}
+
+/// The first token of the value whose fields the `*` at `star` stands for.
+fn spread_base(tokens:&[sql::lexer::Token],star:usize) -> Option<usize> {
+    use sql::lexer::TokenKind::{Dot,LBracket,LParen,RBracket,RParen};
+    let mut i=star.checked_sub(2)?;
+    loop {
+        let round=match tokens.get(i)?.kind {
+            RParen => true,
+            RBracket => false,
+            // A name, which others may qualify, or a parameter.
+            _ => match i.checked_sub(1) {
+                Some(dot) if tokens.get(dot)?.kind==Dot => { i=dot.checked_sub(1)?; continue; }
+                _ => return Some(i),
+            },
+        };
+        let mut depth=0usize;
+        loop {
+            match tokens.get(i)?.kind {
+                RParen | RBracket => depth=depth.saturating_add(1),
+                LParen | LBracket => depth=depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth==0 { break; }
+            i=i.checked_sub(1)?;
+        }
+        if round { return Some(i); }
+        i=i.checked_sub(1)?;
     }
 }

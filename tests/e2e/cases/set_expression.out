@@ -1,0 +1,441 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema ge1;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path=ge1;
+--
+tag: SET
+
+=== #3 (line 4)
+create table p(a int, b int generated always as (a*2) stored, c int) partition by list(a);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table p1 partition of p for values in (1);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+create table p2 partition of p for values in (2);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into p(a) values (1),(2);
+--
+tag: INSERT 0 2
+
+=== #7 (line 8)
+alter table only p alter column b drop expression;
+--
+ERROR 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+
+=== #8 (line 9)
+alter table p1 alter column b drop expression;
+--
+ERROR 42P16 cannot drop generation expression from inherited column
+
+=== #9 (line 10)
+alter table p1 alter column b set expression as (a*5);
+--
+tag: ALTER TABLE
+
+=== #10 (line 11)
+alter table only p alter column b set expression as (a*4);
+--
+tag: ALTER TABLE
+
+=== #11 (line 12)
+alter table p alter column b set expression as (a*4);
+--
+tag: ALTER TABLE
+
+=== #12 (line 13)
+select * from p order by a;
+--
+columns: a (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 4 | NULL
+row: 2 | 8 | NULL
+tag: SELECT 2
+
+=== #13 (line 14)
+select * from only p1;
+--
+columns: a (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 4 | NULL
+tag: SELECT 1
+
+=== #14 (line 15)
+alter table p alter column b drop expression;
+--
+tag: ALTER TABLE
+
+=== #15 (line 16)
+insert into p values (1,7,8);
+--
+tag: INSERT 0 1
+
+=== #16 (line 17)
+select * from p order by 1,2;
+--
+columns: a (int4 23) | b (int4 23) | c (int4 23)
+row: 1 | 4 | NULL
+row: 1 | 7 | 8
+row: 2 | 8 | NULL
+tag: SELECT 3
+
+=== #17 (line 18)
+create table h(a int, b int generated always as (a*2) stored);
+--
+tag: CREATE TABLE
+
+=== #18 (line 19)
+create table h1() inherits(h);
+--
+tag: CREATE TABLE
+
+=== #19 (line 20)
+create table h2(b int generated always as (a*9) stored) inherits (h);
+--
+notice: NOTICE 00000 moving and merging column "b" with inherited definition
+tag: CREATE TABLE
+
+=== #20 (line 21)
+insert into h1(a) values (3);
+--
+tag: INSERT 0 1
+
+=== #21 (line 22)
+insert into h2(a) values (4);
+--
+tag: INSERT 0 1
+
+=== #22 (line 23)
+alter table h1 alter column b drop expression;
+--
+ERROR 42P16 cannot drop generation expression from inherited column
+
+=== #23 (line 24)
+alter table only h alter column b drop expression;
+--
+ERROR 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+
+=== #24 (line 25)
+alter table h alter column b set expression as (a+100);
+--
+tag: ALTER TABLE
+
+=== #25 (line 26)
+alter table h alter column b drop expression;
+--
+tag: ALTER TABLE
+
+=== #26 (line 27)
+create view v as select * from h;
+--
+tag: CREATE VIEW
+
+=== #27 (line 28)
+alter table v alter column b drop expression;
+--
+ERROR 42809 ALTER action ALTER COLUMN ... DROP EXPRESSION cannot be performed on relation "v"
+
+=== #28 (line 29)
+alter view v alter column b drop expression;
+--
+ERROR 42809 ALTER action ALTER COLUMN ... DROP EXPRESSION cannot be performed on relation "v"
+
+=== #29 (line 30)
+create sequence s;
+--
+tag: CREATE SEQUENCE
+
+=== #30 (line 31)
+alter table s alter column b drop expression;
+--
+ERROR 42809 ALTER action ALTER COLUMN ... DROP EXPRESSION cannot be performed on relation "s"
+
+=== #31 (line 32)
+alter table s alter column b set expression as (1);
+--
+ERROR 42809 ALTER action ALTER COLUMN ... SET EXPRESSION cannot be performed on relation "s"
+
+=== #32 (line 33)
+create table g(a int, b int generated always as (a*2) stored unique check (b < 100), c text);
+--
+tag: CREATE TABLE
+
+=== #33 (line 34)
+create index gi on g((b+1)) where b > 0;
+--
+tag: CREATE INDEX
+
+=== #34 (line 35)
+insert into g(a) values (1),(2),(60);
+--
+ERROR 23514 new row for relation "g" violates check constraint "g_b_check"
+
+=== #35 (line 36)
+insert into g(a) values (10),(20);
+--
+tag: INSERT 0 2
+
+=== #36 (line 37)
+create view gv as select b from g;
+--
+tag: CREATE VIEW
+
+=== #37 (line 38)
+alter table g alter column b set expression as (a*10);
+--
+ERROR 23514 check constraint "g_b_check" of relation "g" is violated by some row
+
+=== #38 (line 39)
+alter table g alter column b set expression as (1);
+--
+ERROR 23505 could not create unique index "g_b_key" [DETAIL: Key (b)=(1) is duplicated.]
+
+=== #39 (line 40)
+alter table g alter column b set expression as (a+5);
+--
+tag: ALTER TABLE
+
+=== #40 (line 41)
+select * from g order by 1;
+--
+columns: a (int4 23) | b (int4 23) | c (text 25)
+row: 10 | 15 | NULL
+row: 20 | 25 | NULL
+tag: SELECT 2
+
+=== #41 (line 42)
+set enable_seqscan=off;
+--
+tag: SET
+
+=== #42 (line 43)
+select * from g where b=25;
+--
+columns: a (int4 23) | b (int4 23) | c (text 25)
+row: 20 | 25 | NULL
+tag: SELECT 1
+
+=== #43 (line 44)
+select * from g where b+1=26 and b>0;
+--
+columns: a (int4 23) | b (int4 23) | c (text 25)
+row: 20 | 25 | NULL
+tag: SELECT 1
+
+=== #44 (line 45)
+alter table g alter column b set expression as (c);
+--
+ERROR 42804 column "b" is of type integer but default expression is of type text
+
+=== #45 (line 46)
+alter table g alter column b set expression as (nope);
+--
+ERROR 42703 column "nope" does not exist
+
+=== #46 (line 47)
+alter table g alter column b set expression as (sum(a));
+--
+ERROR 42803 aggregate functions are not allowed in column generation expressions
+
+=== #47 (line 48)
+alter table g alter column nope set expression as (1);
+--
+ERROR 42703 column "nope" of relation "g" does not exist
+
+=== #48 (line 49)
+alter table g alter column b set expression a+1;
+--
+ERROR 42601 syntax error at or near "a" [position 45]
+
+=== #49 (line 50)
+alter table g alter column b set expression as a+1;
+--
+ERROR 42601 syntax error at or near "a" [position 48]
+
+=== #50 (line 51)
+alter table g alter column ctid drop expression;
+--
+ERROR 0A000 cannot alter system column "ctid"
+
+=== #51 (line 52)
+alter table g alter b drop expression if exists;
+--
+tag: ALTER TABLE
+
+=== #52 (line 53)
+create table fk(b int references g(b));
+--
+tag: CREATE TABLE
+
+=== #53 (line 54)
+create table g2(a int, b int generated always as (a) stored references g(b));
+--
+tag: CREATE TABLE
+
+=== #54 (line 55)
+insert into g2(a) values (6);
+--
+ERROR 23503 insert or update on table "g2" violates foreign key constraint "g2_b_fkey"
+
+=== #55 (line 56)
+alter table g2 alter b set expression as (a+1);
+--
+tag: ALTER TABLE
+
+=== #56 (line 57)
+alter table g2 alter b set expression as (a+1), add constraint z check (a>0);
+--
+tag: ALTER TABLE
+
+=== #57 (line 58)
+insert into g values (7,7,'q');
+--
+tag: INSERT 0 1
+
+=== #58 (line 59)
+alter table g2 alter b set expression as (a+1);
+--
+tag: ALTER TABLE
+
+=== #59 (line 60)
+select * from g2;
+--
+columns: a (int4 23) | b (int4 23)
+tag: SELECT 0
+
+=== #60 (line 61)
+create trigger tr after update of b on g2 for each row execute function suppress_redundant_updates_trigger();
+--
+tag: CREATE TRIGGER
+
+=== #61 (line 62)
+alter table g2 alter b set expression as (a);
+--
+tag: ALTER TABLE
+
+=== #62 (line 63)
+alter table g2 alter b type bigint;
+--
+ERROR 0A000 cannot alter type of a column used in a trigger definition
+
+=== #63 (line 64)
+create table n(a int, b int generated always as (a) stored not null);
+--
+tag: CREATE TABLE
+
+=== #64 (line 65)
+insert into n values(1);
+--
+tag: INSERT 0 1
+
+=== #65 (line 66)
+alter table n alter b set expression as (null::int);
+--
+ERROR 23502 column "b" of relation "n" contains null values
+
+=== #66 (line 67)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #67 (line 68)
+alter table n alter b set expression as (a+3);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #68 (line 69)
+savepoint q;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #69 (line 70)
+alter table n alter b set expression as (a+4);
+--
+tag: ALTER TABLE
+transaction status: T
+
+=== #70 (line 71)
+select * from n;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 5
+tag: SELECT 1
+transaction status: T
+
+=== #71 (line 72)
+rollback to q;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #72 (line 73)
+select * from n;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 4
+tag: SELECT 1
+transaction status: T
+
+=== #73 (line 74)
+rollback;
+--
+tag: ROLLBACK
+
+=== #74 (line 75)
+select * from n;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 1
+tag: SELECT 1
+
+=== #75 (line 76)
+create domain dd as int check (value < 5);
+--
+tag: CREATE DOMAIN
+
+=== #76 (line 77)
+create table nd(a int, b dd generated always as (a) stored);
+--
+tag: CREATE TABLE
+
+=== #77 (line 78)
+insert into nd values (4);
+--
+tag: INSERT 0 1
+
+=== #78 (line 79)
+alter table nd alter b set expression as (a+1);
+--
+ERROR 23514 value for domain dd violates check constraint "dd_check"
+
+=== #79 (line 80)
+alter table nd alter b set expression as (a-1);
+--
+tag: ALTER TABLE
+
+=== #80 (line 81)
+select a,b::int from nd;
+--
+columns: a (int4 23) | b (int4 23)
+row: 4 | 3
+tag: SELECT 1
+
+=== #81 (line 82)
+drop schema ge1 cascade;
+--
+notice: NOTICE 00000 drop cascades to 13 other objects
+tag: DROP SCHEMA

@@ -1,0 +1,273 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+create schema ck;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 4)
+set search_path = ck;
+--
+tag: SET
+
+=== #3 (line 5)
+create type mood as enum ('sad', 'happy');
+--
+tag: CREATE TYPE
+
+=== #4 (line 6)
+create domain feeling as mood default 'sad';
+--
+tag: CREATE DOMAIN
+
+=== #5 (line 7)
+create table owner(id bigserial primary key, name varchar(20) not null default 'x', felt feeling);
+--
+tag: CREATE TABLE
+
+=== #6 (line 8)
+create table thing(id int primary key, owner bigint references owner, mood mood, constraint positive check (id > 0));
+--
+tag: CREATE TABLE
+
+=== #7 (line 9)
+create index thing_owner on thing (owner, mood);
+--
+tag: CREATE INDEX
+
+=== #8 (line 10)
+create view seen as select id, name from owner;
+--
+tag: CREATE VIEW
+
+=== #9 (line 11)
+create function twice(x int) returns int language sql as 'select x * 2';
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 12)
+create function twice(x text) returns text language sql as 'select x || x';
+--
+tag: CREATE FUNCTION
+
+=== #11 (line 13)
+comment on table thing is 'things';
+--
+tag: COMMENT
+
+=== #12 (line 14)
+select a.attname, format_type(a.atttypid, a.atttypmod), pg_get_expr(d.adbin, d.adrelid), a.attnotnull
+  from pg_attribute a left join pg_attrdef d on a.attrelid = d.adrelid and a.attnum = d.adnum
+  left join pg_type t on a.atttypid = t.oid left join pg_collation c on a.attcollation = c.oid and a.attcollation <> t.typcollation
+  where a.attrelid = 'owner'::regclass and a.attnum > 0 and not a.attisdropped order by a.attnum;
+--
+columns: attname (name 19) | format_type (text 25) | pg_get_expr (text 25) | attnotnull (bool 16)
+row: id | bigint | nextval('owner_id_seq'::regclass) | t
+row: name | character varying(20) | 'x'::character varying | t
+row: felt | feeling | NULL | f
+tag: SELECT 3
+
+=== #13 (line 18)
+select distinct i.relname, d.indisunique, d.indkey from pg_class t join pg_index d on t.oid = d.indrelid
+  join pg_class i on d.indexrelid = i.oid left join pg_namespace n on n.oid = t.relnamespace
+  where i.relkind in ('i', 'I') and t.relname = 'thing' and n.nspname = any (current_schemas(false)) order by i.relname;
+--
+columns: relname (name 19) | indisunique (bool 16) | indkey (? 22)
+row: thing_owner | f | 2 3
+row: thing_pkey | t | 1
+tag: SELECT 2
+
+=== #14 (line 21)
+select c.relname, c.relkind from pg_class c where c.oid in ('thing'::regclass, 'seen'::regclass) order by 1;
+--
+columns: relname (name 19) | relkind (char 18)
+row: seen | v
+row: thing | r
+tag: SELECT 2
+
+=== #15 (line 22)
+select c.relname, c.relkind from pg_class c where c.oid = any (array['thing'::regclass, 'owner_id_seq'::regclass]::oid[]) order by 1;
+--
+columns: relname (name 19) | relkind (char 18)
+row: owner_id_seq | S
+row: thing | r
+tag: SELECT 2
+
+=== #16 (line 23)
+select c.relname from pg_class c where c.relname in ('thing', 'owner', 'nothing') and c.relnamespace = 'ck'::regnamespace order by 1;
+--
+columns: relname (name 19)
+row: owner
+row: thing
+tag: SELECT 2
+
+=== #17 (line 24)
+select c.relname from pg_class c where c.relname = null;
+--
+columns: relname (name 19)
+tag: SELECT 0
+
+=== #18 (line 25)
+select c.relname, (select count(*) from pg_attribute a where a.attrelid = c.oid and a.attnum > 0) as columns,
+  (select string_agg(x.conname, ',' order by x.conname) from pg_constraint x where x.conrelid = c.oid and x.contype in ('p', 'f', 'c')) as rules,
+  exists (select 1 from pg_index i where i.indrelid = c.oid) as indexed
+  from pg_class c where c.relnamespace = 'ck'::regnamespace order by 1;
+--
+columns: relname (name 19) | columns (int8 20) | rules (text 25) | indexed (bool 16)
+row: owner | 3 | owner_pkey | t
+row: owner_id_seq | 3 | NULL | f
+row: owner_pkey | 1 | NULL | f
+row: seen | 2 | NULL | f
+row: thing | 3 | positive,thing_owner_fkey,thing_pkey | t
+row: thing_owner | 2 | NULL | f
+row: thing_pkey | 1 | NULL | f
+tag: SELECT 7
+
+=== #19 (line 29)
+select x.conname, t2.relname from pg_constraint x, pg_class t1, pg_class t2
+  where x.conrelid = t1.oid and x.confrelid = t2.oid and t1.relname = 'thing' and x.contype = 'f';
+--
+columns: conname (name 19) | relname (name 19)
+row: thing_owner_fkey | owner
+tag: SELECT 1
+
+=== #20 (line 31)
+select t.typname, t.typtype, t.typinput, b.typname as base, e.enumlabel from pg_type t left join pg_type b on b.oid = t.typbasetype
+  left join pg_enum e on e.enumtypid = coalesce(nullif(t.typbasetype, 0), t.oid)
+  where t.typname in ('mood', 'feeling') order by t.typname, e.enumsortorder;
+--
+columns: typname (name 19) | typtype (char 18) | typinput (? 24) | base (name 19) | enumlabel (name 19)
+row: feeling | d | domain_in | mood | sad
+row: feeling | d | domain_in | mood | happy
+row: mood | e | enum_in | NULL | sad
+row: mood | e | enum_in | NULL | happy
+tag: SELECT 4
+
+=== #21 (line 34)
+select t.typname from pg_type t where t.typinput = 'enum_in'::regproc and t.typnamespace = 'ck'::regnamespace;
+--
+columns: typname (name 19)
+row: mood
+tag: SELECT 1
+
+=== #22 (line 35)
+select t.typname, t.typinput from pg_type t where t.typinput = 'boolin'::regproc;
+--
+columns: typname (name 19) | typinput (? 24)
+row: bool | boolin
+tag: SELECT 1
+
+=== #23 (line 36)
+select p.proname, pg_get_function_arguments(p.oid) from pg_proc p where p.proname = 'twice' order by 2;
+--
+columns: proname (name 19) | pg_get_function_arguments (text 25)
+row: twice | x integer
+row: twice | x text
+tag: SELECT 2
+
+=== #24 (line 37)
+select p.proname from pg_proc p where p.oid = 'lower(text)'::regprocedure;
+--
+columns: proname (name 19)
+row: lower
+tag: SELECT 1
+
+=== #25 (line 38)
+select obj_description('thing'::regclass), d.description from pg_description d where d.objoid = 'thing'::regclass and d.objsubid = 0;
+--
+columns: obj_description (text 25) | description (text 25)
+row: things | things
+tag: SELECT 1
+
+=== #26 (line 39)
+select c.relname, k.n from (values (1, 'thing'), (2, 'none'), (3, null)) k(n, name) left join pg_class c on c.relname = k.name and c.relkind = 'r' order by k.n;
+--
+columns: relname (name 19) | n (int4 23)
+row: thing | 1
+row: NULL | 2
+row: NULL | 3
+tag: SELECT 3
+
+=== #27 (line 40)
+select k.name, c.relkind from pg_class c right join (values ('thing'), ('none')) k(name) on c.relname = k.name order by 1;
+--
+columns: name (text 25) | relkind (char 18)
+row: none | NULL
+row: thing | r
+tag: SELECT 2
+
+=== #28 (line 41)
+select count(*) > 1 from pg_class c full join (values ('thing')) k(name) on c.relname = k.name;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #29 (line 42)
+prepare cols(oid, text) as select attname from pg_attribute where attrelid = $1 and attname = $2;
+--
+tag: PREPARE
+
+=== #30 (line 43)
+execute cols('thing'::regclass, 'mood');
+--
+columns: attname (name 19)
+row: mood
+tag: SELECT 1
+
+=== #31 (line 44)
+execute cols('thing'::regclass, 'none');
+--
+columns: attname (name 19)
+tag: SELECT 0
+
+=== #32 (line 45)
+execute cols(null, 'mood');
+--
+columns: attname (name 19)
+tag: SELECT 0
+
+=== #33 (line 46)
+select table_name, column_name from information_schema.columns where table_schema = 'ck' and table_name = 'thing' order by ordinal_position;
+--
+columns: table_name (name 19) | column_name (name 19)
+row: thing | id
+row: thing | owner
+row: thing | mood
+tag: SELECT 3
+
+=== #34 (line 47)
+select 0::oid::text, 0::regclass::text, 0::regtype::text, 0::regproc::text, 0::regprocedure::text, 0::regrole::text,
+  0::regnamespace::text, 0::regcollation::text, 0::regoperator::text, 0::regconfig::text, 0::regclass::oid::text;
+--
+columns: text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25) | text (text 25)
+row: 0 | - | - | - | - | - | - | - | 0 | - | 0
+tag: SELECT 1
+
+=== #35 (line 49)
+select reloftype::text, reltype::oid::text, array[0, 1]::oid[]::text, format('%s', 0::oid) from pg_class where relname = 'thing_pkey';
+--
+columns: reloftype (text 25) | reltype (text 25) | array (text 25) | format (text 25)
+row: 0 | 0 | {0,1} | 0
+tag: SELECT 1
+
+=== #36 (line 50)
+select attname, atttypid, attnum, attlen, atttypmod, attbyval, attalign, attstorage, attnotnull, atthasdef, attisdropped, attislocal, attinhcount, attcollation
+  from pg_attribute where attrelid = 'ck.owner_id_seq'::regclass and attnum > 0 order by attnum;
+--
+columns: attname (name 19) | atttypid (oid 26) | attnum (int2 21) | attlen (int2 21) | atttypmod (int4 23) | attbyval (bool 16) | attalign (char 18) | attstorage (char 18) | attnotnull (bool 16) | atthasdef (bool 16) | attisdropped (bool 16) | attislocal (bool 16) | attinhcount (int2 21) | attcollation (oid 26)
+row: last_value | 20 | 1 | 8 | -1 | t | d | p | t | f | f | t | 0 | 0
+row: log_cnt | 20 | 2 | 8 | -1 | t | d | p | t | f | f | t | 0 | 0
+row: is_called | 16 | 3 | 1 | -1 | t | c | p | t | f | f | t | 0 | 0
+tag: SELECT 3
+
+=== #37 (line 52)
+set client_min_messages = warning;
+--
+tag: SET
+
+=== #38 (line 53)
+drop schema ck cascade;
+--
+tag: DROP SCHEMA

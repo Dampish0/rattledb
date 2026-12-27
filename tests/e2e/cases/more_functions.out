@@ -1,0 +1,241 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+SELECT array_fill(7, array[3]), array_fill('x'::text, array[2,2], array[0,5]), array_fill(null::int, array[2]), array_fill(1, '{}'::int[]);
+--
+columns: array_fill (? 1007) | array_fill (? 1009) | array_fill (? 1007) | array_fill (? 1007)
+row: {7,7,7} | [0:1][5:6]={{x,x},{x,x}} | {NULL,NULL} | {}
+tag: SELECT 1
+
+=== #2 (line 3)
+SELECT array_fill(1, '[0:1]={2,2}'::int[]), array_fill(1, array[2], '[0:0]={3}'::int[]), pg_typeof(array_fill(1.5, array[1])), array_fill(1, array[0]);
+--
+columns: array_fill (? 1007) | array_fill (? 1007) | pg_typeof (? 2206) | array_fill (? 1007)
+row: {{1,1},{1,1}} | [3:4]={1,1} | numeric[] | {}
+tag: SELECT 1
+
+=== #3 (line 4)
+SELECT array_fill(1, null);
+--
+ERROR 22004 dimension array or low bound array cannot be null
+
+=== #4 (line 5)
+SELECT array_fill(1, array[2], null);
+--
+ERROR 22004 dimension array or low bound array cannot be null
+
+=== #5 (line 6)
+SELECT array_fill(1, array[1,null]);
+--
+ERROR 22004 dimension values cannot be null
+
+=== #6 (line 7)
+SELECT array_fill(1, array[2], array[null::int]);
+--
+ERROR 22004 dimension values cannot be null
+
+=== #7 (line 8)
+SELECT array_fill(1, array[[1,2]]);
+--
+ERROR 2202E wrong number of array subscripts
+
+=== #8 (line 9)
+SELECT array_fill(1, array[2], array[[1,2]]);
+--
+ERROR 2202E wrong number of array subscripts
+
+=== #9 (line 10)
+SELECT array_fill(1, array[2], array[1,2]);
+--
+ERROR 2202E wrong number of array subscripts
+
+=== #10 (line 11)
+SELECT array_fill('x', array[2]);
+--
+ERROR 42804 could not determine polymorphic type because input has type unknown
+
+=== #11 (line 12)
+SELECT array_fill(array[1,2], array[2]);
+--
+ERROR 42704 could not find array type for data type integer[]
+
+=== #12 (line 13)
+SELECT array_fill(1, array[1,1,1,1,1,1,1]);
+--
+ERROR 54000 number of array dimensions (7) exceeds the maximum allowed (6)
+
+=== #13 (line 14)
+SELECT array_fill(1, array[-1]);
+--
+ERROR 54000 array size exceeds the maximum allowed (134217727)
+
+=== #14 (line 15)
+SELECT array_fill(1, array[100000,100000]);
+--
+ERROR 54000 array size exceeds the maximum allowed (134217727)
+
+=== #15 (line 16)
+SELECT array_fill(1, array[2]::int8[]);
+--
+ERROR 42883 function array_fill(integer, bigint[]) does not exist [position 8]
+
+=== #16 (line 17)
+SELECT width_bucket(3::float8,0,10,5), width_bucket(5::float8,10,0,5), width_bucket(-1::float8,10,0,5), width_bucket(11::float8,10,0,5);
+--
+columns: width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23)
+row: 2 | 3 | 6 | 0
+tag: SELECT 1
+
+=== #17 (line 18)
+SELECT width_bucket(10::float8,0,10,5), width_bucket('inf'::float8,0,10,5), width_bucket('-inf'::float8,0,10,5), width_bucket(9.99::float8,0,10,2147483647);
+--
+columns: width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23)
+row: 6 | 6 | 0 | 2145336164
+tag: SELECT 1
+
+=== #18 (line 19)
+SELECT width_bucket(0::float8,-1e308,1e308,10), width_bucket(1e307::float8,1e308,-1e308,10), width_bucket(3,0,10,5), width_bucket(3.5,0,10,5), width_bucket(5.35::float8,0.024::float8,10.06::float8,5);
+--
+columns: width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23)
+row: 6 | 5 | 2 | 2 | 3
+tag: SELECT 1
+
+=== #19 (line 20)
+SELECT width_bucket('nan'::float8,0,1,3);
+--
+ERROR 2201G operand, lower bound, and upper bound cannot be NaN
+
+=== #20 (line 21)
+SELECT width_bucket(1::float8,0,'inf',3);
+--
+ERROR 2201G lower and upper bounds must be finite
+
+=== #21 (line 22)
+SELECT width_bucket(1::float8,0,1,0);
+--
+ERROR 2201G count must be greater than zero
+
+=== #22 (line 23)
+SELECT width_bucket(1::float8,1,1,2);
+--
+ERROR 2201G lower bound cannot equal upper bound
+
+=== #23 (line 24)
+SELECT width_bucket(10::float8,0,10,2147483647);
+--
+ERROR 22003 integer out of range
+
+=== #24 (line 25)
+SELECT width_bucket(5, array[1,3,5,9]), width_bucket(0, array[1]), width_bucket(null, array[1]), width_bucket(5, null::int[]), width_bucket(5.5, array[1,3]), width_bucket(5, '{}'::int[]), width_bucket('5', array[1,2]);
+--
+columns: width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23)
+row: 3 | 0 | NULL | NULL | 2 | 0 | 2
+tag: SELECT 1
+
+=== #25 (line 26)
+SELECT width_bucket(date '2026-02-03', array['2026-01-01','2026-02-03','2026-03-01']::date[]), width_bucket('b'::text, array['a','c']), width_bucket('nan'::float8, array[1,'nan']::float8[]);
+--
+columns: width_bucket (int4 23) | width_bucket (int4 23) | width_bucket (int4 23)
+row: 2 | 1 | 2
+tag: SELECT 1
+
+=== #26 (line 27)
+SELECT width_bucket(5, array[1,null]);
+--
+ERROR 22004 thresholds array must not contain NULLs
+
+=== #27 (line 28)
+SELECT width_bucket(5, array[[1,2],[3,4]]);
+--
+ERROR 2202E thresholds must be one-dimensional array
+
+=== #28 (line 29)
+SELECT width_bucket('x'::text, array[1,2]);
+--
+ERROR 42883 function width_bucket(text, integer[]) does not exist [position 8]
+
+=== #29 (line 30)
+SELECT json_strip_nulls('{"a" : 1, "a":null, "b":[ null, {"c":null, "d" : "x\u0041\n"} ], "a":2, "z":1.50e3}'), json_strip_nulls('null'), json_strip_nulls(' [ 1 , null, true ] '), json_strip_nulls('{"a":null}'), json_strip_nulls(null);
+--
+columns: json_strip_nulls (? 114) | json_strip_nulls (? 114) | json_strip_nulls (? 114) | json_strip_nulls (? 114) | json_strip_nulls (? 114)
+row: "{\"a\":1,\"b\":[null,{\"d\":\"xA\\n\"}],\"a\":2,\"z\":1.50e3}" | null | [1,null,true] | {} | NULL
+tag: SELECT 1
+
+=== #30 (line 31)
+SELECT ltrim('\x0001ff00'::bytea,'\x00'::bytea), rtrim('\x0001ff00'::bytea,'\x00'::bytea), trim(leading '\x00'::bytea from '\x0001ff00'::bytea), trim(trailing '\x00'::bytea from '\x000100'::bytea), trim(both '\x00'::bytea from '\x000100'::bytea);
+--
+columns: ltrim (bytea 17) | rtrim (bytea 17) | ltrim (bytea 17) | rtrim (bytea 17) | btrim (bytea 17)
+row: "\\x01ff00" | "\\x0001ff" | "\\x01ff00" | "\\x0001" | "\\x01"
+tag: SELECT 1
+
+=== #31 (line 32)
+SELECT ltrim('\x00'::bytea);
+--
+ERROR 42883 function ltrim(bytea) does not exist [position 8]
+
+=== #32 (line 33)
+SET timezone = 'Europe/Stockholm';
+--
+tag: SET
+
+=== #33 (line 34)
+SELECT timezone(timestamptz '2026-07-01 00:00+05'), timezone(timestamp '2026-01-01'), pg_typeof(timezone(timestamp '2026-01-01')), pg_typeof(timezone(now())), timezone(timestamptz 'infinity');
+--
+columns: timezone (timestamp 1114) | timezone (timestamptz 1184) | pg_typeof (? 2206) | pg_typeof (? 2206) | timezone (timestamp 1114)
+row: 2026-06-30 21:00:00 | 2026-01-01 00:00:00+01 | timestamp with time zone | timestamp without time zone | infinity
+tag: SELECT 1
+
+=== #34 (line 35)
+CREATE TABLE zoned (at timestamptz);
+--
+tag: CREATE TABLE
+
+=== #35 (line 36)
+CREATE INDEX ON zoned (timezone(at));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #36 (line 37)
+DROP TABLE zoned;
+--
+tag: DROP TABLE
+
+=== #37 (line 38)
+RESET timezone;
+--
+tag: RESET
+
+=== #38 (line 39)
+SELECT timezone('nowhere', timestamptz 'infinity'), timezone('nowhere', timestamp '-infinity'), timezone('1 month'::interval, timestamp 'infinity'), date_trunc('bad', timestamp 'infinity'), date_trunc('bad', timestamptz '-infinity', 'nowhere'), date_trunc('bad', interval 'infinity'), timestamp 'infinity' AT TIME ZONE 'nowhere';
+--
+columns: timezone (timestamp 1114) | timezone (timestamptz 1184) | timezone (timestamptz 1184) | date_trunc (timestamp 1114) | date_trunc (timestamptz 1184) | date_trunc (? 1186) | timezone (timestamptz 1184)
+row: infinity | -infinity | infinity | infinity | -infinity | infinity | infinity
+tag: SELECT 1
+
+=== #39 (line 40)
+SELECT timezone('nowhere', timestamptz '2026-01-01');
+--
+ERROR 22023 time zone "nowhere" not recognized
+
+=== #40 (line 41)
+SELECT date_part('us', date '2026-01-02'), date_part('hour', date '2026-01-02'), date_part('day', date '2026-01-02'), date_part('epoch', date '2026-01-02'), date_part('year', date 'infinity'), date_part('day', date '-infinity');
+--
+columns: date_part (float8 701) | date_part (float8 701) | date_part (float8 701) | date_part (float8 701) | date_part (float8 701) | date_part (float8 701)
+row: 0 | 0 | 2 | 1767312000 | Infinity | NULL
+tag: SELECT 1
+
+=== #41 (line 42)
+SELECT extract(us from date '2026-01-02');
+--
+ERROR 0A000 unit "us" not supported for type date
+
+=== #42 (line 43)
+SELECT date_part('bad', date '2026-01-02');
+--
+ERROR 22023 unit "bad" not recognized for type timestamp without time zone
+
+=== #43 (line 44)
+SELECT date_part('timezone', date '2026-01-02');
+--
+ERROR 0A000 unit "timezone" not supported for type timestamp without time zone

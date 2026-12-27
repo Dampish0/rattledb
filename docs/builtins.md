@@ -58,7 +58,7 @@ For mixed arithmetic coerce both operands to the result type first, then use exi
 The float parser accepts signed NaN, infinity and hexadecimal literals. Float4 output uses six as the
 scientific cutoff for shortest output. Nonpositive extra digits select a minimum of one significant digit.
 `math::unary` takes cbrt, sin, cos, tan, cot, asin, acos, atan, their d suffixes, sinh, cosh, tanh, asinh,
-acosh, atanh, degrees, radians, pi, log, log10 or ln. Pass zero for pi. Log means base ten.
+acosh, atanh, degrees, radians, erf, erfc, pi, log, log10 or ln. The error functions are fdlibm's. Pass zero for pi. Log means base ten.
 The Alpine reference accepts hex overflow to infinity until the leading hexadecimal digit's binary exponent
 exceeds 177 for real or 1102 for double precision. Decimal overflow produces 22003.
 Math uses Rattle elementary functions, so the last digit may vary from the reference libm outside tested cases.
@@ -153,7 +153,8 @@ The C-locale keyword set comes from pg_get_keywords() excluding category U.
 Keep engine concat, concat_ws, left, right, repeat, reverse, initcap, lpad, rpad, split_part, md5(text),
 substring, position, trim, replace, length, lower, upper, abs, power, mod, sign, round, trunc, ceil, floor,
 sqrt and div. Keep existing int4/int8 arithmetic. The shared input parser covers all integer widths.
-Optional erf and erfc are omitted because std lacks them. The diagnostic comparison covers primary messages
+The engine maps `ltrim`/`rtrim(bytea,bytea)`, `array_fill` (`array::Array::fill`), `width_bucket(value, thresholds)`
+and `json_strip_nulls` itself. `int4send` and the other send functions and `pg_column_size` are the engine's `send.rs` and `column_size.rs`. The diagnostic comparison covers primary messages
 and SQLSTATE. Run `python crates/builtins/record.py` against rattledb-ref-lib to rebuild the embedded fixtures.
 The recorded set has 5,245 cases (913 errors). Digest vectors and random round-trips run separately.
 

@@ -1,0 +1,406 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table cpf(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into cpf values (1,'x'), (2,null), (3,'a,b'), (4,E'line\nline\t\\');
+--
+tag: INSERT 0 4
+
+=== #3 (line 4)
+copy cpf to '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+
+=== #4 (line 5)
+copy cpf to '/tmp/rattledb_cpf.csv' csv header;
+--
+tag: COPY 4
+
+=== #5 (line 6)
+copy cpf to '/tmp/rattledb_cpf.bin' (format binary);
+--
+tag: COPY 4
+
+=== #6 (line 7)
+copy (select a, b from cpf where a < 3 order by a) to '/tmp/rattledb_cpf.q' with (delimiter '|', null 'none');
+--
+tag: COPY 2
+
+=== #7 (line 8)
+create table cpb(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #8 (line 9)
+copy cpb from '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+
+=== #9 (line 10)
+copy cpb from '/tmp/rattledb_cpf.csv' csv header;
+--
+tag: COPY 4
+
+=== #10 (line 11)
+copy cpb from '/tmp/rattledb_cpf.bin' with binary;
+--
+tag: COPY 4
+
+=== #11 (line 12)
+copy cpb from '/tmp/rattledb_cpf.q' (delimiter '|', null 'none');
+--
+tag: COPY 2
+
+=== #12 (line 13)
+select a, b, count(*) from cpb group by a, b order by a, b;
+--
+columns: a (int4 23) | b (text 25) | count (int8 20)
+row: 1 | x | 4
+row: 2 | NULL | 4
+row: 3 | a,b | 3
+row: 4 | "line\nline\t\\" | 3
+tag: SELECT 4
+
+=== #13 (line 14)
+truncate cpb;
+--
+tag: TRUNCATE TABLE
+
+=== #14 (line 15)
+copy cpb (b, a) from '/tmp/rattledb_cpf.csv' csv header;
+--
+ERROR 22P02 invalid input syntax for type integer: "x"
+
+=== #15 (line 16)
+copy cpb from '/tmp/rattledb_cpf.csv' csv;
+--
+ERROR 22P02 invalid input syntax for type integer: "a"
+
+=== #16 (line 17)
+copy cpb from '/tmp/rattledb_cpf.csv' (format binary);
+--
+ERROR 22P04 COPY file signature not recognized
+
+=== #17 (line 18)
+copy cpb from '/tmp/rattledb_cpf.txt' where a > 2;
+--
+tag: COPY 2
+
+=== #18 (line 19)
+copy cpb from '/tmp/rattledb_cpf.csv' (format csv, on_error ignore);
+--
+notice: NOTICE 00000 1 row was skipped due to data type incompatibility
+tag: COPY 4
+
+=== #19 (line 20)
+select a, b from cpb order by a;
+--
+columns: a (int4 23) | b (text 25)
+row: 1 | x
+row: 2 | NULL
+row: 3 | a,b
+row: 3 | a,b
+row: 4 | "line\nline\t\\"
+row: 4 | "line\nline\t\\"
+tag: SELECT 6
+
+=== #20 (line 21)
+copy cpf to 'relative.txt';
+--
+ERROR 42602 relative path not allowed for COPY to file
+
+=== #21 (line 22)
+copy cpf to '';
+--
+ERROR 42602 relative path not allowed for COPY to file
+
+=== #22 (line 23)
+copy cpf to '/rattledb_none/x';
+--
+ERROR 58P01 could not open file "/rattledb_none/x" for writing: No such file or directory
+
+=== #23 (line 24)
+copy cpf to '/tmp';
+--
+ERROR 42809 could not open file "/tmp" for writing: Is a directory
+
+=== #24 (line 25)
+copy cpf from '/tmp';
+--
+ERROR 42809 "/tmp" is a directory
+
+=== #25 (line 26)
+copy cpf from '/tmp/rattledb_none.csv' csv;
+--
+ERROR 58P01 could not open file "/tmp/rattledb_none.csv" for reading: No such file or directory
+
+=== #26 (line 27)
+copy cpf from 'rattledb_none.txt';
+--
+ERROR 58P01 could not open file "rattledb_none.txt" for reading: No such file or directory
+
+=== #27 (line 28)
+copy cpf from '';
+--
+ERROR 58P01 could not open file "" for reading: No such file or directory
+
+=== #28 (line 29)
+copy nosuch from '/tmp/rattledb_none.csv';
+--
+ERROR 42P01 relation "nosuch" does not exist
+
+=== #29 (line 30)
+copy nosuch to '/tmp/rattledb_none.csv';
+--
+ERROR 42P01 relation "nosuch" does not exist
+
+=== #30 (line 31)
+copy cpf (c) from '/tmp/rattledb_none.csv';
+--
+ERROR 42703 column "c" of relation "cpf" does not exist
+
+=== #31 (line 32)
+copy (select 1/0) to '/tmp/rattledb_cpf.q';
+--
+ERROR 22012 division by zero
+
+=== #32 (line 33)
+copy cpf from program stdin;
+--
+ERROR 42601 STDIN/STDOUT not allowed with PROGRAM
+
+=== #33 (line 34)
+copy cpf to program stdout;
+--
+ERROR 42601 STDIN/STDOUT not allowed with PROGRAM
+
+=== #34 (line 35)
+copy cpf from program;
+--
+ERROR 42601 syntax error at or near ";" [position 22]
+
+=== #35 (line 36)
+copy cpf from 5;
+--
+ERROR 42601 syntax error at or near "5" [position 15]
+
+=== #36 (line 37)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #37 (line 38)
+truncate cpb;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #38 (line 39)
+copy cpb from '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+transaction status: T
+
+=== #39 (line 40)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #40 (line 41)
+copy cpb from '/tmp/rattledb_cpf.csv' csv;
+--
+ERROR 22P02 invalid input syntax for type integer: "a"
+transaction status: E
+
+=== #41 (line 42)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #42 (line 43)
+select count(*) from cpb;
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+transaction status: T
+
+=== #43 (line 44)
+rollback;
+--
+tag: ROLLBACK
+
+=== #44 (line 45)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #45 (line 46)
+copy cpf to '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+transaction status: T
+
+=== #46 (line 47)
+copy cpf from '/tmp/rattledb_cpf.txt';
+--
+ERROR 25006 cannot execute COPY FROM in a read-only transaction
+transaction status: E
+
+=== #47 (line 48)
+rollback;
+--
+tag: ROLLBACK
+
+=== #48 (line 49)
+create temp table cpt(a int, b text);
+--
+tag: CREATE TABLE
+
+=== #49 (line 50)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #50 (line 51)
+copy cpt from '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+transaction status: T
+
+=== #51 (line 52)
+rollback;
+--
+tag: ROLLBACK
+
+=== #52 (line 53)
+create role cpf_r;
+--
+tag: CREATE ROLE
+
+=== #53 (line 54)
+grant all on cpf to cpf_r;
+--
+tag: GRANT
+
+=== #54 (line 55)
+set role cpf_r;
+--
+tag: SET
+
+=== #55 (line 56)
+copy cpf from '/tmp/rattledb_cpf.txt';
+--
+ERROR 42501 permission denied to COPY from a file
+
+=== #56 (line 57)
+copy cpf to '/tmp/rattledb_cpf.txt';
+--
+ERROR 42501 permission denied to COPY to a file
+
+=== #57 (line 58)
+copy cpf from program 'cat';
+--
+ERROR 42501 permission denied to COPY to or from an external program
+
+=== #58 (line 59)
+copy cpf to program 'cat';
+--
+ERROR 42501 permission denied to COPY to or from an external program
+
+=== #59 (line 60)
+copy nosuch from '/tmp/x';
+--
+ERROR 42501 permission denied to COPY from a file
+
+=== #60 (line 61)
+begin read only;
+--
+tag: BEGIN
+transaction status: T
+
+=== #61 (line 62)
+copy cpf from '/tmp/rattledb_cpf.txt';
+--
+ERROR 42501 permission denied to COPY from a file
+transaction status: E
+
+=== #62 (line 63)
+rollback;
+--
+tag: ROLLBACK
+
+=== #63 (line 64)
+reset role;
+--
+tag: RESET
+
+=== #64 (line 65)
+grant pg_read_server_files to cpf_r;
+--
+tag: GRANT ROLE
+
+=== #65 (line 66)
+set role cpf_r;
+--
+tag: SET
+
+=== #66 (line 67)
+copy cpf from '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 4
+
+=== #67 (line 68)
+copy cpf to '/tmp/rattledb_cpf.txt';
+--
+ERROR 42501 permission denied to COPY to a file
+
+=== #68 (line 69)
+reset role;
+--
+tag: RESET
+
+=== #69 (line 70)
+grant pg_write_server_files to cpf_r;
+--
+tag: GRANT ROLE
+
+=== #70 (line 71)
+set role cpf_r;
+--
+tag: SET
+
+=== #71 (line 72)
+copy cpf to '/tmp/rattledb_cpf.txt';
+--
+tag: COPY 8
+
+=== #72 (line 73)
+copy cpb to '/tmp/rattledb_cpf.txt';
+--
+ERROR 42501 permission denied for table cpb
+
+=== #73 (line 74)
+reset role;
+--
+tag: RESET
+
+=== #74 (line 75)
+drop table cpf, cpb, cpt;
+--
+tag: DROP TABLE
+
+=== #75 (line 76)
+drop role cpf_r;
+--
+tag: DROP ROLE

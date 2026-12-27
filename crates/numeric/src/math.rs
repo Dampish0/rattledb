@@ -14,7 +14,7 @@ pub(super) fn ten(exponent: i32) -> Numeric {
         2 => 100,
         _ => 1000,
     };
-    Numeric::finite(false, (exponent - rem) / 4, (-exponent).max(0), vec![group])
+    Numeric::finite(false, (exponent - rem) / 4, (-exponent).max(0), &[group])
 }
 
 impl Numeric {
@@ -141,15 +141,15 @@ impl Numeric {
         if self.is_nan() || argument.is_nan() {
             return Ok(Self::empty(Nan));
         }
-        if self.kind == MinusInf || argument.kind == MinusInf {
+        if self.kind() == MinusInf || argument.kind() == MinusInf {
             return Err(error("2201E", "cannot take logarithm of a negative number"));
         }
         self.log_domain()?;
         argument.log_domain()?;
-        if self.kind == PlusInf {
-            return Ok(if argument.kind == PlusInf { Self::empty(Nan) } else { Self::zero(0) });
+        if self.kind() == PlusInf {
+            return Ok(if argument.kind() == PlusInf { Self::empty(Nan) } else { Self::zero(0) });
         }
-        if argument.kind == PlusInf {
+        if argument.kind() == PlusInf {
             return Ok(argument.clone());
         }
         let minimum = self.dscale.max(argument.dscale);
@@ -179,7 +179,7 @@ impl Numeric {
 
     /// Natural exponential.
     pub fn exp(&self) -> Result<Self, SqlError> {
-        match self.kind {
+        match self.kind() {
             Nan | PlusInf => return Ok(self.clone()),
             MinusInf => return Ok(Self::zero(0)),
             _ => {}

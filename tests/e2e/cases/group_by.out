@@ -176,3 +176,74 @@ ERROR 42804 argument of HAVING must be type boolean, not type integer [position 
 DROP TABLE gb_data;
 --
 tag: DROP TABLE
+
+=== #29 (line 31)
+CREATE TABLE gb_key(id int PRIMARY KEY,a int);
+--
+tag: CREATE TABLE
+
+=== #30 (line 32)
+INSERT INTO gb_key VALUES(1,10),(2,20);
+--
+tag: INSERT 0 2
+
+=== #31 (line 33)
+SELECT a FROM gb_key GROUP BY GROUPING SETS((id),(id)) ORDER BY 1;
+--
+columns: a (int4 23)
+row: 10
+row: 10
+row: 20
+row: 20
+tag: SELECT 4
+
+=== #32 (line 34)
+SELECT a FROM gb_key GROUP BY GROUPING SETS((id),());
+--
+ERROR 42803 column "gb_key.a" must appear in the GROUP BY clause or be used in an aggregate function [position 8]
+
+=== #33 (line 35)
+SELECT a FROM gb_key GROUP BY ROLLUP(id);
+--
+ERROR 42803 column "gb_key.a" must appear in the GROUP BY clause or be used in an aggregate function [position 8]
+
+=== #34 (line 36)
+SELECT id,a FROM gb_key GROUP BY id,ROLLUP(a) ORDER BY 1,2;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 10
+row: 1 | NULL
+row: 2 | 20
+row: 2 | NULL
+tag: SELECT 4
+
+=== #35 (line 37)
+SELECT id,count(*) FROM gb_key GROUP BY CUBE(id) ORDER BY a;
+--
+ERROR 42803 column "gb_key.a" must appear in the GROUP BY clause or be used in an aggregate function [position 59]
+
+=== #36 (line 38)
+SELECT id,a FROM gb_key GROUP BY CUBE(id,a) ORDER BY 1,2;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 10
+row: 1 | NULL
+row: 2 | 20
+row: 2 | NULL
+row: NULL | 10
+row: NULL | 20
+row: NULL | NULL
+tag: SELECT 7
+
+=== #37 (line 39)
+SELECT id FROM gb_key GROUP BY GROUPING SETS((id),(a)) HAVING a>1 ORDER BY 1;
+--
+columns: id (int4 23)
+row: NULL
+row: NULL
+tag: SELECT 2
+
+=== #38 (line 40)
+DROP TABLE gb_key;
+--
+tag: DROP TABLE

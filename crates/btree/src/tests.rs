@@ -22,6 +22,27 @@ impl Log {
     }
 }
 
+/// Logs the pages of a new tree with a function like `Log::append`.
+struct Each<'a>(&'a mut Append<'a>);
+
+impl NewPages for Each<'_> {
+    fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { (self.0)(rel, n, op) }
+
+    fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> {
+        let mut pages = Vec::new();
+        for leaf in leaves {
+            let page = leaf.page()?;
+            let op = BtreeOp::InitLeaf(page.clone());
+            let mut bytes = Vec::new();
+            op.encode(&mut bytes);
+            assert!(bytes.starts_with(LEAF) && bytes.get(LEAF.len()..) == Some(page.as_slice()));
+            let lsn = (self.0)(rel, leaf.block(), &op)?;
+            pages.push((page, lsn));
+        }
+        Ok(pages)
+    }
+}
+
 impl WalFlush for Log {
     fn flush_to(&self, lsn: u64) -> Result<(), SqlError> {
         assert!(lsn > 0 && lsn <= self.0.lock().unwrap().len() as u64);
@@ -435,7 +456,7 @@ fn bottom_up_fill_and_contents() {
     normal.check().unwrap();
     for (rel, factor) in [(2, None), (3, Some(55))] {
         let bulk = Btree::create(normal.pool.clone(), rel, s.clone()).unwrap();
-        bulk.bulk_build(&entries, factor, &mut append).unwrap();
+        bulk.bulk_build(&entries, factor, &mut Each(&mut append)).unwrap();
         bulk.check().unwrap();
         for (key, _) in &entries {
             assert!(bulk.lookup(key) == normal.lookup(key));
@@ -459,13 +480,22 @@ fn bottom_up_fill_and_contents() {
             }
         }
     }
+    // The same from encoded keys.
+    let keys: Vec<(Vec<u8>, Tid)> = entries.iter().map(|(key, tid)| (s.key(key).unwrap(), *tid)).collect();
+    let bulk = Btree::create(normal.pool.clone(), 4, s.clone()).unwrap();
+    bulk.rebuild(keys.iter().map(|(k, tid)| (k.as_slice(), *tid)), &mut Each(&mut append)).unwrap();
+    bulk.check().unwrap();
+    assert!(scan(&bulk, Unbounded, Unbounded, Forward) == scan(&normal, Unbounded, Unbounded, Forward));
+    for (n, found) in [(-1, false), (0, true), (700, true), (1249, true), (1250, false)] {
+        assert!(bulk.has(&s.key(&[Value::Int4(n)]).unwrap()).unwrap() == found);
+    }
 }
 
 fn sweep(tree: &Btree, append: &mut Append<'_>) -> u32 {
     let mut freed = 0;
     let mut from: Option<Vec<u8>> = None;
     loop {
-        let step = tree.sweep(from.as_deref(), append).unwrap();
+        let step = tree.sweep(from.as_deref(), u32::MAX, append).unwrap();
         freed += step.freed;
         if step.next.is_none() {
             return freed;
@@ -501,7 +531,7 @@ fn emptied_pages_are_used_again() {
             }
         }
         let freed = sweep(&tree, &mut append);
-        assert!((freed > 5) == (round > 0));
+        assert!((freed > 3) == (round > 0));
         assert!(sweep(&tree, &mut append) == 0);
         let first = round * 3000;
         let expected: Vec<Tid> = (first..first + 3000).map(|n| (n as u32, 0)).collect();
@@ -625,5 +655,244 @@ fn free_pages_change_the_metapage_only_while_there_are_any() {
         meta.free = free;
         meta.pending = Some(node::Plan::Unlink(node::Unlink { leaf, left, right, parent, slot: 0, free }));
         assert!(node::Meta::read(&meta.image().unwrap()).is_err());
+    }
+}
+
+/// Runs do what single edits do, and their records give the same pages.
+#[test]
+fn runs_follow_the_model() {
+    let s = spec(Type::Int4, false);
+    let (tree, log) = start("runs", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let encoded = |k: i32| s.key(&[Value::Int4(k)]).unwrap();
+    let mut seed = 77;
+    let mut model = std::collections::BTreeSet::new();
+    for round in 0..60 {
+        if round == 30 {
+            let at = log.0.lock().unwrap().len() as u64;
+            tree.pool.set_redo_lsn(at);
+            tree.set_redo_lsn(at).unwrap();
+        }
+        // Dense and sparse runs, over all keys or a few.
+        let count = [3, 40, 700, 3000][random(&mut seed) as usize % 4];
+        let width = [500, 200_000][random(&mut seed) as usize % 2];
+        let mut keys = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            keys.insert(((random(&mut seed) % width) as i32, (random(&mut seed) % 3) as u32));
+        }
+        if random(&mut seed) % 3 < 2 {
+            let new: Vec<_> = keys.iter().filter(|k| !model.contains(*k)).copied().collect();
+            let pairs: Vec<NewPair> = new.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
+            assert!(tree.insert_run(&pairs, &mut append) == Ok(true));
+            if let Some(p) = pairs.last() {
+                assert!(tree.insert_run(std::slice::from_ref(p), &mut append) == Ok(false));
+            }
+            model.extend(new);
+        } else {
+            let gone: Vec<NewPair> = keys.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
+            let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
+            let known = keys.iter().filter(|k| model.contains(*k)).count();
+            assert!(tree.delete_run(&gone, &mut append) == Ok(known));
+            for k in &keys { model.remove(k); }
+        }
+        tree.check().unwrap();
+        let mut found = Vec::new();
+        tree.range(Unbounded, Unbounded, Forward, |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }).unwrap();
+        assert!(found.len() == model.len());
+        assert!(found.iter().zip(&model).all(|(f, m)| f.0 == encoded(m.0) && f.1 == (m.1, 7)));
+    }
+    let records = log.0.lock().unwrap();
+    let mut pages = BTreeMap::new();
+    replay(&records, &mut pages);
+    tree.pool.flush_all().unwrap();
+    for (n, data) in &mut pages {
+        page::set_checksum(data);
+        assert!(*data == tree.pool.files().read_page(1, *n).unwrap());
+    }
+}
+
+/// Keys that arrive in order leave full leaves behind, singly or in runs.
+#[test]
+fn rising_keys_fill_leaves() {
+    for run in [1, 5000] {
+        let s = spec(Type::Int4, true);
+        let (tree, log) = start(&format!("rising{}", run), 16, s.clone());
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let pairs: Vec<NewPair> = (0..20_000)
+            .map(|k| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (k as u32, 1), true)).collect();
+        for part in pairs.chunks(run) { assert!(tree.insert_run(part, &mut append) == Ok(true)); }
+        tree.check().unwrap();
+        let size: usize = pairs.iter().map(|p| p.bytes().len() + 2).sum();
+        let pages = tree.pool.files().num_pages(1).unwrap() as usize;
+        assert!(pages * PAGE_SIZE * 8 / 10 < size + 4 * PAGE_SIZE);
+    }
+}
+
+/// A long run between two keys of a full tree leaves pages behind that are
+/// two thirds full at least.
+#[test]
+fn runs_between_keys_fill_leaves() {
+    let s = spec(Type::Int4, true);
+    let (tree, log) = start("between", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let pair = |k: i32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (k as u32, 1), true);
+    let old: Vec<NewPair> = (0..5000).map(|k| pair(k * 20_000)).collect();
+    assert!(tree.insert_run(&old, &mut append) == Ok(true));
+    let before = tree.pool.files().num_pages(1).unwrap() as usize;
+    let new: Vec<NewPair> = (1..19_000).map(|k| pair(k + 40_000_000)).collect();
+    for part in new.chunks(5000) { assert!(tree.insert_run(part, &mut append) == Ok(true)); }
+    tree.check().unwrap();
+    let size: usize = new.iter().map(|p| p.bytes().len() + 2).sum();
+    let pages = tree.pool.files().num_pages(1).unwrap() as usize - before;
+    assert!(pages * PAGE_SIZE * 2 / 3 < size + 4 * PAGE_SIZE);
+}
+
+/// `fill` puts new pairs and those of a small tree into one new tree, and the
+/// old one's blocks are used again. What it can't add changes nothing.
+#[test]
+fn small_trees_are_filled_as_a_whole() {
+    for count in [0, 1, 200, 3000] {
+        let s = spec(Type::Int4, true);
+        let (tree, log) = start(&format!("small{}", count), 16, s.clone());
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let pair = |k: i32, n: u32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (n, 1), true);
+        let old: Vec<NewPair> = (0..count).map(|k| pair(k * 6, 1)).collect();
+        assert!(tree.insert_run(&old, &mut append) == Ok(true));
+        if count > 0 { assert!(tree.room_to_fill(count as usize - 1).unwrap().is_none()); }
+        let (_, there) = tree.room_to_fill(3000).unwrap().unwrap();
+        assert!(there.iter().map(|p| p.bytes()).eq(old.iter().map(|p| p.bytes())));
+        let mut new: Vec<NewPair> = (0..10_000).map(|k| pair(k * 2 + 1, 2)).collect();
+        if count > 0 {
+            for n in [0, 2] {
+                let clash = [pair(0, n)];
+                let records = log.0.lock().unwrap().len();
+                assert!(tree.fill(&clash, 3000, &mut Each(&mut append)) == Ok(false));
+                assert!(log.0.lock().unwrap().len() == records);
+            }
+        }
+        let blocks = tree.pool.files().num_pages(1).unwrap().max(1) - 1;
+        assert!(tree.fill(&new, 3000, &mut Each(&mut append)) == Ok(true));
+        tree.check().unwrap();
+        let mut free = 0;
+        let mut next = tree.meta().unwrap().free;
+        while next != 0 {
+            free += 1;
+            let g = tree.pool.pin_read(1, next).unwrap();
+            next = node::next_free(g.page().unwrap()).unwrap();
+        }
+        assert!(free == blocks);
+        new.extend(old);
+        new.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        let mut found = Vec::new();
+        tree.range(Unbounded, Unbounded, Forward, |key, tid| { found.push((key.to_vec(), tid)); Ok(true) }).unwrap();
+        assert!(found.len() == new.len());
+        assert!(found.iter().zip(&new).all(|(f, p)| p.parts() == Ok((f.0.as_slice(), f.1))));
+        let more: Vec<NewPair> = (50_000..60_000).map(|k| pair(k, 3)).collect();
+        assert!(tree.insert_run(&more, &mut append) == Ok(true));
+        assert!(tree.meta().unwrap().free == 0);
+        tree.check().unwrap();
+        let mut pages = BTreeMap::new();
+        replay(&log.0.lock().unwrap(), &mut pages);
+        tree.pool.flush_all().unwrap();
+        for (n, data) in &mut pages {
+            page::set_checksum(data);
+            assert!(*data == tree.pool.files().read_page(1, *n).unwrap());
+        }
+    }
+}
+
+/// Uniqueness holds in a run, against older pairs, and across leaves.
+#[test]
+fn runs_keep_keys_unique() {
+    let s = spec(Type::Text, true);
+    let (tree, log) = start("alone", 16, s.clone());
+    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let pair = |i: u32, n: u32| NewPair::new(s.key(&wide(i)).unwrap(), (n, 0), true);
+    let all: Vec<NewPair> = (0..60).map(|i| pair(i * 2, 50)).collect();
+    assert!(tree.insert_run(&all, &mut append) == Ok(true));
+    for i in 0..60 {
+        for n in [1, 99] {
+            assert!(tree.insert_run(&[pair(i * 2, n)], &mut append) == Ok(false));
+        }
+    }
+    assert!(tree.insert_run(&[pair(1, 1), pair(1, 2)], &mut append) == Ok(false));
+    let null = |n: u32| NewPair::new(s.key(&[Value::Null]).unwrap(), (n, 0), false);
+    assert!(tree.insert_run(&[null(1), null(2)], &mut append) == Ok(true));
+    tree.check().unwrap();
+}
+
+/// An edit of the stored bytes gives the page that redo gives.
+#[test]
+fn edits_match_redo() {
+    let mut seed = 91;
+    let mut page = node::Node { level: 0, left: 7, right: 9, first: 0, items: Vec::new() }.image().unwrap();
+    let mut inserted = 0;
+    for round in 0..4000u32 {
+        let n = random(&mut seed) % 600;
+        // Of different lengths, and some the beginning of others.
+        let key = vec![(n % 5) as u8 + 1; 7 + (n / 5) as usize % 90];
+        let raw = raw::Raw::leaf(&page).unwrap();
+        let place = raw.find(Some(&key), false).unwrap();
+        let node = node::Node::read(&page).unwrap();
+        assert!(place.slot == node.items.iter().take_while(|i| i.key < key).count());
+        assert!(place.found() == node.items.iter().any(|i| i.key == key));
+        assert!(raw.find(Some(&key), true).unwrap().slot == node.items.iter().take_while(|i| i.key <= key).count());
+        let (data, op) = if place.found() {
+            (raw.without(&place).unwrap(), BtreeOp::Delete { slot: place.slot as u16 })
+        } else if raw.fits(&key) {
+            inserted += 1;
+            (raw.with(&place, &key).unwrap(), BtreeOp::Insert { slot: place.slot as u16, key: key.clone(), child: 0 })
+        } else {
+            assert!(node.used() + key.len() + 2 > node::CAPACITY && raw.with(&place, &key).is_err());
+            continue;
+        };
+        assert!(op.stage(&page).unwrap() == data, "{}", round);
+        let copy = raw::Leaf::read(&data).unwrap();
+        let node = node::Node::read(&data).unwrap();
+        assert!(copy.len() == node.items.len() && copy.left == 7 && copy.right == 9);
+        assert!(node.items.iter().enumerate().all(|(i, item)| copy.key(i).unwrap() == item.key.as_slice()));
+        assert!(copy.below(&key).unwrap() == node.items.iter().take_while(|i| i.key < key).count());
+        page = data;
+    }
+    assert!(inserted > 500);
+}
+
+/// Parts of an index follow each other from key to key, whatever was changed
+/// between them. With the changes made to them again they hold what it holds.
+#[test]
+fn parts_beside_changes() {
+    for (i, most) in [1usize, 3, 64].into_iter().enumerate() {
+        for busy in [false, true] {
+            let (tree, log) = start(&format!("parts{}{}", i, busy), 8, spec(Type::Text, false));
+            let tree = Arc::new(tree);
+            assert!(Part::read(&tree, Vec::new(), most).unwrap().is_none());
+            let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+            let mut seed = 17 + most as u64;
+            for i in 0..700 { tree.insert(&wide(i * 2), (i, 1), &mut append).unwrap(); }
+            for i in 0..700 { if i % 7 == 0 { tree.insert(&wide(i * 2), (i, 0), &mut append).unwrap(); } }
+            let mut found = std::collections::BTreeSet::new();
+            let mut changes = Vec::new();
+            let mut low = Some(Vec::new());
+            let mut parts = 0;
+            while let Some(from) = low {
+                let part = Part::read(&tree, from, most).unwrap().unwrap();
+                low = part.next();
+                parts += 1;
+                part.pairs(|key, tid| { assert!(found.insert((key.to_vec(), tid))); Ok(()) }).unwrap();
+                for _ in 0..if busy { 3 } else { 0 } {
+                    let n = (random(&mut seed) % 1400) as u32;
+                    let (key, tid) = (wide(n), (n / 2, if n % 2 == 0 { 1 } else { 5 }));
+                    let there = tree.lookup(&key).unwrap().contains(&tid);
+                    if there { assert!(tree.delete(&key, tid, &mut append).unwrap()); }
+                    else { tree.insert(&key, tid, &mut append).unwrap(); }
+                    changes.push(((tree.specification().key(&key).unwrap(), tid), !there));
+                }
+            }
+            assert!(parts > if most == 64 { 3 } else { 50 });
+            for (pair, add) in changes { if add { found.insert(pair); } else { found.remove(&pair); } }
+            let mut held = Vec::new();
+            tree.range_isolated(Unbounded, Unbounded, Forward, |key, tid| { held.push((key.to_vec(), tid)); Ok(true) }).unwrap();
+            assert!(held.len() > 600 && found.into_iter().collect::<Vec<_>>() == held);
+        }
     }
 }

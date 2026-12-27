@@ -362,12 +362,51 @@ def converge():
                 query(p, "create unique index ext_i on ext(i); insert into after_backup values(42)")
                 query(p, "create schema archive; create sequence archive.tickets start 10; "
                          "create table archive.items(i int primary key, n int check(n>0) references fk_parent); "
-                         "select nextval('archive.tickets'); "
                          "create function archive.inc() returns trigger language plpgsql as $$"
                          "begin new.i:=new.i+1; return new; end $$; "
                          "create trigger inc before insert on archive.items for each row execute function archive.inc(); "
                          "insert into archive.items values(86,3); alter schema archive rename to history")
+                query(p, "select nextval('history.tickets')")
+                # Partitions come and go in transactions that leave others alone.
+                with connect(0) as beside:
+                    query(p, "create table split(k int primary key, v int) partition by range(k); "
+                             "create table split_1 partition of split for values from (0) to (10); "
+                             "create table split_2 partition of split for values from (10) to (20); "
+                             "create table split_rest partition of split default; "
+                             "create table split_4(k int primary key, v int); insert into split_4 values(31,3); "
+                             "insert into split values(1,1),(11,1),(99,9)")
+                    query(p, "begin; create table split_3 partition of split for values from (20) to (30); insert into split values(21,2)", "T")
+                    query(beside, "insert into ext values(700)")
+                    query(p, "alter table split attach partition split_4 for values from (30) to (40)", "T")
+                    query(p, "alter table split detach partition split_1; drop table split_2", "T")
+                    query(beside, "delete from ext where i=700")
+                    query(p, "commit; insert into split values(35,3),(5,5)")
+                    # So do materialized views.
+                    query(p, "create materialized view split_seen as select * from split; create unique index on split_seen(k); "
+                             "create materialized view split_empty as select * from split with no data; "
+                             "update split set v=6 where k=5; delete from split where k=99")
+                    query(p, "begin; refresh materialized view concurrently split_seen; refresh materialized view split_empty", "T")
+                    query(beside, "insert into ext values(701); delete from ext where i=701")
+                    query(p, "commit")
+                    # And an index that is built beside a writer.
+                    query(p, "create table marks(id int primary key, v int); insert into marks select g, g % 50 from generate_series(1,3000) g")
+                    query(beside, "begin; insert into ext values(702)", "T")
+                    query(p, "create index concurrently marks_v on marks(v, id)")
+                    query(beside, "rollback")
+                    query(p, "delete from marks where v = 7; insert into marks values(4000, 7)")
                 caught_up(p, r)
+                query(r, "set enable_seqscan = off")
+                assert "marks_v" in str(query(r, "explain select id from marks where v = 7").rows)
+                assert query(r, "select id from marks where v = 7").rows == [["4000"]]
+                assert query(r, "select count(*) from marks where v between 6 and 8").rows == [["121"]]
+                query(r, "reset enable_seqscan")
+                parts = "select tableoid::regclass::text, k, v from split order by k"
+                assert query(r, parts).rows == query(p, parts).rows == [
+                    ["split_rest", "5", "6"], ["split_3", "21", "2"], ["split_4", "31", "3"], ["split_4", "35", "3"]]
+                for name in ("split_seen", "split_empty"):
+                    assert query(r, f"select k, v from {name} order by k").rows == [["5", "6"], ["21", "2"], ["31", "3"], ["35", "3"]], name
+                assert query(r, "select * from split_1").rows == [["1", "1"]]
+                error(r, "select * from split_2", "42P01")
                 # A standby sees the row the primary logged ahead (10 + 32),
                 # as PostgreSQL's SEQ_LOG_VALS does.
                 assert scalar(r, "last_value from history.tickets") == "42"
@@ -838,12 +877,23 @@ def slots():
             assert end > 90 * 1048576
             b.start(0, "--slot", "keep")
             with connect(1) as r:
+                # The backlog arrives in parts, with queries answered in between.
+                seen = set()
+                wait(lambda: seen.add(position(scalar(r, "pg_last_wal_replay_lsn()"))) or max(seen) >= end, 120)
+                assert len(seen) > 2, seen
                 caught_up(p, r)
                 assert query(r, "select * from t order by i").rows == query(p, "select * from t order by i").rows
             b.stop()
             wait(lambda: not scalar(p, "rattledb_replication_status()"))
             query(p, "select pg_drop_replication_slot('keep')")
             query(p, "select pg_create_physical_replication_slot('dead')")
+        # Only log from before a checkpoint can go, and the next commit removes
+        # it. This was less log than the server makes one for by itself, but it
+        # also makes one when it stops.
+        a.stop()
+        a.start()
+        with connect(0) as p:
+            query(p, "insert into t values(1000,'after the checkpoint')")
             c.start(0)
             c.logged("has already been removed")
             c.stop()
@@ -857,6 +907,79 @@ def slots():
             c.logged("invalidated")
             c.stop()
         print("slot restart and catch-up, missing WAL, cap passed at", end, "bytes")
+
+
+def checkpoints():
+    """A standby follows checkpoints that the primary takes while transactions
+    are open, by command and by itself under load, and restarts after them."""
+    def same(p, r):
+        caught_up(p, r)
+        rows = query(p, "select * from t order by i").rows
+        assert rows == query(r, "select * from t order by i").rows
+        return len(rows)
+
+    with cluster() as (a, b, _):
+        a.start()
+        with connect(0) as p:
+            query(p, "create table t(i int primary key, v text)")
+            query(p, "insert into t select g, 'first' from generate_series(1,2000) g")
+            b.backup()
+            b.start(0)
+            b.logged("streaming from")
+            with connect(1) as r:
+                query(p, "checkpoint")
+                query(p, "insert into t values(-1,'after')")
+                same(p, r)
+                # CREATE ROLE makes the whole block hold the writer's place.
+                for i, end in enumerate(("commit", "rollback", "commit")):
+                    query(p, "begin", "T")
+                    query(p, f"create role ckpt{i}", "T")
+                    query(p, f"update t set v=v||'{i}' where i%3={i}", "T")
+                    query(p, "checkpoint", "T")
+                    query(p, f"insert into t values({-10-i},'{end}')", "T")
+                    query(p, "checkpoint", "T")
+                    query(p, end)
+                    same(p, r)
+                assert query(r, "select rolname from pg_roles where rolname like 'ckpt%' order by 1").rows == [["ckpt0"], ["ckpt2"]]
+
+            def writer(n):
+                with connect(0) as w:
+                    for i in range(60):
+                        query(w, f"insert into t select {n*1000000+i*1000}+g, repeat('{n}',900) from generate_series(1,100) g")
+                        if i % 7 == n:
+                            query(w, "checkpoint")
+                        if i % 10 == n:
+                            query(w, f"begin; create role w{n}_{i}; update t set v='{n}' where i<100; commit")
+
+            with ThreadPoolExecutor(4) as pool:
+                writers = [pool.submit(writer, n) for n in range(1, 5)]
+                for _ in range(6):
+                    time.sleep(.3)
+                    b.stop(True)
+                    b.start(0)
+                    b.logged("streaming from")
+                for w in writers:
+                    w.result()
+            for kill in (False, True):
+                with connect(1) as r:
+                    count = same(p, r)
+                b.stop(kill)
+                b.start(0)
+            with connect(1) as r:
+                assert same(p, r) == count
+            assert "invalid store data" not in b.log.read_text(), b.log.read_text()
+        a.stop()
+        with connect(1) as r:
+            assert scalar(r, "pg_promote()") == "t"
+        with connect(1) as r:
+            query(r, "insert into t values(-100,'promoted')")
+            query(r, "checkpoint")
+        b.stop(True)
+        b.start()
+        with connect(1) as r:
+            assert scalar(r, "count(*) from t") == str(count + 1)
+        b.stop()
+    print("standby followed checkpoints inside transactions and under load,", count, "rows, 9 restarts, promotion")
 
 
 def stats(name, values):
@@ -1019,7 +1142,7 @@ def databases():
 
 
 if __name__ == "__main__":
-    cases = (baseline, wire, converge, restarts, longrows, reuse, failover, slots, databases, measure)
+    cases = (baseline, wire, converge, restarts, longrows, reuse, failover, slots, checkpoints, databases, measure)
     chosen = sys.argv[1:] or [f.__name__ for f in cases]
     for name in chosen:
         next(f for f in cases if f.__name__ == name)()

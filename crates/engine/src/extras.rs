@@ -10,7 +10,7 @@ fn integer(t: Type) -> bool { matches!(t,Type::Int2 | Type::Int4 | Type::Int8) }
 /// The range, multirange and subtype of a range type: `Engine::range_family`.
 pub type Families<'a> = dyn Fn(Type) -> Option<(Type,Type,Type)> + 'a;
 
-pub fn operator(op: &str,x: Type,y: Type,family: &Families) -> Option<Signature> {
+pub fn operator(op: &str,x: Type,y: Type,strict: bool,family: &Families) -> Option<Signature> {
     use Type::*;
     let a = if x == Unknown { y } else { x };
     let b = if y == Unknown { x } else { y };
@@ -19,10 +19,12 @@ pub fn operator(op: &str,x: Type,y: Type,family: &Families) -> Option<Signature>
     if let Some((single,multi,base)) = of_a.or(of_b) {
         if of_a.is_some() && of_b.is_some() && of_a != of_b { return None; }
         let t = if a == multi || b == multi { multi } else { single };
+        // The element has the subtype itself: no `numrange @> integer`.
+        if strict && (of_a.is_none() || of_b.is_none()) && (if of_a.is_none() { a } else { b }) != base { return None; }
         return Some(match op {
             "@>" if of_b.is_none() => (vec![a,base],Bool),
             "<@" if of_a.is_none() => (vec![base,b],Bool),
-            "@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-" => (vec![a,b],Bool),
+            "@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-" if of_a.is_some() && of_b.is_some() => (vec![a,b],Bool),
             "+" | "-" | "*" if a == b => same(t,t),
             _ => return None,
         });
@@ -75,6 +77,7 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
     use Type::*;
     if let Some(sig) = arrays::signature(name,args) { return Some(sig); }
     if let Some(sig) = crate::geometry::signature(name,args) { return Some(sig); }
+    if let Some(sig) = crate::send::signature(name,args,args.first().map_or(false,|a| family(a.ty).is_some())) { return Some(sig); }
     let n = args.len();
     let t = args.first().map_or(Unknown,|a| a.ty);
     let optional = |v: Vec<Type>,r| (v.into_iter().take(n).collect(),r);
@@ -96,6 +99,22 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
     }
     Some(match (name,n) {
         ("cash_words",1) => (vec![Money],Text),
+        // Of a literal or a text, the name of a type is a cast.
+        ("pg_lsn",1) if integer(t) || matches!(t,Numeric | Float4 | Float8) || args.iter().any(|a| matches!(a.kind,Kind::Param(_))) =>
+            (vec![Numeric],Lsn),
+        ("pg_wal_lsn_diff",2) => (vec![Lsn,Lsn],Numeric),
+        ("xid8_larger" | "xid8_smaller",2) => (vec![Xid8,Xid8],Xid8),
+        ("xid8cmp",2) => (vec![Xid8,Xid8],Int4),
+        ("pg_snapshot_xmin" | "pg_snapshot_xmax",1) => (vec![Snapshot],Xid8),
+        ("txid_snapshot_xmin" | "txid_snapshot_xmax",1) => (vec![TxidSnapshot],Int8),
+        ("pg_visible_in_snapshot",2) => (vec![Xid8,Snapshot],Bool),
+        ("txid_visible_in_snapshot",2) => (vec![Int8,TxidSnapshot],Bool),
+        ("pg_lsn_larger" | "pg_lsn_smaller",2) => (vec![Lsn,Lsn],Lsn),
+        ("pg_lsn_cmp",2) => (vec![Lsn,Lsn],Int4),
+        ("pg_lsn_hash",1) => (vec![Lsn],Int4),
+        ("pg_lsn_hash_extended",2) => (vec![Lsn,Int8],Int8),
+        ("pg_lsn_pli" | "pg_lsn_mii",2) => (vec![Lsn,Numeric],Lsn),
+        ("numeric_pl_pg_lsn",2) => (vec![Numeric,Lsn],Lsn),
         ("xmlcomment" | "xmltext" | "xml",1) => (vec![Text],Xml),
         ("xml_is_well_formed" | "xml_is_well_formed_document" | "xml_is_well_formed_content",1) => (vec![Text],Bool),
         ("xmlconcat2",2) => (vec![Xml,Xml],Xml),
@@ -125,10 +144,12 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
         ("get_bit",2) if t.is_bits() => (vec![Bit,Int4],Int4),
         ("set_bit",3) if t.is_bits() => (vec![Bit,Int4,Int4],Bit),
         ("length" | "bit_length" | "octet_length",1) if t == Bytea => (vec![Bytea],Int4),
+        ("length",2) if t == Bytea => (vec![Bytea,Text],Int4),
         ("encode" | "convert_from",2) => (vec![Bytea,Text],Text),
         ("decode" | "convert_to",2) => (vec![Text,Text],Bytea),
         ("convert",3) => (vec![Bytea,Text,Text],Bytea),
         ("pg_char_to_encoding",1) => (vec![Text],Int4),
+        ("pg_encoding_max_length",1) => (vec![Int4],Int4),
         ("get_byte",2) => (vec![Bytea,Int4],Int4),
         ("get_bit",2) => (vec![Bytea,Int8],Int4),
         ("set_byte",3) => (vec![Bytea,Int4,Int4],Bytea),
@@ -143,13 +164,13 @@ pub fn signature(name: &str,args: &[Bound],family: &Families) -> Option<Signatur
         ("hashint8extended",2) => (vec![Int8,Int8],Int8),
         ("substring" | "substr",2 | 3) if t == Bytea => optional(vec![Bytea,Int4,Int4],Bytea),
         ("position",2) if t == Bytea => (vec![Bytea,Bytea],Int4),
-        ("btrim",2) if t == Bytea => (vec![Bytea,Bytea],Bytea),
+        ("btrim" | "ltrim" | "rtrim",2) if t == Bytea => (vec![Bytea,Bytea],Bytea),
         ("overlay",3 | 4) => { let x = if t == Bytea { Bytea } else { Text }; optional(vec![x,x,Int4,Int4],x) }
         ("pi",0) => (vec![],Float8),
         ("atan2" | "atan2d",2) => (vec![Float8;2],Float8),
         ("cbrt" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" |
          "sind" | "cosd" | "tand" | "cotd" | "asind" | "acosd" | "atand" |
-         "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "degrees" | "radians",1) => (vec![Float8],Float8),
+         "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "degrees" | "radians" | "erf" | "erfc",1) => (vec![Float8],Float8),
         ("octet_length" | "bit_length" | "char_length" | "character_length",1) =>
             (vec![if t == Bpchar { t } else { Text }],Int4),
         ("ascii",1) => (vec![Text],Int4),
@@ -181,6 +202,7 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
     use Value::*;
     let shown = |v: &Value| types::format_in(v,zone);
     if let Some(spec) = name.strip_prefix("#ur ") { return types::spans::construct(spec,a); }
+    if let (true,[v]) = (name.ends_with("send"),a) { return if v.is_null() { Ok(Null) } else { crate::send::apply(name,v) }; }
     if let ("array_to_string",Some(Array(_,items))) = (name,a.first()) {
         let mut args = a.to_vec();
         if let Some(first) = args.first_mut() {
@@ -191,6 +213,7 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
     if name.starts_with("#getj") || name.starts_with("#setj") { return crate::row_compare::json_apply(name.starts_with("#set"),a); }
     if name.starts_with("array_") || name.starts_with('#') && name != "#" ||
         matches!(name,"cardinality" | "trim_array" | "string_to_array") ||
+        name == "width_bucket" && a.len() == 2 ||
         matches!(a.first(),Some(Array(..))) && matches!(name,"&&" | "@>" | "<@") {
         return arrays::apply(name,a,ty);
     }
@@ -240,12 +263,14 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
         ("||",[Bytea(x),Bytea(y)]) => Bytea(bytea::concat(x,y)?),
         ("length" | "octet_length",[Bytea(x)]) => Int4(bytea::length(x)),
         ("bit_length",[Bytea(x)]) => Int4(bytea::bit_length(x)?),
+        ("length",[Bytea(x),Text(s)]) => Int4(bytea::characters(x,s)?),
         ("encode",[Bytea(x),Text(s)]) => Text(bytea::encode(x,s)?),
         ("decode",[Text(x),Text(s)]) => Bytea(bytea::decode(x,s)?),
         ("convert_from",[Bytea(x),Text(s)]) => Text(bytea::convert_from(x,s)?),
         ("convert_to",[Text(x),Text(s)]) => Bytea(bytea::convert_to(x,s)?),
         ("convert",[Bytea(x),Text(s),Text(d)]) => Bytea(bytea::convert(x,s,d)?),
-        ("pg_char_to_encoding",[Text(s)]) => Int4(builtins::encoding::Encoding::parse(s).map_or(-1,|e| e.code())),
+        ("pg_encoding_max_length",[Int4(n)]) => builtins::encoding::max_length(*n).map_or(Null,Int4),
+        ("pg_char_to_encoding",[Text(s)]) => Int4(builtins::encoding::number(s).unwrap_or(-1)),
         ("get_byte",[Bytea(x),Int4(n)]) => Int4(bytea::get_byte(x,*n)?),
         ("get_bit",[Bytea(x),Int8(n)]) => Int4(bytea::get_bit(x,*n)?),
         ("set_byte",[Bytea(x),Int4(n),Int4(b)]) => Bytea(bytea::set_byte(x,*n,*b)?),
@@ -263,7 +288,7 @@ pub fn apply(name: &str,a: &[Value],ty: Type,zone: types::Zone) -> Res<Value> {
         ("hashint8extended",[Int8(n),Int8(seed)]) => Int8(hash::lookup3_seeded(&hash::fold(*n),*seed as u64) as i64),
         ("substring" | "substr",[Bytea(x),Int4(n),..]) => Bytea(bytea::substring(x,*n,count(2))?),
         ("position",[Bytea(x),Bytea(y)]) => Int4(bytea::position(x,y)),
-        ("btrim",[Bytea(x),Bytea(y)]) => Bytea(bytea::trim(x,y,true,true)),
+        ("btrim" | "ltrim" | "rtrim",[Bytea(x),Bytea(y)]) => Bytea(bytea::trim(x,y,name != "rtrim",name != "ltrim")),
         ("overlay",[Bytea(x),Bytea(y),Int4(n),..]) => Bytea(bytea::overlay(x,y,*n,count(3))?),
         ("overlay",[Text(x),Text(y),Int4(n),..]) => Text(text::overlay(x,y,*n,count(3))?),
         ("octet_length",[Text(s) | Bpchar(s)]) => Int4(text::octet_length(s)),
@@ -320,6 +345,24 @@ fn network(name: &str,a: &[Value]) -> Res<Value> {
         ("host",[Inet(x)]) => Text(x.host()),
         ("abbrev",[Inet(x)]) => Text(x.abbrev(NetKind::Inet)),
         ("abbrev",[Cidr(x)]) => Text(x.abbrev(NetKind::Cidr)),
+        ("pg_lsn",[Number(n)]) => types::lsn::from_numeric(n)?,
+        ("pg_wal_lsn_diff",[Lsn(x),Lsn(y)]) => types::lsn::difference(*x,*y)?,
+        ("xid8_larger",[Xid8(x),Xid8(y)]) => Xid8(*x.max(y)),
+        ("xid8_smaller",[Xid8(x),Xid8(y)]) => Xid8(*x.min(y)),
+        ("pg_snapshot_xmin",[Snapshot(_,s)]) => Xid8(s.xmin),
+        ("pg_snapshot_xmax",[Snapshot(_,s)]) => Xid8(s.xmax),
+        ("txid_snapshot_xmin",[Snapshot(_,s)]) => Int8(s.xmin as i64),
+        ("txid_snapshot_xmax",[Snapshot(_,s)]) => Int8(s.xmax as i64),
+        ("pg_visible_in_snapshot",[Xid8(x),Snapshot(_,s)]) => Bool(s.sees(*x)),
+        ("txid_visible_in_snapshot",[Int8(x),Snapshot(_,s)]) => Bool(s.sees(*x as u64)),
+        ("xid8cmp",[Xid8(x),Xid8(y)]) => Int4(x.cmp(y) as i32),
+        ("pg_lsn_larger",[Lsn(x),Lsn(y)]) => Lsn(*x.max(y)),
+        ("pg_lsn_smaller",[Lsn(x),Lsn(y)]) => Lsn(*x.min(y)),
+        ("pg_lsn_cmp",[Lsn(x),Lsn(y)]) => Int4(x.cmp(y) as i32),
+        ("pg_lsn_hash",[Lsn(x)]) => Int4(hash::lookup3(&hash::fold(*x as i64)) as i32),
+        ("pg_lsn_hash_extended",[Lsn(x),Int8(seed)]) => Int8(hash::lookup3_seeded(&hash::fold(*x as i64),*seed as u64) as i64),
+        ("pg_lsn_pli" | "numeric_pl_pg_lsn",[x,y]) => types::arithmetic(types::ArithmeticOp::Add,x,y)?,
+        ("pg_lsn_mii",[x,y]) => types::arithmetic(types::ArithmeticOp::Sub,x,y)?,
         ("cash_words",[Money(x)]) => Text(builtins::money::words(*x)),
         ("cashlarger",[Money(x),Money(y)]) => Money(*x.max(y)),
         ("cashsmaller",[Money(x),Money(y)]) => Money(*x.min(y)),

@@ -6,6 +6,7 @@
 use crate::scratch::{Place, Scratch};
 use crate::{corrupt, RowId, SqlError, Tid};
 use crate::codec::Input;
+use columns::Column;
 use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,9 +15,18 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_,T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+/// The same for the only one who has it.
+fn inside<T>(m: &mut Mutex<T>) -> &mut T {
+    match m.get_mut() { Ok(x) => x, Err(e) => e.into_inner() }
+}
+
 /// A leaf is split beyond this many entries or bytes.
 const ENTRIES: usize = 128;
 const BYTES: usize = 256 * 1024;
+/// A leaf notes this many changes beside its entries before it copies them.
+const NOTES: usize = 16;
+/// Nor do the entries that such changes replaced keep more than this in memory.
+const STALE: usize = 16 * 1024;
 /// What a leaf takes when its entries are in the scratch file only.
 pub(crate) const SHELL: usize = 224;
 
@@ -229,15 +239,67 @@ pub(crate) struct Home {
     pub(crate) cache: Option<Arc<Cache>>,
 }
 
-struct Body<T> {
+struct Body<T: Entry> {
+    /// The entries, without the changes in `notes`.
     items: Option<Arc<Vec<T>>>,
+    /// Changes since the entries were copied, by rising key: what is under it
+    /// now, if anything. So a change of one row copies a few entries and not
+    /// all of them, which leaves alone what other threads count references
+    /// to. Whoever wants all entries puts the notes in their places. There
+    /// are none while the entries are out of memory.
+    notes: Vec<Note<T>>,
+    /// What the entries weigh that the notes replace.
+    stale: usize,
     place: Option<Place>,
+    /// Columns that were made from the entries, by number. None for one that
+    /// no array holds. They go when the entries go.
+    columns: Vec<(usize,Made)>,
+    /// What the columns weigh.
+    extra: usize,
+}
+
+type Note<T> = (<T as Entry>::Key,Option<T>);
+
+pub(crate) type Made = Option<Arc<Column>>;
+
+/// `items` after the changes in `notes`.
+fn noted<T: Entry>(items: &[T], notes: Vec<Note<T>>) -> Vec<T> {
+    let mut all = Vec::with_capacity(items.len().saturating_add(notes.len()));
+    let mut rest = items;
+    for (key,value) in notes {
+        let (n,there) = match rest.binary_search_by(|e| e.key().cmp(&key)) { Ok(n) => (n,1), Err(n) => (n,0) };
+        all.extend_from_slice(rest.get(..n).unwrap_or(&[]));
+        rest = rest.get(n.saturating_add(there)..).unwrap_or(&[]);
+        if let Some(e) = value { all.push(e); }
+    }
+    all.extend_from_slice(rest);
+    all
+}
+
+impl<T: Entry> Body<T> {
+    /// Put the notes in their places.
+    fn settle(&mut self) {
+        if self.notes.is_empty() { return; }
+        let notes = std::mem::take(&mut self.notes);
+        self.stale = 0;
+        let Some(items) = self.items.take() else { return; };
+        self.items = Some(Arc::new(noted(&items,notes)));
+    }
+}
+
+/// Where to look for an entry.
+enum Look<T> {
+    /// This is the answer.
+    One(Option<T>),
+    All(Arc<Vec<T>>),
 }
 
 pub(crate) struct Leaf<T: Entry> {
     last: T::Key,
     /// No entry has a later version.
     newest: u64,
+    /// The number of entries, and what they weigh.
+    len: usize,
     bytes: usize,
     home: Home,
     entered: AtomicBool,
@@ -247,8 +309,8 @@ pub(crate) struct Leaf<T: Entry> {
 
 impl<T: Entry> Drop for Leaf<T> {
     fn drop(&mut self) {
-        let body = self.body.get_mut().unwrap_or_else(|e| e.into_inner());
-        let bytes = if body.items.is_some() { self.bytes } else { 0 };
+        let body = inside(&mut self.body);
+        let bytes = if body.items.is_some() { self.bytes.saturating_add(body.extra) } else { 0 };
         self.home.meter.sub(bytes.saturating_add(SHELL));
         let scratch = self.home.cache.as_ref().and_then(|c| c.scratch.as_ref());
         if let (Some(place),Some(scratch)) = (body.place,scratch) { scratch.free(place); }
@@ -256,19 +318,110 @@ impl<T: Entry> Drop for Leaf<T> {
 }
 
 impl<T: Entry> Leaf<T> {
-    fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
-        let last = items.last().ok_or_else(corrupt)?.key().clone();
+    fn new(items: Vec<T>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> { Leaf::of(Arc::new(items),newest,home) }
+
+    fn of(items: Arc<Vec<T>>, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
         let bytes = items.iter().try_fold(0usize, |n,e| n.checked_add(e.weight())).ok_or_else(corrupt)?;
+        Leaf::weighed(items,bytes,newest,home)
+    }
+
+    /// The same if somebody has added up what they weigh.
+    fn weighed(items: Arc<Vec<T>>, bytes: usize, newest: u64, home: &Home) -> Result<Leaf<T>,SqlError> {
+        let last = items.last().ok_or_else(corrupt)?.key().clone();
         home.meter.add(bytes.saturating_add(SHELL));
-        Ok(Leaf { last, newest, bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
-            body: Mutex::new(Body { items: Some(Arc::new(items)), place: None }) })
+        Ok(Leaf { last, newest, len: items.len(), bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
+            body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, place: None, columns: Vec::new(), extra: 0 }) })
+    }
+
+    /// A copy to change. It shares the entries until it has too many notes,
+    /// but is charged as if it didn't.
+    fn follow(this: &Arc<Self>, home: &Home) -> Result<Leaf<T>,SqlError> {
+        let body = lock(&this.body);
+        let shared = body.items.as_ref().map(|items| (items.clone(),body.notes.clone(),body.stale));
+        drop(body);
+        let (items,notes,stale) = match shared { Some(all) => all, None => (Leaf::load(this,false)?,Vec::new(),0) };
+        home.meter.add(this.bytes.saturating_add(SHELL));
+        Ok(Leaf { last: this.last.clone(), newest: this.newest, len: this.len, bytes: this.bytes, home: home.clone(),
+            entered: AtomicBool::new(false), used: AtomicBool::new(true),
+            body: Mutex::new(Body { items: Some(items), notes, stale, place: None, columns: Vec::new(), extra: 0 }) })
+    }
+
+    /// Where the entry under `key` is found, without placing the notes: a leaf
+    /// that is changed again and again is copied for none of its readers.
+    fn look(this: &Arc<Self>, key: &T::Key) -> Result<Look<T>,SqlError> {
+        let body = lock(&this.body);
+        if !body.notes.is_empty() {
+            if !this.used.load(Ordering::Relaxed) { this.used.store(true,Ordering::Relaxed); }
+            if let Ok(n) = body.notes.binary_search_by(|e| e.0.cmp(key)) {
+                return Ok(Look::One(body.notes.get(n).and_then(|e| e.1.clone())));
+            }
+            // Without the notes, the entries are no use to the caller.
+            let Some(items) = body.items.clone() else { return Err(corrupt()); };
+            drop(body);
+            let Ok(n) = items.binary_search_by(|e| e.key().cmp(key)) else { return Ok(Look::One(None)); };
+            return Ok(Look::One(items.get(n).cloned()));
+        }
+        drop(body);
+        Ok(Look::All(Leaf::load(this,false)?))
+    }
+
+    /// Replace, add or take away the entry under `key`. Returns the one before,
+    /// and whether the last key is another one now.
+    fn edit(&mut self, key: &T::Key, value: Option<T>) -> Result<(Option<T>,bool),SqlError> {
+        let (gain,version) = value.as_ref().map_or((0,0), |e| (e.weight(),e.version()));
+        let (come,behind) = (value.is_some(),*key > self.last);
+        let ends = !come && *key == self.last;
+        let body = inside(&mut self.body);
+        let sole = body.items.as_mut().is_some_and(|v| Arc::get_mut(v).is_some());
+        let old = if sole || ends || body.notes.len() >= NOTES || body.stale > STALE {
+            body.settle();
+            let items = Arc::make_mut(body.items.as_mut().ok_or_else(corrupt)?);
+            match (items.binary_search_by(|e| e.key().cmp(key)),value) {
+                (Ok(n),Some(v)) => Some(std::mem::replace(items.get_mut(n).ok_or_else(corrupt)?,v)),
+                (Ok(n),None) if n < items.len() => Some(items.remove(n)),
+                (Err(n),Some(v)) if n <= items.len() => { items.insert(n,v); None }
+                _ => return Err(corrupt()),
+            }
+        } else {
+            let items = body.items.as_ref().ok_or_else(corrupt)?;
+            let below = match items.binary_search_by(|e| e.key().cmp(key)) { Ok(n) => items.get(n), Err(_) => None };
+            match body.notes.binary_search_by(|e| e.0.cmp(key)) {
+                Ok(n) => {
+                    let note = body.notes.get_mut(n).ok_or_else(corrupt)?;
+                    let old = std::mem::replace(&mut note.1,value);
+                    if !come && old.is_none() { return Err(corrupt()); }
+                    if !come && below.is_none() && n < body.notes.len() { body.notes.remove(n); }
+                    old
+                }
+                Err(n) => {
+                    let old = below.cloned();
+                    if !come && old.is_none() { return Err(corrupt()); }
+                    if n > body.notes.len() { return Err(corrupt()); }
+                    body.notes.insert(n,(key.clone(),value));
+                    old
+                }
+            }
+        };
+        let loss = old.as_ref().map_or(0, |e| e.weight());
+        if !body.notes.is_empty() { body.stale = body.stale.saturating_add(loss); }
+        let end = if ends { body.items.as_ref().and_then(|v| v.last()).map(|e| e.key().clone()) } else { None };
+        self.bytes = self.bytes.checked_add(gain).and_then(|n| n.checked_sub(loss)).ok_or_else(corrupt)?;
+        if gain > loss { self.home.meter.add(gain.saturating_sub(loss)); }
+        if loss > gain { self.home.meter.sub(loss.saturating_sub(gain)); }
+        self.newest = self.newest.max(version);
+        if come && old.is_none() { self.len = self.len.saturating_add(1); }
+        if !come { self.len = self.len.saturating_sub(1); }
+        if behind { self.last = key.clone(); }
+        if let Some(end) = end { self.last = end; }
+        Ok((old,behind || ends))
     }
 
     /// The entries. A scan leaves no mark of use, so that one pass over a
     /// large table doesn't push out what others read again and again.
-    fn load(this: &Arc<Self>, scan: bool) -> Result<Arc<Vec<T>>,SqlError> {
+    pub(crate) fn load(this: &Arc<Self>, scan: bool) -> Result<Arc<Vec<T>>,SqlError> {
         if !scan && !this.used.load(Ordering::Relaxed) { this.used.store(true,Ordering::Relaxed); }
         let mut body = lock(&this.body);
+        body.settle();
         if let Some(items) = &body.items { return Ok(items.clone()); }
         let cache = this.home.cache.as_ref().ok_or_else(corrupt)?;
         let scratch = cache.scratch.as_ref().ok_or_else(corrupt)?;
@@ -288,16 +441,150 @@ impl<T: Entry> Leaf<T> {
         if self.used.swap(false,Ordering::Relaxed) { return Turn::Stays; }
         // Somebody reads it just now.
         let Ok(mut body) = self.body.try_lock() else { return Turn::Stays; };
+        body.settle();
         let Some(items) = body.items.clone() else { return Turn::Out; };
         if body.place.is_none() {
             let Some(place) = scratch.and_then(|s| s.write(&encode(&items))) else { return Turn::Full; };
             body.place = Some(place);
         }
         body.items = None;
+        body.columns = Vec::new();
+        let extra = std::mem::take(&mut body.extra);
         drop(body);
-        self.home.meter.sub(self.bytes);
+        self.home.meter.sub(self.bytes.saturating_add(extra));
         Turn::Out
     }
+
+    /// The columns with these numbers, if all of them were made before.
+    pub(crate) fn columns(&self, wanted: &[usize]) -> Option<Vec<Made>> {
+        let body = lock(&self.body);
+        if body.columns.is_empty() { return None; }
+        let mut out = Vec::with_capacity(wanted.len());
+        for w in wanted { out.push(body.columns.iter().find(|c| c.0 == *w)?.1.clone()); }
+        Some(out)
+    }
+
+    /// Keeps columns made from the entries for the next one who asks, as long
+    /// as memory isn't short. Only a leaf that nobody changes any more can.
+    pub(crate) fn keep(&self, wanted: &[usize], made: &[Made]) {
+        let Some(cache) = self.home.cache.as_ref().filter(|c| c.scratch.is_some()) else { return; };
+        if !self.entered.load(Ordering::Acquire) || cache.over(cache.share.load(Ordering::Relaxed) / 4) { return; }
+        let mut body = lock(&self.body);
+        if body.items.is_none() { return; }
+        let mut extra = 0usize;
+        for (w,c) in wanted.iter().zip(made) {
+            if body.columns.iter().any(|c| c.0 == *w) { continue; }
+            extra = extra.saturating_add(c.as_ref().map_or(0,|c| c.weight())).saturating_add(std::mem::size_of::<(usize,Made)>());
+            body.columns.push((*w,c.clone()));
+        }
+        body.extra = body.extra.saturating_add(extra);
+        self.home.meter.add(extra);
+    }
+}
+
+/// What a directory keeps in the order of the last key under it.
+trait Ends {
+    type Key: Ord;
+    fn end(&self) -> &Self::Key;
+}
+
+impl<T: Entry> Ends for Leaf<T> {
+    type Key = T::Key;
+    fn end(&self) -> &T::Key { &self.last }
+}
+
+/// Those of `old` that `new` doesn't share, and the other way round.
+/// Few comparisons need a look at a key.
+fn apart<P: Ends>(old: &[Arc<P>], new: &[Arc<P>]) -> (Vec<Arc<P>>,Vec<Arc<P>>) {
+    let (mut gone,mut come) = (Vec::new(),Vec::new());
+    let (mut i,mut j) = (0usize,0usize);
+    loop {
+        let order = match (old.get(i),new.get(j)) {
+            (Some(a),Some(b)) => if Arc::ptr_eq(a,b) {
+                i = i.saturating_add(1);
+                j = j.saturating_add(1);
+                continue;
+            } else { a.end().cmp(b.end()) },
+            (Some(_),None) => Order::Less,
+            (None,Some(_)) => Order::Greater,
+            (None,None) => return (gone,come),
+        };
+        if order != Order::Greater {
+            if let Some(a) = old.get(i) { gone.push(a.clone()); }
+            i = i.saturating_add(1);
+        }
+        if order != Order::Less {
+            if let Some(b) = new.get(j) { come.push(b.clone()); }
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+/// What one entry was before and is afterwards.
+type Turned<T> = (Option<T>,Option<T>);
+
+/// Add what differs between two orders of entries, each given in parts. False
+/// if `turned` gets longer than `most`.
+fn compare<T: Entry>(old: &[Arc<Vec<T>>], now: &[Arc<Vec<T>>], most: usize, turned: &mut Vec<Turned<T>>) -> bool {
+    let ((mut m,mut i),(mut n,mut j)) = ((0usize,0usize),(0usize,0usize));
+    loop {
+        while old.get(m).map_or(false, |v| i >= v.len()) { m = m.saturating_add(1); i = 0; }
+        while now.get(n).map_or(false, |v| j >= v.len()) { n = n.saturating_add(1); j = 0; }
+        let (a,b) = (old.get(m).and_then(|v| v.get(i)),now.get(n).and_then(|v| v.get(j)));
+        let order = match (a,b) {
+            (Some(a),Some(b)) => a.key().cmp(b.key()),
+            (Some(_),None) => Order::Less,
+            (None,Some(_)) => Order::Greater,
+            (None,None) => return true,
+        };
+        let (a,b) = (if order == Order::Greater { None } else { a },if order == Order::Less { None } else { b });
+        if a.is_some() { i = i.saturating_add(1); }
+        if b.is_some() { j = j.saturating_add(1); }
+        if let (Some(a),Some(b)) = (a,b) { if a.version() == b.version() { continue; } }
+        if turned.len() >= most { return false; }
+        turned.push((a.cloned(),b.cloned()));
+    }
+}
+
+/// The same for two leaves with the same entries but other notes, which takes
+/// a look at the notes only. None if the leaves aren't such.
+fn compare_notes<T: Entry>(old: &Leaf<T>, now: &Leaf<T>, most: usize, turned: &mut Vec<Turned<T>>) -> Option<bool> {
+    let body = lock(&old.body);
+    let (items,before) = (body.items.clone()?,body.notes.clone());
+    drop(body);
+    let body = lock(&now.body);
+    if !Arc::ptr_eq(&items,body.items.as_ref()?) { return None; }
+    let kept = |key: &T::Key| match items.binary_search_by(|e| e.key().cmp(key)) { Ok(n) => items.get(n).cloned(), Err(_) => None };
+    let (mut i,mut j) = (0usize,0usize);
+    loop {
+        let (a,b) = (before.get(i),body.notes.get(j));
+        let order = match (a,b) {
+            (Some(a),Some(b)) => a.0.cmp(&b.0),
+            (Some(_),None) => Order::Less,
+            (None,Some(_)) => Order::Greater,
+            (None,None) => return Some(true),
+        };
+        let (a,b) = (if order == Order::Greater { None } else { a },if order == Order::Less { None } else { b });
+        if a.is_some() { i = i.saturating_add(1); }
+        if b.is_some() { j = j.saturating_add(1); }
+        let Some((key,_)) = a.or(b) else { return Some(true); };
+        let a = match a { Some(a) => a.1.clone(), None => kept(key) };
+        let b = match b { Some(b) => b.1.clone(), None => kept(key) };
+        match (&a,&b) {
+            (None,None) => continue,
+            (Some(a),Some(b)) if a.version() == b.version() => continue,
+            _ => {}
+        }
+        if turned.len() >= most { return Some(false); }
+        turned.push((a,b));
+    }
+}
+
+/// The entries of these leaves, a part for each.
+fn entries<T: Entry>(leaves: &[Arc<Leaf<T>>]) -> Result<Vec<Arc<Vec<T>>>,SqlError> {
+    let mut all = Vec::with_capacity(leaves.len());
+    for leaf in leaves { all.push(Leaf::load(leaf,true)?); }
+    Ok(all)
 }
 
 fn encode<T: Entry>(items: &[T]) -> Vec<u8> {
@@ -313,47 +600,331 @@ fn decode<T: Entry>(bytes: &[u8]) -> Result<Vec<T>,SqlError> {
     Ok(items)
 }
 
-/// Two binary searches for a point. Only the directory and touched
-/// leaves are copied. Sequential inserts split the last leaf in half.
+/// A list is copied as a whole up to this length.
+const SHORT: usize = 16;
+/// How many parts of a longer one stand beside it at most: these are copied
+/// each time, and the list once for so many.
+fn most(len: usize) -> usize { (len / 8).clamp(8,32) }
+
+/// Parts in the order of their last keys. Many images share most of them, and
+/// each part counts its references, so that copying a long list for a single
+/// new part is slow where many threads do it. So a copy shares the list as one
+/// and has the few parts that were replaced since beside it.
+struct List<P> {
+    parts: Arc<Vec<Arc<P>>>,
+    /// What stands in for some of `parts`, by rising place.
+    fresh: Vec<(usize,Arc<P>)>,
+    /// How often a part was replaced since `parts` was made. The list keeps
+    /// all that it had then in memory, so there is a limit to this.
+    turns: usize,
+}
+
+impl<P> Clone for List<P> {
+    fn clone(&self) -> Self { List { parts: self.parts.clone(), fresh: self.fresh.clone(), turns: self.turns } }
+}
+
+impl<P> List<P> {
+    fn of(parts: Vec<Arc<P>>) -> List<P> { List { parts: Arc::new(parts), fresh: Vec::new(), turns: 0 } }
+
+    fn len(&self) -> usize { self.parts.len() }
+
+    fn at(&self, i: usize) -> Option<&Arc<P>> {
+        if !self.fresh.is_empty() {
+            if let Ok(n) = self.fresh.binary_search_by(|f| f.0.cmp(&i)) { return self.fresh.get(n).map(|f| &f.1); }
+        }
+        self.parts.get(i)
+    }
+
+    fn end(&self) -> Option<&Arc<P>> { self.at(self.len().checked_sub(1)?) }
+
+    fn all(&self) -> Vec<Arc<P>> {
+        let mut all = self.parts.as_ref().clone();
+        for (i,p) in &self.fresh { if let Some(slot) = all.get_mut(*i) { *slot = p.clone(); } }
+        all
+    }
+
+    /// The list by itself, to change it in any way.
+    fn whole(&mut self) -> &mut Vec<Arc<P>> {
+        let parts = Arc::make_mut(&mut self.parts);
+        for (i,p) in std::mem::take(&mut self.fresh) { if let Some(slot) = parts.get_mut(i) { *slot = p; } }
+        self.turns = 0;
+        parts
+    }
+
+    /// Take part `i` out.
+    fn cut(&mut self, i: usize) {
+        let parts = self.whole();
+        if i < parts.len() { parts.remove(i); }
+    }
+
+    /// Put a part before the one at `i`.
+    fn put(&mut self, i: usize, part: Arc<P>) {
+        let parts = self.whole();
+        let i = i.min(parts.len());
+        parts.insert(i,part);
+    }
+
+    /// Take out the parts from `i` on.
+    fn split(&mut self, i: usize) -> Vec<Arc<P>> {
+        let parts = self.whole();
+        let i = i.min(parts.len());
+        parts.split_off(i)
+    }
+
+    /// The place of one part, to put another there or, if nobody shares it,
+    /// to change it.
+    fn slot(&mut self, i: usize) -> Option<&mut Arc<P>> {
+        self.turns = self.turns.saturating_add(1);
+        let known = self.fresh.binary_search_by(|f| f.0.cmp(&i));
+        let long = self.len() > SHORT && self.turns <= self.len() && (known.is_ok() || self.fresh.len() < most(self.len()));
+        if !long || Arc::get_mut(&mut self.parts).is_some() { return self.whole().get_mut(i); }
+        let n = match known {
+            Ok(n) => n,
+            Err(n) => {
+                let part = self.parts.get(i)?.clone();
+                if n > self.fresh.len() { return None; }
+                self.fresh.insert(n,(i,part));
+                n
+            }
+        };
+        self.fresh.get_mut(n).map(|f| &mut f.1)
+    }
+}
+
+/// A list part by part, without a search for each.
+struct Walk<'a,P> {
+    list: &'a List<P>,
+    at: usize,
+    /// The first of the fresh parts that isn't before `at`.
+    fresh: usize,
+}
+
+impl<'a,P> Walk<'a,P> {
+    fn of(list: &'a List<P>) -> Walk<'a,P> { Walk { list, at: 0, fresh: 0 } }
+
+    fn part(&self) -> Option<&'a Arc<P>> {
+        match self.list.fresh.get(self.fresh) {
+            Some(f) if f.0 == self.at => Some(&f.1),
+            _ => self.list.parts.get(self.at),
+        }
+    }
+
+    fn step(&mut self) {
+        if self.list.fresh.get(self.fresh).map_or(false, |f| f.0 == self.at) { self.fresh = self.fresh.saturating_add(1); }
+        self.at = self.at.saturating_add(1);
+    }
+}
+
+impl<P: Ends> List<P> {
+    /// Those that `new` doesn't share, and the other way round, like `apart`.
+    /// Two lists that go back to the same one differ in fresh parts at most.
+    fn apart(&self, new: &Self) -> (Vec<Arc<P>>,Vec<Arc<P>>) {
+        let (mut gone,mut come) = (Vec::new(),Vec::new());
+        if Arc::ptr_eq(&self.parts,&new.parts) {
+            let mut places = Vec::with_capacity(self.fresh.len().saturating_add(new.fresh.len()));
+            for f in &self.fresh { places.push(f.0); }
+            for f in &new.fresh { places.push(f.0); }
+            places.sort_unstable();
+            places.dedup();
+            for i in places {
+                let (Some(a),Some(b)) = (self.at(i),new.at(i)) else { continue; };
+                if Arc::ptr_eq(a,b) { continue; }
+                gone.push(a.clone());
+                come.push(b.clone());
+            }
+            return (gone,come);
+        }
+        let (mut old,mut now) = (Walk::of(self),Walk::of(new));
+        loop {
+            let (a,b) = (old.part(),now.part());
+            let order = match (a,b) {
+                (Some(a),Some(b)) => if Arc::ptr_eq(a,b) {
+                    old.step();
+                    now.step();
+                    continue;
+                } else { a.end().cmp(b.end()) },
+                (Some(_),None) => Order::Less,
+                (None,Some(_)) => Order::Greater,
+                (None,None) => return (gone,come),
+            };
+            if order != Order::Greater {
+                gone.extend(a.cloned());
+                old.step();
+            }
+            if order != Order::Less {
+                come.extend(b.cloned());
+                now.step();
+            }
+        }
+    }
+
+    /// The place of the first part that doesn't end before `key`.
+    fn seat(&self, key: &P::Key) -> usize {
+        let mut i = match self.parts.binary_search_by(|p| p.end().cmp(key)) { Ok(i) | Err(i) => i };
+        if self.fresh.is_empty() { return i; }
+        // The new parts may end elsewhere than those they replaced, but they
+        // are in order as well, so the place is where these two loops stop.
+        while let Some(p) = i.checked_sub(1).and_then(|n| self.at(n)) {
+            if p.end().cmp(key) == Order::Less { break; }
+            i = i.saturating_sub(1);
+        }
+        while let Some(p) = self.at(i) {
+            if p.end().cmp(key) != Order::Less { break; }
+            i = i.saturating_add(1);
+        }
+        i
+    }
+}
+
+/// Neighbouring leaves. Like them, a twig that somebody else may read is
+/// copied before a change, so that a commit doesn't touch the directory of
+/// the whole relation.
+struct Twig<T: Entry> {
+    last: T::Key,
+    /// No leaf has a later version.
+    newest: u64,
+    leaves: List<Leaf<T>>,
+    meter: Arc<Meter>,
+    charged: usize,
+}
+
+/// A twig is divided beyond this many leaves.
+const LEAVES: usize = 128;
+
+impl<T: Entry> Drop for Twig<T> {
+    fn drop(&mut self) { self.meter.sub(self.charged); }
+}
+
+impl<T: Entry> Ends for Twig<T> {
+    type Key = T::Key;
+    fn end(&self) -> &T::Key { &self.last }
+}
+
+impl<T: Entry> Twig<T> {
+    fn new(leaves: Vec<Arc<Leaf<T>>>, meter: &Arc<Meter>) -> Result<Twig<T>,SqlError> {
+        let last = leaves.last().ok_or_else(corrupt)?.last.clone();
+        let mut newest = 0u64;
+        for leaf in &leaves { newest = newest.max(leaf.newest); }
+        let charged = leaves.len().saturating_mul(16).saturating_add(64);
+        meter.add(charged);
+        Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged })
+    }
+
+    /// A copy to change.
+    fn follow(&self, meter: &Arc<Meter>) -> Twig<T> {
+        meter.add(self.charged);
+        Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged }
+    }
+
+    /// Take over what became of its leaves, of which there is at least one.
+    fn settle(&mut self, newest: u64) {
+        if let Some(leaf) = self.leaves.end() {
+            if leaf.last != self.last { self.last = leaf.last.clone(); }
+        }
+        self.newest = self.newest.max(newest);
+        let now = self.leaves.len().saturating_mul(16).saturating_add(64);
+        if now == self.charged { return; }
+        self.meter.add(now);
+        self.meter.sub(self.charged);
+        self.charged = now;
+    }
+
+    fn leaf(&self, key: &T::Key) -> usize { self.leaves.seat(key) }
+}
+
+/// Three binary searches for a point. Only the touched leaves are copied,
+/// with their twigs and the list of the twigs, and of each at first only
+/// what changes (`Body::notes`, `List`). Sequential inserts split the
+/// last leaf in half.
 pub(crate) struct Pages<T: Entry> {
-    list: Vec<Arc<Leaf<T>>>,
+    twigs: Arc<List<Twig<T>>>,
     /// Keys in the leaves made here that `publish` hasn't handed out yet.
     made: Vec<T::Key>,
 }
 
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { list: self.list.clone(), made: self.made.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone() } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { list: Vec::new(), made: Vec::new() } }
+    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new() } }
 }
 
 impl<T: Entry> Pages<T> {
-    pub(crate) fn len(&self) -> usize { self.list.len() }
+    /// The length of the list of twigs; the twigs count their own leaves.
+    pub(crate) fn len(&self) -> usize { self.twigs.len() }
+
+    /// Whether these are the very pages of `other`, which takes no look at
+    /// the entries. Equal copies aren't.
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.twigs,&other.twigs) }
 
     /// What the entries weigh, in memory or not.
     pub(crate) fn bytes(&self) -> usize {
         let mut n = 0usize;
-        for leaf in &self.list { n = n.saturating_add(leaf.bytes); }
+        let mut leaves = self.leaves();
+        while let Some(leaf) = leaves.next() { n = n.saturating_add(leaf.bytes); }
         n
     }
 
-    fn page(&self, key: &T::Key) -> usize {
-        match self.list.binary_search_by(|l| l.last.cmp(key)) { Ok(i) | Err(i) => i }
+    fn twig(&self, key: &T::Key) -> usize { self.twigs.seat(key) }
+
+    fn leaves(&self) -> Leaves<'_,T> { Leaves { twigs: &self.twigs, at: 0, within: 0 } }
+
+    /// The leaf where `key` belongs.
+    fn page(&self, key: &T::Key) -> Option<&Arc<Leaf<T>>> {
+        let twig = self.twigs.at(self.twig(key))?;
+        twig.leaves.at(twig.leaf(key))
     }
 
     pub(crate) fn get(&self, key: &T::Key) -> Result<Option<T>,SqlError> {
-        let Some(leaf) = self.list.get(self.page(key)) else { return Ok(None); };
-        let items = Leaf::load(leaf,false)?;
+        let Some(leaf) = self.page(key) else { return Ok(None); };
+        let items = match Leaf::look(leaf,key)? { Look::One(e) => return Ok(e), Look::All(items) => items };
         let Ok(n) = items.binary_search_by(|e| e.key().cmp(key)) else { return Ok(None); };
         Ok(items.get(n).cloned())
     }
 
     /// Visit the entries in order while `each` returns true.
     pub(crate) fn scan<F>(&self, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
-        for leaf in &self.list {
+        let mut leaves = self.leaves();
+        while let Some(leaf) = leaves.next() {
             for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(()); } }
+        }
+        Ok(())
+    }
+
+    /// The same for the entries in part `part` of `of`, numbered from 0. The
+    /// parts together have every entry once, those of the first come first.
+    pub(crate) fn scan_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
+        self.leaves_part(part,of,|leaf| {
+            for e in Leaf::load(leaf,true)?.iter() { if !each(e)? { return Ok(false); } }
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn leaf_count(&self) -> usize {
+        let mut count = 0usize;
+        for i in 0..self.twigs.len() { count = count.saturating_add(self.twigs.at(i).map_or(0, |t| t.leaves.len())); }
+        count
+    }
+
+    /// `scan_part` for whole leaves.
+    pub(crate) fn leaves_part<F>(&self, part: usize, of: usize, mut each: F) -> Result<(),SqlError>
+    where F: FnMut(&Arc<Leaf<T>>) -> Result<bool,SqlError> {
+        let all = self.leaf_count();
+        let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
+        let (from,to) = (edge(part),edge(part.saturating_add(1)));
+        let mut at = 0usize;
+        for i in 0..self.twigs.len() {
+            let Some(twig) = self.twigs.at(i) else { break; };
+            let next = at.saturating_add(twig.leaves.len());
+            if next > from {
+                for n in from.saturating_sub(at)..to.saturating_sub(at).min(twig.leaves.len()) {
+                    let Some(leaf) = twig.leaves.at(n) else { break; };
+                    if !each(leaf)? { return Ok(()); }
+                }
+            }
+            if next >= to { break; }
+            at = next;
         }
         Ok(())
     }
@@ -361,98 +932,343 @@ impl<T: Entry> Pages<T> {
     /// Visit the entries of the leaves that may hold one later than
     /// `version` while `each` returns true.
     pub(crate) fn since<F>(&self, version: u64, mut each: F) -> Result<(),SqlError> where F: FnMut(&T) -> Result<bool,SqlError> {
-        for leaf in &self.list {
-            if leaf.newest <= version { continue; }
-            for e in Leaf::load(leaf,false)?.iter() { if !each(e)? { return Ok(()); } }
-        }
-        Ok(())
-    }
-
-    /// Visit the entries from the leaf where `from` belongs while `each`
-    /// returns true; backwards, from the end down to that leaf.
-    pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
-    where F: FnMut(&T) -> Result<bool,SqlError> {
-        let start = from.map_or(0, |k| self.page(k));
-        let mut leaves = self.list.iter().skip(start);
-        while let Some(leaf) = if backward { leaves.next_back() } else { leaves.next() } {
-            let items = Leaf::load(leaf,false)?;
-            let mut rows = items.iter();
-            while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
-                if !each(e)? { return Ok(()); }
+        for i in 0..self.twigs.len() {
+            let Some(twig) = self.twigs.at(i) else { break; };
+            if twig.newest <= version { continue; }
+            for n in 0..twig.leaves.len() {
+                let Some(leaf) = twig.leaves.at(n) else { break; };
+                if leaf.newest <= version { continue; }
+                for e in Leaf::load(leaf,false)?.iter() { if !each(e)? { return Ok(()); } }
             }
         }
         Ok(())
     }
 
+    /// Visit the entries from `from` on while `each` returns true;
+    /// backwards, from the end down to the leaf where `from` belongs.
+    pub(crate) fn walk<F>(&self, from: Option<&T::Key>, backward: bool, mut each: F) -> Result<(),SqlError>
+    where F: FnMut(&T) -> Result<bool,SqlError> {
+        let first = from.map_or(0, |k| self.twig(k));
+        let mut at = if backward { self.twigs.len() } else { first };
+        let mut low = from.filter(|_| !backward);
+        loop {
+            if backward {
+                if at <= first { return Ok(()); }
+                at = at.saturating_sub(1);
+            }
+            let Some(twig) = self.twigs.at(at) else { return Ok(()); };
+            let start = match from { Some(k) if at == first => twig.leaf(k), _ => 0 };
+            let mut places = start..twig.leaves.len();
+            while let Some(n) = if backward { places.next_back() } else { places.next() } {
+                let Some(leaf) = twig.leaves.at(n) else { break; };
+                let items = Leaf::load(leaf,false)?;
+                let before = match low.take() {
+                    Some(k) => match items.binary_search_by(|e| e.key().cmp(k)) { Ok(i) | Err(i) => i },
+                    None => 0,
+                };
+                let mut rows = items.get(before..).unwrap_or(&[]).iter();
+                while let Some(e) = if backward { rows.next_back() } else { rows.next() } {
+                    if !each(e)? { return Ok(()); }
+                }
+            }
+            if !backward { at = at.saturating_add(1); }
+        }
+    }
+
+    pub(crate) fn finder(&self) -> Finder<'_,T> { Finder { pages: self, items: None, next: 0, one: None } }
+
     /// The entries one by one, to compare with another order of them.
-    pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { leaves: self.list.iter(), items: None, next: 0 } }
+    pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { leaves: self.leaves(), items: None, next: 0 } }
+
+    /// The entries that `new` doesn't have, or has in another version, each
+    /// with the one that it has instead, and those that only `new` has. Only
+    /// leaves that they don't share are read. None if it's more than `most`.
+    fn turned(&self, new: &Self, most: usize) -> Result<Option<Vec<Turned<T>>>,SqlError> {
+        let (gone,come) = self.twigs.apart(&new.twigs);
+        let (mut old,mut now) = (Vec::new(),Vec::new());
+        if gone.len() == come.len() {
+            // Mostly the same twig before and after. If it's another one, some
+            // leaves may be in both lists, and comparing them finds nothing.
+            for (a,b) in gone.iter().zip(&come) {
+                let (a,b) = a.leaves.apart(&b.leaves);
+                old.extend(a);
+                now.extend(b);
+            }
+        } else {
+            for twig in &gone { old.extend(twig.leaves.all()); }
+            for twig in &come { now.extend(twig.leaves.all()); }
+            (old,now) = apart(&old,&now);
+        }
+        if old.len().max(now.len()) > most { return Ok(None); }
+        let mut turned = Vec::new();
+        // Leaves with the same ends, but for the very last, are the same ones
+        // before and after.
+        let mut paired = old.len() == now.len();
+        for (n,(a,b)) in old.iter().zip(&now).enumerate() {
+            if a.last != b.last && n.saturating_add(1) < old.len() { paired = false; break; }
+        }
+        if !paired { return Ok(compare(&entries(&old)?,&entries(&now)?,most,&mut turned).then_some(turned)); }
+        for (a,b) in old.iter().zip(&now) {
+            let few = match compare_notes(a,b,most,&mut turned) {
+                Some(few) => few,
+                None => compare(&[Leaf::load(a,true)?],&[Leaf::load(b,true)?],most,&mut turned),
+            };
+            if !few { return Ok(None); }
+        }
+        Ok(Some(turned))
+    }
+
+    /// Change here what changed from `base` to `new`, of which these pages
+    /// were a copy. False if that is more than `most` entries or one that
+    /// was changed here too; then these pages are of no use any more.
+    pub(crate) fn blend(&mut self, base: &Self, new: &Self, most: usize, home: &Home) -> Result<bool,SqlError> {
+        let Some(turned) = base.turned(new,most)? else { return Ok(false); };
+        for (before,after) in turned {
+            let key = match (&before,&after) {
+                (Some(e),_) | (None,Some(e)) => e.key().clone(),
+                (None,None) => continue,
+            };
+            let as_before = match (&self.get(&key)?,&before) {
+                (Some(a),Some(b)) => a.version() == b.version(),
+                (None,None) => true,
+                _ => false,
+            };
+            if !as_before { return Ok(false); }
+            self.change(&key,after,home)?;
+        }
+        Ok(true)
+    }
 
     /// Replace, add or take away the entry under `key`; the one before.
     pub(crate) fn change(&mut self, key: &T::Key, value: Option<T>, home: &Home) -> Result<Option<T>,SqlError> {
-        let Some(end) = self.list.len().checked_sub(1) else {
+        // Nothing is ever handed out of a private set.
+        if home.cache.is_none() { self.made.clear(); }
+        let Some(end) = self.twigs.len().checked_sub(1) else {
             let value = value.ok_or_else(corrupt)?;
             let version = value.version();
-            self.append(Leaf::new(vec![value],version,home)?);
+            self.append(Leaf::new(vec![value],version,home)?)?;
             return Ok(None);
         };
-        let i = self.page(key).min(end);
-        let slot = self.list.get_mut(i).ok_or_else(corrupt)?;
+        let at = self.twig(key).min(end);
+        let twigs = Arc::make_mut(&mut self.twigs);
+        let slot = twigs.slot(at).ok_or_else(corrupt)?;
+        if !Arc::ptr_eq(&slot.meter,&home.meter) || Arc::get_mut(slot).is_none() {
+            let copy = slot.follow(&home.meter);
+            *slot = Arc::new(copy);
+        }
+        let twig = Arc::get_mut(slot).ok_or_else(corrupt)?;
+        let i = twig.leaf(key).min(twig.leaves.len().saturating_sub(1));
+        let slot = twig.leaves.slot(i).ok_or_else(corrupt)?;
         // A private directory copies a published leaf onto its own meter
         // before editing, even when it happens to hold the last reference.
         // One that was handed to the cache may be in the scratch file only,
         // so it is copied too, also by the image that made it.
         if !Arc::ptr_eq(&slot.home.meter,&home.meter) || slot.entered.load(Ordering::Relaxed) || Arc::get_mut(slot).is_none() {
-            let copy = Leaf::new(Leaf::load(slot,false)?.to_vec(),slot.newest,home)?;
+            let copy = Leaf::follow(slot,home)?;
             self.made.push(copy.last.clone());
             *slot = Arc::new(copy);
         }
         let leaf = Arc::get_mut(slot).ok_or_else(corrupt)?;
         let version = value.as_ref().map_or(0, |e| e.version());
-        let gain = value.as_ref().map_or(0, |e| e.weight());
-        let body = leaf.body.get_mut().unwrap_or_else(|e| e.into_inner());
-        let items = Arc::make_mut(body.items.as_mut().ok_or_else(corrupt)?);
-        let old = match (items.binary_search_by(|e| e.key().cmp(key)),value) {
-            (Ok(n),Some(v)) => Some(std::mem::replace(items.get_mut(n).ok_or_else(corrupt)?,v)),
-            (Ok(n),None) if n < items.len() => Some(items.remove(n)),
-            (Err(n),Some(v)) if n <= items.len() => { items.insert(n,v); None }
-            _ => return Err(corrupt()),
-        };
-        let loss = old.as_ref().map_or(0, |e| e.weight());
-        let bytes = leaf.bytes.checked_add(gain).and_then(|n| n.checked_sub(loss)).ok_or_else(corrupt)?;
-        let end = items.last().map(|e| e.key().clone());
-        let split = items.len() > ENTRIES || bytes > BYTES && items.len() > 1;
-        leaf.home.meter.add(gain);
-        leaf.home.meter.sub(loss);
-        leaf.bytes = bytes;
-        leaf.newest = leaf.newest.max(version);
-        let Some(end) = end else { self.list.remove(i); return Ok(old); };
-        if end != leaf.last {
+        let (old,ends) = leaf.edit(key,value)?;
+        if leaf.len == 0 {
+            twig.leaves.cut(i);
+            if twig.leaves.len() == 0 { twigs.cut(at); return Ok(old); }
+        } else {
             // The key by which `publish` finds this leaf may be gone.
-            self.made.push(end.clone());
-            leaf.last = end;
+            if ends { self.made.push(leaf.last.clone()); }
+            if leaf.len > ENTRIES || leaf.bytes > BYTES && leaf.len > 1 {
+                let (head,tail) = halves(leaf)?;
+                self.made.push(head.last.clone());
+                self.made.push(tail.last.clone());
+                *slot = Arc::new(head);
+                twig.leaves.put(i.saturating_add(1),Arc::new(tail));
+            }
         }
-        if split { self.split(i)?; }
+        twig.settle(version);
+        if twig.leaves.len() > LEAVES {
+            let half = twig.leaves.len() / 2;
+            let rest = twig.leaves.split(half);
+            twig.settle(version);
+            let rest = Twig::new(rest,&home.meter)?;
+            twigs.put(at.saturating_add(1),Arc::new(rest));
+        }
         Ok(old)
     }
 
-    fn append(&mut self, leaf: Leaf<T>) {
-        self.made.push(leaf.last.clone());
-        self.list.push(Arc::new(leaf));
+    /// Add entries in rising order, none of which is there yet. Each leaf is
+    /// copied once however many of them it gets.
+    pub(crate) fn merge(&mut self, items: Vec<T>, home: &Home) -> Result<(),SqlError> {
+        let mut new = items.into_iter().peekable();
+        while let Some(first) = new.peek() {
+            let at = self.twig(first.key()).min(self.twigs.len().saturating_sub(1));
+            let (mut leaves,i) = match self.twigs.at(at) {
+                Some(twig) => (twig.leaves.all(),twig.leaf(first.key()).min(twig.leaves.len().saturating_sub(1))),
+                None => (Vec::new(),0),
+            };
+            let old = leaves.get(i).cloned();
+            // What lies behind the last leaf belongs to it.
+            let end = if at.saturating_add(1) >= self.twigs.len() && i.saturating_add(1) >= leaves.len() { None }
+                else { old.as_ref().map(|l| l.last.clone()) };
+            let mut part = Vec::new();
+            while let Some(e) = new.peek() {
+                if end.as_ref().map_or(false, |k| e.key() > k) { break; }
+                part.extend(new.next());
+            }
+            if part.len() < 4 && old.is_some() {
+                for e in part {
+                    let key = e.key().clone();
+                    if self.change(&key,Some(e),home)?.is_some() { return Err(corrupt()); }
+                }
+                continue;
+            }
+            let (items,mut newest) = match &old {
+                Some(leaf) => (Leaf::load(leaf,false)?,leaf.newest),
+                None => (Arc::new(Vec::new()),0),
+            };
+            // A leaf that is full enough stays as it is if all go behind it.
+            let behind = items.len() >= ENTRIES / 2 && items.last().map(|e| e.key()) < part.first().map(|e| e.key());
+            let mut before = if behind { [].iter() } else { items.iter() }.peekable();
+            let mut all: Vec<T> = Vec::with_capacity(part.len().saturating_add(ENTRIES));
+            for e in part {
+                while let Some(o) = before.peek() {
+                    if o.key() >= e.key() { break; }
+                    all.extend(before.next().cloned());
+                }
+                if before.peek().map_or(false, |o| o.key() == e.key()) || all.last().map_or(false, |o| o.key() >= e.key()) {
+                    return Err(corrupt());
+                }
+                newest = newest.max(e.version());
+                all.push(e);
+            }
+            all.extend(before.cloned());
+            let made = divide(all,newest,home)?;
+            for leaf in &made { self.made.push(leaf.last.clone()); }
+            let mut rest = leaves.split_off(if behind { leaves.len() } else { i });
+            if !behind && !rest.is_empty() { rest.remove(0); }
+            leaves.extend(made);
+            leaves.append(&mut rest);
+            self.regrow(at,&leaves,home)?;
+        }
+        Ok(())
     }
 
-    /// Divide leaf `i`, which nobody else has.
-    fn split(&mut self, i: usize) -> Result<(),SqlError> {
-        let leaf = self.list.get(i).ok_or_else(corrupt)?;
-        let items = Leaf::load(leaf,false)?;
-        let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
-        let (newest,home) = (leaf.newest,leaf.home.clone());
-        let head = Leaf::new(head.to_vec(),newest,&home)?;
-        let tail = Leaf::new(tail.to_vec(),newest,&home)?;
-        drop(items);
-        self.made.push(head.last.clone());
-        self.made.push(tail.last.clone());
-        *self.list.get_mut(i).ok_or_else(corrupt)? = Arc::new(head);
-        self.list.insert(i.saturating_add(1),Arc::new(tail));
+    /// Put these leaves in place of the twig at `at`, or at the end.
+    fn regrow(&mut self, at: usize, leaves: &[Arc<Leaf<T>>], home: &Home) -> Result<(),SqlError> {
+        // Like leaves, those that are divided get some room.
+        let most = if leaves.len() > LEAVES { LEAVES / 4 * 3 } else { LEAVES };
+        let twigs = Arc::make_mut(&mut self.twigs).whole();
+        let rest = twigs.split_off(at.min(twigs.len()));
+        for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::new(some.to_vec(),&home.meter)?)); }
+        twigs.extend(rest.into_iter().skip(1));
+        Ok(())
+    }
+
+    /// `merge` for entries that were cut into leaves beforehand. They are
+    /// taken as they are if none that is here belongs between them.
+    pub(crate) fn lay(&mut self, parts: &[Cut<T>], newest: u64, home: &Home) -> Result<usize,SqlError> {
+        let mut weight = 0usize;
+        for p in parts { weight = weight.saturating_add(p.bytes); }
+        let (Some(first),Some(last)) = (parts.first(),parts.last()) else { return Ok(0); };
+        let (Some(first),Some(last)) = (first.items.first(),last.items.last()) else { return Ok(0); };
+        let at = self.twig(first.key()).min(self.twigs.len().saturating_sub(1));
+        let (mut leaves,i) = match self.twigs.at(at) {
+            Some(t) => (t.leaves.all(),t.leaf(first.key())),
+            None => (Vec::new(),0),
+        };
+        let between = match leaves.get(i) {
+            Some(leaf) => match Leaf::load(leaf,false)?.first() { Some(e) => e.key() <= last.key(), None => true },
+            None => false,
+        };
+        if between {
+            let mut all = Vec::new();
+            for p in parts { all.extend_from_slice(&p.items); }
+            self.merge(all,home)?;
+            return Ok(weight);
+        }
+        let rest = leaves.split_off(i.min(leaves.len()));
+        for p in parts {
+            let leaf = Leaf::weighed(p.items.clone(),p.bytes,newest,home)?;
+            self.made.push(leaf.last.clone());
+            leaves.push(Arc::new(leaf));
+        }
+        leaves.extend(rest);
+        self.regrow(at,&leaves,home)?;
+        Ok(weight)
+    }
+
+    /// Take away entries, given by their keys in rising order. Each leaf is
+    /// copied once however many of them it loses. Returns what they weighed.
+    pub(crate) fn cut(&mut self, keys: &[T::Key], home: &Home) -> Result<usize,SqlError> {
+        // Nothing is ever handed out of a private set.
+        if home.cache.is_none() { self.made.clear(); }
+        let mut weight = 0usize;
+        let mut rest = keys;
+        while let Some(first) = rest.first() {
+            let at = self.twig(first).min(self.twigs.len().saturating_sub(1));
+            let twig = self.twigs.at(at).ok_or_else(corrupt)?.clone();
+            let mut leaves = Vec::with_capacity(twig.leaves.len());
+            let before = rest.len();
+            for leaf in &twig.leaves.all() {
+                let mut count = 0usize;
+                for k in rest { if *k > leaf.last { break; } count = count.saturating_add(1); }
+                if count == 0 { leaves.push(leaf.clone()); continue; }
+                let (gone,later) = rest.split_at_checked(count).ok_or_else(corrupt)?;
+                rest = later;
+                let items = Leaf::load(leaf,false)?;
+                let mut left = Vec::with_capacity(items.len().saturating_sub(count));
+                let mut gone = gone.iter().peekable();
+                for e in items.iter() {
+                    if matches!(gone.peek(), Some(k) if *k == e.key()) {
+                        weight = weight.saturating_add(e.weight());
+                        gone.next();
+                    } else { left.push(e.clone()); }
+                }
+                // One that isn't there, or that was given twice.
+                if gone.next().is_some() { return Err(corrupt()); }
+                if left.is_empty() { continue; }
+                let leaf = Leaf::new(left,leaf.newest,home)?;
+                self.made.push(leaf.last.clone());
+                leaves.push(Arc::new(leaf));
+            }
+            if rest.len() == before { return Err(corrupt()); }
+            let twigs = Arc::make_mut(&mut self.twigs);
+            if leaves.is_empty() { twigs.cut(at); continue; }
+            *twigs.whole().get_mut(at).ok_or_else(corrupt)? = Arc::new(Twig::new(leaves,&home.meter)?);
+        }
+        Ok(weight)
+    }
+
+    /// Add a leaf behind all others.
+    fn append(&mut self, leaf: Leaf<T>) -> Result<(),SqlError> {
+        self.made.push(leaf.last.clone());
+        let meter = leaf.home.meter.clone();
+        let newest = leaf.newest;
+        let leaf = Arc::new(leaf);
+        let twigs = Arc::make_mut(&mut self.twigs).whole();
+        if let Some(slot) = twigs.last_mut() {
+            if let Some(twig) = Arc::get_mut(slot) {
+                if twig.leaves.len() < LEAVES / 2 {
+                    twig.leaves.whole().push(leaf);
+                    twig.settle(newest);
+                    return Ok(());
+                }
+            }
+        }
+        twigs.push(Arc::new(Twig::new(vec![leaf],&meter)?));
+        Ok(())
+    }
+
+    /// Add what another thread built from the entries behind all of these.
+    pub(crate) fn join(&mut self, behind: Pages<T>) -> Result<(),SqlError> {
+        if let (Some(last),Some(next)) = (self.twigs.end(),behind.twigs.at(0)) {
+            if last.last.cmp(&next.last) != Order::Less { return Err(corrupt()); }
+        }
+        let mut more = behind.twigs.all();
+        // The first thread's is taken as it is.
+        if self.twigs.len() == 0 { self.twigs = Arc::new(List::of(more)); }
+        else { Arc::make_mut(&mut self.twigs).whole().append(&mut more); }
+        self.made.extend(behind.made);
         Ok(())
     }
 
@@ -460,14 +1276,133 @@ impl<T: Entry> Pages<T> {
     /// changed after this is copied first, like any that others may read.
     pub(crate) fn publish(&mut self, cache: &Cache) {
         for key in std::mem::take(&mut self.made) {
-            let Some(leaf) = self.list.get(self.page(&key)) else { continue; };
+            let Some(leaf) = self.page(&key) else { continue; };
             if !leaf.entered.swap(true,Ordering::Relaxed) { cache.enter(T::hold(leaf)); }
         }
     }
 }
 
+/// Entries that will be a leaf, and what they weigh.
+#[derive(Clone)]
+pub(crate) struct Cut<T: Entry> {
+    pub items: Arc<Vec<T>>,
+    bytes: usize,
+}
+
+/// Cut entries in rising order into leaves that have some room.
+pub(crate) fn cut<T: Entry>(items: Vec<T>) -> Vec<Cut<T>> {
+    let mut parts = Vec::new();
+    let mut part: Vec<T> = Vec::new();
+    let mut bytes = 0usize;
+    for e in items {
+        let weight = e.weight();
+        if !part.is_empty() && (part.len() >= ENTRIES / 4 * 3 || bytes.saturating_add(weight) > BYTES) {
+            parts.push(Cut { items: Arc::new(std::mem::take(&mut part)), bytes });
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(weight);
+        part.push(e);
+    }
+    if !part.is_empty() { parts.push(Cut { items: Arc::new(part), bytes }); }
+    parts
+}
+
+/// Many new rows of a heap and the pairs of its indexes, cut into leaves for
+/// the image. The numbers of the rows are still to be given.
+#[derive(Clone)]
+pub struct Fresh {
+    pub(crate) rows: Vec<Cut<Row>>,
+    pub(crate) pairs: Vec<(u32,Vec<Cut<Pair>>)>,
+}
+
+/// Leaves for these entries, with some room in each if one doesn't do.
+fn divide<T: Entry>(items: Vec<T>, newest: u64, home: &Home) -> Result<Vec<Arc<Leaf<T>>>,SqlError> {
+    let most = if items.len() > ENTRIES { ENTRIES / 4 * 3 } else { ENTRIES };
+    let mut leaves = Vec::new();
+    let mut part = Vec::new();
+    let mut bytes = 0usize;
+    for e in items {
+        let weight = e.weight();
+        if !part.is_empty() && (part.len() >= most || bytes.saturating_add(weight) > BYTES) {
+            leaves.push(Arc::new(Leaf::new(std::mem::take(&mut part),newest,home)?));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(weight);
+        part.push(e);
+    }
+    if !part.is_empty() { leaves.push(Arc::new(Leaf::new(part,newest,home)?)); }
+    Ok(leaves)
+}
+
+/// The two halves of a leaf that has become too large.
+fn halves<T: Entry>(leaf: &mut Leaf<T>) -> Result<(Leaf<T>,Leaf<T>),SqlError> {
+    let (newest,home) = (leaf.newest,leaf.home.clone());
+    let body = inside(&mut leaf.body);
+    body.settle();
+    let items = body.items.as_ref().ok_or_else(corrupt)?;
+    let (head,tail) = items.split_at_checked(items.len() / 2).ok_or_else(corrupt)?;
+    Ok((Leaf::new(head.to_vec(),newest,&home)?,Leaf::new(tail.to_vec(),newest,&home)?))
+}
+
+/// Reads entries by their keys, one after the other. Keys that come close to
+/// each other are often in the leaf that it has at hand.
+pub(crate) struct Finder<'a,T: Entry> {
+    pages: &'a Pages<T>,
+    items: Option<Arc<Vec<T>>>,
+    /// The place after the last entry found.
+    next: usize,
+    /// The last one that came from a leaf's notes.
+    one: Option<T>,
+}
+
+impl<T: Entry> Finder<'_,T> {
+    /// Whether the leaf at hand is the one where `key` belongs.
+    fn near(&self, key: &T::Key) -> bool {
+        self.items.as_ref().is_some_and(|v| v.first().is_some_and(|e| e.key() <= key) && v.last().is_some_and(|e| e.key() >= key))
+    }
+
+    pub(crate) fn seek(&mut self, key: &T::Key) -> Result<Option<&T>,SqlError> {
+        if !self.near(key) {
+            let Some(leaf) = self.pages.page(key) else { return Ok(None); };
+            match Leaf::look(leaf,key)? {
+                Look::One(e) => { self.items = None; self.one = e; return Ok(self.one.as_ref()); }
+                Look::All(items) => self.items = Some(items),
+            }
+            self.next = 0;
+        }
+        let Some(items) = &self.items else { return Ok(None); };
+        let n = if items.get(self.next).is_some_and(|e| e.key() == key) { self.next } else {
+            match items.binary_search_by(|e| e.key().cmp(key)) { Ok(n) => n, Err(_) => return Ok(None) }
+        };
+        self.next = n.saturating_add(1);
+        Ok(items.get(n))
+    }
+}
+
+/// The leaves in order.
+struct Leaves<'a,T: Entry> {
+    twigs: &'a List<Twig<T>>,
+    /// The twig, and the next leaf in it.
+    at: usize,
+    within: usize,
+}
+
+impl<'a,T: Entry> Leaves<'a,T> {
+    fn next(&mut self) -> Option<&'a Arc<Leaf<T>>> {
+        loop {
+            let twig = self.twigs.at(self.at)?;
+            if let Some(leaf) = twig.leaves.at(self.within) {
+                self.within = self.within.saturating_add(1);
+                return Some(leaf);
+            }
+            self.at = self.at.saturating_add(1);
+            self.within = 0;
+        }
+    }
+}
+
 pub(crate) struct Cursor<'a,T: Entry> {
-    leaves: std::slice::Iter<'a,Arc<Leaf<T>>>,
+    leaves: Leaves<'a,T>,
     items: Option<Arc<Vec<T>>>,
     next: usize,
 }
@@ -486,6 +1421,46 @@ impl<T: Entry> Cursor<'_,T> {
     }
 }
 
+/// All pairs of a new index in rising order, in parts that are a leaf of an
+/// image each. The images share them, so that nothing copies a key.
+#[derive(Default)]
+pub struct Keys {
+    parts: Vec<Arc<Vec<Pair>>>,
+    len: usize,
+    bytes: usize,
+}
+
+impl Keys {
+    pub(crate) fn new(keys: Vec<(Vec<u8>,Tid)>) -> Keys {
+        let mut all = Keys { parts: Vec::with_capacity(keys.len() / (ENTRIES / 2)), len: keys.len(), bytes: 0 };
+        let mut part = Vec::with_capacity(ENTRIES / 2);
+        for key in keys {
+            all.bytes = all.bytes.saturating_add(key.0.len());
+            // A key takes a page's third at most, so that `BYTES` isn't reached.
+            part.push((key,()));
+            if part.len() >= ENTRIES / 2 { all.parts.push(Arc::new(std::mem::replace(&mut part,Vec::with_capacity(ENTRIES / 2)))); }
+        }
+        if !part.is_empty() { all.parts.push(Arc::new(part)); }
+        all
+    }
+
+    pub(crate) fn len(&self) -> usize { self.len }
+
+    /// The length of all keys together.
+    pub(crate) fn bytes(&self) -> usize { self.bytes }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
+        self.parts.iter().flat_map(|part| part.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
+    }
+
+    /// The pages of an image that has just these pairs.
+    pub(crate) fn pages(&self, home: &Home) -> Result<Pages<Pair>,SqlError> {
+        let mut builder = Builder::new();
+        for part in &self.parts { builder.share(part,home)?; }
+        builder.finish(home)
+    }
+}
+
 /// Builds the leaves of a whole relation from its entries in order, half
 /// full like those that inserts leave behind.
 pub(crate) struct Builder<T: Entry> {
@@ -499,9 +1474,9 @@ impl<T: Entry> Builder<T> {
     pub(crate) fn new() -> Self { Builder { pages: Pages::default(), items: Vec::new(), bytes: 0, newest: 0 } }
 
     pub(crate) fn add(&mut self, e: T, home: &Home) -> Result<(),SqlError> {
-        let before = match (self.items.last(),self.pages.list.last()) {
+        let before = match (self.items.last(),self.pages.twigs.end()) {
             (Some(last),_) => Some(last.key()),
-            (None,Some(leaf)) => Some(&leaf.last),
+            (None,Some(twig)) => Some(&twig.last),
             (None,None) => None,
         };
         if let Some(k) = before { if k.cmp(e.key()) != Order::Less { return Err(corrupt()); } }
@@ -516,9 +1491,22 @@ impl<T: Entry> Builder<T> {
         if self.items.is_empty() { return Ok(()); }
         let leaf = Leaf::new(std::mem::take(&mut self.items),self.newest,home)?;
         self.bytes = 0;
+        self.keep(leaf,home)
+    }
+
+    /// Add a leaf with entries that others hold too.
+    fn share(&mut self, items: &Arc<Vec<T>>, home: &Home) -> Result<(),SqlError> {
+        self.flush(home)?;
+        if let (Some(twig),Some(first)) = (self.pages.twigs.end(),items.first()) {
+            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
+        }
+        self.keep(Leaf::of(items.clone(),0,home)?,home)
+    }
+
+    fn keep(&mut self, leaf: Leaf<T>, home: &Home) -> Result<(),SqlError> {
         // Nobody has read it, so it is the first to go.
         leaf.used.store(false,Ordering::Relaxed);
-        self.pages.append(leaf);
+        self.pages.append(leaf)?;
         let Some(cache) = &home.cache else { return Ok(()); };
         self.pages.publish(cache);
         if cache.trim() { Ok(()) } else { Err(full()) }
@@ -527,5 +1515,214 @@ impl<T: Entry> Builder<T> {
     pub(crate) fn finish(mut self, home: &Home) -> Result<Pages<T>,SqlError> {
         self.flush(home)?;
         Ok(self.pages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn pairs(pages: &Pages<Pair>) -> Vec<Pair> {
+        let mut all = Vec::new();
+        assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
+        all
+    }
+
+    /// Entries added together leave what adding them one by one leaves.
+    #[test]
+    fn merged_like_single_changes() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let entry = |n: u32| ((n.to_be_bytes().to_vec(), (n, 1)), ());
+        let mut merged: Pages<Pair> = Pages::default();
+        let mut single: Pages<Pair> = Pages::default();
+        // From, step, count: the first ones, behind all, between them, a few
+        // here and there, before all, and more than one twig takes.
+        for (from, step, count) in [(100_000u32, 4u32, 500u32), (102_000, 4, 3000), (100_001, 4, 2000),
+            (100_002, 1000, 12), (10, 3, 700), (200_000, 1, 20_000), (100_003, 4, 3300)] {
+            let old = merged.clone();
+            let before = pairs(&old);
+            let items: Vec<Pair> = (0..count).map(|i| entry(from + i * step)).collect();
+            for e in &items { assert!(matches!(single.change(&e.0, Some(e.clone()), &home), Ok(None))); }
+            assert!(merged.merge(items.clone(), &home).is_ok());
+            assert!(pairs(&merged) == pairs(&single));
+            // Whoever holds the former pages sees nothing of it.
+            assert!(pairs(&old) == before);
+            for e in items.iter().step_by(37) { assert!(matches!(merged.get(&e.0), Ok(Some(_)))); }
+            // In order, back and forth, and what isn't there.
+            let mut finder = merged.finder();
+            for (n, e) in items.iter().enumerate() {
+                let other = items.get(n * 7919 % items.len());
+                for e in [Some(e), other].into_iter().flatten() {
+                    assert!(matches!(finder.seek(&e.0), Ok(Some(f)) if f.0 == e.0));
+                    assert!(matches!(finder.seek(&(e.0.0.clone(), (e.0.1.0, 2))), Ok(None)));
+                }
+            }
+            assert!(matches!(finder.seek(&(vec![255; 9], (0, 0))), Ok(None)));
+            // Taken away together: all, some here and there, those of a stretch.
+            for some in [items.clone(), items.iter().step_by(5).cloned().collect(), items.iter().skip(40).take(400).cloned().collect::<Vec<_>>()] {
+                let (mut cut, mut one) = (merged.clone(), merged.clone());
+                let keys: Vec<_> = some.iter().map(|e| e.0.clone()).collect();
+                let weight = some.iter().fold(0, |n, e| n + e.weight());
+                assert!(matches!(cut.cut(&keys, &home), Ok(n) if n == weight));
+                for k in &keys { assert!(matches!(one.change(k, None, &home), Ok(Some(_)))); }
+                assert!(pairs(&cut) == pairs(&one));
+                assert!(cut.bytes() == one.bytes());
+                if let Some(k) = keys.first() { assert!(cut.cut(std::slice::from_ref(k), &home).is_err()); }
+            }
+            assert!(pairs(&merged) == pairs(&single));
+            for twig in merged.twigs.all() {
+                assert!(twig.leaves.len() != 0 && twig.leaves.len() <= LEAVES);
+                for leaf in &twig.leaves.all() {
+                    assert!(matches!(Leaf::load(leaf, false), Ok(items) if !items.is_empty() && items.len() <= ENTRIES));
+                }
+            }
+        }
+        // One that is there already is a mistake.
+        assert!(merged.clone().merge(vec![entry(100_000)], &home).is_err());
+        assert!(merged.clone().merge((0..9).map(|i| entry(100_000 + i)).collect(), &home).is_err());
+        drop((merged, single));
+        assert!(meter.live() == 0);
+    }
+
+    /// A private copy follows what others publish as if its own changes had
+    /// been made on top, and says so when both changed the same entry.
+    #[test]
+    fn blended_like_made_again() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let row = |n: u32, version: u64| -> Row {
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Arc::new(vec![1, 2, 3])))
+        };
+        let all = |pages: &Pages<Row>| {
+            let mut all = Vec::new();
+            assert!(pages.scan(|p| { all.push(p.clone()); Ok(true) }).is_ok());
+            all
+        };
+        for start in [0u32, 3, 40_000] {
+            let mut base: Pages<Row> = Pages::default();
+            for n in 0..start { assert!(base.change(&(n * 4, 1), Some(row(n * 4, 1)), &home).is_ok()); }
+            let mut own = base.clone();
+            let mut mine: Vec<(Tid, Option<Row>)> = (0..3000).map(|n| ((1_000_000 + n, 1), Some(row(1_000_000 + n, 1 << 63)))).collect();
+            for n in (0..start).step_by(1000) { mine.push(((n * 4, 1), None)); }
+            for (key, new) in &mine { assert!(own.change(key, new.clone(), &home).is_ok()); }
+            for round in 1..60u32 {
+                let mut new = base.clone();
+                // Others change a row, take one away and add some.
+                for n in 0..round {
+                    let n = n * 7919 % start.max(1) * 4;
+                    if n % 4000 == 0 { continue; }
+                    let key = (n, 1);
+                    let old = matches!(new.get(&key), Ok(Some(_)));
+                    if round % 3 == 0 && old { assert!(new.change(&key, None, &home).is_ok()); }
+                    else { assert!(new.change(&key, Some(row(n, u64::from(round) + 1)), &home).is_ok()); }
+                    assert!(new.change(&(n + 2, 1), Some(row(n + 2, u64::from(round) + 1)), &home).is_ok());
+                }
+                let mut again = new.clone();
+                for (key, new) in &mine { assert!(again.change(key, new.clone(), &home).is_ok()); }
+                let before = all(&own);
+                let mut next = own.clone();
+                assert!(matches!(next.blend(&base, &new, 1000, &home), Ok(true)));
+                assert!(all(&next) == all(&again));
+                assert!(all(&own) == before);
+                if round > 5 && start > 5 { assert!(matches!(own.clone().blend(&base, &new, 5, &home), Ok(false))); }
+                own = next;
+                base = new;
+            }
+            if start > 0 {
+                // A row that was taken away here has a new version there.
+                let mut new = base.clone();
+                assert!(new.change(&(0, 1), Some(row(0, 99)), &home).is_ok());
+                assert!(matches!(own.blend(&base, &new, 1000, &home), Ok(false)));
+            }
+        }
+        assert!(meter.live() == 0);
+    }
+
+    /// Copies of copies, each with a few changes, show what a map does, and
+    /// those that they were made from stay as they were.
+    #[test]
+    fn noted_like_changed() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let row = |n: u32, version: u64| -> Row {
+            let bytes = vec![1; usize::try_from(version % 700).unwrap()];
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot: u64::from(n) }, version, Arc::new(bytes)))
+        };
+        let mut model: BTreeMap<Tid, Row> = BTreeMap::new();
+        let mut pages: Pages<Row> = Pages::default();
+        for n in 0..30_000 {
+            assert!(pages.change(&(n, 1), Some(row(n, 1)), &home).is_ok());
+            model.insert((n, 1), row(n, 1));
+        }
+        let mut seed = 7u64;
+        let mut draw = |n: u32| -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            u32::try_from((seed >> 33) % u64::from(n)).unwrap()
+        };
+        let mut kept = Vec::new();
+        for round in 2..4000u64 {
+            let mut next = pages.clone();
+            for _ in 0..3 {
+                // Mostly few leaves, so that notes pile up, also at the end.
+                let n = match draw(4) { 0 => draw(40_000), 1 => 29_900 + draw(200), _ => draw(300) };
+                let key = (n, 1);
+                let new = if draw(3) == 0 { None } else { Some(row(n, round)) };
+                if new.is_none() && !model.contains_key(&key) {
+                    assert!(next.clone().change(&key, None, &home).is_err());
+                    continue;
+                }
+                let old = match &new { Some(r) => model.insert(key, r.clone()), None => model.remove(&key) };
+                let was = next.change(&key, new.clone(), &home);
+                assert!(matches!(was, Ok(w) if w == old));
+                assert!(matches!(next.get(&key), Ok(e) if e == new));
+                assert!(matches!(next.finder().seek(&key), Ok(e) if e.cloned() == new));
+            }
+            if round % 400 == 0 { kept.push((pages.clone(), pages.bytes(), pages.leaf_count())); }
+            pages = next;
+            if round % 100 == 0 {
+                let mut seen = Vec::new();
+                // Without placing the notes of the leaves that go on.
+                for key in model.keys() { if let Ok(Some(e)) = pages.get(key) { seen.push(e); } }
+                assert!(seen.len() == model.len() && seen.iter().eq(model.values()));
+                let weight: usize = model.values().map(|r| r.weight()).sum();
+                assert!(pages.bytes() == weight);
+            }
+            if round % 1000 == 0 {
+                let mut seen = Vec::new();
+                assert!(pages.scan(|e| { seen.push(e.clone()); Ok(true) }).is_ok());
+                assert!(seen.iter().eq(model.values()));
+            }
+        }
+        for (old, bytes, leaves) in &kept {
+            let mut weight = 0;
+            assert!(old.scan(|e| { weight += e.weight(); Ok(true) }).is_ok());
+            assert!(weight == *bytes && old.leaf_count() == *leaves);
+        }
+        drop(kept);
+        drop(pages);
+        assert!(meter.live() == 0);
+    }
+
+    #[test]
+    fn lists_share_what_stays() {
+        let mut list = List::of((0..200).map(|n| Arc::new(n)).collect::<Vec<Arc<i32>>>());
+        let mut model: Vec<i32> = (0..200).collect();
+        for n in 0..1000usize {
+            let old = list.clone();
+            let before = model.clone();
+            let i = n * 37 % 200;
+            *list.slot(i).unwrap() = Arc::new(-1);
+            model[i] = -1;
+            assert!(list.fresh.len() <= most(200) && list.turns <= 200);
+            assert!(old.all().iter().map(|p| **p).eq(before));
+            assert!((0..200).all(|i| **list.at(i).unwrap() == model[i]));
+            assert!(list.at(200).is_none() && **list.end().unwrap() == model[199]);
+            drop(old);
+            if n % 50 == 0 { list.cut(i); list.put(i, Arc::new(5)); model[i] = 5; }
+        }
+        let rest = list.split(150);
+        assert!(rest.len() == 50 && list.len() == 150 && list.all().iter().map(|p| **p).eq(model[..150].iter().copied()));
     }
 }

@@ -1,0 +1,1022 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema fd1;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path=fd1;
+--
+tag: SET
+
+=== #3 (line 4)
+create type pair as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #4 (line 5)
+create type mood as enum('sad','ok');
+--
+tag: CREATE TYPE
+
+=== #5 (line 6)
+create domain dom as int check (value>0);
+--
+tag: CREATE DOMAIN
+
+=== #6 (line 7)
+create table t(id int primary key, p pair, v text default 'a', n int default 3, g int generated always as (id*2) stored, d date default '2024-01-01', c char(4) default 'ab');
+--
+tag: CREATE TABLE
+
+=== #7 (line 8)
+insert into t(id,p) values (1,'(1,a)'),(2,'(,b)'),(3,null),(4,'(1,)'),(5,'(1,Z)');
+--
+tag: INSERT 0 5
+
+=== #8 (line 9)
+alter table t add column px int generated always as ((p).x) stored;
+--
+tag: ALTER TABLE
+
+=== #9 (line 10)
+alter table t add column py text generated always as (((p).y)||'!') stored;
+--
+tag: ALTER TABLE
+
+=== #10 (line 11)
+create index ti1 on t(((p).x), (((p).y)));
+--
+tag: CREATE INDEX
+
+=== #11 (line 12)
+create index ti2 on t(p);
+--
+tag: CREATE INDEX
+
+=== #12 (line 13)
+create unique index ti3 on t(p desc);
+--
+tag: CREATE INDEX
+
+=== #13 (line 14)
+create index ti4 on t using hash(p);
+--
+tag: CREATE INDEX
+
+=== #14 (line 15)
+create index ti5 on t(id) where (p).x > 0;
+--
+tag: CREATE INDEX
+
+=== #15 (line 16)
+select id,p::text,px,py from t order by p;
+--
+columns: id (int4 23) | p (text 25) | px (int4 23) | py (text 25)
+row: 2 | "(,b)" | NULL | b!
+row: 4 | "(1,)" | 1 | NULL
+row: 5 | "(1,Z)" | 1 | Z!
+row: 1 | "(1,a)" | 1 | a!
+row: 3 | NULL | NULL | NULL
+tag: SELECT 5
+
+=== #16 (line 17)
+select id from t where p = '(1,a)'::pair;
+--
+columns: id (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #17 (line 18)
+select id from t where p > '(1,a)'::pair order by p desc;
+--
+columns: id (int4 23)
+row: 2
+row: 4
+tag: SELECT 2
+
+=== #18 (line 19)
+insert into t(id,p) values (6,'(1,a)');
+--
+ERROR 23505 duplicate key value violates unique constraint "ti3" [DETAIL: Key (p)=((1,a)) already exists.]
+
+=== #19 (line 20)
+insert into t(id,p) values (6,row(1,'a'));
+--
+ERROR 23505 duplicate key value violates unique constraint "ti3" [DETAIL: Key (p)=((1,a)) already exists.]
+
+=== #20 (line 21)
+alter type pair rename attribute x to xx;
+--
+tag: ALTER TYPE
+
+=== #21 (line 22)
+alter type pair drop attribute xx;
+--
+ERROR 2BP01 cannot drop column xx of composite type pair because other objects depend on it
+
+=== #22 (line 23)
+alter type pair drop attribute y;
+--
+ERROR 2BP01 cannot drop column y of composite type pair because other objects depend on it
+
+=== #23 (line 24)
+alter type pair add attribute w int;
+--
+tag: ALTER TYPE
+
+=== #24 (line 25)
+alter type pair alter attribute y type varchar(3);
+--
+ERROR 0A000 cannot alter type "pair" because column "t.p" uses it
+
+=== #25 (line 26)
+drop index ti2;
+--
+tag: DROP INDEX
+
+=== #26 (line 27)
+drop index ti3;
+--
+tag: DROP INDEX
+
+=== #27 (line 28)
+drop index ti4;
+--
+tag: DROP INDEX
+
+=== #28 (line 29)
+alter type pair alter attribute y type varchar(3);
+--
+ERROR 0A000 cannot alter type "pair" because column "t.p" uses it
+
+=== #29 (line 30)
+alter table t alter column px drop expression;
+--
+tag: ALTER TABLE
+
+=== #30 (line 31)
+alter table t alter column px drop expression;
+--
+ERROR 55000 column "px" of relation "t" is not a stored generated column
+
+=== #31 (line 32)
+alter table t alter column px drop expression if exists;
+--
+notice: NOTICE 00000 column "px" of relation "t" is not a stored generated column, skipping
+tag: ALTER TABLE
+
+=== #32 (line 33)
+alter table t alter column nope drop expression;
+--
+ERROR 42703 column "nope" of relation "t" does not exist
+
+=== #33 (line 34)
+alter table t alter column g set expression as (id*3);
+--
+tag: ALTER TABLE
+
+=== #34 (line 35)
+select id,g from t order by id;
+--
+columns: id (int4 23) | g (int4 23)
+row: 1 | 3
+row: 2 | 6
+row: 3 | 9
+row: 4 | 12
+row: 5 | 15
+tag: SELECT 5
+
+=== #35 (line 36)
+alter table t alter column n set expression as (id*3);
+--
+ERROR 55000 column "n" of relation "t" is not a generated column
+
+=== #36 (line 37)
+alter table t alter column g set expression as (g*3);
+--
+ERROR 42P17 cannot use generated column "g" in column generation expression
+
+=== #37 (line 38)
+alter table t alter column g set expression as (random()::int);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #38 (line 39)
+alter table t alter column g type text using g::text;
+--
+ERROR 42611 cannot specify USING when altering type of generated column
+
+=== #39 (line 40)
+alter table t alter column g type mood;
+--
+ERROR 42804 column "g" cannot be cast automatically to type mood
+
+=== #40 (line 41)
+alter table t alter column g type bigint;
+--
+tag: ALTER TABLE
+
+=== #41 (line 42)
+alter table t alter column g drop default;
+--
+ERROR 42601 column "g" of relation "t" is a generated column
+
+=== #42 (line 43)
+alter table t alter column g set default 4;
+--
+ERROR 42601 column "g" of relation "t" is a generated column
+
+=== #43 (line 44)
+alter table t alter column v type mood;
+--
+ERROR 42804 column "v" cannot be cast automatically to type mood
+
+=== #44 (line 45)
+alter table t alter column v type int;
+--
+ERROR 42804 column "v" cannot be cast automatically to type integer
+
+=== #45 (line 46)
+alter table t alter column v type int using 5;
+--
+ERROR 42804 default for column "v" cannot be cast automatically to type integer
+
+=== #46 (line 47)
+alter table t alter column v type int using 'a'::date;
+--
+ERROR 22007 invalid input syntax for type date: "a" [position 45]
+
+=== #47 (line 48)
+alter table t alter column v type varchar(3);
+--
+tag: ALTER TABLE
+
+=== #48 (line 49)
+alter table t alter column d type text;
+--
+tag: ALTER TABLE
+
+=== #49 (line 50)
+alter table t alter column c type text;
+--
+tag: ALTER TABLE
+
+=== #50 (line 51)
+alter table t alter column n type text;
+--
+tag: ALTER TABLE
+
+=== #51 (line 52)
+alter table t alter column n type pair;
+--
+ERROR 42804 column "n" cannot be cast automatically to type pair
+
+=== #52 (line 53)
+alter table t alter column p type text;
+--
+ERROR 0A000 cannot alter type of a column used by a generated column
+
+=== #53 (line 54)
+create table i(id int generated always as identity, v int);
+--
+tag: CREATE TABLE
+
+=== #54 (line 55)
+alter table i alter column id type text;
+--
+ERROR 22023 identity column type must be smallint, integer, or bigint
+
+=== #55 (line 56)
+alter table i alter column id type bigint;
+--
+tag: ALTER TABLE
+
+=== #56 (line 57)
+alter table i alter column id set default 4;
+--
+ERROR 42601 column "id" of relation "i" is an identity column
+
+=== #57 (line 58)
+alter table i alter column id drop default;
+--
+ERROR 42601 column "id" of relation "i" is an identity column
+
+=== #58 (line 59)
+alter table i alter column id set expression as (4);
+--
+ERROR 55000 column "id" of relation "i" is not a generated column
+
+=== #59 (line 60)
+create view w as select n,v from t;
+--
+tag: CREATE VIEW
+
+=== #60 (line 61)
+alter table t alter column n type int;
+--
+ERROR 42804 column "n" cannot be cast automatically to type integer
+
+=== #61 (line 62)
+alter table t alter column n type int using 4;
+--
+ERROR 0A000 cannot alter type of a column used by a view or rule
+
+=== #62 (line 63)
+create table dd(id int, a dom default 4, b int[] default '{1,2}', check (b <> '{3,null}'::int[]), q pair default '(1,x)');
+--
+ERROR 22P02 malformed record literal: "(1,x)" [position 114]
+
+=== #63 (line 64)
+create view w2 as select a, a+1 as z from dd;
+--
+ERROR 42P01 relation "dd" does not exist [position 43]
+
+=== #64 (line 65)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #65 (line 66)
+create table pt(id int primary key) partition by range(id);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #66 (line 67)
+create table pt1 partition of pt for values from (1) to (9);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #67 (line 68)
+reindex table pt;
+--
+ERROR 25001 REINDEX TABLE cannot run inside a transaction block
+transaction status: E
+
+=== #68 (line 69)
+rollback;
+--
+tag: ROLLBACK
+
+=== #69 (line 70)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #70 (line 71)
+create table pt(id int primary key) partition by range(id);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #71 (line 72)
+create table pt1 partition of pt for values from (1) to (9);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #72 (line 73)
+cluster pt using pt_pkey;
+--
+ERROR 25001 CLUSTER cannot run inside a transaction block
+transaction status: E
+
+=== #73 (line 74)
+rollback;
+--
+tag: ROLLBACK
+
+=== #74 (line 75)
+select column_name, generation_expression from information_schema.columns where table_schema='fd1' and is_generated='ALWAYS' order by 1;
+--
+columns: column_name (name 19) | generation_expression (varchar 1043)
+row: g | "(id * 3)"
+row: py | "((p).y || '!'::text)"
+tag: SELECT 2
+
+=== #75 (line 76)
+drop schema fd1 cascade;
+--
+notice: NOTICE 00000 drop cascades to 6 other objects
+tag: DROP SCHEMA
+
+=== #76 (line 77)
+create schema fd2;
+--
+tag: CREATE SCHEMA
+
+=== #77 (line 78)
+set search_path=fd2;
+--
+tag: SET
+
+=== #78 (line 79)
+create type pair as (x int, y text, z numeric(5,2));
+--
+tag: CREATE TYPE
+
+=== #79 (line 80)
+create table t(id int primary key, p pair, px int generated always as ((p).x) stored, py text generated always as ((p).y||'!') stored, check ((p).x > 0));
+--
+tag: CREATE TABLE
+
+=== #80 (line 81)
+create index ti1 on t(((p).x), ((p).y));
+--
+tag: CREATE INDEX
+
+=== #81 (line 82)
+create index ti2 on t(id) where (p).x > 5;
+--
+tag: CREATE INDEX
+
+=== #82 (line 83)
+create unique index ti3 on t(p);
+--
+tag: CREATE INDEX
+
+=== #83 (line 84)
+insert into t(id,p) values (1,'(1,a,1.5)'),(2,'(7,b,)'),(3,null);
+--
+tag: INSERT 0 3
+
+=== #84 (line 85)
+insert into t(id,p) values (4,'(1,a,1.5)');
+--
+ERROR 23505 duplicate key value violates unique constraint "ti3" [DETAIL: Key (p)=((1,a,1.50)) already exists.]
+
+=== #85 (line 86)
+insert into t(id,p) values (4,'(0,a,1.5)');
+--
+ERROR 23514 new row for relation "t" violates check constraint "t_p_check"
+
+=== #86 (line 87)
+select id,p::text,px,py from t order by p;
+--
+columns: id (int4 23) | p (text 25) | px (int4 23) | py (text 25)
+row: 1 | "(1,a,1.50)" | 1 | a!
+row: 2 | "(7,b,)" | 7 | b!
+row: 3 | NULL | NULL | NULL
+tag: SELECT 3
+
+=== #87 (line 88)
+select id,p::text from t where p = row(7,'b',null)::pair;
+--
+columns: id (int4 23) | p (text 25)
+row: 2 | "(7,b,)"
+tag: SELECT 1
+
+=== #88 (line 89)
+select id from t where (p).x=7;
+--
+columns: id (int4 23)
+row: 2
+tag: SELECT 1
+
+=== #89 (line 90)
+select indexdef from pg_indexes where schemaname='fd2' order by 1;
+--
+columns: indexdef (text 25)
+row: CREATE INDEX ti1 ON fd2.t USING btree (((p).x), ((p).y))
+row: CREATE INDEX ti2 ON fd2.t USING btree (id) WHERE ((p).x > 5)
+row: CREATE UNIQUE INDEX t_pkey ON fd2.t USING btree (id)
+row: CREATE UNIQUE INDEX ti3 ON fd2.t USING btree (p)
+tag: SELECT 4
+
+=== #90 (line 91)
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='t'::regclass order by 1;
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK (((p).x > 0))
+row: PRIMARY KEY (id)
+tag: SELECT 2
+
+=== #91 (line 92)
+alter type pair rename attribute x to xx;
+--
+tag: ALTER TYPE
+
+=== #92 (line 93)
+insert into t(id,p) values (5,'(9,q,1)');
+--
+tag: INSERT 0 1
+
+=== #93 (line 94)
+select id,p::text,px,py from t order by id;
+--
+columns: id (int4 23) | p (text 25) | px (int4 23) | py (text 25)
+row: 1 | "(1,a,1.50)" | 1 | a!
+row: 2 | "(7,b,)" | 7 | b!
+row: 3 | NULL | NULL | NULL
+row: 5 | "(9,q,1.00)" | 9 | q!
+tag: SELECT 4
+
+=== #94 (line 95)
+select indexdef from pg_indexes where schemaname='fd2' order by 1;
+--
+columns: indexdef (text 25)
+row: CREATE INDEX ti1 ON fd2.t USING btree (((p).xx), ((p).y))
+row: CREATE INDEX ti2 ON fd2.t USING btree (id) WHERE ((p).xx > 5)
+row: CREATE UNIQUE INDEX t_pkey ON fd2.t USING btree (id)
+row: CREATE UNIQUE INDEX ti3 ON fd2.t USING btree (p)
+tag: SELECT 4
+
+=== #95 (line 96)
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='t'::regclass order by 1;
+--
+columns: pg_get_constraintdef (text 25)
+row: CHECK (((p).xx > 0))
+row: PRIMARY KEY (id)
+tag: SELECT 2
+
+=== #96 (line 97)
+alter type pair add attribute w date;
+--
+tag: ALTER TYPE
+
+=== #97 (line 98)
+insert into t(id,p) values (6,'(10,r,1,2024-01-01)');
+--
+tag: INSERT 0 1
+
+=== #98 (line 99)
+select id,p::text,px,py from t order by id;
+--
+columns: id (int4 23) | p (text 25) | px (int4 23) | py (text 25)
+row: 1 | "(1,a,1.50,)" | 1 | a!
+row: 2 | "(7,b,,)" | 7 | b!
+row: 3 | NULL | NULL | NULL
+row: 5 | "(9,q,1.00,)" | 9 | q!
+row: 6 | "(10,r,1.00,2024-01-01)" | 10 | r!
+tag: SELECT 5
+
+=== #99 (line 100)
+alter type pair drop attribute z;
+--
+tag: ALTER TYPE
+
+=== #100 (line 101)
+select id,p::text,px,py from t order by id;
+--
+columns: id (int4 23) | p (text 25) | px (int4 23) | py (text 25)
+row: 1 | "(1,a,)" | 1 | a!
+row: 2 | "(7,b,)" | 7 | b!
+row: 3 | NULL | NULL | NULL
+row: 5 | "(9,q,)" | 9 | q!
+row: 6 | "(10,r,2024-01-01)" | 10 | r!
+tag: SELECT 5
+
+=== #101 (line 102)
+insert into t(id,p) values (7,'(11,s,2024-01-02)');
+--
+tag: INSERT 0 1
+
+=== #102 (line 103)
+select id,px,py from t order by id;
+--
+columns: id (int4 23) | px (int4 23) | py (text 25)
+row: 1 | 1 | a!
+row: 2 | 7 | b!
+row: 3 | NULL | NULL
+row: 5 | 9 | q!
+row: 6 | 10 | r!
+row: 7 | 11 | s!
+tag: SELECT 6
+
+=== #103 (line 104)
+select id from t where (p).xx=11;
+--
+columns: id (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #104 (line 105)
+alter type pair drop attribute xx;
+--
+ERROR 2BP01 cannot drop column xx of composite type pair because other objects depend on it
+
+=== #105 (line 106)
+alter type pair drop attribute xx cascade;
+--
+notice: NOTICE 00000 drop cascades to 4 other objects
+tag: ALTER TYPE
+
+=== #106 (line 107)
+select id,p::text,px,py from t order by id;
+--
+ERROR 42703 column "px" does not exist [position 19]
+
+=== #107 (line 108)
+create table u(p pair primary key);
+--
+tag: CREATE TABLE
+
+=== #108 (line 109)
+insert into u values ('(a,)'),('(b,2024-01-01)');
+--
+tag: INSERT 0 2
+
+=== #109 (line 110)
+insert into u values ('(a,)');
+--
+ERROR 23505 duplicate key value violates unique constraint "u_pkey" [DETAIL: Key (p)=((a,)) already exists.]
+
+=== #110 (line 111)
+select p::text from u order by p desc;
+--
+columns: p (text 25)
+row: "(b,2024-01-01)"
+row: "(a,)"
+tag: SELECT 2
+
+=== #111 (line 112)
+create table g(id int, a int, b int generated always as (a*2) stored, c text default 'x', i int generated always as identity);
+--
+tag: CREATE TABLE
+
+=== #112 (line 113)
+insert into g(id,a) values (1,1),(2,2);
+--
+tag: INSERT 0 2
+
+=== #113 (line 114)
+create unique index gb on g(b);
+--
+tag: CREATE INDEX
+
+=== #114 (line 115)
+alter table g add constraint gck check (b<100);
+--
+tag: ALTER TABLE
+
+=== #115 (line 116)
+alter table g alter b set expression as (a*3);
+--
+tag: ALTER TABLE
+
+=== #116 (line 117)
+select * from g order by id;
+--
+columns: id (int4 23) | a (int4 23) | b (int4 23) | c (text 25) | i (int4 23)
+row: 1 | 1 | 3 | x | 1
+row: 2 | 2 | 6 | x | 2
+tag: SELECT 2
+
+=== #117 (line 118)
+alter table g alter b set expression as (a*60);
+--
+ERROR 23514 check constraint "gck" of relation "g" is violated by some row
+
+=== #118 (line 119)
+alter table g alter b set expression as (1);
+--
+ERROR 23505 could not create unique index "gb" [DETAIL: Key (b)=(1) is duplicated.]
+
+=== #119 (line 120)
+alter table g alter b set expression as (random()::int);
+--
+ERROR 42P17 generation expression is not immutable
+
+=== #120 (line 121)
+alter table g alter b set expression as (b+1);
+--
+ERROR 42P17 cannot use generated column "b" in column generation expression
+
+=== #121 (line 122)
+alter table g alter b set expression as ('x'::text);
+--
+ERROR 42804 column "b" is of type integer but default expression is of type text
+
+=== #122 (line 123)
+alter table g alter a set expression as (1);
+--
+ERROR 55000 column "a" of relation "g" is not a generated column
+
+=== #123 (line 124)
+alter table g alter zz set expression as (1);
+--
+ERROR 42703 column "zz" of relation "g" does not exist
+
+=== #124 (line 125)
+alter table g alter a drop expression;
+--
+ERROR 55000 column "a" of relation "g" is not a stored generated column
+
+=== #125 (line 126)
+alter table g alter a drop expression if exists;
+--
+notice: NOTICE 00000 column "a" of relation "g" is not a stored generated column, skipping
+tag: ALTER TABLE
+
+=== #126 (line 127)
+alter table g alter b set default 5;
+--
+ERROR 42601 column "b" of relation "g" is a generated column
+
+=== #127 (line 128)
+alter table g alter b drop default;
+--
+ERROR 42601 column "b" of relation "g" is a generated column
+
+=== #128 (line 129)
+alter table g alter i set default 5;
+--
+ERROR 42601 column "i" of relation "g" is an identity column
+
+=== #129 (line 130)
+alter table g alter i drop default;
+--
+ERROR 42601 column "i" of relation "g" is an identity column
+
+=== #130 (line 131)
+alter table g alter i type text;
+--
+ERROR 22023 identity column type must be smallint, integer, or bigint
+
+=== #131 (line 132)
+alter table g alter b type bigint using 5;
+--
+ERROR 42611 cannot specify USING when altering type of generated column
+
+=== #132 (line 133)
+alter table g alter b type bigint;
+--
+tag: ALTER TABLE
+
+=== #133 (line 134)
+alter table g alter a type bigint;
+--
+ERROR 0A000 cannot alter type of a column used by a generated column
+
+=== #134 (line 135)
+alter table g alter b drop expression;
+--
+tag: ALTER TABLE
+
+=== #135 (line 136)
+insert into g(id,a,b) values (3,3,3);
+--
+ERROR 23505 duplicate key value violates unique constraint "gb" [DETAIL: Key (b)=(3) already exists.]
+
+=== #136 (line 137)
+select * from g order by id;
+--
+columns: id (int4 23) | a (int4 23) | b (int8 20) | c (text 25) | i (int4 23)
+row: 1 | 1 | 3 | x | 1
+row: 2 | 2 | 6 | x | 2
+tag: SELECT 2
+
+=== #137 (line 138)
+create type mood as enum('sad','ok');
+--
+tag: CREATE TYPE
+
+=== #138 (line 139)
+alter table g alter c type mood;
+--
+ERROR 42804 column "c" cannot be cast automatically to type mood
+
+=== #139 (line 140)
+alter table g alter c type mood using c::mood;
+--
+ERROR 42804 default for column "c" cannot be cast automatically to type mood
+
+=== #140 (line 141)
+alter table g alter c drop default;
+--
+tag: ALTER TABLE
+
+=== #141 (line 142)
+alter table g alter c type mood using c::mood;
+--
+ERROR 22P02 invalid input value for enum mood: "x"
+
+=== #142 (line 143)
+alter table g alter c type int using 5;
+--
+tag: ALTER TABLE
+
+=== #143 (line 144)
+update g set c='ok';
+--
+ERROR 22P02 invalid input syntax for type integer: "ok" [position 16]
+
+=== #144 (line 145)
+alter table g alter c type mood using c::mood;
+--
+ERROR 42846 cannot cast type integer to mood [position 40]
+
+=== #145 (line 146)
+create table d(v text default 'a', w varchar(4) default 'b', n numeric default 3, e mood default 'ok', b char(3) default 'zz');
+--
+tag: CREATE TABLE
+
+=== #146 (line 147)
+insert into d default values;
+--
+tag: INSERT 0 1
+
+=== #147 (line 148)
+alter table d alter v type varchar(3), alter n type text, alter e type text, alter w type text, alter b type text;
+--
+tag: ALTER TABLE
+
+=== #148 (line 149)
+select v,w,n,e::text,b from d;
+--
+columns: v (varchar 1043) | w (text 25) | n (text 25) | e (text 25) | b (text 25)
+row: a | b | 3 | ok | zz
+tag: SELECT 1
+
+=== #149 (line 150)
+select attname, pg_get_expr(adbin,adrelid) from pg_attrdef x join pg_attribute t on attrelid=adrelid and attnum=adnum where adrelid='d'::regclass order by attnum;
+--
+columns: attname (name 19) | pg_get_expr (text 25)
+row: v | 'a'::text
+row: w | 'b'::character varying
+row: n | 3
+row: e | 'ok'::mood
+row: b | 'zz'::bpchar
+tag: SELECT 5
+
+=== #150 (line 151)
+insert into d default values;
+--
+tag: INSERT 0 1
+
+=== #151 (line 152)
+select v,w,n,e::text,b from d;
+--
+columns: v (varchar 1043) | w (text 25) | n (text 25) | e (text 25) | b (text 25)
+row: a | b | 3 | ok | zz
+row: a | b | 3 | ok | zz
+tag: SELECT 2
+
+=== #152 (line 153)
+create table pt(a int, b int generated always as (a+1) stored) partition by list(a);
+--
+tag: CREATE TABLE
+
+=== #153 (line 154)
+create table pt1 partition of pt for values in (1);
+--
+tag: CREATE TABLE
+
+=== #154 (line 155)
+insert into pt values(1);
+--
+tag: INSERT 0 1
+
+=== #155 (line 156)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #156 (line 157)
+reindex table pt;
+--
+ERROR 25001 REINDEX TABLE cannot run inside a transaction block
+transaction status: E
+
+=== #157 (line 158)
+rollback;
+--
+tag: ROLLBACK
+
+=== #158 (line 159)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #159 (line 160)
+cluster pt using x;
+--
+ERROR 42704 index "x" for table "pt" does not exist
+transaction status: E
+
+=== #160 (line 161)
+rollback;
+--
+tag: ROLLBACK
+
+=== #161 (line 162)
+alter table pt1 alter b drop expression;
+--
+ERROR 42P16 cannot drop generation expression from inherited column
+
+=== #162 (line 163)
+alter table only pt alter b drop expression;
+--
+ERROR 0A000 ALTER TABLE / DROP EXPRESSION must be applied to child tables too
+
+=== #163 (line 164)
+alter table pt alter b set expression as (a+5);
+--
+tag: ALTER TABLE
+
+=== #164 (line 165)
+select * from pt;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | 6
+tag: SELECT 1
+
+=== #165 (line 166)
+alter table pt alter b drop expression;
+--
+tag: ALTER TABLE
+
+=== #166 (line 167)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #167 (line 168)
+select 1/0;
+--
+ERROR 22012 division by zero
+transaction status: E
+
+=== #168 (line 169)
+rollback to s;
+--
+ERROR 3B001 savepoint "s" does not exist
+transaction status: E
+
+=== #169 (line 170)
+rollback;
+--
+tag: ROLLBACK
+
+=== #170 (line 171)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #171 (line 172)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #172 (line 173)
+select 1/0;
+--
+ERROR 22012 division by zero
+transaction status: E
+
+=== #173 (line 174)
+rollback to nope;
+--
+ERROR 3B001 savepoint "nope" does not exist
+transaction status: E
+
+=== #174 (line 175)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #175 (line 176)
+select 1;
+--
+columns: ?column? (int4 23)
+row: 1
+tag: SELECT 1
+transaction status: T
+
+=== #176 (line 177)
+rollback;
+--
+tag: ROLLBACK
+
+=== #177 (line 178)
+create view vv as select 1 as a;
+--
+tag: CREATE VIEW
+
+=== #178 (line 179)
+alter view vv alter a set expression as (1);
+--
+ERROR 42809 ALTER action ALTER COLUMN ... SET EXPRESSION cannot be performed on relation "vv"
+
+=== #179 (line 180)
+alter table vv alter a drop expression;
+--
+ERROR 42809 ALTER action ALTER COLUMN ... DROP EXPRESSION cannot be performed on relation "vv"
+
+=== #180 (line 181)
+drop schema fd2 cascade;
+--
+notice: NOTICE 00000 drop cascades to 8 other objects
+tag: DROP SCHEMA

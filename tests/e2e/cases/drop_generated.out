@@ -1,0 +1,100 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+SET client_min_messages = warning;
+--
+tag: SET
+
+=== #2 (line 3)
+CREATE TABLE dg (id int PRIMARY KEY, x text, a text GENERATED ALWAYS AS (x || '!') STORED, k int DEFAULT 1);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+CREATE VIEW dg_a AS SELECT count(*) AS n, a FROM dg GROUP BY a;
+--
+tag: CREATE VIEW
+
+=== #4 (line 5)
+CREATE MATERIALIZED VIEW dg_x AS SELECT id, x FROM dg;
+--
+tag: SELECT 0
+
+=== #5 (line 6)
+CREATE VIEW dg_k AS SELECT id, k FROM dg;
+--
+tag: CREATE VIEW
+
+=== #6 (line 7)
+CREATE INDEX dg_i ON dg (a);
+--
+tag: CREATE INDEX
+
+=== #7 (line 8)
+ALTER TABLE dg ADD CONSTRAINT dg_u UNIQUE (a, id), ADD CONSTRAINT dg_c CHECK (a <> 'no!');
+--
+tag: ALTER TABLE
+
+=== #8 (line 9)
+CREATE POLICY dg_p ON dg USING (a <> 'hidden!');
+--
+tag: CREATE POLICY
+
+=== #9 (line 10)
+INSERT INTO dg VALUES (1, 'p'), (2, 'q');
+--
+tag: INSERT 0 2
+
+=== #10 (line 11)
+ALTER TABLE dg DROP COLUMN x;
+--
+ERROR 2BP01 cannot drop column x of table dg because other objects depend on it
+
+=== #11 (line 12)
+ALTER TABLE dg DROP COLUMN x CASCADE;
+--
+tag: ALTER TABLE
+
+=== #12 (line 13)
+SELECT * FROM dg ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23)
+row: 1 | 1
+row: 2 | 1
+tag: SELECT 2
+
+=== #13 (line 14)
+SELECT * FROM dg_k ORDER BY id;
+--
+columns: id (int4 23) | k (int4 23)
+row: 1 | 1
+row: 2 | 1
+tag: SELECT 2
+
+=== #14 (line 15)
+SELECT relname FROM pg_class WHERE relname LIKE 'dg%' ORDER BY relname;
+--
+columns: relname (name 19)
+row: dg
+row: dg_k
+row: dg_pkey
+tag: SELECT 3
+
+=== #15 (line 16)
+SELECT conname FROM pg_constraint WHERE conrelid = 'dg'::regclass AND contype <> 'n' ORDER BY conname;
+--
+columns: conname (name 19)
+row: dg_pkey
+tag: SELECT 1
+
+=== #16 (line 17)
+SELECT polname FROM pg_policy WHERE polrelid = 'dg'::regclass;
+--
+columns: polname (name 19)
+tag: SELECT 0
+
+=== #17 (line 18)
+DROP TABLE dg CASCADE;
+--
+tag: DROP TABLE

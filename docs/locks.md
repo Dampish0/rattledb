@@ -42,11 +42,11 @@ deletes raise `23503`.
 LOCK TABLE supports PostgreSQL's eight table modes and NOWAIT in
 explicit transactions. The default is ACCESS EXCLUSIVE. Ordinary
 scans request ACCESS SHARE, locking scans ROW SHARE and modifications
-ROW EXCLUSIVE. Making new objects needs no barrier (see
-[below](#new-objects)). Other schema changes take a coarse database-wide
-one: a transaction that altered or dropped something keeps out every other
-session's queries until it ends. One that only created functions or
-extensions, indexed an older table, set comments or used CALL lets
+ROW EXCLUSIVE. Making [new objects](#new-objects) and [changing a
+table](#changing-a-table) keep out only those who need the same name or
+table. Other schema changes take a coarse database-wide lock: a transaction
+that made one keeps out every other session's queries until it ends. One
+that only created functions or extensions, set comments or ran serialized code lets
 READ COMMITTED and read-only queries go on, on the committed
 definitions, but no writers and no other schema changes, even of
 unrelated objects, where PostgreSQL lets them go on.
@@ -90,18 +90,10 @@ Two transactions that make two views refer to each other this way both commit,
 as in PostgreSQL. Queries of them raise `54001`, not `42P17`.
 
 They need the serialized path after all when they refer to an older table
-with a foreign key, as a partition's parent, by INHERITS or by OWNED BY,
-when the database has event triggers, in SERIALIZABLE, and for temporary or
-replaced objects other than functions and views.
-
-The serialized path is still needed for foreign keys to older tables,
-triggers, policies and rules on older tables, ALTER and DROP of older
-objects, ALTER ... OWNER of older objects, default privileges, grants on
-databases and large objects, grants of roles, comments on roles, databases,
-extensions, large objects and event triggers, and CREATE OPERATOR, CAST and
-COLLATION. Two transactions that have each made objects and then get to such
-a statement cannot both go on, even in different schemas: one gets `40P01`,
-where PostgreSQL runs both. Run it again, or start with that statement.
+by INHERITS or by OWNED BY, when the database has event
+triggers, in SERIALIZABLE, and for replaced objects other than functions and
+views. In REPEATABLE READ so do a foreign key to an older
+table and a partition of one.
 
 A name that another open transaction is defining makes the second one wait,
 in the usual ways (`lock_timeout`, deadlock detection). A function's name
@@ -112,6 +104,86 @@ PostgreSQL raises `23505` on a catalog index. REPEATABLE READ raises `40001`.
 Definitions with other names that are committed meanwhile don't matter to
 either.
 
+## Temporary objects
+
+A temporary table, view or sequence is the session's own, so making, changing,
+emptying, analyzing, reindexing, clustering or dropping it keeps nobody waiting,
+and nobody's commit gets in its way. This holds at every isolation level, for `ON COMMIT`,
+`CREATE TEMP TABLE ... AS`, `DISCARD TEMP`, and inside functions and DO blocks
+that otherwise only change rows. Code that mentions a temporary object and then
+changes a permanent definition runs twice; the first run is discarded. It takes the serialized path
+
+- when a stored definition names a temporary sequence, for all but CREATE;
+- when DROP ... CASCADE also reaches a permanent object;
+- when a routine does it that a query calls while it goes through rows;
+- in a database with event triggers;
+- for VACUUM of a temporary table, and for GRANT and COMMENT on one.
+
+## Changing a table
+
+A READ COMMITTED transaction also changes a table that others use. It takes
+the lock that PostgreSQL takes, on that table only, and keeps it until it
+ends or rolls back to a savepoint before it:
+
+| Statement | Lock |
+|---|---|
+| ALTER TABLE, DROP TABLE, TRUNCATE, DROP INDEX (with CONCURRENTLY too), policies, rules, DROP and RENAME TRIGGER | ACCESS EXCLUSIVE |
+| CREATE TRIGGER, ENABLE and DISABLE TRIGGER, the table that a new foreign key refers to | SHARE ROW EXCLUSIVE |
+| CREATE INDEX, with CONCURRENTLY too | SHARE |
+| CREATE TABLE ... PARTITION OF, DETACH PARTITION, DROP TABLE of a partition | ACCESS EXCLUSIVE on the partitioned table, and on the partition that goes |
+| REFRESH MATERIALIZED VIEW | ACCESS EXCLUSIVE on the materialized view, with CONCURRENTLY EXCLUSIVE |
+| ATTACH PARTITION | SHARE UPDATE EXCLUSIVE on the partitioned table, ACCESS EXCLUSIVE on the new partition and those below it |
+
+A new partition also locks the default partition (ACCESS EXCLUSIVE), whose
+rows it checks, and the tables that the partitioned table's foreign keys refer
+to (SHARE ROW EXCLUSIVE). Statements that change rows of a partitioned table
+lock the partitions where such rows can be (ROW EXCLUSIVE), and INSERT the one
+that the row belongs to. So beside an open ATTACH PARTITION all of them go on,
+unless they need the default partition.
+
+Everybody else reads, writes and migrates other tables meanwhile. A statement
+that waited for the table runs again on the new definition, a COPY too.
+Differences from PostgreSQL:
+
+- some forms of ALTER TABLE take a weaker lock there (SET STATISTICS,
+  VALIDATE CONSTRAINT, ADD FOREIGN KEY), and there two sessions can create
+  indexes on one table at once, which happens one after the other here;
+- CREATE INDEX CONCURRENTLY and DROP INDEX CONCURRENTLY let others go on writing
+  the table there, and wait for older snapshots. Here they take the lock of the
+  plain form, so writers of that table wait until the index is there;
+- a statement that waited for a change of the partitions starts over with the
+  new ones. PostgreSQL's keeps those that it began with after an ATTACH
+  PARTITION: an INSERT that waited for the default partition raises `23514`,
+  and an UPDATE misses the rows that came with the new partition or moved to it;
+- a REFRESH that waited for another change of the materialized view reads what
+  has been committed by the time it goes on, where PostgreSQL's reads what had
+  been when it began to wait;
+- a query locks all partitions, where PostgreSQL leaves out those that the
+  condition excludes. So it waits for a transaction that attached a partition
+  to a table with a default partition;
+- GRANT and COMMENT ON a table wait for an open change of it;
+- a REPEATABLE READ transaction that writes to a table which was changed since
+  its snapshot gets `40001`. It can go on reading the table as it was, and
+  writing others.
+
+These changes still need the serialized path: in REPEATABLE READ and
+SERIALIZABLE; of partitioned tables and partitions, other than which partitions
+there are; of parents and children of INHERITS, and views; ALTER TABLE ... OWNER, SET LOGGED and
+SET TABLESPACE; TRUNCATE ... RESTART IDENTITY; REINDEX; a rewrite of a table too
+big for the private write set (see below), or an index whose keys are; DROP ... CASCADE and other changes that reach further objects;
+a REFRESH without CONCURRENTLY of a materialized view that is too big for it;
+and any change in a database with event triggers. Triggers, policies and rules
+on such tables, ALTER and DROP of other objects, ALTER ... OWNER of older
+objects, default privileges, grants on databases and large objects, grants of
+roles, comments on roles, databases, extensions, large objects and event
+triggers, and CREATE OPERATOR, CAST and COLLATION need it too. Two
+transactions that have each made or changed something and then get to such a
+statement cannot both go on, even in different schemas: one gets `40P01`,
+where PostgreSQL runs both. Run it again, or start with that statement.
+
+PREPARE TRANSACTION refuses these changes (`0A000`), as other DDL, but not
+TRUNCATE.
+
 ## What runs privately
 
 Private execution covers plain INSERT, UPDATE and DELETE (including
@@ -121,14 +193,39 @@ FROM](#copy-from), SELECT with a locking clause, LOCK TABLE, and foreign key
 and unique checks on those statements. The same holds when they write a
 partitioned table or go through an updatable view, which locks the row of
 the table below, when they fire triggers, and for the referential actions
-(CASCADE, SET NULL, SET DEFAULT) they cause. Every other write runs on the
+(CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
+that write](#code-that-writes), also if a query calls them for its rows. Every other write runs on the
 serialized path, holding exclusive writer admission through transaction end.
 It also holds the installer, which all databases of the cluster share: a
 serialized statement or a commit in another database waits for that
-transaction. That includes TRUNCATE (except of tables that the transaction
-made), DO, CALL, effectful functions in a statement of their own, row
-security policies that call them and DDL other than what [New
-objects](#new-objects) lists. The classifier errs toward serializing.
+transaction. That includes an UPDATE, DELETE or MERGE, a query with a locking
+clause and a WITH list that changes rows, if they call a function that writes;
+row security policies that call one; and DDL other than what [New
+objects](#new-objects) and [Changing a table](#changing-a-table) list. The
+classifier errs toward serializing.
+
+### Code that writes
+
+DO, CALL, queries and the input of an INSERT, such as `SELECT transfer(1, 2,
+50)` or `SELECT note(id) FROM t`, run privately if the code only changes rows. In READ
+COMMITTED each statement of a VOLATILE routine sees the newest commits.
+Every function that the text names counts, and what those name in turn, by
+their words: one that mentions DDL, TRUNCATE, COPY, `lo_import` or the like,
+also in a string or a comment, keeps the statement on the serialized path.
+So does a COMMIT or ROLLBACK in DO or a procedure.
+
+A query that calls a function for its rows reads what it began with to its end,
+also in its sub-queries, and doesn't see what the function writes. The function sees
+its own changes and, in READ COMMITTED, what others have committed by then.
+What follows the query sees both. On the serialized path, and for temporary
+tables, sub-queries of the query see the function's changes at once, which
+PostgreSQL's don't.
+
+Dynamic SQL and what the code calls while it changes or locks rows show only at
+run time. If they need the serialized path, the statement is rolled
+back and runs again there, so its work until then is done twice. Session-level
+advisory locks return to what they were, and notices of the first run aren't
+sent. Sequence values that it took are skipped.
 
 ### COPY FROM
 
@@ -141,7 +238,9 @@ triggers, defaults, unique checks and foreign keys work and wait as for
 INSERT. A COPY that the private path can't finish, for example one larger
 than the private write set may be, is applied again on the serialized
 path from the server's copy of the data, so that lock is held only while
-the server works. Data over 8 MiB waits in a file in the data directory,
+the server works. It knows how many rows are to come, so after the first 1,000
+it moves as soon as they show that the rest won't fit, not when the set is
+full. Data over 8 MiB waits in a file in the data directory,
 which has no name once it is open. COPY of a table that the statement
 alone would send to the serialized path (an effectful default, say) holds
 writer admission while the client sends, as before.
@@ -153,9 +252,7 @@ raises `23505` at its end.
 
 A trigger function may write to any table. In READ COMMITTED each
 statement of a VOLATILE one sees the newest commits, and a STABLE one
-sees what the statement around it sees. When a query calls a function
-that writes while it reads rows, inside a trigger too, the whole
-statement moves to the serialized path.
+sees what the statement around it sees.
 
 A referential action locks the rows that refer to the key before it
 changes them. It waits for another transaction that changed one, then
@@ -232,7 +329,13 @@ the row. Session-level advisory locks stay with the session.
 
 ## Waiting and observability
 
-One mutex protects the queues and wait graph. Each waiting session
+The weak table modes, up to ROW EXCLUSIVE, don't conflict with each other. A
+session notes them in a list of its own, so that statements on many
+connections don't share a mutex (`crates/store/src/locks/light.rs`). Whoever
+wants SHARE or more on a table first turns this off for it and moves the locks
+that others have to the common lock table, where it then waits as usual.
+
+There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
 request except when a conversion already blocks that predecessor.
 Each queued request has a condition variable. Releasing a lock
@@ -271,7 +374,8 @@ operator can stop a session that queued DDL is waiting behind.
 ## Limits
 
 Locking SELECT materializes the joined candidates before locking.
-Joins without an index probe are nested loops. Locks reach through outer
+Joins without an index probe look up equal values, or else compare every
+pair of rows. Locks reach through outer
 joins, parenthesized joins, subqueries in FROM and views, and a
 conflicting commit makes the whole join run again on the new row. WITH
 TIES in a locking query raises `0A000`, which PostgreSQL accepts with a
@@ -285,10 +389,13 @@ O(N²) in its edit count. Unique and foreign key checks against a
 newer root reuse one overlay per root and stage only new edits. A switch
 from a stale RR cut to the physical transaction can raise `40001`
 on unrelated changes. The classifier remains conservative around
-effectful definitions. The lock table is process-local and unsharded.
+effectful definitions. The lock table belongs to
+the process; only weak table locks stay out of its one mutex.
 
 Run `tests/isolation/run.py` against a disposable cluster, followed by
 `tests/isolation/admission.py` on rattleDB. The latter also drains 1,000
-jobs with eight clients. `tests/isolation/serializable.py PORT` looks for
-anomalies among random SERIALIZABLE transactions. The crash harness's `writers` mode kills a
+jobs with eight clients. `tests/isolation/alterations.py PORT` migrates
+tables that others write and read, and checks that nothing gets lost.
+`tests/isolation/serializable.py PORT` looks for anomalies among random
+SERIALIZABLE transactions. The crash harness's `writers` mode kills a
 server with queued updates and checks the recovered state twice.

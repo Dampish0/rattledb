@@ -1,7 +1,7 @@
 //! PostgreSQL pattern matching for UTF-8 text with C collation.
 mod parse;
 
-use types::SqlError;
+use sqlbase::SqlError;
 type Result<T> = std::result::Result<T, SqlError>;
 
 fn invalid(reason: &str) -> SqlError {
@@ -151,6 +151,7 @@ impl<'a, F: FnMut() -> bool> Matcher<'a, F> {
 mod tests;
 mod functions;
 mod like;
-pub use like::{like, like_prefix, similar_to_escape, similar_to, substring_similar};
+pub use functions::check;
+pub use like::{like, like_prefix, Search, similar_to_escape, similar_to, substring_similar};
 #[cfg(test)]
 mod fixtures;

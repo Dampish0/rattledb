@@ -108,14 +108,42 @@ are unchanged.
 No free space map outlives the process. After a restart the heap learns its
 pages' room again as it goes ([storage](storage.md#free-space)).
 
+## Many rows at once
+
+A transaction keeps its changes to itself until COMMIT puts them into the store
+(the replay), one transaction at a time. What doesn't depend on others is done
+before its turn comes. `Txn::prebuild` (`prebuilt.rs`) makes the heap pages of a
+load of 1,000 rows or more, their log frames, the records that take its index
+entries back, the leaves for the snapshot image and, for an index that is new or
+has less than one entry for eight new ones, the index's leaves. The row
+addresses in all this are a guess. Under the lease `apply_load` logs the pages
+and hands them over. If others have added pages to the table meanwhile, it
+moves the addresses by as many and makes the frames and leaves again; if
+anything else has changed, the rows go in as before.
+
+Rows that a transaction removes together leave the store page by page and leaf
+by leaf (`removals.rs`), with one record for each page.
+
+TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
+rows or more and its indexes new, empty files (`renew.rs`), as the first two
+steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE
+removes the rows one by one, since a prepared transaction can only keep
+changes of rows.
+
 ## VACUUM
 
-Plain `VACUUM` calls `tx.survey_relation`, which reads every page of the heap
-and notes its free room. Then `tx.sweep_index` takes the empty leaves out of
-each index of the table, for later splits to use
-([btree](btree.md#pages-used-again)); `INDEX_CLEANUP off` leaves that out. The
-heap is not written. Each step of a sweep is redo-only, like a split, and stays
+Plain `VACUUM` runs beside writers: it reads from a snapshot in short steps and
+takes the writer's place only to free index pages, a few at a time, and to
+store what it counted. `tx.survey_relation` reads the heap page by page and
+notes the free room. `tx.emptied` finds the empty leaves of each index of the
+table, and `Store::sweep_index` takes them out, 32 in one transaction, for later
+splits to use ([btree](btree.md#pages-used-again)); `INDEX_CLEANUP off` leaves
+that out. If a TRUNCATE or an ALTER TABLE gives the table a new file meanwhile,
+the old one is left alone. The heap is not written. Each step of a sweep is redo-only, like a split, and stays
 whatever becomes of the transaction.
+
+Whoever reads pages while others write holds the state lock for each page: with
+very few buffers a writer may need all but that one.
 
 `VACUUM FULL` calls `tx.rewrite_relation(rel, indexes)` (`vacuum.rs`). In one
 transaction, under the engine's exclusion of other writers, it:
@@ -149,7 +177,9 @@ System heap 1 stores a tag and u32 key followed by bytes. Tag 0 registers
 a live relation with an empty value. Tag 1 holds opaque engine metadata.
 Both use the same heap, redo and undo as user tables.
 
-Logical WAL payloads have three tag values.
+Logical WAL payloads have seven tag values. Tags 5 and 6 are new in
+0.5.0, as is PageOp tag 8: a build that doesn't know them refuses to recover
+a log that holds them.
 
 * 0 followed by u32 OID reserves an id, starting at 16384. Append this
   xid-zero record before creating the file. An aborted create consumes an
@@ -159,6 +189,11 @@ Logical WAL payloads have three tag values.
 * 1 followed by relation u32, block u32, slot u16 and old slot count u16
   records a vacant slot.
 * 2 has the same header followed by the former tuple bytes.
+* 3 and 4 undo one added or removed index pair ([B+tree](btree.md)).
+* 5 followed by relation u32, block u32, old slot count u16 and the vacant
+  slots taken, u16 each, records a page before a run of new rows.
+* 6 followed by relation u32, the index specification as in 3 and stored
+  keys with a u16 length each records a run of added pairs.
 
 The transaction links each row change to the preceding logical record or
 CLR. A page move has two changes. Heap callbacks append logical undo once
@@ -170,7 +205,7 @@ undone. Both a missing forward change and a repeated inverse are safe.
 Runtime rollback appends a redo image then a CLR carrying the original
 record start and previous end. Restart uses PageOp tag 7 for compact
 inverse redo (slot, old count, length as u16 each, then bytes, with length
-65535 denoting vacancy). The retained log covers the original page image.
+65535 denoting vacancy), and tag 8 for a run. The retained log covers the original page image.
 Recovery forces groups of at most 128 inverse/CLR pairs before applying
 them. Page LSN checks make repeated recovery safe. Abort ends a completed
 undo chain. A partial rollback leaves the CLR chain for subsequent undo.
@@ -186,7 +221,7 @@ those old WAL references.
 ## Checkpoints and restart
 
 `Options::default()` selects 256 frames, 64 MiB WAL segments, synchronous
-commit and a 16 MiB checkpoint trigger. Set `frames` to at least two for
+commit and a 256 MiB checkpoint trigger. Set `frames` to at least two for
 moving updates. Keep `segment_size` fixed across opens. Set
 `checkpoint_bytes` to zero for explicit checkpoints only. The byte trigger
 runs at begin. With `synchronous_commit = false` a crash may lose recent

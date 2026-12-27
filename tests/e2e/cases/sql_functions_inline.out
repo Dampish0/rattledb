@@ -1,0 +1,756 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema inl;
+--
+tag: CREATE SCHEMA
+
+=== #2 (line 3)
+set search_path = inl;
+--
+tag: SET
+
+=== #3 (line 4)
+create table t (id int primary key, a int, b int, s text, n numeric(10,2));
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into t select g, g % 10, nullif(g % 4, 0), 'Row ' || g, g / 4.0 from generate_series(1, 400) g;
+--
+tag: INSERT 0 400
+
+=== #5 (line 6)
+create function twice(int) returns int language sql immutable as 'select $1 * 2';
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 7)
+create function added(x int, y int default 5) returns bigint language sql as 'select x + y';
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 8)
+create function named(x int) returns text language sql stable as $$ select 'n' || named.x $$;
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+create function atomic(x int, y int) returns int language sql immutable return x * 10 + y;
+--
+tag: CREATE FUNCTION
+
+=== #9 (line 10)
+create function atomic2(x int) returns int language sql immutable begin atomic select atomic(x, 1) + twice(x); end;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 11)
+select twice(4), twice(null), added(1), added(1, 2), added(y => 1, x => 7), named(3), atomic(2, 3), atomic2(4);
+--
+columns: twice (int4 23) | twice (int4 23) | added (int8 20) | added (int8 20) | added (int8 20) | named (text 25) | atomic (int4 23) | atomic2 (int4 23)
+row: 8 | NULL | 6 | 3 | 8 | n3 | 23 | 49
+tag: SELECT 1
+
+=== #11 (line 12)
+select sum(twice(a)), sum(added(a, b)), min(named(a)), max(atomic(a, b)) from t;
+--
+columns: sum (int8 20) | sum (numeric 1700) | min (text 25) | max (int4 23)
+row: 3600 | 2000 | n0 | 93
+tag: SELECT 1
+
+=== #12 (line 13)
+select twice(a), count(*) from t group by twice(a) order by twice(a);
+--
+columns: twice (int4 23) | count (int8 20)
+row: 0 | 40
+row: 2 | 40
+row: 4 | 40
+row: 6 | 40
+row: 8 | 40
+row: 10 | 40
+row: 12 | 40
+row: 14 | 40
+row: 16 | 40
+row: 18 | 40
+tag: SELECT 10
+
+=== #13 (line 14)
+select id from t where twice(id) = 14 or named(id) = 'n9' order by id;
+--
+columns: id (int4 23)
+row: 7
+row: 9
+tag: SELECT 2
+
+=== #14 (line 15)
+select id, twice(id) from t where atomic(a, b) > 90 order by twice(id) desc limit 3;
+--
+columns: id (int4 23) | twice (int4 23)
+row: 399 | 798
+row: 389 | 778
+row: 379 | 758
+tag: SELECT 3
+
+=== #15 (line 17)
+create function first_of(int, int) returns int language sql strict as 'select $1';
+--
+tag: CREATE FUNCTION
+
+=== #16 (line 18)
+create function first_plus(int, int) returns int language sql strict as 'select $1 + 1';
+--
+tag: CREATE FUNCTION
+
+=== #17 (line 19)
+create function either(int, int) returns int language sql strict as 'select coalesce($1, $2, 0)';
+--
+tag: CREATE FUNCTION
+
+=== #18 (line 20)
+create function loose(int, int) returns int language sql as 'select coalesce($1, $2, 0)';
+--
+tag: CREATE FUNCTION
+
+=== #19 (line 21)
+select first_of(1, null), first_plus(1, null), first_plus(1, 2), either(null, 3), either(4, 3), loose(null, 3), loose(null, null);
+--
+columns: first_of (int4 23) | first_plus (int4 23) | first_plus (int4 23) | either (int4 23) | either (int4 23) | loose (int4 23) | loose (int4 23)
+row: NULL | NULL | 2 | NULL | 4 | 3 | 0
+tag: SELECT 1
+
+=== #20 (line 22)
+select count(first_plus(a, b)), count(either(b, a)), sum(loose(b, a)) from t;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 300 | 300 | 1000
+tag: SELECT 1
+
+=== #21 (line 24)
+create function squared(int) returns int language sql as 'select $1 * $1';
+--
+tag: CREATE FUNCTION
+
+=== #22 (line 25)
+create function seven(int) returns int language sql as 'select 7 + 0';
+--
+tag: CREATE FUNCTION
+
+=== #23 (line 26)
+create sequence q;
+--
+tag: CREATE SEQUENCE
+
+=== #24 (line 27)
+select squared(nextval('q')::int), squared(nextval('q')::int), currval('q');
+--
+columns: squared (int4 23) | squared (int4 23) | currval (int8 20)
+row: 1 | 4 | 2
+tag: SELECT 1
+
+=== #25 (line 28)
+select seven(nextval('q')::int), currval('q');
+--
+columns: seven (int4 23) | currval (int8 20)
+row: 7 | 2
+tag: SELECT 1
+
+=== #26 (line 29)
+select seven(a) from t group by b;
+--
+ERROR 42803 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function [position 14]
+
+=== #27 (line 30)
+select squared(a) from t group by b;
+--
+ERROR 42803 column "t.a" must appear in the GROUP BY clause or be used in an aggregate function [position 16]
+
+=== #28 (line 31)
+select seven(count(*)::int), seven(max(a)) from t;
+--
+columns: seven (int4 23) | seven (int4 23)
+row: 7 | 7
+tag: SELECT 1
+
+=== #29 (line 32)
+select seven(a), count(*) from t group by seven(a);
+--
+columns: seven (int4 23) | count (int8 20)
+row: 7 | 400
+tag: SELECT 1
+
+=== #30 (line 33)
+select distinct seven(a) from t order by seven(a);
+--
+columns: seven (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #31 (line 34)
+select first_plus(nextval('q')::int, 1), currval('q'), first_of(nextval('q')::int, null), first_of(1, nextval('q')::int), currval('q');
+--
+columns: first_plus (int4 23) | currval (int8 20) | first_of (int4 23) | first_of (int4 23) | currval (int8 20)
+row: 4 | 3 | NULL | 1 | 4
+tag: SELECT 1
+
+=== #32 (line 35)
+select squared((select max(a) from t)), squared((select a from t where id = 3));
+--
+columns: squared (int4 23) | squared (int4 23)
+row: 81 | 9
+tag: SELECT 1
+
+=== #33 (line 36)
+select squared(squared(squared(2))), twice(squared(twice(3)));
+--
+columns: squared (int4 23) | twice (int4 23)
+row: 256 | 72
+tag: SELECT 1
+
+=== #34 (line 37)
+select a, squared(count(*)::int), squared(sum(b)::int) from t where a < 3 group by a order by a;
+--
+columns: a (int4 23) | squared (int4 23) | squared (int4 23)
+row: 0 | 1600 | 1600
+row: 1 | 1600 | 6400
+row: 2 | 1600 | 1600
+tag: SELECT 3
+
+=== #35 (line 39)
+create function drawn(int) returns boolean language sql volatile as 'select random() * $1 >= 0';
+--
+tag: CREATE FUNCTION
+
+=== #36 (line 40)
+create function wrong_label(timestamptz) returns text language sql immutable as $$ select $1::text $$;
+--
+tag: CREATE FUNCTION
+
+=== #37 (line 41)
+select count(*) from t where drawn(id);
+--
+columns: count (int8 20)
+row: 400
+tag: SELECT 1
+
+=== #38 (line 42)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #39 (line 43)
+select wrong_label('2026-01-01 00:00+00');
+--
+columns: wrong_label (text 25)
+row: 2026-01-01 00:00:00+00
+tag: SELECT 1
+
+=== #40 (line 44)
+create index on t (twice(a));
+--
+tag: CREATE INDEX
+
+=== #41 (line 45)
+create index on t (added(a, b));
+--
+tag: CREATE INDEX
+
+=== #42 (line 46)
+select count(*) from t where twice(a) = 6;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #43 (line 47)
+create table g (a int, d int generated always as (twice(a)) stored, check (atomic(a, 0) < 100), v int default twice(21));
+--
+tag: CREATE TABLE
+
+=== #44 (line 48)
+insert into g (a) values (4), (null) returning *;
+--
+columns: a (int4 23) | d (int4 23) | v (int4 23)
+row: 4 | 8 | 42
+row: NULL | NULL | 42
+tag: INSERT 0 2
+
+=== #45 (line 49)
+insert into g (a) values (10);
+--
+ERROR 23514 new row for relation "g" violates check constraint "g_a_check"
+
+=== #46 (line 50)
+insert into g (a) values (twice(3)) returning a, d, twice(d);
+--
+columns: a (int4 23) | d (int4 23) | twice (int4 23)
+row: 6 | 12 | 24
+tag: INSERT 0 1
+
+=== #47 (line 51)
+update g set a = twice(a) where twice(a) = 8 returning a, d;
+--
+columns: a (int4 23) | d (int4 23)
+row: 8 | 16
+tag: UPDATE 1
+
+=== #48 (line 52)
+create unique index gu on g (squared(a));
+--
+tag: CREATE INDEX
+
+=== #49 (line 53)
+create function sure(int) returns int language sql immutable as 'select $1 * $1 + 1';
+--
+tag: CREATE FUNCTION
+
+=== #50 (line 54)
+create unique index gu on g (sure(a));
+--
+ERROR 42P07 relation "gu" already exists
+
+=== #51 (line 55)
+insert into g (a) values (6) on conflict (sure(a)) do update set v = excluded.a returning a, v;
+--
+ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+=== #52 (line 56)
+insert into g (a) values (6);
+--
+ERROR 23505 duplicate key value violates unique constraint "gu" [DETAIL: Key (squared(a))=(36) already exists.]
+
+=== #53 (line 58)
+prepare p(int) as select twice($1), sum(twice(a)) from t;
+--
+tag: PREPARE
+
+=== #54 (line 59)
+execute p(3);
+--
+columns: twice (int4 23) | sum (int8 20)
+row: 6 | 3600
+tag: SELECT 1
+
+=== #55 (line 60)
+create or replace function twice(int) returns int language sql immutable as 'select $1 * 3';
+--
+tag: CREATE FUNCTION
+
+=== #56 (line 61)
+execute p(3);
+--
+columns: twice (int4 23) | sum (int8 20)
+row: 9 | 5400
+tag: SELECT 1
+
+=== #57 (line 62)
+select twice(5), atomic2(1);
+--
+columns: twice (int4 23) | atomic2 (int4 23)
+row: 15 | 14
+tag: SELECT 1
+
+=== #58 (line 63)
+create view v as select id, atomic(a, b) as x, twice(id) as y from t;
+--
+tag: CREATE VIEW
+
+=== #59 (line 64)
+select * from v where y = 9;
+--
+columns: id (int4 23) | x (int4 23) | y (int4 23)
+row: 3 | 33 | 9
+tag: SELECT 1
+
+=== #60 (line 65)
+select pg_get_viewdef('v'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id,\n    atomic(a, b) AS x,\n    twice(id) AS y\n   FROM t;"
+tag: SELECT 1
+
+=== #61 (line 66)
+drop function twice(int);
+--
+ERROR 2BP01 cannot drop function twice(integer) because other objects depend on it
+
+=== #62 (line 67)
+drop function squared(int);
+--
+ERROR 2BP01 cannot drop function squared(integer) because other objects depend on it
+
+=== #63 (line 68)
+select squared(2);
+--
+columns: squared (int4 23)
+row: 4
+tag: SELECT 1
+
+=== #64 (line 70)
+create function half(numeric) returns numeric language sql as 'select $1 / 2';
+--
+tag: CREATE FUNCTION
+
+=== #65 (line 71)
+create function wide(int) returns bigint language sql as 'select $1 + 1';
+--
+tag: CREATE FUNCTION
+
+=== #66 (line 72)
+create function word(varchar) returns text language sql as 'select upper($1) || lower($1)';
+--
+tag: CREATE FUNCTION
+
+=== #67 (line 73)
+create function whole(anyelement, anyelement) returns anyelement language sql as 'select coalesce($1, $2)';
+--
+tag: CREATE FUNCTION
+
+=== #68 (line 74)
+create function rest(variadic int[]) returns int language sql as 'select $1[1] + $1[2]';
+--
+tag: CREATE FUNCTION
+
+=== #69 (line 75)
+create function pick(int) returns text language sql as $$ select case when $1 > 5 then 'big' when $1 > 2 then 'mid' else 'small' end $$;
+--
+tag: CREATE FUNCTION
+
+=== #70 (line 76)
+create function listed(int) returns bool language sql as 'select $1 in (1, 3, 5)';
+--
+tag: CREATE FUNCTION
+
+=== #71 (line 77)
+select half(5), half(n), wide(2147483646), word('aB'), whole(1, 2), whole(null, 'x'::text), rest(4, 5), rest(variadic array[1, 2]) from t where id = 2;
+--
+columns: half (numeric 1700) | half (numeric 1700) | wide (int8 20) | word (text 25) | whole (int4 23) | whole (text 25) | rest (int4 23) | rest (int4 23)
+row: 2.5000000000000000 | 0.25000000000000000000 | 2147483647 | ABab | 1 | x | 9 | 3
+tag: SELECT 1
+
+=== #72 (line 78)
+select pick(id), listed(id), pg_typeof(wide(id)), pg_typeof(half(id)) from t where id < 7 order by id;
+--
+columns: pick (text 25) | listed (bool 16) | pg_typeof (? 2206) | pg_typeof (? 2206)
+row: small | t | bigint | numeric
+row: small | f | bigint | numeric
+row: mid | t | bigint | numeric
+row: mid | f | bigint | numeric
+row: mid | t | bigint | numeric
+row: big | f | bigint | numeric
+tag: SELECT 6
+
+=== #73 (line 79)
+select wide(2147483647);
+--
+ERROR 22003 integer out of range
+
+=== #74 (line 80)
+select half(1) as h, half.half from half(3);
+--
+columns: h (numeric 1700) | half (numeric 1700)
+row: 0.50000000000000000000 | 1.5000000000000000
+tag: SELECT 1
+
+=== #75 (line 81)
+create function divided(int, int) returns int language sql as 'select $1 / $2';
+--
+tag: CREATE FUNCTION
+
+=== #76 (line 82)
+select divided(6, 3), divided(1, 0);
+--
+ERROR 22012 division by zero
+
+=== #77 (line 83)
+select case when id > 0 then id else divided(id, 0) end from t where id = 1;
+--
+columns: divided (int4 23)
+row: 1
+tag: SELECT 1
+
+=== #78 (line 84)
+select divided(id, id - 1) from t where id = 1;
+--
+ERROR 22012 division by zero
+
+=== #79 (line 85)
+create function parsed(text) returns int language sql as 'select $1::int + 1';
+--
+tag: CREATE FUNCTION
+
+=== #80 (line 86)
+select parsed('41');
+--
+columns: parsed (int4 23)
+row: 42
+tag: SELECT 1
+
+=== #81 (line 87)
+select parsed('x');
+--
+ERROR 22P02 invalid input syntax for type integer: "x"
+
+=== #82 (line 89)
+create schema other;
+--
+tag: CREATE SCHEMA
+
+=== #83 (line 90)
+create table other.t (id int);
+--
+tag: CREATE TABLE
+
+=== #84 (line 91)
+create function set_path(int) returns text language sql set search_path = other as $$ select current_schema() || $1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #85 (line 92)
+create function shown_path(int) returns text language sql as $$ select current_schema() || $1 $$;
+--
+tag: CREATE FUNCTION
+
+=== #86 (line 93)
+select set_path(1), shown_path(1);
+--
+columns: set_path (text 25) | shown_path (text 25)
+row: other1 | inl1
+tag: SELECT 1
+
+=== #87 (line 94)
+create role inline_user;
+--
+tag: CREATE ROLE
+
+=== #88 (line 95)
+grant usage on schema inl to inline_user;
+--
+tag: GRANT
+
+=== #89 (line 96)
+create function hidden(int) returns int language sql as 'select $1 + 1';
+--
+tag: CREATE FUNCTION
+
+=== #90 (line 97)
+revoke execute on function hidden(int) from public;
+--
+tag: REVOKE
+
+=== #91 (line 98)
+create function outer_call(int) returns int language sql as 'select hidden($1) + 1';
+--
+tag: CREATE FUNCTION
+
+=== #92 (line 99)
+create function defined(int) returns int language sql security definer set search_path = inl as 'select hidden($1) + 1';
+--
+tag: CREATE FUNCTION
+
+=== #93 (line 100)
+prepare h(int) as select hidden($1), hidden(a) from t where id = 1;
+--
+tag: PREPARE
+
+=== #94 (line 101)
+execute h(1);
+--
+columns: hidden (int4 23) | hidden (int4 23)
+row: 2 | 2
+tag: SELECT 1
+
+=== #95 (line 102)
+select hidden(1), outer_call(1), defined(1);
+--
+columns: hidden (int4 23) | outer_call (int4 23) | defined (int4 23)
+row: 2 | 3 | 3
+tag: SELECT 1
+
+=== #96 (line 103)
+set role inline_user;
+--
+tag: SET
+
+=== #97 (line 104)
+select hidden(1);
+--
+ERROR 42501 permission denied for function hidden
+
+=== #98 (line 105)
+select outer_call(1);
+--
+ERROR 42501 permission denied for function hidden
+
+=== #99 (line 106)
+select defined(1);
+--
+columns: defined (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #100 (line 107)
+execute h(1);
+--
+ERROR 42501 permission denied for table t
+
+=== #101 (line 108)
+reset role;
+--
+tag: RESET
+
+=== #102 (line 109)
+grant execute on function hidden(int) to inline_user;
+--
+tag: GRANT
+
+=== #103 (line 110)
+set role inline_user;
+--
+tag: SET
+
+=== #104 (line 111)
+select hidden(1), outer_call(1);
+--
+columns: hidden (int4 23) | outer_call (int4 23)
+row: 2 | 3
+tag: SELECT 1
+
+=== #105 (line 112)
+reset role;
+--
+tag: RESET
+
+=== #106 (line 113)
+revoke execute on function hidden(int) from inline_user;
+--
+tag: REVOKE
+
+=== #107 (line 114)
+create view hv as select hidden(id) as h from t where id < 3;
+--
+tag: CREATE VIEW
+
+=== #108 (line 115)
+grant select on hv to inline_user;
+--
+tag: GRANT
+
+=== #109 (line 116)
+select * from hv order by h;
+--
+columns: h (int4 23)
+row: 2
+row: 3
+tag: SELECT 2
+
+=== #110 (line 117)
+set role inline_user;
+--
+tag: SET
+
+=== #111 (line 118)
+select * from hv order by h;
+--
+ERROR 42501 permission denied for function hidden
+
+=== #112 (line 119)
+reset role;
+--
+tag: RESET
+
+=== #113 (line 120)
+drop view hv;
+--
+tag: DROP VIEW
+
+=== #114 (line 122)
+create function down(int) returns int language sql as 'select 1';
+--
+tag: CREATE FUNCTION
+
+=== #115 (line 123)
+create or replace function down(n int) returns int language sql as 'select case when $1 <= 0 then 0 else 1 + down($1 - 1) end';
+--
+tag: CREATE FUNCTION
+
+=== #116 (line 124)
+create or replace function down(int) returns int language sql as 'select case when $1 <= 0 then 0 else 1 + down($1 - 1) end';
+--
+ERROR 42P13 cannot change name of input parameter "n"
+
+=== #117 (line 125)
+select down(5), down(0);
+--
+columns: down (int4 23) | down (int4 23)
+row: 5 | 0
+tag: SELECT 1
+
+=== #118 (line 126)
+create function several(int) returns int language sql as 'select 1; select $1 + 2';
+--
+tag: CREATE FUNCTION
+
+=== #119 (line 127)
+create function counted(int) returns bigint language sql as 'select count(*) from t where a = $1';
+--
+tag: CREATE FUNCTION
+
+=== #120 (line 128)
+create function agg(int) returns bigint language sql as 'select sum($1)';
+--
+tag: CREATE FUNCTION
+
+=== #121 (line 129)
+select several(3), counted(3), agg(8);
+--
+columns: several (int4 23) | counted (int8 20) | agg (int8 20)
+row: 5 | 40 | 8
+tag: SELECT 1
+
+=== #122 (line 130)
+select sum(counted(a)) from t where id < 5;
+--
+columns: sum (numeric 1700)
+row: 160
+tag: SELECT 1
+
+=== #123 (line 131)
+do $$ declare i int; r int := 0; begin for i in 1..5 loop r := r + wide(i) + first_plus(i, i); end loop; raise notice '%', r; end $$;
+--
+notice: NOTICE 00000 40
+tag: DO
+
+=== #124 (line 132)
+create function in_plpgsql(int) returns int language plpgsql as $$ begin return wide($1) * 2; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #125 (line 133)
+select in_plpgsql(3), wide(in_plpgsql(1));
+--
+columns: in_plpgsql (int4 23) | wide (int8 20)
+row: 8 | 5
+tag: SELECT 1
+
+=== #126 (line 134)
+drop schema other cascade;
+--
+notice: NOTICE 00000 drop cascades to table other.t
+tag: DROP SCHEMA
+
+=== #127 (line 135)
+set client_min_messages = warning;
+--
+tag: SET
+
+=== #128 (line 136)
+drop schema inl cascade;
+--
+tag: DROP SCHEMA
+
+=== #129 (line 137)
+drop role inline_user;
+--
+tag: DROP ROLE

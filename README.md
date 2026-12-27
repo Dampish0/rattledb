@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#compatibility">Compatibility</a> ·
+  <a href="#speed">Speed</a> ·
   <a href="#features">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
@@ -44,7 +45,7 @@ rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing driver
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
 ```sh
-base=https://github.com/Dampish0/rattledb/releases/download/v0.3.0-alpha
+base=https://github.com/Dampish0/rattledb/releases/download/v0.5.0-alpha
 curl -fLO "$base/rattled" -fLO "$base/rdb" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 chmod +x rattled rdb
@@ -61,7 +62,7 @@ psql -h 127.0.0.1 -U postgres
 
 The server creates a new cluster in an empty or missing data directory and recovers an existing one. Stop it with Ctrl+C, and it writes a checkpoint before it exits.
 
-On Windows, set `PGCLIENTENCODING=UTF8` before you start `psql`. This version speaks only [UTF8, LATIN1 and SQL_ASCII](docs/protocol.md#client-encoding).
+On Windows, `psql` asks for the encoding of its console. The server speaks UTF8 and [every encoding with one byte per character](docs/protocol.md#client-encoding). For any other, set `PGCLIENTENCODING=UTF8` before you start `psql`.
 
 <details>
 <summary><b>See a session</b>: JSON, a GIN index, window functions and EXPLAIN from <code>psql</code></summary>
@@ -113,23 +114,35 @@ PostgreSQL 17.11 is the reference. A suite's total counts what PostgreSQL itself
 
 | Application test suite | Tests that also pass on rattleDB | Share |
 |---|---:|---:|
-| [SQLAlchemy 2.1.10](docs/compat.md#orm-test-suites): PostgreSQL dialect, SQL, ORM and engine | 33,107 of 33,110 | 99.99% |
-| [Django 6.1.4](docs/compat.md#orm-test-suites): full suite | 14,280 of 14,293 | 99.91% |
-| [Rails 8.1.4.1 Active Record](docs/compat.md#orm-test-suites): PostgreSQL tests | 10,148 of 10,158 | 99.90% |
-| [Prisma 7.10.1](docs/compat.md#orm-test-suites): PostgreSQL tests | 1,281 of 1,338 | 95.74% |
+| [SQLAlchemy 2.1.10](docs/compat.md#orm-test-suites): PostgreSQL dialect, SQL, ORM and engine | 33,108 of 33,110 | 99.99% |
+| [Django 6.1.4](docs/compat.md#orm-test-suites): full suite | 14,285 of 14,294 | 99.94% |
+| [Rails 8.1.4.1 Active Record](docs/compat.md#orm-test-suites): PostgreSQL tests | 10,150 of 10,158 | 99.92% |
+| [Prisma 7.10.1](docs/compat.md#orm-test-suites): PostgreSQL tests | 1,337 of 1,338 | 99.93% |
 
-SQLAlchemy and Django ran on 0.2.0-alpha, Rails and Prisma on 0.3.0-alpha.
+All four ran on a build of 0.5.0-alpha.
 
 | rattleDB's own suite, recorded from PostgreSQL | Result on `main` |
 |---|---:|
 | [Compatibility corpus](docs/compat.md) | 3,911 of 3,919 statements match |
-| [End-to-end SQL](tests/e2e), documented deviations included | 23,829 of 23,829 statements |
-| [Concurrent schedules](tests/isolation) | 781 of 781 |
-| Wire protocol transcripts | 524 of 524 |
+| [End-to-end SQL](tests/e2e), documented deviations included | 31,180 of 31,180 statements |
+| [Concurrent schedules](tests/isolation) | 1,413 of 1,413 |
+| Wire protocol transcripts | 632 of 632 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
 
-**Known problem in 0.3.0-alpha:** `pg_dump` can stop with a serialization error (`40001`) while other sessions write. Take dumps while nothing writes, or use `pg_basebackup`.
+## Speed
+
+rattleDB 0.5.0-alpha beside PostgreSQL 17.12, one at a time on the same 8-core cloud machine. [Method and all figures](docs/performance.md)
+
+| | PostgreSQL | rattleDB |
+|---|---:|---:|
+| 15 analytic queries over 4,000,000 rows in memory | 1x | 9.5x as fast on average |
+| Reads by primary key per second, 64 clients | 53,800 | 71,300 |
+| The same with prepared statements | 91,700 | 71,900 |
+| `pgbench` transactions per second on disk, 64 clients | 6,060 | 3,260 |
+| New connections per second, 16 clients | 1,040 | 9,840 |
+
+PostgreSQL is still ahead at transactions that write, which is what the [M4 milestone](#roadmap) works on next.
 
 ## Features
 
@@ -137,7 +150,7 @@ The corpus is the project's own selection, not PostgreSQL's full regression suit
 |---|---|
 | **SQL** | Joins, recursive and data-changing CTEs, window functions, grouping sets, `LATERAL`, upserts, `SELECT INTO`, [system columns](docs/query.md#system-columns), [EXPLAIN](docs/explain.md) and [more](docs/query.md) |
 | **Schema** | [Constraints, generated and identity columns](docs/dml.md), [views and named types](docs/objects.md), [rules](docs/rules.md), [partitioned tables](docs/partitioning.md), [table inheritance](docs/inheritance.md), [several databases per cluster](docs/databases.md) |
-| **Types** | [Numeric, temporal, JSON](docs/milestones/M3-types.md), [arrays](docs/array.md), [ranges](docs/range.md) including your own, [geometric types](docs/geometry.md), `money`, [`xml`](docs/xml.md), [network addresses](docs/net.md), [`oid`, `name` and `reg*`](docs/objects.md#object-identifier-types), [large objects](docs/large_objects.md) |
+| **Types** | [Numeric, temporal, JSON](docs/milestones/M3-types.md), [arrays](docs/array.md), [ranges](docs/range.md) including your own, [geometric types](docs/geometry.md), `money`, `pg_lsn`, `xid8`, [`xml`](docs/xml.md), [network addresses](docs/net.md), [`oid`, `name` and `reg*`](docs/objects.md#object-identifier-types), [large objects](docs/large_objects.md) |
 | **Indexes** | [B-tree, hash, GIN, GiST, SP-GiST and BRIN](docs/indexes.md), with partial, expression and exclusion support |
 | **Procedures** | [PL/pgSQL](docs/plpgsql.md) functions, procedures and triggers, deferrable constraint triggers included; [COMMIT and ROLLBACK](docs/procedures.md) in procedures and `DO` |
 | **Transactions** | [MVCC with true `SERIALIZABLE`](docs/mvcc.md), [row locks](docs/locks.md), savepoints and deadlock detection |
@@ -168,7 +181,7 @@ flowchart TB
     L -->|streaming replication| H["Hot standbys"]
 ```
 
-Today each connection has its own thread and queries run one row at a time. The performance milestone replaces both. The [design document](docs/DESIGN.md) covers the architecture, the constraints that Rattle imposes and the open questions.
+Each connection has its own thread. Large queries work on [columns in memory](docs/columns.md) and share the work among [several threads](docs/parallel.md), and small ones run row by row. The [design document](docs/DESIGN.md) covers the architecture, the constraints that Rattle imposes and the open questions.
 
 ### What the proofs cover
 
@@ -196,10 +209,10 @@ The proofs don't yet show that queries return correct results or that recovery n
 | **M3** Concurrent | MVCC, indexes, extended protocol, `pgbench` runs unmodified | ✅ Done |
 | **M5** Available | Replication, hot standby and [promotion](docs/milestones/M5.md) | ✅ Done |
 | **Stabilization** | ORM test suites, remaining compatibility gaps, long soak runs | 🚧 In progress |
-| **M4** Fast | Group commit, epoll reactor, vectorized execution, cost-based planner | Next |
+| **M4** Fast | Column-based and parallel queries, kept plans and group commit are in. Next: transactions with many clients | 🚧 In progress |
 | **M6** Proven core | Functional proofs of page formats, visibility and B+tree invariants | Planned |
 
-M5 was finished ahead of M4: correctness and stability come before performance work. No tuning has been done yet, so there are no benchmark results to publish.
+M5 was finished ahead of M4, because correctness and stability come before speed.
 
 ## Building from source
 

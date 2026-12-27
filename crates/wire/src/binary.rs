@@ -15,6 +15,7 @@ pub fn receive(oid: u32, bytes: &[u8]) -> Result<String, WireError> {
         26 => u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?).to_string(),
         700 => (f32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?) as f64).to_string(),
         701 => f64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?).to_string(),
+        18 if bytes.len() == 1 => types::char_type::written(bytes.first().copied().unwrap_or(0)),
         19 if bytes.len() >= 64 => return Err(WireError::new("42622", "identifier too long")),
         19 | 25 | 1042 | 1043 => text(bytes)?,
         _ => {
@@ -33,6 +34,7 @@ pub fn send(oid: u32, value: &str) -> Result<Vec<u8>, WireError> {
         26 => value.parse::<u32>().map_err(|_| invalid())?.to_be_bytes().to_vec(),
         700 => value.parse::<f32>().map_err(|_| invalid())?.to_be_bytes().to_vec(),
         701 => value.parse::<f64>().map_err(|_| invalid())?.to_be_bytes().to_vec(),
+        18 => vec![types::char_type::code(value)],
         19 | 25 | 1042 | 1043 => value.as_bytes().to_vec(),
         _ if types::Type::extended(oid).is_some() => {
             let ty = types::Type::extended(oid).ok_or_else(invalid)?;
@@ -49,7 +51,7 @@ mod tests {
     #[test]
     fn round_trips() {
         for (oid, s) in [(16,"t"), (21,"-18"), (23,"456"), (20,"-9876543210"), (26,"4294967295"),
-                         (700,"1.5"), (701,"-2.25"), (25,"x"), (1042,"x "), (1043,"y"), (19,"col")] {
+                         (700,"1.5"), (701,"-2.25"), (25,"x"), (1042,"x "), (1043,"y"), (19,"col"), (18,"r"), (18,""), (18,"\\377")] {
             let bytes = send(oid, s).unwrap_or_default();
             assert!(receive(oid, &bytes) == Ok(String::from(s)));
             if !matches!(oid, 19 | 25 | 1042 | 1043) {

@@ -11,6 +11,10 @@ use sql::{DeclareCursor, FetchDirection, Select};
 #[derive(Clone, Default)]
 pub struct Cursors(Arc<Mutex<State>>);
 
+impl Cursors {
+    pub(super) fn follow(&mut self, from: &Cursors) { crate::shared::follow(&mut self.0,&from.0); }
+}
+
 /// What a statement may have to restore when it reruns.
 #[derive(Clone, Default)]
 pub(super) struct State {

@@ -1,0 +1,287 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select oid, proname, pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid) from pg_proc where proname in ('make_interval', 'jsonb_set_lax', 'jsonb_path_query', 'json_populate_record', 'aclexplode', 'pg_input_error_info', 'generate_series', 'concat_ws', 'json_extract_path', 'count', 'pg_terminate_backend', 'pg_stat_file', 'pg_ls_dir', 'parse_ident', 'now', 'unnest', 'lower', 'json_each', 'percentile_cont', 'percentile_disc', 'mode', 'rank', 'normalize', 'is_normalized', 'format', 'array_length', 'has_table_privilege', 'daterange', 'width_bucket') order by oid;
+--
+columns: oid (oid 26) | proname (name 19) | pg_get_function_arguments (text 25) | pg_get_function_identity_arguments (text 25) | pg_get_function_result (text 25)
+row: 320 | width_bucket | double precision, double precision, double precision, integer | double precision, double precision, double precision, integer | integer
+row: 870 | lower | text | text | text
+row: 938 | generate_series | timestamp without time zone, timestamp without time zone, interval | timestamp without time zone, timestamp without time zone, interval | SETOF timestamp without time zone
+row: 939 | generate_series | timestamp with time zone, timestamp with time zone, interval | timestamp with time zone, timestamp with time zone, interval | SETOF timestamp with time zone
+row: 1066 | generate_series | integer, integer, integer | integer, integer, integer | SETOF integer
+row: 1067 | generate_series | integer, integer | integer, integer | SETOF integer
+row: 1068 | generate_series | bigint, bigint, bigint | bigint, bigint, bigint | SETOF bigint
+row: 1069 | generate_series | bigint, bigint | bigint, bigint | SETOF bigint
+row: 1268 | parse_ident | str text, strict boolean DEFAULT true | str text, strict boolean | text[]
+row: 1293 | unnest | anymultirange | anymultirange | SETOF anyrange
+row: 1299 | now | "" | "" | timestamp with time zone
+row: 1689 | aclexplode | acl aclitem[], OUT grantor oid, OUT grantee oid, OUT privilege_type text, OUT is_grantable boolean | acl aclitem[], OUT grantor oid, OUT grantee oid, OUT privilege_type text, OUT is_grantable boolean | SETOF record
+row: 1922 | has_table_privilege | name, text, text | name, text, text | boolean
+row: 1923 | has_table_privilege | name, oid, text | name, oid, text | boolean
+row: 1924 | has_table_privilege | oid, text, text | oid, text, text | boolean
+row: 1925 | has_table_privilege | oid, oid, text | oid, oid, text | boolean
+row: 1926 | has_table_privilege | text, text | text, text | boolean
+row: 1927 | has_table_privilege | oid, text | oid, text | boolean
+row: 2096 | pg_terminate_backend | pid integer, timeout bigint DEFAULT 0 | pid integer, timeout bigint | boolean
+row: 2147 | count | "\"any\"" | "\"any\"" | bigint
+row: 2170 | width_bucket | numeric, numeric, numeric, integer | numeric, numeric, numeric, integer | integer
+row: 2176 | array_length | anyarray, integer | anyarray, integer | integer
+row: 2331 | unnest | anyarray | anyarray | SETOF anyelement
+row: 2623 | pg_stat_file | filename text, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | filename text, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | record
+row: 2625 | pg_ls_dir | text | text | SETOF text
+row: 2803 | count | "" | "" | bigint
+row: 3059 | concat_ws | "text, VARIADIC \"any\"" | "text, VARIADIC \"any\"" | text
+row: 3101 | rank | "" | "" | bigint
+row: 3218 | width_bucket | anycompatible, anycompatiblearray | anycompatible, anycompatiblearray | integer
+row: 3259 | generate_series | numeric, numeric, numeric | numeric, numeric, numeric | SETOF numeric
+row: 3260 | generate_series | numeric, numeric | numeric, numeric | SETOF numeric
+row: 3297 | pg_ls_dir | text, boolean, boolean | text, boolean, boolean | SETOF text
+row: 3307 | pg_stat_file | filename text, missing_ok boolean, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | filename text, missing_ok boolean, OUT size bigint, OUT access timestamp with time zone, OUT modification timestamp with time zone, OUT change timestamp with time zone, OUT creation timestamp with time zone, OUT isdir boolean | record
+row: 3322 | unnest | tsvector tsvector, OUT lexeme text, OUT positions smallint[], OUT weights text[] | tsvector tsvector, OUT lexeme text, OUT positions smallint[], OUT weights text[] | SETOF record
+row: 3464 | make_interval | years integer DEFAULT 0, months integer DEFAULT 0, weeks integer DEFAULT 0, days integer DEFAULT 0, hours integer DEFAULT 0, mins integer DEFAULT 0, secs double precision DEFAULT 0.0 | years integer, months integer, weeks integer, days integer, hours integer, mins integer, secs double precision | interval
+row: 3539 | format | "text, VARIADIC \"any\"" | "text, VARIADIC \"any\"" | text
+row: 3540 | format | text | text | text
+row: 3848 | lower | anyrange | anyrange | anyelement
+row: 3941 | daterange | date, date | date, date | daterange
+row: 3942 | daterange | date, date, text | date, date, text | daterange
+row: 3951 | json_extract_path | from_json json, VARIADIC path_elems text[] | from_json json, VARIADIC path_elems text[] | json
+row: 3958 | json_each | from_json json, OUT key text, OUT value json | from_json json, OUT key text, OUT value json | SETOF record
+row: 3960 | json_populate_record | base anyelement, from_json json, use_json_as_text boolean DEFAULT false | base anyelement, from_json json, use_json_as_text boolean | anyelement
+row: 3972 | percentile_disc | double precision ORDER BY anyelement | double precision ORDER BY anyelement | anyelement
+row: 3974 | percentile_cont | double precision ORDER BY double precision | double precision ORDER BY double precision | double precision
+row: 3976 | percentile_cont | double precision ORDER BY interval | double precision ORDER BY interval | interval
+row: 3978 | percentile_disc | double precision[] ORDER BY anyelement | double precision[] ORDER BY anyelement | anyarray
+row: 3980 | percentile_cont | double precision[] ORDER BY double precision | double precision[] ORDER BY double precision | double precision[]
+row: 3982 | percentile_cont | double precision[] ORDER BY interval | double precision[] ORDER BY interval | interval[]
+row: 3984 | mode | ORDER BY anyelement | ORDER BY anyelement | anyelement
+row: 3986 | rank | "VARIADIC \"any\" ORDER BY VARIADIC \"any\"" | "VARIADIC \"any\" ORDER BY VARIADIC \"any\"" | bigint
+row: 4006 | jsonb_path_query | target jsonb, path jsonpath, vars jsonb DEFAULT '{}'::jsonb, silent boolean DEFAULT false | target jsonb, path jsonpath, vars jsonb, silent boolean | SETOF jsonb
+row: 4235 | lower | anymultirange | anymultirange | anyelement
+row: 4350 | normalize | text, text DEFAULT 'NFC'::text | text, text | text
+row: 4351 | is_normalized | text, text DEFAULT 'NFC'::text | text, text | boolean
+row: 5054 | jsonb_set_lax | jsonb_in jsonb, path text[], replacement jsonb, create_if_missing boolean DEFAULT true, null_value_treatment text DEFAULT 'use_json_null'::text | jsonb_in jsonb, path text[], replacement jsonb, create_if_missing boolean, null_value_treatment text | jsonb
+row: 6211 | pg_input_error_info | value text, type_name text, OUT message text, OUT detail text, OUT hint text, OUT sql_error_code text | value text, type_name text, OUT message text, OUT detail text, OUT hint text, OUT sql_error_code text | record
+row: 6274 | generate_series | timestamp with time zone, timestamp with time zone, interval, text | timestamp with time zone, timestamp with time zone, interval, text | SETOF timestamp with time zone
+tag: SELECT 58
+
+=== #2 (line 3)
+select oid, proname, provariadic, pronargs, pronargdefaults, proargnames, proargmodes, proallargtypes from pg_proc where proname in ('concat', 'format', 'num_nulls', 'rank', 'json_extract_path', 'jsonb_path_query', 'make_interval') order by oid;
+--
+columns: oid (oid 26) | proname (name 19) | provariadic (oid 26) | pronargs (int2 21) | pronargdefaults (int2 21) | proargnames (? 1009) | proargmodes (? 1002) | proallargtypes (? 1028)
+row: 438 | num_nulls | 2276 | 1 | 0 | NULL | {v} | {2276}
+row: 3058 | concat | 2276 | 1 | 0 | NULL | {v} | {2276}
+row: 3101 | rank | 0 | 0 | 0 | NULL | NULL | NULL
+row: 3464 | make_interval | 0 | 7 | 7 | {years,months,weeks,days,hours,mins,secs} | NULL | NULL
+row: 3539 | format | 2276 | 2 | 0 | NULL | {i,v} | {25,2276}
+row: 3540 | format | 0 | 1 | 0 | NULL | NULL | NULL
+row: 3951 | json_extract_path | 25 | 2 | 0 | {from_json,path_elems} | {i,v} | {114,1009}
+row: 3986 | rank | 2276 | 1 | 0 | NULL | {v} | {2276}
+row: 4006 | jsonb_path_query | 0 | 4 | 2 | {target,path,vars,silent} | NULL | NULL
+tag: SELECT 9
+
+=== #3 (line 4)
+select pg_get_function_arguments(1), pg_get_function_result(1), pg_get_function_identity_arguments(1);
+--
+columns: pg_get_function_arguments (text 25) | pg_get_function_result (text 25) | pg_get_function_identity_arguments (text 25)
+row: NULL | NULL | NULL
+tag: SELECT 1
+
+=== #4 (line 6)
+select 'array_length'::regproc, 'cardinality(anyarray)'::regprocedure, 'date_part'::regproc;
+--
+ERROR 42725 more than one function named "date_part" [position 72]
+
+=== #5 (line 7)
+select 'array_length'::regproc, 'cardinality(anyarray)'::regprocedure, 'rank("any")'::regprocedure::oid;
+--
+columns: regproc (? 24) | regprocedure (? 2202) | oid (oid 26)
+row: array_length | cardinality(anyarray) | 3986
+tag: SELECT 1
+
+=== #6 (line 8)
+select 'date_part(text,date)'::regprocedure, 'array_length(anyarray,integer)'::regprocedure::oid, 'daterange(date,date,text)'::regprocedure::oid;
+--
+columns: regprocedure (? 2202) | oid (oid 26) | oid (oid 26)
+row: date_part(text,date) | 2176 | 3942
+tag: SELECT 1
+
+=== #7 (line 9)
+select prolang, prosrc from pg_proc where oid in (1192, 2467, 3059, 5009) order by oid;
+--
+columns: prolang (oid 26) | prosrc (text 25)
+row: 12 | generate_subscripts_nodir
+row: 12 | datanh
+row: 12 | text_concat_ws
+row: 12 | websearch_to_tsquery
+tag: SELECT 4
+
+=== #8 (line 10)
+select aggfnoid::oid, aggfnoid::text, aggkind, aggnumdirectargs, aggtransfn, aggfinalfn, aggcombinefn, aggserialfn, aggdeserialfn, aggmtransfn, aggminvtransfn, aggmfinalfn, aggfinalextra, aggmfinalextra, aggfinalmodify, aggmfinalmodify, aggsortop, aggtranstype::regtype, aggtransspace, aggmtranstype::regtype, aggmtransspace, agginitval, aggminitval from pg_aggregate where aggfnoid::oid < 16384 order by 1;
+--
+columns: aggfnoid (oid 26) | aggfnoid (text 25) | aggkind (char 18) | aggnumdirectargs (int2 21) | aggtransfn (? 24) | aggfinalfn (? 24) | aggcombinefn (? 24) | aggserialfn (? 24) | aggdeserialfn (? 24) | aggmtransfn (? 24) | aggminvtransfn (? 24) | aggmfinalfn (? 24) | aggfinalextra (bool 16) | aggmfinalextra (bool 16) | aggfinalmodify (char 18) | aggmfinalmodify (char 18) | aggsortop (oid 26) | aggtranstype (? 2206) | aggtransspace (int4 23) | aggmtranstype (? 2206) | aggmtransspace (int4 23) | agginitval (text 25) | aggminitval (text 25)
+row: 2050 | pg_catalog.max | n | 0 | array_larger | - | array_larger | - | - | - | - | - | f | f | r | r | 1073 | anyarray | 0 | - | 0 | NULL | NULL
+row: 2051 | pg_catalog.min | n | 0 | array_smaller | - | array_smaller | - | - | - | - | - | f | f | r | r | 1072 | anyarray | 0 | - | 0 | NULL | NULL
+row: 2100 | pg_catalog.avg | n | 0 | int8_avg_accum | numeric_poly_avg | int8_avg_combine | int8_avg_serialize | int8_avg_deserialize | int8_avg_accum | int8_avg_accum_inv | numeric_poly_avg | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2101 | pg_catalog.avg | n | 0 | int4_avg_accum | int8_avg | int4_avg_combine | - | - | int4_avg_accum | int4_avg_accum_inv | int8_avg | f | f | r | r | 0 | bigint[] | 0 | bigint[] | 0 | {0,0} | {0,0}
+row: 2102 | pg_catalog.avg | n | 0 | int2_avg_accum | int8_avg | int4_avg_combine | - | - | int2_avg_accum | int2_avg_accum_inv | int8_avg | f | f | r | r | 0 | bigint[] | 0 | bigint[] | 0 | {0,0} | {0,0}
+row: 2103 | pg_catalog.avg | n | 0 | numeric_avg_accum | numeric_avg | numeric_avg_combine | numeric_avg_serialize | numeric_avg_deserialize | numeric_avg_accum | numeric_accum_inv | numeric_avg | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2104 | pg_catalog.avg | n | 0 | float4_accum | float8_avg | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2105 | pg_catalog.avg | n | 0 | float8_accum | float8_avg | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2106 | pg_catalog.avg | n | 0 | interval_avg_accum | interval_avg | interval_avg_combine | interval_avg_serialize | interval_avg_deserialize | interval_avg_accum | interval_avg_accum_inv | interval_avg | f | f | r | r | 0 | internal | 40 | internal | 40 | NULL | NULL
+row: 2107 | pg_catalog.sum | n | 0 | int8_avg_accum | numeric_poly_sum | int8_avg_combine | int8_avg_serialize | int8_avg_deserialize | int8_avg_accum | int8_avg_accum_inv | numeric_poly_sum | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2108 | pg_catalog.sum | n | 0 | int4_sum | - | int8pl | - | - | int4_avg_accum | int4_avg_accum_inv | int2int4_sum | f | f | r | r | 0 | bigint | 0 | bigint[] | 0 | NULL | {0,0}
+row: 2109 | pg_catalog.sum | n | 0 | int2_sum | - | int8pl | - | - | int2_avg_accum | int2_avg_accum_inv | int2int4_sum | f | f | r | r | 0 | bigint | 0 | bigint[] | 0 | NULL | {0,0}
+row: 2110 | pg_catalog.sum | n | 0 | float4pl | - | float4pl | - | - | - | - | - | f | f | r | r | 0 | real | 0 | - | 0 | NULL | NULL
+row: 2111 | pg_catalog.sum | n | 0 | float8pl | - | float8pl | - | - | - | - | - | f | f | r | r | 0 | double precision | 0 | - | 0 | NULL | NULL
+row: 2112 | pg_catalog.sum | n | 0 | cash_pl | - | cash_pl | - | - | cash_pl | cash_mi | - | f | f | r | r | 0 | money | 0 | money | 0 | NULL | NULL
+row: 2113 | pg_catalog.sum | n | 0 | interval_avg_accum | interval_sum | interval_avg_combine | interval_avg_serialize | interval_avg_deserialize | interval_avg_accum | interval_avg_accum_inv | interval_sum | f | f | r | r | 0 | internal | 40 | internal | 40 | NULL | NULL
+row: 2114 | pg_catalog.sum | n | 0 | numeric_avg_accum | numeric_sum | numeric_avg_combine | numeric_avg_serialize | numeric_avg_deserialize | numeric_avg_accum | numeric_accum_inv | numeric_sum | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2115 | pg_catalog.max | n | 0 | int8larger | - | int8larger | - | - | - | - | - | f | f | r | r | 413 | bigint | 0 | - | 0 | NULL | NULL
+row: 2116 | pg_catalog.max | n | 0 | int4larger | - | int4larger | - | - | - | - | - | f | f | r | r | 521 | integer | 0 | - | 0 | NULL | NULL
+row: 2117 | pg_catalog.max | n | 0 | int2larger | - | int2larger | - | - | - | - | - | f | f | r | r | 520 | smallint | 0 | - | 0 | NULL | NULL
+row: 2118 | pg_catalog.max | n | 0 | oidlarger | - | oidlarger | - | - | - | - | - | f | f | r | r | 610 | oid | 0 | - | 0 | NULL | NULL
+row: 2119 | pg_catalog.max | n | 0 | float4larger | - | float4larger | - | - | - | - | - | f | f | r | r | 623 | real | 0 | - | 0 | NULL | NULL
+row: 2120 | pg_catalog.max | n | 0 | float8larger | - | float8larger | - | - | - | - | - | f | f | r | r | 674 | double precision | 0 | - | 0 | NULL | NULL
+row: 2122 | pg_catalog.max | n | 0 | date_larger | - | date_larger | - | - | - | - | - | f | f | r | r | 1097 | date | 0 | - | 0 | NULL | NULL
+row: 2123 | pg_catalog.max | n | 0 | time_larger | - | time_larger | - | - | - | - | - | f | f | r | r | 1112 | time without time zone | 0 | - | 0 | NULL | NULL
+row: 2124 | pg_catalog.max | n | 0 | timetz_larger | - | timetz_larger | - | - | - | - | - | f | f | r | r | 1554 | time with time zone | 0 | - | 0 | NULL | NULL
+row: 2125 | pg_catalog.max | n | 0 | cashlarger | - | cashlarger | - | - | - | - | - | f | f | r | r | 903 | money | 0 | - | 0 | NULL | NULL
+row: 2126 | pg_catalog.max | n | 0 | timestamp_larger | - | timestamp_larger | - | - | - | - | - | f | f | r | r | 2064 | timestamp without time zone | 0 | - | 0 | NULL | NULL
+row: 2127 | pg_catalog.max | n | 0 | timestamptz_larger | - | timestamptz_larger | - | - | - | - | - | f | f | r | r | 1324 | timestamp with time zone | 0 | - | 0 | NULL | NULL
+row: 2128 | pg_catalog.max | n | 0 | interval_larger | - | interval_larger | - | - | - | - | - | f | f | r | r | 1334 | interval | 0 | - | 0 | NULL | NULL
+row: 2129 | pg_catalog.max | n | 0 | text_larger | - | text_larger | - | - | - | - | - | f | f | r | r | 666 | text | 0 | - | 0 | NULL | NULL
+row: 2130 | pg_catalog.max | n | 0 | numeric_larger | - | numeric_larger | - | - | - | - | - | f | f | r | r | 1756 | numeric | 0 | - | 0 | NULL | NULL
+row: 2131 | pg_catalog.min | n | 0 | int8smaller | - | int8smaller | - | - | - | - | - | f | f | r | r | 412 | bigint | 0 | - | 0 | NULL | NULL
+row: 2132 | pg_catalog.min | n | 0 | int4smaller | - | int4smaller | - | - | - | - | - | f | f | r | r | 97 | integer | 0 | - | 0 | NULL | NULL
+row: 2133 | pg_catalog.min | n | 0 | int2smaller | - | int2smaller | - | - | - | - | - | f | f | r | r | 95 | smallint | 0 | - | 0 | NULL | NULL
+row: 2134 | pg_catalog.min | n | 0 | oidsmaller | - | oidsmaller | - | - | - | - | - | f | f | r | r | 609 | oid | 0 | - | 0 | NULL | NULL
+row: 2135 | pg_catalog.min | n | 0 | float4smaller | - | float4smaller | - | - | - | - | - | f | f | r | r | 622 | real | 0 | - | 0 | NULL | NULL
+row: 2136 | pg_catalog.min | n | 0 | float8smaller | - | float8smaller | - | - | - | - | - | f | f | r | r | 672 | double precision | 0 | - | 0 | NULL | NULL
+row: 2138 | pg_catalog.min | n | 0 | date_smaller | - | date_smaller | - | - | - | - | - | f | f | r | r | 1095 | date | 0 | - | 0 | NULL | NULL
+row: 2139 | pg_catalog.min | n | 0 | time_smaller | - | time_smaller | - | - | - | - | - | f | f | r | r | 1110 | time without time zone | 0 | - | 0 | NULL | NULL
+row: 2140 | pg_catalog.min | n | 0 | timetz_smaller | - | timetz_smaller | - | - | - | - | - | f | f | r | r | 1552 | time with time zone | 0 | - | 0 | NULL | NULL
+row: 2141 | pg_catalog.min | n | 0 | cashsmaller | - | cashsmaller | - | - | - | - | - | f | f | r | r | 902 | money | 0 | - | 0 | NULL | NULL
+row: 2142 | pg_catalog.min | n | 0 | timestamp_smaller | - | timestamp_smaller | - | - | - | - | - | f | f | r | r | 2062 | timestamp without time zone | 0 | - | 0 | NULL | NULL
+row: 2143 | pg_catalog.min | n | 0 | timestamptz_smaller | - | timestamptz_smaller | - | - | - | - | - | f | f | r | r | 1322 | timestamp with time zone | 0 | - | 0 | NULL | NULL
+row: 2144 | pg_catalog.min | n | 0 | interval_smaller | - | interval_smaller | - | - | - | - | - | f | f | r | r | 1332 | interval | 0 | - | 0 | NULL | NULL
+row: 2145 | pg_catalog.min | n | 0 | text_smaller | - | text_smaller | - | - | - | - | - | f | f | r | r | 664 | text | 0 | - | 0 | NULL | NULL
+row: 2146 | pg_catalog.min | n | 0 | numeric_smaller | - | numeric_smaller | - | - | - | - | - | f | f | r | r | 1754 | numeric | 0 | - | 0 | NULL | NULL
+row: 2147 | pg_catalog.count | n | 0 | int8inc_any | - | int8pl | - | - | int8inc_any | int8dec_any | - | f | f | r | r | 0 | bigint | 0 | bigint | 0 | 0 | 0
+row: 2148 | pg_catalog.variance | n | 0 | int8_accum | numeric_var_samp | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_var_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2149 | pg_catalog.variance | n | 0 | int4_accum | numeric_poly_var_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_var_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2150 | pg_catalog.variance | n | 0 | int2_accum | numeric_poly_var_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_var_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2151 | pg_catalog.variance | n | 0 | float4_accum | float8_var_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2152 | pg_catalog.variance | n | 0 | float8_accum | float8_var_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2153 | pg_catalog.variance | n | 0 | numeric_accum | numeric_var_samp | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_var_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2154 | pg_catalog.stddev | n | 0 | int8_accum | numeric_stddev_samp | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_stddev_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2155 | pg_catalog.stddev | n | 0 | int4_accum | numeric_poly_stddev_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_stddev_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2156 | pg_catalog.stddev | n | 0 | int2_accum | numeric_poly_stddev_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_stddev_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2157 | pg_catalog.stddev | n | 0 | float4_accum | float8_stddev_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2158 | pg_catalog.stddev | n | 0 | float8_accum | float8_stddev_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2159 | pg_catalog.stddev | n | 0 | numeric_accum | numeric_stddev_samp | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_stddev_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2236 | pg_catalog.bit_and | n | 0 | int2and | - | int2and | - | - | - | - | - | f | f | r | r | 0 | smallint | 0 | - | 0 | NULL | NULL
+row: 2237 | pg_catalog.bit_or | n | 0 | int2or | - | int2or | - | - | - | - | - | f | f | r | r | 0 | smallint | 0 | - | 0 | NULL | NULL
+row: 2238 | pg_catalog.bit_and | n | 0 | int4and | - | int4and | - | - | - | - | - | f | f | r | r | 0 | integer | 0 | - | 0 | NULL | NULL
+row: 2239 | pg_catalog.bit_or | n | 0 | int4or | - | int4or | - | - | - | - | - | f | f | r | r | 0 | integer | 0 | - | 0 | NULL | NULL
+row: 2240 | pg_catalog.bit_and | n | 0 | int8and | - | int8and | - | - | - | - | - | f | f | r | r | 0 | bigint | 0 | - | 0 | NULL | NULL
+row: 2241 | pg_catalog.bit_or | n | 0 | int8or | - | int8or | - | - | - | - | - | f | f | r | r | 0 | bigint | 0 | - | 0 | NULL | NULL
+row: 2242 | pg_catalog.bit_and | n | 0 | bitand | - | bitand | - | - | - | - | - | f | f | r | r | 0 | bit | 0 | - | 0 | NULL | NULL
+row: 2243 | pg_catalog.bit_or | n | 0 | bitor | - | bitor | - | - | - | - | - | f | f | r | r | 0 | bit | 0 | - | 0 | NULL | NULL
+row: 2244 | pg_catalog.max | n | 0 | bpchar_larger | - | bpchar_larger | - | - | - | - | - | f | f | r | r | 1060 | character | 0 | - | 0 | NULL | NULL
+row: 2245 | pg_catalog.min | n | 0 | bpchar_smaller | - | bpchar_smaller | - | - | - | - | - | f | f | r | r | 1058 | character | 0 | - | 0 | NULL | NULL
+row: 2335 | pg_catalog.array_agg | n | 0 | array_agg_transfn | array_agg_finalfn | array_agg_combine | array_agg_serialize | array_agg_deserialize | - | - | - | t | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 2517 | bool_and | n | 0 | booland_statefunc | - | booland_statefunc | - | - | bool_accum | bool_accum_inv | bool_alltrue | f | f | r | r | 58 | boolean | 0 | internal | 16 | NULL | NULL
+row: 2518 | bool_or | n | 0 | boolor_statefunc | - | boolor_statefunc | - | - | bool_accum | bool_accum_inv | bool_anytrue | f | f | r | r | 59 | boolean | 0 | internal | 16 | NULL | NULL
+row: 2519 | every | n | 0 | booland_statefunc | - | booland_statefunc | - | - | bool_accum | bool_accum_inv | bool_alltrue | f | f | r | r | 58 | boolean | 0 | internal | 16 | NULL | NULL
+row: 2641 | pg_catalog.var_samp | n | 0 | int8_accum | numeric_var_samp | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_var_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2642 | pg_catalog.var_samp | n | 0 | int4_accum | numeric_poly_var_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_var_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2643 | pg_catalog.var_samp | n | 0 | int2_accum | numeric_poly_var_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_var_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2644 | pg_catalog.var_samp | n | 0 | float4_accum | float8_var_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2645 | pg_catalog.var_samp | n | 0 | float8_accum | float8_var_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2646 | pg_catalog.var_samp | n | 0 | numeric_accum | numeric_var_samp | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_var_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2712 | pg_catalog.stddev_samp | n | 0 | int8_accum | numeric_stddev_samp | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_stddev_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2713 | pg_catalog.stddev_samp | n | 0 | int4_accum | numeric_poly_stddev_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_stddev_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2714 | pg_catalog.stddev_samp | n | 0 | int2_accum | numeric_poly_stddev_samp | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_stddev_samp | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2715 | pg_catalog.stddev_samp | n | 0 | float4_accum | float8_stddev_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2716 | pg_catalog.stddev_samp | n | 0 | float8_accum | float8_stddev_samp | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2717 | pg_catalog.stddev_samp | n | 0 | numeric_accum | numeric_stddev_samp | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_stddev_samp | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2718 | pg_catalog.var_pop | n | 0 | int8_accum | numeric_var_pop | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_var_pop | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2719 | pg_catalog.var_pop | n | 0 | int4_accum | numeric_poly_var_pop | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_var_pop | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2720 | pg_catalog.var_pop | n | 0 | int2_accum | numeric_poly_var_pop | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_var_pop | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2721 | pg_catalog.var_pop | n | 0 | float4_accum | float8_var_pop | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2722 | pg_catalog.var_pop | n | 0 | float8_accum | float8_var_pop | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2723 | pg_catalog.var_pop | n | 0 | numeric_accum | numeric_var_pop | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_var_pop | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2724 | pg_catalog.stddev_pop | n | 0 | int8_accum | numeric_stddev_pop | numeric_combine | numeric_serialize | numeric_deserialize | int8_accum | int8_accum_inv | numeric_stddev_pop | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2725 | pg_catalog.stddev_pop | n | 0 | int4_accum | numeric_poly_stddev_pop | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int4_accum | int4_accum_inv | numeric_poly_stddev_pop | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2726 | pg_catalog.stddev_pop | n | 0 | int2_accum | numeric_poly_stddev_pop | numeric_poly_combine | numeric_poly_serialize | numeric_poly_deserialize | int2_accum | int2_accum_inv | numeric_poly_stddev_pop | f | f | r | r | 0 | internal | 48 | internal | 48 | NULL | NULL
+row: 2727 | pg_catalog.stddev_pop | n | 0 | float4_accum | float8_stddev_pop | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2728 | pg_catalog.stddev_pop | n | 0 | float8_accum | float8_stddev_pop | float8_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0} | NULL
+row: 2729 | pg_catalog.stddev_pop | n | 0 | numeric_accum | numeric_stddev_pop | numeric_combine | numeric_serialize | numeric_deserialize | numeric_accum | numeric_accum_inv | numeric_stddev_pop | f | f | r | r | 0 | internal | 128 | internal | 128 | NULL | NULL
+row: 2797 | pg_catalog.max | n | 0 | tidlarger | - | tidlarger | - | - | - | - | - | f | f | r | r | 2800 | tid | 0 | - | 0 | NULL | NULL
+row: 2798 | pg_catalog.min | n | 0 | tidsmaller | - | tidsmaller | - | - | - | - | - | f | f | r | r | 2799 | tid | 0 | - | 0 | NULL | NULL
+row: 2803 | pg_catalog.count | n | 0 | int8inc | - | int8pl | - | - | int8inc | int8dec | - | f | f | r | r | 0 | bigint | 0 | bigint | 0 | 0 | 0
+row: 2818 | regr_count | n | 0 | int8inc_float8_float8 | - | int8pl | - | - | - | - | - | f | f | r | r | 0 | bigint | 0 | - | 0 | 0 | NULL
+row: 2819 | regr_sxx | n | 0 | float8_regr_accum | float8_regr_sxx | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2820 | regr_syy | n | 0 | float8_regr_accum | float8_regr_syy | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2821 | regr_sxy | n | 0 | float8_regr_accum | float8_regr_sxy | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2822 | regr_avgx | n | 0 | float8_regr_accum | float8_regr_avgx | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2823 | regr_avgy | n | 0 | float8_regr_accum | float8_regr_avgy | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2824 | regr_r2 | n | 0 | float8_regr_accum | float8_regr_r2 | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2825 | regr_slope | n | 0 | float8_regr_accum | float8_regr_slope | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2826 | regr_intercept | n | 0 | float8_regr_accum | float8_regr_intercept | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2827 | covar_pop | n | 0 | float8_regr_accum | float8_covar_pop | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2828 | covar_samp | n | 0 | float8_regr_accum | float8_covar_samp | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2829 | corr | n | 0 | float8_regr_accum | float8_corr | float8_regr_combine | - | - | - | - | - | f | f | r | r | 0 | double precision[] | 0 | - | 0 | {0,0,0,0,0,0} | NULL
+row: 2901 | xmlagg | n | 0 | xmlconcat2 | - | - | - | - | - | - | - | f | f | r | r | 0 | xml | 0 | - | 0 | NULL | NULL
+row: 3175 | json_agg | n | 0 | json_agg_transfn | json_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3197 | json_object_agg | n | 0 | json_object_agg_transfn | json_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3267 | jsonb_agg | n | 0 | jsonb_agg_transfn | jsonb_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3270 | jsonb_object_agg | n | 0 | jsonb_object_agg_transfn | jsonb_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3526 | pg_catalog.max | n | 0 | enum_larger | - | enum_larger | - | - | - | - | - | f | f | r | r | 3519 | anyenum | 0 | - | 0 | NULL | NULL
+row: 3527 | pg_catalog.min | n | 0 | enum_smaller | - | enum_smaller | - | - | - | - | - | f | f | r | r | 3518 | anyenum | 0 | - | 0 | NULL | NULL
+row: 3538 | pg_catalog.string_agg | n | 0 | string_agg_transfn | string_agg_finalfn | string_agg_combine | string_agg_serialize | string_agg_deserialize | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3545 | pg_catalog.string_agg | n | 0 | bytea_string_agg_transfn | bytea_string_agg_finalfn | string_agg_combine | string_agg_serialize | string_agg_deserialize | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3564 | pg_catalog.max | n | 0 | network_larger | - | network_larger | - | - | - | - | - | f | f | r | r | 1205 | inet | 0 | - | 0 | NULL | NULL
+row: 3565 | pg_catalog.min | n | 0 | network_smaller | - | network_smaller | - | - | - | - | - | f | f | r | r | 1203 | inet | 0 | - | 0 | NULL | NULL
+row: 3972 | pg_catalog.percentile_disc | o | 1 | ordered_set_transition | percentile_disc_final | - | - | - | - | - | - | t | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3974 | pg_catalog.percentile_cont | o | 1 | ordered_set_transition | percentile_cont_float8_final | - | - | - | - | - | - | f | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3976 | pg_catalog.percentile_cont | o | 1 | ordered_set_transition | percentile_cont_interval_final | - | - | - | - | - | - | f | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3978 | pg_catalog.percentile_disc | o | 1 | ordered_set_transition | percentile_disc_multi_final | - | - | - | - | - | - | t | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3980 | pg_catalog.percentile_cont | o | 1 | ordered_set_transition | percentile_cont_float8_multi_final | - | - | - | - | - | - | f | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3982 | pg_catalog.percentile_cont | o | 1 | ordered_set_transition | percentile_cont_interval_multi_final | - | - | - | - | - | - | f | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3984 | mode | o | 0 | ordered_set_transition | mode_final | - | - | - | - | - | - | t | f | s | s | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3986 | pg_catalog.rank | h | 1 | ordered_set_transition_multi | rank_final | - | - | - | - | - | - | t | f | w | w | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3988 | pg_catalog.percent_rank | h | 1 | ordered_set_transition_multi | percent_rank_final | - | - | - | - | - | - | t | f | w | w | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3990 | pg_catalog.cume_dist | h | 1 | ordered_set_transition_multi | cume_dist_final | - | - | - | - | - | - | t | f | w | w | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 3992 | pg_catalog.dense_rank | h | 1 | ordered_set_transition_multi | dense_rank_final | - | - | - | - | - | - | t | f | w | w | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 4053 | pg_catalog.array_agg | n | 0 | array_agg_array_transfn | array_agg_array_finalfn | array_agg_array_combine | array_agg_array_serialize | array_agg_array_deserialize | - | - | - | t | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 4189 | pg_catalog.max | n | 0 | pg_lsn_larger | - | pg_lsn_larger | - | - | - | - | - | f | f | r | r | 3225 | pg_lsn | 0 | - | 0 | NULL | NULL
+row: 4190 | pg_catalog.min | n | 0 | pg_lsn_smaller | - | pg_lsn_smaller | - | - | - | - | - | f | f | r | r | 3224 | pg_lsn | 0 | - | 0 | NULL | NULL
+row: 4301 | pg_catalog.range_agg | n | 0 | range_agg_transfn | range_agg_finalfn | - | - | - | - | - | - | t | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 4389 | pg_catalog.range_intersect_agg | n | 0 | multirange_intersect_agg_transfn | - | multirange_intersect_agg_transfn | - | - | - | - | - | f | f | r | r | 0 | anymultirange | 0 | - | 0 | NULL | NULL
+row: 4450 | pg_catalog.range_intersect_agg | n | 0 | range_intersect_agg_transfn | - | range_intersect_agg_transfn | - | - | - | - | - | f | f | r | r | 0 | anyrange | 0 | - | 0 | NULL | NULL
+row: 5099 | pg_catalog.max | n | 0 | xid8_larger | - | xid8_larger | - | - | - | - | - | f | f | r | r | 5074 | xid8 | 0 | - | 0 | NULL | NULL
+row: 5100 | pg_catalog.min | n | 0 | xid8_smaller | - | xid8_smaller | - | - | - | - | - | f | f | r | r | 5073 | xid8 | 0 | - | 0 | NULL | NULL
+row: 6164 | pg_catalog.bit_xor | n | 0 | int2xor | - | int2xor | - | - | - | - | - | f | f | r | r | 0 | smallint | 0 | - | 0 | NULL | NULL
+row: 6165 | pg_catalog.bit_xor | n | 0 | int4xor | - | int4xor | - | - | - | - | - | f | f | r | r | 0 | integer | 0 | - | 0 | NULL | NULL
+row: 6166 | pg_catalog.bit_xor | n | 0 | int8xor | - | int8xor | - | - | - | - | - | f | f | r | r | 0 | bigint | 0 | - | 0 | NULL | NULL
+row: 6167 | pg_catalog.bit_xor | n | 0 | bitxor | - | bitxor | - | - | - | - | - | f | f | r | r | 0 | bit | 0 | - | 0 | NULL | NULL
+row: 6227 | pg_catalog.range_agg | n | 0 | multirange_agg_transfn | multirange_agg_finalfn | - | - | - | - | - | - | t | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6276 | json_agg_strict | n | 0 | json_agg_strict_transfn | json_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6280 | json_object_agg_strict | n | 0 | json_object_agg_strict_transfn | json_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6281 | json_object_agg_unique | n | 0 | json_object_agg_unique_transfn | json_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6282 | json_object_agg_unique_strict | n | 0 | json_object_agg_unique_strict_transfn | json_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6284 | jsonb_agg_strict | n | 0 | jsonb_agg_strict_transfn | jsonb_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6288 | jsonb_object_agg_strict | n | 0 | jsonb_object_agg_strict_transfn | jsonb_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6289 | jsonb_object_agg_unique | n | 0 | jsonb_object_agg_unique_transfn | jsonb_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6290 | jsonb_object_agg_unique_strict | n | 0 | jsonb_object_agg_unique_strict_transfn | jsonb_object_agg_finalfn | - | - | - | - | - | - | f | f | r | r | 0 | internal | 0 | - | 0 | NULL | NULL
+row: 6291 | any_value | n | 0 | any_value_transfn | - | any_value_transfn | - | - | - | - | - | f | f | r | r | 0 | anyelement | 0 | - | 0 | NULL | NULL
+tag: SELECT 157
+
+=== #9 (line 11)
+select count(*), count(distinct oid) from pg_proc where prokind = 'a' and oid < 16384;
+--
+columns: count (int8 20) | count (int8 20)
+row: 157 | 157
+tag: SELECT 1

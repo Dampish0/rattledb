@@ -13,8 +13,8 @@ struct Reader<'a> {
 impl Json {
     /// Validate syntax without forcing escapes into text or numbers into numeric.
     pub fn parse(s: &str) -> Res<Self> {
-        let v = read(s, Mode::Validate)?;
-        Ok(Self { text: s.to_string(), kind: v.kind() })
+        read(s, Mode::Validate)?;
+        Ok(Self { text: s.to_string() })
     }
 
     pub(super) fn tree(&self) -> Res<Jsonb> {
@@ -77,7 +77,9 @@ impl Reader<'_> {
         let e = if detail.starts_with("\\u0000") {
             err("22P05", "unsupported Unicode escape sequence")
         } else { err("22P02", "invalid input syntax for type json") };
-        e.with_detail(format!("{}\nCONTEXT:  JSON data, line {}: {}{}{}", detail, line, omitted, sample, end))
+        let mut e = e.with_detail(detail.to_string());
+        e.context = Some(format!("JSON data, line {}: {}{}{}", line, omitted, sample, end));
+        e
     }
 
     fn bad(&self, start: usize) -> SqlError {

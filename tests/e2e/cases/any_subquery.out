@@ -1,0 +1,249 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table aq_t(id int primary key, small smallint, big bigint, name text, n numeric, d date);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into aq_t select g, g % 100, g * 10000000000, 'n' || g, g / 4.0, date '2026-01-01' + g from generate_series(1, 3000) g;
+--
+tag: INSERT 0 3000
+
+=== #3 (line 4)
+create table aq_s(v int, b bigint, t text, n numeric, d date);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into aq_s select g * 3, g * 30000000000, 'n' || g * 3, g * 0.5, date '2026-01-01' + g * 5 from generate_series(1, 1500) g;
+--
+tag: INSERT 0 1500
+
+=== #5 (line 6)
+select count(*) from aq_t where id = any(array(select v from aq_s));
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #6 (line 7)
+select count(*) from aq_t where id <> all(array(select v from aq_s));
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #7 (line 8)
+select count(*) from aq_t where not id = any(array(select v from aq_s));
+--
+columns: count (int8 20)
+row: 2000
+tag: SELECT 1
+
+=== #8 (line 9)
+select count(*) from aq_t where big = any(array(select b from aq_s));
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #9 (line 10)
+select count(*) from aq_t where id = any(array(select v::bigint from aq_s));
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #10 (line 11)
+select count(*) from aq_t where big = any(array(select v from aq_s));
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #11 (line 12)
+select count(*) from aq_t where small = any(array(select v from aq_s));
+--
+columns: count (int8 20)
+row: 990
+tag: SELECT 1
+
+=== #12 (line 13)
+select count(*) from aq_t where name = any(array(select t from aq_s));
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #13 (line 14)
+select count(*) from aq_t where n = any(array(select n from aq_s));
+--
+columns: count (int8 20)
+row: 1500
+tag: SELECT 1
+
+=== #14 (line 15)
+select count(*) from aq_t where d = any(array(select d from aq_s));
+--
+columns: count (int8 20)
+row: 600
+tag: SELECT 1
+
+=== #15 (line 16)
+select count(*) from aq_t where id = any((select array_agg(v) from aq_s));
+--
+ERROR 42883 operator does not exist: integer = integer[] [position 36]
+
+=== #16 (line 17)
+select count(*) from aq_t where id = any((select array_agg(v) from aq_s)::bigint[]);
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #17 (line 18)
+select count(*) from aq_t where id = any((select array_agg(v::text) from aq_s)::int[]);
+--
+columns: count (int8 20)
+row: 1000
+tag: SELECT 1
+
+=== #18 (line 20)
+select count(*) from aq_t where id = any(array(select v from aq_s where v < 0));
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #19 (line 21)
+select count(*) from aq_t where id <> all(array(select v from aq_s where v < 0));
+--
+columns: count (int8 20)
+row: 3000
+tag: SELECT 1
+
+=== #20 (line 22)
+select count(*) from aq_t where id = any((select array_agg(v) from aq_s where v < 0));
+--
+ERROR 42883 operator does not exist: integer = integer[] [position 36]
+
+=== #21 (line 23)
+select count(*) from aq_t where (id = any((select array_agg(v) from aq_s where v < 0))) is null;
+--
+ERROR 42883 operator does not exist: integer = integer[] [position 37]
+
+=== #22 (line 24)
+select id, id = any(array(select case when v > 6 then null else v end from aq_s)) as found, id <> all(array(select case when v > 6 then null else v end from aq_s)) as missing from aq_t where id < 8 order by id;
+--
+columns: id (int4 23) | found (bool 16) | missing (bool 16)
+row: 1 | NULL | NULL
+row: 2 | NULL | NULL
+row: 3 | t | f
+row: 4 | NULL | NULL
+row: 5 | NULL | NULL
+row: 6 | t | f
+row: 7 | NULL | NULL
+tag: SELECT 7
+
+=== #23 (line 25)
+select null::int = any(array(select v from aq_s)) as a, null::int = any(array(select v from aq_s where v < 0)) as b, null::int <> all(array(select v from aq_s where v < 0)) as c;
+--
+columns: a (bool 16) | b (bool 16) | c (bool 16)
+row: NULL | f | t
+tag: SELECT 1
+
+=== #24 (line 27)
+select id, id = any(array(select v from aq_s where v < aq_t.small)) as own from aq_t where id between 4 and 9 order by id;
+--
+columns: id (int4 23) | own (bool 16)
+row: 4 | f
+row: 5 | f
+row: 6 | f
+row: 7 | f
+row: 8 | f
+row: 9 | f
+tag: SELECT 6
+
+=== #25 (line 28)
+select count(*) from aq_t where id = any((select array_agg(v) from aq_s where v % 100 = aq_t.small));
+--
+ERROR 42883 operator does not exist: integer = integer[] [position 36]
+
+=== #26 (line 30)
+select count(*) from aq_t where id = any(array(select 1 / (v - 9) from aq_s));
+--
+ERROR 22012 division by zero
+
+=== #27 (line 32)
+with w as (select v from aq_s where v > 2900) select count(*) from aq_t where id = any(array(select v from w));
+--
+columns: count (int8 20)
+row: 34
+tag: SELECT 1
+
+=== #28 (line 33)
+select count(*), sum(x.id) from aq_t x join aq_t y on y.id = x.id + 1 where x.id = any(array(select v from aq_s)) and y.id <> all(array(select v + 4 from aq_s));
+--
+columns: count (int8 20) | sum (int8 20)
+row: 1 | 3
+tag: SELECT 1
+
+=== #29 (line 34)
+select count(*) filter (where id = any(array(select v from aq_s where v > 1000))) from aq_t;
+--
+columns: count (int8 20)
+row: 667
+tag: SELECT 1
+
+=== #30 (line 35)
+prepare aq_p(int) as select count(*) from aq_t where id = any(array(select v from aq_s where v > $1));
+--
+tag: PREPARE
+
+=== #31 (line 36)
+execute aq_p(2000);
+--
+columns: count (int8 20)
+row: 334
+tag: SELECT 1
+
+=== #32 (line 37)
+execute aq_p(2500);
+--
+columns: count (int8 20)
+row: 167
+tag: SELECT 1
+
+=== #33 (line 38)
+update aq_t set name = 'changed' where id = any(array(select v from aq_s where v > 2990)) returning id;
+--
+columns: id (int4 23)
+row: 2991
+row: 2994
+row: 2997
+row: 3000
+tag: UPDATE 4
+
+=== #34 (line 39)
+delete from aq_t where id = any(array(select v from aq_s));
+--
+tag: DELETE 1000
+
+=== #35 (line 40)
+select count(*), min(id), max(id) from aq_t;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 2000 | 1 | 2999
+tag: SELECT 1
+
+=== #36 (line 41)
+deallocate aq_p;
+--
+tag: DEALLOCATE
+
+=== #37 (line 42)
+drop table aq_t, aq_s;
+--
+tag: DROP TABLE

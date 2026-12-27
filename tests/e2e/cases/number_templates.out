@@ -1,0 +1,535 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+SELECT f, to_char(485, f), to_char(-485, f), to_char(0, f) FROM (VALUES ('999'), ('9999'), ('0999'), ('9990'), ('FM9999'), ('FM0999'), ('99'), ('9 9 9'), ('9,999'), ('9G999'), ('0,999'), ('FM9,999'), (''), (' '), ('x'), (',')) v(f);
+--
+columns: f (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: 999 | " 485" | -485 | "   0"
+row: 9999 | "  485" | " -485" | "    0"
+row: 0999 | " 0485" | -0485 | " 0000"
+row: 9990 | "  485" | " -485" | "    0"
+row: FM9999 | 485 | -485 | 0
+row: FM0999 | 0485 | -0485 | 0000
+row: 99 | " ##" | -## | "  0"
+row: 9 9 9 | " 4 8 5" | -4 8 5 | "     0"
+row: 9,999 | "   485" | "  -485" | "     0"
+row: 9G999 | "   485" | "  -485" | "     0"
+row: 0,999 | " 0,485" | -0,485 | " 0,000"
+row: FM9,999 | 485 | -485 | 0
+row: "" | "" | "" | ""
+row: " " | " " | " " | " "
+row: x | x | x | x
+row: , | " " | " " | " "
+tag: SELECT 16
+
+=== #2 (line 3)
+SELECT f, to_char(485, f), to_char(-485, f), to_char(0, f) FROM (VALUES ('S999'), ('S9999'), ('999S'), ('9999S'), ('99S99'), ('MI9999'), ('9999MI'), ('FM9999MI'), ('PL9999'), ('9999PL'), ('FMPL9999'), ('SG9999'), ('9999SG'), ('99SG99'), ('FM9999SG'), ('9999PR'), ('FM9999PR'), ('PL9999MI'), ('SG9999MI'), ('MI')) v(f);
+--
+columns: f (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: S999 | +485 | -485 | "  +0"
+row: S9999 | " +485" | " -485" | "   +0"
+row: 999S | 485+ | 485- | "  0+"
+row: 9999S | " 485+" | " 485-" | "   0+"
+row: 99S99 | " +485" | " -485" | "   +0"
+row: MI9999 | "  485" | - 485 | "    0"
+row: 9999MI | " 485 " | " 485-" | "   0 "
+row: FM9999MI | 485 | 485- | 0
+row: PL9999 | +  485 | "  -485" | +    0
+row: 9999PL | "  485+" | " -485 " | "    0+"
+row: FMPL9999 | +485 | -485 | +0
+row: SG9999 | + 485 | - 485 | +   0
+row: 9999SG | " 485+" | " 485-" | "   0+"
+row: 99SG99 | " 4+85" | " 4-85" | "  + 0"
+row: FM9999SG | 485+ | 485- | 0+
+row: 9999PR | "  485 " | " <485>" | "    0 "
+row: FM9999PR | 485 | <485> | 0
+row: PL9999MI | "+ 485 " | "  485-" | "+   0 "
+row: SG9999MI | "+ 485 " | - 485- | "+   0 "
+row: MI | " " | - | " "
+tag: SELECT 20
+
+=== #3 (line 4)
+SELECT f, to_char(148.5, f), to_char(-148.5, f), to_char(0.01, f), to_char(0, f) FROM (VALUES ('999.999'), ('FM999.999'), ('FM999.990'), ('999D9'), ('FM999D9'), ('999.'), ('FM999.'), ('.99'), ('FM.99'), ('9.9'), ('0.9'), ('FM0.0'), ('9999.9S'), ('S9999.9'), ('S.9'), ('.9S'), ('9999.9PR'), ('FM9999.99PR'), ('9999.9MI'), ('SG9999.9'), ('99.99.')) v(f) WHERE f <> '99.99.';
+--
+columns: f (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: 999.999 | " 148.500" | -148.500 | "    .010" | "    .000"
+row: FM999.999 | 148.5 | -148.5 | .01 | 0.
+row: FM999.990 | 148.500 | -148.500 | .010 | .000
+row: 999D9 | " 148.5" | -148.5 | "    .0" | "    .0"
+row: FM999D9 | 148.5 | -148.5 | 0. | 0.
+row: 999. | " 149" | -149 | "   0" | "   0"
+row: FM999. | 149 | -149 | 0 | 0
+row: .99 | " .##" | -.## | " .##" | " .##"
+row: FM.99 | .## | -.## | .## | .##
+row: 9.9 | " #.#" | -#.# | "  .0" | "  .0"
+row: 0.9 | " #.#" | -#.# | " 0.0" | " 0.0"
+row: FM0.0 | #.# | -#.# | 0.0 | 0.0
+row: 9999.9S | " 148.5+" | " 148.5-" | "    .0+" | "    .0+"
+row: S9999.9 | " +148.5" | " -148.5" | "    +.0" | "    +.0"
+row: S.9 | .#+ | .#- | .#+ | .#+
+row: .9S | .#+ | .#- | .#+ | .#+
+row: 9999.9PR | "  148.5 " | " <148.5>" | "     .0 " | "     .0 "
+row: FM9999.99PR | 148.5 | <148.5> | .01 | 0.
+row: 9999.9MI | " 148.5 " | " 148.5-" | "    .0 " | "    .0 "
+row: SG9999.9 | + 148.5 | - 148.5 | +    .0 | +    .0
+tag: SELECT 20
+
+=== #4 (line 5)
+SELECT f, to_char(n, f) FROM (VALUES (1), (2), (3), (4), (11), (12), (13), (21), (102), (113), (-1), (0)) n(n), (VALUES ('999th'), ('999TH'), ('FM999th'), ('999Th')) v(f);
+--
+columns: f (text 25) | to_char (text 25)
+row: 999th | "   1st"
+row: 999TH | "   1ST"
+row: FM999th | 1st
+row: 999Th | "   1Th"
+row: 999th | "   2nd"
+row: 999TH | "   2ND"
+row: FM999th | 2nd
+row: 999Th | "   2Th"
+row: 999th | "   3rd"
+row: 999TH | "   3RD"
+row: FM999th | 3rd
+row: 999Th | "   3Th"
+row: 999th | "   4th"
+row: 999TH | "   4TH"
+row: FM999th | 4th
+row: 999Th | "   4Th"
+row: 999th | "  11th"
+row: 999TH | "  11TH"
+row: FM999th | 11th
+row: 999Th | "  11Th"
+row: 999th | "  12th"
+row: 999TH | "  12TH"
+row: FM999th | 12th
+row: 999Th | "  12Th"
+row: 999th | "  13th"
+row: 999TH | "  13TH"
+row: FM999th | 13th
+row: 999Th | "  13Th"
+row: 999th | "  21st"
+row: 999TH | "  21ST"
+row: FM999th | 21st
+row: 999Th | "  21Th"
+row: 999th | " 102nd"
+row: 999TH | " 102ND"
+row: FM999th | 102nd
+row: 999Th | " 102Th"
+row: 999th | " 113th"
+row: 999TH | " 113TH"
+row: FM999th | 113th
+row: 999Th | " 113Th"
+row: 999th | "  -1"
+row: 999TH | "  -1"
+row: FM999th | -1
+row: 999Th | "  -1Th"
+row: 999th | "   0th"
+row: 999TH | "   0TH"
+row: FM999th | 0th
+row: 999Th | "   0Th"
+tag: SELECT 48
+
+=== #5 (line 6)
+SELECT n, to_char(n, 'RN'), to_char(n, 'FMRN'), to_char(n, 'rn'), to_char(n, 'fmrn') || '|', to_char(n, 'FMRNth') FROM (VALUES (1), (4), (9), (14), (40), (90), (400), (944), (1987), (3888), (3999), (4000), (0), (-5)) n(n);
+--
+columns: n (int4 23) | to_char (text 25) | to_char (text 25) | to_char (text 25) | ?column? (text 25) | to_char (text 25)
+row: 1 | "              I" | I | "              i" | "i|" | I
+row: 4 | "             IV" | IV | "             iv" | "iv|" | IV
+row: 9 | "             IX" | IX | "             ix" | "ix|" | IX
+row: 14 | "            XIV" | XIV | "            xiv" | "xiv|" | XIV
+row: 40 | "             XL" | XL | "             xl" | "xl|" | XL
+row: 90 | "             XC" | XC | "             xc" | "xc|" | XC
+row: 400 | "             CD" | CD | "             cd" | "cd|" | CD
+row: 944 | "         CMXLIV" | CMXLIV | "         cmxliv" | "cmxliv|" | CMXLIV
+row: 1987 | "     MCMLXXXVII" | MCMLXXXVII | "     mcmlxxxvii" | "mcmlxxxvii|" | MCMLXXXVII
+row: 3888 | MMMDCCCLXXXVIII | MMMDCCCLXXXVIII | mmmdccclxxxviii | "mmmdccclxxxviii|" | MMMDCCCLXXXVIII
+row: 3999 | "      MMMCMXCIX" | MMMCMXCIX | "      mmmcmxcix" | "mmmcmxcix|" | MMMCMXCIX
+row: 4000 | ############### | ############### | ############### | "###############|" | ###############
+row: 0 | ############### | ############### | ############### | "###############|" | ###############
+row: -5 | ############### | ############### | ############### | "###############|" | ###############
+tag: SELECT 14
+
+=== #6 (line 7)
+SELECT to_char(485, 'RN 999 x, S'), to_char(485, 'MIRNPL|'), to_char(485, 'FMMIRNPL|'), to_char(485, 'RNSG|');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: "        CDLXXXV  x  " | "         CDLXXXV |" | "CDLXXXV|" | "        CDLXXXV"
+tag: SELECT 1
+
+=== #7 (line 8)
+SELECT to_char(12, '99V999'), to_char(12.4, '99V999'), to_char(12.45, '99V9'), to_char(-12.45, 'S99V9'), to_char(12::bigint, '99V9'), to_char(12.45::float8, '99V9'), to_char(12.45::real, '99V9'), to_char(5, '9V0'), to_char(0, '9V99');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: " 12000" | " 12400" | " 125" | -125 | " 120" | " 124" | " 124" | "  5" | "   0"
+tag: SELECT 1
+
+=== #8 (line 9)
+SELECT to_char(485.8, '"Pre:"999" Post:" .999'), to_char(485, '9 "a\"b\\c" 9 9'), to_char(485, '999\"'), to_char(485, '999\x'), to_char(485, '"open 999'), to_char(485, '999 é "ü9"');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: Pre: 485 Post: .800 | " 4 a\"b\\c 8 5" | " 485\"" | " 485\\x" | open 999 | " 485 é ü9"
+tag: SELECT 1
+
+=== #9 (line 10)
+SELECT to_char(485, 'L999'), to_char(-485, 'L999'), to_char(485, '999L'), to_char(485, 'FML999'), to_char(485, 'B999'), to_char(0, 'B999'), to_char(485, 'SP999'), to_char(485, 'Fm999'), to_char(485, 'fm999'), to_char(5.5, '9d9'), to_char(5000, '9g999');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: "  485" | " -485" | " 485 " | " 485" | " 485" | "   0" | " 485" | Fm 485 | 485 | " 5.5" | " 5,000"
+tag: SELECT 1
+
+=== #10 (line 11)
+SELECT f, to_char(0.0004859, f), to_char(-48590, f), to_char(48590::numeric, f), to_char(48590::bigint, f), to_char(48590::real, f), to_char(48590::float8, f) FROM (VALUES ('9.99EEEE'), ('9EEEE'), ('9.EEEE'), ('99.9eeee'), ('9.999999EEEE'), ('9,9.9EEEE'), ('9.9EEEE x')) v(f);
+--
+columns: f (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: 9.99EEEE | " 4.86e-04" | -4.86e+04 | " 4.86e+04" | " 4.86e+04" | " 4.86e+04" | " 4.86e+04"
+row: 9EEEE | " 5e-04" | -5e+04 | " 5e+04" | " 5e+04" | " 5e+04" | " 5e+04"
+row: 9.EEEE | " 5e-04" | -5e+04 | " 5e+04" | " 5e+04" | " 5e+04" | " 5e+04"
+row: 99.9eeee | " 4.9e-04" | -4.9e+04 | " 4.9e+04" | " 4.9e+04" | " 4.9e+04" | " 4.9e+04"
+row: 9.999999EEEE | " 4.859000e-04" | -4.859000e+04 | " 4.859000e+04" | " 4.859000e+04" | " 4.859000e+04" | " 4.859000e+04"
+row: 9,9.9EEEE | " 4.9e-04" | -4.9e+04 | " 4.9e+04" | " 4.9e+04" | " 4.9e+04" | " 4.9e+04"
+row: 9.9EEEE x | " 4.9e-04" | -4.9e+04 | " 4.9e+04" | " 4.9e+04" | " 4.9e+04" | " 4.9e+04"
+tag: SELECT 7
+
+=== #11 (line 12)
+SELECT f, to_char('NaN'::float8, f), to_char('-Infinity'::float8, f), to_char('Infinity'::numeric, f), to_char('NaN'::numeric, f), to_char('-Infinity'::real, f) FROM (VALUES ('999'), ('999.9'), ('99999999.9'), ('S99999999'), ('MI999999999'), ('99999999PR'), ('9.9EEEE')) v(f);
+--
+columns: f (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: 999 | " NaN" | -### | " ###" | " NaN" | -###
+row: 999.9 | " NaN" | -###.# | " ###.#" | " NaN" | -###.
+row: 99999999.9 | "      NaN" | -Infinity | " Infinity" | "      NaN" | -Infinity
+row: S99999999 | "     +NaN" | -Infinity | +Infinity | "     +NaN" | -Infinity
+row: MI999999999 | "       NaN" | - Infinity | "  Infinity" | "       NaN" | - Infinity
+row: 99999999PR | "      NaN " | <Infinity> | " Infinity " | "      NaN " | <Infinity>
+row: 9.9EEEE | " #.#####" | " #.#####" | " #.#####" | " #.#####" | " #.#####"
+tag: SELECT 7
+
+=== #12 (line 13)
+SELECT to_char(x, '9999999999.999999999999999999|'), to_char(x::real, '9999999999.999999999|'), to_char(x, 'FM9999999999.999999999999999999|') FROM (VALUES (1.5::float8), (123456789.125), (0.1), (-0.0), (1e15), (2.5e-9)) v(x);
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: "          1.50000000000000" | "          1.50000" | "1.5|"
+row: "  123456789.125000" | "  123456792" | "123456789.125|"
+row: "           .10000000000000" | "           .10000" | ".1|"
+row: "           .00000000000000" | "           .00000" | "0.|"
+row: " ##########." | " ##########." | "##########.|"
+row: "           .00000000250000" | "           .00000" | ".0000000025|"
+tag: SELECT 6
+
+=== #13 (line 14)
+SELECT to_char(x, '9'), to_char(x::real, '9'), to_char(x::numeric, '9'), to_char(x, 'RN'), to_char(x, '9EEEE') FROM (VALUES (0.5::float8), (1.5), (2.5), (-0.4), (-2.5)) v(x);
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: " 0" | " 0" | " 1" | ############### | " 5e-01"
+row: " 2" | " 2" | " 2" | "             II" | " 2e+00"
+row: " 2" | " 2" | " 3" | "             II" | " 2e+00"
+row: -0 | -0 | " 0" | ############### | -4e-01
+row: -2 | -2 | -3 | ############### | -2e+00
+tag: SELECT 5
+
+=== #14 (line 15)
+SELECT to_char(2::smallint, '9.9'), to_char((-32768)::smallint, '99999'), to_char(9223372036854775807, '9999999999999999999'), to_char((-9223372036854775808)::bigint, '9,999,999,999,999,999,999'), to_char(9223372036854775807, '99');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: " 2.0" | -32768 | " 9223372036854775807" | -9,223,372,036,854,775,808 | " ##"
+tag: SELECT 1
+
+=== #15 (line 16)
+SELECT to_char(NULL::float8, '9'), to_char(1.5::float8, NULL), to_number(NULL, '9'), to_number('1', NULL), to_number('1', '') IS NULL, to_char(1, '') = '';
+--
+columns: to_char (text 25) | to_char (text 25) | to_number (numeric 1700) | to_number (numeric 1700) | ?column? (bool 16) | ?column? (bool 16)
+row: NULL | NULL | NULL | NULL | t | t
+tag: SELECT 1
+
+=== #16 (line 17)
+SELECT to_char(485, '9.9.9');
+--
+ERROR 42601 multiple decimal points
+
+=== #17 (line 18)
+SELECT to_char(485, '9V9.9');
+--
+ERROR 42601 cannot use "V" and decimal point together
+
+=== #18 (line 19)
+SELECT to_char(485, '9.9V9');
+--
+ERROR 42601 cannot use "V" and decimal point together
+
+=== #19 (line 20)
+SELECT to_char(485, 'S9S');
+--
+ERROR 42601 cannot use "S" twice
+
+=== #20 (line 21)
+SELECT to_char(485, 'S9MI');
+--
+ERROR 42601 cannot use "S" and "MI" together
+
+=== #21 (line 22)
+SELECT to_char(485, 'S9PL');
+--
+ERROR 42601 cannot use "S" and "PL" together
+
+=== #22 (line 23)
+SELECT to_char(485, 'S9SG');
+--
+ERROR 42601 cannot use "S" and "SG" together
+
+=== #23 (line 24)
+SELECT to_char(485, 'MI9S');
+--
+ERROR 42601 cannot use "S" and "PL"/"MI"/"SG"/"PR" together
+
+=== #24 (line 25)
+SELECT to_char(485, '9PR9');
+--
+ERROR 42601 "9" must be ahead of "PR"
+
+=== #25 (line 26)
+SELECT to_char(485, '9PR0');
+--
+ERROR 42601 "0" must be ahead of "PR"
+
+=== #26 (line 27)
+SELECT to_char(485, 'S9PR');
+--
+ERROR 42601 cannot use "PR" and "S"/"PL"/"MI"/"SG" together
+
+=== #27 (line 28)
+SELECT to_char(485, '9PRS');
+--
+ERROR 42601 cannot use "S" and "PL"/"MI"/"SG"/"PR" together
+
+=== #28 (line 29)
+SELECT to_char(485, '9EEEE9');
+--
+ERROR 42601 "EEEE" must be the last pattern used
+
+=== #29 (line 30)
+SELECT to_char(485, 'FM9EEEE');
+--
+ERROR 42601 "EEEE" is incompatible with other formats
+
+=== #30 (line 31)
+SELECT to_char(485, '9EEEEEEEE');
+--
+ERROR 42601 cannot use "EEEE" twice
+
+=== #31 (line 32)
+SELECT to_char(3000000000, 'RN');
+--
+ERROR 22003 integer out of range
+
+=== #32 (line 33)
+SELECT to_char('NaN'::numeric, 'RN');
+--
+ERROR 0A000 cannot convert NaN to integer
+
+=== #33 (line 34)
+SELECT to_char('NaN'::numeric, '999th');
+--
+ERROR 22P02 "NaN" is not a number
+
+=== #34 (line 35)
+SELECT to_char(9223372036854775807, '9V9');
+--
+ERROR 22003 bigint out of range
+
+=== #35 (line 36)
+SELECT to_char(true, '9');
+--
+ERROR 42883 function to_char(boolean, unknown) does not exist [position 8]
+
+=== #36 (line 37)
+SELECT to_char('1', '9');
+--
+ERROR 42725 function to_char(unknown, unknown) is not unique [position 8]
+
+=== #37 (line 38)
+SELECT t, f, to_number(t, f) FROM (VALUES ('-34,338,492', '99G999G999'), ('-34,338,492.654,878', '99G999G999D999G999'), ('<564646.654564>', '999999.999999PR'), ('0.00001-', '9.999999S'), ('5.01-', 'FM9.999999S'), ('5.01-', 'FM9.999999MI'), ('5 4 4 4 4 8 . 7 8', '9 9 9 9 9 9 . 9 9'), ('.01', 'FM9.99'), ('.0', '99999999.99999999'), ('0', '99.99'), ('.-01', 'S99.99'), ('.01-', '99.99S'), (' . 0 1-', ' 9 9 . 9 9 S'), ('34,50', '999,99')) v(t, f);
+--
+columns: t (text 25) | f (text 25) | to_number (numeric 1700)
+row: -34,338,492 | 99G999G999 | -34338492
+row: -34,338,492.654,878 | 99G999G999D999G999 | -34338492.654878
+row: <564646.654564> | 999999.999999PR | -564646.654564
+row: 0.00001- | 9.999999S | -0.00001
+row: 5.01- | FM9.999999S | -5.01
+row: 5.01- | FM9.999999MI | -5.01
+row: 5 4 4 4 4 8 . 7 8 | 9 9 9 9 9 9 . 9 9 | 544448.78
+row: .01 | FM9.99 | 0.01
+row: .0 | 99999999.99999999 | 0.0
+row: 0 | 99.99 | 0
+row: .-01 | S99.99 | -0.01
+row: .01- | 99.99S | -0.01
+row: " . 0 1-" | " 9 9 . 9 9 S" | -0.01
+row: 34,50 | 999,99 | 3450
+tag: SELECT 14
+
+=== #38 (line 39)
+SELECT t, f, to_number(t, f) FROM (VALUES ('123,000', '999G'), ('123456', '999G999'), ('$1234.56', 'L9,999.99'), ('$1234.56', 'L99,999.99'), ('$1,234.56', 'L99,999.99'), ('1234.56', 'L99,999.99'), ('1,234.56', 'L99,999.99'), ('42nd', '99th'), ('12345', '99V999'), ('12.5', '99V9'), ('+12', 'SG99'), ('12-', '99SG'), ('12 +', '99 PL'), ('-12', 'MI99'), ('12', '99.9'), ('12345', '99'), ('é12é', '"x"99'), ('1é2', '999'), ('  12', '99'), ('- 12', 'S99'), ('+-12', '9999'), ('12.', '99.'), ('1.2.3', '9.9.9')) v(t, f) WHERE f <> '9.9.9';
+--
+columns: t (text 25) | f (text 25) | to_number (numeric 1700)
+row: 123,000 | 999G | 123
+row: 123456 | 999G999 | 123456
+row: $1234.56 | L9,999.99 | 1234.56
+row: $1234.56 | L99,999.99 | 1234.56
+row: $1,234.56 | L99,999.99 | 1234.56
+row: 1234.56 | L99,999.99 | 1234.56
+row: 1,234.56 | L99,999.99 | 1234.56
+row: 42nd | 99th | 42
+row: 12345 | 99V999 | 12.3450000000000000000
+row: 12.5 | 99V9 | 1.20000000000000000
+row: +12 | SG99 | 12
+row: 12- | 99SG | -12
+row: 12 + | 99 PL | 12
+row: -12 | MI99 | -12
+row: 12 | 99.9 | 12
+row: 12345 | 99 | 12
+row: é12é | "\"x\"99" | 12
+row: 1é2 | 999 | 1
+row: "  12" | 99 | 1
+row: - 12 | S99 | -1
+row: +-12 | 9999 | 12
+row: 12. | 99. | 12
+tag: SELECT 22
+
+=== #39 (line 40)
+SELECT to_number('', '9');
+--
+ERROR 22P02 invalid input syntax for type numeric: " "
+
+=== #40 (line 41)
+SELECT to_number('abc', '999');
+--
+ERROR 22P02 invalid input syntax for type numeric: " "
+
+=== #41 (line 42)
+SELECT to_number('5', '.9');
+--
+ERROR 22003 numeric field overflow
+
+=== #42 (line 43)
+SELECT to_number('1', 'x');
+--
+ERROR 22P02 invalid input syntax for type numeric: " "
+
+=== #43 (line 44)
+SELECT to_number('1', 'RN');
+--
+ERROR 0A000 "RN" not supported for input
+
+=== #44 (line 45)
+SELECT to_number('1', '9EEEE');
+--
+ERROR 0A000 "EEEE" not supported for input
+
+=== #45 (line 46)
+SELECT to_number('1.5', '9.9.9');
+--
+ERROR 42601 multiple decimal points
+
+=== #46 (line 47)
+SELECT to_number(12, '99');
+--
+ERROR 42883 function to_number(integer, unknown) does not exist [position 8]
+
+=== #47 (line 48)
+CREATE TABLE nt (a int2, b int8, c real, d float8, e varchar(10), f char(8));
+--
+tag: CREATE TABLE
+
+=== #48 (line 49)
+INSERT INTO nt VALUES (7, 1234567, 1.25, -0.75, '1,234', '-9.5');
+--
+tag: INSERT 0 1
+
+=== #49 (line 50)
+CREATE VIEW nt_view AS SELECT to_char(a, '09') a, to_char(b, '9,999,999') b, to_char(c, '9.9') c, to_char(d, 'FM0.99') d, to_number(e, '9G999') e, to_number(f, 'S9D9') f FROM nt;
+--
+tag: CREATE VIEW
+
+=== #50 (line 51)
+SELECT * FROM nt_view;
+--
+columns: a (text 25) | b (text 25) | c (text 25) | d (text 25) | e (numeric 1700) | f (numeric 1700)
+row: " 07" | " 1,234,567" | " 1.2" | -0.75 | 1234 | -9.5
+tag: SELECT 1
+
+=== #51 (line 52)
+SELECT pg_get_viewdef('nt_view');
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT to_char((a)::double precision, '09'::text) AS a,\n    to_char(b, '9,999,999'::text) AS b,\n    to_char(c, '9.9'::text) AS c,\n    to_char(d, 'FM0.99'::text) AS d,\n    to_number((e)::text, '9G999'::text) AS e,\n    to_number((f)::text, 'S9D9'::text) AS f\n   FROM nt;"
+tag: SELECT 1
+
+=== #52 (line 53)
+CREATE INDEX ON nt (to_number(e, '9G999'));
+--
+ERROR 42P17 functions in index expression must be marked IMMUTABLE
+
+=== #53 (line 54)
+DROP VIEW nt_view;
+--
+tag: DROP VIEW
+
+=== #54 (line 55)
+DROP TABLE nt;
+--
+tag: DROP TABLE
+
+=== #55 (line 57)
+SELECT t, to_number('5.01-', t) FROM unnest(ARRAY['9.99', '9.9999', '9.9999MI', '9.99PL', 'FM9.9999SG', 'MI9.9999', '9.9999PR', '9.99S', '999MI', 'MI999', '999.999PR']) t;
+--
+columns: t (text 25) | to_number (numeric 1700)
+row: 9.99 | 5.01
+row: 9.9999 | 5.01
+row: 9.9999MI | -5.01
+row: 9.99PL | 5.01
+row: FM9.9999SG | -5.01
+row: MI9.9999 | -5.01
+row: 9.9999PR | 5.01
+row: 9.99S | -5.01
+row: 999MI | 50
+row: MI999 | 50
+row: 999.999PR | 5.01
+tag: SELECT 11
+
+=== #56 (line 58)
+SELECT t, to_number('12 -', t) FROM unnest(ARRAY['9999', '9999MI', '99MI', 'PL9999', 'SG99999', '9999PR', '9999S']) t;
+--
+columns: t (text 25) | to_number (numeric 1700)
+row: 9999 | 12
+row: 9999MI | -12
+row: 99MI | 12
+row: PL9999 | -12
+row: SG99999 | -12
+row: 9999PR | 12
+row: 9999S | 12
+tag: SELECT 7
+
+=== #57 (line 59)
+SELECT to_char(time '10:20', 'HH24-MI'), to_char(null, '9');
+--
+ERROR 42725 function to_char(unknown, unknown) is not unique [position 42]
+
+=== #58 (line 60)
+SELECT to_char('a'::text, '9');
+--
+ERROR 42883 function to_char(text, unknown) does not exist [position 8]
+
+=== #59 (line 61)
+SELECT to_char(timetz '10:20+00', '9');
+--
+ERROR 42883 function to_char(time with time zone, unknown) does not exist [position 8]
+
+=== #60 (line 62)
+SELECT to_char(5, 'C9 C.9c'), to_char(5, 'SCC9'), to_char(-5, '9C9MIC'), to_char(0, 'a,b,,c'), to_char(1, '9"c"'), to_number('5C6', '9C9'), to_number('5,6', '9,Cc9');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_char (text 25) | to_number (numeric 1700) | to_number (numeric 1700)
+row: " 5 .0" | +5 | " 5-" | "a   " | " 1c" | 5 | 56
+tag: SELECT 1
+
+=== #61 (line 63)
+SELECT to_char(5, '9EEEEC');
+--
+ERROR 42601 "EEEE" must be the last pattern used

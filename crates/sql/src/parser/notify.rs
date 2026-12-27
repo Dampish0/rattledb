@@ -3,23 +3,23 @@ use super::*;
 
 impl<'a> Parser<'a> {
     pub(super) fn listen_statement(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         Ok(Statement::Listen(self.col_id()?.name))
     }
 
     pub(super) fn unlisten_statement(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
-        if self.is_op("*") { self.bump(); return Ok(Statement::Unlisten(None)); }
+        self.skip();
+        if self.is_op("*") { self.skip(); return Ok(Statement::Unlisten(None)); }
         Ok(Statement::Unlisten(Some(self.col_id()?.name)))
     }
 
     pub(super) fn notify_statement(&mut self) -> Result<Statement, SqlError> {
-        self.bump();
+        self.skip();
         let channel = self.col_id()?.name;
         let mut payload = String::new();
         if self.eat(&TokenKind::Comma) {
             let TokenKind::String(text) = self.peek().kind.clone() else { return Err(self.unexpected()) };
-            self.bump();
+            self.skip();
             payload = text;
         }
         Ok(Statement::Notify(channel, payload))

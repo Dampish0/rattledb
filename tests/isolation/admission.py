@@ -178,8 +178,8 @@ def ddl_waits_apart(connect):
     with connect() as a, connect() as b:
         ok(a, "create table apart(i int)")
         for first in ["insert into apart values (1)", "create table apart_new(i int)"]:
-            for alone, tag in [("truncate apart_old", "TRUNCATE TABLE"),
-                               ("drop table apart_old", "DROP TABLE")]:
+            for alone, tag in [("truncate apart_old restart identity", "TRUNCATE TABLE"),
+                               ("alter table apart_old set unlogged", "ALTER TABLE")]:
                 ok(a, "create table if not exists apart_old(i int)")
                 ok(a, "begin; " + first)
                 send(b, alone)
@@ -187,7 +187,128 @@ def ddl_waits_apart(connect):
                 ok(a, "create or replace function apart_g() returns int language sql as 'select 2'; commit")
                 assert drain(b) == [tag]
                 ok(a, "drop table if exists apart_new")
+            # One that a lock on its table is enough for doesn't wait at all.
+            ok(a, "begin; " + first)
+            ok(b, "truncate apart_old; drop table apart_old")
+            ok(a, "commit; drop table if exists apart_new")
+        # Two indexes of one table are made one after the other; PostgreSQL makes them side by side.
+        ok(a, "begin; create index apart_1 on apart(i)")
+        send(b, "create index apart_2 on apart(i)")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["CREATE INDEX"]
+        # A change on a kept snapshot holds up everybody.
+        ok(a, "begin isolation level repeatable read; alter table apart add column j int")
+        send(b, "select 1 from apart_g()")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["SELECT 1"]
         ok(a, "drop table if exists apart, apart_old; drop function apart_g()")
+
+
+def partitions_apart(connect):
+    """What a changed set of partitions does to statements that met it, where
+    PostgreSQL does something else."""
+    attach = "alter table parted attach partition parted_2 for values from (10) to (20)"
+    fresh = ("create table parted(k int primary key, v int) partition by range(k); "
+             "create table parted_1 partition of parted for values from (0) to (10); "
+             "create table parted_rest partition of parted default; insert into parted values(1,1),(50,1); "
+             "create table parted_2(k int primary key, v int); insert into parted_2 values(12,1)")
+    with connect() as a, connect() as b:
+        ok(a, fresh)
+        # A row for the default partition that waited goes to the new one
+        # where it belongs now. PostgreSQL raises 23514.
+        ok(a, "begin; " + attach)
+        send(b, "insert into parted values(15,1)")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["INSERT 0 1"]
+        assert ok(a, "select tableoid::regclass, k from parted order by k") == [
+            ["parted_1", "1"], ["parted_2", "12"], ["parted_2", "15"], ["parted_rest", "50"]]
+        # An UPDATE that knows the old partitions only starts over, too.
+        ok(a, "alter table parted detach partition parted_2; begin; " + attach)
+        send(b, "update parted set v=v+1")
+        blocked(b)
+        ok(a, "commit")
+        assert drain(b) == ["UPDATE 4"]
+        # The constant leaves one partition to lock.
+        ok(a, "begin; lock table parted_2")
+        ok(b, "update parted set v=v+1 where k=1; delete from parted where k=1")
+        ok(a, "commit; alter table parted detach partition parted_2")
+        # A kept snapshot goes on reading the partitions that it has, but may
+        # not write with them. PostgreSQL's sees the new one without its rows.
+        ok(a, "create table if not exists parted_other(i int)")
+        ok(b, "begin isolation level repeatable read; select * from parted_other")
+        ok(a, attach)
+        assert ok(b, "select k from parted") == [["50"]]
+        assert rows_or_code(b, "insert into parted values(16,1)") == "40001"
+        ok(b, "rollback")
+        assert ok(b, "select k from parted order by k") == [["12"], ["15"], ["50"]]
+        ok(a, "drop table parted, parted_other")
+
+
+def refreshed_late(connect):
+    """A REFRESH that waited for another one has the rows that were committed
+    by then. PostgreSQL's still reads what it saw when it began to wait, and
+    so takes the first one's rows out again."""
+    with connect() as a, connect() as b, connect() as c:
+        ok(a, "create table refreshing(k int, v int); insert into refreshing values(1,1); create table refreshing_not(i int); "
+              "create materialized view refreshed as select * from refreshing; create unique index on refreshed(k)")
+        for k, first, second in ((2, "", ""), (3, "", "concurrently"), (4, "concurrently", ""), (5, "concurrently", "concurrently")):
+            ok(a, f"begin; insert into refreshing values({k},1); refresh materialized view {first} refreshed")
+            send(b, f"refresh materialized view {second} refreshed")
+            blocked(b)
+            ok(c, "insert into refreshing_not values(1)")
+            ok(a, "commit")
+            assert drain(b) == ["REFRESH MATERIALIZED VIEW"]
+            assert ok(c, "select max(k), count(*) from refreshed") == [[str(k), str(k)]]
+        # A kept snapshot reads on what it had, which PostgreSQL's doesn't
+        # after a REFRESH without CONCURRENTLY.
+        ok(b, "begin isolation level repeatable read; select count(*) from refreshing_not")
+        ok(a, "insert into refreshing values(6,1); refresh materialized view refreshed")
+        assert ok(b, "select max(k) from refreshed") == [["5"]]
+        ok(b, "commit")
+        assert ok(b, "select max(k) from refreshed") == [["6"]]
+        # Rows that stay the same are not written: they keep their places.
+        places = ok(a, "select ctid, xmin, k from refreshed order by k")
+        ok(a, "update refreshing set v=2 where k=3; refresh materialized view concurrently refreshed")
+        now = ok(a, "select ctid, xmin, k from refreshed order by k")
+        assert [x == y for x, y in zip(places, now)] == [True, True, False, True, True, True], (places, now)
+        ok(a, "drop table refreshing, refreshing_not cascade")
+
+
+def called_per_row(connect):
+    """A query that calls a writing function for each row holds nobody up,
+    and has one view, while each call of the function reads the newest one."""
+    with connect() as a, connect() as b, connect() as c, connect() as d:
+        ok(a, "create table calling(k int primary key, v int); insert into calling select g, 10 from generate_series(1,400) g; "
+              "create table called(n int primary key, who int); "
+              "create function next_call(who int) returns int language plpgsql as $$ declare n int; begin perform pg_advisory_xact_lock(4711); "
+              "select coalesce(max(x.n),0)+1 into n from called x; insert into called values(n,who); return n; end $$; "
+              "create function note_call(k int) returns int language plpgsql as $$ begin insert into called values(-k,0); return (select sum(v) from calling); end $$")
+        # Everybody else commits while the transaction is open.
+        ok(a, "begin; select count(next_call(0)) from calling")
+        ok(b, "update calling set v=v where k=1; insert into calling values(1000,0); delete from calling where k=1000")
+        # Two others want the function's lock. The numbers have no gap, and none is there twice.
+        send(c, "select count(next_call(1)) from calling where k<=100")
+        send(d, "insert into calling select 2000+next_call(2), 0 from calling where k<=100")
+        blocked(c)
+        blocked(d)
+        ok(a, "commit")
+        assert drain(c) == ["SELECT 1"] and drain(d) == ["INSERT 0 100"]
+        assert ok(a, "select count(*), min(n), max(n) from called") == [["600", "1", "600"]]
+        ok(a, "delete from calling where k>2000")
+        # Money that moves meanwhile is always there once, for the query as for the function.
+        send(c, "select 1/(count(distinct s)=1 and min(s)=4000 and min(f)=4000 and max(f)=4000)::int from (select (select sum(v) from calling x where x.k<>-t.k) as s, note_call(k) as f from calling t) q")
+        for k in range(1, 200): ok(b, f"update calling set v=v+case k when {k} then -1 else 1 end where k in ({k},{k + 200})")
+        assert drain(c) == ["SELECT 1"]
+        assert ok(a, "select sum(v), (select count(*) from called where n<0) from calling") == [["4000", "400"]]
+        # The function comes across something that needs the installer: the statement runs again there, once.
+        ok(a, "create function made_call(k int) returns int language plpgsql as $$ begin insert into called values(k+5000,0); "
+              "execute 'create table if not exists calling_new(i int)'; return k; end $$")
+        assert ok(a, "select count(made_call(k)) from calling") == [["400"]]
+        assert ok(a, "select count(*) from called where n>5000") == [["400"]]
+        ok(a, "drop table calling, called, calling_new; drop function next_call(int), note_call(int), made_call(int)")
 
 
 def batch_texts(connect):
@@ -364,11 +485,14 @@ def main(port):
         names_like_statements(connect)
         ddl_beside_readers(connect)
         ddl_waits_apart(connect)
+        partitions_apart(connect)
+        refreshed_late(connect)
+        called_per_row(connect)
         batch_texts(connect)
         join_locks(connect)
         jobs(addr)
         print("FIFO, cancel, timeout, disconnect, ParseComplete, DDL barrier, serializable, "
-              "routine/trigger DDL pins, barrier retry, names like statements, DDL apart, batch texts, join locks passed")
+              "routine/trigger DDL pins, barrier retry, names like statements, DDL apart, partitions apart, batch texts, join locks passed")
 
 
 if __name__ == "__main__":

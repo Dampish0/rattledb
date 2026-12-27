@@ -2,26 +2,52 @@
 //! integer storage. date_part independently exposes the floating point result.
 
 use super::*;
+use std::borrow::Cow;
+
+/// What a field is as an SQL numeric.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Field {
+    /// So many units of the last of so many places.
+    Units(i128,u32),
+    /// Infinity, or its negative if true.
+    Infinite(bool),
+}
 
 struct Part {
-    text: String,
-    scale: u32,
+    field: Field,
     float: f64,
 }
 
+impl Field {
+    /// Its decimal text including trailing zeros.
+    fn text(self) -> String {
+        let (n,scale) = match self {
+            Field::Units(n,0) => return n.to_string(),
+            Field::Units(n,scale) => (n,scale),
+            Field::Infinite(negative) => return if negative { "-Infinity" } else { "Infinity" }.to_string(),
+        };
+        let base = 10i128.pow(scale);
+        let mut text = if n < 0 { "-".to_string() } else { String::new() };
+        text.push_str(&(n.abs()/base).to_string());
+        text.push('.');
+        let digits = (n.abs()%base).to_string();
+        for _ in digits.len()..scale as usize { text.push('0'); }
+        text.push_str(&digits);
+        text
+    }
+}
+
+/// The name of a field in small letters, which it has already as a rule.
+fn lowered(name: &str) -> Cow<'_,str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(name.to_ascii_lowercase()) } else { Cow::Borrowed(name) }
+}
+
 fn int(n: i64) -> Part {
-    Part { text: n.to_string(), scale: 0, float: n as f64 }
+    Part { field: Field::Units(n as i128,0), float: n as f64 }
 }
 
 fn decimal(n: i128, scale: u32) -> Part {
-    let base = 10i128.pow(scale);
-    let mut text = if n < 0 { "-".to_string() } else { String::new() };
-    text.push_str(&(n.abs()/base).to_string());
-    text.push('.');
-    let digits = (n.abs()%base).to_string();
-    for _ in digits.len()..scale as usize { text.push('0'); }
-    text.push_str(&digits);
-    Part { text, scale, float: n as f64 / base as f64 }
+    Part { field: Field::Units(n,scale), float: n as f64 / 10i128.pow(scale) as f64 }
 }
 
 /// PostgreSQL numeric division estimates the quotient from the first
@@ -71,16 +97,64 @@ fn supported(k: Kind, f: &str) -> Option<bool> {
     })
 }
 
+fn zoned_error(name: &str, unsupported: bool) -> SqlError {
+    let mut e = field_error(Time,name,unsupported);
+    e.message = e.message.replace("without","with");
+    e
+}
+
+/// The fields that a time of day and its zone have.
+fn clock_part(f: &str, t: i64, zone: Zone) -> Option<Part> {
+    let sec = t%MINUTE;
+    let east = zone.0 as i64;
+    Some(match f {
+        "hour" => int(t/HOUR),
+        "minute" => int(t/MINUTE%60),
+        "second" => decimal(sec as i128,6),
+        "milliseconds" => decimal(sec as i128,3),
+        "microseconds" => int(sec),
+        "timezone" => int(east),
+        "timezone_hour" => int(east/3600),
+        "timezone_minute" => int(east/60%60),
+        _ => return None,
+    })
+}
+
 impl Temporal {
     /// SQL extract as (decimal text including trailing zeros, scale).
     /// Infinity has scale zero. None denotes SQL NULL.
     pub fn extract(self, field: &str, zone: Zone) -> Res<Option<(String,u32)>> {
-        Ok(self.part(field,zone)?.map(|p| (p.text,p.scale)))
+        Ok(self.field(field,zone)?.map(|f| (f.text(),match f { Field::Units(_,scale) => scale, Field::Infinite(_) => 0 })))
+    }
+
+    /// SQL extract. None denotes SQL NULL.
+    pub fn field(self, field: &str, zone: Zone) -> Res<Option<Field>> {
+        Ok(self.part(field,zone)?.map(|p| p.field))
     }
 
     /// SQL date_part, with the same NULL behavior as extract.
     pub fn date_part(self, field: &str, zone: Zone) -> Res<Option<f64>> {
+        // A date is a timestamp here, and an infinite one has no zone either.
+        if let D(_) = self.0 {
+            let lower = lowered(field);
+            if !self.isfinite() && matches!(unit(&lower),"timezone" | "timezone_hour" | "timezone_minute") { return Ok(None); }
+        }
         Ok(self.part(field,zone)?.map(|p| p.float))
+    }
+
+    /// The fields of a time in its own zone, as `extract` and `date_part` have them.
+    pub fn zoned_part(self, field: &str, zone: Zone) -> Res<(String,f64)> {
+        let T(t) = self.0 else { return Err(err("42883","expected a time")); };
+        let lower = lowered(field);
+        let f = unit(&lower);
+        let part = if f == "epoch" {
+            decimal(t as i128 - zone.0 as i128*SECOND as i128,6)
+        } else if time_unit(f).is_some() || matches!(f,"timezone" | "timezone_hour" | "timezone_minute") {
+            clock_part(f,t,zone).ok_or_else(|| zoned_error(&lower,true))?
+        } else {
+            return Err(zoned_error(&lower,supported(Date,f).is_some()));
+        };
+        Ok((part.field.text(),part.float))
     }
 
     fn epoch(self) -> Part {
@@ -95,7 +169,7 @@ impl Temporal {
                     let seconds = (t as f64 + UNIX as f64) / SECOND as f64;
                     p.float = seconds;
                     let units = (t as i128 + UNIX as i128 + 50) / 100;
-                    p.text = decimal(units*100,6).text;
+                    p.field = Field::Units(units*100,6);
                 }
                 p
             }
@@ -110,18 +184,18 @@ impl Temporal {
 
     fn part(self, field: &str, zone: Zone) -> Res<Option<Part>> {
         let k = self.kind();
-        let lower = field.to_ascii_lowercase();
+        let lower = lowered(field);
         let f = unit(&lower);
         match supported(k,f) {
             Some(true) => {}
+            Some(false) if k == Timestamp && !self.isfinite() => return Ok(None),
             other => return Err(field_error(k,&lower,other.is_some())),
         }
         if !self.isfinite() {
             if matches!(f,"century" | "decade" | "epoch" | "isoyear" | "julian" | "millennium" | "year")
                 || (k == Interval && matches!(f,"day" | "hour")) {
                 let neg = self.infinity() < 0;
-                let text = if neg { "-Infinity" } else { "Infinity" };
-                return Ok(Some(Part { text:text.to_string(),scale:0,
+                return Ok(Some(Part { field: Field::Infinite(neg),
                     float: if neg { f64::NEG_INFINITY } else { f64::INFINITY } }));
             }
             return Ok(None);
@@ -129,16 +203,8 @@ impl Temporal {
         if f == "epoch" { return Ok(Some(self.epoch())); }
         let (n,t) = match self.0 { T(v) => (0,v), _ => self.local(zone) };
         let fixed = match self.0 { Tz(us) => zone.at(us), _ => zone };
-        let sec = t%MINUTE;
+        if let Some(part) = clock_part(f,t,fixed) { return Ok(Some(part)); }
         let result = match f {
-            "hour" => int(t/HOUR),
-            "minute" => int(t/MINUTE%60),
-            "second" => decimal(sec as i128,6),
-            "milliseconds" => decimal(sec as i128,3),
-            "microseconds" => int(sec),
-            "timezone" => int(fixed.0 as i64),
-            "timezone_hour" => int(fixed.0 as i64/3600),
-            "timezone_minute" => int(fixed.0 as i64/60%60),
             "julian" if k == Date => int(n+JULIAN),
             "julian" => julian(n,t),
             _ => {
@@ -179,7 +245,7 @@ impl Temporal {
             return Err(err("42883","expected timestamp or interval"));
         }
         if !self.isfinite() { return Ok(self); }
-        let lower = field.to_ascii_lowercase();
+        let lower = lowered(field);
         let f = unit(&lower);
         let (n,t) = self.local(zone);
         let clock = time_unit(f).map(|u| t/u*u);
