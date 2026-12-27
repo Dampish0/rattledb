@@ -997,6 +997,33 @@ impl Txn {
         }
     }
 
+    /// What to find rows by later that were read just now (`whereabouts`).
+    /// Rows that were `locked` may be newer than the snapshot. None if this
+    /// transaction reads the store itself.
+    pub fn sighting(&self,locked:bool) -> Result<Option<SnapshotGuard>,SqlError> {
+        match (&self.snapshot,&self.locks) {
+            (Some(_),Some(l)) if locked => l.latest(),
+            // Edits are staged only in an image that nobody else holds.
+            (Some(view),_) if self.pending() => Ok(Some(view.fork(self.private.meter.as_ref().ok_or_else(corrupt)?)?)),
+            (view,_) => Ok(view.clone()),
+        }
+    }
+
+    /// Where the row is now that was at `tid` in `then`: it may have moved,
+    /// and another may be in its place. None if it is gone.
+    pub fn whereabouts(&self,then:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
+        // Nobody else knows such a row, and no other gets its number.
+        if synthetic(tid) || then.pages(rel).is_none() { return Ok(Some(tid)); }
+        let newest = match (&self.snapshot,&self.locks) {
+            (Some(view),_) => view.clone(),
+            (None,Some(l)) => l.latest()?.ok_or_else(locks::stale)?,
+            (None,None) => return Ok(Some(tid)),
+        };
+        if !newest.related(then) { return Err(locks::stale()); }
+        if then.row_id(rel,tid)?.is_none() { return Ok(None); }
+        Ok(newest.follow(then,rel,tid)?.map(|(at,_)| at))
+    }
+
     /// Whether this transaction's snapshot has a row at `tid`. A row an
     /// upsert found in a newer root may have moved after the snapshot was
     /// refreshed; the caller then refreshes and probes again.

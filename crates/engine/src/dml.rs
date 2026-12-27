@@ -448,15 +448,22 @@ impl Engine {
         Ok((filter, assignments))
     }
 
-    pub(crate) fn update(&mut self, s: &Update) -> Result<QueryResult, SqlError> {
+    pub(crate) fn update(&mut self, s: &Update) -> Result<QueryResult, SqlError> { self.update_at(s,false) }
+
+    /// `at`: the filter is the address of the row that a cursor is on.
+    pub(crate) fn update_at(&mut self, s: &Update, at: bool) -> Result<QueryResult, SqlError> {
         if let Some(rel) = self.ruled(&s.table.name,rules::UPDATE)? { return self.rewrite(rel,rules::Original::Update(s)); }
         let (filter, assignments) = self.bind_update(s)?;
-        self.update_bound(s, &filter, &assignments)
+        self.update_found(s, &filter, &assignments, at)
     }
 
     pub(crate) fn update_bound(&mut self, s: &Update, filter: &Option<Bound>, assignments: &[(usize, Bound)]) -> Result<QueryResult, SqlError> {
+        self.update_found(s,filter,assignments,false)
+    }
+
+    fn update_found(&mut self, s: &Update, filter: &Option<Bound>, assignments: &[(usize, Bound)], at: bool) -> Result<QueryResult, SqlError> {
         let columns: Vec<_> = s.assignments.iter().map(|a| a.column.name.clone()).collect();
-        self.modify(&s.table,&s.from,filter,Some(assignments),&columns,&s.returning,&s.handed)
+        self.modify(&s.table,&s.from,(filter,at),Some(assignments),&columns,&s.returning,&s.handed)
     }
 
     /// The new tuple of an UPDATE: `old` with each SET value, read from `input`.
@@ -481,13 +488,15 @@ impl Engine {
 
     /// Materialize both inputs before edits. The first matching source row
     /// supplies SET and RETURNING, and each target TID is visited once.
-    pub(crate) fn modify(&mut self, target: &sql::TableRef, from: &[sql::FromItem], filter: &Option<Bound>,
+    pub(crate) fn modify(&mut self, target: &sql::TableRef, from: &[sql::FromItem], filter: (&Option<Bound>,bool),
         assignments: Option<&[(usize,Bound)]>, columns: &[String], returning: &[SelectItem], handed: &[sql::Handed]) -> Result<QueryResult,SqlError> {
         self.writing(false,|db| db.modify_rows(target,from,filter,assignments,columns,returning,handed))
     }
 
-    fn modify_rows(&mut self, target: &sql::TableRef, from: &[sql::FromItem], filter: &Option<Bound>,
+    fn modify_rows(&mut self, target: &sql::TableRef, from: &[sql::FromItem], filter: (&Option<Bound>,bool),
         assignments: Option<&[(usize,Bound)]>, columns: &[String], returning: &[SelectItem], handed: &[sql::Handed]) -> Result<QueryResult,SqlError> {
+        // A row that a cursor is on stays the one, wherever it moves.
+        let (filter,at) = filter;
         let op = if assignments.is_some() { "UPDATE" } else { "DELETE" };
         let projection = self.returning(target,from,returning)?;
         let projection = self.hand_on(&target.name,projection,handed)?;
@@ -570,7 +579,7 @@ impl Engine {
                         for f in policy.iter().chain(read.iter()) { if !f.passes(self,&old)? { return Ok(true); } }
                         input = read_row(&old,part,tid)?;
                         input.extend(source.iter().cloned());
-                        if let Some(f) = filter {
+                        if let Some(f) = filter.as_ref().filter(|_| !at) {
                             if !holds(&execution,f,&input,&[])? { continue; }
                         }
                     }
@@ -623,13 +632,17 @@ impl Engine {
         Ok(filter)
     }
 
-    pub(crate) fn delete(&mut self, s: &Delete) -> Result<QueryResult, SqlError> {
+    pub(crate) fn delete(&mut self, s: &Delete) -> Result<QueryResult, SqlError> { self.delete_at(s,false) }
+
+    /// `at`: the filter is the address of the row that a cursor is on.
+    pub(crate) fn delete_at(&mut self, s: &Delete, at: bool) -> Result<QueryResult, SqlError> {
         if let Some(rel) = self.ruled(&s.table.name,rules::DELETE)? { return self.rewrite(rel,rules::Original::Delete(s)); }
-        self.delete_bound(s, &self.bind_delete(s)?)
+        let filter = self.bind_delete(s)?;
+        self.modify(&s.table,&s.from,(&filter,at),None,&[],&s.returning,&s.handed)
     }
 
     pub(crate) fn delete_bound(&mut self, s: &Delete, filter: &Option<Bound>) -> Result<QueryResult, SqlError> {
-        self.modify(&s.table,&s.from,filter,None,&[],&s.returning,&s.handed)
+        self.modify(&s.table,&s.from,(filter,false),None,&[],&s.returning,&s.handed)
     }
 }
 

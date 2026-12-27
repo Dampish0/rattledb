@@ -399,11 +399,14 @@ The cursor of a simple query also keeps each row's table and tid, and
 them. Without `FOR UPDATE` the query reads one table, has no grouping,
 DISTINCT, aggregates, window or set functions, and orders, if at all, by a
 prefix of an index. With it, the named tables of a join are remembered. The
-errors are PostgreSQL's. A row that changed since the cursor was opened is left
-alone (`UPDATE 0`), also when another transaction changed it, where PostgreSQL
-under READ COMMITTED may follow it to its new version. A cursor over a view
-is not updatable, and PostgreSQL may refuse or accept an `ORDER BY` query
-differently, as its plan decides.
+errors are PostgreSQL's. A cursor over a view is not updatable, and PostgreSQL
+may refuse or accept an `ORDER BY` query differently, as its plan decides.
+
+The cursor also keeps the snapshot its rows come from, until the transaction
+ends. If another transaction has changed the row since, the statement finds it
+by its identity, wherever its new version is, as in PostgreSQL: under READ
+COMMITTED it changes the newest version, or nothing (`UPDATE 0`) if the row was
+deleted, whatever has its place now. Under REPEATABLE READ both give 40001.
 
 A row that the transaction itself wrote gets its place in the table when the
 transaction commits or goes to the [serialized path](locks.md#what-runs-privately).

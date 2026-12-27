@@ -19,6 +19,8 @@ pub(super) struct Updatable {
     /// For each row of the cursor, where it is in each table. A row that this
     /// transaction wrote has an address that is good until it commits.
     pub rows: Vec<Vec<Option<(u32,store::Tid)>>>,
+    /// What tells these rows from others that get their places later.
+    pub view: Option<store::SnapshotGuard>,
 }
 
 /// Where rows went when the transaction left its private write set, which
@@ -52,12 +54,17 @@ pub(super) struct Place {
 fn changed() -> SqlError { SqlError::new("40001","could not serialize access due to concurrent update".to_string()) }
 
 impl Place {
-    /// The address that the row at `spot` has now.
-    fn now(&self,(oid,tid):(u32,store::Tid)) -> Result<store::Tid,SqlError> {
-        let Some(p) = &self.placed else { return Ok(tid); };
+    /// The address that the row at `spot` has now. None if it is gone.
+    fn now(&self,tx:&store::Txn,view:Option<&store::SnapshotGuard>,(oid,tid):(u32,store::Tid)) -> Result<Option<store::Tid>,SqlError> {
+        // Others may have moved it first, and then this transaction did.
+        let tid = match view {
+            Some(view) => match tx.whereabouts(view,oid,tid)? { Some(tid) => tid, None => return Ok(None) },
+            None => tid,
+        };
+        let Some(p) = &self.placed else { return Ok(Some(tid)); };
         match p.moved.find(oid,tid) {
             Some(_) if p.lost => Err(changed()),
-            found => Ok(found.unwrap_or(tid)),
+            found => Ok(Some(found.unwrap_or(tid))),
         }
     }
 }
@@ -178,8 +185,13 @@ impl Engine {
         let row = place.row.ok_or_else(|| state(format!("cursor \"{}\" is not positioned on a row",name)))?;
         let alias = quoted(target.alias.as_ref().unwrap_or(&target.name.name));
         // An outer join's row may have none of this table.
-        let condition = match found.rows.get(row).and_then(|r| r.get(index)).copied().flatten() {
-            Some(spot) => format!("{0}.tableoid = '{1}'::oid AND {0}.ctid = '{2}'::tid",alias,spot.0,system_columns::shown(place.now(spot)?)),
+        let spot = found.rows.get(row).and_then(|r| r.get(index)).copied().flatten();
+        let now = match spot {
+            Some(spot) => place.now(&db,found.view.as_ref(),spot)?.map(|tid| (spot.0,tid)),
+            None => None,
+        };
+        let condition = match now {
+            Some((oid,tid)) => format!("{0}.tableoid = '{1}'::oid AND {0}.ctid = '{2}'::tid",alias,oid,system_columns::shown(tid)),
             None => "false".to_string(),
         };
         match items(&condition)?.into_iter().next() {
@@ -196,7 +208,7 @@ impl Engine {
                 let mut s = s.clone();
                 s.filter = Some(filter);
                 s.table.system_columns = system_columns::remembered(s.table.system_columns);
-                self.update(&s)
+                self.update_at(&s,true)
             }
             None => self.update(s),
         }
@@ -208,7 +220,7 @@ impl Engine {
                 let mut s = s.clone();
                 s.filter = Some(filter);
                 s.table.system_columns = system_columns::remembered(s.table.system_columns);
-                self.delete(&s)
+                self.delete_at(&s,true)
             }
             None => self.delete(s),
         }

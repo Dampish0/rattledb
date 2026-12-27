@@ -1185,6 +1185,38 @@ def cursors():
             ("r", "do $$ begin perform 1; end $$"), ("r", "savepoint a"), ("r", "update iso_pair set v=v+100" + here), ("r", "fetch 1 in c"),
             ("r", "update iso_pair set v=v+200" + here), ("r", "rollback to a"), ("r", "fetch 1 in c"),
             ("r", "delete from iso_pair" + here), ("r", "commit"), ("s", PAIR)]
+        # Others delete or move the row that the cursor is on, and another gets its place.
+        opened = [("r", level), ("r", "declare c cursor for " + all_rows + " where k<3 order by k"), ("r", "fetch 1 in c")]
+        long = "update iso_pair set payload=repeat('x',5000) where k="
+        closing = [("r", "update iso_pair set v=v+100" + here), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/gone", opened + [("s", "delete from iso_pair where k=1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        yield f"cursor/{label}/went", opened + [("s", long + "2"), ("s", long + "1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+            ("r", "update iso_pair set v=v+100" + here)] + closing
+        yield f"cursor/{label}/went-meanwhile", opened + [("s", long + "2"), ("s", "begin"), ("s", long + "1"),
+            ("r", "@wait update iso_pair set v=v+100" + here), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/went-meanwhile-deleted", opened + [("s", long + "2"), ("s", "begin"), ("s", long + "1"),
+            ("r", "@wait delete from iso_pair where current of c returning ctid is null, v"), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/gone-meanwhile", opened + [("s", "begin"), ("s", "delete from iso_pair where k=1"),
+            ("r", "@wait delete from iso_pair" + here), ("s", "commit"), ("r", "@drain"), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/went-own", [("r", level), ("r", "update iso_pair set v=v+1 where k=2")] + opened[1:] + [
+            ("s", long + "1"), ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+            ("r", "update iso_pair set v=v+100" + here), ("r", "fetch 1 in c")] + closing
+        yield f"cursor/{label}/went-serialized", opened + [("s", long + "2"), ("s", long + "1"),
+            ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"), ("r", "do $$ begin perform 1; end $$"),
+            ("r", "update iso_pair set v=v+100,payload='s'" + here), ("r", "delete from iso_pair" + here), ("r", "commit"), ("s", PAIR)]
+        yield f"cursor/{label}/own-place", opened + [("r", "delete from iso_pair where k=1"),
+            ("r", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        yield f"cursor/{label}/own-place-serialized", [("r", level), ("r", "do $$ begin perform 1; end $$"),
+            ("r", "create temp table iso_t(a int)")] + opened[1:] + [("r", "delete from iso_pair where k=1"),
+            ("r", "insert into iso_pair select k,k,'n' from generate_series(3,8) k")] + closing
+        for lock in ("key share", "no key update"):
+            yield f"cursor/{label}/for-{lock.replace(' ','-')}", [("r", level),
+                ("r", "declare c cursor for " + all_rows + " where k=1 for " + lock), ("r", "fetch 1 in c"),
+                ("s", long + "2"), ("s", "insert into iso_pair select k,k,'n' from generate_series(3,8) k"),
+                ("r", "update iso_pair set v=v+100,payload=repeat('y',6000)" + here), ("r", "update iso_pair set v=v+100" + here),
+                ("r", "commit"), ("s", PAIR)]
     yield "cursor/after-write/for-update", [("r", "begin"), ("r", "update iso_pair set v=v+1 where k=1"),
         ("r", "declare c cursor for " + all_rows + " where k=1 for update"), ("s", other), ("r", "fetch all in c"),
         ("s", "@wait update iso_pair set v=v+1 where k=1"), ("r", "rollback"), ("s", "@drain"), ("w", PAIR)]

@@ -21,9 +21,17 @@ const REST_SECS: u64 = 2;
 const FEW: usize = 2;
 const SHARE: usize = 4;
 
+/// A task as the line knows it. No proof can be made of a static that names
+/// the type of a snapshot.
+trait Shared: Send + Sync {
+    fn help(&self);
+    /// Tells it from the others in the line.
+    fn place(&self) -> usize;
+}
+
 #[derive(Default)]
 struct Line {
-    waiting: VecDeque<Arc<Task>>,
+    waiting: VecDeque<Arc<dyn Shared>>,
     resting: usize,
 }
 
@@ -113,6 +121,10 @@ impl Task {
             part.rows = part.rows.saturating_add(whole.rows);
         }
     }
+}
+
+impl Shared for Task {
+    fn place(&self) -> usize { std::ptr::from_ref(self).addr() }
 
     /// What a helper does, unless the others are done already.
     fn help(&self) {
@@ -145,7 +157,10 @@ pub(super) fn all(engine: &Execution, sweep: Sweep, twigs: Twigs, wanted: &[usiz
     if helpers != 0 { call(&task,helpers); }
     let mine = task.work(own,&|| db.check_cancel());
     if !matches!(mine,Ok(Some(_))) { task.over.store(true,Ordering::Relaxed); }
-    if helpers != 0 { line().waiting.retain(|t| !Arc::ptr_eq(t,&task)); }
+    if helpers != 0 {
+        let place = task.place();
+        line().waiting.retain(|t| t.place() != place);
+    }
     let mut seats = task.seats();
     seats.closed = true;
     while seats.running != 0 { seats = task.done.wait(seats).unwrap_or_else(|e| e.into_inner()); }
@@ -162,7 +177,10 @@ fn call(task: &Arc<Task>, count: usize) {
     let fresh = {
         let mut line = line();
         let resting = line.resting.saturating_sub(line.waiting.len()).min(count);
-        for _ in 0..resting { line.waiting.push_back(task.clone()); }
+        for _ in 0..resting {
+            let shared: Arc<dyn Shared> = task.clone();
+            line.waiting.push_back(shared);
+        }
         count.saturating_sub(resting)
     };
     // Each that wakes up wakes the next one, so that this one can begin.
@@ -179,7 +197,7 @@ fn call(task: &Arc<Task>, count: usize) {
 }
 
 /// Waits for the next task. None if the thread should end.
-fn rest() -> Option<Arc<Task>> {
+fn rest() -> Option<Arc<dyn Shared>> {
     let start = Instant::try_now().ok()?;
     let mut held = line();
     if held.resting >= RESTING { return None; }

@@ -302,6 +302,8 @@ impl Cursors {
         if self.0.unused() { return; }
         self.lock().open.retain(|_, c| {
             let keep = c.pinned || if commit { c.hold } else { !c.current };
+            // Nothing is updated through it any more, and it may stay for long.
+            if let Some(answer) = Arc::get_mut(&mut c.answer) { answer.updatable = None; }
             c.current = false;
             keep
         });
@@ -364,7 +366,8 @@ impl Engine {
             let sources: std::collections::BTreeSet<u32> = rows.iter().flatten().flatten().map(|spot| spot.0).collect();
             let db = self.tx()?;
             let files = sources.into_iter().map(|rel| (rel, db.relation_file(rel))).collect();
-            Ok(Arc::new(current_of::Updatable { tables, locked, rows, files }))
+            let view = db.sighting(locked)?;
+            Ok(Arc::new(current_of::Updatable { tables, locked, rows, files, view }))
         }).transpose()?;
         Ok((Answer { columns, types, values, text, updatable }, backward))
     }
