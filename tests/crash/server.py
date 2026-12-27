@@ -42,7 +42,9 @@ def server(root, stop=signal.SIGTERM, env=None, buffers="2"):
         proc = subprocess.Popen([*cmd, root / "db", *archive], stdout=out, stderr=out,
                                 env=None if env is None else {**os.environ, **env})
         try:
-            deadline = time.monotonic() + 60
+            # With two buffers, taking back many index pairs syncs the log for
+            # almost every page: 15,000 took 36 s on a busy machine.
+            deadline = time.monotonic() + 300
             while proc.poll() is None and time.monotonic() < deadline:
                 if b"listening on" in log.read_bytes():
                     break
