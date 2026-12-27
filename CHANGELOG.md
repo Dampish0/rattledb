@@ -6,7 +6,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ## [0.5.1-alpha] - 2026-12-27
 
-This release corrects wrong results of 0.5.0.
+This release closes a hole in row-level security, starts again after a crash that older versions could not recover from, and corrects wrong results.
 
 ### Fixed
 
