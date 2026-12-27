@@ -2520,3 +2520,143 @@ fn a_checkpoint_counts_when_it_is_written() {
     let tx = ok(db.begin());
     assert!(ok(tx.get(rel, tid)) == Some(row(1)) && ok(tx.scan(rel)).len() == 202);
 }
+
+/// Which pages of rows the log has whole from `from` on.
+fn imaged(db: &Store, dir: &str, from: u64) -> Vec<(u32, u32)> {
+    ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
+    let mut reader = ok(wal::Reader::with_segment_size(dir, from, 1 << 24));
+    let mut found = Vec::new();
+    while let Some((_, record)) = ok(reader.next_record()) {
+        if let Kind::PageRedo { rel, page_no, payload } = record.kind {
+            if payload.len() > 8000 { found.push((rel, page_no)); }
+        }
+    }
+    found
+}
+
+/// Records of whole pages are made before a transaction's turn comes. They are
+/// used if the page is still the same then, and no page is logged twice.
+#[test]
+fn images_made_beforehand() {
+    use std::io::{Seek, Write};
+    let dir = scratch("beforehand");
+    let db = roomy(&dir);
+    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text("w".repeat(len))];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    // Two on each page.
+    let mut rows: Vec<(Tid, Vec<Value>)> = (0..10).map(|n| (ok(tx.insert(rel, &wide(n, 3500))), wide(n, 3500))).collect();
+    ok(tx.commit());
+    let at = |rows: &Vec<(Tid, Vec<Value>)>, n: usize| rows.get(n).map(|r| r.0).unwrap_or_default();
+    assert!((0..10).all(|n| at(&rows, n).0 == n as u32 / 2));
+    let mut csn = 0;
+    let mut start = || { csn += 1; definer(&db, &image(&db, csn)) };
+    let put = |mut tx: Txn| {
+        let from = ok(db.inner.wal.end_lsn());
+        let mut writer = ok(db.begin());
+        writer.take_prebuilt(&mut tx);
+        ok(tx.replay(&mut writer, &mut []));
+        ok(writer.commit());
+        imaged(&db, &dir, from)
+    };
+    let same = |rows: &Vec<(Tid, Vec<Value>)>| {
+        let mut rows = rows.clone();
+        rows.sort_by_key(|r| r.0);
+        let tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)) == rows);
+    };
+    let made = |tx: &Txn| tx.images.iter().map(|r| (r.rel, r.n)).collect::<Vec<_>>();
+    ok(db.checkpoint());
+
+    // Both rows of a page, and one of another.
+    let mut tx = start();
+    for n in [0, 1, 2] { rows[n].1 = wide(50 + n as i32, 3500); ok(tx.update(rel, at(&rows, n), &rows[n].1)); }
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 0), (rel, 1)]);
+    assert!(put(tx) == vec![(rel, 0), (rel, 1)]);
+    assert!([0, 1].iter().all(|n| ok(db.inner.lock()).dirty.contains_key(&(rel, *n))));
+    same(&rows);
+
+    // They are logged already.
+    let mut tx = start();
+    rows[0].1 = wide(60, 3400);
+    ok(tx.update(rel, at(&rows, 0), &rows[0].1));
+    db.warm(&mut tx);
+    assert!(made(&tx).is_empty() && put(tx).is_empty());
+    same(&rows);
+
+    // Another commit changes the page in between, and logs it whole.
+    let mut tx = start();
+    rows[4].1 = wide(70, 3500);
+    ok(tx.update(rel, at(&rows, 4), &rows[4].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 2)]);
+    let mut other = ok(db.begin());
+    rows[5].1 = wide(71, 3500);
+    ok(other.update(rel, at(&rows, 5), &rows[5].1));
+    ok(other.commit());
+    assert!(put(tx).is_empty());
+    same(&rows);
+
+    // The same, but a checkpoint follows, after which it is needed again.
+    let mut tx = start();
+    rows[6].1 = wide(80, 3500);
+    ok(tx.update(rel, at(&rows, 6), &rows[6].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 3)]);
+    let mut other = ok(db.begin());
+    rows[7].1 = wide(81, 3500);
+    ok(other.update(rel, at(&rows, 7), &rows[7].1));
+    ok(other.commit());
+    ok(db.checkpoint());
+    assert!(put(tx) == vec![(rel, 3)]);
+    same(&rows);
+
+    // A row that has no room any more leaves its page.
+    ok(db.checkpoint());
+    let mut tx = start();
+    rows[8].1 = wide(90, 7000);
+    ok(tx.update(rel, at(&rows, 8), &rows[8].1));
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 4)]);
+    assert!(put(tx).iter().filter(|p| **p == (rel, 4)).count() == 1);
+    let place = ok(ok(db.begin()).scan(rel)).into_iter().find(|r| r.1 == rows[8].1).map(|r| r.0);
+    rows[8].0 = place.unwrap_or_default();
+    assert!(rows[8].0.0 > 4);
+    same(&rows);
+
+    // The table gets another file. The record is of the old one.
+    let mut tx = start();
+    ok(tx.update(rel, at(&rows, 2), &wide(1, 3500)));
+    ok(db.checkpoint());
+    db.warm(&mut tx);
+    assert!(made(&tx) == vec![(rel, 1)]);
+    let mut other = ok(db.begin());
+    ok(other.clear_stored(rel));
+    let from = ok(db.inner.wal.end_lsn());
+    other.take_prebuilt(&mut tx);
+    assert!(tx.replay(&mut other, &mut []).is_err());
+    ok(other.abort());
+    assert!(!imaged(&db, &dir, from).contains(&(rel, 1)));
+    drop(tx);
+    same(&rows);
+
+    // A checkpoint comes in between, and then the power fails while the page
+    // is written: it is the record made beforehand that brings it back.
+    let mut tx = start();
+    rows[2].1 = wide(100, 3500);
+    ok(tx.update(rel, at(&rows, 2), &rows[2].1));
+    db.warm(&mut tx);
+    ok(db.checkpoint());
+    assert!(put(tx) == vec![(rel, 1)]);
+    drop(db);
+    let mut file = ok(fs::OpenOptions::new().write(true).open(format!("{}/base/{}", dir, rel)));
+    ok(file.seek(std::io::SeekFrom::Start(8192)));
+    ok(file.write_all(&[255; 4096]));
+    drop(file);
+    let db = roomy(&dir);
+    let tx = ok(db.begin());
+    rows.sort_by_key(|r| r.0);
+    assert!(ok(tx.scan(rel)) == rows);
+}

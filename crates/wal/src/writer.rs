@@ -72,6 +72,9 @@ struct Waiter {
     bell: Arc<Bell>,
 }
 
+/// Memory of the log's buffer up to this size is used again.
+const SPARE: usize = 1024 * 1024;
+
 /// A commit decision of either version, recognised by kind, not size.
 fn decision(kind: &Kind) -> bool {
     matches!(kind, Kind::Commit | Kind::CommitAt(_) | Kind::Abort)
@@ -90,6 +93,9 @@ struct Flight {
 struct State {
     // The records from `written` to `end`.
     pending: Vec<u8>,
+    // Empty, with the memory of what was written last. Otherwise `pending`
+    // would grow from nothing after each write, and copy itself each time.
+    spare: Vec<u8>,
     end: Lsn,
     // Up to here the log is on disk for good.
     flushed: Lsn,
@@ -240,7 +246,7 @@ impl Wal {
         Ok(Wal {
             segments,
             state: Mutex::new(State {
-                pending: Vec::new(), end, flushed: end, written: end, writing: false, waiting: Vec::new(), failed: None, calls: 0,
+                pending: Vec::new(), spare: Vec::new(), end, flushed: end, written: end, writing: false, waiting: Vec::new(), failed: None, calls: 0,
                 flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
                 last_commit, open: None,
             }),
@@ -305,6 +311,18 @@ impl Wal {
     pub fn append_at(&self, rec: &Record) -> Result<(Lsn, Lsn), SqlError> {
         let (start, end, _) = self.append_noting(rec, None)?;
         Ok((start, end))
+    }
+
+    /// Append two records in one step, so that no other comes between them:
+    /// how to undo a change, and the change. Neither ends a transaction.
+    /// Returns where the first one starts and ends, and where the second ends.
+    pub fn append_two(&self, first: &Record, second: &Record) -> Result<(Lsn, Lsn, Lsn), SqlError> {
+        if decision(&first.kind) || decision(&second.kind) { return Err(invalid("a commit is logged alone")); }
+        let mut bytes = Vec::new();
+        let len = first.encode_onto(&mut bytes)?;
+        second.encode_onto(&mut bytes)?;
+        let (start, end, _) = self.add(&bytes, None, None)?;
+        Ok((start, advance(start, len)?, end))
     }
 
     /// The record's start and end, and the last commit time through it,
@@ -474,7 +492,8 @@ impl Wal {
         if state.pending.is_empty() { return Ok(state); }
         let start = state.written;
         let target = state.end;
-        let batch = std::mem::take(&mut state.pending);
+        let spare = std::mem::take(&mut state.spare);
+        let mut batch = std::mem::replace(&mut state.pending, spare);
         state.lone = false;
         let mut open = state.open.take();
         drop(state);
@@ -483,6 +502,10 @@ impl Wal {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         state.calls = state.calls.saturating_add(calls);
         state.open = open;
+        if batch.capacity() <= SPARE {
+            batch.clear();
+            state.spare = batch;
+        }
         match result {
             Ok(()) => state.written = target,
             Err(e) => if state.failed.is_none() { state.failed = Some(e); },
@@ -508,7 +531,7 @@ mod tests {
     fn waiter(lsn: Lsn, durable: bool) -> Waiter { Waiter { lsn, durable, bell: Arc::new(Bell::default()) } }
 
     fn state(flushed: Lsn, written: Lsn, waiting: Vec<Waiter>) -> State {
-        State { pending: Vec::new(), end: 100, flushed, written, writing: true, waiting, failed: None, calls: 0,
+        State { pending: Vec::new(), spare: Vec::new(), end: 100, flushed, written, writing: true, waiting, failed: None, calls: 0,
             flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
             last_commit: None, open: None }
     }

@@ -209,6 +209,15 @@ pub(crate) fn insert_at(p: &mut Page, slot: u16, bytes: &[u8]) -> Result<Option<
     Ok(Some(slot))
 }
 
+/// The slot that a row of `len` bytes gets if the page needn't be packed for it.
+pub(crate) fn vacancy(p: &Page, len: usize) -> Result<Option<u16>, SqlError> {
+    let h = layout(p)?;
+    let slot = candidate(p, h);
+    let line = if slot == count(h) { LINE } else { 0 };
+    let lower = (h.lower as usize).saturating_add(line);
+    Ok(if lower.saturating_add(len) <= h.upper as usize { Some(slot) } else { None })
+}
+
 /// A page with one row, given in pieces. `flags` say who owns the page.
 pub fn single(flags: u8, pieces: &[&[u8]]) -> Result<Box<Page>, SqlError> {
     let len = pieces.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));

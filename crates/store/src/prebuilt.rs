@@ -82,8 +82,11 @@ impl Txn {
         self.prebuilt = self.loads(store, helpers).ok();
     }
 
-    /// Have what `prebuild` made for `from`.
-    pub fn take_prebuilt(&mut self, from: &mut Txn) { self.prebuilt = from.prebuilt.take(); }
+    /// Have what `prebuild` and `Store::warm` made for `from`.
+    pub fn take_prebuilt(&mut self, from: &mut Txn) {
+        self.prebuilt = from.prebuilt.take();
+        self.images = std::mem::take(&mut from.images);
+    }
 
     fn loads(&self, db: &Store, helpers: usize) -> Result<Prebuilt, SqlError> {
         let (log, edits) = (&self.private.log, &self.private.edits);

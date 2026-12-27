@@ -63,8 +63,11 @@ obsolete segments once retention tracking exists. No recycling.
 
 ## Durability
 
-The flush leader takes the pending bytes under a mutex and releases it before
-I/O, so other threads can append while it writes. A segment that is full by
+`append_two` adds two records that belong together under one lock, with nothing
+between them. Neither may end a transaction. The flush leader takes the pending
+bytes under a mutex and releases it before I/O, so other threads can append
+while it writes. It brings the buffer back empty, for the next bytes, if that is
+no larger than 1 MiB. A segment that is full by
 then is synced at once, and so is the directory after a new name. Then the
 leader syncs the newest segment. When the sync is done, it names the next
 leader, for all whose records it didn't write, and it tells each waiter what

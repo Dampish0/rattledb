@@ -246,8 +246,9 @@ forced to disk (`rattled/src/settle.rs`). Under the lease it installs its
 rows, logs its decision and puts its sealed root in a queue. Then it gives
 the lease back, so the next commit can be installed on top of it, and one
 sync covers all that have been logged by then. What needs no order happens
-outside the lease: the pages of the changed rows are loaded before it, and the
-transaction's private copies are freed after it. After the sync the queued
+outside the lease: the pages of the changed rows are loaded before it, with the
+log records of those that must be [logged whole](storage.md#pages-before-the-gate),
+and the transaction's private copies are freed after it. After the sync the queued
 roots are published in the order of the log.
 
 Until then nobody sees the commit: readers get the last published root, its

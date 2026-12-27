@@ -17,7 +17,7 @@
 //! counter; a database copy starts from the template's live value.
 use crate::{corrupt, decode_row, encode_row, recovery, Shared, State, Store};
 use std::sync::Arc;
-use storage::Heap;
+use storage::{Heap, Page, PageOp, Tid};
 use types::{SqlError, Value};
 use wal::Record;
 
@@ -112,7 +112,7 @@ pub(crate) fn copy_live(db: &Shared, s: &mut State, source: u32, target: u32) ->
     let heap = s.heaps.get(&target).cloned().ok_or_else(corrupt)?;
     let row = encode_row(&[Value::Int8(live.0), Value::Bool(live.1)])?;
     let dirty = &mut s.dirty;
-    heap.edit(Some((0, 0)), Some(&row), &mut |tid, _, op| {
+    heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
         if tid != (0, 0) { return Err(corrupt()); }
         let last = db.wal.append(&Record::new(0, 0, recovery::page_record(target, 0, op)))?;
         dirty.entry((target, 0)).or_insert(last);
@@ -132,7 +132,7 @@ pub(crate) fn settle(db: &Shared, s: &mut State) -> Result<(), SqlError> {
         if c.counter.log == 0 || !heaps.get(&rel).map_or(false, |h| Arc::ptr_eq(h, &c.heap)) { continue; }
         let row = encode_row(&[Value::Int8(c.counter.value), Value::Bool(c.counter.called)])?;
         let mut last = 0;
-        c.heap.edit(Some((0, 0)), Some(&row), &mut |tid, _, op| {
+        c.heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
             if tid != (0, 0) { return Err(corrupt()); }
             last = db.wal.append(&Record::new(0, 0, recovery::page_record(rel, 0, op)))?;
             dirty.entry((rel, 0)).or_insert(last);
@@ -205,7 +205,7 @@ impl Sequencer {
             if let Some((value, called)) = log {
                 let row = encode_row(&[Value::Int8(value), Value::Bool(called)])?;
                 let dirty = &mut s.dirty;
-                heap.edit(Some((0, 0)), Some(&row), &mut |tid, _, op| {
+                heap.edit(Some((0, 0)), Some(&row), &mut |tid: Tid, _: &Page, op: &PageOp| {
                     if tid != (0, 0) { return Err(corrupt()); }
                     last = db.wal.append(&Record::new(0, 0, recovery::page_record(phys, 0, op)))?;
                     dirty.entry((phys, 0)).or_insert(last);

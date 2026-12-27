@@ -29,7 +29,8 @@ const POLL_MS: u64 = 10;
 
 /// A transaction that is ready to be installed.
 pub(super) struct Order {
-    pub(super) db: Engine,
+    // It is large, and moves from hand to hand under the lease.
+    pub(super) db: Box<Engine>,
     /// The definitions that it is bound to (see `Published`).
     pub(super) version: u64,
     pub(super) cluster: u64,
@@ -39,7 +40,7 @@ pub(super) struct Order {
 
 /// What became of it.
 pub(super) struct Reply {
-    pub(super) db: Engine,
+    pub(super) db: Box<Engine>,
     pub(super) version: u64,
     pub(super) cluster: u64,
     /// The end of the log before it was installed.

@@ -3,10 +3,11 @@
 use crate::leaves::Keys;
 use crate::snapshot::Edit;
 use crate::{codec, corrupt, decode_row, encode_row, recovery, spaces::Ddl, Shared, State, Tid, SYSTEM, SHARED_SPACE};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use storage::{apply, Heap};
+use storage::{apply, EditLog, Heap, Page, PageOp};
 use types::{SqlError, Value};
-use wal::{Kind, Record};
+use wal::{Kind, PageFrame, Record};
 
 pub(crate) struct Step {
     start: u64,
@@ -31,6 +32,77 @@ impl Step {
     }
     pub(crate) fn pairs(start: u64, prev: u64, undo: Vec<u8>, from: Vec<(Tid, Arc<Vec<Value>>)>) -> Step {
         Step { start, prev, before: Undo::Pairs(undo, from), ddl: None }
+    }
+}
+
+/// The record of a whole page, made before whoever changes the page has the
+/// installer lease. It is good as long as the page has this LSN.
+pub(crate) struct Ready {
+    pub(crate) rel: u32,
+    pub(crate) n: u32,
+    pub(crate) lsn: u64,
+    pub(crate) frame: PageFrame,
+}
+
+/// How the log tells of one change of a page.
+enum Logged { Page(PageFrame), Change(Record) }
+
+/// Logs one edit of a heap, and before that how to undo it.
+struct Noting<'a> {
+    tx: &'a mut Txn,
+    db: &'a Shared,
+    dirty: &'a mut BTreeMap<(u32, u32), u64>,
+    rel: u32,
+    /// The slot whose earlier state was logged last.
+    previous: Option<Tid>,
+    /// This one must start a row (crate::spill).
+    start: Option<Tid>,
+}
+
+impl EditLog for Noting<'_> {
+    fn image(&mut self, n: u32, lsn: u64) -> Result<Option<u64>, SqlError> {
+        let Some(i) = self.tx.images.iter().position(|r| r.rel == self.rel && r.n == n) else { return Ok(None); };
+        let ready = self.tx.images.swap_remove(i);
+        // Another commit was faster.
+        if ready.lsn != lsn { return Ok(None); }
+        let end = self.db.wal.append_page(&ready.frame)?;
+        self.dirty.entry((self.rel, n)).or_insert(end);
+        Ok(Some(end))
+    }
+
+    fn change(&mut self, tid: Tid, page: &Page, op: &PageOp) -> Result<u64, SqlError> {
+        // An image is encoded without a copy in between.
+        let logged = match op {
+            PageOp::FullImage(p) => Logged::Page(PageFrame::new(self.rel, tid.0, storage::IMAGE, p.as_slice())?),
+            _ => Logged::Change(Record::new(0, 0, recovery::page_record(self.rel, tid.0, op))),
+        };
+        let mut done = None;
+        if self.previous != Some(tid) {
+            let before = recovery::Before::capture(self.rel, tid, page)?;
+            if self.start == Some(tid) && before.row().map_or(true, crate::spill::is_part) {
+                return Err(SqlError::new("02000", "heap tuple not found".to_string()));
+            }
+            let prev = self.tx.last;
+            let undo = Record::new(self.tx.xid, prev, before.logical());
+            let (start, end) = match &logged {
+                Logged::Page(_) => self.db.wal.append_at(&undo)?,
+                Logged::Change(redo) => {
+                    let (start, end, last) = self.db.wal.append_two(&undo, redo)?;
+                    done = Some(last);
+                    (start, end)
+                }
+            };
+            self.tx.last = end;
+            self.tx.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
+            self.previous = Some(tid);
+        }
+        let end = match (done, &logged) {
+            (Some(end), _) => end,
+            (None, Logged::Page(frame)) => self.db.wal.append_page(frame)?,
+            (None, Logged::Change(redo)) => self.db.wal.append(redo)?,
+        };
+        self.dirty.entry((self.rel, tid.0)).or_insert(end);
+        Ok(end)
     }
 }
 
@@ -89,6 +161,8 @@ pub struct Txn {
     pub helpers: usize,
     /// What was made of its private set before the installer lease.
     pub(crate) prebuilt: Option<crate::prebuilt::Prebuilt>,
+    /// Records of whole pages for the same purpose.
+    pub(crate) images: Vec<Ready>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -156,7 +230,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
-            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None }
+            outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
     }
 
     /// Readers deliberately have no capability to access the live store.
@@ -165,7 +239,7 @@ impl Txn {
         Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
-            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None }
+            denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new() }
     }
 
     /// What this transaction reads from, its own changes included, for
@@ -283,16 +357,23 @@ impl Txn {
         let tid = if rel == SYSTEM {
             self.edit_tuple(db, s, rel, target, row)?
         } else {
-            let old = match target {
-                Some(tid) => crate::spill::parts(&*heap(s, rel)?, tid)?,
-                None => Vec::new(),
-            };
-            let tid = match row {
-                Some(row) => {
-                    let first = crate::spill::pack(row, |part| self.edit_tuple(db, s, rel, None, Some(part)))?;
-                    self.edit_tuple(db, s, rel, target, Some(&first))?
+            let long = match row {
+                Some(row) if row.len() > storage::heap_page::MAX_TUPLE_SIZE => {
+                    // Nothing is written if there is no such row.
+                    if let Some(tid) = target { crate::spill::parts(&*heap(s, rel)?, tid)?; }
+                    Some(crate::spill::pack(row, |part| self.edit_tuple(db, s, rel, None, Some(part)))?)
                 }
-                None => self.edit_tuple(db, s, rel, target, None)?,
+                _ => None,
+            };
+            let first = self.steps.len();
+            let tid = self.edit_noting(db, s, rel, target, long.as_deref().or(row), target)?;
+            // The first step is about the slot that the row was in.
+            let old = match self.steps.get(first).map(|step| &step.before) {
+                Some(Undo::Heap(before)) if target == Some(before.tid) => match before.row() {
+                    Some(tuple) if crate::spill::is_long(tuple) => crate::spill::parts_of(&*heap(s, rel)?, tuple)?,
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
             };
             for part in old { self.edit_tuple(db, s, rel, Some(part), None)?; }
             tid
@@ -325,27 +406,22 @@ impl Txn {
     /// Change one tuple, logging how to undo it first.
     pub(crate) fn edit_tuple(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>)
         -> Result<Tid, SqlError> {
-        let mut previous = None;
-        let result = heap(s, rel)?.edit(target, tuple, &mut |tid, page, op| {
-            if previous != Some(tid) {
-                let before = recovery::Before::capture(rel, tid, page)?;
-                let prev = self.last;
-                let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, before.logical()))?;
-                self.last = end;
-                self.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
-                previous = Some(tid);
-            }
-            let redo = recovery::page_record(rel, tid.0, op);
-            let end = db.wal.append(&Record::new(0, 0, redo))?;
-            s.dirty.entry((rel, tid.0)).or_insert(end);
-            Ok(end)
-        });
+        self.edit_noting(db, s, rel, target, tuple, None)
+    }
+
+    /// The same. If there is a tuple at `start`, it must start a row.
+    fn edit_noting(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>, start: Option<Tid>)
+        -> Result<Tid, SqlError> {
+        let table = heap(s, rel)?;
+        let mut log = Noting { tx: self, db, dirty: &mut s.dirty, rel, previous: None, start };
+        let result = table.edit(target, tuple, &mut log);
+        let previous = log.previous;
         s.active = Some((self.xid, self.last));
         if result.is_err() && previous.is_some() {
             // A prefix can have reached WAL even though Heap published nothing.
             self.failed = true;
         }
-        Ok(result?.0)
+        result
     }
 
     /// The id that stamps rows this transaction writes.

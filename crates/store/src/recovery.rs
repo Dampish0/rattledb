@@ -8,7 +8,8 @@ use types::SqlError;
 use wal::{Body, Kind, Record, RecoveryHandler, View};
 
 pub(crate) fn page_record(rel: u32, page_no: u32, op: &PageOp) -> Kind {
-    let mut payload = Vec::new();
+    let row = match op { PageOp::Insert { tuple, .. } | PageOp::Update { tuple, .. } => tuple.len(), _ => 0 };
+    let mut payload = Vec::with_capacity(row.saturating_add(8));
     op.encode(&mut payload);
     Kind::PageRedo { rel, page_no, payload }
 }
@@ -55,7 +56,8 @@ impl Before {
             for slot in used { payload.extend_from_slice(&slot.to_le_bytes()); }
             return Kind::Logical { payload };
         }
-        let mut payload = vec![if self.row.is_some() { 2 } else { 1 }];
+        let mut payload = Vec::with_capacity(self.row.as_ref().map_or(0, |r| r.len()).saturating_add(13));
+        payload.push(if self.row.is_some() { 2 } else { 1 });
         payload.extend_from_slice(&self.rel.to_le_bytes());
         payload.extend_from_slice(&self.tid.0.to_le_bytes());
         payload.extend_from_slice(&self.tid.1.to_le_bytes());

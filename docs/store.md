@@ -198,7 +198,10 @@ a log that holds them.
 The transaction links each row change to the preceding logical record or
 CLR. A page move has two changes. Heap callbacks append logical undo once
 per changed page before its xid-zero PageRedo operations, even for full
-images. A failed append can leave any prefix. Undo restores the original
+images. It and the first of these go to the log in one step
+(`Wal::append_two`) unless that is an image. An image made
+[before the lease](storage.md#pages-before-the-gate) shows the page before the
+change and comes first of all. A failed append can leave any prefix. Undo restores the original
 slot and releases an appended line pointer so a previous shrink can be
 undone. Both a missing forward change and a repeated inverse are safe.
 

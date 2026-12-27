@@ -1025,10 +1025,10 @@ impl<'a> Batch<'a> {
         } else { None };
         db.warm();
         let db = self.db.take().ok_or_else(missing)?;
-        let order = Order { db, version: self.version, cluster: self.cluster, ssi };
+        let order = Order { db: Box::new(db), version: self.version, cluster: self.cluster, ssi };
         let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
         let reply = self.shared.together(&self.space, order, check);
-        self.db = Some(reply.db);
+        self.db = Some(*reply.db);
         (self.version,self.cluster) = (reply.version,reply.cluster);
         let Some(result) = reply.result else { return Ok(None); };
         if reply.resolved { self.sxid = None; }

@@ -13,6 +13,7 @@ use crate::leaves::{Keys,Meter};
 use locks::{Client,Resource};
 use types::Value;
 use crate::Counter;
+use crate::txn::Ready;
 
 /// Fewer edits than this are staged again on a new root one by one.
 const LARGE: usize = 32;
@@ -143,12 +144,20 @@ fn identity(root:Option<&SnapshotGuard>,rel:u32,tid:Tid) -> Option<crate::RowId>
 
 /// One of so many frames of the pool is for the pages of one commit.
 const SHARE: usize = 16;
+/// So many pages of one commit are logged whole from what `warm` made of them.
+/// It holds the records until the commit is installed, which takes longer the
+/// more it changes.
+const IMAGES: usize = 32;
 
 impl Store {
     /// Load the pages of the rows that `tx` changed in its private set, so
     /// that its installation finds them in memory. It holds the locks on
-    /// their tables, so none of them goes away meanwhile.
-    pub fn warm(&self,tx:&Txn) {
+    /// their tables, so none of them goes away meanwhile. The pages that no
+    /// commit changed since the last checkpoint must be logged whole, and
+    /// those records are made here too: with its checksum, one takes longer
+    /// than all else that the installation has to do for a short commit.
+    pub fn warm(&self,tx:&mut Txn) {
+        tx.images.clear();
         let db = &self.inner;
         let most = db.pool.frames() / SHARE;
         let mut pages = BTreeSet::new();
@@ -161,7 +170,13 @@ impl Store {
             if let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) { pages.insert((phys,tid.0)); }
             if pages.len() >= most { break; }
         }
-        for (rel,n) in pages { db.pool.warm(rel,n); }
+        for (rel,n) in pages {
+            db.pool.warm(rel,n);
+            if tx.images.len() >= IMAGES { continue; }
+            let Some(p) = db.pool.unlogged(rel,n) else { continue; };
+            let Ok(frame) = wal::PageFrame::new(rel,n,storage::IMAGE,p.as_slice()) else { continue; };
+            tx.images.push(Ready { rel, n, lsn: storage::page::lsn(&p), frame });
+        }
     }
 }
 

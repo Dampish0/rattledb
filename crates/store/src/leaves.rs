@@ -89,6 +89,8 @@ pub(crate) trait Entry: Clone {
     fn weight(&self) -> usize;
     /// The number of the change that made it, 0 where nobody asks.
     fn version(&self) -> u64;
+    /// Go on as what `old` was, whose place it takes: a row keeps its number.
+    fn succeed(&mut self, _old: &Self) {}
     /// What it has in a buffer.
     fn bytes(&self) -> Option<&Bytes>;
     /// Have the same bytes in another buffer.
@@ -150,6 +152,7 @@ impl Entry for RowEntry {
     fn key(&self) -> &Tid { &self.0 }
     fn weight(&self) -> usize { self.1.2.len().saturating_add(64) }
     fn version(&self) -> u64 { self.1.1 }
+    fn succeed(&mut self, old: &RowEntry) { self.1.0 = old.1.0; }
     fn bytes(&self) -> Option<&Bytes> { Some(&self.1.2) }
     fn put(&mut self, bytes: Bytes) { self.1.2 = bytes; }
     fn write(&self, out: &mut Vec<u8>) {
@@ -540,8 +543,9 @@ impl<T: Entry> Leaf<T> {
     }
 
     /// Replace, add or take away the entry under `key`. Returns the one before,
-    /// and whether the last key is another one now.
-    fn edit(&mut self, key: &T::Key, value: Option<T>) -> Result<(Option<T>,bool),SqlError> {
+    /// and whether the last key is another one now. With `heir` the new entry
+    /// goes on as the one before (`Entry::succeed`).
+    fn edit(&mut self, key: &T::Key, value: Option<T>, heir: bool) -> Result<(Option<T>,bool),SqlError> {
         // One from another leaf would keep that one's buffer.
         let mut value = value;
         if let Some(e) = &mut value {
@@ -562,7 +566,11 @@ impl<T: Entry> Leaf<T> {
             before = vector(items);
             let items = Arc::make_mut(items);
             let old = match (items.binary_search_by(|e| e.key().cmp(key)),value) {
-                (Ok(n),Some(v)) => Some(std::mem::replace(items.get_mut(n).ok_or_else(corrupt)?,v)),
+                (Ok(n),Some(mut v)) => {
+                    let place = items.get_mut(n).ok_or_else(corrupt)?;
+                    if heir { v.succeed(place); }
+                    Some(std::mem::replace(place,v))
+                }
                 (Ok(n),None) if n < items.len() => Some(items.remove(n)),
                 (Err(n),Some(v)) if n <= items.len() => { items.insert(n,v); None }
                 _ => return Err(corrupt()),
@@ -580,6 +588,7 @@ impl<T: Entry> Leaf<T> {
             let old = match body.notes.binary_search_by(|e| e.0.cmp(key)) {
                 Ok(n) => {
                     let note = body.notes.get_mut(n).ok_or_else(corrupt)?;
+                    if let (true,Some(new),Some(old)) = (heir,&mut value,&note.1) { new.succeed(old); }
                     let old = std::mem::replace(&mut note.1,value);
                     gone = old.as_ref().map_or(0,own);
                     if !come && old.is_none() { return Err(corrupt()); }
@@ -588,6 +597,7 @@ impl<T: Entry> Leaf<T> {
                 }
                 Err(n) => {
                     let old = below.cloned();
+                    if let (true,Some(new),Some(old)) = (heir,&mut value,&old) { new.succeed(old); }
                     if !come && old.is_none() { return Err(corrupt()); }
                     // The next copy wouldn't have room for more either.
                     body.notes.reserve_exact(1);
@@ -1294,6 +1304,17 @@ impl<T: Entry> Pages<T> {
 
     /// Replace, add or take away the entry under `key`; the one before.
     pub(crate) fn change(&mut self, key: &T::Key, value: Option<T>, home: &Home) -> Result<Option<T>,SqlError> {
+        self.alter(key,value,false,home)
+    }
+
+    /// Put `value` in the place of an entry, as which it goes on
+    /// (`Entry::succeed`): one way down instead of two. Returns the one before.
+    /// If there was none, that is an error, and these pages are of no use any more.
+    pub(crate) fn renew(&mut self, key: &T::Key, value: T, home: &Home) -> Result<T,SqlError> {
+        self.alter(key,Some(value),true,home)?.ok_or_else(corrupt)
+    }
+
+    fn alter(&mut self, key: &T::Key, value: Option<T>, heir: bool, home: &Home) -> Result<Option<T>,SqlError> {
         // Nothing is ever handed out of a private set.
         if home.cache.is_none() { self.made.clear(); }
         let Some(end) = self.twigs.len().checked_sub(1) else {
@@ -1323,7 +1344,7 @@ impl<T: Entry> Pages<T> {
         }
         let leaf = Arc::get_mut(slot).ok_or_else(corrupt)?;
         let version = value.as_ref().map_or(0, |e| e.version());
-        let (old,ends) = leaf.edit(key,value)?;
+        let (old,ends) = leaf.edit(key,value,heir)?;
         if leaf.len == 0 {
             twig.leaves.cut(i);
             if twig.leaves.len() == 0 { twigs.cut(at); return Ok(old); }
@@ -2101,5 +2122,36 @@ mod tests {
         }
         let rest = list.split(150);
         assert!(rest.len() == 50 && list.len() == 150 && list.all().iter().map(|p| **p).eq(model[..150].iter().copied()));
+    }
+
+    /// A row that takes another one's place keeps its number, whether the
+    /// leaf is shared or not, and the image before has the old one.
+    #[test]
+    fn renewed_rows_keep_their_number() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let row = |n: u32, slot: u64, version: u64| -> RowEntry {
+            ((n, 1), (RowId { incarnation: 1, generation: 1, slot }, version, Bytes::whole(Arc::new(vec![1; n as usize % 90]))))
+        };
+        let mut pages: Pages<RowEntry> = Pages::default();
+        for n in 0..1000 { assert!(pages.change(&(n, 1), Some(row(n, u64::from(n) + 7, 1)), &home).is_ok()); }
+        let mut versions = vec![1u64; 1000];
+        for round in 2..400u64 {
+            let before = pages.clone();
+            // The same leaf again and again, so that its notes are placed too.
+            for n in [round as u32 % 1000, 500 + round as u32 % 3, 500 + round as u32 % 3] {
+                let old = pages.renew(&(n, 1), row(n, 0, round), &home).unwrap();
+                assert!(old.1.0.slot == u64::from(n) + 7 && old.1.1 == versions[n as usize]);
+                versions[n as usize] = round;
+            }
+            let n = 500 + round as u32 % 3;
+            assert!(before.get(&(n, 1)).unwrap().unwrap().1.1 < round);
+        }
+        for n in 0..1000u32 {
+            assert!(pages.get(&(n, 1)).unwrap() == Some(row(n, u64::from(n) + 7, versions[n as usize])));
+        }
+        assert!(pages.clone().renew(&(5, 2), row(5, 0, 1), &home).is_err());
+        drop(pages);
+        assert!(meter.live() == 0);
     }
 }
