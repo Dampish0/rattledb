@@ -56,7 +56,7 @@ pub(crate) struct Strips<T: Entry> {
     leaves: Vec<Weak<Leaf<T>>>,
     /// The list that these were, and which of its parts others stood in for.
     /// Nobody can change it or make another at its address as long as this is here.
-    list: Weak<Vec<Arc<Leaf<T>>>>,
+    list: Weak<super::Parts<Leaf<T>>>,
     fresh: Vec<usize>,
     /// The first row of each leaf, and the end of the last.
     starts: Vec<usize>,

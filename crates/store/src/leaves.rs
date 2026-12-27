@@ -11,7 +11,7 @@ use columns::Column;
 use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 mod strips;
 pub(crate) use strips::Run;
 pub use strips::{Hints, Whole};
@@ -96,6 +96,11 @@ pub(crate) trait Entry: Clone {
     fn succeed(&mut self, _old: &Self) {}
     /// What it has in a buffer.
     fn bytes(&self) -> Option<&Bytes>;
+    /// A number that never falls from one key to a later one.
+    fn head(key: &Self::Key) -> u64;
+    /// About where the key with the head `x` is among `n` entries, if the last
+    /// one has the head `hi` and the one before the first has `lo`.
+    fn guess(lo: u64, hi: u64, n: usize, x: u64) -> usize;
     /// Have the same bytes in another buffer.
     fn put(&mut self, bytes: Bytes);
     fn write(&self, out: &mut Vec<u8>);
@@ -163,6 +168,18 @@ impl Entry for RowEntry {
     fn version(&self) -> u64 { self.1.1 }
     fn succeed(&mut self, old: &RowEntry) { self.1.0 = old.1.0; }
     fn bytes(&self) -> Option<&Bytes> { Some(&self.1.2) }
+    #[inline]
+    fn head(key: &Tid) -> u64 { u64::from(key.0) << 16 | u64::from(key.1) }
+    /// The rows of a table that was loaded fill page after page, each with as
+    /// many as the others.
+    #[inline]
+    fn guess(lo: u64, hi: u64, n: usize, x: u64) -> usize {
+        let (first,slot) = (lo >> 16,lo & 0xffff);
+        let pages = (hi >> 16).saturating_sub(first);
+        let each = (n as u64).saturating_add(slot).saturating_sub(hi & 0xffff).checked_div(pages).unwrap_or(0);
+        let place = (x >> 16).saturating_sub(first).saturating_mul(each).saturating_add(x & 0xffff);
+        place.saturating_sub(slot).saturating_sub(1) as usize
+    }
     fn put(&mut self, bytes: Bytes) { self.1.2 = bytes; }
     fn write(&self, out: &mut Vec<u8>) {
         let (slot,version,bytes) = &self.1;
@@ -186,6 +203,10 @@ impl Entry for PairEntry {
     fn weight(&self) -> usize { self.0.0.bytes().map_or(0,|b| b.len()).saturating_add(36) }
     fn version(&self) -> u64 { 0 }
     fn bytes(&self) -> Option<&Bytes> { self.0.0.bytes() }
+    #[inline]
+    fn head(key: &(Key,Tid)) -> u64 { key.0.head() }
+    #[inline]
+    fn guess(lo: u64, hi: u64, n: usize, x: u64) -> usize { between(lo,hi,n,x).saturating_sub(1) }
     fn put(&mut self, bytes: Bytes) { self.0.0 = Key::There(bytes); }
     fn write(&self, out: &mut Vec<u8>) {
         put_bytes(out,self.0.0.as_slice());
@@ -455,6 +476,8 @@ struct Body<T: Entry> {
 
 type Note<T> = (<T as Entry>::Key,Option<T>);
 
+fn note_key<T: Entry>(note: &Note<T>) -> &T::Key { &note.0 }
+
 pub(crate) type Made = Option<Arc<Column>>;
 
 /// How many entries there are after the changes in `notes`.
@@ -542,6 +565,92 @@ impl<T: Entry> Body<T> {
     }
 }
 
+/// Where `x` lies between `lo` and `hi`, of `n` equal steps.
+#[inline]
+fn between(lo: u64, hi: u64, n: usize, x: u64) -> usize {
+    let (part,whole) = (x.saturating_sub(lo) as f64,hi.saturating_sub(lo).max(1) as f64);
+    (part / whole * n as f64) as usize
+}
+
+/// The first of `heads` that isn't below `x`, searched from `guess` on.
+fn first_from(heads: &[u64], x: u64, guess: usize) -> usize {
+    let (mut low,mut high) = (0usize,heads.len());
+    let (mut at,mut step) = (guess,1usize);
+    while low < high {
+        let mid = if at >= low && at < high { at } else { low.midpoint(high) };
+        let Some(head) = heads.get(mid) else { break; };
+        if *head < x {
+            low = mid.saturating_add(1);
+            at = mid.saturating_add(step);
+        } else {
+            high = mid;
+            at = mid.wrapping_sub(step);
+        }
+        step = step.saturating_mul(4);
+    }
+    low
+}
+
+/// The place of the first entry that doesn't come before `key`, searched from
+/// `guess` on. `x` is the key's head.
+fn entry_from<T: Entry>(items: &[T], key: &T::Key, x: u64, guess: usize) -> usize {
+    let (mut low,mut high) = (0usize,items.len());
+    let (mut at,mut step) = (guess,1usize);
+    while low < high {
+        let mid = if at >= low && at < high { at } else { low.midpoint(high) };
+        let Some(e) = items.get(mid) else { break; };
+        let head = T::head(e.key());
+        if head < x || head == x && e.key().cmp(key) == Order::Less {
+            low = mid.saturating_add(1);
+            at = mid.saturating_add(step);
+        } else {
+            high = mid;
+            at = mid.wrapping_sub(step);
+        }
+        step = step.saturating_mul(4);
+    }
+    low
+}
+
+/// What the notes of a leaf say about a key.
+enum Noted<'a,T> {
+    /// This is under it now, if anything.
+    Here(Option<&'a T>),
+    Elsewhere,
+    Unsure,
+}
+
+/// `x` is the head of `key`. Without `exact`, `key` is only where to begin.
+fn note_at<'a,T: Entry>(notes: &'a [Note<T>], key: &T::Key, x: u64, exact: bool) -> Noted<'a,T> {
+    if notes.is_empty() { return Noted::Elsewhere; }
+    match notes.binary_search_by_key(&key,note_key::<T>) {
+        Ok(n) => match notes.get(n) { Some(note) => Noted::Here(note.1.as_ref()), None => Noted::Unsure },
+        Err(_) if exact => Noted::Elsewhere,
+        // It may be about an entry that `key` is the beginning of.
+        Err(n) => match notes.get(n) { Some(note) if T::head(&note.0) == x => Noted::Unsure, _ => Noted::Elsewhere },
+    }
+}
+
+/// Where a key most likely is, for a reader that looks for several.
+pub(crate) enum Spot<T: Entry> {
+    /// Here.
+    One(T),
+    /// Among these if anywhere, about at this place. The number is the key's head.
+    Among(Arc<Vec<T>>,u64,usize),
+    Unsure,
+}
+
+impl<T: Entry> Spot<T> {
+    /// The first entry that doesn't come before `key`, which the spot is for.
+    pub(crate) fn find(&self, key: &T::Key) -> Option<&T> {
+        match self {
+            Spot::One(e) => Some(e),
+            Spot::Among(items,x,guess) => items.get(entry_from(items,key,*x,*guess)),
+            Spot::Unsure => None,
+        }
+    }
+}
+
 /// Where to look for an entry.
 enum Look<T> {
     /// This is the answer.
@@ -590,6 +699,19 @@ impl<T: Entry> Leaf<T> {
         home.meter.add(held.saturating_add(SHELL));
         Ok(Leaf { last, newest, len: items.len(), bytes, home: home.clone(), entered: AtomicBool::new(false), used: AtomicBool::new(true),
             body: Mutex::new(Body { items: Some(items), notes: Vec::new(), stale: 0, held, place: None, columns: Vec::new(), extra: 0 }) })
+    }
+
+    /// Where `key` is, which has the head `x`. The leaf before and this one end
+    /// with the heads in `ends`.
+    fn spot(&self, key: &T::Key, x: u64, ends: (u64,u64), exact: bool) -> Spot<T> {
+        if !self.used.load(Ordering::Relaxed) { self.used.store(true,Ordering::Relaxed); }
+        let body = lock(&self.body);
+        let Some(items) = &body.items else { return Spot::Unsure; };
+        match note_at(&body.notes,key,x,exact) {
+            Noted::Here(Some(e)) => Spot::One(e.clone()),
+            Noted::Here(None) | Noted::Unsure => Spot::Unsure,
+            Noted::Elsewhere => Spot::Among(items.clone(),x,T::guess(ends.0,ends.1,items.len(),x)),
+        }
     }
 
     /// A copy to change. It shares the entries until it has too many notes,
@@ -804,11 +926,14 @@ impl<T: Entry> Leaf<T> {
 trait Ends {
     type Key: Ord;
     fn end(&self) -> &Self::Key;
+    /// The head of its last key (`Entry::head`).
+    fn head(&self) -> u64;
 }
 
 impl<T: Entry> Ends for Leaf<T> {
     type Key = T::Key;
     fn end(&self) -> &T::Key { &self.last }
+    fn head(&self) -> u64 { T::head(&self.last) }
 }
 
 /// Those of `old` that `new` doesn't share, and the other way round.
@@ -929,12 +1054,25 @@ const SHORT: usize = 16;
 /// each time, and the list once for so many.
 fn most(len: usize) -> usize { (len / 8).clamp(8,32) }
 
+/// The parts of a list, and the heads of their last keys (`Entry::head`) side
+/// by side once a reader has asked for them. A search in these takes one or two
+/// looks into the memory instead of one for each part that it compares with.
+/// Any change of the parts forgets them.
+struct Parts<P> {
+    all: Vec<Arc<P>>,
+    heads: OnceLock<Vec<u64>>,
+}
+
+impl<P> Clone for Parts<P> {
+    fn clone(&self) -> Self { Parts { all: self.all.clone(), heads: OnceLock::new() } }
+}
+
 /// Parts in the order of their last keys. Many images share most of them, and
 /// each part counts its references, so that copying a long list for a single
 /// new part is slow where many threads do it. So a copy shares the list as one
 /// and has the few parts that were replaced since beside it.
 struct List<P> {
-    parts: Arc<Vec<Arc<P>>>,
+    parts: Arc<Parts<P>>,
     /// What stands in for some of `parts`, by rising place.
     fresh: Vec<(usize,Arc<P>)>,
     /// How often a part was replaced since `parts` was made. The list keeps
@@ -947,28 +1085,29 @@ impl<P> Clone for List<P> {
 }
 
 impl<P> List<P> {
-    fn of(parts: Vec<Arc<P>>) -> List<P> { List { parts: Arc::new(parts), fresh: Vec::new(), turns: 0 } }
+    fn of(parts: Vec<Arc<P>>) -> List<P> { List { parts: Arc::new(Parts { all: parts, heads: OnceLock::new() }), fresh: Vec::new(), turns: 0 } }
 
-    fn len(&self) -> usize { self.parts.len() }
+    fn len(&self) -> usize { self.parts.all.len() }
 
     fn at(&self, i: usize) -> Option<&Arc<P>> {
         if !self.fresh.is_empty() {
             if let Ok(n) = self.fresh.binary_search_by(|f| f.0.cmp(&i)) { return self.fresh.get(n).map(|f| &f.1); }
         }
-        self.parts.get(i)
+        self.parts.all.get(i)
     }
 
     fn end(&self) -> Option<&Arc<P>> { self.at(self.len().checked_sub(1)?) }
 
     fn all(&self) -> Vec<Arc<P>> {
-        let mut all = self.parts.as_ref().clone();
+        let mut all = self.parts.all.clone();
         for (i,p) in &self.fresh { if let Some(slot) = all.get_mut(*i) { *slot = p.clone(); } }
         all
     }
 
     /// The list by itself, to change it in any way.
     fn whole(&mut self) -> &mut Vec<Arc<P>> {
-        let parts = Arc::make_mut(&mut self.parts);
+        let Parts { all: parts, heads } = Arc::make_mut(&mut self.parts);
+        *heads = OnceLock::new();
         for (i,p) in std::mem::take(&mut self.fresh) { if let Some(slot) = parts.get_mut(i) { *slot = p; } }
         self.turns = 0;
         parts
@@ -1004,7 +1143,7 @@ impl<P> List<P> {
         let n = match known {
             Ok(n) => n,
             Err(n) => {
-                let part = self.parts.get(i)?.clone();
+                let part = self.parts.all.get(i)?.clone();
                 if n > self.fresh.len() { return None; }
                 self.fresh.insert(n,(i,part));
                 n
@@ -1028,7 +1167,7 @@ impl<'a,P> Walk<'a,P> {
     fn part(&self) -> Option<&'a Arc<P>> {
         match self.list.fresh.get(self.fresh) {
             Some(f) if f.0 == self.at => Some(&f.1),
-            _ => self.list.parts.get(self.at),
+            _ => self.list.parts.all.get(self.at),
         }
     }
 
@@ -1081,9 +1220,44 @@ impl<P: Ends> List<P> {
         }
     }
 
+    /// The heads of the parts, without those that stand in for some of them.
+    fn heads(&self) -> &[u64] {
+        if let Some(heads) = self.parts.heads.get() { return heads; }
+        let mut heads = Vec::with_capacity(self.parts.all.len());
+        for p in &self.parts.all { heads.push(p.head()); }
+        let _ = self.parts.heads.set(heads);
+        self.parts.heads.get().map_or(&[], |heads| heads.as_slice())
+    }
+
+    /// The heads of the first and the last part.
+    fn ends(&self) -> (u64,u64) {
+        let heads = self.heads();
+        (heads.first().copied().unwrap_or(0),heads.last().copied().unwrap_or(0))
+    }
+
+    /// The part where `key` with the head `x` most likely belongs, and the
+    /// heads that the parts before it and it end with. A part that stands in
+    /// for another may end elsewhere, so what isn't found there may still be
+    /// in one beside it. The parts lie between the heads in `ends`, as far as
+    /// is known.
+    fn likely(&self, key: &P::Key, x: u64, ends: (u64,u64)) -> Option<(&P,u64,u64)> {
+        let heads = self.heads();
+        let mut i = first_from(heads,x,between(ends.0,ends.1,heads.len(),x));
+        // Long keys may have the same head in several parts.
+        if heads.get(i.saturating_add(1)) == Some(&x) {
+            let mut high = heads.len();
+            while i < high {
+                let mid = i.midpoint(high);
+                if *heads.get(mid)? > x || self.at(mid)?.end().cmp(key) != Order::Less { high = mid; } else { i = mid.saturating_add(1); }
+            }
+        } else if heads.get(i) == Some(&x) && self.at(i)?.end().cmp(key) == Order::Less { i = i.saturating_add(1); }
+        let before = i.checked_sub(1).and_then(|n| heads.get(n)).copied().unwrap_or(ends.0);
+        Some((self.at(i)?.as_ref(),before,*heads.get(i)?))
+    }
+
     /// The place of the first part that doesn't end before `key`.
     fn seat(&self, key: &P::Key) -> usize {
-        let mut i = match self.parts.binary_search_by(|p| p.end().cmp(key)) { Ok(i) | Err(i) => i };
+        let mut i = match self.parts.all.binary_search_by(|p| p.end().cmp(key)) { Ok(i) | Err(i) => i };
         if self.fresh.is_empty() { return i; }
         // The new parts may end elsewhere than those they replaced, but they
         // are in order as well, so the place is where these two loops stop.
@@ -1127,6 +1301,7 @@ impl<T: Entry> Drop for Twig<T> {
 impl<T: Entry> Ends for Twig<T> {
     type Key = T::Key;
     fn end(&self) -> &T::Key { &self.last }
+    fn head(&self) -> u64 { T::head(&self.last) }
 }
 
 impl<T: Entry> Twig<T> {
@@ -1134,7 +1309,7 @@ impl<T: Entry> Twig<T> {
         let last = leaves.last().ok_or_else(corrupt)?.last.clone();
         let mut newest = 0u64;
         for leaf in &leaves { newest = newest.max(leaf.newest); }
-        let charged = leaves.len().saturating_mul(16).saturating_add(64);
+        let charged = leaves.len().saturating_mul(24).saturating_add(64);
         meter.add(charged);
         Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX),
             strips: Mutex::new(None) })
@@ -1189,7 +1364,7 @@ impl<T: Entry> Twig<T> {
         self.newest = self.newest.max(newest);
         self.bytes = AtomicUsize::new(usize::MAX);
         self.count = AtomicUsize::new(usize::MAX);
-        let now = self.leaves.len().saturating_mul(16).saturating_add(64);
+        let now = self.leaves.len().saturating_mul(24).saturating_add(64);
         if now == self.charged { return; }
         self.meter.add(now);
         self.meter.sub(self.charged);
@@ -1254,6 +1429,79 @@ impl<T: Entry> Pages<T> {
         let items = match Leaf::look(leaf,key)? { Look::One(e) => return Ok(e), Look::All(items) => items };
         let Ok(n) = items.binary_search_by(|e| e.key().cmp(key)) else { return Ok(None); };
         Ok(items.get(n).cloned())
+    }
+
+    /// What `f` makes of the first entry that doesn't come before `key`, looked
+    /// for where it most likely is and without a copy of anything. `f` gives
+    /// None for an entry that isn't the one, and has little to do, as nobody
+    /// else reads the leaf meanwhile. If the result is None, the entry may be
+    /// there all the same: only `walk` and `get` know that it isn't. With
+    /// `exact` nothing but an entry with the whole `key` is looked for.
+    pub(crate) fn glance<R,F>(&self, key: &T::Key, exact: bool, f: F) -> Option<R> where F: FnOnce(&T) -> Option<R> {
+        let x = T::head(key);
+        let (twig,lo,hi) = self.twigs.likely(key,x,self.twigs.ends())?;
+        let (leaf,lo,hi) = twig.leaves.likely(key,x,(lo,hi))?;
+        if !leaf.used.load(Ordering::Relaxed) { leaf.used.store(true,Ordering::Relaxed); }
+        let body = lock(&leaf.body);
+        let items = body.items.as_ref()?;
+        match note_at(&body.notes,key,x,exact) {
+            Noted::Here(note) => return f(note?),
+            Noted::Unsure => return None,
+            Noted::Elsewhere => {}
+        }
+        f(items.get(entry_from(items,key,x,T::guess(lo,hi,items.len(),x)))?)
+    }
+
+    /// Where `glance` would look for each of `keys`. To fetch what isn't in the
+    /// processor's caches takes most of the time of a lookup, and it fetches
+    /// several things at once if none of them depends on another. So each step
+    /// is done for all keys before the next one. Only a lock ends that, which is
+    /// why the entries are shared here and looked at later.
+    pub(crate) fn spots(&self, keys: &[Option<T::Key>], exact: bool) -> Vec<Spot<T>> {
+        let ends = self.twigs.ends();
+        let mut seen = 0usize;
+        let mut twigs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut seat = None;
+            if let Some(key) = key {
+                let x = T::head(key);
+                seat = self.twigs.likely(key,x,ends).map(|(twig,lo,hi)| (twig,x,lo,hi));
+            }
+            if let Some((twig,..)) = &seat { seen ^= Arc::as_ptr(&twig.leaves.parts).addr() ^ twig.leaves.fresh.len(); }
+            twigs.push(seat);
+        }
+        for (twig,..) in twigs.iter().flatten() { seen ^= twig.leaves.parts.all.len() ^ twig.leaves.heads().len(); }
+        for (twig,x,lo,hi) in twigs.iter().flatten() {
+            let guess = between(*lo,*hi,twig.leaves.parts.all.len(),*x);
+            if let (Some(head),Some(leaf)) = (twig.leaves.heads().get(guess),twig.leaves.parts.all.get(guess)) {
+                seen ^= *head as usize ^ Arc::as_ptr(leaf).addr();
+            }
+        }
+        let mut seats = Vec::with_capacity(keys.len());
+        for (key,twig) in keys.iter().zip(&twigs) {
+            let mut seat = None;
+            if let (Some(key),Some((twig,x,lo,hi))) = (key,twig) {
+                seat = twig.leaves.likely(key,*x,(*lo,*hi)).map(|(leaf,lo,hi)| (leaf,*x,lo,hi));
+            }
+            if let Some((leaf,..)) = &seat { seen ^= leaf.len ^ usize::from(leaf.body.is_poisoned()); }
+            seats.push(seat);
+        }
+        std::hint::black_box(seen);
+        let mut spots = Vec::with_capacity(keys.len());
+        for (key,seat) in keys.iter().zip(seats) {
+            spots.push(match (key,seat) {
+                (Some(key),Some((leaf,x,lo,hi))) => leaf.spot(key,x,(lo,hi),exact),
+                _ => Spot::Unsure,
+            });
+        }
+        let mut seen = 0u64;
+        for spot in &spots {
+            if let Spot::Among(items,_,guess) = spot {
+                if let Some(e) = items.get(*guess) { seen ^= T::head(e.key()); }
+            }
+        }
+        std::hint::black_box(seen);
+        spots
     }
 
     /// Visit the entries in order while `each` returns true.
@@ -2048,6 +2296,71 @@ mod tests {
         assert!(merged.clone().merge((0..9).map(|i| entry(100_000 + i)).collect(), &home).is_err());
         drop((merged, single));
         assert!(meter.live() == 0);
+    }
+
+    /// A short lookup gives what a whole one does or nothing, and mostly the
+    /// former, after any changes and with keys that begin alike.
+    #[test]
+    fn glances_agree_with_lookups() {
+        let meter = Arc::new(Meter::new(1 << 30, None));
+        let home = Home { meter: meter.clone(), cache: None };
+        let short = |n: u32| { let mut key = vec![1u8]; key.extend_from_slice(&n.to_be_bytes()); key };
+        let long = |n: u32| { let mut key = b"\x01the same beginning of all ".to_vec(); key.extend_from_slice(&n.to_be_bytes()); key };
+        for (name, count, step) in [(0, 60_000u32, 1u32), (1, 9_000, 3), (2, 20_000, 2), (3, 300, 1), (4, 0, 1)] {
+            let key = |n: u32| if name == 1 { long(n) } else { short(n) };
+            let mut pairs: Pages<PairEntry> = Pages::default();
+            let mut rows: Pages<RowEntry> = Pages::default();
+            let tid = |n: u32| (n / 90, (n % 90 + 1) as u16);
+            for n in 0..count {
+                let n = n * step;
+                assert!(pairs.change(&(Key::of(&key(n)), tid(n)), Some(((Key::of(&key(n)), tid(n)), ())), &home).is_ok());
+                assert!(rows.change(&tid(n), Some((tid(n), (u64::from(n), 1, Bytes::whole(Arc::new(n.to_be_bytes().to_vec()))))), &home).is_ok());
+            }
+            for round in 0..12u32 {
+                let (mut asked, mut hits, mut there) = (Vec::new(), 0u32, 0u32);
+                for i in 0..400u32 { asked.push(i.wrapping_mul(7919) % (count * step).max(1) + i % 40 / 39 * count * step); }
+                let keys: Vec<Option<(Key, Tid)>> = asked.iter().enumerate().map(|(i, n)| if i % 50 == 7 { None } else { Some((Key::of(&key(*n)), (0, 0))) }).collect();
+                let tids: Vec<Option<Tid>> = asked.iter().map(|n| Some(tid(*n))).collect();
+                let (spots, places) = (pairs.spots(&keys, false), rows.spots(&tids, true));
+                assert!(spots.len() == asked.len() && places.len() == asked.len());
+                for (i, n) in asked.iter().enumerate() {
+                    let k = (Key::of(&key(*n)), tid(*n));
+                    let (pair, row) = (pairs.get(&k).ok().flatten(), rows.get(&tid(*n)).ok().flatten());
+                    let from = (k.0.clone(), (0, 0));
+                    let one = pairs.glance(&from, false, |e| if e.0.0 == k.0 { Some(e.clone()) } else { None });
+                    let many = spots.get(i).and_then(|s| s.find(&from)).filter(|e| e.0.0 == k.0).cloned();
+                    if keys.get(i).is_some_and(|k| k.is_none()) { assert!(matches!(spots.get(i), Some(Spot::Unsure))); }
+                    let same = rows.glance(&tid(*n), true, |e| if e.0 == tid(*n) { Some(e.clone()) } else { None });
+                    let some = places.get(i).and_then(|s| s.find(&tid(*n))).filter(|e| e.0 == tid(*n)).cloned();
+                    for (found, really) in [(&one, &pair), (&many, &pair)] { assert!(found.is_none() || found == really, "{} {}", name, n); }
+                    for found in [&same, &some] { assert!(found.is_none() || found == &row, "{} {}", name, n); }
+                    if pair.is_some() { there += 1; }
+                    if one.is_some() && same.is_some() { hits += 1; }
+                }
+                // Nothing keeps it from most of them.
+                assert!(hits * 10 >= there * if round == 0 { 10 } else { 6 }, "{} {} {} {}", name, round, hits, there);
+                for i in 0..round * 30 {
+                    let n = i.wrapping_mul(104_729) % (count * step * 2).max(50);
+                    let (k, t) = ((Key::of(&key(n)), tid(n)), tid(n));
+                    let old = matches!(rows.get(&t), Ok(Some(_)));
+                    let new = if old && i % 3 == 0 { None } else { Some((t, (u64::from(n), 2, Bytes::whole(Arc::new(vec![round as u8]))))) };
+                    if new.is_none() { assert!(pairs.change(&k, None, &home).is_ok()); }
+                    else if !old { assert!(pairs.change(&k, Some((k.clone(), ())), &home).is_ok()); }
+                    assert!(rows.change(&t, new, &home).is_ok());
+                }
+            }
+        }
+        assert!(meter.live() == 0);
+    }
+
+    #[test]
+    fn searches_from_a_guess() {
+        let heads: Vec<u64> = (0..200u64).map(|n| n / 3 * 10).collect();
+        for x in 0..700u64 {
+            let place = heads.partition_point(|h| *h < x);
+            for guess in [0usize, 1, 50, 199, 200, 5000, usize::MAX] { assert!(first_from(&heads, x, guess) == place, "{} {}", x, guess); }
+        }
+        assert!(first_from(&[], 5, 3) == 0 && between(5, 5, 9, 5) == 0 && between(0, 10, 100, 5) == 50);
     }
 
     /// A private copy follows what others publish as if its own changes had

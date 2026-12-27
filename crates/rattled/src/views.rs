@@ -25,13 +25,15 @@ pub(super) struct View {
     version: u64,
     cluster: u64,
     effects: Arc<Effects>,
-    image: SnapshotGuard,
+    /// Counted here once more, so that sessions of different groups don't all
+    /// write the one count of the image.
+    image: Arc<SnapshotGuard>,
 }
 
 impl View {
     fn new(root: &Published, turn: u64) -> Option<View> {
         if root.offline { return None; }
-        let image = root.image.clone()?;
+        let image = Arc::new(root.image.clone()?);
         Some(View { turn, version: root.version, cluster: root.cluster, effects: root.effects.clone(), image })
     }
 
@@ -81,12 +83,12 @@ impl Views {
         shelf.want();
         let held = shelf.lock();
         let view = held.as_ref().filter(|v| v.is(turn, of) && verdicts.by(&v.effects))?;
-        Some(view.image.clone())
+        Some(SnapshotGuard::clone(&view.image))
     }
 
     /// The image, if there is a view of this turn with these definitions, for
     /// a statement whose verdict doesn't matter or is known.
-    pub(super) fn image(&self, pid: u32, turn: u64, of: (u64, u64)) -> Option<SnapshotGuard> {
+    pub(super) fn image(&self, pid: u32, turn: u64, of: (u64, u64)) -> Option<Arc<SnapshotGuard>> {
         let shelf = self.shelf(pid)?;
         shelf.want();
         let held = shelf.lock();

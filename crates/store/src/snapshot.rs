@@ -13,7 +13,7 @@ use types::Value;
 
 #[path = "by_key.rs"]
 mod by_key;
-pub use by_key::Found;
+pub use by_key::{Found, Sight};
 #[path = "first.rs"]
 mod first;
 pub use first::{First, Made, Piece, Reader};

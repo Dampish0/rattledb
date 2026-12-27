@@ -29,7 +29,8 @@ while the reference is running.
 
 The runner exercises psql's `\bind` and `\copy` in both CSV directions,
 then `cancel.py` checks CancelRequest with wrong and correct keys and
-reuses the connection. Both targets run stock pgbench at scale one,
+reuses the connection. `counted_reads.py` checks what other sessions see of
+reads by key in the statistics views. Both targets run stock pgbench at scale one,
 with four clients and 200 transactions per client in simple, extended
 and prepared mode. Use the same environment with
 `sh tests/clients/run.sh reference` for PostgreSQL.

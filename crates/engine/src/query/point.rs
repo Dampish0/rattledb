@@ -9,7 +9,8 @@
 //! was allowed to read the table.
 use super::*;
 use bind::CmpOp;
-use store::{Found, SnapshotGuard};
+use store::{Field, Found, Sight, SnapshotGuard};
+use std::sync::OnceLock;
 
 /// The types of parameters that a point takes, which every caller has to turn
 /// into the values of just these types.
@@ -42,6 +43,10 @@ pub struct Point {
     /// What the rows have in columns that they were stored without.
     absent: Vec<Value>,
     columns: Option<Vec<Column>>,
+    /// The index's column and the parameter for it, if it is one whole number.
+    whole: Option<(btree::Column,usize)>,
+    /// How a client hears of the columns. See `Point::head()`.
+    head: OnceLock<Vec<u8>>,
 }
 
 /// What a point found.
@@ -74,7 +79,8 @@ impl Point {
             || table.part.heirs && !only || input.system_columns() != 0 { return None; }
         if engine.row_filter_as(table,"select",false,input.principal()?).ok()?.is_some() { return None; }
         let terms = access::terms(plan.filter.as_ref());
-        let (index,key) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?)))?;
+        let (index,key,column) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?,i.spec.columns.first().copied()?)))?;
+        let whole = match key.0.as_slice() { [From::Given(n,Type::Int2 | Type::Int4 | Type::Int8)] => Some((column,*n)), _ => None };
         let columns = engine.result_columns(plan);
         let mut wanted = vec![false; table.columns.len()];
         let mut shown = Vec::new();
@@ -85,7 +91,7 @@ impl Point {
             shown.push(*n);
         }
         let absent = (0..table.columns.len()).map(|n| table.missing_value(n).cloned().unwrap_or(Value::Null)).collect();
-        Some(Point { table: table.oid,index,key,limit,wanted,shown,absent,columns: Some(columns) })
+        Some(Point { table: table.oid,index,key,limit,wanted,shown,absent,columns: Some(columns),whole,head: OnceLock::new() })
     }
 
     /// The table that it reads.
@@ -96,6 +102,57 @@ impl Point {
 
     /// The columns of the result, which there always are.
     pub fn columns(&self) -> &Option<Vec<Column>> { &self.columns }
+
+    /// Where a session keeps how it tells its client of the columns, all of
+    /// them as text, so that it needn't be put together for every read.
+    pub fn head(&self) -> &OnceLock<Vec<u8>> { &self.head }
+
+    /// The table and the index.
+    pub fn place(&self) -> (u32,u32) { (self.table,self.index) }
+
+    /// The parameter that is the whole key, if that is one whole number and
+    /// nothing else has to be known. `show` takes it.
+    pub fn whole(&self) -> Option<usize> { if self.limit.is_some() { None } else { self.whole.map(|(_,n)| n) } }
+
+    /// Give `each` the values of the result for the row with the key `n`, in
+    /// order. False if it wasn't found at once or has values of other types
+    /// than `Field` knows. Then `read` tells, and `each` may have been called.
+    pub fn show(&self, image: &SnapshotGuard, n: i64, each: &mut dyn FnMut(Field<'_>) -> bool) -> bool {
+        let Some((key,size)) = self.encoded(n) else { return false; };
+        image.show_by_key(self.table,self.index,key.get(..size).unwrap_or(&[]),&self.shown,LONGEST,
+            &mut |i,field| self.fill(i,field,each)).is_some()
+    }
+
+    /// Look for the rows with the keys `all` at once, for `show_one`.
+    pub fn sights(&self, image: &SnapshotGuard, all: &mut dyn Iterator<Item = i64>) -> Vec<Sight> {
+        let mut keys = Vec::new();
+        for n in all { keys.push(self.encoded(n)); }
+        image.rows_by_key(self.table,self.index,&keys)
+    }
+
+    /// `show` for a row that was looked for before.
+    pub fn show_one(&self, sight: &Sight, each: &mut dyn FnMut(Field<'_>) -> bool) -> bool {
+        sight.show(&self.shown,LONGEST,&mut |i,field| self.fill(i,field,each)).is_some()
+    }
+
+    fn encoded(&self, n: i64) -> Option<([u8; 9],usize)> { self.whole.as_ref().and_then(|(column,_)| btree::whole(column,n)) }
+
+    /// Give `each` the value `i` of the result, which is the column's default
+    /// if the row was stored before there was such a column.
+    fn fill(&self, i: usize, field: Option<Field<'_>>, each: &mut dyn FnMut(Field<'_>) -> bool) -> bool {
+        each(match field {
+            Some(field) => field,
+            None => match self.shown.get(i).and_then(|n| self.absent.get(*n)) {
+                None | Some(Value::Null) => Field::Null,
+                Some(Value::Bool(b)) => Field::Bool(*b),
+                Some(Value::Int2(n)) => Field::Int2(*n),
+                Some(Value::Int4(n)) => Field::Int4(*n),
+                Some(Value::Int8(n)) => Field::Int8(*n),
+                Some(Value::Text(s)) => Field::Text(s),
+                Some(_) => return false,
+            },
+        })
+    }
 
     /// Look for the row in `image`. `given` are the values of the parameters.
     pub fn read(&self, image: &SnapshotGuard, given: &[Value]) -> Hit {
@@ -170,11 +227,13 @@ fn source(engine: &Engine, b: &Bound, ty: Type, types: &[u32]) -> Option<From> {
 }
 
 impl Engine {
-    /// Count a read by `point` that found a row or didn't.
-    pub fn count_point(&self, point: &Point, found: bool) {
-        let rows = i64::from(found);
-        self.counters.scan(point.table,Some(point.index),settings::micros().unwrap_or(0));
-        self.counters.tuples(point.table,Some(point.index),rows,rows);
+    /// Whether there are counters for a point at `place`.
+    pub fn counts_point(&self, place: (u32,u32)) -> bool { self.counters.table(place.0).is_some() && self.counters.index(place.1).is_some() }
+
+    /// Count `reads` of a point by its `place` until `now`, of which so many
+    /// found a row.
+    pub fn count_point(&self, place: (u32,u32), reads: i64, found: i64, now: i64) {
+        self.counters.lookups(place.0,place.1,reads,found,now);
         self.counters.flush(true);
     }
 }
