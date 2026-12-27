@@ -77,7 +77,7 @@ impl Shared {
     }
 
     /// From here on the first change of each page logs the whole page.
-    fn horizon(&self, s: &mut State) -> Result<u64, SqlError> {
+    pub(crate) fn horizon(&self, s: &mut State) -> Result<u64, SqlError> {
         let at = self.wal.end_lsn()?;
         self.pool.set_redo_lsn(at);
         s.horizon = at;
@@ -274,20 +274,29 @@ impl Store {
 
     /// Prepare the log's next segment a little, and return whether that was
     /// due. For a thread that calls this again and again.
-    pub fn reserve_log(&self) -> Result<bool, SqlError> { self.inner.wal.reserve() }
+    /// A standby that is behind fills its segments at once, so there the zeros
+    /// would only take half of the disk's time.
+    pub fn reserve_log(&self) -> Result<bool, SqlError> {
+        if self.inner.state.lock().map_err(|_| offline())?.behind { return Ok(false); }
+        self.inner.wal.reserve()
+    }
 
     /// Sync the log once a load has written much of it, so that the load needn't
     /// wait for the disk. For a thread that calls this again and again.
     pub fn follow_log(&self) -> Result<(), SqlError> { self.inner.wal.follow() }
 
-    /// Make a checkpoint if one is due, and return whether it was. For a
+    /// Make a checkpoint, or on a standby a restart point, if one is due, and
+    /// return whether it was. For a
     /// thread that calls this again and again: writers then rarely stop for one.
     pub fn tend(&self) -> Result<bool, SqlError> {
         let db = &self.inner;
         db.attended.store(true, Ordering::Release);
         {
-            // A standby's store is offline while it replays.
             let s = db.state.lock().map_err(|_| offline())?;
+            if s.replica && !s.failed && !s.settled {
+                drop(s);
+                return db.restart();
+            }
             if s.failed || s.replica || s.settled || !db.due(&s, db.options.checkpoint_bytes)? { return Ok(false); }
         }
         let started = {

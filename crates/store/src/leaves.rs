@@ -1604,6 +1604,16 @@ impl<T: Entry> Pages<T> {
     /// The entries one by one, to compare with another order of them.
     pub(crate) fn cursor(&self) -> Cursor<'_,T> { Cursor { leaves: self.leaves(), items: None, next: 0 } }
 
+    /// A cursor whose next entry is the first that isn't below `key`.
+    pub(crate) fn cursor_from(&self, key: &T::Key) -> Result<Cursor<'_,T>,SqlError> {
+        let at = self.twig(key);
+        let within = self.twigs.at(at).map_or(0, |twig| twig.leaf(key));
+        let mut leaves = Leaves { twigs: &self.twigs, at, within };
+        let items = match leaves.next() { Some(leaf) => Some(Leaf::load(leaf,true)?), None => None };
+        let next = items.as_ref().map_or(0, |v| v.partition_point(|e| e.key() < key));
+        Ok(Cursor { leaves, items, next })
+    }
+
     /// The entries that `new` doesn't have, or has in another version, each
     /// with the one that it has instead, and those that only `new` has. Only
     /// leaves that they don't share are read. None if it's more than `most`.

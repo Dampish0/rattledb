@@ -15,11 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use store::{Changes, Csn, First, Piece};
+use store::{Changes, Csn, First, Piece, Repeated};
 use types::SqlError;
 
 /// A database with more bytes than this gets its image in the background.
-const AT_ONCE: u64 = 32 << 20;
+pub(super) const AT_ONCE: u64 = 32 << 20;
 /// Up to this size one thread reads it as fast as several.
 const SMALL: u64 = 2 << 20;
 /// So much is copied before others get the lease, or for so long.
@@ -53,13 +53,15 @@ pub(super) struct Making {
     /// The last commit seen here.
     csn: Csn,
     changes: Vec<Changes>,
+    /// Before those: what the log changed that a standby repeated.
+    repeated: Repeated,
     size: usize,
     /// Some changes aren't here, so it has to begin anew.
     lost: bool,
 }
 
 impl Making {
-    fn new(turn: u64, csn: Csn) -> Making { Making { turn, csn, changes: Vec::new(), size: 0, lost: false } }
+    fn new(turn: u64, csn: Csn) -> Making { Making { turn, csn, changes: Vec::new(), repeated: Repeated::default(), size: 0, lost: false } }
 
     /// Commit `csn` made these changes, which may take `most` bytes in all.
     pub(super) fn follow(&mut self, csn: Csn, changes: Option<Changes>, most: usize) {
@@ -74,6 +76,17 @@ impl Making {
             _ => self.lost = true,
         }
         if self.lost { self.changes = Vec::new(); }
+    }
+
+    /// The same on a standby, for log that is published as `csn`.
+    pub(super) fn repeat(&mut self, csn: Csn, changes: Repeated, most: usize) {
+        self.lost |= self.csn.checked_add(1) != Some(csn) || !self.changes.is_empty();
+        self.csn = csn;
+        if !self.lost {
+            self.repeated.add(changes);
+            self.lost = self.repeated.size() > most;
+        }
+        if self.lost { self.repeated = Repeated::default(); }
     }
 }
 
@@ -93,7 +106,9 @@ impl Queue {
     fn making(&self, csn: Csn) -> Making { Making::new(self.turns.fetch_add(1, Ordering::Relaxed), csn) }
 
     fn add(&self, oid: u32) {
-        self.lock().push_back(oid);
+        let mut waiting = self.lock();
+        if !waiting.contains(&oid) { waiting.push_back(oid); }
+        drop(waiting);
         self.more.notify_one();
     }
 
@@ -121,11 +136,16 @@ fn helpers() -> usize { thread::available_parallelism().map_or(1, |n| n.get()).s
 pub fn start(shared: Arc<Shared>) -> io::Result<()> {
     thread::Builder::new().stack_size(engine::SESSION_STACK).spawn(move || loop {
         let oid = shared.making.next();
-        let Some(space) = shared.all().into_iter().find(|s| s.oid == oid) else { continue };
+        // Whoever loads the database lists it before giving back the lease.
+        let Ok(lease) = shared.gate.enter(|| shared.making.check()) else { continue };
+        let found = shared.all().into_iter().find(|s| s.oid == oid);
+        drop(lease);
+        let Some(space) = found else { continue };
         if let Err(e) = shared.beside(&space) {
             // Its commits try again from now on, as after any image that failed.
             let mut root = space.lock();
             root.making = None;
+            root.queued = false;
             let csn = root.csn;
             root.attempted(&None, csn, true, space.budget.limit());
             let quiet = root.offline || matches!(e.code, "57P01" | "53200");
@@ -143,14 +163,17 @@ impl Shared {
     pub(super) fn first_image(&self, space: &Space) -> Result<(), SqlError> {
         if space.store.volume()? <= AT_ONCE { return self.alone(space); }
         let mut root = space.lock();
-        root.making = Some(self.making.making(root.csn));
+        // On a standby it begins later (`calm`), and nobody waits until then.
+        if self.node.standby() {
+            if std::mem::replace(&mut root.queued,true) { return Ok(()); }
+        } else { root.making = Some(self.making.making(root.csn)); }
         drop(root);
         self.making.add(space.oid);
         Ok(())
     }
 
-    /// Give every database its first image after `pg_promote()`: a standby has
-    /// none. A large one doesn't keep the client that promotes waiting, nor
+    /// Give every database without an image its first one after `pg_promote()`.
+    /// A large one doesn't keep the client that promotes waiting, nor
     /// the first that writes to another database. Runs under the lease.
     pub(super) fn first_images(&self) {
         for space in self.all() {
@@ -189,16 +212,18 @@ impl Shared {
 
     /// Make an image while others work.
     fn beside(&self, space: &Space) -> Result<(), SqlError> {
+        self.calm(|| self.making.check())?;
         for turn in 1..=TURNS {
             let lease = self.enter(|| self.making.check())?;
             let mut root = space.lock();
             if root.offline { return Err(crate::batch::offline()); }
-            if root.making.is_none() { return Ok(()); }
+            if !std::mem::replace(&mut root.queued,false) && root.making.is_none() || root.image.is_some() { return Ok(()); }
             let csn = root.csn;
             let making = self.making.making(csn);
             let own = making.turn;
             root.making = Some(making);
             drop(root);
+            self.take_notes()?;
             if turn == TURNS { return self.alone(space); }
             self.divide(space);
             let Some(mut first) = First::new(&space.store, &space.budget, csn)? else {
@@ -208,13 +233,13 @@ impl Shared {
             let mut whole = true;
             for _ in 0..ROUNDS {
                 self.read(space, &mut first, false)?;
-                whole = self.catch_up(space, &mut first, own)?;
+                whole = self.catch_up(space, &mut first, own, false)?;
                 if !whole || first.left(&space.store)? <= SMALL { break; }
             }
             if !whole { continue; }
             let _lease = self.enter(|| self.making.check())?;
             if space.lock().offline { return Err(crate::batch::offline()); }
-            if self.catch_up(space, &mut first, own)? { return self.reveal_first(space, Some(first), true); }
+            if self.catch_up(space, &mut first, own, true)? { return self.reveal_first(space, Some(first), true); }
         }
         Ok(())
     }
@@ -236,14 +261,18 @@ impl Shared {
 
     /// Have the image of turn `own` take in what was committed so far. False
     /// if that isn't all there.
-    fn catch_up(&self, space: &Space, first: &mut First, own: u64) -> Result<bool, SqlError> {
+    fn catch_up(&self, space: &Space, first: &mut First, own: u64, alone: bool) -> Result<bool, SqlError> {
+        // Pages are read again for it, which no log may change meanwhile.
+        let _lease = if alone || !self.node.standby() { None } else { Some(self.slice(space)?) };
         let mut root = space.lock();
         let csn = root.csn;
         let Some(making) = root.making.as_mut() else { return Ok(false) };
         if making.turn != own || making.lost || making.csn != csn { return Ok(false); }
         making.size = 0;
         let changes = std::mem::take(&mut making.changes);
+        let repeated = std::mem::take(&mut making.repeated);
         drop(root);
+        first.repeat(&space.store, &repeated)?;
         for one in changes { if !first.follow(one)? { return Ok(false); } }
         Ok(true)
     }
@@ -285,6 +314,7 @@ impl Shared {
             thread::sleep(Duration::from_millis(1));
         }
         let lease = match lease { Some(lease) => lease, None => self.gate.enter_next(|| self.making.check())? };
+        self.show_log()?;
         if space.lock().offline { return Err(crate::batch::offline()); }
         Ok(lease)
     }
@@ -309,7 +339,8 @@ impl Shared {
         root.attempted(&image, csn, true, space.budget.limit());
         root.image = image;
         space.locks.publish(root.image.clone());
-        Ok(())
+        drop(root);
+        self.take_notes()
     }
 }
 

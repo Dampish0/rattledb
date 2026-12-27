@@ -113,13 +113,6 @@ impl PageFrame {
         Ok(())
     }
 
-    /// Whole records, one after another, that `View::decode` has accepted and
-    /// of which none ends a transaction. A standby logs them as they came.
-    pub fn received(records: Vec<u8>) -> PageFrame { PageFrame(records) }
-
-    /// Give the memory back.
-    pub fn into_bytes(self) -> Vec<u8> { self.0 }
-
     pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
 }
 

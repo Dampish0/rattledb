@@ -195,7 +195,17 @@ impl Node {
             archive::atomic(&self.dir, "krait.target", next.as_bytes())?;
             file.seek(SeekFrom::Start(0)).map_err(io)?;
             eprintln!("archive recovery installing {} to {}", lsn(base), lsn(end));
-            self.install(store, &h, &mut file, base, end)?;
+            let mut range = Range::new(&format!("{}/krait.receive", self.dir), base);
+            let mut buffer = vec![0; transport::CHUNK];
+            while range.end() < end {
+                let most = end.saturating_sub(range.end()).min(transport::CHUNK as u64) as usize;
+                let part = buffer.get_mut(..most).ok_or_else(invalid)?;
+                file.read_exact(part).map_err(io)?;
+                range.push(part)?;
+            }
+            range.finish()?;
+            self.install(store, &h, &mut range, false)?;
+            self.shown(store)?;
         }
         match fs::remove_file(format!("{}/krait.restore", self.dir)) {
             Ok(()) => {}

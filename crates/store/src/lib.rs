@@ -24,7 +24,13 @@ mod prebuilt;
 mod relay;
 mod removals;
 mod checkpoint;
+mod gate;
+mod touched;
+pub use touched::Repeated;
+mod range;
 mod replication;
+pub use range::Range;
+pub use replication::Installed;
 mod txn;
 mod spaces;
 mod spill;
@@ -74,7 +80,8 @@ use std::fs::{self, File};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
-use storage::{BufferPool, DataFiles, Heap, WalFlush};
+use storage::{BufferPool, DataFiles, Heap};
+use gate::{Barrier, Gate};
 use types::SqlError;
 use wal::{Control, Kind, Wal};
 
@@ -124,14 +131,6 @@ impl Default for Options {
     }
 }
 
-struct Barrier(Arc<Wal>);
-
-impl WalFlush for Barrier {
-    fn flush_to(&self, lsn: u64) -> Result<(), SqlError> {
-        self.0.flush_to(lsn)
-    }
-}
-
 struct State {
     trees: BTreeMap<u32, Arc<btree::Btree>>,
     horizon: u64,
@@ -141,6 +140,13 @@ struct State {
     active: Option<(u64, u64)>,
     failed: bool,
     replica: bool,
+    /// The last checkpoint of the primary that a standby could restart from,
+    /// if its pages aren't on disk yet, and the time of the last commit then.
+    eligible: Option<(u64, Option<u64>)>,
+    /// A standby has more log to repeat than it has received.
+    behind: bool,
+    /// What it repeated and no image shows, if there is one.
+    touched: Option<touched::Touched>,
     checkpoint: u64,
     // At a quiescent writeback boundary there are no outstanding undo
     // references. Since then retain first dirties even across eviction.
@@ -168,6 +174,8 @@ struct Shared {
     managed: bool,
     pool: Arc<BufferPool>,
     wal: Arc<Wal>,
+    /// How far a standby may bring its pages to disk.
+    gate: Arc<Gate>,
     state: Mutex<State>,
     available: Condvar,
     checkpointer: Mutex<()>,
@@ -292,13 +300,14 @@ impl Store {
         let next_rel = report.next_rel.max(handler.next_rel);
         let inverses = handler.inverses;
         let wal = Arc::new(wal);
-        let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone())))?);
+        let gate = Arc::new(Gate::new(received));
+        let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone(), gate.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names) = registry(&pool, &mut present, next_rel)?;
         let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
-            replica: received.is_some(), failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
+            replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
-            dir: dir.to_string(), options, managed, pool, wal, state: Mutex::new(state),
+            dir: dir.to_string(), options, managed, pool, wal, gate, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), created: control.is_none(),
             prepared: Mutex::default(),
             running: Arc::default(),
@@ -411,6 +420,7 @@ fn registry(pool: &Arc<BufferPool>, present: &mut BTreeSet<u32>, next_rel: u32)
     })?;
     heaps.insert(SYSTEM, system);
     for &rel in present.iter() {
+        pool.discard_relation(rel)?;
         pool.files().drop_relation(rel)?;
     }
     Ok((heaps, names))

@@ -17,6 +17,8 @@ pub use by_key::{Found, Sight};
 #[path = "first.rs"]
 mod first;
 pub use first::{First, Made, Piece, Reader};
+#[path = "follow.rs"]
+mod follow;
 
 pub type TransactionId = u64;
 pub type CommandId = u64;

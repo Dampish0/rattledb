@@ -8,7 +8,7 @@
 //!
 //! Syncs may end in any order, but `flushed` moves over them in the order of
 //! the log. So nobody relies on a record while one before it can still be lost.
-use crate::{advance, corrupt, invalid, io_error, no_memory, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
+use crate::{advance, corrupt, invalid, io_error, no_memory, Checked, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
 use crate::pace::{Pace, Step};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
 use std::collections::VecDeque;
@@ -352,6 +352,20 @@ impl Wal {
     pub fn append_page(&self, frame: &PageFrame) -> Result<Lsn, SqlError> {
         Ok(self.add(frame.bytes(), None, None)?.1)
     }
+
+    /// Append records as another server has logged them, at the place that they
+    /// had there. Returns where they end.
+    pub fn append_checked(&self, piece: &Checked) -> Result<Lsn, SqlError> {
+        let end = self.add(piece.bytes(), None, Some(piece.start())).map_err(|e| {
+            if e.code == "40001" { corrupt("received WAL does not follow") } else { e }
+        })?.1;
+        if let Some(time) = piece.committed() { self.lock()?.last_commit = time; }
+        Ok(end)
+    }
+
+    /// Bring the log to the files up to `lsn`, so that it can be read there.
+    /// It may still be lost.
+    pub fn write_out(&self, lsn: Lsn) -> Result<(), SqlError> { self.write_to(lsn, false) }
 
     /// Append an encoded record. `kind` may be left out if it doesn't end
     /// a transaction.
