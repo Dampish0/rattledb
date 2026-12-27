@@ -1,0 +1,579 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create schema vfp; set search_path=vfp;
+--
+tag: CREATE SCHEMA
+tag: SET
+
+=== #2 (line 3)
+create table vf_dept(dept int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 4)
+insert into vf_dept values (1);
+--
+tag: INSERT 0 1
+
+=== #4 (line 5)
+create table vf_doc(id int primary key, dept int, val int);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into vf_doc values (1,1,1),(2,2,2),(3,1,3);
+--
+tag: INSERT 0 3
+
+=== #6 (line 7)
+create function vf_sql() returns int language sql stable as 'select max(dept) from vf_dept';
+--
+tag: CREATE FUNCTION
+
+=== #7 (line 8)
+create function vf_pl() returns int language plpgsql stable as 'begin return (select max(dept) from vf_dept); end';
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+create view vf_a as select * from vf_doc where dept=vf_sql();
+--
+tag: CREATE VIEW
+
+=== #9 (line 10)
+create view vf_b as select * from vf_doc where dept=vf_pl() with check option;
+--
+tag: CREATE VIEW
+
+=== #10 (line 11)
+update vf_a set val=val+10;
+--
+tag: UPDATE 2
+
+=== #11 (line 12)
+update vf_b set val=val+10 where id=1 returning *;
+--
+columns: id (int4 23) | dept (int4 23) | val (int4 23)
+row: 1 | 1 | 21
+tag: UPDATE 1
+
+=== #12 (line 13)
+merge into vf_a using (select 3 i) s on vf_a.id=s.i when matched then update set val=9;
+--
+tag: MERGE 1
+
+=== #13 (line 14)
+update vf_b set dept=2 where id=3;
+--
+ERROR 44000 new row violates check option for view "vf_b"
+
+=== #14 (line 15)
+delete from vf_b where id=3 returning id;
+--
+columns: id (int4 23)
+row: 3
+tag: DELETE 1
+
+=== #15 (line 16)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #16 (line 17)
+delete from vf_a;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #17 (line 18)
+rollback;
+--
+tag: ROLLBACK
+
+=== #18 (line 19)
+select * from vf_doc order by id;
+--
+columns: id (int4 23) | dept (int4 23) | val (int4 23)
+row: 1 | 1 | 21
+row: 2 | 2 | 2
+tag: SELECT 2
+
+=== #19 (line 22)
+create role vf_user;
+--
+tag: CREATE ROLE
+
+=== #20 (line 23)
+grant usage on schema vfp to vf_user;
+--
+tag: GRANT
+
+=== #21 (line 24)
+create table vf_row(id int primary key, own text, val int);
+--
+tag: CREATE TABLE
+
+=== #22 (line 25)
+insert into vf_row values (1,'x',1),(2,'vf_user',2),(3,'x',3),(4,'x',4),(5,'x',5);
+--
+tag: INSERT 0 5
+
+=== #23 (line 26)
+grant all on vf_row to vf_user;
+--
+tag: GRANT
+
+=== #24 (line 27)
+alter table vf_row enable row level security;
+--
+tag: ALTER TABLE
+
+=== #25 (line 28)
+create policy vf_p on vf_row using (own=current_user) with check (true);
+--
+tag: CREATE POLICY
+
+=== #26 (line 29)
+create view vf_v with (security_invoker=true) as select * from vf_row;
+--
+tag: CREATE VIEW
+
+=== #27 (line 30)
+create view vf_w as select id,val,own from vf_row;
+--
+tag: CREATE VIEW
+
+=== #28 (line 31)
+alter view vf_w owner to vf_user;
+--
+tag: ALTER VIEW
+
+=== #29 (line 32)
+grant all on vf_v to vf_user;
+--
+tag: GRANT
+
+=== #30 (line 33)
+set role vf_user;
+--
+tag: SET
+
+=== #31 (line 34)
+merge into vf_v using (select 1 i) s on vf_v.id=s.i when matched then update set val=100 when not matched then insert values (12,'a',1);
+--
+tag: MERGE 1
+
+=== #32 (line 35)
+merge into vf_w using (select 3 i) s on vf_w.id=s.i when matched then update set val=100 when not matched then insert values (13,1,'a');
+--
+tag: MERGE 1
+
+=== #33 (line 36)
+merge into vf_v using (select 4 i) s on vf_v.id=s.i when matched then delete when not matched then insert values (14,'a',1);
+--
+tag: MERGE 1
+
+=== #34 (line 37)
+merge into vf_v using (select 5 i) s on vf_v.id=s.i when matched then do nothing when not matched then insert values (15,'a',1);
+--
+tag: MERGE 1
+
+=== #35 (line 38)
+merge into vf_w using (select 2 i) s on vf_w.id=s.i when matched then update set val=200 when not matched then insert values (16,1,'a');
+--
+tag: MERGE 1
+
+=== #36 (line 39)
+merge into vf_v using (select 4 i) s on false when not matched by source then update set val=77 when not matched then insert values (16,'a',1);
+--
+ERROR 42501 target row violates row-level security policy (USING expression) for table "vf_row"
+
+=== #37 (line 40)
+merge into vf_v using (select 4 i) s on false when not matched by source then delete when not matched then insert values (16,'a',1);
+--
+ERROR 42501 target row violates row-level security policy (USING expression) for table "vf_row"
+
+=== #38 (line 41)
+reset role;
+--
+tag: RESET
+
+=== #39 (line 42)
+select * from vf_row order by id;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 1 | x | 1
+row: 2 | vf_user | 200
+row: 3 | x | 3
+row: 4 | x | 4
+row: 5 | x | 5
+row: 12 | a | 1
+row: 13 | a | 1
+row: 14 | a | 1
+row: 15 | a | 1
+tag: SELECT 9
+
+=== #40 (line 44)
+create policy vf_see on vf_row for select using (true);
+--
+tag: CREATE POLICY
+
+=== #41 (line 45)
+drop policy vf_p on vf_row;
+--
+tag: DROP POLICY
+
+=== #42 (line 46)
+create policy vf_change on vf_row for update using (own=current_user);
+--
+tag: CREATE POLICY
+
+=== #43 (line 47)
+create policy vf_new on vf_row for insert with check (true);
+--
+tag: CREATE POLICY
+
+=== #44 (line 48)
+set role vf_user;
+--
+tag: SET
+
+=== #45 (line 49)
+merge into vf_v using (select 1 i) s on vf_v.id=s.i when matched then update set val=100 when not matched then insert values (17,'a',1);
+--
+ERROR 42501 target row violates row-level security policy (USING expression) for table "vf_row"
+
+=== #46 (line 50)
+merge into vf_v using (select 2 i) s on vf_v.id=s.i when matched then update set val=100 when not matched then insert values (17,'a',1) returning vf_v.*;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 2 | vf_user | 100
+tag: MERGE 1
+
+=== #47 (line 51)
+merge into vf_w using (select 2 i) s on vf_w.id=s.i when matched then delete;
+--
+ERROR 42501 target row violates row-level security policy (USING expression) for table "vf_row"
+
+=== #48 (line 53)
+merge into vf_row using (select 4 i) s on false when matched then do nothing when not matched by source then delete;
+--
+ERROR 42501 target row violates row-level security policy (USING expression) for table "vf_row"
+
+=== #49 (line 54)
+reset role;
+--
+tag: RESET
+
+=== #50 (line 55)
+select * from vf_row order by id;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 1 | x | 1
+row: 2 | vf_user | 100
+row: 3 | x | 3
+row: 4 | x | 4
+row: 5 | x | 5
+row: 12 | a | 1
+row: 13 | a | 1
+row: 14 | a | 1
+row: 15 | a | 1
+tag: SELECT 9
+
+=== #51 (line 56)
+drop policy vf_see on vf_row;
+--
+tag: DROP POLICY
+
+=== #52 (line 57)
+create policy vf_own on vf_row for select using (own=current_user);
+--
+tag: CREATE POLICY
+
+=== #53 (line 58)
+create policy vf_gone on vf_row for delete using (true);
+--
+tag: CREATE POLICY
+
+=== #54 (line 59)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #55 (line 60)
+set local role vf_user;
+--
+tag: SET
+transaction status: T
+
+=== #56 (line 61)
+merge into vf_row using (select 4 i) s on false when matched then do nothing when not matched by source then delete;
+--
+tag: MERGE 1
+transaction status: T
+
+=== #57 (line 62)
+reset role;
+--
+tag: RESET
+transaction status: T
+
+=== #58 (line 63)
+select * from vf_row order by id;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 1 | x | 1
+row: 3 | x | 3
+row: 4 | x | 4
+row: 5 | x | 5
+row: 12 | a | 1
+row: 13 | a | 1
+row: 14 | a | 1
+row: 15 | a | 1
+tag: SELECT 8
+transaction status: T
+
+=== #59 (line 64)
+rollback;
+--
+tag: ROLLBACK
+
+=== #60 (line 66)
+create view vf_n with (security_invoker=true) as select * from vf_v;
+--
+tag: CREATE VIEW
+
+=== #61 (line 67)
+create view vf_o as select * from vf_row;
+--
+tag: CREATE VIEW
+
+=== #62 (line 68)
+grant all on vf_n, vf_o to vf_user;
+--
+tag: GRANT
+
+=== #63 (line 69)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #64 (line 70)
+set local role vf_user;
+--
+tag: SET
+transaction status: T
+
+=== #65 (line 71)
+merge into vf_n using (select 4 i) s on false when matched then do nothing when not matched by source then delete;
+--
+tag: MERGE 1
+transaction status: T
+
+=== #66 (line 72)
+reset role;
+--
+tag: RESET
+transaction status: T
+
+=== #67 (line 73)
+select * from vf_row order by id;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 1 | x | 1
+row: 3 | x | 3
+row: 4 | x | 4
+row: 5 | x | 5
+row: 12 | a | 1
+row: 13 | a | 1
+row: 14 | a | 1
+row: 15 | a | 1
+tag: SELECT 8
+transaction status: T
+
+=== #68 (line 74)
+rollback;
+--
+tag: ROLLBACK
+
+=== #69 (line 75)
+set role vf_user;
+--
+tag: SET
+
+=== #70 (line 76)
+merge into vf_n using (select 1 i) s on vf_n.id=s.i when matched then update set val=100 when not matched then insert values (18,'a',1);
+--
+tag: MERGE 1
+
+=== #71 (line 77)
+reset role;
+--
+tag: RESET
+
+=== #72 (line 78)
+select * from vf_row where id>=18;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 18 | a | 1
+tag: SELECT 1
+
+=== #73 (line 79)
+create table vf_part(id int, own text, val int) partition by list(id);
+--
+tag: CREATE TABLE
+
+=== #74 (line 80)
+create table vf_part1 partition of vf_part for values in (1,2);
+--
+tag: CREATE TABLE
+
+=== #75 (line 81)
+create table vf_part2 partition of vf_part default;
+--
+tag: CREATE TABLE
+
+=== #76 (line 82)
+insert into vf_part values (1,'x',1),(2,'vf_user',2),(3,'x',3);
+--
+tag: INSERT 0 3
+
+=== #77 (line 83)
+alter table vf_part owner to vf_user;
+--
+tag: ALTER TABLE
+
+=== #78 (line 84)
+alter table vf_part enable row level security;
+--
+tag: ALTER TABLE
+
+=== #79 (line 85)
+alter table vf_part force row level security;
+--
+tag: ALTER TABLE
+
+=== #80 (line 86)
+create policy vf_pp on vf_part using (own=current_user) with check (true);
+--
+tag: CREATE POLICY
+
+=== #81 (line 87)
+create view vf_pv as select * from vf_part;
+--
+tag: CREATE VIEW
+
+=== #82 (line 88)
+alter view vf_pv owner to vf_user;
+--
+tag: ALTER VIEW
+
+=== #83 (line 89)
+merge into vf_pv using (values (1),(2),(3)) s(i) on vf_pv.id=s.i when matched then update set val=100 when not matched then insert values (s.i+10,'a',1);
+--
+tag: MERGE 3
+
+=== #84 (line 90)
+select * from vf_part order by id;
+--
+columns: id (int4 23) | own (text 25) | val (int4 23)
+row: 1 | x | 1
+row: 2 | vf_user | 2
+row: 3 | x | 3
+row: 11 | a | 1
+row: 12 | a | 1
+row: 13 | a | 1
+tag: SELECT 6
+
+=== #85 (line 92)
+create table vf_two(id int primary key, val int);
+--
+tag: CREATE TABLE
+
+=== #86 (line 93)
+insert into vf_two values (1,1),(2,2),(3,3);
+--
+tag: INSERT 0 3
+
+=== #87 (line 94)
+create view vf_tv as select * from vf_two;
+--
+tag: CREATE VIEW
+
+=== #88 (line 95)
+merge into vf_tv v using (values (1),(2),(7),(8)) s(i) on v.id=s.i when matched and v.val>1 then update set val=20 when matched then update set val=10 when not matched and s.i>7 then insert values (s.i,80) when not matched then insert values (s.i,70) when not matched by source then update set val=30;
+--
+tag: MERGE 5
+
+=== #89 (line 96)
+select * from vf_two order by id;
+--
+columns: id (int4 23) | val (int4 23)
+row: 1 | 10
+row: 2 | 20
+row: 3 | 30
+row: 7 | 70
+row: 8 | 80
+tag: SELECT 5
+
+=== #90 (line 98)
+create table vf_secret(x int);
+--
+tag: CREATE TABLE
+
+=== #91 (line 99)
+create table vf_only(id int);
+--
+tag: CREATE TABLE
+
+=== #92 (line 100)
+insert into vf_only values (1);
+--
+tag: INSERT 0 1
+
+=== #93 (line 101)
+grant select on vf_only to vf_user;
+--
+tag: GRANT
+
+=== #94 (line 102)
+alter table vf_only enable row level security;
+--
+tag: ALTER TABLE
+
+=== #95 (line 103)
+create policy vf_r on vf_only as restrictive using (id<(select max(x) from vf_secret));
+--
+tag: CREATE POLICY
+
+=== #96 (line 104)
+set role vf_user;
+--
+tag: SET
+
+=== #97 (line 105)
+select * from vf_only;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #98 (line 106)
+reset role;
+--
+tag: RESET
+
+=== #99 (line 107)
+drop schema vfp cascade;
+--
+notice: NOTICE 00000 drop cascades to 17 other objects
+tag: DROP SCHEMA
+
+=== #100 (line 108)
+drop role vf_user;
+--
+tag: DROP ROLE

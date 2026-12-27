@@ -12,6 +12,13 @@ This release corrects wrong results of 0.5.0.
 
 - `=` with a number of more than 16 decimal places, such as `WHERE m = 1.123456789012345678`, finds the rows of a table with some thousand rows or more that have this number. `<>` with such a number no longer leaves out large negative ones.
 - A correlated subquery over a table with row-level policies no longer uses rows that it read under an older setting when `set_config` changes one within the statement.
+- `MERGE` through a view over a table with row-level policies, for users to whom these policies apply: together with an `INSERT` action it saw and changed rows that the policies hide. It now follows the policies of the table, as `UPDATE` and `DELETE` through a view did already. `MERGE` with `DO NOTHING` that reads no column follows the policies for `SELECT`.
+- `MERGE` through a view may assign the same column in two of its actions. It failed with "multiple assignments to same column".
+- `UPDATE`, `DELETE` and `MERGE` through a view whose condition calls a function that reads a table work. They failed with "missing store transaction", as did `ATTACH PARTITION` with such a function in the partition key.
+- `RIGHT JOIN` and `FULL JOIN` with a function on the right, such as `sales RIGHT JOIN generate_series(1, 31) d ON d = sales.day`, gave wrong rows.
+- `BEGIN` or `START TRANSACTION` with an isolation level, `READ ONLY` or `READ WRITE` inside a transaction sets these modes or is refused, as in PostgreSQL. They were ignored, beside the usual warning.
+- A table with only restrictive policies shows no rows without testing them, which could fail for the lack of a right that they need.
+- `COPY FROM` in text format ends at a `\.` behind the last value of a line, as in PostgreSQL, and refuses one inside a line. It took them as data.
 
 ## [0.5.0-alpha] - 2026-12-27
 

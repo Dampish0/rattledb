@@ -220,6 +220,14 @@ impl Engine {
             };
             clauses.push(Clause { matched: clause.matched, condition, action });
         }
+        // Each action may assign a column that another one does.
+        for names in &mut written {
+            let mut once: Vec<String> = Vec::new();
+            for n in names.drain(..) {
+                if !once.contains(&n) { once.push(n); }
+            }
+            *names = once;
+        }
         let projection = if s.returning.is_empty() { None } else {
             let mut scope = full.clone();
             let action = scope.columns.len();
@@ -331,9 +339,10 @@ impl Engine {
             }
             if let Some(Some(f)) = state.using.get(kind) {
                 if let Some(name) = f.refusal(self,&old)? {
-                    return Err(roles::denied(format!("target row violates row-level security policy {}(USING expression) for table \"{}\"",name,plan.table.name)));
+                    return Err(policies::target_refused(&name,&plan.table.name));
                 }
             }
+            if let Some(spot) = tid { actions.get(kind).and_then(Option::as_ref).ok_or_else(no_transaction)?.refuse(self,spot)?; }
             if let Some((oid,t)) = spot {
                 let events = actions.get(kind).and_then(Option::as_ref).ok_or_else(no_transaction)?;
                 let stored = if plan.table.view.is_some() { events.stored(self)? } else { self.members(&plan.table,false) };
@@ -438,13 +447,17 @@ impl Engine {
         let table = &plan.table;
         let width = table.columns.len();
         let mut state = State::default();
-        if table.view.is_none() {
-            let mut selected = BTreeSet::new();
-            for b in plan.reads() { b.read_columns(width,&mut selected); }
-            if let Some(p) = &plan.projection {
-                for t in &p.targets { t.bound.read_columns(width,&mut selected); }
-            }
-            if !selected.is_empty() { state.select = self.row_filter(table,"select",false)?; }
+        let mut selected = BTreeSet::new();
+        for b in plan.reads() { b.read_columns(width,&mut selected); }
+        if let Some(p) = &plan.projection {
+            for t in &p.targets { t.bound.read_columns(width,&mut selected); }
+        }
+        // DO NOTHING counts as reading, as it does in PostgreSQL.
+        let reads = !selected.is_empty() || plan.clauses.iter().any(|c| matches!(c.action,Action::Nothing));
+        if table.view.is_some() {
+            for events in actions.iter_mut().flatten() { events.merging(self,reads)?; }
+        } else {
+            if reads { state.select = self.row_filter(table,"select",false)?; }
             for (kind,command) in [(UPDATE,"update"),(DELETE,"delete")] {
                 if plan.uses(kind) {
                     let filter = self.row_filter(table,command,false)?;

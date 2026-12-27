@@ -359,6 +359,16 @@ impl Events {
         Ok(db.expand(table.oid,v)?.execute(&Execution::new(db),&[])?.into_iter().map(|r| (None,r)).collect())
     }
 
+    /// See [`views::Route::merging`]. Nothing for a table.
+    pub fn merging(&mut self, db: &Engine, reads: bool) -> Result<(),SqlError> {
+        match &mut self.route { Some(r) => r.merging(db,reads), None => Ok(()) }
+    }
+
+    /// See [`views::Route::refuse`]. Nothing for a table.
+    pub fn refuse(&self, db: &Engine, spot: Spot) -> Result<(),SqlError> {
+        match &self.route { Some(r) => r.refuse(db,spot), None => Ok(()) }
+    }
+
     /// The tables that store a view's rows. None for a table, and for a view
     /// written by its INSTEAD OF triggers.
     pub fn stored<'a>(&self, db: &'a Engine) -> Result<Vec<inherit::Member<'a>>,SqlError> {

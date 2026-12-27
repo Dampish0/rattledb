@@ -1,0 +1,162 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table jf_days(day int, sold int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into jf_days values (2,20),(3,30),(3,31),(9,90);
+--
+tag: INSERT 0 4
+
+=== #3 (line 4)
+select g, sold from jf_days right join generate_series(1,5) g on g = day order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 1 | NULL
+row: 2 | 20
+row: 3 | 30
+row: 3 | 31
+row: 4 | NULL
+row: 5 | NULL
+tag: SELECT 6
+
+=== #4 (line 5)
+select g, sold from jf_days full join generate_series(1,5) g on g = day order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 1 | NULL
+row: 2 | 20
+row: 3 | 30
+row: 3 | 31
+row: 4 | NULL
+row: 5 | NULL
+row: NULL | 90
+tag: SELECT 7
+
+=== #5 (line 6)
+select g, count(sold), coalesce(sum(sold),0) from jf_days right join generate_series(1,4) g on g = day group by g order by g;
+--
+columns: g (int4 23) | count (int8 20) | coalesce (int8 20)
+row: 1 | 0 | 0
+row: 2 | 1 | 20
+row: 3 | 2 | 61
+row: 4 | 0 | 0
+tag: SELECT 4
+
+=== #6 (line 7)
+select g, sold from (select * from jf_days where day > 100) d right join generate_series(1,3) g on g = day order by 1;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 1 | NULL
+row: 2 | NULL
+row: 3 | NULL
+tag: SELECT 3
+
+=== #7 (line 8)
+select a, b from generate_series(1,3) a full join generate_series(2,5) b on a = b order by a, b;
+--
+columns: a (int4 23) | b (int4 23)
+row: 1 | NULL
+row: 2 | 2
+row: 3 | 3
+row: NULL | 4
+row: NULL | 5
+tag: SELECT 5
+
+=== #8 (line 9)
+select a, b, sold from generate_series(1,3) a right join generate_series(2,5) b on a = b left join jf_days on day = b order by b, sold;
+--
+columns: a (int4 23) | b (int4 23) | sold (int4 23)
+row: 2 | 2 | 20
+row: 3 | 3 | 30
+row: 3 | 3 | 31
+row: NULL | 4 | NULL
+row: NULL | 5 | NULL
+tag: SELECT 5
+
+=== #9 (line 10)
+select g, n, sold from jf_days right join unnest(array[3,4],array['c','d']) u(g,n) on g = day order by 1, 3;
+--
+columns: g (int4 23) | n (text 25) | sold (int4 23)
+row: 3 | c | 30
+row: 3 | c | 31
+row: 4 | d | NULL
+tag: SELECT 3
+
+=== #10 (line 11)
+select g, sold from jf_days d right join (generate_series(1,2) g cross join lateral generate_series(g,2) h) on h = day order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 1 | 20
+row: 1 | NULL
+row: 2 | 20
+tag: SELECT 3
+
+=== #11 (line 13)
+select g, sold from jf_days right join generate_series(1,5) g on g = day where sold > 20 order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 3 | 30
+row: 3 | 31
+tag: SELECT 2
+
+=== #12 (line 14)
+select g, sold from jf_days full join generate_series(1,5) g on g = day where sold > 20 order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 3 | 30
+row: 3 | 31
+row: NULL | 90
+tag: SELECT 3
+
+=== #13 (line 15)
+select g, sold from jf_days full join generate_series(1,5) g on g = day where g > 2 order by 1, 2;
+--
+columns: g (int4 23) | sold (int4 23)
+row: 3 | 30
+row: 3 | 31
+row: 4 | NULL
+row: 5 | NULL
+tag: SELECT 4
+
+=== #14 (line 17)
+select o, (select count(*) from jf_days right join generate_series(1,o) g on g = day) from generate_series(1,4) o order by 1;
+--
+columns: o (int4 23) | count (int8 20)
+row: 1 | 1
+row: 2 | 2
+row: 3 | 4
+row: 4 | 5
+tag: SELECT 4
+
+=== #15 (line 18)
+select o, (select sum(sold) from jf_days full join generate_series(o,3) g on g = day where sold < 90) from generate_series(1,4) o order by 1;
+--
+columns: o (int4 23) | sum (int8 20)
+row: 1 | 81
+row: 2 | 81
+row: 3 | 81
+row: 4 | 81
+tag: SELECT 4
+
+=== #16 (line 19)
+select o, n from generate_series(1,3) o cross join lateral (select count(*) n from jf_days right join generate_series(1,o+1) g on g = day) x order by 1;
+--
+columns: o (int4 23) | n (int8 20)
+row: 1 | 2
+row: 2 | 4
+row: 3 | 5
+tag: SELECT 3
+
+=== #17 (line 20)
+select sold, g from jf_days right join generate_series(1,jf_days.day) g on true;
+--
+ERROR 42P10 invalid reference to FROM-clause entry for table "jf_days" [position 58]
+
+=== #18 (line 21)
+drop table jf_days;
+--
+tag: DROP TABLE
