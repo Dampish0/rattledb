@@ -73,6 +73,8 @@ pub struct Space {
     /// released. What a session read there holds until this moves, so it
     /// needn't queue for the lock to find that out.
     turn: AtomicU64,
+    /// Sessions whose commits are installed together.
+    pub(super) line: crate::group::Line,
     /// Set once DROP DATABASE committed; the space is never reused.
     pub(super) dropped: AtomicBool,
 }
@@ -127,7 +129,7 @@ impl Space {
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.publish(root.image.clone());
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,
-            published: Mutex::new(root), turn: AtomicU64::new(1), dropped: AtomicBool::new(false) })
+            published: Mutex::new(root), turn: AtomicU64::new(1), line: Default::default(), dropped: AtomicBool::new(false) })
     }
 }
 

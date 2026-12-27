@@ -1,13 +1,20 @@
-//! Leader-follower group commit. Only one thread writes, but appends can run
-//! throughout disk I/O. Whoever finds a writer at work waits at a bell of its
-//! own. When the writer is done, it says to each of them how that went, and to
-//! one whose records came too late that it writes next. So those who wake up
-//! don't all need the mutex, which whoever appends would have to wait for.
-use crate::{advance, corrupt, invalid, no_memory, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
+//! Leader-follower group commit. Only one thread writes to the files, but
+//! appends can run throughout disk I/O, and the next one can write while the
+//! last ones still sync (`pace` says when). Whoever finds a writer at work, or
+//! a sync that covers its records, waits at a bell of its own. When a sync is
+//! done, whoever did it says to each of them how that went, and a writer that
+//! is done names the next. So those who wake up don't all need the mutex,
+//! which whoever appends would have to wait for.
+//!
+//! Syncs may end in any order, but `flushed` moves over them in the order of
+//! the log. So nobody relies on a record while one before it can still be lost.
+use crate::{advance, corrupt, invalid, io_error, no_memory, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
+use crate::pace::{Pace, Step};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use types::SqlError;
 
 /// How much may be in the files but not synced when more records make room for
@@ -15,12 +22,17 @@ use types::SqlError;
 /// sync for each would only make it wait.
 const UNSYNCED: u64 = 16 * 1024 * 1024;
 
+/// On a disk that is quick, a commit that is alone waits this long for others.
+const GATHER_US: u64 = 75;
+
 /// What a waiter is told.
 enum News {
     /// Its records are where it wants them.
     Done,
     /// It is the writer now.
     Lead,
+    /// Something changed for the writer that waits to begin.
+    Look,
     Failed(SqlError),
 }
 
@@ -45,12 +57,34 @@ impl Bell {
             news = self.rung.wait(news).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    /// Wait until it rings, but no longer than `most`.
+    fn pause(&self, most: Option<Duration>) {
+        let Some(most) = most else { self.listen(); return; };
+        let news = self.news.lock().unwrap_or_else(|e| e.into_inner());
+        if news.is_none() { drop(self.rung.wait_timeout(news, most)); }
+    }
 }
 
 struct Waiter {
     lsn: Lsn,
     durable: bool,
     bell: Arc<Bell>,
+}
+
+/// A commit decision of either version, recognised by kind, not size.
+fn decision(kind: &Kind) -> bool {
+    matches!(kind, Kind::Commit | Kind::CommitAt(_) | Kind::Abort)
+}
+
+/// A sync at work.
+struct Flight {
+    number: u64,
+    /// It covers the log up to here.
+    target: Lsn,
+    /// Whether no other has been at work since it began.
+    alone: bool,
+    done: bool,
 }
 
 struct State {
@@ -62,23 +96,28 @@ struct State {
     // Up to here it is in the files. The part behind `flushed` can still be
     // lost, so only `append` cares.
     written: Lsn,
-    // Somebody writes, or was told to. Only then can anybody wait.
+    // Somebody writes, or was told to. Whoever waits does so for this one or
+    // for a sync at work.
     writing: bool,
+    // The syncs at work, in the order of the log, and when the last one began.
+    flights: VecDeque<Flight>,
+    begun: Option<Instant>,
+    number: u64,
+    // Files that no sync uses right now, with the start of their segment.
+    idle: Vec<(Lsn, File)>,
+    pace: Pace,
+    // The writer, if it waits before its sync.
+    ready: Option<Arc<Bell>>,
+    // pending holds exactly one transaction decision and nothing else.
+    lone: bool,
     waiting: Vec<Waiter>,
     failed: Option<SqlError>,
     calls: u64,
     // Timestamp of the last commit record through end (None: unknown or
     // a legacy commit). Archive recovery bounds time targets with it.
     last_commit: Option<u64>,
-    // pending holds exactly one transaction decision and nothing else.
-    lone: bool,
     // Whoever writes takes it along and brings it back.
-    open: Option<(Lsn, File)>,
-}
-
-/// A commit decision of either version, recognised by kind, not size.
-fn decision(kind: &Kind) -> bool {
-    matches!(kind, Kind::Commit | Kind::CommitAt(_) | Kind::Abort)
+    open: Option<(Lsn, Arc<File>)>,
 }
 
 fn commit_time(kind: &Kind, prior: Option<u64>) -> Option<u64> {
@@ -103,9 +142,16 @@ impl State {
 
     fn reached(&self, durable: bool) -> Lsn { if durable { self.flushed } else { self.written } }
 
-    /// The writer is done: what to tell whom, the next writer first, so that
-    /// the disk is idle as briefly as possible. After a failure nobody writes.
-    fn hand_on(&mut self) -> Vec<(Arc<Bell>, News)> {
+    /// Up to here the log is on disk, or a sync at work will bring it there.
+    fn covered(&self) -> Lsn { self.flights.back().map_or(self.flushed, |f| f.target.max(self.flushed)) }
+
+    /// Whether the end is so far ahead of the last sync that it is time for one.
+    fn heavy(&self) -> bool { self.end.saturating_sub(self.covered()) > UNSYNCED }
+
+    /// What to tell whom, now that something was written or synced. With `free`
+    /// the writer is done, and the next one is told first, so that the disk is
+    /// idle as briefly as possible. After a failure nobody writes.
+    fn hand_on(&mut self, free: bool) -> Vec<(Arc<Bell>, News)> {
         let mut told = Vec::new();
         let mut late = Vec::new();
         for w in std::mem::take(&mut self.waiting) {
@@ -117,13 +163,47 @@ impl State {
                 late.push(w);
             }
         }
-        // One that needs a sync does the work of one that doesn't, too.
-        let next = late.iter().position(|w| w.durable).unwrap_or(0);
-        self.writing = !late.is_empty();
-        if self.writing { told.insert(0, (late.remove(next).bell, News::Lead)); }
+        if free {
+            // One that needs a sync does the work of one that doesn't, too.
+            // Those whose sync is at work only wait for it.
+            let covered = self.covered();
+            let next = late.iter().position(|w| w.durable && w.lsn > covered).or_else(|| late.iter().position(|w| !w.durable));
+            self.writing = next.is_some();
+            if let Some(next) = next { told.insert(0, (late.remove(next).bell, News::Lead)); }
+        } else if let Some(bell) = &self.ready {
+            told.insert(0, (bell.clone(), News::Look));
+        }
         self.waiting = late;
         told
     }
+
+    /// A sync of everything in the files begins.
+    fn launch(&mut self) -> u64 {
+        self.number = self.number.wrapping_add(1);
+        for f in &mut self.flights { f.alone = false; }
+        let alone = self.flights.is_empty();
+        self.flights.push_back(Flight { number: self.number, target: self.written, alone, done: false });
+        self.begun = Some(Instant::now());
+        self.number
+    }
+
+    /// The sync with this number is done.
+    fn land(&mut self, number: u64, took: Duration) {
+        for f in &mut self.flights {
+            if f.number == number {
+                f.done = true;
+                self.pace.note(f.alone, took);
+            }
+        }
+        while self.flights.front().map_or(false, |f| f.done) {
+            let Some(f) = self.flights.pop_front() else { return; };
+            if self.failed.is_none() { self.flushed = self.flushed.max(f.target); }
+        }
+    }
+}
+
+fn ring_all(told: Vec<(Arc<Bell>, News)>) {
+    for (bell, news) in told { bell.ring(news); }
 }
 
 /// One per cluster. Share via Arc. Drop does no I/O, flush explicitly before shutdown.
@@ -161,7 +241,8 @@ impl Wal {
             segments,
             state: Mutex::new(State {
                 pending: Vec::new(), end, flushed: end, written: end, writing: false, waiting: Vec::new(), failed: None, calls: 0,
-                last_commit, lone: false, open: None,
+                flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
+                last_commit, open: None,
             }),
         })
     }
@@ -197,7 +278,8 @@ impl Wal {
         Ok(self.lock()?.last_commit)
     }
 
-    /// Whether the next flush leader gives a lone decision its batching window.
+    /// Whether exactly one decision waits to be written, and nothing else.
+    #[cfg(test)]
     pub(crate) fn lone_decision(&self) -> Result<bool, SqlError> {
         Ok(self.lock()?.lone)
     }
@@ -272,64 +354,132 @@ impl Wal {
     /// Without it nobody may rely on the records yet: `flushed` stays where it
     /// is, unless so much has come together that it is time for a sync.
     fn write_to(&self, lsn: Lsn, durable: bool) -> Result<(), SqlError> {
-        let mut state = self.lock()?;
-        if lsn > state.end {
-            return Err(invalid("cannot flush past WAL end"));
-        }
-        if lsn <= state.reached(durable) { return Ok(()); }
-        if state.writing {
-            let bell = Arc::new(Bell::default());
-            state.waiting.push(Waiter { lsn, durable, bell: bell.clone() });
-            drop(state);
-            match bell.listen() {
-                News::Done => return Ok(()),
-                News::Failed(e) => return Err(e),
-                News::Lead => {}
+        loop {
+            let mut state = self.lock()?;
+            if lsn > state.end {
+                return Err(invalid("cannot flush past WAL end"));
             }
-        } else {
-            state.writing = true;
-            drop(state);
+            if lsn <= state.reached(durable) { return Ok(()); }
+            if state.writing || durable && lsn <= state.covered() {
+                let bell = Arc::new(Bell::default());
+                state.waiting.push(Waiter { lsn, durable, bell: bell.clone() });
+                let ready = if durable { None } else { state.ready.clone() };
+                drop(state);
+                if let Some(writer) = ready { writer.ring(News::Look); }
+                match bell.listen() {
+                    News::Done => return Ok(()),
+                    News::Failed(e) => return Err(e),
+                    News::Lead | News::Look => {}
+                }
+            } else {
+                state.writing = true;
+                drop(state);
+            }
+            self.lead(durable)?;
         }
-        self.lead(durable)
     }
 
     /// Write what has been appended by now, as the one that `writing` stands
-    /// for. That covers the caller's own records.
+    /// for, and sync it if somebody needs that. This covers the caller's own
+    /// records, but a sync before it may still be at work afterwards.
     fn lead(&self, durable: bool) -> Result<(), SqlError> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
-        // Give a lone decision a short opportunity to collect other committers.
-        if state.lone {
+        if durable && state.lone && state.pace.quick() && state.flights.is_empty() {
             drop(state);
-            std::thread::sleep(Duration::from_micros(75));
+            std::thread::sleep(Duration::from_micros(GATHER_US));
             state = self.state.lock().map_err(|_| lock_error())?;
+        }
+        while durable && state.failed.is_none() {
+            let ago = state.begun.map_or(Duration::MAX, |t| t.elapsed());
+            let rest = match state.pace.step(state.flights.len(), ago) {
+                Step::Go => break,
+                Step::Pause(rest) => Some(rest),
+                Step::Queue => None,
+            };
+            // Whoever only needs room for more records needn't wait for the disk.
+            if state.waiting.iter().any(|w| !w.durable) {
+                state = self.pour(state)?;
+                let told = state.hand_on(false);
+                drop(state);
+                ring_all(told);
+            } else {
+                let bell = Arc::new(Bell::default());
+                state.ready = Some(bell.clone());
+                drop(state);
+                bell.pause(rest);
+            }
+            state = self.state.lock().map_err(|_| lock_error())?;
+            state.ready = None;
         }
         // A checkpoint can have failed since the last write.
-        if state.failed.is_none() {
-            let start = state.written;
-            let target = state.end;
-            let sync = durable || target.saturating_sub(state.flushed) > UNSYNCED;
-            let batch = std::mem::take(&mut state.pending);
-            state.lone = false;
-            let mut open = state.open.take();
-            drop(state);
-            let mut calls = 0;
-            let result = self.segments.write(&mut open, start, &batch, sync, &mut calls);
-            state = self.state.lock().map_err(|_| lock_error())?;
-            state.calls = state.calls.saturating_add(calls);
-            state.open = open;
-            match result {
-                Ok(()) => {
-                    state.written = target;
-                    if sync { state.flushed = target; }
+        if state.failed.is_none() { state = self.pour(state)?; }
+        let base = if durable || state.heavy() { state.open.as_ref().map(|(base, _)| *base) } else { None };
+        let mut flight = None;
+        if let Some(base) = base {
+            if state.failed.is_none() {
+                // It has to be open before the sync counts as begun: a later
+                // one must not be able to hear of a failure first and alone.
+                match self.handle(&mut state, base) {
+                    Ok(file) => {
+                        state.calls = state.calls.saturating_add(1);
+                        flight = Some((base, file, state.launch()));
+                    }
+                    Err(e) => state.failed = Some(e),
                 }
-                Err(e) => state.failed = Some(e),
             }
         }
-        let told = state.hand_on();
+        // Where syncs don't overlap, the next one would only wake up to wait.
+        let last = flight.is_some() && !state.pace.overlaps();
+        let told = if last { Vec::new() } else { state.hand_on(true) };
         let checked = state.check();
         drop(state);
-        for (bell, news) in told { bell.ring(news); }
+        ring_all(told);
+        let Some((base, file, number)) = flight else { return checked; };
+        let start = Instant::now();
+        let synced = file.sync_data();
+        let took = start.elapsed();
+        let mut state = self.state.lock().map_err(|_| lock_error())?;
+        if let Err(e) = synced {
+            if state.failed.is_none() { state.failed = Some(io_error(e)); }
+        }
+        state.land(number, took);
+        state.idle.push((base, file));
+        let told = state.hand_on(last);
+        let checked = state.check();
+        drop(state);
+        ring_all(told);
         checked
+    }
+
+    /// A file for a sync of the segment at `base` that no other sync uses.
+    fn handle(&self, state: &mut State, base: Lsn) -> Result<File, SqlError> {
+        state.idle.retain(|(start, _)| *start == base);
+        match state.idle.pop() {
+            Some((_, file)) => Ok(file),
+            None => self.segments.handle(base),
+        }
+    }
+
+    /// Write what is pending to the files. Only the writer does this, so the
+    /// records stay in order while the mutex is free for those that append.
+    fn pour<'a>(&'a self, mut state: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, SqlError> {
+        if state.pending.is_empty() { return Ok(state); }
+        let start = state.written;
+        let target = state.end;
+        let batch = std::mem::take(&mut state.pending);
+        state.lone = false;
+        let mut open = state.open.take();
+        drop(state);
+        let mut calls = 0;
+        let result = self.segments.write(&mut open, start, &batch, &mut calls);
+        let mut state = self.state.lock().map_err(|_| lock_error())?;
+        state.calls = state.calls.saturating_add(calls);
+        state.open = open;
+        match result {
+            Ok(()) => state.written = target,
+            Err(e) => if state.failed.is_none() { state.failed = Some(e); },
+        }
+        Ok(state)
     }
 
     pub(crate) fn publish(&self, control: &Control) -> Result<(), SqlError> {
@@ -351,12 +501,13 @@ mod tests {
 
     fn state(flushed: Lsn, written: Lsn, waiting: Vec<Waiter>) -> State {
         State { pending: Vec::new(), end: 100, flushed, written, writing: true, waiting, failed: None, calls: 0,
-            last_commit: None, lone: false, open: None }
+            flights: VecDeque::new(), begun: None, number: 0, idle: Vec::new(), pace: Pace::default(), ready: None, lone: false,
+            last_commit: None, open: None }
     }
 
-    /// `Done` as D, `Lead` as L and `Failed` as F.
+    /// `Done` as D, `Lead` as L, `Look` as K and `Failed` as F.
     fn letters(told: &[(Arc<Bell>, News)]) -> String {
-        told.iter().map(|(_, n)| match n { News::Done => 'D', News::Lead => 'L', News::Failed(_) => 'F' }).collect()
+        told.iter().map(|(_, n)| match n { News::Done => 'D', News::Lead => 'L', News::Look => 'K', News::Failed(_) => 'F' }).collect()
     }
 
     #[test]
@@ -364,24 +515,24 @@ mod tests {
         let all = vec![waiter(10, true), waiter(60, true), waiter(20, true), waiter(70, true)];
         let second = all.get(1).map(|w| w.bell.clone());
         let mut s = state(50, 50, all);
-        let told = s.hand_on();
+        let told = s.hand_on(true);
         assert!(letters(&told) == "LDD");
         assert!(told.first().zip(second).map_or(false, |(t, b)| Arc::ptr_eq(&t.0, &b)));
         assert!(s.writing && s.waiting.iter().map(|w| w.lsn).collect::<Vec<_>>() == vec![70]);
         s.flushed = 100;
-        assert!(letters(&s.hand_on()) == "D");
+        assert!(letters(&s.hand_on(true)) == "D");
         assert!(!s.writing && s.waiting.is_empty());
-        assert!(s.hand_on().is_empty() && !s.writing);
+        assert!(s.hand_on(true).is_empty() && !s.writing);
     }
 
     #[test]
     fn in_the_files_is_not_on_disk() {
         // The records of all are written, but not synced.
         let mut s = state(0, 100, vec![waiter(40, false), waiter(40, true)]);
-        assert!(letters(&s.hand_on()) == "LD" && s.writing);
+        assert!(letters(&s.hand_on(true)) == "LD" && s.writing);
         // Whoever needs a sync goes before one that only needs the room.
         let mut s = state(0, 0, vec![waiter(40, false), waiter(40, true)]);
-        assert!(letters(&s.hand_on()) == "L");
+        assert!(letters(&s.hand_on(true)) == "L");
         assert!(s.waiting.iter().map(|w| w.durable).collect::<Vec<_>>() == vec![false]);
     }
 
@@ -390,7 +541,45 @@ mod tests {
         let mut s = state(50, 50, vec![waiter(10, true), waiter(60, true), waiter(60, false)]);
         s.failed = Some(lock_error());
         // Even whose records may be on disk: nobody can rely on that disk.
-        assert!(letters(&s.hand_on()) == "FFF");
+        assert!(letters(&s.hand_on(true)) == "FFF");
         assert!(!s.writing && s.waiting.is_empty());
+    }
+
+    /// Two syncs at work: the later one ends first, and that is no news to
+    /// anybody until the earlier one has ended too.
+    #[test]
+    fn syncs_count_in_the_order_of_the_log() {
+        let mut s = state(0, 40, vec![waiter(30, true), waiter(60, true), waiter(90, true)]);
+        let first = s.launch();
+        s.written = 70;
+        let second = s.launch();
+        // Only the one that no sync covers has to write.
+        assert!(s.covered() == 70 && letters(&s.hand_on(true)) == "L" && s.waiting.len() == 2);
+        s.land(second, Duration::from_millis(1));
+        assert!(s.flushed == 0 && s.hand_on(false).is_empty());
+        s.land(first, Duration::from_millis(2));
+        assert!(s.flushed == 70 && letters(&s.hand_on(false)) == "DD" && s.flights.is_empty());
+    }
+
+    #[test]
+    fn a_failed_sync_takes_the_later_ones_with_it() {
+        let mut s = state(0, 40, vec![waiter(60, true)]);
+        let first = s.launch();
+        s.written = 70;
+        let second = s.launch();
+        s.land(second, Duration::from_millis(1));
+        s.failed = Some(lock_error());
+        s.land(first, Duration::from_millis(1));
+        assert!(s.flushed == 0 && letters(&s.hand_on(false)) == "F");
+    }
+
+    #[test]
+    fn a_waiting_writer_hears_of_a_free_disk() {
+        let mut s = state(0, 40, vec![waiter(30, true)]);
+        let first = s.launch();
+        let bell = Arc::new(Bell::default());
+        s.ready = Some(bell.clone());
+        s.land(first, Duration::from_millis(1));
+        assert!(letters(&s.hand_on(false)) == "KD" && s.writing);
     }
 }

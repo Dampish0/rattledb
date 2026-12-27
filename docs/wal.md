@@ -57,18 +57,31 @@ obsolete segments once retention tracking exists. No recycling.
 
 ## Durability
 
-The flush leader takes the pending bytes under a mutex and releases it
-before I/O. A batch holding only one commit or abort decision (either commit tag,
-recognised by kind) gets a 75 microsecond batching window. Other
-threads can append while the leader writes. Each batch syncs each touched
-segment once, syncs the directory for new names and advances flushed_lsn.
-Then the leader tells each waiter what became of its records: they are on
-disk, the write failed, or it is the one that writes the next batch, for
-itself and for all who still wait. That one is told first, and before the
-leader does anything else, so the disk isn't idle in between. Nobody else is
+The flush leader takes the pending bytes under a mutex and releases it before
+I/O, so other threads can append while it writes. A segment that is full by
+then is synced at once, and so is the directory after a new name. Then the
+leader syncs the newest segment. When the sync is done, it names the next
+leader, for all whose records it didn't write, and it tells each waiter what
+became of its records: they are on disk, or the write failed. Nobody else is
 woken: a broadcast would have all of them queue for the mutex, only for most
 to go back to sleep. Pending bytes and the current batch are each bounded by
 the record cap.
+
+So several syncs can be at work at once, up to eight (`wal/src/pace.rs`). With
+one at a time, whoever commits during a sync waits for the rest of it and then
+for its own. Many disks, above all those behind a network, do several at once
+as fast as one, so there the next sync begins a quarter of a sync after the
+last. Other disks do them one after the other. The log measures how long a sync
+takes alone and beside others, and overlaps them only while that costs less
+than half a sync. It tries the other way for 8 of 256 syncs. A disk that syncs
+in less than 200 microseconds always gets one at a time. Hardly anybody commits
+during such a short one, so there a batch that holds only one commit or abort
+decision waits 75 microseconds for others.
+
+`flushed_lsn` moves over the syncs in the order of the log, whichever ends
+first, so no commit is answered while a record before it can still be lost.
+Each sync at work has the segment open for itself, because Linux reports a
+failed write only once for each open file.
 
 An append that finds no room among the pending bytes writes them to the file,
 but doesn't wait for a sync: `flushed_lsn` stays where it was, and whoever needs

@@ -29,7 +29,7 @@ mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
 mod snapshot;
-pub use snapshot::{Budget, ChangeBatch, CommandId, Csn, Edit, RowId, SnapshotGuard, TransactionId};
+pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, RowId, SnapshotGuard, TransactionId};
 mod temp;
 mod vacuum;
 pub use temp::{Temporary, TEMPORARY_OIDS};

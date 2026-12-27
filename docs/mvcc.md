@@ -245,6 +245,26 @@ locks. No session gets an answer, or reads a row, that a crash could take
 back. A serializable transaction gets its commit number under the lease and
 counts as unfinished until its root is published.
 
+A session that finds the lease free takes it and commits alone. While one
+holds it, those of a database that also want to
+commit a few changed rows (up to 256 row and index entries) put their
+transactions in a line (`rattled/src/group.rs`). The first in line waits at the
+gate for all of them. Then it installs up to 32 one after the other, each with
+a decision of its own in the log, and makes one image that shows them all. That
+costs the lease one handover for the group instead of one for each commit, and
+the lists of leaves that several commits change are copied once. The next group
+forms meanwhile. Each transaction still fails or commits alone: a serialization
+failure of one, or definitions that changed under it, are answered to its
+session and leave the others as they are. A session that waits in the line can
+be cancelled until somebody begins to install its transaction. Larger
+transactions, those with definitions of their own, and all commits while the
+database has no image, or little memory left for the next one, take the lease
+themselves.
+
+The log can have several syncs at work at the same time, on disks where that
+pays ([WAL](wal.md#durability)). So a commit that comes during a sync need not
+wait for its end first. Commits are published in the order of the log anyway.
+
 Every other holder of the lease first waits for the queue to empty: changes
 of definitions, VACUUM, ANALYZE, a transaction on the serialized path,
 PREPARE and COMMIT PREPARED, notifications, backups, promotion. If the sync
@@ -435,6 +455,21 @@ commit is a test build without proofs):
 | 4 | 125 | 600 | 738 |
 | 16 | 129 | 1,740 | 3,059 |
 | 32 | 132 | 2,489 | 5,244 |
+
+Since then sessions also install in groups and syncs overlap. Old and new
+build in turn, median of 5 to 6 runs of 2 s, 8 shared cores of a PC, scale 5,
+the log in memory (TPS; other work on the PC made single runs differ by a
+third; both are test builds without proofs):
+
+| Clients | Before | After | Before, 3 ms more per sync | After |
+|---|---|---|---|---|
+| 4 | 7,007 | 7,623 | 618 | 895 |
+| 16 | 13,330 | 19,183 | 2,407 | 3,105 |
+| 32 | 12,986 | 22,858 | 4,525 | 5,460 |
+
+One client is as fast as before: it waits for a sync of its own in each
+commit. The delayed syncs run side by side without slowing each other. A real
+disk may not allow that, and then they stay one after the other.
 
 ## Serializable snapshot isolation
 

@@ -123,6 +123,16 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_image(prior,budget,csn,schema)
     }
 
+    /// What the installed transaction changed, for a `store::Draft`.
+    pub fn take_changes(&mut self) -> Result<store::Changes,SqlError> {
+        Ok(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.take_changes())
+    }
+
+    /// Whether the transaction has changes, but no more than `most`.
+    pub fn changed_little(&self, most: usize) -> bool {
+        self.tx().map_or(false, |t| t.pending() && t.edit_count() <= most)
+    }
+
     /// Rebind only committed catalog objects, preserving the transaction
     /// clock, settings, marks, connection identity and private namespace.
     pub fn rebind(&mut self, schema: &Schema) {

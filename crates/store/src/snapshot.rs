@@ -494,6 +494,25 @@ struct Root {
     moment: crate::running::Moment,
 }
 
+impl Root {
+    /// The finished image with its list of changes, which takes `listed` bytes.
+    fn new(mut image: Image, changes: ChangeBatch, listed: usize, budget: &Budget, db: &Shared, s: &State, space: u32) -> Result<Root,SqlError> {
+        image.publish();
+        image.cut = image.next;
+        if budget.shadow { image.check(s,space)?; }
+        let charge = image.directory().checked_add(listed).ok_or_else(full)?;
+        let logical = image.bytes.checked_add(listed).ok_or_else(full)?;
+        let moment = crate::running::Moment::of(db,s,changes.xid,space);
+        // From here the root's drop returns its own charge.
+        budget.meter.add(charge);
+        let root = Root { image, charge, logical, changes, moment };
+        // The directory counts against the cluster cap too.
+        if !budget.cache.trim() { return Err(full()); }
+        budget.meter.note_peak();
+        Ok(root)
+    }
+}
+
 impl Drop for Root {
     fn drop(&mut self) { self.image.home.meter.sub(self.charge); }
 }
@@ -824,22 +843,72 @@ impl Txn {
                 image.rows.insert(rel,rows);
             }
         }
-        image.publish();
-        image.cut = image.next;
-        if budget.shadow { image.check(&s,space)?; }
-        let charge = image.directory().checked_add(self.journal.bytes).ok_or_else(full)?;
-        let logical = image.bytes.checked_add(self.journal.bytes).ok_or_else(full)?;
         let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, edits: Vec::new() };
-        let moment = crate::running::Moment::of(db,&s,self.xid,space);
-        // From here the root's drop returns its own charge.
-        budget.meter.add(charge);
-        let mut root = Root { image, charge, logical, changes, moment };
-        // The directory counts against the cluster cap too.
-        if !budget.cache.trim() { return Err(full()); }
-        budget.meter.note_peak();
+        let mut root = Root::new(image,changes,self.journal.bytes,budget,db,&s,space)?;
         root.changes.edits = std::mem::take(&mut self.journal.edits);
         // Nobody needs all keys of a new index beside those in the image.
         root.changes.edits.retain(|(_,e)| !matches!(e,Edit::Fill(..)));
         Ok(SnapshotGuard(Arc::new(root)))
+    }
+}
+
+/// What a transaction changed in rows and indexes, for the image that will
+/// show its commit.
+pub struct Changes {
+    edits: Vec<(CommandId,Edit)>,
+    bytes: usize,
+    /// Whether that is all it changed.
+    whole: bool,
+}
+
+impl Txn {
+    /// Take the changes along before the commit ends this transaction.
+    pub fn take_changes(&mut self) -> Changes {
+        let whole = !self.journal.overflow && !self.local_write && !self.shared_write;
+        Changes { edits: std::mem::take(&mut self.journal.edits), bytes: self.journal.bytes, whole }
+    }
+}
+
+/// An image in the making that shows several commits at once. What all of them
+/// share, such as a leaf that each one adds a row to, is copied only once.
+/// Definitions can't change in it.
+pub struct Draft {
+    image: Image,
+    budget: Budget,
+    edits: Vec<(CommandId,Edit)>,
+    bytes: usize,
+}
+
+impl Draft {
+    /// Begin with what `prior` shows, if that can be read.
+    pub fn new(prior: &SnapshotGuard, budget: &Budget) -> Option<Draft> {
+        if budget.limit() == 0 || budget.cache.failed() { return None; }
+        Some(Draft { image: prior.0.image.clone(), budget: budget.clone(), edits: Vec::new(), bytes: 0 })
+    }
+
+    /// Take in the changes of the next commit. If this fails, the draft is of
+    /// no use any more.
+    pub fn add(&mut self, mut changes: Changes) -> Result<(),SqlError> {
+        if !changes.whole || changes.edits.iter().any(|(_,e)| !self.image.sizes.contains_key(&e.relation())) { return Err(corrupt()); }
+        self.image.apply_all(&changes.edits,self.budget.limit(),true)?;
+        self.bytes = self.bytes.checked_add(changes.bytes).ok_or_else(full)?;
+        self.edits.append(&mut changes.edits);
+        Ok(())
+    }
+
+    /// The image as of commit `csn` of transaction `xid`, the last one added,
+    /// whose record ends at `end`. The caller holds the installer lease, and
+    /// the store has these commits and no others that `prior` hadn't.
+    pub fn finish(self, store: &Store, xid: TransactionId, csn: Csn, schema: u64, end: u64) -> Result<SnapshotGuard,SqlError> {
+        let Draft { mut image, budget, edits, bytes } = self;
+        let db = &store.inner;
+        let s = db.lock()?;
+        for (rel,phys) in s.names.space(store.space()) {
+            let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
+            image.files.insert(rel,phys);
+            if image.sizes.insert(rel,size).is_none() { return Err(corrupt()); }
+        }
+        let changes = ChangeBatch { xid, csn, end, schema, reset: false, edits };
+        Ok(SnapshotGuard(Arc::new(Root::new(image,changes,bytes,&budget,db,&s,store.space())?)))
     }
 }

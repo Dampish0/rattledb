@@ -61,6 +61,12 @@ impl Gate {
         Some(Lease(self))
     }
 
+    /// Whether nobody is in or waits. That can change at any time.
+    pub fn idle(&self) -> bool {
+        let line = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !line.busy && line.queue.is_empty()
+    }
+
     pub fn enter(&self, check: impl Fn() -> Result<(), SqlError>) -> Result<Lease<'_>, SqlError> {
         let mut line = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if line.open() {
@@ -108,8 +114,9 @@ mod tests {
         let gate = Gate::default();
         let held = gate.try_enter();
         assert!(held.is_some());
-        assert!(gate.try_enter().is_none());
+        assert!(gate.try_enter().is_none() && !gate.idle());
         drop(held);
+        assert!(gate.idle());
         assert!(gate.enter(|| Ok(())).is_ok());
         assert!(gate.try_enter().is_some());
     }

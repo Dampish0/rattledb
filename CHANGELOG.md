@@ -16,7 +16,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
-- Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other.
+- Transactions that commit at the same time share one write to disk, and most of the work of a commit no longer happens one after the other. One session installs the changes of several that wait, and on disks that do several writes at once as fast as one, a commit no longer waits for the end of the previous write.
 - Filters, groups and the common aggregates over one table are computed column by column, on arrays that stay in memory with the rows they were made from: 5 to 30 times faster in our measurements for most such queries.
 - That includes expressions: arithmetic, `CASE`, `COALESCE`, `date_trunc`, `extract`, functions of one column with few different values, `FILTER`, and the variance and deviation of `double precision`. A sub-query that doesn't depend on the row counts as a constant.
 - So are `ORDER BY ... LIMIT`, percentiles, sums of `numeric` columns without a declared scale, `length`, expressions of several columns, `row_number()`, `rank()` and `dense_rank()` as the only window function of a query on one table, and groups over a join of two tables on a unique whole number: 2 to 30 times faster in our measurements. A query that asks for `r <= 3` around `row_number()` gets no more rows than that of each partition.

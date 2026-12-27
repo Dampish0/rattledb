@@ -2,6 +2,7 @@
 //! Append, transaction links and page LSNs use exclusive record ends.
 
 mod control;
+mod pace;
 mod reader;
 mod record;
 mod recovery;

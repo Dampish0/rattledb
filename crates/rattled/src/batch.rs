@@ -2,7 +2,8 @@
 //! installer lease spans frames, but no mutex spans execution or socket I/O.
 use crate::admission::{Gate, Lease};
 use crate::spaces::{advance, image_or_none, Published, Shared, Space};
-use crate::settle::Installed;
+use crate::settle::{Commit, Installed};
+use crate::group::Order;
 use crate::TcpStream;
 use engine::{Description, Effects, Engine, Schema};
 use sql::Statement;
@@ -694,6 +695,12 @@ impl<'a> Batch<'a> {
         // others may install theirs while it waits for its sync.
         let plain = own_only && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
             && altered.is_empty() && !db.signals().pending_actions();
+        if commit && plain {
+            if let Some(client) = client.clone() {
+                if let Some(done) = self.join(client, serializable)? { return Ok(done); }
+            }
+        }
+        let db = self.db.as_mut().ok_or_else(missing)?;
         // The private transaction, once it is installed.
         let mut spent = None;
         if commit && self.lease.is_none() && db.pending() {
@@ -855,7 +862,7 @@ impl<'a> Batch<'a> {
                     if ssi.is_some() { self.sxid = None; }
                     let mut root = space.lock();
                     if attempt { root.attempted(&image,csn,fresh,limit); }
-                    if let Some(image) = image { root.tail.push_back(Installed { lsn: end, csn, xid, image, ssi }); }
+                    if let Some(image) = image { root.tail.push_back(Installed { lsn: end, csn, commits: vec![Commit { csn, xid, ssi }], image: Some(image) }); }
                     drop(root);
                     self.lease = None;
                     drop(spent.take());
@@ -920,6 +927,40 @@ impl<'a> Batch<'a> {
             if let Some((list, committed)) = committed { shared.refresh(space.oid, &committed, &list); }
         }
         Ok((end,covered))
+    }
+
+    /// Commit a few changed rows together with other sessions that do the same
+    /// (`group`). None if it has to be done alone, or can be at once.
+    fn join(&mut self, client: Client, serializable: bool) -> Result<Option<(u64,u64)>,SqlError> {
+        let db = self.db.as_mut().ok_or_else(missing)?;
+        // With nobody to wait for, a line only costs time.
+        if self.shared.gate.idle() { return Ok(None); }
+        if !db.changed_little(crate::group::LITTLE) || db.own_definitions() || self.shared.node.standby()
+            || self.ssi_poisoned.load(Ordering::Relaxed) { return Ok(None); }
+        if let Err(e) = db.validate_private(client.clone()) {
+            if db.snapshot_denied() { return Ok(None); }
+            db.end_batch(false)?;
+            return Err(e);
+        }
+        let ssi = if serializable {
+            // Without one, the way alone says what is wrong.
+            let Some(id) = self.sxid else { return Ok(None); };
+            Some((id, db.ssi_write_set(None)))
+        } else { None };
+        db.warm();
+        let db = self.db.take().ok_or_else(missing)?;
+        let order = Order { db, version: self.version, cluster: self.cluster, ssi };
+        let check = || client.check.as_ref().map_or(Ok(()),|c|c.check());
+        let reply = self.shared.together(&self.space, order, check);
+        self.db = Some(reply.db);
+        (self.version,self.cluster) = (reply.version,reply.cluster);
+        let Some(result) = reply.result else { return Ok(None); };
+        if reply.resolved { self.sxid = None; }
+        drop(reply.spent);
+        let end = result?;
+        self.begin_lsn = reply.begin;
+        self.two_phase.resolved = false;
+        Ok(Some((end,reply.covered)))
     }
 
     pub fn finish(&mut self, commit: bool, stream:Option<&Arc<TcpStream>>) -> Result<(), SqlError> {
@@ -1072,4 +1113,4 @@ const WAIT_CANCELED: &str = "57014";
 
 fn wait_canceled() -> SqlError { SqlError::new(WAIT_CANCELED, "canceling wait for synchronous replication".to_string()) }
 
-fn offline() -> SqlError { SqlError::new("55000","store requires recovery".to_string()) }
+pub(super) fn offline() -> SqlError { SqlError::new("55000","store requires recovery".to_string()) }

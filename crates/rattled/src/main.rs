@@ -14,6 +14,7 @@ mod login;
 mod config;
 mod slots;
 mod settle;
+mod group;
 mod verdicts;
 mod repeated;
 mod analyzing;

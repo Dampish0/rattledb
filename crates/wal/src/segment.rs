@@ -2,6 +2,7 @@
 use crate::{advance, corrupt, invalid, io_error, Lsn};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::sync::Arc;
 use types::SqlError;
 
 pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
@@ -12,7 +13,7 @@ pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 const AHEAD: u64 = 1024 * 1024;
 
 /// Write zeros from `at`, where the file stands, to the end of that piece.
-fn fill(file: &mut File, at: u64, size: u64) -> Result<(), SqlError> {
+fn fill(mut file: &File, at: u64, size: u64) -> Result<(), SqlError> {
     let past = at % AHEAD;
     if past == 0 { return Ok(()); }
     let mut left = AHEAD.saturating_sub(past).min(size.saturating_sub(at));
@@ -89,7 +90,7 @@ impl Segments {
                 last.set_len(offset).map_err(io_error)?;
                 last.set_len(self.size).map_err(io_error)?;
                 last.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-                fill(&mut last, offset, self.size)?;
+                fill(&last, offset, self.size)?;
             }
             // Also covers a process crash after write but before fdatasync.
             last.sync_data().map_err(io_error)?;
@@ -120,40 +121,41 @@ impl Segments {
         Ok(())
     }
 
-    /// Seal each touched file in order. Even a multi-segment batch has only one
-    /// sync_data call per file. Publish the end only after directory sync succeeds.
-    /// `open` is the segment that the last write ended in, with its start.
-    ///
-    /// Without `sync` the last file isn't sealed: the next write with it does
-    /// that, also one without data. A file that is full always is, so nothing
-    /// before `open` is ever left to sync.
-    pub(crate) fn write(&self, open: &mut Option<(Lsn, File)>, mut pos: Lsn, mut data: &[u8], sync: bool, calls: &mut u64) -> Result<(), SqlError> {
+    /// The segment that starts at `base`, opened once more for a sync. The
+    /// system reports a failed write only once for each time that a file is
+    /// open. So two syncs at once through the same one could take that report
+    /// from each other, and one would vouch for records that are lost.
+    pub(crate) fn handle(&self, base: Lsn) -> Result<File, SqlError> {
+        OpenOptions::new().write(true).open(path(&self.dir, base)).map_err(io_error)
+    }
+
+    /// Write `data` at `pos`. A segment that is full by then is synced here,
+    /// and so is the directory after a new one. `open` is the segment that
+    /// the last write ended in, with its start: only that one may still need
+    /// a sync, which is the caller's.
+    pub(crate) fn write(&self, open: &mut Option<(Lsn, Arc<File>)>, mut pos: Lsn, mut data: &[u8], calls: &mut u64) -> Result<(), SqlError> {
         let mut created = false;
-        if data.is_empty() && sync {
-            let (_, file) = open.as_ref().ok_or_else(|| corrupt("no WAL segment to sync"))?;
-            *calls = calls.saturating_add(1);
-            file.sync_data().map_err(io_error)?;
-        }
         while !data.is_empty() {
             let offset = pos % self.size;
             let base = pos.checked_sub(offset).ok_or_else(|| corrupt("invalid WAL offset"))?;
             let room = self.size.checked_sub(offset).ok_or_else(|| corrupt("invalid WAL size"))?;
             let n = data.len().min(room as usize);
-            let mut file = match open.take() {
+            let file = match open.take() {
                 Some((start, file)) if start == base && offset != 0 => file,
-                _ => OpenOptions::new().write(true).create_new(offset == 0).open(path(&self.dir, base)).map_err(io_error)?,
+                _ => Arc::new(OpenOptions::new().write(true).create_new(offset == 0).open(path(&self.dir, base)).map_err(io_error)?),
             };
             if offset == 0 {
                 file.set_len(self.size).map_err(io_error)?;
                 created = true;
             }
-            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-            file.write_all(data.get(..n).ok_or_else(|| corrupt("short WAL buffer"))?).map_err(io_error)?;
+            let mut out = &*file;
+            out.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            out.write_all(data.get(..n).ok_or_else(|| corrupt("short WAL buffer"))?).map_err(io_error)?;
             let end = offset.saturating_add(n as u64);
             if offset % AHEAD == 0 || offset / AHEAD != end / AHEAD {
-                fill(&mut file, end, self.size)?;
+                fill(&file, end, self.size)?;
             }
-            if sync || end >= self.size {
+            if end >= self.size {
                 *calls = calls.saturating_add(1);
                 file.sync_data().map_err(io_error)?;
             }

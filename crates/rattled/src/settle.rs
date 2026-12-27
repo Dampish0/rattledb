@@ -10,21 +10,30 @@ use store::{Csn, SnapshotGuard};
 use types::SqlError;
 
 /// A commit whose record may not be on disk.
-pub(super) struct Installed {
-    /// The end of its commit record.
-    pub(super) lsn: u64,
+pub(super) struct Commit {
     pub(super) csn: Csn,
     pub(super) xid: u64,
-    pub(super) image: SnapshotGuard,
     /// Its serializable transaction.
     pub(super) ssi: Option<u64>,
+}
+
+/// Commits that become visible together: one, or those of a group (`group`).
+pub(super) struct Installed {
+    /// The end of the last one's record.
+    pub(super) lsn: u64,
+    /// The number of the last one.
+    pub(super) csn: Csn,
+    pub(super) commits: Vec<Commit>,
+    /// None if there can't be one. Then the lease is kept until this is
+    /// published, so that no commit has to build on it.
+    pub(super) image: Option<SnapshotGuard>,
 }
 
 impl Published {
     /// The state that the next commit builds on.
     pub(super) fn newest(&self) -> (Csn, Option<SnapshotGuard>) {
         match self.tail.back() {
-            Some(last) => (last.csn, Some(last.image.clone())),
+            Some(last) => (last.csn, last.image.clone()),
             None => (self.csn, self.image.clone()),
         }
     }
@@ -37,13 +46,15 @@ impl Space {
         while root.tail.front().map_or(false, |next| next.lsn <= lsn) {
             let Some(next) = root.tail.pop_front() else { return; };
             // Each one: row locks follow their rows from image to image.
-            self.locks.publish(Some(next.image.clone()));
+            self.locks.publish(next.image.clone());
             root.csn = next.csn;
-            root.image = Some(next.image);
-            // Under the same lock as the new CSN: a transaction that begins
-            // now either sees this commit or finds it still tracked.
-            if let Some(id) = next.ssi { self.locks.ssi.finalize_commit(id, next.csn); }
-            self.store.running().reveal(next.xid);
+            root.image = next.image;
+            for commit in next.commits {
+                // Under the same lock as the new CSN: a transaction that begins
+                // now either sees this commit or finds it still tracked.
+                if let Some(id) = commit.ssi { self.locks.ssi.finalize_commit(id, commit.csn); }
+                self.store.running().reveal(commit.xid);
+            }
         }
     }
 
