@@ -32,6 +32,11 @@ impl Renewed {
     #[cfg(test)]
     pub(crate) fn spent(&self) -> bool { self.heaps.is_empty() && self.indexes.is_empty() }
 
+    /// So many rows are where they belong in a heap that has got its file here.
+    pub(crate) fn laid(&mut self, heap: u32, rows: usize) {
+        if let Some(all) = self.arrived.get_mut(&heap) { *all = all.saturating_add(rows); }
+    }
+
     /// `rows` more rows of a heap are where they were expected.
     pub(crate) fn arrived(&mut self, heap: u32, rows: usize) {
         let all = self.arrived.entry(heap).or_default();
@@ -97,6 +102,11 @@ impl Files {
             Change::Fill(heap, index, _, keys) if self.fits(*heap, keys) => {
                 found.indexes.insert(n, self.index(helpers, *heap, *index, keys));
             }
+            // They are where the entries say, in whichever file.
+            Change::Block(rel, new) => match self.heaps.get_mut(rel) {
+                Some(file) => file.rows = file.rows.saturating_add(new.count()),
+                None => { self.touched.remove(rel); }
+            },
             Change::Row(rel, _, insert, _) => {
                 self.touched.insert(*rel);
                 // It changes one row.
@@ -150,6 +160,9 @@ impl Files {
             Some(_) => Place::Unknown,
         }
     }
+
+    /// The new file of a table, if one was taken for it.
+    pub(crate) fn file(&self, rel: u32) -> Option<u32> { self.heaps.get(&rel).map(|file| file.phys) }
 
     /// Pages were made for these rows.
     pub(crate) fn note(&mut self, run: Together) {

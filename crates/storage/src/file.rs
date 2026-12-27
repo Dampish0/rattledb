@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use types::SqlError;
@@ -76,6 +76,30 @@ struct Relation {
     spares: Arc<Spares>,
     pages: u32,
     allocated: u64,
+    written: Written,
+}
+
+/// Which blocks of a file this server has written since it started. All others
+/// are as the one before it left them.
+#[derive(Default)]
+struct Written {
+    /// It has made the file itself.
+    all: bool,
+    /// A bit for each block, as far as there are any.
+    blocks: Vec<u64>,
+}
+
+impl Written {
+    fn add(&mut self, n: u32) {
+        if self.all { return; }
+        let at = (n / 64) as usize;
+        if at >= self.blocks.len() { self.blocks.resize(at.saturating_add(1), 0); }
+        if let Some(b) = self.blocks.get_mut(at) { *b |= 1 << (n % 64); }
+    }
+
+    fn has(&self, n: u32) -> bool {
+        self.all || self.blocks.get((n / 64) as usize).map_or(false, |b| *b >> (n % 64) & 1 == 1)
+    }
 }
 
 impl Relation {
@@ -103,6 +127,10 @@ pub struct DataFiles {
     relations: Mutex<BTreeMap<u32, Relation>>,
     /// See `Spares::open`.
     spares: Arc<AtomicUsize>,
+    /// Where the log ended when the server started, once that is known.
+    end: AtomicU64,
+    /// Whether the server's messages say already that this was too early.
+    told: AtomicBool,
     _lock: File,
 }
 
@@ -137,6 +165,9 @@ fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError>
     })
 }
 
+/// How PostgreSQL writes a position in the log.
+fn position(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xffff_ffff) }
+
 /// A page as it was read, if it can be used.
 fn sound(rel: u32, n: u32, p: Box<Page>) -> Result<Box<Page>, SqlError> {
     if !page::checksum_ok(&p) || ops::validate(&p).is_err() { return Err(invalid(rel, n)); }
@@ -159,11 +190,33 @@ impl DataFiles {
                 "lock file \"krait.pid\" already exists".to_string()),
             TryLockError::Error(err) => io_error(err),
         })?;
-        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)), _lock: lock })
+        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)),
+            end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
     }
 
     fn files(&self) -> Result<MutexGuard<'_, BTreeMap<u32, Relation>>, SqlError> {
         self.relations.lock().map_err(|_| internal())
+    }
+
+    /// Recovery has found the end of the log. Pages go to their files after the
+    /// log that changed them, so from now on a page with a later change that
+    /// this server hasn't written itself is refused: the log has lost its end,
+    /// and other pages may lack changes that were made before that one.
+    pub fn log_ended(&self, lsn: u64) { self.end.store(lsn, Ordering::Release); }
+
+    /// Refuse a page from the file that has a change from behind that end.
+    pub(crate) fn covered(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+        let (at, end) = (page::lsn(p), self.end.load(Ordering::Acquire));
+        // Nearly all pages of a server that has just started end here.
+        if at <= end { return Ok(()); }
+        if self.files()?.get(&rel).map_or(true, |r| r.written.has(n)) { return Ok(()); }
+        if !self.told.swap(true, Ordering::Relaxed) {
+            eprintln!("the write-ahead log has lost its end: block {} of relation base/{} was changed at {}, but the log ended at {} when the server \
+                started. Changes that were committed are missing. Restore the data directory from a backup.", n, rel, position(at), position(end));
+        }
+        Err(invalid(rel, n)
+            .with_detail(format!("The page was changed at {}, but the write-ahead log ended at {} when the server started.", position(at), position(end)))
+            .with_hint("The log has lost its end, and changes that were committed are missing. Restore the data directory from a backup.".to_string()))
     }
 
     /// Create and open a new relation. Never truncate an existing file.
@@ -172,7 +225,7 @@ impl DataFiles {
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
-        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: 0, allocated: 0 });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
         Ok(())
     }
 
@@ -206,7 +259,7 @@ impl DataFiles {
         if pages > u32::MAX as u64 {
             return Err(too_large());
         }
-        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: pages as u32, allocated });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: pages as u32, allocated, written: Written::default() });
         Ok(())
     }
 
@@ -254,7 +307,18 @@ impl DataFiles {
         Ok(r.handle.clone())
     }
 
-    /// Reject bad CRCs and malformed layouts before admission to the cache.
+    /// The same for a caller that is about to write the blocks from `first` to
+    /// `last`.
+    fn writing(&self, rel: u32, first: u32, last: u32) -> Result<Arc<Mutex<Handle>>, SqlError> {
+        let mut files = self.files()?;
+        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
+        if last >= r.pages { return Err(invalid(rel, last)); }
+        for n in first..=last { r.written.add(n); }
+        Ok(r.handle.clone())
+    }
+
+    /// Reject bad CRCs, malformed layouts and pages that are newer than the log
+    /// before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
         let (handle, spares) = {
             let files = self.files()?;
@@ -278,7 +342,9 @@ impl DataFiles {
                 None => read(&mut open(&handle)?.file, rel, n, &mut p)?,
             }
         }
-        sound(rel, n, p)
+        let p = sound(rel, n, p)?;
+        self.covered(rel, n, &p)?;
+        Ok(p)
     }
 
     /// The bytes of `count` pages from `first` on, as the file has them. The
@@ -304,7 +370,7 @@ impl DataFiles {
     pub fn write_page(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
         let mut image = *p;
         page::set_checksum(&mut image);
-        let handle = self.holding(rel, n)?;
+        let handle = self.writing(rel, n, n)?;
         let mut h = open(&handle)?;
         h.unsynced = true;
         h.file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
@@ -436,7 +502,9 @@ impl Lane {
         if !self.has(rel, n)? { return Err(invalid(rel, n)); }
         let mut p = Box::new([0; PAGE_SIZE]);
         read(&mut self.own(rel)?.file, rel, n, &mut p)?;
-        sound(rel, n, p)
+        let p = sound(rel, n, p)?;
+        self.files.covered(rel, n, &p)?;
+        Ok(p)
     }
 
     /// Write pages that follow one another from block `first` on, whose
@@ -445,10 +513,10 @@ impl Lane {
         let count = u32::try_from(pages.len() / PAGE_SIZE).map_err(|_| too_large())?;
         let last = first.checked_add(count).and_then(|n| n.checked_sub(1)).ok_or_else(too_large)?;
         if !self.has(rel, last)? { return Err(invalid(rel, last)); }
+        let handle = self.files.writing(rel, first, last)?;
         let file = &mut self.own(rel)?.file;
         let written = file.seek(SeekFrom::Start(offset(first))).and_then(|_| file.write_all(pages));
         // Said afterwards: a sync in between may not have covered all of it.
-        let handle = self.files.holding(rel, last)?;
         open(&handle)?.unsynced = true;
         written.map_err(io_error)
     }
@@ -490,6 +558,51 @@ mod tests {
         assert!(files.read_page(42, 0).err() == Some(invalid(42, 0)));
         files.drop_relation(42).unwrap();
         assert!(files.open_relation(42).is_err());
+    }
+
+    /// A page with a change from behind the end of the log is refused, but not
+    /// one that this server has written or whose file it has made.
+    #[test]
+    fn pages_newer_than_the_log_are_refused() {
+        let path = crate::scratch("log_ended");
+        let page_at = |lsn: u64| { let mut p = [0; PAGE_SIZE]; heap_page::init(&mut p); page::set_lsn(&mut p, lsn); p };
+        let files = DataFiles::open(&path).unwrap();
+        files.create(5).unwrap();
+        files.extend_by(5, 200).unwrap();
+        for n in 0..200u32 { files.write_page(5, n, &page_at(u64::from(n) + 1)).unwrap(); }
+        files.log_ended(3);
+        assert!(files.read_page(5, 199).is_ok());
+        drop(files);
+
+        let files = Arc::new(DataFiles::open(&path).unwrap());
+        files.open_relation(5).unwrap();
+        // Nobody knows the end yet.
+        assert!(files.read_page(5, 199).is_ok());
+        files.log_ended(150);
+        let mut lane = Lane::new(files.clone());
+        for n in 0..200u32 {
+            let (one, other) = (files.read_page(5, n), lane.read_page(5, n));
+            assert!(one.is_ok() == (n < 150) && other.is_ok() == (n < 150));
+            let Err(e) = one else { continue; };
+            assert!(e.code == "XX001" && e.message == format!("invalid page in block {} of relation base/5", n));
+            assert!(e.detail == Some(format!("The page was changed at 0/{:X}, but the write-ahead log ended at 0/96 when the server started.", n + 1)) && e.hint.is_some());
+        }
+        assert!(files.told.load(Ordering::Relaxed));
+        files.write_page(5, 170, &page_at(400)).unwrap();
+        let mut two = [page_at(500), page_at(501)];
+        for p in &mut two { page::set_checksum(p); }
+        lane.write_run(5, 191, &two.concat()).unwrap();
+        files.extend(5).unwrap();
+        files.write_page(5, 200, &page_at(600)).unwrap();
+        for n in 150..=200u32 {
+            let ours = [170, 191, 192, 200].contains(&n);
+            assert!(files.read_page(5, n).is_ok() == ours && lane.read_page(5, n).is_ok() == ours);
+        }
+        assert!(files.write_page(5, 201, &page_at(1)).is_err());
+        files.create(6).unwrap();
+        files.extend(6).unwrap();
+        files.write_page(6, 0, &page_at(700)).unwrap();
+        assert!(files.read_page(6, 0).is_ok());
     }
 
     #[test]

@@ -494,7 +494,6 @@ pub fn cast_in(value: &Value, from: Type, to: Type, clock: crate::Clock) -> Resu
         (Value::Json(j), Type::Jsonb) => json::Jsonb::parse(j.as_str()).map(Value::jsonb),
         (Value::Jsonb(j), Type::Json) => json::Json::parse(&j.to_string()).map(Value::Json),
         (Value::Jsonb(j), _) => match j.kind() {
-            "null" => Ok(Value::Null),
             "boolean" if to == Type::Bool => parse_text(to, &j.to_string()),
             "number" if to.is_numeric() => cast(&parse_text(Type::Numeric, &j.to_string())?, Type::Numeric, to),
             k => Err(SqlError::new("22023", format!("cannot cast jsonb {} to type {}", k, to.name()))),

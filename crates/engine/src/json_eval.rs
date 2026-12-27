@@ -395,14 +395,12 @@ pub(crate) fn eval_call(engine: &Execution, name: &str, args: &[Bound], ty: Type
         "value" => Form::Value,
         "query" => Form::Query,
         _ => {
-            let mut values = Vec::new();
-            for a in args { values.push(eval::eval(engine, a, row, aggregates)?); }
+            let values = eval::each(engine, args.iter(), row, aggregates)?;
             return db.json_form(words, &values, ty);
         }
     };
     let used = words.number("vars").unwrap_or(0).saturating_mul(2).saturating_add(2);
-    let mut values = Vec::new();
-    for a in args.iter().take(used) { values.push(eval::eval(engine, a, row, aggregates)?); }
+    let values = eval::each(engine, args.iter().take(used), row, aggregates)?;
     let (Some(doc), Some(path)) = (values.first(), values.get(1)) else { return Err(scalar::bad()); };
     let Value::JsonPath(path) = path else { return Ok(Value::Null); };
     if doc.is_null() { return Ok(Value::Null); }

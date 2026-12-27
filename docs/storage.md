@@ -153,7 +153,9 @@ Concurrent edits can redirty a visited page. Dropping the pool does no I/O.
 For offline redo, extend through the target block as needed. Decode exactly
 one payload with `PageOp::decode(&[u8])`. Apply records in LSN order with
 `storage::apply(&mut Page, &PageOp, lsn)`. It skips equal or older LSNs.
-A checksum or layout failure on read gives XX001. For a torn page, start
+A checksum or layout failure on read gives XX001. So does a page that is newer
+than the log was when the server started, unless this server has written it
+since ([a log that lost its end](wal.md#a-log-that-lost-its-end)). For a torn page, start
 from zeros and a covering FullImage, ignoring the damaged page's LSN.
 Without a covering image, report corruption. Write the repaired page
 through DataFiles. Raw write guards require the same WAL discipline.

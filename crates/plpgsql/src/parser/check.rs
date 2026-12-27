@@ -213,7 +213,7 @@ impl Cursor<'_> {
         for scope in check.scopes.iter().rev() {
             for (known, constant) in scope.names.iter().rev() {
                 if known != base { continue; }
-                if *constant { return Err(self.refused("22005", &format!("variable \"{}\" is declared CONSTANT", name), i)); }
+                if *constant { return Err(self.refused("22005", &format!("variable \"{}\" is declared CONSTANT", known), i)); }
                 return Ok(());
             }
             if field.is_none() || scope.label != base { continue; }

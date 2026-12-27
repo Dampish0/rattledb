@@ -64,7 +64,7 @@ A clean stop leaves nothing to recover.
 | Pool | Default | Set with |
 |---|---|---|
 | Snapshot images: tables that readers use without waiting for writers | An eighth of the machine's memory or of the container's limit, at least 256 MB | `RATTLEDB_SNAPSHOT_BYTES`, in bytes |
-| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
+| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk, and an eighth of that for packed columns | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
 | Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
 
@@ -170,6 +170,7 @@ uses against the [compatibility list](compat.md).
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |
+| `XX001` with "The page was changed at … but the write-ahead log ended at …", and a line about a lost end in the server's log | The end of `wal/` is gone or damaged: a file was removed, or the disk lost what it had confirmed. Commits are missing, and the data files can contradict each other. Restore a backup, and look at the disk ([details](wal.md#a-log-that-lost-its-end)) |
 | The disk fills with WAL | `pg_stat_archiver`, replication slots |
 
 Report anything else in the [issue tracker](https://github.com/Dampish0/rattledb/issues),

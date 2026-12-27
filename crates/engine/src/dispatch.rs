@@ -207,7 +207,7 @@ impl Engine {
             Statement::Routine(src) => self.utility(src),
             Statement::Call(expr) => self.call(expr),
             Statement::LockTable(names,mode,nowait) => {
-                if !self.explicit { return Err(SqlError::new("25P01","LOCK TABLE can only be used in transaction blocks".to_string())); }
+                if !self.explicit && !self.implicit_block && !self.stack.nested() { return Err(SqlError::new("25P01","LOCK TABLE can only be used in transaction blocks".to_string())); }
                 for (n,only) in names {
                     self.known_schema(n)?;
                     let t = self.lookup(n)?;

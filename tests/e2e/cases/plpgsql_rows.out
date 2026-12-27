@@ -1,0 +1,306 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create type pr_pt as (x int, y text);
+--
+tag: CREATE TYPE
+
+=== #2 (line 3)
+create type pr_mood as enum ('sad', 'ok');
+--
+tag: CREATE TYPE
+
+=== #3 (line 4)
+create table pr_t (a int primary key, b text, c numeric, d int[]);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+create table pr_u (id int, v text, p pr_pt, m pr_mood, ps pr_pt[]);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+insert into pr_t values (1, 'q', 1, '{5,6,7}');
+--
+tag: INSERT 0 1
+
+=== #6 (line 7)
+insert into pr_u values (1, 'a', (1, 'x'), 'ok', array[(2, 'y')::pr_pt]);
+--
+tag: INSERT 0 1
+
+=== #7 (line 8)
+create function pr_set(n int, out x int, out y text) returns setof record language plpgsql as $$ begin for i in 1..n loop x := i; y := 'r' || i; return next; end loop; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #8 (line 9)
+select pr_set(3);
+--
+columns: pr_set (? 2249)
+row: "(1,r1)"
+row: "(2,r2)"
+row: "(3,r3)"
+tag: SELECT 3
+
+=== #9 (line 10)
+select 1 as one, pr_set(2), generate_series(1, 3);
+--
+columns: one (int4 23) | pr_set (? 2249) | generate_series (int4 23)
+row: 1 | "(1,r1)" | 1
+row: 1 | "(2,r2)" | 2
+row: 1 | NULL | 3
+tag: SELECT 3
+
+=== #10 (line 11)
+select (pr_set(2)).*;
+--
+columns: x (int4 23) | y (text 25)
+row: 1 | r1
+row: 2 | r2
+tag: SELECT 2
+
+=== #11 (line 12)
+select count(*) from (select pr_set(0)) s;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #12 (line 13)
+select (array[5,6])[1::bigint], (array[5,6])[2.0], (array[5,6])[(select count(*) from pr_t)];
+--
+columns: array (int4 23) | array (int4 23) | array (int4 23)
+row: 5 | 6 | 5
+tag: SELECT 1
+
+=== #13 (line 14)
+select (array[5,6])['x'::text];
+--
+ERROR 42804 array subscript must have type integer [position 21]
+
+=== #14 (line 15)
+update pr_t set d[2] = 9::bigint returning d;
+--
+columns: d (? 1007)
+row: {5,9,7}
+tag: UPDATE 1
+
+=== #15 (line 16)
+update pr_t set d[3::numeric] = 9.6 returning d;
+--
+columns: d (? 1007)
+row: {5,9,10}
+tag: UPDATE 1
+
+=== #16 (line 17)
+update pr_t set d[1:2] = '{1,2}'::bigint[] returning d;
+--
+columns: d (? 1007)
+row: {1,2,10}
+tag: UPDATE 1
+
+=== #17 (line 18)
+update pr_t set d[2] = 'x'::text;
+--
+ERROR 42804 subscripted assignment to "d" requires type integer but expression is of type text [position 17]
+
+=== #18 (line 19)
+update pr_t set d[1:2] = 5;
+--
+ERROR 42804 subscripted assignment to "d" requires type integer[] but expression is of type integer [position 17]
+
+=== #19 (line 21)
+insert into pr_t (a, d[1:2]) values (6, null) returning d;
+--
+columns: d (? 1007)
+row: {}
+tag: INSERT 0 1
+
+=== #20 (line 22)
+do $$ declare d int[]; begin d[1:3] := null; raise notice '%', d; d := '{1,2}'; d[1:3] := null; raise notice '%', d; end $$;
+--
+notice: NOTICE 00000 {}
+notice: NOTICE 00000 {1,2}
+tag: DO
+
+=== #21 (line 23)
+update pr_t set d[2:1] = '{1}';
+--
+ERROR 2202E upper bound cannot be less than lower bound
+
+=== #22 (line 24)
+insert into pr_t (a, d[1], d[2]) values (2, 3::bigint, 4.4) returning d;
+--
+columns: d (? 1007)
+row: {3,4}
+tag: INSERT 0 1
+
+=== #23 (line 25)
+do $$ declare i int; s text; r record; begin update pr_u set v = 'z' returning * into r; raise notice '% % % %', r, r.p, r.m, r.ps; for r in update pr_u set id = 2 returning p, m loop raise notice '% %', r.p, r.m; end loop; execute 'insert into pr_u values (3, null, (3, ''w'')) returning p' into r; raise notice '%', r.p; with w as (delete from pr_u where id = 2 returning ps, m) select ps, m into r from w; raise notice '% %', r.ps, r.m; end $$;
+--
+notice: NOTICE 00000 (1,z,"(1,x)",ok,"{""(2,y)""}") (1,x) ok {"(2,y)"}
+notice: NOTICE 00000 (1,x) ok
+notice: NOTICE 00000 (3,w)
+notice: NOTICE 00000 {"(2,y)"} ok
+tag: DO
+
+=== #24 (line 26)
+do $$ declare i int := 7; s text; r record; q pr_t; begin with w as (values (1), (2)) select column1 into i from w; raise notice '%', i; values (3), (4) into i; raise notice '%', i; select 1 as a, 2 as b into r where false; raise notice '% %', found, r; for i, s in select 1, 'a' where false loop end loop; raise notice '% % %', found, i, s; q.d[2] := 3; raise notice '%', q; r := null; raise notice '%', r.a; end $$;
+--
+notice: NOTICE 00000 1
+notice: NOTICE 00000 3
+notice: NOTICE 00000 f (,)
+notice: NOTICE 00000 f <NULL> <NULL>
+notice: NOTICE 00000 (,,,[2:2]={3})
+ERROR 55000 record "r" is not assigned yet
+
+=== #25 (line 27)
+do $$ declare r record; q pr_t; p pr_pt; begin select 1 as a, 'x' as b into r; q := r; raise notice '%', q; p := (1, 2, 3); raise notice '%', p; q := p; raise notice '%', q; p := row(5); raise notice '%', p; end $$;
+--
+notice: NOTICE 00000 (1,x,,)
+notice: NOTICE 00000 (1,2)
+notice: NOTICE 00000 (1,2,,)
+notice: NOTICE 00000 (5,)
+tag: DO
+
+=== #26 (line 28)
+do $$ declare i int := 3; begin perform 1; while i > 5 loop end loop; raise notice 'while %', found; perform 1 where false; loop exit; end loop; raise notice 'loop %', found; <<o>> loop for j in 1..2 loop exit o; end loop; end loop; raise notice 'left for %', found; end $$;
+--
+notice: NOTICE 00000 while t
+notice: NOTICE 00000 loop f
+notice: NOTICE 00000 left for t
+tag: DO
+
+=== #27 (line 29)
+do $$ declare c cursor (n int) for select n; r record; begin raise notice '%', found; open c(1); raise notice '%', found; fetch c into r; fetch c into r; raise notice '% %', found, r; end $$;
+--
+notice: NOTICE 00000 f
+notice: NOTICE 00000 t
+notice: NOTICE 00000 f ()
+tag: DO
+
+=== #28 (line 30)
+do $$ declare j jsonb := '{"a": 1}'; begin j['b'] := '[1, 2]'; j['b'][5] := '3'; raise notice '%', j; end $$;
+--
+notice: NOTICE 00000 {"a": 1, "b": [1, 2, null, null, null, 3]}
+tag: DO
+
+=== #29 (line 31)
+do $$ declare t record; begin select 5 as a into t; perform t.a from pr_t t; end $$;
+--
+ERROR 42702 column reference "t.a" is ambiguous
+
+=== #30 (line 32)
+do $$ #variable_conflict use_variable declare a int := 77; r int; begin select a into r from pr_t limit 1; raise notice '%', r; end $$;
+--
+notice: NOTICE 00000 77
+tag: DO
+
+=== #31 (line 33)
+do $$ #variable_conflict use_column declare a int := 77; r int; begin select a into r from pr_t order by pr_t.a limit 1; raise notice '%', r; end $$;
+--
+notice: NOTICE 00000 1
+tag: DO
+
+=== #32 (line 34)
+do $$ declare a int := 77; r int; begin select a into r from pr_t limit 1; end $$;
+--
+ERROR 42702 column reference "a" is ambiguous
+
+=== #33 (line 35)
+do $$ declare p constant pr_pt := (1, 'x'); begin p.x := 2; end $$;
+--
+ERROR 22005 variable "p" is declared CONSTANT [position 51]
+
+=== #34 (line 36)
+create function pr_tf() returns trigger language plpgsql as $$ begin end $$;
+--
+tag: CREATE FUNCTION
+
+=== #35 (line 37)
+create trigger pr_tg before insert on pr_t for each row execute function pr_tf();
+--
+tag: CREATE TRIGGER
+
+=== #36 (line 38)
+insert into pr_t values (9);
+--
+ERROR 2F005 control reached end of trigger procedure without RETURN
+
+=== #37 (line 39)
+drop trigger pr_tg on pr_t;
+--
+tag: DROP TRIGGER
+
+=== #38 (line 41)
+do $$ declare a int[]; b int[]; m int[] := '{{1,2},{3,4}}'; n int := 0; begin for i in 1..200000 loop a[i] := i; b := b || i; end loop; for i in 1..200000 loop n := n + (a[i] = b[i])::int; end loop; raise notice '% % %', n, cardinality(a), a[200000]; b := a[1:3]; a := b; a[2] := 9; a := a || 7; b[1] := 0; raise notice '% %', a, b; a := a || a[1]; b := array_append(a, null); raise notice '% %', a, b; a := '[-1:0]={1,2}'; a := a || 6; a[-2] := 0; a[4] := 8; raise notice '%', a; m[2][1] := 7; raise notice '%', m; m := m || 1; end $$;
+--
+notice: NOTICE 00000 200000 200000 200000
+notice: NOTICE 00000 {1,9,3,7} {0,2,3}
+notice: NOTICE 00000 {1,9,3,7,1} {1,9,3,7,1,NULL}
+notice: NOTICE 00000 [-2:4]={0,1,2,6,NULL,NULL,8}
+notice: NOTICE 00000 {{1,2},{7,4}}
+ERROR 22000 argument must be empty or one-dimensional array
+
+=== #39 (line 42)
+create function pr_grow(a int[]) returns int[] language plpgsql as $$ begin a := a || 1; a[1] := 100; return a; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #40 (line 43)
+do $$ declare a int[] := '{1,2}'; b int[]; begin for i in 1..3 loop b := pr_grow(a); a := a || cardinality(pr_grow(a)); end loop; raise notice '% %', a, b; end $$;
+--
+notice: NOTICE 00000 {1,2,3,4,5} {100,2,3,4,1}
+tag: DO
+
+=== #41 (line 45)
+create procedure pr_deep(z int) language plpgsql as $$ begin commit; insert into pr_u (id) values (z); if z < 300 or z > 1000 then call pr_deep(z + 1); end if; rollback; end $$;
+--
+tag: CREATE PROCEDURE
+
+=== #42 (line 46)
+call pr_deep(1);
+--
+tag: CALL
+
+=== #43 (line 47)
+select count(*), max(id) from pr_u where id < 1000;
+--
+columns: count (int8 20) | max (int4 23)
+row: 300 | 299
+tag: SELECT 1
+
+=== #44 (line 48)
+call pr_deep(1001);
+--
+ERROR 54001 stack depth limit exceeded
+
+=== #45 (line 49)
+select count(*) > 300 from pr_u;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #46 (line 50)
+drop procedure pr_deep;
+--
+tag: DROP PROCEDURE
+
+=== #47 (line 51)
+drop function pr_set, pr_grow, pr_tf;
+--
+tag: DROP FUNCTION
+
+=== #48 (line 52)
+drop table pr_t, pr_u;
+--
+tag: DROP TABLE
+
+=== #49 (line 53)
+drop type pr_pt, pr_mood;
+--
+tag: DROP TYPE

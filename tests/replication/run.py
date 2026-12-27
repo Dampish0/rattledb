@@ -871,11 +871,13 @@ def promises():
 
 
 def longrows():
-    """Rows over several pages: in the backup, streamed, cut off by kills, undone and promoted."""
+    """Rows over several pages, and a table whose rows ALTER TABLE writes anew: in the backup, streamed, cut off by kills, undone
+    and promoted."""
     def same(p, r):
         caught_up(p, r)
         for q in ("select i, length(v), md5(v), n from t order by i", "select count(*), sum(length(v)) from t where n >= 0",
-                  "select i from t where n between 3 and 40 order by i"):
+                  "select i from t where n between 3 and 40 order by i", "select w::text from w order by id",
+                  "select id from w where n between 10 and 40 and n + 0 > 0 order by n, id"):
             assert query(p, q).rows == query(r, q).rows, q
 
     def text(i, size):
@@ -885,6 +887,8 @@ def longrows():
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key, v text, n int); create index on t(n)")
+            query(p, "create table w(id int primary key, n int); insert into w select g, g % 500 from generate_series(1, 5000) g; "
+                     "create index on w(n)")
             for i in range(20):
                 query(p, f"insert into t values({i}, {text(i, 100 + 150 * i)}, {i})")
             b.backup()
@@ -900,6 +904,13 @@ def longrows():
                           f"delete from t where i = {j}")[i % 4])
                 if i % 10 == 7:
                     query(p, "vacuum full t")
+                if i % 10 == 3:
+                    query(p, f"alter table w add r{i} float8 default random(), add g{i} int generated always as (n + {i}) stored")
+                    query(p, f"insert into w(id, n) values({5000 + i}, {i}); delete from w where id = {i}")
+                if i % 10 == 9:
+                    query(p, f"begin; alter table w alter r{i - 6} type text; update w set n = n + 1 where id % 9 = 0; "
+                             f"alter table w drop g{i - 6}; commit")
+                    query(p, "begin; alter table w add gone uuid default gen_random_uuid(); rollback")
                 if i % 8 == 0:
                     b.stop(True)
                     b.start(0)
@@ -909,6 +920,7 @@ def longrows():
                 moves = 0
                 while not copying.done() or moves < 3:
                     query(p, "vacuum full t")
+                    query(p, f"alter table w alter id type {'bigint' if moves % 2 else 'numeric'}")
                     moves += 1
                 copying.result()
             c.start(0)
@@ -1020,6 +1032,62 @@ def reuse():
             held(r)
         b.stop()
     print(f"{end} rows went through a queue whose index grew to {before + grown} bytes: 4 standby kills, a backup during {turns} VACUUM, promotion")
+
+
+def eager():
+    """Clients that write as soon as the server is a primary: the only error they ever see says that it isn't one yet."""
+    rounds, writers, early = 8, 6, 0
+    for n in range(rounds):
+        with cluster() as (a, b, _):
+            a.start()
+            with connect(0) as p:
+                # More definitions to read make the promotion longer.
+                query(p, "".join(f"create table d{i}(i int primary key, v text default 'x');" for i in range(150)))
+                query(p, "create table t(w int, i int, primary key(w, i))")
+            b.backup()
+            b.start(0)
+            with connect(0) as p, connect(1) as r:
+                caught_up(p, r)
+            a.stop(True)
+            done, wrong, refused = threading.Event(), [], [0] * writers
+
+            def write(w):
+                kept = []
+                with connect(1) as r:
+                    i = 0
+                    while not done.is_set() or not kept:
+                        i += 1
+                        result = r.query(f"insert into t values({w}, {i})").results[-1]
+                        if not result.error:
+                            kept.append(i)
+                        elif result.error["C"] == "25006" and not kept:
+                            refused[w] += 1
+                        else:
+                            wrong.append((w, i, len(kept), result.error))
+                            break
+                return kept
+
+            with ThreadPoolExecutor(writers) as pool:
+                all_ = [pool.submit(write, w) for w in range(writers)]
+                try:
+                    time.sleep(.1)
+                    if n % 2:
+                        with connect(1) as r:
+                            assert scalar(r, "pg_promote()") == "t"
+                    else:
+                        b.proc.send_signal(signal.SIGUSR1)
+                    time.sleep(.5)
+                finally:
+                    done.set()
+                kept = [f.result() for f in all_]
+            assert not wrong, (n, wrong)
+            assert all(refused), refused
+            early += sum(refused)
+            with connect(1) as r:
+                rows = [[str(w), str(i)] for w in range(writers) for i in kept[w]]
+                assert query(r, "select w, i from t order by w, i").rows == rows
+            b.stop()
+    print(f"{writers} clients wrote through {rounds} promotions: {early} refusals before, no other error")
 
 
 def failover():
@@ -1401,7 +1469,7 @@ def databases():
 
 
 if __name__ == "__main__":
-    cases = (baseline, wire, converge, restarts, images, beside, promises, longrows, reuse, failover, slots, checkpoints, databases, measure)
+    cases = (baseline, wire, converge, restarts, images, beside, promises, eager, longrows, reuse, failover, slots, checkpoints, databases, measure)
     chosen = sys.argv[1:] or [f.__name__ for f in cases]
     for name in chosen:
         next(f for f in cases if f.__name__ == name)()

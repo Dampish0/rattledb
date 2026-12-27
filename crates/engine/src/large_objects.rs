@@ -174,11 +174,12 @@ pub(super) fn pages(source: Source, l: Layout, loid: u32) -> Res<Vec<(Tid,i32,Ve
     page_rows(source,l,loid,0,i32::MAX)
 }
 
-/// Writes one row in place of `old`, keeping the index on its address.
+/// Writes one row in place of `old`, keeping the index on its address. In a
+/// private write set the row only moves at COMMIT, so the change names the key.
 fn put(tx: &mut store::Txn, heap: u32, index: u32, key: &[Value], old: Option<Tid>, row: &[Value]) -> Res<()> {
     match old {
         Some(tid) => {
-            let moved = tx.update(heap,tid,row)?;
+            let moved = tx.rewrite(heap,tid,row,vec![(index,key.to_vec())])?;
             if moved != tid {
                 tx.index_edit(index,key,tid,false)?;
                 tx.index_edit(index,key,moved,true)?;

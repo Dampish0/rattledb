@@ -22,6 +22,7 @@ statement. Bind replaces the unnamed portal. A portal retains its statement
 even after Close on the statement. A positive Execute row limit suspends
 a portal when that many rows have been delivered, including an exact
 multiple. A later Execute completes with the number delivered in that call.
+A finished portal without result columns can't run again (55000).
 
 The first Execute materializes the engine result. Suspension limits delivery,
 so a large query can still use memory proportional to its entire result.
@@ -169,7 +170,9 @@ itself when the log has grown.
 A simple Query or an extended series through Sync is one implicit batch.
 BEGIN extends the batch across Sync and Query boundaries. ReadyForQuery
 reports I outside a transaction, T in a transaction and E after a failure.
-COMMIT in E rolls back. Portals close at transaction end. On disconnect
+COMMIT in E rolls back. `VACUUM`, `CREATE DATABASE`, `CREATE INDEX CONCURRENTLY`
+and others that commit by themselves give 25001 after another Execute of the
+series. Portals close at transaction end. On disconnect
 the session rolls back any open batch. If a definition was given one of its
 temporary sequences, it then runs `DISCARD ALL` to drop that definition
 durably.
@@ -198,6 +201,10 @@ The engine lacks native int2, float4, name and oid columns. These wire
 parameters use wider values internally and retain their OIDs and binary
 widths for direct projection. Operations on them use the engine types.
 Numeric parameter binary input is outside the results-only numeric scope.
+Values of a database's own enums, composite types, domains and ranges, and
+arrays of them, are read in binary by their definition
+(`crates/engine/src/own_binary.rs`). As in PostgreSQL, the OID that is sent with
+an element or field is compared only between built-in types.
 
 COPY accepts table columns in both directions, or a query for COPY TO. All
 options of PostgreSQL 17 work, in parentheses and in the older syntax:

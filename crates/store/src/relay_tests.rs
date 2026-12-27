@@ -4,6 +4,7 @@ use super::*;
 use crate::tests::{definer, scratch};
 use types::Value;
 
+#[track_caller]
 pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r { Ok(v) => v, Err(e) => panic!("{e:?}") }
 }
@@ -14,7 +15,7 @@ pub(crate) fn open(dir: &str) -> Store {
     ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
 }
 
-fn spec() -> btree::Spec {
+pub(crate) fn spec() -> btree::Spec {
     btree::Spec { name: "i".to_string(), unique: false,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] }
 }

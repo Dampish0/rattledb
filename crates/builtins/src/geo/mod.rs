@@ -6,7 +6,7 @@ mod lines;
 mod shapes;
 mod text;
 mod ops;
-pub use text::{parse, receive};
+pub use text::{parse, receive, stored};
 pub use ops::{call, subscript, Arg, Out};
 
 /// Coordinates closer than this are the same.

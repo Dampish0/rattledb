@@ -490,6 +490,51 @@ fn checkpoint_then_more_work_and_torn_page() {
     assert!(ok(tx.get(rel, tid)) == Some(row(8)));
 }
 
+/// The log is cut behind a commit, and pages that a later one filled are in
+/// their files. Whoever reads those is told, and the others are as they were.
+#[test]
+fn pages_newer_than_the_log_are_told() {
+    let dir = scratch("lost_end");
+    let db = open(&dir);
+    let (rel, tid) = setup(&db);
+    let fill = |from: i32| {
+        let mut tx = ok(db.begin());
+        for n in from..from + 300 { ok(tx.insert(rel, &[Value::Int4(n), Value::Text("x".repeat(400))])); }
+        ok(tx.commit());
+        ok(db.position())
+    };
+    let keep = fill(1000);
+    let end = fill(2000);
+    assert!(keep < end);
+    drop(db);
+    // The whole log explains every page, also after a second crash.
+    for _ in 0..2 {
+        let db = open(&dir);
+        let mut tx = ok(db.begin());
+        assert!(ok(tx.scan(rel)).len() == 601);
+        ok(tx.abort());
+    }
+    let db = open(&dir);
+    let fill = |from: i32| {
+        let mut tx = ok(db.begin());
+        for n in from..from + 300 { ok(tx.insert(rel, &[Value::Int4(n), Value::Text("x".repeat(400))])); }
+        ok(tx.commit());
+        ok(db.position())
+    };
+    let keep = fill(3000);
+    fill(4000);
+    drop(db);
+    ok(wal::discard_suffix(&dir, 4096, keep));
+    let db = open(&dir);
+    let mut tx = ok(db.begin());
+    assert!(ok(tx.get(rel, tid)) == Some(row(1)));
+    match tx.scan(rel) {
+        Err(e) => assert!(e.code == "XX001" && e.message.starts_with("invalid page in block ") && e.hint.is_some()),
+        Ok(rows) => panic!("{} rows", rows.len()),
+    }
+    ok(tx.abort());
+}
+
 #[test]
 fn checkpoints_beside_writers() {
     let dir = scratch("tended");
@@ -1045,7 +1090,7 @@ fn own_rows_by_key() {
 }
 
 /// Lock an older table as a statement does before it changes it.
-fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
+pub(crate) fn alter(tx: &Txn, rel: u32) -> Result<(), SqlError> { tx.alter_lock(rel, &[], locks::EXCLUSIVE, "table") }
 
 fn image(db: &Store, csn: Csn) -> SnapshotGuard {
     let mut tx = ok(db.begin());

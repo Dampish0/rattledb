@@ -795,8 +795,7 @@ impl Plan {
     }
 
     fn project(&self, engine: &Execution, row: &[Value], finished: &[Value]) -> Result<(Row, Row), SqlError> {
-        let mut values = Vec::with_capacity(self.targets.len());
-        for t in &self.targets { values.push(eval(engine, &t.bound, row, finished)?); }
+        let values = eval::each(engine, self.targets.iter().map(|t| &t.bound), row, finished)?;
         Ok((values, self.sort_keys(engine, row, finished)?))
     }
 
@@ -1077,7 +1076,7 @@ impl Plan {
     }
 
     fn projected(&self,e:&Execution,row:&[Value]) -> Result<Row,SqlError> {
-        self.targets.iter().map(|t| eval(e,&t.bound,row,&[])).collect()
+        eval::each(e,self.targets.iter().map(|t| &t.bound),row,&[])
     }
 
     /// Lock after sorting but before OFFSET/LIMIT. Preserve the identity
@@ -1540,7 +1539,7 @@ impl Plan {
         if shape.late {
             return rows.map(|row| {
                 engine.engine.check_cancel()?;
-                self.targets.iter().map(|t| eval(engine,&t.bound,&row,&[])).collect()
+                eval::each(engine,self.targets.iter().map(|t| &t.bound),&row,&[])
             }).collect();
         }
         Ok(rows.collect())
@@ -2081,7 +2080,9 @@ impl Engine {
         let mut rows = Vec::new();
         for row in s.rows.iter().flatten() {
             self.check_cancel()?;
-            rows.push(self.plan_branch(row,outer,hidden,false)?);
+            let planned = self.plan_branch(row,outer,hidden,false)?;
+            self.memory.keep(std::mem::size_of::<Plan>().saturating_add(planned.targets.len().saturating_mul(2 * std::mem::size_of::<Target>())))?;
+            rows.push(planned);
             // A list may be long; only the queries in it count.
             let mut r = self.reaching()?;
             r.weight = r.weight.saturating_sub(1);

@@ -145,7 +145,7 @@ Known differences, kept out of those files:
 | Columns of type `int2vector` and `oidvector` | accepted | 42704; the catalogs' own columns print as in PostgreSQL |
 | A missing function called with its database, `db.public.f(1)` | the message names `db.public.f` | the message names `public.f` |
 | A recursive query whose arms are `varchar(n)` or `char(n)` and another string type | 42804, for the lengths differ | runs, without a length |
-| An error in the text of an enum, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
+| An error in an enum, composite, domain, `oid` or `reg*` parameter | at Bind, with the parameter in CONTEXT | at Execute, without CONTEXT |
 | `coalesce(name_column, "char_column")` | 42804 | the `name` value |
 | A view or `CREATE TABLE AS` column made of `NULL::anyarray`, `anyelement`, `"any"`, `record` or `cstring` | 42P16 | a `text` column |
 | `CASE ... THEN NULL ELSE name_col END` over a system catalog's column | name | text |
@@ -202,6 +202,8 @@ Known differences, kept out of those files:
 | A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
 | An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
 | `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
+| `ALTER TABLE` while a cursor of the same transaction reads the table | 55006 | accepted; the cursor goes on with the old rows. If the ALTER wrote every row of about 1,000 or more anew, `WHERE CURRENT OF` that cursor fails with 40001 |
+| Two volatile defaults in one `ALTER TABLE`, such as two columns with `DEFAULT random()` after `setseed()` | values are drawn row by row | values are drawn column by column |
 | Foreign keys that reference a partitioned table, in `pg_constraint` | one more row for each partition | one row |
 | `ROW(1, 'x'::text)` in a stored default, printed back | keeps the cast | `ROW(1, 'x')` |
 | A stored `pg_catalog.f(...)` call when a user function shadows `f` | stays built in | resolved by name again |
@@ -238,7 +240,7 @@ operation has no `Subquery Scan` nodes.
 
 | Case | PostgreSQL 17 | rattleDB |
 |---|---|---|
-| `PREPARE TRANSACTION` after DDL | accepted | 0A000, and rolls back |
+| `PREPARE TRANSACTION` after DDL, after making, removing or extending a large object by a page, or after an UPDATE with more changes than a [write set](locks.md) may hold | accepted | 0A000, and rolls back |
 | A prepared transaction with a statement that ran on the [serialized path](locks.md#what-runs-privately) | blocks the rows it wrote | holds writer admission, so every other writer of the database waits |
 | Such a transaction's `xmin` after COMMIT PREPARED | `pg_prepared_xacts.transaction` | a newer ID |
 | A prepared transaction that wrote rows, then a serialized write of the database, such as DROP VIEW or ALTER TYPE | waits only on the tables it uses | waits for any table |

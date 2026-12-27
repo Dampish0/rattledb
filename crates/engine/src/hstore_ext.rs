@@ -127,7 +127,7 @@ fn array(dims: Vec<usize>, items: Vec<Option<String>>) -> Res<Value> {
         for n in dims { sizes.push((i32::try_from(n).map_err(|_| large())?, 1)); }
     }
     let items = items.into_iter().map(|s| s.map(Value::Text)).collect();
-    Ok(Value::Array(Type::Text, Box::new(Array::new(sizes, items)?)))
+    Ok(Value::Array(Type::Text, std::sync::Arc::new(Array::new(sizes, items)?)))
 }
 
 fn text(v: Option<&str>) -> Value { v.map_or(Value::Null, |s| Value::Text(s.to_string())) }
@@ -149,7 +149,7 @@ fn matrix(h: &Hstore, shaped: bool) -> Res<Value> {
 fn slice_array(h: &Hstore, keys: &Array<Value>) -> Res<Value> {
     let items: Vec<_> = strings(keys).into_iter()
         .map(|k| k.and_then(|k| h.get(&k).map(str::to_string)).map(Value::Text)).collect();
-    Ok(Value::Array(Type::Text, Box::new(Array::new(keys.shape().to_vec(), items)?)))
+    Ok(Value::Array(Type::Text, std::sync::Arc::new(Array::new(keys.shape().to_vec(), items)?)))
 }
 
 /// `hstore(keys, values)`.

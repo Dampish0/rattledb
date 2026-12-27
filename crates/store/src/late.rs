@@ -67,6 +67,16 @@ impl Txn {
         if self.snapshot.is_none() { Ok(None) } else { self.whole().map(Some) }
     }
 
+    /// What this transaction reads from now, its own changes included, for a
+    /// reader who goes on while it writes. `None` if that is the store.
+    pub fn apart(&self) -> Result<Option<SnapshotGuard>, SqlError> {
+        // Edits are staged only in an image that nobody else holds.
+        match (self.all_seen()?, &self.private.meter) {
+            (Some(view), Some(meter)) if self.pending() => Ok(Some(view.fork(meter)?)),
+            (view, _) => Ok(view.cloned()),
+        }
+    }
+
     /// Whether a look into an image is all that reading a row by a key takes:
     /// SERIALIZABLE has to note it, and a reader's part may lack the row.
     pub fn looks_up(&self) -> bool {

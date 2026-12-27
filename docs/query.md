@@ -183,7 +183,8 @@ only if a later part reads it. Foreign keys, deferred uniqueness and AFTER
 triggers follow at the end of the whole statement (`settle.rs`), and one
 statement trigger call covers all writes of the same kind in a table.
 [Which of two writes of one row wins](dml.md#rows-written-twice) is as in
-PostgreSQL. Recursive writes are unsupported.
+PostgreSQL. A query of the WITH may be recursive, also before a write (not
+before MERGE, as in PostgreSQL). A write that calls itself is unsupported.
 
 A lateral subquery or table function receives the preceding row as its
 outer scope. LEFT JOIN pads an empty or filtered result with NULLs.
@@ -442,9 +443,17 @@ counts what that holds only while it runs.
 
 A text of 64 kB or more that turns into many small parts, such as `jsonb`, an
 array or a multirange, is weighed before it is read, in a parameter and in COPY FROM
-too: its parts can take forty times the memory of the text.
+too: its parts can take forty times the memory of the text. So is the binary
+form of a parameter, and a query text of 1 MB or more, by its commas: a row of
+`VALUES` takes some 3 kB while it is planned.
+
+Large values (64 kB or more) that an expression holds together, as arguments of
+one call or in one row, count until the call or the row is done, and so do what
+`array_fill`, `repeat`, `lpad`, `format`, `replace` and others make of them. The
+notices of a statement count until it ends, for they are sent then.
 
 Not counted: the rows that a transaction has written and not yet committed,
+settings that a session made with `set_config`, `jsonb` arguments of a call,
 PL/pgSQL variables, the state of a user-defined aggregate, the rows of a table
 while a join reads it from storage, and a result while it is sent to a slow
 client. `work_mem` does not apply. The rows of a `generate_series` that stands

@@ -133,13 +133,17 @@ holds their row locks. The records are read and their locks taken before
 the server accepts connections, and again when a standby is promoted.
 
 A transaction on the private path keeps its log as it is. One that went
-to the serialized path (`DO`, a very large write) has its
-physical changes undone at PREPARE and keeps the same logical log, built
-from its command journal. It holds exclusive writer admission until it
-is finished, so every other writer of the database waits. It also gets a
-new transaction ID at COMMIT PREPARED: the rows' `xmin` differs from
-`pg_prepared_xacts.transaction`. A transaction that changed definitions
-cannot be prepared (`0A000`).
+to the serialized path (a very large write) has its physical changes undone
+at PREPARE and keeps the same logical log, built from its command journal.
+It holds exclusive writer admission until it is finished, so every other
+writer of the database waits. It also gets a new transaction ID at COMMIT
+PREPARED: the rows' `xmin` differs from `pg_prepared_xacts.transaction`.
+
+A transaction cannot be prepared (`0A000`, and it rolls back) if it changed
+definitions, or made, removed or extended a large object by a page, or if it
+ran an UPDATE on the serialized path. The command journal doesn't name the
+index entries that an update kept because its row stayed in place, and a
+replay may have to move that row.
 
 Serializable predicate locks are kept in memory. After a restart a
 prepared serializable transaction keeps its row and table locks, but new
@@ -541,6 +545,13 @@ leaf in it has a CRC-32C. One that can't be read back fails the statement with
 `58030` or `XX001`, and the next commit builds the image from the store again.
 Published leaves never change, so each is written at most once. Changes
 of open transactions always stay in memory.
+
+Packed columns, which reports read instead of rows, may keep an eighth of the
+budget when memory is short, and don't go with the rows. The rest of them goes
+to a second scratch file of the same kind, which takes at most an eighth of
+what the first one may take, in addition to it
+([packed arrays](columns.md#when-memory-is-short)). One that is damaged, or for
+which there is no room, is made again from the rows.
 
 The file isn't larger by default because it takes room from the tables. On a
 full disk an image that finds no room is given up and commits go on, but the

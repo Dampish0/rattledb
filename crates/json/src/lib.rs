@@ -80,13 +80,16 @@ fn held(j: &Jsonb, depth: usize) -> usize {
 /// About how many bytes the tree of the JSON text `s` takes, without making
 /// it: up to forty times the text. Text that isn't JSON gets some number too.
 /// In the text of an array of JSON values (`array`) the values are quoted.
-pub fn weight(s: &str, array: bool) -> usize {
+pub fn weight(s: &str, array: bool) -> usize { weight_of(s.as_bytes(), array) }
+
+/// The same for bytes of which nobody knows yet that they are a text.
+pub fn weight_of(s: &[u8], array: bool) -> usize {
     let entry = std::mem::size_of::<(String, Jsonb)>();
     let mut entries = 1usize;
     let mut strings = 0usize;
     let mut quoted = false;
     let mut escaped = false;
-    for b in s.bytes() {
+    for &b in s {
         if quoted {
             if escaped { escaped = false; }
             else if b == b'\\' { escaped = true; }

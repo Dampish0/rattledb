@@ -4,7 +4,7 @@
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
 use crate::codec::{self, Input};
-use crate::leaves::{Hints, Leaf, Made, RowEntry, Run, Whole};
+use crate::leaves::{Haste, Hints, Leaf, Made, RowEntry, Run, Whole};
 use crate::{corrupt, SnapshotGuard, SqlError, Tid, Txn};
 use columns::{Maker, Part};
 use std::sync::Arc;
@@ -106,17 +106,22 @@ impl Txn {
     /// It can ask each for the columns `wanted`, which are in ascending
     /// order. False, and no visit, if they aren't there in that form.
     pub fn batches<F>(&self, rel: u32, wanted: &[usize], visit: F) -> Result<bool,SqlError>
-    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretches(rel,wanted,&mut never,visit) }
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretched(rel,wanted,Haste::Some,&mut never,visit) }
 
     /// The same, but some thousands of neighbouring rows whose columns are
     /// packed are shown to `whole` first. If that says true, they are done.
-    pub fn stretches<F>(&self, rel: u32, wanted: &[usize], whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
+    /// `brief` is for a visitor who has no use for more rows than a few, and
+    /// for whom nobody should pack any.
+    pub fn stretches<F>(&self, rel: u32, wanted: &[usize], brief: bool, whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, visit: F) -> Result<bool,SqlError>
+    where F: FnMut(&mut Batch) -> Result<bool,SqlError> { self.stretched(rel,wanted,if brief { Haste::Brief } else { Haste::All },whole,visit) }
+
+    fn stretched<F>(&self, rel: u32, wanted: &[usize], haste: Haste, whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
     where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
         if self.temp.contains(rel) { return Ok(false); }
         let Some(view) = self.sight(rel)? else { return Ok(false); };
         self.read_relation(rel)?;
         let (part,of) = self.part.unwrap_or((0,1));
-        view.runs(rel,part,of,wanted,whole,|run| visit(&mut Batch { run,open: None }))?;
+        view.runs(rel,part,of,wanted,haste,whole,|run| visit(&mut Batch { run,open: None }))?;
         Ok(true)
     }
 }

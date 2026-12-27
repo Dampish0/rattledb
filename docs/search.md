@@ -121,10 +121,14 @@ French words (`crates/fts/src/fixtures.rs`). As in PostgreSQL, words over
   raise `0A000`.
 - The built-in configurations can't be altered or dropped (`0A000`);
   PostgreSQL lets a superuser.
-- Stored expressions keep a configuration's name, so renaming or moving one
-  that they name raises `0A000`; PostgreSQL keeps its OID. A configuration
-  that only a function body names is not seen as a dependency, as in
-  PostgreSQL.
+- Stored expressions keep a configuration's OID. Those of a directory made by
+  0.5.0 keep its name until they are defined again, and renaming or moving
+  such a configuration raises `0A000`. `DROP` doesn't see that a policy, rule,
+  trigger, extended statistics or a function's default or `BEGIN ATOMIC` body
+  uses one; PostgreSQL refuses it (`2BP01`).
+- As in PostgreSQL, a word has at most 2,046 bytes, a `tsvector` 1 MB of words
+  and positions. A `tsquery` has at most 1,048,576 words and operators
+  (`54000`); PostgreSQL's limit is its size in bytes.
 - `pg_depend` lists a configuration's schema but not its dictionaries.
 - A binary `regconfig` parameter or COPY number that names a user
   configuration prints as the number until it is read from a table.

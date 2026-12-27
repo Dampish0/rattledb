@@ -38,8 +38,10 @@ impl Engine {
     /// the search_path doesn't find is written with its schema, unless that
     /// would change its precedence.
     pub(super) fn printed_body(&self, f: &plpgsql::Routine) -> String {
-        if !f.sql_body || !f.body.contains(sql::lexer::OPERATOR_PIN) { return f.body.clone(); }
-        self.unpinned(&f.body).unwrap_or_else(|| f.body.clone())
+        if !f.sql_body { return f.body.clone(); }
+        let body = self.configurations_shown(&f.body);
+        if !body.contains(sql::lexer::OPERATOR_PIN) { return body; }
+        self.unpinned(&body).unwrap_or(body)
     }
 
     fn unpinned(&self, text: &str) -> Option<String> {

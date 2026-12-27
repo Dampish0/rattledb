@@ -144,6 +144,21 @@ steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE
 removes the rows one by one, since a prepared transaction can only keep
 changes of rows.
 
+An ALTER TABLE that gives each row another value in one column, a new column or
+one less (`engine/src/remake.rs`) makes the new rows of such a table from the bytes
+of the old ones: only the columns that the expression reads are decoded, and one
+value is put in, replaced or left out (`Patch` in `store/src/remake.rs`). Several
+threads take a part of the table's image each if the expression may run in any order.
+All rows are one edit, `Edit::Block`. Nobody else has the table and its file is new
+and empty, so every row gets its final address at once, page after page from the
+first. An index that doesn't depend on the column keeps its entries: the new
+addresses rise as the old ones do, so they are copied in their order with the
+new address in each. An entry without a row stops the command with `XX002`. The
+other indexes are built from the new rows. A row of several pages has no place
+ahead, so a table that has one gets its rows one by one. The pages are made,
+logged and handed over 1,024 at a time. The log has the same records as for
+TRUNCATE and `VACUUM FULL`, so recovery and a standby know nothing of all this.
+
 ## VACUUM
 
 Plain `VACUUM` runs beside writers: it reads from a snapshot in short steps and

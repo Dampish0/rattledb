@@ -123,6 +123,7 @@ impl Txn {
         while let Some(change) = log.get(n) {
             if done.covers(change) { n = n.saturating_add(1); continue; }
             files.follow(self, db, helpers, n, change, &mut found.renewed)?;
+            if let Change::Block(rel, new) = change { if let Some(phys) = files.file(*rel) { ends.insert(phys, new.pages()); } }
             let (count, end) = run_at(log, edits, n, usize::MAX);
             let place = if let Change::Row(rel, ..) = change { files.place(*rel, count >= LEAST) } else { Place::Unknown };
             if count >= LEAST && place != Place::Unknown {

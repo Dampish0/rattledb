@@ -938,6 +938,17 @@ impl Engine {
 
     pub(super) fn resolve_default(&self,c:&mut ColumnDef) -> Result<(),SqlError> {
         let Some(mut e)=c.default.take() else { return Ok(()); };
+        // A plain string for a column of a `reg*` type names an object as a cast does.
+        let kind=match c.ty {
+            Type::Regconfig => Some("regconfig"),
+            Type::Array(_) => None,
+            _ => builtin_domains::label(c.domain).filter(|k|k.starts_with("reg")),
+        };
+        if let (ExprKind::String(_),Some(kind))=(&e.kind,kind) {
+            let (position,height)=(e.position,e.height.saturating_add(1));
+            let type_name=sql::TypeName { dimensions:0,name:kind.to_string(),modifiers:Vec::new(),position };
+            e=sql::Expr { kind:ExprKind::Cast { operand:Box::new(e),type_name },position,height };
+        }
         self.pin_literals(&mut e)?;
         self.settle_expr(&mut e,|e,db|bind_default(&ColumnDef { default:Some(e.clone()),..c.clone() },db))?;
         // Over a domain it hides the domain's own default.

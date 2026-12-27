@@ -2,8 +2,18 @@
 //! generator, so that a seed gives the same numbers as there.
 use super::*;
 
-/// The state of a session's generator, zero until it is first used.
-pub(super) type Prng = std::sync::Arc<std::sync::Mutex<(u64,u64)>>;
+/// A session's source of random values.
+#[derive(Default)]
+pub(crate) struct Generator {
+    /// The state of the generator of numbers, zero until it is first used.
+    state: (u64,u64),
+    /// Whether `setseed` has chosen the numbers.
+    chosen: bool,
+    /// What UUIDs are made of.
+    bytes: builtins::uuid::Blocks,
+}
+
+pub(super) type Prng = std::sync::Arc<std::sync::Mutex<Generator>>;
 
 fn splitmix(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -121,12 +131,24 @@ impl Engine {
     }
 
     fn draw<T>(&self,f: impl FnOnce(&mut (u64,u64)) -> T) -> Result<T,SqlError> {
-        let mut state = self.settings.prng.lock().map_err(|_| SqlError::new("XX000","random state lost".to_string()))?;
-        if *state == (0,0) {
+        let mut own = self.generator()?;
+        if own.state == (0,0) {
             let bytes = builtins::uuid::gen_random_uuid()?.send();
-            *state = seeded(bytes.iter().fold(0u64,|n,&b| n.rotate_left(8) ^ u64::from(b)));
+            own.state = seeded(bytes.iter().fold(0u64,|n,&b| n.rotate_left(8) ^ u64::from(b)));
         }
-        Ok(f(&mut state))
+        Ok(f(&mut own.state))
+    }
+
+    fn generator(&self) -> Result<std::sync::MutexGuard<'_,Generator>,SqlError> {
+        self.settings.prng.lock().map_err(|_| SqlError::new("XX000","random state lost".to_string()))
+    }
+
+    /// Whether the next random numbers follow from a seed that the user chose.
+    pub(super) fn seeded(&self) -> Result<bool,SqlError> { Ok(self.generator()?.chosen) }
+
+    /// `gen_random_uuid()`.
+    pub(super) fn random_uuid(&self) -> Result<Value,SqlError> {
+        Ok(Value::Uuid(builtins::uuid::random_with(&mut self.generator()?.bytes)?))
     }
 
     /// The functions of this module; the arguments are not NULL.
@@ -156,6 +178,7 @@ impl Engine {
                 }
                 let seed = (((1u64 << 52) - 1) as f64 * *seed) as i64 as u64;
                 self.draw(|s| *s = seeded(seed))?;
+                self.generator()?.chosen = true;
                 Ok(Text(String::new()))
             }
             _ => Err(scalar::bad()),

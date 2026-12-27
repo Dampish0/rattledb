@@ -35,7 +35,7 @@ pub struct Notice {
 }
 
 /// The longest lexeme in bytes, as PostgreSQL has it.
-pub const MAX_WORD: usize = 2047;
+pub const MAX_WORD: usize = 2046;
 
 /// The highest position that a lexeme can have; later ones are clamped to it.
 pub const MAX_POSITION: u32 = 16383;

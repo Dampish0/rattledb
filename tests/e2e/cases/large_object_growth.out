@@ -1,0 +1,189 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+drop table if exists lo_growth;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+create table lo_growth (id int primary key, n int);
+--
+tag: CREATE TABLE
+
+=== #3 (line 5)
+insert into lo_growth values (1, 0);
+--
+tag: INSERT 0 1
+
+=== #4 (line 6)
+select count(lo_from_bytea(i::oid, repeat('a', 100)::bytea)) from generate_series(880001, 880040) i;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #5 (line 7)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #6 (line 8)
+select count(lo_put(i::oid, 0, repeat('b', 1800)::bytea)::text) from generate_series(880001, 880040) i;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+transaction status: T
+
+=== #7 (line 9)
+select count(*), min(length(lo_get(i::oid))), max(length(lo_get(i::oid))) from generate_series(880001, 880040) i;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 40 | 1800 | 1800
+tag: SELECT 1
+transaction status: T
+
+=== #8 (line 10)
+commit;
+--
+tag: COMMIT
+
+=== #9 (line 11)
+select count(*), min(length(lo_get(i::oid))), max(length(lo_get(i::oid))) from generate_series(880001, 880040) i;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 40 | 1800 | 1800
+tag: SELECT 1
+
+=== #10 (line 12)
+select count(*) from generate_series(880001, 880040) i where lo_get(i::oid) = repeat('b', 1800)::bytea;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #11 (line 14)
+select lo_put(880007, 1800, repeat('c', 200)::bytea);
+--
+columns: lo_put (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #12 (line 15)
+select length(lo_get(880007)), md5(lo_get(880007));
+--
+columns: length (int4 23) | md5 (text 25)
+row: 2000 | 2feb18bdbb819820221e79668583ad5e
+tag: SELECT 1
+
+=== #13 (line 16)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #14 (line 17)
+update lo_growth set n = n + 1;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #15 (line 18)
+select lo_truncate(lo_open(880008, 131072), 2048);
+--
+columns: lo_truncate (int4 23)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #16 (line 19)
+commit;
+--
+tag: COMMIT
+
+=== #17 (line 20)
+select length(lo_get(880008)), md5(lo_get(880008));
+--
+columns: length (int4 23) | md5 (text 25)
+row: 2048 | d4b41bdef8553bff9fcb13dacb34ad26
+tag: SELECT 1
+
+=== #18 (line 22)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #19 (line 23)
+select count(lo_truncate(lo_open(i::oid, 131072), 2000)) from generate_series(880011, 880040) i;
+--
+columns: count (int8 20)
+row: 30
+tag: SELECT 1
+transaction status: T
+
+=== #20 (line 24)
+rollback;
+--
+tag: ROLLBACK
+
+=== #21 (line 25)
+select count(*), sum(length(lo_get(i::oid))) from generate_series(880011, 880040) i;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 30 | 54000
+tag: SELECT 1
+
+=== #22 (line 27)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #23 (line 28)
+select lo_put(880009, 0, 'd');
+--
+columns: lo_put (? 2278)
+row: ""
+tag: SELECT 1
+transaction status: T
+
+=== #24 (line 29)
+comment on large object 880009 is 'a comment that makes the row longer';
+--
+tag: COMMENT
+transaction status: T
+
+=== #25 (line 30)
+commit;
+--
+tag: COMMIT
+
+=== #26 (line 31)
+select obj_description(880009, 'pg_largeobject'), length(lo_get(880009));
+--
+columns: obj_description (text 25) | length (int4 23)
+row: a comment that makes the row longer | 1800
+tag: SELECT 1
+
+=== #27 (line 32)
+select count(lo_unlink(i::oid)) from generate_series(880001, 880040) i;
+--
+columns: count (int8 20)
+row: 40
+tag: SELECT 1
+
+=== #28 (line 33)
+select count(*) from pg_largeobject_metadata where oid between 880001 and 880040;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #29 (line 34)
+drop table lo_growth;
+--
+tag: DROP TABLE

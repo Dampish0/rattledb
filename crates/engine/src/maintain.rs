@@ -167,7 +167,17 @@ fn fit(mut stat: ColumnStat) -> Result<Vec<u8>, SqlError> {
                 }
             }
         }
-        if !shrunk { return Err(SqlError::new("54000", "statistics row too large".to_string())); }
+        if !shrunk {
+            // A few values are too large by themselves, such as the elements of an
+            // array. The rest of the statistics are worth more than none.
+            let widest = stat.slots.iter().enumerate().filter(|(_,s)| s.values.is_some())
+                .max_by_key(|(_,s)| s.values.iter().flatten().fold(0usize,|n,v| n.saturating_add(analyze::stored_width(s.element,v))))
+                .map(|(i,_)| i);
+            match widest {
+                Some(i) if i < stat.slots.len() => { stat.slots.remove(i); }
+                _ => return Err(SqlError::new("54000", "statistics row too large".to_string())),
+            }
+        }
     }
 }
 

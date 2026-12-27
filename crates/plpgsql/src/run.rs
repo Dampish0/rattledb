@@ -31,15 +31,24 @@ fn labelled(name: &str) -> Option<Arc<String>> {
     if name.is_empty() { None } else { Some(Arc::new(name.to_string())) }
 }
 
-pub fn execute<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routine: &Routine,
+pub fn execute<S: Spi>(spi: &mut S, program: &Program, vars: Vec<Var>, routine: &Routine,
                        signature: &str) -> Result<Vec<Vec<Value>>> {
+    let before = spi.clash(program.1);
+    let result = execute_block(spi, program, vars, routine, signature);
+    spi.clash(before);
+    result
+}
+
+fn execute_block<S: Spi>(spi: &mut S, program: &Program, mut vars: Vec<Var>, routine: &Routine,
+                         signature: &str) -> Result<Vec<Vec<Value>>> {
     vars.push(Var::new("found", Type::Bool, Value::Bool(false)));
     let mut f = Frame { spi, vars, output: &routine.outputs, rows: Vec::new(), count: 0,
         stacked: None, signature, set: routine.set, trigger: routine.trigger, columns: &routine.columns,
         bound: Vec::new(), line: 0, aliased: false };
     if !matches!(f.step(&program.0)?, Flow::Return) && !routine.set {
         if routine.trigger || routine.outputs.iter().any(|o| o.0.is_empty()) {
-            return Err(err("2F005", "control reached end of function without RETURN"));
+            return Err(err("2F005", if routine.trigger { "control reached end of trigger procedure without RETURN" }
+                else { "control reached end of function without RETURN" }));
         }
         f.emit("")?;
     }
@@ -70,11 +79,29 @@ fn writes(text: &str) -> bool {
     let start = text.trim_start();
     let end = start.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(start.len());
     let apart = !start.as_bytes().get(end).map_or(false, |b| b.is_ascii_digit() || matches!(*b, b'_' | b'$') || !b.is_ascii());
-    if apart && ["select", "values", "table", "with"].iter().any(|w| start.get(..end).map_or(false, |s| s.eq_ignore_ascii_case(w))) {
+    if apart && ["select", "values", "table"].iter().any(|w| start.get(..end).map_or(false, |s| s.eq_ignore_ascii_case(w))) {
         return false;
     }
-    let word = parser::Cursor::new(text).map(|p| p.word(0).to_string()).unwrap_or_default();
-    !matches!(word.as_str(), "select" | "values" | "table" | "with" | "(")
+    let Ok(p) = parser::Cursor::new(text) else { return true; };
+    if p.word(0) != "with" { return !matches!(p.word(0), "select" | "values" | "table" | "("); }
+    // The statement after the common table expressions counts, whose names
+    // are after WITH, RECURSIVE or a comma.
+    let mut depth = 0usize;
+    let mut last = "with";
+    for n in 1.. {
+        let word = p.word(n);
+        match word {
+            "" => break,
+            "(" => depth = depth.saturating_add(1),
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth > 0 || matches!(last, "with" | "recursive" | ",") => {}
+            "insert" | "update" | "delete" | "merge" => return true,
+            "select" | "values" | "table" => return false,
+            _ => {}
+        }
+        last = word;
+    }
+    false
 }
 
 impl<S: Spi> Frame<'_, S> {
@@ -152,8 +179,17 @@ impl<S: Spi> Frame<'_, S> {
     /// entire target a slice and a bare index i then means 1:i.
     fn assign_array(&mut self, name: &str, subs: &[Subscript], text: &str) -> Result<()> {
         let ty = Self::var(&mut self.vars,name)?.ty;
-        let element = ty.element().ok_or_else(|| err("42804",
-            &format!("cannot subscript type {} because it does not support subscripting",ty.name())))?;
+        let Some(element) = ty.element() else {
+            // As for the column of a table, which knows jsonb and the like.
+            let mut path = String::new();
+            for sub in subs {
+                path.push_str(&match sub {
+                    Subscript::Index(i) => format!("[{}]", i),
+                    Subscript::Slice(lo, hi) => format!("[{}:{}]", lo, hi),
+                });
+            }
+            return self.assign_place(name, &path, text);
+        };
         let mut indices = Vec::new();
         let mut ranges = Vec::new();
         for sub in subs {
@@ -169,17 +205,39 @@ impl<S: Spi> Frame<'_, S> {
         let x = self.expr(text)?;
         let v = Self::var(&mut self.vars,name)?;
         let empty = types::Array::empty();
-        let a = match &v.value { Value::Array(_,a) => a.as_ref(), _ => &empty };
         let result = if indices.len() == subs.len() {
-            let item = self.spi.coerce(&x.value,x.ty,element,v.modifier)?;
-            a.assign(&indices,types::arrays::item(item))?
+            let item = types::arrays::item(self.spi.coerce(&x.value,x.ty,element,v.modifier)?);
+            if v.domain == 0 && !v.constant {
+                if let Value::Array(_,a) = &mut v.value {
+                    if Arc::get_mut(a).map_or(false,|a| a.put(&indices,&item)) {
+                        self.filled(name);
+                        return Ok(());
+                    }
+                }
+            }
+            let a = match &v.value { Value::Array(_,a) => a.as_ref(), _ => &empty };
+            a.assign(&indices,item)?
         } else {
-            match self.spi.coerce(&x.value,x.ty,ty,v.modifier)? {
+            let source = self.spi.coerce(&x.value,x.ty,ty,v.modifier)?;
+            let a = match &v.value { Value::Array(_,a) => a.as_ref(), _ => &empty };
+            match source {
                 Value::Array(_,source) => a.assign_slice(&ranges,&source)?,
-                _ => return Ok(()),
+                // Nothing changes, but a NULL array becomes an empty one.
+                _ => a.clone(),
             }
         };
-        assign(self.spi,v,ty,&Value::Array(element,Box::new(result)))
+        assign(self.spi,v,ty,&Value::Array(element,std::sync::Arc::new(result)))?;
+        self.filled(name);
+        Ok(())
+    }
+
+    /// Do `a := a || x` without a copy of the array, if this is one.
+    fn append(&mut self, name: &str, text: &str) -> Result<bool> {
+        if self.aliased || !text.contains(name) { return Ok(false); }
+        let Some(at) = Self::place_of(&self.vars, name) else { return Ok(false); };
+        let fit = self.vars.get(at).map_or(false, |v| matches!(v.value, Value::Array(..)) && v.domain == 0 && v.modifier.is_none() && !v.constant);
+        if !fit { return Ok(false); }
+        self.spi.append(text, &mut self.vars, at)
     }
 
     /// Assign to a part of a variable, or of a field when it has fields.
@@ -207,13 +265,18 @@ impl<S: Spi> Frame<'_, S> {
         let mut full = String::new();
         for name in rest { full.push_str(&format!(".\"{}\"", name.replace('"', "\"\""))); }
         full.push_str(path);
-        Self::var(&mut self.vars, &base)?;
+        self.assign_place(&base, &full, text)
+    }
+
+    /// Assign `text` to what `path` names in the variable or field `base`.
+    fn assign_place(&mut self, base: &str, path: &str, text: &str) -> Result<()> {
+        Self::var(&mut self.vars, base)?;
         self.renew();
-        let found = self.spi.place(&base, &full, text, &self.vars)?;
+        let found = self.spi.place(base, path, text, &self.vars)?;
         let ty = found.columns.first().map_or(Type::Unknown, |c| c.1);
         let value = found.rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
-        assign(self.spi, Self::var(&mut self.vars, &base)?, ty, &value)?;
-        self.filled(&base);
+        assign(self.spi, Self::var(&mut self.vars, base)?, ty, &value)?;
+        self.filled(base);
         Ok(())
     }
 
@@ -399,8 +462,8 @@ impl<S: Spi> Frame<'_, S> {
         }
         for (i, (got, want)) in result.columns.iter().zip(&expected).enumerate() {
             if got.1 != want.1 {
-                return Err(mismatch(format!("Returned type {} does not match expected type {} in column \"{}\" (position {}).",
-                    got.1.name(), want.1.name(), want.0, i.saturating_add(1))));
+                return Err(mismatch(format!("Returned type {} does not match expected type {} in column {}.",
+                    got.1.name(), want.1.name(), i.saturating_add(1))));
             }
         }
         match row {
@@ -541,7 +604,8 @@ impl<S: Spi> Frame<'_, S> {
                 for (i,f) in fields.iter_mut().enumerate() {
                     assign(self.spi, f, cols.get(i).map_or(Type::Unknown, |c| c.1), row.get(i).unwrap_or(&Value::Null))?;
                 }
-                v.present(!row.is_empty());
+                // Without a row it's one of NULLs.
+                v.present(!cols.is_empty());
                 return Ok(());
             }
         }
@@ -552,7 +616,7 @@ impl<S: Spi> Frame<'_, S> {
     }
 
     fn sql(&mut self, q: &Query, ret: bool, perform: bool) -> Result<()> {
-        let result = self.query(q)?;
+        let (result, writes) = self.query_kind(q)?;
         self.count = result.count;
         if !q.dynamic || ret { self.found(self.count > 0); }
         if ret {
@@ -566,12 +630,16 @@ impl<S: Spi> Frame<'_, S> {
         }
         else if !q.into.is_empty() {
             if q.strict && result.rows.is_empty() { return Err(err("P0002", "query returned no rows")); }
-            if result.rows.len() > 1 && (q.strict || !q.dynamic && !q.text.to_ascii_lowercase().starts_with("select")) {
-                return Err(err("P0003", "query returned more than one row"));
+            if result.rows.len() > 1 && (q.strict || !q.dynamic && writes) {
+                let mut e = err("P0003", "query returned more than one row");
+                if !q.dynamic { e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.".to_string()); }
+                return Err(e);
             }
             self.into(&q.into, &result.columns, result.rows.first().map_or(&[], |r| r.as_slice()))?;
         } else if !perform && !q.dynamic && !result.columns.is_empty() {
-            return Err(err("42601", "query has no destination for result data"));
+            let mut e = err("42601", "query has no destination for result data");
+            if !writes { e = e.with_hint("If you want to discard the results of a SELECT, use PERFORM instead.".to_string()); }
+            return Err(e);
         }
         Ok(())
     }
@@ -606,14 +674,14 @@ impl<S: Spi> Frame<'_, S> {
             } else {
                 let mut values = vec![first.clone()];
                 values.extend(items.by_ref().take(width.saturating_sub(1)).cloned());
-                (input.ty,Value::Array(element,Box::new(types::Array::new(shape.clone(),values)?)))
+                (input.ty,Value::Array(element,std::sync::Arc::new(types::Array::new(shape.clone(),values)?)))
             };
             assign(self.spi,Self::var(&mut self.vars,name)?,ty,&value)?;
             ran = true;
             match self.body(body)? {
                 Flow::Next => {}
                 Flow::Jump(exit,l) if l.is_empty() || l == label => if exit { break; },
-                flow => return Ok(flow),
+                flow => { self.found(true); return Ok(flow); }
             }
         }
         self.found(ran);
@@ -632,6 +700,7 @@ impl<S: Spi> Frame<'_, S> {
     fn rows_of(&mut self, label: &str, names: &[String], columns: &[(String,Type)], rows: Vec<Vec<Value>>, body: &Body)
         -> Result<Flow> {
         let mut ran = false;
+        if rows.is_empty() { self.into(names, columns, &[])?; }
         for row in rows {
             self.spi.check()?;
             self.into(names, columns, &row)?;
@@ -639,7 +708,7 @@ impl<S: Spi> Frame<'_, S> {
             match self.body(body)? {
                 Flow::Next => {}
                 Flow::Jump(exit, l) if l.is_empty() || l == label => if exit { break; },
-                flow => return Ok(flow),
+                flow => { self.found(true); return Ok(flow); }
             }
         }
         self.found(ran);
@@ -690,10 +759,11 @@ impl<S: Spi> Frame<'_, S> {
             match self.body(body)? {
                 Flow::Next => {}
                 Flow::Jump(exit, l) if l.is_empty() || l == label => if exit { break; },
-                flow => return Ok(flow),
+                flow => { if range.is_some() { self.found(true); } return Ok(flow); }
             }
         }
-        self.found(ran);
+        // `LOOP` and `WHILE` leave FOUND alone.
+        if range.is_some() { self.found(ran); }
         Ok(Flow::Next)
     }
 
@@ -716,10 +786,20 @@ impl<S: Spi> Frame<'_, S> {
             e = e.within(|| {
                 let op = match s.1 {
                     Op::Raise(_) => "RAISE", Op::Assert(..) => "ASSERT", Op::Assign(..) | Op::Place(..) => "assignment",
-                    Op::Return(..) => "RETURN", Op::Branch(..) => "IF", Op::Loop(..) => "loop",
+                    Op::Return(next,_) => if next { "RETURN NEXT" } else { "RETURN" },
+                    Op::Branch(ref subject,..) => if subject.is_some() { "CASE" } else { "IF" },
+                    Op::Loop(_, ref iter, _) => match iter {
+                        Iter::While(cond) => if cond == "true" { "LOOP" } else { "WHILE" },
+                        Iter::Range(..) => "FOR with integer loop variable",
+                        Iter::Query(_, q) => if q.dynamic { "FOR over EXECUTE statement" } else { "FOR over SELECT rows" },
+                        Iter::Array(..) => "FOREACH over array",
+                    },
+                    Op::Jump(exit,..) => if exit { "EXIT" } else { "CONTINUE" },
+                    Op::Diagnostics(stacked,_) => if stacked { "GET STACKED DIAGNOSTICS" } else { "GET DIAGNOSTICS" },
                     Op::Block(..) => "statement block", Op::Open(..) => "OPEN", Op::Close(_) => "CLOSE",
                     Op::Fetch(_,_,ref into) => if into.is_empty() { "MOVE" } else { "FETCH" },
-                    Op::Sql(_,true,_) => "RETURN QUERY",
+                    Op::Sql(_,true,_) => "RETURN QUERY", Op::Sql(_,_,true) => "PERFORM",
+                    Op::Sql(ref q,..) if q.dynamic => "EXECUTE",
                     Op::End(true,_) => "COMMIT", Op::End(false,_) => "ROLLBACK", Op::Call(_) => "CALL",
                     _ => "SQL statement",
                 };
@@ -740,6 +820,7 @@ impl<S: Spi> Frame<'_, S> {
             Op::Close(name) => self.close(name)?,
             Op::Assign(_, _, s) | Op::Place(_, _, s) if s.is_empty() => return Err(err("42601", "assignment source returned 0 columns")),
             Op::Assign(n, subs, s) if !subs.is_empty() => self.assign_array(n,subs,s)?,
+            Op::Assign(n, _, s) if self.append(n, s)? => {}
             Op::Assign(n, _, s) => {
                 let x = self.expr(s)?;
                 assign(self.spi, Self::var(&mut self.vars, n)?, x.ty, &x.value)?;
@@ -765,7 +846,9 @@ impl<S: Spi> Frame<'_, S> {
                     if yes { return self.body(body); }
                 }
                 if let Some(body) = other { return self.body(body); }
-                if subject.is_some() { return Err(err("20000", "case not found")); }
+                if subject.is_some() {
+                    return Err(err("20000", "case not found").with_hint("CASE statement is missing ELSE part.".to_string()));
+                }
             }
             Op::Jump(exit, label, cond) => if self.test(cond)? { return Ok(Flow::Jump(*exit, label.clone())); },
             Op::Loop(label, iter, body) => return self.iteration(label, iter, body),
@@ -775,7 +858,7 @@ impl<S: Spi> Frame<'_, S> {
             }
             Op::Sql(q, ret, perform) => self.sql(q, *ret, *perform)?,
             Op::Raise(s) => self.raise(s)?,
-            Op::Assert(cond, msg) => if !self.test(cond)? {
+            Op::Assert(cond, msg) => if self.spi.asserts() && !self.test(cond)? {
                 let m = if msg.is_empty() { None } else { types::format_text(&self.expr(msg)?.value) };
                 return Err(err("P0004", m.as_deref().unwrap_or("assertion failed")));
             }

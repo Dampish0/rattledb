@@ -57,3 +57,20 @@ fn setting_or_half_of_the_machine() {
     assert!(configured(Some("junk"), info) == MB);
     assert!(configured(None, None) == 4096 * MB);
 }
+
+#[test]
+fn long_statements_and_binary_values_are_weighed_first() {
+    let small = "values ".to_string() + &"(1),".repeat(1000) + "(1)";
+    assert!(matches!(engine::memory::stating(&small), Ok(None)));
+    // A long string is one value, whatever is in it.
+    let text = format!("select '{}'", "(1),".repeat(MB));
+    assert!(matches!(engine::memory::stating(&text), Ok(None)));
+    let rows = "values ".to_string() + &"(1),".repeat(MB / 2) + "(1)";
+    assert!(engine::memory::stating(&rows).map_or(true, |m| m.map_or(false, |m| m.total() > 100 * MB)));
+    let ty = types::Type::Jsonb;
+    let json = b"\x01[".iter().copied().chain(b"1,".repeat(MB)).chain(*b"1]").collect::<Vec<u8>>();
+    assert!(engine::memory::receiving(ty, &json).map_or(true, |m| m.map_or(false, |m| m.total() > 16 * MB)));
+    // Counts that the bytes can't hold don't count.
+    let array = [[0, 0, 0, 1], [0; 4], [0, 0, 0, 23], [127, 255, 255, 255], [0, 0, 0, 1]].concat();
+    assert!(matches!(engine::memory::receiving(types::Type::Int4.array(), &array), Ok(None)));
+}
