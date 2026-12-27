@@ -805,7 +805,7 @@ impl Reading<'_> {
             None => Err(no_transaction()),
         };
         let sieve = access::Sieve { reads: self.early.clone().unwrap_or_default(),passes: &passes,
-            kept: tests.is_some().then_some(&kept) };
+            kept: tests.as_ref().map(|t| (t.wanted(),&kept as &dyn Fn(&mut store::Batch) -> Result<(Vec<bool>,bool),SqlError>)) };
         self.path.sifted(db,self.table,!db.objects.functions.is_empty(),self.early.as_ref().map(|_| &sieve),|part,tid,row| {
             db.check_cancel()?;
             if let Some(f) = policy { if !f.passes(db,row)? { return Ok(true); } }

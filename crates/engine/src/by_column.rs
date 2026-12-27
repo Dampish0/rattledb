@@ -8,7 +8,7 @@
 //! certain, the row has to be asked.
 use super::*;
 use bind::CmpOp;
-use columns::{Column, Data, Maker};
+use columns::{Bits, Column, Data, Maker, Part, Slice};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 mod input;
@@ -16,6 +16,11 @@ pub(crate) use input::{read, Cell, Input, Learned, Names};
 
 /// A smaller table isn't worth the preparations.
 const WORTH: usize = 512;
+
+/// The rows that a test left are only put together if they are at most one of
+/// so many, and if the batch has more rows than that.
+const FEW: usize = 3;
+const SHORT: usize = 256;
 
 /// The columns of a table that something needs as arrays.
 pub(crate) struct Arrays {
@@ -31,7 +36,9 @@ pub(crate) struct Arrays {
 pub(crate) struct Loaded<'a> {
     pub rows: usize,
     slots: &'a [usize],
-    columns: Vec<Option<Arc<Column>>>,
+    columns: Vec<Option<Held>>,
+    /// Which rows of the batch these are, if not all.
+    picked: Option<Vec<u32>>,
     start: usize,
     /// Columns that these rows have from elsewhere.
     others: Vec<(usize,Arc<Column>)>,
@@ -39,7 +46,13 @@ pub(crate) struct Loaded<'a> {
     learned: &'a RefCell<Learned>,
 }
 
+/// One column, and what an expression reads of it once it was needed.
+struct Held { part: Part, made: RefCell<Option<Arc<Column>>> }
+
 impl Arrays {
+    /// The columns to ask [`store::Txn::batches`] for.
+    pub fn wanted(&self) -> &[usize] { &self.slots }
+
     pub fn new(table: &Table, slots: BTreeSet<usize>) -> Arrays {
         let mut defaults = Vec::new();
         for &slot in &slots {
@@ -59,25 +72,71 @@ impl Arrays {
     }
 
     pub fn load<'a>(&'a self, batch: &mut store::Batch, learned: &'a RefCell<Learned>) -> Result<Loaded<'a>,SqlError> {
-        let mut columns = batch.columns(&self.slots)?;
+        let mut parts = batch.columns(&self.slots)?;
         for (slot,default) in &self.defaults {
             let Ok(at) = self.slots.binary_search(slot) else { continue; };
-            let Some(column) = columns.get_mut(at) else { continue; };
-            if !column.as_ref().map_or(false,|c| c.absent) { continue; }
-            *column = column.as_ref().and_then(|c| c.filled(default.as_ref()?)).map(Arc::new);
+            let Some(part) = parts.get_mut(at) else { continue; };
+            let column = match part {
+                Some(Part::Made(c)) if c.absent => c.clone(),
+                Some(Part::Packed(s)) if s.absent() => Arc::new(s.column()),
+                _ => continue,
+            };
+            *part = if column.absent { default.as_ref().and_then(|d| column.filled(d)).map(|c| Part::Made(Arc::new(c))) } else { Some(Part::Made(column)) };
         }
-        let rows = match columns.iter().flatten().next() {
-            Some(c) => c.len(),
-            None => batch.count()?,
-        };
-        Ok(Loaded { rows,slots: &self.slots,columns,start: self.start,others: Vec::new(),learned })
+        let mut columns = Vec::with_capacity(parts.len());
+        for part in parts { columns.push(part.map(|part| Held { part,made: RefCell::new(None) })); }
+        Ok(Loaded { rows: batch.count(),slots: &self.slots,columns,picked: None,start: self.start,others: Vec::new(),learned })
     }
 }
 
 impl Loaded<'_> {
-    pub fn get(&self, slot: usize) -> Option<&Arc<Column>> {
-        if let Some((_,c)) = self.others.iter().find(|o| o.0 == slot) { return Some(c); }
+    fn held(&self, slot: usize) -> Option<&Held> {
         self.columns.get(self.slots.binary_search(&slot.checked_sub(self.start)?).ok()?)?.as_ref()
+    }
+
+    pub fn get(&self, slot: usize) -> Option<Arc<Column>> {
+        if let Some((_,c)) = self.others.iter().find(|o| o.0 == slot) { return Some(c.clone()); }
+        let held = self.held(slot)?;
+        if let (Part::Made(c),None) = (&held.part,&self.picked) { return Some(c.clone()); }
+        let mut made = held.made.try_borrow_mut().ok()?;
+        if let Some(c) = &*made { return Some(c.clone()); }
+        let column = Arc::new(match (&held.part,&self.picked) {
+            (Part::Made(c),Some(rows)) => c.picked(rows),
+            (Part::Packed(s),Some(rows)) => s.picked(rows),
+            (Part::Made(c),None) => Column::clone(c),
+            (Part::Packed(s),None) => s.column(),
+        });
+        *made = Some(column.clone());
+        Some(column)
+    }
+
+    /// The column as it is stored, for the rows of the whole batch.
+    pub fn part(&self, slot: usize) -> Option<&Part> { self.held(slot).map(|h| &h.part) }
+
+    /// The packed form of a column, if these are all rows of the batch.
+    fn slice(&self, slot: usize) -> Option<&Slice> {
+        if self.picked.is_some() || self.others.iter().any(|o| o.0 == slot) { return None; }
+        match &self.held(slot)?.part { Part::Packed(s) => Some(s), Part::Made(_) => None }
+    }
+
+    /// Lets go of all rows but those in `keep`, if few enough are left for
+    /// that to be less work than to compute something for the others too.
+    /// Returns which of the rows that it has then are kept.
+    pub fn pick(&mut self, keep: &Bits) -> Vec<bool> {
+        if self.picked.is_some() || self.rows < SHORT { return keep.list(); }
+        let count = keep.count();
+        if count > self.rows / FEW { return keep.list(); }
+        let rows = keep.numbers();
+        for (_,c) in &mut self.others { *c = Arc::new(c.picked(&rows)); }
+        for held in self.columns.iter_mut().flatten() { *held.made.get_mut() = None; }
+        self.rows = count;
+        self.picked = Some(rows);
+        vec![true; count]
+    }
+
+    /// Which row of the batch the row `n` of these is.
+    pub fn row(&self, n: usize) -> usize {
+        match &self.picked { Some(rows) => rows.get(n).map_or(usize::MAX,|n| *n as usize), None => n }
     }
 
     /// Adds a column that isn't the table's.
@@ -162,6 +221,9 @@ pub(crate) enum Test<'b> {
     Like(usize,regex::Search,bool),
     /// Something about a text, evaluated in a row of so many columns.
     Each(usize,&'b Bound,usize),
+    /// An `EXISTS` for the rows with a number that the statement knows by
+    /// now, or, if true, for the others.
+    Known(usize,query::Mine<correlated::Known>,bool),
     Either(Vec<Test<'b>>,Vec<Test<'b>>),
     /// What the test says of a column is so of this.
     Made(Box<Input<'b>>,Box<Test<'b>>),
@@ -178,6 +240,7 @@ impl<'b> Test<'b> {
     pub fn of(engine: &Execution, b: &'b Bound, outer: &[Value], width: usize) -> Option<Test<'b>> {
         if let Some(n) = slot(b,width) { return (b.ty == Type::Bool).then_some(Test::Number(n,CmpOp::Eq,Type::Bool,0,1)); }
         let found = match &b.kind {
+            Kind::Exists(_) | Kind::Not(_) if correlated::asks(b) => correlated::numbered(engine,b,width).map(|(n,known,not)| Test::Known(n,known,not)),
             Kind::Not(x) if x.ty == Type::Bool => slot(x,width).map(|n| Test::Number(n,CmpOp::Eq,Type::Bool,0,0)),
             Kind::IsNull { operand, negated } => slot(operand,width).map(|n| Test::There(n,!*negated)),
             Kind::Cmp(op,x,y) => match (slot(x,width),slot(y,width)) {
@@ -294,11 +357,20 @@ impl<'b> Test<'b> {
         textual(b,n).then_some(Test::Each(n,b,all))
     }
 
+    /// Whether it only compares what a column has, which gives no error.
+    pub fn harmless(&self) -> bool {
+        match self {
+            Test::Each(..) | Test::Made(..) | Test::Pair(..) => false,
+            Test::Either(x,y) => x.iter().chain(y).all(|t| t.harmless()),
+            _ => true,
+        }
+    }
+
     pub fn slots(&self, out: &mut BTreeSet<usize>) {
         match self {
             Test::Never => {}
             Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..)
-                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) => { out.insert(*n); }
+                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) | Test::Known(n,..) => { out.insert(*n); }
             Test::Either(x,y) => for t in x.iter().chain(y) { t.slots(out); },
             Test::Made(x,_) => x.slots(out),
             Test::Pair(_,x,y) => { x.slots(out); y.slots(out); }
@@ -307,30 +379,155 @@ impl<'b> Test<'b> {
 
     /// Keeps only the rows that pass. False if the arrays can't tell. Then
     /// some of the others may be kept too.
-    pub fn keep(&self, engine: &Execution, from: &Loaded, keep: &mut [bool]) -> bool {
+    pub fn keep(&self, engine: &Execution, from: &Loaded, keep: &mut Bits) -> bool {
         let n = match self {
-            Test::Never => { for k in keep { *k = false; } return true; }
+            Test::Never => { keep.clear(); return true; }
             Test::Either(x,y) => {
-                let mut other = keep.to_vec();
+                let mut other = keep.clone();
                 let sure = every(x,engine,from,keep);
                 let sure = every(y,engine,from,&mut other) && sure;
-                for (k,o) in keep.iter_mut().zip(other) { *k |= o; }
+                keep.join(&other);
                 return sure;
             }
-            Test::Made(x,test) => return match x.values(engine,from,keep) { Some(c) => test.sift(engine,&c,keep), None => false },
-            Test::Pair(op,x,y) => {
+            Test::Made(x,test) => return keep.through(&mut |keep| match x.values(engine,from,keep) { Some(c) => test.sift(engine,&c,keep), None => false }),
+            Test::Pair(op,x,y) => return keep.through(&mut |keep| {
                 let (Some(x),Some(y)) = (x.values(engine,from,keep),y.values(engine,from,keep)) else { return false; };
-                return paired(&x,&y,keep,*op);
-            }
+                paired(&x,&y,keep,*op)
+            }),
             Test::There(n,_) | Test::Number(n,..) | Test::Coarse(n,..) | Test::Among(n,..) | Test::Float(n,..) | Test::Word(n,..)
-                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) => *n,
+                | Test::Words(n,..) | Test::Like(n,..) | Test::Each(n,..) | Test::Known(n,..) => *n,
         };
-        match from.get(n) { Some(column) => self.sift(engine,column,keep), None => false }
+        if let Some(sure) = from.slice(n).and_then(|s| self.narrowly(s,keep)) { return sure; }
+        if let Some(sure) = self.listed(engine,from,n,keep) { return sure; }
+        match from.get(n) { Some(column) => keep.through(&mut |keep| self.sift(engine,&column,keep)), None => false }
+    }
+
+    /// `sift` for packed numbers. None if it is about something else.
+    fn narrowly(&self, s: &Slice, keep: &mut Bits) -> Option<bool> {
+        if let Test::There(_,without) = self { s.keep_there(keep,*without); return Some(true); }
+        if s.ty() == Type::Unknown { return None; }
+        let fits = |ty: Type| s.numbers() && (s.ty() == ty || number(s.ty()) && number(ty));
+        match self {
+            Test::Number(_,op,ty,scale,n) => {
+                if !fits(*ty) { return Some(false); }
+                match span(*op,*scale,*n,s.scale()) {
+                    Span::Between(low,high) => s.keep_between(keep,low,high),
+                    Span::But(n) => s.keep_but(keep,n),
+                    Span::All => s.keep_there(keep,false),
+                }
+            }
+            Test::Coarse(_,op,scale,n) => {
+                if !fits(Type::Numeric) || s.scale() > *scale { return Some(false); }
+                match span(*op,*scale,*n,s.scale()) {
+                    Span::Between(low,high) => s.keep_between(keep,low,high),
+                    Span::But(n) => s.keep_but(keep,n),
+                    Span::All => s.keep_there(keep,false),
+                }
+            }
+            Test::Among(_,ty,scale,values,not) => {
+                if !fits(*ty) { return Some(false); }
+                if s.scale() == *scale { s.keep_among(keep,values,*not); } else { s.keep_among(keep,&scaled(values,*scale,s.scale()),*not); }
+            }
+            _ => return None,
+        }
+        Some(true)
+    }
+
+    /// `sift` for texts from a list that many rows share. What the test says
+    /// of each is remembered. None if it is about something else.
+    fn listed(&self, engine: &Execution, from: &Loaded, n: usize, keep: &mut Bits) -> Option<bool> {
+        let ty = match self { Test::Word(_,_,ty,_) | Test::Words(_,ty,..) => *ty, Test::Like(..) | Test::Each(..) => Type::Text, _ => return None };
+        let slice = from.slice(n);
+        let column = if slice.is_some() && !matches!(self,Test::Each(..)) { None } else { Some(from.get(n)?) };
+        let (own,list) = match (&column,slice) {
+            (Some(c),_) => (c.ty,match &c.data { Data::Words(w) => w.shared()?.clone(), _ => return None }),
+            (None,Some(s)) => (s.ty(),s.dictionary()?.clone()),
+            (None,None) => return None,
+        };
+        if own != ty { return Some(false); }
+        let words = list.words();
+        let mut learned = from.learned.try_borrow_mut().ok()?;
+        let passed = learned.passed(std::ptr::from_ref(self).addr(),list.line(),match self { Test::Word(_,op,_,word) => Some((sides(*op),word.as_slice())), _ => None })?;
+        if let (Test::Each(at,b,width),Some(c)) = (self,&column) {
+            let Data::Words(places) = &c.data else { return None; };
+            let mut row = vec![Value::Null; *width];
+            // What a NULL gives can be true too.
+            if c.has_gaps() {
+                if passed.null.is_none() { passed.null = Some(matches!(holds(engine,b,&row,&[]),Ok(false))); }
+                if passed.null != Some(true) { return Some(false); }
+            }
+            if passed.each.len() < words.len() { passed.each.resize(words.len(),None); }
+            for n in keep.numbers() {
+                let n = n as usize;
+                if !c.there(n) { keep.remove(n); continue; }
+                let place = places.places().get(n)?;
+                let known = passed.each.get_mut(*place as usize)?;
+                if known.is_none() {
+                    let (Ok(word),Some(slot)) = (std::str::from_utf8(words.word(*place as usize)),row.get_mut(*at)) else { return Some(false); };
+                    *slot = Value::Text(word.to_string());
+                    // An error belongs to a row that gets this far.
+                    let Ok(passes) = holds(engine,b,&row,&[]) else { return Some(false); };
+                    *known = Some(passes);
+                }
+                if *known != Some(true) { keep.remove(n); }
+            }
+            return Some(true);
+        }
+        if passed.all.len() < words.len() { passed.all = self.passing(words)?; }
+        match (slice,&column) {
+            (Some(s),_) => s.keep_words(keep,&passed.all),
+            (None,Some(c)) => { keep.through(&mut |keep| { c.keep_words(keep,&passed.all); true }); }
+            (None,None) => return None,
+        }
+        Some(true)
+    }
+
+    /// Which of the words pass. None if the test isn't about words by themselves.
+    fn passing(&self, words: &columns::Words) -> Option<Vec<bool>> {
+        let mut passes = Vec::with_capacity(words.len());
+        match self {
+            Test::Word(_,op,_,word) => {
+                let (less,equal,more) = sides(*op);
+                if less == more {
+                    for n in 0..words.len() { passes.push((words.word(n) == word.as_slice()) == equal); }
+                    return Some(passes);
+                }
+                for n in 0..words.len() {
+                    passes.push(match words.word(n).cmp(word.as_slice()) {
+                        std::cmp::Ordering::Less => less,
+                        std::cmp::Ordering::Equal => equal,
+                        std::cmp::Ordering::Greater => more,
+                    });
+                }
+            }
+            Test::Words(_,_,list,not) => {
+                for n in 0..words.len() {
+                    let word = words.word(n);
+                    passes.push(list.binary_search_by(|w| w.as_slice().cmp(word)).is_ok() != *not);
+                }
+            }
+            Test::Like(_,search,not) => {
+                let (bytes,ends) = words.all();
+                return Some(search.all(bytes,ends,*not));
+            }
+            _ => return None,
+        }
+        Some(passes)
     }
 
     /// The same for the column that a test is about.
     pub fn sift(&self, engine: &Execution, column: &Column, keep: &mut [bool]) -> bool {
         if let Test::There(_,without) = self { column.keep_there(keep,*without); return true; }
+        if let Test::Known(_,known,not) = self {
+            // NULL equals nothing, so no row exists for it.
+            if column.ty == Type::Unknown { if !*not { keep.fill(false); } return true; }
+            let Some(numbers) = column.whole().filter(|_| crate::hashing::numbered(column.ty)) else { return false; };
+            let gaps = column.has_gaps();
+            for (n,(k,x)) in keep.iter_mut().zip(numbers).enumerate() {
+                if *k { *k = (known.meets(*x) && (!gaps || column.there(n))) != *not; }
+            }
+            return true;
+        }
         // There is no value in any row. No comparison is true then, but what
         // else is asked about a text can be.
         if column.ty == Type::Unknown {
@@ -351,50 +548,24 @@ impl<'b> Test<'b> {
             Test::Among(_,ty,scale,values,not) => {
                 if column.units().is_none() || column.ty != *ty && !(number(column.ty) && number(*ty)) { return false; }
                 if column.scale == *scale { column.keep_among(keep,values,*not); return true; }
-                let mut own = Vec::with_capacity(values.len());
-                // A number between two units is nobody's.
-                for v in values { if let (n,true) = units(*v,*scale,column.scale) { own.extend(i64::try_from(n).ok()); } }
-                column.keep_among(keep,&own,*not);
+                column.keep_among(keep,&scaled(values,*scale,column.scale),*not);
             }
             Test::Float(_,op,x) => {
                 if !matches!(column.data,Data::Float(_)) { return false; }
                 let (less,equal,more) = sides(*op);
                 column.keep_order(keep,*x,less,equal,more);
             }
-            Test::Word(_,op,ty,word) => {
+            Test::Word(_,_,ty,_) | Test::Words(_,ty,..) => {
                 let Data::Words(words) = &column.data else { return false; };
                 if column.ty != *ty { return false; }
-                let (less,equal,more) = sides(*op);
-                let mut passes = Vec::with_capacity(words.len());
-                if less == more {
-                    for n in 0..words.len() { passes.push((words.word(n) == word.as_slice()) == equal); }
-                    column.keep_words(keep,&passes);
-                    return true;
-                }
-                for n in 0..words.len() {
-                    passes.push(match words.word(n).cmp(word.as_slice()) {
-                        std::cmp::Ordering::Less => less,
-                        std::cmp::Ordering::Equal => equal,
-                        std::cmp::Ordering::Greater => more,
-                    });
-                }
+                let Some(passes) = self.passing(words) else { return false; };
                 column.keep_words(keep,&passes);
             }
-            Test::Words(_,ty,list,not) => {
-                let Data::Words(words) = &column.data else { return false; };
-                if column.ty != *ty { return false; }
-                let mut passes = Vec::with_capacity(words.len());
-                for n in 0..words.len() {
-                    let word = words.word(n);
-                    passes.push(list.binary_search_by(|w| w.as_slice().cmp(word)).is_ok() != *not);
-                }
-                column.keep_words(keep,&passes);
-            }
-            Test::Like(_,search,not) => {
+            Test::Like(..) => {
                 let Data::Words(words) = &column.data else { return false; };
                 if column.ty != Type::Text { return false; }
-                let (bytes,ends) = words.all();
-                column.keep_words(keep,&search.all(bytes,ends,*not));
+                let Some(passes) = self.passing(words) else { return false; };
+                column.keep_words(keep,&passes);
             }
             Test::Each(at,b,width) => {
                 let Data::Words(words) = &column.data else { return false; };
@@ -428,9 +599,17 @@ fn textual(b: &Bound, n: usize) -> bool {
 }
 
 /// Keeps the rows that pass all of the tests, as [`Test::keep`] does.
-pub(crate) fn every(tests: &[Test], engine: &Execution, from: &Loaded, keep: &mut [bool]) -> bool {
+pub(crate) fn every(tests: &[Test], engine: &Execution, from: &Loaded, keep: &mut Bits) -> bool {
     let mut sure = true;
     for t in tests { sure = t.keep(engine,from,keep) && sure; }
+    sure
+}
+
+/// The same for rows of which some computed values are for.
+pub(crate) fn sifted(tests: &[Test], engine: &Execution, from: &Loaded, keep: &mut [bool]) -> bool {
+    let mut bits = Bits::of(keep);
+    let sure = every(tests,engine,from,&mut bits);
+    bits.write(keep);
     sure
 }
 
@@ -475,26 +654,47 @@ fn units(n: i64, from: u32, to: u32) -> (i128,bool) {
     (n.div_euclid(by),n.rem_euclid(by) == 0)
 }
 
-fn limited(column: &Column, keep: &mut [bool], op: CmpOp, scale: u32, n: i64) {
-    let (n,exact) = units(n,scale,column.scale);
+/// Numbers in units of the scale `from`, in units of `to`. One between two
+/// units is nobody's.
+fn scaled(values: &[i64], from: u32, to: u32) -> Vec<i64> {
+    let mut own = Vec::with_capacity(values.len());
+    for v in values { if let (n,true) = units(*v,from,to) { own.extend(i64::try_from(n).ok()); } }
+    own
+}
+
+/// For which numbers a comparison holds.
+enum Span {
+    /// From the first to the second, or none if that is less.
+    Between(i64,i64),
+    But(i64),
+    All,
+}
+
+/// The numbers in units of the scale `own` that compare with `n` units of
+/// `scale` like that.
+fn span(op: CmpOp, scale: u32, n: i64, own: u32) -> Span {
+    let (n,exact) = units(n,scale,own);
     let (least,most) = (i128::from(i64::MIN),i128::from(i64::MAX));
     let (low,high) = match op {
         CmpOp::Eq => if exact { (n,n) } else { (1,0) },
-        CmpOp::NotEq => {
-            match i64::try_from(n) { Ok(n) if exact => column.keep_but(keep,n), _ => column.keep_there(keep,false) }
-            return;
-        }
+        CmpOp::NotEq => return match i64::try_from(n) { Ok(n) if exact => Span::But(n), _ => Span::All },
         CmpOp::Lt => (least,if exact { n.saturating_sub(1) } else { n }),
         CmpOp::LtEq => (least,n),
         CmpOp::Gt => (n.saturating_add(1),most),
         CmpOp::GtEq => (if exact { n } else { n.saturating_add(1) },most),
     };
-    let (low,high) = (low.max(least),high.min(most));
-    let (Ok(low),Ok(high)) = (i64::try_from(low),i64::try_from(high)) else {
-        for k in keep { *k = false; }
-        return;
-    };
-    column.keep_between(keep,low,high);
+    match (i64::try_from(low.max(least)),i64::try_from(high.min(most))) {
+        (Ok(low),Ok(high)) => Span::Between(low,high),
+        _ => Span::Between(1,0),
+    }
+}
+
+fn limited(column: &Column, keep: &mut [bool], op: CmpOp, scale: u32, n: i64) {
+    match span(op,scale,n,column.scale) {
+        Span::Between(low,high) => column.keep_between(keep,low,high),
+        Span::But(n) => column.keep_but(keep,n),
+        Span::All => column.keep_there(keep,false),
+    }
 }
 
 /// Those of a scan's conditions that arrays can tell.
@@ -503,6 +703,7 @@ pub(crate) struct Tests<'b> {
     list: Vec<Test<'b>>,
     /// Whether these are all of them.
     whole: bool,
+    learned: RefCell<Learned>,
 }
 
 impl<'b> Tests<'b> {
@@ -515,17 +716,19 @@ impl<'b> Tests<'b> {
         if list.is_empty() { return None; }
         let mut slots = BTreeSet::new();
         for t in &list { t.slots(&mut slots); }
-        Some(Tests { arrays: Arrays::new(table,slots),whole: list.len() == terms.len(),list })
+        Some(Tests { arrays: Arrays::new(table,slots),whole: list.len() == terms.len(),list,learned: RefCell::default() })
     }
+
+    /// The columns that they read.
+    pub fn wanted(&self) -> &[usize] { self.arrays.wanted() }
 
     /// Which rows pass, and whether that is certain. If it isn't, those that
     /// are left out don't pass all the same.
     pub fn kept(&self, engine: &Execution, batch: &mut store::Batch) -> Result<(Vec<bool>,bool),SqlError> {
-        let learned = RefCell::default();
-        let found = self.arrays.load(batch,&learned)?;
-        let mut keep = vec![true; found.rows];
+        let found = self.arrays.load(batch,&self.learned)?;
+        let mut keep = Bits::all(found.rows);
         let sure = every(&self.list,engine,&found,&mut keep) && self.whole;
-        Ok((keep,sure))
+        Ok((keep.list(),sure))
     }
 }
 

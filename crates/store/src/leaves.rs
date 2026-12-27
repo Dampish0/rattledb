@@ -12,6 +12,9 @@ use std::cmp::Ordering as Order;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+mod strips;
+pub(crate) use strips::Run;
+use strips::Strips;
 
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_,T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -279,6 +282,8 @@ fn vector<T>(v: &Vec<T>) -> usize { block(v.capacity().saturating_mul(std::mem::
 pub(crate) enum Held {
     Rows(Weak<Leaf<RowEntry>>),
     Pairs(Weak<Leaf<PairEntry>>),
+    /// Columns of several leaves.
+    Strips(Weak<Strips<RowEntry>>),
 }
 
 /// What became of a leaf whose turn it was. `Full`: the file has no room for it.
@@ -286,12 +291,13 @@ enum Turn { Out, Stays, Full }
 
 impl Held {
     fn alive(&self) -> bool {
-        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0 }
+        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0, Held::Strips(s) => s.strong_count() != 0 }
     }
     fn turn(&self, scratch: Option<&Scratch>) -> Turn {
         match self {
             Held::Rows(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
             Held::Pairs(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
+            Held::Strips(s) => s.upgrade().map_or(Turn::Out, |s| s.turn()),
         }
     }
 }
@@ -648,13 +654,27 @@ impl<T: Entry> Leaf<T> {
         Turn::Out
     }
 
-    /// The columns with these numbers, if all of them were made before.
-    pub(crate) fn columns(&self, wanted: &[usize]) -> Option<Vec<Made>> {
+    /// How many entries it has.
+    pub(crate) fn count(&self) -> usize { self.len }
+
+    /// The columns with these numbers, each if it was made before.
+    pub(crate) fn columns(&self, wanted: &[usize]) -> Vec<Option<Made>> {
         let body = lock(&self.body);
-        if body.columns.is_empty() { return None; }
         let mut out = Vec::with_capacity(wanted.len());
-        for w in wanted { out.push(body.columns.iter().find(|c| c.0 == *w)?.1.clone()); }
-        Some(out)
+        for w in wanted { out.push(body.columns.iter().find(|c| c.0 == *w).map(|c| c.1.clone())); }
+        out
+    }
+
+    /// Lets go of the columns that a strip has.
+    fn forget(&self, has: &dyn Fn(usize) -> bool) {
+        let mut body = lock(&self.body);
+        if body.columns.is_empty() { return; }
+        body.columns.retain(|c| !has(c.0));
+        let mut extra = 0usize;
+        for (_,c) in &body.columns { extra = extra.saturating_add(c.as_ref().map_or(0,|c| c.weight())).saturating_add(std::mem::size_of::<(usize,Made)>()); }
+        let before = std::mem::replace(&mut body.extra,extra);
+        drop(body);
+        self.home.meter.sub(before.saturating_sub(extra));
     }
 
     /// Keeps columns made from the entries for the next one who asks, as long
@@ -984,6 +1004,10 @@ struct Twig<T: Entry> {
     leaves: List<Leaf<T>>,
     meter: Arc<Meter>,
     charged: usize,
+    /// What the entries weigh, once somebody has asked. `usize::MAX` if nobody has.
+    bytes: AtomicUsize,
+    /// Columns of its leaves, or of some that it had before.
+    strips: Mutex<Option<Arc<Strips<T>>>>,
 }
 
 /// A twig is divided beyond this many leaves.
@@ -1005,13 +1029,36 @@ impl<T: Entry> Twig<T> {
         for leaf in &leaves { newest = newest.max(leaf.newest); }
         let charged = leaves.len().saturating_mul(16).saturating_add(64);
         meter.add(charged);
-        Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged })
+        Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), strips: Mutex::new(None) })
+    }
+
+    /// `new` for leaves of which some were in the twig that had `strips`.
+    fn heir(leaves: Vec<Arc<Leaf<T>>>, strips: &Option<Arc<Strips<T>>>, meter: &Arc<Meter>) -> Result<Twig<T>,SqlError> {
+        let strips = strips.as_ref().filter(|s| s.knows(&leaves)).cloned();
+        let mut twig = Twig::new(leaves,meter)?;
+        *inside(&mut twig.strips) = strips;
+        Ok(twig)
+    }
+
+    /// Its strips for a twig that takes over. A writer doesn't wait for them.
+    fn handed(&self) -> Option<Arc<Strips<T>>> { self.strips.try_lock().ok().and_then(|s| s.clone()) }
+
+    /// What the entries weigh, in memory or not.
+    fn bytes(&self) -> usize {
+        let known = self.bytes.load(Ordering::Relaxed);
+        if known != usize::MAX { return known; }
+        let mut n = 0usize;
+        let mut walk = Walk::of(&self.leaves);
+        while let Some(leaf) = walk.part() { n = n.saturating_add(leaf.bytes); walk.step(); }
+        self.bytes.store(n,Ordering::Relaxed);
+        n
     }
 
     /// A copy to change.
     fn follow(&self, meter: &Arc<Meter>) -> Twig<T> {
         meter.add(self.charged);
-        Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged }
+        Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged,
+            bytes: AtomicUsize::new(usize::MAX), strips: Mutex::new(self.handed()) }
     }
 
     /// Take over what became of its leaves, of which there is at least one.
@@ -1020,6 +1067,7 @@ impl<T: Entry> Twig<T> {
             if leaf.last != self.last { self.last = leaf.last.clone(); }
         }
         self.newest = self.newest.max(newest);
+        self.bytes = AtomicUsize::new(usize::MAX);
         let now = self.leaves.len().saturating_mul(16).saturating_add(64);
         if now == self.charged { return; }
         self.meter.add(now);
@@ -1059,8 +1107,7 @@ impl<T: Entry> Pages<T> {
     /// What the entries weigh, in memory or not.
     pub(crate) fn bytes(&self) -> usize {
         let mut n = 0usize;
-        let mut leaves = self.leaves();
-        while let Some(leaf) = leaves.next() { n = n.saturating_add(leaf.bytes); }
+        for i in 0..self.twigs.len() { n = n.saturating_add(self.twigs.at(i).map_or(0, |t| t.bytes())); }
         n
     }
 
@@ -1296,7 +1343,7 @@ impl<T: Entry> Pages<T> {
             let half = twig.leaves.len() / 2;
             let rest = twig.leaves.split(half);
             twig.settle(version);
-            let rest = Twig::new(rest,&home.meter)?;
+            let rest = Twig::heir(rest,&twig.handed(),&home.meter)?;
             twigs.put(at.saturating_add(1),Arc::new(rest));
         }
         Ok(old)
@@ -1365,7 +1412,8 @@ impl<T: Entry> Pages<T> {
         let most = if leaves.len() > LEAVES { LEAVES / 4 * 3 } else { LEAVES };
         let twigs = Arc::make_mut(&mut self.twigs).whole();
         let rest = twigs.split_off(at.min(twigs.len()));
-        for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::new(some.to_vec(),&home.meter)?)); }
+        let strips = rest.first().and_then(|t| t.handed());
+        for some in leaves.chunks(most) { twigs.push(Arc::new(Twig::heir(some.to_vec(),&strips,&home.meter)?)); }
         twigs.extend(rest.into_iter().skip(1));
         Ok(())
     }
@@ -1440,7 +1488,7 @@ impl<T: Entry> Pages<T> {
             if rest.len() == before { return Err(corrupt()); }
             let twigs = Arc::make_mut(&mut self.twigs);
             if leaves.is_empty() { twigs.cut(at); continue; }
-            *twigs.whole().get_mut(at).ok_or_else(corrupt)? = Arc::new(Twig::new(leaves,&home.meter)?);
+            *twigs.whole().get_mut(at).ok_or_else(corrupt)? = Arc::new(Twig::heir(leaves,&twig.handed(),&home.meter)?);
         }
         Ok(weight)
     }

@@ -17,7 +17,7 @@ use super::sink::{weight, Group, Shape, Sink};
 use bind::AggFunc;
 use by_column::{Arrays, Input, Learned, Loaded, Test};
 use by_column::Names;
-use columns::{Column, Data, Numbers, Seed, Slots};
+use columns::{Bits, Column, Data, Numbers, Seed, Slots};
 use eval::totals::{plain, plus, Total};
 use crate::hashing;
 use std::collections::BTreeSet;
@@ -48,6 +48,9 @@ const DEEP: usize = 8;
 
 /// So many failures are no reason to stop trying.
 const MISSES: usize = 8;
+
+/// The groups of the texts in so many shared lists are remembered.
+const LISTS: usize = 64;
 
 /// What is done with an argument's values.
 #[derive(Clone,Copy,PartialEq)]
@@ -412,6 +415,9 @@ pub(super) struct Found {
     dense: Vec<u32>,
     /// The latest groups of other numbers, at the places that [`near`] says.
     recent: Vec<(i64,u32)>,
+    /// The groups of the texts in a list that many rows share, if a text is
+    /// the only key: which list it is, and each text's group, 0 for none yet.
+    texts: Vec<(columns::Line,Vec<u32>)>,
     /// The key of each group as the sink has it, and its first row. Both are
     /// empty where the numbers in `keys` say all of it.
     firsts: Vec<(Vec<u8>,Row)>,
@@ -426,6 +432,8 @@ struct Reader {
     /// How many batches it tried, and for how many that was in vain.
     tried: usize,
     missed: usize,
+    /// The same for batches of several leaves, which are divided then.
+    large: (usize,usize),
     ids: Vec<u32>,
     key: Vec<u64>,
     row: Row,
@@ -551,11 +559,11 @@ impl<'s> Vector<'s> {
     /// False if it has to be read in another way; then nothing has happened.
     pub fn run(&self, engine: &Execution, sink: &mut Sink, over: &dyn Fn() -> bool) -> Result<bool,SqlError> {
         let db = engine.engine;
-        let mut reader = Reader { found: self.fresh(),tried: 0,missed: 0,ids: Vec::new(),key: Vec::new(),row: Vec::new(),
+        let mut reader = Reader { found: self.fresh(),tried: 0,missed: 0,large: (0,0),ids: Vec::new(),key: Vec::new(),row: Vec::new(),
             joined: Vec::new(),kinds: Kinds::default() };
         let learned = RefCell::default();
         let mut seen = 0i64;
-        let read = db.tx()?.batches(self.table.oid,|batch| {
+        let read = db.tx()?.batches(self.table.oid,self.arrays.wanted(),|batch| {
             db.check_cancel()?;
             if over() { return Ok(false); }
             let rows = self.batch(engine,batch,&learned,&mut reader,sink)?;
@@ -703,7 +711,7 @@ impl<'s> Vector<'s> {
     }
 
     fn fresh(&self) -> Found {
-        let mut found = Found { seed: Seed::new(),slots: Slots::default(),keys: Vec::new(),names: Vec::new(),dense: Vec::new(),recent: Vec::new(),
+        let mut found = Found { seed: Seed::new(),slots: Slots::default(),keys: Vec::new(),names: Vec::new(),dense: Vec::new(),recent: Vec::new(),texts: Vec::new(),
             firsts: Vec::new(),totals: self.aggregates.iter().map(Totals::of).collect(),scales: Vec::new() };
         found.names.resize_with(self.wide(),Names::default);
         found.scales.resize(self.wide().saturating_add(self.aggregates.len()),None);
@@ -717,17 +725,24 @@ impl<'s> Vector<'s> {
 
     /// Returns how many rows the batch has.
     fn batch(&self, engine: &Execution, batch: &mut store::Batch, learned: &RefCell<Learned>, reader: &mut Reader, sink: &mut Sink) -> Result<usize,SqlError> {
+        let count = batch.count();
+        if batch.divides() {
+            if reader.large.1 < MISSES || reader.large.1.saturating_mul(2) < reader.large.0 {
+                reader.large.0 = reader.large.0.saturating_add(1);
+                if self.told(engine,batch,learned,reader,sink,&mut Vec::new())? { return Ok(count); }
+                reader.large.1 = reader.large.1.saturating_add(1);
+            }
+            // One row that needs a closer look shouldn't cost all others the same.
+            batch.apart(|batch| { self.batch(engine,batch,learned,reader,sink)?; Ok(true) })?;
+            return Ok(count);
+        }
         let mut keep = Vec::new();
         if reader.missed < MISSES || reader.missed.saturating_mul(2) < reader.tried {
             reader.tried = reader.tried.saturating_add(1);
-            let mut from = self.arrays.load(batch,learned)?;
-            keep.resize(from.rows,true);
-            let mut sure = by_column::every(&self.tests,engine,&from,&mut keep);
-            if let (true,Some(m)) = (sure,&self.mates) { sure = m.meet(engine,self.plan.width,self.outer,&mut from,&mut keep,&mut reader.joined,&mut reader.kinds); }
-            if !keep.iter().any(|k| *k) || sure && self.add(engine,batch,&from,&keep,reader,sink)? { return Ok(keep.len()); }
+            if self.told(engine,batch,learned,reader,sink,&mut keep)? { return Ok(count); }
             reader.missed = reader.missed.saturating_add(1);
         } else {
-            keep.resize(batch.count()?,true);
+            keep.resize(count,true);
         }
         self.flush(engine,&mut reader.found,sink)?;
         for (n,keep) in keep.iter().enumerate() {
@@ -742,6 +757,30 @@ impl<'s> Vector<'s> {
             sink.take(engine,self.outer,&mut reader.row)?;
         }
         Ok(keep.len())
+    }
+
+    /// Adds the rows of the batch to their groups. False if it can't, and then
+    /// `keep` has the rows that somebody has to look at.
+    fn told(&self, engine: &Execution, batch: &mut store::Batch, learned: &RefCell<Learned>, reader: &mut Reader, sink: &mut Sink, keep: &mut Vec<bool>) -> Result<bool,SqlError> {
+        let mut from = self.arrays.load(batch,learned)?;
+        let mut bits = Bits::all(from.rows);
+        let sure = by_column::every(&self.tests,engine,&from,&mut bits);
+        let count = bits.count();
+        if count == 0 { return Ok(true); }
+        if sure && self.mates.is_none() && self.keys.is_empty() && self.aggregates.iter().all(|a| a.input.is_none()) {
+            // Nobody asks for more of the rows than how many there are.
+            for totals in &mut reader.found.totals {
+                if let Totals::Count(t) = totals { if let Some(t) = t.get_mut(1) { *t = t.wrapping_add(i64::try_from(count).unwrap_or(i64::MAX)); } }
+            }
+            return Ok(true);
+        }
+        let done = sure && {
+            let mut left = from.pick(&bits);
+            let met = self.mates.as_ref().map_or(true,|m| m.meet(engine,self.plan.width,self.outer,&mut from,&mut left,&mut reader.joined,&mut reader.kinds));
+            met && (self.mates.is_some() && !left.iter().any(|k| *k) || self.add(engine,batch,&from,&left,reader,sink)?)
+        };
+        if !done { *keep = bits.list(); }
+        Ok(done)
     }
 
     /// Adds the rows in `keep` to their groups. False if it can't, and then
@@ -782,7 +821,7 @@ impl<'s> Vector<'s> {
             }
         }
         // One group needs no list of groups, unless its values are looked at one by one.
-        if keys.is_empty() { reader.ids.clear(); } else { self.places(engine,batch,&keys,keep,reader)?; }
+        if keys.is_empty() { reader.ids.clear(); } else { self.places(engine,batch,from,&keys,keep,reader)?; }
         for ((a,input),totals) in self.aggregates.iter().zip(&inputs).zip(reader.found.totals.iter_mut()) {
             let most = a.work == Work::Most;
             match input {
@@ -792,8 +831,7 @@ impl<'s> Vector<'s> {
                 },
                 None => if let Totals::Count(totals) = totals {
                     if keys.is_empty() {
-                        let mut count = 0i64;
-                        for k in keep { count = count.wrapping_add(i64::from(*k)); }
+                        let count = i64::try_from(keep.iter().filter(|k| **k).count()).unwrap_or(i64::MAX);
                         if let Some(t) = totals.get_mut(1) { *t = t.wrapping_add(count); }
                         continue;
                     }
@@ -805,21 +843,47 @@ impl<'s> Vector<'s> {
     }
 
     /// Finds the group of each row for `reader.ids`, 0 for those that aren't in `keep`.
-    fn places(&self, engine: &Execution, batch: &mut store::Batch, keys: &[Arc<Column>], keep: &[bool], reader: &mut Reader) -> Result<(),SqlError> {
+    fn places(&self, engine: &Execution, batch: &mut store::Batch, from: &Loaded, keys: &[Arc<Column>], keep: &[bool], reader: &mut Reader) -> Result<(),SqlError> {
         reader.ids.clear();
         // Most rows have one number whose group was seen before.
         let alone = match keys { [c] if c.ty != Type::Unknown => c.units().map(|v| (v,c.has_gaps().then_some(c))), _ => None };
+        // Or one text from a list that many rows share.
+        let listed = match keys { [c] => match &c.data { Data::Words(w) => w.shared().map(|list| (c,w,list)), _ => None }, _ => None };
+        let table = listed.as_ref().map(|(_,_,list)| {
+            let at = reader.found.texts.iter().position(|t| Arc::ptr_eq(&t.0,list.line()));
+            if at.is_none() && reader.found.texts.len() >= LISTS { reader.found.texts.clear(); }
+            let at = at.unwrap_or(reader.found.texts.len());
+            if at >= reader.found.texts.len() { reader.found.texts.push((list.line().clone(),Vec::new())); }
+            if let Some(t) = reader.found.texts.get_mut(at) { if t.1.len() < list.words().len() { t.1.resize(list.words().len(),0); } }
+            at
+        });
+        if let (Some((c,words,_)),Some((_,groups))) = (&listed,table.and_then(|at| reader.found.texts.get(at))) {
+            for (k,place) in keep.iter().zip(words.places()) { reader.ids.push(if *k { groups.get(*place as usize).copied().unwrap_or(0) } else { 0 }); }
+            if c.has_gaps() { for (n,id) in reader.ids.iter_mut().enumerate() { if !c.there(n) { *id = 0; } } }
+        } else if let Some((v,gaps)) = &alone {
+            let dense = reader.found.dense.as_slice();
+            for (k,x) in keep.iter().zip(*v) { reader.ids.push(if *k { dense.get(x.wrapping_add(BEFORE) as usize).copied().unwrap_or(0) } else { 0 }); }
+            if let Some(c) = gaps { for (n,id) in reader.ids.iter_mut().enumerate() { if !c.there(n) { *id = 0; } } }
+        } else { reader.ids.resize(keep.len(),0); }
         // The number of each word among all that were seen, once it's needed.
         let mut names: Vec<Vec<u64>> = Vec::with_capacity(keys.len());
-        for c in keys { names.push(match &c.data { Data::Words(w) => vec![u64::MAX; w.len()], _ => Vec::new() }); }
+        for c in keys { names.push(match &c.data { Data::Words(w) if listed.is_none() => vec![u64::MAX; w.len()], _ => Vec::new() }); }
         for (n,k) in keep.iter().enumerate() {
-            if !*k { reader.ids.push(0); continue; }
+            if !*k || reader.ids.get(n).map_or(false,|g| *g != 0) { continue; }
+            // An earlier row may have brought its group since.
+            if let (Some((c,words,_)),Some(at)) = (&listed,table) {
+                if c.there(n) {
+                    let place = words.places().get(n).copied().unwrap_or(0) as usize;
+                    let known = reader.found.texts.get(at).and_then(|t| t.1.get(place)).copied().unwrap_or(0);
+                    if known != 0 { if let Some(id) = reader.ids.get_mut(n) { *id = known; } continue; }
+                }
+            }
             if let Some((v,gaps)) = &alone {
                 let at = v.get(n).copied().unwrap_or(0).wrapping_add(BEFORE) as usize;
                 let g = reader.found.dense.get(at).copied().unwrap_or(0);
-                if g != 0 && gaps.map_or(true,|c| c.there(n)) { reader.ids.push(g); continue; }
+                if g != 0 && gaps.map_or(true,|c| c.there(n)) { if let Some(id) = reader.ids.get_mut(n) { *id = g; } continue; }
                 if let Some((x,g)) = reader.found.recent.get(near(v.get(n).copied().unwrap_or(0))) {
-                    if *g != 0 && Some(x) == v.get(n) && gaps.map_or(true,|c| c.there(n)) { reader.ids.push(*g); continue; }
+                    if *g != 0 && Some(x) == v.get(n) && gaps.map_or(true,|c| c.there(n)) { if let Some(id) = reader.ids.get_mut(n) { *id = *g; } continue; }
                 }
             }
             reader.key.clear();
@@ -831,13 +895,13 @@ impl<'s> Vector<'s> {
                     Data::Whole(v) | Data::Loose(v,_) => v.get(n).copied().unwrap_or(0) as u64,
                     Data::Words(words) => {
                         let place = words.places().get(n).copied().unwrap_or(0) as usize;
-                        match names.get_mut(place) {
+                        if listed.is_some() { all.place(&reader.found.seed,words.word(place)) as u64 } else { match names.get_mut(place) {
                             Some(name) => {
                                 if *name == u64::MAX { *name = all.place(&reader.found.seed,words.word(place)) as u64; }
                                 *name
                             }
                             None => return Err(scalar::bad()),
-                        }
+                        } }
                     }
                     Data::Float(_) => return Err(scalar::bad()),
                 });
@@ -847,12 +911,12 @@ impl<'s> Vector<'s> {
                 [0,x] => (*x as i64).checked_add(BEFORE).and_then(|x| usize::try_from(x).ok()).filter(|x| *x < DENSE.max(reader.found.firsts.len().saturating_mul(HOLES))),
                 _ => None,
             };
-            if let Some(g) = dense.and_then(|x| reader.found.dense.get(x)).copied().filter(|g| *g != 0) { reader.ids.push(g); continue; }
+            if let Some(g) = dense.and_then(|x| reader.found.dense.get(x)).copied().filter(|g| *g != 0) { if let Some(id) = reader.ids.get_mut(n) { *id = g; } continue; }
             let mut hash = reader.found.seed.start();
             for k in &reader.key { hash = reader.found.seed.add(hash,*k); }
             let g = match reader.found.held(hash,&reader.key) {
                 Some(g) => g,
-                None => self.group(engine,batch,n,hash,reader)?,
+                None => self.group(engine,batch,from.row(n),n,hash,reader)?,
             };
             if let Some(x) = dense {
                 if reader.found.dense.len() <= x { reader.found.dense.resize(x.saturating_add(1),0); }
@@ -862,19 +926,24 @@ impl<'s> Vector<'s> {
                 if reader.found.recent.is_empty() { reader.found.recent.resize(RECENT,(0,0)); }
                 if let Some(slot) = reader.found.recent.get_mut(near(x)) { *slot = (x,g); }
             }
-            reader.ids.push(g);
+            if let (Some((c,words,_)),Some(at)) = (&listed,table) {
+                let place = words.places().get(n).copied().unwrap_or(0) as usize;
+                if let Some(known) = reader.found.texts.get_mut(at).filter(|_| c.there(n)).and_then(|t| t.1.get_mut(place)) { *known = g; }
+            }
+            if let Some(id) = reader.ids.get_mut(n) { *id = g; }
         }
         Ok(())
     }
 
-    /// Adds the group of row `n`, whose key `reader` has.
-    fn group(&self, engine: &Execution, batch: &mut store::Batch, n: usize, hash: u64, reader: &mut Reader) -> Result<u32,SqlError> {
+    /// Adds the group of row `at` of the batch, whose key `reader` has. It is
+    /// row `n` of those that are left.
+    fn group(&self, engine: &Execution, batch: &mut store::Batch, at: usize, n: usize, hash: u64, reader: &mut Reader) -> Result<u32,SqlError> {
         if self.known.is_some() {
             engine.hold(self.weight(&[],&[]))?;
             return reader.found.begin(Vec::new(),Vec::new(),&reader.key,hash);
         }
         let mut row = Vec::new();
-        batch.row(n,self.wanted,&mut row)?;
+        batch.row(at,self.wanted,&mut row)?;
         self.table.complete(&mut row);
         if let Some(m) = &self.mates { row = m.joined(&row,reader.joined.get(n).copied().ok_or_else(scalar::bad)?,self.plan.width); }
         row.extend_from_slice(self.outer);

@@ -219,6 +219,12 @@ impl Known {
     }
 }
 
+impl Known {
+    /// Whether an outer row with this number in its column is one of them,
+    /// where [`numbered`] says that this is all there is to ask.
+    pub fn meets(&self, n: i64) -> bool { self.found.has_number(n) }
+}
+
 /// The subquery of an `EXISTS` or `NOT EXISTS`.
 fn asked(b: &Bound) -> Option<&Plan> {
     match &b.kind {
@@ -226,6 +232,56 @@ fn asked(b: &Bound) -> Option<&Plan> {
         Kind::Exists(plan) => Some(&**plan),
         _ => None,
     }
+}
+
+/// Whether `b` is an `EXISTS` or the opposite of one.
+pub(super) fn asks(b: &Bound) -> bool { asked(b).is_some() }
+
+/// For an `EXISTS` that the statement knows the answers to by one whole
+/// number of the row: the column that has it, one of the first `width`, the
+/// answers, and whether the condition is the opposite.
+pub(super) fn numbered(e: &Execution, b: &Bound, width: usize) -> Option<(usize, query::Mine<Known>, bool)> {
+    if e.planning || !e.missing.is_empty() { return None; }
+    let (mut b, mut not) = (b, false);
+    while let Kind::Not(x) = &b.kind { b = x; not = !not; }
+    let Kind::Exists(plan) = &b.kind else { return None; };
+    if plan.alone() { return None; }
+    let Some(Seen::Known(known)) = e.memo().ok()?.matches.get(&plan.id.0?).cloned() else { return None; };
+    let [k] = known.sides.keys.as_slice() else { return None; };
+    if !known.sides.gates.is_empty() || !known.found.numbers_only() || !hashing::numbered(k.ty) { return None; }
+    Some((by_column::slot(k, width)?, known, not))
+}
+
+/// Finds out for which rows of a table with `width` columns the `EXISTS`
+/// holds that `filter` starts with, so that arrays can tell. The columns that
+/// the filter reads are marked then. False if that can't be, or the rest of
+/// the filter asks for more than columns.
+///
+/// Arrays go on with a row that a condition gives an error for, and the next
+/// one may let go of it. So only the last condition may be one that can fail.
+///
+/// The subquery is read as a whole, which [`Plan::known`] would do as well
+/// when the second row asks or, if an index finds its rows, after
+/// [`LOOKUPS`]. So this is for a table with more rows, all of which ask.
+pub(super) fn foretold(e: &Execution, filter: &Bound, outer: &[Value], width: usize, read: &mut [bool]) -> Result<bool, SqlError> {
+    let terms = access::terms(Some(filter));
+    let Some((first, rest)) = terms.split_first() else { return Ok(false); };
+    let Some(plan) = asked(first) else { return Ok(false); };
+    let Some(id) = plan.id.0 else { return Ok(false); };
+    if e.planning || plan.alone() || !e.missing.is_empty() || !plan.only_asks() || !plan.steady(e) { return Ok(false); }
+    for t in rest { if !query::repeatable(t) || t.can_call() || !query::mark_columns(t, read) { return Ok(false); } }
+    let before = rest.split_last().map_or(rest, |(_, before)| before);
+    if !before.iter().all(|t| by_column::Test::of(e, t, outer, width).map_or(false, |t| t.harmless())) { return Ok(false); }
+    if !matches!(e.memo()?.matches.get(&id), Some(Seen::Known(_))) {
+        match plan.learn(e, id, false) {
+            Err(error) if final_error(&error) => return Err(error),
+            Ok(Some(_)) => {}
+            _ => return Ok(false),
+        }
+    }
+    let Some((slot, ..)) = numbered(e, first, width) else { return Ok(false); };
+    if let Some(r) = read.get_mut(slot) { *r = true; }
+    Ok(true)
 }
 
 /// The value of a subquery that the statement knows already.
@@ -286,6 +342,9 @@ pub(super) fn answerable(db: &Engine, term: &Bound) -> bool {
 /// which is left to the row that needs it.
 pub(super) fn answered(e: &Execution, term: &Bound, rows: usize) -> Result<bool, SqlError> {
     let Some(plan) = term.plan().or_else(|| asked(term)) else { return Ok(false); };
+    if let (Some(plan), Some(id)) = (asked(term), plan.id.0) {
+        if matches!(e.memo()?.matches.get(&id), Some(Seen::Known(_))) { return plan.foresee(e); }
+    }
     let Some((table, _)) = plan.base(e.engine)? else { return Ok(false); };
     if table.oid < join::FIRST_USER || e.engine.tx()?.about(table.oid).map_or(true, |n| n > rows) { return Ok(false); }
     let done = match &term.kind {

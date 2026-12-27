@@ -1,0 +1,710 @@
+//! One column of many neighbouring rows in as few bytes for each as the
+//! values need: whole and decimal numbers as their distance from the least
+//! one, texts as places in a list of the different ones.
+//!
+//! Most queries look at a few thousand rows at a time and drop most of them
+//! after a test. The tests here run on the narrow numbers, many of which fit
+//! into one register, and the least and greatest number of each block often
+//! answer for all of its rows. What is still needed then becomes a
+//! [`Column`], for all rows or for some.
+use super::{Bits, Column, Data, Seed, Slots, Words, ABSENT};
+use std::simd::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use types::Type;
+
+/// So many different texts are no reason to look how many rows there are.
+const SOME: usize = 64;
+/// A list of texts gets no longer than this many times the texts of the rows
+/// that it is made longer for, so that lists that few rows share stay short.
+const ROOM: usize = 2;
+/// Up to this many numbers are compared one by one.
+const FEW: usize = 4;
+/// Numbers this near to each other are looked up among bits.
+const NEAR: u64 = 1 << 16;
+
+/// What lists of texts have in common of which one is the beginning of the
+/// other, and how long the longest of them is. Only that one can be made
+/// longer in the same line, or two could have different texts at one place.
+pub type Line = Arc<AtomicUsize>;
+
+/// Different texts, for the rows of many blocks. It never changes, but there
+/// can be a longer one with the same beginning.
+#[derive(Clone, Debug, Default)]
+pub struct Dictionary {
+    line: Line,
+    words: Words,
+}
+
+impl PartialEq for Dictionary {
+    fn eq(&self, other: &Dictionary) -> bool { self.words == other.words }
+}
+
+impl Dictionary {
+    pub fn words(&self) -> &Words { &self.words }
+
+    /// Tells lists apart in which a place can mean different texts.
+    pub fn line(&self) -> &Line { &self.line }
+
+    /// About how many bytes it takes.
+    pub fn weight(&self) -> usize {
+        self.words.bytes.len().saturating_add(self.words.ends.len().saturating_mul(8)).saturating_add(std::mem::size_of::<Dictionary>())
+    }
+
+    /// A list that has the texts `own`, which are all different, and where
+    /// each of them is: `hint` if that has them all, or else a longer one, or
+    /// one of its own if `hint` has too many others.
+    fn with(hint: Option<&Arc<Dictionary>>, own: &Words) -> Option<(Arc<Dictionary>,Vec<u32>)> {
+        let mut places = Vec::with_capacity(own.len());
+        if let Some(hint) = hint {
+            let mut known = Texts::default();
+            for n in 0..hint.words.len() { known.place(hint.words.word(n)); }
+            let mut longer = 0usize;
+            for n in 0..own.len() {
+                let word = own.word(n);
+                let place = known.find(word);
+                if place.is_none() { longer = longer.saturating_add(word.len()).saturating_add(8); }
+                places.push(place);
+            }
+            if longer == 0 { return Some((hint.clone(),numbered(places.into_iter().flatten())?)); }
+            let size = |w: &Words| w.bytes.len().saturating_add(w.ends.len().saturating_mul(8));
+            if size(&hint.words).saturating_add(longer) <= size(own).saturating_mul(ROOM) {
+                let mut words = hint.words.clone();
+                let mut out = Vec::with_capacity(own.len());
+                for (n,place) in places.into_iter().enumerate() {
+                    out.push(match place { Some(p) => p, None => words.push(own.word(n)) });
+                }
+                // Another twig may have made it longer in the meantime, with other texts.
+                let (had,has) = (hint.words.len(),words.len());
+                let line = if hint.line.compare_exchange(had,has,Ordering::AcqRel,Ordering::Acquire).is_ok() { hint.line.clone() } else { Arc::new(AtomicUsize::new(has)) };
+                return Some((Arc::new(Dictionary { line,words }),numbered(out.into_iter())?));
+            }
+        }
+        let mut words = own.clone();
+        words.places = Vec::new();
+        Some((Arc::new(Dictionary { line: Arc::new(AtomicUsize::new(own.len())),words }),numbered(0..own.len())?))
+    }
+}
+
+fn numbered(places: impl Iterator<Item=usize>) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for p in places { out.push(u32::try_from(p).ok()?); }
+    Some(out)
+}
+
+/// Texts that can be looked up.
+#[derive(Default)]
+struct Texts { seed: Seed, slots: Slots, words: Words }
+
+impl Texts {
+    fn find(&self, word: &[u8]) -> Option<usize> { self.held(self.seed.bytes(word),word) }
+
+    fn held(&self, hash: u64, word: &[u8]) -> Option<usize> {
+        let mut from = hash as usize;
+        while let Some(n) = self.slots.next(hash,&mut from) { if self.words.word(n) == word { return Some(n); } }
+        None
+    }
+
+    fn place(&mut self, word: &[u8]) -> usize {
+        let hash = self.seed.bytes(word);
+        if let Some(n) = self.held(hash,word) { return n; }
+        self.slots.add(hash);
+        self.words.push(word)
+    }
+}
+
+/// The numbers of the rows in the narrowest type that holds them.
+#[derive(Clone, Debug)]
+enum Codes {
+    One(Vec<u8>),
+    Two(Vec<u16>),
+    Four(Vec<u32>),
+    /// The numbers themselves.
+    Eight(Vec<i64>),
+    Float(Vec<f64>),
+}
+
+/// The values of one column in many rows.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    /// As in [`Column`].
+    ty: Type,
+    scale: u32,
+    /// The least number and the greatest. The first is more than the second
+    /// if there is none.
+    low: i64,
+    high: i64,
+    codes: Codes,
+    /// What the codes of texts mean.
+    words: Option<Arc<Dictionary>>,
+    gaps: Vec<u8>,
+    absent: bool,
+    /// The least and the greatest number of each block. Empty if they aren't numbers.
+    zones: Vec<(i64,i64)>,
+}
+
+/// The least and greatest of the numbers that are there.
+fn zone(values: &[i64], gaps: &[u8]) -> (i64,i64) {
+    let (mut low,mut high) = (i64::MAX,i64::MIN);
+    if gaps.is_empty() {
+        for x in values { low = low.min(*x); high = high.max(*x); }
+    } else {
+        for (x,g) in values.iter().zip(gaps) { if *g == 0 { low = low.min(*x); high = high.max(*x); } }
+    }
+    (low,high)
+}
+
+impl Packed {
+    /// The columns behind one another. `edges` has the first row of each
+    /// block, and `hint` a list that may have the texts; it gets the one that
+    /// does. None if the columns don't fit together, or if nearly every row
+    /// has a text of its own.
+    pub fn of(parts: &[Arc<Column>], edges: &[usize], hint: &mut Option<Arc<Dictionary>>) -> Option<Packed> {
+        let (ty,scale) = parts.iter().find(|c| c.ty != Type::Unknown).map_or((Type::Unknown,0),|c| (c.ty,c.scale));
+        let mut rows = 0usize;
+        for c in parts {
+            rows = rows.saturating_add(c.len());
+            if matches!(c.data,Data::Loose(..)) || c.ty != Type::Unknown && (c.ty != ty || c.scale != scale) { return None; }
+        }
+        let mut gaps = Vec::new();
+        if parts.iter().any(|c| c.has_gaps()) {
+            gaps.reserve(rows);
+            for c in parts {
+                if c.has_gaps() { gaps.extend_from_slice(&c.gaps); } else { gaps.resize(gaps.len().saturating_add(c.len()),0); }
+            }
+        }
+        let absent = parts.iter().any(|c| c.absent);
+        let mut made = Packed { ty,scale,low: i64::MAX,high: i64::MIN,codes: Codes::One(Vec::new()),words: None,gaps,absent,zones: Vec::new() };
+        match ty {
+            Type::Float8 => {
+                let mut all = Vec::with_capacity(rows);
+                for c in parts {
+                    match &c.data { Data::Float(v) => all.extend_from_slice(v), _ => all.resize(all.len().saturating_add(c.len()),0.0) }
+                }
+                made.codes = Codes::Float(all);
+            }
+            Type::Text | Type::Bpchar => made.spell(parts,rows,hint)?,
+            _ => {
+                let mut all: Vec<i64> = Vec::with_capacity(rows);
+                for c in parts { all.extend_from_slice(c.whole()?); }
+                for (n,from) in edges.iter().enumerate() {
+                    let to = edges.get(n.saturating_add(1)).copied().unwrap_or(rows);
+                    let one = zone(all.get(*from..to)?,if made.gaps.is_empty() { &[] } else { made.gaps.get(*from..to)? });
+                    made.low = made.low.min(one.0);
+                    made.high = made.high.max(one.1);
+                    made.zones.push(one);
+                }
+                made.narrow(all);
+            }
+        }
+        Some(made)
+    }
+
+    /// Takes the numbers, once `low` and `high` are known.
+    fn narrow(&mut self, all: Vec<i64>) {
+        let low = self.low;
+        let span = if low > self.high { 0 } else { self.high.wrapping_sub(low) as u64 };
+        if span > u64::from(u32::MAX) { self.codes = Codes::Eight(all); return; }
+        // A row without a value has some number that nobody looks at, but not
+        // one that is too long.
+        self.codes = if span <= u64::from(u8::MAX) { Codes::One(all.iter().map(|x| x.wrapping_sub(low) as u8).collect()) }
+            else if span <= u64::from(u16::MAX) { Codes::Two(all.iter().map(|x| x.wrapping_sub(low) as u16).collect()) }
+            else { Codes::Four(all.iter().map(|x| x.wrapping_sub(low) as u32).collect()) };
+    }
+
+    /// Takes texts.
+    fn spell(&mut self, parts: &[Arc<Column>], rows: usize, hint: &mut Option<Arc<Dictionary>>) -> Option<()> {
+        let mut own = Texts::default();
+        let mut places: Vec<usize> = Vec::with_capacity(rows);
+        for c in parts {
+            let Data::Words(words) = &c.data else { places.resize(places.len().saturating_add(c.len()),0); continue; };
+            let mut each = vec![usize::MAX; words.len()];
+            for (n,p) in words.places.iter().enumerate() {
+                if !c.there(n) { places.push(0); continue; }
+                let place = each.get_mut(*p as usize)?;
+                if *place == usize::MAX { *place = own.place(words.word(*p as usize)); }
+                places.push(*place);
+            }
+            if own.words.len() > SOME.max(rows / 2) { return None; }
+        }
+        let (all,codes) = Dictionary::with(hint.as_ref(),&own.words)?;
+        *hint = Some(all.clone());
+        self.words = Some(all);
+        let mut list = Vec::with_capacity(rows);
+        for (n,p) in places.iter().enumerate() {
+            let there = self.gaps.get(n).map_or(true,|g| *g == 0);
+            list.push(if there { i64::from(*codes.get(*p)?) } else { 0 });
+        }
+        self.low = 0;
+        self.high = list.iter().copied().max().unwrap_or(0);
+        self.narrow(list);
+        Some(())
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.codes { Codes::One(v) => v.len(), Codes::Two(v) => v.len(), Codes::Four(v) => v.len(), Codes::Eight(v) => v.len(), Codes::Float(v) => v.len() }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// The list that its texts are in.
+    pub fn dictionary(&self) -> Option<&Arc<Dictionary>> { self.words.as_ref() }
+
+    /// About how many bytes it takes without the list of its texts.
+    pub fn weight(&self) -> usize {
+        let each = match &self.codes { Codes::One(_) => 1, Codes::Two(_) => 2, Codes::Four(_) => 4, _ => 8 };
+        self.len().saturating_mul(each).saturating_add(self.gaps.len()).saturating_add(self.zones.len().saturating_mul(16))
+            .saturating_add(std::mem::size_of::<Packed>())
+    }
+}
+
+/// Some neighbouring rows of a [`Packed`] column, all in one block.
+#[derive(Clone, Debug)]
+pub struct Slice {
+    all: Arc<Packed>,
+    from: usize,
+    to: usize,
+    /// No number of these rows is less than the first or more than the second.
+    zone: Option<(i64,i64)>,
+}
+
+/// Runs `$do` with `$v` as the codes of the rows if they are narrow
+/// numbers, and `$other` if not.
+macro_rules! narrow {
+    ($slice:expr, $v:ident => $do:expr, $other:expr) => {
+        match &$slice.all.codes {
+            Codes::One(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
+            Codes::Two(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
+            Codes::Four(all) => { let $v = all.get($slice.from..$slice.to).unwrap_or_default(); $do }
+            _ => $other,
+        }
+    };
+}
+
+/// Compares 64 values at a time, `$lanes` side by side, and keeps the rows
+/// for which that says so.
+macro_rules! lanes {
+    ($keep:expr, $values:expr, $ty:ty, $lanes:literal, $x:ident => $passes:expr) => {
+        for (mask,some) in $keep.masks().iter_mut().zip($values.chunks(64)) {
+            if *mask == 0 { continue; }
+            let (mut found,mut at) = (0u64,0u32);
+            for part in some.chunks($lanes) {
+                let $x = Simd::<$ty,$lanes>::load_or(part,Simd::splat(0));
+                found |= ($passes).to_bitmask().wrapping_shl(at);
+                at = at.wrapping_add($lanes);
+            }
+            *mask &= found;
+        }
+    };
+}
+
+/// The same for tests that take one value at a time.
+macro_rules! singly {
+    ($keep:expr, $values:expr, $x:ident => $passes:expr) => {
+        for (mask,some) in $keep.masks().iter_mut().zip($values.chunks(64)) {
+            if *mask == 0 { continue; }
+            let mut found = 0u64;
+            for (n,$x) in some.iter().enumerate() { found |= u64::from($passes).wrapping_shl(n as u32); }
+            *mask &= found;
+        }
+    };
+}
+
+impl Slice {
+    /// The rows `from` to before `to`, which are in this block.
+    pub fn new(all: &Arc<Packed>, from: usize, to: usize, block: usize) -> Slice {
+        let to = to.min(all.len());
+        Slice { all: all.clone(),from: from.min(to),to,zone: all.zones.get(block).copied() }
+    }
+
+    pub fn len(&self) -> usize { self.to.saturating_sub(self.from) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn ty(&self) -> Type { self.all.ty }
+    pub fn scale(&self) -> u32 { self.all.scale }
+    /// Whether rows can be older than the column.
+    pub fn absent(&self) -> bool { self.all.absent }
+    pub fn dictionary(&self) -> Option<&Arc<Dictionary>> { self.all.words.as_ref() }
+    /// Whether it has numbers in units of its scale.
+    pub fn numbers(&self) -> bool { self.all.words.is_none() && !matches!(self.all.codes,Codes::Float(_)) }
+
+    fn gaps(&self) -> &[u8] { self.all.gaps.get(self.from..self.to).unwrap_or_default() }
+
+    /// Whether some row has no value.
+    pub fn has_gaps(&self) -> bool { self.gaps().iter().any(|g| *g != 0) }
+
+    /// All rows as a column.
+    pub fn column(&self) -> Column {
+        let gaps = if self.has_gaps() { self.gaps().to_vec() } else { Vec::new() };
+        let data = match (&self.all.codes,&self.all.words) {
+            (Codes::Float(v),_) => Data::Float(v.get(self.from..self.to).unwrap_or_default().to_vec()),
+            (_,Some(words)) => {
+                let places = narrow!(self,v => v.iter().map(|c| u32::from(*c)).collect(),Vec::new());
+                Data::Words(Words { places,shared: Some(words.clone()),..Words::default() })
+            }
+            (Codes::Eight(v),_) => Data::Whole(v.get(self.from..self.to).unwrap_or_default().to_vec()),
+            _ => {
+                let low = self.all.low;
+                Data::Whole(narrow!(self,v => v.iter().map(|c| low.wrapping_add(i64::from(*c))).collect(),Vec::new()))
+            }
+        };
+        self.finished(data,gaps)
+    }
+
+    /// The value of one row, as [`Column::value_at`] has it.
+    pub fn value_at(&self, n: usize) -> Option<types::Value> {
+        if self.gaps().get(n).map_or(false,|g| *g != 0) || self.all.ty == Type::Unknown { return Some(types::Value::Null); }
+        if let Codes::Float(v) = &self.all.codes { return Some(types::Value::Float8(*v.get(self.from..self.to)?.get(n)?)); }
+        if let Some(words) = &self.all.words {
+            let word = String::from_utf8(words.words.word(narrow!(self,v => *v.get(n)? as usize,return None)).to_vec()).ok()?;
+            return Some(types::Value::Text(word));
+        }
+        let number = match &self.all.codes {
+            Codes::Eight(v) => *v.get(self.from..self.to)?.get(n)?,
+            _ => self.all.low.wrapping_add(narrow!(self,v => i64::from(*v.get(n)?),return None)),
+        };
+        super::value(self.all.ty,self.all.scale,number)
+    }
+
+    /// The rows with these numbers as a column.
+    pub fn picked(&self, rows: &[u32]) -> Column {
+        let mut gaps = Vec::new();
+        if self.has_gaps() {
+            let all = self.gaps();
+            for n in rows { gaps.push(all.get(*n as usize).copied().unwrap_or(0)); }
+        }
+        let data = match (&self.all.codes,&self.all.words) {
+            (Codes::Float(v),_) => {
+                let v = v.get(self.from..self.to).unwrap_or_default();
+                Data::Float(rows.iter().map(|n| v.get(*n as usize).copied().unwrap_or(0.0)).collect())
+            }
+            (_,Some(words)) => {
+                let places = narrow!(self,v => rows.iter().map(|n| v.get(*n as usize).map_or(0,|c| u32::from(*c))).collect(),Vec::new());
+                Data::Words(Words { places,shared: Some(words.clone()),..Words::default() })
+            }
+            (Codes::Eight(v),_) => {
+                let v = v.get(self.from..self.to).unwrap_or_default();
+                Data::Whole(rows.iter().map(|n| v.get(*n as usize).copied().unwrap_or(0)).collect())
+            }
+            _ => {
+                let low = self.all.low;
+                Data::Whole(narrow!(self,v => rows.iter().map(|n| v.get(*n as usize).map_or(0,|c| low.wrapping_add(i64::from(*c)))).collect(),Vec::new()))
+            }
+        };
+        self.finished(data,gaps)
+    }
+
+    fn finished(&self, data: Data, gaps: Vec<u8>) -> Column {
+        let mut data = data;
+        // Sums rely on it.
+        if let Data::Whole(v) = &mut data { for (x,g) in v.iter_mut().zip(&gaps) { if *g != 0 { *x = 0; } } }
+        let absent = self.all.absent && gaps.iter().any(|g| *g == ABSENT);
+        Column { ty: self.all.ty,scale: self.all.scale,data,gaps,absent }
+    }
+
+    /// [`Slice::column`] with a list of only the texts that these rows have.
+    pub fn apart(&self) -> Column {
+        let mut made = self.column();
+        let missing = std::mem::take(&mut made.gaps);
+        if let Data::Words(words) = &mut made.data {
+            let mut own = Words::default();
+            // Few rows and maybe many texts, so each is looked for.
+            let mut known: Vec<(u32,u32)> = Vec::new();
+            for (n,p) in words.places.iter_mut().enumerate() {
+                if missing.get(n).map_or(false,|g| *g != 0) { *p = 0; continue; }
+                match known.binary_search_by(|k| k.0.cmp(p)) {
+                    Ok(at) => *p = known.get(at).map_or(0,|k| k.1),
+                    Err(at) => {
+                        let place = u32::try_from(own.push(words.shared.as_ref().map_or(&[][..],|d| d.words.word(*p as usize)))).unwrap_or(u32::MAX);
+                        known.insert(at.min(known.len()),(*p,place));
+                        *p = place;
+                    }
+                }
+            }
+            own.places = std::mem::take(&mut words.places);
+            *words = own;
+        }
+        made.gaps = missing;
+        made
+    }
+
+    /// Keeps only rows that have a value, or, if `without`, that have none.
+    pub fn keep_there(&self, keep: &mut Bits, without: bool) {
+        let gaps = self.gaps();
+        if gaps.is_empty() {
+            if without { keep.clear(); }
+            return;
+        }
+        let zero = Simd::splat(0u8);
+        if without { lanes!(keep,gaps,u8,64,x => x.simd_ne(zero)); } else { lanes!(keep,gaps,u8,64,x => x.simd_eq(zero)); }
+    }
+
+    /// Keeps only rows whose number is one of `low` to `high`.
+    pub fn keep_between(&self, keep: &mut Bits, low: i64, high: i64) {
+        let (least,most) = self.zone.unwrap_or((self.all.low,self.all.high));
+        if low > high || low > most || high < least { keep.clear(); return; }
+        if low > least || high < most {
+            // Both are among the column's numbers now, so that the codes hold them.
+            let (low,high) = (low.max(self.all.low),high.min(self.all.high));
+            let (first,span) = (low.wrapping_sub(self.all.low),high.wrapping_sub(low) as u64);
+            // A code below the first becomes a very large one.
+            match &self.all.codes {
+                Codes::One(v) => {
+                    let (first,span) = (Simd::splat(first as u8),Simd::splat(span as u8));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u8,64,x => (x - first).simd_le(span));
+                }
+                Codes::Two(v) => {
+                    let (first,span) = (Simd::splat(first as u16),Simd::splat(span as u16));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u16,32,x => (x - first).simd_le(span));
+                }
+                Codes::Four(v) => {
+                    let (first,span) = (Simd::splat(first as u32),Simd::splat(span as u32));
+                    lanes!(keep,v.get(self.from..self.to).unwrap_or_default(),u32,16,x => (x - first).simd_le(span));
+                }
+                Codes::Eight(v) => singly!(keep,v.get(self.from..self.to).unwrap_or_default(),x => x.wrapping_sub(low) as u64 <= span),
+                Codes::Float(_) => {}
+            }
+        }
+        self.keep_there(keep,false);
+    }
+
+    /// Keeps only rows whose number is another one.
+    pub fn keep_but(&self, keep: &mut Bits, value: i64) { self.keep_among(keep,&[value],true); }
+
+    /// Keeps only rows whose number is one of `values`, which are in order,
+    /// or, if `not`, isn't.
+    pub fn keep_among(&self, keep: &mut Bits, values: &[i64], not: bool) {
+        let (least,most) = self.zone.unwrap_or((self.all.low,self.all.high));
+        let mut near: Vec<i64> = Vec::with_capacity(values.len());
+        for v in values { if *v >= least && *v <= most && near.last() != Some(v) { near.push(*v); } }
+        let (Some(first),Some(last)) = (near.first().copied(),near.last().copied()) else {
+            if not { self.keep_there(keep,false); } else { keep.clear(); }
+            return;
+        };
+        let low = self.all.low;
+        let span = last.wrapping_sub(first) as u64;
+        if near.len() <= FEW && !matches!(self.all.codes,Codes::Eight(_) | Codes::Float(_)) {
+            // The last one again and again, so that there are always four.
+            let mut four = [0i64; FEW];
+            for (n,f) in four.iter_mut().enumerate() { *f = near.get(n).copied().unwrap_or(last).wrapping_sub(low); }
+            let [a,b,c,d] = four;
+            macro_rules! any_of {
+                ($v:expr, $ty:ty, $lanes:literal) => {{
+                    let v = $v.get(self.from..self.to).unwrap_or_default();
+                    let (a,b,c,d) = (Simd::splat(a as $ty),Simd::splat(b as $ty),Simd::splat(c as $ty),Simd::splat(d as $ty));
+                    if not { lanes!(keep,v,$ty,$lanes,x => !(x.simd_eq(a) | x.simd_eq(b) | x.simd_eq(c) | x.simd_eq(d))); }
+                    else { lanes!(keep,v,$ty,$lanes,x => x.simd_eq(a) | x.simd_eq(b) | x.simd_eq(c) | x.simd_eq(d)); }
+                }};
+            }
+            match &self.all.codes {
+                Codes::One(v) => any_of!(v,u8,64),
+                Codes::Two(v) => any_of!(v,u16,32),
+                Codes::Four(v) => any_of!(v,u32,16),
+                _ => {}
+            }
+        } else if span < NEAR {
+            // A bit for every number from the first to the last.
+            let mut table = vec![0u64; ((span / 64) as usize).saturating_add(1)];
+            for v in &near {
+                let at = v.wrapping_sub(first) as u64;
+                if let Some(t) = table.get_mut((at / 64) as usize) { *t |= 1u64.wrapping_shl((at % 64) as u32); }
+            }
+            let among = |n: i64| {
+                let at = n.wrapping_sub(first) as u64;
+                table.get((at / 64) as usize).map_or(false,|t| t.wrapping_shr((at % 64) as u32) & 1 != 0)
+            };
+            if let Codes::Eight(v) = &self.all.codes { singly!(keep,v.get(self.from..self.to).unwrap_or_default(),x => among(*x) != not); }
+            else { narrow!(self,v => singly!(keep,v,x => among(low.wrapping_add(i64::from(*x))) != not),()); }
+        } else if let Codes::Eight(v) = &self.all.codes {
+            singly!(keep,v.get(self.from..self.to).unwrap_or_default(),x => near.binary_search(x).is_ok() != not);
+        } else {
+            narrow!(self,v => singly!(keep,v,x => near.binary_search(&low.wrapping_add(i64::from(*x))).is_ok() != not),());
+        }
+        self.keep_there(keep,false);
+    }
+
+    /// Keeps only the rows of the texts that `passes` has for each place in
+    /// the list of texts.
+    pub fn keep_words(&self, keep: &mut Bits, passes: &[bool]) {
+        narrow!(self,v => singly!(keep,v,x => passes.get(*x as usize).copied().unwrap_or(false)),());
+        self.keep_there(keep,false);
+    }
+}
+
+/// One column of some rows, in either form.
+#[derive(Clone, Debug)]
+pub enum Part { Made(Arc<Column>), Packed(Slice) }
+
+impl Part {
+    pub fn value_at(&self, n: usize) -> Option<types::Value> {
+        match self { Part::Made(c) => c.value_at(n), Part::Packed(s) => s.value_at(n) }
+    }
+
+    /// About how many bytes it keeps in memory.
+    pub fn weight(&self) -> usize {
+        match self { Part::Made(c) => c.weight(), Part::Packed(s) => s.len().saturating_mul(8) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Maker;
+
+    /// The same numbers each time.
+    struct Dice(u64);
+    impl Dice {
+        fn next(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    fn parts(dice: &mut Dice, blocks: usize, make: &mut dyn FnMut(&mut Dice,&mut Maker)) -> (Vec<Arc<Column>>,Vec<usize>) {
+        let (mut all,mut edges,mut rows) = (Vec::new(),Vec::new(),0usize);
+        for _ in 0..blocks {
+            edges.push(rows);
+            for _ in 0..3 {
+                let mut maker = Maker::new();
+                let (len,none) = (dice.next(40) + 1,dice.next(4) == 0);
+                for _ in 0..len {
+                    if none || dice.next(7) == 0 { maker.gap(false); } else { make(dice,&mut maker); }
+                    rows += 1;
+                }
+                let Some(made) = maker.done() else { panic!("no column"); };
+                all.push(Arc::new(made));
+            }
+        }
+        (all,edges)
+    }
+
+    /// Whether the slice says of each row what the values say.
+    fn check(all: &[Arc<Column>], packed: &Arc<Packed>, edges: &[usize], dice: &mut Dice, low: i64, span: u64) {
+        let mut values: Vec<Option<i64>> = Vec::new();
+        for c in all { for n in 0..c.len() { values.push(c.units().and_then(|v| v.get(n).copied()).filter(|_| c.there(n))); } }
+        assert!(packed.len() == values.len());
+        for (block,from) in edges.iter().enumerate() {
+            let to = edges.get(block + 1).copied().unwrap_or(values.len());
+            let some = values.get(*from..to).unwrap_or_default();
+            let slice = Slice::new(packed,*from,to,block);
+            let whole = slice.column();
+            for (n,v) in some.iter().enumerate() {
+                assert!(whole.there(n) == v.is_some() && slice.value_at(n) == whole.value_at(n));
+                assert!(whole.units().and_then(|u| u.get(n).copied()) == Some(v.unwrap_or(0)));
+            }
+            let rows: Vec<u32> = (0..some.len() as u32).filter(|_| dice.next(3) == 0).collect();
+            let picked = slice.picked(&rows);
+            assert!(picked.len() == rows.len());
+            for (n,row) in rows.iter().enumerate() { assert!(picked.there(n) == whole.there(*row as usize) && picked.units().map(|u| u.get(n)) == whole.units().map(|u| u.get(*row as usize))); }
+            for _ in 0..20 {
+                let mut near = |dice: &mut Dice| low.wrapping_add(dice.next(span.saturating_add(3)) as i64).wrapping_sub(1);
+                let (a,b) = (near(dice),near(dice));
+                let mut list: Vec<i64> = (0..dice.next(12)).map(|_| near(dice)).collect();
+                list.sort();
+                let not = dice.next(2) == 0;
+                let before: Vec<bool> = some.iter().map(|_| dice.next(5) != 0).collect();
+                let test = |run: &dyn Fn(&mut Bits),passes: &dyn Fn(i64) -> bool| {
+                    let mut keep = Bits::of(&before);
+                    run(&mut keep);
+                    for ((k,b),v) in keep.list().iter().zip(&before).zip(some) { assert!(*k == (*b && v.map_or(false,|v| passes(v)))); }
+                };
+                test(&|k| slice.keep_between(k,a,b),&|v| v >= a && v <= b);
+                test(&|k| slice.keep_between(k,i64::MIN,b),&|v| v <= b);
+                test(&|k| slice.keep_between(k,a,i64::MAX),&|v| v >= a);
+                test(&|k| slice.keep_but(k,a),&|v| v != a);
+                test(&|k| slice.keep_among(k,&list,not),&|v| list.contains(&v) != not);
+                test(&|k| slice.keep_there(k,false),&|_| true);
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_of_every_width() {
+        let mut dice = Dice(7);
+        for (low,span) in [(0,1),(-3,200),(1_000_000,256),(-70_000,65_535),(i64::MIN,65_536),(5,1 << 32),(-9,(1 << 32) - 1),(i64::MIN,u64::MAX - 5)] {
+            let (all,edges) = parts(&mut dice,4,&mut |dice,maker| maker.whole(Type::Int8,0,low.wrapping_add(dice.next(span) as i64)));
+            let Some(packed) = Packed::of(&all,&edges,&mut None) else { panic!("not packed"); };
+            check(&all,&Arc::new(packed),&edges,&mut dice,low,span);
+            // Many rows at once, and more than one word of them.
+            let many: Vec<Arc<Column>> = all.iter().chain(&all).chain(&all).cloned().collect();
+            let Some(packed) = Packed::of(&many,&[0],&mut None) else { panic!("not packed"); };
+            check(&many,&Arc::new(packed),&[0],&mut dice,low,span);
+        }
+        // The ends of the range.
+        let mut maker = Maker::new();
+        for n in [i64::MIN,0,i64::MAX] { maker.whole(Type::Int8,0,n); }
+        let all: Vec<Arc<Column>> = maker.done().into_iter().map(Arc::new).collect();
+        let Some(packed) = Packed::of(&all,&[0],&mut None) else { panic!("not packed"); };
+        check(&all,&Arc::new(packed),&[0],&mut dice,i64::MAX - 2,3);
+    }
+
+    #[test]
+    fn nothing_but_nulls() {
+        let all = vec![Arc::new(Column::nothing(5)),Arc::new(Column::nothing(3))];
+        let Some(packed) = Packed::of(&all,&[0,5],&mut None) else { panic!("not packed"); };
+        let slice = Slice::new(&Arc::new(packed),5,8,1);
+        assert!(slice.column() == Column::nothing(3) && slice.ty() == Type::Unknown);
+        for not in [false,true] {
+            let mut keep = Bits::all(3);
+            slice.keep_among(&mut keep,&[0],not);
+            assert!(!keep.any());
+        }
+        let mut keep = Bits::all(3);
+        slice.keep_between(&mut keep,i64::MIN,i64::MAX);
+        assert!(!keep.any());
+        keep = Bits::all(3);
+        slice.keep_there(&mut keep,true);
+        assert!(keep == Bits::all(3));
+    }
+
+    #[test]
+    fn texts_share_a_list() {
+        let mut dice = Dice(3);
+        let mut hint = None;
+        let mut before: Option<Arc<Packed>> = None;
+        for most in [5,12,300] {
+            let (all,edges) = parts(&mut dice,12,&mut |dice,maker| maker.word(Type::Text,format!("w{}",dice.next(most)).as_bytes()));
+            let Some(packed) = Packed::of(&all,&edges,&mut hint) else { assert!(most == 300); continue; };
+            let packed = Arc::new(packed);
+            if let (Some(a),Some(b)) = (before.as_ref().and_then(|p| p.dictionary()),packed.dictionary()) {
+                assert!(Arc::ptr_eq(a.line(),b.line()) && b.words().len() >= a.words().len());
+                for n in 0..a.words().len() { assert!(a.words().word(n) == b.words().word(n)); }
+            }
+            let mut values = Vec::new();
+            for c in &all { for n in 0..c.len() { values.push(c.value_at(n)); } }
+            for (block,from) in edges.iter().enumerate() {
+                let to = edges.get(block + 1).copied().unwrap_or(values.len());
+                let slice = Slice::new(&packed,*from,to,block);
+                let (whole,own) = (slice.column(),slice.apart());
+                for n in 0..slice.len() { assert!(slice.value_at(n) == whole.value_at(n) && Some(&whole.value_at(n)) == values.get(from + n) && whole.value_at(n) == own.value_at(n)); }
+                let rows = [2u32,0];
+                if slice.len() > 2 { assert!(slice.picked(&rows).value_at(1) == whole.value_at(0)); }
+            }
+            before = Some(packed);
+        }
+        assert!(before.is_some());
+    }
+
+    #[test]
+    fn a_list_that_two_make_longer() {
+        let words = |list: &[&str]| {
+            let mut own = Texts::default();
+            for w in list { own.place(w.as_bytes()); }
+            own.words
+        };
+        let Some((first,_)) = Dictionary::with(None,&words(&["a","b","c","d"])) else { panic!("no list"); };
+        let Some((x,at)) = Dictionary::with(Some(&first),&words(&["x","a","b","c","d"])) else { panic!("no list"); };
+        let Some((y,_)) = Dictionary::with(Some(&first),&words(&["y","a","b","c","d"])) else { panic!("no list"); };
+        assert!(at == [4,0,1,2,3] && Arc::ptr_eq(first.line(),x.line()));
+        assert!(y.words().word(4) == b"y" && !Arc::ptr_eq(first.line(),y.line()));
+        let Some((z,_)) = Dictionary::with(Some(&x),&words(&["z","x","a","b","c","d"])) else { panic!("no list"); };
+        assert!(Arc::ptr_eq(z.line(),x.line()) && z.words().word(4) == b"x" && z.words().word(5) == b"z");
+    }
+
+    #[test]
+    fn only_columns_that_go_together() {
+        let one = Arc::new(Column::repeated(Type::Numeric,2,150,3));
+        let other = Arc::new(Column::repeated(Type::Numeric,1,15,3));
+        assert!(Packed::of(&[one.clone(),other],&[0],&mut None).is_none());
+        assert!(Packed::of(&[one.clone(),Arc::new(Column::nothing(2)),one],&[0],&mut None).map(|p| p.len()) == Some(8));
+    }
+}

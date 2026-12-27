@@ -9,7 +9,7 @@ use super::*;
 use super::sink::Sink;
 use bind::CmpOp;
 use by_column::{Arrays, Input, Learned, Loaded, Test};
-use columns::Column;
+use columns::{Bits, Column};
 use std::collections::BTreeSet;
 
 /// How deeply an expression may nest.
@@ -64,23 +64,20 @@ impl<'s> First<'s> {
         let learned = RefCell::default();
         let (mut tried,mut missed,mut seen) = (0usize,0usize,0i64);
         let mut row = Vec::new();
-        let read = db.tx()?.batches(self.table.oid,|batch| {
+        let read = db.tx()?.batches(self.table.oid,self.arrays.wanted(),|batch| {
             db.check_cancel()?;
             if over() { return Ok(false); }
-            let mut keep = Vec::new();
+            let mut keep = Bits::all(batch.count());
             if missed < MISSES || missed.saturating_mul(2) < tried {
                 tried = tried.saturating_add(1);
                 if !self.sift(engine,batch,&learned,&mut keep,sink)? { missed = missed.saturating_add(1); }
-            } else {
-                keep.resize(batch.count()?,true);
             }
-            for (n,keep) in keep.iter().enumerate() {
-                if !*keep { continue; }
-                batch.row(n,self.wanted,&mut row)?;
+            for n in keep.numbers() {
+                batch.row(n as usize,self.wanted,&mut row)?;
                 self.table.complete(&mut row);
                 sink.take(engine,self.outer,&mut row)?;
             }
-            seen = seen.saturating_add(i64::try_from(keep.len()).unwrap_or(i64::MAX));
+            seen = seen.saturating_add(i64::try_from(batch.count()).unwrap_or(i64::MAX));
             Ok(true)
         });
         if !read? { return Ok(false); }
@@ -91,23 +88,30 @@ impl<'s> First<'s> {
 
     /// Says in `keep` which rows of the batch may be needed. False if the
     /// arrays can't tell that of all of them.
-    fn sift(&self, engine: &Execution, batch: &mut store::Batch, learned: &RefCell<Learned>, keep: &mut Vec<bool>, sink: &Sink) -> Result<bool,SqlError> {
-        let from = self.arrays.load(batch,learned)?;
-        keep.resize(from.rows,true);
+    fn sift(&self, engine: &Execution, batch: &mut store::Batch, learned: &RefCell<Learned>, keep: &mut Bits, sink: &Sink) -> Result<bool,SqlError> {
+        let mut from = self.arrays.load(batch,learned)?;
+        if keep.rows() != from.rows { return Ok(false); }
         let sure = by_column::every(&self.tests,engine,&from,keep);
-        if !keep.iter().any(|k| *k) { return Ok(true); }
+        if !keep.any() { return Ok(true); }
         // A row that the filter may yet fail on has to get there.
         if !sure { return Ok(false); }
-        let Some(keys) = self.values(engine,&from,keep) else { return Ok(false); };
+        // A key that is computed can fail, and then has to for any row.
+        if self.keys.iter().any(|k| !matches!(k.0,Input::Slot(_))) {
+            let list = keep.list();
+            for (k,_) in &self.keys { if !matches!(k,Input::Slot(_)) && k.values(engine,&from,&list).is_none() { return Ok(false); } }
+        }
         if let Some(last) = sink.bound() {
-            if !self.before(engine,&keys,last,keep) { return Ok(false); }
+            if !self.before(engine,&from,last,keep) { return Ok(false); }
         }
         // More than enough of the batch's own rows: only the first ones count.
-        let mut rows: Vec<usize> = keep.iter().enumerate().filter(|k| *k.1).map(|k| k.0).collect();
-        if rows.len() > self.size.saturating_mul(2) {
-            rows.sort_by(|a,b| self.order(&keys,*a,*b));
-            for n in rows.iter().skip(self.size) { if let Some(k) = keep.get_mut(*n) { *k = false; } }
-        }
+        if keep.count() <= self.size.saturating_mul(2) { return Ok(true); }
+        let left = from.pick(keep);
+        let Some(keys) = self.values(engine,&from,&left) else { return Ok(false); };
+        let mut rows: Vec<usize> = left.iter().enumerate().filter(|k| *k.1).map(|k| k.0).collect();
+        if rows.len() <= self.size { return Ok(true); }
+        // Of equal ones the first.
+        rows.select_nth_unstable_by(self.size,|a,b| self.order(&keys,*a,*b).then(a.cmp(b)));
+        for n in rows.iter().skip(self.size) { keep.remove(from.row(*n)); }
         Ok(true)
     }
 
@@ -119,26 +123,31 @@ impl<'s> First<'s> {
 
     /// Keeps the rows that come before one with the sort keys `last`. False
     /// if the arrays can't tell; then it leaves `keep` alone.
-    fn before(&self, engine: &Execution, keys: &[Arc<Column>], last: &[Value], keep: &mut Vec<bool>) -> bool {
-        let mut passed = vec![false; keep.len()];
+    fn before(&self, engine: &Execution, from: &Loaded, last: &[Value], keep: &mut Bits) -> bool {
+        let mut passed = Bits::none(keep.rows());
         // The rows whose keys up to here are those of `last`.
         let mut tied = keep.clone();
-        for ((c,(_,key)),value) in keys.iter().zip(&self.keys).zip(last) {
+        for ((input,key),value) in self.keys.iter().zip(last) {
+            // The packed form of a column often does without a look at the rows.
+            let slot = if let Input::Slot(n) = input { Some(*n) } else { None };
+            let made = if slot.is_none() { let Some(c) = input.values(engine,from,&tied.list()) else { return false; }; Some(c) } else { None };
+            let ask = |test: Test, keep: &mut Bits| match &made { Some(c) => keep.through(&mut |keep| test.sift(engine,c,keep)), None => test.keep(engine,from,keep) };
+            let at = slot.unwrap_or(0);
             let mut less = tied.clone();
             if value.is_null() {
-                c.keep_there(&mut less,false);
-                if key.nulls_first { for l in &mut less { *l = false; } }
-                c.keep_there(&mut tied,true);
+                if !ask(Test::There(at,false),&mut less) { return false; }
+                if key.nulls_first { less.clear(); }
+                if !ask(Test::There(at,true),&mut tied) { return false; }
             } else {
-                let test = |op| Test::valued(0,key.bound.ty,op,value.clone());
+                let test = |op| Test::valued(at,key.bound.ty,op,value.clone());
                 let (Some(first),Some(same)) = (test(if key.descending { CmpOp::Gt } else { CmpOp::Lt }),test(CmpOp::Eq)) else { return false; };
-                let mut nulls = tied.clone();
-                c.keep_there(&mut nulls,true);
-                if !first.sift(engine,c,&mut less) || !same.sift(engine,c,&mut tied) { return false; }
-                if key.nulls_first { for (l,n) in less.iter_mut().zip(nulls) { *l |= n; } }
+                let mut nulls = if key.nulls_first { tied.clone() } else { Bits::none(0) };
+                if key.nulls_first && !ask(Test::There(at,true),&mut nulls) { return false; }
+                if !ask(first,&mut less) || !ask(same,&mut tied) { return false; }
+                if key.nulls_first { less.join(&nulls); }
             }
-            for (p,l) in passed.iter_mut().zip(less) { *p |= l; }
-            if !tied.iter().any(|t| *t) { break; }
+            passed.join(&less);
+            if !tied.any() { break; }
         }
         *keep = passed;
         true
