@@ -11,6 +11,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'e2e'))
 import pgclient
 
 
+def no_timeout(c):
+    """On a busy machine this statement, too, can run into the timeout that it ends."""
+    for _ in range(50):
+        if not c.query('reset statement_timeout')[0].error:
+            return
+    raise AssertionError('reset statement_timeout')
+
+
 def cancel(conn, key):
     with pgclient.transport(addr, timeout=5) as sock:
         sock.sendall(struct.pack('!IIII', 16, 80877102, conn.backend_pid, key))
@@ -54,7 +62,7 @@ with pgclient.connect(*addr, timeout=120) as c:  # 300,000 rows on a busy machin
         assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', error
         error = c.query("do $$ begin loop null; end loop; end $$")[0].error
         assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', error
-        assert c.query('reset statement_timeout')[0].tag == 'RESET'
+        no_timeout(c)
         c._send(b'Q', b'with recursive loop(i) as (select 1 union all select i+1 from loop) select count(*) from loop\0')
         time.sleep(0.03)
         cancel(c, c.backend_key)
@@ -88,13 +96,13 @@ with pgclient.connect(*addr, timeout=120) as c:  # 300,000 rows on a busy machin
             assert c.query("set statement_timeout='30ms'")[0].tag == 'SET'
             error = c.query('vacuum proto_stat')[0].error
             assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', error
-            assert c.query('reset statement_timeout')[0].tag == 'RESET'
+            no_timeout(c)
             assert holder.query('rollback').status == 'I'
         for statement in ('analyze proto_stat', 'vacuum (analyze) proto_stat', 'analyze'):
             assert c.query("set statement_timeout='3ms'")[0].tag == 'SET'
             error = c.query(statement)[0].error
             assert error and error['C'] == '57014' and error['M'] == 'canceling statement due to statement timeout', (statement, error)
-            assert c.query('reset statement_timeout')[0].tag == 'RESET'
+            no_timeout(c)
         assert c.query("select count(*) from pg_stats where tablename='proto_stat'")[0].rows == [['0']]
         assert c.query("select analyze_count, vacuum_count from pg_stat_user_tables where relname='proto_stat'")[0].rows == [['0', '0']]
         c._send(b'Q', b'analyze proto_stat\0')
