@@ -15,7 +15,7 @@ pub use copied::Copied;
 
 pub use buffer::{BufferPool, ReadGuard, WalFlush, WriteGuard};
 
-pub use file::DataFiles;
+pub use file::{DataFiles, Lane};
 
 pub use page::{Page, PAGE_SIZE};
 pub use ops::{IMAGE, PageOp, apply, is_image, redo};

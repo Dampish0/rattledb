@@ -35,6 +35,23 @@ struct Relation {
     allocated: u64,
 }
 
+impl Relation {
+    /// Have at least so many pages.
+    fn grow(&mut self, pages: u32) -> Result<(), SqlError> {
+        if pages <= self.pages { return Ok(()); }
+        if offset(pages) > self.allocated {
+            let size = ((offset(pages) - 1) / EXTENT + 1) * EXTENT;
+            let mut h = open(&self.handle)?;
+            h.unsynced = true;
+            h.file.set_len(size).map_err(io_error)?;
+            drop(h);
+            self.allocated = size;
+        }
+        self.pages = pages;
+        Ok(())
+    }
+}
+
 /// Own the directory lock for as long as any relation can be accessed.
 pub struct DataFiles {
     base: String,
@@ -73,6 +90,12 @@ fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError>
     file.read_exact(p).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, n) } else { io_error(e) }
     })
+}
+
+/// A page as it was read, if it can be used.
+fn sound(rel: u32, n: u32, p: Box<Page>) -> Result<Box<Page>, SqlError> {
+    if !page::checksum_ok(&p) || ops::validate(&p).is_err() { return Err(invalid(rel, n)); }
+    Ok(p)
 }
 
 impl DataFiles {
@@ -164,17 +187,16 @@ impl DataFiles {
         let mut files = self.files()?;
         let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
         let n = r.pages;
-        let next = n.checked_add(count).ok_or_else(too_large)?;
-        if count > 0 && offset(next) > r.allocated {
-            let size = ((offset(next) - 1) / EXTENT + 1) * EXTENT;
-            let mut h = open(&r.handle)?;
-            h.unsynced = true;
-            h.file.set_len(size).map_err(io_error)?;
-            drop(h);
-            r.allocated = size;
-        }
-        r.pages = next;
+        r.grow(n.checked_add(count).ok_or_else(too_large)?)?;
         Ok(n)
+    }
+
+    /// Have at least the blocks up to `n`. Several may ask at once, each for
+    /// a block of its own.
+    pub fn extend_to(&self, rel: u32, n: u32) -> Result<(), SqlError> {
+        let mut files = self.files()?;
+        let r = files.get_mut(&rel).ok_or_else(|| missing(rel))?;
+        r.grow(n.checked_add(1).ok_or_else(too_large)?)
     }
 
     /// The file with block `n`. A file never gets shorter, so the block stays
@@ -195,10 +217,7 @@ impl DataFiles {
         read(&mut h.file, rel, n, &mut p)?;
         // Checking takes longer than reading, and others wait for the file.
         drop(h);
-        if !page::checksum_ok(&p) || ops::validate(&p).is_err() {
-            return Err(invalid(rel, n));
-        }
-        Ok(p)
+        sound(rel, n, p)
     }
 
     /// The bytes of `count` pages from `first` on, as the file has them. The
@@ -308,6 +327,69 @@ impl DataFiles {
             return Err(io_error(e));
         }
         Ok(())
+    }
+}
+
+/// How many files a `Lane` has open at most.
+const LANE: usize = 64;
+
+/// A way to the files for one of several threads that each have pages of their
+/// own. It has handles of its own too, as the others would wait for a shared
+/// one during each read and write. Files may only grow meanwhile.
+pub struct Lane {
+    files: Arc<DataFiles>,
+    open: BTreeMap<u32, Own>,
+}
+
+struct Own {
+    file: File,
+    /// At least so many pages exist.
+    pages: u32,
+}
+
+impl Lane {
+    pub fn new(files: Arc<DataFiles>) -> Lane { Lane { files, open: BTreeMap::new() } }
+
+    pub fn files(&self) -> &Arc<DataFiles> { &self.files }
+
+    fn own(&mut self, rel: u32) -> Result<&mut Own, SqlError> {
+        if !self.open.contains_key(&rel) {
+            let pages = self.files.num_pages(rel)?;
+            if self.open.len() >= LANE { self.open.clear(); }
+            let path = format!("{}/{}", self.files.base, rel);
+            let file = OpenOptions::new().read(true).write(true).open(path.as_str()).map_err(io_error)?;
+            self.open.insert(rel, Own { file, pages });
+        }
+        self.open.get_mut(&rel).ok_or_else(internal)
+    }
+
+    /// Whether the relation has block `n`.
+    pub fn has(&mut self, rel: u32, n: u32) -> Result<bool, SqlError> {
+        if n < self.own(rel)?.pages { return Ok(true); }
+        let pages = self.files.num_pages(rel)?;
+        self.own(rel)?.pages = pages;
+        Ok(n < pages)
+    }
+
+    pub fn read_page(&mut self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
+        if !self.has(rel, n)? { return Err(invalid(rel, n)); }
+        let mut p = Box::new([0; PAGE_SIZE]);
+        read(&mut self.own(rel)?.file, rel, n, &mut p)?;
+        sound(rel, n, p)
+    }
+
+    /// Write pages that follow one another from block `first` on, whose
+    /// checksums are set, with one call.
+    pub fn write_run(&mut self, rel: u32, first: u32, pages: &[u8]) -> Result<(), SqlError> {
+        let count = u32::try_from(pages.len() / PAGE_SIZE).map_err(|_| too_large())?;
+        let last = first.checked_add(count).and_then(|n| n.checked_sub(1)).ok_or_else(too_large)?;
+        if !self.has(rel, last)? { return Err(invalid(rel, last)); }
+        let file = &mut self.own(rel)?.file;
+        let written = file.seek(SeekFrom::Start(offset(first))).and_then(|_| file.write_all(pages));
+        // Said afterwards: a sync in between may not have covered all of it.
+        let handle = self.files.holding(rel, last)?;
+        open(&handle)?.unsynced = true;
+        written.map_err(io_error)
     }
 }
 

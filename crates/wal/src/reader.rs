@@ -6,10 +6,8 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use types::SqlError;
 
-/// How much `Reader` asks a file for at a time, and how much if it reads all
-/// of a long log.
+/// How much `Reader` asks a file for at a time. `Scan` is for a long log.
 const PIECE: usize = 8 * 1024;
-pub(crate) const LONG: usize = 128 * 1024;
 
 /// Scan starting at a record boundary. position() stays at the last good end.
 pub struct Reader {
@@ -20,7 +18,6 @@ pub struct Reader {
     done: bool,
     /// The last record.
     bytes: Vec<u8>,
-    piece: usize,
 }
 
 impl Reader {
@@ -30,14 +27,7 @@ impl Reader {
 
     pub fn with_segment_size(dir: &str, from: Lsn, size: u64) -> Result<Reader, SqlError> {
         segment::check_size(size)?;
-        Ok(Reader { dir: dir.to_string(), size, end: from, input: None, done: false, bytes: Vec::new(), piece: PIECE })
-    }
-
-    /// The same, for a log of which `most` bytes are expected.
-    pub(crate) fn long(dir: &str, from: Lsn, size: u64, most: u64) -> Result<Reader, SqlError> {
-        let mut reader = Reader::with_segment_size(dir, from, size)?;
-        if most > LONG as u64 { reader.piece = LONG; }
-        Ok(reader)
+        Ok(Reader { dir: dir.to_string(), size, end: from, input: None, done: false, bytes: Vec::new() })
     }
 
     pub fn position(&self) -> Lsn {
@@ -60,7 +50,7 @@ impl Reader {
                     return Err(corrupt("oversize WAL segment"));
                 }
                 file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-                self.input = Some(BufReader::with_capacity(self.piece, file));
+                self.input = Some(BufReader::with_capacity(PIECE, file));
             }
             let n = dest.len().min(room as usize);
             let input = self.input.as_mut().ok_or_else(|| corrupt("missing WAL segment"))?;

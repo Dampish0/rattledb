@@ -2,8 +2,10 @@
 //! A system PageRedo can survive without its following CLR, so restoring
 //! a slot also has to work when the slot already has its original value.
 use crate::{codec::Input, corrupt, FIRST_REL};
-use std::collections::{BTreeSet, HashMap};
-use storage::{apply, heap_page, page, DataFiles, Page, PageOp, Tid, PAGE_SIZE};
+use crate::redo::{self, Change, Crew, Pages};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use storage::{heap_page, DataFiles, Page, PageOp, Tid};
 use types::SqlError;
 use wal::{Body, Kind, Record, RecoveryHandler, View};
 
@@ -110,89 +112,75 @@ impl Before {
     }
 }
 
-/// A page that restart has in memory.
-struct Held {
-    page: Box<Page>,
-    /// The page's LSN in its file. One with another is written back, and one
-    /// that wasn't read for it (`None`) too.
-    stored: Option<u64>,
-    /// When it was last asked for, in the order of all requests.
-    used: u64,
-}
-
-/// Applies the log to the data files, with the pages of late in memory: a
-/// long log changes the same pages again and again, in no order. They may
-/// reach the files late and in any order, because WAL is durable before it is
-/// read, the recovery writer forces each CLR group first, and until the
-/// next checkpoint another restart starts from the same place.
+/// Applies the log to the data files, with the pages of late in memory. They
+/// may reach the files late and in any order, because WAL is durable before it
+/// is read, the recovery writer forces each CLR group first, and until the
+/// next checkpoint another restart starts from the same place. If the log is
+/// long, other threads change the pages (`redo`).
 pub(crate) struct Restart<'a> {
     files: &'a DataFiles,
     present: &'a mut BTreeSet<u32>,
     pub replica: bool,
-    held: HashMap<(u32, u32), Held>,
-    /// How many pages may be in memory.
-    most: usize,
-    clock: u64,
+    /// The pages, until there are threads that have them.
+    pages: Option<Pages>,
+    crew: Option<Crew>,
+    /// How many threads may change pages, and after how many bytes of changes.
+    pub workers: usize,
+    pub short: usize,
+    /// How many bytes this one has done.
+    seen: usize,
     pub inverses: Vec<Vec<u8>>,
     pub next_rel: u32,
 }
 
 impl<'a> Restart<'a> {
-    pub fn new(files: &'a DataFiles, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
-        Restart { files, present, replica: false, held: HashMap::new(), most, clock: 0,
-            inverses: Vec::new(), next_rel: FIRST_REL }
+    /// `most` pages may be in memory, whoever has them.
+    pub fn new(files: &'a Arc<DataFiles>, present: &'a mut BTreeSet<u32>, most: usize) -> Restart<'a> {
+        Restart { files, present, replica: false, pages: Some(Pages::new(files.clone(), most)), crew: None,
+            workers: redo::workers(), short: redo::SHORT, seen: 0, inverses: Vec::new(), next_rel: FIRST_REL }
     }
 
     /// Bring every page to its file, and forget them all.
-    pub fn flush(&mut self) -> Result<(), SqlError> { self.retire(u64::MAX) }
-
-    /// Do that with the pages that nobody asked for since `until`, in the
-    /// order of the files.
-    fn retire(&mut self, until: u64) -> Result<(), SqlError> {
-        let mut old: Vec<(u32, u32)> = self.held.iter().filter(|(_, h)| h.used <= until).map(|(key, _)| *key).collect();
-        old.sort_unstable();
-        for key in old {
-            let held = self.held.remove(&key).ok_or_else(corrupt)?;
-            if Some(page::lsn(&held.page)) != held.stored {
-                self.files.write_page(key.0, key.1, &held.page)?;
-            }
-        }
-        Ok(())
+    pub fn flush(&mut self) -> Result<(), SqlError> {
+        if let Some(crew) = &mut self.crew { return crew.flush(); }
+        self.pages.as_mut().ok_or_else(corrupt)?.flush()
     }
 
-    /// Make room by giving up the half that was used least recently. Doing
-    /// that seldom and for many pages keeps the cost of each one small.
-    fn make_room(&mut self) -> Result<(), SqlError> {
-        if self.held.len() < self.most { return Ok(()); }
-        let mut used: Vec<u64> = self.held.values().map(|h| h.used).collect();
-        used.sort();
-        match used.get(used.len() / 2) {
-            Some(until) => self.retire(*until),
-            None => Ok(()),
-        }
+    /// Wait for the changes that threads are still making.
+    fn settle(&mut self) -> Result<(), SqlError> {
+        match &mut self.crew { Some(crew) => crew.settle(), None => Ok(()) }
     }
 
-    /// A page to change. An `image` replaces it as a whole, so then its file
-    /// isn't read: should the page there be newer, the records after the image
-    /// bring it back to that state.
-    fn page(&mut self, rel: u32, n: u32, image: bool) -> Result<&mut Page, SqlError> {
-        self.clock = self.clock.saturating_add(1);
-        if !self.held.contains_key(&(rel, n)) {
-            self.make_room()?;
-            let pages = self.files.num_pages(rel)?;
-            if n >= pages {
-                if !image { return Err(corrupt()); }
-                // Builds reserve block zero and publish it last. Splits can
-                // also leave unreachable, unwritten allocations behind.
-                for _ in pages..=n { self.files.extend(rel)?; }
-            }
-            let page = if image { Box::new([0; PAGE_SIZE]) } else { self.files.read_page(rel, n)? };
-            let stored = if image { None } else { Some(page::lsn(&page)) };
-            self.held.insert((rel, n), Held { page, stored, used: 0 });
+    /// Recovery ended with `later`. If a thread met an error too, that is of
+    /// an earlier record.
+    pub fn failure(&mut self, later: SqlError) -> SqlError { self.settle().err().unwrap_or(later) }
+
+    /// Files grow here, in the order of the log, and not where the pages are
+    /// changed: whether a page exists doesn't depend on how far others are.
+    fn change(&mut self, change: Change, payload: &[u8]) -> Result<(), SqlError> {
+        if redo::is_image(payload) && change.block >= self.files.num_pages(change.rel)? {
+            // Builds reserve block zero and publish it last. Splits can
+            // also leave unreachable, unwritten allocations behind.
+            self.files.extend_to(change.rel, change.block)?;
         }
-        let held = self.held.get_mut(&(rel, n)).ok_or_else(corrupt)?;
-        held.used = self.clock;
-        Ok(held.page.as_mut())
+        if self.crew.is_none() && self.workers > 0 {
+            self.seen = self.seen.saturating_add(payload.len());
+            if self.seen > self.short {
+                let pages = self.pages.take().ok_or_else(corrupt)?;
+                match Crew::new(pages, self.workers) {
+                    Ok(crew) => self.crew = Some(crew),
+                    // Without a thread to spare this one goes on.
+                    Err(pages) => { self.pages = Some(pages); self.workers = 0; }
+                }
+            }
+        }
+        if let Some(crew) = &mut self.crew { return crew.put(change, payload); }
+        self.pages.as_mut().ok_or_else(corrupt)?.apply(change, payload)
+    }
+
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.pages.as_ref().map_or(0, |p| p.len()) + self.crew.as_ref().map_or(0, |c| c.len())
     }
 }
 
@@ -205,12 +193,7 @@ impl RecoveryHandler for Restart<'_> {
                     if !self.replica { self.inverses.push(bytes.to_vec()); }
                     return Ok(());
                 }
-                if matches!(payload.first(), Some(32..=42 | 44..=47)) {
-                    let p = self.page(*rel, *page_no, btree::is_image(payload))?;
-                    return btree::redo(p, payload, lsn);
-                }
-                let p = self.page(*rel, *page_no, storage::is_image(payload))?;
-                storage::redo(p, payload, lsn)?;
+                return self.change(Change { lsn, rel: *rel, block: *page_no }, payload);
             }
             Body::Logical { payload } if record.xid == 0 => {
                 let mut input = Input(payload);
@@ -229,6 +212,10 @@ impl RecoveryHandler for Restart<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn redone(&mut self) -> Result<(), SqlError> {
+        match &mut self.crew { Some(crew) => crew.dismiss(), None => Ok(()) }
     }
 
     fn compensation_redo(&mut self, record: &Record) -> Result<Option<Kind>, SqlError> {
@@ -263,19 +250,19 @@ impl RecoveryHandler for Restart<'_> {
             if matches!(payload.first(), Some(3 | 4 | 6)) { return Ok(()); }
         }
         let b = Before::decode(record)?;
-        if self.present.contains(&b.rel) && b.tid.0 < self.files.num_pages(b.rel)? {
-            let p = self.page(b.rel, b.tid.0, false)?;
-            if page::lsn(p) < clr {
-                apply(p, &b.blind(), clr)?;
-            }
-        }
-        Ok(())
+        // It may name a page that never came to be.
+        if !self.present.contains(&b.rel) || b.tid.0 >= self.files.num_pages(b.rel)? { return Ok(()); }
+        let change = Change { lsn: clr, rel: b.rel, block: b.tid.0 };
+        let mut payload = Vec::new();
+        b.blind().encode(&mut payload);
+        self.change(change, &payload)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage::page;
 
     fn redo(r: &mut Restart<'_>, lsn: u64, n: u32, op: &PageOp) {
         let bytes = Record::new(0, 0, page_record(20000, n, op)).encode().unwrap();
@@ -287,7 +274,7 @@ mod tests {
     #[test]
     fn pages_come_and_go() {
         let dir = crate::tests::scratch("restart_pages");
-        let files = DataFiles::open(&dir).unwrap();
+        let files = Arc::new(DataFiles::open(&dir).unwrap());
         files.create(20000).unwrap();
         let mut present = BTreeSet::from([20000]);
         for most in [1, 2, 3, 7, 100] {
@@ -302,17 +289,98 @@ mod tests {
                     lsn += 1;
                     let tuple = vec![turn as u8, n as u8, lsn as u8];
                     redo(&mut r, lsn, n, &PageOp::Update { slot: 0, tuple });
-                    assert!(r.held.len() <= most);
+                    assert!(r.held() <= most);
                 }
             }
             r.flush().unwrap();
-            assert!(r.held.is_empty());
+            assert!(r.held() == 0);
             for (n, back) in [(8, 0), (0, 1), (3, 2), (9, 3), (5, 5)] {
                 let p = files.read_page(20000, n).unwrap();
                 assert!(page::lsn(&p) == lsn - back);
                 assert!(heap_page::get(&p, 0).unwrap() == Some(&[5, n as u8, (lsn - back) as u8][..]));
             }
             assert!(heap_page::get(&files.read_page(20000, 7).unwrap(), 0).unwrap() == Some(&[1][..]));
+        }
+    }
+
+    fn change(lsn: u64, n: u32, op: &PageOp) -> (u64, Vec<u8>) {
+        (lsn, Record::new(0, 0, page_record(20000, n, op)).encode().unwrap())
+    }
+
+    /// Images of pages far apart and close together, in no order, and many
+    /// changes of each.
+    fn history() -> Vec<(u64, Vec<u8>)> {
+        let mut log = Vec::new();
+        let pages: Vec<u32> = (0..150u32).map(|i| i.wrapping_mul(77) % 150 * if i % 3 == 0 { 9 } else { 1 }).collect();
+        for n in &pages {
+            log.push(change(log.len() as u64 + 1, *n, &PageOp::FullImage(heap_page::single(0, &[&[1]]).unwrap())));
+        }
+        for turn in 0..6000usize {
+            let lsn = log.len() as u64 + 1;
+            let n = pages[turn * turn % pages.len()];
+            log.push(change(lsn, n, &PageOp::Update { slot: 0, tuple: vec![lsn as u8; turn % 50 + 1] }));
+        }
+        log
+    }
+
+    /// Give `log` to so many threads, and what comes of it.
+    fn replay(name: &str, log: &[(u64, Vec<u8>)], most: usize, workers: usize) -> (Result<(), SqlError>, Vec<u8>) {
+        let dir = crate::tests::scratch(name);
+        let files = Arc::new(DataFiles::open(&dir).unwrap());
+        files.create(20000).unwrap();
+        let mut present = BTreeSet::from([20000]);
+        let mut r = Restart::new(&files, &mut present, most);
+        r.workers = workers;
+        r.short = 0;
+        let mut result = Ok(());
+        for (lsn, bytes) in log {
+            result = r.redo(*lsn, &View::decode(bytes).unwrap());
+            if result.is_err() { break; }
+        }
+        assert!(r.crew.is_some() == (workers > 0));
+        let result = match result {
+            Ok(()) => r.redone().and_then(|()| r.flush()),
+            Err(e) => Err(r.failure(e)),
+        };
+        if result.is_ok() { assert!(r.held() == 0); }
+        drop(r);
+        // The threads had a share of the files, and are gone.
+        assert!(Arc::strong_count(&files) == 1);
+        (result, std::fs::read(format!("{}/base/20000", dir)).unwrap())
+    }
+
+    /// The files are the same to the byte however many threads there are, also
+    /// if the pages don't fit into memory.
+    #[test]
+    fn threads_change_nothing() {
+        let log = history();
+        let (result, alone) = replay("redo_alone", &log, 10000, 0);
+        assert!(result.is_ok() && alone.len() > 100 * storage::PAGE_SIZE);
+        for (most, workers) in [(10000, 1), (10000, 2), (10000, 8), (20, 0), (20, 1), (20, 2), (20, 8), (1, 3)] {
+            let (result, bytes) = replay(&format!("redo_threads_{}_{}", most, workers), &log, most, workers);
+            assert!(result.is_ok() && bytes == alone);
+        }
+    }
+
+    /// Of several bad records the first one ends recovery, with the same error
+    /// as without threads, whichever thread meets it.
+    #[test]
+    fn first_error_counts() {
+        let bad = |lsn: u64, missing: bool| if missing {
+            change(lsn, 1_000_000, &PageOp::Delete { slot: 0 })
+        } else {
+            change(lsn, lsn as u32 % 7, &PageOp::Delete { slot: 999 })
+        };
+        for turn in 0..4 {
+            let mut log = history();
+            for (i, at) in [3000usize, 3001, 3005, 5900].into_iter().enumerate() {
+                log[at] = bad(at as u64 + 1, (i + turn) % 2 == 0);
+            }
+            let (alone, _) = replay(&format!("redo_error_{}", turn), &log, 50, 0);
+            assert!(alone.is_err());
+            for workers in [1, 2, 8] {
+                assert!(replay(&format!("redo_error_{}_{}", turn, workers), &log, 50, workers).0 == alone);
+            }
         }
     }
 }

@@ -187,7 +187,9 @@ impl Store {
         for &rel in &present { db.pool.discard_relation(rel)?; }
         let mut handler = recovery::Restart::new(db.pool.files(), &mut present, REPLAYED);
         handler.replica = true;
-        wal::replay_range(&db.dir, db.options.segment_size, from, from, &mut handler, end)?;
+        if let Err(e) = wal::replay_range(&db.dir, db.options.segment_size, from, from, &mut handler, end) {
+            return Err(handler.failure(e));
+        }
         handler.flush()?;
         let allocated = handler.next_rel > FIRST_REL;
         s.next_rel = s.next_rel.max(handler.next_rel);

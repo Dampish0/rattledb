@@ -1,4 +1,5 @@
 use super::*;
+use crate::scan::Scan;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -581,6 +582,83 @@ fn one_pass_over_many_segments() {
         }
     }
     assert!(undone.len() == chain.len());
+}
+
+/// The ends of the records from `from` on, and the error or the end after them.
+fn walk(dir: &str, from: Lsn, size: u64, until: Lsn, threads: Option<usize>) -> (Vec<(Lsn, u64)>, Option<SqlError>, Lsn) {
+    let mut seen = Vec::new();
+    let Some(threads) = threads else {
+        let mut reader = ok(Reader::with_segment_size(dir, from, size));
+        loop {
+            match reader.next_view() {
+                Ok(Some((end, view))) => seen.push((end, view.xid)),
+                Ok(None) => return (seen, None, reader.position()),
+                Err(e) => return (seen, Some(e), reader.position()),
+            }
+        }
+    };
+    let mut scan = ok(Scan::with(dir, from, size, until, threads, 0));
+    loop {
+        match scan.next_view() {
+            Ok(Some((end, view))) => seen.push((end, view.xid)),
+            Ok(None) => return (seen, None, scan.position()),
+            Err(e) => return (seen, Some(e), scan.position()),
+        }
+    }
+}
+
+/// `Scan` finds the same records as `Reader`, the same end behind damage, and
+/// the same error, with and without threads.
+#[test]
+fn scan_like_a_reader() {
+    let dir = scratch("scan");
+    let size = 512 * 1024;
+    let wal = ok(Wal::with_segment_size(&dir, size));
+    let mut middle = 0;
+    for i in 0..12000u64 {
+        // One is longer than what is read at first.
+        let len = if i == 20 { 300_000 } else { (i * i % 700) as usize };
+        let end = ok(wal.append(&logical(i + 1, 0, len)));
+        if i == 8000 { middle = end; }
+    }
+    let end = ok(wal.end_lsn());
+    ok(wal.flush_to(end));
+    drop(wal);
+    let compare = |from: Lsn, some: usize| {
+        let expected = walk(&dir, from, size, Lsn::MAX, None);
+        assert!(expected.0.len() == some);
+        for threads in [0, 1, 2, 5] { assert!(walk(&dir, from, size, Lsn::MAX, Some(threads)) == expected); }
+        expected
+    };
+    assert!(compare(0, 12000).2 == end);
+    compare(middle, 3999);
+    // Up to a place, which is a boundary or not.
+    for threads in [0, 2] {
+        for until in [middle, middle - 1] {
+            let (seen, error, _) = walk(&dir, 0, size, until, Some(threads));
+            assert!(error.is_none() && seen.len() >= 8001 && seen.contains(&(middle, 8001)));
+        }
+    }
+    // A later segment that is too long: an error, but only after the records before.
+    let last = segment::path(&dir, end - end % size);
+    let whole = ok(fs::read(&last));
+    ok(fs::write(&last, vec![0u8; size as usize + 1]));
+    let expected = walk(&dir, 0, size, Lsn::MAX, None);
+    assert!(expected.1.is_some());
+    compare(0, expected.0.len());
+    // Damage before it ends the log, and nobody sees that error.
+    let damaged = segment::path(&dir, middle - middle % size);
+    let mut file = ok(OpenOptions::new().write(true).open(&damaged));
+    ok(file.seek(SeekFrom::Start(middle % size + 9)));
+    ok(file.write_all(&[0xff; 3]));
+    drop(file);
+    assert!(compare(0, 8001).1.is_none());
+    // So does a segment that is missing.
+    ok(fs::write(&last, whole));
+    ok(fs::remove_file(segment::path(&dir, size)));
+    let expected = walk(&dir, 0, size, Lsn::MAX, None);
+    assert!(expected.1.is_none() && expected.2 <= size);
+    compare(0, expected.0.len());
 }
 
 /// A log that ends before the checkpoint does isn't one to start from.
