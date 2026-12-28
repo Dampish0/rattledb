@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
     name = "rattled",
+    const_eval = True,
     fallback = False,
     o3 = True,
     # Which functions and branches run most, counted under a mixed load. It only

@@ -141,6 +141,20 @@ def test(c, other):
            [["1000", "1"]])
     passes(c, "nothing was inserted", "select count(*) from made", [["0"]])
 
+    # Rows by a list of keys, which go a shorter way in a transaction that has
+    # written. Many long ones have to be counted all the same.
+    passes(c, "long rows", "create table long_rows(id int primary key, s text)")
+    for first in range(1, 120, 20):
+        passes(c, f"long rows from {first}", f"insert into long_rows select g, repeat('l', 1000000) from generate_series({first}, {first + 19}) g")
+    passes(c, "list", "prepare listed(int[]) as select id, length(s), s from long_rows where id = any($1)")
+    passes(c, "list warm", "execute listed('{}')", [])
+    passes(c, "list in a transaction", "begin; update long_rows set s = repeat('m', 1000000) where id = 1")
+    got = run(c, "execute listed('{1,2,3}')")
+    check("some long rows", not isinstance(got, dict) and [r[:2] for r in got.rows] == [[str(n), "1000000"] for n in (1, 2, 3)], "other rows")
+    got = run(c, "execute listed(array(select generate_series(1, 120)))")
+    check("many long rows", isinstance(got, dict) and got.get("C") == "53200", got if isinstance(got, dict) else "no error")
+    passes(c, "rollback", "rollback")
+
     # What a statement held is given back: one that needs most of its limit
     # runs again and again, also after others failed.
     for i in range(50):

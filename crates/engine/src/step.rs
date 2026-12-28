@@ -18,6 +18,9 @@ use bind::{Bound,Kind};
 use query::point::{Hit,Key,List,Point};
 use store::{Seen,locks};
 
+/// The most bytes of rows that `Engine::select_list` gathers.
+const LONG: usize = 1 << 20;
+
 pub(crate) struct Update {
     table: u32,
     index: u32,
@@ -294,7 +297,14 @@ impl Engine {
         {
             let tx = self.tx()?;
             if !tx.private_writer() || !Self::beside(&tx,table,locks::ACCESS)? { return Ok(None); }
-            let found = list.read_own(&tx,keys,&mut |r| { rows.push(point.values(r).cloned().collect()); true });
+            let mut bytes = 0usize;
+            let found = list.read_own(&tx,keys,&mut |r| {
+                let row: Row = point.values(r).cloned().collect();
+                bytes = bytes.saturating_add(crate::memory::row_bytes(&row));
+                rows.push(row);
+                // The usual way counts the memory that more of them take.
+                bytes <= LONG
+            });
             if found.is_none() { return Ok(None); }
         }
         self.sought(point.index(),point.table(),rows.len());
