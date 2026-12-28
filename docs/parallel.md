@@ -60,7 +60,9 @@ the session's thread tries that alone. It gives up after 40,000 rows that it had
 read, and then the threads begin from the start.
 
 COPY and the commit of many rows use the same settings
-([protocol.md](protocol.md), [mvcc.md](mvcc.md)). CREATE INDEX, ADD PRIMARY KEY
+([protocol.md](protocol.md), [mvcc.md](mvcc.md)). The queries with
+which [ALTER TABLE](dml.md#constraints) tests the rows that are there run like
+any other. CREATE INDEX, ADD PRIMARY KEY
 and UNIQUE read the table and sort the keys in parts by the table above, but
 `max_parallel_maintenance_workers` (2) takes the place of
 `max_parallel_workers_per_gather`. An index over an expression that calls a

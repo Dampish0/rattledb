@@ -8,6 +8,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
+- `SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT` and `ADD FOREIGN KEY` test the rows that are there by column and on several threads, and a foreign key with one join instead of a lookup for each row. With 1,000,000 rows, `SET NOT NULL` took 0.5 ms instead of 17 ms in our measurements, a `CHECK` on numbers 0.4 to 0.8 ms instead of 25 to 56 ms, and a foreign key 0.8 ms instead of 550 ms to a table of 1,000 rows and 38 ms instead of 2.9 s to one of 1,000,000. Those who write to the table wait that much less.
 - Statements on a standby run beside each other and beside the replay of the log, as on a primary. Before, they took turns, a long one held up the replay, and none ran while log was replayed. For that a standby holds its rows in memory as a primary does, within `RATTLEDB_SNAPSHOT_BYTES`.
 - A standby that is far behind catches up in about half the time, with less than half the processor time and a quarter of the writes: 807 MB of log took 3.5 s instead of 7.1 s on a disk in our measurements. The sender no longer waits for an answer to each 64 kB, which had held it up most on slower networks.
 - After `pg_promote()` a transaction block runs at once, since the server goes on with the images that the standby had. Before, it waited until all rows had been read into memory, 0.5 s to 1 s with 900 MB.
