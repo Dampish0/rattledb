@@ -45,7 +45,7 @@ rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing driver
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
 ```sh
-base=https://github.com/Dampish0/rattledb/releases/download/v0.5.1-alpha
+base=https://github.com/Dampish0/rattledb/releases/download/v0.6.0-alpha
 curl -fLO "$base/rattled" -fLO "$base/rdb" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 chmod +x rattled rdb
