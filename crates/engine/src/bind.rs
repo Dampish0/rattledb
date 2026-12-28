@@ -158,6 +158,10 @@ pub(crate) enum Kind {
 /// Positions are diagnostic metadata. GROUP BY compares expression structure.
 impl PartialEq for Bound {
     fn eq(&self, other: &Bound) -> bool {
+        // A stored expression has a configuration's OID, and a query its name too.
+        if let (Type::Regconfig,Kind::Const(Value::Enum(_,a,_)),Kind::Const(Value::Enum(_,b,_))) = (self.ty,&self.kind,&other.kind) {
+            return other.ty == Type::Regconfig && a == b;
+        }
         self.ty == other.ty && self.typmod == other.typmod && self.kind == other.kind
     }
 }
@@ -310,6 +314,19 @@ pub(crate) fn named(b: Bound) -> Bound {
         _ => b,
     }
 }
+
+/// What a string type gets from `b`: the name of an object such as a
+/// `regclass`, or the text of an `int2vector` or `oidvector`.
+fn worded(b: Bound) -> Bound {
+    if b.ty.element().is_some() && matches!(b.wire().or_else(|| crate::builtin::wire(&b).map(|w| w.0)), Some(22 | 30)) {
+        let pos = b.pos;
+        return Bound::new(Kind::Call("vector_text".to_string(), vec![b]), Type::Text, pos);
+    }
+    named(b)
+}
+
+/// An array of object names as an array of their texts. A vector stays one of numbers.
+fn worded_items(b: Bound) -> Bound { if b.ty.element().is_some() { named(b) } else { b } }
 
 /// The function that finds a search configuration or dictionary by its name.
 fn named_input(ty: Type) -> String {
@@ -1310,7 +1327,8 @@ impl<'a> Binder<'a> {
         coercion: Coercion,
         pos: usize,
     ) -> Result<Option<Bound>, SqlError> {
-        let mut b = b;
+        let stringy = matches!(to.element().unwrap_or(to), Type::Text | Type::Varchar | Type::Bpchar);
+        let mut b = if stringy && coercion != Coercion::Implicit { worded(b) } else { b };
         if b.ty != to {
             if let Some(found) = self.user_conversion(&b, to, coercion, pos)? { return Ok(found); }
         }
@@ -1351,8 +1369,13 @@ impl<'a> Binder<'a> {
             }
             if let Kind::Const(value) = &b.kind {
                 let value = match value {
-                    Value::Text(s) if to == Type::Interval && max_length.is_some() => types::parse_interval_of(s, typmod)
-                        .map_err(|e| e.or_at(b.pos))?,
+                    Value::Text(s) if to == Type::Interval && max_length.is_some() => {
+                        let style = match self.engine {
+                            Some(db) => db.clock()?.zone.style().intervals,
+                            None => types::Intervals::Postgres,
+                        };
+                        types::parse_interval_of(s, typmod, style).map_err(|e| e.or_at(b.pos))?
+                    }
                     // xmloption decides whether it has to be a document. A rebound
                     // DEFAULT was checked when it was made.
                     Value::Text(s) if scalar == Type::Xml => match self.engine {
@@ -1377,13 +1400,18 @@ impl<'a> Binder<'a> {
                     // A user's configuration is found by the catalog, which a rebound DEFAULT
                     // has only when it runs.
                     Value::Text(s) if matches!(to, Type::Regconfig | Type::Regdictionary) => match self.engine {
-                        Some(db) => db.search_object(to, s).map_err(|e| e.or_at(b.pos))?,
+                        Some(db) => {
+                            let kept = to == Type::Regconfig && db.rebinding();
+                            let value = if kept { db.kept_configuration(s) } else { db.search_object(to, s) }.map_err(|e| e.or_at(b.pos))?;
+                            if to == Type::Regconfig { db.note_configuration(s, b.pos)?; }
+                            value
+                        }
                         None => match parse_text(to, s) {
                             Ok(value) => value,
                             Err(_) => {
                                 // A stored text, which keeps what it named.
-                                let call = if to == Type::Regdictionary { "#ts:i:regdictionary_kept".to_string() } else { named_input(to) };
-                                return Ok(Some(Bound::new(Kind::Call(call, vec![Bound { ty: Type::Text, ..b }]), to, pos)));
+                                let call = if to == Type::Regdictionary { "#ts:i:regdictionary_kept" } else { crate::literals::KEPT_CONFIGURATION };
+                                return Ok(Some(Bound::new(Kind::Call(call.to_string(), vec![Bound { ty: Type::Text, ..b }]), to, pos)));
                             }
                         },
                     },
@@ -2260,7 +2288,18 @@ impl<'a> Binder<'a> {
             if let Some(found) = self.geo_assign(name,bound.clone(),at) { return found; }
         }
         if let Some(found) = crate::hstore_ext::subscript(self,name,&bound,at)? { return Ok(found); }
-        let fixed = (name.starts_with("#get") || name.starts_with("#set")) && bound.first().map_or(false,|b| b.ty != Type::Unknown && b.ty.element().is_none());
+        let part = name.starts_with("#get") || name.starts_with("#set");
+        if part && bound.first().map_or(false,|b| b.ty.element().is_some()) {
+            // Whatever could be assigned to an integer is a subscript.
+            let last = if name.starts_with("#set") { bound.len().saturating_sub(1) } else { bound.len() };
+            for sub in bound.iter_mut().take(last).skip(1) {
+                if matches!(sub.ty,Type::Int4 | Type::Int2 | Type::Unknown) { continue; }
+                let pos = sub.pos;
+                *sub = self.try_coerce(sub.clone(),Type::Int4,None,Coercion::Assignment,pos)?
+                    .ok_or_else(|| SqlError::at("42804","array subscript must have type integer".to_string(),pos))?;
+            }
+        }
+        let fixed = part && bound.first().map_or(false,|b| b.ty != Type::Unknown && b.ty.element().is_none());
         // The name type exposes zero-based byte subscripts (pg_dump).
         if name=="#geti" && bound.len()==2 {
             if let Some(i) = bound.first().and_then(|b| b.kind.column_slot()) {
@@ -2277,16 +2316,22 @@ impl<'a> Binder<'a> {
         if let (true,Some(a),Some(new)) = (name.starts_with("#set"),bound.first(),bound.last()) {
             let expected = if name.chars().skip(4).any(|c| c != 'i') { a.ty } else { a.ty.element().unwrap_or(a.ty) };
             let how = Coercion::Assignment;
-            if matches!(expected.element().unwrap_or(expected),Type::Named(_)) && self.try_coerce(new.clone(),expected,None,how,at)?.is_none() {
+            let fitted = if part && a.ty.element().is_some() && !matches!(new.ty,Type::Unknown) && new.ty != expected { self.try_coerce(new.clone(),expected,None,how,at)? }
+                else { Some(new.clone()) };
+            if fitted.is_none() {
                 let target = a.kind.column_slot().and_then(|i| self.scope.and_then(|s| s.columns.get(i))).map_or("",|c| c.name.as_str());
                 return Err(SqlError::at(codes::DATATYPE_MISMATCH,format!("subscripted assignment to \"{}\" requires type {} but expression is of type {}",
                     target,self.engine.map_or_else(|| expected.name().to_string(),|db| db.type_name(expected)),self.label(new)),at)
                     .with_hint("You will need to rewrite or cast the expression.".to_string()));
             }
+            if let (Some(fitted),Some(last)) = (fitted,bound.last_mut()) { *last = fitted; }
         }
         if let Some(symbol) = name.strip_prefix("#any").or_else(|| name.strip_prefix("#all")) {
             self.beside_any(&mut bound)?;
             self.quantified_operands(symbol, &mut bound, at)?;
+            if bound.get(1).map_or(false, |b| b.ty != Type::Unknown && b.ty.element().is_none()) {
+                return Err(SqlError::at("42809", "op ANY/ALL (array) requires array on right side".to_string(), at));
+            }
             if let [left, array] = bound.as_slice() {
                 if let Some(element) = array.ty.element().filter(|_| !crate::operator_call::is_comparison(symbol) || self.has_operator(symbol)) {
                     let all = name.starts_with("#all");
@@ -2329,8 +2374,9 @@ impl<'a> Binder<'a> {
                     let call = db.bind_user(self, name, args, bound, at, false)?;
                     if !db.returns_set(&call) { return Ok(db.inlined(&call,self.clause,at).unwrap_or(call)); }
                     let ty = call.ty;
-                    let domain = db.called(&call)?.results.first().map_or(0,|d| d.domain);
-                    let target = self.set_target(crate::srf::Function::user(call,at),ty,pos)?;
+                    let fields = db.output_fields(&call);
+                    let domain = db.called(&call)?.results.first().filter(|_| fields.is_none()).map_or(0,|d| d.domain);
+                    let target = self.set_target(crate::srf::Function::listed(call,at,fields),ty,pos)?;
                     return Ok(db.shown_in(target,domain));
                 }
             }
@@ -2513,6 +2559,8 @@ impl<'a> Binder<'a> {
         if crate::srf::supported(name) || outputs || space.is_some() && crate::hstore_ext::SETS.contains(&local)
             && self.engine.map_or(false,|db| db.extension_reached("hstore",space)) {
             let (mut f,cols) = crate::srf::resolve(self,name,bound,name,at)?;
+            // `unnest(regclass[])` gives a `regclass`.
+            let own = match cols.as_slice() { [one] if !outputs => one.wire.and_then(crate::builtin_domains::of_wire), _ => None };
             let ty = match cols.as_slice() {
                 [one] if !outputs => one.ty,
                 _ if outputs => {
@@ -2522,11 +2570,15 @@ impl<'a> Binder<'a> {
                 }
                 _ => return Err(not_exist_function(name,&[],at)),
             };
-            return self.set_target(f,ty,pos);
+            let b = self.set_target(f,ty,pos)?;
+            let Some((id,array)) = own else { return Ok(b); };
+            let kept = b.clone();
+            return Ok(self.builtin_coerce(b,id,array,true)?.unwrap_or(kept));
         }
         if matches!(name, "concat" | "concat_ws" | "format" | "quote_literal" | "quote_nullable") {
             bound = bound.into_iter().map(named).collect();
         }
+        if name == "array_to_string" { bound = bound.into_iter().map(worded_items).collect(); }
         let db = self.engine;
         if name == "pg_column_size" && bound.len() == 1 {
             let call = bound.first().map_or_else(String::new,|b| crate::column_size::call(db,b));

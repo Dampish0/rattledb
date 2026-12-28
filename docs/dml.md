@@ -303,7 +303,15 @@ tuple after BEFORE ROW triggers. CHECK expressions use the catalog's
 expression codec. Use scalar expressions without subqueries.
 ALTER TABLE supports ADD CONSTRAINT, NOT VALID, VALIDATE CONSTRAINT,
 DROP CONSTRAINT and ALTER COLUMN SET or DROP NOT NULL. NOT VALID skips
-the initial scan. Validation scans existing rows. Until then an UPDATE checks
+the initial scan. SET NOT NULL, ADD CONSTRAINT and VALIDATE CONSTRAINT test
+all existing rows. For a table with 500 or more, the server first counts the
+rows that break the rule with a query over the packed columns, which
+[several threads](parallel.md) read, and for a foreign key with one join. The
+first broken row is looked for one by one, only if there is any. That way is
+also taken from the start for a CHECK that calls a function of a user or joins
+conditions of which one can fail (`a IS NULL OR 1 / a < 2`), for a foreign key
+to a partitioned table, and for one whose columns have types such as `float8`
+or an enum. Until a constraint is valid an UPDATE checks
 a foreign key only for rows whose key it changes and for rows that the same
 transaction wrote, so old rows without a parent can still be updated.
 

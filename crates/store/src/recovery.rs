@@ -241,8 +241,15 @@ impl RecoveryHandler for Restart<'_> {
         Ok(())
     }
 
-    fn redone(&mut self) -> Result<(), SqlError> {
-        match &mut self.crew { Some(crew) => crew.dismiss(), None => Ok(()) }
+    fn redone(&mut self, end: u64) -> Result<(), SqlError> {
+        match (&mut self.crew, &mut self.pages) {
+            (Some(crew), _) => crew.dismiss(end)?,
+            (None, Some(pages)) => pages.ended(end),
+            _ => {}
+        }
+        // Before undo, which must not build on a page from behind it.
+        self.files.log_ended(end);
+        Ok(())
     }
 
     fn compensation_redo(&mut self, record: &Record) -> Result<Option<Kind>, SqlError> {
@@ -369,7 +376,7 @@ mod tests {
         }
         assert!(r.crew.is_some() == (workers > 0));
         let result = match result {
-            Ok(()) => r.redone().and_then(|()| r.flush()),
+            Ok(()) => r.redone(u64::MAX).and_then(|()| r.flush()),
             Err(e) => Err(r.failure(e)),
         };
         if result.is_ok() { assert!(r.held() == 0); }

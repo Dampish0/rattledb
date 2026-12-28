@@ -1,0 +1,53 @@
+-- Rows, records and parts of variables in PL/pgSQL, and what a loop leaves behind.
+create type pr_pt as (x int, y text);
+create type pr_mood as enum ('sad', 'ok');
+create table pr_t (a int primary key, b text, c numeric, d int[]);
+create table pr_u (id int, v text, p pr_pt, m pr_mood, ps pr_pt[]);
+insert into pr_t values (1, 'q', 1, '{5,6,7}');
+insert into pr_u values (1, 'a', (1, 'x'), 'ok', array[(2, 'y')::pr_pt]);
+create function pr_set(n int, out x int, out y text) returns setof record language plpgsql as $$ begin for i in 1..n loop x := i; y := 'r' || i; return next; end loop; end $$;
+select pr_set(3);
+select 1 as one, pr_set(2), generate_series(1, 3);
+select (pr_set(2)).*;
+select count(*) from (select pr_set(0)) s;
+select (array[5,6])[1::bigint], (array[5,6])[2.0], (array[5,6])[(select count(*) from pr_t)];
+select (array[5,6])['x'::text];
+update pr_t set d[2] = 9::bigint returning d;
+update pr_t set d[3::numeric] = 9.6 returning d;
+update pr_t set d[1:2] = '{1,2}'::bigint[] returning d;
+update pr_t set d[2] = 'x'::text;
+update pr_t set d[1:2] = 5;
+-- A slice from NULL changes nothing, but a NULL array becomes an empty one.
+insert into pr_t (a, d[1:2]) values (6, null) returning d;
+do $$ declare d int[]; begin d[1:3] := null; raise notice '%', d; d := '{1,2}'; d[1:3] := null; raise notice '%', d; end $$;
+update pr_t set d[2:1] = '{1}';
+insert into pr_t (a, d[1], d[2]) values (2, 3::bigint, 4.4) returning d;
+do $$ declare i int; s text; r record; begin update pr_u set v = 'z' returning * into r; raise notice '% % % %', r, r.p, r.m, r.ps; for r in update pr_u set id = 2 returning p, m loop raise notice '% %', r.p, r.m; end loop; execute 'insert into pr_u values (3, null, (3, ''w'')) returning p' into r; raise notice '%', r.p; with w as (delete from pr_u where id = 2 returning ps, m) select ps, m into r from w; raise notice '% %', r.ps, r.m; end $$;
+do $$ declare i int := 7; s text; r record; q pr_t; begin with w as (values (1), (2)) select column1 into i from w; raise notice '%', i; values (3), (4) into i; raise notice '%', i; select 1 as a, 2 as b into r where false; raise notice '% %', found, r; for i, s in select 1, 'a' where false loop end loop; raise notice '% % %', found, i, s; q.d[2] := 3; raise notice '%', q; r := null; raise notice '%', r.a; end $$;
+do $$ declare r record; q pr_t; p pr_pt; begin select 1 as a, 'x' as b into r; q := r; raise notice '%', q; p := (1, 2, 3); raise notice '%', p; q := p; raise notice '%', q; p := row(5); raise notice '%', p; end $$;
+do $$ declare i int := 3; begin perform 1; while i > 5 loop end loop; raise notice 'while %', found; perform 1 where false; loop exit; end loop; raise notice 'loop %', found; <<o>> loop for j in 1..2 loop exit o; end loop; end loop; raise notice 'left for %', found; end $$;
+do $$ declare c cursor (n int) for select n; r record; begin raise notice '%', found; open c(1); raise notice '%', found; fetch c into r; fetch c into r; raise notice '% %', found, r; end $$;
+do $$ declare j jsonb := '{"a": 1}'; begin j['b'] := '[1, 2]'; j['b'][5] := '3'; raise notice '%', j; end $$;
+do $$ declare t record; begin select 5 as a into t; perform t.a from pr_t t; end $$;
+do $$ #variable_conflict use_variable declare a int := 77; r int; begin select a into r from pr_t limit 1; raise notice '%', r; end $$;
+do $$ #variable_conflict use_column declare a int := 77; r int; begin select a into r from pr_t order by pr_t.a limit 1; raise notice '%', r; end $$;
+do $$ declare a int := 77; r int; begin select a into r from pr_t limit 1; end $$;
+do $$ declare p constant pr_pt := (1, 'x'); begin p.x := 2; end $$;
+create function pr_tf() returns trigger language plpgsql as $$ begin end $$;
+create trigger pr_tg before insert on pr_t for each row execute function pr_tf();
+insert into pr_t values (9);
+drop trigger pr_tg on pr_t;
+-- Arrays filled by a loop: in place, without a trace in what shares them.
+do $$ declare a int[]; b int[]; m int[] := '{{1,2},{3,4}}'; n int := 0; begin for i in 1..200000 loop a[i] := i; b := b || i; end loop; for i in 1..200000 loop n := n + (a[i] = b[i])::int; end loop; raise notice '% % %', n, cardinality(a), a[200000]; b := a[1:3]; a := b; a[2] := 9; a := a || 7; b[1] := 0; raise notice '% %', a, b; a := a || a[1]; b := array_append(a, null); raise notice '% %', a, b; a := '[-1:0]={1,2}'; a := a || 6; a[-2] := 0; a[4] := 8; raise notice '%', a; m[2][1] := 7; raise notice '%', m; m := m || 1; end $$;
+create function pr_grow(a int[]) returns int[] language plpgsql as $$ begin a := a || 1; a[1] := 100; return a; end $$;
+do $$ declare a int[] := '{1,2}'; b int[]; begin for i in 1..3 loop b := pr_grow(a); a := a || cardinality(pr_grow(a)); end loop; raise notice '% %', a, b; end $$;
+-- A commit goes back through every call above it.
+create procedure pr_deep(z int) language plpgsql as $$ begin commit; insert into pr_u (id) values (z); if z < 300 or z > 1000 then call pr_deep(z + 1); end if; rollback; end $$;
+call pr_deep(1);
+select count(*), max(id) from pr_u where id < 1000;
+call pr_deep(1001);
+select count(*) > 300 from pr_u;
+drop procedure pr_deep;
+drop function pr_set, pr_grow, pr_tf;
+drop table pr_t, pr_u;
+drop type pr_pt, pr_mood;

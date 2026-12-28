@@ -1,0 +1,427 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+select 3157170.25::float4, 8099.03125::float4, -305404.125::float4, '8.999999e9'::float4, '3.355445e7'::float4, 0.000244140625::float4, 0.5::float4, '-0'::float4;
+--
+columns: float4 (float4 700) | float4 (float4 700) | ?column? (float4 700) | float4 (float4 700) | float4 (float4 700) | float4 (float4 700) | float4 (float4 700) | float4 (float4 700)
+row: 3.1571702e+06 | 8099.0312 | -305404.12 | 8.999999e+09 | 3.3554448e+07 | 0.00024414062 | 0.5 | -0
+tag: SELECT 1
+
+=== #2 (line 3)
+select '1e23'::float8, '8.41e21'::float8, 1125899906842624.25::float8, '-1e23'::float8, '5e-324'::float8, 0.1::float8 + 0.2, array[3157170.25]::float4[], to_json('1e23'::float8);
+--
+columns: float8 (float8 701) | float8 (float8 701) | float8 (float8 701) | float8 (float8 701) | float8 (float8 701) | ?column? (float8 701) | array (? 1021) | to_json (? 114)
+row: 9.999999999999999e+22 | 8.409999999999999e+21 | 1.1258999068426242e+15 | -9.999999999999999e+22 | 5e-324 | 0.30000000000000004 | {3.1571702e+06} | 9.999999999999999e+22
+tag: SELECT 1
+
+=== #3 (line 5)
+set timezone = 'UTC';
+--
+tag: SET
+
+=== #4 (line 6)
+select '20240229 10:11:12 America/New_York'::timestamptz, '20240229T101112 Europe/Berlin'::timestamptz, '20240229 Europe/Berlin'::timestamptz, '20240229 Etc/GMT+5'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184)
+row: 2024-02-29 15:11:12+00 | 2024-02-29 09:11:12+00 | 2024-02-28 23:00:00+00 | 2024-02-29 05:00:00+00
+tag: SELECT 1
+
+=== #5 (line 7)
+select '100000318'::date, '100000318 10:11:12 Europe/Berlin'::timestamptz, '2024.060 10:00 Europe/Berlin'::timestamptz, '2024.060 100000 Europe/Berlin'::timestamptz;
+--
+columns: date (date 1082) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184)
+row: 10000-03-18 | 10000-03-18 09:11:12+00 | 2024-02-29 09:00:00+00 | 2024-02-29 09:00:00+00
+tag: SELECT 1
+
+=== #6 (line 8)
+select '1234567'::date;
+--
+ERROR 22008 date/time field value out of range: "1234567" [position 8]
+
+=== #7 (line 9)
+select '12345'::date;
+--
+ERROR 22007 invalid input syntax for type date: "12345" [position 8]
+
+=== #8 (line 11)
+set intervalstyle = 'sql_standard';
+--
+tag: SET
+
+=== #9 (line 12)
+select '-2 sec 1.5 m'::interval, '-1 day 2 hours'::interval, '-1-2 3 4:05:06'::interval, '-1 year 2 months ago'::interval, '-1 day +2 hours'::interval, 'P-1Y2M'::interval, '-2 m 3 day ago'::interval, '-1.5 day 2.5 hours'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: -0:01:32 | -1 2:00:00 | -1-2 -3 -4:05:06 | 1-2 | +0-0 -1 +2:00:00 | -0-10 | 3 0:02:00 | -1 14:30:00
+tag: SELECT 1
+
+=== #10 (line 13)
+select '-2-6 1 10:58:06.7'::interval hour, '-2 sec 1.5 m'::interval(1), interval '-1 2' day to hour;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: -2-6 -1 -10:00:00 | -0:01:32 | -1 2:00:00
+tag: SELECT 1
+
+=== #11 (line 14)
+set intervalstyle = 'postgres_verbose';
+--
+tag: SET
+
+=== #12 (line 15)
+select '1 day -1 sec'::interval, '-1 sec'::interval, '1 day -1.5 sec'::interval, '1 mon -1 day'::interval;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: @ 1 day -1 sec | @ 1 sec ago | @ 1 day -1.5 secs | @ 1 mon -1 days
+tag: SELECT 1
+
+=== #13 (line 16)
+reset intervalstyle;
+--
+tag: RESET
+
+=== #14 (line 17)
+select '1 2'::interval hour, '2-0 26 063656'::interval hour, '1 2'::interval day to hour;
+--
+columns: interval (? 1186) | interval (? 1186) | interval (? 1186)
+row: 1 day 02:00:00 | 2 years 26 days 63656:00:00 | 1 day 02:00:00
+tag: SELECT 1
+
+=== #15 (line 18)
+select '1 2'::interval minute;
+--
+ERROR 22007 invalid input syntax for type interval: "1 2" [position 8]
+
+=== #16 (line 19)
+select to_char('5 days'::interval, 'YYYY IYYY IYY IY I'), to_char('-1 year'::interval, 'YYYY IYYY IYY IY I'), to_char('5 days'::interval, 'FMIYYY');
+--
+columns: to_char (text 25) | to_char (text 25) | to_char (text 25)
+row: 0000 -001 -01 -1 -1 | -0001 -0002 -002 -02 -2 | -1
+tag: SELECT 1
+
+=== #17 (line 21)
+select '$ ? (@ starts with "a" && @ like_regex "b")'::jsonpath, '$ ? ((@ starts with "a") is unknown)'::jsonpath, '$ starts with "a"'::jsonpath, '($ + 1) like_regex "a"'::jsonpath, '$ ? (!(@ starts with $x))'::jsonpath;
+--
+columns: jsonpath (? 4072) | jsonpath (? 4072) | jsonpath (? 4072) | jsonpath (? 4072) | jsonpath (? 4072)
+row: "$?(@ starts with \"a\" && @ like_regex \"b\")" | "$?((@ starts with \"a\") is unknown)" | "($ starts with \"a\")" | "(($ + 1) like_regex \"a\")" | "$?(!(@ starts with $\"x\"))"
+tag: SELECT 1
+
+=== #18 (line 23)
+select 'null'::jsonb::int4;
+--
+ERROR 22023 cannot cast jsonb null to type integer
+
+=== #19 (line 24)
+select ('{"a":null}'::jsonb->'a')::numeric;
+--
+ERROR 22023 cannot cast jsonb null to type numeric
+
+=== #20 (line 25)
+select ('{"a":null}'::jsonb->'a')::bool;
+--
+ERROR 22023 cannot cast jsonb null to type boolean
+
+=== #21 (line 26)
+select ('{"a":null}'::jsonb->>'a')::int, (null::jsonb)::int;
+--
+columns: int4 (int4 23) | int4 (int4 23)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #22 (line 28)
+select '(-1,1)'::tid, '(4294967295,65535)'::tid;
+--
+columns: tid (? 27) | tid (? 27)
+row: "(4294967295,1)" | "(4294967295,65535)"
+tag: SELECT 1
+
+=== #23 (line 29)
+select '(4294967296,1)'::tid;
+--
+ERROR 22P02 invalid input syntax for type tid: "(4294967296,1)" [position 8]
+
+=== #24 (line 30)
+select '(-2147483649,1)'::tid;
+--
+ERROR 22P02 invalid input syntax for type tid: "(-2147483649,1)" [position 8]
+
+=== #25 (line 31)
+select t, pg_input_is_valid(s, t), (pg_input_error_info(s, t)).sql_error_code from (values ('1 2','int2vector'), ('70000','int2vector'), ('1,2','int2vector'), ('1 2','oidvector'), ('x','oidvector')) v(s,t);
+--
+columns: t (text 25) | pg_input_is_valid (bool 16) | sql_error_code (text 25)
+row: int2vector | t | NULL
+row: int2vector | f | 22003
+row: int2vector | f | 22P02
+row: oidvector | t | NULL
+row: oidvector | f | 22P02
+tag: SELECT 5
+
+=== #26 (line 32)
+select '1970-12-25 192821+02'::timestamptz, '1970-12-25 1928+02'::timestamptz, '1970-12-25 192821.5+02'::timestamptz, '1970-12-25 192821 Europe/Berlin'::timestamptz;
+--
+columns: timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184) | timestamptz (timestamptz 1184)
+row: 1970-12-25 17:28:21+00 | 1970-12-25 17:28:00+00 | 1970-12-25 17:28:21.5+00 | 1970-12-25 18:28:21+00
+tag: SELECT 1
+
+=== #27 (line 34)
+set timezone = 'America/New_York';
+--
+tag: SET
+
+=== #28 (line 35)
+select '2024-01-10 17:52'::timetz, '2024-07-10 17:52'::timetz, '2024-01-10 17:52+03'::timetz;
+--
+columns: timetz (? 1266) | timetz (? 1266) | timetz (? 1266)
+row: 17:52:00-05 | 17:52:00-04 | 17:52:00+03
+tag: SELECT 1
+
+=== #29 (line 36)
+reset timezone;
+--
+tag: RESET
+
+=== #30 (line 38)
+create table value_forms(a int, b regclass, c regtype, d regproc);
+--
+tag: CREATE TABLE
+
+=== #31 (line 39)
+insert into value_forms values (1, 'value_forms', 'numeric(5,2)', 'now');
+--
+tag: INSERT 0 1
+
+=== #32 (line 40)
+select b::varchar(3), b::varchar, b::char(4), b::text, b::name, c::varchar(10), d::varchar(9), d::char(2), array[b]::varchar[], array[b]::varchar(3)[], array[b]::varchar from value_forms;
+--
+columns: b (varchar 1043) | b (varchar 1043) | b (bpchar 1042) | b (text 25) | b (name 19) | c (varchar 1043) | d (varchar 1043) | d (bpchar 1042) | array (? 1015) | array (? 1015) | array (varchar 1043)
+row: val | value_forms | valu | value_forms | value_forms | numeric | now | no | {value_forms} | {val} | {value_forms}
+tag: SELECT 1
+
+=== #33 (line 41)
+select 'pg_class'::regclass::varchar(64), 'int4'::regtype::varchar, '1 2'::int2vector::varchar(2), '1 2'::oidvector::char(5), 'pg_class'::regclass::oid::varchar(3);
+--
+columns: varchar (varchar 1043) | varchar (varchar 1043) | varchar (varchar 1043) | bpchar (bpchar 1042) | varchar (varchar 1043)
+row: pg_class | integer | "1 " | "1 2  " | 125
+tag: SELECT 1
+
+=== #34 (line 42)
+create table value_strings(t text, v varchar(20), n name, c char(12), a varchar[]);
+--
+tag: CREATE TABLE
+
+=== #35 (line 43)
+insert into value_strings select b, b, b::text, c, array[b] from value_forms;
+--
+tag: INSERT 0 1
+
+=== #36 (line 44)
+insert into value_strings values ('pg_class'::regclass, 'pg_class'::regclass, 'pg_class'::regclass, 'int4'::regtype, array['pg_class'::regclass]);
+--
+tag: INSERT 0 1
+
+=== #37 (line 45)
+update value_strings set v = 'pg_type'::regclass where t = 'pg_class';
+--
+tag: UPDATE 1
+
+=== #38 (line 46)
+insert into value_strings(v) values ('information_schema.columns'::regclass);
+--
+ERROR 22001 value too long for type character varying(20)
+
+=== #39 (line 47)
+select * from value_strings order by t;
+--
+columns: t (text 25) | v (varchar 1043) | n (name 19) | c (bpchar 1042) | a (? 1015)
+row: pg_class | pg_type | pg_class | "integer     " | {pg_class}
+row: value_forms | value_forms | value_forms | "numeric     " | {value_forms}
+tag: SELECT 2
+
+=== #40 (line 48)
+delete from value_strings;
+--
+tag: DELETE 2
+
+=== #41 (line 49)
+insert into value_strings(t, v) select tableoid::regclass, 'toid' from value_forms;
+--
+tag: INSERT 0 1
+
+=== #42 (line 50)
+insert into value_strings(t, v) select * from (select b, b c from value_forms) s;
+--
+tag: INSERT 0 1
+
+=== #43 (line 51)
+insert into value_strings(t, v) select b, 'union' from value_forms union all select b, 'union 2' from value_forms;
+--
+tag: INSERT 0 2
+
+=== #44 (line 52)
+with x as (select b from value_forms) insert into value_strings(t, v) select b, 'cte' from x;
+--
+tag: INSERT 0 1
+
+=== #45 (line 53)
+insert into value_strings(t, v) select '1 2'::int2vector, 'vector';
+--
+tag: INSERT 0 1
+
+=== #46 (line 54)
+insert into value_strings(t, v) select 5::oid, 'oid';
+--
+tag: INSERT 0 1
+
+=== #47 (line 55)
+insert into value_strings(t, v) select distinct array[b], 'array' from value_forms;
+--
+tag: INSERT 0 1
+
+=== #48 (line 56)
+insert into value_strings(t, v) values ('pg_class'::regclass, 'values'), ('int4'::regtype, 'values 2');
+--
+tag: INSERT 0 2
+
+=== #49 (line 57)
+insert into value_strings(t, v) select case when a = 1 then b end, coalesce(b, b) from value_forms;
+--
+tag: INSERT 0 1
+
+=== #50 (line 58)
+insert into value_strings(t, v) select relname, relkind from pg_class where oid = 'pg_class'::regclass;
+--
+tag: INSERT 0 1
+
+=== #51 (line 59)
+insert into value_strings(t, v) select f, 'unnest' from unnest(array['pg_class'::regclass]) f;
+--
+tag: INSERT 0 1
+
+=== #52 (line 60)
+insert into value_strings(t, v) select unnest(array['pg_class'::regclass, 'pg_type']), 'unnest 2';
+--
+tag: INSERT 0 2
+
+=== #53 (line 61)
+insert into value_strings(t, v) select f, 'scalar' from to_regclass('pg_class') f;
+--
+tag: INSERT 0 1
+
+=== #54 (line 62)
+create view value_view as select 1 as x;
+--
+tag: CREATE VIEW
+
+=== #55 (line 63)
+select 'value_forms'::regtype, to_regtype('value_view'), to_regtype('public.value_forms')::text, 'value_forms'::regtype::oid = (select reltype from pg_class where relname = 'value_forms');
+--
+columns: regtype (? 2206) | to_regtype (? 2206) | to_regtype (text 25) | ?column? (bool 16)
+row: value_forms | value_view | value_forms | t
+tag: SELECT 1
+
+=== #56 (line 64)
+select to_regtype('value_none'), to_regtype('value_forms_a_seq');
+--
+columns: to_regtype (? 2206) | to_regtype (? 2206)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #57 (line 65)
+drop view value_view;
+--
+tag: DROP VIEW
+
+=== #58 (line 66)
+select 1 = any('a'::text);
+--
+ERROR 42809 op ANY/ALL (array) requires array on right side [position 10]
+
+=== #59 (line 67)
+select 1 < all(3);
+--
+ERROR 42809 op ANY/ALL (array) requires array on right side [position 10]
+
+=== #60 (line 68)
+with x as (insert into value_forms(a, b) values (0, 'pg_class') returning b) insert into value_strings(t, v) select b, 'returned' from x;
+--
+tag: INSERT 0 1
+
+=== #61 (line 69)
+with x as (select b, c from value_forms where a = 1) select b, b::text, c::varchar(3), pg_typeof(b) from x;
+--
+columns: b (? 2205) | b (text 25) | c (varchar 1043) | pg_typeof (? 2206)
+row: value_forms | value_forms | num | regclass
+tag: SELECT 1
+
+=== #62 (line 70)
+insert into value_forms select a + 1, b, c, d from value_forms;
+--
+tag: INSERT 0 2
+
+=== #63 (line 71)
+insert into value_forms(b) select b::oid from value_forms;
+--
+tag: INSERT 0 4
+
+=== #64 (line 72)
+insert into value_forms(a) select b from value_forms;
+--
+tag: INSERT 0 8
+
+=== #65 (line 73)
+select t, v from value_strings order by v, t;
+--
+columns: t (text 25) | v (varchar 1043)
+row: {value_forms} | array
+row: value_forms | cte
+row: 5 | oid
+row: pg_class | r
+row: pg_class | returned
+row: pg_class | scalar
+row: value_forms | toid
+row: value_forms | union
+row: value_forms | union 2
+row: pg_class | unnest
+row: pg_class | unnest 2
+row: pg_type | unnest 2
+row: value_forms | value_forms
+row: value_forms | value_forms
+row: pg_class | values
+row: integer | values 2
+row: 1 2 | vector
+tag: SELECT 17
+
+=== #66 (line 74)
+select case when a > 9 then 10 else a end, b, c, d from value_forms order by a, b;
+--
+columns: a (int4 23) | b (? 2205) | c (? 2206) | d (? 24)
+row: 0 | pg_class | NULL | NULL
+row: 1 | pg_class | NULL | NULL
+row: 1 | value_forms | numeric | now
+row: 2 | value_forms | numeric | now
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: 10 | NULL | NULL | NULL
+row: NULL | pg_class | NULL | NULL
+row: NULL | pg_class | NULL | NULL
+row: NULL | value_forms | NULL | NULL
+row: NULL | value_forms | NULL | NULL
+tag: SELECT 16
+
+=== #67 (line 75)
+select array_to_string(array[b, b], ','), array_to_string(array['int4'::regtype], ',', 'x'), concat(b), format('%s', b), string_agg(b::text, ',') from value_forms where a = 1 group by b;
+--
+columns: array_to_string (text 25) | array_to_string (text 25) | concat (text 25) | format (text 25) | string_agg (text 25)
+row: pg_class,pg_class | integer | pg_class | pg_class | pg_class
+row: value_forms,value_forms | integer | value_forms | value_forms | value_forms
+tag: SELECT 2
+
+=== #68 (line 76)
+drop table value_forms, value_strings;
+--
+tag: DROP TABLE

@@ -4,11 +4,11 @@
 //! is one that was left out. Under the lease the pages are only logged and
 //! handed over. What isn't as it was foreseen is made again.
 use super::*;
-use crate::index::ReadyLeaves;
+use crate::leafing::Leaves;
 use crate::leaves::Keys;
 use crate::prebuilt::LEAST;
 use crate::private::{placed, Change};
-use crate::run::{build, Moved, Together};
+use crate::run::{Moved, Together};
 use btree::{Bound, Direction};
 
 /// Files that are ready, by where the log asks for them.
@@ -25,7 +25,7 @@ struct Index {
     /// How many rows its heap has got by then.
     rows: usize,
     keys: Arc<Keys>,
-    leaves: ReadyLeaves,
+    leaves: Leaves,
 }
 
 impl Renewed {
@@ -137,13 +137,7 @@ impl Files {
             Some(File { rows, moved: Some(moved), .. }) => (*rows, placed(moved, heap, keys)),
             _ => (0, keys.clone()),
         };
-        let pairs: Vec<(&[u8], Tid)> = keys.iter().collect();
-        // The first block has what the tree knows about itself.
-        let outline = btree::outline(&pairs, 1);
-        let made = build(helpers, phys, &outline, crate::index::leaf);
-        let leaves: ReadyLeaves = outline.iter().map(|l| l.block()).zip(made).collect();
-        drop(outline);
-        drop(pairs);
+        let leaves = crate::leafing::ready(helpers, phys, &keys);
         Index { phys, rows, keys, leaves }
     }
 

@@ -193,6 +193,12 @@ struct Image {
 }
 
 impl Image {
+    fn empty(budget: &Budget, csn: Csn) -> Image {
+        Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
+            generation: csn, next: 0, cut: 0, bytes: 0,
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() }
+    }
+
     /// Compare complete physical order at the same installer boundary.
     /// No SQL, volatile expression or policy is evaluated a second time.
     fn check(&self, state: &State, space: u32) -> Result<(),SqlError> {
@@ -667,12 +673,12 @@ impl Budget {
         // database's own share (see docs/databases.md).
         let meter = Arc::new(Meter::new(limit,None));
         let private = Arc::new(Meter::new(limit,None));
-        Self::over(limit,meter,private,None,std::env::var("RATTLEDB_SNAPSHOT_CHECK").is_ok())
+        Self::over(limit,meter,private,None,None,std::env::var("RATTLEDB_SNAPSHOT_CHECK").is_ok())
     }
 
-    fn over(total: usize, meter: Arc<Meter>, private: Arc<Meter>, scratch: Option<Arc<Scratch>>, shadow: bool) -> Self {
+    fn over(total: usize, meter: Arc<Meter>, private: Arc<Meter>, scratch: Option<Arc<Scratch>>, strips: Option<Arc<Scratch>>, shadow: bool) -> Self {
         let share = Arc::new(AtomicUsize::new(total));
-        let cache = Arc::new(Cache::new(meter.clone(),share.clone(),scratch));
+        let cache = Arc::new(Cache::new(meter.clone(),share.clone(),scratch).stowing(strips));
         Self { total, share, meter, private, cache, shadow }
     }
 
@@ -681,17 +687,19 @@ impl Budget {
     pub(crate) fn shadowed(mut self) -> Self { self.shadow = true; self }
 
     /// Let images outgrow the budget: what isn't in use goes to a file at
-    /// `path`, which takes at most `cap` bytes.
+    /// `path`, which takes at most `cap` bytes. Packed columns have a file
+    /// beside it, for an eighth of that.
     pub fn with_scratch(self, path: &str, cap: u64) -> Result<Self,SqlError> {
         let scratch = Arc::new(Scratch::open(path,cap)?);
-        Ok(Self::over(self.total,self.meter,self.private,Some(scratch),self.shadow))
+        let strips = Arc::new(Scratch::open(&format!("{}_columns",path),cap / 8)?);
+        Ok(Self::over(self.total,self.meter,self.private,Some(scratch),Some(strips),self.shadow))
     }
 
     /// Whether images may outgrow the budget.
     pub fn spills(&self) -> bool { self.cache.scratch.is_some() }
 
-    /// The bytes that the scratch file takes.
-    pub fn spilled(&self) -> u64 { self.cache.scratch.as_ref().map_or(0, |s| s.size()) }
+    /// The bytes that the scratch files take.
+    pub fn spilled(&self) -> u64 { self.cache.scratch.as_ref().map_or(0, |s| s.size()).saturating_add(self.cache.stowed()) }
 
     /// Bring this database's images within its share now. False if that
     /// takes giving one up.
@@ -708,7 +716,7 @@ impl Budget {
     /// share the cluster pool.
     pub fn space(&self) -> Self {
         let meter = Arc::new(Meter::new(0,Some(self.meter.clone())));
-        Self::over(self.total,meter,self.private.clone(),self.cache.scratch.clone(),self.shadow)
+        Self::over(self.total,meter,self.private.clone(),self.cache.scratch.clone(),self.cache.stow(),self.shadow)
     }
     /// Cap this database's images at `total / parts`.
     pub fn divide(&self, parts: usize) {
@@ -736,6 +744,8 @@ struct Root {
     changes: ChangeBatch,
     /// Which transactions ran when it was published.
     moment: crate::running::Moment,
+    /// It says when it was made and nothing else (crate::hollow).
+    hollow: bool,
 }
 
 impl Root {
@@ -751,7 +761,7 @@ impl Root {
         let moment = crate::running::Moment::of(db,s,changes.xid,space);
         // From here the root's drop returns its own charge.
         budget.meter.add(charge);
-        let root = Root { image, charge, logical, changes, moment };
+        let root = Root { image, charge, logical, changes, moment, hollow: false };
         // The directory counts against the cluster cap too.
         if !budget.cache.trim() { return Err(full()); }
         budget.meter.note_peak();
@@ -776,6 +786,13 @@ pub(crate) enum Fate {
 pub struct SnapshotGuard(Arc<Root>);
 
 impl SnapshotGuard {
+    /// The snapshot of commit `csn` without any content (crate::hollow).
+    /// The log has it up to `end`, if that may not be on disk yet.
+    pub(crate) fn hollow(budget: &Budget, csn: Csn, schema: u64, end: u64, moment: crate::running::Moment) -> SnapshotGuard {
+        let changes = ChangeBatch { xid: 0, csn, end, schema, reset: false, count: 0 };
+        SnapshotGuard(Arc::new(Root { image: Image::empty(budget,csn), charge: 0, logical: 0, changes, moment, hollow: true }))
+    }
+    pub(crate) fn is_hollow(&self) -> bool { self.0.hollow }
     pub fn changes(&self) -> &ChangeBatch { &self.0.changes }
     pub(crate) fn moment(&self) -> &crate::running::Moment { &self.0.moment }
     /// Logical size, counting leaves shared with other roots.
@@ -868,7 +885,7 @@ impl SnapshotGuard {
         let changes = ChangeBatch { xid:0, csn:prior.csn, end:prior.end, schema:prior.schema,
             reset:false, count:0 };
         image.home.meter.add(charge);
-        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone() })))
+        Ok(Self(Arc::new(Root { image,charge,logical:self.bytes(),changes,moment:self.moment().clone(),hollow:self.0.hollow })))
     }
 
     /// No other guard or reader shares this root, so it can be staged.
@@ -992,9 +1009,9 @@ impl SnapshotGuard {
     }
 
     /// The leaves with the rows of one part. See [`crate::leaves::Pages::runs`].
-    pub(crate) fn runs<F>(&self, rel: u32, part: usize, of: usize, wanted: &[usize], whole: &mut dyn FnMut(&crate::leaves::Whole) -> Result<bool,SqlError>, visit: F)
+    pub(crate) fn runs<F>(&self, rel: u32, part: usize, of: usize, wanted: &[usize], haste: crate::leaves::Haste, whole: &mut dyn FnMut(&crate::leaves::Whole) -> Result<bool,SqlError>, visit: F)
         -> Result<(),SqlError> where F: FnMut(crate::leaves::Run) -> Result<bool,SqlError> {
-        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,whole,visit)
+        self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,haste,whole,visit)
     }
 
     pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
@@ -1093,9 +1110,7 @@ impl Txn {
         let live = |rel: &u32| s.names.phys(space,*rel).is_some();
         let mut image = match prior {
             Some(root) => root.0.image.clone(),
-            None => Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
-                generation: csn, next: 0, cut: 0, bytes: 0,
-                home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() },
+            None => Image::empty(budget,csn),
         };
         if prior.is_none() {
             let mut size = 0u64;

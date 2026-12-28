@@ -1,0 +1,480 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+drop table if exists many, built, keyed;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+drop function if exists build(text, text, text);
+--
+notice: NOTICE 00000 function build(text,text,text) does not exist, skipping
+tag: DROP FUNCTION
+
+=== #3 (line 5)
+create table many(id int, small int2, num int4, big int8, txt text collate "C", raw bytea, u uuid, flag bool, few int4, day date, amount numeric);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+insert into many select g, case when g % 11 = 0 then null else (g * 7919 % 60001 - 30000)::int2 end,
+    case when g % 13 = 0 then null else g * 7919 % 100003 - 50000 end,
+    case when g % 17 = 0 then null else (g::int8 * 7919 % 100003 - 50000) * 40000000000 end,
+    case when g % 19 = 0 then null when g % 5 = 0 then 'the same first bytes ' || md5(g::text) when g % 7 = 0 then left(md5(g::text), g % 9) else md5(g::text) end,
+    case when g % 23 = 0 then null else decode(left(md5(g::text), g % 16 * 2), 'hex') || '\x0000'::bytea end,
+    case when g % 29 = 0 then null else md5(g::text)::uuid end,
+    case when g % 3 = 0 then null else g % 2 = 0 end, g % 10, date '2000-01-01' + g % 5000, (g * 7919 % 100003) / 100.0
+  from generate_series(1, 65000) g;
+--
+tag: INSERT 0 65000
+
+=== #5 (line 14)
+insert into many(id, txt, raw) values (65001, repeat('long ', 400), decode(repeat('00ff', 700), 'hex')), (65002, '', ''), (65003, repeat('long ', 400) || 'er', null);
+--
+tag: INSERT 0 3
+
+=== #6 (line 15)
+delete from many where id between 30000 and 30500;
+--
+tag: DELETE 501
+
+=== #7 (line 16)
+analyze many;
+--
+tag: ANALYZE
+
+=== #8 (line 18)
+create table built(name text, workers int, bytes int8, rows int8, sum text);
+--
+tag: CREATE TABLE
+
+=== #9 (line 19)
+create function build(name text, def text, keys text) returns void language plpgsql as $$
+declare n int; total int8; result text
+; begin
+  foreach n in array array[0, 1, 4] loop
+    perform set_config('max_parallel_maintenance_workers', n::text, false)
+    ; execute 'create index many_x on many ' || def
+    ; perform set_config('enable_seqscan', 'off', true)
+    ; perform set_config('enable_sort', 'off', true)
+    ; execute 'select count(*), md5(string_agg(id::text, '','')) from (select id from many order by ' || keys || ') s' into total, result
+    ; insert into built values (name, n, pg_relation_size('many_x'), total, result)
+    ; drop index many_x
+  ; end loop
+; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #10 (line 32)
+select build('int2', '(small, id)', 'small, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #11 (line 33)
+select build('int4', '(num, id)', 'num, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #12 (line 34)
+select build('int4 desc', '(num desc, id)', 'num desc, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #13 (line 35)
+select build('int4 nulls first', '(num nulls first, id desc)', 'num nulls first, id desc');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #14 (line 36)
+select build('int8', '(big, id)', 'big, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #15 (line 37)
+select build('int8 desc nulls last', '(big desc nulls last, id)', 'big desc nulls last, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #16 (line 38)
+select build('text', '(txt, id)', 'txt, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #17 (line 39)
+select build('text desc', '(txt desc, id desc)', 'txt desc, id desc');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #18 (line 40)
+select build('bytea', '(raw, id)', 'raw, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #19 (line 41)
+select build('uuid', '(u, id)', 'u, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #20 (line 42)
+select build('bool', '(flag, few, id)', 'flag, few, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #21 (line 43)
+select build('date', '(day, id)', 'day, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #22 (line 44)
+select build('numeric', '(amount, id)', 'amount, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #23 (line 45)
+select build('three', '(few desc, txt, num, id)', 'few desc, txt, num, id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #24 (line 46)
+select build('expression', '((num % 100), upper(txt) collate "C", id)', 'num % 100, upper(txt) collate "C", id');
+--
+columns: build (? 2278)
+row: ""
+tag: SELECT 1
+
+=== #25 (line 47)
+select name, count(distinct bytes) as sizes, count(distinct (rows, sum)) as results, min(rows) as rows, min(sum) as sum from built group by name order by name collate "C";
+--
+columns: name (text 25) | sizes (int8 20) | results (int8 20) | rows (int8 20) | sum (text 25)
+row: bool | 1 | 1 | 64502 | 5da58ddb4f11453c7b59c38563054648
+row: bytea | 1 | 1 | 64502 | 46d29eecca75c8db4cbed7da1f0bb699
+row: date | 1 | 1 | 64502 | 229eb30fd46f56a48dc38b74160135e6
+row: expression | 1 | 1 | 64502 | e13ff7c76d8c05f6b859919300278f1c
+row: int2 | 1 | 1 | 64502 | 671d5df0db91214952477a96d4be9cb1
+row: int4 | 1 | 1 | 64502 | 71775c29e6042caf1dc5b04afd77e0be
+row: int4 desc | 1 | 1 | 64502 | 99dd38b0626f924d1cbf6e6647a1610b
+row: int4 nulls first | 1 | 1 | 64502 | 747b5310ab670d5b481db62c55ef200d
+row: int8 | 1 | 1 | 64502 | c85ee3d85aeef31188278fbcdfd9a520
+row: int8 desc nulls last | 1 | 1 | 64502 | 193d95fb25c86293e4ca006ffba6394e
+row: numeric | 1 | 1 | 64502 | 71f5ced7492e3a8a1e85cc326ecd18c2
+row: text | 1 | 1 | 64502 | 9f81fc544f863df014e969da3b4474c1
+row: text desc | 1 | 1 | 64502 | deb22d47552a5e64f961304473a1f3ea
+row: three | 1 | 1 | 64502 | 46ca624e70c14f36fe1bd539ff139c23
+row: uuid | 1 | 1 | 64502 | ff2a6cf3127bf39806dfd5a2d1072c60
+tag: SELECT 15
+
+=== #26 (line 50)
+set max_parallel_maintenance_workers = 4;
+--
+tag: SET
+
+=== #27 (line 51)
+create index many_some on many(num) include (few) where few = 3;
+--
+tag: CREATE INDEX
+
+=== #28 (line 52)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #29 (line 53)
+select count(*), sum(num), sum(few) from many where few = 3 and num > 1000;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 2916 | 74346146 | 8748
+tag: SELECT 1
+
+=== #30 (line 54)
+select id from many where few = 3 and num between 0 and 60 order by num, id;
+--
+columns: id (int4 23)
+row: 60243
+row: 6573
+row: 32423
+row: 58273
+tag: SELECT 4
+
+=== #31 (line 55)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #32 (line 58)
+create unique index many_u on many(u);
+--
+tag: CREATE INDEX
+
+=== #33 (line 59)
+create unique index many_u2 on many(u) nulls not distinct;
+--
+ERROR 23505 could not create unique index "many_u2" [DETAIL: Key (u)=(null) is duplicated.]
+
+=== #34 (line 60)
+insert into many(id, num) values (70001, 77777), (70002, 77777);
+--
+tag: INSERT 0 2
+
+=== #35 (line 61)
+create unique index many_n on many(num) where id > 70000;
+--
+ERROR 23505 could not create unique index "many_n" [DETAIL: Key (num)=(77777) is duplicated.]
+
+=== #36 (line 62)
+create unique index many_n on many(txt) where id > 65000;
+--
+tag: CREATE INDEX
+
+=== #37 (line 63)
+drop index many_n;
+--
+tag: DROP INDEX
+
+=== #38 (line 64)
+delete from many where id = 70002;
+--
+tag: DELETE 1
+
+=== #39 (line 65)
+create unique index many_n on many(num) where id > 70000;
+--
+tag: CREATE INDEX
+
+=== #40 (line 66)
+insert into many(id, num) values (70003, 77777);
+--
+ERROR 23505 duplicate key value violates unique constraint "many_n" [DETAIL: Key (num)=(77777) already exists.]
+
+=== #41 (line 67)
+insert into many(id, u) select 70004, u from many where id = 40000;
+--
+ERROR 23505 duplicate key value violates unique constraint "many_u" [DETAIL: Key (u)=(7c77f048-a2d0-2e78-4926-184a82686fa0) already exists.]
+
+=== #42 (line 70)
+create table keyed as select g as id, g * 7919 % 65003 as other, md5(g::text) as txt from generate_series(1, 65000) g;
+--
+tag: SELECT 65000
+
+=== #43 (line 71)
+insert into keyed values (64000, null, 'x');
+--
+tag: INSERT 0 1
+
+=== #44 (line 72)
+alter table keyed add primary key (id);
+--
+ERROR 23505 could not create unique index "keyed_pkey" [DETAIL: Key (id)=(64000) is duplicated.]
+
+=== #45 (line 73)
+alter table keyed add primary key (other);
+--
+ERROR 23502 column "other" of relation "keyed" contains null values
+
+=== #46 (line 74)
+alter table keyed add unique (id, txt);
+--
+tag: ALTER TABLE
+
+=== #47 (line 75)
+delete from keyed where txt = 'x';
+--
+tag: DELETE 1
+
+=== #48 (line 76)
+alter table keyed add primary key (id);
+--
+tag: ALTER TABLE
+
+=== #49 (line 77)
+alter table keyed add constraint keyed_txt unique (txt);
+--
+tag: ALTER TABLE
+
+=== #50 (line 78)
+insert into keyed values (64000, 1, 'y');
+--
+ERROR 23505 duplicate key value violates unique constraint "keyed_pkey" [DETAIL: Key (id)=(64000) already exists.]
+
+=== #51 (line 79)
+insert into keyed select 70000, 1, txt from keyed where id = 12345;
+--
+ERROR 23505 duplicate key value violates unique constraint "keyed_txt" [DETAIL: Key (txt)=(827ccb0eea8a706c4c34a16891f84e7b) already exists.]
+
+=== #52 (line 80)
+select * from keyed where id = 64000;
+--
+columns: id (int4 23) | other (int4 23) | txt (text 25)
+row: 64000 | 52612 | 762e98db9379e03743aba3ca2669e772
+tag: SELECT 1
+
+=== #53 (line 81)
+select id from keyed where txt = md5('12345');
+--
+columns: id (int4 23)
+row: 12345
+tag: SELECT 1
+
+=== #54 (line 84)
+reindex table keyed;
+--
+tag: REINDEX
+
+=== #55 (line 85)
+reindex index many_some;
+--
+tag: REINDEX
+
+=== #56 (line 86)
+select count(*) from keyed where id between 100 and 40000;
+--
+columns: count (int8 20)
+row: 39901
+tag: SELECT 1
+
+=== #57 (line 87)
+update keyed set id = id + 100000 where id % 1000 = 0;
+--
+tag: UPDATE 65
+
+=== #58 (line 88)
+select id from keyed where id > 164000 order by id;
+--
+columns: id (int4 23)
+row: 165000
+tag: SELECT 1
+
+=== #59 (line 91)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #60 (line 92)
+create index keyed_o on keyed(other);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #61 (line 93)
+insert into keyed values (300000, 65002, 'later');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #62 (line 94)
+select id from keyed where other = 65002 order by id;
+--
+columns: id (int4 23)
+row: 38112
+row: 300000
+tag: SELECT 2
+transaction status: T
+
+=== #63 (line 95)
+rollback;
+--
+tag: ROLLBACK
+
+=== #64 (line 96)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #65 (line 97)
+insert into keyed select g, g, 'more' || g from generate_series(400000, 425000) g;
+--
+tag: INSERT 0 25001
+transaction status: T
+
+=== #66 (line 98)
+create unique index keyed_o on keyed(other);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #67 (line 99)
+select id from keyed where other = 400007;
+--
+columns: id (int4 23)
+row: 400007
+tag: SELECT 1
+transaction status: T
+
+=== #68 (line 100)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #69 (line 101)
+create unique index keyed_l on keyed((txt is null));
+--
+ERROR 23505 could not create unique index "keyed_l" [DETAIL: Key ((txt IS NULL))=(f) is duplicated.]
+transaction status: E
+
+=== #70 (line 102)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #71 (line 103)
+commit;
+--
+tag: COMMIT
+
+=== #72 (line 104)
+select id from keyed where other in (400008, 17) order by id;
+--
+columns: id (int4 23)
+row: 2126
+row: 400008
+tag: SELECT 2
+
+=== #73 (line 105)
+select count(*) from pg_indexes where tablename = 'keyed';
+--
+columns: count (int8 20)
+row: 4
+tag: SELECT 1
+
+=== #74 (line 106)
+drop table many, built, keyed;
+--
+tag: DROP TABLE
+
+=== #75 (line 107)
+drop function build;
+--
+tag: DROP FUNCTION

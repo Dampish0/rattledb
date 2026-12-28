@@ -460,7 +460,7 @@ pub(super) fn apply(db: &Engine, name: &str, a: &[Value]) -> Result<Value, SqlEr
             let items: Vec<_> = trgm::set(x).into_iter()
                 .map(|t| Some(T(String::from_utf8_lossy(&t).into_owned()))).collect();
             let n = i32::try_from(items.len()).map_err(|_| SqlError::new("54000", "array size exceeds the maximum allowed".to_string()))?;
-            Value::Array(Type::Text, Box::new(types::Array::new(if n == 0 { Vec::new() } else { vec![(n, 1)] }, items)?))
+            Value::Array(Type::Text, std::sync::Arc::new(types::Array::new(if n == 0 { Vec::new() } else { vec![(n, 1)] }, items)?))
         }
         ("show_limit", []) => Value::Float4(threshold(db, "pg_trgm.similarity_threshold") as f32),
         ("set_limit", [Value::Float4(limit)]) => {

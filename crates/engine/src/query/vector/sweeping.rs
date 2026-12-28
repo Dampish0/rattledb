@@ -42,6 +42,7 @@ impl<'s> Vector<'s> {
         let mut hints = Hints::default();
         let mut first = None;
         for n in 0..twigs.len().min(SAMPLES) {
+            db.check_cancel()?;
             first = twigs.whole(n,self.arrays.wanted(),&mut hints);
             if first.is_some() { break; }
         }

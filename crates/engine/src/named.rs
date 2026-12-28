@@ -1032,7 +1032,7 @@ impl Engine {
     }
 
     /// A record converted field by field to the composite type `id`.
-    fn record_as(&self,id: u32,fields: &[rows::Field],parts: &[(Type,Value)],explicit: bool,depth: u32) -> Result<Value,SqlError> {
+    pub(super) fn record_as(&self,id: u32,fields: &[rows::Field],parts: &[(Type,Value)],explicit: bool,depth: u32) -> Result<Value,SqlError> {
         if parts.len() != fields.len() {
             let detail = if parts.len() < fields.len() { "Input has too few columns." } else { "Input has too many columns." };
             return Err(SqlError::new("42846",format!("cannot cast type record to {}",self.type_name(Type::Named(id)))).with_detail(detail.to_string()));

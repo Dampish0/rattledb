@@ -235,7 +235,7 @@ impl Engine {
         self.room(memory::split_bytes(name, a))
     }
 
-    fn room(&self, bytes: usize) -> Result<(), SqlError> {
+    pub(super) fn room(&self, bytes: usize) -> Result<(), SqlError> {
         if bytes == 0 { return Ok(()); }
         self.check_cancel()?;
         let mark = self.memory.mark();
@@ -364,20 +364,15 @@ impl Engine {
             };
         };
         let value = match value {
-            Value::Bytea(bytes) if matches!(self.objects.types.get(&oid).map(|t| &t.kind),Some(named::Data::Composite(_))) =>
-                self.named_value(ty,&types::record(oid,bytes)?)?,
-            Value::Bytea(bytes) if matches!(ty,Type::Named(_)) && self.range_family(ty).is_some() => self.range_receive(ty,bytes)?,
-            Value::Bytea(bytes) if matches!(ty,Type::Named(_)) => {
-                let s = types::utf8(bytes)?;
-                self.named_value(ty,&Value::Text(s.to_string()))?
+            Value::Bytea(bytes) if ty != Type::Bytea => self.own_binary(ty,bytes,0)?,
+            Value::Text(s) if matches!(ty.element().unwrap_or(ty),Type::Named(_)) => {
+                if ty.element().is_some() { self.weigh_text(ty,s)?; }
+                self.named_value(ty,value)?
             }
-            Value::Text(_) if matches!(ty.element().unwrap_or(ty),Type::Named(_)) => self.named_value(ty,value)?,
             Value::Text(s) if ty != Type::Text => {
                 self.weigh_text(ty, s)?;
                 types::parse_in(ty,s,self.clock()?)?
             }
-            // A client's binary value of a domain is one of its base type.
-            Value::Bytea(bytes) if domain != 0 && ty != Type::Bytea => types::receive(ty,bytes)?,
             _ => value.clone(),
         };
         self.check_typed(domain,ty,&value)?;

@@ -75,6 +75,20 @@ impl Rig {
         rig
     }
 
+    /// The database has outgrown the memory for images and gets none again.
+    fn outgrown(name: &str) -> Rig {
+        let rig = Rig::new(name);
+        let role = ok(rig.shared.admission("rattledb", "rattledb"));
+        let Some(oid) = role.database.as_ref().map(|d| d.oid) else { panic!("no database"); };
+        let Some(space) = rig.shared.space(oid) else { panic!("no database"); };
+        let mut root = space.lock();
+        root.image = None;
+        root.retry = u64::MAX;
+        space.locks.publish(None);
+        drop(root);
+        rig
+    }
+
     fn session(&self) -> Session {
         let listener = ok(TcpListener::bind("127.0.0.1:0"));
         let client = ok(TcpStream::connect(ok(listener.local_addr())));
@@ -435,5 +449,157 @@ fn a_failed_sync_tells_nobody_of_success() {
         assert!(!heard.iter().any(|said| said.starts_with("UPDATE") || said.starts_with("COMMIT")), "{:?}", heard);
     }
     let after = r.ask(ADD);
+    assert!(after.len() == 1 && after[0].starts_with("E "), "{:?}", after);
+}
+
+/// Without an image, those who come after a commit that waits for the disk go
+/// on from it, whether they write or read, and hear of it only after the sync.
+#[test]
+fn without_an_image_nobody_waits_with_the_lease() {
+    let rig = Rig::outgrown("early-bare");
+    let (mut a, mut b, mut c, mut r) = (rig.session(), rig.session(), rig.session(), rig.session());
+    rig.hold();
+    a.send(ADD);
+    rig.waiting(1);
+    b.send(ADD);
+    rig.waiting(2);
+    r.send(ALL);
+    rig.waiting(3);
+    c.send("begin; update hot set v=v+1 where k=1; update hot set v=v+1 where k=2; commit");
+    rig.waiting(4);
+    assert!(a.silent() && b.silent() && r.silent());
+    // What reads no row has nothing to wait for.
+    assert!(rig.session().ask("select 1") == ["1", "SELECT 1"]);
+    rig.run();
+    assert!(a.answer() == ["11", "UPDATE 1"]);
+    assert!(b.answer() == ["12", "UPDATE 1"]);
+    assert!(r.answer() == ["12", "20", "30", "SELECT 3"]);
+    assert!(c.answer() == ["BEGIN", "UPDATE 1", "UPDATE 1", "COMMIT"]);
+    assert!(r.ask(ALL) == ["13", "21", "30", "SELECT 3"]);
+}
+
+/// Whatever the end is, it waits for the commit that it rests on.
+#[test]
+fn without_an_image_every_final_answer_waits() {
+    let rig = Rig::outgrown("early-bare-final");
+    let cases: [(&str, &str, &str, &[&str]); 13] = [
+        ("update hot set v=100 where k=1", "", "select v from hot where k=1", &["100", "SELECT 1"]),
+        ("update hot set v=101 where k=1", "", "update hot set v=0 where k=1 and v=-1", &["UPDATE 0"]),
+        ("update hot set v=102 where k=1", "", "select 1/(v-102) from hot where k=1", &["E 22012"]),
+        ("insert into hot values (4,40)", "", "insert into hot values (4,41) on conflict do nothing", &["INSERT 0 0"]),
+        ("insert into hot values (5,50)", "", "insert into hot values (5,51)", &["E 23505"]),
+        ("delete from hot where k=3", "", "insert into child values (3)", &["E 23503"]),
+        ("update hot set v=103 where k=1", "", "copy (select v from hot where k=1) to stdout", &["COPY 1"]),
+        ("update hot set v=104 where k=1", "begin; select v from hot where k=1", "commit", &["COMMIT"]),
+        ("update hot set v=105 where k=1", "begin; select v from hot where k=1", "rollback", &["ROLLBACK"]),
+        ("update hot set v=106 where k=1", "begin; update hot set v=0 where k=1", "rollback", &["ROLLBACK"]),
+        ("update hot set v=107 where k=1", "begin isolation level repeatable read; select v from hot where k=1", "commit", &["COMMIT"]),
+        ("update hot set v=108 where k=1", "begin; select v from hot where k=1", "prepare transaction 'seen'", &["PREPARE TRANSACTION"]),
+        ("update hot set v=109 where k=1", "", "begin isolation level serializable; select v from hot where k=1; commit",
+            &["BEGIN", "109", "SELECT 1", "COMMIT"]),
+    ];
+    let (mut a, mut b) = (rig.session(), rig.session());
+    for (first, before, second, expected) in cases {
+        rig.hold();
+        a.send(first);
+        rig.waiting(1);
+        if !before.is_empty() { b.ask(before); }
+        b.send(second);
+        rig.waiting(2);
+        assert!(b.silent(), "{}", second);
+        rig.run();
+        a.answer();
+        let heard = b.answer();
+        assert!(heard == expected, "{}: {:?}", second, heard);
+    }
+    assert!(b.ask("rollback prepared 'seen'") == ["ROLLBACK PREPARED"]);
+}
+
+/// A snapshot that is kept is lost with the next commit and not with the sync
+/// of one that it has. The error waits as well.
+#[test]
+fn without_an_image_a_kept_snapshot_outlives_the_sync() {
+    let rig = Rig::outgrown("early-bare-kept");
+    let (mut a, mut b) = (rig.session(), rig.session());
+    for (n, begin) in ["select 7", "select v from hot where k=1"].into_iter().enumerate() {
+        rig.hold();
+        a.send(ADD);
+        rig.waiting(1);
+        b.ask(&format!("begin isolation level repeatable read; {}", begin));
+        // Longer than a transaction keeps the lease without a statement.
+        std::thread::sleep(Duration::from_millis(300));
+        rig.run();
+        a.answer();
+        assert!(b.ask("select v from hot where k=1") == [format!("{}", 11 + 2 * n), "SELECT 1".to_string()]);
+        std::thread::sleep(Duration::from_millis(300));
+        rig.hold();
+        a.send(ADD);
+        rig.waiting(1);
+        b.send("select v from hot where k=1");
+        rig.waiting(2);
+        assert!(b.silent());
+        rig.run();
+        a.answer();
+        assert!(b.answer() == ["E 40001"]);
+        b.ask("rollback");
+    }
+}
+
+/// Strong locks stay until the disk has the commit, and changes of definitions
+/// and prepared transactions follow only what is there.
+#[test]
+fn without_an_image_others_wait_for_the_sync() {
+    let rig = Rig::outgrown("early-bare-others");
+    let (mut a, mut b) = (rig.session(), rig.session());
+    a.ask("begin; lock table hot in share row exclusive mode; update hot set v=v+1 where k=1");
+    rig.hold();
+    a.send("commit");
+    rig.waiting(1);
+    // The error waits too, as this one had the store when it came.
+    b.send("set lock_timeout='50ms'; update hot set v=v+1 where k=1");
+    rig.waiting(2);
+    assert!(b.silent());
+    rig.run();
+    assert!(a.answer() == ["COMMIT"]);
+    assert!(b.answer() == ["SET", "E 55P03"]);
+    b.ask("reset lock_timeout");
+    for (second, expected) in [("begin; insert into hot values (4,40); prepare transaction 'late'", "PREPARE TRANSACTION"),
+        ("vacuum hot", "VACUUM"), ("create table more(i int)", "CREATE TABLE")] {
+        rig.hold();
+        a.send("update hot set v=v+1 where k=3");
+        rig.waiting(1);
+        b.send(second);
+        // For the disk as well, or for a lock of the first one.
+        for _ in 0..5 { if !b.silent() { panic!("{} is answered: {:?}", second, b.answer()); } }
+        rig.run();
+        a.answer();
+        assert!(b.answer().last().map(|s| s.as_str()) == Some(expected), "{}", second);
+        if expected == "PREPARE TRANSACTION" { assert!(b.ask("commit prepared 'late'") == ["COMMIT PREPARED"]); }
+    }
+    assert!(b.ask(ALL) == ["11", "20", "33", "40", "SELECT 4"]);
+}
+
+/// A failed sync is told to all who have seen what waited for it.
+#[test]
+fn without_an_image_a_failed_sync_tells_nobody_of_success() {
+    let rig = Rig::outgrown("early-bare-broken");
+    let (mut a, mut b, mut c, mut r) = (rig.session(), rig.session(), rig.session(), rig.session());
+    rig.hold();
+    a.send(ADD);
+    rig.waiting(1);
+    b.send(ADD);
+    rig.waiting(2);
+    r.send("select count(*) from hot where v=12");
+    rig.waiting(3);
+    c.ask("begin; select v from hot where k=1");
+    c.send("commit");
+    rig.waiting(4);
+    rig.fail();
+    for s in [&mut a, &mut b, &mut c, &mut r] {
+        let heard = s.answer();
+        assert!(heard.last().map_or(false, |last| last.starts_with("E ")), "{:?}", heard);
+        assert!(!heard.iter().any(|said| said.starts_with("UPDATE") || said.starts_with("COMMIT") || said.starts_with("SELECT")), "{:?}", heard);
+    }
+    let after = r.ask(ALL);
     assert!(after.len() == 1 && after[0].starts_with("E "), "{:?}", after);
 }

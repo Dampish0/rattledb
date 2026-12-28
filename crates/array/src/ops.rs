@@ -128,6 +128,36 @@ impl<T: Element> Array<T> {
         Err(error("2202E", "array subscript out of range"))
     }
 
+    /// What `assign` does, in place. It answers false, and changes nothing, if
+    /// that isn't so easy: the array gets another shape, or its size has to be
+    /// worked out again. A loop that fills an array needs this, as a copy for
+    /// each element takes time that grows with the square of their number.
+    pub fn put(&mut self, subs: &[i32], x: &Option<T>) -> bool {
+        const LONGEST: usize = 1024;
+        let own = std::mem::size_of::<Option<T>>();
+        let more = self.data.len().saturating_add(1);
+        let extra = storage(x).saturating_sub(own);
+        if extra > 0 && (extra > LONGEST || more > MAX / own.saturating_add(LONGEST)) { return false; }
+        if let Some(i) = self.index(subs) {
+            let Some(slot) = self.data.get_mut(i) else { return false; };
+            *slot = x.clone();
+            return true;
+        }
+        let ([s], [(len, lo)]) = (subs, self.dims.as_slice()) else { return false; };
+        let (Some(end), Some(longer), lo) = (lo.checked_add(*len), len.checked_add(1), *lo) else { return false; };
+        if *s != end || count::<T>(&[(longer, lo)]).map_or(true, |n| n != more) { return false; }
+        self.data.push(x.clone());
+        self.dims = vec![(longer, lo)];
+        true
+    }
+
+    /// `append` in place, like `put`.
+    pub fn put_last(&mut self, x: &Option<T>) -> bool {
+        let [(len, lo)] = self.dims.as_slice() else { return false; };
+        let Some(end) = lo.checked_add(*len) else { return false; };
+        self.put(&[end], x)
+    }
+
     /// Assign a rectangular slice in row-major order. Only a vector
     /// can grow. Unspecified trailing dimensions span their full axes.
     pub fn assign_slice(&self, ranges: &[(Option<i32>,Option<i32>)], source: &Self) -> Result<Self> {
@@ -142,7 +172,11 @@ impl<T: Element> Array<T> {
             let (start,end) = ranges.get(i).copied().unwrap_or((None,None));
             let lo = start.or(self.lower(axis)).ok_or_else(outside)?;
             let hi = end.or(self.upper(axis)).ok_or_else(outside)?;
-            if hi < lo { return Err(outside()); }
+            if hi < lo {
+                // Nothing goes into no elements.
+                if empty && lo.checked_sub(1) == Some(hi) { return Ok(Self::empty()); }
+                return Err(error("2202E","upper bound cannot be less than lower bound"));
+            }
             let old = self.lower(axis).unwrap_or(lo);
             let last = self.upper(axis).unwrap_or(hi);
             if rank > 1 && (lo < old || hi > last) { return Err(outside()); }

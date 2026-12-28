@@ -46,6 +46,9 @@ impl Spec {
         self.key_onto(Vec::new(), values)
     }
 
+    /// Whether a page takes a key of so many bytes.
+    pub fn fits(len: usize) -> bool { len.saturating_add(6) <= MAX_KEY }
+
     /// The same behind what `out` has.
     pub fn key_onto(&self, out: Vec<u8>, values: &[Value]) -> Result<Vec<u8>, SqlError> {
         if values.len() != self.columns.len() {
@@ -79,6 +82,48 @@ pub fn whole(column: &Column, n: i64) -> Option<([u8; 9], usize)> {
     };
     let [a, b, c, d, e, f, g, h] = bits.wrapping_shl(64u32.wrapping_sub(size.wrapping_mul(8))).to_be_bytes();
     Some(([1, a, b, c, d, e, f, g, h], size.wrapping_add(1) as usize))
+}
+
+/// A value of one of the most common types, as a stored row has it.
+pub enum Plain<'a> { Null, Bool(bool), Int2(i16), Int4(i32), Int8(i64), Text(&'a [u8]), Bytea(&'a [u8]), Uuid(&'a [u8; 16]) }
+
+/// Puts what `encode` gives for this value of one column behind `out`. False,
+/// with nothing added, if the column has another type.
+#[inline]
+pub fn plain_onto(out: &mut Vec<u8>, column: &Column, value: &Plain<'_>) -> bool {
+    let start = out.len();
+    match (column.ty, value) {
+        (_, Plain::Null) => {
+            out.push(if column.nulls_first { 0 } else { 2 });
+            return true;
+        }
+        (Type::Bool, Plain::Bool(v)) => out.extend_from_slice(&[1, u8::from(*v)]),
+        (Type::Int2, Plain::Int2(n)) => {
+            let [a, b] = (*n ^ i16::MIN).to_be_bytes();
+            out.extend_from_slice(&[1, a, b]);
+        }
+        (Type::Int4, Plain::Int4(n)) => {
+            let [a, b, c, d] = (*n ^ i32::MIN).to_be_bytes();
+            out.extend_from_slice(&[1, a, b, c, d]);
+        }
+        (Type::Int8, Plain::Int8(n)) => {
+            let [a, b, c, d, e, f, g, h] = (*n ^ i64::MIN).to_be_bytes();
+            out.extend_from_slice(&[1, a, b, c, d, e, f, g, h]);
+        }
+        (Type::Text | Type::Varchar, Plain::Text(s)) | (Type::Bytea, Plain::Bytea(s)) => {
+            out.push(1);
+            bytes_key(out, s);
+        }
+        (Type::Uuid, Plain::Uuid(v)) => {
+            out.push(1);
+            out.extend_from_slice(v.as_slice());
+        }
+        _ => return false,
+    }
+    if column.desc {
+        for b in out.iter_mut().skip(start.saturating_add(1)) { *b = !*b; }
+    }
+    true
 }
 
 /// The same behind what `out` has.
@@ -214,6 +259,11 @@ fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result
 
 /// Escape embedded zeros so a terminator sorts before any continuation.
 fn bytes_key(out: &mut Vec<u8>, text: &[u8]) {
+    // Hardly any text has one.
+    if !text.contains(&0) {
+        out.extend_from_slice(text);
+        return out.extend_from_slice(&[0, 0]);
+    }
     for &b in text {
         out.push(b);
         if b == 0 { out.push(255); }

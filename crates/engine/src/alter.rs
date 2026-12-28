@@ -287,17 +287,17 @@ impl Engine {
                 }
                 if *set {
                     let keep: Vec<bool> = (0..table.columns.len()).map(|n| n == i).collect();
-                    self.tx()?.visit_wanted(table.oid,&keep,|_,row| {
+                    if !self.all_filled(&table,i)? { self.tx()?.visit_wanted(table.oid,&keep,|_,row| {
                         params::check_cancel(self.cancel.as_deref())?;
                         table.complete(row);
                         if row.get(i).map_or(true,Value::is_null) { return Err(self.contains_null(&table,&id.name)); }
                         Ok(true)
-                    })?;
+                    })?; }
                 }
                 table.columns.get_mut(i).ok_or_else(no_transaction)?.not_null = *set;
             }
             Alter::Constraint(rule,invalid) => self.add_rule(&mut table,rule,*invalid)?,
-            Alter::Validate(id) => self.validate_rule(&mut table,&id.name)?,
+            Alter::Validate(id) => self.validate_rule(&mut table,&id.name,true)?,
             Alter::Persistence(unlogged) => self.set_persistence(&mut table,*unlogged)?,
             Alter::AccessMethod(method) => self.set_access_method(table.oid,method.as_deref())?,
             Alter::Set(_) | Alter::Reset(_) | Alter::Storage(..) | Alter::Compression(..) | Alter::ColumnSet(..) | Alter::ColumnReset(..) |

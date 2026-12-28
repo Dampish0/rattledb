@@ -100,6 +100,9 @@ impl SqlError {
 }
 
 /// The SQLSTATE codes that rattleDB reports, with PostgreSQL's names.
+mod shortest;
+pub use shortest::{shortest_float4, shortest_float8};
+
 pub mod codes {
     pub const WARNING: &str = "01000";
     pub const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
@@ -158,8 +161,8 @@ pub fn format_float8(f: f64) -> String {
     if f.is_sign_negative() {
         out.push('-');
     }
-    // `{:e}` gives the shortest digits that round-trip, like `1.2345e-7`.
-    let scientific = format!("{:e}", f.abs());
+    // The shortest digits that round-trip, like `1.2345e-7`.
+    let scientific = shortest_float8(f.abs());
     let (mantissa, exponent_text) = match scientific.split_once('e') {
         Some(parts) => parts,
         None => return scientific,

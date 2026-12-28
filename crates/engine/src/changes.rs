@@ -288,10 +288,10 @@ impl Engine {
             }
             let mut list = Vec::new();
             for (i,col) in cols.into_iter().enumerate() {
-                let ty = if self.objects.types.contains_key(&col.type_oid) { Type::Named(col.type_oid) }
-                    else { parameter_type(col.type_oid)? };
+                let ty = match self.user_parameter(col.type_oid) { Some((ty,_)) => ty, None => parameter_type(col.type_oid)? };
                 list.push(join::Slot { name:c.columns.get(i).map_or(col.name,|id|id.name.clone()),
-                    table:c.name.name.clone(),ty,wire:None,typmod:col.type_modifier,origin:None,domain:0 });
+                    table:c.name.name.clone(),ty,
+                    wire:Some(col.type_oid).filter(|&oid| matches!(oid,22 | 30) || builtin_domains::is_wire(oid)),typmod:col.type_modifier,origin:None,domain:0 });
             }
             slots = Some(list);
         }
@@ -303,6 +303,16 @@ impl Engine {
         Ok(())
     }
 
+    /// The plan of a query of the WITH that writes nothing. One that can read
+    /// itself is planned as a query's own WITH, which knows how.
+    fn read_plan(&self,c:&sql::Cte) -> Result<query::Plan,SqlError> {
+        if !c.recursive { return self.plan(&c.query,None,None); }
+        let name = c.name.name.replace('"',"\"\"");
+        let Some(Statement::Select(mut query)) = sql::parse(&format!("SELECT * FROM \"{}\"",name))?.pop() else { return Err(no_transaction()); };
+        query.ctes = vec![c.clone()];
+        self.plan(&query,None,None)
+    }
+
     /// Check the entire statement before invoking any triggers or defaults.
     pub(super) fn describe_changes(&self,ctes:&[sql::Cte],body:&Statement) -> Result<Option<Vec<Column>>,SqlError> {
         Ok(self.outline(ctes,body)?.0)
@@ -310,13 +320,16 @@ impl Engine {
 
     /// The columns of the result, and what each query and then the body needs.
     fn outline(&self,ctes:&[sql::Cte],body:&Statement) -> Result<(Option<Vec<Column>>,Vec<Part>),SqlError> {
+        if matches!(body,Statement::Merge(_)) && ctes.iter().any(|c| c.recursive) {
+            return Err(SqlError::new("42601","WITH RECURSIVE is not supported for MERGE statement".to_string()));
+        }
         let saved = std::mem::take(&mut *self.changes.try_borrow_mut().map_err(|_|no_transaction())?);
         let result = (|| {
             let mut parts = Vec::new();
             for c in ctes {
                 let cols = match &c.change {
                     Some(stmt) => self.analyze(stmt)?,
-                    None => Some(self.result_columns(&self.plan(&c.query,None,None)?)),
+                    None => Some(self.result_columns(&self.read_plan(c)?)),
                 };
                 parts.push(self.part(ctes,c.change.as_deref())?);
                 self.publish_change(c,cols,Vec::new())?;
@@ -430,7 +443,7 @@ impl Engine {
             let (columns,rows) = match &c.change {
                 Some(stmt) => { let r = self.run(stmt)?; (r.columns,r.typed_rows) }
                 None => {
-                    let plan = self.plan(&c.query,None,None)?;
+                    let plan = self.read_plan(c)?;
                     (Some(self.result_columns(&plan)),self.as_before(|| plan.execute(&Execution::new(self),&[]))?)
                 }
             };

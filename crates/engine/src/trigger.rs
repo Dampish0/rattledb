@@ -382,7 +382,7 @@ impl Engine {
         let argv = if t.args.is_empty() { Value::Null } else {
             let items = t.args.iter().map(|s| Some(Value::Text(s.clone()))).collect();
             let n = i32::try_from(t.args.len()).map_err(|_| SqlError::new("54000","too many trigger arguments".to_string()))?;
-            Value::Array(Type::Text,Box::new(types::Array::new(vec![(n,0)],items)?))
+            Value::Array(Type::Text,std::sync::Arc::new(types::Array::new(vec![(n,0)],items)?))
         };
         vars.push(Var::new("tg_argv",Type::Text.array(),argv));
         Ok(Some(vars))

@@ -432,8 +432,14 @@ pub(super) fn parameter(oid: u32, bytes: &[u8], format: i16, clock: types::Clock
         if format == 1 && !array { return Ok(Value::Text(wire::binary::receive(26, bytes)?)); }
     }
     if format == 1 {
-        if let Some(element) = engine::element_parameter(oid) { return builtin_array(element,bytes); }
-        if let Some(ty) = types::Type::extended(oid) { return Ok(types::receive(ty, bytes)?); }
+        if let Some(element) = engine::element_parameter(oid) {
+            let _room = engine::memory::receiving(types::Type::Int8.array(), bytes)?;
+            return builtin_array(element,bytes);
+        }
+        if let Some(ty) = types::Type::extended(oid) {
+            let _room = engine::memory::receiving(ty, bytes)?;
+            return Ok(types::receive(ty, bytes)?);
+        }
     }
     let text = match format {
         0 => wire::binary::text(bytes)?,
@@ -562,6 +568,9 @@ impl<'a> Session<'a> {
         if let Some(Statement::Fetch { name, is_move: false, .. }) = &p.statement {
             return Ok(Arc::new(self.batch.cursors().columns(name)));
         }
+        if let Some(Statement::Execute(id, _)) = &p.statement {
+            return Ok(Arc::new(self.statements.get(id).and_then(|p| p.desc.columns.clone())));
+        }
         Ok(Arc::new(p.desc.columns.clone()))
     }
 
@@ -578,21 +587,23 @@ impl<'a> Session<'a> {
     }
 
     fn prepare(&mut self, name: String, statement: Option<Statement>, types: &[u32], source: Option<&str>) -> Result<(), SqlError> {
-        if !name.is_empty() && self.statements.contains_key(&name) {
-            return Err(SqlError::new("42P05", format!("prepared statement \"{}\" already exists", name)));
-        }
         let desc = match &statement {
             Some(stmt) => {
                 self.check(stmt)?;
                 if let Statement::Execute(id, _) = stmt {
-                    let p = self.statements.get(id).ok_or_else(|| absent(id))?;
-                    Description { parameters: types.to_vec(), columns: p.desc.columns.clone() }
+                    // Whether there is such a statement counts when it runs.
+                    let columns = self.statements.get(id).and_then(|p| p.desc.columns.clone());
+                    Description { parameters: types.to_vec(), columns }
                 } else {
                     self.batch.describe(stmt, types)?
                 }
             }
             None => Description { parameters: types.to_vec(), columns: None },
         };
+        // An error in the statement itself comes first.
+        if !name.is_empty() && self.statements.contains_key(&name) {
+            return Err(SqlError::new("42P05", format!("prepared statement \"{}\" already exists", name)));
+        }
         let runs: Arc<std::sync::atomic::AtomicU64> = Default::default();
         self.batch.statements().insert(&name, engine::PreparedRow { statement: self.text.clone(),
             prepared: engine::micros().unwrap_or(0), parameters: desc.parameters.clone(),
@@ -615,15 +626,6 @@ impl<'a> Session<'a> {
                 b.values.len(), b.statement, oids.len())).into());
         }
         let columns = self.columns(&p)?;
-        let count = (*columns).as_ref().map_or(0, |c| c.len());
-        if b.results.len() > 1 && b.results.len() != count {
-            return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count)).into());
-        }
-        for &code in &b.results {
-            if code != 0 && code != 1 {
-                return Err(SqlError::new("22023", format!("unsupported format code: {}", code)).into());
-            }
-        }
         let mut values = Vec::new();
         for (i, (&oid, bytes)) in oids.iter().zip(&b.values).enumerate() {
             values.push(match bytes {
@@ -647,6 +649,16 @@ impl<'a> Session<'a> {
                 }
             });
         }
+        // What returns no rows takes any formats. A bad value is told first.
+        let count = (*columns).as_ref().map(|c| c.len());
+        if b.results.len() > 1 && count.map_or(false, |n| n != b.results.len()) {
+            return Err(SqlError::new("08P01", format!("bind message has {} result formats but query has {} columns", b.results.len(), count.unwrap_or(0))).into());
+        }
+        for &code in b.results.iter().filter(|_| count.is_some()) {
+            if code != 0 && code != 1 {
+                return Err(SqlError::new("22023", format!("unsupported format code: {}", code)).into());
+            }
+        }
         self.portals.insert(b.portal, Portal { columns, prepared: p, formats: b.results, values, next: 0, result: None, pin: None });
         Ok(())
     }
@@ -657,7 +669,8 @@ impl<'a> Session<'a> {
         use sql::lexer::TokenKind;
         let p = Arc::clone(self.statements.get(id).ok_or_else(|| absent(id))?);
         let count = p.desc.parameters.len();
-        if args.len() != count {
+        // PostgreSQL doesn't look at the arguments of one without parameters.
+        if count > 0 && args.len() != count {
             return Err(SqlError::new("42601", format!("wrong number of parameters for prepared statement \"{}\"", id))
                 .with_detail(format!("Expected {} parameters but got {}.", count, args.len())));
         }
@@ -715,6 +728,11 @@ impl<'a> Session<'a> {
                 // PostgreSQL also prepares the implicit block of a query
                 // string with several statements, after a warning.
                 let implicit = self.batch.status == b'I' && self.batch.implicit_block;
+                // As the first statement it has nothing to prepare yet.
+                if implicit && !self.batch.pending() {
+                    self.batch.note_statement(stmt, stream, source, None)?;
+                    self.batch.acquire()?;
+                }
                 if implicit {
                     let warning = SqlError::new("25P01", String::from("there is no transaction in progress"));
                     wire::put_notice(out, &diagnostic("WARNING", &warning, ""));
@@ -921,6 +939,8 @@ impl<'a> Session<'a> {
     /// under the installer lease if a private write is refused.
     fn copy_from(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, stmt: &Statement, text: &str,
                  mode: Option<&str>, spec: &sql::CopyStatement, context: &mut Option<String>) -> Result<usize, Failure> {
+        // Nobody waits until this client has sent its rows.
+        if !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
         let mut rows = copy::receive(socket(stream)?, out, &mut self.batch, spec, context)?;
         let mut retried = false;
         let mut reruns = 0u32;
@@ -959,7 +979,8 @@ impl<'a> Session<'a> {
         // Each rerun has one more of the names that it defines.
         let mut reruns = 0u32;
         loop {
-            self.batch.note_statement(stmt, stream, text, mode)?;
+            let given = match &params { Some(p) if args.is_none() => p.values.as_slice(), _ => &[] };
+            self.batch.note_given(stmt, stream, text, mode, given)?;
             self.batch.acquire()?;
             let form = params.as_ref().and_then(|p| p.form);
             let kept = params.as_ref().and_then(|p| p.of)
@@ -1015,7 +1036,11 @@ impl<'a> Session<'a> {
             self.border.done(out);
             // No later answer ends the transaction of a statement by itself but
             // the one that these rows belong to.
-            if out.len() >= OUTPUT_LIMIT && self.batch.status == b'I' { self.batch.confirm()?; }
+            if out.len() >= OUTPUT_LIMIT {
+                // Nobody waits until a slow client has taken the rows, or for the sync.
+                if self.batch.status == b'I' || !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
+                if self.batch.status == b'I' { self.batch.confirm()?; }
+            }
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
             count = count.saturating_add(1);
@@ -1030,6 +1055,10 @@ impl<'a> Session<'a> {
             wire::put_command_complete(out, &format!("SELECT {}", count));
         } else if !simple && result.tag.starts_with("FETCH ") {
             wire::put_command_complete(out, &format!("FETCH {}", count));
+        } else if let Some((verb,_)) = result.tag.rsplit_once(' ').filter(|_| !simple && result.columns.is_some()
+            && ["INSERT ","UPDATE ","DELETE ","MERGE "].iter().any(|t| result.tag.starts_with(t))) {
+            // Of RETURNING, too, only the rows of this Execute count.
+            wire::put_command_complete(out, &format!("{} {}", verb, count));
         } else {
             wire::put_command_complete(out, &result.tag);
         }
@@ -1103,10 +1132,12 @@ impl<'a> Session<'a> {
         match msg {
             Frontend::Query(text) => {
                 self.statements.remove("");
-                self.portals.remove("");
+                if !text.trim_ascii().is_empty() { self.portals.remove(""); }
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
                 if self.repeat(stream, out)? { return Ok(()); }
+                // For as long as the statements live.
+                let _room = engine::memory::stating(&self.text)?;
                 let (statements, texts, deferred) = match sql::parse_in(&self.text, Some(&self.batch.settings.database)) {
                     Ok(statements) => {
                         // Classify each statement by its own text. If the lexical
@@ -1129,6 +1160,7 @@ impl<'a> Session<'a> {
                 }
                 let mut texts = texts.into_iter();
                 let multi = statements.len() > 1 || deferred.is_some();
+                self.batch.look_ahead(statements.get(1..).unwrap_or_default());
                 let mut statements = statements.iter().peekable();
                 while let Some(stmt) = statements.next() {
                     self.batch.implicit_block = multi;
@@ -1145,6 +1177,7 @@ impl<'a> Session<'a> {
                 self.registry.running(self.batch.settings.pid, &text);
                 self.text = self.conforming(text, out)?;
                 if name.is_empty() { self.statements.remove(""); }
+                let _room = engine::memory::stating(&self.text)?;
                 let mut stmts = sql::parse_in(&self.text, Some(&self.batch.settings.database))?;
                 if stmts.len() > 1 {
                     return Err(SqlError::new("42601", String::from("cannot insert multiple commands into a prepared statement")).into());
@@ -1160,6 +1193,7 @@ impl<'a> Session<'a> {
                 if statement {
                     let p = self.statements.get(&name).cloned().ok_or_else(|| absent(&name))?;
                     let columns = self.columns(&p)?;
+                    if let Some(stmt) = p.statement.as_ref().filter(|_| columns.is_some()) { self.check(stmt)?; }
                     wire::put_parameters(out, &p.desc.parameters);
                     describe(out, &columns, &[]);
                 } else if let Some(p) = self.portals.get(&name) {
@@ -1173,6 +1207,13 @@ impl<'a> Session<'a> {
                     return self.execute_cursor(stream, out, &name, limit);
                 };
                 let prepared = &p.prepared;
+                // What returned no rows ran as a whole, and can't run again.
+                if p.result.as_ref().map_or(false, |r| r.columns.is_none()) {
+                    if let Some(stmt) = &prepared.statement { self.check(stmt)?; }
+                    let e = SqlError::new("55000", format!("portal \"{}\" cannot be run", name));
+                    self.portals.insert(name, p);
+                    return Err(e.into());
+                }
                 self.registry.running(self.batch.settings.pid, &prepared.text);
                 // Its memory serves again, unless a huge statement left it behind.
                 if self.text.capacity() > 65536 { self.text = String::new(); }
@@ -1184,12 +1225,22 @@ impl<'a> Session<'a> {
                         let params = Supplied { types: prepared.desc.parameters.as_slice(), values: std::mem::take(&mut p.values), of: Some(&**prepared), form: None };
                         prepared.runs.fetch_add(1,Ordering::Relaxed);
                         self.batch.capture_portal = limit > 0;
-                        let result = self.run(stream, out, stmt, &prepared.text, Some(params));
+                        // These would commit what ran since the last Sync.
+                        let pipelined = self.batch.status == b'I' && self.batch.pending();
+                        self.batch.implicit_block = pipelined && matches!(stmt, Statement::Maintenance { vacuum: true, .. }
+                            | Statement::Routine(_) | Statement::CreateIndex(_) | Statement::DropIndex(..) | Statement::Reindex(_) | Statement::Cluster(_));
+                        let mut result = self.run(stream, out, stmt, &prepared.text, Some(params));
+                        if let (true, Err(Failure::Sql(e))) = (pipelined, &mut result) {
+                            if let Some(what) = e.message.strip_suffix(" cannot run inside a transaction block") {
+                                e.message = format!("{} cannot be executed within a pipeline", what);
+                            }
+                        }
+                        self.batch.implicit_block = false;
                         self.batch.capture_portal = false;
                         p.pin = self.batch.portal_pin.take();
                         let result = result?;
                         // DDL may also have run between Bind and Execute.
-                        if !matches!(stmt, Statement::Fetch { .. }) { prepared.check_columns(&result.columns)?; }
+                        if !matches!(stmt, Statement::Fetch { .. } | Statement::Execute(..)) { prepared.check_columns(&result.columns)?; }
                         p.result = Some(result);
                     }
                     if let Some(result) = &p.result {
@@ -1334,6 +1385,14 @@ impl Session<'_> {
     fn idle(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>) -> Response {
         let patience = self.batch.settings.patience(self.batch.status != b'I')?;
         let mut waited = Duration::ZERO;
+        if let Some(hold) = self.batch.holds_up() {
+            let hold = patience.map_or(hold,|(limit,..)| hold.min(limit));
+            if hold.is_zero() { if socket(stream)?.buffered() { return Ok(()); } }
+            else if socket(stream)?.wait(hold)? { return Ok(()); }
+            waited = hold;
+            // The next statement tells what went wrong here.
+            let _ = self.batch.step_aside();
+        }
         let mut slim = false;
         loop {
             let pid = self.batch.settings.pid;

@@ -25,7 +25,7 @@ mod tzif;
 mod zones;
 pub use zones::{set_zone_directory, zone_abbrevs, zone_names};
 pub use construct::{make_date, make_time, make_timestamp, make_timestamptz, to_timestamp, from_unix_micros};
-pub use interval::{make_interval, parse_interval};
+pub use interval::{make_interval, parse_interval, parse_interval_as};
 use construct::local_stamp;
 use interval::{interval, unit};
 use parse::syntax;

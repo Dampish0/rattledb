@@ -48,9 +48,9 @@ const FEW: i64 = 200_000;
 /// looks that a thread for each session answers sooner, for not much more.
 const MANY: i64 = 24;
 const STILL: i64 = 12;
-/// How long a reader sleeps at a time, and how late the system may wake it
-/// up, in nanoseconds. Usually that is 50,000.
-const NAP: Duration = Duration::from_micros(20);
+/// How long a reader sleeps at a time, in microseconds, and how late the system
+/// may wake it up, in nanoseconds. Usually that is 50,000.
+const NAP: u64 = 20;
 const SLACK: &str = "1000";
 /// How many reads in a row a session has to have done, at first and at most.
 /// It is more each time that lending didn't pay, which is with fewer than
@@ -359,7 +359,7 @@ impl Reader {
                     self.part(1);
                 } else { at = at.saturating_add(1); }
             }
-            if heard == 0 { thread::sleep(NAP); }
+            if heard == 0 { thread::sleep(Duration::from_micros(NAP)); }
             if let Some(busy) = load.look(now) {
                 self.busy.store(busy, Ordering::Relaxed);
                 if busy { self.share(readers, &mut seats); }

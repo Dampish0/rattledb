@@ -99,7 +99,7 @@ A clean stop leaves nothing to recover.
 | Pool | Default | Set with |
 |---|---|---|
 | Snapshot images: tables that readers use without waiting for writers | An eighth of the machine's memory or of the container's limit, at least 256 MB | `RATTLEDB_SNAPSHOT_BYTES`, in bytes |
-| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
+| Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk, and an eighth of that for packed columns | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
 | Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
 
@@ -108,9 +108,13 @@ snapshot pool and its scratch file together, readers and writers don't wait
 for each other.** It is fastest when the data in use fits in the pool; the
 rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
-through the buffer pool, its readers wait for writers, and a long REPEATABLE
-READ transaction, such as `pg_dump`, holds up every writer. Give the pool more
-than the size of the data in use, and the file room for the rest. A row takes
+through the buffer pool. There, statements that read or write rows [take
+turns](mvcc.md#without-an-image), a transaction that has written holds up all
+others until it ends (not for the sync of its log, which many commits share), and
+so does `pg_dump`. A REPEATABLE READ transaction that
+pauses for more than 100 ms beside writers fails with `40001`. Give the pool
+more than the size of the data in use, and the file room for the rest, but no
+more than the disk can spare: the tables and the log need room to grow. A row takes
 80 to 100 bytes beside its values, and about 45 for each index with a short
 key: a million rows of 100 bytes with an index on an `integer` take 240 MB.
 Leave room beside the pool: after a bulk load or many scattered updates the
@@ -226,6 +230,7 @@ uses against the [compatibility list](compat.md).
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |
+| `XX001` with "The page was changed at … but the write-ahead log ended at …", and a line about a lost end in the server's log | The end of `wal/` is gone or damaged: a file was removed, or the disk lost what it had confirmed. Commits are missing, and the data files can contradict each other. Restore a backup, and look at the disk ([details](wal.md#a-log-that-lost-its-end)) |
 | The disk fills with WAL | `pg_stat_archiver`, replication slots |
 
 Report anything else in the [issue tracker](https://github.com/Dampish0/rattledb/issues),

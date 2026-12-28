@@ -150,7 +150,16 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::Call(name,args) => {
             if let Some(value) = crate::quick::call(engine,name,args,b.ty,row,aggregates)? { return Ok(value); }
             let mut values = Vec::with_capacity(args.len());
-            for a in args { values.push(eval(engine,a,row,aggregates)?); }
+            let mut held = crate::memory::Arguments::new(&engine.engine.memory);
+            for a in args {
+                let v = eval(engine,a,row,aggregates)?;
+                held.hold(&v)?;
+                values.push(v);
+            }
+            // These make much of little.
+            if held.bytes() != 0 || matches!(name.as_str(), "#extarray_fill" | "#extformat") {
+                engine.engine.room(crate::memory::made_bytes(name,&values,b.ty,held.bytes()))?;
+            }
             if matches!(name.as_str(), "#identity" | "nextval" | "setval" | "currval" | "lastval" | "pg_get_serial_sequence") {
                 return engine.engine.counter(name,&values,args.first().map_or(b.pos, |a| a.pos));
             }
@@ -323,8 +332,11 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             Ok(Value::Bool(distinct != *negated))
         }
         Kind::Concat(l, r) => {
+            let mut held = crate::memory::Arguments::new(&engine.engine.memory);
             let lv = eval(engine, l, row, aggregates)?;
+            held.hold(&lv)?;
             let rv = eval(engine, r, row, aggregates)?;
+            held.hold(&rv)?;
             match (lv, rv) {
                 (Value::Text(mut a), Value::Text(c)) => {
                     types::within(a.len().saturating_add(c.len()))?;
@@ -445,8 +457,22 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         }
         Kind::Func(func, args) => {
             let mut values = Vec::new();
+            let mut held = crate::memory::Arguments::new(&engine.engine.memory);
             for arg in args {
-                values.push(eval(engine, arg, row, aggregates)?);
+                let v = eval(engine, arg, row, aggregates)?;
+                held.hold(&v)?;
+                values.push(v);
+            }
+            use crate::functions::Builtin;
+            let name = match func {
+                Func::Builtin(Builtin::Repeat) => "repeat",
+                Func::Builtin(Builtin::Lpad) => "lpad",
+                Func::Builtin(Builtin::Rpad) => "rpad",
+                Func::Builtin(Builtin::Replace) if held.bytes() != 0 => "replace",
+                _ => "",
+            };
+            if held.bytes() != 0 || !name.is_empty() {
+                engine.engine.room(crate::memory::made_bytes(name, &values, b.ty, held.bytes()))?;
             }
             if let Func::Replication(name) = func {
                 return operation(engine.engine, name, &values);
@@ -454,6 +480,19 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             function(*func, values, &engine.engine.settings).and_then(types::sized)
         }
     }
+}
+
+/// The values of `items`, which become one row. The large ones count until
+/// it is whole, for they are held together.
+pub(crate) fn each<'a>(engine: &crate::Execution, items: impl Iterator<Item = &'a Bound>, row: &[Value], aggregates: &[Value]) -> Result<Vec<Value>, SqlError> {
+    let mut held = crate::memory::Arguments::new(&engine.engine.memory);
+    let mut values = Vec::with_capacity(items.size_hint().0);
+    for b in items {
+        let v = eval(engine, b, row, aggregates)?;
+        held.hold(&v)?;
+        values.push(v);
+    }
+    Ok(values)
 }
 
 /// Keep signal checks and replication administration off the recursive
@@ -1028,7 +1067,7 @@ impl Accumulator {
     pub fn finish(self) -> Result<Value,SqlError> {
         Ok(match self {
             Accumulator::Collect(ty,a,_) => match a.finish() {
-                Some(x) => Value::Array(ty.element().ok_or_else(crate::scalar::bad)?,Box::new(x)),
+                Some(x) => Value::Array(ty.element().ok_or_else(crate::scalar::bad)?,std::sync::Arc::new(x)),
                 None => Value::Null,
             },
             Accumulator::Bytes(b) => b.map(Value::Bytea).unwrap_or(Value::Null),

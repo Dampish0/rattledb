@@ -133,13 +133,17 @@ holds their row locks. The records are read and their locks taken before
 the server accepts connections, and again when a standby is promoted.
 
 A transaction on the private path keeps its log as it is. One that went
-to the serialized path (`DO`, a very large write) has its
-physical changes undone at PREPARE and keeps the same logical log, built
-from its command journal. It holds exclusive writer admission until it
-is finished, so every other writer of the database waits. It also gets a
-new transaction ID at COMMIT PREPARED: the rows' `xmin` differs from
-`pg_prepared_xacts.transaction`. A transaction that changed definitions
-cannot be prepared (`0A000`).
+to the serialized path (a very large write) has its physical changes undone
+at PREPARE and keeps the same logical log, built from its command journal.
+It holds exclusive writer admission until it is finished, so every other
+writer of the database waits. It also gets a new transaction ID at COMMIT
+PREPARED: the rows' `xmin` differs from `pg_prepared_xacts.transaction`.
+
+A transaction cannot be prepared (`0A000`, and it rolls back) if it changed
+definitions, or made, removed or extended a large object by a page, or if it
+ran an UPDATE on the serialized path. The command journal doesn't name the
+index entries that an update kept because its row stayed in place, and a
+replay may have to move that row.
 
 Serializable predicate locks are kept in memory. After a restart a
 prepared serializable transaction keeps its row and table locks, but new
@@ -379,8 +383,9 @@ keep that invisible:
 This holds for commits that only wrote rows, in groups or alone. All others,
 which drain the queue first, keep their locks until they are published: changes
 of definitions, VACUUM and ANALYZE, two-phase commits, commits with
-notifications, those on the serialized path or without an image, and all on a
-standby. [Transaction locks](locks.md#when-locks-go) says which locks go.
+notifications, those on the serialized path, and all on a standby.
+[Transaction locks](locks.md#when-locks-go) says which locks go. A database
+[without an image](#commits-without-an-image) has its own way.
 
 To all others the transaction ID of an unsettled commit is in progress, in
 `pg_current_snapshot()` as in `pg_xact_status()`. To a transaction whose snapshot
@@ -494,8 +499,8 @@ database whose relations take up to 32 MB gets its image before that, and so
 does one with prepared transactions. The image of a larger one is made in the
 background, one database after the other. Until it is there, single statements
 take the way of a database without an image: one after the other, under the
-installer lease. `BEGIN` waits for the image, up to a minute, because a block
-would keep everyone else out until it ends. So does a change of definitions
+installer lease. The first statement of a block that needs rows waits for the
+image, up to a minute. So does a change of definitions
 that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
 without one it locks all definitions, and if an open block has read by then,
 everyone would wait behind it for that block. A database that `CREATE DATABASE`
@@ -542,10 +547,21 @@ leaf in it has a CRC-32C. One that can't be read back fails the statement with
 Published leaves never change, so each is written at most once. Changes
 of open transactions always stay in memory.
 
-A database that doesn't fit the budget and the file together reads through
-the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). Its
-readers wait for writers, and an open REPEATABLE READ transaction holds up
-every writer until it ends.
+Packed columns, which reports read instead of rows, may keep an eighth of the
+budget when memory is short, and don't go with the rows. The rest of them goes
+to a second scratch file of the same kind, which takes at most an eighth of
+what the first one may take, in addition to it
+([packed arrays](columns.md#when-memory-is-short)). One that is damaged, or for
+which there is no room, is made again from the rows.
+
+The file isn't larger by default because it takes room from the tables. On a
+full disk an image that finds no room is given up and commits go on, but the
+file keeps what it has: the tables and the log then run out of space that much
+sooner, and a server that can't write those has to be restarted. So raise the
+limit only by what the disk can spare.
+
+A database that doesn't fit the budget and the file together goes on [without
+an image](#without-an-image).
 
 The cap charges what the leaves take in memory and each root's own maps.
 A leaf keeps the bytes of its rows of up to 1 KiB one after the other in
@@ -596,6 +612,75 @@ leaves immediately. No background scan is required. VACUUM runs through
 the installer and advances an empty decision, forcing retirement of the
 previous root. Other read-only installer commits do not advance it. Shutdown logs peak live charges and peak RR pin charges.
 Two RR sessions holding the same cut are charged separately in the latter.
+
+## Without an image
+
+A database that has outgrown the budget and the scratch file is read through
+the buffer pool (`--buffers`, in pages of 8 kB, 128 MB by default). The store
+has only the newest state of each row, so one session at a time works with it,
+the one with the installer lease: a statement that reads rows waits for other
+statements and for open transactions that have written. These don't hold
+anybody up and wait for nobody:
+
+- **Statements that read no table**, such as `BEGIN`, `SET`, `SELECT 1` or a
+  look at `pg_stat_activity`. They run on a hollow snapshot
+  (`store/hollow.rs`), which has a commit number and the transactions that ran
+  then, but no relations. A statement that turns out to need rows, in a function
+  for example, is denied and runs again with the lease.
+- **Transactions that have only read, while they wait for their client.** They
+  step aside (`rattled/vacant.rs`): the transaction gives the lease back, goes
+  on with a hollow snapshot and takes the lease again for its next statement.
+  At READ COMMITTED that happens at once. At REPEATABLE READ and SERIALIZABLE
+  it happens after 100 ms without a statement, and if somebody has committed
+  by the next one, that fails with `40001`, because the rows that it should
+  see are gone. So a report whose statements follow each other gets through,
+  and one that pauses beside writers doesn't.
+
+A transaction that has written keeps the lease until it ends, and so does one
+that has locked rows or tables. A client that is slow to take a large result
+holds up others at REPEATABLE READ, and at every level with `COPY TO`.
+
+Waiting for the lease ends with `statement_timeout`, a cancel or the end of
+the connection. Before the first statement of a transaction waits, it has the
+pages loaded that its condition points to, if that is of the form `key = value`
+(`engine/sought.rs`, `store/ahead.rs`). That needs no lease, so many sessions do
+it at a time. The same goes for all statements of one message, up to 64 of
+them. Statements that come when the transaction has the lease read from the disk
+with it: the server hears of them only when it can't give the lease back any
+more.
+
+`tests/clients/vacant.py` tests all this with a budget of 1 MiB.
+
+### Commits without an image
+
+They give the lease back before their sync too, so that one sync covers many.
+What makes that invisible is simpler than [with an
+image](#locks-go-before-the-sync): rows are read only from the store, and only
+with the lease, so whoever reads sees every commit that is in the log.
+
+1. **Whoever takes the lease for rows remembers how far the log went**
+   (`Shared::enter_rows`). That is its floor, a hollow snapshot with the number
+   of the newest commit and the end of its record. The answer that ends the
+   transaction waits until the disk has the log up to there. That holds for a
+   query by itself as well, for ROLLBACK, and for an error such as a duplicate
+   key or a `40001`. Large results of a query by itself wait before their first
+   part leaves. The wait is without the lease.
+2. **A commit that only wrote rows** queues behind the others, gives back the
+   lease and its place among the writers, and then waits for the sync. Its other
+   locks, such as those of LOCK TABLE, stay until then. The rows of the store
+   have no locks: whoever changes one has the lease.
+3. **Everything else follows only what is published**: changes of definitions,
+   VACUUM, two-phase commits, commits with notifications, SERIALIZABLE
+   transactions and backups drain the queue first, with the lease. A
+   SERIALIZABLE commit itself doesn't hold up others.
+4. **An image only comes after a drain.** So the commits that wait have all an
+   image or none of them has one, and who finds a published image finds in it
+   whatever was seen without one.
+5. **If the sync fails**, all databases go offline as with an image, and everyone
+   whose floor waits for it gets the error.
+
+`tests/crash/unsynced.py` cuts the log off after each kill where the last sync
+ended, and compares what is left with what clients were told.
 
 ## Reproduction
 

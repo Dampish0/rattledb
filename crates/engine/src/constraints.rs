@@ -219,11 +219,13 @@ impl Engine {
         let oid = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.catalog_oid()?;
         t.rules.push(Rule { oid,name:name.clone(),test,valid:false,alone });
         t.rules.sort_by(|a,b| a.name.cmp(&b.name));
-        if !invalid { self.validate_rule(t,&name)?; }
+        if !invalid { self.validate_rule(t,&name,false)?; }
         Ok(())
     }
 
-    pub(super) fn validate_rule(&self, t: &mut Table, name: &str) -> Result<(),SqlError> {
+    /// Test a constraint on the rows that are there. `known` says that it
+    /// has held for all new ones since it was added as NOT VALID.
+    pub(super) fn validate_rule(&self, t: &mut Table, name: &str, known: bool) -> Result<(),SqlError> {
         let i = t.rules.iter().position(|r| r.name == name).ok_or_else(|| missing(name,t))?;
         let rule = t.rules.get(i).ok_or_else(no_transaction)?;
         if rule.valid { return Ok(()); }
@@ -239,7 +241,7 @@ impl Engine {
                     self.check_cancel()?;
                     if matches!(eval(&exec,&bound,&row,&[])?,Value::Bool(false)) { return Err(violated()); }
                 }
-            } else {
+            } else if !self.all_pass(t,&bound)? {
                 let mut keep = vec![false; t.columns.len()];
                 if !query::mark_columns(&bound,&mut keep) { keep.clear(); }
                 self.tx()?.visit_wanted(t.oid,&keep,|_,row| {
@@ -252,13 +254,31 @@ impl Engine {
             t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
             return Ok(());
         }
-        let rows = t.scan(&self.tx()?,self.cancel.as_deref())?;
-        for (_,row) in rows {
-            self.check_cancel()?;
-            if let Test::Foreign(f) = &rule.test { self.check_foreign(t,&row,f,name)?; }
+        if let Test::Foreign(f) = &rule.test {
+            if !self.keeps_keys(t,f,known)? {
+                for (_,row) in t.scan(&self.tx()?,self.cancel.as_deref())? {
+                    self.check_cancel()?;
+                    self.check_foreign(t,&row,f,name)?;
+                }
+            }
         }
         t.rules.get_mut(i).ok_or_else(no_transaction)?.valid = true;
         Ok(())
+    }
+
+    /// Whether one query shows that all rows of `t` keep a foreign key. The
+    /// rows that it finds in the other table must be there when this commits.
+    /// A new constraint keeps out whoever would change that table, as in
+    /// PostgreSQL. One that is `known` is tested by them as well: who deletes a
+    /// row there looks for the rows here that refer to it.
+    fn keeps_keys(&self, t: &Table, f: &Foreign, known: bool) -> Result<bool,SqlError> {
+        if f.parent != t.key() {
+            let parent = self.tables.get(&f.parent).ok_or_else(no_transaction)?;
+            if parent.part.key.is_some() { return Ok(false); }
+            if known { self.tx()?.relation(parent.oid,locks::ROW_SHARE,locks::WAIT,&parent.name)?; }
+            else { self.change_table(parent,locks::DEFINE,false)?; }
+        }
+        self.all_refer(t,f)
     }
 
     /// Test the checks of `t` on a new row. `known` is the statement's own.
@@ -716,7 +736,7 @@ impl Engine {
                 let parent = if f.parent == t.key() { &*t } else { self.tables.get(&f.parent).ok_or_else(no_transaction)? };
                 self.comparable(name,t,&slots(t,&f.columns)?,parent,&slots(parent,&f.keys)?)?;
             }
-            if valid { self.validate_rule(t,name)?; }
+            if valid { self.validate_rule(t,name,false)?; }
         }
         if others.is_empty() { return Ok(()); }
         self.keep_table(t.clone())?;
@@ -725,7 +745,7 @@ impl Engine {
             self.comparable(&rule,&c,&slots(&c,&f.columns)?,t,&slots(t,&f.keys)?)?;
             let Some(r) = c.rules.iter_mut().find(|r| r.name == rule) else { continue; };
             // Only the check matters; the constraint of the other table stays as it is.
-            if std::mem::take(&mut r.valid) { self.validate_rule(&mut c,&rule)?; }
+            if std::mem::take(&mut r.valid) { self.validate_rule(&mut c,&rule,false)?; }
         }
         Ok(())
     }
@@ -1003,7 +1023,7 @@ impl Engine {
         if let Err(e) = self.recheck(false).and_then(|_| self.fire_events(false)) { self.timing.state().modes = saved; return Err(e); }
         self.timing.checked();
         let mut result = QueryResult::command("SET CONSTRAINTS".to_string());
-        if !self.explicit {
+        if !self.explicit && !self.implicit_block && !self.stack.nested() {
             result = result.with_notice("WARNING",SqlError::new("25P01","SET CONSTRAINTS can only be used in transaction blocks".to_string()));
         }
         Ok(result)

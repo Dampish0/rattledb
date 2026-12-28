@@ -13,9 +13,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 mod strips;
-pub(crate) use strips::Run;
+pub(crate) use strips::{Haste, Run};
 pub use strips::{Hints, Whole};
-use strips::Strips;
+use strips::{Lists, Rack, Slot, Strips, STRIPS};
 
 fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_,T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -288,8 +288,14 @@ fn pack<T: Entry>(items: &mut Vec<T>, room: usize) {
         }
         e.put(Bytes::part(none.clone(),0,len));
     }
-    let mut left = all.as_slice();
-    let mut rest = items.as_mut_slice();
+    spread(items,&all,&none,&mut old);
+}
+
+/// Give the short bytes of these entries, which lie one after the other in
+/// `all`, buffers that neighbors share. `old` has some that may be free.
+fn spread<T: Entry>(items: &mut [T], all: &[u8], none: &Arc<Vec<u8>>, old: &mut Vec<Arc<Vec<u8>>>) {
+    let mut left = all;
+    let mut rest = items;
     loop {
         let (mut count,mut size) = (0usize,0usize);
         for e in rest.iter() {
@@ -305,7 +311,7 @@ fn pack<T: Entry>(items: &mut Vec<T>, room: usize) {
         rest = more;
         let Some((these,others)) = left.split_at_checked(size) else { return; };
         left = others;
-        let of = if size == 0 { none.clone() } else { refill(&mut old,these) };
+        let of = if size == 0 { none.clone() } else { refill(old,these) };
         let mut from = 0usize;
         for e in some {
             let len = match e.bytes() { Some(b) if b.len() <= LONG => b.len(), _ => continue };
@@ -362,8 +368,6 @@ fn vector<T>(v: &Vec<T>) -> usize { block(v.capacity().saturating_mul(std::mem::
 pub(crate) enum Held {
     Rows(Weak<Leaf<RowEntry>>),
     Pairs(Weak<Leaf<PairEntry>>),
-    /// Columns of several leaves.
-    Strips(Weak<Strips<RowEntry>>),
 }
 
 /// What became of a leaf whose turn it was. `Full`: the file has no room for it.
@@ -371,13 +375,12 @@ enum Turn { Out, Stays, Full }
 
 impl Held {
     fn alive(&self) -> bool {
-        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0, Held::Strips(s) => s.strong_count() != 0 }
+        match self { Held::Rows(l) => l.strong_count() != 0, Held::Pairs(l) => l.strong_count() != 0 }
     }
     fn turn(&self, scratch: Option<&Scratch>) -> Turn {
         match self {
             Held::Rows(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
             Held::Pairs(l) => l.upgrade().map_or(Turn::Out, |l| l.turn(scratch)),
-            Held::Strips(s) => s.upgrade().map_or(Turn::Out, |s| s.turn()),
         }
     }
 }
@@ -396,12 +399,23 @@ pub(crate) struct Cache {
     pub(crate) scratch: Option<Arc<Scratch>>,
     ring: Mutex<Ring>,
     broken: AtomicBool,
+    /// The strips have a share of their own.
+    rack: Rack,
 }
 
 impl Cache {
     pub(crate) fn new(meter: Arc<Meter>, share: Arc<AtomicUsize>, scratch: Option<Arc<Scratch>>) -> Cache {
-        Cache { meter, share, scratch, ring: Mutex::default(), broken: AtomicBool::new(false) }
+        Cache { meter, share, scratch, ring: Mutex::default(), broken: AtomicBool::new(false), rack: Rack::default() }
     }
+
+    /// Strips go to this file and not to the one of the leaves, which has to
+    /// have room for an image.
+    pub(crate) fn stowing(mut self, file: Option<Arc<Scratch>>) -> Cache { self.rack.file = file; self }
+
+    pub(crate) fn stow(&self) -> Option<Arc<Scratch>> { self.rack.file.clone() }
+
+    /// The bytes that this file takes.
+    pub(crate) fn stowed(&self) -> u64 { self.rack.file.as_ref().map_or(0, |s| s.size()) }
 
     /// Whether a leaf could not be read back since the last time this was
     /// asked. The image that needs it has to be built again.
@@ -429,6 +443,8 @@ impl Cache {
     pub(crate) fn trim(&self) -> bool {
         if !self.over(0) { return true; }
         if self.scratch.is_none() { return false; }
+        // Strips that take more than their share go before any leaf.
+        self.rack.cut(self.share.load(Ordering::Relaxed) / STRIPS);
         // Once it is full, only leaves that it already holds can go, and a
         // reader doesn't look through all of them each time.
         let mut scratch = self.scratch.as_deref();
@@ -444,6 +460,8 @@ impl Cache {
                 Turn::Full => { scratch = None; left = left.min(4096); lock(&self.ring).held.push_back(leaf); }
             }
         }
+        // An image is worth more than all of them.
+        if self.over(0) { self.rack.cut(0); }
         !self.over(0)
     }
 }
@@ -863,6 +881,21 @@ impl<T: Entry> Leaf<T> {
         cache.enter(T::hold(this));
         cache.trim();
         Ok(items)
+    }
+
+    /// The entries for one look at them: those that aren't in memory don't
+    /// come back for it.
+    fn glimpse(&self) -> Result<Arc<Vec<T>>,SqlError> {
+        let mut body = lock(&self.body);
+        body.settle(&self.home.meter);
+        if let Some(items) = &body.items { return Ok(items.clone()); }
+        // The place is this leaf's as long as it lives.
+        let place = body.place;
+        drop(body);
+        let cache = self.home.cache.as_ref().ok_or_else(corrupt)?;
+        let read = cache.scratch.as_ref().ok_or_else(corrupt)?.read(place.ok_or_else(corrupt)?).and_then(decode);
+        if read.is_err() { cache.broken.store(true,Ordering::Relaxed); }
+        Ok(Arc::new(read?.0))
     }
 
     /// Forget the entries, unless they were read since the last turn.
@@ -1316,7 +1349,7 @@ struct Twig<T: Entry> {
     /// The same for how many they are.
     count: AtomicUsize,
     /// Columns of its leaves, or of some that it had before.
-    strips: Mutex<Option<Arc<Strips<T>>>>,
+    strips: Arc<Slot<T>>,
 }
 
 /// A twig is divided beyond this many leaves.
@@ -1340,19 +1373,19 @@ impl<T: Entry> Twig<T> {
         let charged = leaves.len().saturating_mul(24).saturating_add(64);
         meter.add(charged);
         Ok(Twig { last, newest, leaves: List::of(leaves), meter: meter.clone(), charged, bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX),
-            strips: Mutex::new(None) })
+            strips: Arc::default() })
     }
 
     /// `new` for leaves of which some were in the twig that had `strips`.
     fn heir(leaves: Vec<Arc<Leaf<T>>>, strips: &Option<Arc<Strips<T>>>, meter: &Arc<Meter>) -> Result<Twig<T>,SqlError> {
         let strips = strips.as_ref().filter(|s| s.knows(&leaves)).cloned();
         let mut twig = Twig::new(leaves,meter)?;
-        *inside(&mut twig.strips) = strips;
+        twig.strips = Slot::with(strips);
         Ok(twig)
     }
 
-    /// Its strips for a twig that takes over. A writer doesn't wait for them.
-    fn handed(&self) -> Option<Arc<Strips<T>>> { self.strips.try_lock().ok().and_then(|s| s.clone()) }
+    /// Its strips for twigs that divide its leaves.
+    fn handed(&self) -> Option<Arc<Strips<T>>> { self.strips.now() }
 
     /// What the entries weigh, in memory or not.
     fn bytes(&self) -> usize {
@@ -1377,11 +1410,13 @@ impl<T: Entry> Twig<T> {
         n
     }
 
-    /// A copy to change.
+    /// A copy to change. Both have the same place for their strips, so whoever
+    /// makes some makes them for both.
     fn follow(&self, meter: &Arc<Meter>) -> Twig<T> {
         meter.add(self.charged);
+        self.strips.passed();
         Twig { last: self.last.clone(), newest: self.newest, leaves: self.leaves.clone(), meter: meter.clone(), charged: self.charged,
-            bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX), strips: Mutex::new(self.handed()) }
+            bytes: AtomicUsize::new(usize::MAX), count: AtomicUsize::new(usize::MAX), strips: self.strips.clone() }
     }
 
     /// Take over what became of its leaves, of which there is at least one.
@@ -1410,14 +1445,16 @@ pub(crate) struct Pages<T: Entry> {
     twigs: Arc<List<Twig<T>>>,
     /// Keys in the leaves made here that `publish` hasn't handed out yet.
     made: Vec<T::Key>,
+    /// Lists of texts for its strips.
+    lists: Arc<Lists>,
 }
 
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone() } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new() } }
+    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default() } }
 }
 
 impl<T: Entry> Pages<T> {
@@ -2178,10 +2215,38 @@ impl<T: Entry> Cursor<'_,T> {
 /// image each. The images share them, so that nothing copies a key.
 #[derive(Default)]
 pub struct Keys {
-    /// Each with what it takes in memory.
-    parts: Vec<(Arc<Vec<PairEntry>>,usize)>,
+    parts: Vec<Part>,
     len: usize,
     bytes: usize,
+}
+
+struct Part {
+    items: Arc<Vec<PairEntry>>,
+    /// What it takes in memory.
+    held: usize,
+    /// What the entries weigh together (`Entry::weight`).
+    weight: usize,
+    /// The length of its keys, if all have the same.
+    even: Option<usize>,
+}
+
+/// How long the keys of one part are.
+pub(crate) struct Lengths<'a>(&'a Part);
+
+impl Lengths<'_> {
+    pub(crate) fn len(&self) -> usize { self.0.items.len() }
+
+    /// The length of the key at `at`, and of how many from there on.
+    #[inline]
+    pub(crate) fn run(&self, at: usize) -> (usize,usize) {
+        if let Some(len) = self.0.even { return (len,self.len().saturating_sub(at)); }
+        (self.0.items.get(at).map_or(0,|e| e.0.0.as_slice().len()),1)
+    }
+}
+
+impl From<Vec<(Vec<u8>,Tid)>> for Keys {
+    /// They are in rising order.
+    fn from(keys: Vec<(Vec<u8>,Tid)>) -> Keys { Keys::new(keys) }
 }
 
 impl Keys {
@@ -2252,23 +2317,108 @@ impl Keys {
 
     fn push(&mut self, mut part: Vec<PairEntry>) {
         let held = tidy(&mut part);
-        self.parts.push((Arc::new(part),held));
+        let first = part.first().map_or(0,|e| e.0.0.as_slice().len());
+        let even = part.iter().all(|e| e.0.0.as_slice().len() == first).then_some(first);
+        let weight = part.iter().fold(0usize,|n,e| n.saturating_add(e.weight()));
+        self.parts.push(Part { items: Arc::new(part),held,weight,even });
     }
 
-    pub(crate) fn len(&self) -> usize { self.len }
+    /// The lengths of the keys of each part.
+    pub(crate) fn lengths(&self) -> impl Iterator<Item=Lengths<'_>> { self.parts.iter().map(Lengths) }
+
+    /// `count` pairs from the one at `at` of the part `part` on.
+    pub(crate) fn stretch(&self, part: usize, at: usize, count: usize) -> Vec<(&[u8],Tid)> {
+        let mut some = Vec::with_capacity(count);
+        let mut at = at;
+        for p in self.parts.iter().skip(part) {
+            let left = count.saturating_sub(some.len());
+            if left == 0 { break; }
+            some.extend(p.items.iter().skip(at).take(left).map(|((key,tid),())| (key.as_slice(),*tid)));
+            at = 0;
+        }
+        some
+    }
+
+    /// The first and the last one of them. None if there are none.
+    pub(crate) fn ends(&self, mut part: usize, at: usize, count: usize) -> Option<((&[u8],Tid),(&[u8],Tid))> {
+        let first = self.parts.get(part)?.items.get(at)?;
+        let mut last = at.saturating_add(count.checked_sub(1)?);
+        loop {
+            let items = &self.parts.get(part)?.items;
+            if let Some(e) = items.get(last) { return Some(((first.0.0.as_slice(),first.0.1),(e.0.0.as_slice(),e.0.1))); }
+            last = last.saturating_sub(items.len());
+            part = part.saturating_add(1);
+        }
+    }
+
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn is_empty(&self) -> bool { self.len == 0 }
 
     /// The length of all keys together.
     pub(crate) fn bytes(&self) -> usize { self.bytes }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
-        self.parts.iter().flat_map(|part| part.0.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
+    /// All pairs in order.
+    pub fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
+        self.parts.iter().flat_map(|part| part.items.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
     }
 
     /// The pages of an image that has just these pairs.
     pub(crate) fn pages(&self, home: &Home) -> Result<Pages<PairEntry>,SqlError> {
         let mut builder = Builder::new();
-        for (part,held) in &self.parts { builder.share(part,*held,home)?; }
+        for part in &self.parts { builder.share(part,home)?; }
         builder.finish(home)
+    }
+}
+
+/// Puts keys that come in order into parts, without an allocation for each.
+pub(crate) struct KeysMaker {
+    all: Keys,
+    part: Vec<PairEntry>,
+    /// The keys of the part that need a buffer, except for very long ones.
+    room: Vec<u8>,
+    none: Arc<Vec<u8>>,
+}
+
+impl KeysMaker {
+    pub(crate) fn new(count: usize) -> KeysMaker {
+        KeysMaker { all: Keys { parts: Vec::with_capacity(count.div_ceil(ENTRIES / 2)),len: 0,bytes: 0 },
+            part: Vec::with_capacity(count.min(ENTRIES / 2)),room: Vec::new(),none: Arc::default() }
+    }
+
+    /// Add one of at most nine bytes (`Key::short`).
+    #[inline]
+    pub(crate) fn short(&mut self, mark: u8, rest: u64, len: usize, tid: Tid) { self.add(Key::short(mark,rest,len),len,tid); }
+
+    pub(crate) fn long(&mut self, key: &[u8], tid: Tid) {
+        let new = if Key::is_here(key.len()) || key.len() > LONG { Key::of(key) } else {
+            self.room.extend_from_slice(key);
+            Key::There(Bytes::part(self.none.clone(),0,key.len()))
+        };
+        self.add(new,key.len(),tid);
+    }
+
+    #[inline]
+    fn add(&mut self, key: Key, len: usize, tid: Tid) {
+        self.all.bytes = self.all.bytes.saturating_add(len);
+        self.all.len = self.all.len.saturating_add(1);
+        self.part.push(((key,tid),()));
+        if self.part.len() >= ENTRIES / 2 { self.flush(); }
+    }
+
+    fn flush(&mut self) {
+        if self.part.is_empty() { return; }
+        let mut part = std::mem::replace(&mut self.part,Vec::with_capacity(ENTRIES / 2));
+        if !self.room.is_empty() {
+            spread(&mut part,&self.room,&self.none,&mut Vec::new());
+            self.room.clear();
+        }
+        self.all.push(part);
+    }
+
+    pub(crate) fn done(mut self) -> Keys {
+        self.flush();
+        self.all
     }
 }
 
@@ -2282,6 +2432,17 @@ pub(crate) struct Builder<T: Entry> {
     /// The bytes of rows whose buffer is `pending`.
     room: Vec<u8>,
     pending: Arc<Vec<u8>>,
+}
+
+impl Builder<PairEntry> {
+    /// Add a leaf with pairs that others hold too.
+    fn share(&mut self, part: &Part, home: &Home) -> Result<(),SqlError> {
+        self.flush(home)?;
+        if let (Some(twig),Some(first)) = (self.pages.twigs.end(),part.items.first()) {
+            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
+        }
+        self.keep(Leaf::weighed(part.items.clone(),part.weight,part.held,0,home)?,home)
+    }
 }
 
 impl Builder<RowEntry> {
@@ -2333,14 +2494,6 @@ impl<T: Entry> Builder<T> {
         self.keep(leaf,home)
     }
 
-    /// Add a leaf with entries that others hold too.
-    fn share(&mut self, items: &Arc<Vec<T>>, held: usize, home: &Home) -> Result<(),SqlError> {
-        self.flush(home)?;
-        if let (Some(twig),Some(first)) = (self.pages.twigs.end(),items.first()) {
-            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
-        }
-        self.keep(Leaf::tidied(items.clone(),held,0,home)?,home)
-    }
 
     fn keep(&mut self, leaf: Leaf<T>, home: &Home) -> Result<(),SqlError> {
         // Nobody has read it, so it is the first to go.

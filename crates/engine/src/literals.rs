@@ -11,6 +11,8 @@ use super::*;
 pub(super) struct Literals {
     /// A literal's text and the text that replaces it.
     text: BTreeMap<usize,(String,String)>,
+    /// The same of those that name a user's text search configuration.
+    configurations: BTreeMap<usize,String>,
     /// The pin of each user function and operator that's called.
     calls: BTreeMap<usize,String>,
     /// The same of the operators alone, also by name: a BETWEEN has two at one place.
@@ -142,20 +144,37 @@ pub(super) fn uses(e:&sql::Expr) -> Vec<(u32,u32)> {
 }
 
 impl Literals {
-    /// `text` with a pin after each of its user operators, or nothing if it
-    /// has none. When these were noted, `lead` bytes stood before the text.
+    /// `text` with a pin after each of its user operators, and the OIDs of the
+    /// configurations that it names, or nothing if it has none of them. When these were noted, `lead` bytes stood before the text.
     pub(super) fn named(&self,text:&str,lead:usize) -> Result<Option<String>,SqlError> {
-        if self.pins.is_empty() { return Ok(None); }
+        if self.pins.is_empty() && self.configurations.is_empty() { return Ok(None); }
         let tokens=sql::lexer::tokenize(text)?;
         let mut out=String::new();
         let mut at=0usize;
         for (i,token) in tokens.iter().enumerate() {
-            out.push_str(text.get(at..token.end).ok_or_else(no_transaction)?);
+            let from=token.start.saturating_add(lead);
+            match (&token.kind,self.configurations.get(&from)) {
+                (sql::lexer::TokenKind::String(_),Some(oid)) => {
+                    out.push_str(text.get(at..token.start).ok_or_else(no_transaction)?);
+                    out.push_str(&format!("'{oid}'::regconfig"));
+                }
+                _ => out.push_str(text.get(at..token.end).ok_or_else(no_transaction)?),
+            }
             at=token.end;
             self.follow(&mut out,&tokens,i,token.start.saturating_add(lead));
         }
         out.push_str(text.get(at..).ok_or_else(no_transaction)?);
         Ok(Some(out).filter(|t|t!=text))
+    }
+
+    /// Note the configuration that `text` names, if it's nothing but a string.
+    pub(super) fn keep_configuration(&mut self,db:&Engine,text:&str,lead:usize) -> Result<(),SqlError> {
+        let tokens=sql::lexer::tokenize(text)?;
+        let mut kinds=tokens.iter().filter(|t|t.kind!=sql::lexer::TokenKind::Eof);
+        if let (Some(sql::lexer::Token { kind:sql::lexer::TokenKind::String(name),start,.. }),None)=(kinds.next(),kinds.next()) {
+            if let Some(pin)=db.configuration_pin(name)? { self.configurations.insert(start.saturating_add(lead),pin); }
+        }
+        Ok(())
     }
 
     /// Write the pins of what was noted at `pos`, the token `i`, unless they
@@ -168,6 +187,9 @@ impl Literals {
         }
     }
 }
+
+/// The call that reads the name of a configuration in a stored expression.
+pub(super) const KEPT_CONFIGURATION:&str="#ts:i:regconfig_kept";
 
 impl Engine {
     /// The text that means the same as `src` in any session, if `src` doesn't.
@@ -186,6 +208,17 @@ impl Engine {
             if let Some(found)=self.literals.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() {
                 found.text.insert(pos,(src.to_string(),text));
             }
+        }
+        Ok(())
+    }
+
+    /// Note a literal that names a user's text search configuration.
+    pub(super) fn note_configuration(&self,src:&str,pos:usize) -> Result<(),SqlError> {
+        if self.literals.try_borrow().map_err(|_|no_transaction())?.is_none() { return Ok(()); }
+        let Some(pin)=self.configuration_pin(src)? else { return Ok(()); };
+        if let Some(found)=self.literals.try_borrow_mut().map_err(|_|no_transaction())?.as_mut() {
+            found.configurations.insert(pos,pin.clone());
+            found.text.insert(pos,(src.to_string(),pin));
         }
         Ok(())
     }
@@ -432,6 +465,11 @@ impl Engine {
             if let Kind::Cast { operand,.. }=&b.kind {
                 if let (Kind::Const(Value::Text(s)),Type::Unknown)=(&operand.kind,operand.ty) {
                     if let Some(text)=self.exact(b.ty,s,operand.pos)? { texts.insert(operand.pos,text); }
+                }
+            }
+            if let Kind::Call(name,args)=&b.kind {
+                if let (KEPT_CONFIGURATION,Some(Bound { kind:Kind::Const(Value::Text(s)),pos,.. }))=(name.as_str(),args.first()) {
+                    if let Some(pin)=self.configuration_pin(s).map_err(|e|e.or_at(*pos))? { texts.insert(*pos,pin); }
                 }
             }
             nodes.extend(b.children());

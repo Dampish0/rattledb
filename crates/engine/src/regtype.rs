@@ -66,7 +66,9 @@ impl Engine {
         let builtin = if name == "char" { Some(18) } else if plain { type_oid(name) } else { None };
         let found = match builtin {
             Some(id) => if array { array_of(id) } else { Some(id) },
-            None => self.named(name).map(|(id,_)| id.saturating_add(u32::from(array))),
+            // The name of a table is also that of its row type.
+            None => self.named(name).map(|(id,_)| id.saturating_add(u32::from(array)))
+                .or_else(|| if array { None } else { self.relation_type(name) }),
         };
         let Some(id) = found else { return Ok(None); };
         // `bit` alone has a length of 1, and `character` too.

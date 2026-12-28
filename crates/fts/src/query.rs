@@ -9,7 +9,7 @@ use crate::vector::{weight_letter, Reader};
 use crate::{error, quote, read_word, MAX_WORD};
 
 /// The most nodes of one query.
-pub const MAX_ITEMS: usize = 65_536;
+pub const MAX_ITEMS: usize = 1_048_576;
 
 /// The largest distance that `<N>` takes.
 pub const MAX_DISTANCE: u16 = 16_384;
@@ -124,7 +124,7 @@ pub fn parse_with(
                     let (word, mut end) = read_word(&chars, at, true).ok_or_else(syntax)?;
                     if word.len() > MAX_WORD {
                         let message = "word is too long in tsquery";
-                        return Err(error(codes::SYNTAX_ERROR, &format!("{message}: \"{input}\"")));
+                        return Err(error(codes::PROGRAM_LIMIT_EXCEEDED, &format!("{message}: \"{input}\"")));
                     }
                     let mut weight = 0u8;
                     let mut prefix = false;
@@ -343,11 +343,17 @@ impl Query {
         out
     }
 
-    pub fn receive(bytes: &[u8]) -> Result<Query, SqlError> {
+    pub fn receive(bytes: &[u8]) -> Result<Query, SqlError> { Self::read(bytes, false) }
+
+    /// A query from a stored row. Operators and functions make longer ones
+    /// than input allows.
+    pub fn stored(bytes: &[u8]) -> Result<Query, SqlError> { Self::read(bytes, true) }
+
+    fn read(bytes: &[u8], stored: bool) -> Result<Query, SqlError> {
         let bad = || error(codes::INVALID_PARAMETER_VALUE, "invalid tsquery data");
         let mut reader = Reader { bytes, at: 0 };
         let count = reader.u32().ok_or_else(bad)? as usize;
-        if count > MAX_ITEMS {
+        if count > MAX_ITEMS && !stored {
             return Err(bad());
         }
         let mut items = Vec::new();
@@ -357,7 +363,7 @@ impl Query {
                     let weight = reader.u8().ok_or_else(bad)?;
                     let prefix = reader.u8().ok_or_else(bad)? != 0;
                     let word = reader.string().ok_or_else(bad)?;
-                    if weight > 15 || word.len() > MAX_WORD {
+                    if weight > 15 || (word.len() > MAX_WORD && !stored) {
                         return Err(bad());
                     }
                     Item::Val { word, weight, prefix }

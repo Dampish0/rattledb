@@ -408,6 +408,40 @@ impl Engine {
         Some((result,quiet))
     }
 
+    /// See `Spi::append`. The second answer is that of `known_value`. Only an
+    /// expression that has been worked out before is done like this.
+    pub(super) fn append_known(&mut self, text: &str, vars: &mut [Var], at: usize) -> Result<(bool,bool),SqlError> {
+        let Some(mut site) = self.frames.find_site(text,vars) else { return Ok((false,true)); };
+        let known = site.value && site.generation == self.plan_generation() && self.settings.rests_on(&site.basis)
+            && self.path.get_mut().is_none();
+        let done = if known { self.append_site(&mut site,vars,at) } else { Ok((false,true)) };
+        self.frames.keep_site(site);
+        done
+    }
+
+    fn append_site(&mut self, site: &mut Site, vars: &mut [Var], at: usize) -> Result<(bool,bool),SqlError> {
+        let no = Ok((false,true));
+        let plan = site.plan.clone();
+        let Some(Kind::Call(name,args)) = plan.leading().map(|b| &b.kind) else { return no; };
+        let [array,item] = args.as_slice() else { return no; };
+        let Kind::Param(n) = &array.kind else { return no; };
+        let place = n.saturating_sub(1);
+        let own = site.sources.iter().any(|(i,s)| *i == place && matches!(s,Source::Variable(v) if *v == at));
+        if !own || name.trim_start_matches("#ext") != "array_append" || array.ty.element() != Some(item.ty) { return no; }
+        site.fill(vars);
+        let outside = std::mem::replace(&mut self.params,site.params.take());
+        let silent = quiet(item);
+        let item = if silent { self.quiet_value(item) } else { self.loud_value(item,site.calls) };
+        site.params = std::mem::replace(&mut self.params,outside);
+        site.drain();
+        let item = types::arrays::item(item?.1);
+        if let Some(Value::Array(_,a)) = vars.get_mut(at).map(|v| &mut v.value) {
+            // The variable has the only copy, unless something else took one.
+            if !Arc::get_mut(a).map_or(false,|a| a.put_last(&item)) { *a = Arc::new(a.append(item)?); }
+        }
+        Ok((true,silent))
+    }
+
     /// What `Spi::query` does for a plan that only works out an expression.
     pub(super) fn site_value(&mut self, site: &mut Site, vars: &[Var]) -> Result<(Type,Value),SqlError> {
         site.fill(vars);

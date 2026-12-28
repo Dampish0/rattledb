@@ -327,13 +327,13 @@ impl Txn {
     /// statements have taken newer ones. A writer has none, and a private
     /// writer's root must stay unshared.
     pub fn root(&self) -> Option<crate::SnapshotGuard> {
-        if self.private.enabled { None } else { self.snapshot.clone() }
+        if self.private.enabled { None } else { self.filled().cloned() }
     }
 
     /// Whether the relation exists for this transaction's reads.
     pub fn has_relation(&self, rel: u32) -> bool {
         match &self.snapshot {
-            Some(view) => view.has_relation(rel),
+            Some(_) => self.filled().map_or(false,|view| view.has_relation(rel)),
             None => self.shared().and_then(|db| { let s = db.lock()?; self.resolve(&s, rel) }).is_ok(),
         }
     }
@@ -647,7 +647,7 @@ impl Txn {
 
     pub fn open_index(&self, rel: u32, spec: btree::Spec) -> Result<(), SqlError> {
         if self.temp.contains(rel) { return Ok(()); }
-        if let Some(view) = &self.snapshot { return if view.has_relation(rel) { Ok(()) } else { Err(corrupt()) }; }
+        if self.snapshot.is_some() { return if self.view()?.has_relation(rel) { Ok(()) } else { Err(corrupt()) }; }
         let db = self.shared()?;
         let mut s = db.lock()?;
         let phys = self.resolve(&s, rel)?;
@@ -686,11 +686,11 @@ impl Txn {
     /// `index_heap` for keys as the tree holds them, in the order of the keys
     /// and then of the addresses. That no two of a unique index are equal has
     /// been checked, so that nothing is encoded, sorted or compared twice.
-    pub fn index_keys<F>(&mut self, heap: u32, spec: btree::Spec, keys: Vec<(Vec<u8>, Tid)>, mut check: F)
+    pub fn index_keys<F>(&mut self, heap: u32, spec: btree::Spec, keys: impl Into<Keys>, mut check: F)
         -> Result<u32, SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         check()?;
-        let keys = Keys::new(keys);
+        let keys: Keys = keys.into();
         if self.private.definitions {
             if self.created(heap) || self.alters(heap) { return self.fill_keys(heap, spec, keys, check); }
             self.deny();
@@ -702,7 +702,7 @@ impl Txn {
 
     /// `fill_index` with keys as the tree holds them, in order. That no two
     /// of a unique index are equal has been checked.
-    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, ready: crate::index::ReadyLeaves, mut check: F)
+    pub(crate) fn load_index<F>(&mut self, rel: u32, spec: btree::Spec, keys: Arc<Keys>, ready: crate::leafing::Leaves, mut check: F)
         -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         let db = self.shared()?;
@@ -710,7 +710,7 @@ impl Txn {
         let phys = self.resolve(&s, rel)?;
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec.clone())?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready, check: &mut check })?;
+        tree.raise(&mut crate::leafing::Rising::new(&keys, ready, crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check }))?;
         s.trees.insert(phys, tree);
         // The next image takes the keys as they are instead of reading them.
         self.journal.push(Edit::Fill(rel, Arc::new(spec), keys));
@@ -725,7 +725,7 @@ impl Txn {
 
     /// The same. `file` is the number that it gets, if it was taken before,
     /// and `ready` has leaves that were made for it.
-    pub(crate) fn refill_into<F>(&mut self, rel: u32, keys: Arc<Keys>, file: Option<u32>, ready: crate::index::ReadyLeaves,
+    pub(crate) fn refill_into<F>(&mut self, rel: u32, keys: Arc<Keys>, file: Option<u32>, ready: crate::leafing::Leaves,
         mut check: F) -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         let spec = self.tree(rel)?.1.specification().clone();
@@ -737,7 +737,7 @@ impl Txn {
         };
         let tree = Arc::new(btree::Btree::create(db.pool.clone(), phys, spec)?);
         tree.set_redo_lsn(s.horizon)?;
-        tree.rebuild(keys.iter(), &mut crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready, check: &mut check })?;
+        tree.raise(&mut crate::leafing::Rising::new(&keys, ready, crate::index::Building { db: &db, state: &mut s, helpers: self.helpers, ready: Default::default(), check: &mut check }))?;
         s.trees.insert(phys, tree);
         self.journal.push(Edit::Refill(rel, keys));
         Ok(())
@@ -1028,6 +1028,9 @@ impl Txn {
         self.later = true;
         self.xid
     }
+
+    /// The ID that this transaction writes with, or 0 if it only reads.
+    pub fn writing(&self) -> u64 { if self.owner.is_some() { self.xid } else { 0 } }
 
     /// Restore the original TIDs, logging all inverses before Abort.
     pub fn abort(&mut self) -> Result<(), SqlError> {

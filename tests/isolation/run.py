@@ -699,6 +699,23 @@ def open_alterations():
     yield "alter/foreign_key/add", [("s", quiet), ("s", fresh), ("s", "create table iso_new2(k int); insert into iso_new2 values(1)"),
         ("r", "begin"), ("r", "delete from iso_new where k=1"), ("w", "@wait alter table iso_new2 add foreign key (k) references iso_new"),
         ("r", "commit"), ("w", "@drain"), ("s", gone)]
+    # The same with many rows, which one query tests.
+    many = ("create table iso_new(k int primary key, v int, note text); insert into iso_new select g, g, 'x' from generate_series(1,900) g; "
+        "create table iso_new2(k int); insert into iso_new2 select g % 800 + 1 from generate_series(1,2400) g")
+    rules = {"foreign_key": ("alter table iso_new2 add foreign key (k) references iso_new", "delete from iso_new where k={}"),
+        "null": ("alter table iso_new alter v set not null", "update iso_new set v=null where k={0} and k<801"),
+        "check": ("alter table iso_new add check (v<1000 or k>800)", "update iso_new set v=v+1000 where k={}")}
+    for name, (rule, breaks) in rules.items():
+        for end in ("commit", "rollback"):
+            yield f"alter/many/{name}/after_{end}", [("s", quiet), ("s", many), ("r", "begin"), ("r", breaks.format(700)), ("w", "@wait " + rule),
+                ("r", end), ("w", "@drain"), ("s", gone)]
+        yield f"alter/many/{name}/harmless", [("s", quiet), ("s", many), ("r", "begin"), ("r", breaks.format(850)), ("w", "@wait " + rule),
+            ("r", "commit"), ("w", "@drain"), ("s", gone)]
+        yield f"alter/many/{name}/before", [("s", quiet), ("s", many), ("w", "begin"), ("w", rule), ("r", "@wait " + breaks.format(700)),
+            ("w", "commit"), ("r", "@drain"), ("s", gone)]
+    yield "alter/many/validate", [("s", quiet), ("s", many), ("s", rules["foreign_key"][0] + " not valid"), ("r", "begin"),
+        ("r", "select count(*) from iso_new"), ("w", "delete from iso_new where k=850"), ("w", "alter table iso_new2 validate constraint iso_new2_k_fkey"),
+        ("r", "commit"), ("r", rules["foreign_key"][1].format(700)), ("s", gone)]
     # A savepoint gives up its lock.
     for name in ("add", "drop", "truncate", "index"):
         yield f"alter/savepoint/{name}", [("s", quiet), ("s", fresh), ("w", "begin"), ("w", "savepoint x"), ("w", changes[name]),
@@ -1909,7 +1926,7 @@ def run(conn, sql):
             # definition came while it waited; rattleDB the usual error.
             rows.append("duplicate")
         elif r.error:
-            assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23503", "40P01",
+            assert r.error["C"] in ("40001", "22012", "55P03", "23505", "23502", "23503", "40P01",
                                     "21000", "55000", "25006", "25P02", "23P01", "57014",
                                     "42501", "XX000", "42601", "42703", "42P01", "42701", "42P07", "23514",
                                     "2BP01", "0A000", "42704", "42P17", "25001"), (sql, r.error)

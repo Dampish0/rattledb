@@ -380,6 +380,52 @@ pub(crate) fn show(bytes: &[u8], shown: &[usize], each: &mut dyn FnMut(usize,Opt
     Some(())
 }
 
+/// Puts the key that an index of the columns `keys` has for a row behind
+/// `out`, as the tree stores it, and says whether one of its values is NULL.
+/// `columns` has the types and the order. None, with something left behind
+/// `out`, if a value is missing or of another type than most.
+pub(crate) fn spell(bytes: &[u8], keys: &[usize], columns: &[btree::Column], out: &mut Vec<u8>) -> Option<bool> {
+    use btree::Plain;
+    let mut start = Input(bytes);
+    let count = match start.byte().ok()? {
+        1 => start.word().ok()? as usize,
+        2 => { start.word().ok()?; usize::MAX }
+        _ => return None,
+    };
+    let from = out.len();
+    let (mut input,mut at,mut nulls) = (Input(start.0),0usize,false);
+    if keys.len() != columns.len() { return None; }
+    for (&n,column) in keys.iter().zip(columns) {
+        if n < at { (input,at) = (Input(start.0),0); }
+        if n >= count { return None; }
+        while at < n {
+            let tag = input.byte().ok()?;
+            if !skip(&mut input,tag).ok()? { return None; }
+            at = at.saturating_add(1);
+        }
+        let value = match input.byte().ok()? {
+            0 => { nulls = true; Plain::Null }
+            tag @ (1 | 2) => Plain::Bool(tag == 2),
+            3 => Plain::Int4(input.word().ok()? as i32),
+            4 => Plain::Int8(input.long().ok()? as i64),
+            tag @ (6 | 20 | 22 | 23) => {
+                let size = input.word().ok()? as usize;
+                let bytes = input.take(size).ok()?;
+                match tag {
+                    6 => Plain::Text(bytes),
+                    20 => Plain::Int2(i16::from_be_bytes(bytes.try_into().ok()?)),
+                    22 => Plain::Bytea(bytes),
+                    _ => Plain::Uuid(bytes.try_into().ok()?),
+                }
+            }
+            _ => return None,
+        };
+        at = at.saturating_add(1);
+        if !btree::plain_onto(out,column,&value) { return None; }
+    }
+    btree::Spec::fits(out.len().saturating_sub(from)).then_some(nulls)
+}
+
 /// `decode_wanted` into a row that is left from before, whatever it holds.
 /// A scan that keeps few of its rows doesn't have to make a new one for each.
 pub(crate) fn decode_into(bytes: &[u8], keep: &[bool], row: &mut Vec<Value>) -> Result<(), SqlError> {
@@ -508,7 +554,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     _ => types::Type::Ltxtquery,
                 };
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             35 => {
                 let n = input.word()? as usize;
@@ -532,7 +578,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                 if ty == Jsonb {
                     Value::jsonb(types::Jsonb::decode(b).map_err(|_| corrupt())?)
                 } else {
-                    types::receive(ty, b).map_err(|_| corrupt())?
+                    types::stored(ty, b).map_err(|_| corrupt())?
                 }
             }
             tag @ 37..=41 => {
@@ -544,13 +590,13 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     _ => types::Type::Varbit,
                 };
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             tag @ 43..=49 => {
                 use types::Type::*;
                 let ty = [Point, Lseg, Path, Rect, Polygon, Line, Circle].get((tag - 43) as usize).copied().ok_or_else(corrupt)?;
                 let n = input.word()? as usize;
-                types::receive(ty, input.take(n)?).map_err(|_| corrupt())?
+                types::stored(ty, input.take(n)?).map_err(|_| corrupt())?
             }
             tag @ (50 | 51) if depth > 0 => {
                 let mut oids = [types::Type::Unknown;3];
@@ -611,7 +657,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                         _ => Err(corrupt()),
                     }
                 })?;
-                Value::Array(types::Type::Named(id),Box::new(array))
+                Value::Array(types::Type::Named(id),std::sync::Arc::new(array))
             }
             36 if depth > 0 => {
                 let id = input.word()?;
@@ -642,7 +688,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
                     let oid = u32::from_be_bytes(b.0.get(8..12).ok_or_else(corrupt)?.try_into().map_err(|_| corrupt())?);
                     types::Type::scalar(oid).ok_or_else(corrupt)?.array()
                 };
-                types::receive(ty,b.0).map_err(|_| corrupt())?
+                types::stored(ty,b.0).map_err(|_| corrupt())?
             }
             _ => return Err(corrupt()),
         };

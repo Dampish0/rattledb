@@ -21,6 +21,8 @@ mod prepared;
 mod solitary;
 #[path = "importing.rs"]
 mod importing;
+#[path = "vacant.rs"]
+mod vacant;
 #[path = "vacuuming.rs"]
 pub mod vacuuming;
 
@@ -104,6 +106,11 @@ pub struct Batch<'a> {
     pinned: Option<SnapshotGuard>,
     /// The effect summary matching the definitions of an RR cut.
     pinned_effects: Option<Arc<Effects>>,
+    /// The commit after which it last had rows, of a transaction that goes on
+    /// without the store and without an image (`vacant`).
+    since: Option<Csn>,
+    /// It has named tables in LOCK TABLE.
+    locked: bool,
     verdicts: crate::verdicts::Verdicts,
     /// Active SSI transaction ID (when isolation level is SERIALIZABLE).
     sxid: Option<u64>,
@@ -165,7 +172,7 @@ impl<'a> Batch<'a> {
             local: engine::Temporary::default(), settings: engine::Settings::new(""),
             saved: None, spare: None, refresh: true, shared, space, admin, canceled_wait: false, listened: false,
             status: b'I', begin_lsn: 0, lease: None, spent: None, db: None, version: 0, cluster: 0, seen: Cell::new((0,None)),
-            ddl: false, pinned: None, pinned_effects: None, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), floor: Arc::default(), force: false, serial: false, secluded: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
+            ddl: false, pinned: None, pinned_effects: None, since: None, locked: false, verdicts: Default::default(), sxid: None, ssi_poisoned: Arc::new(AtomicBool::new(false)), floor: Arc::default(), force: false, serial: false, secluded: false, entry: 0, joined: true, holds: Default::default(), again: false, turning: false,
             vacuum: false, statistics: false, capture_portal: false, implicit_block: false,
             portal_pin: None, charge: 0, attached: false, command: 0,
             was_standby: false, invalid: false, leaving: false, cancel, two_phase: Default::default(),
@@ -395,7 +402,7 @@ impl<'a> Batch<'a> {
     /// a DDL waiter must leave the installer free for existing writers.
     /// Returns whether the new objects of the statement stay private, and what
     /// the statement waits for locks with.
-    fn begin(&mut self, stream: &Arc<TcpStream>, stmt: &Statement, text: &str, mode: Option<&str>, ddl:bool)
+    fn begin(&mut self, stream: &Arc<TcpStream>, stmt: &Statement, text: &str, mode: Option<&str>, ddl:bool, given: &[types::Value])
         -> Result<(bool,Client),SqlError> {
         self.check_cancel()?;
         // A statement that runs again keeps the place it has among the writers.
@@ -409,8 +416,7 @@ impl<'a> Batch<'a> {
         }
         let first = self.saved.is_none();
         // One with session locks could be what the image waits for.
-        if first && self.holds.is_empty() && (ddl && engine::may_define(stmt,true)
-            || matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite)) {
+        if self.holds.is_empty() && (first && ddl && engine::may_define(stmt,true) || !first && self.wants_image(stmt,ddl)) {
             self.shared.await_first(&self.space,|| self.wait_check(stream))?;
         }
         if first {
@@ -442,17 +448,12 @@ impl<'a> Batch<'a> {
         // It reads like a query. If a function in it writes, it has the store to itself.
         let copying = !dml && matches!(stmt,Statement::Copy(_));
         let mut data = dml || define || coded || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
-        let control = matches!(stmt,Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly |
-            Statement::BeginReadWrite | Statement::Setting { .. } | Statement::Savepoint(_) |
-            Statement::Release(_) | Statement::RollbackTo(_) | Statement::SetConstraints(..) |
-            // A cursor's rows were read when it was opened.
-            Statement::Fetch { .. } | Statement::CloseCursor(_) |
-            // They only touch the session until it commits.
-            Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify(..))
-            // A pooler's DISCARD ALL must not queue behind another writer.
-            || matches!(stmt,Statement::Discard(_)) && !ddl;
+        let control = vacant::controls(stmt,ddl);
         if self.lease.is_some() {
-            if !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none() {
+            let tracks = !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none();
+            // Both go by what is published.
+            if ddl || tracks { self.shared.drain()?; }
+            if tracks {
                 let csn = self.space.lock().csn;
                 let id = self.space.locks.ssi.begin(self.settings.pid, csn, self.settings.read_only());
                 self.sxid = Some(id);
@@ -483,7 +484,7 @@ impl<'a> Batch<'a> {
         let mut reader = queries && verdict.map_or(false,|v| v.read);
         // Most statements go by what is newest, with the definitions that the
         // session has, and find that without the lock on what is published.
-        let newest = eligible && !repeatable && self.pinned.is_none() && !define && !coded;
+        let newest = eligible && !repeatable && self.pinned.is_none() && self.since.is_none() && !define && !coded;
         let writer = data && !reader && !copying && verdict.map_or(false,|v| v.private);
         let mut hasty = false;
         if newest && (control || reader || writer) {
@@ -504,8 +505,9 @@ impl<'a> Batch<'a> {
         }
         // A snapshot that is kept is a published one.
         if repeatable && self.pinned.is_none() { self.confirm()?; }
+        let mut apart = eligible && self.is_apart(stmt,text,control,repeatable)?;
         let mut root = self.space.lock();
-        let mut read = eligible && (root.image.is_some() || self.pinned.is_some());
+        let mut read = eligible && (root.image.is_some() || self.pinned.is_some() || apart);
         let mut private = false;
         while read && data {
             // Most statements only read, as the session knows from before.
@@ -528,11 +530,15 @@ impl<'a> Batch<'a> {
             if private && self.pinned.is_some() && self.version < root.breaks.max(root.revised) { return Err(locks::stale()); }
             // Definitions changed since this statement was classified.
             if self.pinned.is_none() && version != root.version && root.image.is_some() { continue; }
-            read &= (self.pinned.is_some() || version == root.version) && (root.image.is_some() || !private && self.pinned.is_some());
+            read &= (self.pinned.is_some() || version == root.version) && (root.image.is_some() || !private && (self.pinned.is_some() || apart));
             break;
         }
+        apart &= read && !private;
         if !read {
+            // What it reads from the disk with the lease, all others wait for.
+            let ahead = if reads && root.image.is_none() { root.schema.sought(stmt,given) } else { None };
             drop(root);
+            if let Some(rows) = ahead { self.space.store.look_ahead(rows.table,rows.index,&rows.spec,&rows.key); }
             if define || coded {
                 // The image has gone meanwhile, or the code is another one.
                 self.force_lease();
@@ -551,11 +557,20 @@ impl<'a> Batch<'a> {
             } else {
                 self.unregister();
                 self.invalid = true;
-                self.lease = Some(self.shared.enter(|| self.wait_check(stream))?);
+                // Rows are read as the store has them, on disk or not. The
+                // conflict checks go by what is published.
+                let rows = data && !define && !coded && !self.was_standby && self.settings.isolation() != "serializable";
+                self.lease = Some(if rows {
+                    let (lease,seen) = self.shared.enter_rows(&self.space,|| self.wait_check(stream))?;
+                    if let Some(seen) = seen { self.floor.raise(&seen); }
+                    lease
+                } else { self.shared.enter(|| self.wait_check(stream))? });
                 root = self.space.lock();
-                if self.pinned.as_ref().map_or(false, |s| s.changes().csn != root.csn) {
+                let csn = root.newest_csn();
+                if self.pinned.as_ref().map_or(false, |s| s.changes().csn != csn) {
                     return Err(locks::stale());
                 }
+                vacant::resume(&mut self.since,self.db.as_ref(),csn,repeatable)?;
                 self.invalid = false;
                 self.begin_lsn = self.space.store.position()?;
             }
@@ -579,8 +594,24 @@ impl<'a> Batch<'a> {
             self.version = root.version;
             self.cluster = root.cluster;
         }
-        let view = if keep { None } else { newer(root.image.clone(),self.floor()) };
-        if read && data && repeatable && self.pinned.is_none() {
+        let view = if keep { None }
+            else if apart { self.hollow(&root,data,repeatable) }
+            else { newer(root.image.clone(),self.floor()) };
+        if apart {
+            // What it is to see is settled by the first query, even by one that
+            // reads nothing.
+            if data && repeatable && self.since.is_none() {
+                self.since = Some(root.newest_csn());
+                if self.settings.isolation() == "serializable" && self.sxid.is_none() {
+                    self.sxid = Some(self.space.locks.ssi.begin(self.settings.pid, root.csn, self.settings.read_only()));
+                }
+            }
+        } else if read && data && self.since.is_some() {
+            let csn = view.as_ref().map_or(root.csn,|v| v.changes().csn);
+            vacant::resume(&mut self.since,self.db.as_ref(),csn,repeatable)?;
+        }
+        if apart {
+        } else if read && data && repeatable && self.pinned.is_none() {
             self.charge = view.as_ref().ok_or_else(missing)?.bytes();
             root.rr_bytes = root.rr_bytes.checked_add(self.charge).ok_or_else(missing)?;
             root.peak_rr = root.peak_rr.max(root.rr_bytes);
@@ -593,7 +624,7 @@ impl<'a> Batch<'a> {
         } else if !read && !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none() {
             self.sxid = Some(self.space.locks.ssi.begin(self.settings.pid, root.csn, self.settings.read_only()));
         }
-        if newest && read { self.space.views.keep(client.pid,&root); }
+        if newest && read && !apart { self.space.views.keep(client.pid,&root); }
         drop(root);
         self.enter(client,view,first,Entry { read, private, merge, data, define })
     }
@@ -797,6 +828,11 @@ impl<'a> Batch<'a> {
     }
 
     pub fn note_statement(&mut self, stmt: &Statement, stream: &Arc<TcpStream>, text: &str, mode: Option<&str>) -> Result<(),SqlError> {
+        self.note_given(stmt,stream,text,mode,&[])
+    }
+
+    /// `note_statement` for one with the parameters `given`.
+    pub fn note_given(&mut self, stmt: &Statement, stream: &Arc<TcpStream>, text: &str, mode: Option<&str>, given: &[types::Value]) -> Result<(),SqlError> {
         // Inside a block the command fails with 25001 anyway.
         if let Statement::Routine(text) = stmt {
             if self.saved.is_none() && self.status == b'I' && !self.implicit_block { self.prepare_database(text)?; }
@@ -813,7 +849,7 @@ impl<'a> Batch<'a> {
                 if spec.full || spec.options.iter().any(|o| o.name.eq_ignore_ascii_case("full")));
         // The list of sessions keeps only the start of a long statement.
         self.settings.query = if text.len() > 1023 { Some(Arc::from(text)) } else { None };
-        let (define,mut client) = self.begin(stream,stmt,text,mode,ddl)?;
+        let (define,mut client) = self.begin(stream,stmt,text,mode,ddl,given)?;
         if let Some(id) = importing::named(stmt) { self.import(id)?; }
         // Code that changes definitions says so itself. But a serializable
         // transaction isn't tracked while it runs code with the store to itself.
@@ -833,6 +869,7 @@ impl<'a> Batch<'a> {
         db.command(self.command,self.space.budget.limit())?;
         db.exports_to(&self.shared.exports,(self.version,self.cluster));
         self.refresh = true;
+        self.locked |= matches!(stmt, Statement::LockTable(..));
         self.vacuum |= matches!(stmt, Statement::Maintenance { vacuum: true, .. });
         Ok(())
     }
@@ -995,7 +1032,22 @@ impl<'a> Batch<'a> {
         let changed = self.ddl || db.catalog_changed();
         // On a standby nobody changes anything. Its images follow the log.
         let decided = commit && !shared.node.standby() && (changed || self.vacuum || promoted || db.wrote());
-        let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
+        let little = !changed && !wrote_shared && !shared.node.standby();
+        let (vacant,due) = {
+            let root = space.lock();
+            (root.is_vacant(),root.is_due(root.newest_csn().saturating_add(1),&space.budget))
+        };
+        // It has only to do with rows, and the store is all there is to read
+        // them from. Whoever does that knows what isn't on disk yet.
+        let rows = vacant && little && !solitary && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
+            && db.altered_tables().is_empty() && !db.signals().pending_actions();
+        if rows && !decided && !serializable && covered == 0 {
+            // Nothing to publish. `finish` waits for what it has read.
+            db.end_batch(commit)?;
+            return Ok((0,covered));
+        }
+        let bare = rows && decided && !due && (!serializable || self.sxid.is_some());
+        let mut later = bare || plain && decided && little && limit != 0 && !vacant;
         // Any other commit follows only what is published.
         if !later {
             if let Err(e) = shared.drain() { db.end_batch(false)?; return Err(e); }
@@ -1008,8 +1060,7 @@ impl<'a> Batch<'a> {
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
             let making = root.making.is_some();
-            let full = prior.is_none() && !making && !promoted && (changed || self.vacuum ||
-                (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
+            let full = !bare && prior.is_none() && !making && !promoted && (changed || self.vacuum || root.is_due(csn,&space.budget));
             let waiting = !root.tail.is_empty();
             drop(root);
             if commit && serializable && ssi_staged.is_none() && resolving.is_none() {
@@ -1051,28 +1102,31 @@ impl<'a> Batch<'a> {
             let told = if making && decided { Some(db.take_changes()?) } else { None };
             Ok((version,csn,image,attempt,prior.is_none(),told))
         })();
-        let (version,csn,mut image,attempt,fresh,told) = match prepared {
+        let (version,csn,mut image,attempt,fresh,mut told) = match prepared {
             Ok(p) => p,
             Err(e) => { db.end_batch(false)?; return Err(e); }
         };
-        later &= image.is_some();
-        let xid = if later { db.commit_later() } else { 0 };
+        later &= bare || image.is_some();
+        let xid = if later { db.commit_later() } else if decided { db.installing() } else { 0 };
         db.end_batch(commit)?;
         self.two_phase.resolved = commit && resolving.is_some();
         db.detach_into(&mut self.local);
         self.attached = false;
         if later {
-            match space.store.position().and_then(|end| { image.as_mut().ok_or_else(missing)?.seal(end)?; Ok(end) }) {
+            match space.store.position().and_then(|end| { if let Some(view) = &mut image { view.seal(end)?; } Ok(end) }) {
                 Ok(end) => {
                     let ssi = ssi_staged.take();
                     if ssi.is_some() { self.sxid = None; }
                     let mut root = space.lock();
                     if attempt { root.attempted(&image,csn,fresh,limit); }
+                    if let Some(making) = &mut root.making { making.follow(csn,told.take(),limit / 4); }
                     let pid = self.settings.pid;
                     space.queue(&mut root, Installed { lsn: end, csn, commits: vec![Commit { csn, xid, pid, ssi }], image });
                     drop(root);
                     self.lease = None;
-                    space.locks.end_early(pid);
+                    // Without an image only who has the lease next may follow at
+                    // once. What else waits for a lock wouldn't notice whom it follows.
+                    if bare { space.locks.forget(pid,&Resource::Writers); } else { space.locks.end_early(pid); }
                     drop(spent.take());
                     shared.settle(&space,end)?;
                     return Ok((end,covered));
@@ -1104,6 +1158,8 @@ impl<'a> Batch<'a> {
                 Some((schema,effects))
             } else { None };
             let mut root = space.lock();
+            // Whoever reads its rows from here on must not find it running.
+            if xid != 0 { space.store.running().defer(xid,space.oid); }
             root.csn = csn;
             if let Some(making) = &mut root.making { making.follow(csn,told,limit / 4); }
             if attempt { root.attempted(&image,csn,fresh,limit); }
@@ -1134,6 +1190,7 @@ impl<'a> Batch<'a> {
             // Still under the lease: other databases see cluster-wide
             // changes before any later statement runs.
             if let Some((list, committed)) = committed { shared.refresh(space.oid, &committed, &list); }
+            space.store.running().reveal(xid);
         }
         self.spent = spent;
         Ok((end,covered))
@@ -1179,6 +1236,7 @@ impl<'a> Batch<'a> {
         self.unregister();
         self.pinned = None;
         self.pinned_effects = None;
+        (self.since,self.locked) = (None,false);
         self.portal_pin = None;
         (self.force,self.serial,self.secluded) = (false,false,false);
         self.again = false;

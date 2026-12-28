@@ -40,7 +40,8 @@ impl Engine {
                 SqlError::new(codes::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress".to_string())));
         }
         let writes = !matches!(explained::acting(statement), Statement::Select(_) | Statement::LockTable(..) | Statement::Setting { .. } | Statement::Explain(_) | Statement::Start(_) | Statement::Begin | Statement::BeginReadOnly | Statement::BeginReadWrite
-            | Statement::Fetch { .. } | Statement::CloseCursor(_) | Statement::Checkpoint
+            | Statement::DeclareCursor(_) | Statement::Fetch { .. } | Statement::CloseCursor(_) | Statement::Checkpoint
+            | Statement::Savepoint(_) | Statement::Release(_)
             | Statement::Listen(_) | Statement::Unlisten(_) | Statement::Notify(..)
             | Statement::Discard(sql::Discard::Plans | sql::Discard::Sequences));
         self.dirty |= writes;
@@ -206,7 +207,7 @@ impl Engine {
             Statement::Routine(src) => self.utility(src),
             Statement::Call(expr) => self.call(expr),
             Statement::LockTable(names,mode,nowait) => {
-                if !self.explicit { return Err(SqlError::new("25P01","LOCK TABLE can only be used in transaction blocks".to_string())); }
+                if !self.explicit && !self.implicit_block && !self.stack.nested() { return Err(SqlError::new("25P01","LOCK TABLE can only be used in transaction blocks".to_string())); }
                 for (n,only) in names {
                     self.known_schema(n)?;
                     let t = self.lookup(n)?;

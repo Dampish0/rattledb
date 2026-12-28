@@ -370,7 +370,7 @@ impl Txn {
     /// Scan this database's and the shared engine entries, in heap order.
     pub fn catalog_scan(&self) -> Result<Vec<(u32, Vec<u8>)>, SqlError> {
         let mut rows = match &self.snapshot {
-            Some(view) => view.definitions().iter().map(|(k, v)| (*k, v.to_vec())).collect(),
+            Some(_) => self.view()?.definitions().iter().map(|(k, v)| (*k, v.to_vec())).collect(),
             None => self.partition_rows(None)?,
         };
         self.temp.catalog(&mut rows);

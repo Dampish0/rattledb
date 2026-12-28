@@ -112,7 +112,7 @@ impl Txn {
     /// The file behind `rel` as this transaction knows it.
     fn stored_as(&self, s: &State, rel: u32) -> Option<u32> {
         match &self.snapshot {
-            Some(view) => view.file(rel),
+            Some(_) => self.filled()?.file(rel),
             None => self.resolve(s, rel).ok(),
         }
     }
@@ -255,10 +255,10 @@ impl Txn {
     /// it was read from. A new file whose rows have kept their addresses counts
     /// as the old one. Asking does not take a snapshot reader off its path.
     pub fn relation_file(&self, rel: u32) -> Option<u32> {
-        if let Some(view) = &self.snapshot {
+        if self.snapshot.is_some() {
             // The file of a table that is written anew comes with COMMIT.
             if let Some(n) = self.private.remade.get(&rel) { return u32::MAX.checked_sub(u32::try_from(*n).ok()?); }
-            let file = view.file(rel)?;
+            let file = self.filled()?.file(rel)?;
             return Some(self.sequencer.as_ref().map_or(file, |q| q.shared().origin(file)));
         }
         let db = self.owner.as_ref()?;

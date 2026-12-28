@@ -250,6 +250,30 @@ one index entry is done in the page (`btree::redo`), as is a change of one row
 (`storage::redo`), and gives the same bytes as `apply`. A record with the whole
 page needs nothing from the file, so the old page isn't read.
 
+### A log that lost its end
+
+The log ends at the first record that isn't whole, which is right after a crash:
+nothing behind it was confirmed. But if a file of `wal/` was removed, or a disk
+loses or changes what it had synced, the log ends too early as well, and commits
+are missing. Pages tell the difference: one only goes to its file after the log
+up to its LSN is on disk. So after recovery `DataFiles` remembers where the log
+ended, and a page with a later LSN is refused with `XX001`, a detail with both
+positions and the hint to restore a backup. The server's log says so once. An
+image reads every page, so with images it is noticed right after the start. The
+check compares two numbers for each page that is read from disk.
+
+Three kinds of pages are newer than that and right: those that this server has
+written since, for which there is a bit for each block, those that redo has
+replaced by a whole page of the log, and those of a new relation file. A standby
+flushes what it receives before it replays it, so the rule holds there, too, and
+after a promotion.
+
+It can't tell everything. If no page with a later change had reached its file,
+the directory is an older but consistent state, and nothing shows what is
+missing. Without an image only pages that somebody reads are compared. And
+once the log has grown past the position again and the server starts anew, a
+page that nobody has read since looks like any other.
+
 Make logical changes repeatable. Account for opaque catalog ID
 allocations separately from the report's checkpoint and visible ID bounds.
 

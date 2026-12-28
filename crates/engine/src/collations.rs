@@ -156,6 +156,24 @@ impl Engine {
         }.ok_or_else(|| missing(name))
     }
 
+    /// The collation that a stored definition names. Its session's path may
+    /// not reach that, so the only one of a bare name counts then.
+    pub(crate) fn collation_kept(&self, name: &str) -> Res<u32> {
+        self.collation_oid(name).or_else(|e| {
+            let (None, short) = parts(name) else { return Err(e); };
+            let mut named = self.objects.collations.iter().filter(|(_, c)| c.name == short).map(|(&oid, _)| oid);
+            match (named.next(), named.next()) {
+                (Some(oid), None) => Ok(oid),
+                _ => Err(e),
+            }
+        })
+    }
+
+    /// The collation that the expression being bound names.
+    fn collation_written(&self, name: &str) -> Res<u32> {
+        if self.rebinding() { self.collation_kept(name) } else { self.collation_oid(name) }
+    }
+
     /// The `COLLATE` of a column or domain of type `ty`, or 0 for none.
     pub(super) fn column_collation(&self, name: Option<&str>, ty: Type) -> Res<u32> {
         let Some(name) = name else { return Ok(0); };
@@ -168,7 +186,7 @@ impl Engine {
     pub(super) fn domain_collation(&self, domain: u32) -> Res<u32> {
         if domain == 19 { return self.collation_oid("C"); }
         match self.domain_chain(domain).iter().find_map(|(_,_,d)| d.collation.as_ref()) {
-            Some(name) => self.collation_oid(name),
+            Some(name) => self.collation_kept(name),
             None => Ok(0),
         }
     }
@@ -176,7 +194,7 @@ impl Engine {
     /// pg_type's typcollation of a user type.
     pub(super) fn type_collation(&self, kind: &named::Data) -> u32 {
         let named::Data::Domain(d) = kind else { return 0; };
-        let own = d.collation.as_deref().and_then(|n| self.collation_oid(n).ok());
+        let own = d.collation.as_deref().and_then(|n| self.collation_kept(n).ok());
         own.or_else(|| self.domain_collation(d.parent).ok().filter(|&c| c != 0))
             .unwrap_or(if collatable(d.ty) { DEFAULT } else { 0 })
     }
@@ -384,7 +402,7 @@ impl Engine {
     /// `expr`: 0 for a type without one.
     pub(crate) fn derived_collation(&self, expr: Option<&Expr>, bound: &Bound, read: &Read) -> u32 {
         if !collatable(bound.ty) { return 0; }
-        if let Some(found) = expr.and_then(|e| explicit(e, DEPTH)).and_then(|(name, _)| self.collation_oid(name).ok()) {
+        if let Some(found) = expr.and_then(|e| explicit(e, DEPTH)).and_then(|(name, _)| self.collation_kept(name).ok()) {
             return found;
         }
         self.implicit_collation(bound, read, DEPTH).unwrap_or(DEFAULT)
@@ -434,7 +452,7 @@ impl Binder<'_> {
             let ty = self.engine.map_or_else(|| bound.ty.name().to_string(), |e| e.type_name(bound.ty));
             return Err(unsupported_type(&ty, at));
         }
-        if let Some(engine) = self.engine { engine.collation_oid(name).map_err(|e| e.or_at(at))?; }
+        if let Some(engine) = self.engine { engine.collation_written(name).map_err(|e| e.or_at(at))?; }
         Ok(bound)
     }
 
@@ -444,7 +462,7 @@ impl Binder<'_> {
         let bound = self.bind(operand)?;
         let engine = self.engine.ok_or_else(crate::scalar::bad)?;
         let oid = match explicit(operand, DEPTH) {
-            Some((name, _)) => Some(engine.collation_oid(name)?),
+            Some((name, _)) => Some(engine.collation_written(name)?),
             None if bound.ty == Type::Unknown => None,
             None if !collatable(bound.ty) => return Err(SqlError::new("42804",
                 format!("collations are not supported by type {}", engine.type_name(bound.ty)))),

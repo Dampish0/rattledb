@@ -341,7 +341,9 @@ NOTHING too. A row proposed twice raises `21000`.
 A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
 three quarters of it if it gives a table a new file. An UPDATE of all rows takes
 about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
-them on the changed column.
+them on the changed column. An index takes 64 bytes for each row and twice its
+keys; the first rows show how long those are, so one that has no room is
+known before all rows are read.
 All private sets share one pool of that budget, separate from the
 published image's meter, so a large writer cannot disable the reader
 image. The size counts COW leaves plus an estimate for the edit
@@ -402,6 +404,10 @@ published state. So a transaction with a strong lock on a table keeps all it has
 until everybody can see its rows. The other way round, whoever gets a strong
 lock, or an advisory one, may count on the rows of those who had it before. Its
 next statement in READ COMMITTED sees them, settled or not.
+
+In a database [without an image](mvcc.md#commits-without-an-image) only the
+place among the writers goes early, and with it the store. Its rows have no locks
+there, and all other locks stay until the commit is on disk.
 
 ## Prepared transactions
 

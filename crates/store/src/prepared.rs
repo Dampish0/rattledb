@@ -325,11 +325,25 @@ impl Txn {
         Ok(self.private.edits.iter().zip(&self.private.log).map(|(e, c)| (e.0, c.clone())).collect())
     }
 
+    /// Whether `log` changes the pairs of a relation that isn't `known`.
+    pub fn log_strays(log: &Log, known: &dyn Fn(u32) -> bool) -> bool {
+        log.iter().any(|(_, change)| matches!(change, Change::Pair(rel, ..) if !known(*rel)))
+    }
+
+    /// Whether `log`, which `journal_log` made, gives a row another version.
+    pub fn log_updates(log: &Log) -> bool {
+        log.iter().any(|(_, change)| matches!(change, Change::Row(_, _, false, Some(_))))
+    }
+
     /// The journal of a physical writer as the same log. Addresses that the
     /// writer chose are replaced, since its rollback frees them: a replay
     /// follows each row from the address it had before the transaction.
     /// `heap_of` names the relation of an index. None if the journal was
-    /// not kept.
+    /// not kept, or has an index that nobody knows.
+    ///
+    /// The log says nothing of index entries that an update kept because the
+    /// row stayed in its place. A replay may have to move that row, and then
+    /// they dangle: see `log_updates`.
     pub fn journal_log(&self, heap_of: &dyn Fn(u32) -> Option<u32>) -> Result<Option<Log>, SqlError> {
         if self.journal.limit == 0 || self.journal.overflowed() { return Ok(None); }
         let mut pairs = self.pair_steps();
@@ -360,7 +374,7 @@ impl Txn {
                     Change::Row(*rel, name, old.is_none(), row)
                 }
                 Edit::Pair(index, bytes, tid, add) => {
-                    let heap = heap_of(*index).ok_or_else(corrupt)?;
+                    let Some(heap) = heap_of(*index) else { return Ok(None); };
                     let db = self.shared()?;
                     let s = db.lock()?;
                     let phys = self.resolve(&s, *index)?;

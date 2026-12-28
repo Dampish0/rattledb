@@ -46,8 +46,14 @@ impl Running {
     pub(crate) fn follow(&self, standby: bool) { self.lock().standby = standby; }
 
     /// An ID for the physical writer, also a standby's (replay, local
-    /// bookkeeping). It holds the state lock until it calls `install`.
-    pub(crate) fn draw(&self) -> Result<u64, SqlError> { self.lock().draw() }
+    /// bookkeeping). It is the installer's at once, so that nobody finds it
+    /// neither running nor to come.
+    pub(crate) fn draw(&self) -> Result<u64, SqlError> {
+        let mut ids = self.lock();
+        let xid = ids.draw()?;
+        ids.writer = xid;
+        Ok(xid)
+    }
 
     /// An ID for a private write set. It is in progress at once if it is
     /// `tracked`, so that no snapshot finds it neither running nor to come.
@@ -77,8 +83,9 @@ impl Running {
     /// The lease ends: what the installer wrote is published or gone.
     pub fn installed(&self) { self.lock().writer = 0; }
 
-    /// The installer's commit waits for its sync.
-    pub(crate) fn defer(&self, xid: u64, space: u32) {
+    /// The installer's commit waits for its sync, or is about to be published.
+    /// Until `reveal` only those who read an image with it count it as finished.
+    pub fn defer(&self, xid: u64, space: u32) {
         let mut ids = self.lock();
         ids.open.remove(&xid);
         if ids.writer == xid { ids.writer = 0; }
@@ -113,20 +120,26 @@ impl Ids {
     }
 }
 
-/// What ran at one moment: the next ID and the IDs in progress. The state
-/// lock is held, as the writer draws its ID before it is known as such.
+/// What ran at one moment: the next ID and the IDs in progress.
 #[derive(Clone, Default)]
 pub(crate) struct Moment { next: u64, running: Vec<u64> }
 
 impl Moment {
     /// For a transaction that reads the image of `shown`. An unpublished commit
     /// that the image has is finished for this one only.
-    pub(crate) fn now(db: &Shared, _state: &State, shown: Option<&Moment>) -> Moment {
+    pub(crate) fn now(db: &Shared, shown: Option<&Moment>) -> Moment {
         let (next, running) = db.running.ids(None, shown);
         Moment { next, running }
     }
 
-    fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
+    /// The same moment for a transaction that has just given the ID `xid` back
+    /// without having used it.
+    pub(crate) fn without(mut self, xid: u64) -> Moment {
+        self.running.retain(|x| *x != xid);
+        self
+    }
+
+    pub(crate) fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
 
     /// As the image that `publisher` made for its database will show it. That
     /// has the commits before it, also those that wait for their sync.
@@ -160,13 +173,15 @@ impl Txn {
     pub fn finished(&self) -> Result<Snapshot, SqlError> {
         if let Some(seen) = &*self.seen.borrow() { return Ok(seen.clone()); }
         let db = self.cluster()?;
+        // Who reads the store itself sees commits that aren't on disk yet.
+        let floor = if self.snapshot.is_some() { None } else { self.locks.as_ref().and_then(|l| l.floor.state()) };
         let mut now = {
             let s = db.lock()?;
             // The primary doesn't say which of its transactions are running.
             if s.replica {
                 return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
             }
-            Moment::now(&db, &s, self.snapshot.as_ref().map(|root| root.moment()))
+            Moment::now(&db, self.snapshot.as_ref().or(floor.as_ref()).map(|root| root.moment()))
         };
         if let Some(root) = &self.snapshot {
             // What has finished by now may have been committed after the

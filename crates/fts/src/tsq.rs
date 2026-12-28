@@ -1,10 +1,10 @@
 //! `to_tsquery`, `plainto_tsquery`, `phraseto_tsquery` and `websearch_to_tsquery`.
 
-use sqlbase::SqlError;
+use sqlbase::{codes, SqlError};
 
 use crate::config::{lex, Config};
 use crate::query::{parse_with, Item, Query, MAX_ITEMS};
-use crate::Notice;
+use crate::{error, Notice};
 
 /// Turns the text of one operand into its lexemes joined by `joiner`, with a place kept for each
 /// stop word so that phrase distances count it.
@@ -44,7 +44,11 @@ fn words(
 }
 
 /// Removes the stop words and says so if nothing is left, as PostgreSQL does.
-fn finish(text: &str, items: Vec<Item>, notices: &mut Vec<Notice>) -> Query {
+/// What stopped at the limit is an error: a shorter query would find other rows.
+fn finish(text: &str, items: Vec<Item>, notices: &mut Vec<Notice>) -> Result<Query, SqlError> {
+    if items.len() > MAX_ITEMS {
+        return Err(error(codes::PROGRAM_LIMIT_EXCEEDED, "tsquery is too large"));
+    }
     let empty = items.is_empty();
     let query = Query::clean(items);
     if empty {
@@ -59,7 +63,7 @@ fn finish(text: &str, items: Vec<Item>, notices: &mut Vec<Notice>) -> Query {
             detail: None,
         });
     }
-    query
+    Ok(query)
 }
 
 /// `to_tsquery`: `tsquery` syntax whose words go through the configuration.
@@ -69,10 +73,10 @@ pub fn to_tsquery(config: Config, text: &str, notices: &mut Vec<Notice>) -> Resu
         words(config, &operand.word, operand.weight, operand.prefix, &Item::Phrase(1), out, &mut extra);
     })?;
     notices.append(&mut extra);
-    Ok(finish(text, items, notices))
+    finish(text, items, notices)
 }
 
-fn whole(config: Config, text: &str, joiner: Item, notices: &mut Vec<Notice>) -> Query {
+fn whole(config: Config, text: &str, joiner: Item, notices: &mut Vec<Notice>) -> Result<Query, SqlError> {
     let mut items = Vec::new();
     if !text.is_empty() {
         words(config, text, 0, false, &joiner, &mut items, notices);
@@ -81,12 +85,12 @@ fn whole(config: Config, text: &str, joiner: Item, notices: &mut Vec<Notice>) ->
 }
 
 /// `plainto_tsquery`: all the words of the text.
-pub fn plain(config: Config, text: &str, notices: &mut Vec<Notice>) -> Query {
+pub fn plain(config: Config, text: &str, notices: &mut Vec<Notice>) -> Result<Query, SqlError> {
     whole(config, text, Item::And, notices)
 }
 
 /// `phraseto_tsquery`: the words of the text as a phrase.
-pub fn phrase(config: Config, text: &str, notices: &mut Vec<Notice>) -> Query {
+pub fn phrase(config: Config, text: &str, notices: &mut Vec<Notice>) -> Result<Query, SqlError> {
     whole(config, text, Item::Phrase(1), notices)
 }
 
@@ -105,7 +109,7 @@ fn is_or(chars: &[char], at: usize) -> bool {
 }
 
 /// `websearch_to_tsquery`: words, `"phrases"`, `or` and `-`, which never fails.
-pub fn web(config: Config, text: &str, notices: &mut Vec<Notice>) -> Query {
+pub fn web(config: Config, text: &str, notices: &mut Vec<Notice>) -> Result<Query, SqlError> {
     let chars: Vec<char> = text.chars().collect();
     // The alternatives already finished, and the terms of the one being read.
     let mut alternatives: Vec<Item> = Vec::new();

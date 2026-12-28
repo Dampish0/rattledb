@@ -133,6 +133,11 @@ impl Pages {
         Ok(held.page.as_mut())
     }
 
+    /// The log ends at `end`. Forget the pages that are newer, which no record
+    /// has changed: whoever needs one reads it again, and is told
+    /// (`DataFiles::log_ended`).
+    pub fn ended(&mut self, end: u64) { self.held.retain(|_, h| page::lsn(&h.page) <= end); }
+
     /// Make a change, unless the page has it already.
     pub fn apply(&mut self, c: Change, payload: &[u8]) -> Result<(), SqlError> {
         if let Some(pool) = &self.pool { return change(pin(pool, c, payload)?.page_mut()?, c, payload); }
@@ -372,8 +377,10 @@ impl Crew {
     }
 
     /// Wait like `settle`, and make later changes in the thread that puts them.
-    pub fn dismiss(&mut self) -> Result<(), SqlError> {
+    /// The log ends at `end`.
+    pub fn dismiss(&mut self, end: u64) -> Result<(), SqlError> {
         self.settle()?;
+        for (desk, _) in &self.desks { desk.pages().ended(end); }
         self.alone = true;
         Ok(())
     }

@@ -21,14 +21,22 @@ fn asked(db: &mut Engine, budget: &Budget, queries: &[String]) -> Vec<Result<Vec
     let mut all = Vec::new();
     // Once with the arrays of single leaves, and then with packed ones.
     for _ in 0..3 { for q in queries { all.push(run(db,q).map(|r| r.rows).map_err(|e| e.code)); } }
+    // Most of a large image is in the files.
+    assert!(budget.total() > 1 << 20 || budget.spilled() > 1 << 20);
     assert!(db.end_batch(false).is_ok());
     all
 }
 
 #[test]
-fn packed_arrays_answer_like_rows() {
+fn packed_arrays_answer_like_rows() { compared("ample",1 << 28); }
+
+/// There is memory for a small part of the rows.
+#[test]
+fn packed_arrays_without_their_rows_answer_like_rows() { compared("scarce",1 << 20); }
+
+fn compared(name: &str, memory: usize) {
     let dir = match std::env::var("TEST_TMPDIR") {
-        Ok(d) => format!("{}/packed_arrays", d),
+        Ok(d) => format!("{}/packed_{}", d, name),
         Err(_) => panic!("missing TEST_TMPDIR"),
     };
     let mut db = match Engine::open(&dir, Options { frames: 64, ..Options::default() }) {
@@ -36,7 +44,7 @@ fn packed_arrays_answer_like_rows() {
         Err(e) => panic!("open failed: {:?}", e),
     };
     // Without a file to put rows in, an image keeps no arrays.
-    let budget = match Budget::new(1 << 28).with_scratch(&format!("{}/scratch",dir),1 << 28) { Ok(b) => b, Err(e) => panic!("{:?}",e) };
+    let budget = match Budget::new(memory).with_scratch(&format!("{}/scratch",dir),1 << 28) { Ok(b) => b, Err(e) => panic!("{:?}",e) };
     // In the middle there are only NULLs, and each part has texts of its own.
     let made = run(&mut db, "create table t(id int, a int, n numeric(12,2), x text, f float8, e int); \
         insert into t select g, case when g between 9000 and 14000 then null else g*37%911 end, \
@@ -103,6 +111,7 @@ fn packed_arrays_answer_like_rows() {
             let [arrays,rows] = pair else { panic!("a query alone") };
             assert!(arrays == rows,"{} after {}: {:?} for {:?}",queries[at % queries.len()],change,arrays,rows);
         }
+        assert!(budget.live() <= budget.limit());
     }
     // The division is asked before the dearer condition lets go of its row, and
     // after the cheaper one has, however they are written.

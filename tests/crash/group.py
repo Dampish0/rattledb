@@ -104,7 +104,7 @@ def hot(conn, me, counters):
     row = random.randint(1, ROWS)
     add = f"update hot set v = v + 1 where id = {row} returning v"
     lock = f"select v from hot where id = {row} for update"
-    kind = random.choice(["plain", "plain", "block", "lock", "undo", "skip", "none"])
+    kind = random.choice(["plain", "plain", "block", "lock", "undo", "skip", "none", "look"])
     if kind in ("plain", "block"):
         counters.asked[me] = row
         if kind == "plain":
@@ -128,6 +128,9 @@ def hot(conn, me, counters):
     elif kind == "skip":
         for v, in ask(conn, lock + " skip locked"):
             counters.saw(row, v)
+    elif kind == "look":
+        for one, v in ask(conn, "select id, v from hot"):
+            counters.saw(int(one), v)
     else:
         ask(conn, f"update hot set v = 0 where id = {row} and v < 0")
 
@@ -258,7 +261,9 @@ def check(server, logged, moved, counters, why):
         assert not skewed, f"{why}: write skew {skewed}"
 
 
-def main(rounds=4, seconds=3):
+def main(rounds=4, seconds=3, define=True, often=True):
+    """Without `define`, nobody but `disturb` changes definitions, or keeps a transaction open for long.
+    If that isn't `often`, as with slow syncs, some rounds may have no such change, but not all."""
     folder = tempfile.mkdtemp(prefix="group.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
     logged, moved = multiprocessing.Array("i", LOGS), multiprocessing.Array("i", MOVES)
@@ -277,8 +282,10 @@ def main(rounds=4, seconds=3):
             warm, defined = sum(counters.told), [sum(tabled), sum(objected)]
             work = [(write_log, n, logged) for n in range(LOGS)] + [(move, n, moved) for n in range(MOVES)] \
                 + [(skew, n, None) for n in range(SKEWS)] + [(read, n, None) for n in range(READERS)] + [(disturb, 0, None)] \
-                + [(hot, n, counters) for n in range(HOTS)] + [(tables, n, tabled) for n in range(TABLES)] + [(compact, 0, None)] \
-                + [(objects, n, objected) for n in range(OBJECTS)]
+                + [(hot, n, counters) for n in range(HOTS)]
+            if define:
+                work += [(tables, n, tabled) for n in range(TABLES)] + [(objects, n, objected) for n in range(OBJECTS)] \
+                    + [(compact, 0, None)]
             sessions = [multiprocessing.Process(target=session, args=(server.port, step, n, answered, failed, "apart" if step is objects else "rattledb"), daemon=True)
                         for step, n, answered in work]
             for p in sessions:
@@ -294,12 +301,13 @@ def main(rounds=4, seconds=3):
             warm = sum(counters.told) - warm
             assert warm > 0, f"no hot row was changed; {server.said()}"
             defined = [sum(tabled) - defined[0], sum(objected) - defined[1]]
-            assert min(defined) > 0, f"no schema was changed: {defined}; {server.said()}"
+            assert min(defined) > 0 or not define or not often, f"no schema was changed: {defined}; {server.said()}"
             server.start()
             whole(server, "rattledb", tabled, "t", f"round {i + 1}")
             whole(server, "apart", objected, "eqf", f"round {i + 1}")
             check(server, logged, moved, counters, f"round {i + 1}")
             print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, {sum(defined)} schema changes, all there", flush=True)
+        assert min(sum(tabled), sum(objected)) > 0 or not define, "no schema was ever changed"
         print("ok group")
     finally:
         server.stop()

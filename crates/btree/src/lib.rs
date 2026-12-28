@@ -17,8 +17,8 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use bulk::{distinct, outline, Leaf, NewPages};
-pub use key::{Column, Spec, encode, whole};
+pub use bulk::{distinct, outline, Filling, Laid, Leaf, MadeLeaves, NewPages};
+pub use key::{Column, Plain, Spec, encode, plain_onto, whole};
 pub use ops::{BtreeOp, apply, is_image, redo, LEAF};
 pub use part::Part;
 pub use run::NewPair;

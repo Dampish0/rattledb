@@ -2,6 +2,7 @@
 import argparse
 import difflib
 import os
+import sys
 from pathlib import Path
 from struct import pack
 import pgclient
@@ -457,6 +458,7 @@ def cursors():
         bind([b'5'], 'rec'), portal, execute(), sync
     yield 'record function cleanup', simple('drop function proto_rec(int)')
     yield 'unlisten', simple('unlisten *; select pg_advisory_unlock_all()')
+    yield from own_types()
 
 
 def orm():
@@ -1129,6 +1131,61 @@ def startup_settings(port):
     return lines
 
 
+def own_types():
+    """Binary parameters of the types that a user defines, and portals run again."""
+    row = pack('!iIiiIi', 2, 23, 4, 7, 25, 3) + b'abc'
+
+    def array(of, *items):
+        return pack('!iiIii', 1, 0, of, len(items), 1) + b''.join(pack('!i', len(i)) + i for i in items)
+    yield 'own types', simple("create type proto_row as (a int, b text); create type proto_mood as enum ('sad', 'ok'); "
+                              "create domain proto_small as int check (value < 5); create type proto_in as (r proto_row, m proto_mood[]); "
+                              "create type proto_span as range (subtype = proto_mood); create table proto_own(m proto_mood[], r proto_row[], d proto_small[])")
+    # An element type of 10000 or more is not compared with the right one.
+    other = 99999
+    yield 'own arrays', parse('insert into proto_own values ($1, $2, $3) returning m::text, r::text, d::text'), \
+        bind([array(other, b'ok', b'sad'), array(other, row), array(other, pack('!i', 3))], formats=[1]), execute(), sync
+    yield 'own arrays stored', simple('select m::text, r::text, d::text, m[1]::text, (r[1]).b, array_length(m, 1) from proto_own')
+    yield 'own binary nested', parse('select $1::proto_in::text'), bind([pack('!iIi', 2, other, len(row)) + row
+        + pack('!Ii', other, len(array(other, b'ok'))) + array(other, b'ok')], formats=[1]), execute(), sync
+    yield 'own binary range', parse('select $1::proto_span::text'), bind([b'\6' + pack('!i', 3) + b'sad' + pack('!i', 2) + b'ok'], formats=[1]), execute(), sync
+    yield 'own types cleanup', simple('drop table proto_own; drop type proto_span; drop type proto_in; drop domain proto_small; drop type proto_mood; drop type proto_row')
+    yield 'vectors', parse("select '1 2'::int2vector, '3 4'::oidvector, $1::int2vector, $2::oidvector"), \
+        bind([pack('!iiIiiihih', 1, 0, 21, 2, 0, 2, 5, 2, 6), pack('!iiIiiiI', 1, 0, 26, 1, 0, 4, 7)], formats=[1], results=[1]), execute(), sync
+    yield 'portal table', simple('create table proto_run(a int)')
+    yield 'run an insert again', parse('insert into proto_run values (1)'), bind(portal='x', results=[1, 1, 1]), execute('x'), execute('x'), sync
+    yield 'run a returning again', parse('insert into proto_run values (2), (3), (4) returning a'), bind(portal='x'), \
+        execute('x', 1), execute('x', 1), execute('x'), execute('x'), sync
+    yield 'rows of portals', simple('table proto_run')
+    yield 'execute before prepare', parse('execute proto_later'), sync
+    yield 'execute later', simple('prepare proto_later as select 5 as five')
+    yield 'execute now', parse('execute proto_later'), bind(), portal, execute(), sync
+    yield 'execute with too much', simple('execute proto_later(1, 2)')
+    yield 'deallocate later', simple('deallocate proto_later')
+    # The statements up to Sync are one transaction, which these see or not.
+    yield 'pipeline lock', parse('insert into proto_run values (5)'), bind(), execute(), parse('lock table proto_run'), bind(), execute(), sync
+    yield 'pipeline cursor', parse('insert into proto_run values (6)'), bind(), execute(), \
+        parse('declare proto_c cursor for select 1'), bind(), execute(), sync
+    yield 'pipeline vacuum', parse('insert into proto_run values (7)'), bind(), execute(), parse('vacuum proto_run'), bind(), execute(), sync
+    yield 'pipeline database', parse('insert into proto_run values (8)'), bind(), execute(), parse('create database proto_db'), bind(), execute(), sync
+    yield 'pipeline index', parse('insert into proto_run values (9)'), bind(), execute(), \
+        parse('create index concurrently on proto_run(a)'), bind(), execute(), sync
+    yield 'pipeline rows', simple('select a from proto_run order by a')
+    yield 'lock in a block of code', simple("do $$ begin lock table proto_run in share mode; end $$")
+    yield 'lock among statements', simple('lock table proto_run; select 1')
+    yield 'lock alone', simple('lock table proto_run')
+    yield 'portal cleanup', simple('drop table proto_run')
+
+
+def told(conn, messages, lines):
+    """Adds the transcript to `lines`, and says how far it came if the server stops answering."""
+    try:
+        for line in transcript(conn, messages):
+            lines.append(line)
+    except (OSError, pgclient.ProtocolError):
+        print('no more after:', *lines[-6:], sep='\n  ', file=sys.stderr)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=os.environ.get('RATTLEDB_PORT', '47351'),
@@ -1137,7 +1194,7 @@ def main():
     args = parser.parse_args()
     path = Path(__file__).with_suffix('.out')
     lines = []
-    with pgclient.connect('127.0.0.1', args.port) as c:
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         if args.record and 'rattleDB' in c.parameters['server_version']:
             parser.error('record only against PostgreSQL')
         c.query('drop table if exists proto_data')
@@ -1150,18 +1207,18 @@ def main():
             elif messages == ['startup settings']:
                 lines.extend(startup_settings(args.port))
             else:
-                lines.extend(transcript(c, messages))
+                told(c, messages, lines)
     # A session of its own, since one that has had temporary tables runs all in the usual way.
-    with pgclient.connect('127.0.0.1', args.port) as c:
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         c.query('drop table if exists proto_key, proto_two; drop role if exists proto_reader')
         for label, *messages in keyed():
             lines.append('-- ' + label)
-            lines.extend(transcript(c, messages))
-    with pgclient.connect('127.0.0.1', args.port) as c:
+            told(c, messages, lines)
+    with pgclient.connect('127.0.0.1', args.port, timeout=60.0) as c:
         c.query('drop table if exists proto_many, proto_log')
         for label, *messages in pipelined():
             lines.append('-- ' + label)
-            lines.extend(transcript(c, messages))
+            told(c, messages, lines)
     actual = '\n'.join(lines) + '\n'
     if args.record:
         path.write_text(actual, encoding='utf8', newline='\n')
