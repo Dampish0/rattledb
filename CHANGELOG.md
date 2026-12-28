@@ -4,7 +4,7 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
-## Unreleased
+## [0.6.0-alpha] - 2026-12-28
 
 ### Added
 
@@ -268,6 +268,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.6.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.6.0-alpha
 [0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha
 [0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha
