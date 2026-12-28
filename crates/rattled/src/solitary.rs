@@ -26,6 +26,8 @@ impl Batch<'_> {
     /// Once all writers of the database are kept out: whether there is an
     /// image to go on from, which has all that they committed.
     pub(super) fn seclude(&self) -> Result<bool, SqlError> {
+        // Then nobody has to wait for a sync here.
+        if self.space.lock().is_vacant() { return Ok(false); }
         // The last of them gave up their locks before they were on disk.
         if let Some(lsn) = self.space.unsettled() { self.shared.settle(&self.space, lsn)?; }
         let root = self.space.lock();

@@ -383,8 +383,9 @@ keep that invisible:
 This holds for commits that only wrote rows, in groups or alone. All others,
 which drain the queue first, keep their locks until they are published: changes
 of definitions, VACUUM and ANALYZE, two-phase commits, commits with
-notifications, those on the serialized path or without an image, and all on a
-standby. [Transaction locks](locks.md#when-locks-go) says which locks go.
+notifications, those on the serialized path, and all on a standby.
+[Transaction locks](locks.md#when-locks-go) says which locks go. A database
+[without an image](#commits-without-an-image) has its own way.
 
 To all others the transaction ID of an unsettled commit is in progress, in
 `pg_current_snapshot()` as in `pg_xact_status()`. To a transaction whose snapshot
@@ -643,13 +644,43 @@ Waiting for the lease ends with `statement_timeout`, a cancel or the end of
 the connection. Before the first statement of a transaction waits, it has the
 pages loaded that its condition points to, if that is of the form `key = value`
 (`engine/sought.rs`, `store/ahead.rs`). That needs no lease, so many sessions do
-it at a time. Later statements of a transaction that has the lease read from the
-disk with it.
-
-A commit without an image keeps the lease until its log is on disk, so commits
-don't share a sync as they do in a [group](#group-commit).
+it at a time. The same goes for all statements of one message, up to 64 of
+them. Statements that come when the transaction has the lease read from the disk
+with it: the server hears of them only when it can't give the lease back any
+more.
 
 `tests/clients/vacant.py` tests all this with a budget of 1 MiB.
+
+### Commits without an image
+
+They give the lease back before their sync too, so that one sync covers many.
+What makes that invisible is simpler than [with an
+image](#locks-go-before-the-sync): rows are read only from the store, and only
+with the lease, so whoever reads sees every commit that is in the log.
+
+1. **Whoever takes the lease for rows remembers how far the log went**
+   (`Shared::enter_rows`). That is its floor, a hollow snapshot with the number
+   of the newest commit and the end of its record. The answer that ends the
+   transaction waits until the disk has the log up to there. That holds for a
+   query by itself as well, for ROLLBACK, and for an error such as a duplicate
+   key or a `40001`. Large results of a query by itself wait before their first
+   part leaves. The wait is without the lease.
+2. **A commit that only wrote rows** queues behind the others, gives back the
+   lease and its place among the writers, and then waits for the sync. Its other
+   locks, such as those of LOCK TABLE, stay until then. The rows of the store
+   have no locks: whoever changes one has the lease.
+3. **Everything else follows only what is published**: changes of definitions,
+   VACUUM, two-phase commits, commits with notifications, SERIALIZABLE
+   transactions and backups drain the queue first, with the lease. A
+   SERIALIZABLE commit itself doesn't hold up others.
+4. **An image only comes after a drain.** So the commits that wait have all an
+   image or none of them has one, and who finds a published image finds in it
+   whatever was seen without one.
+5. **If the sync fails**, all databases go offline as with an image, and everyone
+   whose floor waits for it gets the error.
+
+`tests/crash/unsynced.py` cuts the log off after each kill where the last sync
+ended, and compares what is left with what clients were told.
 
 ## Reproduction
 

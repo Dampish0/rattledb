@@ -787,8 +787,9 @@ pub struct SnapshotGuard(Arc<Root>);
 
 impl SnapshotGuard {
     /// The snapshot of commit `csn` without any content (crate::hollow).
-    pub(crate) fn hollow(budget: &Budget, csn: Csn, schema: u64, moment: crate::running::Moment) -> SnapshotGuard {
-        let changes = ChangeBatch { xid: 0, csn, end: 0, schema, reset: false, count: 0 };
+    /// The log has it up to `end`, if that may not be on disk yet.
+    pub(crate) fn hollow(budget: &Budget, csn: Csn, schema: u64, end: u64, moment: crate::running::Moment) -> SnapshotGuard {
+        let changes = ChangeBatch { xid: 0, csn, end, schema, reset: false, count: 0 };
         SnapshotGuard(Arc::new(Root { image: Image::empty(budget,csn), charge: 0, logical: 0, changes, moment, hollow: true }))
     }
     pub(crate) fn is_hollow(&self) -> bool { self.0.hollow }

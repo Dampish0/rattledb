@@ -783,6 +783,8 @@ pub fn deleted() -> SqlError {
 
 /// The newest state that a transaction has seen by way of a lock although it
 /// was not settled: in the log, but maybe not on disk, and not shown to others.
+/// Without an image, it is what it has read in the store, as a snapshot without
+/// content (`hollow`).
 /// Until it is, the transaction must not end with an answer, and its later
 /// statements must not read anything older. All clients of a session share one.
 #[derive(Default)]
@@ -793,7 +795,8 @@ impl Floor {
 
     pub fn state(&self) -> Option<SnapshotGuard> { self.lock().clone() }
 
-    fn raise(&self,image:&SnapshotGuard) {
+    /// The transaction has seen the state `image`.
+    pub fn raise(&self,image:&SnapshotGuard) {
         let mut held = self.lock();
         if held.as_ref().map_or(false,|old| old.changes().csn >= image.changes().csn) { return; }
         let old = held.replace(image.clone());

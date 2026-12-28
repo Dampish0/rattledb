@@ -6,6 +6,10 @@
 //! order of the log. Whatever else takes the lease waits for them
 //! first, and so finds the newest state published. The rules are in
 //! docs/mvcc.md, "Locks go before the sync".
+//!
+//! Without an image all rows are read from the store, by whoever has the lease.
+//! That one sees the commits which wait for their sync, and has no final answer
+//! before that either (`Shared::enter_rows`).
 use crate::admission::Lease;
 use crate::spaces::{Published, Root, Shared, Space};
 use store::{Csn, SnapshotGuard};
@@ -28,8 +32,9 @@ pub(super) struct Installed {
     /// The number of the last one.
     pub(super) csn: Csn,
     pub(super) commits: Vec<Commit>,
-    /// None if there can't be one. Then the lease and the locks are kept until
-    /// this is published, so that no commit has to build on it.
+    /// None if there can't be one. If those before it have one, the lease and
+    /// the locks are kept until this is published, so that no commit has to
+    /// build on it.
     pub(super) image: Option<SnapshotGuard>,
 }
 
@@ -41,6 +46,8 @@ impl Published {
             None => (self.csn, self.image.clone()),
         }
     }
+
+    pub(super) fn newest_csn(&self) -> Csn { self.tail.back().map_or(self.csn, |last| last.csn) }
 }
 
 impl Space {
@@ -81,6 +88,14 @@ impl Space {
     }
 
     pub(super) fn unsettled(&self) -> Option<u64> { self.lock().tail.back().map(|last| last.lsn) }
+
+    /// What the store has for whoever reads it now, if not all of that is on
+    /// disk: a snapshot without content.
+    pub(super) fn ahead_of_disk(&self, root: &Root<'_>) -> Option<SnapshotGuard> {
+        let last = root.tail.back()?;
+        let later: Vec<u64> = root.tail.iter().flat_map(|next| next.commits.iter().map(|commit| commit.xid)).collect();
+        Some(self.store.ahead_of_disk(&self.budget, last.csn, root.version, last.lsn, &later))
+    }
 }
 
 impl Shared {
@@ -92,6 +107,24 @@ impl Shared {
         // On a standby: whoever has the lease may go by the store itself.
         self.show_log()?;
         Ok(lease)
+    }
+
+    /// The lease for a statement that only reads or changes rows of `space`. If
+    /// that has no image, nothing is published first. Whoever gets a state with
+    /// the lease has to raise its floor to that.
+    pub(super) fn enter_rows(&self, space: &Space, check: impl Fn() -> Result<(), SqlError>)
+        -> Result<(Lease<'_>, Option<SnapshotGuard>), SqlError> {
+        let lease = self.gate.enter(check)?;
+        let root = space.lock();
+        if root.is_vacant() && !self.node.standby() {
+            let seen = space.ahead_of_disk(&root);
+            drop(root);
+            return Ok((lease, seen));
+        }
+        drop(root);
+        self.drain()?;
+        self.show_log()?;
+        Ok((lease, None))
     }
 
     /// Publish everything installed so far. Runs under the lease.

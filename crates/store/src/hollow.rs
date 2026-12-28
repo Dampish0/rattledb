@@ -10,16 +10,30 @@
 //!
 //! A physical writer that has changed nothing can go back to such a snapshot
 //! (`step_aside`), so that others get the store while its client thinks.
+//!
+//! The store itself also has commits that are only in the log. A snapshot of
+//! this kind stands for that state as well (`ahead_of_disk`): it is the `Floor`
+//! of whoever reads the store.
 use super::*;
 use crate::running::Moment;
 
 fn invalid() -> SqlError { SqlError::new("25P02", "transaction is not usable".to_string()) }
 
 impl Store {
-    /// The snapshot of commit `csn` without content. The caller keeps others
-    /// from publishing a commit meanwhile.
-    pub fn hollow(&self, budget: &Budget, csn: Csn, schema: u64) -> SnapshotGuard {
-        SnapshotGuard::hollow(budget, csn, schema, Moment::now(&self.inner, None))
+    /// The snapshot of commit `csn` without content, for a transaction that has
+    /// seen the state `floor` already. The caller keeps others from publishing a
+    /// commit meanwhile.
+    pub fn hollow(&self, budget: &Budget, csn: Csn, schema: u64, floor: Option<&SnapshotGuard>) -> SnapshotGuard {
+        let (csn, end) = floor.map_or((csn, 0), |seen| (csn.max(seen.changes().csn), seen.changes().end));
+        SnapshotGuard::hollow(budget, csn, schema, end, Moment::now(&self.inner, floor.map(|seen| seen.moment())))
+    }
+
+    /// The state of the store after commit `csn`, which ends at `end` in the log
+    /// and may not be on disk. The commits `later` wait for that and count as
+    /// finished here. The caller keeps them from being published meanwhile.
+    pub fn ahead_of_disk(&self, budget: &Budget, csn: Csn, schema: u64, end: u64, later: &[u64]) -> SnapshotGuard {
+        let moment = later.iter().fold(Moment::now(&self.inner, None), |moment, xid| moment.without(*xid));
+        SnapshotGuard::hollow(budget, csn, schema, end, moment)
     }
 }
 
@@ -48,10 +62,12 @@ impl Txn {
     pub fn step_aside(&mut self, budget: &Budget, csn: Csn, schema: u64, marks: &mut [Mark]) -> Result<(), SqlError> {
         if !self.untouched() { return Err(invalid()); }
         let db = self.owner.clone().ok_or_else(invalid)?;
+        let floor = self.locks.as_ref().and_then(|l| l.floor.state());
+        let end = floor.as_ref().map_or(0, |seen| seen.changes().end);
         // The lease still says that this one runs.
-        let moment = Moment::now(&db, None).without(self.xid);
+        let moment = Moment::now(&db, floor.as_ref().map(|seen| seen.moment())).without(self.xid);
         self.commit()?;
-        let mut reader = Txn::reader(SnapshotGuard::hollow(budget, csn, schema, moment));
+        let mut reader = Txn::reader(SnapshotGuard::hollow(budget, csn, schema, end, moment));
         reader.temp = std::mem::take(&mut self.temp);
         reader.ssi = self.ssi.take();
         reader.locks = self.locks.take();
@@ -92,11 +108,33 @@ mod tests {
     #[test]
     fn a_hollow_snapshot_denies_every_relation() {
         let (db, rel, tid) = filled("hollow_denies");
-        let root = db.hollow(&Budget::new(1 << 20), 7, 1);
+        let root = db.hollow(&Budget::new(1 << 20), 7, 1, None);
         assert!(root.is_hollow() && root.changes().csn == 7);
         let tx = Txn::reader(root);
         assert!(tx.is_hollow() && !tx.denied() && !tx.untouched());
         assert!(tx.get(rel, tid).is_err() && tx.denied());
+    }
+
+    /// A commit that waits for its sync is running to all but those who have
+    /// read the store since.
+    #[test]
+    fn who_reads_the_store_has_seen_its_newest_commit() {
+        let (db, rel, _) = filled("hollow_ahead");
+        let budget = Budget::new(1 << 20);
+        let mut tx = ok(db.begin());
+        ok(tx.insert(rel, &row(2)));
+        let xid = tx.commit_later();
+        ok(tx.commit());
+        let end = ok(db.position());
+        let seen = db.ahead_of_disk(&budget, 8, 1, end, &[xid]);
+        assert!(seen.is_hollow() && seen.changes().csn == 8 && seen.changes().end == end);
+        assert!(seen.moment().finished(xid));
+        assert!(!db.hollow(&budget, 7, 1, None).moment().finished(xid));
+        // Whoever has seen it doesn't go back behind it.
+        let next = db.hollow(&budget, 7, 1, Some(&seen));
+        assert!(next.changes().csn == 8 && next.changes().end == end && next.moment().finished(xid));
+        db.running().reveal(xid);
+        assert!(db.hollow(&budget, 9, 1, Some(&seen)).changes().csn == 9);
     }
 
     /// Another writer gets the store while the first one is still open, and the

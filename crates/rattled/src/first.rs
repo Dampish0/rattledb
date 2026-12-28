@@ -265,7 +265,9 @@ impl Shared {
         // Pages are read again for it, which no log may change meanwhile.
         let _lease = if alone || !self.node.standby() { None } else { Some(self.slice(space)?) };
         let mut root = space.lock();
-        let csn = root.csn;
+        // Commits come here when they are in the log. The image is only shown
+        // when they are on disk.
+        let csn = root.newest_csn();
         let Some(making) = root.making.as_mut() else { return Ok(false) };
         if making.turn != own || making.lost || making.csn != csn { return Ok(false); }
         making.size = 0;

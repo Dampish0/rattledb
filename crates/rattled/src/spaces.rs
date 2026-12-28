@@ -50,6 +50,18 @@ pub(super) struct Published {
 }
 
 impl Published {
+    /// Whether there is no image, neither a published one nor one that waits
+    /// for its sync. Then whoever reads rows has the lease.
+    pub(super) fn is_vacant(&self) -> bool { self.image.is_none() && self.tail.iter().all(|next| next.image.is_none()) }
+
+    /// Whether commit `csn` is to try for an image again, though there is none
+    /// to go on from.
+    pub(super) fn is_due(&self, csn: Csn, budget: &Budget) -> bool {
+        let limit = budget.limit();
+        limit != 0 && self.making.is_none() && csn >= self.retry
+            && (budget.spills() || budget.live().saturating_add(self.want) <= limit)
+    }
+
     /// Record the outcome of an attempt to build an image at `csn`.
     pub(super) fn attempted(&mut self, image: &Option<SnapshotGuard>, csn: Csn, fresh: bool, limit: usize) {
         match image {
