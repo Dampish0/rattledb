@@ -36,6 +36,19 @@ impl Footing {
     pub fn definitions(&self) -> (u64,u64) { (self.version,self.cluster) }
 }
 
+impl Space {
+    /// See `Batch::newest`: for a session `pid` that is `settled`, with the
+    /// definitions `of`.
+    pub fn newest(&self, pid: u32, of: (u64,u64), table: u32) -> Option<Arc<SnapshotGuard>> {
+        if self.dropped.load(Ordering::Acquire) || !self.locks.readable(table) { return None; }
+        if let Some(image) = self.views.image(pid,self.now(),of) { return Some(image); }
+        let root = self.lock();
+        if root.offline || (root.version,root.cluster) != of { return None; }
+        self.views.keep(pid,&root);
+        root.image.clone().map(Arc::new)
+    }
+}
+
 /// The client's connection, or a second handle of its socket while COPY has
 /// the stream to itself.
 enum Watch { Stream(Arc<TcpStream>), Socket(std::net::TcpStream) }
@@ -273,16 +286,19 @@ impl<'a> Batch<'a> {
     /// described on `old` no longer holds, or if the statement could have to
     /// wait or to fail.
     pub fn newest(&self, old: &Footing, table: u32) -> Option<Arc<SnapshotGuard>> {
-        if self.saved.is_some() || self.lease.is_some() || self.ddl || self.has_temporary()
-            || !self.settings.ordinary() || !self.settings.rests_on(&old.basis)
-            || self.space.dropped.load(Ordering::Acquire) || !self.space.locks.readable(table) { return None; }
-        let (pid,of) = (self.settings.pid,(old.version,old.cluster));
-        if let Some(image) = self.space.views.image(pid,self.space.now(),of) { return Some(image); }
-        let root = self.space.lock();
-        if root.offline || (root.version,root.cluster) != of { return None; }
-        self.space.views.keep(pid,&root);
-        root.image.clone().map(Arc::new)
+        if !self.settled(old) { return None; }
+        self.space.newest(self.settings.pid,old.definitions(),table)
     }
+
+    /// Whether `newest` depends on nothing of the session, which stays so until
+    /// it does something else.
+    pub fn settled(&self, old: &Footing) -> bool {
+        self.saved.is_none() && self.lease.is_none() && !self.ddl && !self.has_temporary()
+            && self.settings.ordinary() && self.settings.rests_on(&old.basis)
+    }
+
+    /// The database that the session is connected to.
+    pub fn home(&self) -> Arc<Space> { self.space.clone() }
 
     /// The statement and parameter types that a FunctionCall of `oid` runs.
     pub fn function_target(&mut self, oid: u32) -> Result<(String, Vec<u32>), SqlError> {

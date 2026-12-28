@@ -141,7 +141,8 @@ impl Engine {
             }
             if visible {
                 fields.push(("client_addr",types::Inet::parse(types::NetKind::Inet,&r.addr).map(Value::Inet).unwrap_or(N)));
-                fields.push(("client_port",I(i32::from(r.port))));
+                fields.push(// -1 is the Unix socket.
+                ("client_port",I(if r.addr.is_empty() { -1 } else { i32::from(r.port) })));
                 fields.push(("backend_start",stamp(r.start)));
             }
             if name == "pg_stat_replication" {

@@ -57,9 +57,11 @@ fn receive(node: &Node, host: &dyn Host, address: &str, slot: Option<&str>, dela
     host.install(&history, &mut empty(node, at), false)?;
     eprintln!("streaming from {} at {} timeline {}", address, lsn(at), history.timeline());
     *delay = 50;
-    let addr = sock.peer_addr().map_err(io)?;
+    let (host_shown, port_shown) = sock.peer_shown().map_err(io)?;
+    // PostgreSQL shows the directory of a Unix socket.
+    let host_shown = if sock.is_local() { address.rsplit_once(':').map_or(address, |a| a.0).to_string() } else { host_shown };
     node.lock()?.receiver = Some(Receiver { start: at, timeline: history.timeline(), slot: slot.map(str::to_string),
-        host: addr.ip().to_string(), port: i32::from(addr.port()), written: at, flushed: at,
+        host: host_shown, port: i32::from(port_shown), written: at, flushed: at,
         latest: primary, ..Receiver::default() });
     // A range that is still being installed has ended before this returns.
     let mut result = Ok(());

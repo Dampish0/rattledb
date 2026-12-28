@@ -334,6 +334,9 @@ WAL and data files remain rattleDB-specific. A recovery target before the
 backup end fails with PostgreSQL's message as 55000 (PostgreSQL: FATAL,
 no SQLSTATE); a missing target also fails as 55000.
 No TLS 1.2, RSA certificates, client certificates or session tickets.
+A [Unix socket](operations.md#unix-socket) is off by default, in one directory,
+and always has the mode 0777: there is no `unix_socket_permissions` and
+`unix_socket_group`. `peer` takes no map.
 
 ## Connections
 

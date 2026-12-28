@@ -84,7 +84,7 @@ fn status(node: &Node, pid: u32, sock: &mut TcpStream) -> Result<bool, SqlError>
 }
 
 fn stream(node: &Node, host: &dyn Host, sock: &mut TcpStream, pid: u32, app: &str, args: &[&str]) -> Result<(), SqlError> {
-    let addr = sock.peer_addr().map_err(io)?.ip().to_string();
+    let addr = sock.peer_shown().map_err(io)?.0;
     let mut s = node.lock()?;
     let history = &s.meta.history;
     let (slot, mut at, tli) = start(args, history.timeline())?;

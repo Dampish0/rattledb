@@ -9,10 +9,13 @@ pub enum Method {
     Password,
     Md5,
     Scram,
+    /// The name that the client's user has on this machine. Only for `local`.
+    Peer,
 }
 
 enum Address {
-    Never,
+    /// The Unix socket.
+    Local,
     All,
     Network(IpAddr, u32),
 }
@@ -32,13 +35,14 @@ impl Address {
         Some(Address::Network(ip, bits))
     }
 
-    fn accepts(&self, peer: IpAddr) -> bool {
+    /// Whether this is where `peer` is. None is a client at the Unix socket.
+    fn accepts(&self, peer: Option<IpAddr>) -> bool {
         match self {
-            Address::Never => false,
-            Address::All => true,
+            Address::Local => peer.is_none(),
+            Address::All => peer.is_some(),
             Address::Network(net, bits) => match (*net, peer) {
-                (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= *bits,
-                (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= *bits,
+                (IpAddr::V4(a), Some(IpAddr::V4(b))) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= *bits,
+                (IpAddr::V6(a), Some(IpAddr::V6(b))) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= *bits,
                 _ => false,
             },
         }
@@ -137,7 +141,7 @@ fn rule(line: &str) -> Result<Option<Rule>, &'static str> {
     let transport = single(&kind)?;
     let tls = match transport { "hostssl" => Some(true), "hostnossl" => Some(false), _ => None };
     let address = match transport {
-        "local" => Address::Never,
+        "local" => Address::Local,
         "host" | "hostssl" | "hostnossl" => {
             let field = parts.next().ok_or("missing address")?;
             let net = Address::parse(single(&field)?).ok_or("invalid CIDR address")?;
@@ -151,6 +155,9 @@ fn rule(line: &str) -> Result<Option<Rule>, &'static str> {
         "password" => Method::Password,
         "md5" => Method::Md5,
         "scram-sha-256" => Method::Scram,
+        // At the Unix socket PostgreSQL takes ident for peer.
+        "peer" | "ident" if transport == "local" => Method::Peer,
+        "peer" => return Err("peer authentication is only supported on local sockets"),
         _ => return Err("invalid authentication method"),
     };
     if parts.next().is_some() {
@@ -160,6 +167,15 @@ fn rule(line: &str) -> Result<Option<Rule>, &'static str> {
 }
 
 pub struct Hba(Vec<Rule>);
+
+/// The name of the user with this number, by the text of /etc/passwd.
+pub fn account(passwd: &str, uid: u32) -> Option<&str> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next().filter(|name| !name.is_empty())?;
+        (fields.nth(1)?.parse::<u32>().ok()? == uid).then_some(name)
+    })
+}
 
 /// The records of a file, each with its first physical line. A continuation
 /// that the file ends in the middle of is an error.
@@ -198,7 +214,7 @@ impl Rule {
     fn shown(&self) -> Shown {
         let names = |field: &Field| field.iter().map(|n| n.text.clone()).collect();
         let (address, netmask) = match &self.address {
-            Address::Never => (None, None),
+            Address::Local => (None, None),
             Address::All => (Some("all".to_string()), None),
             Address::Network(net, bits) => {
                 let mask = match net {
@@ -211,7 +227,7 @@ impl Rule {
             }
         };
         let kind = match (&self.address, self.tls) {
-            (Address::Never, _) => "local",
+            (Address::Local, _) => "local",
             (_, Some(true)) => "hostssl",
             (_, Some(false)) => "hostnossl",
             (_, None) => "host",
@@ -222,6 +238,7 @@ impl Rule {
             Method::Password => "password",
             Method::Md5 => "md5",
             Method::Scram => "scram-sha-256",
+            Method::Peer => "peer",
         };
         Shown { kind, databases: names(&self.databases), users: names(&self.users), address, netmask, method }
     }
@@ -264,10 +281,11 @@ impl Hba {
     }
 
     pub fn with_groups(&self, peer: IpAddr, user: &str, database: &str, replication: bool, groups: &[String]) -> Option<Method> {
-        self.transport(peer,user,database,replication,groups,false)
+        self.transport(Some(peer),user,database,replication,groups,false)
     }
 
-    pub fn transport(&self, peer: IpAddr, user: &str, database: &str, replication: bool,
+    /// `peer` is None for a client at the Unix socket.
+    pub fn transport(&self, peer: Option<IpAddr>, user: &str, database: &str, replication: bool,
         groups: &[String], encrypted: bool) -> Option<Method> {
         for rule in &self.0 {
             if rule.tls.map_or(true,|tls| tls == encrypted) && rule.address.accepts(peer)
@@ -343,6 +361,25 @@ mod tests {
     }
 
     #[test]
+    fn local_rules_are_for_the_unix_socket() {
+        let rules = parse("host all all all trust\nlocal all bob peer\nlocal demo +ops ident\nlocal all all reject");
+        let at = |user: &str, database: &str| rules.transport(None, user, database, false, &["ops".to_string()], false);
+        assert!(at("bob", "x") == Some(Method::Peer) && at("alice", "demo") == Some(Method::Peer));
+        assert!(at("alice", "x") == Some(Method::Reject));
+        assert!(rules.method(ip("127.0.0.1"), "bob", "x") == Some(Method::Trust));
+        // Without such a rule nobody gets in there.
+        assert!(parse("host all all all trust").transport(None, "bob", "x", false, &[], false).is_none());
+        assert!(parse("local all all trust").method(ip("127.0.0.1"), "bob", "x").is_none());
+    }
+
+    #[test]
+    fn names_of_users_come_from_the_password_file() {
+        let file = "root:x:0:0:root:/root:/bin/sh\n# c\nbad\nbob:x:1000:1000::/home/bob:/bin/sh\nrob:x:1000:1000::/:/bin/sh\n:x:5:5\n";
+        assert!(account(file, 1000) == Some("bob") && account(file, 0) == Some("root"));
+        assert!(account(file, 5).is_none() && account(file, 7).is_none() && account("", 0).is_none());
+    }
+
+    #[test]
     fn replication_is_separate() {
         let rules = parse("host all all all reject\nhost replication alice all trust");
         let peer = ip("::1");
@@ -388,7 +425,7 @@ mod tests {
     fn errors_include_record_location() {
         for bad in ["host all all", "other all all all trust", "host all all ::/129 trust",
             "host all all 10.0.0.1/33 trust", "host all all localhost trust", "host all all all typo",
-            "host all all all trust x", "local all all peer", "host \"all all all trust", "host all ,,a all trust",
+            "host all all all trust x", "host all all all peer", "local all all 127.0.0.1/32 trust", "local all all peer map=m", "host \"all all all trust", "host all ,,a all trust",
             "host all all all trust\\", "hostssl all all bad trust"] {
             let result = Hba::parse("rules", &format!("# ok\n{}", bad));
             assert!(result.err().unwrap_or_default().starts_with("rules:2:"));

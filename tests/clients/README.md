@@ -30,7 +30,13 @@ while the reference is running.
 The runner exercises psql's `\bind` and `\copy` in both CSV directions,
 then `cancel.py` checks CancelRequest with wrong and correct keys and
 reuses the connection. `counted_reads.py` checks what other sessions see of
-reads by key in the statistics views. Both targets run stock pgbench at scale one,
+reads by key in the statistics views, and then runs `listed_reads.py`, which
+compares reads by a list of keys with those of the usual way, and
+`shared_reads.py`, in which many sessions with different roles, tables and
+statements read at a time and each has to get its own rows. `reload.py` ends with
+`local_socket.py`, which checks the Unix socket with servers of its own, and runs
+`shared_reads.py` on one that shares reads (`--shared-reads eager`), over the socket
+and over TCP. Both targets run stock pgbench at scale one,
 with four clients and 200 transactions per client in simple, extended
 and prepared mode. Use the same environment with
 `sh tests/clients/run.sh reference` for PostgreSQL.

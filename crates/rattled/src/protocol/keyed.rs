@@ -15,7 +15,7 @@
 //! Clients that send many executions at a time get all the answers at a time.
 use super::*;
 use crate::repeated::Form;
-use engine::{Hit, Point, Settings};
+use engine::{Hit, List, Point, Settings};
 use std::cell::Cell;
 use std::sync::atomic::AtomicU64;
 use store::{Field, Sight, SnapshotGuard};
@@ -47,8 +47,41 @@ fn number(oid: u32, bytes: &[u8], binary: bool) -> Option<i64> {
     })
 }
 
+/// The whole numbers in an array of the type `oid`, as nearly every client
+/// writes them, but for NULL. Anything else goes the usual way.
+fn numbers(oid: u32, bytes: &[u8], binary: bool) -> Option<Vec<i64>> {
+    let of = match oid { 1005 => 21, 1007 => 23, 1016 => 20, _ => return None };
+    let mut all = Vec::new();
+    if !binary {
+        let inside = bytes.strip_prefix(b"{")?.strip_suffix(b"}")?;
+        if inside.is_empty() { return Some(all); }
+        for item in inside.split(|b| *b == b',') { if item != b"NULL" { all.push(number(of, item, false)?); } }
+        return Some(all);
+    }
+    // The dimensions, whether there is a NULL, and the type of the elements.
+    let word = |at: usize| bytes.get(at..at.checked_add(4)?).and_then(wire::read_u32);
+    let (dimensions, nulls) = (word(0)?, word(4)?);
+    if dimensions > 1 || nulls > 1 || word(8)? != of { return None; }
+    if dimensions == 0 { return if bytes.len() == 12 { Some(all) } else { None }; }
+    // How many there are, and the number of the first one. That doesn't matter,
+    // but it has to leave room for the others.
+    let (count, first) = (word(12)?, word(16)?);
+    if first != 1 || count > i32::MAX as u32 - 1 { return None; }
+    let mut rest = bytes.get(20..)?;
+    for _ in 0..count {
+        let (length, after) = rest.split_at_checked(4)?;
+        let length = wire::read_u32(length)?;
+        rest = after;
+        if length == u32::MAX { if nulls == 0 { return None; } else { continue; } }
+        let (item, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+        all.push(number(of, item, true)?);
+        rest = after;
+    }
+    if rest.is_empty() { Some(all) } else { None }
+}
+
 /// `n` as a value of the type `oid`.
-fn valued(oid: u32, n: i64) -> Option<Value> {
+pub(super) fn valued(oid: u32, n: i64) -> Option<Value> {
     Some(match oid {
         20 => Value::Int8(n),
         21 => Value::Int2(i16::try_from(n).ok()?),
@@ -107,10 +140,10 @@ fn put_value(out: &mut Vec<u8>, value: &Value, oid: u32, binary: bool, settings:
 }
 
 /// The answers that are always the same.
-const BOUND: &[u8] = b"2\0\0\0\x04";
+pub(super) const BOUND: &[u8] = b"2\0\0\0\x04";
 const FOUND: &[u8] = b"C\0\0\0\x0dSELECT 1\0";
-const NOTHING: &[u8] = b"C\0\0\0\x0dSELECT 0\0";
-const READY: &[u8] = b"Z\0\0\0\x05I";
+pub(super) const NOTHING: &[u8] = b"C\0\0\0\x0dSELECT 0\0";
+pub(super) const READY: &[u8] = b"Z\0\0\0\x05I";
 
 /// `put_value` for what a row holds. False if it is for `put_value`.
 #[inline]
@@ -132,7 +165,7 @@ fn put_stored(out: &mut Vec<u8>, field: &Field<'_>, oid: u32, binary: bool) -> b
 }
 
 /// The description of a point's columns.
-fn described(point: &Point, results: &Codes<'_>) -> Vec<u8> {
+pub(super) fn described(point: &Point, results: &Codes<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     describe(&mut out, point.columns(), &results.list());
     out
@@ -165,13 +198,16 @@ impl Again {
     pub(super) fn is(&self, text: &str) -> bool { self.number(text).is_some() }
 }
 
+/// The most bytes of rows that the answer to a list of keys has here.
+const LONGEST: usize = 1 << 20;
+
 /// How many reads look for their rows at a time.
-const TOGETHER: usize = 64;
+pub(super) const TOGETHER: usize = 64;
 
 /// One read of a run.
-struct Want<'a> {
+pub(super) struct Want<'a> {
     /// The key.
-    n: i64,
+    pub(super) n: i64,
     text: &'a str,
     /// The bytes of its messages.
     length: usize,
@@ -179,15 +215,22 @@ struct Want<'a> {
     sync: bool,
 }
 
+/// What `asked` wants, if its one value is a whole number of type `oid`.
+pub(super) fn wanted<'a>(oid: u32, asked: &Single<'_>, text: &'a str) -> Option<Want<'a>> {
+    let mut values = asked.values;
+    let (Some(Some(bytes)), None) = (values.next(), values.next()) else { return None; };
+    Some(Want { n: number(oid, bytes, asked.formats.binary(0))?, text, length: asked.length, sync: asked.sync })
+}
+
 /// How the answers of a run begin and look. All are for the same statement and
 /// see the same image.
-struct Manner<'a> {
-    point: &'a Point,
-    columns: &'a [Column],
-    image: Arc<SnapshotGuard>,
+pub(super) struct Manner<'a> {
+    pub(super) point: &'a Point,
+    pub(super) columns: &'a [Column],
+    pub(super) image: &'a SnapshotGuard,
     /// What comes before the row.
-    lead: [&'a [u8]; 2],
-    results: Codes<'a>,
+    pub(super) lead: [&'a [u8]; 2],
+    pub(super) results: Codes<'a>,
 }
 
 /// Reads that were answered one after the other.
@@ -222,6 +265,8 @@ pub(super) struct Tally {
     /// The statement whose text the registry has, and when it last ran.
     said: Cell<usize>,
     pulse: Arc<AtomicU64>,
+    /// Whether a reader could do the session's reads.
+    pub(super) habit: rounds::Habit,
 }
 
 /// How long reads may go uncounted while more follow, in microseconds.
@@ -229,6 +274,19 @@ const UNCOUNTED: i64 = 1_000_000;
 
 impl Tally {
     pub(super) fn join(&self, registry: &Registry, pid: u32) { registry.follow(pid, &self.pulse); }
+
+    pub(super) fn said(&self) -> usize { self.said.get() }
+
+    pub(super) fn pulse(&self) -> Arc<AtomicU64> { self.pulse.clone() }
+
+    /// Note what a reader has done for the session, the last of it at `now`,
+    /// once all from before is counted.
+    pub(super) fn rode(&self, reads: i64, found: i64, now: i64, under: (u64, u64), place: Option<(u32, u32)>) {
+        let Some(place) = place.filter(|_| reads != 0) else { return; };
+        self.under.set(Some(under));
+        self.kept.set((place, reads, found, now));
+        self.landed.set(now);
+    }
 }
 
 impl<'a> Run<'a> {
@@ -309,6 +367,7 @@ impl Session<'_> {
         }
         if all.used != 0 {
             let tally = &self.tally;
+            tally.habit.add(all.who != 0 && all.ready && tally.said.get() == all.who, now);
             if all.who != 0 && all.ready && tally.said.get() == all.who { tally.pulse.store(now.max(0) as u64, Ordering::Relaxed); } else {
                 let settings = &self.batch.settings;
                 self.registry.looked(settings.pid, text, settings.application_name(), all.ready, now);
@@ -326,12 +385,18 @@ impl Session<'_> {
         let p = self.statements.get(asked.statement)?;
         let slot = p.plan.lock().unwrap_or_else(|e| e.into_inner());
         let (footing, kept) = slot.as_ref()?;
+        if let Some(list) = kept.list() { return self.listed(p, footing, list, &asked, out, now); }
         let point = kept.point()?;
         let (statement, describes, results) = (asked.statement, asked.describe, asked.results);
-        let own = if describes && results.count() != 0 { described(point, &results) } else { Vec::new() };
-        let lead = if !describes { &[][..] } else if results.count() != 0 { own.as_slice() }
-            else { point.head().get_or_init(|| described(point, &results)) };
-        let how = self.manner(p, footing, point, [BOUND, lead], results)?;
+        let own;
+        let lead = match results.uniform() {
+            _ if !describes => &[][..],
+            // Nearly all drivers want all columns alike, and most say so.
+            Some(binary) => point.head(binary).get_or_init(|| described(point, &results)),
+            None => { own = described(point, &results); own.as_slice() }
+        };
+        let image = self.batch.newest(footing, point.table())?;
+        let how = self.manner(p, &image, point, [BOUND, lead], results)?;
         let mut run = Run::new(&p.text, false, Arc::as_ptr(p).addr());
         let whole = match (p.desc.parameters.as_slice(), point.whole()) { ([oid], Some(0)) => Some(*oid), _ => None };
         let mut next = Some(asked);
@@ -339,11 +404,14 @@ impl Session<'_> {
             let mut wants = Vec::new();
             let mut at = run.used;
             while let Some(asked) = next.take_if(|_| wants.len() < TOGETHER) {
-                let mut values = asked.values;
-                let (Some(Some(bytes)), None) = (values.next(), values.next()) else { break; };
-                let Some(n) = number(oid, bytes, asked.formats.binary(0)) else { break; };
-                wants.push(Want { n, text: &p.text, length: asked.length, sync: asked.sync });
+                let Some(want) = wanted(oid, &asked, &p.text) else { break; };
                 at = at.saturating_add(asked.length);
+                // Mostly there is only one, which needs no list.
+                if wants.is_empty() && arrived.len() <= at {
+                    how.answer(&want, None, oid, &self.batch.settings, &mut run, out);
+                    break;
+                }
+                wants.push(want);
                 next = arrived.get(at..).and_then(wire::single).filter(|s| s.statement == statement && s.describe == describes && s.results == results);
             }
             if wants.is_empty() || !how.answers(&wants, oid, &self.batch.settings, &mut run, out) { next = None; }
@@ -361,6 +429,33 @@ impl Session<'_> {
         Some(run)
     }
 
+    /// Answer one execution that reads the rows with a list of keys.
+    fn listed<'a>(&self, p: &'a Arc<Prepared>, footing: &batch::Footing, list: &List, asked: &Single<'_>, out: &mut Vec<u8>, now: i64) -> Option<Run<'a>> {
+        let oids = p.desc.parameters.as_slice();
+        if asked.values.count() != oids.len() { return None; }
+        let mut values = asked.values;
+        let keys = if let (true, [oid]) = (list.array(), oids) {
+            match values.next()? { Some(bytes) => numbers(*oid, bytes, asked.formats.binary(0))?, None => Vec::new() }
+        } else {
+            let mut given = Vec::with_capacity(oids.len());
+            for (i, (oid, bytes)) in oids.iter().zip(values).enumerate() {
+                given.push(match bytes { Some(bytes) => Some(number(*oid, bytes, asked.formats.binary(i))?), None => None });
+            }
+            list.keys(&given)?
+        };
+        let (point, results) = (list.point(), asked.results);
+        let own = if asked.describe { described(point, &results) } else { Vec::new() };
+        let image = self.batch.newest(footing, point.table())?;
+        let how = self.manner(p, &image, point, [BOUND, own.as_slice()], results)?;
+        let written = out.len();
+        let Some(found) = how.list(list, keys, &self.batch.settings, out) else { out.truncate(written); return None; };
+        let mut run = Run::new(&p.text, false, Arc::as_ptr(p).addr());
+        run.add(out, asked.length, false, asked.sync);
+        run.found = found;
+        self.count(p, footing, point, &run, now)?;
+        Some(run)
+    }
+
     /// Answer the simple queries that `arrived` begins with, if they are the
     /// last one with other keys.
     fn asked<'a>(&'a self, arrived: &'a [u8], out: &mut Vec<u8>, now: i64) -> Option<Run<'a>> {
@@ -373,29 +468,35 @@ impl Session<'_> {
         let (footing, kept) = slot.as_ref()?;
         let point = kept.point()?;
         let results = Codes::default();
-        let how = self.manner(p, footing, point, [&[], point.head().get_or_init(|| described(point, &results))], results)?;
+        let image = self.batch.newest(footing, point.table())?;
+        let how = self.manner(p, &image, point, [&[], point.head(false).get_or_init(|| described(point, &results))], results)?;
         let mut run = Run::new(text, true, 0);
         if point.whole() != Some(0) { return None; }
         while next.is_some() {
             let mut wants = Vec::new();
             let mut at = run.used;
             while let Some((n, text, length)) = next.take_if(|_| wants.len() < TOGETHER) {
-                wants.push(Want { n, text, length, sync: true });
+                let want = Want { n, text, length, sync: true };
                 at = at.saturating_add(length);
+                if wants.is_empty() && arrived.len() <= at {
+                    how.answer(&want, None, if again.wide { 20 } else { 23 }, &self.batch.settings, &mut run, out);
+                    break;
+                }
+                wants.push(want);
                 next = arrived.get(at..).and_then(wire::query).and_then(|(text, length)| Some((again.number(text)?, text, length)));
             }
-            if !how.answers(&wants, if again.wide { 20 } else { 23 }, &self.batch.settings, &mut run, out) { break; }
+            if wants.is_empty() || !how.answers(&wants, if again.wide { 20 } else { 23 }, &self.batch.settings, &mut run, out) { break; }
         }
         self.count(p, footing, point, &run, now)?;
         Some(run)
     }
 
     /// What reads by `point` have in common, if they can be answered here.
-    fn manner<'a>(&self, p: &Prepared, footing: &batch::Footing, point: &'a Point, lead: [&'a [u8]; 2], results: Codes<'a>) -> Option<Manner<'a>> {
+    fn manner<'a>(&self, p: &Prepared, image: &'a SnapshotGuard, point: &'a Point, lead: [&'a [u8]; 2], results: Codes<'a>) -> Option<Manner<'a>> {
         let columns = point.columns().as_ref()?.as_slice();
         if results.count() > 1 && results.count() != columns.len() { return None; }
         p.check_columns(point.columns()).ok()?;
-        Some(Manner { point, columns, image: self.batch.newest(footing, point.table())?, lead, results })
+        Some(Manner { point, columns, image, lead, results })
     }
 
     /// Append the answer to one execution but for Sync, and say whether there
@@ -422,12 +523,12 @@ impl Session<'_> {
             self.land();
             self.tally.landed.set(now);
         }
-        p.runs.fetch_add(reads, Ordering::Relaxed);
+        p.ran(reads);
         Some(())
     }
 
     /// Count what `count` has put aside where others see it.
-    fn land(&self) {
+    pub(super) fn land(&self) {
         let (place, reads, found, now) = self.tally.kept.replace(((0, 0), 0, 0, 0));
         if reads == 0 { return; }
         let Some(db) = self.batch.engine() else { return; };
@@ -457,40 +558,49 @@ impl Session<'_> {
     fn simplified(&self, p: &Prepared, values: &[Value], out: &mut Vec<u8>) -> Option<()> {
         let slot = p.plan.lock().unwrap_or_else(|e| e.into_inner());
         let (footing, kept) = slot.as_ref()?;
-        let point = kept.point()?;
+        let (point, list) = match kept.list() { Some(list) => (list.point(), Some(list)), None => (kept.point()?, None) };
         let results = Codes::default();
-        let how = self.manner(p, footing, point, [&[], point.head().get_or_init(|| described(point, &results))], results)?;
-        let found = how.read(values, &self.batch.settings, out)?;
-        if let Some(db) = self.batch.engine() { db.count_point(point.place(), 1, i64::from(found), engine::micros().unwrap_or(0)); }
+        let image = self.batch.newest(footing, point.table())?;
+        let how = self.manner(p, &image, point, [&[], point.head(false).get_or_init(|| described(point, &results))], results)?;
+        let found = match list {
+            Some(list) => how.list(list, list.named(values)?, &self.batch.settings, out)?,
+            None => i64::from(how.read(values, &self.batch.settings, out)?),
+        };
+        if let Some(db) = self.batch.engine() { db.count_point(point.place(), 1, found, engine::micros().unwrap_or(0)); }
         Some(())
     }
 }
 
 impl Manner<'_> {
-    fn begin(&self, out: &mut Vec<u8>) { for part in self.lead { out.extend_from_slice(part); } }
+    pub(super) fn begin(&self, out: &mut Vec<u8>) { for part in self.lead { out.extend_from_slice(part); } }
 
     /// Answer all of `wants`, whose key is a parameter of type `oid`. False if
     /// the usual way has to go on.
     fn answers<'a>(&self, wants: &[Want<'a>], oid: u32, settings: &Settings, run: &mut Run<'a>, out: &mut Vec<u8>) -> bool {
         // For a single one there is nothing to be gained.
-        let sights = if wants.len() < 2 { Vec::new() } else { self.point.sights(&self.image, &mut wants.iter().map(|w| w.n)) };
+        let sights = if wants.len() < 2 { Vec::new() } else { self.point.sights(self.image, &mut wants.iter().map(|w| w.n)) };
         for (i, want) in wants.iter().enumerate() {
-            let written = out.len();
-            let found = if self.show(want.n, sights.get(i), out) { Some(true) } else {
-                valued(oid, want.n).and_then(|value| self.read(&[value], settings, out))
-            };
-            let Some(found) = found else { out.truncate(written); return false; };
-            run.add(out, want.length, found, want.sync);
-            run.text = want.text;
-            if out.len() >= OUTPUT_LIMIT { return false; }
+            if !self.answer(want, sights.get(i), oid, settings, run, out) { return false; }
         }
         true
+    }
+
+    /// Answer one, whose row may be in `sight`, as `answers` does.
+    fn answer<'a>(&self, want: &Want<'a>, sight: Option<&Sight>, oid: u32, settings: &Settings, run: &mut Run<'a>, out: &mut Vec<u8>) -> bool {
+        let written = out.len();
+        let found = if self.show(want.n, sight, out) { Some(true) } else {
+            valued(oid, want.n).and_then(|value| self.read(&[value], settings, out))
+        };
+        let Some(found) = found else { out.truncate(written); return false; };
+        run.add(out, want.length, found, want.sync);
+        run.text = want.text;
+        out.len() < OUTPUT_LIMIT
     }
 
     /// Append the row with the key `n`, which may be in `sight`, as it is
     /// stored. False if that can't be: then nothing is appended, and `read`
     /// finds out more.
-    fn show(&self, n: i64, sight: Option<&Sight>, out: &mut Vec<u8>) -> bool {
+    pub(super) fn show(&self, n: i64, sight: Option<&Sight>, out: &mut Vec<u8>) -> bool {
         let written = out.len();
         self.begin(out);
         let start = wire::start_row(out, self.columns.len());
@@ -501,7 +611,7 @@ impl Manner<'_> {
         };
         let shown = match sight {
             Some(sight) => self.point.show_one(sight, &mut each),
-            None => self.point.show(&self.image, n, &mut each),
+            None => self.point.show(self.image, n, &mut each),
         };
         if shown {
             wire::end_row(out, start);
@@ -513,21 +623,36 @@ impl Manner<'_> {
     /// Append the answer for the parameters `values`, and say whether there was
     /// a row.
     fn read(&self, values: &[Value], settings: &Settings, out: &mut Vec<u8>) -> Option<bool> {
-        let row = match self.point.read(&self.image, values) {
+        let row = match self.point.read(self.image, values) {
             Hit::Unsure => return None,
             Hit::Nothing => None,
             Hit::Row(row) => Some(row),
         };
         self.begin(out);
-        if let Some(row) = &row {
-            let start = wire::start_row(out, self.columns.len());
-            for (i, (value, column)) in self.point.values(row).zip(self.columns).enumerate() {
-                put_value(out, value, column.type_oid, self.results.binary(i), settings)?;
-            }
-            wire::end_row(out, start);
-        }
+        if let Some(row) = &row { self.put(row, settings, out)?; }
         out.extend_from_slice(if row.is_some() { FOUND } else { NOTHING });
         Some(row.is_some())
+    }
+
+    /// Append a row of the table.
+    fn put(&self, row: &[Value], settings: &Settings, out: &mut Vec<u8>) -> Option<()> {
+        let start = wire::start_row(out, self.columns.len());
+        for (i, (value, column)) in self.point.values(row).zip(self.columns).enumerate() {
+            put_value(out, value, column.type_oid, self.results.binary(i), settings)?;
+        }
+        wire::end_row(out, start);
+        Some(())
+    }
+
+    /// Append the answer with all rows that have one of `keys`, and say how
+    /// many there are. After None, `out` may have a part of it.
+    fn list(&self, list: &List, keys: Vec<i64>, settings: &Settings, out: &mut Vec<u8>) -> Option<i64> {
+        self.begin(out);
+        let written = out.len();
+        // The usual way counts the memory that a long answer takes.
+        let found = list.read(self.image, keys, &mut |row| self.put(row, settings, out).is_some() && out.len().saturating_sub(written) <= LONGEST)?;
+        wire::put_command_complete(out, &format!("SELECT {found}"));
+        i64::try_from(found).ok()
     }
 }
 
@@ -550,6 +675,29 @@ mod tests {
             assert!(out.get(..4) == Some(&(text.len() as u32).to_be_bytes()[..]), "{}", n);
             assert!(out.get(4..) == Some(text.as_bytes()), "{}", n);
         }
+    }
+
+    #[test]
+    fn arrays_are_as_the_usual_way_has_them() {
+        let text = |s: &str| numbers(1007, s.as_bytes(), false);
+        assert!(text("{}") == Some(vec![]) && text("{3,-1,NULL,3}") == Some(vec![3, -1, 3]));
+        for s in ["", "{", "}", "{1", "1}", "{1,}", "{,1}", "{1, 2}", "{{1}}", "{\"1\"}", "[0:0]={1}", "{null}", "{2147483648}", "{1}}"] { assert!(text(s).is_none(), "{}", s); }
+        assert!(numbers(1016, b"{2147483648}", false) == Some(vec![1 << 31]) && numbers(1009, b"{1}", false).is_none());
+        let made = |head: [u32; 5], items: &[Option<i16>]| {
+            let mut out: Vec<u8> = head.iter().flat_map(|n| n.to_be_bytes()).collect();
+            for item in items {
+                out.extend_from_slice(&if item.is_some() { 2u32 } else { u32::MAX }.to_be_bytes());
+                if let Some(n) = item { out.extend_from_slice(&n.to_be_bytes()); }
+            }
+            out
+        };
+        let good = made([1, 1, 21, 3, 1], &[Some(5), None, Some(-6)]);
+        assert!(numbers(1005, &good, true) == Some(vec![5, -6]) && numbers(1007, &good, true).is_none());
+        for cut in 0..good.len() { assert!(numbers(1005, good.get(..cut).unwrap_or(&[]), true).is_none(), "{}", cut); }
+        for bad in [[2, 1, 21, 3, 1], [1, 0, 21, 3, 1], [1, 2, 21, 3, 1], [1, 1, 23, 3, 1], [1, 1, 21, 2, 1], [1, 1, 21, 4, 1], [1, 1, 21, u32::MAX, 1], [1, 1, 21, 3, 0]] {
+            assert!(numbers(1005, &made(bad, &[Some(5), None, Some(-6)]), true).is_none(), "{:?}", bad);
+        }
+        assert!(numbers(1005, good.get(..12).map(|h| [&[0; 8], h.get(8..).unwrap_or(&[])].concat()).unwrap_or_default().as_slice(), true) == Some(vec![]));
     }
 
     #[test]

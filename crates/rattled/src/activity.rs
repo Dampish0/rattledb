@@ -107,6 +107,8 @@ struct Part {
 }
 
 pub struct Registry {
+    /// Who does reads by key for many sessions.
+    pub rounds: protocol::Rounds,
     parts: Vec<Part>,
     /// Held while a session is let in, so that the limits are exact.
     door: Mutex<()>,
@@ -118,7 +120,7 @@ pub struct Registry {
 
 impl Default for Registry {
     fn default() -> Registry {
-        Registry { parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
+        Registry { rounds: Default::default(), parts: (0..PARTS).map(|_| Part::default()).collect(), door: Mutex::default(), tables: Mutex::default(),
             config: std::sync::OnceLock::new() }
     }
 }

@@ -1,12 +1,13 @@
 //! Shared connection policy for base backup, WAL streaming and the CLI.
 use super::*;
 
-/// Preserve bare HOST:PORT. Reject unknown or duplicate options so a typo
+/// A stream to HOST:PORT, or to DIR:PORT with an absolute path, which is the
+/// Unix socket that a server on PORT has in that directory. Reject unknown or duplicate options so a typo
 /// cannot disable certificate verification.
 pub fn connect(address: &str) -> Result<Stream,String> {
     let mut parts = address.split_whitespace();
     let target = parts.next().ok_or_else(|| "missing host:port".to_string())?;
-    let (name,_) = target.rsplit_once(':').ok_or_else(|| "missing port".to_string())?;
+    let (name,port) = target.rsplit_once(':').ok_or_else(|| "missing port".to_string())?;
     let default = name.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(name);
     let mut options = std::collections::BTreeMap::new();
     for part in parts {
@@ -22,6 +23,12 @@ pub fn connect(address: &str) -> Result<Stream,String> {
     let host = options.get("host").map_or(default,|s| s.as_str());
     let verify = if mode == "disable" && root.is_empty() && pin.is_empty() { None }
         else { Some(Verify::new(mode,root,pin)?) };
+    if name.starts_with('/') {
+        // Nobody listens in there, but whoever asked for TLS should hear that there is none.
+        if verify.is_some() { return Err("a Unix socket has no TLS".to_string()); }
+        let path = format!("{}/.s.PGSQL.{}",name.trim_end_matches('/'),port);
+        return UnixStream::connect(&path).map(Stream::local).map_err(|e| format!("{}: {}",path,e));
+    }
     let mut stream = Stream::new(TcpStream::connect(target).map_err(|e| e.to_string())?);
     if let Some(verify) = verify {
         let d = Some(Duration::from_secs(10));

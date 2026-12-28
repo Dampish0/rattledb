@@ -138,7 +138,7 @@ pub use early::{Early, Held};
 pub use copy::{CopyTarget, Plan, Fields, COPY_TEXT, Copied, CopyRows};
 pub use trigger::{Maker, Ready, COPY_ROWS};
 pub use query::parallel::Crew;
-pub use query::point::{Hit, Point};
+pub use query::point::{Hit, List, Point};
 mod catalog;
 mod comments;
 mod objects;

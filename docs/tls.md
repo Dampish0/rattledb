@@ -57,6 +57,12 @@ rdb 127.0.0.1:5432 --host db.example.org --sslmode verify-full --sslrootcert ca.
 rattled basebackup --from '127.0.0.1:5432 host=db.example.org sslmode=verify-full sslrootcert=ca.pem' --data standby
 ```
 
+`rdb` also takes a server's address as `-h HOST -p PORT` and as a URL like
+`postgresql://reader@127.0.0.1:5432/demo?sslmode=verify-full&sslrootcert=ca.pem`, but no
+password in it. A directory in place of the host means the
+[Unix socket](operations.md#unix-socket) there, also for `--from` and `--standby-of`: `/run/rattledb:5432`,
+`-h /run/rattledb` or `postgresql:///demo?host=/run/rattledb`. It has no TLS.
+
 The simple-query CLI prints tab-separated values and reads `PGPASSWORD`
 for password authentication. Both clients support trust, SCRAM-SHA-256
 and SCRAM-SHA-256-PLUS. They prefer PLUS when TLS and the server support

@@ -90,3 +90,9 @@ with pgclient.connect(*addr) as a, pgclient.connect(*addr) as b:
     until(b, counts + "'counted_b'", ['4', '4'])
     b.query('drop table if exists counted_a, counted_b')
 print('counted reads passed')
+
+import listed_reads
+listed_reads.main(addr)
+
+import shared_reads
+shared_reads.main(addr)
