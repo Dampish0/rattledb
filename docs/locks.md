@@ -197,7 +197,9 @@ the table below, when they fire triggers, and for the referential actions
 (CASCADE, SET NULL, SET DEFAULT) they cause. So do [DO, CALL and functions
 that write](#code-that-writes), also if a query calls them for its rows. So do
 `REINDEX TABLE`, `REINDEX INDEX` and `VACUUM FULL` of a table that isn't
-partitioned.
+partitioned. REINDEX first waits for whoever changes the table or made an
+index of it, while others can read it, and then takes the whole table;
+PostgreSQL takes only the indexes and goes past a new index of an open transaction.
 
 ### Alone in the database
 

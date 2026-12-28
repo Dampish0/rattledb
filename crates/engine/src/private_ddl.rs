@@ -333,17 +333,22 @@ impl Engine {
 
     /// `change_table` for a new index: nobody may write the table meanwhile,
     /// and only the keys need room.
-    pub(super) fn index_table(&self, t: &Table) -> Result<(), SqlError> {
+    pub(super) fn index_table(&self, t: &Table) -> Result<(), SqlError> { self.key_table(t, locks::SHARE) }
+
+    fn key_table(&self, t: &Table, mode: u8) -> Result<(), SqlError> {
         let tx = self.tx()?;
         if tx.defining() && t.schema != temporary::TEMP && !tx.owns_definition(t.oid) && !tx.roomy_keys(t.oid)? { return Err(not_private(&tx)); }
         drop(tx);
-        self.change_table(t, locks::SHARE, false)
+        self.change_table(t, mode, false)
     }
 
     /// `change_table` for indexes that are built again under another number:
-    /// a query of someone else may be about to read the old one.
+    /// a query of someone else may be about to read the old one. While this waits
+    /// for writers, readers go on. Two sessions can have SHARE at once, and the
+    /// other one, which has made an index, may write next: each would wait for the
+    /// other. DEFINE is had by one, and by nobody beside SHARE.
     pub(super) fn reindex_table(&self, t: &Table) -> Result<(), SqlError> {
-        self.index_table(t)?;
+        self.key_table(t, locks::DEFINE)?;
         self.change_table(t, locks::EXCLUSIVE, false)
     }
 

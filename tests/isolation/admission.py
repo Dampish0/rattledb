@@ -359,6 +359,47 @@ def join_locks(connect):
     ok(w, "drop table lj1, lj2")
 
 
+def reindex_beside_index(connect):
+    """REINDEX waits with nothing in hand for a transaction that made an index,
+    which can go on to write; and of two REINDEX of a table one waits for the other.
+    PostgreSQL's REINDEX goes past the first, so this is rattleDB-only."""
+    w, a, b, r = connect(), connect(), connect(), connect()
+    ok(w, "create table re_t(i int primary key, v int); insert into re_t select i, i from generate_series(1, 50) i")
+    for change in ("insert into re_t values (100, 1)", "delete from re_t where i = 7", "alter table re_t alter v type bigint",
+                   "copy re_t from program", "truncate re_t"):
+        ok(w, "begin; create index re_v on re_t(v)")
+        send(a, "reindex table re_t")
+        send(b, "reindex index re_t_pkey")
+        blocked(a)
+        blocked(b)
+        # Longer than deadlock_timeout, had each had a part of what the other needs.
+        ok(w, "set local deadlock_timeout = '20ms'")
+        if change.startswith("copy"):
+            w._send(b"Q", b"copy re_t from stdin\0")
+            assert w._read_message()[0] == "G"
+            w._send(b"d", b"200\t1\n")
+            w._send(b"c", b"")
+            assert drain(w) == ["COPY 1"]
+        else:
+            ok(w, change)
+        if change.startswith(("insert", "copy", "delete")):
+            # Readers go on beside the two that wait.
+            assert ok(r, "select count(*) from re_t where i > 0") == [["50"]]
+        ok(w, "rollback")
+        assert drain(a) == ["REINDEX"]
+        assert drain(b) == ["REINDEX"]
+    # Both wait for a writer, and then one for the other.
+    ok(w, "begin; insert into re_t values (100, 1)")
+    send(a, "reindex table re_t")
+    send(b, "reindex table re_t")
+    blocked(a)
+    blocked(b)
+    ok(w, "commit")
+    assert (drain(a), drain(b)) == (["REINDEX"], ["REINDEX"])
+    assert ok(w, "select count(*) from re_t where i > 0") == [["51"]]
+    ok(w, "drop table re_t")
+
+
 def jobs(addr):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -490,9 +531,10 @@ def main(port):
         called_per_row(connect)
         batch_texts(connect)
         join_locks(connect)
+        reindex_beside_index(connect)
         jobs(addr)
         print("FIFO, cancel, timeout, disconnect, ParseComplete, DDL barrier, serializable, "
-              "routine/trigger DDL pins, barrier retry, names like statements, DDL apart, partitions apart, batch texts, join locks passed")
+              "routine/trigger DDL pins, barrier retry, names like statements, DDL apart, partitions apart, batch texts, join locks, REINDEX beside CREATE INDEX passed")
 
 
 if __name__ == "__main__":
