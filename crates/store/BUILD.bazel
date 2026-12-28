@@ -18,6 +18,8 @@ rattle_library(
 
 rattle_test(
     name = "store_test",
-    size = "medium",
+    size = "large",
+    # Seconds for each test: some take 20 alone, and three times that beside a proof.
+    args = ["180"],
     crate = ":store",
 )
