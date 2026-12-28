@@ -268,10 +268,10 @@ fn direction(index: &Index, sort: &[SortKey], skip: usize) -> Option<bool> {
 }
 
 /// How many rows `Path::stored_order` gathers at most.
-const SHORT_READ: usize = 256;
+pub(super) const SHORT_READ: usize = 256;
 
 /// How many keys or rows are looked for together.
-const TOGETHER: usize = 128;
+pub(super) const TOGETHER: usize = 128;
 
 /// How many rows a LIMIT asks for, as `Path::fewer` guesses.
 const SOONER: usize = 16;
@@ -805,14 +805,20 @@ impl<'a> Path<'a> {
 fn read_all(engine: &Engine, getter: &mut store::Getter<'_>, tids: &[Tid], visit: &mut dyn FnMut(&mut store::Getter<'_>, Tid) -> Result<bool, SqlError>) -> Result<(), SqlError> {
     for tids in tids.chunks(TOGETHER) {
         engine.check_cancel()?;
-        // Rows of the same page follow each other in memory as it is.
-        let apart = tids.windows(2).filter(|w| matches!(w,[a,b] if a.0 != b.0)).count();
-        if apart > tids.len() / 2 { getter.expect(tids)?; }
+        ahead(getter,tids)?;
         for &tid in tids {
             engine.check_cancel()?;
             if !visit(getter, tid)? { return Ok(()); }
         }
     }
+    Ok(())
+}
+
+/// Look for the rows that `getter` reads next together, if that pays.
+pub(super) fn ahead(getter: &mut store::Getter<'_>, tids: &[Tid]) -> Result<(), SqlError> {
+    // Rows of the same page follow each other in memory as it is.
+    let apart = tids.windows(2).filter(|w| matches!(w,[a,b] if a.0 != b.0)).count();
+    if apart > tids.len() / 2 { getter.expect(tids)?; }
     Ok(())
 }
 

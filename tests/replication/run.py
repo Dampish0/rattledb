@@ -530,10 +530,13 @@ def converge():
                 def reader():
                     with connect(1) as other:
                         totals, balances = set(), set()
-                        for _ in range(1200):
+                        reads, end = 0, time.monotonic() + 60
+                        # On a slow disk the first transfer may take longer than all these reads.
+                        while reads < 1200 or len(balances) < 2 and time.monotonic() < end:
                             total, balance = query(other, "select sum(v), min(v) from accounts").rows[0]
                             totals.add(total)
                             balances.add(balance)
+                            reads += 1
                         assert totals == {"2000"}
                         return balances
 

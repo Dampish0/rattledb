@@ -23,6 +23,8 @@ pub struct Kept {
     holds: Mutex<Holds>,
     /// Whether the plan is the read of one row by its key, once it has run.
     point: std::sync::OnceLock<Option<crate::query::point::Point>>,
+    /// Whether it is the read of rows by a list of keys, once it has run.
+    list: std::sync::OnceLock<Option<crate::query::point::List>>,
     /// Whether it is an update of one row by its key, once it has run.
     update: std::sync::OnceLock<Option<crate::step::Update>>,
     /// Whether it is an insert of one row that nothing else hangs on, once it
@@ -59,17 +61,24 @@ impl Kept {
             functions_user::Prepared::Select(plan) => crate::query::point::Point::of(engine,plan),
             _ => None,
         });
+        if let (functions_user::Prepared::Select(plan),None) = (&*plan,self.point()) {
+            self.list.get_or_init(|| crate::query::point::List::of(engine,plan));
+        }
     }
 
     /// Give up what the next execution finds out again.
     pub fn slim(&mut self) {
         self.point = Default::default();
+        self.list = Default::default();
         self.update = Default::default();
         self.insert = Default::default();
     }
 
     /// The plan as the read of one row, if it has run and is that.
     pub fn point(&self) -> Option<&crate::query::point::Point> { self.point.get().and_then(Option::as_ref) }
+
+    /// The plan as the read of rows by a list of keys, if it has run and is that.
+    pub fn list(&self) -> Option<&crate::query::point::List> { self.list.get().and_then(Option::as_ref) }
 
     /// Whether it has run and is the update of one row by its key.
     pub fn updates_one(&self) -> bool { matches!(self.update.get(),Some(Some(_))) }
@@ -494,7 +503,11 @@ impl Engine {
         Ok(Some(match &*plan {
             functions_user::Prepared::Select(plan) => {
                 let _memory = memory::scope(&self.memory);
-                let short = match kept.point() { Some(point) => self.select_one(plan,point)?, None => None };
+                let short = match (kept.point(),kept.list()) {
+                    (Some(point),_) => self.select_one(plan,point)?,
+                    (_,Some(list)) => self.select_list(plan,list)?,
+                    _ => None,
+                };
                 match short { Some(result) => result, None => self.select_by(plan,binary)? }
             }
             functions_user::Prepared::Insert(s,plan) => {

@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
     name = "rdb",
@@ -6,4 +6,10 @@ rattle_binary(
     o3 = True,
     whole_program = True,
     deps = ["//crates/auth", "//crates/tls", "//crates/wire", "@rattle//library/std"],
+)
+
+rattle_test(
+    name = "rdb_test",
+    size = "small",
+    crate = ":rdb",
 )

@@ -27,6 +27,7 @@ mod first;
 mod following;
 mod crew;
 mod lookout;
+mod local;
 #[cfg(test)]
 mod early_tests;
 
@@ -52,7 +53,7 @@ impl Security {
     }
 }
 use std::signal::{Signal, Signals};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use spaces::Shared;
 use std::thread;
 use std::collections::BTreeMap;
@@ -60,6 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use activity::Registry;
 use crew::{Connection, Crew, House};
+use local::Local;
 use slots::Slots;
 use repl::Sessions;
 
@@ -74,14 +76,14 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 const LOGIN_STACK: usize = 2 * 1024 * 1024;
 
 fn usage() -> ! {
-    eprintln!("usage: rattled --data DIR [--buffers N] [--listen ADDRESS:PORT] [--hba FILE] [--users FILE] [--authentication-timeout SECONDS] [--max-prepared-transactions N]");
-    eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB]");
+    eprintln!("usage: rattled --data DIR [--buffers N] [--listen ADDRESS:PORT] [--socket-dir DIR] [--hba FILE] [--users FILE] [--authentication-timeout SECONDS] [--max-prepared-transactions N]");
+    eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB] [--shared-reads off|cpu]");
     eprintln!("       [--tls-cert FILE --tls-key FILE] [--ssl on|off] [--ssl-min-protocol-version TLSv1.3] [--ssl-ciphers LIST]");
     eprintln!("       [--proxy-protocol-from CIDR[,CIDR]]");
-    eprintln!("       [--standby-of HOST:PORT] [--slot NAME] [--replication-user USER] [--sync-standbys N] [--max-slot-wal-keep MB]");
+    eprintln!("       [--standby-of HOST:PORT|DIR:PORT] [--slot NAME] [--replication-user USER] [--sync-standbys N] [--max-slot-wal-keep MB]");
     eprintln!("       [--wal-archive DIR] [--restore-from DIR --recovery-target latest|lsn=X/Y|time=STAMP|name=LABEL|xid=N]");
     eprintln!("       [--recovery-inclusive on|off] [--recovery-action pause|promote|shutdown] [--timezone-dir DIR]");
-    eprintln!("       rattled basebackup --from HOST:PORT --data DIR");
+    eprintln!("       rattled basebackup --from HOST:PORT|DIR:PORT --data DIR");
     eprintln!("       rattled --make-verifier USER");
     std::process::exit(2);
 }
@@ -122,6 +124,7 @@ fn main() {
     let mut data = None;
     let mut frames = None;
     let mut listen = None;
+    let mut folder = None;
     let mut prepared = None;
     let mut hba = None;
     let mut users = None;
@@ -134,6 +137,7 @@ fn main() {
     let mut zones = None;
     let mut connections = None;
     let mut autovacuum_on = None;
+    let mut sharing = None;
     let mut distance = None;
     while let Some(flag) = args.next() {
         let value = match args.next() {
@@ -176,6 +180,7 @@ fn main() {
                 None => usage(),
             },
             "--listen" if listen.is_none() => listen = Some(value),
+            "--socket-dir" if folder.is_none() && value.starts_with('/') => folder = Some(value),
             "--max-prepared-transactions" if prepared.is_none() => match value.parse::<u32>() {
                 Ok(n) if n <= 262143 => prepared = Some(n),
                 _ => usage(),
@@ -184,6 +189,7 @@ fn main() {
                 Ok(n) if n >= 1 && n <= 262143 => connections = Some(n as usize),
                 _ => usage(),
             },
+            "--shared-reads" if sharing.is_none() => sharing = Some(protocol::Sharing::named(&value).unwrap_or_else(|| usage())),
             "--autovacuum" if autovacuum_on.is_none() => autovacuum_on = Some(match value.as_str() {
                 "on" => true, "off" => false, _ => usage(),
             }),
@@ -265,6 +271,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(sharing) = sharing { sharing.choose(); }
     let sessions = Arc::new(Registry::default());
     sessions.configure(&config);
     let opened = repl::Node::open(&dir, options, standby.is_some() || recovery.is_some(), required.unwrap_or(0), cap, archive.as_deref(), sessions.clone())
@@ -288,6 +295,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let local: Arc<OnceLock<Local>> = Arc::default();
+    let door_file = Arc::clone(&local);
     let reload = Arc::clone(&config);
     let shutdown = Arc::clone(&engine);
     if let Err(e) = thread::Builder::new().spawn(move || {
@@ -303,7 +312,9 @@ fn main() {
                 Err(e) => { eprintln!("rattled: signal wait failed: {}", e); break; }
             }
         }
-        match shutdown.close() {
+        let closed = shutdown.close();
+        if let Some(local) = door_file.get() { local.close(); }
+        match closed {
             Ok(()) => {
                 eprintln!("rattled: clean shutdown");
                 std::process::exit(0);
@@ -324,6 +335,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let mut neighbours = None;
+    if let Some(folder) = &folder {
+        let port = listener.local_addr().map_or(0, |own| own.port());
+        match Local::open(folder, port, &dir) {
+            Ok((files, socket)) => {
+                let _ = local.set(files);
+                neighbours = Some(socket);
+            }
+            Err(error) => {
+                eprintln!("rattled: {}", error);
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(dest) = archive {
         let node = engine.node.clone();
         if let Err(e) = thread::Builder::new().spawn(move || node.archive(&dest)) {
@@ -341,9 +366,10 @@ fn main() {
         }
     }
     println!("rattled: listening on {}", listen);
+    if let Some(folder) = &folder { println!("rattled: listening on a Unix socket in {}", folder); }
     let (address, port) = listen.rsplit_once(':').unwrap_or((listen.as_str(), "5432"));
     let mut server = vec![("data_directory", dir.clone()), ("listen_addresses", address.trim_matches(|c| matches!(c,'[' | ']')).to_string()),
-        ("port", port.to_string()),
+        ("port", port.to_string()), ("unix_socket_directories", folder.clone().unwrap_or_default()),
         ("max_connections", connections.to_string()),
         ("autovacuum", String::from(if autovacuum_on { "on" } else { "off" })),
         ("autovacuum_naptime", naptime.to_string())];
@@ -372,27 +398,58 @@ fn main() {
 
     let slots = Arc::new(Slots::new(connections));
     let house = Arc::new(House { engine, sessions, security, slots: Arc::clone(&slots), server, crew: Crew::new(engine::SESSION_STACK) });
-    let door = Crew::new(LOGIN_STACK);
-    let mut next_pid = 1u32;
+    let entrance = Arc::new(Entrance { house, slots, config, door: Crew::new(LOGIN_STACK), next: Mutex::new(1) });
+    if let Some(neighbours) = neighbours {
+        let entrance = Arc::clone(&entrance);
+        if let Err(e) = thread::Builder::new().spawn(move || {
+            for stream in neighbours.incoming() {
+                match stream {
+                    Ok(raw) => entrance.let_in(TcpStream::local(raw)),
+                    Err(error) => eprintln!("rattled: accept failed: {}", error),
+                }
+            }
+        }) {
+            eprintln!("rattled: cannot start the thread for the Unix socket: {}", e);
+            std::process::exit(1);
+        }
+    }
     for stream in listener.incoming() {
         match stream {
-            Ok(mut raw) => {
-                let control = match raw.try_clone() { Ok(s) => s, Err(_) => continue };
-                // Before a thread is made for it.
-                let Some(arrival) = Slots::arrive(&slots, &raw) else {
-                    // Never wait on a socket here.
-                    if raw.set_nonblocking(true).is_ok() {
-                        let _ = raw.write_all(&wire::error_response("FATAL", "53300", slots::TOO_MANY));
-                    }
-                    continue;
-                };
-                let pid = next_pid;
-                next_pid = if next_pid >= 2_000_000_000 { 1 } else { next_pid.saturating_add(1) };
-                Crew::serve(&door, &house, Connection { stream: Arc::new(TcpStream::new(raw)), control, pid,
-                    policy: config.policy(), arrival: Some(arrival), login: None });
-            }
+            Ok(raw) => entrance.let_in(TcpStream::new(raw)),
             Err(error) => eprintln!("rattled: accept failed: {}", error),
         }
+    }
+}
+
+/// Where connections come in, whichever socket they come from.
+struct Entrance {
+    house: Arc<House>,
+    slots: Arc<Slots>,
+    config: Arc<config::Config>,
+    door: Arc<Crew>,
+    /// The number of the next session.
+    next: Mutex<u32>,
+}
+
+impl Entrance {
+    /// Find a thread for the connection. Never wait for its client here.
+    fn let_in(&self, stream: TcpStream) {
+        let Ok(mut control) = stream.watcher() else { return; };
+        // Before a thread is made for it.
+        let Some(arrival) = Slots::arrive(&self.slots, &control) else {
+            if control.set_nonblocking(true).is_ok() {
+                let _ = control.write_all(&wire::error_response("FATAL", "53300", slots::TOO_MANY));
+            }
+            return;
+        };
+        let pid = {
+            let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = *next;
+            *next = if pid >= 2_000_000_000 { 1 } else { pid.saturating_add(1) };
+            pid
+        };
+        Crew::serve(&self.door, &self.house, Connection { stream: Arc::new(stream), control, pid,
+            policy: self.config.policy(), arrival: Some(arrival), login: None });
     }
 }
 
@@ -426,13 +483,15 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
     let deadline = login::Deadline::new(policy.timeout)?;
     stream.set_write_timeout(Some(policy.timeout))?;
     let identity = security.current.lock().map_err(|_| io::Error::from(io::ErrorKind::Other))?.clone();
-    if let Some(proxy) = &security.proxy { proxy.receive(stream)?; }
+    // Nobody can listen in on a Unix socket, and as in PostgreSQL there is no TLS.
+    let offered = identity.as_ref().filter(|_| !stream.is_local());
+    if let Some(proxy) = security.proxy.as_ref().filter(|_| !stream.is_local()) { proxy.receive(stream)?; }
     let mut negotiated = 0u8;
     loop {
         let mut header = [0u8; 4];
         deadline.read(stream, &mut header)?;
         if header.first() == Some(&22) && negotiated == 0 {
-            if let Some(id) = &identity {
+            if let Some(id) = offered {
                 stream.deadline(Some(deadline.remaining()?))?;
                 stream.accept(id,&header)?;
                 negotiated = 2;
@@ -452,7 +511,7 @@ fn greet(socket: &mut Arc<TcpStream>, engine: &Shared, policy: &login::Policy, s
                     return fatal(stream, "08P01", "too many encryption requests").map(|_| None);
                 }
                 if wire::classify(&body) == Some(Startup::SslRequest) {
-                    if let Some(id) = &identity {
+                    if let Some(id) = offered {
                         stream.write_all(b"S")?;
                         stream.deadline(Some(deadline.remaining()?))?;
                         stream.accept(id,b"")?;
@@ -583,9 +642,9 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
     let secret = u32::from_be_bytes(bytes);
     let flag = Arc::new(AtomicBool::new(false));
     let mut settings=engine::Settings::new(application);
-    let peer = stream.peer_addr()?;
+    let (address, port) = stream.peer_shown()?;
     settings.connection(tls,&security.ciphers,stream.encrypted,tls::cipher(stream.suite),
-        peer.ip().to_string(),peer.port());
+        address.clone(),port);
     settings.system_user = system_user;
     for (name, value) in server { settings.describe_server(name,value); }
     let mut warnings = match role.configure(&mut settings,user) {
@@ -614,7 +673,7 @@ fn serve(socket: &mut Arc<TcpStream>, login: Login, control: std::net::TcpStream
     let application = application.as_str();
     let stopped = Arc::new(AtomicBool::new(false));
     let row = repl::Activity { pid, datid, database: if routed { database.to_string() } else { String::new() },
-        application: application.to_string(), addr: peer.ip().to_string(), port: peer.port(),
+        application: application.to_string(), addr: address, port,
         backend: if replicate { "walsender" } else { "client backend" }.to_string(), ..repl::Activity::default() };
     match sessions.register(row, &role, database_limit, secret, flag.clone(), stopped.clone(), control) {
         Ok(()) => {}

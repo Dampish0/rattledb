@@ -6,8 +6,15 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ## Unreleased
 
+### Added
+
+- `--socket-dir DIR` lets clients on the same machine connect over a Unix socket, with `local` records and the method `peer` in the access rules. `rdb` and the connection strings of standbys and base backups take it as well. See [operations](docs/operations.md#unix-socket).
+- `rdb` also takes the server's address as `-h` and `-p` or as a `postgresql://` URL.
+
 ### Changed
 
+- `--shared-reads cpu` saves processor time when many clients read one row by its key again and again with a prepared statement: a few threads read for all of them, instead of a thread that sleeps and wakes up for each read. With 64 to 128 clients on eight processors that takes the server 40 to 47 % less processor time per read, with 200 to 400 about a quarter less. Clients that do nothing but wait for their answers get 4 to 17 % fewer reads per second, and the median read takes 12 to 46 % longer, so it is off by default. See [shared reads](docs/operations.md#shared-reads).
+- Rows by a list of keys with a prepared statement, such as `WHERE id = ANY ($1)` or `id IN ($1, $2)`, go a shorter way too. 100 of 1,000,000 rows by one list take the server a bit over half the processor time, 100 that lie together 40 %.
 - `SET NOT NULL`, `ADD CHECK`, `VALIDATE CONSTRAINT` and `ADD FOREIGN KEY` test the rows that are there by column and on several threads, and a foreign key with one join instead of a lookup for each row. With 1,000,000 rows, `SET NOT NULL` took 0.5 ms instead of 17 ms in our measurements, a `CHECK` on numbers 0.4 to 0.8 ms instead of 25 to 56 ms, and a foreign key 0.8 ms instead of 550 ms to a table of 1,000 rows and 38 ms instead of 2.9 s to one of 1,000,000. Those who write to the table wait that much less.
 - `CREATE INDEX`, `REINDEX` and new primary and unique keys take a quarter to a half of the time: the threads sort the first bytes of the keys instead of whole keys, merge their parts together, and make the pages of the index before the commit holds up others. With 1,000,000 rows in memory, an index on an `int` took 54 ms instead of 186 ms in our measurements, on a text 86 ms instead of 205 ms and on a `uuid` 54 ms instead of 166 ms. The index is the same byte for byte. An index also needs less memory while it is built, so one on a table of about twice as many rows as before holds up only those who write to that table, not every commit of the server.
 - Statements on a standby run beside each other and beside the replay of the log, as on a primary. Before, they took turns, a long one held up the replay, and none ran while log was replayed. For that a standby holds its rows in memory as a primary does, within `RATTLEDB_SNAPSHOT_BYTES`.

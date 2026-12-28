@@ -15,11 +15,16 @@ use std::sync::OnceLock;
 /// The types of parameters that a point takes, which every caller has to turn
 /// into the values of just these types.
 const TAKEN: [u32;6] = [20,21,23,25,1043,2950];
+/// The types of arrays that a list takes besides.
+const ARRAYS: [u32;3] = [1005,1007,1016];
 /// The types that it shows: `Settings::format` has the text of their values,
 /// and nothing else decides it.
 const SHOWN: [u32;17] = [16,17,20,21,23,25,114,700,701,1042,1043,1082,1114,1184,1700,2950,3802];
 /// Longer rows go the usual way, which counts the memory that they take.
 const LONGEST: usize = 65536;
+/// How many keys a list may have. The usual way may read all of the table
+/// instead of a good part of it, which is never less than this.
+const MOST: usize = 1024;
 
 /// Where the value of a key column comes from.
 enum From {
@@ -46,7 +51,7 @@ pub struct Point {
     /// The index's column and the parameter for it, if it is one whole number.
     whole: Option<(btree::Column,usize)>,
     /// How a client hears of the columns. See `Point::head()`.
-    head: OnceLock<Vec<u8>>,
+    heads: [OnceLock<Vec<u8>>;2],
 }
 
 /// What a point found.
@@ -62,9 +67,6 @@ impl Point {
     /// The point that `plan` is, if it is one. The plan has just run.
     #[inline(never)]
     pub(crate) fn of(engine: &Engine, plan: &Plan) -> Option<Point> {
-        if !plan.plain() || plan.pulled || plan.lifted || !plan.outer_slots.is_empty() || plan.extra != 0
-            || !plan.group.is_empty() || !plan.aggregates.is_empty() || plan.having.is_some() || !plan.group_srfs.is_empty()
-            || plan.with_ties || !plan.handed.is_empty() || !plan.within.is_empty() || engine.statements_active() { return None; }
         let types = engine.params.as_ref()?.types();
         if !types.iter().all(|t| TAKEN.contains(t)) { return None; }
         let limit = match plan.limit.as_ref().map(|b| &b.kind) {
@@ -73,14 +75,29 @@ impl Point {
             Some(Kind::Param(n)) => Some(n.checked_sub(1)?),
             Some(_) => return None,
         };
+        let table = Point::alone(engine,plan)?;
+        let terms = access::terms(plan.filter.as_ref());
+        let (index,key,column) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?,i.spec.columns.first().copied()?)))?;
+        let whole = match key.0.as_slice() { [From::Given(n,Type::Int2 | Type::Int4 | Type::Int8)] => Some((column,*n)), _ => None };
+        Point::shows(engine,plan,table,Point { table: table.oid,index,key,limit,wanted: Vec::new(),shown: Vec::new(),absent: Vec::new(),columns: None,whole,heads: Default::default() })
+    }
+
+    /// The table that `plan` reads, if it does nothing but choose rows of it by
+    /// a condition, and everybody may see them.
+    fn alone<'a>(engine: &'a Engine, plan: &Plan) -> Option<&'a Table> {
+        if !plan.plain() || plan.pulled || plan.lifted || !plan.outer_slots.is_empty() || plan.extra != 0
+            || !plan.group.is_empty() || !plan.aggregates.is_empty() || plan.having.is_some() || !plan.group_srfs.is_empty()
+            || plan.with_ties || !plan.handed.is_empty() || !plan.within.is_empty() || engine.statements_active() { return None; }
         let input = plan.inputs.first()?;
         let (table,only) = input.base(engine).ok()??;
         if table.oid < 16384 || counters::is_local(table.oid) || table.view.is_some() || table.part.key.is_some()
             || table.part.heirs && !only || input.system_columns() != 0 { return None; }
         if engine.row_filter_as(table,"select",false,input.principal()?).ok()?.is_some() { return None; }
-        let terms = access::terms(plan.filter.as_ref());
-        let (index,key,column) = table.indexes.iter().find_map(|i| Some((i.oid,Key::of(engine,i,&terms,&types)?,i.spec.columns.first().copied()?)))?;
-        let whole = match key.0.as_slice() { [From::Given(n,Type::Int2 | Type::Int4 | Type::Int8)] => Some((column,*n)), _ => None };
+        Some(table)
+    }
+
+    /// `point` with what the result of `plan` has of a row.
+    fn shows(engine: &Engine, plan: &Plan, table: &Table, point: Point) -> Option<Point> {
         let columns = engine.result_columns(plan);
         let mut wanted = vec![false; table.columns.len()];
         let mut shown = Vec::new();
@@ -91,7 +108,7 @@ impl Point {
             shown.push(*n);
         }
         let absent = (0..table.columns.len()).map(|n| table.missing_value(n).cloned().unwrap_or(Value::Null)).collect();
-        Some(Point { table: table.oid,index,key,limit,wanted,shown,absent,columns: Some(columns),whole,head: OnceLock::new() })
+        Some(Point { wanted,shown,absent,columns: Some(columns),..point })
     }
 
     /// The table that it reads.
@@ -104,8 +121,12 @@ impl Point {
     pub fn columns(&self) -> &Option<Vec<Column>> { &self.columns }
 
     /// Where a session keeps how it tells its client of the columns, all of
-    /// them as text, so that it needn't be put together for every read.
-    pub fn head(&self) -> &OnceLock<Vec<u8>> { &self.head }
+    /// them as text or all of them binary, so that it needn't be put together
+    /// for every read.
+    pub fn head(&self, binary: bool) -> &OnceLock<Vec<u8>> {
+        let [text, binaries] = &self.heads;
+        if binary { binaries } else { text }
+    }
 
     /// The table and the index.
     pub fn place(&self) -> (u32,u32) { (self.table,self.index) }
@@ -171,6 +192,7 @@ impl Point {
     }
 
     fn keyed(&self, given: &[Value]) -> Option<Vec<Value>> {
+        if self.key.0.is_empty() { return None; }
         if let Some(n) = self.limit {
             if !matches!(given.get(n),Some(Value::Int8(1..))) { return None; }
         }
@@ -192,12 +214,164 @@ impl Point {
     }
 }
 
+/// Reads of the rows whose key is one of several whole numbers, as in
+/// `SELECT name FROM t WHERE id = ANY ($1)` or `WHERE id IN ($1, $2)`. It holds
+/// as long as a point does.
+pub struct List {
+    /// What there is to say but for the keys. It finds nothing by itself.
+    point: Point,
+    /// The type of the index's column.
+    ty: Type,
+    keys: Keys,
+}
+
+enum Keys {
+    /// The elements of the only parameter.
+    Array,
+    /// Each one by itself.
+    Each(Vec<From>),
+}
+
+impl List {
+    /// The list that `plan` is, if it is one. The plan has just run.
+    #[inline(never)]
+    pub(crate) fn of(engine: &Engine, plan: &Plan) -> Option<List> {
+        let types = engine.params.as_ref()?.types();
+        if plan.limit.is_some() || !types.iter().all(|t| TAKEN.contains(t) || ARRAYS.contains(t)) { return None; }
+        let table = Point::alone(engine,plan)?;
+        let terms = access::terms(plan.filter.as_ref());
+        let [term] = terms.as_slice() else { return None; };
+        let Kind::InList { tests,negated: false,.. } = &term.kind else { return None; };
+        let (index,ty,keys) = table.indexes.iter().find_map(|i| {
+            let [column] = i.spec.columns.as_slice() else { return None; };
+            // Only an index in ascending order has such keys.
+            if !i.unconditional() || btree::whole(column,0).is_none() { return None; }
+            Some((i.oid,column.ty,Keys::of(engine,i,tests,column.ty,&types)?))
+        })?;
+        let point = Point { table: table.oid,index,key: Key(Vec::new()),limit: None,wanted: Vec::new(),shown: Vec::new(),absent: Vec::new(),
+            columns: None,whole: None,heads: Default::default() };
+        Some(List { point: Point::shows(engine,plan,table,point)?,ty,keys })
+    }
+
+    /// The table, the index and the columns of the result.
+    pub fn point(&self) -> &Point { &self.point }
+
+    /// Whether the only parameter is an array with the keys.
+    pub fn array(&self) -> bool { matches!(self.keys,Keys::Array) }
+
+    /// The keys where the parameters are `given`, if they aren't an array.
+    /// NULL equals nothing.
+    pub fn keys(&self, given: &[Option<i64>]) -> Option<Vec<i64>> {
+        let Keys::Each(all) = &self.keys else { return None; };
+        let mut keys = Vec::with_capacity(all.len());
+        for from in all {
+            match from {
+                From::Given(n,_) => keys.extend(*given.get(*n)?),
+                From::Fixed(v) => keys.push(number(v)?),
+            }
+        }
+        Some(keys)
+    }
+
+    /// The keys where the parameters have these values.
+    pub fn named(&self, given: &[Value]) -> Option<Vec<i64>> {
+        if self.array() {
+            return match given {
+                [Value::Null] => Some(Vec::new()),
+                [Value::Array(_,all)] => {
+                    let mut keys = Vec::new();
+                    for v in all.unnest().flatten() { keys.push(number(v)?); }
+                    Some(keys)
+                }
+                _ => None,
+            };
+        }
+        let mut all = Vec::with_capacity(given.len());
+        for v in given { all.push(if v.is_null() { None } else { Some(number(v)?) }); }
+        self.keys(&all)
+    }
+
+    /// Give `each` the rows with `keys` that `image` has, in the order in which
+    /// the usual way reads them, and say how many there were. After None that
+    /// way has to answer; `each` may have been called.
+    pub fn read(&self, image: &SnapshotGuard, keys: Vec<i64>, each: &mut dyn FnMut(&[Value]) -> bool) -> Option<usize> {
+        self.read_own(&store::Txn::reader(image.clone()),keys,each)
+    }
+
+    /// `read` for the rows that `tx` sees.
+    pub(crate) fn read_own(&self, tx: &store::Txn, mut keys: Vec<i64>, each: &mut dyn FnMut(&[Value]) -> bool) -> Option<usize> {
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > MOST { return None; }
+        let mut values = Vec::with_capacity(keys.len());
+        for n in keys {
+            // No row has a key that is out of the column's range.
+            let value = match self.ty {
+                Type::Int2 => i16::try_from(n).ok().map(Value::Int2),
+                Type::Int4 => i32::try_from(n).ok().map(Value::Int4),
+                _ => Some(Value::Int8(n)),
+            };
+            values.extend(value);
+        }
+        let mut tids = Vec::with_capacity(values.len());
+        for some in values.chunks(access::TOGETHER) {
+            let wanted: Vec<&[Value]> = some.iter().map(std::slice::from_ref).collect();
+            tids.extend(tx.by_keys(self.point.index,&wanted).ok()??.into_iter().flatten());
+        }
+        if tids.len() <= access::SHORT_READ { tids.sort_unstable(); }
+        let mut getter = tx.getter(self.point.table).ok()?;
+        let mut row = Vec::new();
+        for tids in tids.chunks(access::TOGETHER) {
+            access::ahead(&mut getter,tids).ok()?;
+            for tid in tids {
+                if !getter.read(*tid,&self.point.wanted,&mut row).ok()? || !each(&row) { return None; }
+            }
+        }
+        Some(tids.len())
+    }
+}
+
+/// The whole number that `v` is.
+fn number(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int2(n) => Some(i64::from(*n)),
+        Value::Int4(n) => Some(i64::from(*n)),
+        Value::Int8(n) => Some(*n),
+        _ => None,
+    }
+}
+
+impl Keys {
+    /// Where the keys come from, if `tests` make the only column of `index`,
+    /// which has the type `ty`, equal to one of them.
+    fn of(engine: &Engine, index: &index::Index, tests: &[Bound], ty: Type, types: &[u32]) -> Option<Keys> {
+        if let Some((x,items)) = crate::in_list::array(tests) {
+            let array = matches!(items.kind,Kind::Param(1)) && matches!(types,[t] if ARRAYS.contains(t));
+            return if array && index.matches(0,bare(x)) { Some(Keys::Array) } else { None };
+        }
+        let mut keys = Vec::with_capacity(tests.len());
+        for test in tests {
+            let Kind::Cmp(CmpOp::Eq,x,value) = &test.kind else { return None; };
+            if !index.matches(0,bare(x)) { return None; }
+            keys.push(source(engine,value,ty,types)?);
+        }
+        Some(Keys::Each(keys))
+    }
+}
+
+/// What `b` makes a wider whole number of, or `b`.
+fn bare(b: &Bound) -> &Bound {
+    match &b.kind {
+        Kind::Cast { operand,truncate: None } if matches!((operand.ty,b.ty),(Type::Int2,Type::Int4 | Type::Int8) | (Type::Int4,Type::Int8)) => operand,
+        _ => b,
+    }
+}
+
 impl Key {
     /// Where the key of `index` comes from, if `terms` make each of its columns
     /// equal to a value and say nothing else, and no two rows have the same key.
     pub(crate) fn of(engine: &Engine, index: &index::Index, terms: &[&Bound], types: &[u32]) -> Option<Key> {
-        if index.extra.invalid || index.extra.access.is_some() || index.extra.predicate.is_some() || !index.extra.expressions.is_empty()
-            || !index.spec.unique || terms.len() != index.spec.columns.len() || terms.is_empty() { return None; }
+        if !index.unconditional() || terms.len() != index.spec.columns.len() || terms.is_empty() { return None; }
         let mut key = Vec::new();
         for (i,column) in index.spec.columns.iter().enumerate() {
             key.push(terms.iter().find_map(|term| {

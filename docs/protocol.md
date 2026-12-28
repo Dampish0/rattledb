@@ -329,4 +329,48 @@ of the processors do so at a time, other threads go first, and a session whose
 client takes longer soon tries it only once in a thousand statements. While
 more than about four clients for each processor keep sending, none does.
 
+## Shared reads
+
+To sleep until a client's next message and to wake up again takes the system
+several times as long as a read of one row by its key takes the server. With
+`--shared-reads cpu` a few threads therefore read for many clients. That saves
+processor time, but the usual read waits longer, so it is off by default
+([what it costs and saves](operations.md#shared-reads)).
+
+It begins when more than about four clients for each processor keep sending
+(`crowded` in `crates/tls`), and so fast that all of them together would send
+6 reads in a millisecond for each processor. Then a session whose client does
+nothing but execute one prepared read of one row by a whole number, one after
+the other, lends its connection to a reader
+(`crates/rattled/src/protocol/rounds.rs`). A reader is a thread that
+goes round the connections it has, takes what has arrived from eight of them
+without waiting, looks for the rows of these clients together, answers each, and
+goes on to the next eight. The session's own thread sleeps meanwhile.
+
+A reader does nothing but that. The session has its connection back, with every
+byte that it still has to answer, as soon as
+
+- anything else arrives than the next execution of that statement,
+- the client leaves, or doesn't take its answer at once,
+- a definition, a right or a setting has changed, or the table is locked,
+- someone ends or cancels the session,
+- the client is silent for 50 ms, or a second has passed, after which the session
+  counts its reads for the [statistics](statistics.md).
+
+It also has it back once fewer than two clients for each processor are left on
+readers for 0.2 s, or all of them send fewer than 3 reads in a millisecond for
+each processor, since then its own thread answers sooner for not much more.
+
+`--shared-reads eager` is for tests: with it, it doesn't matter how fast they send.
+
+A reader that finds nothing at all in a round sleeps for about 30 µs. To wake up
+in time it sets its own `timerslack_ns` in `/proc`; where it can't, it sleeps for
+about 70 µs.
+
+A session with TLS, an `idle_session_timeout`, a transaction, notifications or
+temporary tables keeps its thread. So does one that reads a table with row
+security, whose plan holds for its own role only. Reads are looked up together
+if they are of the same table and key in the same database. The statement was
+planned, and the right to read the table checked, by each session itself.
+
 See [client checks](../tests/clients/README.md) for reproduction commands.

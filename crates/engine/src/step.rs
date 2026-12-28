@@ -15,8 +15,11 @@
 //! once it has begun, it finishes the statement or fails with its error.
 use super::*;
 use bind::{Bound,Kind};
-use query::point::{Hit,Key,Point};
+use query::point::{Hit,Key,List,Point};
 use store::{Seen,locks};
+
+/// The most bytes of rows that `Engine::select_list` gathers.
+const LONG: usize = 1 << 20;
 
 pub(crate) struct Update {
     table: u32,
@@ -161,9 +164,10 @@ impl Engine {
         Ok(true)
     }
 
-    fn sought(&self, index: u32, table: u32, found: bool) {
+    fn sought(&self, index: u32, table: u32, found: usize) {
+        let found = i64::try_from(found).unwrap_or(i64::MAX);
         self.counters.scan(table,Some(index),settings::micros().unwrap_or(0));
-        self.counters.tuples(table,Some(index),i64::from(found),i64::from(found));
+        self.counters.tuples(table,Some(index),found,found);
     }
 
     fn replacement(&self, step: &Update, filter: Option<&Bound>, values: &[(usize,Bound)]) -> Result<Next,SqlError> {
@@ -174,7 +178,7 @@ impl Engine {
         if !Self::beside(&tx,table,locks::ROW_EXCLUSIVE)? { return Ok(Next::Usual); }
         let Some(seen) = tx.seen_by_key(table.oid,step.index,&key)? else { return Ok(Next::Usual); };
         let Some(seen): Option<Seen> = seen else {
-            self.sought(step.index,table.oid,false);
+            self.sought(step.index,table.oid,0);
             return Ok(Next::None);
         };
         self.check_cancel()?;
@@ -191,7 +195,7 @@ impl Engine {
             _ => true,
         };
         let Some(place) = place.filter(|_| kept) else {
-            self.sought(step.index,table.oid,true);
+            self.sought(step.index,table.oid,1);
             return Ok(Next::None);
         };
         self.memory.add(crate::memory::row_bytes(&old).saturating_mul(2))?;
@@ -199,7 +203,7 @@ impl Engine {
         let keyed = table.keyed(self,&new)?;
         let keys = table.physical_keys(&keyed,|_| true)?;
         drop(keyed);
-        self.sought(step.index,table.oid,true);
+        self.sought(step.index,table.oid,1);
         Ok(Next::Write(changed,place,new,keys))
     }
 
@@ -279,8 +283,31 @@ impl Engine {
                 Hit::Row(row) => Some(row),
             }
         };
-        self.sought(point.index(),point.table(),row.is_some());
+        self.sought(point.index(),point.table(),usize::from(row.is_some()));
         let rows: Vec<Row> = row.iter().map(|r| point.values(r).cloned().collect()).collect();
+        self.answer_with(plan,rows,true).map(Some)
+    }
+
+    /// The same for the rows of a list of keys.
+    pub(crate) fn select_list(&self, plan: &query::Plan, list: &List) -> Result<Option<QueryResult>,SqlError> {
+        let point = list.point();
+        let (Some(table),Some(params)) = (self.tables.of(point.table()),&self.params) else { return Ok(None); };
+        let Some(keys) = list.named(params.values()) else { return Ok(None); };
+        let mut rows: Vec<Row> = Vec::new();
+        {
+            let tx = self.tx()?;
+            if !tx.private_writer() || !Self::beside(&tx,table,locks::ACCESS)? { return Ok(None); }
+            let mut bytes = 0usize;
+            let found = list.read_own(&tx,keys,&mut |r| {
+                let row: Row = point.values(r).cloned().collect();
+                bytes = bytes.saturating_add(crate::memory::row_bytes(&row));
+                rows.push(row);
+                // The usual way counts the memory that more of them take.
+                bytes <= LONG
+            });
+            if found.is_none() { return Ok(None); }
+        }
+        self.sought(point.index(),point.table(),rows.len());
         self.answer_with(plan,rows,true).map(Some)
     }
 }
