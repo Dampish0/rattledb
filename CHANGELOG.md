@@ -4,7 +4,7 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
-## [0.6.0-alpha] - 2026-12-28
+## [0.6.0-alpha] - 2026-12-29
 
 ### Added
 
