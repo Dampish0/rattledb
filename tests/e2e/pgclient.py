@@ -403,6 +403,12 @@ class Connection:
 
 
 def transport(addr, timeout):
+    if addr[0].startswith("/"):
+        # The Unix socket of a server in that directory.
+        sock = socket.socket(socket.AF_UNIX)
+        sock.settimeout(timeout)
+        sock.connect("%s/.s.PGSQL.%d" % addr)
+        return sock
     sock = socket.create_connection(addr, timeout=timeout)
     root = os.environ.get("RATTLEDB_TEST_TLS_CA")
     if not root:

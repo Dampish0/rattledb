@@ -422,7 +422,7 @@ impl Engine {
                     }
                     rows.push(&[
                     ("client_addr",types::Inet::parse(types::NetKind::Inet,&self.settings.client_addr).map(Value::Inet).unwrap_or(N)),
-                    ("client_port",I(i32::from(self.settings.client_port))),("pid",I(self.settings.pid as i32)),("datid",id(self.sec().database)),("datname",text(db)),
+                    ("client_port",I(if self.settings.client_addr.is_empty() { -1 } else { i32::from(self.settings.client_port) })),("pid",I(self.settings.pid as i32)),("datid",id(self.sec().database)),("datname",text(db)),
                     ("usesysid",id(10)),("usename",text(&self.settings.user)),("state",text("active")),("backend_type",text("client backend")),
                     ("application_name",text(self.settings.application_name()))]);
                 }

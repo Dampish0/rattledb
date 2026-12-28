@@ -21,6 +21,16 @@ impl Codes<'_> {
         self.0.get(i.saturating_mul(2).saturating_add(1)) == Some(&1)
     }
 
+    /// The one code for all values.
+    pub fn all(binary: bool) -> Codes<'static> { Codes(if binary { &[0, 1] } else { &[0, 0] }) }
+
+    /// Whether all values are binary, or none is. None if they differ. Many
+    /// drivers name the one format that they want for all of a result.
+    pub fn uniform(&self) -> Option<bool> {
+        let first = self.binary(0);
+        if self.0.chunks(2).all(|c| (c.get(1) == Some(&1)) == first) { Some(first) } else { None }
+    }
+
     /// The codes as a `RowDescription` takes them.
     pub fn list(&self) -> Vec<i16> { (0..self.count()).map(|i| i16::from(self.binary(i))).collect() }
 }
@@ -181,6 +191,16 @@ mod tests {
     const BIND: &[u8] = b"\0st\0\0\x01\0\x01\0\x02\0\0\0\x02\x07\x08\xff\xff\xff\xff\0\x01\0\x01";
 
     fn all(parts: &[(u8, &[u8])]) -> Vec<u8> { parts.iter().flat_map(|(tag, body)| framed(*tag, body)).collect() }
+
+    #[test]
+    fn tells_whether_all_formats_are_the_same() {
+        for (bytes, same) in [
+            (&[][..], Some(false)), (&[0, 0], Some(false)), (&[0, 1], Some(true)), (&[0, 0, 0, 0], Some(false)),
+            (&[0, 1, 0, 1, 0, 1], Some(true)), (&[0, 0, 0, 1], None), (&[0, 1, 0, 1, 0, 0], None),
+        ] {
+            assert!(Codes(bytes).uniform() == same, "{:?}", bytes);
+        }
+    }
 
     #[test]
     fn reads_a_whole_execution() {

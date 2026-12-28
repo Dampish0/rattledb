@@ -22,6 +22,8 @@ mod cursor;
 mod fastpath;
 mod keyed;
 mod procedures;
+mod rounds;
+pub(crate) use rounds::{Rounds, Sharing};
 
 pub(super) enum Failure {
     Sql(SqlError),
@@ -230,6 +232,10 @@ impl Prepared {
         *slot = Some((batch.footing()?,kept.clone()));
         Some(kept)
     }
+
+    /// It ran `n` times more. Only the session's own thread says so, so nobody
+    /// else can come between.
+    fn ran(&self, n: u64) { self.runs.store(self.runs.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed); }
 
     /// Keep the plan, but not what makes the next read by key short.
     fn slim(&self) {
@@ -1222,7 +1228,10 @@ impl<'a> Session<'a> {
         let mut reported = self.batch.settings.reported();
         self.border.done(&out);
         loop {
-            if std::mem::take(&mut self.ready) { self.idle(stream, &mut out)?; }
+            if std::mem::take(&mut self.ready) {
+                self.ride(stream)?;
+                self.idle(stream, &mut out)?;
+            }
             // A setting that has changed is for the usual way to report.
             if !self.batch.settings.moved(&reported) && self.keyed(stream, &mut out)? { continue; }
             self.settle();
@@ -1387,6 +1396,7 @@ impl Session<'_> {
         self.text = String::new();
         self.repeated.clear();
         self.again = None;
+        self.tally.habit.slim();
         for p in self.statements.values() { p.slim(); }
         socket(stream)?.slim();
         std::alloc::release_kept();
@@ -1434,9 +1444,9 @@ pub(super) fn messages(stream: &mut Arc<TcpStream>, shared: &Shared, space: Arc<
     session.batch.settings.database = database.to_string();
     session.batch.settings.pid = pid;
     session.tally.join(registry, pid);
-    let own = stream.local_addr()?;
-    session.batch.settings.port = own.port() as i32;
-    session.batch.settings.server_addr = own.ip().to_string();
+    let (own, port) = stream.own_shown()?;
+    session.batch.settings.port = i32::from(port);
+    session.batch.settings.server_addr = own;
     socket(stream).map_err(|_| io::Error::from(io::ErrorKind::Other))?.read_ahead();
     // Batch::drop aborts on Terminate, EOF and short writes, even in COPY.
     let ended = session.exchange(stream);

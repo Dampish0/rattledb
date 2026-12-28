@@ -473,7 +473,7 @@ pub(super) fn apply(db: &Engine,name: &str,a: &[Value]) -> Result<Value,SqlError
         "pg_my_temp_schema" => L(i64::from(db.space_id("pg_temp").unwrap_or(0))),
         "ssl_is_used" => B(settings.encrypted),
         "pg_backend_pid" => I(settings.pid as i32),
-        "inet_server_port" => I(settings.port),
+        "inet_server_port" => if settings.server_addr.is_empty() { N } else { I(settings.port) },
         "pg_trigger_depth" => I(i32::try_from(settings.trigger_depth).unwrap_or(i32::MAX)),
         "pg_postmaster_start_time" => Value::Temporal(types::Clock::new(settings.zone,db.started)?.parse(types::TimeKind::Timestamptz,"now")?),
         "pg_conf_load_time" => {

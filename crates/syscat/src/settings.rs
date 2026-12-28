@@ -65,7 +65,7 @@ fn order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 /// Every parameter, sorted by lower-case name.
 pub fn all() -> &'static [Setting] { &SETTINGS }
 
-static SETTINGS: [Setting; 230] = [
+static SETTINGS: [Setting; 231] = [
     row("allow_in_place_tablespaces", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
         "Allows tablespaces directly inside pg_tblspc, for testing.", "", Fixed),
     row("allow_system_table_mods", Bool, "superuser", "", "off", ("", ""), "", "Developer Options",
@@ -478,6 +478,8 @@ static SETTINGS: [Setting; 230] = [
         "Sets the maximum allowed duration of any transaction within a session (not a prepared transaction).", "A value of 0 turns off the timeout.", Used),
     row("transform_null_equals", Bool, "user", "", "off", ("", ""), "", "Version and Platform Compatibility / Other Platforms and Clients",
         "Treats \"expr=NULL\" as \"expr IS NULL\".", "When turned on, expressions of the form expr = NULL (or NULL = expr) are treated as expr IS NULL, that is, they return true if expr evaluates to the null value, and false otherwise. The correct behavior of expr = NULL is to always return null (unknown).", Fixed),
+    row("unix_socket_directories", Text, "postmaster", "", "", ("", ""), "", "Connections and Authentication / Connection Settings",
+        "Sets the directories where Unix-domain sockets will be created.", "", Server),
     row("update_process_title", Bool, "superuser", "", "on", ("", ""), "", "Reporting and Logging / Process Title",
         "Updates the process title to show the active SQL command.", "Enables updating of the process title every time a new SQL command is received by the server.", Free),
     row("vacuum_buffer_usage_limit", Int, "user", "kB", "2048", ("0", "16777216"), "", "Resource Usage / Memory",

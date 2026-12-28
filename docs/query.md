@@ -245,6 +245,12 @@ holds for an array from a sub-query that reads nothing around it, as in
 `x = ANY (ARRAY(SELECT …))`: it runs once, when a row first needs it, and
 always as a scan of `x`'s table, since planning never runs a query.
 
+A prepared `SELECT` of columns `WHERE x IN ($1, $2)` or `x = ANY ($1)`, where
+`x` is a whole number with a unique index of its own, needs no plan at all from its
+second execution on (`List` in `query/point.rs`). Up to 1,024 keys are looked up
+128 at a time in the newest image. The rows come in the same order as from the
+usual way, up to 256 as they are stored.
+
 Tables in a FROM list are joined in the written order, with one exception: with
 three or more and no LATERAL among them, `join.rs` `linked` takes the next table
 that an equality in WHERE links to those already joined. `FROM a, b, c WHERE

@@ -18,6 +18,9 @@ primary='127.0.0.1:47361 sslmode=verify-full host=db.example.org sslrootcert=/et
 "$bin" --listen 127.0.0.1:47362 --data east --standby-of "$primary"
 ```
 
+A directory with a port, such as `--from /run/rattledb:47361`, means the
+[Unix socket](operations.md#unix-socket) of a server on the same machine.
+
 A bare address remains plaintext. `require` encrypts without authenticating
 the peer unless an explicit `sslrootcert` enables `verify-ca`. A missing or
 unreadable configured file fails the connection. `verify-ca` checks the

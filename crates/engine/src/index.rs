@@ -134,6 +134,12 @@ impl Index {
         }
     }
 
+    /// Whether it is a unique btree index on nothing but columns, with an entry
+    /// for every row.
+    pub fn unconditional(&self) -> bool {
+        self.spec.unique && !self.extra.invalid && self.extra.access.is_none() && self.extra.predicate.is_none() && self.extra.expressions.is_empty()
+    }
+
     pub fn matches(&self,n:usize,b:&Bound) -> bool {
         if let Some((_,key)) = self.extra.expressions.get(&n) { return b == key; }
         access::column(b) == self.keys.get(n).copied()

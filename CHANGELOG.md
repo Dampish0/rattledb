@@ -6,8 +6,15 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ## Unreleased
 
+### Added
+
+- `--socket-dir DIR` lets clients on the same machine connect over a Unix socket, with `local` records and the method `peer` in the access rules. `rdb` and the connection strings of standbys and base backups take it as well. See [operations](docs/operations.md#unix-socket).
+- `rdb` also takes the server's address as `-h` and `-p` or as a `postgresql://` URL.
+
 ### Changed
 
+- `--shared-reads cpu` saves processor time when many clients read one row by its key again and again with a prepared statement: a few threads read for all of them, instead of a thread that sleeps and wakes up for each read. With 64 to 128 clients on eight processors that takes the server 40 to 47 % less processor time per read, with 200 to 400 about a quarter less. Clients that do nothing but wait for their answers get 4 to 17 % fewer reads per second, and the median read takes 12 to 46 % longer, so it is off by default. See [shared reads](docs/operations.md#shared-reads).
+- Rows by a list of keys with a prepared statement, such as `WHERE id = ANY ($1)` or `id IN ($1, $2)`, go a shorter way too. 100 of 1,000,000 rows by one list take the server a bit over half the processor time, 100 that lie together 40 %.
 - Statements on a standby run beside each other and beside the replay of the log, as on a primary. Before, they took turns, a long one held up the replay, and none ran while log was replayed. For that a standby holds its rows in memory as a primary does, within `RATTLEDB_SNAPSHOT_BYTES`.
 - A standby that is far behind catches up in about half the time, with less than half the processor time and a quarter of the writes: 807 MB of log took 3.5 s instead of 7.1 s on a disk in our measurements. The sender no longer waits for an answer to each 64 kB, which had held it up most on slower networks.
 - After `pg_promote()` a transaction block runs at once, since the server goes on with the images that the standby had. Before, it waited until all rows had been read into memory, 0.5 s to 1 s with 900 MB.

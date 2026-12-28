@@ -5,7 +5,7 @@ mod client;
 pub use client::{Client, Reply};
 mod scram;
 mod hba;
-pub use hba::{describe, Hba, Method, Shown};
+pub use hba::{account, describe, Hba, Method, Shown};
 
 use std::collections::BTreeMap;
 use std::io;
