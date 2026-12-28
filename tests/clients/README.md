@@ -7,7 +7,7 @@ test host so only your clients can connect.
 
 ```sh
 bazel build //crates/rattled:rattled
-bazel-bin/crates/rattled/rattled.verdict --listen 0.0.0.0:47351 --data ./client-data
+bazel-bin/crates/rattled/rattled --listen 0.0.0.0:47351 --data ./client-data
 ```
 
 Run the following in Git Bash from the repository root. Docker Desktop

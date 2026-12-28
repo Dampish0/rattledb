@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding, PublicFormat, PrivateFormat, NoEncryption,
 )
 
-PROBE = "bazel-bin/tests/crypto/probe.verdict"
+PROBE = "bazel-bin/tests/crypto/probe"
 SIZES = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 1024, 16384]
 N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
 

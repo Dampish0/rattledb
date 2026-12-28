@@ -18,7 +18,7 @@ import struct
 import subprocess
 import sys
 
-PROBE = "bazel-bin/tests/crypto/probe.verdict"
+PROBE = "bazel-bin/tests/crypto/probe"
 TARGETS = ["control", "equal", "tag-verify", "hmac", "aes-gcm", "chacha",
            "x25519", "ecdh", "ed25519-sign", "p256-public", "ecdsa-sign"]
 THRESHOLD = 4.5

@@ -39,7 +39,7 @@ not bound to a database; `replication=database` connections are.
 
 These examples assume a protected test host with trust authentication.
 Use the [HBA rules](auth.md) on any shared network. Set `bin` to
-`bazel-bin/crates/rattled/rattled.verdict`. Run each server in its own shell.
+`bazel-bin/crates/rattled/rattled`. Run each server in its own shell.
 
 ```sh
 "$bin" --listen 0.0.0.0:47361 --data primary --sync-standbys 1 --max-slot-wal-keep 1024
