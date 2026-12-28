@@ -102,6 +102,12 @@ fn word(key: &[u8], from: usize) -> u64 {
     u64::from_be_bytes(some)
 }
 
+/// Room for `count` more: an error if there is none, and not the end of the
+/// server.
+fn room<T>(all: &mut Vec<T>, count: usize) -> Result<(), SqlError> {
+    all.try_reserve(count).map_err(|_| SqlError::new("53200", "out of memory".to_string()))
+}
+
 /// The pairs that one thread has found.
 pub struct Pile {
     items: Vec<Item>,
@@ -166,7 +172,9 @@ impl Pile {
     /// to go on; after a no they are in no order.
     pub fn sort(&mut self, go: &dyn Fn() -> Result<(), SqlError>) -> Result<(), SqlError> {
         if self.sorted { return Ok(()); }
-        let mut spare = self.items.clone();
+        let mut spare = Vec::new();
+        room(&mut spare, self.items.len())?;
+        spare.extend_from_slice(&self.items);
         let keys = Sorting { bytes: &self.bytes, rising: self.rising, go };
         keys.by_mark(&mut self.items, &mut spare)?;
         self.sorted = true;
@@ -188,15 +196,19 @@ impl Txn {
         let of = self.part.map_or(1, |p| p.1).max(1);
         // The parts are about as long as each other.
         let rows = self.about(rel).map_or(0, |rows| rows.div_ceil(of).saturating_add(rows / 64));
-        pile.items.reserve(rows);
         let mut values = Vec::new();
         let mut left = 0usize;
         self.visit_stored(rel, |tid, row| {
             if left == 0 {
                 go()?;
                 left = ROWS;
-                // Most keys are about as long as the first ones.
-                if pile.items.len() == ROWS { pile.bytes.reserve((pile.bytes.len() / ROWS).saturating_mul(rows)); }
+                // Most keys are about as long as the first ones. Who wants no
+                // more than those gets no room for the others.
+                if pile.items.len() == ROWS {
+                    room(&mut pile.items, rows)?;
+                    let size = pile.bytes.len() / ROWS;
+                    room(&mut pile.bytes, size.saturating_mul(rows))?;
+                }
             }
             left = left.saturating_sub(1);
             if let Stored::Bytes(bytes) = &row {
@@ -521,6 +533,13 @@ mod tests {
     fn spec(columns: &[(Type, bool, bool)]) -> Spec {
         Spec { name: "i".to_string(), unique: false,
             columns: columns.iter().map(|&(ty, desc, nulls_first)| Column { ty, desc, nulls_first }).collect() }
+    }
+
+    #[test]
+    fn no_room_is_an_error() {
+        let mut items: Vec<Item> = Vec::new();
+        assert!(room(&mut items, usize::MAX / 64).map_err(|e| e.code == "53200") == Err(true));
+        assert!(room(&mut items, 1000).is_ok() && items.capacity() >= 1000);
     }
 
     fn go() -> Result<(), SqlError> { Ok(()) }
