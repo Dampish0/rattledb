@@ -1031,9 +1031,9 @@ impl<'a> Session<'a> {
             // No later answer ends the transaction of a statement by itself but
             // the one that these rows belong to.
             if out.len() >= OUTPUT_LIMIT {
-                if self.batch.status == b'I' { self.batch.confirm()?; }
-                // Nobody waits until a slow client has taken the rows.
+                // Nobody waits until a slow client has taken the rows, or for the sync.
                 if self.batch.status == b'I' || !self.batch.keeps_snapshot() { self.batch.step_aside()?; }
+                if self.batch.status == b'I' { self.batch.confirm()?; }
             }
             flush_large(socket(stream)?, out)?;
             self.border.done(out);
@@ -1154,6 +1154,7 @@ impl<'a> Session<'a> {
                 }
                 let mut texts = texts.into_iter();
                 let multi = statements.len() > 1 || deferred.is_some();
+                self.batch.look_ahead(statements.get(1..).unwrap_or_default());
                 let mut statements = statements.iter().peekable();
                 while let Some(stmt) = statements.next() {
                     self.batch.implicit_block = multi;

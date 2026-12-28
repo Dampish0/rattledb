@@ -1,0 +1,30 @@
+-- A view on a view whose INSTEAD OF triggers write its rows: they run, and the table below is not written directly.
+create table vw_bt (id int primary key, a int, h text);
+insert into vw_bt values (1, 1, 'x'), (2, 2, 'y'), (3, -3, 'z');
+create view vw_bi as select id, a, h from vw_bt;
+create table vw_tl (n int generated always as identity, what text);
+create function vw_ft() returns trigger language plpgsql as $$ begin insert into vw_tl (what) values (tg_op || ' ' || coalesce(old::text, '-') || ' ' || coalesce(new::text, '-')); if tg_op = 'DELETE' then return old; end if; if new.a = 99 then return null; end if; new.a = new.a + 1; return new; end $$;
+create trigger ti instead of insert or update or delete on vw_bi for each row execute function vw_ft();
+create view vw_bo as select id, a from vw_bi where a > 0 with cascaded check option;
+insert into vw_bo (id, a) values (11, 5), (12, 99) returning *;
+insert into vw_bo (id, a) values (13, -5) returning *;
+insert into vw_bo (id, a) select 14, 0 returning *;
+update vw_bo set a = a * 10 where id < 3 returning *;
+update vw_bo set a = -10 where id < 3 returning *;
+delete from vw_bo where id = 1 returning *;
+insert into vw_bo (id, a) values (1, 1) on conflict do nothing;
+merge into vw_bo using (values (1, 50), (77, 51)) s (i, x) on vw_bo.id = s.i when matched then update set a = x when not matched then insert values (i, x);
+merge into vw_bo using (values (2)) s (i) on vw_bo.id = s.i when matched then delete;
+create view vw_bq as select a, id from vw_bo;
+insert into vw_bq values (1, 20);
+update vw_bq set a = 3 where id = 2 returning *;
+delete from vw_bq where id = 2 returning *;
+select what from vw_tl order by n;
+select * from vw_bt order by id;
+-- Without the trigger the table is written.
+drop trigger ti on vw_bi;
+insert into vw_bo (id, a) values (11, 5) returning *;
+update vw_bq set a = 7 where id = 2 returning *;
+select * from vw_bt order by id;
+drop table vw_bt, vw_tl cascade;
+drop function vw_ft();

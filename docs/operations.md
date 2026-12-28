@@ -75,7 +75,8 @@ rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
 through the buffer pool. There, statements that read or write rows [take
 turns](mvcc.md#without-an-image), a transaction that has written holds up all
-others until it ends, and so does `pg_dump`. A REPEATABLE READ transaction that
+others until it ends (not for the sync of its log, which many commits share), and
+so does `pg_dump`. A REPEATABLE READ transaction that
 pauses for more than 100 ms beside writers fails with `40001`. Give the pool
 more than the size of the data in use, and the file room for the rest, but no
 more than the disk can spare: the tables and the log need room to grow. A row takes

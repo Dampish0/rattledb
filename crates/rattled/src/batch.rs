@@ -434,7 +434,10 @@ impl<'a> Batch<'a> {
         let mut data = dml || define || coded || copying || matches!(stmt,Statement::Select(_) | Statement::Explain(_) | Statement::DeclareCursor(_));
         let control = vacant::controls(stmt,ddl);
         if self.lease.is_some() {
-            if !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none() {
+            let tracks = !control && !ddl && self.settings.isolation() == "serializable" && self.sxid.is_none();
+            // Both go by what is published.
+            if ddl || tracks { self.shared.drain()?; }
+            if tracks {
                 let csn = self.space.lock().csn;
                 let id = self.space.locks.ssi.begin(self.settings.pid, csn, self.settings.read_only());
                 self.sxid = Some(id);
@@ -538,12 +541,20 @@ impl<'a> Batch<'a> {
             } else {
                 self.unregister();
                 self.invalid = true;
-                self.lease = Some(self.shared.enter(|| self.wait_check(stream))?);
+                // Rows are read as the store has them, on disk or not. The
+                // conflict checks go by what is published.
+                let rows = data && !define && !coded && !self.was_standby && self.settings.isolation() != "serializable";
+                self.lease = Some(if rows {
+                    let (lease,seen) = self.shared.enter_rows(&self.space,|| self.wait_check(stream))?;
+                    if let Some(seen) = seen { self.floor.raise(&seen); }
+                    lease
+                } else { self.shared.enter(|| self.wait_check(stream))? });
                 root = self.space.lock();
-                if self.pinned.as_ref().map_or(false, |s| s.changes().csn != root.csn) {
+                let csn = root.newest_csn();
+                if self.pinned.as_ref().map_or(false, |s| s.changes().csn != csn) {
                     return Err(locks::stale());
                 }
-                vacant::resume(&mut self.since,self.db.as_ref(),root.csn,repeatable)?;
+                vacant::resume(&mut self.since,self.db.as_ref(),csn,repeatable)?;
                 self.invalid = false;
                 self.begin_lsn = self.space.store.position()?;
             }
@@ -568,13 +579,13 @@ impl<'a> Batch<'a> {
             self.cluster = root.cluster;
         }
         let view = if keep { None }
-            else if apart { self.hollow(root.csn,root.version,repeatable) }
+            else if apart { self.hollow(&root,data,repeatable) }
             else { newer(root.image.clone(),self.floor()) };
         if apart {
             // What it is to see is settled by the first query, even by one that
             // reads nothing.
             if data && repeatable && self.since.is_none() {
-                self.since = Some(root.csn);
+                self.since = Some(root.newest_csn());
                 if self.settings.isolation() == "serializable" && self.sxid.is_none() {
                     self.sxid = Some(self.space.locks.ssi.begin(self.settings.pid, root.csn, self.settings.read_only()));
                 }
@@ -1005,7 +1016,22 @@ impl<'a> Batch<'a> {
         let changed = self.ddl || db.catalog_changed();
         // On a standby nobody changes anything. Its images follow the log.
         let decided = commit && !shared.node.standby() && (changed || self.vacuum || promoted || db.wrote());
-        let mut later = plain && decided && !changed && !wrote_shared && limit != 0 && !shared.node.standby();
+        let little = !changed && !wrote_shared && !shared.node.standby();
+        let (vacant,due) = {
+            let root = space.lock();
+            (root.is_vacant(),root.is_due(root.newest_csn().saturating_add(1),&space.budget))
+        };
+        // It has only to do with rows, and the store is all there is to read
+        // them from. Whoever does that knows what isn't on disk yet.
+        let rows = vacant && little && !solitary && !self.ddl && !self.vacuum && !self.was_standby && resolving.is_none()
+            && db.altered_tables().is_empty() && !db.signals().pending_actions();
+        if rows && !decided && !serializable && covered == 0 {
+            // Nothing to publish. `finish` waits for what it has read.
+            db.end_batch(commit)?;
+            return Ok((0,covered));
+        }
+        let bare = rows && decided && !due && (!serializable || self.sxid.is_some());
+        let mut later = bare || plain && decided && little && limit != 0 && !vacant;
         // Any other commit follows only what is published.
         if !later {
             if let Err(e) = shared.drain() { db.end_batch(false)?; return Err(e); }
@@ -1018,8 +1044,7 @@ impl<'a> Batch<'a> {
             // VACUUM retries a disabled image at once; otherwise wait for
             // the backoff and for pinned roots to leave room.
             let making = root.making.is_some();
-            let full = prior.is_none() && !making && !promoted && (changed || self.vacuum ||
-                (csn >= root.retry && (space.budget.spills() || space.budget.live().saturating_add(root.want) <= limit)));
+            let full = !bare && prior.is_none() && !making && !promoted && (changed || self.vacuum || root.is_due(csn,&space.budget));
             let waiting = !root.tail.is_empty();
             drop(root);
             if commit && serializable && ssi_staged.is_none() && resolving.is_none() {
@@ -1061,28 +1086,31 @@ impl<'a> Batch<'a> {
             let told = if making && decided { Some(db.take_changes()?) } else { None };
             Ok((version,csn,image,attempt,prior.is_none(),told))
         })();
-        let (version,csn,mut image,attempt,fresh,told) = match prepared {
+        let (version,csn,mut image,attempt,fresh,mut told) = match prepared {
             Ok(p) => p,
             Err(e) => { db.end_batch(false)?; return Err(e); }
         };
-        later &= image.is_some();
+        later &= bare || image.is_some();
         let xid = if later { db.commit_later() } else if decided { db.installing() } else { 0 };
         db.end_batch(commit)?;
         self.two_phase.resolved = commit && resolving.is_some();
         db.detach_into(&mut self.local);
         self.attached = false;
         if later {
-            match space.store.position().and_then(|end| { image.as_mut().ok_or_else(missing)?.seal(end)?; Ok(end) }) {
+            match space.store.position().and_then(|end| { if let Some(view) = &mut image { view.seal(end)?; } Ok(end) }) {
                 Ok(end) => {
                     let ssi = ssi_staged.take();
                     if ssi.is_some() { self.sxid = None; }
                     let mut root = space.lock();
                     if attempt { root.attempted(&image,csn,fresh,limit); }
+                    if let Some(making) = &mut root.making { making.follow(csn,told.take(),limit / 4); }
                     let pid = self.settings.pid;
                     space.queue(&mut root, Installed { lsn: end, csn, commits: vec![Commit { csn, xid, pid, ssi }], image });
                     drop(root);
                     self.lease = None;
-                    space.locks.end_early(pid);
+                    // Without an image only who has the lease next may follow at
+                    // once. What else waits for a lock wouldn't notice whom it follows.
+                    if bare { space.locks.forget(pid,&Resource::Writers); } else { space.locks.end_early(pid); }
                     drop(spent.take());
                     shared.settle(&space,end)?;
                     return Ok((end,covered));

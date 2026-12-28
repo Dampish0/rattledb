@@ -1,0 +1,183 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table vw_bt (id int primary key, a int, h text);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into vw_bt values (1, 1, 'x'), (2, 2, 'y'), (3, -3, 'z');
+--
+tag: INSERT 0 3
+
+=== #3 (line 4)
+create view vw_bi as select id, a, h from vw_bt;
+--
+tag: CREATE VIEW
+
+=== #4 (line 5)
+create table vw_tl (n int generated always as identity, what text);
+--
+tag: CREATE TABLE
+
+=== #5 (line 6)
+create function vw_ft() returns trigger language plpgsql as $$ begin insert into vw_tl (what) values (tg_op || ' ' || coalesce(old::text, '-') || ' ' || coalesce(new::text, '-')); if tg_op = 'DELETE' then return old; end if; if new.a = 99 then return null; end if; new.a = new.a + 1; return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #6 (line 7)
+create trigger ti instead of insert or update or delete on vw_bi for each row execute function vw_ft();
+--
+tag: CREATE TRIGGER
+
+=== #7 (line 8)
+create view vw_bo as select id, a from vw_bi where a > 0 with cascaded check option;
+--
+tag: CREATE VIEW
+
+=== #8 (line 9)
+insert into vw_bo (id, a) values (11, 5), (12, 99) returning *;
+--
+columns: id (int4 23) | a (int4 23)
+row: 11 | 6
+tag: INSERT 0 1
+
+=== #9 (line 10)
+insert into vw_bo (id, a) values (13, -5) returning *;
+--
+ERROR 44000 new row violates check option for view "vw_bo"
+
+=== #10 (line 11)
+insert into vw_bo (id, a) select 14, 0 returning *;
+--
+columns: id (int4 23) | a (int4 23)
+row: 14 | 1
+tag: INSERT 0 1
+
+=== #11 (line 12)
+update vw_bo set a = a * 10 where id < 3 returning *;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 11
+row: 2 | 21
+tag: UPDATE 2
+
+=== #12 (line 13)
+update vw_bo set a = -10 where id < 3 returning *;
+--
+ERROR 44000 new row violates check option for view "vw_bo"
+
+=== #13 (line 14)
+delete from vw_bo where id = 1 returning *;
+--
+columns: id (int4 23) | a (int4 23)
+row: 1 | 1
+tag: DELETE 1
+
+=== #14 (line 15)
+insert into vw_bo (id, a) values (1, 1) on conflict do nothing;
+--
+tag: INSERT 0 1
+
+=== #15 (line 16)
+merge into vw_bo using (values (1, 50), (77, 51)) s (i, x) on vw_bo.id = s.i when matched then update set a = x when not matched then insert values (i, x);
+--
+tag: MERGE 2
+
+=== #16 (line 17)
+merge into vw_bo using (values (2)) s (i) on vw_bo.id = s.i when matched then delete;
+--
+tag: MERGE 1
+
+=== #17 (line 18)
+create view vw_bq as select a, id from vw_bo;
+--
+tag: CREATE VIEW
+
+=== #18 (line 19)
+insert into vw_bq values (1, 20);
+--
+tag: INSERT 0 1
+
+=== #19 (line 20)
+update vw_bq set a = 3 where id = 2 returning *;
+--
+columns: a (int4 23) | id (int4 23)
+row: 4 | 2
+tag: UPDATE 1
+
+=== #20 (line 21)
+delete from vw_bq where id = 2 returning *;
+--
+columns: a (int4 23) | id (int4 23)
+row: 2 | 2
+tag: DELETE 1
+
+=== #21 (line 22)
+select what from vw_tl order by n;
+--
+columns: what (text 25)
+row: INSERT - (11,5,)
+row: INSERT - (12,99,)
+row: INSERT - (14,0,)
+row: UPDATE (1,1,x) (1,10,x)
+row: UPDATE (2,2,y) (2,20,y)
+row: DELETE (1,1,x) -
+row: INSERT - (1,1,)
+row: UPDATE (1,1,x) (1,50,x)
+row: INSERT - (77,51,)
+row: DELETE (2,2,y) -
+row: INSERT - (20,1,)
+row: UPDATE (2,2,y) (2,3,y)
+row: DELETE (2,2,y) -
+tag: SELECT 13
+
+=== #22 (line 23)
+select * from vw_bt order by id;
+--
+columns: id (int4 23) | a (int4 23) | h (text 25)
+row: 1 | 1 | x
+row: 2 | 2 | y
+row: 3 | -3 | z
+tag: SELECT 3
+
+=== #23 (line 25)
+drop trigger ti on vw_bi;
+--
+tag: DROP TRIGGER
+
+=== #24 (line 26)
+insert into vw_bo (id, a) values (11, 5) returning *;
+--
+columns: id (int4 23) | a (int4 23)
+row: 11 | 5
+tag: INSERT 0 1
+
+=== #25 (line 27)
+update vw_bq set a = 7 where id = 2 returning *;
+--
+columns: a (int4 23) | id (int4 23)
+row: 7 | 2
+tag: UPDATE 1
+
+=== #26 (line 28)
+select * from vw_bt order by id;
+--
+columns: id (int4 23) | a (int4 23) | h (text 25)
+row: 1 | 1 | x
+row: 2 | 7 | y
+row: 3 | -3 | z
+row: 11 | 5 | NULL
+tag: SELECT 4
+
+=== #27 (line 29)
+drop table vw_bt, vw_tl cascade;
+--
+notice: NOTICE 00000 drop cascades to 3 other objects
+tag: DROP TABLE
+
+=== #28 (line 30)
+drop function vw_ft();
+--
+tag: DROP FUNCTION

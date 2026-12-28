@@ -139,7 +139,7 @@ impl Moment {
         self
     }
 
-    fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
+    pub(crate) fn finished(&self, xid: u64) -> bool { xid < self.next && !self.running.contains(&xid) }
 
     /// As the image that `publisher` made for its database will show it. That
     /// has the commits before it, also those that wait for their sync.
@@ -173,13 +173,15 @@ impl Txn {
     pub fn finished(&self) -> Result<Snapshot, SqlError> {
         if let Some(seen) = &*self.seen.borrow() { return Ok(seen.clone()); }
         let db = self.cluster()?;
+        // Who reads the store itself sees commits that aren't on disk yet.
+        let floor = if self.snapshot.is_some() { None } else { self.locks.as_ref().and_then(|l| l.floor.state()) };
         let mut now = {
             let s = db.lock()?;
             // The primary doesn't say which of its transactions are running.
             if s.replica {
                 return Err(SqlError::new("0A000", "transaction snapshots are not supported on a standby".to_string()));
             }
-            Moment::now(&db, self.snapshot.as_ref().map(|root| root.moment()))
+            Moment::now(&db, self.snapshot.as_ref().or(floor.as_ref()).map(|root| root.moment()))
         };
         if let Some(root) = &self.snapshot {
             // What has finished by now may have been committed after the

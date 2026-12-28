@@ -15,12 +15,17 @@
 //!   transaction that keeps its snapshot can't go on if somebody has: nothing
 //!   has the old rows any more. That is a serialization failure.
 use super::*;
+use crate::spaces::Root;
 use sql::FromItem;
 
 /// How many ms a transaction that keeps its snapshot waits for its client before
 /// it steps aside. One that sends its next statement at once can't lose its
 /// snapshot, so reports of several statements get through.
 const HOLD: u64 = 100;
+
+/// How many later statements of a message have their pages loaded before the
+/// first one runs. The pages of too many could push each other out again.
+const AHEAD: usize = 64;
 
 /// Whether the statement only touches the session until it commits.
 pub(super) fn controls(stmt: &Statement, ddl: bool) -> bool {
@@ -66,6 +71,18 @@ pub(super) fn resume(since: &mut Option<Csn>, db: Option<&Engine>, csn: Csn, rep
 }
 
 impl Batch<'_> {
+    /// Load the pages that the later statements of a message point to, before
+    /// one of them takes the lease. The first one does that by itself.
+    pub(crate) fn look_ahead(&self, later: &[Statement]) {
+        if later.is_empty() || self.lease.is_some() { return; }
+        let rows: Vec<_> = {
+            let root = self.space.lock();
+            if root.image.is_some() { return; }
+            later.iter().take(AHEAD).filter_map(|stmt| root.schema.sought(stmt,&[])).collect()
+        };
+        for rows in rows { self.space.store.look_ahead(rows.table,rows.index,&rows.spec,&rows.key); }
+    }
+
     /// Whether a transaction may do without the first image that is being made:
     /// until its first statement that needs rows.
     pub(super) fn wants_image(&self, stmt: &Statement, ddl: bool) -> bool {
@@ -80,8 +97,12 @@ impl Batch<'_> {
         if self.pinned.is_some() { return Ok(false); }
         let (vacant,effects) = {
             let root = self.space.lock();
-            let lost = repeatable && self.since.map_or(false,|at| at != root.csn);
-            if lost && !control && !bare(stmt) { return Err(overtaken()); }
+            let lost = repeatable && self.since.map_or(false,|at| at != root.newest_csn());
+            if lost && !control && !bare(stmt) {
+                // The error tells of a commit that may not be on disk.
+                if let Some(seen) = self.space.ahead_of_disk(&root) { self.floor.raise(&seen); }
+                return Err(overtaken());
+            }
             (root.image.is_none() || lost,root.effects.clone())
         };
         if !vacant { return Ok(false); }
@@ -90,10 +111,14 @@ impl Batch<'_> {
     }
 
     /// The snapshot that such a statement gets, or None if it goes on with the
-    /// one it has.
-    pub(super) fn hollow(&self, csn: Csn, version: u64, repeatable: bool) -> Option<SnapshotGuard> {
-        let keeps = self.db.as_ref().map_or(false,|db| db.pending() || repeatable && self.since.is_some() && db.is_hollow());
-        if keeps { None } else { Some(self.space.store.hollow(&self.space.budget,csn,version)) }
+    /// one it has. One that a transaction keeps for its queries has the newest
+    /// commit, on disk or not: a state before it could never be read any more.
+    pub(super) fn hollow(&self, root: &Root<'_>, data: bool, repeatable: bool) -> Option<SnapshotGuard> {
+        if self.db.as_ref().map_or(false,|db| db.pending() || repeatable && self.since.is_some() && db.is_hollow()) { return None; }
+        if data && repeatable {
+            if let Some(seen) = self.space.ahead_of_disk(root) { self.floor.raise(&seen); }
+        }
+        Some(self.space.store.hollow(&self.space.budget,root.csn,root.version,self.floor().as_ref()))
     }
 
     /// How long to wait for the client before `step_aside`, or None if that
@@ -128,7 +153,7 @@ impl Batch<'_> {
         let (csn,version) = {
             let root = self.space.lock();
             if root.image.is_some() || root.offline { return Ok(()); }
-            (root.csn,root.version)
+            (root.newest_csn(),root.version)
         };
         let light = |(r,mode): &(Resource,u8)| match r {
             // Who waits for an advisory lock seldom has the lease.

@@ -405,6 +405,10 @@ until everybody can see its rows. The other way round, whoever gets a strong
 lock, or an advisory one, may count on the rows of those who had it before. Its
 next statement in READ COMMITTED sees them, settled or not.
 
+In a database [without an image](mvcc.md#commits-without-an-image) only the
+place among the writers goes early, and with it the store. Its rows have no locks
+there, and all other locks stay until the commit is on disk.
+
 ## Prepared transactions
 
 A [prepared transaction](mvcc.md#two-phase-commit) has no session. PREPARE
