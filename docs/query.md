@@ -39,8 +39,10 @@ it chooses scans and indexes, and EXPLAIN shows the order.
 Known differences: PostgreSQL also tests equalities that it derives, such as
 `a = c` from `a = b AND b = c`. In a join, an error in a condition on one table
 may not come up for a row without a partner. The order of the tables in a join
-and the choice of an index can differ, and with them the first error. And a constant part that
-fails, such as `1 / 0`, is an error in PostgreSQL even if no row needs it.
+and the choice of an index can differ, and with them the first error. A comparison
+with a literal NULL inside an OR still counts here; PostgreSQL drops it first. And a
+constant part that fails, such as `1 / 0`, is an error in PostgreSQL even if no row
+needs it.
 
 [Locking SELECT](locks.md) locks sorted candidates before OFFSET and LIMIT.
 LIMIT, OFFSET and window frame offsets can read the columns of outer queries,
