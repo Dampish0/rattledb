@@ -29,12 +29,19 @@ impl Handle {
     fn shared(file: File) -> Arc<Mutex<Handle>> { Arc::new(Mutex::new(Handle { file, unsynced: true })) }
 }
 
-/// More handles of a relation's file, for those who want to read a page while
-/// another one is read or written: the disk serves several at a time.
+/// The handles for reading a relation's file. Writes have one of their own, or
+/// each would wait for the reads before it: a dirty page that makes room for
+/// another one is written while the disk is busy with others of the same file.
 struct Spares {
+    /// The usual one, opened by the first read.
+    usual: Mutex<Option<File>>,
+    /// More of them, for those who want to read while the usual one is in use:
+    /// the disk serves several at a time.
     idle: Mutex<Vec<File>>,
-    /// How many of them all relations have open.
+    /// How many of those more all relations have open.
     open: Arc<AtomicUsize>,
+    /// How many relations have a usual one, and those `withheld`.
+    readers: Arc<AtomicUsize>,
 }
 
 /// So many handles more than one per relation are open at most, and so many of
@@ -42,8 +49,32 @@ struct Spares {
 const SPARES: usize = 128;
 const IDLE: usize = 16;
 
+/// So many relations have a handle for reading at most, as a process can't have
+/// any number of files open. The others are read with the one for writes.
+const READERS: usize = 256;
+
+/// How many of them are out of reach from the start, as clients need most of
+/// the files that this process may have open: an eighth is left for these.
+fn withheld(limits: &str) -> usize {
+    let most = limits.lines().find_map(|l| l.strip_prefix("Max open files"))
+        .and_then(|l| l.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok());
+    // Without a number there is no limit.
+    READERS.saturating_sub(most.map_or(READERS, |n| n / 8))
+}
+
 impl Spares {
-    fn new(open: &Arc<AtomicUsize>) -> Arc<Spares> { Arc::new(Spares { idle: Mutex::new(Vec::new()), open: open.clone() }) }
+    fn new(open: &Arc<AtomicUsize>, readers: &Arc<AtomicUsize>) -> Arc<Spares> {
+        Arc::new(Spares { usual: Mutex::new(None), idle: Mutex::new(Vec::new()), open: open.clone(), readers: readers.clone() })
+    }
+
+    /// Have the usual one open, if there can be another.
+    fn ready(&self, usual: &mut Option<File>, path: &str) {
+        if usual.is_some() { return; }
+        if self.readers.fetch_add(1, Ordering::Relaxed) < READERS {
+            if let Ok(file) = File::open(path) { *usual = Some(file); return; }
+        }
+        self.readers.fetch_sub(1, Ordering::Relaxed);
+    }
 
     /// None if there can't be another one now. The usual handle always works.
     fn take(&self, path: &str) -> Option<File> {
@@ -67,11 +98,13 @@ impl Drop for Spares {
     fn drop(&mut self) {
         let left = self.idle.lock().map_or(0, |idle| idle.len());
         self.open.fetch_sub(left, Ordering::Relaxed);
+        if self.usual.lock().map_or(false, |usual| usual.is_some()) { self.readers.fetch_sub(1, Ordering::Relaxed); }
     }
 }
 
 struct Relation {
-    /// Whoever holds this lock doesn't ask for that of the relations.
+    /// For writes and syncs. Whoever holds this lock doesn't ask for that of
+    /// the relations.
     handle: Arc<Mutex<Handle>>,
     spares: Arc<Spares>,
     pages: u32,
@@ -127,6 +160,7 @@ pub struct DataFiles {
     relations: Mutex<BTreeMap<u32, Relation>>,
     /// See `Spares::open`.
     spares: Arc<AtomicUsize>,
+    readers: Arc<AtomicUsize>,
     /// Where the log ended when the server started, once that is known.
     end: AtomicU64,
     /// Whether the server's messages say already that this was too early.
@@ -158,7 +192,8 @@ fn open(handle: &Mutex<Handle>) -> Result<MutexGuard<'_, Handle>, SqlError> {
     handle.lock().map_err(|_| internal())
 }
 
-fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError> {
+/// Read pages from block `n` on, as many as `p` has room for.
+fn read(file: &mut File, rel: u32, n: u32, p: &mut [u8]) -> Result<(), SqlError> {
     file.seek(SeekFrom::Start(offset(n))).map_err(io_error)?;
     file.read_exact(p).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, n) } else { io_error(e) }
@@ -168,10 +203,10 @@ fn read(file: &mut File, rel: u32, n: u32, p: &mut Page) -> Result<(), SqlError>
 /// How PostgreSQL writes a position in the log.
 fn position(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xffff_ffff) }
 
-/// A page as it was read, if it can be used.
-fn sound(rel: u32, n: u32, p: Box<Page>) -> Result<Box<Page>, SqlError> {
-    if !page::checksum_ok(&p) || ops::validate(&p).is_err() { return Err(invalid(rel, n)); }
-    Ok(p)
+/// Whether a page as it was read can be used.
+fn sound(rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+    if !page::checksum_ok(p) || ops::validate(p).is_err() { return Err(invalid(rel, n)); }
+    Ok(())
 }
 
 impl DataFiles {
@@ -190,7 +225,8 @@ impl DataFiles {
                 "lock file \"krait.pid\" already exists".to_string()),
             TryLockError::Error(err) => io_error(err),
         })?;
-        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)),
+        let readers = fs::read_to_string("/proc/self/limits").map_or(0, |limits| withheld(&limits));
+        Ok(DataFiles { base, relations: Mutex::new(BTreeMap::new()), spares: Arc::new(AtomicUsize::new(0)), readers: Arc::new(AtomicUsize::new(readers)),
             end: AtomicU64::new(u64::MAX), told: AtomicBool::new(false), _lock: lock })
     }
 
@@ -219,13 +255,19 @@ impl DataFiles {
             .with_hint("The log has lost its end, and changes that were committed are missing. Restore the data directory from a backup.".to_string()))
     }
 
+    /// Refuse a page from the file that is damaged or has such a change.
+    pub(crate) fn check(&self, rel: u32, n: u32, p: &Page) -> Result<(), SqlError> {
+        sound(rel, n, p)?;
+        self.covered(rel, n, p)
+    }
+
     /// Create and open a new relation. Never truncate an existing file.
     pub fn create(&self, rel: u32) -> Result<(), SqlError> {
         let mut files = self.files()?;
         let path = format!("{}/{}", self.base, rel);
         let file = OpenOptions::new().read(true).write(true).create_new(true)
             .open(path.as_str()).map_err(io_error)?;
-        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares, &self.readers), pages: 0, allocated: 0, written: Written { all: true, blocks: Vec::new() } });
         Ok(())
     }
 
@@ -259,7 +301,7 @@ impl DataFiles {
         if pages > u32::MAX as u64 {
             return Err(too_large());
         }
-        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares), pages: pages as u32, allocated, written: Written::default() });
+        files.insert(rel, Relation { handle: Handle::shared(file), spares: Spares::new(&self.spares, &self.readers), pages: pages as u32, allocated, written: Written::default() });
         Ok(())
     }
 
@@ -320,49 +362,53 @@ impl DataFiles {
     /// Reject bad CRCs, malformed layouts and pages that are newer than the log
     /// before admission to the cache.
     pub fn read_page(&self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
+        let mut p = Box::new([0; PAGE_SIZE]);
+        self.fetch(rel, n, 1, &mut *p)?;
+        // Checking takes longer than reading, so nobody waits for the file
+        // meanwhile.
+        self.check(rel, n, &p)?;
+        Ok(p)
+    }
+
+    /// Read `count` blocks from `first` on into `bytes`, which has that size,
+    /// beside others that read or write the file.
+    fn fetch(&self, rel: u32, first: u32, count: u32, bytes: &mut [u8]) -> Result<(), SqlError> {
         let (handle, spares) = {
             let files = self.files()?;
             let r = files.get(&rel).ok_or_else(|| missing(rel))?;
-            if n >= r.pages { return Err(invalid(rel, n)); }
+            if first.checked_add(count).map_or(true, |end| end > r.pages) { return Err(invalid(rel, first)); }
             (r.handle.clone(), r.spares.clone())
         };
-        let mut p = Box::new([0; PAGE_SIZE]);
-        // Checking takes longer than reading, and others wait for the file.
-        let busy = match handle.try_lock() {
-            Ok(mut h) => { read(&mut h.file, rel, n, &mut p)?; false }
-            Err(_) => true,
-        };
-        if busy {
-            match spares.take(&format!("{}/{}", self.base, rel)) {
-                Some(mut file) => {
-                    let done = read(&mut file, rel, n, &mut p);
-                    spares.give(file);
-                    done?;
-                }
-                None => read(&mut open(&handle)?.file, rel, n, &mut p)?,
-            }
+        let path = format!("{}/{}", self.base, rel);
+        let mut without = false;
+        if let Ok(mut usual) = spares.usual.try_lock() {
+            spares.ready(&mut usual, &path);
+            if let Some(file) = usual.as_mut() { return read(file, rel, first, bytes); }
+            without = true;
         }
-        let p = sound(rel, n, p)?;
-        self.covered(rel, n, &p)?;
-        Ok(p)
+        // A relation that can't have one for reading takes the other if that
+        // is free.
+        if without {
+            if let Ok(mut h) = handle.try_lock() { return read(&mut h.file, rel, first, bytes); }
+        }
+        match spares.take(&path) {
+            Some(mut file) => {
+                let done = read(&mut file, rel, first, bytes);
+                spares.give(file);
+                done
+            }
+            None => read(&mut open(&handle)?.file, rel, first, bytes),
+        }
     }
 
     /// The bytes of `count` pages from `first` on, as the file has them. The
     /// caller checks each page.
     pub(crate) fn read_run(&self, rel: u32, first: u32, count: u32) -> Result<Vec<u8>, SqlError> {
-        let (handle, end) = {
-            let files = self.files()?;
-            let r = files.get(&rel).ok_or_else(|| missing(rel))?;
-            let end = first.checked_add(count).filter(|end| *end <= r.pages).ok_or_else(|| invalid(rel, first))?;
-            (r.handle.clone(), end)
-        };
-        let size = usize::try_from(offset(end).saturating_sub(offset(first))).map_err(|_| too_large())?;
-        let mut bytes = vec![0; size];
-        let mut h = open(&handle)?;
-        h.file.seek(SeekFrom::Start(offset(first))).map_err(io_error)?;
-        h.file.read_exact(&mut bytes).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof { invalid(rel, first) } else { io_error(e) }
-        })?;
+        // Before the memory is asked for.
+        let pages = self.num_pages(rel)?;
+        if first.checked_add(count).map_or(true, |end| end > pages) { return Err(invalid(rel, first)); }
+        let mut bytes = vec![0; usize::try_from(offset(count)).map_err(|_| too_large())?];
+        self.fetch(rel, first, count, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -501,9 +547,8 @@ impl Lane {
     pub fn read_page(&mut self, rel: u32, n: u32) -> Result<Box<Page>, SqlError> {
         if !self.has(rel, n)? { return Err(invalid(rel, n)); }
         let mut p = Box::new([0; PAGE_SIZE]);
-        read(&mut self.own(rel)?.file, rel, n, &mut p)?;
-        let p = sound(rel, n, p)?;
-        self.files.covered(rel, n, &p)?;
+        read(&mut self.own(rel)?.file, rel, n, &mut *p)?;
+        self.files.check(rel, n, &p)?;
         Ok(p)
     }
 
@@ -640,15 +685,37 @@ mod tests {
             files.write_page(5, n, &p).unwrap();
         }
         let open = || files.spares.load(Ordering::Relaxed);
-        assert!(files.read_page(5, 1).is_ok() && open() == 0);
+        let readers = || files.readers.load(Ordering::Relaxed);
+        let none = readers();
+        assert!(files.read_page(5, 1).is_ok() && open() == 0 && readers() == none + 1);
         let handle = files.holding(5, 0).unwrap();
+        let spares = files.files().unwrap().get(&5).unwrap().spares.clone();
+        // No read waits for a write.
         let held = handle.lock().unwrap();
         for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
         assert!(files.read_page(5, 3).err() == Some(invalid(5, 3)));
-        assert!(open() == 1);
+        assert!(files.read_run(5, 1, 2).unwrap().len() == 2 * PAGE_SIZE && files.read_run(5, 1, 3).is_err());
+        assert!(open() == 0);
+        drop(held);
+        // Neither a write nor another read waits for a read.
+        let held = spares.usual.lock().unwrap();
+        files.write_page(5, 1, &p).unwrap();
+        files.sync(5).unwrap();
+        for n in 0..3 { assert!(files.read_page(5, n).is_ok()); }
+        assert!(files.read_run(5, 0, 3).is_ok() && open() == 1);
         drop(held);
         // They go with the relation.
+        drop(spares);
         files.drop_relation(5).unwrap();
-        assert!(open() == 0);
+        assert!(open() == 0 && readers() == none);
+        // Without a descriptor to spare, all is done with the one for writes.
+        files.readers.store(READERS, Ordering::Relaxed);
+        files.spares.store(SPARES, Ordering::Relaxed);
+        files.create(6).unwrap();
+        for n in 0..3 { files.extend(6).unwrap(); files.write_page(6, n, &p).unwrap(); }
+        for n in 0..3 { assert!(files.read_page(6, n).is_ok()); }
+        assert!(files.read_run(6, 0, 3).is_ok() && open() == SPARES && readers() == READERS);
+        let limit = |n: &str| withheld(&format!("Max processes  9  9  processes\nMax open files            {}   524288   files\n", n));
+        assert!(limit("1024") == 128 && limit("4096") == 0 && limit("10") == 255 && limit("unlimited") == 0 && withheld("") == 0);
     }
 }

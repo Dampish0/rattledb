@@ -78,15 +78,26 @@ impl Rig {
     /// The database has outgrown the memory for images and gets none again.
     fn outgrown(name: &str) -> Rig {
         let rig = Rig::new(name);
-        let role = ok(rig.shared.admission("rattledb", "rattledb"));
+        rig.outgrow();
+        rig
+    }
+
+    fn space(&self) -> Arc<crate::spaces::Space> {
+        let role = ok(self.shared.admission("rattledb", "rattledb"));
         let Some(oid) = role.database.as_ref().map(|d| d.oid) else { panic!("no database"); };
-        let Some(space) = rig.shared.space(oid) else { panic!("no database"); };
+        let Some(space) = self.shared.space(oid) else { panic!("no database"); };
+        space
+    }
+
+    /// Whether the database has an image, or gets one.
+    fn has_image(&self) -> bool { let space = self.space(); let root = space.lock(); !root.is_vacant() }
+
+    fn outgrow(&self) {
+        let space = self.space();
         let mut root = space.lock();
         root.image = None;
         root.retry = u64::MAX;
         space.locks.publish(None);
-        drop(root);
-        rig
     }
 
     fn session(&self) -> Session {
@@ -602,4 +613,81 @@ fn without_an_image_a_failed_sync_tells_nobody_of_success() {
     }
     let after = r.ask(ALL);
     assert!(after.len() == 1 && after[0].starts_with("E "), "{:?}", after);
+}
+
+/// Without an image, the pages of a message's later statements come from the
+/// disk before the first one runs. While that one waits for a lock, the
+/// table's file is ruined: only rows whose pages are in memory can be read.
+#[test]
+fn later_statements_have_their_pages_loaded() {
+    let rig = Rig::outgrown("early-ahead");
+    let (mut a, mut b) = (rig.session(), rig.session());
+    // Far more pages than the pool has. Both keys below are in early ones.
+    a.ask("create table wide(k int primary key, pad text); insert into wide select n,repeat('x',1000) from generate_series(1,4000) n");
+    assert!(a.ask("checkpoint") == ["CHECKPOINT"]);
+    // Reads by key of more pages than there are frames push those two out.
+    for _ in 0..2 {
+        for k in (1000..4000).step_by(7) { a.ask(&format!("select k from wide where k={} and pad<>''", k)); }
+    }
+    // A change of definitions is a reason to try for an image again.
+    rig.outgrow();
+    assert!(!rig.has_image());
+    assert!(a.ask("select pg_advisory_lock(5)").last().map_or(false, |tag| tag == "SELECT 1"));
+    b.send("select pg_advisory_lock(5); select k,length(pad) from wide where k=77");
+    let mut tries = 0;
+    while a.ask("select count(*) from pg_locks where locktype='advisory' and not granted") != ["1", "SELECT 1"] {
+        tries += 1;
+        assert!(tries < 1000, "nobody waits");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut largest = (0, None);
+    for entry in ok(std::fs::read_dir(format!("{}/early-ahead/base", ok(std::env::var("TEST_TMPDIR"))))) {
+        let entry = ok(entry);
+        let size = ok(entry.metadata()).len();
+        if size > largest.0 { largest = (size, Some(entry.path())); }
+    }
+    let Some(file) = largest.1 else { panic!("no table"); };
+    let mut file = ok(std::fs::OpenOptions::new().write(true).open(file));
+    ok(file.write_all(&vec![0xa5u8; largest.0 as usize]));
+    a.ask("select pg_advisory_unlock(5)");
+    let heard = b.answer();
+    assert!(heard.last().map_or(false, |tag| tag == "SELECT 1") && heard.iter().any(|row| row == "77,1000"), "{:?}", heard);
+    // A page that nobody loaded is an error, and only of who reads it.
+    assert!(b.ask("select 1/0; select k from wide where k=300 and pad<>''") == ["E 22012"]);
+    let heard = b.ask("select k from wide where k=300 and pad<>''");
+    assert!(heard == ["E XX001"], "{:?}", heard);
+    assert!(b.ask("select v from hot where k=1") == ["10", "SELECT 1"]);
+}
+
+/// What a later statement seems to look for goes by the state before the
+/// message. If an earlier statement changes that, or there is nothing to
+/// find, every answer is as with an image, where nothing is loaded ahead.
+#[test]
+fn a_wrong_guess_changes_no_answer() {
+    let (bare, full) = (Rig::outgrown("early-guess"), Rig::new("early-guess-image"));
+    let (mut a, mut b) = (bare.session(), full.session());
+    let cases: [(&str, &[&str]); 11] = [
+        ("delete from hot where k=2; insert into hot values (2,99); select v from hot where k=2", &["DELETE 1", "INSERT 0 1", "99", "SELECT 1"]),
+        ("update hot set k=9 where k=3; select v from hot where k=3; select v from hot where k=9", &["UPDATE 1", "SELECT 0", "30", "SELECT 1"]),
+        ("select 1; select v from hot where k=12345; select v from missing where k=1", &["1", "SELECT 1", "SELECT 0", "E 42P01"]),
+        ("select 1; select v from hot where k='x'", &["1", "SELECT 1", "E 22P02"]),
+        ("select 1; select v from hot where k=99999999999", &["1", "SELECT 1", "SELECT 0"]),
+        ("create table other(k int primary key, v int); insert into other values (7,70)", &["CREATE TABLE", "INSERT 0 1"]),
+        ("alter table other add w int default 5; select w from other where k=7", &["ALTER TABLE", "5", "SELECT 1"]),
+        ("alter table other drop constraint other_pkey; update other set v=71 where k=7; select v from other where k=7",
+            &["ALTER TABLE", "UPDATE 1", "71", "SELECT 1"]),
+        ("drop table other; create table other(k text primary key, v int); insert into other values ('7',72); select v from other where k='7'",
+            &["DROP TABLE", "CREATE TABLE", "INSERT 0 1", "72", "SELECT 1"]),
+        ("truncate other; select v from other where k='7'", &["TRUNCATE TABLE", "SELECT 0"]),
+        ("drop table other; select v from other where k='7'", &["DROP TABLE", "E 42P01"]),
+    ];
+    for (text, expected) in cases {
+        bare.outgrow();
+        assert!(!bare.has_image() && full.has_image(), "{}", text);
+        let (guessed, plain) = (a.ask(text), b.ask(text));
+        assert!(guessed == expected, "{}: {:?}", text, guessed);
+        assert!(plain == expected, "with an image, {}: {:?}", text, plain);
+    }
+    // The last one was undone as a whole.
+    assert!(a.ask("select count(*) from other") == ["0", "SELECT 1"]);
 }

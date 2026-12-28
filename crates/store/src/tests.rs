@@ -1,7 +1,7 @@
 use super::*;
 use types::{Decimal, Value};
 
-fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     match r {
         Ok(v) => v,
         Err(e) => panic!("test failed: {:?}", e),
@@ -12,7 +12,7 @@ pub(crate) fn scratch(name: &str) -> String {
     format!("{}/{}", ok(std::env::var("TEST_TMPDIR")), name)
 }
 
-fn open(path: &str) -> Store {
+pub(crate) fn open(path: &str) -> Store {
     ok(Store::open(path, Options { frames: 2, segment_size: 4096,
         checkpoint_bytes: 0, synchronous_commit: true }))
 }

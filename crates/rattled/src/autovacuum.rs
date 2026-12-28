@@ -35,7 +35,7 @@ pub struct Control {
 impl Control {
     fn working(&self) -> MutexGuard<'_, ()> { self.working.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    fn stopped(&self) -> bool { self.stopping.load(Ordering::Acquire) }
+    pub fn stopped(&self) -> bool { self.stopping.load(Ordering::Acquire) }
 
     /// No table is begun after this; returns once the current one is done.
     pub fn stop(&self) {

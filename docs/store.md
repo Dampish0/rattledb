@@ -106,7 +106,8 @@ invalid (XX001) when it reads a head or a part. Directories without long rows
 are unchanged.
 
 No free space map outlives the process. After a restart the heap learns its
-pages' room again as it goes ([storage](storage.md#free-space)).
+pages' room again ([storage](storage.md#free-space)), that of a large one in the
+background with `store.survey_wanted`.
 
 ## Many rows at once
 
