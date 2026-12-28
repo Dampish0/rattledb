@@ -64,6 +64,7 @@ pub use steps::Steps;
 mod snapshot;
 pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Seen, Sight, SnapshotGuard, TransactionId};
 mod temp;
+mod surveyor;
 mod vacuum;
 pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};

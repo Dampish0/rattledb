@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use types::SqlError;
-use crate::{internal, ops, page, BufferPool, DataFiles, Page, PAGE_SIZE};
+use crate::{internal, BufferPool, DataFiles, Page, PAGE_SIZE};
 
 /// Fewer pages than this go through the pool one by one.
 const FEW: u32 = 8;
@@ -40,12 +40,7 @@ impl Copied {
                 Some(held) => visit(n, held)?,
                 None => {
                     p.copy_from_slice(bytes);
-                    if check {
-                        if !page::checksum_ok(&p) || ops::validate(&p).is_err() {
-                            return Err(SqlError::new("XX001", format!("invalid page in block {} of relation base/{}", n, self.rel)));
-                        }
-                        self.files.covered(self.rel, n, &p)?;
-                    }
+                    if check { self.files.check(self.rel, n, &p)?; }
                     visit(n, &p)?;
                 }
             }
@@ -78,7 +73,7 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{heap_page, WalFlush};
+    use crate::{heap_page, page, WalFlush};
 
     struct NoWal;
     impl WalFlush for NoWal {

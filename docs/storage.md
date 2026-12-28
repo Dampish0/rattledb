@@ -28,6 +28,12 @@ steps. Open recovers the logical end by skipping trailing all-zero blocks.
 An unwritten reservation can disappear on restart. A written zero page has
 a checksum, so it remains distinguishable from unused allocation.
 
+Each open file has one handle for writes and syncs. The first read opens another,
+and reads beside that one take up to 128 more that all files share, so a write
+never waits for reads of the same file. At most 256 files have a handle for reading, and no more
+than an eighth of the files that the process may have open (`ulimit -n`);
+without one, or when the system gives no more, reads use the one for writes.
+
 Use `pool.files()` for file management. Use direct page I/O only with the
 cache offline. Under exclusive DDL access, retire the heap, call
 `pool.discard_relation(rel)` to forget even dirty frames, then unlink via
@@ -121,10 +127,16 @@ wrong, the installer loads the page or logs it whole itself.
 Each `Heap` keeps the room of its pages in memory, as a tree of maxima: an
 insert takes the last page used, else the last page of the file, else the
 lowest page with enough room. Edits keep it current. Nothing is stored, so
-after a restart it is learned again: an insert that finds no room reads up to
-64 pages that were not looked at yet before it extends the file, and
-`heap.survey(check)` reads them all. A page whose room came back by a rollback
-is found by the next survey or restart.
+after a restart it is learned again. In a file of up to 64 pages, an insert that
+finds no room looks at them before it extends the file. In a larger one all
+writers would wait for the disk behind it, so it extends the file and asks for a
+survey in the background (`pool.wanted_survey`). Until that is through, the file
+may grow though older pages have room. `heap.survey_run` reads the next 64 pages
+past the pool and without a lock, and fills in only what no edit has noted, which
+is newer than the file. A wrong hint costs a look: the insert checks the page. A
+damaged page counts as full, and a read that fails ends the survey. The server
+has one thread for this, which takes one file at a time and rests seven times as
+long as it reads. VACUUM looks at all pages itself (`heap.survey`).
 
 A new row takes the lowest slot without one, and what a page has room for
 depends on all of its rows. While each slot of the page that got the last row

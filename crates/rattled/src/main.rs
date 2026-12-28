@@ -16,6 +16,7 @@ mod config;
 mod slots;
 mod settle;
 mod group;
+mod surveyor;
 mod verdicts;
 mod views;
 mod repeated;
@@ -352,6 +353,10 @@ fn main() {
 
     if let Err(e) = first::start(engine.clone()) {
         eprintln!("rattled: cannot start the thread for first images: {}", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = surveyor::start(engine.clone()) {
+        eprintln!("rattled: cannot start the thread that looks for room in tables: {}", e);
         std::process::exit(1);
     }
     if let Err(e) = checkpointer::start(engine.clone()) {

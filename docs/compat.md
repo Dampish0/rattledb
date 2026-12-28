@@ -379,6 +379,9 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   is still shown without its schema.
 - CONCURRENTLY takes the ordinary locks. CLUSTER moves no rows and, with
   VERBOSE, sends no INFO. REINDEX SYSTEM does nothing.
+- There is no free space map on disk. After a start, inserts into a table of more
+  than 64 pages use only its last page and new ones until a thread has looked at
+  the others. The first insert that needs a new page starts that.
 - `VACUUM` finds the free room of a table's pages and shrinks no file: empty
   pages at the end of a heap stay (PostgreSQL cuts them off). Index pages
   that became empty are used again, apart from inner pages and the first leaf

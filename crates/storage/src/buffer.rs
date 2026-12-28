@@ -103,6 +103,8 @@ pub struct BufferPool {
     redo: AtomicU64,
     spare: Mutex<Spare>,
     hints: Vec<Hint>,
+    /// Heaps whose room somebody should learn, see `want_survey`.
+    wanted: Mutex<Vec<u32>>,
 }
 
 /// Readers also pin exclusively in M2. Drop before pinning the same page again.
@@ -180,7 +182,7 @@ impl BufferPool {
         hints.try_reserve_exact(count).map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
         hints.resize_with(count, Hint::default);
         Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0),
-            spare: Mutex::new(Spare { made: 0, pages: Vec::new() }), hints })
+            spare: Mutex::new(Spare { made: 0, pages: Vec::new() }), hints, wanted: Mutex::new(Vec::new()) })
     }
 
     /// Where the hint of a page is. Pages next to each other have their own.
@@ -420,6 +422,17 @@ impl BufferPool {
             if f.data.as_deref().map_or(false, |p| page::lsn(p) != 0 && self.needs_image(p)) { rest.push(*key); }
         }
         rest
+    }
+
+    /// Somebody should learn how much room the pages of this heap have.
+    pub(crate) fn want_survey(&self, rel: u32) {
+        if let Ok(mut wanted) = self.wanted.lock() { wanted.push(rel); }
+    }
+
+    /// The heap that has waited longest for that. It is off the list then.
+    pub fn wanted_survey(&self) -> Option<u32> {
+        let mut wanted = self.wanted.lock().ok()?;
+        if wanted.is_empty() { None } else { Some(wanted.remove(0)) }
     }
 
     /// Which of these pages of a relation the pool has, or is writing out.
