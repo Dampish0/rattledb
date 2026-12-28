@@ -341,7 +341,9 @@ NOTHING too. A row proposed twice raises `21000`.
 A READ COMMITTED write set may use a quarter of `RATTLEDB_SNAPSHOT_BYTES`, or
 three quarters of it if it gives a table a new file. An UPDATE of all rows takes
 about 900 bytes of that for a row of 50 bytes in a table with two indexes, one of
-them on the changed column.
+them on the changed column. An index takes 64 bytes for each row and twice its
+keys; the first rows show how long those are, so one that has no room is
+known before all rows are read.
 All private sets share one pool of that budget, separate from the
 published image's meter, so a large writer cannot disable the reader
 image. The size counts COW leaves plus an estimate for the edit

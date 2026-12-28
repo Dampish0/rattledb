@@ -139,16 +139,16 @@ pub(crate) fn built(phys: u32, job: &(u32, Part<'_>)) -> Built {
     Ok((image, frame))
 }
 
-fn share<J>(phys: u32, jobs: &[J], make: fn(u32, &J) -> Built, slots: &mut [Option<Built>]) {
+fn share<J, T>(phys: u32, jobs: &[J], make: fn(u32, &J) -> T, slots: &mut [Option<T>]) {
     for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(phys, job)); }
 }
 
 /// Make new pages of a file, one for each job. Most of the work is their
 /// checksums, so up to `helpers` threads take a share each.
-pub(crate) fn build<J: Sync>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> Built) -> Vec<Built> {
+pub(crate) fn build<J: Sync, T: Send>(helpers: usize, phys: u32, work: &[J], make: fn(u32, &J) -> T) -> Vec<T> {
     let shares = helpers.min(work.len() / SHARE).saturating_add(1);
     let size = work.len().div_ceil(shares).max(1);
-    let mut made: Vec<Option<Built>> = Vec::with_capacity(work.len());
+    let mut made: Vec<Option<T>> = Vec::with_capacity(work.len());
     for _ in work { made.push(None); }
     std::thread::scope(|s| {
         let mut shares = work.chunks(size).zip(made.chunks_mut(size));

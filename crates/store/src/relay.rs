@@ -12,7 +12,7 @@
 //! it concerns once the lease is there (`meet`). If it doesn't fit, the files
 //! are of no use, and are either made again or done without.
 use super::*;
-use crate::index::ReadyLeaves;
+use crate::leafing::Leaves;
 use crate::leaves::{cut, Cut, Keys, PairEntry, Relaid, RowEntry};
 use crate::prebuilt::{Made, LEAST, PAGES};
 use crate::private::{synthetic, Change};
@@ -60,7 +60,7 @@ struct Index {
     rel: u32,
     file: u32,
     keys: Arc<Keys>,
-    leaves: ReadyLeaves,
+    leaves: Leaves,
     /// Entries that others took out or put in since.
     gone: Vec<PairEntry>,
     come: Vec<PairEntry>,
@@ -285,13 +285,7 @@ fn relay_index(store: &Store, helpers: usize, whole: &SnapshotGuard, rel: u32, m
         if s.names.phys(store.space, rel).is_none() { return Ok(None); }
         spaces::allocate(&mut s)?
     };
-    let pairs: Vec<(&[u8], Tid)> = keys.iter().collect();
-    // The first block has what the tree knows about itself.
-    let outline = btree::outline(&pairs, 1);
-    let made = build(helpers, file, &outline, crate::index::leaf);
-    let leaves: ReadyLeaves = outline.iter().map(|l| l.block()).zip(made).collect();
-    drop(outline);
-    drop(pairs);
+    let leaves = crate::leafing::ready(helpers, file, &keys);
     Ok(Some(Index { rel, file, keys, leaves, gone: Vec::new(), come: Vec::new() }))
 }
 

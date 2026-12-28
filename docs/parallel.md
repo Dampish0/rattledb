@@ -63,10 +63,14 @@ COPY and the commit of many rows use the same settings
 ([protocol.md](protocol.md), [mvcc.md](mvcc.md)). The queries with
 which [ALTER TABLE](dml.md#constraints) tests the rows that are there run like
 any other. CREATE INDEX, ADD PRIMARY KEY
-and UNIQUE read the table and sort the keys in parts by the table above, but
+and UNIQUE read the table in parts by the table above and sort the keys of each
+part. Then the threads merge the parts, each between two keys of its own.
 `max_parallel_maintenance_workers` (2) takes the place of
 `max_parallel_workers_per_gather`. An index over an expression that calls a
-function other than a built-in one is built by one thread.
+function other than a built-in one is read and sorted by one thread, and so is one
+whose keys have no room in the memory for write sets ([locks.md](locks.md)).
+The index is the same page by page, however many threads there are. Its leaves are
+made in parts at the commit, before it holds up others.
 
 A query is read in parts if
 

@@ -106,6 +106,17 @@ impl Key {
         Key::There(Bytes::whole(Arc::new(key.to_vec())))
     }
 
+    /// A key of at most nine bytes: the first one, and the others with zeros
+    /// behind them.
+    #[inline]
+    pub(crate) fn short(mark: u8, rest: u64, len: usize) -> Key {
+        let [a, b, c, d, e, f, g, h] = rest.to_be_bytes();
+        Key::Here(len.min(9) as u8, [mark, a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Whether a key of so many bytes needs no buffer.
+    pub(crate) fn is_here(len: usize) -> bool { len <= HERE }
+
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
@@ -180,7 +191,12 @@ mod tests {
         }
         for a in &keys {
             assert!(Key::of(a).as_slice() == a.as_slice());
-            assert!(Key::of(a).bytes().is_some() == (a.len() > HERE));
+            assert!(Key::of(a).bytes().is_some() == (a.len() > HERE) && Key::is_here(a.len()) == (a.len() <= HERE));
+            if let [mark, rest @ ..] = a.as_slice() {
+                let mut eight = [0u8; 8];
+                for (to, b) in eight.iter_mut().zip(rest) { *to = *b; }
+                assert!(a.len() > 9 || Key::short(*mark, u64::from_be_bytes(eight), a.len()) == Key::of(a));
+            }
             for b in &keys {
                 assert!(Key::of(a).cmp(&Key::of(b)) == a.cmp(b));
                 assert!(a > b || Key::of(a).head() <= Key::of(b).head());

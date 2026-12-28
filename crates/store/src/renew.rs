@@ -34,10 +34,10 @@ impl Txn {
     /// Give an index of `heap` these entries in place of all that it has:
     /// keys as the tree holds them, in the order of the keys and then of the
     /// addresses. Only after `clear_table`.
-    pub fn refill_index<F>(&mut self, heap: u32, index: u32, keys: Vec<(Vec<u8>, Tid)>, mut check: F) -> Result<(), SqlError>
+    pub fn refill_index<F>(&mut self, heap: u32, index: u32, keys: impl Into<Keys>, mut check: F) -> Result<(), SqlError>
     where F: FnMut() -> Result<(), SqlError> {
         check()?;
-        let keys = Arc::new(Keys::new(keys));
+        let keys: Arc<Keys> = Arc::new(keys.into());
         if !self.private.enabled { return self.refill_stored(index, keys, check); }
         self.append_private(Edit::Refill(index, keys.clone()), Change::Refill(heap, index, keys))
     }
