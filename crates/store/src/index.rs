@@ -41,6 +41,15 @@ pub(crate) fn leaf(rel: u32, leaf: &Leaf<'_>) -> Built {
     Ok((image, frame))
 }
 
+impl Building<'_> {
+    /// Log a page. Returns where its record ends.
+    pub(crate) fn log(&mut self, rel: u32, block: u32, frame: &PageFrame) -> Result<u64, SqlError> {
+        let end = self.db.wal.append_page(frame)?;
+        self.state.dirty.entry((rel, block)).or_insert(end);
+        Ok(end)
+    }
+}
+
 impl NewPages for Building<'_> {
     fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> {
         (self.check)()?;
@@ -63,8 +72,7 @@ impl NewPages for Building<'_> {
         all.extend(build(self.helpers, rel, leaves.get(all.len()..).unwrap_or_default(), leaf));
         for (new, made) in leaves.iter().zip(all) {
             let (image, frame) = made?;
-            let end = self.db.wal.append_page(&frame)?;
-            self.state.dirty.entry((rel, new.block())).or_insert(end);
+            let end = self.log(rel, new.block(), &frame)?;
             pages.push((image, end));
         }
         Ok(pages)

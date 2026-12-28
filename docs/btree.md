@@ -71,6 +71,8 @@ index.range(Bound::Included(&prefix), Bound::Included(&prefix),
   target 10 to 100 percent (None selects 90), allowing one oversize-for-target
   item. Inner levels target 70 percent. Only subtree edges survive each level.
   The final metapage publishes the build. DDL owns cleanup on failure.
+- `raise(&mut dyn MadeLeaves)` does it with leaves that the caller made and logged,
+  each as long as `Filling` says.
 - `check()` validates the reachable tree including virtual split completion,
   key order, inherited bounds, depth, distinct block visits and leaf links.
 

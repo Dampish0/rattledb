@@ -315,6 +315,15 @@ impl BufferPool {
         Ok(())
     }
 
+    /// The same with an image whose record ends at `lsn`, which it lacks.
+    pub fn put_logged(&self, rel: u32, n: u32, image: &Page, lsn: u64) -> Result<(), SqlError> {
+        let mut guard = self.pin(rel, n, false)?;
+        self.fill(&mut guard.data, image);
+        if let Some(own) = &mut guard.data { page::set_lsn(own, lsn); }
+        guard.dirty = true;
+        Ok(())
+    }
+
     /// A page whose next change replaces all of it. So it comes empty, and its
     /// file isn't read. The caller makes that change before anyone may look.
     pub fn pin_blank(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {

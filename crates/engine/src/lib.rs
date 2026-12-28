@@ -95,6 +95,7 @@ mod builtin_rows;
 mod stat_io;
 mod index;
 mod index_ddl;
+mod keying;
 mod system_columns;
 mod partitions;
 mod persistence;

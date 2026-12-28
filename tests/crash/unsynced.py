@@ -139,7 +139,7 @@ def main():
         if budget:
             os.environ["RATTLEDB_SNAPSHOT_BYTES"] = budget
         LOST.clear()
-        group.main(rounds, seconds, define=not budget)
+        group.main(rounds, seconds, define=not budget, often=False)
         print("without images:" if budget else "with images:", "bytes of log lost after each kill", LOST, flush=True)
         assert any(LOST), "nothing was ever lost, so this tests no more than a kill"
 

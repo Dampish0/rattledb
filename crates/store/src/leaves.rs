@@ -288,8 +288,14 @@ fn pack<T: Entry>(items: &mut Vec<T>, room: usize) {
         }
         e.put(Bytes::part(none.clone(),0,len));
     }
-    let mut left = all.as_slice();
-    let mut rest = items.as_mut_slice();
+    spread(items,&all,&none,&mut old);
+}
+
+/// Give the short bytes of these entries, which lie one after the other in
+/// `all`, buffers that neighbors share. `old` has some that may be free.
+fn spread<T: Entry>(items: &mut [T], all: &[u8], none: &Arc<Vec<u8>>, old: &mut Vec<Arc<Vec<u8>>>) {
+    let mut left = all;
+    let mut rest = items;
     loop {
         let (mut count,mut size) = (0usize,0usize);
         for e in rest.iter() {
@@ -305,7 +311,7 @@ fn pack<T: Entry>(items: &mut Vec<T>, room: usize) {
         rest = more;
         let Some((these,others)) = left.split_at_checked(size) else { return; };
         left = others;
-        let of = if size == 0 { none.clone() } else { refill(&mut old,these) };
+        let of = if size == 0 { none.clone() } else { refill(old,these) };
         let mut from = 0usize;
         for e in some {
             let len = match e.bytes() { Some(b) if b.len() <= LONG => b.len(), _ => continue };
@@ -2209,10 +2215,38 @@ impl<T: Entry> Cursor<'_,T> {
 /// image each. The images share them, so that nothing copies a key.
 #[derive(Default)]
 pub struct Keys {
-    /// Each with what it takes in memory.
-    parts: Vec<(Arc<Vec<PairEntry>>,usize)>,
+    parts: Vec<Part>,
     len: usize,
     bytes: usize,
+}
+
+struct Part {
+    items: Arc<Vec<PairEntry>>,
+    /// What it takes in memory.
+    held: usize,
+    /// What the entries weigh together (`Entry::weight`).
+    weight: usize,
+    /// The length of its keys, if all have the same.
+    even: Option<usize>,
+}
+
+/// How long the keys of one part are.
+pub(crate) struct Lengths<'a>(&'a Part);
+
+impl Lengths<'_> {
+    pub(crate) fn len(&self) -> usize { self.0.items.len() }
+
+    /// The length of the key at `at`, and of how many from there on.
+    #[inline]
+    pub(crate) fn run(&self, at: usize) -> (usize,usize) {
+        if let Some(len) = self.0.even { return (len,self.len().saturating_sub(at)); }
+        (self.0.items.get(at).map_or(0,|e| e.0.0.as_slice().len()),1)
+    }
+}
+
+impl From<Vec<(Vec<u8>,Tid)>> for Keys {
+    /// They are in rising order.
+    fn from(keys: Vec<(Vec<u8>,Tid)>) -> Keys { Keys::new(keys) }
 }
 
 impl Keys {
@@ -2283,23 +2317,108 @@ impl Keys {
 
     fn push(&mut self, mut part: Vec<PairEntry>) {
         let held = tidy(&mut part);
-        self.parts.push((Arc::new(part),held));
+        let first = part.first().map_or(0,|e| e.0.0.as_slice().len());
+        let even = part.iter().all(|e| e.0.0.as_slice().len() == first).then_some(first);
+        let weight = part.iter().fold(0usize,|n,e| n.saturating_add(e.weight()));
+        self.parts.push(Part { items: Arc::new(part),held,weight,even });
     }
 
-    pub(crate) fn len(&self) -> usize { self.len }
+    /// The lengths of the keys of each part.
+    pub(crate) fn lengths(&self) -> impl Iterator<Item=Lengths<'_>> { self.parts.iter().map(Lengths) }
+
+    /// `count` pairs from the one at `at` of the part `part` on.
+    pub(crate) fn stretch(&self, part: usize, at: usize, count: usize) -> Vec<(&[u8],Tid)> {
+        let mut some = Vec::with_capacity(count);
+        let mut at = at;
+        for p in self.parts.iter().skip(part) {
+            let left = count.saturating_sub(some.len());
+            if left == 0 { break; }
+            some.extend(p.items.iter().skip(at).take(left).map(|((key,tid),())| (key.as_slice(),*tid)));
+            at = 0;
+        }
+        some
+    }
+
+    /// The first and the last one of them. None if there are none.
+    pub(crate) fn ends(&self, mut part: usize, at: usize, count: usize) -> Option<((&[u8],Tid),(&[u8],Tid))> {
+        let first = self.parts.get(part)?.items.get(at)?;
+        let mut last = at.saturating_add(count.checked_sub(1)?);
+        loop {
+            let items = &self.parts.get(part)?.items;
+            if let Some(e) = items.get(last) { return Some(((first.0.0.as_slice(),first.0.1),(e.0.0.as_slice(),e.0.1))); }
+            last = last.saturating_sub(items.len());
+            part = part.saturating_add(1);
+        }
+    }
+
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn is_empty(&self) -> bool { self.len == 0 }
 
     /// The length of all keys together.
     pub(crate) fn bytes(&self) -> usize { self.bytes }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
-        self.parts.iter().flat_map(|part| part.0.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
+    /// All pairs in order.
+    pub fn iter(&self) -> impl Iterator<Item=(&[u8],Tid)> {
+        self.parts.iter().flat_map(|part| part.items.iter()).map(|((key,tid),())| (key.as_slice(),*tid))
     }
 
     /// The pages of an image that has just these pairs.
     pub(crate) fn pages(&self, home: &Home) -> Result<Pages<PairEntry>,SqlError> {
         let mut builder = Builder::new();
-        for (part,held) in &self.parts { builder.share(part,*held,home)?; }
+        for part in &self.parts { builder.share(part,home)?; }
         builder.finish(home)
+    }
+}
+
+/// Puts keys that come in order into parts, without an allocation for each.
+pub(crate) struct KeysMaker {
+    all: Keys,
+    part: Vec<PairEntry>,
+    /// The keys of the part that need a buffer, except for very long ones.
+    room: Vec<u8>,
+    none: Arc<Vec<u8>>,
+}
+
+impl KeysMaker {
+    pub(crate) fn new(count: usize) -> KeysMaker {
+        KeysMaker { all: Keys { parts: Vec::with_capacity(count.div_ceil(ENTRIES / 2)),len: 0,bytes: 0 },
+            part: Vec::with_capacity(count.min(ENTRIES / 2)),room: Vec::new(),none: Arc::default() }
+    }
+
+    /// Add one of at most nine bytes (`Key::short`).
+    #[inline]
+    pub(crate) fn short(&mut self, mark: u8, rest: u64, len: usize, tid: Tid) { self.add(Key::short(mark,rest,len),len,tid); }
+
+    pub(crate) fn long(&mut self, key: &[u8], tid: Tid) {
+        let new = if Key::is_here(key.len()) || key.len() > LONG { Key::of(key) } else {
+            self.room.extend_from_slice(key);
+            Key::There(Bytes::part(self.none.clone(),0,key.len()))
+        };
+        self.add(new,key.len(),tid);
+    }
+
+    #[inline]
+    fn add(&mut self, key: Key, len: usize, tid: Tid) {
+        self.all.bytes = self.all.bytes.saturating_add(len);
+        self.all.len = self.all.len.saturating_add(1);
+        self.part.push(((key,tid),()));
+        if self.part.len() >= ENTRIES / 2 { self.flush(); }
+    }
+
+    fn flush(&mut self) {
+        if self.part.is_empty() { return; }
+        let mut part = std::mem::replace(&mut self.part,Vec::with_capacity(ENTRIES / 2));
+        if !self.room.is_empty() {
+            spread(&mut part,&self.room,&self.none,&mut Vec::new());
+            self.room.clear();
+        }
+        self.all.push(part);
+    }
+
+    pub(crate) fn done(mut self) -> Keys {
+        self.flush();
+        self.all
     }
 }
 
@@ -2313,6 +2432,17 @@ pub(crate) struct Builder<T: Entry> {
     /// The bytes of rows whose buffer is `pending`.
     room: Vec<u8>,
     pending: Arc<Vec<u8>>,
+}
+
+impl Builder<PairEntry> {
+    /// Add a leaf with pairs that others hold too.
+    fn share(&mut self, part: &Part, home: &Home) -> Result<(),SqlError> {
+        self.flush(home)?;
+        if let (Some(twig),Some(first)) = (self.pages.twigs.end(),part.items.first()) {
+            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
+        }
+        self.keep(Leaf::weighed(part.items.clone(),part.weight,part.held,0,home)?,home)
+    }
 }
 
 impl Builder<RowEntry> {
@@ -2364,14 +2494,6 @@ impl<T: Entry> Builder<T> {
         self.keep(leaf,home)
     }
 
-    /// Add a leaf with entries that others hold too.
-    fn share(&mut self, items: &Arc<Vec<T>>, held: usize, home: &Home) -> Result<(),SqlError> {
-        self.flush(home)?;
-        if let (Some(twig),Some(first)) = (self.pages.twigs.end(),items.first()) {
-            if twig.last.cmp(first.key()) != Order::Less { return Err(corrupt()); }
-        }
-        self.keep(Leaf::tidied(items.clone(),held,0,home)?,home)
-    }
 
     fn keep(&mut self, leaf: Leaf<T>, home: &Home) -> Result<(),SqlError> {
         // Nobody has read it, so it is the first to go.

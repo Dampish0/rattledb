@@ -113,6 +113,9 @@ impl PageFrame {
         Ok(())
     }
 
+    /// The last `size` bytes: a page that is the end of the body.
+    pub fn tail(&self, size: usize) -> Option<&[u8]> { self.0.len().checked_sub(size).and_then(|at| self.0.get(at..)) }
+
     pub(crate) fn bytes(&self) -> &[u8] { &self.0 }
 }
 

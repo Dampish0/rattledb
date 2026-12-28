@@ -223,6 +223,14 @@ impl Store {
     }
 }
 
+/// The bytes of a key of one number.
+const SMALL_KEY: usize = 9;
+
+/// What building an index of so many pairs takes at most: an entry to sort and
+/// one for the image each, and the keys in both. Those are gone when the leaves
+/// are made, which take as much.
+fn room_for(pairs: usize, bytes: usize) -> usize { pairs.saturating_mul(64).saturating_add(bytes.saturating_mul(2)) }
+
 impl Txn {
     pub fn participate(&mut self,client:Client,write:bool) {
         self.locks = Some(client);
@@ -414,7 +422,7 @@ impl Txn {
     where F: FnMut() -> Result<(),SqlError> {
         let allowed = self.allowance();
         check()?;
-        if keys.bytes().saturating_mul(2).saturating_add(keys.len().saturating_mul(160)) > allowed { return Err(self.fallback()); }
+        if room_for(keys.len(),keys.bytes()) > allowed { return Err(self.fallback()); }
         self.stage_fill(heap,spec,keys)
     }
 
@@ -895,12 +903,22 @@ impl Txn {
     }
 
     /// Whether an index of the table probably fits. It takes room for the
-    /// keys, however wide the rows are; `fill_keys` counts what they need.
+    /// keys, however wide the rows are. `sampled_keys` knows more about them,
+    /// and `fill_keys` counts what they need.
     pub fn roomy_keys(&self,oid:u32) -> Result<bool,SqlError> {
         if self.roomy(oid)? { return Ok(true); }
-        let fits = self.about(oid).map_or(false,|rows| rows.saturating_mul(256) <= self.allowance());
+        let fits = self.about(oid).map_or(false,|rows| room_for(rows,rows.saturating_mul(SMALL_KEY)) <= self.allowance());
         self.private.crowded.set(!fits);
         Ok(fits)
+    }
+
+    /// Deny an index of `rel` that has no room if all its keys are as long as
+    /// these of its first rows: before they are read, as it's done again.
+    pub fn sampled_keys(&self,heap:u32,first:&crate::Pile) -> Result<(),SqlError> {
+        if first.is_empty() || !self.private.definitions || !self.created(heap) && !self.alters(heap) { return Ok(()); }
+        let rows = self.about(heap).unwrap_or(0).max(first.len());
+        let bytes = first.key_bytes().saturating_mul(rows) / first.len();
+        if room_for(rows,bytes) > self.allowance() { Err(self.fallback()) } else { Ok(()) }
     }
 
     /// Whether `alter_lock` covers the relation, or nobody else could change it.

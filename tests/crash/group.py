@@ -261,8 +261,9 @@ def check(server, logged, moved, counters, why):
         assert not skewed, f"{why}: write skew {skewed}"
 
 
-def main(rounds=4, seconds=3, define=True):
-    """Without `define`, nobody but `disturb` changes definitions, or keeps a transaction open for long."""
+def main(rounds=4, seconds=3, define=True, often=True):
+    """Without `define`, nobody but `disturb` changes definitions, or keeps a transaction open for long.
+    If that isn't `often`, as with slow syncs, some rounds may have no such change, but not all."""
     folder = tempfile.mkdtemp(prefix="group.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
     logged, moved = multiprocessing.Array("i", LOGS), multiprocessing.Array("i", MOVES)
@@ -300,12 +301,13 @@ def main(rounds=4, seconds=3, define=True):
             warm = sum(counters.told) - warm
             assert warm > 0, f"no hot row was changed; {server.said()}"
             defined = [sum(tabled) - defined[0], sum(objected) - defined[1]]
-            assert min(defined) > 0 or not define, f"no schema was changed: {defined}; {server.said()}"
+            assert min(defined) > 0 or not define or not often, f"no schema was changed: {defined}; {server.said()}"
             server.start()
             whole(server, "rattledb", tabled, "t", f"round {i + 1}")
             whole(server, "apart", objected, "eqf", f"round {i + 1}")
             check(server, logged, moved, counters, f"round {i + 1}")
             print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, {sum(defined)} schema changes, all there", flush=True)
+        assert min(sum(tabled), sum(objected)) > 0 or not define, "no schema was ever changed"
         print("ok group")
     finally:
         server.stop()
