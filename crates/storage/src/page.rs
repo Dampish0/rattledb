@@ -91,6 +91,12 @@ pub fn set_checksum(p: &mut Page) {
     put(p, 8, &crc.to_le_bytes());
 }
 
+/// Pages of an index have flags of their own, from this one on (`btree::node`).
+const INDEX: u8 = 2;
+
+/// Whether a page belongs to an index.
+pub(crate) fn of_index(p: &Page) -> bool { p.get(13).map_or(false, |flags| *flags >= INDEX) }
+
 #[cfg(test)]
 mod tests {
     use super::*;

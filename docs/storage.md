@@ -81,10 +81,23 @@ Packed pages lie one after the other in segments of up to 1 MB, in regions of
 33 MB that the allocator maps by themselves and returns whole. The limit counts
 regions and the table of places. A full store empties its oldest
 segment; pages that were asked for since they came are moved, the others are forgotten.
+Pages of indexes (`page::of_index`) have segments of their own, and one of those has
+its turn once while those of tables have eight.
 From then on there is "room" again only when an eighth of the segments is empty.
 Otherwise the few bytes that writes make free would be filled with long reads.
 
-`loader.rs` fills free room in the background, `pace.rs` decides how much, and
+`loader.rs` fills free room in the background, with up to four threads, one for four processors, that
+take pieces from one line, and `pace.rs` decides how many pieces may be on their
+way. A miss in an index has all of that index loaded, before anything else, if it
+isn't larger than half of the limit. A miss in a table has the 1 MB around it loaded.
+Pieces of which seven eighths are here are left out.
+
+`pace.rs` compares what a miss and a sync take with loading and without. The time
+of a miss may grow by four fifths of what loading spares: a page that was loaded
+counts once, when it is first asked for, as it would be here from then on
+anyway. Until something is spared, 12 % is lent. If that doesn't come back in 48
+stretches, the loader pauses.
+
 `ahead.rs` reads and unpacks for `Heap::scan` with eight threads. Both show the
 disk one reader that goes from front to back and announces the next pieces with
 `fadvise`: that got the most out of a cloud disk. A scan sees a

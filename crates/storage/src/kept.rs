@@ -11,6 +11,9 @@
 //! comes: the oldest is emptied for new pages, and what was asked for since
 //! then stays in it. One that is mostly unused comes earlier.
 //!
+//! Pages of indexes have segments of their own, which come long after those of
+//! tables: one leaf leads to the rows of many pages, so it spares more reads.
+//!
 //! As long as all data files seem to fit, pages are packed in the form that takes
 //! the least time. When they don't, a read costs more than any packing, and pages
 //! get the dense form, which a model of their file makes denser still. The model
@@ -18,7 +21,7 @@
 //! the quick form get the dense one when they leave the pool the next time.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use crate::buffer::PageId;
 use crate::pack::{hopeless, pack, pack_densely, unpack, unpack_dense, Model};
@@ -44,6 +47,10 @@ const SMALLEST: usize = 64 * 1024;
 
 /// So many segments are looked at for one that has something to forget.
 const TRIES: usize = 8;
+
+/// Those of indexes have their turn once while those of tables have so many. So
+/// an index that nobody uses any more leaves in the end.
+const RARELY: usize = 8;
 
 /// Pages are loaded again when one part in so many is free.
 const PART: usize = 8;
@@ -81,22 +88,25 @@ struct Of {
     due: usize,
 }
 
-/// Where a page is, in one number: a mark, whether somebody has asked for it, 28
-/// bits for the segment, 20 for the position there and 14 for the length.
+/// Where a page is, in one number: a mark, whether somebody has asked for it,
+/// whether it was loaded and nobody ever has, 27 bits for the segment, 20 for
+/// the position there and 14 for the length.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Place(u64);
 
 const MARK: u64 = 1 << 63;
 const ASKED: u64 = 1 << 62;
+const LOADED: u64 = 1 << 61;
 
 impl Place {
     fn new(segment: u32, at: usize, len: usize) -> Place {
-        Place(MARK | (u64::from(segment) & 0xfff_ffff) << 34 | (at as u64 & 0xf_ffff) << 14 | len as u64 & 0x3fff)
+        Place(MARK | (u64::from(segment) & 0x7ff_ffff) << 34 | (at as u64 & 0xf_ffff) << 14 | len as u64 & 0x3fff)
     }
     fn there(self) -> bool { self.0 & MARK != 0 }
     fn asked(self) -> bool { self.0 & ASKED != 0 }
-    fn unasked(self) -> Place { Place(self.0 & !ASKED) }
-    fn segment(self) -> u32 { (self.0 >> 34 & 0xfff_ffff) as u32 }
+    /// The same without these two marks.
+    fn bare(self) -> Place { Place(self.0 & !(ASKED | LOADED)) }
+    fn segment(self) -> u32 { (self.0 >> 34 & 0x7ff_ffff) as u32 }
     fn at(self) -> usize { (self.0 >> 14 & 0xf_ffff) as usize }
     fn len(self) -> usize { (self.0 & 0x3fff) as usize }
 }
@@ -107,6 +117,15 @@ struct Segment {
     used: usize,
     /// So much of that are pages that are still here.
     live: usize,
+}
+
+/// Segments with pages of one kind.
+#[derive(Default)]
+struct Queue {
+    /// The one that gets the next page.
+    open: Option<u32>,
+    /// The filled ones, the oldest first.
+    filled: VecDeque<u32>,
 }
 
 struct Shelf {
@@ -125,11 +144,12 @@ struct Shelf {
     /// A region gets memory for a segment when that is used first.
     regions: Vec<Option<Vec<u8>>>,
     segments: Vec<Segment>,
-    /// Those without pages, and the filled ones, the oldest first.
+    /// Those without pages.
     free: Vec<u32>,
-    filled: VecDeque<u32>,
-    /// The one that gets the next page.
-    open: Option<u32>,
+    tables: Queue,
+    indexes: Queue,
+    /// How many segments had to make room since one of an index had to.
+    turns: usize,
     /// All room was used up, and there hasn't been much since.
     full: bool,
     /// How many regions there may be.
@@ -148,6 +168,8 @@ fn header(region: &[u8], at: usize) -> Option<(PageId, usize)> {
 
 impl Shelf {
     fn held(&self) -> usize { self.regions.iter().filter(|r| r.is_some()).count() }
+
+    fn queue(&mut self, index: bool) -> &mut Queue { if index { &mut self.indexes } else { &mut self.tables } }
 
     fn region(&self) -> usize { self.size.saturating_mul(self.per) }
 
@@ -290,7 +312,7 @@ impl Shelf {
     fn roomy(&mut self) -> bool {
         if self.full {
             let empty = |s: &&u32| self.segments.get(**s as usize).map_or(false, |s| s.live == 0);
-            let some = self.filled.iter().filter(empty).count().saturating_add(self.free.len())
+            let some = self.tables.filled.iter().chain(&self.indexes.filled).filter(empty).count().saturating_add(self.free.len())
                 .saturating_add(self.allowed.saturating_sub(self.held()).saturating_mul(self.per));
             self.full = some.saturating_mul(PART) < self.allowed.saturating_mul(self.per);
         }
@@ -302,22 +324,38 @@ impl Shelf {
     fn next(&mut self, spare: bool) -> Option<u32> {
         if self.free.is_empty() && self.held() < self.allowed { self.grow(); }
         if let Some(s) = self.free.pop() { return Some(s); }
-        if let Some(at) = self.filled.iter().position(|s| self.segments.get(*s as usize).map_or(false, |s| s.live == 0)) {
-            let s = self.filled.remove(at)?;
+        if let Some((index, at)) = self.find(&|s| s.live == 0) {
+            let s = self.queue(index).filled.remove(at)?;
             self.clean(s, true);
             return Some(s);
         }
         self.full = true;
         if spare { return None; }
         for turn in 1..=TRIES {
-            let wasted = |s: &u32| self.segments.get(*s as usize).map_or(false, |s| s.live < s.used / 2);
-            let at = self.filled.iter().position(wasted).unwrap_or(0);
-            let s = self.filled.remove(at)?;
+            let (index, at) = self.oldest();
+            let s = self.queue(index).filled.remove(at)?;
             self.clean(s, turn == TRIES);
             if self.segments.get(s as usize).map_or(false, |own| own.used <= self.size / 4 * 3) { return Some(s); }
-            self.filled.push_back(s);
+            self.queue(index).filled.push_back(s);
         }
         None
+    }
+
+    /// The first filled segment that is like this, one of tables if there is any.
+    fn find(&self, like: &dyn Fn(&Segment) -> bool) -> Option<(bool, usize)> {
+        let is = |s: &u32| self.segments.get(*s as usize).map_or(false, like);
+        let table = self.tables.filled.iter().position(is).map(|at| (false, at));
+        table.or_else(|| self.indexes.filled.iter().position(is).map(|at| (true, at)))
+    }
+
+    /// Whose turn it is to make room.
+    fn oldest(&mut self) -> (bool, usize) {
+        if let Some(wasted) = self.find(&|s| s.live < s.used / 2) { return wasted; }
+        self.turns = self.turns.saturating_add(1);
+        let (tables, indexes) = (self.tables.filled.len(), self.indexes.filled.len());
+        let index = tables == 0 || indexes > 0 && self.turns.saturating_mul(indexes) >= tables.saturating_mul(RARELY);
+        if index { self.turns = 0; }
+        (index, 0)
     }
 
     /// Leave in a segment only the pages that somebody has asked for since the
@@ -331,7 +369,7 @@ impl Shelf {
             let Some((key, len)) = header(&region, base.saturating_add(at)) else { break; };
             let whole = len.saturating_add(HEAD);
             let next = at.saturating_add(whole);
-            let place = self.place(key).filter(|p| p.unasked() == Place::new(s, at, len));
+            let place = self.place(key).filter(|p| p.bare() == Place::new(s, at, len));
             if let Some(place) = place {
                 let from = base.saturating_add(at);
                 if place.asked() && !all && base.saturating_add(next) <= region.len() && to <= at {
@@ -348,16 +386,17 @@ impl Shelf {
         if let Some(r) = self.regions.get_mut(r) { *r = Some(region); }
     }
 
-    fn put(&mut self, key: PageId, bytes: &[u8], way: &Way, spare: bool) -> Option<()> {
+    fn put(&mut self, key: PageId, bytes: &[u8], way: &Way, index: bool, spare: bool) -> Option<()> {
         let whole = bytes.len().saturating_add(HEAD);
         self.remove(key);
         let fits = |shelf: &Shelf, s: u32| shelf.segments.get(s as usize).map_or(false, |own| own.used.saturating_add(whole) <= shelf.size);
-        let s = match self.open.filter(|s| fits(self, *s)) {
+        let s = match self.queue(index).open.filter(|s| fits(self, *s)) {
             Some(s) => s,
             None => {
-                if let Some(s) = self.open.take() { self.filled.push_back(s); }
+                let queue = self.queue(index);
+                if let Some(s) = queue.open.take() { queue.filled.push_back(s); }
                 let s = self.next(spare)?;
-                self.open = Some(s);
+                self.queue(index).open = Some(s);
                 s
             }
         };
@@ -375,7 +414,8 @@ impl Shelf {
         head.get_mut(4..8)?.copy_from_slice(&key.1.to_le_bytes());
         head.get_mut(8..)?.copy_from_slice(&u16::try_from(bytes.len()).ok()?.to_le_bytes());
         body.copy_from_slice(bytes);
-        let place = Place::new(s, own.used, bytes.len());
+        let mut place = Place::new(s, own.used, bytes.len());
+        if spare { place.0 |= LOADED; }
         own.used = own.used.saturating_add(whole);
         own.live = own.live.saturating_add(whole);
         let near = self.places.entry((key.0, key.1 / NEAR)).or_insert_with(|| Box::new([Place::default(); NEAR as usize]));
@@ -392,7 +432,7 @@ impl Shelf {
 
     /// Give a region back, that of the oldest pages.
     fn drop_region(&mut self) -> bool {
-        let s = self.filled.front().or(self.free.first()).copied().or(self.open);
+        let s = self.tables.filled.front().or(self.free.first()).or(self.indexes.filled.front()).copied().or(self.tables.open).or(self.indexes.open);
         let Some(s) = s else { return false; };
         let (r, _) = self.within(s);
         let first = r.saturating_mul(self.per);
@@ -400,8 +440,10 @@ impl Shelf {
         let per = self.per;
         let gone = |s: &u32| (*s as usize).checked_div(per) == Some(r);
         self.free.retain(|s| !gone(s));
-        self.filled.retain(|s| !gone(s));
-        if self.open.map_or(false, |s| gone(&s)) { self.open = None; }
+        for queue in [&mut self.tables, &mut self.indexes] {
+            queue.filled.retain(|s| !gone(s));
+            if queue.open.map_or(false, |s| gone(&s)) { queue.open = None; }
+        }
         if let Some(r) = self.regions.get_mut(r) { *r = None; }
         true
     }
@@ -438,13 +480,16 @@ pub(crate) struct Kept {
     limit: AtomicUsize,
     /// Whether there is room for pages that nobody has asked for yet.
     roomy: AtomicBool,
+    /// So many pages that were loaded were asked for later.
+    spared: AtomicU64,
 }
 
 impl Kept {
     pub fn new() -> Kept {
-        let shelf = Shelf { places: BTreeMap::new(), files: BTreeMap::new(), data: 0, models: 0, numbers: 0, most: 0, pages: 0, live: 0, regions: Vec::new(), segments: Vec::new(), free: Vec::new(), filled: VecDeque::new(),
-            open: None, full: false, allowed: 0, size: SMALLEST, per: 1 };
-        Kept { shelf: Mutex::new(shelf), limit: AtomicUsize::new(0), roomy: AtomicBool::new(false) }
+        let shelf = Shelf { places: BTreeMap::new(), files: BTreeMap::new(), data: 0, models: 0, numbers: 0, most: 0, pages: 0, live: 0,
+            regions: Vec::new(), segments: Vec::new(), free: Vec::new(), tables: Queue::default(), indexes: Queue::default(), turns: 0,
+            full: false, allowed: 0, size: SMALLEST, per: 1 };
+        Kept { shelf: Mutex::new(shelf), limit: AtomicUsize::new(0), roomy: AtomicBool::new(false), spared: AtomicU64::new(0) }
     }
 
     fn lock(&self) -> MutexGuard<'_, Shelf> { self.shelf.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -453,12 +498,30 @@ impl Kept {
 
     pub fn roomy(&self) -> bool { self.roomy.load(Ordering::Relaxed) }
 
+    /// How many reads were spared by loading: each page counts once, as it
+    /// would have been here from then on in any case.
+    pub fn spared(&self) -> u64 { self.spared.load(Ordering::Relaxed) }
+
     pub fn limit(&self) -> usize { self.limit.load(Ordering::Acquire) }
 
     /// What it takes, and how many pages it has.
     pub fn size(&self) -> (usize, usize) {
         let shelf = self.lock();
         (shelf.bytes(), shelf.pages)
+    }
+
+    /// How many bytes a page takes. While there are few, half of its size.
+    pub fn each(&self) -> usize {
+        let shelf = self.lock();
+        if shelf.pages < 1000 { return PAGE_SIZE / 2; }
+        shelf.live.checked_div(shelf.pages).unwrap_or(PAGE_SIZE).saturating_add(NEARBY / NEAR as usize)
+    }
+
+    /// Whether so few of these pages are missing that no long read is worth it.
+    pub fn has_most(&self, rel: u32, first: u32, count: u32) -> bool {
+        let shelf = self.lock();
+        let missing = (first..first.saturating_add(count)).filter(|n| shelf.place((rel, *n)).is_none()).count();
+        missing.saturating_mul(PART) <= count as usize
     }
 
     /// Whether pages had to go for it.
@@ -480,7 +543,10 @@ impl Kept {
         let mut packed = [0u8; PAGE_SIZE];
         let mut shelf = self.lock();
         let Some(place) = shelf.place_mut(key) else { return false; };
-        if asked { place.0 |= ASKED; }
+        if asked {
+            if place.0 & LOADED != 0 { self.spared.fetch_add(1, Ordering::Relaxed); }
+            place.0 = place.0 & !LOADED | ASKED;
+        }
         let place = *place;
         let (r, base) = shelf.within(place.segment());
         let from = base.saturating_add(place.at()).saturating_add(HEAD);
@@ -535,7 +601,7 @@ impl Kept {
             // has begun to say no.
             if shelf.place(key).is_some() || !current() { return; }
         }
-        shelf.put(key, bytes, &way, current.is_some());
+        shelf.put(key, bytes, &way, crate::page::of_index(p), current.is_some());
         self.roomy.store(!shelf.full, Ordering::Relaxed);
         let samples = shelf.samples(key.0);
         drop(shelf);
@@ -606,7 +672,8 @@ mod tests {
         assert!(shelf.data == shelf.files.values().map(|f| u64::from(f.size)).sum::<u64>());
         assert!(shelf.models == shelf.files.values().map(|f| f.models.len()).sum::<usize>());
         for (s, own) in shelf.segments.iter().enumerate() { assert!(own.live == live[s] && own.live <= own.used && own.used <= shelf.size); }
-        let mut all: Vec<u32> = shelf.free.iter().chain(&shelf.filled).chain(&shelf.open).copied().collect();
+        let mut all: Vec<u32> = shelf.free.iter().copied().collect();
+        for queue in [&shelf.tables, &shelf.indexes] { all.extend(queue.filled.iter().chain(&queue.open)); }
         all.sort();
         let there: Vec<u32> = (0..shelf.segments.len() as u32).filter(|s| shelf.regions[shelf.within(*s).0].is_some()).collect();
         assert!(all == there);
@@ -704,8 +771,45 @@ mod tests {
         kept.forget(1);
         assert!(!kept.set_limit(1 << 20) && kept.roomy());
         kept.put_spare((2, 1), &p, &|| true);
-        assert!(kept.has((2, 1)) && kept.size().1 == 1);
+        assert!(kept.has((2, 1)) && kept.size().1 == 1 && kept.spared() == 0);
+        // Only the first time was thanks to the loader.
+        for _ in 0..3 { assert!(kept.get((2, 1), &mut p, true) && kept.spared() == 1); }
         sound(&kept);
+    }
+
+    /// Pages of tables push each other out long before those of an index, which
+    /// go in the end if nobody asks for them.
+    #[test]
+    fn indexes_go_last() {
+        let mut dice = Dice(7);
+        let kept = Kept::new();
+        kept.set_limit(4 << 20);
+        let mut leaf = |n: u32| { let mut p = page(&mut dice, 256); p[13] = 2; kept.put((1, n), &p); };
+        for n in 0..100 { leaf(n); }
+        let mut dice = Dice(8);
+        let mut p = [0; PAGE_SIZE];
+        let mut table = |n: u32| { let mut p = page(&mut dice, 256); p[13] = 0; kept.put((2, n), &p); };
+        for n in 0..1200 { table(n); }
+        assert!(!kept.has((2, 0)) && (0..100).all(|n| kept.has((1, n))));
+        for n in 1200..12_000 {
+            table(n);
+            if n % 50 == 0 { for n in 0..50 { kept.get((1, n), &mut p, true); } }
+        }
+        // The last ones are in the segment that would get the next.
+        assert!((0..50).all(|n| kept.has((1, n))) && (50..70).all(|n| !kept.has((1, n))));
+        sound(&kept);
+    }
+
+    #[test]
+    fn what_is_worth_a_long_read() {
+        let kept = Kept::new();
+        kept.set_limit(4 << 20);
+        let mut dice = Dice(9);
+        assert!(!kept.has_most(1, 32, 32) && kept.each() == PAGE_SIZE / 2);
+        for n in 32..60 { kept.put((1, n), &page(&mut dice, 10)); }
+        assert!(kept.has_most(1, 32, 32) && !kept.has_most(1, 24, 32));
+        for n in 100..1100 { kept.put((1, n), &page(&mut dice, 0)); }
+        assert!(kept.each() < PAGE_SIZE / 2);
     }
 
     /// Files that don't fit are packed densely, with a model of their own that goes
@@ -745,7 +849,7 @@ mod tests {
         assert!(way.form == MODELS + 1 && way.common.is_some());
         kept.forget(1);
         assert!(kept.lock().models == 0 && kept.size().1 == 0);
-        assert!(kept.lock().put((1, 1), &[way.form, 0, 0], &way, false).is_none() && !kept.has((1, 1)));
+        assert!(kept.lock().put((1, 1), &[way.form, 0, 0], &way, false, false).is_none() && !kept.has((1, 1)));
         sound(&kept);
         kept.set_limit(0);
         assert!(kept.size() == (0, 0));
@@ -785,7 +889,7 @@ mod tests {
         assert!(shelf.region() == 128 * 1024 && shelf.allowed == 8);
         shelf.limit(1000);
         assert!(shelf.allowed == 0);
-        let place = Place::new(0xfff_ffff, SEGMENT - 1, PAGE_SIZE);
-        assert!(place.segment() == 0xfff_ffff && place.at() == SEGMENT - 1 && place.len() == PAGE_SIZE && !place.asked() && place.there());
+        let place = Place::new(0x7ff_ffff, SEGMENT - 1, PAGE_SIZE);
+        assert!(place.segment() == 0x7ff_ffff && place.at() == SEGMENT - 1 && place.len() == PAGE_SIZE && !place.asked() && place.there());
     }
 }
