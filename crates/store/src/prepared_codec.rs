@@ -47,6 +47,8 @@ fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Chan
         for change in new.singly(*rel)? { spell_one(command, &change, log); }
     } else if let Change::Erase(_, gone) = change {
         for change in gone.singly()? { log.push((command, change)); }
+    } else if let Change::Bulk(_, new) = change {
+        for change in new.singly()? { log.push((command, change)); }
     } else { spell_one(command, change, log); }
     Ok(())
 }
@@ -75,7 +77,7 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             put_tid(out, *tid);
             put_bytes(out, &encode_row(key)?)?;
         }
-        Change::Rewrite(..) | Change::Renew(..) | Change::Erase(..) | Change::Block(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
+        Change::Rewrite(..) | Change::Renew(..) | Change::Erase(..) | Change::Block(..) | Change::Bulk(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
             | Change::Define(..) => return Err(SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions".to_string())),
     }

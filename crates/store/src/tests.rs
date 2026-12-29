@@ -1703,7 +1703,7 @@ fn many_like_one_by_one() {
             let locks: Vec<_> = encoded.iter().filter_map(|k| many.key_lock(b.1, Arc::new(k.clone()))).collect();
             assert!(ok(many.lock_free_keys(&locks, 0)) == locks.len());
             let lacks = |tx: &Txn, keys: &[Vec<u8>]| {
-                let mut keys: Vec<&Vec<u8>> = keys.iter().collect();
+                let mut keys: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
                 keys.sort();
                 ok(tx.lacks_keys(b.1, &keys))
             };

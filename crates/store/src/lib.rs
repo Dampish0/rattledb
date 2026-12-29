@@ -16,6 +16,8 @@ mod kept;
 pub use kept::Kept;
 mod noted;
 mod slab;
+mod bulk;
+pub use bulk::{Bulk, NewRow, PlainIndex, Press};
 mod slab_pairs;
 mod held;
 pub use slab::{Flat, Layer, Slab};
@@ -85,6 +87,8 @@ mod features_tests;
 mod relay_tests;
 #[cfg(test)]
 mod erasures_tests;
+#[cfg(test)]
+mod bulk_tests;
 #[cfg(test)]
 mod renewals_tests;
 #[cfg(test)]

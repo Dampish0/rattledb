@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// How much memory the rows of INSERT … SELECT take that are written together.
-const TOGETHER: usize = 1 << 20;
-
 /// The defaults of a table's columns that a statement has bound, by column.
 #[derive(Default)]
 pub(crate) struct Defaults {
@@ -384,7 +381,10 @@ impl Engine {
         let done = match self.new_row(bound,input) {
             Ok(row) => {
                 let size = crate::memory::row_bytes(&row).saturating_add(kept.as_ref().map_or(0,|k| k.size()));
-                events.gather(self,0,size,TOGETHER,(row,kept))
+                {
+                    let share = events.share(self);
+                    events.gather(self,0,size,share,(row,kept))
+                }
             }
             Err(e) => Err(e),
         };

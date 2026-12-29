@@ -403,6 +403,8 @@ SELECT INTO, unlogged tables, index maintenance, CLUSTER and the
   shows ExclusiveLock on the table until it commits, and a repeatable read
   transaction that began before it and then writes the table, or inserts rows that
   refer to it, gets 40001.
+- The query of an `INSERT ... SELECT` ends before the first row is written, so an error in it
+  comes before a duplicate key of an [earlier row](dml.md#many-rows).
 - `xmin` is per transaction, not per subtransaction. `ctid` stays where an
   update fits in place. `cmin` and `cmax` are 0, `xmax` is 0 outside DELETE and
   ON CONFLICT DO UPDATE RETURNING, and `pg_typeof(cmin)` says `xid`.

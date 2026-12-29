@@ -263,6 +263,32 @@ that others have as an UPDATE does. The rows go one by one if
 - one of the last two points of the list above holds: an unfinished statement around it,
   or a transaction that is SERIALIZABLE or has added rows.
 
+An `INSERT ... SELECT`, and an INSERT of many rows in VALUES, keep new rows that passed
+their checks and write them together, as COPY does (`trigger/gather.rs`): first 1,000 or
+1 MB of them, then eight times as many each time, up to 64 MB or a 32nd of
+`RATTLEDB_SNAPSHOT_BYTES`, whichever is more. From 1,000 rows on they are written as one
+block (`crates/store/src/bulk.rs`): several threads encode the rows, sort the keys of each
+index and compare them with each other and with what is there, and one lock holds for all
+the keys. If a key is taken or somebody else has it, nothing of the block is written, and the
+rows go in one after the other: so the error names the row that PostgreSQL's would, and the
+statement waits at the same row. Rows don't wait for each other at all, but are written
+one by one, if
+
+- the INSERT has RETURNING or ON CONFLICT, or an expression that calls a function that is
+  volatile or the user's own, but for the numbers of a sequence in a unique key;
+- the table is partitioned or behind a view, or it has a BEFORE ROW trigger, a row level
+  security policy, an exclusion constraint, a column of a domain, or a CHECK constraint
+  or an index that calls the user's functions;
+- the transaction is SERIALIZABLE, or the table is temporary.
+
+They wait, but aren't one block, if an index is partial, over an expression or not a
+B-tree, or belongs to a deferrable constraint. Foreign keys, AFTER triggers and transition tables
+see the rows after they are written, as usual.
+
+The query of an `INSERT ... SELECT` ends before the first row is written. So its own error,
+such as a division by zero in the 500th row, comes before a duplicate key in the 100th.
+PostgreSQL reports the duplicate.
+
 #### The same value in a new column
 
     ALTER TABLE t ADD COLUMN state text;

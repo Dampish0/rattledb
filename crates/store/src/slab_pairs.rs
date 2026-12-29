@@ -68,7 +68,7 @@ pub(crate) struct Order {
 }
 
 /// Pairs that one undo record has.
-pub(super) struct Part {
+pub(crate) struct Part {
     /// Its payload, with pages numbered from zero.
     pub(super) undo: Vec<u8>,
     /// Where each pair begins in it.

@@ -112,6 +112,7 @@ impl Files {
                 // It changes one row.
                 if !*insert { self.lose(*rel); }
             }
+            Change::Bulk(rel, _) => { self.touched.insert(*rel); }
             Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Drop(rel) => {
                 self.touched.insert(*rel);
                 self.lose(*rel);
@@ -166,7 +167,7 @@ impl Files {
     }
 
     /// No pages were made for the rows that begin here.
-    pub(crate) fn forget(&mut self, change: &Change) { if let Change::Row(rel, ..) = change { self.lose(*rel); } }
+    pub(crate) fn forget(&mut self, change: &Change) { if let Change::Row(rel, ..) | Change::Bulk(rel, _) = change { self.lose(*rel); } }
 }
 
 impl Txn {

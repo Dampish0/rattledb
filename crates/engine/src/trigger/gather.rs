@@ -7,6 +7,12 @@ use store::{Kept, Tid};
 
 /// As many rows as PostgreSQL's COPY gathers.
 pub const ROWS: usize = 1000;
+/// INSERT first writes so many bytes of rows together.
+const FIRST: usize = 1 << 20;
+/// And never more than this, or what the store has room for if that is more.
+const MOST: usize = 64 << 20;
+/// How many rows are worth another thread.
+const HELPED: usize = 10_000;
 
 #[derive(Default)]
 pub(in crate) struct Waiting {
@@ -19,6 +25,8 @@ pub(in crate) struct Waiting {
     /// Whether a new row needs no more than the checks of its table, once
     /// known. Each flush forgets it.
     simple: Option<bool>,
+    /// How often INSERT has written rows that waited.
+    written: u32,
 }
 
 /// The keys of the waiting rows for one index, as it holds them: the encoded
@@ -81,9 +89,19 @@ impl Events {
         Ok(Some(read))
     }
 
-    /// Check a new row and keep it until `limit` bytes wait, or enough rows.
-    /// False if it is dropped.
-    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, new: query::Given) -> Result<bool,SqlError> {
+    /// How many rows, or bytes of them, INSERT writes together next. Each time
+    /// it is eight times as many: rows for all parts of an index have it copied
+    /// as a whole, however few they are, and an INSERT that fails early
+    /// has not made many rows in vain.
+    pub fn share(&self, db: &Engine) -> (usize,usize) {
+        let times = 1usize << self.waiting.written.min(5).saturating_mul(3);
+        let most = if times < 64 { MOST } else { db.tx().map_or(MOST,|tx| tx.waiting_room().max(MOST)) };
+        (ROWS.saturating_mul(times),FIRST.saturating_mul(times).min(most))
+    }
+
+    /// Check a new row and keep it until as many rows or bytes wait as `share`
+    /// says. False if it is dropped.
+    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, share: (usize,usize), new: query::Given) -> Result<bool,SqlError> {
         let (mut row,mut kept) = new;
         let simple = match self.waiting.simple {
             Some(known) => known,
@@ -121,7 +139,10 @@ impl Events {
         };
         self.waiting.rows.push((line,row,kept));
         self.waiting.size = self.waiting.size.saturating_add(size);
-        if self.waiting.rows.len() >= ROWS || self.waiting.size >= limit { self.flush(db)?; }
+        if self.waiting.rows.len() >= share.0 || self.waiting.size >= share.1 {
+            self.flush(db)?;
+            self.waiting.written = self.waiting.written.saturating_add(1);
+        }
         Ok(true)
     }
 
@@ -160,7 +181,7 @@ impl Events {
             self.waiting.failed = None;
             return Ok(());
         }
-        let tids = self.together(db,&rows)?;
+        let tids = match self.pressed(db,&rows)? { Some(tids) => tids, None => self.together(db,&rows)? };
         if self.idle() && !db.notes(oid)? {
             self.count = self.count.saturating_add(tids.len());
             self.at = tids.last().copied();
@@ -174,6 +195,35 @@ impl Events {
         }
         self.waiting.failed = None;
         Ok(())
+    }
+
+    /// Write many rows as one edit, if their keys are plain columns. None, with
+    /// nothing written, if that can't be: `together` then comes to the error,
+    /// or waits, at the right row.
+    fn pressed(&self, db: &mut Engine, rows: &[(usize,Row,Option<Kept>)]) -> Result<Option<Vec<Tid>>,SqlError> {
+        // Not for the few rows of a short statement, but for the last of many.
+        if rows.len() < ROWS && self.waiting.written == 0 { return Ok(None); }
+        let mut indexes = Vec::new();
+        let wanted = (rows.len() / HELPED).min(db.settings.whole("max_parallel_workers_per_gather"));
+        let limit = db.settings.whole("max_parallel_workers");
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        for x in &table.indexes {
+            if x.extra.access.is_some() || x.extra.predicate.is_some() || !x.extra.expressions.is_empty() || x.unique() != x.spec.unique { return Ok(None); }
+            indexes.push(store::PlainIndex { index: x.oid,columns: x.keys.clone(),spec: x.spec.clone(),clash: (x.unique(),x.extra.options.nulls_equal) });
+        }
+        let (table,mut slot) = db.writer(&self.table)?;
+        let tx = slot.as_mut().ok_or_else(no_transaction)?;
+        let Some(press) = tx.press(table.oid,indexes)? else { return Ok(None); };
+        let mut new: Vec<store::NewRow> = Vec::with_capacity(rows.len());
+        for (_,row,kept) in rows { new.push((row,kept.as_ref())); }
+        let crew = query::parallel::Crew::hired(wanted,limit);
+        // Whatever is wrong with a row, `together` says it.
+        let Some(bulk) = press.bulk(&new,crew.size()).unwrap_or(None) else { return Ok(None); };
+        drop(crew);
+        let names = bulk.names();
+        if !tx.insert_bulk(bulk)? { return Ok(None); }
+        db.counters.inserted_many(table.oid,i64::try_from(rows.len()).unwrap_or(0));
+        Ok(Some(names))
     }
 
     /// Write rows and their keys together, or report the first row whose key

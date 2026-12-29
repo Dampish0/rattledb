@@ -267,7 +267,7 @@ impl Files {
 /// The table that a change of rows or entries is about.
 pub(crate) fn heap_of(change: &Change) -> Option<u32> {
     match change {
-        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Pair(rel, ..) => Some(*rel),
+        Change::Row(rel, ..) | Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Bulk(rel, _) | Change::Pair(rel, ..) => Some(*rel),
         _ => None,
     }
 }
@@ -348,6 +348,9 @@ impl Txn {
                     for index in gone.indexes() { c.index(index, true); }
                 },
                 Change::Pair(rel, index, ..) => if let Some(c) = entry(&mut all, &mut last, *rel) { c.index(*index, true); },
+                Change::Bulk(rel, new) => if let Some(c) = entry(&mut all, &mut last, *rel) {
+                    for keys in &new.keys { c.index(keys.index, true); }
+                },
                 Change::Create(rel) | Change::Drop(rel) | Change::Clear(rel) | Change::Block(rel,_) => { other.insert(*rel); }
                 Change::Fill(heap, index, ..) | Change::Refill(heap, index, _) => { other.insert(*heap); other.insert(*index); }
                 Change::Define(..) => {}

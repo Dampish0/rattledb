@@ -255,6 +255,10 @@ impl First {
                     self.image.forget(rel);
                     for (index,_) in &fresh.pairs { self.image.forget(*index); }
                 }
+                Edit::Bulk(rel,new) => {
+                    self.image.forget(rel);
+                    for keys in &new.keys { self.image.forget(keys.index); }
+                }
                 Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Create(rel) | Edit::Fill(rel,..) | Edit::Drop(rel) | Edit::Clear(rel) | Edit::Refill(rel,_) | Edit::Relay(rel,_) => self.image.forget(rel),
             }
         }

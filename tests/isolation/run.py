@@ -313,6 +313,7 @@ def schedules():
     yield from writers()
     yield from bulk_updates()
     yield from bulk_deletes()
+    yield from bulk_inserts()
     yield from temporaries()
     yield from layers()
     yield from fires()
@@ -1521,6 +1522,61 @@ def bulk_deletes():
     # The insert of a key that refers to a row waits for it, but that DELETE goes row by row.
     yield "bulk-delete/child", [("w", fill), ("w", "create table iso_new2(k int references iso_new)"), ("r", "begin"), ("r", most),
         ("s", "@wait insert into iso_new2 values(751)"), ("r", "commit"), ("s", "@drain"), ("w", "drop table iso_new2")] + end
+
+
+def bulk_inserts():
+    """An INSERT of many rows locks their keys together. Others wait for one of
+    them as for any other, and it waits for theirs at the row that has it."""
+    fill = ("create table iso_new(k int primary key, v int unique, note text); "
+        "insert into iso_new select g, g, 'old' from generate_series(5001,5100) g")
+    load = lambda a, b, step=1, v="g": f"insert into iso_new select g, {v}, 'x' from generate_series({a},{b},{step}) g"
+    look = "select count(*),sum(k),sum(v),min(note),max(note) from iso_new"
+    near = "select k,v,note from iso_new where k between 749 and 752 or v between 749 and 752 or k>=9000 order by k"
+    end = [("w", look), ("w", near), ("w", "drop table iso_new")]
+    most, over = load(1, 3000), load(4001, 7000)
+    ones = {"key": "insert into iso_new values(751,9000,'z')", "value": "insert into iso_new values(9000,751,'z')",
+            "moved": "update iso_new set k=751 where k=5001", "set": "update iso_new set v=751 where k=5001",
+            "twice": "insert into iso_new values(9000,751,'z'),(9001,752,'z'),(749,9002,'z')",
+            "nothing": "insert into iso_new values(751,9000,'z') on conflict do nothing",
+            "upsert": "insert into iso_new values(751,9000,'z') on conflict(k) do update set v=9000", "same": most, "over": load(700, 4000),
+            "odd": load(1, 3001, 2, "g+10000")}
+    old = {"gone": "delete from iso_new where k=5100", "all": "delete from iso_new", "away": "update iso_new set k=k+5000,v=v+5000",
+           "locked": "select k from iso_new where k=5050 for update"}
+    free = {"new": "insert into iso_new values(9000,9000,'z')", "old": "update iso_new set note='y' where k=5001", "behind": load(6001, 9000),
+            "before": "insert into iso_new values(0,0,'z')", "unseen": "update iso_new set note='y' where k=751", "seen": "select count(*) from iso_new"}
+    later = {"key": "insert into iso_new values(2001,9000,'z')", "value": "insert into iso_new values(9000,2001,'z')", "many": load(1500, 4000)}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        start = [("w", fill), ("r", level), ("s", level), ("s", "select count(*) from iso_new")]
+        for decision in ("commit", "rollback"):
+            for name, first in ones.items():
+                yield f"bulk-insert/then/{name}/{label}/{decision}", start + [
+                    ("r", first), ("s", "@wait " + most), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                if name != "same":
+                    yield f"bulk-insert/first/{name}/{label}/{decision}", start + [
+                        ("r", most), ("s", "@wait " + first), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            # Keys that others give up are free once they have committed.
+            for name, first in old.items():
+                into = load(5100, 8000) if name == "gone" else over
+                step = [("s", into)] if name == "locked" else [("s", "@wait " + into), ("r", decision), ("s", "@drain")]
+                yield f"bulk-insert/old/{name}/{label}/{decision}", start + [("r", first)] + step + [("s", "commit")] + (
+                    [("r", decision)] if name == "locked" else []) + end
+            # Whoever has the key that it waits for still gets those behind it.
+            for name, sql in later.items():
+                yield f"bulk-insert/later/{name}/{label}/{decision}", start + [("r", "insert into iso_new values(751,9001,'z')"), ("s", "@wait " + most),
+                    ("r", sql), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            for name, sql in free.items():
+                yield f"bulk-insert/beside/{name}/{label}/{decision}", start + [("r", most), ("s", sql), ("s", "commit"), ("r", decision)] + end
+            yield f"bulk-insert/between/{label}/{decision}", start + [("r", load(1, 3001, 2)), ("s", load(2, 3002, 2)), ("s", "commit"), ("r", decision)] + end
+            # A savepoint gives all of them up, and what was there before stays.
+            yield f"bulk-insert/savepoint/{label}/{decision}", start + [("r", load(1, 100)), ("r", "savepoint a"), ("r", load(101, 3000)),
+                ("r", "rollback to a"), ("s", "insert into iso_new values(751,751,'z')"), ("s", "@wait insert into iso_new values(1,9000,'z')"),
+                ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            yield f"bulk-insert/given-back/{label}/{decision}", start + [("r", "savepoint a"), ("r", most),
+                ("s", "@wait insert into iso_new values(751,751,'z')"), ("r", "rollback to a"), ("s", "@drain"), ("s", decision), ("r", most), ("r", "commit")] + end
+        yield f"bulk-insert/deadlock/{label}", start + [("r", load(1, 1500)), ("s", load(1501, 3000)),
+            ("r", "@wait " + load(1501, 3000)), ("s", load(1, 1500)), ("s", "rollback"), ("r", "@drain"), ("r", "commit")] + end
+    yield "bulk-insert/child", [("w", fill), ("w", "create table iso_new2(k int references iso_new)"), ("r", "begin"), ("r", most),
+        ("s", "insert into iso_new2 values(751)"), ("r", "commit"), ("s", "insert into iso_new2 values(751)"), ("w", "drop table iso_new2")] + end
 
 
 def temporaries():

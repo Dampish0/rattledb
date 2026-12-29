@@ -1272,3 +1272,54 @@ fn the_form_of_the_keys_is_part_of_the_signature() {
         assert!(Btree::open(pool, 1, own.clone()).is_ok());
     }
 }
+
+/// Leaves that were made before go into a tree as `fill` would make them, if it
+/// is still the one that they were made for.
+#[test]
+fn leaves_made_before_are_the_same() {
+    /// Logs the made leaves of a list, and all else with a function.
+    struct Again<'a, 'b>(&'a Log, std::slice::Iter<'b, (u32, Box<Page>)>);
+    impl NewPages for Again<'_, '_> {
+        fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { self.0.append(rel, n, op) }
+        fn leaves(&mut self, _: u32, _: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> { Err(internal()) }
+        fn made(&mut self, rel: u32, block: u32) -> Result<u64, SqlError> {
+            let (n, page) = self.1.next().ok_or_else(internal)?;
+            assert!(*n == block);
+            self.0.append(rel, block, &BtreeOp::InitLeaf(page.clone()))
+        }
+    }
+    for count in [0, 1, 200, 3000] {
+        let s = spec(Type::Int4, true);
+        let pair = |k: i32, n: u32| NewPair::new(s.key(&[Value::Int4(k)]).unwrap(), (n, 1), true);
+        let old: Vec<NewPair> = (0..count).map(|k| pair(k * 6, 1)).collect();
+        let new: Vec<NewPair> = (0..10_000).map(|k| pair(k * 2 + 1, 2)).collect();
+        let mut logs = Vec::new();
+        for way in 0..3 {
+            let (tree, log) = start(&format!("before{}_{}", count, way), 16, s.clone());
+            let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+            assert!(tree.insert_run(&old, &mut append) == Ok(true));
+            if way == 0 {
+                assert!(tree.fill(&new, 3000, &mut Each(&mut append)) == Ok(true));
+            } else {
+                let (first, there) = tree.room_to_fill(3000).unwrap().unwrap();
+                let all = merged(&there, &new).unwrap().unwrap();
+                let mut made: Vec<Made> = outline(&all, first).iter().map(|l| l.made().unwrap()).collect();
+                let pages: Vec<(u32, Box<Page>)> = made.iter().map(|m| (m.block(), Box::new(*m.page()))).collect();
+                if way == 2 {
+                    // Another pair has come.
+                    assert!(tree.insert_run(&[pair(1_000_000, 7)], &mut append) == Ok(true));
+                    let records = log.0.lock().unwrap().len();
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(false));
+                    assert!(made.len() == pages.len() && log.0.lock().unwrap().len() == records);
+                    assert!(tree.fill(&new, 3001, &mut Each(&mut append)) == Ok(true));
+                } else {
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(true));
+                    assert!(tree.refill(first, &there, &mut made, &mut Again(&log, pages.iter())) == Ok(false));
+                }
+            }
+            tree.check().unwrap();
+            logs.push(std::mem::take(&mut *log.0.lock().unwrap()));
+        }
+        assert!(logs[0] == logs[1] && logs[0] != logs[2]);
+    }
+}

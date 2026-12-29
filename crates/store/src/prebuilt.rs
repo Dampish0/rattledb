@@ -4,6 +4,9 @@
 //! others have added pages to the table by then, the parts that depend on it
 //! are made again.
 use super::*;
+use crate::bulk::{joined, Bulk};
+use crate::bytes::Bytes;
+use crate::index::Ahead;
 use crate::leaves::{cut, Fresh, Pair as Entry, Row};
 use crate::private::Change;
 use crate::renewing::{Files, Place, Renewed};
@@ -15,7 +18,8 @@ use wal::PageFrame;
 
 /// Fewer new rows than this are quick to install as they are.
 pub(crate) const LEAST: usize = 1000;
-/// The most bytes of rows that are held as pages, too, during COMMIT.
+/// So many bytes of rows are held as pages, too, during COMMIT, even if the
+/// budget has little room left.
 const MOST: usize = 64 << 20;
 /// How many pages go in under one hold of the state lock.
 pub(crate) const PAGES: usize = 128;
@@ -41,7 +45,7 @@ pub(crate) struct Load {
     phys: u32,
     xmin: u32,
     names: Vec<Tid>,
-    rows: Vec<Arc<Vec<u8>>>,
+    rows: Vec<Bytes>,
     /// Where the rows go if the first new page gets the number `first`.
     tids: Vec<Tid>,
     first: u32,
@@ -58,7 +62,7 @@ struct Entries {
     index: u32,
     phys: u32,
     pairs: Sorted,
-    leaves: crate::index::ReadyLeaves,
+    leaves: Option<Ahead>,
 }
 
 impl Load {
@@ -74,6 +78,12 @@ impl Prebuilt {
     /// The load that goes from `start` to `end`.
     pub(crate) fn take(&mut self, start: usize, end: usize) -> Option<Load> {
         self.loads.remove(&start).filter(|load| load.end == end)
+    }
+
+    /// The load of the bulk edits from `start` on that ends at `until` or
+    /// before it, and where that is.
+    pub(crate) fn bulk(&mut self, start: usize, until: usize) -> Option<(Load, usize)> {
+        self.loads.remove(&start).filter(|load| load.end <= until).map(|load| { let end = load.end; (load, end) })
     }
 }
 
@@ -100,7 +110,9 @@ impl Txn {
         let limit = self.journal.limit;
         let taken = self.private.meter.as_ref().map_or(0, |m| m.live());
         let files = self.relay(store, helpers, limit.saturating_sub(taken).clamp(limit / 4, limit / 2)).unwrap_or_default();
-        let mut made = self.loads(store, helpers, &files).unwrap_or_default();
+        // Pages, log records, pairs and leaves take some times what the rows do.
+        let left = (limit.saturating_sub(taken) / 8).max(MOST);
+        let mut made = self.loads(store, helpers, &files, left).unwrap_or_default();
         made.files = files;
         self.prebuilt = Some(made);
     }
@@ -111,19 +123,31 @@ impl Txn {
         self.images = std::mem::take(&mut from.images);
     }
 
-    fn loads(&self, db: &Store, helpers: usize, done: &crate::relay::Files) -> Result<Prebuilt, SqlError> {
+    fn loads(&self, db: &Store, helpers: usize, done: &crate::relay::Files, mut left: usize) -> Result<Prebuilt, SqlError> {
         let (log, edits) = (&self.private.log, &self.private.edits);
         let mut found = Prebuilt::default();
         // Where the next load of a table starts, and the indexes with entries.
         let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
         let mut filled = BTreeSet::new();
-        let mut left = MOST;
         let mut files = Files::new(self.journal.limit);
         let mut n = 0usize;
         while let Some(change) = log.get(n) {
             if done.covers(change) { n = n.saturating_add(1); continue; }
             files.follow(self, db, helpers, n, change, &mut found.renewed)?;
             if let Change::Block(rel, new) = change { if let Some(phys) = files.file(*rel) { ends.insert(phys, new.pages()); } }
+            if let Change::Bulk(rel, _) = change {
+                let (new, end) = joined(log, edits, n, helpers)?;
+                let place = files.place(*rel, new.count() >= LEAST);
+                let left = if place == Place::Old { &mut left } else { &mut files.left };
+                let load = if new.count() < LEAST || place == Place::Unknown { None }
+                    else { self.load_bulk(db, helpers, end, &new, place, &mut ends, &mut filled, left)? };
+                if let Some(load) = load {
+                    files.note(load.run());
+                    found.loads.insert(n, load);
+                } else { files.forget(change); }
+                n = end;
+                continue;
+            }
             let (count, end) = run_at(log, edits, n, usize::MAX);
             let place = if let Change::Row(rel, ..) = change { files.place(*rel, count >= LEAST) } else { Place::Unknown };
             if count >= LEAST && place != Place::Unknown {
@@ -145,15 +169,7 @@ impl Txn {
         let rel = *rel;
         let size = log.iter().fold(0usize, |n, c| if let Change::Row(_, _, _, Some(b)) = c { n.saturating_add(b.len()) } else { n });
         let Some(rest) = left.checked_sub(size) else { return Ok(None); };
-        let (phys, first) = if let Place::New(phys) = place { (phys, ends.get(&phys).copied().unwrap_or(0)) } else {
-            // A table that this transaction made has no file yet.
-            let (phys, table) = {
-                let s = db.inner.lock()?;
-                let Some(phys) = s.names.phys(db.space, rel) else { return Ok(None); };
-                (phys, crate::txn::heap(&s, phys)?)
-            };
-            match ends.get(&phys) { Some(n) => (phys, *n), None => match tail(&db.inner, phys, &table, size)? { Some(n) => (phys, n), None => return Ok(None) } }
-        };
+        let Some((phys, first)) = start(db, rel, place, ends, size)? else { return Ok(None); };
         let xmin = self.row_xid()?;
         let (mut names, mut rows) = (Vec::new(), Vec::new());
         for change in log {
@@ -162,22 +178,8 @@ impl Txn {
             rows.push(if self.private.kept.contains(&rel) { bytes.clone() } else { codec::restamp(bytes, xmin)? });
         }
         let refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
-        let mut work: Vec<(u32, Part<'_>)> = Vec::new();
-        let (mut counts, mut tids) = (Vec::new(), Vec::with_capacity(rows.len()));
-        let mut n = first;
-        let mut rows_left = refs.as_slice();
-        while !rows_left.is_empty() {
-            let count = storage::heap_page::fitting(rows_left);
-            let (part, others) = rows_left.split_at_checked(count).filter(|p| !p.0.is_empty()).ok_or_else(corrupt)?;
-            for slot in 0..count { tids.push((n, u16::try_from(slot).map_err(|_| corrupt())?)); }
-            work.push((n, part));
-            counts.push(count);
-            rows_left = others;
-            n = n.checked_add(1).ok_or_else(corrupt)?;
-        }
-        let mut pages = Vec::with_capacity(work.len());
-        for made in build(helpers, phys, &work, built) { pages.push(made?); }
-        ends.insert(phys, n);
+        let Paged { tids, counts, pages, end: next } = paged(helpers, phys, first, &refs)?;
+        ends.insert(phys, next);
         *left = rest;
         let mut keys: BTreeMap<u32, Vec<(&Vec<u8>, Tid, &Arc<Vec<Value>>)>> = BTreeMap::new();
         for (change, (_, edit)) in log.iter().zip(edits) {
@@ -202,17 +204,44 @@ impl Txn {
         let mut new: Vec<Row> = Vec::with_capacity(rows.len());
         for (tid, row) in run.tids.iter().zip(&rows) { new.push((*tid, (0, 0, row.clone()))); }
         fresh.rows = cut(new);
+        let rows = rows.into_iter().map(Bytes::whole).collect();
         Ok(Some(Load { end, rel, phys, xmin, names: run.names, rows, tids: run.tids, first, counts, pages, indexes, fresh }))
+    }
+
+    /// `load` for the rows of bulk edits, which end before `end` in the log.
+    fn load_bulk(&self, db: &Store, helpers: usize, end: usize, new: &Bulk, place: Place, ends: &mut BTreeMap<u32, u32>,
+        filled: &mut BTreeSet<u32>, left: &mut usize) -> Result<Option<Load>, SqlError> {
+        let Some(rest) = left.checked_sub(new.size()) else { return Ok(None); };
+        let Some((phys, first)) = start(db, new.rel, place, ends, new.size())? else { return Ok(None); };
+        let xmin = self.row_xid()?;
+        let kept = new.xmin == xmin || self.private.kept.contains(&new.rel);
+        let mut rows = Vec::with_capacity(new.count());
+        for row in new.rows() {
+            rows.push(if kept { row.clone() } else { Bytes::whole(codec::restamp(&Arc::new(row.as_slice().to_vec()), xmin)?) });
+        }
+        let refs: Vec<&[u8]> = rows.iter().map(|r| r.as_slice()).collect();
+        let Paged { tids, counts, pages, end: next } = paged(helpers, phys, first, &refs)?;
+        ends.insert(phys, next);
+        *left = rest;
+        let mut fresh = Fresh { rows: if kept { new.leaves_at(helpers, &tids)? } else {
+            let mut all: Vec<Row> = Vec::with_capacity(rows.len());
+            for (tid, row) in tids.iter().zip(&rows) { all.push((*tid, (0, 0, Arc::new(row.as_slice().to_vec())))); }
+            cut(all)
+        }, pairs: Vec::with_capacity(new.keys.len()) };
+        let mut indexes = Vec::with_capacity(new.keys.len());
+        for keys in &new.keys {
+            let (phys, tree, block) = room(db, keys.index, new.count())?;
+            let pairs = keys.placed(phys, tree.specification(), helpers, new.first(), &tids)?;
+            let leaves = leaves_ahead(helpers, phys, block, &pairs, filled)?;
+            fresh.pairs.push((keys.index, keys.leaves_at(helpers, new.first(), &tids)?));
+            indexes.push(Entries { index: keys.index, phys, pairs, leaves });
+        }
+        Ok(Some(Load { end, rel: new.rel, phys, xmin, names: new.names(), rows, tids, first, counts, pages, indexes, fresh }))
     }
 
     fn entries_ahead(&self, db: &Store, helpers: usize, run: &Together, index: u32,
         keys: Vec<(&Vec<u8>, Tid, &Arc<Vec<Value>>)>, filled: &mut BTreeSet<u32>) -> Result<Entries, SqlError> {
-        let (phys, tree, block) = {
-            let s = db.inner.lock()?;
-            let phys = s.names.phys(db.space, index).ok_or_else(corrupt)?;
-            let tree = s.trees.get(&phys).ok_or_else(corrupt)?;
-            (phys, tree.clone(), tree.room_to_fill(keys.len() / crate::run::FEW)?)
-        };
+        let (phys, tree, block) = room(db, index, keys.len())?;
         let unique = tree.specification().unique;
         let mut pairs: Vec<Pair> = Vec::with_capacity(keys.len());
         for (bytes, name, values) in keys {
@@ -221,13 +250,7 @@ impl Txn {
         }
         pairs.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
         let pairs = Sorted::new(phys, tree.specification(), pairs)?;
-        let mut leaves = crate::index::ReadyLeaves::new();
-        if let (true, Some((block, old))) = (filled.insert(phys), block) {
-            let parts = merge_ahead(&old, pairs.pairs())?;
-            let outline = btree::outline(&parts, block);
-            let made = build(helpers, phys, &outline, crate::index::leaf);
-            leaves.extend(outline.iter().map(|l| l.block()).zip(made));
-        }
+        let leaves = leaves_ahead(helpers, phys, block, &pairs, filled)?;
         Ok(Entries { index, phys, pairs, leaves })
     }
 
@@ -288,13 +311,8 @@ impl Txn {
         }
         for Entries { index, pairs, leaves, .. } in load.indexes {
             let (pairs, leaves) = if same { (pairs, leaves) } else {
-                let mut new = Vec::with_capacity(pairs.pairs().len());
-                for (pair, tid, values) in pairs.apart() {
-                    let to = find(tid)?;
-                    new.push((pair.moved(to), to, values));
-                }
                 let (phys, tree) = self.tree(index)?;
-                (Sorted::new(phys, tree.specification(), new)?, Default::default())
+                (pairs.moved(phys, tree.specification(), &find)?, None)
             };
             if !self.pair_sorted(index, pairs, leaves, false)? { return Err(corrupt()); }
         }
@@ -305,16 +323,84 @@ impl Txn {
     }
 }
 
-/// The pairs of an index with those that it gets.
-fn merge_ahead<'a>(old: &'a [NewPair], new: &'a [NewPair]) -> Result<Vec<(&'a [u8], Tid)>, SqlError> {
-    let mut all = Vec::with_capacity(old.len().saturating_add(new.len()));
-    let mut before = old.iter().peekable();
-    for p in new {
-        while let Some(o) = before.next_if(|o| o.bytes() < p.bytes()) { all.push(o.parts()?); }
-        all.push(p.parts()?);
+/// The file of a table and the number of the page where its next load starts.
+/// None if that isn't known.
+fn start(db: &Store, rel: u32, place: Place, ends: &BTreeMap<u32, u32>, size: usize) -> Result<Option<(u32, u32)>, SqlError> {
+    if let Place::New(phys) = place { return Ok(Some((phys, ends.get(&phys).copied().unwrap_or(0)))); }
+    // A table that this transaction made has no file yet.
+    let (phys, table) = {
+        let s = db.inner.lock()?;
+        let Some(phys) = s.names.phys(db.space, rel) else { return Ok(None); };
+        (phys, crate::txn::heap(&s, phys)?)
+    };
+    if let Some(n) = ends.get(&phys) { return Ok(Some((phys, *n))); }
+    Ok(tail(&db.inner, phys, &table, size)?.map(|n| (phys, n)))
+}
+
+/// New pages with rows, and where each row is.
+struct Paged {
+    tids: Vec<Tid>,
+    /// How many rows each page has.
+    counts: Vec<usize>,
+    pages: Vec<Made>,
+    /// The number after the last page's.
+    end: u32,
+}
+
+/// Pages from the number `first` on for these rows.
+fn paged(helpers: usize, phys: u32, first: u32, rows: &[&[u8]]) -> Result<Paged, SqlError> {
+    let mut work: Vec<(u32, Part<'_>)> = Vec::new();
+    let (mut counts, mut tids) = (Vec::new(), Vec::with_capacity(rows.len()));
+    let mut n = first;
+    let mut left = rows;
+    while !left.is_empty() {
+        let count = storage::heap_page::fitting(left);
+        let (part, others) = left.split_at_checked(count).filter(|p| !p.0.is_empty()).ok_or_else(corrupt)?;
+        for slot in 0..count { tids.push((n, u16::try_from(slot).map_err(|_| corrupt())?)); }
+        work.push((n, part));
+        counts.push(count);
+        left = others;
+        n = n.checked_add(1).ok_or_else(corrupt)?;
     }
-    for o in before { all.push(o.parts()?); }
-    Ok(all)
+    let mut pages = Vec::with_capacity(work.len());
+    for made in build(helpers, phys, &work, built) { pages.push(made?); }
+    Ok(Paged { tids, counts, pages, end: n })
+}
+
+/// The first block that an index would be written to as a whole, and the pairs
+/// it has: see `Btree::room_to_fill`.
+type Room = Option<(u32, Vec<NewPair>)>;
+
+/// The file and tree of an index, and the room for `count` more pairs if it is
+/// worth writing as a whole.
+fn room(db: &Store, index: u32, count: usize) -> Result<(u32, Arc<btree::Btree>, Room), SqlError> {
+    let s = db.inner.lock()?;
+    let phys = s.names.phys(db.space, index).ok_or_else(corrupt)?;
+    let tree = s.trees.get(&phys).ok_or_else(corrupt)?;
+    Ok((phys, tree.clone(), tree.room_to_fill(count / crate::run::FEW)?))
+}
+
+/// The leaves of an index that is written as a whole, unless an earlier load
+/// of this commit fills it already.
+fn leaves_ahead(helpers: usize, phys: u32, block: Room, pairs: &Sorted, filled: &mut BTreeSet<u32>) -> Result<Option<Ahead>, SqlError> {
+    let (true, Some((first, old))) = (filled.insert(phys), block) else { return Ok(None); };
+    let (mut leaves, mut frames) = (Vec::new(), Vec::new());
+    {
+        // Who installs it comes to the error.
+        let Some(parts) = btree::merged(&old, pairs.pairs())? else { return Ok(None); };
+        for made in build(helpers, phys, &btree::outline(&parts, first), leaf_ahead) {
+            let (leaf, frame) = made?;
+            leaves.push(leaf);
+            frames.push(frame);
+        }
+    }
+    Ok(Some(Ahead { first, old, leaves, frames }))
+}
+
+fn leaf_ahead(phys: u32, leaf: &btree::Leaf<'_>) -> Result<(btree::Made, PageFrame), SqlError> {
+    let made = leaf.made()?;
+    let frame = PageFrame::new(phys, leaf.block(), btree::LEAF, made.page().as_slice())?;
+    Ok((made, frame))
 }
 
 /// Logs pages that are made already.

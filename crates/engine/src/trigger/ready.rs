@@ -273,7 +273,7 @@ impl Table {
         let latest = tx.constraint_view(self.oid)?;
         let view = latest.as_ref().unwrap_or(tx);
         for keys in order {
-            let mut mine: Vec<&Vec<u8>> = keys.all.iter().filter(|(_,_,alone)| alone.is_some()).map(|(bytes,_,_)| bytes).collect();
+            let mut mine: Vec<&[u8]> = keys.all.iter().filter(|(_,_,alone)| alone.is_some()).map(|(bytes,_,_)| bytes.as_slice()).collect();
             // Most data comes in the order of a key.
             mine.sort();
             if mine.windows(2).any(|w| matches!(w,[a,b] if a == b)) || !view.lacks_keys(keys.oid,&mine)? { return Ok(false); }
