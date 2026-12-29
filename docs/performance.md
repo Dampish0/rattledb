@@ -1,6 +1,6 @@
 # Performance
 
-Measurements of 0.6.0-alpha on 2026-12-28, beside PostgreSQL 17 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta. The build measured has the code of the release.
+Measurements of 0.6.0-alpha on 2026-12-28, and for [data larger than memory](#larger-than-memory) of a build shortly before 0.7.0-alpha on 2026-12-29, beside PostgreSQL 17 and [pgrust](https://github.com/malisper/pgrust) 0.4-beta. The build of 0.6.0 has the code of the release.
 
 ## Method
 
@@ -16,7 +16,8 @@ A change to a loop over packed numbers counts only if it gains on the optimised 
 ## Where rattleDB is slower
 
 - One client that writes to disk: PostgreSQL does 13 to 32 % more transactions per second. With 16 clients the three are about equal.
-- Tables larger than memory: [reads by key](#larger-than-memory) come in between the other two, and the slowest 1 % of them take longer than with pgrust.
+- Tables larger than memory: loading 100,000,000 rows takes [longer than with PostgreSQL](#larger-than-memory), and in the first minutes after a start reads are no faster than with the others. The slowest 1 % of reads take about as long as with them.
+- Long documents: since 0.7.0 they are stored packed, so loading them takes up to 80 % longer than before and reading them whole about twice as long.
 - Of the analytic queries, pgrust answers a count with two filters faster from its columnar tables.
 
 ## Transactions
@@ -139,18 +140,23 @@ Changes to a table of 1,000,000 rows, median of three rounds in seconds:
 
 ## Larger than memory
 
-`pgbench` at scale 1000 (100,000,000 accounts) with about 8 GB of free memory and 64 clients, one run. The disk of that machine gives about 1,400 random reads of 8 kB per second, which limits all three:
+100,000,000 accounts with realistic contents on a machine limited to 8 GB, 64 clients, keys spread evenly. Each run began with nothing in memory and took five minutes. The servers ran in shuffled order, two rounds; the figures are means. Others share the disk: before the runs of the second round it gave 416 to 902 random reads of 8 kB per second.
 
-| | PostgreSQL 17 | pgrust | rattleDB |
-|---|---:|---:|---:|
-| Size on disk | 23,169 MB | 23,170 MB | 14,202 MB |
-| Loading it, with the primary keys | 178 s | 169 s | 127 s |
-| First answer after a start | 381 ms | 707 ms | 418 ms |
-| Reads by key per second | 506 | 569 | 535 |
-| p99 of a read | 228 ms | 186 ms | 215 ms |
-| TPC-B transactions per second | 486 | 476 | 563 |
-| p99 of a transaction | 204 ms | 203 ms | 195 ms |
-| `count(*)` and `sum` over all rows | 44.8 s | 50.2 s | 45.0 s |
+| | PostgreSQL 17 | pgrust | rattleDB before this work | rattleDB, before 0.7.0 |
+|---|---:|---:|---:|---:|
+| Reads by key per second | 448 | 573 | 694 | 1,476 |
+| The same, last 100 seconds | 520 | 683 | 818 | 2,547 |
+| TPC-B transactions per second | 461 | 517 | 603 | 977 |
+| The same, last 100 seconds | 462 | 588 | 598 | 1,689 |
+| p99 of a read, both rounds | 186, 374 ms | 173, 190 ms | 190, 180 ms | 212, 167 ms |
+| p99 of a transaction, both rounds | 270, 292 ms | 207, 235 ms | 186, 186 ms | 184, 328 ms |
+| Ready again after `kill -9` | 160, 229 s | 177, 169 s | 20, 18 s | 22, 13 s |
+| Size on disk | 23,170 MB | 23,170 MB | | 15,365 MB |
+| Loading it, one run | 451 s | 596 s | | 587 s |
+
+The two rounds differ by up to 40 %, so read these as orders of magnitude. The gain comes from [pages kept packed in memory](operations.md#data-larger-than-memory). It grows while memory fills, and it depends on how well the data packs. In the first minutes after a start there is little or none.
+
+No server lost a transaction that it had acknowledged before the `kill -9`.
 
 ## Crashes and standbys
 

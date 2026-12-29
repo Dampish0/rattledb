@@ -45,7 +45,7 @@ rattleDB speaks the PostgreSQL wire protocol and SQL dialect, so existing driver
 Download the server and the client from the [latest release](https://github.com/Dampish0/rattledb/releases). Both are static binaries for x86-64 Linux and also run in WSL 2.
 
 ```sh
-base=https://github.com/Dampish0/rattledb/releases/download/v0.6.0-alpha
+base=https://github.com/Dampish0/rattledb/releases/download/v0.7.0-alpha
 curl -fLO "$base/rattled" -fLO "$base/rdb" -fLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 chmod +x rattled rdb
@@ -124,8 +124,8 @@ All four ran on a build of 0.5.0-alpha.
 | rattleDB's own suite, recorded from PostgreSQL | Result on `main` |
 |---|---:|
 | [Compatibility corpus](docs/compat.md) | 3,911 of 3,919 statements match |
-| [End-to-end SQL](tests/e2e), documented deviations included | 34,745 of 34,745 statements |
-| [Concurrent schedules](tests/isolation) | 1,746 of 1,746 |
+| [End-to-end SQL](tests/e2e), documented deviations included | 37,250 of 37,250 statements |
+| [Concurrent schedules](tests/isolation) | 2,318 of 2,318 |
 | Wire protocol transcripts | 1,483 of 1,483 |
 
 The corpus is the project's own selection, not PostgreSQL's full regression suite. Crash, replication, backup and index-fuzzing suites run alongside these before each merge. The [compatibility report](docs/compat.md) lists the known differences.
@@ -144,9 +144,9 @@ rattleDB 0.6.0-alpha beside PostgreSQL 17.12 and [pgrust](https://github.com/mal
 | 15 analytic queries over 4,000,000 rows in memory, the middle one | 245 ms | 52 ms | **2.6 ms** |
 | `UPDATE` of all 1,000,000 rows to a constant | 8.6 s | 8.7 s | **1.4 s** |
 | `CREATE INDEX` on 5,000,000 integers | 1.4 s | 1.2 s | **0.5 s** |
-| Reads by primary key per second, table larger than memory | 506 | **569** | 535 |
+| Reads by primary key per second, table larger than memory, five minutes from a cold start, 0.7.0-alpha | 448 | 573 | **1,476** |
 
-PostgreSQL is still ahead with one client that writes to disk. With all files in memory, 16 and 64 clients that write get about the same from all three, and so do reads of tables larger than memory. The [M4 milestone](#roadmap) works on both next.
+PostgreSQL is still ahead with one client that writes to disk. With all files in memory, 16 and 64 clients that write get about the same from all three. Tables larger than memory gain only once memory has filled: in the first minutes after a start the three are close. The [M4 milestone](#roadmap) works on this next.
 
 ## Features
 
