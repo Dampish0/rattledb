@@ -1486,6 +1486,78 @@ def killed_deletes(root, rounds=10):
     print(f"{rounds} kills during long DELETEs passed, {keeps} were kept")
 
 
+def killed_inserts(root, rounds=10):
+    """Kill during an INSERT ... SELECT of many rows into a table with indexes and at its
+    commit, on both paths, into an empty table and behind rows that are there, and after
+    PREPARE TRANSACTION for it, which goes on keeping others from the keys."""
+    rows, more = 100000, 30000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000", "RATTLEDB_SNAPSHOT_CHECK": "1"}
+    settings = {"buffers": "3000", "options": ("--max-prepared-transactions", "4")}
+    load, count = "insert into {} select a + {}, b + {}, c from s", "select count(*), sum(a), sum(length(c)) from t"
+    root.mkdir()
+
+    def verify(c, expected, first, there):
+        assert query(c, count).rows == expected
+        query(c, "set enable_seqscan = off")
+        for column in "ab":
+            assert query(c, count + f" where {column} > 0").rows == expected
+        for a in (1, 77777 % rows, rows):
+            assert query(c, f"select a, b from t where b = {a * 7919 % 100003 + first}").rows == ([[str(a + first), str(a * 7919 % 100003 + first)]] if there else [])
+
+    keeps = 0
+    for r in range(rounds):
+        at, prepared, first = root / f"r{r}", r % 5 == 4, more * 10 if r % 4 > 1 else 0
+        env = small if r % 2 else {}
+        at.mkdir()
+        with server(at, env=env, **settings) as proc, connect(120) as c:
+            query(c, "create table s(a int, b int, c text)")
+            query(c, f"insert into s select g, (g * 7919::bigint % 100003)::int, repeat('x', g % 90) from generate_series(1, {rows}) g")
+            for name in ("u", "t"):
+                query(c, f"create table {name}(a int primary key, b int, c text)")
+                query(c, f"create unique index on {name}(b)")
+                if first:
+                    query(c, load.format(name, 0, 0) + f" where a <= {more}")
+            old = query(c, count).rows
+            started = time.monotonic()
+            query(c, load.format("u", first, first))
+            wait = time.monotonic() - started
+            whole = query(c, count.replace("from t", "from u")).rows
+            if prepared:
+                query(c, "begin", "T")
+                query(c, load.format("t", first, first), "T")
+                query(c, "prepare transaction 'long'")
+            else:
+                c._send(b"Q", load.format("t", first, first).encode() + b"\0")
+                time.sleep(random.uniform(0, wait) if r % 3 else wait * random.uniform(.7, 1.5))
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+            done = not prepared and bool(received_tag(c))
+        with server(at, env=env, **settings), connect(120) as c:
+            assert query(c, count.replace("from t", "from u")).rows == whole
+            if prepared:
+                verify(c, old, first, False)
+                query(c, "set lock_timeout = 200")
+                error(c, f"insert into t values ({first + 777}, -1)", "55P03")
+                if not env:
+                    # What is too large for a set of its own keeps the others waiting.
+                    query(c, "insert into t values (-1, -1)")
+                    query(c, "delete from t where a = -1")
+                query(c, ("commit" if r % 2 else "rollback") + " prepared 'long'")
+                verify(c, whole if r % 2 else old, first, r % 2)
+                continue
+            seen = query(c, count).rows
+            assert seen in (old, whole) and (seen == whole or not done), seen
+            keeps += seen == whole
+            verify(c, seen, first, seen == whole)
+            if seen == whole:
+                error(c, load.format("t", first, first), "23505")
+            else:
+                query(c, load.format("t", first, first))
+            verify(c, whole, first, True)
+        shutil.rmtree(at)
+    print(f"{rounds} kills during long INSERTs passed, {keeps} were kept")
+
+
 def long_loads(root):
     """The scenarios of tests/isolation/long_loads.py on a server as it comes, and on one
     where each load is larger than its private set may be and the image is compared
@@ -2095,6 +2167,7 @@ if __name__ == "__main__":
             killed_copies(root / "copies")
             prepared_copies(root / "prepared")
             killed_deletes(root / "deletes")
+            killed_inserts(root / "inserts")
             long_loads(root / "long")
         elif mode == "serial":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)

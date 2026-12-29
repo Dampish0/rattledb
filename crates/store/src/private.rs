@@ -36,6 +36,8 @@ pub enum Change {
     Erase(u32,Arc<crate::Erasure>),
     /// All rows of a table that has just been cleared.
     Block(u32,Arc<crate::Block>),
+    /// Many new rows of a table, with their entries in all indexes.
+    Bulk(u32,Arc<crate::Bulk>),
     /// A new heap under a reserved OID.
     Create(u32),
     /// A new index of a heap with all its entries, in order: relation,
@@ -146,6 +148,7 @@ fn weight(e:&Edit) -> usize {
         Edit::Erase(_,gone) => gone.held() / 2,
         Edit::Block(_,new) => new.held() / 2,
         Edit::Filled(_,fill) => fill.weight() / 2,
+        Edit::Bulk(_,new) => new.held() / 2,
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
@@ -675,7 +678,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
+                Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -760,6 +763,16 @@ impl Txn {
             .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
         // Physical slot numbers are bounded by the 8 KiB page.
         Ok((self.private.next,u16::MAX))
+    }
+
+    /// The number that the next new row has in its name.
+    pub(crate) fn next_name(&self) -> Result<u32,SqlError> { self.private.next.checked_add(1).ok_or_else(corrupt) }
+
+    /// The next `count` names are taken.
+    pub(crate) fn name_rows(&mut self,count:usize) -> Result<(),SqlError> {
+        self.private.next = u32::try_from(count).ok().and_then(|n|self.private.next.checked_add(n))
+            .ok_or_else(||SqlError::new("54000","private tuple limit exceeded".to_string()))?;
+        Ok(())
     }
 
     /// Note that this transaction changed rows that others may know.
@@ -1219,7 +1232,7 @@ impl Txn {
                         }
                     }
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                    Edit::Clear(rel) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
+                    Edit::Clear(rel) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
                     Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) =>
@@ -1244,7 +1257,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Bulk(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1284,6 +1297,15 @@ impl Txn {
             let Some(change) = log.get(n) else { break; };
             if !laid.is_empty() && crate::relay::heap_of(change).map_or(false,|rel| laid.contains(&rel)) { n = n.saturating_add(1); continue; }
             writer.journal.command = edits.get(n).ok_or_else(corrupt)?.0;
+            if let Change::Bulk(_,new) = change {
+                let until = marks.peek().map_or(usize::MAX,|m|m.intents);
+                if let Some((load,end)) = writer.prebuilt.as_mut().and_then(|p| p.bulk(n,until)) {
+                    if writer.apply_load(&mut moved,load)? { n = end; continue; }
+                }
+                writer.apply_bulk(&mut moved,new)?;
+                n = n.saturating_add(1);
+                continue;
+            }
             if n >= single {
                 let until = marks.peek().map_or(usize::MAX,|m|m.intents);
                 let (rows,end) = crate::run::run_at(log,edits,n,until);
@@ -1344,6 +1366,7 @@ impl Txn {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }
             }
+            Change::Bulk(_,new) => self.apply_bulk(moved,new)?,
             Change::Block(rel,new) => {
                 self.lay_block(*rel,new,&mut || Ok(()))?;
                 if let Some(p) = self.prebuilt.as_mut() { p.renewed.laid(*rel,new.count()); }

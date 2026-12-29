@@ -327,3 +327,50 @@ fn no_more_than_eight() {
     let root = case.root();
     assert!(!start(&case, &root).takes_fill(case.rel, &[more]) && start(&case, &root).takes_fill(case.rel, &[3]));
 }
+
+/// Rows that go in as one block after a fill are nobody's rows of before it.
+#[test]
+fn a_block_of_new_rows_comes_after_a_fill() {
+    for (ready, others) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = scratch(&format!("filled_bulk_{ready}_{others}"));
+        let case = Case::new(&dir);
+        let root = case.root();
+        let mut rows = stored(&case);
+        let mut tx = start(&case, &root);
+        lay(&mut tx, case.rel, &[(3, &double)]);
+        put(&mut rows, 3, &double);
+        let next = case.commit(&root, &mut tx);
+        drop(tx);
+        // Some of them have the column, some are too short for it.
+        let new: Vec<Vec<Value>> = (0..4000).map(|n| {
+            let mut r = crate::relay_tests::row(20_000 + n, (n % 90) as usize);
+            r.truncate(2);
+            if n % 2 == 0 { r.extend([Value::Int8(5), Value::Int8(6)]); }
+            r
+        }).collect();
+        let mut tx = case.start(&next);
+        let plain = vec![crate::PlainIndex { index: case.index, columns: vec![0], spec: spec(), clash: (true, false) }];
+        let Some(press) = ok(tx.press(case.rel, plain)) else { panic!("no private set"); };
+        let all: Vec<crate::NewRow> = new.iter().map(|r| (r.as_slice(), None)).collect();
+        let Some(bulk) = ok(press.bulk(&all, 2)) else { panic!("a key is taken"); };
+        assert!(ok(tx.insert_bulk(bulk)));
+        let last = if others {
+            // Somebody else commits rows there first.
+            let theirs = case.other(&next, |tx| { case.add(tx, 90_000, 30); });
+            if ready { tx.prebuild(&case.db, 2); assert!(tx.meet(Some(&theirs))); }
+            case.commit(&theirs, &mut tx)
+        } else {
+            if ready { tx.prebuild(&case.db, 2); }
+            case.commit(&next, &mut tx)
+        };
+        drop(tx);
+        let now = stored(&case);
+        assert!(laid(&case) == 1 && now.len() == rows.len() + 4000 + usize::from(others));
+        assert!(rows.iter().all(|(tid, row)| now.get(tid) == Some(row)));
+        let mut found: Vec<&Vec<Value>> = now.values().filter(|r| (20_000..24_000).contains(&number(r))).collect();
+        found.sort_by_key(|r| number(r));
+        assert!(found.len() == new.len() && found.iter().zip(&new).all(|(a, b)| *a == b));
+        drop((last, next, root));
+        assert!(stored(&again(case, &dir)) == now);
+    }
+}

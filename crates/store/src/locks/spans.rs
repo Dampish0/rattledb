@@ -25,6 +25,8 @@ pub(crate) enum Scope {
     Rows { rel: u32, generation: u64, slots: Vec<u64> },
     /// The keys that these rows have in unique indexes.
     Keys { indexes: Vec<u32>, gone: Arc<crate::Erasure> },
+    /// The keys that these new rows get in unique indexes.
+    New { indexes: Vec<u32>, rows: Arc<crate::Bulk> },
 }
 
 /// What came of the wish for a span.
@@ -46,6 +48,21 @@ impl Scope {
         match (self,r) {
             (Scope::Rows { rel,generation,slots },Resource::Row(of,g,slot)) => of == rel && g == generation && slots.binary_search(slot).is_ok(),
             (Scope::Keys { indexes,gone },Resource::Key(index,key)) => indexes.contains(index) && gone.has_key(*index,key).unwrap_or(true),
+            (Scope::New { indexes,rows },Resource::Key(index,key)) => indexes.contains(index) && rows.has_key(*index,key).unwrap_or(true),
+            _ => false,
+        }
+    }
+
+    /// The unique indexes whose keys it has.
+    fn indexes(&self) -> &[u32] { match self { Scope::Rows { .. } => &[], Scope::Keys { indexes,.. } | Scope::New { indexes,.. } => indexes } }
+
+    /// Whether new rows have a key that `other` has, or it isn't worth a look.
+    fn collides(&self,other:&Scope) -> bool {
+        let common = |i: &&u32| other.indexes().contains(i);
+        match (self,other) {
+            (Scope::New { indexes,rows },Scope::New { rows:theirs,.. }) =>
+                indexes.iter().filter(common).any(|i| rows.shares(theirs,*i).unwrap_or(true)),
+            (Scope::New { indexes,.. },_) | (Scope::Keys { indexes,.. },Scope::New { .. }) => indexes.iter().find(common).is_some(),
             _ => false,
         }
     }
@@ -54,13 +71,13 @@ impl Scope {
     fn starts(&self) -> Vec<Resource> {
         match self {
             Scope::Rows { rel,.. } => vec![Resource::Row(*rel,0,0)],
-            Scope::Keys { indexes,.. } => indexes.iter().map(|i| Resource::Key(*i,Arc::new(Vec::new()))).collect(),
+            Scope::Keys { indexes,.. } | Scope::New { indexes,.. } => indexes.iter().map(|i| Resource::Key(*i,Arc::new(Vec::new()))).collect(),
         }
     }
 
-    /// Up to `most` rows that another span has too. Two that have keys share
-    /// none: a unique index gets a key again only after the lock of the one
-    /// that it had.
+    /// Up to `most` rows that another span has too. Two that have the keys of
+    /// old rows share none: a unique index gets a key again only after the lock
+    /// of the one that it had. For those of new rows see `claim`.
     fn shared(&self,other:&Span,most:usize) -> Vec<Resource> {
         let (Scope::Rows { rel,generation,slots },Scope::Rows { rel:of,generation:g,slots:theirs }) = (self,&other.scope) else { return Vec::new() };
         if rel != of || generation != g { return Vec::new(); }
@@ -81,6 +98,11 @@ impl Scope {
             Scope::Keys { indexes,gone } => {
                 let mut all = Vec::new();
                 for index in indexes { all.extend(gone.keys_in(*index)?.into_iter().map(|key| Resource::Key(*index,Arc::new(key)))); }
+                all
+            }
+            Scope::New { indexes,rows } => {
+                let mut all = Vec::new();
+                for index in indexes { all.extend(rows.keys_in(*index)?.into_iter().map(|key| Resource::Key(*index,Arc::new(key)))); }
                 all
             }
         })
@@ -172,6 +194,8 @@ impl Spans {
     /// Take a span for `pid`, if nobody else is in its way. It has `had` already.
     pub(super) fn claim(&self,single:&Single,pid:u32,scope:Scope,had:BTreeSet<Resource>) -> (Claim,Option<Arc<Span>>) {
         let mut all = self.lock();
+        // New rows may have any keys, also those of another span.
+        if all.iter().any(|s| s.pid != pid && scope.collides(&s.scope)) { return (Claim::Singly,None); }
         self.count.fetch_add(1,Ordering::SeqCst);
         self.epoch.fetch_add(1,Ordering::SeqCst);
         let mut busy = BTreeSet::new();

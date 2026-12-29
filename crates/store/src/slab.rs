@@ -86,7 +86,7 @@ pub struct Slab {
 }
 
 /// An entry that is one already.
-struct Whole(RowEntry);
+pub(crate) struct Whole(pub(crate) RowEntry);
 
 impl Loose for Whole {
     type Entry = RowEntry;

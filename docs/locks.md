@@ -444,7 +444,12 @@ common table. A span has
 the rows up to the first that somebody else has, in the order of their addresses. Then the
 DELETE waits for that one, and takes a span of those behind it, so whoever has the row can
 still get later ones, as in PostgreSQL. After 20 such waits it takes the rest one by one.
-For keys there is no span at all while somebody else has one of them. PREPARE TRANSACTION turns spans into single locks.
+For keys there is no span at all while somebody else has one of them.
+
+An [INSERT of many rows](dml.md#many-rows) has one such lock for all the new keys of the
+table's unique indexes. Those who insert one of the keys wait for it as for any other. Two INSERTs that
+have no key in common go on side by side. If a key of the span is somebody else's, the
+INSERT takes its locks one by one, in the order of its rows, up to that one. PREPARE TRANSACTION turns spans into single locks.
 
 There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new

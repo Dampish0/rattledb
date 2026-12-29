@@ -25,6 +25,34 @@ pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &Bt
 /// Made leaves of a tree that is still to be filled.
 pub(crate) type ReadyLeaves = std::collections::VecDeque<(u32, Built)>;
 
+/// The leaves of an index that is written as a whole with many new pairs, made
+/// before anybody had a lock.
+pub(crate) struct Ahead {
+    /// The first block that the file had not, and the pairs that were there.
+    pub first: u32,
+    pub old: Vec<btree::NewPair>,
+    pub leaves: Vec<btree::Made>,
+    /// The record of each of them.
+    pub frames: Vec<PageFrame>,
+}
+
+/// Logs leaves whose records are made, and the pages above them.
+pub(crate) struct Logging<'a> {
+    pub building: Building<'a>,
+    pub frames: std::vec::IntoIter<PageFrame>,
+}
+
+impl NewPages for Logging<'_> {
+    fn append(&mut self, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> { self.building.append(rel, n, op) }
+
+    fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError> { self.building.leaves(rel, leaves) }
+
+    fn made(&mut self, rel: u32, block: u32) -> Result<u64, SqlError> {
+        let frame = self.frames.next().ok_or_else(corrupt)?;
+        self.building.log(rel, block, &frame)
+    }
+}
+
 /// Logs the pages of a new index.
 pub(super) struct Building<'a> {
     pub db: &'a Shared,

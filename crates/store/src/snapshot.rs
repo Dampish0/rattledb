@@ -66,6 +66,9 @@ pub enum Edit {
     Erase(u32, Arc<crate::Erasure>),
     /// All rows of a heap that has just been cleared. Only private sets hold this.
     Block(u32, Arc<crate::Block>),
+    /// Many new rows of a heap, with the pairs of all its indexes. Only
+    /// private sets hold this.
+    Bulk(u32, Arc<crate::Bulk>),
     /// A new empty heap, or a new empty index. Only private sets hold this
     /// and the two below: the installer's image reads the store instead.
     Create(u32),
@@ -90,7 +93,7 @@ pub enum Edit {
 
 impl Edit {
     pub(crate) fn relation(&self) -> u32 {
-        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Erase(r,_) | Edit::Block(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Erase(r,_) | Edit::Block(r,_) | Edit::Bulk(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
             | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Filled(r,_) | Edit::Define(r,..) => *r }
     }
 }
@@ -317,6 +320,7 @@ impl Image {
                 self.charge(weight,limit)?;
             }
             Edit::Erase(rel,gone) => self.erase(*rel,gone,limit)?,
+            Edit::Bulk(rel,new) => self.lay(*rel,&mut new.fresh(),limit)?,
             Edit::Block(rel,new) => {
                 let mut parts = new.parts().to_vec();
                 for part in &mut parts {
@@ -470,7 +474,7 @@ impl Image {
     fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
         if edits.len() < FEW {
             for (_,edit) in edits {
-                if !known || matches!(edit,Edit::Fill(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
+                if !known || matches!(edit,Edit::Fill(..) | Edit::Bulk(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
                 else { self.touch(edit.relation()); }
             }
             return Ok(());
@@ -481,7 +485,7 @@ impl Image {
         for part in edits.chunks(TOGETHER) {
             for (_,edit) in part {
                 let rel = edit.relation();
-                if known && !matches!(edit,Edit::Fill(..)) && !self.sizes.contains_key(&rel) { self.touch(rel); continue; }
+                if known && !matches!(edit,Edit::Fill(..) | Edit::Bulk(..)) && !self.sizes.contains_key(&rel) { self.touch(rel); continue; }
                 match edit {
                     Edit::Row(_,Some(tid),None) => {
                         self.add(&mut rows,&mut pairs,limit)?;
@@ -898,7 +902,7 @@ impl SnapshotGuard {
     /// Whether an index has none of `keys`, which are in order. New keys
     /// mostly lie between two old ones or after them all, so one look goes
     /// for many.
-    pub(crate) fn lacks(&self, index: u32, keys: &[&Vec<u8>]) -> Result<bool,SqlError> {
+    pub(crate) fn lacks(&self, index: u32, keys: &[&[u8]]) -> Result<bool,SqlError> {
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(true); };
         let mut left = keys;
         while let Some(first) = left.first() {
@@ -906,9 +910,9 @@ impl SnapshotGuard {
             let mut found = false;
             index.pairs.walk(Some(&(Key::of(first),(0,0))),false,|((k,_),_)| {
                 let k = k.as_slice();
-                if k < first.as_slice() { return Ok(true); }
-                before = left.partition_point(|key| key.as_slice() < k);
-                found = left.get(before).map_or(false,|key| key.as_slice() == k);
+                if k < *first { return Ok(true); }
+                before = left.partition_point(|key| *key < k);
+                found = left.get(before).map_or(false,|key| *key == k);
                 Ok(false)
             })?;
             if found { return Ok(false); }

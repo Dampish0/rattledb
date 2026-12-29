@@ -1,0 +1,913 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP TABLE IF EXISTS bi_part, bi, bi2, bi3, bif, bil, bip, bis, bix, bilog CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+CREATE TABLE bi (id int PRIMARY KEY, a int, u int, name text, d int DEFAULT 5, CONSTRAINT bi_a_low CHECK (a < 1000));
+--
+tag: CREATE TABLE
+
+=== #3 (line 6)
+CREATE INDEX bi_a ON bi (a DESC, name);
+--
+tag: CREATE INDEX
+
+=== #4 (line 7)
+CREATE UNIQUE INDEX bi_u ON bi (u) INCLUDE (d);
+--
+tag: CREATE INDEX
+
+=== #5 (line 8)
+CREATE TABLE bi2 (LIKE bi INCLUDING ALL);
+--
+tag: CREATE TABLE
+
+=== #6 (line 9)
+INSERT INTO bi2 SELECT i, i * 7 % 1000, CASE WHEN i % 3 > 0 THEN i END, 'Name ' || i FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #7 (line 10)
+SELECT count(*), sum(id), sum(a), count(u), sum(d), max(name) FROM bi2;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | sum (int8 20) | max (text 25)
+row: 12000 | 72006000 | 5994000 | 8000 | 60000 | Name 9999
+tag: SELECT 1
+
+=== #8 (line 11)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #9 (line 12)
+INSERT INTO bi SELECT * FROM bi2 ORDER BY a, id DESC;
+--
+tag: INSERT 0 12000
+transaction status: T
+
+=== #10 (line 13)
+SELECT count(*), sum(id), sum(a), count(u), sum(d) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | sum (int8 20)
+row: 12000 | 72006000 | 5994000 | 8000 | 60000
+tag: SELECT 1
+transaction status: T
+
+=== #11 (line 14)
+SET LOCAL enable_seqscan = off;
+--
+tag: SET
+transaction status: T
+
+=== #12 (line 15)
+SELECT count(*), min(id), max(id) FROM bi WHERE a BETWEEN 100 AND 300;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23)
+row: 2412 | 15 | 11900
+tag: SELECT 1
+transaction status: T
+
+=== #13 (line 16)
+SELECT id, a, u, d, name FROM bi WHERE id BETWEEN 9995 AND 10003 ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | u (int4 23) | d (int4 23) | name (text 25)
+row: 9995 | 965 | 9995 | 5 | Name 9995
+row: 9996 | 972 | NULL | 5 | Name 9996
+row: 9997 | 979 | 9997 | 5 | Name 9997
+row: 9998 | 986 | 9998 | 5 | Name 9998
+row: 9999 | 993 | NULL | 5 | Name 9999
+row: 10000 | 0 | 10000 | 5 | Name 10000
+row: 10001 | 7 | 10001 | 5 | Name 10001
+row: 10002 | 14 | NULL | 5 | Name 10002
+row: 10003 | 21 | 10003 | 5 | Name 10003
+tag: SELECT 9
+transaction status: T
+
+=== #14 (line 17)
+SELECT id FROM bi WHERE u = 11 OR u = 20 ORDER BY id;
+--
+columns: id (int4 23)
+row: 11
+row: 20
+tag: SELECT 2
+transaction status: T
+
+=== #15 (line 18)
+UPDATE bi SET name = 'mine', u = 20000 WHERE id = 7000;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #16 (line 19)
+DELETE FROM bi WHERE id = 7001;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #17 (line 20)
+SELECT id, u, name FROM bi WHERE id BETWEEN 6999 AND 7002 ORDER BY id;
+--
+columns: id (int4 23) | u (int4 23) | name (text 25)
+row: 6999 | NULL | Name 6999
+row: 7000 | 20000 | mine
+row: 7002 | NULL | Name 7002
+tag: SELECT 3
+transaction status: T
+
+=== #18 (line 21)
+COMMIT;
+--
+tag: COMMIT
+
+=== #19 (line 22)
+SELECT count(*), sum(id), sum(a), count(u), sum(d) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20) | sum (int8 20)
+row: 11999 | 71998999 | 5993993 | 7999 | 59995
+tag: SELECT 1
+
+=== #20 (line 23)
+SELECT id, u, name FROM bi WHERE u IN (6998, 7000, 7001, 7003, 20000) ORDER BY id;
+--
+columns: id (int4 23) | u (int4 23) | name (text 25)
+row: 6998 | 6998 | Name 6998
+row: 7000 | 20000 | mine
+row: 7003 | 7003 | Name 7003
+tag: SELECT 3
+
+=== #21 (line 25)
+INSERT INTO bi SELECT i + 20000, 1, i FROM generate_series(1, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_u" [DETAIL: Key (u)=(1) already exists.]
+
+=== #22 (line 26)
+INSERT INTO bi SELECT i + 20000, 1, i + 20000 FROM generate_series(1, 9000) i;
+--
+tag: INSERT 0 9000
+
+=== #23 (line 27)
+INSERT INTO bi SELECT 9000 - i + 20000, 1, NULL FROM generate_series(1, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_pkey" [DETAIL: Key (id)=(28999) already exists.]
+
+=== #24 (line 28)
+INSERT INTO bi SELECT i + 20000, 1, i % 8000 + 20001 FROM generate_series(1, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_pkey" [DETAIL: Key (id)=(20001) already exists.]
+
+=== #25 (line 29)
+INSERT INTO bi SELECT i % 8000 + 30000, i / 8 FROM generate_series(1, 9000) i;
+--
+ERROR 23514 new row for relation "bi" violates check constraint "bi_a_low"
+
+=== #26 (line 30)
+INSERT INTO bi SELECT i % 7000 + 30000, i / 8 FROM generate_series(1, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_pkey" [DETAIL: Key (id)=(30001) already exists.]
+
+=== #27 (line 31)
+INSERT INTO bi SELECT i + 30000, 100 / (i - 8500) FROM generate_series(1, 9000) i;
+--
+ERROR 22012 division by zero
+
+=== #28 (line 32)
+INSERT INTO bi SELECT CASE WHEN i = 8500 THEN 3000000000 ELSE i + 30000 END, 1, CASE WHEN i = 8400 THEN 7 END FROM generate_series(1, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_u" [DETAIL: Key (u)=(7) already exists.]
+
+=== #29 (line 33)
+INSERT INTO bi SELECT CASE WHEN i = 8400 THEN 3000000000 ELSE i + 30000 END, 1, CASE WHEN i = 8500 THEN 7 END FROM generate_series(1, 9000) i;
+--
+ERROR 22003 integer out of range
+
+=== #30 (line 34)
+INSERT INTO bi SELECT nullif(i, 6000) + 30000 FROM generate_series(1, 9000) i;
+--
+ERROR 23502 null value in column "id" of relation "bi" violates not-null constraint
+
+=== #31 (line 35)
+SELECT count(*), sum(id), max(id) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 20999 | 292503499 | 29000
+tag: SELECT 1
+
+=== #32 (line 37)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #33 (line 38)
+TRUNCATE bi;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #34 (line 39)
+INSERT INTO bi SELECT * FROM bi2;
+--
+tag: INSERT 0 12000
+transaction status: T
+
+=== #35 (line 40)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #36 (line 41)
+INSERT INTO bi SELECT id + 20000, a, u + 20000, name FROM bi2;
+--
+tag: INSERT 0 12000
+transaction status: T
+
+=== #37 (line 42)
+SELECT count(*), sum(id) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 24000 | 384012000
+tag: SELECT 1
+transaction status: T
+
+=== #38 (line 43)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #39 (line 44)
+INSERT INTO bi SELECT id + 28000, a, u + 40000, name FROM bi2;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_pkey" [DETAIL: Key (id)=(28001) already exists.]
+transaction status: E
+
+=== #40 (line 45)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #41 (line 46)
+SELECT count(*), sum(id) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 24000 | 384012000
+tag: SELECT 1
+transaction status: T
+
+=== #42 (line 47)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #43 (line 48)
+INSERT INTO bi SELECT id + 15000, a, u + 15000, 'again' FROM bi2 WHERE id <= 5000;
+--
+tag: INSERT 0 5000
+transaction status: T
+
+=== #44 (line 49)
+SELECT count(*), sum(id), count(u) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 17000 | 159508500 | 11334
+tag: SELECT 1
+transaction status: T
+
+=== #45 (line 50)
+DELETE FROM bi WHERE id % 10 <> 0;
+--
+tag: DELETE 15300
+transaction status: T
+
+=== #46 (line 51)
+INSERT INTO bi SELECT id, 1 FROM bi2 WHERE id % 10 <> 0;
+--
+tag: INSERT 0 10800
+transaction status: T
+
+=== #47 (line 52)
+SELECT count(*), sum(id), sum(a), count(u) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 12500 | 80758500 | 852300 | 1134
+tag: SELECT 1
+transaction status: T
+
+=== #48 (line 53)
+COMMIT;
+--
+tag: COMMIT
+
+=== #49 (line 54)
+SELECT count(*), sum(id), sum(a), count(u) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | count (int8 20)
+row: 12500 | 80758500 | 852300 | 1134
+tag: SELECT 1
+
+=== #50 (line 55)
+SELECT id, a, u, name FROM bi WHERE id IN (10, 11, 15010, 15011) ORDER BY id;
+--
+columns: id (int4 23) | a (int4 23) | u (int4 23) | name (text 25)
+row: 10 | 70 | 10 | Name 10
+row: 11 | 1 | NULL | NULL
+row: 15010 | 70 | 15010 | again
+tag: SELECT 3
+
+=== #51 (line 57)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #52 (line 58)
+CREATE TABLE bix (id int PRIMARY KEY, v text);
+--
+tag: CREATE TABLE
+transaction status: T
+
+=== #53 (line 59)
+INSERT INTO bix SELECT id, name FROM bi2;
+--
+tag: INSERT 0 12000
+transaction status: T
+
+=== #54 (line 60)
+CREATE INDEX bix_v ON bix (v);
+--
+tag: CREATE INDEX
+transaction status: T
+
+=== #55 (line 61)
+INSERT INTO bix SELECT id + 20000, name FROM bi2;
+--
+tag: INSERT 0 12000
+transaction status: T
+
+=== #56 (line 62)
+SELECT count(*), sum(id) FROM bix WHERE v = 'Name 77';
+--
+columns: count (int8 20) | sum (int8 20)
+row: 2 | 20154
+tag: SELECT 1
+transaction status: T
+
+=== #57 (line 63)
+COMMIT;
+--
+tag: COMMIT
+
+=== #58 (line 64)
+SELECT count(*), sum(id) FROM bix;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 24000 | 384012000
+tag: SELECT 1
+
+=== #59 (line 65)
+CREATE TABLE bis AS SELECT * FROM bi2;
+--
+tag: SELECT 12000
+
+=== #60 (line 66)
+SELECT count(*), sum(id), sum(a) FROM bis;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 12000 | 72006000 | 5994000
+tag: SELECT 1
+
+=== #61 (line 68)
+INSERT INTO bix SELECT id + 40000, repeat(name, 1 + id % 300) FROM bi2 WHERE id <= 6000 AND length(repeat(name, 1 + id % 300)) < 2000;
+--
+tag: INSERT 0 4521
+
+=== #62 (line 69)
+SELECT count(*), sum(length(v)) FROM bix WHERE id > 40000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 4521 | 4524057
+tag: SELECT 1
+
+=== #63 (line 70)
+DROP INDEX bix_v;
+--
+tag: DROP INDEX
+
+=== #64 (line 71)
+INSERT INTO bix SELECT id + 60000, CASE WHEN id = 3000 THEN (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 2000) i) ELSE name END FROM bi2 WHERE id <= 5000;
+--
+tag: INSERT 0 5000
+
+=== #65 (line 72)
+SELECT count(*), sum(length(v)) FROM bix WHERE id > 60000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5000 | 107884
+tag: SELECT 1
+
+=== #66 (line 73)
+SELECT length(v), md5(v) FROM bix WHERE id = 63000;
+--
+columns: length (int4 23) | md5 (text 25)
+row: 64000 | d75cbef011067d060dabd80f63878c5f
+tag: SELECT 1
+
+=== #67 (line 75)
+DROP TABLE bis;
+--
+tag: DROP TABLE
+
+=== #68 (line 76)
+CREATE TABLE bis (id serial PRIMARY KEY, v int, w int GENERATED ALWAYS AS (v * 2) STORED);
+--
+tag: CREATE TABLE
+
+=== #69 (line 77)
+CREATE UNIQUE INDEX ON bis (v);
+--
+tag: CREATE INDEX
+
+=== #70 (line 78)
+INSERT INTO bis (v) SELECT id FROM bi2 ORDER BY id;
+--
+tag: INSERT 0 12000
+
+=== #71 (line 79)
+SELECT count(*), min(id), max(id), sum(w), count(*) FILTER (WHERE id = v) FROM bis;
+--
+columns: count (int8 20) | min (int4 23) | max (int4 23) | sum (int8 20) | count (int8 20)
+row: 12000 | 1 | 12000 | 144012000 | 12000
+tag: SELECT 1
+
+=== #72 (line 80)
+WITH new AS (INSERT INTO bis (v) SELECT id + 20000 FROM bi2 ORDER BY id RETURNING id, v, w) SELECT count(*), sum(v), sum(w) FROM new;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 12000 | 312006000 | 624012000
+tag: SELECT 1
+
+=== #73 (line 81)
+INSERT INTO bis (v) SELECT id FROM bi2 ON CONFLICT DO NOTHING;
+--
+tag: INSERT 0 0
+
+=== #74 (line 82)
+INSERT INTO bis (v) SELECT id + 30000 FROM bi2 ON CONFLICT (v) DO UPDATE SET v = -excluded.v;
+--
+tag: INSERT 0 12000
+
+=== #75 (line 83)
+SELECT count(*), sum(v), count(*) FILTER (WHERE v < 0) FROM bis;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20)
+row: 34000 | 630015000 | 2000
+tag: SELECT 1
+
+=== #76 (line 85)
+CREATE TABLE bil (id int, k int, UNIQUE NULLS NOT DISTINCT (k));
+--
+tag: CREATE TABLE
+
+=== #77 (line 86)
+INSERT INTO bil SELECT i, nullif(i, 5000) FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #78 (line 87)
+INSERT INTO bil SELECT i, NULL FROM generate_series(1, 3000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bil_k_key" [DETAIL: Key (k)=(null) already exists.]
+
+=== #79 (line 88)
+INSERT INTO bil SELECT i, nullif(i, 7500) FROM generate_series(6001, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bil_k_key" [DETAIL: Key (k)=(null) already exists.]
+
+=== #80 (line 89)
+SELECT count(*), count(k) FROM bil;
+--
+columns: count (int8 20) | count (int8 20)
+row: 6000 | 5999
+tag: SELECT 1
+
+=== #81 (line 90)
+CREATE UNIQUE INDEX ON bil ((id + 1)) WHERE id < 4000;
+--
+tag: CREATE INDEX
+
+=== #82 (line 91)
+INSERT INTO bil SELECT i, i FROM generate_series(10000, 14000) i;
+--
+tag: INSERT 0 4001
+
+=== #83 (line 92)
+INSERT INTO bil SELECT 18000 - i, i FROM generate_series(14001, 18000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bil_expr_idx" [DETAIL: Key ((id + 1))=(4000) already exists.]
+
+=== #84 (line 93)
+SELECT count(*), count(k) FROM bil;
+--
+columns: count (int8 20) | count (int8 20)
+row: 10001 | 10000
+tag: SELECT 1
+
+=== #85 (line 94)
+CREATE TABLE bip (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+--
+tag: CREATE TABLE
+
+=== #86 (line 95)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #87 (line 96)
+INSERT INTO bip SELECT i % 5000 FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+transaction status: T
+
+=== #88 (line 97)
+DELETE FROM bip WHERE ctid IN (SELECT max(ctid) FROM bip GROUP BY id HAVING count(*) > 1);
+--
+tag: DELETE 1000
+transaction status: T
+
+=== #89 (line 98)
+COMMIT;
+--
+tag: COMMIT
+
+=== #90 (line 99)
+INSERT INTO bip SELECT i % 5000 + 10000 FROM generate_series(1, 6000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bip_id_key" [DETAIL: Key (id)=(10001) already exists.]
+
+=== #91 (line 100)
+SELECT count(*), count(DISTINCT id) FROM bip;
+--
+columns: count (int8 20) | count (int8 20)
+row: 5000 | 5000
+tag: SELECT 1
+
+=== #92 (line 102)
+CREATE TABLE bif (id int PRIMARY KEY, p int REFERENCES bi2);
+--
+tag: CREATE TABLE
+
+=== #93 (line 103)
+INSERT INTO bif SELECT i, i FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+
+=== #94 (line 104)
+INSERT INTO bif SELECT i, i + 4000 FROM generate_series(5001, 10000) i;
+--
+ERROR 23503 insert or update on table "bif" violates foreign key constraint "bif_p_fkey"
+
+=== #95 (line 105)
+SELECT count(*), sum(p) FROM bif;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 5000 | 12502500
+tag: SELECT 1
+
+=== #96 (line 106)
+CREATE TABLE bilog (op text, n bigint, s bigint);
+--
+tag: CREATE TABLE
+
+=== #97 (line 107)
+CREATE FUNCTION bi_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO bilog SELECT TG_OP, count(*), sum(id) FROM new_rows; RETURN NULL; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #98 (line 108)
+CREATE TRIGGER bi_all AFTER INSERT ON bif REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION bi_note();
+--
+tag: CREATE TRIGGER
+
+=== #99 (line 109)
+INSERT INTO bif SELECT i, 1 FROM generate_series(20001, 26000) i;
+--
+tag: INSERT 0 6000
+
+=== #100 (line 110)
+SELECT * FROM bilog;
+--
+columns: op (text 25) | n (int8 20) | s (int8 20)
+row: INSERT | 6000 | 138003000
+tag: SELECT 1
+
+=== #101 (line 111)
+CREATE FUNCTION bi_one() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id % 1000 = 0 THEN INSERT INTO bilog VALUES ('row', NEW.id, (SELECT count(*) FROM bif WHERE id > 30000)); END IF; RETURN NEW; END $$;
+--
+tag: CREATE FUNCTION
+
+=== #102 (line 112)
+CREATE TRIGGER bi_each AFTER INSERT ON bif FOR EACH ROW EXECUTE FUNCTION bi_one();
+--
+tag: CREATE TRIGGER
+
+=== #103 (line 113)
+INSERT INTO bif SELECT i, 2 FROM generate_series(30001, 34000) i;
+--
+tag: INSERT 0 4000
+
+=== #104 (line 114)
+SELECT * FROM bilog ORDER BY op, n;
+--
+columns: op (text 25) | n (int8 20) | s (int8 20)
+row: INSERT | 4000 | 128002000
+row: INSERT | 6000 | 138003000
+row: row | 31000 | 4000
+row: row | 32000 | 4000
+row: row | 33000 | 4000
+row: row | 34000 | 4000
+tag: SELECT 6
+
+=== #105 (line 116)
+CREATE TABLE bi3 (id int, n int);
+--
+tag: CREATE TABLE
+
+=== #106 (line 117)
+CREATE INDEX ON bi3 (id);
+--
+tag: CREATE INDEX
+
+=== #107 (line 118)
+INSERT INTO bi3 SELECT i, i FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #108 (line 119)
+INSERT INTO bi3 SELECT id + 3000, (SELECT count(*) FROM bi3) FROM bi3;
+--
+tag: INSERT 0 3000
+
+=== #109 (line 120)
+SELECT count(*), sum(id), max(n) FROM bi3;
+--
+columns: count (int8 20) | sum (int8 20) | max (int4 23)
+row: 6000 | 18003000 | 3000
+tag: SELECT 1
+
+=== #110 (line 122)
+-- multi
+DO $$ BEGIN
+  FOR r IN 1..3 LOOP
+    BEGIN
+      INSERT INTO bi SELECT i + 100000 * r, r FROM generate_series(1, 4000) i;
+      IF r = 2 THEN RAISE unique_violation; END IF;
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+  END LOOP;
+END $$;
+-- end
+--
+tag: DO
+
+=== #111 (line 132)
+SELECT a, count(*), sum(id) FROM bi WHERE id > 100000 GROUP BY a ORDER BY a;
+--
+columns: a (int4 23) | count (int8 20) | sum (int8 20)
+row: 1 | 4000 | 408002000
+row: 3 | 4000 | 1208002000
+tag: SELECT 2
+
+=== #112 (line 134)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #113 (line 135)
+DECLARE before CURSOR FOR SELECT id, a FROM bi WHERE id > 101000 ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #114 (line 136)
+DECLARE plain SCROLL CURSOR FOR SELECT count(*) FROM bi WHERE id > 101000;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #115 (line 137)
+FETCH 2 FROM before;
+--
+columns: id (int4 23) | a (int4 23)
+row: 101001 | 1
+row: 101002 | 1
+tag: FETCH 2
+transaction status: T
+
+=== #116 (line 138)
+INSERT INTO bi SELECT i + 500000, 1 FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+transaction status: T
+
+=== #117 (line 139)
+FETCH FROM plain;
+--
+columns: count (int8 20)
+row: 7000
+tag: FETCH 1
+transaction status: T
+
+=== #118 (line 140)
+MOVE FORWARD ALL FROM before;
+--
+tag: MOVE 6998
+transaction status: T
+
+=== #119 (line 141)
+FETCH BACKWARD 1 FROM before;
+--
+columns: id (int4 23) | a (int4 23)
+row: 304000 | 3
+tag: FETCH 1
+transaction status: T
+
+=== #120 (line 142)
+SELECT count(*) FROM bi WHERE id > 101000;
+--
+columns: count (int8 20)
+row: 12000
+tag: SELECT 1
+transaction status: T
+
+=== #121 (line 143)
+COMMIT;
+--
+tag: COMMIT
+
+=== #122 (line 144)
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+--
+tag: BEGIN
+transaction status: T
+
+=== #123 (line 145)
+SELECT count(*) FROM bi WHERE id > 500000;
+--
+columns: count (int8 20)
+row: 5000
+tag: SELECT 1
+transaction status: T
+
+=== #124 (line 146)
+INSERT INTO bi SELECT i + 510000, 1 FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+transaction status: T
+
+=== #125 (line 147)
+UPDATE bi SET a = 2 WHERE id BETWEEN 510001 AND 510003;
+--
+tag: UPDATE 3
+transaction status: T
+
+=== #126 (line 148)
+SELECT a, count(*) FROM bi WHERE id > 500000 GROUP BY a ORDER BY a;
+--
+columns: a (int4 23) | count (int8 20)
+row: 1 | 9997
+row: 2 | 3
+tag: SELECT 2
+transaction status: T
+
+=== #127 (line 149)
+COMMIT;
+--
+tag: COMMIT
+
+=== #128 (line 150)
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+--
+tag: BEGIN
+transaction status: T
+
+=== #129 (line 151)
+INSERT INTO bi SELECT i + 520000, 1 FROM generate_series(1, 5000) i;
+--
+tag: INSERT 0 5000
+transaction status: T
+
+=== #130 (line 152)
+INSERT INTO bi SELECT i + 520000, 1 FROM generate_series(5000, 9000) i;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_pkey" [DETAIL: Key (id)=(525000) already exists.]
+transaction status: E
+
+=== #131 (line 153)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #132 (line 154)
+SELECT count(*), sum(id) FROM bi WHERE id > 500000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 10000 | 5075005000
+tag: SELECT 1
+
+=== #133 (line 155)
+CREATE TEMP TABLE bi_temp (LIKE bi INCLUDING ALL) ON COMMIT PRESERVE ROWS;
+--
+tag: CREATE TABLE
+
+=== #134 (line 156)
+INSERT INTO bi_temp SELECT * FROM bi WHERE id > 500000 ORDER BY id;
+--
+tag: INSERT 0 10000
+
+=== #135 (line 157)
+INSERT INTO bi_temp SELECT * FROM bi WHERE id > 514000 ORDER BY id;
+--
+ERROR 23505 duplicate key value violates unique constraint "bi_temp_pkey" [DETAIL: Key (id)=(514001) already exists.]
+
+=== #136 (line 158)
+SELECT count(*), sum(id) FROM bi_temp;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 10000 | 5075005000
+tag: SELECT 1
+
+=== #137 (line 159)
+CREATE TABLE bi_part (id int, a int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+--
+tag: CREATE TABLE
+
+=== #138 (line 160)
+CREATE TABLE bi_part1 PARTITION OF bi_part FOR VALUES FROM (0) TO (507000);
+--
+tag: CREATE TABLE
+
+=== #139 (line 161)
+CREATE TABLE bi_part2 PARTITION OF bi_part FOR VALUES FROM (507000) TO (600000);
+--
+tag: CREATE TABLE
+
+=== #140 (line 162)
+INSERT INTO bi_part SELECT id, a FROM bi WHERE id > 500000 ORDER BY id DESC;
+--
+tag: INSERT 0 10000
+
+=== #141 (line 163)
+INSERT INTO bi_part1 SELECT i, 0 FROM generate_series(1, 3000) i;
+--
+tag: INSERT 0 3000
+
+=== #142 (line 164)
+INSERT INTO bi_part2 SELECT i, 0 FROM generate_series(506000, 509000) i;
+--
+ERROR 23514 new row for relation "bi_part2" violates partition constraint
+
+=== #143 (line 165)
+SELECT tableoid::regclass, count(*), sum(id) FROM bi_part GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: bi_part1 | 8000 | 2517004000
+row: bi_part2 | 5000 | 2562502500
+tag: SELECT 2
+
+=== #144 (line 166)
+VACUUM bi;
+--
+tag: VACUUM
+
+=== #145 (line 167)
+REINDEX TABLE bi;
+--
+tag: REINDEX
+
+=== #146 (line 168)
+SELECT count(*), sum(id), sum(a) FROM bi;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 30500 | 6771767500 | 878303
+tag: SELECT 1
+
+=== #147 (line 170)
+DROP TABLE bi_temp, bi_part, bi, bi2, bi3, bif, bil, bip, bis, bix, bilog CASCADE;
+--
+tag: DROP TABLE
+
+=== #148 (line 171)
+DROP FUNCTION bi_note, bi_one;
+--
+tag: DROP FUNCTION

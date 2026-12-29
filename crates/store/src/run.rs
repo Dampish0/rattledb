@@ -140,15 +140,20 @@ pub(crate) fn built(to: Target, job: &(u32, Part<'_>)) -> Built {
     Ok((image, frame))
 }
 
-fn share<J, T>(to: Target, jobs: &[J], make: fn(Target, &J) -> T, slots: &mut [Option<T>]) {
+fn share<A: Copy, J, T>(to: A, jobs: &[J], make: fn(A, &J) -> T, slots: &mut [Option<T>]) {
     for (job, slot) in jobs.iter().zip(slots) { *slot = Some(make(to, job)); }
 }
 
 /// Make new pages of a file, one for each job. Most of the work is their
 /// checksums, and packing them, so the helpers take a share each.
 pub(crate) fn build<J: Sync, T: Send>(with: Making, file: u32, work: &[J], make: fn(Target, &J) -> T) -> Vec<T> {
-    let to = Target { file, packs: with.packs };
-    let shares = with.helpers.min(work.len() / SHARE).saturating_add(1);
+    divided(with.helpers, SHARE, Target { file, packs: with.packs }, work, make)
+}
+
+/// The same for any work, of which `least` jobs are worth another thread.
+/// All of them are told `to`.
+pub(crate) fn divided<A: Copy + Send, J: Sync, T: Send>(helpers: usize, least: usize, to: A, work: &[J], make: fn(A, &J) -> T) -> Vec<T> {
+    let shares = helpers.min(work.len() / least.max(1)).saturating_add(1);
     let size = work.len().div_ceil(shares).max(1);
     let mut made: Vec<Option<T>> = Vec::with_capacity(work.len());
     for _ in work { made.push(None); }
@@ -268,13 +273,13 @@ impl Txn {
         new.sort_by(|a, b| a.0.bytes().cmp(b.0.bytes()));
         let (phys, tree) = self.tree(rel)?;
         let new = Sorted::new(phys, tree.specification(), new)?;
-        self.pair_sorted(rel, new, Default::default(), true)
+        self.pair_sorted(rel, new, None, true)
     }
 
-    /// The same for pairs in the order of the index. `ready` has leaves for
-    /// them in case that it is written as a whole. Without `journal` the
+    /// The same for pairs in the order of the index. `ahead` has leaves for
+    /// them if it was to be written as a whole. Without `journal` the
     /// caller tells the image about them.
-    pub(crate) fn pair_sorted(&mut self, rel: u32, run: Sorted, ready: crate::index::ReadyLeaves, journal: bool)
+    pub(crate) fn pair_sorted(&mut self, rel: u32, run: Sorted, ahead: Option<crate::index::Ahead>, journal: bool)
         -> Result<bool, SqlError> {
         if !run.distinct { return Ok(false); }
         let (_, tree) = self.tree(rel)?;
@@ -283,25 +288,45 @@ impl Txn {
         // its last page is there, the index has none of them, and taking back
         // a missing pair is harmless.
         let few = run.pairs.len() / FEW;
-        let whole = run.pairs.len() >= BUILD && tree.room_to_fill(few)?.is_some();
+        let whole = run.pairs.len() >= BUILD && (ahead.is_some() || tree.room_to_fill(few)?.is_some());
         let db = self.shared()?;
         let mut left = run.pairs.as_slice();
+        let mut counts = Vec::with_capacity(run.parts.len());
         for Portion { count, undo, from } in run.parts {
             let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
             left = rest;
             let mut s = db.lock()?;
             let prev = self.last;
-            let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
+            let record = Record::new(self.xid, prev, Kind::Logical { payload: undo });
+            let (start, end) = db.wal.append_at(&record)?;
+            let Kind::Logical { payload: undo } = record.kind else { return Err(corrupt()); };
             self.last = end;
-            self.steps.push(Step::pairs(start, prev, Arc::new(undo), KeySource::Each(from)));
+            self.steps.push(Step::pairs(start, prev, Arc::new(undo), from));
             s.active = Some((self.xid, self.last));
             if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+            counts.push(count);
         }
         if journal { self.note_pairs(rel, &run.pairs)?; }
         if whole {
             let mut s = db.lock()?;
             let helpers = self.helpers;
-            return tree.fill(&run.pairs, few, &mut crate::index::Building { db: &db, state: &mut s, helpers, ready, check: &mut || Ok(()) });
+            let mut ready = crate::index::ReadyLeaves::new();
+            if let Some(crate::index::Ahead { first, old, mut leaves, frames }) = ahead {
+                let building = crate::index::Building { db: &db, state: &mut s, helpers, ready: Default::default(), check: &mut || Ok(()) };
+                let mut pages = crate::index::Logging { building, frames: frames.into_iter() };
+                if tree.refill(first, &old, &mut leaves, &mut pages)? { return Ok(true); }
+                // Others have written to it. Some of the leaves may still be right.
+                for (made, frame) in leaves.into_iter().zip(pages.frames) { ready.push_back((made.block(), Ok((made.into_page(), frame)))); }
+            }
+            if tree.room_to_fill(few)?.is_some() {
+                return tree.fill(&run.pairs, few, &mut crate::index::Building { db: &db, state: &mut s, helpers, ready, check: &mut || Ok(()) });
+            }
+            let mut left = run.pairs.as_slice();
+            for count in counts {
+                let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+                left = rest;
+                if !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+            }
         }
         Ok(true)
     }
@@ -316,14 +341,86 @@ pub(crate) struct Sorted {
     distinct: bool,
 }
 
+/// How many of these pairs one undo record takes.
+fn portion(left: &[NewPair]) -> usize {
+    let mut size = 0usize;
+    left.iter().take(TOGETHER).take_while(|p| {
+        size = size.saturating_add(p.bytes().len()).saturating_add(2);
+        size <= KEYS
+    }).count().max(1)
+}
+
 /// The pairs that one record has.
 struct Portion {
     count: usize,
     undo: Vec<u8>,
-    from: Vec<(Tid, Arc<Vec<Value>>)>,
+    from: KeySource,
+}
+
+impl Portion {
+    /// The same for rows that are somewhere else.
+    fn moved(self, find: &dyn Fn(Tid) -> Result<Tid, SqlError>) -> Result<KeySource, SqlError> {
+        Ok(match self.from {
+            KeySource::Rows(columns) => KeySource::Rows(columns),
+            KeySource::Each(all) => {
+                let mut new = Vec::with_capacity(all.len());
+                for (tid, values) in all { new.push((find(tid)?, values)); }
+                KeySource::Each(new)
+            }
+        })
+    }
 }
 
 impl Sorted {
+    /// Of pairs in order that have their undo records already.
+    pub(crate) fn of(made: Vec<crate::bulk::Placed>) -> Result<Sorted, SqlError> {
+        let mut pairs = Vec::with_capacity(made.iter().fold(0usize, |n, m| n.saturating_add(m.0.len())));
+        let mut parts = Vec::with_capacity(made.len());
+        for (some, undo, from) in made {
+            parts.push(Portion { count: some.len(), undo, from });
+            pairs.extend(some);
+        }
+        let distinct = btree::distinct(&pairs)?;
+        Ok(Sorted { pairs, parts, distinct })
+    }
+
+    /// The same pairs in the order of the index, if the addresses of their
+    /// rows don't rise as they were expected to.
+    pub(crate) fn again(self, phys: u32, spec: &btree::Spec, columns: &Arc<Vec<usize>>) -> Result<Sorted, SqlError> {
+        let mut pairs = self.pairs;
+        pairs.sort_by(|a, b| a.bytes().cmp(b.bytes()));
+        let mut parts = Vec::new();
+        let mut left = pairs.as_slice();
+        while !left.is_empty() {
+            let count = portion(left);
+            let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
+            let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
+            parts.push(Portion { count, undo, from: KeySource::Rows(columns.clone()) });
+        }
+        let distinct = btree::distinct(&pairs)?;
+        Ok(Sorted { pairs, parts, distinct })
+    }
+
+    /// The same pairs for rows that are where `find` says, in the same order.
+    pub(crate) fn moved(self, phys: u32, spec: &btree::Spec, find: &dyn Fn(Tid) -> Result<Tid, SqlError>) -> Result<Sorted, SqlError> {
+        let mut pairs = Vec::with_capacity(self.pairs.len());
+        for pair in self.pairs {
+            let to = find(pair.parts()?.1)?;
+            pairs.push(pair.moved(to));
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        let mut left = pairs.as_slice();
+        for part in self.parts {
+            let count = part.count;
+            let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
+            left = rest;
+            let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
+            parts.push(Portion { count, undo, from: part.moved(find)? });
+        }
+        Ok(Sorted { pairs, parts, distinct: self.distinct })
+    }
+
     pub(crate) fn new(phys: u32, spec: &btree::Spec, run: Vec<Pair>) -> Result<Sorted, SqlError> {
         let mut all = Vec::with_capacity(run.len());
         let mut from = Vec::with_capacity(run.len());
@@ -335,24 +432,15 @@ impl Sorted {
         let mut from = from.into_iter();
         let mut left = all.as_slice();
         while !left.is_empty() {
-            let mut size = 0usize;
-            let count = left.iter().take(TOGETHER).take_while(|p| {
-                size = size.saturating_add(p.bytes().len()).saturating_add(2);
-                size <= KEYS
-            }).count().max(1);
+            let count = portion(left);
             let (some, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
             left = rest;
             let undo = crate::index::run(phys, spec, some.iter().map(|p| p.bytes()))?;
-            parts.push(Portion { count, undo, from: from.by_ref().take(count).collect() });
+            parts.push(Portion { count, undo, from: KeySource::Each(from.by_ref().take(count).collect()) });
         }
         let distinct = btree::distinct(&all)?;
         Ok(Sorted { pairs: all, parts, distinct })
     }
 
     pub(crate) fn pairs(&self) -> &[NewPair] { &self.pairs }
-
-    /// The pairs with where their rows are.
-    pub(crate) fn apart(self) -> impl Iterator<Item = Pair> {
-        self.pairs.into_iter().zip(self.parts.into_iter().flat_map(|p| p.from)).map(|(p, (tid, values))| (p, tid, values))
-    }
 }

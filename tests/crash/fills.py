@@ -11,6 +11,7 @@ import itertools
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -233,13 +234,22 @@ class Work:
 
     def run(self):
         try:
-            with self.server.connect() as conn:
+            with self.connect() as conn:
                 self.write(conn)
         except (Gone, ConnectionError, OSError):
             pass
         except BaseException as e:
             print("the last statements:", *self.said[-25:], sep="\n    ", flush=True)
             self.error = e
+
+    def connect(self):
+        try:
+            return self.server.connect()
+        except RuntimeError as e:
+            # The kill can come between two sessions. Any other end is an error.
+            if self.server.process.poll() == -signal.SIGKILL:
+                raise Gone(str(e))
+            raise
 
     def say(self, conn, sql):
         self.said.append(sql)
@@ -259,7 +269,7 @@ class Work:
                 wrong = seen.differs(reader, False)
                 assert not wrong, "an old snapshot: " + wrong
             if rng.random() < .15 and len(old) < 3:
-                reader = self.server.connect()
+                reader = self.connect()
                 old.append((reader, self.model))
                 ask(reader, f"begin isolation level repeatable read; select count(*) from {self.model.name}")
             if rng.random() < .15:

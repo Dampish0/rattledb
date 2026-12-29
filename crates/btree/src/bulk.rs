@@ -53,6 +53,9 @@ impl Leaf<'_> {
         }
     }
 
+    /// The same with what a tree has to know of it.
+    pub fn made(&self) -> Result<Made, SqlError> { Ok(Made { edge: self.edge()?, page: self.page()? }) }
+
     /// Whether this is the page.
     pub fn is(&self, page: &Page) -> bool {
         let Body::Pairs(pairs) = self.body else { return false; };
@@ -74,6 +77,24 @@ pub trait NewPages {
     /// Makes the leaves, logs each as an `InitLeaf` in their order, and
     /// returns the pages with the ends of their records.
     fn leaves(&mut self, rel: u32, leaves: &[Leaf<'_>]) -> Result<Vec<(Box<Page>, u64)>, SqlError>;
+
+    /// Logs the next leaf of those that `refill` gets, which has this block.
+    /// Returns where its record ends.
+    fn made(&mut self, _rel: u32, _block: u32) -> Result<u64, SqlError> { Err(internal()) }
+}
+
+/// A leaf that `outline` gave and its page, which `refill` puts into a tree.
+pub struct Made {
+    edge: Edge,
+    page: Box<Page>,
+}
+
+impl Made {
+    pub fn block(&self) -> u32 { self.edge.block }
+
+    pub fn page(&self) -> &Page { &self.page }
+
+    pub fn into_page(self) -> Box<Page> { self.page }
 }
 
 /// A leaf of a new tree that was made elsewhere and is in the log.
@@ -135,7 +156,7 @@ pub fn distinct(pairs: &[NewPair]) -> Result<bool, SqlError> {
 
 /// The pairs of a small tree and many new `distinct` ones as one list. None
 /// if a pair is in both or a key is there twice that must not be.
-fn merged<'a>(old: &'a [NewPair], new: &'a [NewPair]) -> Result<Option<Vec<(&'a [u8], Tid)>>, SqlError> {
+pub fn merged<'a>(old: &'a [NewPair], new: &'a [NewPair]) -> Result<Option<Vec<(&'a [u8], Tid)>>, SqlError> {
     let mut all: Vec<(&[u8], Tid)> = Vec::with_capacity(old.len().saturating_add(new.len()));
     let mut rest = new;
     for o in old {
@@ -237,15 +258,49 @@ impl Btree {
         };
         let Some(all) = merged(&old, pairs)? else { return Ok(false); };
         self.build(*lock, all.into_iter().map(|(k, tid)| (k, tid, false)), None, pages)?;
-        // A crash in here loses these blocks until the index is rebuilt.
+        self.give_up(&blocks, *lock, pages)?;
+        Ok(true)
+    }
+
+    /// `fill` with the leaves that `outline` gave for what `room_to_fill` said,
+    /// the first block and the pairs that were there, `merged` with the new
+    /// ones. Whoever holds the tree then has only the pages to log. False, with
+    /// nothing changed, if the tree isn't the same any more.
+    pub fn refill(&self, first: u32, there: &[NewPair], leaves: &mut Vec<Made>, pages: &mut dyn NewPages) -> Result<bool, SqlError> {
+        let lock = self.structure.write().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if leaves.is_empty() || self.pool.files().num_pages(self.rel)?.max(1) != first { return Ok(false); }
+        let Some((old, blocks)) = self.contents(&meta, there.len())? else { return Ok(false); };
+        if old.len() != there.len() || old.iter().zip(there).any(|(a, b)| a.bytes() != b.bytes()) { return Ok(false); }
+        self.reserve_meta()?;
+        let mut level: Vec<Edge> = Vec::with_capacity(leaves.len());
+        for Made { edge, mut page } in leaves.drain(..) {
+            if self.allocate()? != edge.block { return Err(internal()); }
+            if level.last().map_or(false, |last| last.high >= edge.low) {
+                return Err(invalid("bulk input must be strictly sorted by key and TID"));
+            }
+            let end = pages.made(self.rel, edge.block)?;
+            if end <= *lock { return Err(SqlError::new("XX000", "WAL position did not advance".to_string())); }
+            page::set_lsn(&mut page, end);
+            self.pool.put_new(self.rel, edge.block, page)?;
+            level.push(edge);
+        }
+        self.crown(level, meta, *lock, &mut |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op))?;
+        self.give_up(&blocks, *lock, pages)?;
+        Ok(true)
+    }
+
+    /// Make the blocks of the former tree free. A crash in here loses them
+    /// until the index is rebuilt.
+    fn give_up(&self, blocks: &[u32], horizon: u64, pages: &mut dyn NewPages) -> Result<(), SqlError> {
         let mut free = 0;
         let mut append = |r: u32, n: u32, op: &BtreeOp| pages.append(r, n, op);
-        for block in &blocks {
-            self.write(*block, BtreeOp::FullImage(node::free_page(free)?), *lock, &mut append)?;
+        for block in blocks {
+            self.write(*block, BtreeOp::FullImage(node::free_page(free)?), horizon, &mut append)?;
             free = *block;
         }
-        if !blocks.is_empty() { self.write(0, BtreeOp::SetFree { free }, *lock, &mut append)?; }
-        Ok(true)
+        if !blocks.is_empty() { self.write(0, BtreeOp::SetFree { free }, horizon, &mut append)?; }
+        Ok(())
     }
 
     /// Give a tree that never had a page the leaves that `pages` makes. They
