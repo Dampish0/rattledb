@@ -669,10 +669,20 @@ fn free_pages_change_the_metapage_only_while_there_are_any() {
 
 /// Runs do what single edits do, and their records give the same pages.
 #[test]
-fn runs_follow_the_model() {
+fn runs_follow_the_model() { follow("runs", 0); }
+
+/// So they do when several threads share them.
+#[test]
+fn shared_runs_follow_the_model() { follow("shared", 3); }
+
+fn follow(name: &str, helpers: usize) {
     let s = spec(Type::Int4, false);
-    let (tree, log) = start("runs", 16, s.clone());
-    let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+    let (tree, log) = start(name, 16, s.clone());
+    let append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    let insert = |pairs: &[NewPair]| if helpers == 0 { tree.insert_run(pairs, &mut |r, n, op| append(r, n, op)) }
+        else { tree.insert_run_by(pairs, helpers, &append) };
+    let delete = |keys: &[&[u8]]| if helpers == 0 { tree.delete_run(keys, &mut |r, n, op| append(r, n, op)) }
+        else { tree.delete_run_by(keys, helpers, &append) };
     let encoded = |k: i32| s.key(&[Value::Int4(k)]).unwrap();
     let mut seed = 77;
     let mut model = std::collections::BTreeSet::new();
@@ -692,16 +702,16 @@ fn runs_follow_the_model() {
         if random(&mut seed) % 3 < 2 {
             let new: Vec<_> = keys.iter().filter(|k| !model.contains(*k)).copied().collect();
             let pairs: Vec<NewPair> = new.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
-            assert!(tree.insert_run(&pairs, &mut append) == Ok(true));
+            assert!(insert(&pairs) == Ok(true));
             if let Some(p) = pairs.last() {
-                assert!(tree.insert_run(std::slice::from_ref(p), &mut append) == Ok(false));
+                assert!(insert(std::slice::from_ref(p)) == Ok(false));
             }
             model.extend(new);
         } else {
             let gone: Vec<NewPair> = keys.iter().map(|k| NewPair::new(encoded(k.0), (k.1, 7), false)).collect();
             let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
             let known = keys.iter().filter(|k| model.contains(*k)).count();
-            assert!(tree.delete_run(&gone, &mut append) == Ok(known));
+            assert!(delete(&gone) == Ok(known));
             for k in &keys { model.remove(k); }
         }
         tree.check().unwrap();
@@ -857,6 +867,36 @@ fn runs_keep_keys_unique() {
     let null = |n: u32| NewPair::new(s.key(&[Value::Null]).unwrap(), (n, 0), false);
     assert!(tree.insert_run(&[null(1), null(2)], &mut append) == Ok(true));
     tree.check().unwrap();
+}
+
+/// Several threads find the one pair that may not be there, wherever it is.
+#[test]
+fn shared_runs_keep_keys_unique() {
+    let s = spec(Type::Text, true);
+    let (tree, log) = start("shared_alone", 16, s.clone());
+    let append = |r: u32, n: u32, op: &BtreeOp| log.append(r, n, op);
+    let pair = |i: u32, n: u32| NewPair::new(s.key(&wide(i)).unwrap(), (n, 0), true);
+    let sorted = |mut all: Vec<NewPair>| { all.sort_by(|a, b| a.bytes().cmp(b.bytes())); all };
+    let old = sorted((0..3000).map(|i| pair(i * 2, 50)).collect());
+    assert!(tree.insert_run_by(&old, 3, &append) == Ok(true));
+    tree.check().unwrap();
+    for (round, twin) in [0u32, 1, 700, 1499, 2998, 2999].into_iter().enumerate() {
+        for n in [1, 99] {
+            // New keys between the old ones, and one that is there already.
+            let from = round as u32 * 6000 + 10_000;
+            let mut new: Vec<NewPair> = (0..1200).map(|i| pair(from + i, 50)).collect();
+            new.push(pair(twin * 2, n));
+            assert!(tree.insert_run_by(&sorted(new), 3, &append) == Ok(false));
+            tree.check().unwrap();
+            let mut gone: Vec<NewPair> = (0..1200).map(|i| pair(from + i, 50)).collect();
+            gone = sorted(gone);
+            let gone: Vec<&[u8]> = gone.iter().map(|p| p.bytes()).collect();
+            tree.delete_run_by(&gone, 3, &append).unwrap();
+        }
+    }
+    let mut count = 0;
+    tree.range(Unbounded, Unbounded, Forward, |_, _| { count += 1; Ok(true) }).unwrap();
+    assert!(count == old.len());
 }
 
 /// An edit of the stored bytes gives the page that redo gives.

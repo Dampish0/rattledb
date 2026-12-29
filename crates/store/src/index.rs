@@ -7,19 +7,63 @@ use crate::images::Target;
 use crate::run::{build, Built};
 use btree::{Btree, BtreeOp, Column, Leaf, NewPages, Spec, LEAF};
 use storage::{BufferPool, Page};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use types::{SqlError, Type, Value};
 use wal::{Kind, PageFrame, Record};
 
 pub(super) fn append(db: &Shared, s: &mut State, rel: u32, page_no: u32, op: &BtreeOp)
     -> Result<u64, SqlError> {
+    let end = log(db, rel, page_no, op)?;
+    s.dirty.entry((rel, page_no)).or_insert(end);
+    Ok(end)
+}
+
+/// The part of `append` that needs no lock on the state.
+fn log(db: &Shared, rel: u32, page_no: u32, op: &BtreeOp) -> Result<u64, SqlError> {
     let mut payload = Vec::new();
     op.encode(&mut payload);
     if op.is_image() { db.shorten(&mut payload); }
-    let kind = Kind::PageRedo { rel, page_no, payload };
-    let end = db.wal.append(&Record::new(0, 0, kind))?;
-    s.dirty.entry((rel, page_no)).or_insert(end);
-    Ok(end)
+    db.wal.append(&Record::new(0, 0, Kind::PageRedo { rel, page_no, payload }))
+}
+
+/// The pages that several threads changed, each with the end of its record.
+/// Whoever has them do it holds the state, and takes these in afterwards: a
+/// checkpoint can't look at it before.
+#[derive(Default)]
+struct Dirty(Mutex<Vec<((u32, u32), u64)>>);
+
+impl Dirty {
+    fn append(&self, db: &Shared, rel: u32, n: u32, op: &BtreeOp) -> Result<u64, SqlError> {
+        let end = log(db, rel, n, op)?;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(((rel, n), end));
+        Ok(end)
+    }
+
+    fn settle(self, s: &mut State) {
+        for (page, end) in self.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let first = s.dirty.entry(page).or_insert(end);
+            *first = end.min(*first);
+        }
+    }
+}
+
+/// Add pairs in rising order to an index, with up to `helpers` more threads.
+/// False if one of them can't be there (`Btree::insert_run`).
+pub(crate) fn put_pairs(db: &Shared, s: &mut State, tree: &Btree, pairs: &[btree::NewPair], helpers: usize) -> Result<bool, SqlError> {
+    if helpers == 0 { return tree.insert_run(pairs, &mut |r, n, op| append(db, s, r, n, op)); }
+    let dirty = Dirty::default();
+    let done = tree.insert_run_by(pairs, helpers, &|r, n, op| dirty.append(db, r, n, op));
+    dirty.settle(s);
+    done
+}
+
+/// Take pairs out of an index in the same way. Returns how many were there.
+pub(crate) fn take_pairs(db: &Shared, s: &mut State, tree: &Btree, keys: &[&[u8]], helpers: usize) -> Result<usize, SqlError> {
+    if helpers == 0 { return tree.delete_run(keys, &mut |r, n, op| append(db, s, r, n, op)); }
+    let dirty = Dirty::default();
+    let done = tree.delete_run_by(keys, helpers, &|r, n, op| dirty.append(db, r, n, op));
+    dirty.settle(s);
+    done
 }
 
 /// Made leaves of a tree that is still to be filled.

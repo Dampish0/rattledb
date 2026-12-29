@@ -13,9 +13,8 @@ use store::{locks, Packed, PlainIndex, Tid, Turning};
 /// Fewer rows in the table gain nothing.
 const LEAST: usize = 64;
 /// Fewer rows that get other keys go one by one, unless they are a good part
-/// of the table: each has its own leaf of the index, and one edit for all of
-/// them would copy that twice.
-const TURNED: usize = 5000;
+/// of the table: to prepare one edit for all of them wouldn't pay.
+const TURNED: usize = 200;
 const SHARE: usize = 64;
 /// So many rows are enough work for one more thread.
 const HELPED: usize = 4096;

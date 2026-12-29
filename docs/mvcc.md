@@ -175,8 +175,12 @@ set changes. A short `SELECT` or `UPDATE` of one row by a unique key doesn't
 need it either while all changes of that table kept their rows' keys and
 places (`Txn::seen_by_key`): the root says where the row is, and the last change what it
 holds. So a short transaction that changes a row here and a row there
-never makes one, though others commit between its statements. Definitions, new
-relations and larger sets are staged at once. When a refresh finds at least 32 edits,
+never makes one, though others commit between its statements. One edit of many
+rows, as a large INSERT or an UPDATE of an indexed column makes it, may wait as
+well until the next edit or statement, as long as its overlay would certainly
+fit into the memory for the set: such a statement mostly commits at once, and
+the overlay would copy a leaf for nearly every index entry. Definitions, new
+relations and other larger sets are staged at once. When a refresh finds at least 32 edits,
 the changes that others made since are added to the overlay instead, unless
 they touch a relation that the transaction changed too. The same holds for
 the view that unique keys are checked against. A new index is one edit with all its

@@ -21,7 +21,7 @@ pub use bulk::{distinct, merged, outline, Filling, Laid, Leaf, Made, MadeLeaves,
 pub use key::{Column, Plain, Spec, encode, plain_onto, whole};
 pub use ops::{BtreeOp, apply, is_image, redo, LEAF};
 pub use part::Part;
-pub use run::NewPair;
+pub use run::{Appends, NewPair};
 pub use scan::{after, interval, packed, unpacked};
 pub use right::Strip;
 pub use tree::{Append, Bound, Btree, Direction, InsertResult};

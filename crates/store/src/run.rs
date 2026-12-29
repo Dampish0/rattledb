@@ -307,7 +307,7 @@ impl Txn {
             self.steps.push(Step::pairs(start, prev, Arc::new(undo), from));
             self.told(&s)?;
             s.active = Some((self.xid, self.last));
-            if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+            if !whole && !crate::index::put_pairs(&db, &mut s, &tree, pairs, self.helpers)? { return Ok(false); }
             counts.push(count);
         }
         if journal { self.note_pairs(rel, &run.pairs)?; }
@@ -329,7 +329,7 @@ impl Txn {
             for count in counts {
                 let (pairs, rest) = left.split_at_checked(count).ok_or_else(corrupt)?;
                 left = rest;
-                if !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
+                if !crate::index::put_pairs(&db, &mut s, &tree, pairs, helpers)? { return Ok(false); }
             }
         }
         Ok(true)

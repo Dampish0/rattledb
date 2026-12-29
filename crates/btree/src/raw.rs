@@ -45,7 +45,7 @@ impl<'a> Raw<'a> {
 
     /// Where each entry starts. An insert at the end of a full leaf passes
     /// hundreds of entries, so this looks at nothing but their sizes.
-    fn starts(&self) -> Result<Starts, SqlError> {
+    pub fn starts(&self) -> Result<Starts, SqlError> {
         let inner = self.head.level > 0;
         let (least, tail) = if inner { (1, 4) } else { (7, 0) };
         let mut starts: Starts = [0; MOST];
@@ -63,8 +63,10 @@ impl<'a> Raw<'a> {
 
     /// The first entry at or behind `key`, or only behind it with `past`.
     /// Without a key, the end.
-    pub fn find(&self, key: Option<&[u8]>, past: bool) -> Result<Place, SqlError> {
-        let starts = self.starts()?;
+    pub fn find(&self, key: Option<&[u8]>, past: bool) -> Result<Place, SqlError> { self.search(&self.starts()?, key, past) }
+
+    /// `find` in a page of which `starts` were asked before.
+    pub fn search(&self, starts: &Starts, key: Option<&[u8]>, past: bool) -> Result<Place, SqlError> {
         let at = |slot: usize| starts.get(slot).map(|&at| at as usize).ok_or_else(corrupt);
         let count = self.head.count;
         let mut low = count;
@@ -159,7 +161,7 @@ const HEAD: usize = 15;
 const COUNT: usize = 13;
 /// The most entries that `Head::read` lets a node have.
 const MOST: usize = CAPACITY / 7;
-type Starts = [u16; MOST];
+pub(crate) type Starts = [u16; MOST];
 
 impl<'a> Raw<'a> {
     /// The key before the entry in this slot, and where the entry starts.
@@ -234,6 +236,54 @@ pub(crate) fn remove(p: &mut Page, slot: usize) -> Result<(), SqlError> {
     let (_, size, _) = raw.entry(at)?;
     heap_page::splice(p, HEAD.saturating_add(at), size, &[])?;
     heap_page::patch(p, 0, COUNT, &(count.saturating_sub(1) as u16).to_le_bytes())
+}
+
+/// A copy of an inner page, to go from one of its children to the next without
+/// a pin.
+pub(crate) struct Fork {
+    first: u32,
+    data: Vec<u8>,
+    /// Where each separator starts and ends in `data`, and the child behind it.
+    ways: Vec<(u16, u16, u32)>,
+}
+
+impl Fork {
+    pub fn read(p: &Page, level: u8) -> Result<Fork, SqlError> {
+        let raw = Raw::read(p)?;
+        if raw.head.level != level || level == 0 { return Err(corrupt()); }
+        let mut ways = Vec::with_capacity(raw.head.count);
+        let mut c = Cursor(raw.body);
+        for _ in 0..raw.head.count {
+            let (key, child) = c.entry(level)?;
+            let end = raw.body.len().saturating_sub(c.0.len()).saturating_sub(4);
+            ways.push((end.saturating_sub(key.len()) as u16, end as u16, child));
+        }
+        c.end()?;
+        Ok(Fork { first: raw.head.first, data: raw.body.to_vec(), ways })
+    }
+
+    /// The separator in this place, if there are so many.
+    pub fn key(&self, n: usize) -> Option<&[u8]> {
+        let (from, to, _) = *self.ways.get(n)?;
+        self.data.get(from as usize..to as usize)
+    }
+
+    /// How many separators are not above this key.
+    pub fn upto(&self, key: &[u8]) -> usize {
+        let mut low = 0usize;
+        let mut high = self.ways.len();
+        while low < high {
+            let mid = low.midpoint(high);
+            if self.key(mid).map_or(false, |k| k <= key) { low = mid.saturating_add(1); } else { high = mid; }
+        }
+        low
+    }
+
+    /// The child behind so many separators.
+    pub fn child(&self, n: usize) -> Result<u32, SqlError> {
+        let child = match n.checked_sub(1) { Some(n) => self.ways.get(n).ok_or_else(corrupt)?.2, None => self.first };
+        if child == 0 { Err(corrupt()) } else { Ok(child) }
+    }
 }
 
 /// A scan's own copy of a leaf, which it reads without a pin.

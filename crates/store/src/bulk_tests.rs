@@ -240,3 +240,37 @@ fn loads_know_the_keys_that_they_share() {
     assert!(ok(odd.shares(&both, case.index)) && ok(both.shares(&odd, case.index)) && !ok(both.shares(&even, case.index)));
     assert!(ok(even.shares(&even, case.index)) && !ok(even.shares(&even, case.index + 1)));
 }
+
+/// One edit of many rows is staged only for who reads it, or for the next one.
+#[test]
+fn one_edit_of_many_rows_is_late() {
+    let case = Case::new(&scratch("bulk_late"));
+    let root = case.root();
+    let mut tx = case.start(&root);
+    let before = values(&case.read(&mut tx));
+    let mark = tx.mark();
+    assert!(put(&case, &mut tx, &new(10_000, 1500), true));
+    assert!(tx.is_late());
+    // A check against a newer root finds the keys of the late edit, too.
+    let theirs = case.other(&root, |tx| { case.add(tx, 80_000, 700); });
+    let sees = |view: &Txn, key: i32| ok(view.sight(case.index)).map_or(false, |v| ok(v.key_tid(case.index, &ok(spec().key(&row(key, 1)[..1])))).is_some());
+    let Some(view) = tx.carried(theirs.clone()).ok().map(Txn::reader) else { panic!("no view"); };
+    assert!(tx.is_late() && sees(&view, 10_007) && sees(&view, 80_000) && !sees(&view, 20_007));
+    drop(view);
+    // Its index has the new entries as well, also once the root is a newer one.
+    ok(tx.repin(theirs.clone()));
+    let now = case.read(&mut tx);
+    assert!(now.0.len() == before.len() + 1501 && now.1.len() == now.0.len());
+    // A key of the first one is taken, a new one isn't.
+    assert!(!put(&case, &mut tx, &new(11_000, 1500), true));
+    assert!(put(&case, &mut tx, &new(20_000, 1500), true));
+    assert!(!tx.is_late());
+    let now = case.read(&mut tx);
+    assert!(now.0.len() == before.len() + 3001 && now.1.len() == now.0.len());
+    ok(tx.rollback_to(mark));
+    assert!(case.read(&mut tx).0.len() == before.len() + 1);
+    assert!(put(&case, &mut tx, &new(30_000, 1500), true));
+    let last = case.commit(&theirs, &mut tx);
+    assert!(case.stored().0.len() == before.len() + 1501);
+    drop((last, theirs));
+}

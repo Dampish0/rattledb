@@ -13,7 +13,7 @@ use types::Value;
 use wal::Record;
 
 /// The most rows or pairs that go under one hold of the state lock.
-const TOGETHER: usize = 4096;
+const TOGETHER: usize = 16_384;
 
 /// How many removed rows, with their pairs, follow each other from `n` on and
 /// before `until`, and where they end. What is removed can go in any order.
@@ -94,7 +94,7 @@ impl Txn {
             s.active = Some((self.xid, self.last));
             keys.push(pair.bytes());
         }
-        let found = tree.delete_run(&keys, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))?;
+        let found = crate::index::take_pairs(&db, &mut s, &tree, &keys, self.helpers)?;
         if found != keys.len() { return Err(corrupt()); }
         if self.journal.limit != 0 {
             for (pair, tid, _) in gone { self.journal.push(Edit::Pair(rel, pair.parts()?.0.to_vec(), *tid, false)); }

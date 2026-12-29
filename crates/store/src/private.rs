@@ -542,10 +542,11 @@ impl Txn {
     }
 
     /// The overlay of a newer root. A large set isn't staged once more for
-    /// each commit of others, unless that is less work than theirs.
+    /// each commit of others, unless that is less work than theirs. One that is
+    /// late has to be: the snapshot lacks it.
     pub(crate) fn carried(&self,root:SnapshotGuard) -> Result<SnapshotGuard,SqlError> {
         let edits = self.edit_count();
-        if edits >= LARGE {
+        if edits >= LARGE && !self.late() {
             if let (Some(base),Some(own),Some(meter)) = (&self.private.base,&self.snapshot,&self.private.meter) {
                 let mut image = root.fork(meter)?;
                 if image.follow_up(base,own,edits)? { return Ok(image); }
@@ -693,7 +694,7 @@ impl Txn {
             s.check_write(&one)?;
         }
         let size = weight(&e).saturating_add(extra(&change));
-        let late = self.fork_private(if Self::plain(&e) { 1 } else { usize::MAX },size)?;
+        let late = self.fork_private(if Self::plain(&e) { 1 } else { usize::MAX },size,Some((&e,size)))?;
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(size);
         self.private.bytes = self.private.bytes.saturating_add(size);
         self.private.sizes.push(size);
@@ -714,8 +715,10 @@ impl Txn {
     pub(crate) fn append_many(&mut self,new:Vec<(Edit,Change)>) -> Result<(),SqlError> {
         if new.is_empty() { return Ok(()); }
         let few = new.len() < LARGE && new.iter().all(|(e,_)| Self::plain(e));
+        // Only plain ones wait for being small: any other has a rule of its own.
         let size = if few { new.iter().fold(0usize,|n,(e,c)| n.saturating_add(weight(e)).saturating_add(extra(c))) } else { usize::MAX };
-        let late = self.fork_private(new.len(),size)?;
+        let block = match new.as_slice() { [(e,c)] if !few => Some((e,weight(e).saturating_add(extra(c)))), _ => None };
+        let late = self.fork_private(new.len(),size,block)?;
         let start = self.private.edits.len();
         let mut total = 0usize;
         for (e,change) in new {
@@ -738,7 +741,8 @@ impl Txn {
 
     /// Before `more` edits of `size` bytes: a view of its own to stage them
     /// in, or true if they can wait until someone reads what they change.
-    fn fork_private(&mut self,more:usize,size:usize) -> Result<bool,SqlError> {
+    /// So can `block`, if that is the only one, with many rows and its own size.
+    fn fork_private(&mut self,more:usize,size:usize,block:Option<(&Edit,usize)>) -> Result<bool,SqlError> {
         if self.private.held.on { self.onward()?; }
         // A query that writes by itself, as `lo_put` does for each row.
         if self.private.ahead.is_some() { return Err(self.fallback()); }
@@ -754,7 +758,7 @@ impl Txn {
             self.awaits(root);
         }
         if self.private.withheld { return self.fitting().map(|()| true); }
-        if self.defers_more(more,size) { return Ok(true); }
+        if self.defers_more(more,size) || block.map_or(false,|(e,own)| self.defers_block(e,own)) { return Ok(true); }
         self.settle()?;
         Ok(false)
     }

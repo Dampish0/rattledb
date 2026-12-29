@@ -27,9 +27,9 @@ use storage::{heap_page, ops};
 /// A table gets a new file if one of so many rows changes.
 const SHARE: usize = 8;
 /// An index gets one, without its table, if one of so many entries changes.
-/// They are all over it, mostly, so that most leaves would change, and to read
-/// all entries from the image takes less than to look up one of so many.
-const TURNS: usize = 128;
+/// They are all over it, mostly, so that every leaf would change several times,
+/// and the log of that would be as long as the new file.
+const TURNS: usize = 32;
 /// So many of the changes of others are put into finished pages, or one for so
 /// many rows of the table.
 const LATE: usize = 4096;
@@ -408,6 +408,9 @@ impl Txn {
         let changed = self.changed();
         if changed.is_empty() || !self.alone_in_view() { return Ok(found); }
         let Some(root) = (match &self.locks { Some(l) => l.latest()?, None => None }) else { return Ok(found); };
+        // What follows looks at an image with all edits. A set that is late
+        // needn't have one for nothing.
+        if !changed.iter().any(|c| c.rows.saturating_mul(TURNS) >= root.about(c.rel).unwrap_or(usize::MAX)) { return Ok(found); }
         self.settle()?;
         let whole = self.carried(root.clone())?;
         let mut left = limit;
@@ -599,8 +602,8 @@ impl Txn {
         let (old, new) = (sorted(&gone), sorted(&come));
         let mut s = db.lock()?;
         let old: Vec<&[u8]> = old.iter().map(|p| p.bytes()).collect();
-        if tree.delete_run(&old, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? != gone.len()
-            || !tree.insert_run(&new, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Err(corrupt()); }
+        if crate::index::take_pairs(&db, &mut s, &tree, &old, self.helpers)? != gone.len()
+            || !crate::index::put_pairs(&db, &mut s, &tree, &new, self.helpers)? { return Err(corrupt()); }
         for (all, add) in [(gone, false), (come, true)] {
             for ((key, tid), ()) in all { self.journal.push(Edit::Pair(rel, key.as_slice().to_vec(), tid, add)); }
         }
