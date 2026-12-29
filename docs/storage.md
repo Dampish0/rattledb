@@ -56,6 +56,27 @@ lock held. So forgetting a page is always right, and nothing has to be written
 when the limit shrinks. Pages from the file have their checksum checked before
 they are kept. Unpacking checks that the result is exactly one page.
 
+Pages in memory have one of two forms. The quick one, `pack::quick`, is also
+that of page images in the log, so it is durable. The dense one, `pack::dense`,
+**is for memory only**: it has no version and must never get into a file. It
+codes what the first one leaves with short codes for what is frequent, and takes
+about 0.55 to 0.8 of its room for tables and 0.35 for an index of numbers, for
+two to three times the time to pack and up to three times that to unpack, which
+stays far below a read from any disk. `kept.rs` uses the quick form while the
+data files seem to fit, that is while they have at most one and a half times the
+limit and pages, without what writes left behind, haven't used up the room.
+Otherwise it uses the dense one, and a page that still has the quick one is
+packed again when it leaves the pool the next time.
+
+With 256 of its pages in the store a file gets a `Model`, made from 16 of them,
+and another one with 4096: two pages that stand before each page, as if they had
+just been read, and codes for all. It is used only if it makes those samples a
+sixteenth smaller, which it does where rows of different pages share words, and
+not for indexes. A packed page says in its first byte which model it needs.
+Models count towards the limit, take at most a 64th of it, about 42 kB each, and
+go with the last page of their file. Pages that look random are found out in 3
+to 4 µs and kept as they are.
+
 Packed pages lie one after the other in segments of up to 1 MB, in regions of
 33 MB that the allocator maps by themselves and returns whole. The limit counts
 regions and the table of places. A full store empties its oldest
