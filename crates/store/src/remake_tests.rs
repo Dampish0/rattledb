@@ -23,7 +23,7 @@ fn made(how: How, old: &[Value]) -> Vec<Value> {
 fn rewrite(case: &Case, tx: &Txn, how: How, of: usize) -> Vec<Rewritten> {
     let count = ok(tx.scan(case.rel)).len();
     let width = ok(tx.scan(case.rel)).first().map_or(0, |r| r.1.len());
-    let patch = ok(Patch::new(width, &[], if how == How::Append { width } else { 1 }));
+    let patch = ok(Patch::new(width, &[], if how == How::Append { width } else { 1 }, Vec::new()));
     let mut parts: Vec<Rewritten> = (0..of).map(|_| Rewritten::default()).collect();
     let mut n = 0;
     ok(tx.visit_raw(case.rel, |tid, raw| {
@@ -241,7 +241,7 @@ fn rows_with_another_value() {
                     let row = if kind == 1 { ok(encode_row(&old[..stored])) } else { ok(unstamped_row(&old[..stored])) };
                     for new in [None, Some(uuid.clone()), Some(Value::Null)] {
                         if new.is_none() && column == width { continue; }
-                        let patch = ok(Patch::new(width, &old[stored..], column));
+                        let patch = ok(Patch::new(width, &old[stored..], column, Vec::new()));
                         let mut made = Rewritten::default();
                         ok(made.add((0, 0), &crate::remake::raw(&row), &patch, new.as_ref()));
                         let mut expected = old.clone();
@@ -251,14 +251,14 @@ fn rows_with_another_value() {
                     }
                     // One that lacks more than the table knows of.
                     if stored > 0 {
-                        let patch = ok(Patch::new(width + 1, &old[stored..], 0));
+                        let patch = ok(Patch::new(width + 1, &old[stored..], 0, Vec::new()));
                         assert!(Rewritten::default().add((0, 0), &crate::remake::raw(&row), &patch, None).is_err());
                     }
                 }
             }
         }
     }
-    let patch = ok(Patch::new(2, &[], 2));
+    let patch = ok(Patch::new(2, &[], 2, Vec::new()));
     let row = ok(unstamped_row(&[Value::Int4(1), Value::Text("text".to_string())]));
     for end in 0..row.len() { assert!(Rewritten::default().add((0, 0), &crate::remake::raw(&row[..end]), &patch, None).is_err()); }
 }

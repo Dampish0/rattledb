@@ -23,15 +23,20 @@ pub struct Flat {
     bytes: Vec<u8>,
     /// Where each row ends.
     ends: Vec<usize>,
+    /// The columns whose long values aren't packed (`Txn::keep_plain`).
+    plain: Vec<bool>,
 }
 
 impl Flat {
+    /// Rows for a table with these columns whose long values aren't packed.
+    pub fn of(plain: &[bool]) -> Flat { Flat { plain: plain.to_vec(), ..Flat::default() } }
+
     /// How many rows there are.
     pub fn count(&self) -> usize { self.ends.len() }
 
     /// Add a row. After an error the rows are of no more use.
     pub fn add(&mut self, row: &[Value]) -> Result<(), SqlError> {
-        self.bytes = codec::add_unstamped(std::mem::take(&mut self.bytes), row)?;
+        self.bytes = codec::add_unstamped(std::mem::take(&mut self.bytes), row, &self.plain)?;
         self.ends.push(self.bytes.len());
         Ok(())
     }
@@ -103,7 +108,7 @@ impl Layer {
         }
         if pairs.len() != keys.len() { return Err((rows, keys)); }
         drop(keys);
-        let Flat { bytes, ends } = rows;
+        let Flat { bytes, ends, .. } = rows;
         let (count, size) = (ends.len(), bytes.len());
         // The leaves copy their rows from here, so that they share no memory.
         let all = Arc::new(bytes);

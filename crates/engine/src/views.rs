@@ -49,6 +49,9 @@ pub(super) fn follow_names(table:&Table,names:&mut Vec<String>,change:Change) {
 
 fn invalid() -> SqlError { SqlError::new("XX001","invalid view definition".to_string()) }
 
+/// New rows are written together until they have so many bytes.
+const FILL: usize = 1 << 20;
+
 impl Table {
     pub fn kind(&self) -> &'static str {
         match &self.view {
@@ -554,15 +557,41 @@ impl Engine {
         Ok(QueryResult::command(tag))
     }
 
+    /// Write the rows of a query to a table that has none.
     pub(super) fn populate(&mut self, table: &Table, plan: &query::Plan) -> Result<usize,SqlError> {
-        let rows = plan.execute(&Execution::new(self),&[])?;
+        let passed = match table.keying() { Some(read) => plan.passing(self,None,table,&read)?, None => None };
+        let rows = match passed {
+            Some(rows) => rows,
+            None => plan.execute(&Execution::new(self),&[])?.into_iter().map(|row| (row,None)).collect(),
+        };
         self.fill_view(table,rows)
     }
 
-    fn fill_view(&self, table: &Table, rows: Vec<Row>) -> Result<usize,SqlError> {
+    fn fill_view(&self, table: &Table, rows: Vec<query::Given>) -> Result<usize,SqlError> {
         let count = rows.len();
-        for row in rows {
+        if table.indexes.is_empty() && self.tx()?.gathers(table.oid) {
+            let mut left = rows.as_slice();
+            while !left.is_empty() {
+                self.check_cancel()?;
+                let (mut new,mut size) = (Vec::new(),0usize);
+                for (row,kept) in left {
+                    if new.len() >= trigger::COPY_ROWS || size >= FILL { break; }
+                    size = size.saturating_add(crate::memory::row_bytes(row)).saturating_add(kept.as_ref().map_or(0,|k| k.size()));
+                    new.push((row.as_slice(),kept.as_ref()));
+                }
+                let done = new.len();
+                let mut batch = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+                let tx = batch.as_mut().ok_or_else(no_transaction)?;
+                tx.keep_plain(table.oid,table.plain());
+                tx.insert_kept(table.oid,&new)?;
+                left = left.get(done..).unwrap_or_default();
+            }
+            self.counters.inserted_many(table.oid,i64::try_from(count).unwrap_or(0));
+            return Ok(count);
+        }
+        for (mut row,kept) in rows {
             self.check_cancel()?;
+            if let Some(kept) = kept { kept.restore(&mut row)?; }
             let row = table.keyed(self,&row)?;
             table.insert(self.batch.try_borrow_mut().map_err(|_|no_transaction())?.as_mut().ok_or_else(no_transaction)?,self,&row,&Visibility::default())?;
         }
@@ -678,7 +707,7 @@ impl Engine {
         }
         gone.extend(old.into_values().filter(|(_,_,kept)| !*kept).map(|(tid,row,_)| (tid,row)));
         for (tid,row) in gone { self.discard_row(table,tid,&row)?; }
-        self.fill_view(table,new)?;
+        self.fill_view(table,new.into_iter().map(|row| (row,None)).collect())?;
         Ok(())
     }
 

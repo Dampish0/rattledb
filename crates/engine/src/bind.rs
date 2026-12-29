@@ -2582,6 +2582,7 @@ impl<'a> Binder<'a> {
         let db = self.engine;
         if name == "pg_column_size" && bound.len() == 1 {
             let call = bound.first().map_or_else(String::new,|b| crate::column_size::call(db,b));
+            if let (Some(db),Some(scope)) = (db,self.scope) { bound.extend(crate::column_size::place(db,scope,bound.first(),pos)); }
             return Ok(Bound::new(Kind::Call(call,bound),Type::Int4,pos));
         }
         let family = |t: Type| db.map_or_else(|| t.family(),|db| db.range_family(t));

@@ -985,6 +985,11 @@ impl SnapshotGuard {
         }
     }
 
+    /// A row as it is stored.
+    pub(crate) fn stored(&self, rel: u32, tid: Tid) -> Result<Option<crate::bytes::Bytes>,SqlError> {
+        Ok(self.finder(rel)?.seek(&tid)?.map(|found| found.1.2.clone()))
+    }
+
     pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,RowEntry>,SqlError> {
         Ok(self.0.image.rows.get(&rel).ok_or_else(corrupt)?.finder())
     }

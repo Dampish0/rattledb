@@ -299,6 +299,7 @@ impl Engine {
         let exists = self.tables.contains_key(&key);
         let plan = match q { Some(q) => Some(self.plan(q,None,None)?),None => None };
         let mut result = self.create_table(&def)?;
+        if q.is_some() { result.tag = "CREATE TABLE AS".to_string(); }
         if exists { return Ok(result); }
         let mut t = self.tables.get(&key).cloned().ok_or_else(no_transaction)?;
         if let Some(a)=action { self.temporary.actions.insert(t.oid,a); }

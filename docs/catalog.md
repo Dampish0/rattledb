@@ -368,7 +368,7 @@ the OIDs of range, multirange and subtype, then each range's flags and its two
 bounds as a row. 53 is [`xml`](xml.md): its length
 and text. 57 is `pg_lsn` and 58 `xid8`: the number in eight bytes, little
 endian. 59 is `pg_snapshot` and 60 `txid_snapshot`: a length, then the bytes
-of the type's binary format.
+of the type's binary format. 61 is a [packed long value](store.md#packed-values).
 A server from before a tag refuses a row that holds it.
 
 ## Query execution

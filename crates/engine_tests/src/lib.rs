@@ -6,6 +6,8 @@ mod ahead;
 #[cfg(test)]
 mod catalog;
 #[cfg(test)]
+mod copies;
+#[cfg(test)]
 mod cursors;
 #[cfg(test)]
 mod databases;

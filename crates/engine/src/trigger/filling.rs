@@ -181,11 +181,11 @@ impl<'a> Renewal<'a> {
     /// Make the new versions of these rows, which nobody else can change.
     fn pick(&self, engine: &Execution, tids: &[Tid]) -> Result<Found,SqlError> {
         let db = engine.engine;
-        let mut packed = store::Packed::default();
+        let mut packed = store::Packed::of(&self.table().plain());
         for tid in tids {
             db.check_cancel()?;
             let row = db.tx()?.get(self.table().oid,*tid)?.ok_or_else(no_transaction)?;
-            if let Some(new) = self.made(engine,self.table().completed(row))? { renewal::keep(engine,&mut packed,*tid,&new)?; }
+            if let Some(new) = self.made(engine,self.table().completed(row),&[])? { renewal::keep(engine,&mut packed,*tid,&new)?; }
         }
         Ok(Found::of(packed))
     }

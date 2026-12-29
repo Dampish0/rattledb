@@ -335,9 +335,17 @@ impl Engine {
         // What a query or an expression calls before a row is written may write.
         if together {
             match plan {
-                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[])?; },
+                InsertPlan::Values(rows) => for row in listed.as_ref().unwrap_or(rows) { self.insert_waiting(&mut events,row,&[],None)?; },
                 InsertPlan::Select(plan,bound) => {
-                    for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input)?; }
+                    let passed = self.beside_rows(true,|| match events.unread(self)? {
+                        Some(read) => plan.passing(self,Some(bound),events.target(self)?,&read),
+                        None => Ok(None),
+                    })?;
+                    if let Some(rows) = passed {
+                        for (input,kept) in rows { self.insert_waiting(&mut events,bound,&input,kept)?; }
+                    } else {
+                        for input in self.beside_rows(true,|| plan.execute(&Execution::new(self),&[]))? { self.insert_waiting(&mut events,bound,&input,None)?; }
+                    }
                 }
             }
             events.flush(self)?;
@@ -369,11 +377,15 @@ impl Engine {
         if bound.iter().any(Bound::can_call) { self.beside_rows(true,make) } else { make() }
     }
 
-    /// Make a row that waits to be written together with others.
-    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value]) -> Result<(),SqlError> {
+    /// Make a row that waits to be written together with others. It gets the
+    /// values of `kept` as they are.
+    fn insert_waiting(&mut self, events: &mut trigger::Events, bound: &[Bound], input: &[Value], kept: Option<store::Kept>) -> Result<(),SqlError> {
         self.check_cancel()?;
         let done = match self.new_row(bound,input) {
-            Ok(row) => events.gather(self,0,crate::memory::row_bytes(&row),TOGETHER,row),
+            Ok(row) => {
+                let size = crate::memory::row_bytes(&row).saturating_add(kept.as_ref().map_or(0,|k| k.size()));
+                events.gather(self,0,size,TOGETHER,(row,kept))
+            }
             Err(e) => Err(e),
         };
         match done {
@@ -584,7 +596,8 @@ impl Engine {
             if let Some((checks,values)) = checks {
                 self.finding(|| plan.settle(&execution,table))?;
                 if plan.whole() {
-                    let renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks);
+                    let mut renewal = trigger::Renewal::of(&events,table,filter.as_ref(),&values,&checks);
+                    if matches!(sources.as_slice(),[s] if s.is_empty()) { renewal.leave(&mut plan)?; }
                     let found = self.finding(|| {
                         let packed = renewal.find(&execution,&plan,(&lookup,&sources))?;
                         renewal.lock(&execution,packed,(&lookup,&sources))
@@ -593,6 +606,12 @@ impl Engine {
                     events.renew(self,found)?;
                     return events.finish(self);
                 }
+            }
+        }
+        if assignments.is_none() && policy.is_none() && read.is_none() && below.is_empty() {
+            // Nobody has to see the rest of a row to delete it.
+            if let Some(mut own) = events.forgets(self,table) {
+                if filter.as_ref().map_or(true,|f| query::mark_columns(f,&mut own)) { plan.only(own); }
             }
         }
         let ahead = policy.as_ref().or(read.as_ref()).map_or(Vec::new(),|f| f.ahead(self,&access::terms(filter.as_ref()),table.columns.len()));

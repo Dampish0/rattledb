@@ -38,13 +38,31 @@ struct Buffer { bytes: Vec<u8>, rows: Vec<(Tid, usize)> }
 
 /// Rows as a thread makes them, without a transaction's number in them.
 #[derive(Default)]
-pub struct Packed { full: Vec<Buffer>, open: Buffer, count: usize }
+pub struct Packed { full: Vec<Buffer>, open: Buffer, count: usize, plain: Vec<bool> }
 
 impl Packed {
+    /// Rows for a table with these columns whose long values aren't packed (`Txn::keep_plain`).
+    pub fn of(plain: &[bool]) -> Packed { Packed { plain: plain.to_vec(), ..Packed::default() } }
+
     /// Add a row. Returns how many bytes it takes.
     pub fn push(&mut self, tid: Tid, row: &[Value]) -> Result<usize, SqlError> {
         let start = self.open.bytes.len();
-        self.open.bytes = codec::add_unstamped(std::mem::take(&mut self.open.bytes), row)?;
+        self.open.bytes = codec::add_unstamped(std::mem::take(&mut self.open.bytes), row, &self.plain)?;
+        Ok(self.added(tid, start))
+    }
+
+    /// `push` for a row that has the values of `old`, a stored row, in the
+    /// columns `idle`, whatever `row` says of them. Nobody has to unpack them.
+    /// None if that can't be done.
+    pub fn splice(&mut self, tid: Tid, row: &[Value], old: &[u8], idle: &[bool]) -> Result<Option<usize>, SqlError> {
+        let start = self.open.bytes.len();
+        let (bytes, done) = codec::add_spliced(std::mem::take(&mut self.open.bytes), row, &self.plain, old, idle)?;
+        self.open.bytes = bytes;
+        Ok(if done { Some(self.added(tid, start)) } else { None })
+    }
+
+    /// Notes the row that begins at `start`, and returns its size.
+    fn added(&mut self, tid: Tid, start: usize) -> usize {
         let size = self.open.bytes.len().saturating_sub(start);
         if start != 0 && self.open.bytes.len() > CHUNK {
             // It is the first of the next buffer.
@@ -53,7 +71,7 @@ impl Packed {
             self.open.rows.push((tid, 0));
         } else { self.open.rows.push((tid, start)); }
         self.count = self.count.saturating_add(1);
-        Ok(size)
+        size
     }
 
     pub fn count(&self) -> usize { self.count }
@@ -111,7 +129,9 @@ impl Renewal {
     /// The key that each index has for a row.
     fn keys_of(&self, row: &[u8]) -> Result<Vec<(u32, Vec<Value>)>, SqlError> {
         if self.keys.is_empty() { return Ok(Vec::new()); }
-        let row = decode_row(row)?;
+        let mut keep = vec![false; self.keys.iter().flat_map(|k| &k.1).max().map_or(0, |n| n.saturating_add(1))];
+        for column in self.keys.iter().flat_map(|k| &k.1) { if let Some(k) = keep.get_mut(*column) { *k = true; } }
+        let row = codec::decode_wanted(row, &keep)?;
         let mut all = Vec::with_capacity(self.keys.len());
         for (index, columns) in &self.keys {
             let mut key = Vec::with_capacity(columns.len());

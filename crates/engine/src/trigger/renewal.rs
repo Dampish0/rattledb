@@ -20,6 +20,9 @@ pub struct Renewal<'a> {
     filter: Option<&'a Bound>,
     values: &'a [(usize,Bound)],
     checks: &'a [Check],
+    /// The columns with long values that nothing here reads or sets. They go
+    /// into the new rows as they are stored. Empty if there are none.
+    idle: Vec<bool>,
 }
 
 /// A CHECK constraint: its name and its condition.
@@ -96,21 +99,55 @@ impl Events {
 impl<'a> Renewal<'a> {
     pub fn of(events: &'a Events, table: &'a Table, filter: Option<&'a Bound>, values: &'a [(usize,Bound)], checks: &'a [Check])
         -> Renewal<'a> {
-        Renewal { table,visible: &events.visible,filter,values,checks }
+        Renewal { table,visible: &events.visible,filter,values,checks,idle: Vec::new() }
+    }
+
+    /// Leave alone what nobody needs of the rows. `plan` doesn't read it then.
+    pub fn leave(&mut self, plan: &mut access::Path) -> Result<(),SqlError> {
+        // It also saves trying again to pack what can't be packed.
+        if !self.table.plain().is_empty() { return Ok(()); }
+        let mut read = vec![false; self.table.columns.len()];
+        for b in self.filter.iter().copied().chain(self.values.iter().map(|v| &v.1)).chain(self.checks.iter().map(|c| &c.1)) {
+            if !query::mark_columns(b,&mut read) { return Ok(()); }
+        }
+        for (i,_) in self.values { if let Some(r) = read.get_mut(*i) { *r = true; } }
+        for (r,c) in read.iter_mut().zip(&self.table.columns) { *r |= !matches!(c.ty,Type::Text | Type::Varchar | Type::Bytea | Type::Json | Type::Jsonb); }
+        let idle: Vec<bool> = read.iter().map(|r| !r).collect();
+        if idle.contains(&true) && plan.only(read) { self.idle = idle; }
+        Ok(())
+    }
+
+    /// Make the new row for this one and add it to `own`.
+    fn put(&self, engine: &Execution, getter: &mut store::Getter, own: &mut Packed, tid: Tid, row: Row) -> Result<(),SqlError> {
+        let made = self.made(engine,row,&self.idle);
+        if self.idle.is_empty() {
+            return match made? { Some(new) => keep(engine,own,tid,&new), None => Ok(()) };
+        }
+        match made {
+            Ok(None) => return Ok(()),
+            Ok(Some(new)) => if let Some(old) = getter.stored(tid)? {
+                if let Some(size) = own.splice(tid,&new,old,&self.idle)? { return engine.engine.memory.add(size.saturating_add(ENTRY)); }
+            },
+            // The message may show what wasn't read.
+            Err(_) => {}
+        }
+        let mut row = Row::new();
+        if !getter.read(tid,&[],&mut row)? { return Err(no_transaction()); }
+        match self.made(engine,self.table.completed(row),&[])? { Some(new) => keep(engine,own,tid,&new), None => Ok(()) }
     }
 
     pub(super) fn table(&self) -> &'a Table { self.table }
 
     /// Put the values of the SET list into a row, which goes on with those of
-    /// FROM. None if the filter is against it.
-    pub(super) fn made(&self, engine: &Execution, mut row: Row) -> Result<Option<Row>,SqlError> {
+    /// FROM. None if the filter is against it. The columns `idle` weren't read.
+    pub(super) fn made(&self, engine: &Execution, mut row: Row, idle: &[bool]) -> Result<Option<Row>,SqlError> {
         if let Some(f) = self.filter { if !holds(engine,f,&row,&[])? { return Ok(None); } }
         // All of them read the old row.
         let mut new = Vec::with_capacity(self.values.len());
         for (_,b) in self.values { new.push(eval(engine,b,&row,&[])?); }
         row.truncate(self.table.columns.len());
         for ((i,_),value) in self.values.iter().zip(new) { *row.get_mut(*i).ok_or_else(no_transaction)? = value; }
-        let row = check_row(self.table,row,self.visible)?;
+        let row = crate::visibility::check_row_but(self.table,row,self.visible,idle)?;
         for (name,test) in self.checks {
             if matches!(eval(engine,test,&row,&[])?,Value::Bool(false)) { return Err(engine.engine.breaks(self.table,name,&row,self.visible)); }
         }
@@ -123,7 +160,7 @@ impl<'a> Renewal<'a> {
         for source in lookup.of(engine,&row,key)?.filter_map(|n| sources.get(n)) {
             let mut input = row.clone();
             input.extend(source.iter().cloned());
-            if let Some(new) = self.made(engine,input)? { return Ok(Some(new)); }
+            if let Some(new) = self.made(engine,input,&[])? { return Ok(Some(new)); }
         }
         Ok(None)
     }
@@ -136,22 +173,26 @@ impl<'a> Renewal<'a> {
         let extra = if shared { parallel::helpers(engine,self.table,known) } else { 0 };
         let mut all = Vec::new();
         let divided = parallel::divided(engine,self.table,index,extra,&|e: &Execution,turn: &parallel::Turn| {
-            let mut own = Packed::default();
+            let mut own = Packed::of(&self.table.plain());
+            let tx = match e.engine.tx() { Ok(tx) => tx, Err(error) => return (Err(error),own) };
+            let mut getter = match tx.getter(self.table.oid) { Ok(g) => g, Err(error) => return (Err(error),own) };
             let result = plan.sifted(e.engine,self.table,false,None,|_,tid,row| {
                 if turn.over() { return Ok(false); }
-                if let Some(new) = self.made(e,std::mem::take(row))? { keep(e,&mut own,tid,&new)?; }
+                self.put(e,&mut getter,&mut own,tid,std::mem::take(row))?;
                 Ok(true)
             });
             (result,own)
         },|own| { all.push(own); Ok(()) })?;
         if divided { return Ok(all); }
-        let mut own = Packed::default();
+        let mut own = Packed::of(&self.table.plain());
         let mut key = Vec::new();
+        let tx = engine.engine.tx()?;
+        let mut getter = tx.getter(self.table.oid)?;
         plan.sifted(engine.engine,self.table,false,None,|_,tid,row| {
             engine.engine.check_cancel()?;
             let row = std::mem::take(row);
-            let new = if alone { self.made(engine,row)? } else { self.joined(engine,row,from,&mut key)? };
-            if let Some(new) = new { keep(engine,&mut own,tid,&new)?; }
+            if alone { self.put(engine,&mut getter,&mut own,tid,row)?; }
+            else if let Some(new) = self.joined(engine,row,from,&mut key)? { keep(engine,&mut own,tid,&new)?; }
             Ok(true)
         })?;
         Ok(vec![own])
@@ -164,7 +205,7 @@ impl<'a> Renewal<'a> {
         let mut tids: Vec<Tid> = Vec::with_capacity(packed.iter().fold(0usize,|n,p| n.saturating_add(p.count())));
         for some in &packed { tids.extend(some.tids()); }
         tids.sort_unstable();
-        let (mut except,mut instead) = (BTreeSet::new(),Packed::default());
+        let (mut except,mut instead) = (BTreeSet::new(),Packed::of(&self.table.plain()));
         let (rel,name) = (self.table.oid,&self.table.name);
         let mut next = 0usize;
         while next < tids.len() {

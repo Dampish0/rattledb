@@ -1,7 +1,7 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
 mod batch;
-pub use batch::{Batch, Twigs};
+pub use batch::{column_of, Batch, Twigs, BYTES, LETTERS};
 pub use leaves::{Hints, Whole};
 mod codec;
 mod index;
@@ -12,6 +12,8 @@ pub use leaves::Keys;
 mod recovery;
 mod redo;
 mod many;
+mod kept;
+pub use kept::Kept;
 mod noted;
 mod slab;
 mod slab_pairs;
@@ -84,7 +86,7 @@ mod renewals_tests;
 #[cfg(test)]
 mod remake_tests;
 
-pub use codec::{decode_row, encode_row, unstamped_row, Field};
+pub use codec::{decode_row, encode_row, unstamped_row, Field, LONG};
 pub use storage::Tid;
 pub use wal::Feature;
 pub use txn::{Getter, Mark, Txn};
@@ -234,6 +236,9 @@ impl Shared {
     fn sync_base(&self) -> Result<(), SqlError> {
         File::open(format!("{}/base", self.dir)).and_then(|f| f.sync_all()).map_err(io)
     }
+
+    /// See `Store::has`.
+    pub(crate) fn has(&self, feature: Feature) -> bool { self.wal.has(feature) }
 
     /// See `Store::need`.
     pub(crate) fn need(&self, feature: Feature) -> Result<(), SqlError> {

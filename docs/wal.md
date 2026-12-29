@@ -218,7 +218,7 @@ are `Feature` in `crates/wal/src/features.rs`:
 | Bit | Feature | Read by this build |
 | --- | --- | --- |
 | 0 | fills: values that an UPDATE gave a column [without writing the rows](dml.md#the-same-value-in-a-new-column) | yes, since the first such UPDATE |
-| 1 | packed long values | no |
+| 1 | [packed long values](store.md#packed-values) | yes, since the first long value that saves an eighth of its room |
 | 2 | [short time keys](indexes.md#short-keys-of-dates-and-times) in indexes | yes, since the first index on a date or time that 0.7.0 builds |
 | 3 | packed page images in the log | no |
 

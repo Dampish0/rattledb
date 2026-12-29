@@ -2,6 +2,7 @@
 //! after the version byte; version one rows still decode. Preserve float bits and decimal
 //! scale exactly, including values that compare equal as SQL keys.
 use crate::corrupt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use types::{Numeric, SqlError, Type, Value};
 
@@ -13,18 +14,87 @@ fn large() -> SqlError {
 pub fn encode_row(row: &[Value]) -> Result<Vec<u8>, SqlError> {
     let mut out = vec![1];
     out.extend_from_slice(&u32::try_from(row.len()).map_err(|_| large())?.to_le_bytes());
-    encode(out,row)
+    encode(out,row,None)
 }
 
 /// A table row, stamped with the transaction that wrote it: its `xmin`.
 /// The writer's id takes the place of the value count, so the row is no
-/// longer than in version one and the values run to its end.
-pub(crate) fn encode_stamped(row: &[Value], xmin: u32) -> Result<Vec<u8>, SqlError> {
+/// longer than in version one and the values run to its end. Long values are
+/// packed, except in the columns for which `plain` is true.
+pub(crate) fn encode_stamped(row: &[Value], xmin: u32, plain: &[bool]) -> Result<Vec<u8>, SqlError> {
+    stamped(row,xmin,Way { plain,was: &[] })
+}
+
+/// The same for a row that takes the place of `old`. A long value that is
+/// still the same stays packed as it is there, which saves most of the time.
+pub(crate) fn encode_over(row: &[Value], xmin: u32, plain: &[bool], old: &[u8]) -> Result<Vec<u8>, SqlError> {
+    stamped(row,xmin,Way { plain,was: &packed_of(old) })
+}
+
+/// Whether `encode_over` can gain something.
+pub(crate) fn lengthy(row: &[Value]) -> bool {
+    row.iter().any(|v| match v {
+        Value::Text(s) => s.len() >= LONG,
+        Value::Bytea(b) => b.len() >= LONG,
+        Value::Json(_) | Value::Jsonb(_) => true,
+        _ => false,
+    })
+}
+
+/// How many bytes the value of a column takes that is packed.
+pub(crate) fn folded_size(row: &[u8], column: usize) -> Option<usize> {
+    packed_of(row).get(column)?.as_ref().map(|f| f.bytes.len())
+}
+
+/// The packed values of a row, by column. None from where that can't be told.
+fn packed_of(row: &[u8]) -> Vec<Option<Folded<'_>>> {
+    let mut found = Vec::new();
+    let Ok((mut input,count)) = values_of(row) else { return found; };
+    for _ in 0..count {
+        let Ok(tag) = input.byte() else { break; };
+        if tag == FOLDED {
+            let Ok(f) = Folded::read(&mut input) else { break; };
+            found.push(Some(f));
+        } else {
+            if !matches!(skip(&mut input,tag),Ok(true)) { break; }
+            found.push(None);
+        }
+    }
+    found
+}
+
+/// Where the values of a row begin, and how many there are at most.
+pub(crate) fn values_of(row: &[u8]) -> Result<(Input<'_>,usize), SqlError> {
+    let mut input = Input(row);
+    let count = match input.byte()? {
+        1 => input.word()? as usize,
+        2 => { input.word()?; input.0.len() }
+        _ => return Err(corrupt()),
+    };
+    Ok((input,count))
+}
+
+/// What to do with the long values of a row.
+#[derive(Clone,Copy)]
+struct Way<'a> {
+    /// The columns where they aren't packed.
+    plain: &'a [bool],
+    /// The packed ones of the row that was there before.
+    was: &'a [Option<Folded<'a>>],
+}
+
+fn stamped(row: &[Value], xmin: u32, way: Way) -> Result<Vec<u8>, SqlError> {
     let mut out = Vec::with_capacity(room(row));
     out.push(2);
     out.extend_from_slice(&xmin.to_le_bytes());
-    encode(out,row)
+    let mut out = encode(out,row,Some(way))?;
+    // A row is kept for long, and packing leaves a good deal unused.
+    if out.capacity().saturating_sub(out.len()) > SPARE { out.shrink_to_fit(); }
+    Ok(out)
 }
+
+/// So many bytes behind a row are given back.
+const SPARE: usize = 1000;
 
 /// About how long an encoded row gets, so that it seldom has to move while it
 /// grows.
@@ -38,16 +108,199 @@ fn room(row: &[Value]) -> usize {
 
 /// A new row for `Txn::insert_encoded`, which puts the writer's id in its
 /// place. Any thread can make one: it takes no transaction.
-pub fn unstamped_row(row: &[Value]) -> Result<Vec<u8>, SqlError> { encode_stamped(row, 0) }
+pub fn unstamped_row(row: &[Value]) -> Result<Vec<u8>, SqlError> { encode_stamped(row, 0, &[]) }
 
 /// The same after other rows in `out`.
-pub(crate) fn add_unstamped(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
+pub(crate) fn add_unstamped(mut out: Vec<u8>, row: &[Value], plain: &[bool]) -> Result<Vec<u8>, SqlError> {
     out.extend_from_slice(&[2, 0, 0, 0, 0]);
-    encode(out,row)
+    encode(out,row,Some(Way { plain,was: &[] }))
 }
 
-/// One more value of the row at the end of `out`.
-pub(crate) fn add_value(out: Vec<u8>, value: &Value) -> Result<Vec<u8>, SqlError> { encode(out,std::slice::from_ref(value)) }
+/// `add_unstamped` for a row that has the values of `old`, a stored row, in
+/// the columns `idle`, whatever `row` says of them. Their bytes are taken as
+/// they are. False, and nothing added, if they aren't all to be found.
+pub(crate) fn add_spliced(mut out: Vec<u8>, row: &[Value], plain: &[bool], old: &[u8], idle: &[bool]) -> Result<(Vec<u8>,bool), SqlError> {
+    let start = out.len();
+    out.extend_from_slice(&[2, 0, 0, 0, 0]);
+    let (mut input,count) = values_of(old)?;
+    let end = idle.iter().rposition(|i| *i).map_or(0,|n| n.saturating_add(1));
+    if end > count || end > row.len() { out.truncate(start); return Ok((out,false)); }
+    for (n,value) in row.iter().enumerate() {
+        let mut stored: &[u8] = &[];
+        if n < end && !input.0.is_empty() {
+            let from = input.0;
+            let tag = input.byte()?;
+            if skip(&mut input,tag)? { stored = from.get(..from.len().saturating_sub(input.0.len())).unwrap_or_default(); }
+        }
+        if idle.get(n) != Some(&true) && (n >= end || !stored.is_empty()) {
+            out = add_value(out,value,plain.get(n) == Some(&true))?;
+        } else if stored.is_empty() {
+            out.truncate(start);
+            return Ok((out,false));
+        } else { out.extend_from_slice(stored); }
+    }
+    Ok((out,true))
+}
+
+/// One more value of the table row at the end of `out`.
+pub(crate) fn add_value(out: Vec<u8>, value: &Value, plain: bool) -> Result<Vec<u8>, SqlError> {
+    encode(out,std::slice::from_ref(value),Some(Way { plain: &[plain],was: &[] }))
+}
+
+/// Where a stored row has a packed value for a column of a new one.
+pub(crate) struct Span { pub(crate) column: usize, pub(crate) from: usize, pub(crate) to: usize }
+
+/// See `Getter::keep`. Each of `columns` is one of the stored row and the one
+/// of the new row that gets its value.
+pub(crate) fn spans(bytes: &[u8], columns: &[(usize,usize)], row: &mut [Value]) -> Result<Option<Vec<Span>>, SqlError> {
+    let (mut input,count) = values_of(bytes)?;
+    let end = columns.last().map_or(0,|c| c.0.saturating_add(1));
+    if end > count { return Ok(None); }
+    let mut spans = Vec::new();
+    for n in 0..end {
+        if input.0.is_empty() { return Ok(None); }
+        let start = input.0;
+        let tag = input.byte()?;
+        if !skip(&mut input,tag)? { return Ok(None); }
+        if !columns.iter().any(|c| c.0 == n) { continue; }
+        let size = start.len().saturating_sub(input.0.len());
+        let Some(slot) = row.get_mut(n) else { return Ok(None); };
+        if tag != FOLDED {
+            *slot = single(start.get(..size).unwrap_or_default())?;
+            continue;
+        }
+        *slot = Value::Text(String::new());
+        let from = bytes.len().saturating_sub(start.len());
+        for &(_,column) in columns.iter().filter(|c| c.0 == n) { spans.push(Span { column,from,to: from.saturating_add(size) }); }
+    }
+    Ok(Some(spans))
+}
+
+/// The one value that `stored` has.
+pub(crate) fn single(stored: &[u8]) -> Result<Value, SqlError> {
+    if let [FOLDED,rest @ ..] = stored { return Folded::read(&mut Input(rest))?.value(); }
+    let mut row = vec![2, 0, 0, 0, 0];
+    row.extend_from_slice(stored);
+    decode_row(&row)?.pop().ok_or_else(corrupt)
+}
+
+/// Whether one of these columns of a stored row is packed.
+pub(crate) fn packed_in(bytes: &[u8], columns: &[usize]) -> Result<bool, SqlError> {
+    let (mut input,count) = values_of(bytes)?;
+    let end = columns.iter().max().map_or(0,|n| n.saturating_add(1));
+    for n in 0..end.min(count) {
+        if input.0.is_empty() { break; }
+        let tag = input.byte()?;
+        if tag == FOLDED && columns.contains(&n) { return Ok(true); }
+        if !skip(&mut input,tag)? { break; }
+    }
+    Ok(false)
+}
+
+/// `encode_stamped` for a row that gets some of its values from `kept`.
+pub(crate) fn encode_kept(row: &[Value], xmin: u32, plain: &[bool], kept: &crate::Kept) -> Result<Vec<u8>, SqlError> {
+    let mut out = Vec::with_capacity(room(row).saturating_add(kept.size()));
+    out.push(2);
+    out.extend_from_slice(&xmin.to_le_bytes());
+    for (n,value) in row.iter().enumerate() {
+        match kept.at(n) {
+            Some(bytes) => out.extend_from_slice(bytes),
+            None => out = add_value(out,value,plain.get(n) == Some(&true))?,
+        }
+    }
+    if out.capacity().saturating_sub(out.len()) > SPARE { out.shrink_to_fit(); }
+    Ok(out)
+}
+
+/// The tag of a packed value: then its own tag, the length of its bytes, that
+/// of the packed ones as `pack` makes them, and those.
+pub(crate) const FOLDED: u8 = 61;
+
+/// Shorter values aren't worth the time. PostgreSQL has the same limit.
+pub const LONG: usize = 2000;
+
+/// No value has more bytes than this.
+const MOST: usize = 0x3fff_ffff;
+
+/// Set in the own tag of a text whose characters take one byte each.
+const NARROW: u8 = 0x80;
+
+/// Whether this process has packed a value yet.
+static FOLDS: AtomicBool = AtomicBool::new(false);
+
+/// Whether rows made by this process may have packed values. Then the
+/// directory has to say so before one of them gets there: `Txn::declare`.
+pub(crate) fn folded() -> bool { FOLDS.load(Ordering::Acquire) }
+
+/// Add a long value packed, if that saves an eighth. False, and nothing added, if not.
+/// `was` is what the row had there before.
+fn fold(out: &mut Vec<u8>, tag: u8, bytes: &[u8], was: Option<&Folded>) -> Result<bool, SqlError> {
+    if bytes.len() < LONG || bytes.len() > MOST { return Ok(false); }
+    if let Some(w) = was.filter(|w| w.tag == tag && w.length == bytes.len() && pack::packs(w.bytes,bytes)) {
+        out.extend_from_slice(&[FOLDED,if w.letters.is_some() { tag | NARROW } else { tag }]);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(w.bytes.len()).map_err(|_| large())?.to_le_bytes());
+        out.extend_from_slice(w.bytes);
+        FOLDS.store(true,Ordering::Release);
+        return Ok(true);
+    }
+    let start = out.len();
+    let narrow = if tag == 6 && bytes.is_ascii() { NARROW } else { 0 };
+    out.extend_from_slice(&[FOLDED,tag | narrow]);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let place = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let from = out.len();
+    if !pack::pack(bytes,bytes.len().saturating_sub(bytes.len() / 8),out) {
+        out.truncate(start);
+        return Ok(false);
+    }
+    let size = u32::try_from(out.len().saturating_sub(from)).map_err(|_| large())?;
+    out.get_mut(place..from).ok_or_else(corrupt)?.copy_from_slice(&size.to_le_bytes());
+    FOLDS.store(true,Ordering::Release);
+    Ok(true)
+}
+
+/// A packed value as a row has it.
+pub(crate) struct Folded<'a> {
+    /// The tag that it would have as it is.
+    pub(crate) tag: u8,
+    /// How many bytes it has then.
+    pub(crate) length: usize,
+    /// How many characters a text has, if that can be told.
+    pub(crate) letters: Option<usize>,
+    bytes: &'a [u8],
+}
+
+impl<'a> Folded<'a> {
+    /// What comes after the tag.
+    pub(crate) fn read(input: &mut Input<'a>) -> Result<Folded<'a>, SqlError> {
+        let tag = input.byte()?;
+        let length = input.word()? as usize;
+        let size = input.word()? as usize;
+        let own = tag & !NARROW;
+        if !matches!(own,6 | 15 | 16 | 22) || own != 6 && own != tag { return Err(corrupt()); }
+        Ok(Folded { tag: own,length,letters: (own != tag).then_some(length),bytes: input.take(size)? })
+    }
+
+    /// Its bytes. Damaged ones never get more memory than a value may have.
+    pub(crate) fn open(&self) -> Result<Vec<u8>, SqlError> {
+        if self.length > MOST || !pack::possible(self.bytes.len(),self.length) { return Err(corrupt()); }
+        let mut out = vec![0; self.length];
+        pack::unpack(self.bytes,&mut out).ok_or_else(corrupt)?;
+        Ok(out)
+    }
+
+    fn value(&self) -> Result<Value, SqlError> {
+        let bytes = self.open()?;
+        Ok(match self.tag {
+            6 => Value::Text(String::from_utf8(bytes).map_err(|_| corrupt())?),
+            22 => Value::Bytea(bytes),
+            16 => Value::jsonb(types::Jsonb::decode(&bytes).map_err(|_| corrupt())?),
+            _ => types::stored(types::Type::Json,&bytes).map_err(|_| corrupt())?,
+        })
+    }
+}
 
 /// Whether a row says that this transaction wrote it.
 pub(crate) fn written_by(row: &[u8], xmin: u32) -> bool {
@@ -103,8 +356,11 @@ pub(crate) fn stamp(bytes: &[u8]) -> Result<u32, SqlError> {
     }
 }
 
-fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
-    for v in row {
+/// `way` is None where no value may be packed.
+fn encode(mut out: Vec<u8>, row: &[Value], way: Option<Way>) -> Result<Vec<u8>, SqlError> {
+    for (n,v) in row.iter().enumerate() {
+        let folds = way.map_or(false,|w| w.plain.get(n) != Some(&true));
+        let was = way.and_then(|w| w.was.get(n)).and_then(Option::as_ref);
         match v {
             Value::Null => out.push(0),
             Value::Bool(b) => out.push(if *b { 2 } else { 1 }),
@@ -178,6 +434,7 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                 out.extend_from_slice(&u32::try_from(bytes.len()).map_err(|_| large())?.to_le_bytes());
                 out.extend_from_slice(&bytes);
             }
+            Value::Text(s) if folds && s.len() >= LONG && fold(&mut out,6,s.as_bytes(),was)? => {}
             Value::Text(s) | Value::Bpchar(s) => {
                 out.push(if matches!(v, Value::Bpchar(_)) { 8 } else { 6 });
                 out.extend_from_slice(&u32::try_from(s.len()).map_err(|_| large())?.to_le_bytes());
@@ -280,6 +537,7 @@ fn encode(mut out: Vec<u8>, row: &[Value]) -> Result<Vec<u8>, SqlError> {
                     }
                     _ => types::send(other)?,
                 };
+                if folds && matches!(tag,15 | 16 | 22) && fold(&mut out,tag,&bytes,was)? { continue; }
                 out.push(tag);
                 out.extend_from_slice(&u32::try_from(bytes.len()).map_err(|_| large())?.to_le_bytes());
                 out.extend_from_slice(&bytes);
@@ -351,6 +609,9 @@ pub enum Field<'a> {
     Text(&'a str),
 }
 
+/// `show` gives no text that is longer than this once it is unpacked.
+const SHOWN: usize = 1 << 16;
+
 /// Give `each` the values of the columns `shown` in this order, each with its
 /// place in `shown`, or None for a column that the row was stored without.
 /// None if one has another type than `Field` knows, or if `each` says no.
@@ -374,8 +635,16 @@ pub(crate) fn show(bytes: &[u8], shown: &[usize], each: &mut dyn FnMut(usize,Opt
             if count != usize::MAX && n < count || !each(i,None) { return None; }
             continue;
         }
+        let whole;
         let field = match input.byte().ok()? {
             0 => Field::Null,
+            FOLDED => {
+                let folded = Folded::read(&mut input).ok()?;
+                // The caller has room for a row of few bytes.
+                if folded.tag != 6 || folded.length > SHOWN { return None; }
+                whole = folded.open().ok()?;
+                Field::Text(std::str::from_utf8(&whole).ok()?)
+            }
             1 => Field::Bool(false),
             2 => Field::Bool(true),
             3 => Field::Int4(input.word().ok()? as i32),
@@ -466,6 +735,10 @@ pub(crate) fn skip(input: &mut Input, tag: u8) -> Result<bool, SqlError> {
             input.take(if tag == 30 { 8 } else { 4 })?;
             input.word()? as usize
         }
+        FOLDED => {
+            input.take(5)?;
+            input.word()? as usize
+        }
         6 | 8..=29 | 35 | 37..=41 | 43..=49 | 53..=56 | 59 | 60 => input.word()? as usize,
         _ => return Ok(false),
     };
@@ -536,6 +809,7 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
         }
         let value = match tag {
             0 => { blank(row,n); seen = n.saturating_add(1); continue; }
+            FOLDED => Folded::read(&mut input)?.value()?,
             1 => Value::Bool(false),
             2 => Value::Bool(true),
             3 => {
@@ -771,6 +1045,116 @@ mod tests {
         assert!(show(&bytes,&[0,1],&mut |i,_| i == 0).is_none());
         let other = encode_row(&[Value::Int4(1),Value::Float8(1.5)]).unwrap_or_default();
         assert!(show(&other,&[1],&mut |_,_| true).is_none() && show(&other,&[0],&mut |_,_| true).is_some());
+    }
+
+    /// Words that repeat, `size` bytes of them.
+    fn text(size: usize) -> String { "All tables of the database, one after the other. ".chars().cycle().take(size).collect() }
+
+    /// Long values come back as they were, whichever way they are read, and take less room.
+    #[test]
+    fn long_values_are_packed() {
+        let json = format!("{{\"text\": \"{}\"}}",text(4000));
+        let Ok(jsonb) = types::Jsonb::recv(&[&[1],json.as_bytes()].concat()) else { panic!("no jsonb"); };
+        let Ok(plain) = types::stored(types::Type::Json,json.as_bytes()) else { panic!("no json"); };
+        let row = vec![Value::Int4(7),Value::Text(text(LONG)),Value::Text(text(50_000).replace('A',"\u{c4}")),Value::Bytea(text(3000).into_bytes()),plain,
+            Value::jsonb(jsonb),Value::Text(text(LONG - 1)),Value::Bpchar(text(3000)),Value::Bool(true)];
+        let bytes = encode_stamped(&row,41,&[]).unwrap_or_default();
+        let whole = encode_row(&row).unwrap_or_default();
+        assert!(folded() && bytes.len() < 8000 && whole.len() > 68_000,"{} {}",bytes.len(),whole.len());
+        let back = decode_row(&bytes).unwrap_or_default();
+        assert!(encode_row(&back).unwrap_or_default() == whole);
+        // Columns that nobody wants are stepped over.
+        let some = decode_wanted(&bytes,&[false,false,true,false,false,false,false,false,true]).unwrap_or_default();
+        assert!(matches!(some.as_slice(),[Value::Null,Value::Null,Value::Text(t),Value::Null,Value::Null,Value::Null,Value::Null,Value::Null,Value::Bool(true)]
+            if t.len() > 50_000));
+        let mut seen = 0;
+        assert!(show(&bytes,&[1,0,2],&mut |i,f| { seen += 1; match (i,f) {
+            (0,Some(Field::Text(t))) => t == text(LONG),
+            (1,Some(Field::Int4(n))) => n == 7,
+            (2,Some(Field::Text(t))) => t.len() > 50_000,
+            _ => false,
+        } }).is_some() && seen == 3);
+        // Those of some columns stay as they are.
+        let mut plain = vec![false; 9];
+        plain[2] = true;
+        let some = encode_stamped(&row,41,&plain).unwrap_or_default();
+        assert!(some.len() > 50_000 && some.len() < 60_000 && encode_row(&decode_row(&some).unwrap_or_default()).unwrap_or_default() == whole);
+        // The tag of a packed text says whether its characters are bytes.
+        let mut input = Input(bytes.get(11..).unwrap_or_default());
+        let first = Folded::read(&mut input);
+        assert!(matches!(first,Ok(f) if f.tag == 6 && f.length == LONG && f.letters == Some(LONG)));
+        assert!(matches!(input.byte(),Ok(FOLDED)) && matches!(Folded::read(&mut input),Ok(f) if f.letters.is_none()));
+    }
+
+    /// A new row takes the packed bytes of the old one, if it still has the value.
+    #[test]
+    fn packed_values_stay() {
+        let old = [Value::Int4(1),Value::Text(text(5000)),Value::Null,Value::Bytea(vec![5; 9000]),Value::Text(text(9000))];
+        let stored = encode_stamped(&old,41,&[]).unwrap_or_default();
+        let new = [Value::Int8(2),Value::Text(text(5000)),Value::Bool(true),Value::Bytea(vec![6; 9000]),Value::Text(text(9001))];
+        let over = encode_over(&new,42,&[],&stored).unwrap_or_default();
+        assert!(over == encode_stamped(&new,42,&[]).unwrap_or_default());
+        // Nobody read the texts.
+        let row = [Value::Int8(2),Value::Null,Value::Bool(true),Value::Bytea(vec![6; 9000]),Value::Null];
+        let idle = [false,true,false,false,true];
+        let Ok((mut bytes,true)) = add_spliced(vec![9,9],&row,&[],&stored,&idle) else { panic!("not spliced"); };
+        let mut whole = new.clone();
+        whole[4] = Value::Text(text(9000));
+        assert!(bytes.split_off(2) == add_unstamped(Vec::new(),&whole,&[]).unwrap_or_default() && bytes == [9,9]);
+        // The old row is from before the last column, or is damaged.
+        let short = encode_stamped(&old[..4],41,&[]).unwrap_or_default();
+        assert!(add_spliced(vec![9,9],&row,&[],&short,&idle) == Ok((vec![9,9],false)));
+        for n in 0..stored.len() { let _ = add_spliced(Vec::new(),&row,&[],&stored[..n],&idle); }
+        assert!(encode_over(&new,42,&[],&stored[..stored.len() / 2]) == Ok(over));
+    }
+
+    /// Where a row has its packed values, also in one that is damaged.
+    #[test]
+    fn places_of_packed_values() {
+        let row = [Value::Int4(1),Value::Text(text(5000)),Value::Null,Value::Bytea(vec![5; 9000]),Value::Text(text(50))];
+        let stored = encode_stamped(&row,41,&[]).unwrap_or_default();
+        assert!(packed_in(&stored,&[1]) == Ok(true) && packed_in(&stored,&[4,3]) == Ok(true) && packed_in(&stored,&[0,2,4,9]) == Ok(false));
+        let mut read = vec![Value::Null; 5];
+        let Ok(Some(found)) = spans(&stored,&[(1,7),(2,1),(3,2),(3,8),(4,3)],&mut read) else { panic!("no spans"); };
+        assert!(found.iter().map(|s| s.column).collect::<Vec<_>>() == [7,2,8]);
+        for s in &found {
+            let value = single(stored.get(s.from..s.to).unwrap_or_default());
+            assert!(value == Ok(row[if s.column == 7 { 1 } else { 3 }].clone()));
+        }
+        let empty = Value::Text(String::new());
+        assert!(read == [Value::Null,empty.clone(),Value::Null,empty,Value::Text(text(50))]);
+        // The row is from before the last column.
+        assert!(matches!(spans(&stored,&[(1,1),(5,2)],&mut vec![Value::Null; 6]),Ok(None)));
+        for n in 0..stored.len() {
+            let part = stored.get(..n).unwrap_or_default();
+            let _ = spans(part,&[(1,1),(3,2),(4,3)],&mut read);
+            let _ = packed_in(part,&[4]);
+            let _ = single(part);
+        }
+    }
+
+    /// Damaged bytes give an error, and never more memory than a value may take.
+    #[test]
+    fn damaged_packed_values() {
+        let bytes = encode_stamped(&[Value::Text(text(5000)),Value::Int4(3)],41,&[]).unwrap_or_default();
+        assert!(bytes.get(5) == Some(&FOLDED) && decode_row(&bytes).is_ok());
+        for at in 5..bytes.len() {
+            for new in [0u8,1,0x7f,0xff] {
+                let mut bad = bytes.clone();
+                if let Some(b) = bad.get_mut(at) { *b = new; }
+                if let Err(e) = decode_row(&bad) { assert!(e.code == "XX001","{}",e.code); }
+                let _ = decode_wanted(&bad,&[false,true]);
+                let _ = show(&bad,&[1,0],&mut |_,_| true);
+            }
+            // Where a value ends, the row may too.
+            assert!(decode_row(bytes.get(..at).unwrap_or_default()).is_err() || at == 5 || at == bytes.len() - 5);
+        }
+        // A length that so few bytes can't make, and one that no value has.
+        for length in [u32::MAX,1 << 30,1 << 24] {
+            let mut bad = bytes.clone();
+            if let Some(b) = bad.get_mut(7..11) { b.copy_from_slice(&length.to_le_bytes()); }
+            assert!(decode_row(&bad).is_err());
+        }
     }
 
     /// An index build reads times from the row without decoding it, and leaves

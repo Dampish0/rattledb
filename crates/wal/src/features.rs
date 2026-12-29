@@ -21,7 +21,7 @@ pub enum Feature {
 /// What this build reads: `need` refuses the others. A feature comes in here
 /// together with the code that reads it, or a build would open data that it
 /// takes for something else.
-const BUILT: [Feature; 2] = [Feature::Fills, Feature::TimeKeys];
+const BUILT: [Feature; 3] = [Feature::Fills, Feature::PackedValues, Feature::TimeKeys];
 
 impl Feature {
     pub fn bit(self) -> u64 { 1u64.wrapping_shl(self as u32) }

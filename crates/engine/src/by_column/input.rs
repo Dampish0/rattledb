@@ -284,6 +284,8 @@ impl<'b> Input<'b> {
         };
         let length = |bytes,x: &'b Bound| {
             if !matches!(x.ty,Type::Text | Type::Varchar) { return None; }
+            // It may be known without the texts.
+            if let Some(n) = slot(x,width) { return Some(Input::Slot(n.saturating_add(if bytes { store::BYTES } else { store::LETTERS }))); }
             Some(Input::Length(bytes,Box::new(Input::of(engine,x,outer,width,depth)?)))
         };
         match &b.kind {

@@ -9,6 +9,7 @@ rattle_library(
         "//crates/btree",
         "//crates/columns",
         "//crates/crc32c",
+        "//crates/pack",
         "//crates/storage",
         "//crates/types",
         "//crates/wal",

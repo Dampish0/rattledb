@@ -110,7 +110,8 @@ impl Engine {
 
     pub(crate) fn writer(&self,name:&str) -> Result<(&Table,std::cell::RefMut<'_,Option<Txn>>),SqlError> {
         let table = self.tables.get(name).ok_or_else(no_transaction)?;
-        let slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+        let mut slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
+        if let Some(tx) = slot.as_mut() { tx.keep_plain(table.oid,table.plain()); }
         Ok((table,slot))
     }
 
