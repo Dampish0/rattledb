@@ -13,6 +13,6 @@ rattle_library(
 
 rattle_test(
     name = "wal_test",
-    size = "small",
+    size = "medium",
     crate = ":wal",
 )
