@@ -82,7 +82,7 @@ pub fn begin_checkpoint(wal: &Wal, at: Lsn, snapshot: Kind, prune: bool) -> Resu
 pub fn finish_checkpoint(wal: &Wal, begun: Begun) -> Result<Lsn, SqlError> {
     let Begun { at, redo, end, commit_time, prune } = begun;
     wal.flush_to(end)?;
-    wal.publish(&Control { checkpoint_lsn: at, redo_lsn: redo, clean_shutdown: false, commit_time })?;
+    wal.publish(&Control::at(at, redo, commit_time))?;
     if prune {
         wal.segments.prune(redo)?;
     }
@@ -286,13 +286,14 @@ pub fn recover_and_open<H: RecoveryHandler>(
 ) -> Result<(RecoveryReport, Wal), SqlError> {
     let start = Instant::now();
     let segments = Segments::lock(dir, size)?;
-    let control = Control::read(dir)?;
+    let control = Control::admit(dir)?;
     let from = control.map_or(0, |c| c.redo_lsn);
     segments.settle(from)?;
     let mut table = Analysis::begin(dir, size, control)?;
     let mut past = Past::new(dir, size);
     let mut scan = Scan::new(dir, from, size, u64::MAX)?;
     let mut done = Replayed { redone: 0, clrs: 0 };
+    let mut needed = 0;
     loop {
         let at = scan.position();
         let Some((lsn, view)) = scan.next_view()? else { break };
@@ -302,6 +303,7 @@ pub fn recover_and_open<H: RecoveryHandler>(
             return Err(corrupt("invalid redo boundary"));
         }
         if matches!(&view.body, Body::PageRedo { .. }) && lsn < table.first_page { continue; }
+        if let Body::Other(Kind::Needs(bits)) = &view.body { needed |= *bits; }
         done.replay(at, lsn, &view, &mut past, handler)?;
     }
     table.settle()?;
@@ -313,7 +315,9 @@ pub fn recover_and_open<H: RecoveryHandler>(
     report.replayed_clrs = done.clrs;
     drop(scan);
     handler.redone(report.end_lsn)?;
-    let wal = Wal::resume(segments, report.end_lsn, table.last_commit)?;
+    let wal = Wal::resume(segments, report.end_lsn, table.last_commit, control)?;
+    // Killed between the record and the control file.
+    wal.adopt(needed)?;
     if report.in_flight != 0 {
         undo(dir, size, &wal, &table, handler, &mut past, &mut report)?;
     }

@@ -29,8 +29,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{ok, open, scratch};
+    use crate::{Options, tests::{ok, scratch}};
     use types::Value;
+
+    /// Room for a whole table in one segment of the log: with small ones this
+    /// waits for thousands of syncs, a minute or more on a slow disk.
+    fn open(path: &str) -> Store {
+        ok(Store::open(path, Options { frames: 64, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
+    }
 
     fn row(i: i32) -> Vec<Value> { vec![Value::Int4(i), Value::Text("x".repeat(1900))] }
 

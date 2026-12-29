@@ -9,6 +9,7 @@ rattle_library(
         "//crates/btree",
         "//crates/columns",
         "//crates/crc32c",
+        "//crates/pack",
         "//crates/storage",
         "//crates/types",
         "//crates/wal",
@@ -18,6 +19,8 @@ rattle_library(
 
 rattle_test(
     name = "store_test",
-    size = "medium",
+    size = "large",
+    # Seconds for each test: some take 20 alone, and three times that beside a proof.
+    args = ["180"],
     crate = ":store",
 )

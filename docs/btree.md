@@ -228,6 +228,15 @@ the absent-link sentinel. Traversal is iterative with at most 32 levels.
 Each logical column is prefix-free. A separate marker orders NULLs.
 Descending inverts payload bytes. C text escapes NUL as 00 FF and ends
 in 00 00. Numeric compares sign, decimal point position and padded digits.
+A date takes 4 bytes and a `time`, `timestamp` or `timestamptz` 8, with the
+sign bit turned, so that the infinities and years BC sort as they compare.
+Up to 0.6.0 they took 16 bytes like an interval, and still do in the trees
+from then and in temporary tables, arrays, ranges and composite values.
+
+The ordering signature has a byte for `UNIQUE`, and for each column the type's
+OID and a byte of flags: 1 descending, 2 NULLs first, 4 short keys (`Column::short`,
+only for those four types). A tree opens only with the signature it was
+made with, and keeps it for as long as it exists.
 A composite value holds the key of each field in turn, with 02 for a NULL
 field, and ends with 00.
 All indexes suffix the key with a big-endian TID for version ordering

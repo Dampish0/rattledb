@@ -150,6 +150,8 @@ expression has only built-in functions that may run in any order, `random()`,
 goes through the rows in their order ([store](store.md)).
 VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
 it into the rows.
+An UPDATE that gives every row the same value in such a column puts that value
+with the column as well ([below](#the-same-value-in-a-new-column)).
 REINDEX allocates replacement tree OIDs. So does a type change for the indexes
 on the column, and in a table of less than about 1,000 rows for all.
 
@@ -179,7 +181,8 @@ a view or a composite type.
 are checked, kept and shown in the system tables and by pg_dump
 (`crates/engine/src/parameters.rs`). The storage engine has one page layout
 and no separate TOAST tables (a [long row](store.md) stays in its table's
-heap, uncompressed), so they change nothing about how rows are stored;
+heap), so most change nothing about how rows are stored. Only `SET STORAGE EXTERNAL` and
+`PLAIN` do: new long values of the column are not [packed](store.md#packed-values);
 `toast.` parameters are checked and then dropped. Of the view options,
 `security_invoker` and `check_option` take effect; `security_barrier` is only
 recorded. Parameters of GIN and GiST indexes can't be changed later.
@@ -245,6 +248,48 @@ single row. The statement goes row by row if
 - an unfinished statement around it, such as one that called a function with
   this UPDATE, may still come to the table's rows;
 - the transaction is SERIALIZABLE or has added rows before, to any table.
+
+#### The same value in a new column
+
+    ALTER TABLE t ADD COLUMN state text;
+    UPDATE t SET state = 'new';
+
+After such an ADD COLUMN the stored rows end before the column, and all of them
+have one value there, which the table's definition keeps. An UPDATE that gives
+every row the same new value replaces it in the definition and leaves the rows
+as they are, however many they are (`trigger/filling.rs`). Rows that hold the
+column already, since somebody inserted or changed them after the ADD COLUMN,
+get new versions as in any UPDATE. This works again and again for the same
+column, until something writes all rows again: a DROP COLUMN, a type change, or an
+UPDATE that changes most rows.
+
+It takes a table of 1,000 rows or more, and an UPDATE
+
+- that sets only columns that were added this way, to constants, parameters,
+  `now()` and other expressions of built-in functions that aren't volatile;
+- whose expressions, WHERE and the CHECKs on the columns read no other columns than
+  such ones: `WHERE state IS NULL` is fine, `WHERE id < 100` isn't;
+- that stands by itself: not in a function or a WITH, with no cursor open, and in a
+  transaction block only if the block has the table for itself already, because it
+  ran the ALTER TABLE;
+- that meets none of the obstacles in the list above. A column of a domain or an
+  enum, a value of more than 2,000 bytes, a repeatable read transaction whose
+  block didn't alter the table, and more than a quarter of the rows with the column in
+  them rule it out as well.
+
+Otherwise, and when a value or a check fails, the UPDATE writes the rows as before.
+It locks the table in the EXCLUSIVE mode until it has committed, which lets readers
+go on. If somebody else is writing the table, it tries for 10 ms and then goes
+the ordinary way too, so that nobody waits who didn't before.
+
+`xmin` of the rows is the UPDATE's transaction ID, as in PostgreSQL, but `ctid`
+stays. After something has written all rows again, `xmin` is that of the
+rows' own last version. Whoever reads an older snapshot sees the older value.
+`pg_attribute.atthasmissing` and `attmissingval` don't show a value that an UPDATE
+put there. The first fill sets a bit in the control file, after which
+versions before 0.7.0 refuse the directory ([catalog](catalog.md#persistence-and-visibility)).
+
+#### Joins and sub-queries
 
 A join with FROM is made by the session's thread. `WHERE id IN (SELECT ...)`, where
 the sub-query reads nothing of the row around it, runs that query first in a table of
@@ -321,7 +366,8 @@ another type than its key if both are whole numbers, both are text, or the
 key is `numeric` and the column a whole number. They
 support composite keys, MATCH SIMPLE and FULL, NO ACTION, RESTRICT,
 CASCADE, SET NULL and SET DEFAULT. DELETE actions may name a subset
-of columns for SET NULL or SET DEFAULT. Checks run at statement end.
+of columns for SET NULL or SET DEFAULT. [Below](#the-order-of-checks-and-actions)
+is when each of them runs.
 PRIMARY KEY, UNIQUE, btree exclusion and foreign keys support DEFERRABLE
 and SET CONSTRAINTS. INITIALLY DEFERRED allows a transaction to repair a
 violation before COMMIT or SET CONSTRAINTS IMMEDIATE. A name there may have a
@@ -329,7 +375,8 @@ schema; without one, the first schema on the search path that has it decides. Ro
 procedures and triggers write are checked in the same way. Savepoints and
 exception blocks preserve the modes and pending checks. Deferrable unique and exclusion checks
 scan the affected table under the writer reservation. Deferred foreign
-keys recheck only keys touched by writes or parent removals. RESTRICT and cascading actions run immediately.
+keys recheck only keys touched by writes or parent removals, in the order in
+which the rows were written. RESTRICT and the actions can't be deferred.
 UNIQUE NULLS NOT DISTINCT compares NULLs as equal. EXCLUDE supports
 btree, hash and GiST (ranges, multiranges and btree_gist scalars); see
 [indexes](indexes.md) for concurrency and deferrable checks.
@@ -337,10 +384,32 @@ Key probes and direct referential actions see all rows even under FORCE
 ROW LEVEL SECURITY. Actions run as the child owner, including queued
 triggers. SQL inside a trigger gets ordinary policy checks. A trigger
 function declared SECURITY DEFINER still switches to its own owner.
-Actions share the routine stack budget. A parent lookup probes a unique tree. Add an index whose
+A parent lookup probes a unique tree. Add an index whose
 leading columns are the child key to avoid scanning the child table
 for every changed parent key. DROP TABLE CASCADE removes dependent keys.
 Drop dependent constraints before renaming or dropping their columns.
+
+### The order of checks and actions
+
+What a statement leaves to do when its rows are written is one queue, as in
+PostgreSQL (`engine/settle.rs`). For each written row, in the order of the
+rows, it has the AFTER ROW triggers and the foreign keys. PostgreSQL has
+triggers for the keys as well and fires all of a row's triggers by name. Those
+of the keys are called `RI_ConstraintTrigger_` and a number that grows, so
+triggers whose names sort before that come first, then the keys from the oldest
+to the newest, then the other triggers. The AFTER STATEMENT triggers come last.
+
+- **An action** such as ON DELETE CASCADE changes the child rows when its turn
+  comes. What these rows leave to do goes to the end of the queue. So long
+  chains of tables need no stack.
+- **NO ACTION and RESTRICT** look for child rows when their turn comes. So they
+  find a row that the action of a newer key would have removed, and the
+  statement fails. If two keys fail, the error names the older one. A child row
+  that an older key's action has removed is no obstacle.
+- **A child row's own check** finds what the statement and the actions so far
+  have left of the parents. It is left out if the row is gone by then.
+- **A BEFORE trigger** of the child table can keep an action from a row, which
+  then refers to a parent that is gone. Only SET DEFAULT is checked again.
 
 See [catalog formats](catalog.md#persistence-and-visibility) for table
 version 6, extended tag 160 and the legacy readers. Primary and unique index names must be

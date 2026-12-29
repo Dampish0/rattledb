@@ -1,0 +1,250 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table src (id int, t text, k jsonb);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into src select g, repeat(chr(96 + g), 2300), jsonb_build_object('a', repeat('x' || g, 1200)) from generate_series(1, 6) g;
+--
+tag: INSERT 0 6
+
+=== #3 (line 4)
+create table up (t text primary key, n int);
+--
+tag: CREATE TABLE
+
+=== #4 (line 5)
+insert into up select t, id from src where id < 4;
+--
+tag: INSERT 0 3
+
+=== #5 (line 6)
+create table down (id int, t text references up on delete cascade on update cascade);
+--
+tag: CREATE TABLE
+
+=== #6 (line 7)
+insert into down select id, t from src where id < 4;
+--
+tag: INSERT 0 3
+
+=== #7 (line 8)
+insert into down select id, t from src where id = 5;
+--
+ERROR 23503 insert or update on table "down" violates foreign key constraint "down_t_fkey"
+
+=== #8 (line 9)
+insert into down select id + 10, t from src where id in (1, 2);
+--
+tag: INSERT 0 2
+
+=== #9 (line 10)
+create table down_too as select * from down;
+--
+tag: SELECT 5
+
+=== #10 (line 11)
+alter table down_too add foreign key (t) references up on delete set null;
+--
+tag: ALTER TABLE
+
+=== #11 (line 12)
+select id, length(t), left(t, 2) from down order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 1 | 2300 | aa
+row: 2 | 2300 | bb
+row: 3 | 2300 | cc
+row: 11 | 2300 | aa
+row: 12 | 2300 | bb
+tag: SELECT 5
+
+=== #12 (line 13)
+delete from up where n = 1;
+--
+tag: DELETE 1
+
+=== #13 (line 14)
+select id, length(t), left(t, 2) from down order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 2 | 2300 | bb
+row: 3 | 2300 | cc
+row: 12 | 2300 | bb
+tag: SELECT 3
+
+=== #14 (line 15)
+select id, length(t), left(t, 2) from down_too order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 1 | NULL | NULL
+row: 2 | 2300 | bb
+row: 3 | 2300 | cc
+row: 11 | NULL | NULL
+row: 12 | 2300 | bb
+tag: SELECT 5
+
+=== #15 (line 16)
+update up set t = (select t from src where id = 6) where n = 2;
+--
+ERROR 23503 update or delete on table "up" violates foreign key constraint "down_too_t_fkey" on table "down_too"
+
+=== #16 (line 17)
+update up set t = repeat('z', 2400) where n = 2;
+--
+ERROR 23503 update or delete on table "up" violates foreign key constraint "down_too_t_fkey" on table "down_too"
+
+=== #17 (line 18)
+delete from down_too where t is not null;
+--
+tag: DELETE 3
+
+=== #18 (line 19)
+update up set t = repeat('z', 2400) where n = 2;
+--
+tag: UPDATE 1
+
+=== #19 (line 20)
+update up set n = n + 1;
+--
+tag: UPDATE 2
+
+=== #20 (line 21)
+select id, length(t), left(t, 2) from down order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 2 | 2400 | zz
+row: 3 | 2300 | cc
+row: 12 | 2400 | zz
+tag: SELECT 3
+
+=== #21 (line 22)
+delete from up;
+--
+tag: DELETE 2
+
+=== #22 (line 23)
+select count(*) from down;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #23 (line 25)
+create table two (a text unique, b text, c int);
+--
+tag: CREATE TABLE
+
+=== #24 (line 26)
+insert into two select t, t, id from src;
+--
+tag: INSERT 0 6
+
+=== #25 (line 27)
+insert into two select t, t, id from src where id = 3;
+--
+ERROR 23505 duplicate key value violates unique constraint "two_a_key" [DETAIL: Key (a)=(cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc) already exists.]
+
+=== #26 (line 28)
+insert into two select b || 'a', b, c from two where c = 4;
+--
+tag: INSERT 0 1
+
+=== #27 (line 29)
+delete from two where c = 5;
+--
+tag: DELETE 1
+
+=== #28 (line 30)
+insert into two select t, null, id from src where id = 5;
+--
+tag: INSERT 0 1
+
+=== #29 (line 31)
+select length(a), left(a, 1), length(b), left(b, 1), c from two order by a;
+--
+columns: length (int4 23) | left (text 25) | length (int4 23) | left (text 25) | c (int4 23)
+row: 2300 | a | 2300 | a | 1
+row: 2300 | b | 2300 | b | 2
+row: 2300 | c | 2300 | c | 3
+row: 2300 | d | 2300 | d | 4
+row: 2301 | d | 2300 | d | 4
+row: 2300 | e | NULL | NULL | 5
+row: 2300 | f | 2300 | f | 6
+tag: SELECT 7
+
+=== #30 (line 33)
+alter table two add column d int, add column e text;
+--
+tag: ALTER TABLE
+
+=== #31 (line 34)
+update two set d = 7;
+--
+tag: UPDATE 7
+
+=== #32 (line 35)
+update two set e = repeat('long enough ', 300) where d = 7;
+--
+tag: UPDATE 7
+
+=== #33 (line 36)
+alter table two alter column b set storage external;
+--
+tag: ALTER TABLE
+
+=== #34 (line 37)
+update two set d = c;
+--
+tag: UPDATE 7
+
+=== #35 (line 38)
+insert into two select repeat('q', 2100), t, id, id, t from src where id = 2;
+--
+tag: INSERT 0 1
+
+=== #36 (line 39)
+update two set d = d + 1 where c < 3;
+--
+tag: UPDATE 3
+
+=== #37 (line 40)
+select left(a, 1), length(a), length(b), c, d, length(e), left(e, 4) from two order by a;
+--
+columns: left (text 25) | length (int4 23) | length (int4 23) | c (int4 23) | d (int4 23) | length (int4 23) | left (text 25)
+row: a | 2300 | 2300 | 1 | 2 | 3600 | long
+row: b | 2300 | 2300 | 2 | 3 | 3600 | long
+row: c | 2300 | 2300 | 3 | 3 | 3600 | long
+row: d | 2300 | 2300 | 4 | 4 | 3600 | long
+row: d | 2301 | 2300 | 4 | 4 | 3600 | long
+row: e | 2300 | NULL | 5 | 5 | 3600 | long
+row: f | 2300 | 2300 | 6 | 6 | 3600 | long
+row: q | 2100 | 2300 | 2 | 3 | 2300 | bbbb
+tag: SELECT 8
+
+=== #38 (line 41)
+create table three as select * from two;
+--
+tag: SELECT 8
+
+=== #39 (line 42)
+select left(a, 1), length(a), length(b), c, d, length(e), left(e, 4) from three order by a;
+--
+columns: left (text 25) | length (int4 23) | length (int4 23) | c (int4 23) | d (int4 23) | length (int4 23) | left (text 25)
+row: a | 2300 | 2300 | 1 | 2 | 3600 | long
+row: b | 2300 | 2300 | 2 | 3 | 3600 | long
+row: c | 2300 | 2300 | 3 | 3 | 3600 | long
+row: d | 2300 | 2300 | 4 | 4 | 3600 | long
+row: d | 2301 | 2300 | 4 | 4 | 3600 | long
+row: e | 2300 | NULL | 5 | 5 | 3600 | long
+row: f | 2300 | 2300 | 6 | 6 | 3600 | long
+row: q | 2100 | 2300 | 2 | 3 | 2300 | bbbb
+tag: SELECT 8
+
+=== #40 (line 43)
+drop table src, up, down, down_too, two, three;
+--
+tag: DROP TABLE

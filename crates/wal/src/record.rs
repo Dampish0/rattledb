@@ -15,6 +15,8 @@ pub enum Kind {
     CommitAt(u64),
     RestorePoint(String),
     Padding(usize),
+    /// The bits of features that whatever follows may use (`Feature`).
+    Needs(u64),
     Abort,
     /// redo_lsn is a scan boundary. rec_lsn and last_lsn are record ends.
     Checkpoint {
@@ -152,6 +154,7 @@ impl Record {
             Kind::RestorePoint(name) if !name.is_empty() && name.len() <= 63 => (8, Some(name.len())),
             Kind::RestorePoint(_) => return Err(bad_record()),
             Kind::Padding(n) => (9, Some(*n)),
+            Kind::Needs(_) => (10, Some(8)),
             Kind::Abort => (3, Some(0)),
             Kind::Checkpoint { dirty_pages, active_xids, .. } => {
                 let items = dirty_pages.len().checked_add(active_xids.len()).ok_or_else(too_large)?;
@@ -211,7 +214,7 @@ impl Record {
                 out.extend_from_slice(&original_start.to_le_bytes());
                 out.extend_from_slice(&undo_next_lsn.to_le_bytes());
             }
-            Kind::CommitAt(t) => out.extend_from_slice(&t.to_le_bytes()),
+            Kind::CommitAt(n) | Kind::Needs(n) => out.extend_from_slice(&n.to_le_bytes()),
             Kind::RestorePoint(name) => out.extend_from_slice(name.as_bytes()),
             Kind::Padding(_) => out.resize(from.saturating_add(len), 0),
             Kind::Commit | Kind::Abort => {}
@@ -283,7 +286,13 @@ impl<'a> View<'a> {
                 input.take(n)?;
                 Kind::Padding(n)
             }
-            7..=9 => return Err(bad_record()),
+            10 if xid == 0 => {
+                let needed = input.long()?;
+                // Nobody may go on without knowing what follows.
+                crate::supported(needed)?;
+                Kind::Needs(needed)
+            }
+            7..=10 => return Err(bad_record()),
             3 => Kind::Abort,
             4 => input.checkpoint()?,
             6 => Kind::Compensation { original_start: input.long()?, undo_next_lsn: input.long()? },

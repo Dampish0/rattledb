@@ -255,6 +255,14 @@ impl Temporal {
         self.infinity() == 0
     }
 
+    /// What stands for a date or timestamp in a comparison with a timestamp,
+    /// `zoned` or not, if that type has no value for it: next to infinity, so
+    /// behind or before all finite ones. It must not be shown or stored.
+    pub fn beyond(self, zoned: bool) -> Self {
+        let past = if self.span() < 0 { i64::MIN + 1 } else { i64::MAX - 1 };
+        Temporal(if zoned { Tz(past) } else { Ts(past) })
+    }
+
     fn span(self) -> i128 {
         match self.0 {
             D(n) => n as i128,
@@ -272,6 +280,20 @@ impl Temporal {
     /// Ascending, bytewise comparable key for a column of one kind. Not a wire value.
     pub fn key(self) -> [u8; 16] {
         (self.span() ^ i128::MIN).to_be_bytes()
+    }
+
+    /// The same order in 4 bytes for a date and 8 for a time or a timestamp, and
+    /// how many of these bytes it is. None for an interval, which has more.
+    #[inline]
+    pub fn short_key(self) -> Option<([u8; 8], usize)> {
+        match self.0 {
+            D(n) => {
+                let [a, b, c, d] = (n ^ i32::MIN).to_be_bytes();
+                Some(([a, b, c, d, 0, 0, 0, 0], 4))
+            }
+            T(n) | Ts(n) | Tz(n) => Some(((n ^ i64::MIN).to_be_bytes(), 8)),
+            I(..) => None,
+        }
     }
 
     /// PostgreSQL binary payload, without a length word. Intervals send time first.

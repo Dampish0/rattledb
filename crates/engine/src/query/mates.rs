@@ -143,7 +143,7 @@ impl<'s> Mates<'s> {
     pub fn simple(&self) -> bool { self.later.is_empty() && self.cells.is_empty() }
 
     /// Whether a column of the joined row is the mate's.
-    pub fn theirs(&self, slot: usize) -> bool { slot.checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
+    pub fn theirs(&self, slot: usize) -> bool { store::column_of(slot).checked_sub(self.meeting.theirs).map_or(false,|n| n < self.meeting.width()) }
 
     /// Whether `b` reads nothing but the mate.
     fn owns(&self, b: &Bound, outer: &[Value], width: usize) -> bool {
@@ -171,7 +171,9 @@ impl<'s> Mates<'s> {
 
     /// Those of these columns that are the mates' are needed as arrays.
     pub fn needs(&mut self, slots: &BTreeSet<usize>) {
-        for &n in slots { if self.theirs(n) { self.cells.push((n,Vec::new())); } }
+        for n in slots.iter().map(|n| store::column_of(*n)) {
+            if self.theirs(n) && !self.cells.iter().any(|c| c.0 == n) { self.cells.push((n,Vec::new())); }
+        }
     }
 
     /// Gets their values. False if no array holds one of them.

@@ -217,6 +217,9 @@ impl Maker {
         if let Data::Words(w) = &mut self.made.data { w.add(if ty == Type::Bpchar { trimmed(word) } else { word }); } else { self.fits = false; }
     }
 
+    /// How many bytes its words have so far.
+    pub fn size(&self) -> usize { if let Data::Words(w) = &self.made.data { w.size() } else { 0 } }
+
     /// A word like `word`, for a caller that knows the words apart: `place`
     /// says where it is once a row has it.
     pub fn known(&mut self, word: &[u8], place: &mut Option<u32>) {

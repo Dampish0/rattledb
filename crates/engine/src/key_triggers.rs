@@ -5,6 +5,7 @@
 use super::*;
 use catalog::Table;
 use constraints::Test;
+use std::sync::Arc;
 
 /// The foreign keys of a table whose triggers on it are off: the constraint's
 /// OID, and whether the table is the referenced one.
@@ -29,6 +30,14 @@ impl Engine {
         // A partition can differ from the table above it.
         Ok(self.tree(table).into_iter().any(|t| self.key_sides(t).into_iter()
             .any(|side| (!side.1 || op != "INSERT") && !t.settings.silent.contains(&side))))
+    }
+
+    /// `checked_keys`, and which changes of a row of `table` matter to them.
+    pub(super) fn watched(&self, table: &Table, op: &str) -> Result<(bool,Option<Arc<constraints::Watch>>),SqlError> {
+        if !self.checked_keys(table,op)? { return Ok((false,None)); }
+        let watch = self.watch(table,op)?;
+        // The rows of a partitioned table are those of its partitions.
+        Ok((table.part.key.is_some() || watch.is_some(),watch.map(Arc::new)))
     }
 
     /// `ENABLE` or `DISABLE TRIGGER ALL` for the foreign keys of a table, and

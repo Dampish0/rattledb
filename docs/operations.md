@@ -262,7 +262,7 @@ uses against the [compatibility list](compat.md).
 
 | Symptom | Look at |
 |---|---|
-| `cannot open DIR` at start | The rest of the line. `invalid control file magic or version` means that a newer build has written the directory |
+| `cannot open DIR` at start | The rest of the line. `database files are incompatible with server`, `invalid control file magic or version` and `wrong control file length` mean that a newer build has written the directory, or that the file is damaged. The first one [names the feature](wal.md#needed-features) that this build lacks |
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |

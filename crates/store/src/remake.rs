@@ -50,13 +50,15 @@ pub struct Patch {
     filled: Vec<Vec<u8>>,
     /// The column that gets a value, is new after the others, or goes.
     column: usize,
+    /// The columns whose long values aren't packed (`Txn::keep_plain`).
+    plain: Vec<bool>,
 }
 
 impl Patch {
-    pub fn new(width: usize, rest: &[Value], column: usize) -> Result<Patch, SqlError> {
+    pub fn new(width: usize, rest: &[Value], column: usize, plain: Vec<bool>) -> Result<Patch, SqlError> {
         let mut filled = Vec::with_capacity(rest.len());
-        for value in rest { filled.push(codec::add_value(Vec::new(), value)?); }
-        Ok(Patch { width, rest: rest.to_vec(), filled, column })
+        for value in rest { filled.push(codec::add_value(Vec::new(), value, false)?); }
+        Ok(Patch { width, rest: rest.to_vec(), filled, column, plain })
     }
 
     /// Add the new row to `out`. False if it takes a look at the values; what
@@ -84,13 +86,19 @@ impl Patch {
         let Some(rest) = self.filled.len().checked_sub(missing).and_then(|from| self.filled.get(from..)) else { return Ok(false); };
         out.extend_from_slice(&[2, 0, 0, 0, 0]);
         out.extend_from_slice(body.get(..from).ok_or_else(corrupt)?);
-        if self.column < n { add(out, new)?; }
+        if self.column < n { self.add(out, new)?; }
         out.extend_from_slice(body.get(to..).ok_or_else(corrupt)?);
         for (i, value) in (n..).zip(rest) {
-            if i == self.column { add(out, new)?; } else { out.extend_from_slice(value); }
+            if i == self.column { self.add(out, new)?; } else { out.extend_from_slice(value); }
         }
-        if self.column >= self.width { add(out, new)?; }
+        if self.column >= self.width { self.add(out, new)?; }
         Ok(true)
+    }
+
+    fn add(&self, out: &mut Vec<u8>, new: Option<&Value>) -> Result<(), SqlError> {
+        let plain = self.plain.get(self.column) == Some(&true);
+        if let Some(value) = new { *out = codec::add_value(std::mem::take(out), value, plain)?; }
+        Ok(())
     }
 
     /// The new row, value by value.
@@ -107,11 +115,6 @@ impl Patch {
         }
         Ok(values)
     }
-}
-
-fn add(out: &mut Vec<u8>, new: Option<&Value>) -> Result<(), SqlError> {
-    if let Some(value) = new { *out = codec::add_value(std::mem::take(out), value)?; }
-    Ok(())
 }
 
 /// Rows one after the other, with their old addresses and where they start.
@@ -142,7 +145,7 @@ impl Rewritten {
         let start = self.open.len();
         if !patch.splice(&mut self.open, row, new)? {
             self.open.truncate(start);
-            self.open = codec::add_unstamped(std::mem::take(&mut self.open), &patch.change(row, new)?)?;
+            self.open = codec::add_unstamped(std::mem::take(&mut self.open), &patch.change(row, new)?, &patch.plain)?;
         }
         let size = self.open.len().saturating_sub(start);
         self.count = self.count.saturating_add(1);

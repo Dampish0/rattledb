@@ -97,6 +97,9 @@ const SILENT_KEYS: u8 = 1;
 /// Rows may end before the last columns, whose values there follow as a row.
 /// In the second byte.
 const FILLED: u8 = 2;
+/// An UPDATE put some of those values there: for each a transaction ID or 0.
+/// In the second byte, with `FILLED` only.
+const FILLERS: u8 = 4;
 /// Columns or index keys have a `COLLATE`: (column, collation) pairs, then
 /// (index OID, key, collation) triples.
 const COLLATED: u8 = 64;
@@ -345,7 +348,8 @@ impl Table {
             for (n,&i) in index.keys.iter().enumerate() {
                 let col = if index.extra.access.is_some() { None } else { index.spec.columns.get(n) };
                 w.short(i)?;
-                w.flag(col.map_or(false,|c| c.desc));
+                // 1 descending, and 4 for the short keys of times.
+                w.0.push(col.map_or(0,|c| c.form() & 5));
                 w.flag(col.map_or(false,|c| c.nulls_first));
             }
         }
@@ -392,7 +396,8 @@ impl Table {
             .collect();
         let flags = flags | if classes.is_empty() && broken.is_empty() { 0 } else { INDEX_DETAILS };
         let more = if self.settings.silent.is_empty() { 0 } else { SILENT_KEYS } |
-            if self.settings.filled.is_empty() { 0 } else { FILLED };
+            if self.settings.filled.is_empty() { 0 } else { FILLED } |
+            if self.settings.fillers.iter().all(|&x| x == 0) { 0 } else { FILLERS };
         if flags != 0 || more != 0 {
             if more == 0 { w.0.extend_from_slice(&[TRAILER_VERSION, flags]); }
             else { w.0.extend_from_slice(&[LONG_TRAILER, flags, more]); }
@@ -427,6 +432,7 @@ impl Table {
                 for &(key,referenced) in &self.settings.silent { w.oid(key); w.flag(referenced); }
             }
             if more & FILLED != 0 { w.row(&self.settings.filled)?; }
+            if more & FILLERS != 0 { for &xid in &self.settings.fillers { w.oid(xid); } }
         }
         // One definition that can't be read would keep the whole database from
         // opening, so it fails here, where only this statement does.
@@ -895,14 +901,16 @@ impl<'a> Reader<'a> {
                         _ => return Err(invalid()),
                     };
                     keys.push(i);
-                    order.push(btree::Column { ty,
-                        desc: self.flag()?, nulls_first: self.flag()? });
+                    let form = self.byte()?;
+                    if form & 2 != 0 { return Err(invalid()); }
+                    let nulls = u8::from(self.flag()?) << 1;
+                    order.push(btree::Column::formed(ty,form | nulls).ok_or_else(invalid)?);
                 }
                 let order = match access {
                     None => order,
                     Some(access) => {
                         let types: Vec<_> = order.iter().map(|c| c.ty).collect();
-                        if unique || owner == Owner::Primary || order.iter().any(|c| c.desc || c.nulls_first) ||
+                        if unique || owner == Owner::Primary || order.iter().any(|c| c.form() != 0) ||
                             extra.options.exclude != !access.operators.is_empty() ||
                             !crate::methods::stored(&access,&types) { return Err(invalid()); }
                         let physical = access.spec(&types);
@@ -974,7 +982,7 @@ impl<'a> Reader<'a> {
             if !matches!(trailer,TRAILER_VERSION | LONG_TRAILER) { return Err(invalid()); }
             let flags = self.byte()?;
             let more = if trailer == LONG_TRAILER { self.byte()? } else { 0 };
-            if more & !(SILENT_KEYS | FILLED) != 0 { return Err(invalid()); }
+            if more & !(SILENT_KEYS | FILLED | FILLERS) != 0 || more & (FILLED | FILLERS) == FILLERS { return Err(invalid()); }
             if flags & !(UNLOGGED | CLUSTERED | PARTITIONED | OPTIONS | REPLICA | DETAILS | COLLATED | INDEX_DETAILS) != 0 { return Err(invalid()); }
             unlogged = flags & UNLOGGED != 0;
             if flags & CLUSTERED != 0 {
@@ -1035,6 +1043,12 @@ impl<'a> Reader<'a> {
             if more & FILLED != 0 {
                 base.settings.filled = self.row()?;
                 if base.settings.filled.len() > base.columns.len() { return Err(invalid()); }
+                base.settings.fillers = vec![0; base.settings.filled.len()];
+            }
+            if more & FILLERS != 0 {
+                for xid in &mut base.settings.fillers { *xid = self.word()?; }
+                // It is written only for an ID.
+                if base.settings.fillers.iter().all(|&x| x == 0) { return Err(invalid()); }
             }
         }
         if !self.0.is_empty() || (base.primary_key.is_empty() && base.key_name.is_some()) { return Err(invalid()); }

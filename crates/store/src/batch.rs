@@ -3,7 +3,7 @@
 //! A leaf of the committed image never changes, so the arrays made from its
 //! rows are kept with it for the next query, as long as memory isn't short.
 //! A row is only decoded when somebody asks for it.
-use crate::codec::{self, Input};
+use crate::codec::{self, Folded, Input};
 use crate::leaves::{Haste, Hints, Leaf, Made, RowEntry, Run, Whole};
 use crate::{corrupt, SnapshotGuard, SqlError, Tid, Txn};
 use columns::{Maker, Part};
@@ -46,6 +46,13 @@ impl Batch<'_> {
 
     /// Decodes the columns `keep` of row `n`, or all if that's empty, into `row`.
     pub fn row(&mut self, n: usize, keep: &[bool], row: &mut Vec<Value>) -> Result<Tid,SqlError> {
+        let (tid,(_,_,bytes)) = self.entry(n)?;
+        codec::decode_into(bytes.as_slice(),keep,row)?;
+        Ok(*tid)
+    }
+
+    /// Row `n` as it is stored.
+    fn entry(&mut self, n: usize) -> Result<&RowEntry,SqlError> {
         if !self.open.as_ref().map_or(false,|(_,from,rows)| n >= *from && n.saturating_sub(*from) < rows.len()) {
             // Most ask for one row after the other.
             let (mut at,mut from) = self.open.as_ref().filter(|o| n >= o.1).map_or((0,0),|o| (o.0,o.1));
@@ -59,11 +66,13 @@ impl Batch<'_> {
             self.open = Some((at,from,Leaf::load(leaf,true)?));
         }
         let (_,from,rows) = self.open.as_ref().ok_or_else(corrupt)?;
-        let (tid,(_,_,bytes)) = rows.get(n.saturating_sub(*from)).ok_or_else(corrupt)?;
-        codec::decode_into(bytes.as_slice(),keep,row)?;
-        Ok(*tid)
+        rows.get(n.saturating_sub(*from)).ok_or_else(corrupt)
     }
 }
+
+/// Where `packs` looks into a relation, and at how many rows there.
+const SPOTS: usize = 8;
+const LOOKS: usize = 16;
 
 /// Has all rows visited.
 fn never(_: &Whole) -> Result<bool,SqlError> { Ok(false) }
@@ -102,6 +111,26 @@ impl Txn {
         Ok(Some(Twigs { view: view.clone(),rel }))
     }
 
+    /// Whether rows here and there in a relation have a packed value in one of
+    /// these columns.
+    pub fn packs(&self, rel: u32, columns: &[usize]) -> Result<bool,SqlError> {
+        let Some(twigs) = self.twigs(rel)? else { return Ok(false); };
+        let (all,mut found,mut last) = (twigs.len(),false,None);
+        for k in 0..SPOTS {
+            let at = all.saturating_mul(k) / SPOTS;
+            if at >= all || last == Some(at) { continue; }
+            last = Some(at);
+            twigs.batches(&[at],&[],|batch| {
+                for n in 0..batch.count().min(LOOKS) {
+                    if codec::packed_in(batch.entry(n)?.1.2.as_slice(),columns)? { found = true; break; }
+                }
+                Ok(false)
+            })?;
+            if found { break; }
+        }
+        Ok(found)
+    }
+
     /// Visits all rows of a relation in batches, while `visit` returns true.
     /// It can ask each for the columns `wanted`, which are in ascending
     /// order. False, and no visit, if they aren't there in that form.
@@ -126,8 +155,64 @@ impl Txn {
     }
 }
 
-/// The columns `wanted` of the rows.
+/// Beside a table's columns, arrays can have what is known of a text without
+/// a look at it, which may be packed: added to the number of a column, this
+/// gives how many characters its texts have ...
+pub const LETTERS: usize = 0x100_0000;
+/// ... and this how many bytes.
+pub const BYTES: usize = 0x200_0000;
+
+/// The table's column that a column of arrays is about.
+pub fn column_of(slot: usize) -> usize { slot % LETTERS }
+
+/// The columns `wanted`, in ascending order, of the rows.
 pub(crate) fn gather(rows: &[RowEntry], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
+    let (own,sizes) = wanted.split_at(wanted.partition_point(|w| *w < LETTERS));
+    let mut all = gathered(rows,own)?;
+    for size in sizes { all.push(measured(rows,*size)?); }
+    Ok(all)
+}
+
+/// The lengths of a column's texts.
+fn measured(rows: &[RowEntry], slot: usize) -> Result<Made,SqlError> {
+    let (column,letters) = (column_of(slot),slot < BYTES);
+    let mut maker = Maker::new();
+    for (_,(_,_,bytes)) in rows {
+        let (mut input,count) = codec::values_of(bytes.as_slice())?;
+        let mut at = 0usize;
+        while at < column && at < count && !input.0.is_empty() {
+            let tag = input.byte()?;
+            if !codec::skip(&mut input,tag)? { return Ok(None); }
+            at = at.saturating_add(1);
+        }
+        if at < column || at >= count || input.0.is_empty() { maker.gap(true); continue; }
+        let size = match input.byte()? {
+            0 => { maker.gap(false); continue; }
+            6 => {
+                let len = input.word()? as usize;
+                let text = input.take(len)?;
+                if letters { characters(text) } else { len }
+            }
+            codec::FOLDED => {
+                let folded = Folded::read(&mut input)?;
+                match folded.letters.filter(|_| letters) {
+                    _ if folded.tag != 6 => return Ok(None),
+                    Some(n) => n,
+                    None if letters => characters(&folded.open()?),
+                    None => folded.length,
+                }
+            }
+            _ => return Ok(None),
+        };
+        maker.whole(Type::Int4,0,i64::from(i32::try_from(size).map_err(|_| corrupt())?));
+    }
+    Ok(maker.done().map(Arc::new))
+}
+
+/// How many characters a text has: the bytes that follow the first one of a character are 10xxxxxx.
+fn characters(text: &[u8]) -> usize { text.iter().filter(|b| **b & 0xc0 != 0x80).count() }
+
+fn gathered(rows: &[RowEntry], wanted: &[usize]) -> Result<Vec<Made>,SqlError> {
     let mut makers: Vec<Maker> = Vec::with_capacity(wanted.len());
     for _ in wanted { makers.push(Maker::new()); }
     if !wanted.is_empty() {
@@ -166,6 +251,9 @@ fn refuse(wanted: &[usize], makers: &mut [Maker], at: usize) -> Result<(),SqlErr
     Ok(())
 }
 
+/// The unpacked words of one array have no more bytes than this.
+const WORDS: usize = 16 << 20;
+
 /// One value. False if it has to be decoded to find its end.
 fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
     match tag {
@@ -188,6 +276,11 @@ fn one(input: &mut Input, tag: u8, maker: &mut Maker) -> Result<bool,SqlError> {
                 _ => maker.sent(Type::Int2,bytes),
             }
         }
+        codec::FOLDED => {
+            let folded = Folded::read(input)?;
+            // What a few pages unpack to need not fit into memory. Then it goes row by row.
+            if folded.tag != 6 || maker.size().saturating_add(folded.length) > WORDS { maker.refuse(); } else { maker.word(Type::Text,&folded.open()?); }
+        }
         _ => {
             maker.refuse();
             return codec::skip(input,tag);
@@ -208,6 +301,23 @@ mod tests {
             out.push(((1,out.len() as u16),(0,0,Bytes::whole(Arc::new(bytes)))));
         }
         out
+    }
+
+    /// Lengths and NULLs are known without the texts, which may be packed.
+    #[test]
+    fn lengths_of_texts() {
+        let long = |c: char| c.to_string().repeat(4000);
+        let all = [vec![Value::Int4(1),Value::Text("a\u{e4}".into())],vec![Value::Int4(2),Value::Text(long('b'))],vec![Value::Int4(3),Value::Null],
+            vec![Value::Int4(4)],vec![Value::Int4(5),Value::Text(long('\u{20ac}'))]];
+        let mut rows = Vec::new();
+        for (n,v) in all.iter().enumerate() {
+            let Ok(bytes) = crate::unstamped_row(v) else { panic!("not encoded"); };
+            rows.push(((1,n as u16),(0,0,Bytes::whole(Arc::new(bytes)))));
+        }
+        let Ok(made) = gather(&rows,&[0,1,LETTERS + 1,BYTES + 1,BYTES]) else { panic!("corrupt"); };
+        let [Some(_),Some(texts),Some(letters),Some(bytes),None] = made.as_slice() else { panic!("not the columns"); };
+        assert!(Some(&**letters) == texts.lengths(false).as_ref() && Some(&**bytes) == texts.lengths(true).as_ref());
+        assert!(letters.whole() == Some(&[2,4000,0,0,4000][..]) && bytes.whole() == Some(&[3,4000,0,0,12000][..]) && letters.absent);
     }
 
     #[test]

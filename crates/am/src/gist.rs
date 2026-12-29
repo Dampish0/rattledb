@@ -123,7 +123,7 @@ pub fn spec(prefix: &[Type], range: Option<Type>) -> Vec<btree::Column> {
     let mut cols: Vec<_> = prefix.iter().map(|t| btree::Column::new(*t, false)).collect();
     if let Some(sub) = range.and_then(subtype) {
         cols.push(btree::Column::new(Type::Int2, false));
-        cols.push(btree::Column { ty: sub, desc: false, nulls_first: true });
+        cols.push(btree::Column { ty: sub, desc: false, nulls_first: true, short: false });
     }
     cols
 }

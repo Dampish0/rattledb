@@ -216,7 +216,7 @@ fn alters(action: &Alter, names: &Names<'_>, depth: usize) -> bool {
 
 /// Whether a lock on the table covers a change of it. Partitions and heirs
 /// are written through other tables too, and views are read through them.
-fn lockable(t: &Table) -> bool {
+pub(super) fn lockable(t: &Table) -> bool {
     t.oid >= 16384 && t.schema != temporary::TEMP && t.view.is_none() && t.part.plain()
 }
 
@@ -333,17 +333,22 @@ impl Engine {
 
     /// `change_table` for a new index: nobody may write the table meanwhile,
     /// and only the keys need room.
-    pub(super) fn index_table(&self, t: &Table) -> Result<(), SqlError> {
+    pub(super) fn index_table(&self, t: &Table) -> Result<(), SqlError> { self.key_table(t, locks::SHARE) }
+
+    fn key_table(&self, t: &Table, mode: u8) -> Result<(), SqlError> {
         let tx = self.tx()?;
         if tx.defining() && t.schema != temporary::TEMP && !tx.owns_definition(t.oid) && !tx.roomy_keys(t.oid)? { return Err(not_private(&tx)); }
         drop(tx);
-        self.change_table(t, locks::SHARE, false)
+        self.change_table(t, mode, false)
     }
 
     /// `change_table` for indexes that are built again under another number:
-    /// a query of someone else may be about to read the old one.
+    /// a query of someone else may be about to read the old one. While this waits
+    /// for writers, readers go on. Two sessions can have SHARE at once, and the
+    /// other one, which has made an index, may write next: each would wait for the
+    /// other. DEFINE is had by one, and by nobody beside SHARE.
     pub(super) fn reindex_table(&self, t: &Table) -> Result<(), SqlError> {
-        self.index_table(t)?;
+        self.key_table(t, locks::DEFINE)?;
         self.change_table(t, locks::EXCLUSIVE, false)
     }
 
@@ -360,7 +365,7 @@ impl Engine {
     }
 
     /// What goes with a table: its indexes and the sequences that it owns.
-    fn parts(&self, t: &Table) -> Vec<u32> {
+    pub(super) fn parts(&self, t: &Table) -> Vec<u32> {
         let mut parts: Vec<u32> = t.indexes.iter().map(|x| x.oid).collect();
         for s in self.owned_sequences(&t.key(), None) { parts.extend([s.id, s.heap]); }
         parts

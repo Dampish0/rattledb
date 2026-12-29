@@ -76,6 +76,15 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 /// gets a thread with a large stack only once it has logged in.
 const LOGIN_STACK: usize = 2 * 1024 * 1024;
 
+/// An error with its detail and hint, in lines of their own.
+fn explained(e: &SqlError) -> String {
+    let mut text = e.message.clone();
+    for (name, more) in [("DETAIL", &e.detail), ("HINT", &e.hint)] {
+        if let Some(more) = more { text.push_str(&format!("\n{}:  {}", name, more)); }
+    }
+    text
+}
+
 fn usage() -> ! {
     eprintln!("usage: rattled --data DIR [--buffers N] [--listen ADDRESS:PORT] [--socket-dir DIR] [--hba FILE] [--users FILE] [--authentication-timeout SECONDS] [--max-prepared-transactions N]");
     eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB] [--shared-reads off|cpu] [--packed-pages auto|off|MB]");
@@ -233,7 +242,7 @@ fn main() {
     if backup {
         let address = match source { Some(s) => s, None => usage() };
         if let Err(e) = repl::basebackup(&address, &dir) {
-            eprintln!("rattled: base backup failed: {} {}", e.code, e.message);
+            eprintln!("rattled: base backup failed: {} {}", e.code, explained(&e));
             std::process::exit(1);
         }
         return;
@@ -300,7 +309,7 @@ fn main() {
     let engine = match opened {
         Ok(shared) => Arc::new(shared),
         Err(e) => {
-            eprintln!("rattled: cannot open {}: {} {}", dir, e.code, e.message);
+            eprintln!("rattled: cannot open {}: {} {}", dir, e.code, explained(&e));
             std::process::exit(1);
         }
     };

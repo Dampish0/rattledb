@@ -125,7 +125,7 @@ pub fn terms(filter: Option<&Bound>) -> Vec<&Bound> {
 
 pub fn column(b: &Bound) -> Option<usize> {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == Type::Varchar && b.ty == Type::Text => {
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == Type::Varchar && b.ty == Type::Text => {
             operand.kind.column_slot()
         }
         kind => kind.column_slot(),
@@ -242,7 +242,7 @@ fn nearby(engine: &Execution, b: &Bound, index: &Index, i: usize, ty: Type) -> O
     use CmpOp::*;
     let Kind::Cmp(op, x, y) = &b.kind else { return None; };
     let key = |b: &Bound| match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
         _ => None,
     };
     let (op, other, value) = match (key(x), key(y)) {
@@ -557,6 +557,14 @@ impl<'a> Path<'a> {
 
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
+
+    /// Read these columns only. False if this one can't say so for the
+    /// tables that it reads.
+    pub fn only(&mut self, read: Vec<bool>) -> bool {
+        let can = self.parts.is_empty() && self.lens.is_none() && self.wanted.is_empty();
+        if can { self.wanted = read; }
+        can
+    }
 
     /// The columns of a row that are wanted, for the store. Empty for all.
     pub fn named(&self, table: &Table) -> &[bool] { named(table,&self.wanted) }

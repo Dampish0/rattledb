@@ -985,6 +985,11 @@ impl SnapshotGuard {
         }
     }
 
+    /// A row as it is stored.
+    pub(crate) fn stored(&self, rel: u32, tid: Tid) -> Result<Option<crate::bytes::Bytes>,SqlError> {
+        Ok(self.finder(rel)?.seek(&tid)?.map(|found| found.1.2.clone()))
+    }
+
     pub(crate) fn finder(&self, rel: u32) -> Result<crate::leaves::Finder<'_,RowEntry>,SqlError> {
         Ok(self.0.image.rows.get(&rel).ok_or_else(corrupt)?.finder())
     }
@@ -1013,6 +1018,9 @@ impl SnapshotGuard {
         -> Result<(),SqlError> where F: FnMut(crate::leaves::Run) -> Result<bool,SqlError> {
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.runs(part,of,wanted,haste,whole,visit)
     }
+
+    /// No version of a row that was committed up to this image is later.
+    pub(crate) fn cut(&self) -> u64 { self.0.image.cut }
 
     pub(crate) fn pages(&self, rel: u32) -> Option<&crate::leaves::Pages<crate::leaves::RowEntry>> { self.0.image.rows.get(&rel) }
 

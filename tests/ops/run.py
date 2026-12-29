@@ -348,7 +348,7 @@ def streaming():
     with cluster() as (a, b, _):
         a.start()
         with connect(0) as c:
-            query(c, "create table s(i int primary key, v text); insert into s select i, repeat('x', 4000) from generate_series(1,50) i")
+            query(c, "create table s(i int primary key, v text); alter table s alter v set storage external; insert into s select i, repeat('x', 4000) from generate_series(1,50) i")
             stream_backup(0, "one")
             begin, stop = stream_backup(0, "two")
             query(c, "insert into s select i, repeat('y', 4000) from generate_series(51,400) i")
@@ -606,6 +606,9 @@ if __name__ == "__main__":
         out_of_order()
     if mode in ("local", "databases", "all"):
         databases()
+    if mode in ("local", "features", "all"):
+        import features
+        features.main()
     if mode in ("clients", "relay", "all"):
         if os.name == "nt":
             remote()

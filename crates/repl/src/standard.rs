@@ -283,7 +283,7 @@ pub(super) fn backup(host: &dyn Host, node: &Node, pid: u32, sock: &mut TcpStrea
     let meta = Meta { history: snapshot.history, received: Some(stop), timestamp: 0, slots: BTreeMap::new() };
     tar.bytes("krait.replication", meta.encode()?.as_bytes())?;
     tar.bytes("krait.pgbackup", b"KB1\n")?;
-    tar.bytes("krait.control", &wal::Control { checkpoint_lsn: start, redo_lsn: start, clean_shutdown: false, commit_time }.encode()?)?;
+    tar.bytes("krait.control", &wal::Control { needed: snapshot.needed, ..wal::Control::at(start, start, commit_time) }.encode()?)?;
     tar.finish(tli, start, stop, opts.manifest)?;
     position(sock, stop, tli)?;
     send(sock, b'C', b"BASE_BACKUP\0")

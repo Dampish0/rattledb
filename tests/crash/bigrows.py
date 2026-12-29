@@ -32,7 +32,10 @@ LOST = (OSError, pgclient.ProtocolError)
 
 
 def value(stamp, size):
-    """Text that no misplaced piece of itself or of another row can pass for."""
+    """Text that no misplaced piece of itself or of another row can pass for.
+    Of every other stamp it can't be packed, so that the sizes count."""
+    if stamp // CLIENTS % 2:
+        return random.Random(stamp).randbytes(size // 2 + 1).hex()[:size]
     pieces = (f"{stamp}.{i};" for i in range(size // 4 + 1))
     return "".join(pieces)[:size]
 
@@ -49,6 +52,8 @@ def change(n, state, stamp, rng):
         made = (stamp, rng.choice(SIZES))
         if k in new:
             sql.append(f"update big set v = '{value(*made)}' where id = {key}")
+            if rng.random() < .3:  # the same value again, in a new version of the row
+                sql.append(f"update big set id = id where id = {key}")
         else:
             sql.append(f"insert into big values({key}, '{value(*made)}')")
         new[k] = made

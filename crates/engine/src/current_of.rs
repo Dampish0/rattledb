@@ -6,7 +6,7 @@ use sql::{Expr, ExprKind, Select, TableRef};
 use std::sync::Arc;
 
 /// The table name that the parser gives the column of `CURRENT OF name`.
-const MARK: &str = "\0current of";
+pub(super) const MARK: &str = "\0current of";
 
 /// Where the rows of an updatable cursor came from.
 pub(super) struct Updatable {

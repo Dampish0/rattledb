@@ -108,6 +108,8 @@ pub(super) fn way(table: &Table, keys: &[Input], mates: Option<&Mates>) -> Optio
         ([],Some(m)) if m.groups() && m.simple() => m.asks(),
         _ => return None,
     };
+    // The length of a text.
+    if store::column_of(slot) != slot { return Some(slot); }
     let own = slot.checked_sub(mates.map_or(0,|m| m.start()))?;
     // `1.5` and `1.50` are one number, but not one text.
     (table.columns.get(own)?.ty != Type::Numeric).then_some(slot)

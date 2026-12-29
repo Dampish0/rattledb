@@ -3,15 +3,16 @@
 //! are the keys, the rows themselves and what follows from them.
 use super::*;
 use std::collections::BTreeSet;
-use store::Tid;
+use store::{Kept, Tid};
 
 /// As many rows as PostgreSQL's COPY gathers.
 pub const ROWS: usize = 1000;
 
 #[derive(Default)]
 pub(in crate) struct Waiting {
-    /// Each with the line it came from.
-    rows: Vec<(usize,Row)>,
+    /// Each with the line it came from, and the values that it gets as they
+    /// are stored.
+    rows: Vec<(usize,Row,Option<Kept>)>,
     size: usize,
     /// The line of the row that could not be written.
     failed: Option<usize>,
@@ -60,9 +61,30 @@ impl Events {
         Ok(true)
     }
 
+    /// The table whose rows are gathered.
+    pub fn target<'a>(&self, db: &'a Engine) -> Result<&'a Table,SqlError> { db.tables.get(&self.table).ok_or_else(no_transaction) }
+
+    /// Which columns of a new row somebody looks at before it is written.
+    /// None if that can be the whole row. A column with the storage EXTERNAL
+    /// takes what is packed already, as in PostgreSQL.
+    pub fn unread(&self, db: &Engine) -> Result<Option<Vec<bool>>,SqlError> {
+        let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
+        if self.op != "INSERT" || self.keep.0 || self.keep.1 || self.projection.is_some() || self.triggers.iter().any(|(t,_)| t.row)
+            || !self.simple(table) || !db.tx()?.gathers(table.oid) { return Ok(None); }
+        let Some(mut read) = table.keying() else { return Ok(None); };
+        for rule in &table.rules {
+            let constraints::Test::Check(expr) = &rule.test else { continue; };
+            // The first row comes to the error, if there is one.
+            let Ok(test) = self.bounds.get(db,table,rule.oid,expr) else { return Ok(None); };
+            if !query::mark_columns(&test,&mut read) { return Ok(None); }
+        }
+        Ok(Some(read))
+    }
+
     /// Check a new row and keep it until `limit` bytes wait, or enough rows.
     /// False if it is dropped.
-    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, row: Row) -> Result<bool,SqlError> {
+    pub fn gather(&mut self, db: &mut Engine, line: usize, size: usize, limit: usize, new: query::Given) -> Result<bool,SqlError> {
+        let (mut row,mut kept) = new;
         let simple = match self.waiting.simple {
             Some(known) => known,
             None => {
@@ -74,15 +96,30 @@ impl Events {
         let row = if simple {
             db.check_cancel()?;
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
-            let row = check_row(table,row,&self.visible)?;
-            db.checks(table,&row,&self.visible,&self.bounds)?;
-            row
+            let checked = |row: Row| {
+                let row = check_row(table,row,&self.visible)?;
+                db.checks(table,&row,&self.visible,&self.bounds)?;
+                Ok::<Row,SqlError>(row)
+            };
+            match kept.as_ref() {
+                None => checked(row)?,
+                Some(k) => match checked(row.clone()) {
+                    Ok(row) => row,
+                    // The message may show what isn't there.
+                    Err(_) => {
+                        k.restore(&mut row)?;
+                        kept = None;
+                        checked(row)?
+                    }
+                },
+            }
         } else {
+            if let Some(k) = kept.take() { k.restore(&mut row)?; }
             let mut new = Some(row);
             if self.before(db,&None,&mut new)? != Fate::Keep { return Ok(false); }
             new.ok_or_else(no_transaction)?
         };
-        self.waiting.rows.push((line,row));
+        self.waiting.rows.push((line,row,kept));
         self.waiting.size = self.waiting.size.saturating_add(size);
         if self.waiting.rows.len() >= ROWS || self.waiting.size >= limit { self.flush(db)?; }
         Ok(true)
@@ -115,7 +152,8 @@ impl Events {
         db.check_cancel()?;
         let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
         if rows.len() == 1 || !db.tx()?.gathers(oid) {
-            for (line,row) in rows {
+            for (line,mut row,kept) in rows {
+                if let Some(k) = kept { k.restore(&mut row)?; }
                 self.waiting.failed = Some(line);
                 self.at = self.apply(db,None,None,Some(row),&[],None)?;
             }
@@ -128,7 +166,7 @@ impl Events {
             self.at = tids.last().copied();
             return Ok(());
         }
-        for ((line,row),tid) in rows.into_iter().zip(tids) {
+        for ((line,row,_),tid) in rows.into_iter().zip(tids) {
             db.note_write(oid,None,Some(tid))?;
             self.waiting.failed = Some(line);
             self.follow(db,(None,Some(tid),None),false,None,Some(row),&[],None)?;
@@ -140,12 +178,12 @@ impl Events {
 
     /// Write rows and their keys together, or report the first row whose key
     /// is taken.
-    fn together(&mut self, db: &mut Engine, rows: &[(usize,Row)]) -> Result<Vec<Tid>,SqlError> {
+    fn together(&mut self, db: &mut Engine, rows: &[(usize,Row,Option<Kept>)]) -> Result<Vec<Tid>,SqlError> {
         let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
         // Before the transaction is borrowed, as for a single row.
         let mut keyed = Vec::with_capacity(rows.len());
         let mut broken = None;
-        for (line,row) in rows {
+        for (line,row,_) in rows {
             match table.keyed(db,row) {
                 Ok(k) => keyed.push(k),
                 // A duplicate in a row before this one comes first.
@@ -164,9 +202,9 @@ impl Events {
             return Err(e);
         }
         drop(keyed);
-        let mut new: Vec<&[Value]> = Vec::with_capacity(rows.len());
-        for (_,row) in rows { new.push(row); }
-        let tids = tx.insert_many(table.oid,&new)?;
+        let mut new: Vec<(&[Value],Option<&Kept>)> = Vec::with_capacity(rows.len());
+        for (_,row,kept) in rows { new.push((row,kept.as_ref())); }
+        let tids = tx.insert_kept(table.oid,&new)?;
         for (index,keys) in found {
             let mut pairs = Vec::with_capacity(keys.len());
             for (bytes,key,n) in keys { pairs.push((bytes,Arc::new(key),*tids.get(n).ok_or_else(no_transaction)?)); }

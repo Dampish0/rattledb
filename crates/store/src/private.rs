@@ -89,7 +89,7 @@ pub(crate) struct Writes {
     /// Live counters of sequences created here. As everywhere, rolling back
     /// to a savepoint doesn't take them back.
     counters: std::cell::RefCell<BTreeMap<u32,Counter>>,
-    base: Option<SnapshotGuard>,
+    pub(crate) base: Option<SnapshotGuard>,
     /// Whether the snapshot still lacks the edits.
     pub(crate) unstaged: crate::late::Late,
     /// The image with all edits, while a query goes on reading the view that
@@ -758,7 +758,7 @@ impl Txn {
             None => self.new_name()?,
         };
         let new = match row {
-            Some(row) => Some(Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?)),
+            Some(row) => Some(Arc::new(self.stamped_row(rel,row,old)?)),
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
@@ -771,7 +771,7 @@ impl Txn {
     /// caller moves them when the address isn't the same any more.
     pub fn rewrite(&mut self,rel:u32,tid:Tid,row:&[Value],keys:Vec<(u32,Vec<Value>)>) -> Result<Tid,SqlError> {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
-        let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
+        let new = Arc::new(self.stamped_row(rel,row,Some(tid))?);
         self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
         if !synthetic(tid) { Arc::make_mut(&mut self.private.touched).insert((rel,tid)); }
         Ok(tid)
@@ -844,7 +844,7 @@ impl Txn {
     }
 
     /// Remember a lock that came after commits this statement doesn't see.
-    fn note_late(&self,l:&Client,oid:u32) -> Result<(),SqlError> {
+    pub(crate) fn note_late(&self,l:&Client,oid:u32) -> Result<(),SqlError> {
         if self.latest(l)?.changes().csn != self.known {
             self.private.late.try_borrow_mut().map_err(|_|corrupt())?.insert(oid);
         }
@@ -864,6 +864,12 @@ impl Txn {
             return Err(SqlError::new("25006","cannot change a table from an older snapshot".to_string()));
         }
         self.relation(oid,mode,locks::WAIT,name)?;
+        self.covers(l,oid,parts,mode)
+    }
+
+    /// Note the lock on a table that this transaction may now change.
+    pub(crate) fn covers(&self,l:&Client,oid:u32,parts:&[u32],mode:u8) -> Result<(),SqlError> {
+        if l.manager.altered_since(oid,self.known) { return Err(if l.repeatable { locks::stale() } else { self.run_again() }); }
         if !l.repeatable && self.private.late.try_borrow().map_err(|_|corrupt())?.contains(&oid) { return Err(self.run_again()); }
         let mut all = self.private.altered.try_borrow_mut().map_err(|_|corrupt())?;
         for part in std::iter::once(&oid).chain(parts) {

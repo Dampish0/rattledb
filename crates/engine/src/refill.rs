@@ -53,6 +53,7 @@ impl Engine {
         let mut batch = self.batch.try_borrow_mut().map_err(|_| no_transaction())?;
         let tx = batch.as_mut().ok_or_else(no_transaction)?;
         if !tx.clear_table(t.oid, &[])? { return Ok(false); }
+        tx.keep_plain(t.oid, t.plain());
         for part in rows.chunks(TOGETHER) {
             self.check_cancel()?;
             let mut new: Vec<&[Value]> = Vec::with_capacity(part.len());
@@ -79,6 +80,7 @@ impl Engine {
             drop(rows);
             return self.refill_indexes(t, &|_| true);
         }
+        self.batch.try_borrow_mut().map_err(|_| no_transaction())?.as_mut().ok_or_else(no_transaction)?.keep_plain(t.oid, t.plain());
         for (tid, row) in rows {
             self.check_cancel()?;
             let row = t.keyed(self, &row)?;

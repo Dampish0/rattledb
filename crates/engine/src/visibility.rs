@@ -57,7 +57,10 @@ impl Visibility {
 }
 
 /// Applies a column's length limit and the table's `NOT NULL` constraints to a new row.
-pub(crate) fn check_row(table: &Table, mut row: Row, visible:&Visibility) -> Result<Row, SqlError> {
+pub(crate) fn check_row(table: &Table, row: Row, visible:&Visibility) -> Result<Row, SqlError> { check_row_but(table,row,visible,&[]) }
+
+/// The same for a row that has a NULL in the columns `idle` because nobody read them.
+pub(crate) fn check_row_but(table: &Table, mut row: Row, visible:&Visibility, idle: &[bool]) -> Result<Row, SqlError> {
     for (column, value) in table.columns.iter().zip(&mut row) {
         apply_modifier(value, column.max_length)?;
         if column.small && matches!(value, Value::Int4(n) if i16::try_from(*n).is_err()) {
@@ -65,7 +68,7 @@ pub(crate) fn check_row(table: &Table, mut row: Row, visible:&Visibility) -> Res
         }
     }
     for (i, column) in table.columns.iter().enumerate() {
-        if column.not_null && row.get(i).map_or(true, |v| v.is_null()) {
+        if column.not_null && row.get(i).map_or(true, |v| v.is_null()) && idle.get(i) != Some(&true) {
             return Err(visible.failure(SqlError::new(
                 codes::NOT_NULL_VIOLATION,
                 format!(

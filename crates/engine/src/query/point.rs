@@ -362,7 +362,7 @@ impl Keys {
 /// What `b` makes a wider whole number of, or `b`.
 fn bare(b: &Bound) -> &Bound {
     match &b.kind {
-        Kind::Cast { operand,truncate: None } if matches!((operand.ty,b.ty),(Type::Int2,Type::Int4 | Type::Int8) | (Type::Int4,Type::Int8)) => operand,
+        Kind::Cast { operand,truncate: None, .. } if matches!((operand.ty,b.ty),(Type::Int2,Type::Int4 | Type::Int8) | (Type::Int4,Type::Int8)) => operand,
         _ => b,
     }
 }

@@ -17,7 +17,7 @@ pub(crate) fn open(dir: &str) -> Store {
 
 pub(crate) fn spec() -> btree::Spec {
     btree::Spec { name: "i".to_string(), unique: false,
-        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] }
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] }
 }
 
 const ROWS: i32 = 6000;

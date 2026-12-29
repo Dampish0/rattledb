@@ -8,6 +8,28 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Added
 
+- The control file can list the features that a data directory needs. A server that lacks one of them refuses the directory and names it. Until a directory uses such a feature, 0.6.0 can still open it. See [needed features](docs/wal.md#needed-features).
+- Once the data files are larger than half of the free memory, pages that leave the buffer pool stay in memory, packed, so the server reads from disk less often. A few threads read the neighbours of missed pages while that slows nobody else down, and scans of large tables read ahead. `--packed-pages` turns it off or sets a limit. See [data larger than memory](docs/operations.md#data-larger-than-memory).
+
+### Changed
+
+- Long `text`, `varchar`, `bytea`, `json` and `jsonb` values, from 2,000 bytes, are stored packed if that saves an eighth. Tables of real documents take about the same room as in PostgreSQL: 1.8 times less for English prose, 2.3 for source text, 2.4 for JSON and 2.8 for HTML in our measurements. The log and the memory for rows shrink with them. `INSERT ... SELECT`, `CREATE TABLE AS`, `UPDATE` of another column and `DELETE` handle such rows without unpacking them, in a fifth to two thirds of the time. In return, loading long documents takes up to 80 % longer and reading them whole about twice as long, and copying long values that can't be packed takes 45 % longer. Short values cost nothing more. Rows of older directories stay as they are until they are written again, and an older server can't open a directory with packed values. `SET STORAGE EXTERNAL` keeps a column's new values unpacked.
+- `length` and `octet_length` of a text column no longer read long values.
+- `pg_column_size` of a column shows how much room a long value takes in its table.
+- `ALTER TABLE t ADD COLUMN c ...` followed by `UPDATE t SET c = ...` with one value for all rows, such as a constant or `now()`, no longer writes the rows: the value goes to the table's definition. With 2,000,000 rows that took less than 40 ms instead of 1.0 to 1.8 s in our measurements, and next to no log. Rows added since then are updated as before. See [dml](docs/dml.md#the-same-value-in-a-new-column). Once a database has used this, versions before 0.7.0 refuse to open its data directory.
+- New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
+- `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
+
+### Fixed
+
+- The checks and actions of foreign keys run in PostgreSQL's order. If two foreign keys referred to a row, `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT` of the newer one ran before the check of the older one, so a `DELETE` or `UPDATE` that PostgreSQL refuses could succeed, and one that it allows could fail. With two failing keys the error names the same one as PostgreSQL, and triggers of the tables fire in the same order. See [the order of checks and actions](docs/dml.md#the-order-of-checks-and-actions).
+- An `UPDATE`, `DELETE` or `INSERT ... SELECT ... ON CONFLICT` of many rows right after a start no longer holds up the writes of all other sessions until it ends. It waits until the rows are in memory, unless its condition asks for single rows. An `UPDATE` of 2,000,000 rows took 25 s, in which no other session could write, and takes 1.4 to 8 s. A `DELETE` of most of these rows takes 12 s instead of 9, but the other sessions go on.
+- A `date` that is too late for a `timestamp`, such as `5874897-12-31`, can be compared with a `timestamp` or `timestamptz`, and is later than all of them but `infinity`. It failed with `22008`. The same goes for a `timestamp` beside a `timestamptz` at the ends of their range. `nullif` of a `date` and a `timestamp` returns a `date`.
+
+## [0.6.0-alpha] - 2026-12-29
+
+### Added
+
 - `--socket-dir DIR` lets clients on the same machine connect over a Unix socket, with `local` records and the method `peer` in the access rules. `rdb` and the connection strings of standbys and base backups take it as well. See [operations](docs/operations.md#unix-socket).
 - `rdb` also takes the server's address as `-h` and `-p` or as a `postgresql://` URL.
 
@@ -268,6 +290,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.6.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.6.0-alpha
 [0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha
 [0.5.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.0-alpha
 [0.3.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.3.0-alpha

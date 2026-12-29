@@ -20,7 +20,8 @@ impl Txn {
     pub fn insert_many(&mut self, rel: u32, rows: &[&[Value]]) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut encoded = Vec::with_capacity(rows.len());
-        for row in rows { encoded.push(Arc::new(codec::encode_stamped(row, xmin)?)); }
+        for row in rows { encoded.push(Arc::new(codec::encode_stamped(row, xmin, self.plain_columns(rel))?)); }
+        self.declare()?;
         self.insert_bytes(rel, encoded)
     }
 

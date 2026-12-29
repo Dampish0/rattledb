@@ -1192,6 +1192,7 @@ def slots():
         a.start()
         with connect(0) as p:
             query(p, "create table t(i int primary key, v text)")
+            query(p, "alter table t alter v set storage external")  # the log is to be long
             query(p, "select pg_create_physical_replication_slot('keep')")
             b.backup()
             c.backup()

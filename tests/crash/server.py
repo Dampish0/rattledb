@@ -1095,6 +1095,55 @@ def first_images(root, rounds=8):
     print("first images beside commits, definitions, stops and kills passed,", len(held), "rows changed")
 
 
+def first_statements(root):
+    """Statements that change many rows wait for the first image right after a start. Without it they take 10 to 20
+    times as long, and all others wait for them. Where no image can be made, nobody waits for one."""
+    import threading
+    root.mkdir()
+    n = 600000
+    with server(root, buffers="16000"), connect(120) as c:
+        query(c, "create table t(id int primary key, k int, v text); "
+                 f"insert into t select g, g % 1000, 'value ' || g from generate_series(1,{n}) g; create index on t(k); "
+                 "create table s(id int primary key, v int); insert into s values(1,0)")
+
+    def took(c, sql):
+        began = time.monotonic()
+        query(c, sql)
+        return time.monotonic() - began
+
+    def beside(sql, ready):
+        """How long it takes after a start, with the image or at once, and what a session with small changes waits at most."""
+        with server(root, buffers="16000"), connect(120) as c, connect(120) as other:
+            if ready:
+                query(c, "begin; select 1 from t limit 1; commit")  # waits for the image
+            worst, done, wrong = [0.0], threading.Event(), []
+
+            def work():
+                try:
+                    while not done.wait(.01):
+                        worst[0] = max(worst[0], took(other, "update s set v = v + 1 where id = 1"))
+                except BaseException as e:
+                    wrong.append(repr(e))
+            thread = threading.Thread(target=work)
+            thread.start()
+            seconds = took(c, sql)
+            done.set()
+            thread.join(120)
+            assert not wrong, wrong
+            return seconds, worst[0]
+
+    upsert = "insert into t select id, k, 'new' from t on conflict (id) do update set v = excluded.v"
+    for sql, again in [("update t set k = k + 1", None), (upsert, None), ("delete from t where k < 300", "delete from t where k < 600")]:
+        later, first = beside(sql, True), beside(again or sql, False)
+        print(f"right after the start {first[0]:.2f} s, others waited {first[1]:.2f} s at most, later {later[0]:.2f} s and {later[1]:.2f} s: {sql[:30]}")
+        assert max(first) < 1 + 4 * later[0], sql
+    none = {"RATTLEDB_SNAPSHOT_BYTES": "0", "RATTLEDB_SNAPSHOT_SCRATCH_BYTES": "0"}
+    with server(root, buffers="16000", env=none), connect(120) as c:
+        first = took(c, "delete from t where k < 601")
+        assert first < 4, first
+    print("statements over many rows right after a start passed")
+
+
 def copy_rows(conn, table, data):
     """COPY FROM inside a block."""
     conn._send(b"Q", f"copy {table} from stdin\0".encode())
@@ -1966,6 +2015,7 @@ if __name__ == "__main__":
             restart(root)
             search_names(root / "names")
             first_images(root / "first")
+            first_statements(root / "many")
         elif mode == "dml":
             dml(root, int(sys.argv[2]) if len(sys.argv) > 2 else 30)
         elif mode == "analyze":

@@ -20,6 +20,21 @@ impl Events {
         Ok(true)
     }
 
+    /// Which columns of a row a DELETE has to know, beside those of its
+    /// condition: the keys. None if somebody may look at the whole row.
+    pub fn forgets(&self, db: &Engine, table: &Table) -> Option<Vec<bool>> {
+        if self.op != "DELETE" || self.route.is_some() || self.instead || self.partitioned() || self.named != table.oid
+            || self.keep.0 || self.keep.1 || self.projection.is_some() || self.triggers.iter().any(|(t,_)| t.row) { return None; }
+        let mut read = table.keying()?;
+        let mut mark = |names: &[String]| names.iter().all(|n| match table.column_index(n).and_then(|i| read.get_mut(i)) {
+            Some(r) => { *r = true; true }
+            None => false,
+        });
+        for rule in &table.rules { if let constraints::Test::Foreign(f) = &rule.test { if !mark(&f.columns) { return None; } } }
+        if self.foreign { for (_,_,f) in db.incoming(&table.key()) { if !mark(&f.keys) { return None; } } }
+        Some(read)
+    }
+
     /// Delete these rows of the table.
     pub fn remove_all(&mut self, db: &mut Engine, rows: Vec<(Tid,Row)>) -> Result<(),SqlError> {
         for part in rows.chunks(TOGETHER) {

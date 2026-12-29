@@ -233,7 +233,7 @@ impl Shared {
             }
             if close {
                 let commit_time = self.wal.last_commit()?;
-                Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: true, commit_time }.write(&self.dir)?;
+                self.wal.restart_from(&Control { clean_shutdown: true, ..Control::at(at, at, commit_time) })?;
                 self.redo.store(at, Ordering::Release);
             }
             return Ok(());

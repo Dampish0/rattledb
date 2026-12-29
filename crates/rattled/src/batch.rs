@@ -415,10 +415,8 @@ impl<'a> Batch<'a> {
             return Err(SqlError::new("3D000", format!("database with OID {} does not exist", self.space.oid)));
         }
         let first = self.saved.is_none();
-        // One with session locks could be what the image waits for.
-        if self.holds.is_empty() && (first && ddl && engine::may_define(stmt,true) || !first && self.wants_image(stmt,ddl)) {
-            self.shared.await_first(&self.space,|| self.wait_check(stream))?;
-        }
+        let patience = self.patience(stmt,ddl,first,given);
+        if patience > 0 { self.shared.await_first(&self.space,patience,|| self.wait_check(stream))?; }
         if first {
             self.was_standby = self.standby();
             if !self.was_standby && self.shared.node.turning() {

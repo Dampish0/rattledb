@@ -9,12 +9,39 @@ pub struct Column {
     pub ty: Type,
     pub desc: bool,
     pub nulls_first: bool,
+    /// Whether dates have keys of 4 bytes, and times and timestamps keys of 8,
+    /// instead of the 16 that every index had up to 0.6.0. The order is the
+    /// same. It holds for a whole tree, from the day it is built.
+    pub short: bool,
 }
 
 impl Column {
     /// PostgreSQL defaults to NULLS LAST in ascending order and FIRST in descending.
     pub fn new(ty: Type, desc: bool) -> Column {
-        Column { ty, desc, nulls_first: desc }
+        Column { ty, desc, nulls_first: desc, short: false }
+    }
+
+    /// Whether the keys of a type have a short form.
+    pub fn shortens(ty: Type) -> bool {
+        matches!(ty, Type::Date | Type::Time | Type::Timestamp | Type::Timestamptz)
+    }
+
+    /// The order and the form of the keys as a byte, for the metapage, undo
+    /// records and the catalog: 1 descending, 2 NULLs first, 4 short.
+    pub fn form(&self) -> u8 {
+        u8::from(self.desc) | u8::from(self.nulls_first) << 1 | u8::from(self.short) << 2
+    }
+
+    /// The column that `form` describes. None if no build wrote such a byte.
+    pub fn formed(ty: Type, form: u8) -> Option<Column> {
+        let short = form & 4 != 0;
+        if form > 7 || short && !Column::shortens(ty) { return None; }
+        Some(Column { ty, desc: form & 1 != 0, nulls_first: form & 2 != 0, short })
+    }
+
+    /// Whether both sort alike, whatever their keys look like.
+    pub fn sorts_as(&self, other: &Column) -> bool {
+        self.ty == other.ty && self.desc == other.desc && self.nulls_first == other.nulls_first
     }
 }
 
@@ -36,8 +63,11 @@ impl Spec {
             if col.ty == Type::Unknown {
                 return Err(invalid("unknown index column type"));
             }
+            if col.short && !Column::shortens(col.ty) {
+                return Err(invalid("only dates and times have short keys"));
+            }
             bytes.extend_from_slice(&col.ty.oid().to_le_bytes());
-            bytes.push(col.desc as u8 | ((col.nulls_first as u8) << 1));
+            bytes.push(col.form());
         }
         Ok(bytes)
     }
@@ -85,10 +115,16 @@ pub fn whole(column: &Column, n: i64) -> Option<([u8; 9], usize)> {
 }
 
 /// A value of one of the most common types, as a stored row has it.
-pub enum Plain<'a> { Null, Bool(bool), Int2(i16), Int4(i32), Int8(i64), Text(&'a [u8]), Bytea(&'a [u8]), Uuid(&'a [u8; 16]) }
+pub enum Plain<'a> {
+    Null, Bool(bool), Int2(i16), Int4(i32), Int8(i64), Text(&'a [u8]), Bytea(&'a [u8]), Uuid(&'a [u8; 16]),
+    /// The days of a date.
+    Date(i32),
+    /// The microseconds of a time or a timestamp of this type.
+    Stamp(Type, i64),
+}
 
 /// Puts what `encode` gives for this value of one column behind `out`. False,
-/// with nothing added, if the column has another type.
+/// with nothing added, if the column has another type, or a long key for a time.
 #[inline]
 pub fn plain_onto(out: &mut Vec<u8>, column: &Column, value: &Plain<'_>) -> bool {
     let start = out.len();
@@ -105,6 +141,14 @@ pub fn plain_onto(out: &mut Vec<u8>, column: &Column, value: &Plain<'_>) -> bool
         (Type::Int4, Plain::Int4(n)) => {
             let [a, b, c, d] = (*n ^ i32::MIN).to_be_bytes();
             out.extend_from_slice(&[1, a, b, c, d]);
+        }
+        (Type::Date, Plain::Date(n)) if column.short => {
+            let [a, b, c, d] = (*n ^ i32::MIN).to_be_bytes();
+            out.extend_from_slice(&[1, a, b, c, d]);
+        }
+        (ty, Plain::Stamp(of, n)) if column.short && ty == *of => {
+            let [a, b, c, d, e, f, g, h] = (*n ^ i64::MIN).to_be_bytes();
+            out.extend_from_slice(&[1, a, b, c, d, e, f, g, h]);
         }
         (Type::Int8, Plain::Int8(n)) => {
             let [a, b, c, d, e, f, g, h] = (*n ^ i64::MIN).to_be_bytes();
@@ -171,7 +215,10 @@ fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result
             (Type::TsVector, Value::TsVector(v)) => v.key(&mut out),
             (Type::TsQuery, Value::TsQuery(v)) => v.key(&mut out),
             (Type::Numeric, Value::Number(n)) => out.extend_from_slice(&n.key()),
-            (ty, Value::Temporal(t)) if ty == types::type_of(value) => out.extend_from_slice(&t.key()),
+            (ty, Value::Temporal(t)) if ty == types::type_of(value) => match t.short_key() {
+                Some((key, size)) if col.short => out.extend_from_slice(key.get(..size).unwrap_or(&key)),
+                _ => out.extend_from_slice(&t.key()),
+            },
             (Type::Timetz, Value::Timetz(t)) => {
                 let (utc, west) = types::timetz_key(&t.0, &t.1);
                 out.extend_from_slice(&(utc ^ i128::MIN).to_be_bytes());
@@ -212,7 +259,7 @@ fn encode_onto(mut out: Vec<u8>, columns: &[Column], values: &[Value]) -> Result
                         for (bound,lower,inclusive) in [(lo,true,flags.starts_with('[')),(hi,false,flags.ends_with(']'))] {
                             let Some(x) = bound else { out.push(if lower { 0 } else { 2 }); continue; };
                             out.push(1);
-                            let column = Column { ty: types::type_of(x), desc: false, nulls_first: false };
+                            let column = Column { ty: types::type_of(x), desc: false, nulls_first: false, short: false };
                             let key = encode(std::slice::from_ref(&column),std::slice::from_ref(x))?;
                             out.extend_from_slice(&key);
                             out.push(u8::from(inclusive != lower));

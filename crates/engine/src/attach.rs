@@ -37,7 +37,8 @@ fn alike(a: &Index, b: &Index) -> bool {
         (Some(a),Some(b)) => a.method.code() == b.method.code() && a.classes == b.classes && a.operators == b.operators,
         _ => false,
     };
-    access && a.keys == b.keys && a.spec.unique == b.spec.unique && a.spec.columns == b.spec.columns &&
+    access && a.keys == b.keys && a.spec.unique == b.spec.unique &&
+        a.spec.columns.len() == b.spec.columns.len() && a.spec.columns.iter().zip(&b.spec.columns).all(|(a,b)| a.sorts_as(b)) &&
         a.extra.include == b.extra.include && a.extra.classes == b.extra.classes && a.extra.options == b.extra.options &&
         a.extra.expressions.len() == b.extra.expressions.len() && a.extra.predicate.is_some() == b.extra.predicate.is_some() &&
         bounds(a) == bounds(b) && (a.owner == Owner::None || a.owner == b.owner)
