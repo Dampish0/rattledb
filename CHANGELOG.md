@@ -27,6 +27,17 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
 - In a database that has outgrown its memory for snapshots, transactions that write are open side by side, and readers don't wait for them. Before, one that had written held up all others until it ended, with every round trip to its client. In our measurements 64 clients got 25,600 to 26,700 TPC-B transactions per second instead of 2,300 to 2,400, with a median of 2 ms instead of 25, and read single rows about nine times as often; one client was 15 to 20 % faster. The data was in the server's memory there. Changes of definitions and very large transactions still have such a database to themselves, and one of two very large ones can end in `40P01`. See [without an image](docs/mvcc.md#snapshots-that-read-the-store).
 - Joins ask an index for all of its columns that the condition gives values for, as in `u.site = p.site AND u.id = p.owner` with a primary key on `(site, id)`. They asked for the first one only and tested the rest row by row, which was very slow if that column has few values. In our measurements with 300,000 rows such joins took 2.3 to 11 s and now take 3 to 8 ms. If an index gives more rows than the table has, the join reads the table once instead. `MERGE` asks for all columns too. See [queries](docs/query.md#ctes-and-from).
+- Many queries of applications no longer read whole tables. We wrote 276 queries as ORMs send them, over 36 tables with 11.6 million rows. No statistics are needed for any of this. See [queries](docs/query.md#ctes-and-from).
+  - `ORDER BY ... LIMIT` over a join, or with sort keys of which an index has only the first, follows that index and stops early: 98 to 480 ms became 0.1 to 1.1 ms.
+  - `x IN (SELECT ...)`, `EXISTS` and `(a, b) IN (...)` that find few rows look them up in an index: 220 to 3,000 ms became 0.1 to 2.2 ms.
+  - Joins start from the table of which the conditions leave few rows, use partial indexes that the conditions imply, and pass a constant on to the tables that are joined by the same column: 815 ms became 0.2 ms.
+  - `UPDATE ... FROM` and `DELETE ... USING` look up the rows to change: 30 to 146 ms became 0.1 to 0.4 ms. `EXPLAIN` shows their joins.
+  - Conditions on a sub-query or `WITH` query reach into `UNION`, `GROUP BY`, `DISTINCT` and window functions: 180 ms became 2 ms.
+  - `min` and `max` read the end of an index, and `$1 IS NULL OR k = $1` uses an index on `k`.
+  - A value that more than a third of a table has is no longer looked up in an index, so counting the rows of the largest customer took 0.4 ms instead of 11.
+  - This also holds for a database that is larger than its snapshot memory, and right after a start: the size of a table is estimated there from its file. Transactions that are `SERIALIZABLE` don't get all of it.
+
+  Rows without an `ORDER BY`, and those with equal sort keys, may come in another order than before.
 - With more data than memory, a session that reads an index page from disk no longer holds up others that need the pages above it.
 - `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 

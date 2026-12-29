@@ -85,7 +85,7 @@ impl Engine {
         // Random numbers of its own, so that none waits for another.
         let mut settings = self.settings.clone();
         settings.prng = Default::default();
-        Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),edits: 0,reading: Default::default(),
+        Engine { temporary: Temporary::default(),returned: RefCell::default(),frames: Default::default(),engine_checks: RefCell::default(),samples: Default::default(),edits: 0,reading: Default::default(),
             view_depth: std::cell::Cell::new(0),tallies: Default::default(),view_role: std::cell::Cell::new(None),cleared: std::cell::Cell::new(false),path: RefCell::default(),
             defining_view: std::cell::Cell::new(false),failed_build: None,exports: None,bindings: RefCell::new(None),literals: RefCell::new(None),reach: RefCell::default(),subplans: std::cell::Cell::new(0),momentary: std::cell::Cell::new(false),
             settings,tx_start: self.tx_start,stmt_start: self.stmt_start,

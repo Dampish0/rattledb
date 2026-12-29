@@ -15,14 +15,16 @@ type Drawn = Vec<String>;
 pub(crate) fn names(scope: &Scope) -> Vec<Name> { scope.columns.iter().map(|c| (c.table.clone(),c.name.clone())).collect() }
 
 /// How the query around it asks for the rows. See [`stream`].
-pub(crate) struct How {
+pub(crate) struct How<'a> {
     /// Whether it takes them one at a time.
     pub stream: bool,
     /// Whether several threads could take them.
     pub share: bool,
-    pub free: bool,
+    pub free: Option<f64>,
     /// Whether it locks them.
     pub locked: bool,
+    /// Whether it reads one of the tables in the order of an index.
+    pub lead: Option<&'a sooner::Lead<'a>>,
 }
 
 /// How a join finds the rows of its right side.
@@ -31,9 +33,9 @@ enum Way { Index, Hash, Turned }
 /// The lines of the FROM list `inputs` with the condition `filter`. The
 /// columns of its rows, and after them those of the queries around it, have
 /// `names`.
-pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, names: &[Name], how: How) -> Result<Vec<String>,SqlError> {
+pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, names: &[Name], how: How<'_>) -> Result<Vec<String>,SqlError> {
     let total = inputs.iter().fold(0usize,|n,i| n.saturating_add(i.width));
-    let tests = given::tests(e,None,filter,total,&[])?;
+    let tests = implied::tests(e,inputs,filter,total,0,&[])?;
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let all = tests.all();
     let Some(mut found) = usable(e,&tests,&all,alone,0,total)? else { return Ok(above("Result",vec!["One-Time Filter: false".to_string()],Vec::new())); };
@@ -43,8 +45,8 @@ pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, nam
     let mut rest: Vec<String> = tests.written.iter().enumerate().filter(|(n,_)| !found.contains(n)).map(|(_,t)| shown.text(names,t)).collect();
     let terms: Vec<&Bound> = found.iter().filter_map(|n| all.get(*n).copied()).collect();
     let written: Vec<&Input> = inputs.iter().collect();
-    let apart = if shown.how.free && shown.how.stream { divided(e.engine,inputs,alone,0) } else { None };
-    let Arrangement { inputs,terms,order,checks } = arrangement(e,inputs,terms,&apart,0)?;
+    let apart = if shown.how.stream && shown.how.lead.map_or(shown.how.free.is_some(),|l| l.order.is_some()) { divided(e.engine,inputs,alone,0) } else { None };
+    let Arrangement { inputs,terms,order,checks } = arrangement(e,inputs,terms,&apart,shown.how.free.unwrap_or(FREE),shown.how.lead,0)?;
     rest.extend(checks.iter().map(|t| shown.text(names,t)));
     let Some(order) = order.filter(|_| !shown.how.locked) else { return shown.list(&written,&terms,own,rest); };
     let Moved { places,taken,terms: elsewhere } = moved_to(inputs,&order,&terms,0,total);
@@ -75,7 +77,7 @@ pub(crate) fn place(lines: &mut Vec<String>, depth: usize, drawn: Vec<String>) {
 }
 
 /// A node with `details` above the nodes `below` it.
-fn above(label: &str, details: Vec<String>, below: Vec<Drawn>) -> Drawn {
+pub(super) fn above(label: &str, details: Vec<String>, below: Vec<Drawn>) -> Drawn {
     let mut lines = vec![label.to_string()];
     for d in details { lines.push(format!("  {}",d)); }
     for b in below { place(&mut lines,6,b); }
@@ -113,7 +115,7 @@ pub(crate) fn text(db: &Engine, names: &[Name], b: &Bound) -> String {
 
 /// Those of `terms` that read nothing but the `width` columns from `from`,
 /// reading them as the first ones, and the others.
-fn apart<'t>(terms: &[&'t Bound], from: usize, width: usize) -> (Vec<Bound>,Vec<&'t Bound>) {
+pub(super) fn apart<'t>(terms: &[&'t Bound], from: usize, width: usize) -> (Vec<Bound>,Vec<&'t Bound>) {
     let mut places = vec![0; from];
     places.extend(0..width);
     let (mut own,mut others) = (Vec::new(),Vec::new());
@@ -133,7 +135,7 @@ struct Shown<'e,'a> {
     e: &'e Execution<'a>,
     /// The columns of the queries around.
     outer: &'e [Name],
-    how: How,
+    how: How<'a>,
 }
 
 /// What a join does with conditions.
@@ -165,7 +167,7 @@ impl<'e,'a> Shown<'e,'a> {
 
     /// The same for what is computed for each row that has `names`.
     fn beneath<'n>(&self, around: &'n [Name]) -> Shown<'n,'a> where 'e: 'n {
-        Shown { e: self.e,outer: around,how: How { stream: false,share: false,free: false,locked: self.how.locked } }
+        Shown { e: self.e,outer: around,how: How { stream: false,share: false,free: None,locked: self.how.locked,lead: None } }
     }
 
     fn table(&self, table: &Table, path: &access::Path, terms: &[Bound], names: &[Name], only: bool) -> Drawn {
@@ -183,15 +185,15 @@ impl<'e,'a> Shown<'e,'a> {
 
     /// How [`Source::narrowed`] gets the rows for `terms`, which then go
     /// through `gate`, and how many to reckon with.
-    fn source(&self, source: &Source, terms: Vec<Bound>, gate: &[Bound], names: &[Name], rest: Vec<String>) -> Result<(Drawn,usize),SqlError> {
+    fn source(&self, source: &Source, terms: Vec<Bound>, gate: &[Bound], names: &[Name], rest: Vec<String>, lead: Option<&sooner::Lead>) -> Result<(Drawn,usize),SqlError> {
         let db = self.e.engine;
         let label = match source {
             Source::Table(id,who,system,only) if source.is_stored() => {
                 let (mut table,_) = reading(self.e,(*id,*who,*system,*only),terms,&[])?;
-                table.path.settle(self.e,table.table)?;
+                match lead { Some(lead) => table.follow(self.e,lead)?,None => table.path.settle(self.e,table.table)? }
                 let mut lines = self.stored(&table,gate,names,*only);
                 lines.extend(all_of("  Filter",rest));
-                return Ok((lines,table.at_least(db)?));
+                return Ok((lines,table.at_least(self.e)?));
             }
             Source::Table(id,..) | Source::Before(id,..) | Source::Prior(id,..) => {
                 let table = db.input_table(*id)?;
@@ -216,6 +218,9 @@ impl<'e,'a> Shown<'e,'a> {
                 return self.input(input,placed,0,names,rest,false);
             }
             Source::Derived(plan) | Source::Lateral(plan) => {
+                let all: Vec<Bound> = terms.iter().chain(gate).cloned().collect();
+                let sifted = plan.sifted(db,&all);
+                let plan = sifted.as_ref().unwrap_or(plan);
                 // What it tests by itself needs no second line.
                 let left: Vec<Bound> = terms.iter().chain(gate).filter(|t| !plan.tests_itself(t)).cloned().collect();
                 let filter = all_of("Filter",self.bare(names,&left).into_iter().chain(rest).collect());
@@ -245,23 +250,23 @@ impl<'e,'a> Shown<'e,'a> {
 
     /// How the right side of `step` is found for the rows of a stored left
     /// side, as [`Flow::run`] has it. `lookups` is the same join by an index.
-    fn way(&self, step: &Step, lookups: Option<&Step>, left: &Reading, other: Option<&Reading>, share: bool) -> Result<Way,SqlError> {
+    fn way(&self, step: &Step, lookups: Option<&Step>, left: &Reading, other: Option<&Reading>, share: bool, also: Also) -> Result<Way,SqlError> {
         let db = self.e.engine;
-        let rows = left.at_least(db)?;
+        let rows = left.at_least(self.e)?;
         if let Some(other) = other.filter(|_| share) {
             if let Some(size) = step.turns(db,left,other)?.filter(|size| rows <= size / PROBE) {
-                let probe = match lookups { Some(l) => l.probe(db)?,None => None };
+                let probe = match lookups { Some(l) => l.probe(db,also)?,None => None };
                 return Ok(if probe.is_some() && few(rows,size) { Way::Index } else { Way::Turned });
             }
         }
-        self.plain_way(lookups,rows)
+        self.plain_way(lookups,rows,also)
     }
 
     /// The same for `rows` rows that are all there.
-    fn plain_way(&self, lookups: Option<&Step>, rows: usize) -> Result<Way,SqlError> {
+    fn plain_way(&self, lookups: Option<&Step>, rows: usize, also: Also) -> Result<Way,SqlError> {
         let Some(l) = lookups else { return Ok(Way::Hash); };
         let db = self.e.engine;
-        let found = if self.how.locked { l.probe(db)? } else { l.by_index(db,rows)? };
+        let found = if self.how.locked { l.probe(db,Also::default())? } else { l.by_index(db,rows,also)? };
         Ok(if found.is_some() { Way::Index } else { Way::Hash })
     }
 
@@ -305,23 +310,36 @@ impl<'e,'a> Shown<'e,'a> {
 
     /// `left` joined to the rows that an index finds for each of its rows.
     /// `more` are further conditions on the right side alone.
-    fn looked_for(&self, step: &Step, left: Drawn, own: &[Name], more: &[Bound], after: Vec<String>, rest: Vec<String>) -> Result<Drawn,SqlError> {
-        let Some(p) = step.probe(self.e.engine)? else { return Ok(left); };
+    fn looked_for(&self, step: &Step, also: Also, left: Drawn, own: &[Name], more: &[Bound], after: Vec<String>, rest: Vec<String>) -> Result<Drawn,SqlError> {
+        let Some(p) = step.probe(self.e.engine,if self.how.locked { Also::default() } else { also })? else { return Ok(left); };
         let known = |a: &Bound,b: &Bound| match (access::column(a),access::column(b)) {
             (Some(x),Some(y)) => p.parts.iter().all(|(_,_,asked)|
-                asked.iter().any(|k| x.min(y) == k.slot && x.max(y) == step.left_width.saturating_add(k.column))),
+                asked.iter().any(|k| x.max(y) == step.left_width.saturating_add(k.column) && match k.slot() {
+                    Some(slot) => slot == x.min(y),
+                    // The left rows were chosen by the same value.
+                    None => step.kind == JoinKind::Inner && implied::passed(a) && implied::passed(b),
+                })),
             _ => false,
         };
         let conditions = self.conditions(step,&known,own,after,rest);
         let theirs = own.get(step.left_width..step.left_width.saturating_add(step.right_width)).unwrap_or_default();
-        let mut filter = self.bare(theirs,&apart(&step.one_sided().1,step.left_width,step.right_width).0);
-        filter.extend(self.bare(theirs,more));
+        // The index looks for what a column has to be equal to for every row.
+        let sought = |t: &Bound| {
+            let Kind::Cmp(bind::CmpOp::Eq,a,b) = &t.kind else { return false; };
+            p.parts.iter().all(|(_,_,asked)| asked.iter().any(|k| match &k.operand {
+                access::Operand::Known(_,x) => access::column(a) == Some(k.column) && **b == *x || access::column(b) == Some(k.column) && **a == *x,
+                access::Operand::Slot(_) => false,
+            }))
+        };
+        let tested: Vec<Bound> = apart(&step.one_sided().1,step.left_width,step.right_width).0.into_iter().chain(more.iter().cloned())
+            .filter(|t| !sought(t)).collect();
+        let filter = self.bare(theirs,&tested);
         let many = p.parts.len() > 1;
         let mut scans: Vec<Drawn> = Vec::new();
         for (n,(table,index,asked)) in p.parts.iter().enumerate() {
             let label = format!("Index Scan using {} on {}",index.spec.name,explain::part(p.table,alias(theirs,&p.table.name),table,n,many));
             let equal = asked.iter().map(|k| format!("({} = {})",p.table.columns.get(k.column).map_or("",|c| c.name.as_str()),
-                self.text(own,&Bound::new(Kind::Column(k.slot),k.ty,0)))).collect();
+                self.text(own,&k.written()))).collect();
             let details = all_of("Index Cond",equal).into_iter().chain(all_of("Filter",filter.clone())).collect();
             scans.push(above(&label,details,Vec::new()));
         }
@@ -338,7 +356,7 @@ impl<'e,'a> Shown<'e,'a> {
         let mine = names.get(skip..skip.saturating_add(input.width)).unwrap_or_default();
         let Some(head) = input.steps.first() else {
             let terms: Vec<&Bound> = terms.iter().map(|t| t.0).collect();
-            return self.source(&input.first,apart(&terms,skip,input.width).0,&[],mine,rest);
+            return self.source(&input.first,apart(&terms,skip,input.width).0,&[],mine,rest,self.how.lead.filter(|_| skip == 0));
         };
         let share = stream && self.how.share;
         let (first,tests) = input.spread(terms,skip);
@@ -348,14 +366,16 @@ impl<'e,'a> Shown<'e,'a> {
         // As the first join meets it, if its rows go through that one by one.
         let mut table = None;
         let (mut left,rows,flowing) = if flows {
-            let (read,_) = input.first.reading(self.e,&first,head.left_width,skip,&[],share)?;
+            let lead = self.how.lead.filter(|_| skip == 0);
+            let (mut read,_) = input.first.reading(self.e,&first,head.left_width,skip,&[],share && lead.is_none())?;
+            if let Some(lead) = lead { read.follow(self.e,lead)?; }
             let only = matches!(input.first,Source::Table(_,_,_,true));
-            let rows = read.at_least(db)?;
+            let rows = read.at_least(self.e)?;
             let drawn = self.stored(&read,&[],theirs,only);
             table = Some(read);
-            (drawn,rows,input.following(db,rows)?.len().saturating_add(1))
+            (drawn,rows,input.following(db,rows,&tests,skip)?.len().saturating_add(1))
         } else {
-            let (drawn,rows) = self.source(&input.first,apart(&first,skip,head.left_width).0,&[],theirs,Vec::new())?;
+            let (drawn,rows) = self.source(&input.first,apart(&first,skip,head.left_width).0,&[],theirs,Vec::new(),self.how.lead.filter(|_| skip == 0))?;
             (drawn,rows,0)
         };
         let mut rest = Some(rest);
@@ -366,7 +386,7 @@ impl<'e,'a> Shown<'e,'a> {
             let rest = if n.saturating_add(1) == input.steps.len() { rest.take().unwrap_or_default() } else { Vec::new() };
             if step.right.lateral() {
                 let around = self.within(names_of(0,step.left_width));
-                let (found,_) = self.beneath(&around).source(&step.right,Vec::new(),&[],right,Vec::new())?;
+                let (found,_) = self.beneath(&around).source(&step.right,Vec::new(),&[],right,Vec::new(),None)?;
                 left = self.for_each(step,left,found,&own,self.texts(names,&after),rest);
                 continue;
             }
@@ -377,18 +397,26 @@ impl<'e,'a> Shown<'e,'a> {
             let other = if n < flowing && step.right.is_stored() {
                 Some(step.right.reading(self.e,&step.beforehand(&after,from),step.right_width,from,&[],share)?.0)
             } else { None };
+            let terms: &[&Bound] = tests.get(n).map_or(&[],|t| t.as_slice());
+            let also = Also { terms,skip };
             let way = match &table {
-                Some(t) if n == 0 => self.way(step,step.right.is_stored().then_some(step),t,other.as_ref(),share)?,
+                Some(t) if n == 0 => self.way(step,step.right.is_stored().then_some(step),t,other.as_ref(),share,also)?,
                 _ if n < flowing => Way::Hash,
-                _ => self.plain_way(step.right.is_stored().then_some(step),rows)?,
+                _ => self.plain_way(step.right.is_stored().then_some(step),rows,also)?,
             };
             if matches!(way,Way::Index) || other.is_some() { after = apart(&after,from,step.right_width).1.into_iter().chain(if step.kind == JoinKind::Inner { Vec::new() } else { inside(&after,from,step.right_width) }).collect(); }
             let after = self.texts(names,&after);
-            if matches!(way,Way::Index) { left = self.looked_for(step,left,&own,&early,after,rest)?; continue; }
+            if matches!(way,Way::Index) { left = self.looked_for(step,also,left,&own,&early,after,rest)?; continue; }
             let only = matches!(step.right,Source::Table(_,_,_,true));
             let found = match &other {
                 Some(t) => self.stored(t,&gate,right,only),
-                None => self.source(&step.right,Vec::new(),&gate,right,Vec::new())?.0,
+                None if matches!(step.right,Source::Derived(_)) => {
+                    // What the sub-query tests by itself isn't said again.
+                    let mut asked = early.clone();
+                    if let Source::Derived(plan) = &step.right { asked.retain(|t| plan.takes(t)); }
+                    self.source(&step.right,asked,&gate,right,Vec::new(),None)?.0
+                }
+                None => self.source(&step.right,Vec::new(),&gate,right,Vec::new(),None)?.0,
             };
             left = self.at_hand(step,left,found,matches!(way,Way::Turned),&own,after,rest);
         }
@@ -422,8 +450,9 @@ impl<'e,'a> Shown<'e,'a> {
         let mut rest = Some(rest);
         if self.how.stream && !self.how.locked && chains(db,inputs,0)? {
             let own: Vec<&Bound> = first.iter().map(|t| t.0).collect();
-            let (table,_) = source.first.reading(self.e,&own,source.width,0,&[],self.how.share)?;
-            if let Some(joints) = chain(db,inputs,&mut waiting,table.at_least(db)?)? {
+            let (mut table,_) = source.first.reading(self.e,&own,source.width,0,&[],self.how.share && self.how.lead.is_none())?;
+            if let Some(lead) = self.how.lead { table.follow(self.e,lead)?; }
+            if let Some(joints) = chain(self.e,inputs,&mut waiting,table.at_least(self.e)?)? {
                 let only = matches!(source.first,Source::Table(_,_,_,true));
                 let mut left = self.stored(&table,&[],names.get(..source.width).unwrap_or_default(),only);
                 let count = joints.len();
@@ -434,7 +463,7 @@ impl<'e,'a> Shown<'e,'a> {
                         let other = if joint.lookups.is_some() && input.first.is_stored() {
                             Some(input.first.reading(self.e,&own,input.width,joint.step.left_width,&[],self.how.share)?.0)
                         } else { None };
-                        self.way(&joint.step,joint.lookups.as_ref(),&table,other.as_ref(),self.how.share)?
+                        self.way(&joint.step,joint.lookups.as_ref(),&table,other.as_ref(),self.how.share,Also::default())?
                     };
                     left = self.next(input,joint,left,way,names,rest)?;
                 }
@@ -460,7 +489,7 @@ impl<'e,'a> Shown<'e,'a> {
                 continue;
             }
             // Rows to be locked are put side by side before anything is tested.
-            let way = if self.how.locked { Way::Hash } else { self.plain_way(joint.lookups.as_ref(),rows)? };
+            let way = if self.how.locked { Way::Hash } else { self.plain_way(joint.lookups.as_ref(),rows,Also::default())? };
             left = self.next(input,&joint,left,way,names,rest)?;
         }
         Ok(left)
@@ -474,7 +503,7 @@ impl<'e,'a> Shown<'e,'a> {
             let (more,after) = apart(&joint.unsure(),from,input.width);
             // The caller tests those that can fail, which only guide a hash.
             let after: Vec<&Bound> = after.into_iter().chain(&joint.step.hints).collect();
-            return self.looked_for(lookups,left,&own,&more,self.texts(names,&after),rest);
+            return self.looked_for(lookups,Also::default(),left,&own,&more,self.texts(names,&after),rest);
         }
         let right = self.input(input,joint.own(),joint.step.left_width,names,Vec::new(),false)?.0;
         Ok(self.at_hand(&joint.step,left,right,matches!(way,Way::Turned),&own,self.texts(names,&joint.shaky),rest))

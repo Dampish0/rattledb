@@ -544,7 +544,13 @@ impl Engine {
         let execution = Execution::new(self);
         let (_,mut inputs) = join::bind_from(self,&Scope::default(),from,None)?;
         let mut pending = Vec::new();
-        let mut plan = self.finding(|| access::Path::over(&execution,table,filter.as_ref(),&[],target.only))?;
+        let system = if system_columns::carried(table,target.system_columns) { target.system_columns } else { 0 };
+        let mut blank = vec![Value::Null; table.columns.len()];
+        if system != 0 { system_columns::absent(&mut blank); }
+        let ahead = blank.len();
+        // What the joined tables are read by may say something of the target.
+        let more = if from.is_empty() { None } else { join::target::narrowed(&execution,&inputs,filter.as_ref(),ahead)? };
+        let mut plan = self.finding(|| access::Path::over(&execution,table,more.as_ref().or(filter.as_ref()),&[],target.only))?;
         if at { plan.assured(); }
         self.lock_parts(table,plan.divided())?;
         let calls = filter.as_ref().map_or(false, Bound::can_call) ||
@@ -555,7 +561,6 @@ impl Engine {
         // Only a call can write through the transaction that a scan reads.
         let calls = calls && (!self.objects.functions.is_empty() || filter.as_ref().map_or(false, Bound::writes_large)
             || assignments.map_or(false, |a| a.iter().any(|(_,b)| b.writes_large())));
-        let system = if system_columns::carried(table,target.system_columns) { target.system_columns } else { 0 };
         // The target's row as the statement's expressions read it.
         let read_row = |old: &Row, part: &Table, tid: Option<store::Tid>| -> Result<Row,SqlError> {
             let mut input = old.clone();
@@ -567,15 +572,16 @@ impl Engine {
             }
             Ok(input)
         };
-        let mut blank = vec![Value::Null; table.columns.len()];
-        if system != 0 { system_columns::absent(&mut blank); }
-        let ahead = blank.len();
         let all = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b))
             .map(|b| (ahead,b)).chain(events.returned(table.columns.len())).collect();
         query::unread::leave_out(self,&mut inputs,all);
         let mut sources = self.finding(|| join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new()))?;
         for source in &mut sources { source.drain(..ahead.min(source.len())); }
         let width = sources.first().map_or(0,Vec::len);
+        if !from.is_empty() && !at && table.view.is_none() {
+            let found = self.finding(|| join::target::found(&execution,table,filter.as_ref(),ahead,target.only,&plan,&sources))?;
+            if let Some(tids) = found { plan.replace(tids); }
+        }
         let lookup = join::Lookup::new(&execution,filter.as_ref(),&[],&[],ahead,width,&sources)?;
         let mut key = Vec::new();
         let tables = self.members(table,target.only);

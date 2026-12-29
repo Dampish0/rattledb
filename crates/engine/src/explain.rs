@@ -203,8 +203,8 @@ fn bitmap(db: &Engine, lines: &mut Vec<String>, depth: usize, table: &Table, ind
 }
 
 /// `show` writes a key.
-pub fn sort(lines: &mut Vec<String>, depth: usize, show: &dyn Fn(&Bound) -> String, keys: &[SortKey]) {
-    node(lines, depth, "Sort");
+pub fn sort(lines: &mut Vec<String>, depth: usize, show: &dyn Fn(&Bound) -> String, keys: &[SortKey], known: Option<usize>) {
+    node(lines, depth, if known.is_some() { "Incremental Sort" } else { "Sort" });
     let mut labels = Vec::new();
     for k in keys {
         let mut label = show(&k.bound);
@@ -217,20 +217,24 @@ pub fn sort(lines: &mut Vec<String>, depth: usize, show: &dyn Fn(&Bound) -> Stri
         labels.push(label);
     }
     lines.push(format!("{}  Sort Key: {}", " ".repeat(depth), labels.join(", ")));
+    if let Some(n) = known { lines.push(format!("{}  Presorted Key: {}", " ".repeat(depth), labels.get(..n).unwrap_or_default().join(", "))); }
 }
 
 impl Engine {
     pub(super) fn explain_target(&self, lines: &mut Vec<String>, command: &str, target: &sql::TableRef,
-        filter: Option<&sql::Expr>, computes: bool) -> Result<(), SqlError> {
+        from: &[sql::FromItem], filter: Option<&sql::Expr>, computes: bool) -> Result<(), SqlError> {
         let table = self.lookup(&target.name)?;
-        let scope = Scope::table(table, target)?;
+        let mut scope = Scope::table(table, target)?;
+        let ahead = scope.columns.len();
+        let (source,inputs) = join::bind_from(self,&Scope::default(),from,None)?;
+        scope.append(source)?;
         let mut binder = Binder::query(self, Some(&scope), "WHERE");
         let filter = match filter {
             Some(e) => {
                 let b = binder.bind(e)?;
                 let mut filter = binder.require_bool(b,"WHERE")?;
-                let nowhere = || Vec::new();
-                quals::order(self,&mut filter,scope.columns.len(),&nowhere,quals::Place::Where);
+                let starts = || if from.is_empty() { Vec::new() } else { scope.halves(ahead) };
+                quals::order(self,&mut filter,scope.columns.len(),&starts,quals::Place::Where);
                 access::fold(self,&mut filter);
                 Some(filter)
             }
@@ -238,7 +242,13 @@ impl Engine {
         };
         let alias = target.alias.as_deref().unwrap_or(&table.name);
         node(lines, 0, &format!("{} on {}", command, part(table,alias,table,0,false)));
-        let path = access::Path::over(&Execution::planning(self), table, filter.as_ref(), &[], target.only)?;
+        let planning = Execution::planning(self);
+        if !from.is_empty() {
+            let join = join::target::drawn(&planning,table,target.only,&inputs,filter.as_ref(),&join::shown::names(&scope),ahead)?;
+            join::shown::place(lines,6,join);
+            return Ok(());
+        }
+        let path = access::Path::over(&planning, table, filter.as_ref(), &[], target.only)?;
         for (n,(t,_)) in path.parts.iter().enumerate() {
             lines.push(format!("  {} on {}",command,part(table,alias,t,n,path.parts.len() > 1)));
         }

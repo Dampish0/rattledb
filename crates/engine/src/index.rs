@@ -46,6 +46,68 @@ pub(super) fn invalid() -> SqlError {
     SqlError::new("XX001", "index does not match heap".to_string())
 }
 
+/// The column that `b` is, and its type.
+fn stored(b: &Bound) -> Option<(usize,Type)> {
+    let n = access::column(b)?;
+    Some((n,match &b.kind { Kind::Cast { operand, .. } => operand.ty, _ => b.ty }))
+}
+
+/// The one column that a condition of a predicate tests, if it compares it
+/// with constants or is a boolean column itself.
+fn tested(term: &Bound) -> Option<(usize,Type)> {
+    let constant = |b: &Bound| b.children().is_empty() && matches!(b.kind,Kind::Const(_) | Kind::NumericLiteral(_));
+    let compared = |t: &Bound| match &t.kind {
+        Kind::Cmp(_,a,b) if constant(b) => stored(a),
+        Kind::Cmp(_,a,b) if constant(a) => stored(b),
+        _ => None,
+    };
+    match &term.kind {
+        Kind::Cmp(..) => compared(term),
+        Kind::InList { tests, .. } => {
+            let (first,rest) = tests.split_first()?;
+            let found = compared(first)?;
+            rest.iter().all(|t| compared(t) == Some(found)).then_some(found)
+        }
+        Kind::Not(b) => stored(b),
+        _ => stored(term).filter(|(_,ty)| *ty == Type::Bool),
+    }
+}
+
+/// Whether `term` of a predicate is true of every row for which one of `terms`
+/// is, as `state <> 'done'` is of those with `state = 'open'`, and `n > 0` of
+/// those with `n > 5`: the value that is asked for is put to the test itself.
+fn follows(db: &Engine, term: &Bound, terms: &[&Bound]) -> bool {
+    let Some((n,ty)) = tested(term) else { return false; };
+    let engine = Execution::new(db);
+    let passes = |value: Value| {
+        if value.is_null() { return false; }
+        let mut row = vec![Value::Null; n];
+        row.push(value);
+        matches!(holds(&engine,term,&row,&[]),Ok(true))
+    };
+    // Which way the rest of the values lie, if they are in an order that
+    // nothing but the type decides.
+    let up = |t: &Bound| match &t.kind {
+        Kind::Cmp(op,a,_) if stored(a) == Some((n,ty)) => match op {
+            bind::CmpOp::Gt | bind::CmpOp::GtEq => Some(true),
+            bind::CmpOp::Lt | bind::CmpOp::LtEq => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ordered = matches!(ty,Type::Int2 | Type::Int4 | Type::Int8 | Type::Numeric | Type::Date | Type::Timestamp | Type::Timestamptz);
+    terms.iter().any(|t| match &t.kind {
+        Kind::Cmp(bind::CmpOp::Eq,a,b) => {
+            let other = if stored(a) == Some((n,ty)) { b } else if stored(b) == Some((n,ty)) { a } else { return false; };
+            access::literal(&engine,other,ty).map_or(false,&passes)
+        }
+        Kind::Cmp(_,_,b) if ordered && up(t).is_some() && up(t) == up(term) => access::literal(&engine,b,ty).map_or(false,&passes),
+        Kind::Not(b) if ty == Type::Bool && stored(b) == Some((n,ty)) => passes(Value::Bool(false)),
+        _ if ty == Type::Bool && stored(t) == Some((n,ty)) => passes(Value::Bool(true)),
+        _ => false,
+    })
+}
+
 impl Index {
     /// Btree keys that must be distinct. A general exclusion constraint
     /// is owned but checked by `exclusion`.
@@ -82,9 +144,21 @@ impl Index {
     }
 
     /// Require every predicate conjunct. The heap still rechecks the query.
-    pub fn implied(&self,terms:&[&Bound]) -> bool {
+    pub fn implied(&self,db:&Engine,terms:&[&Bound]) -> bool { self.covers(db,terms,&[]) }
+
+    /// The same for rows whose columns `equal` have to be equal to something,
+    /// so that they aren't NULL.
+    pub fn covers(&self,db:&Engine,terms:&[&Bound],equal:&[usize]) -> bool {
+        // A comparison is true of no NULL.
+        let compared = |term: &Bound,n: usize| match &term.kind {
+            Kind::Cmp(_,a,b) => access::column(a) == Some(n) || access::column(b) == Some(n),
+            _ => false,
+        };
         self.extra.predicate.as_ref().map_or(true,|(_,predicate)|
-            access::terms(Some(predicate)).iter().all(|term|terms.contains(term)))
+            access::terms(Some(predicate)).iter().all(|term| terms.contains(term) || follows(db,term,terms) || match &term.kind {
+                Kind::IsNull { operand, negated: true } => access::column(operand).map_or(false,|n| equal.contains(&n) || terms.iter().any(|t| compared(t,n))),
+                _ => false,
+            }))
     }
 
     /// Whether a key takes a user function, which runs statements of its own

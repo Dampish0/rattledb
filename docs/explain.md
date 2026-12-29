@@ -59,6 +59,16 @@ or if the index has given more rows than the table has.
 EXPLAIN runs nothing, so it says what follows from the size of the tables at the
 start.
 
+- `ORDER BY ... LIMIT` that follows an index shows `Incremental Sort` with its
+  `Presorted Key` if the index has only the first of the sort keys. If too few of
+  the first rows pass the conditions, a run gives up after a part of the work and
+  sorts all rows. The plan doesn't show that.
+- Conditions that are moved into a query in FROM are shown where they are tested.
+  Which groups of a query are made because the rows joined to it ask for them is
+  only known when it runs: the plan shows the `HashAggregate` over all rows.
+- `min` and `max` that read the end of an index show as `Result` with an `InitPlan`,
+  as in PostgreSQL.
+
 ## Differences from PostgreSQL
 
 - There are no cost estimates. Every plan prints as with `COSTS OFF`.
@@ -73,8 +83,7 @@ start.
   bitmap, so a join with an index often is a nested loop where PostgreSQL picks
   another way.
 - `Group Key`, `LockRows`, `SubPlan`s and the plan of a `WITH` query are not
-  shown, and a sub-query in a condition prints as `(expression)`. `UPDATE ... FROM`
-  and `DELETE ... USING` show the target table only.
+  shown, and a sub-query in a condition prints as `(expression)`.
 - Constants print without a cast if they aren't text: `2024-02-01` instead of
   `'2024-02-01'::date`.
 - A WHERE whose top level holds a constant false or NULL shows `Result` with

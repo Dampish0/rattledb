@@ -1,0 +1,790 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+CREATE TABLE ap_users (tenant int NOT NULL, id int NOT NULL, name text NOT NULL, team int, deleted_at timestamp, PRIMARY KEY (tenant, id));
+--
+tag: CREATE TABLE
+
+=== #2 (line 4)
+CREATE TABLE ap_posts (id bigint PRIMARY KEY, tenant int NOT NULL, author int, parent bigint, state text NOT NULL, score numeric, made timestamp NOT NULL, deleted_at timestamp);
+--
+tag: CREATE TABLE
+
+=== #3 (line 5)
+CREATE TABLE ap_tags (id int PRIMARY KEY, name text NOT NULL);
+--
+tag: CREATE TABLE
+
+=== #4 (line 6)
+CREATE TABLE ap_post_tags (post bigint NOT NULL, tag int NOT NULL, PRIMARY KEY (post, tag));
+--
+tag: CREATE TABLE
+
+=== #5 (line 7)
+INSERT INTO ap_users SELECT i % 4, i, 'u' || i, i % 50, CASE WHEN i % 10 = 0 THEN timestamp '2026-01-01' END FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #6 (line 8)
+INSERT INTO ap_posts SELECT i, i % 4, CASE WHEN i % 11 <> 0 THEN (i * 7921) % 6000 + CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END END, CASE WHEN i % 3 = 0 THEN i / 3 END,
+  CASE WHEN i % 100 = 0 THEN 'open' ELSE 'closed' END, CASE WHEN i % 13 <> 0 THEN (i * 31) % 1000 / 10.0 END,
+  timestamp '2026-01-01' + (i * 37 % 24000) * interval '1 minute', CASE WHEN i % 20 = 0 THEN timestamp '2026-06-01' END FROM generate_series(1, 24000) i;
+--
+tag: INSERT 0 24000
+
+=== #7 (line 11)
+INSERT INTO ap_tags SELECT i, 'tag' || i % 40 FROM generate_series(1, 2000) i;
+--
+tag: INSERT 0 2000
+
+=== #8 (line 12)
+INSERT INTO ap_post_tags SELECT i, (i * 17) % 2000 + 1 FROM generate_series(1, 24000) i WHERE i % 5 <> 0;
+--
+tag: INSERT 0 19200
+
+=== #9 (line 13)
+INSERT INTO ap_post_tags SELECT i, (i * 29) % 2000 + 1 FROM generate_series(1, 24000, 2) i ON CONFLICT DO NOTHING;
+--
+tag: INSERT 0 12000
+
+=== #10 (line 14)
+CREATE INDEX ap_posts_tenant_made ON ap_posts (tenant, made DESC, id DESC);
+--
+tag: CREATE INDEX
+
+=== #11 (line 15)
+CREATE INDEX ap_posts_author ON ap_posts (author) WHERE deleted_at IS NULL;
+--
+tag: CREATE INDEX
+
+=== #12 (line 16)
+CREATE INDEX ap_posts_parent ON ap_posts (parent) WHERE parent IS NOT NULL;
+--
+tag: CREATE INDEX
+
+=== #13 (line 17)
+CREATE INDEX ap_posts_score ON ap_posts (score);
+--
+tag: CREATE INDEX
+
+=== #14 (line 18)
+CREATE INDEX ap_posts_open ON ap_posts (tenant, id) WHERE state = 'open';
+--
+tag: CREATE INDEX
+
+=== #15 (line 19)
+CREATE INDEX ap_post_tags_tag ON ap_post_tags (tag);
+--
+tag: CREATE INDEX
+
+=== #16 (line 20)
+CREATE INDEX ap_users_team ON ap_users (team);
+--
+tag: CREATE INDEX
+
+=== #17 (line 21)
+ANALYZE ap_users; ANALYZE ap_posts; ANALYZE ap_tags; ANALYZE ap_post_tags;
+--
+tag: ANALYZE
+tag: ANALYZE
+tag: ANALYZE
+tag: ANALYZE
+
+=== #18 (line 24)
+SELECT p.id, u.name FROM ap_posts p JOIN ap_users u ON u.id = p.author WHERE u.tenant = 1 AND p.id IN (5, 17, 33, 71, 100) ORDER BY 1;
+--
+columns: id (int8 20) | name (text 25)
+row: 5 | u3605
+row: 17 | u2657
+tag: SELECT 2
+
+=== #19 (line 25)
+SELECT p.id, u.name FROM ap_posts p LEFT JOIN ap_users u ON u.id = p.author AND u.tenant = 1::bigint WHERE p.id IN (5, 17, 33, 71, 100) ORDER BY 1;
+--
+columns: id (int8 20) | name (text 25)
+row: 5 | u3605
+row: 17 | u2657
+row: 33 | NULL
+row: 71 | NULL
+row: 100 | NULL
+tag: SELECT 5
+
+=== #20 (line 26)
+SELECT p.id, u.name FROM ap_posts p LEFT JOIN ap_users u ON u.id = p.author AND u.tenant = NULL WHERE p.id IN (5, 17) ORDER BY 1;
+--
+columns: id (int8 20) | name (text 25)
+row: 5 | NULL
+row: 17 | NULL
+tag: SELECT 2
+
+=== #21 (line 27)
+SELECT count(*), sum(u.id) FROM ap_posts p, ap_users u WHERE u.tenant = 3 AND u.id = p.author AND p.tenant = 3 AND p.id < 2000;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 388 | 1163348
+tag: SELECT 1
+
+=== #22 (line 30)
+SELECT p.id, u.name FROM ap_posts p JOIN ap_users u ON u.tenant = p.tenant AND u.id = p.author WHERE p.tenant = 2 ORDER BY p.made DESC, p.id DESC LIMIT 7;
+--
+columns: id (int8 20) | name (text 25)
+row: 22054 | u5734
+row: 18162 | u5202
+row: 14270 | u4670
+row: 10378 | u4138
+row: 6486 | u3606
+row: 2594 | u3074
+row: 22702 | u2542
+tag: SELECT 7
+
+=== #23 (line 31)
+SELECT p.id, p.score, u.name FROM ap_posts p LEFT JOIN ap_users u ON u.tenant = p.tenant AND u.id = p.author ORDER BY p.score, p.id LIMIT 12;
+--
+columns: id (int8 20) | score (numeric 1700) | name (text 25)
+row: 1000 | 0.00000000000000000000 | u1000
+row: 2000 | 0.00000000000000000000 | u2000
+row: 3000 | 0.00000000000000000000 | u3000
+row: 4000 | 0.00000000000000000000 | u4000
+row: 5000 | 0.00000000000000000000 | u5000
+row: 6000 | 0.00000000000000000000 | NULL
+row: 7000 | 0.00000000000000000000 | NULL
+row: 8000 | 0.00000000000000000000 | u2000
+row: 9000 | 0.00000000000000000000 | u3000
+row: 10000 | 0.00000000000000000000 | u4000
+row: 11000 | 0.00000000000000000000 | NULL
+row: 12000 | 0.00000000000000000000 | NULL
+tag: SELECT 12
+
+=== #24 (line 32)
+SELECT p.id, p.score FROM ap_posts p ORDER BY p.score DESC, p.id LIMIT 5 OFFSET 1840;
+--
+columns: id (int8 20) | score (numeric 1700)
+row: 23933 | NULL
+row: 23946 | NULL
+row: 23959 | NULL
+row: 23972 | NULL
+row: 23985 | NULL
+tag: SELECT 5
+
+=== #25 (line 33)
+SELECT p.id, p.score FROM ap_posts p ORDER BY p.score DESC NULLS LAST, p.id DESC LIMIT 5;
+--
+columns: id (int8 20) | score (numeric 1700)
+row: 23129 | 99.9000000000000000
+row: 22129 | 99.9000000000000000
+row: 21129 | 99.9000000000000000
+row: 20129 | 99.9000000000000000
+row: 19129 | 99.9000000000000000
+tag: SELECT 5
+
+=== #26 (line 34)
+SELECT p.id, p.score, t.name FROM ap_posts p JOIN ap_post_tags pt ON pt.post = p.id JOIN ap_tags t ON t.id = pt.tag WHERE t.name = 'tag7' ORDER BY p.score, p.id, t.id LIMIT 6;
+--
+columns: id (int8 20) | score (numeric 1700) | name (text 25)
+row: 678 | 1.8000000000000000 | tag7
+row: 1678 | 1.8000000000000000 | tag7
+row: 3678 | 1.8000000000000000 | tag7
+row: 4678 | 1.8000000000000000 | tag7
+row: 5678 | 1.8000000000000000 | tag7
+row: 6678 | 1.8000000000000000 | tag7
+tag: SELECT 6
+
+=== #27 (line 35)
+SELECT p.id FROM ap_posts p JOIN ap_users u ON u.tenant = p.tenant AND u.id = p.author WHERE u.name = 'nobody' ORDER BY p.made LIMIT 3;
+--
+columns: id (int8 20)
+tag: SELECT 0
+
+=== #28 (line 38)
+SELECT p.id, t.name FROM ap_post_tags pt JOIN ap_posts p ON p.id = pt.post JOIN ap_tags t ON t.id = pt.tag WHERE t.id = 18 AND p.deleted_at IS NULL ORDER BY 1 LIMIT 5;
+--
+columns: id (int8 20) | name (text 25)
+row: 1 | tag18
+row: 1173 | tag18
+row: 2001 | tag18
+row: 3173 | tag18
+row: 4001 | tag18
+tag: SELECT 5
+
+=== #29 (line 39)
+SELECT p.id, u.name FROM ap_posts p, ap_users u WHERE u.id = p.author AND u.tenant = 1 AND u.id = 777 ORDER BY 1;
+--
+columns: id (int8 20) | name (text 25)
+row: 1737 | u777
+row: 7737 | u777
+row: 13737 | u777
+row: 19737 | u777
+tag: SELECT 4
+
+=== #30 (line 40)
+SELECT count(*) FROM ap_posts a JOIN ap_posts b ON b.author = a.author AND b.id <> a.id WHERE a.id = 40 AND b.deleted_at IS NULL;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #31 (line 43)
+SELECT u.id, p.id FROM ap_users u JOIN ap_posts p ON p.author = u.id AND p.deleted_at IS NULL WHERE u.team = 7 AND u.id < 300 ORDER BY 1, 2;
+--
+columns: id (int4 23) | id (int8 20)
+row: 7 | 9367
+row: 7 | 21367
+row: 57 | 3417
+row: 57 | 9417
+row: 57 | 15417
+row: 107 | 3467
+row: 107 | 9467
+row: 107 | 15467
+row: 107 | 20986
+row: 107 | 21467
+row: 157 | 3517
+row: 157 | 9517
+row: 157 | 15036
+row: 157 | 15517
+row: 157 | 21517
+row: 207 | 3567
+row: 207 | 9567
+row: 207 | 15567
+row: 257 | 3136
+row: 257 | 3617
+row: 257 | 9617
+row: 257 | 21617
+tag: SELECT 22
+
+=== #32 (line 44)
+SELECT u.id, count(p.id) FROM ap_users u LEFT JOIN ap_posts p ON p.author = u.id AND p.deleted_at IS NULL WHERE u.team = 7 AND u.id < 300 GROUP BY u.id ORDER BY 1;
+--
+columns: id (int4 23) | count (int8 20)
+row: 7 | 2
+row: 57 | 3
+row: 107 | 5
+row: 157 | 5
+row: 207 | 3
+row: 257 | 4
+tag: SELECT 6
+
+=== #33 (line 45)
+SELECT u.id, count(p.id) FROM ap_users u LEFT JOIN ap_posts p ON p.author = u.id WHERE u.team = 7 AND u.id < 300 AND p.deleted_at IS NULL GROUP BY u.id ORDER BY 1;
+--
+columns: id (int4 23) | count (int8 20)
+row: 7 | 2
+row: 57 | 3
+row: 107 | 5
+row: 157 | 5
+row: 207 | 3
+row: 257 | 4
+tag: SELECT 6
+
+=== #34 (line 46)
+SELECT u.id, count(p.id) FROM ap_users u LEFT JOIN ap_posts p ON p.author = u.id WHERE u.team = 7 AND u.id < 300 GROUP BY u.id ORDER BY 1;
+--
+columns: id (int4 23) | count (int8 20)
+row: 7 | 2
+row: 57 | 3
+row: 107 | 5
+row: 157 | 5
+row: 207 | 3
+row: 257 | 4
+tag: SELECT 6
+
+=== #35 (line 47)
+SELECT a.id, b.id FROM ap_posts a LEFT JOIN ap_posts b ON b.parent = a.id WHERE a.id IN (1, 2, 7999, 8000, 8001) ORDER BY 1, 2;
+--
+columns: id (int8 20) | id (int8 20)
+row: 1 | 3
+row: 2 | 6
+row: 7999 | 23997
+row: 8000 | 24000
+row: 8001 | NULL
+tag: SELECT 5
+
+=== #36 (line 50)
+SELECT min(score), max(score) FROM ap_posts;
+--
+columns: min (numeric 1700) | max (numeric 1700)
+row: 0.00000000000000000000 | 99.9000000000000000
+tag: SELECT 1
+
+=== #37 (line 51)
+SELECT max(made), min(made) FROM ap_posts WHERE tenant = 3;
+--
+columns: max (timestamp 1114) | min (timestamp 1114)
+row: 2026-01-17 15:59:00 | 2026-01-01 00:03:00
+tag: SELECT 1
+
+=== #38 (line 52)
+SELECT max(id) FROM ap_posts WHERE tenant = 1 AND state = 'open';
+--
+columns: max (int8 20)
+row: NULL
+tag: SELECT 1
+
+=== #39 (line 53)
+SELECT min(id), max(id), count(*) FROM ap_posts WHERE tenant = 9;
+--
+columns: min (int8 20) | max (int8 20) | count (int8 20)
+row: NULL | NULL | 0
+tag: SELECT 1
+
+=== #40 (line 54)
+SELECT min(id) + 1, coalesce(max(id), 0) + 1 FROM ap_posts WHERE id > 23990;
+--
+columns: ?column? (int8 20) | ?column? (int8 20)
+row: 23992 | 24001
+tag: SELECT 1
+
+=== #41 (line 55)
+SELECT max(id) FROM ap_posts WHERE id < 0;
+--
+columns: max (int8 20)
+row: NULL
+tag: SELECT 1
+
+=== #42 (line 56)
+SELECT max(score) FILTER (WHERE id < 100), min(DISTINCT score) FROM ap_posts;
+--
+columns: max (numeric 1700) | min (numeric 1700)
+row: 99.2000000000000000 | 0.00000000000000000000
+tag: SELECT 1
+
+=== #43 (line 57)
+SELECT max(id) FROM ap_posts HAVING max(id) > 99999999;
+--
+columns: max (int8 20)
+tag: SELECT 0
+
+=== #44 (line 58)
+SELECT u.id, (SELECT max(p.id) FROM ap_posts p WHERE p.author = u.id AND p.deleted_at IS NULL) FROM ap_users u WHERE u.id < 5 ORDER BY 1;
+--
+columns: id (int4 23) | max (int8 20)
+row: 1 | 18481
+row: 2 | 18962
+row: 3 | 19443
+row: 4 | 19924
+tag: SELECT 4
+
+=== #45 (line 61)
+WITH RECURSIVE t AS (SELECT id, parent, 0 AS depth FROM ap_posts WHERE id = 7 UNION ALL
+  SELECT p.id, p.parent, t.depth + 1 FROM ap_posts p JOIN t ON p.parent = t.id) SELECT * FROM t ORDER BY depth, id;
+--
+columns: id (int8 20) | parent (int8 20) | depth (int4 23)
+row: 7 | NULL | 0
+row: 21 | 7 | 1
+row: 63 | 21 | 2
+row: 189 | 63 | 3
+row: 567 | 189 | 4
+row: 1701 | 567 | 5
+row: 5103 | 1701 | 6
+row: 15309 | 5103 | 7
+tag: SELECT 8
+
+=== #46 (line 63)
+WITH RECURSIVE t AS (SELECT id, parent FROM ap_posts WHERE id = 21870 UNION ALL
+  SELECT p.id, p.parent FROM ap_posts p, t WHERE p.id = t.parent) SELECT * FROM t;
+--
+columns: id (int8 20) | parent (int8 20)
+row: 21870 | 7290
+row: 7290 | 2430
+row: 2430 | 810
+row: 810 | 270
+row: 270 | 90
+row: 90 | 30
+row: 30 | 10
+row: 10 | NULL
+tag: SELECT 8
+
+=== #47 (line 65)
+WITH RECURSIVE t AS (SELECT id FROM ap_posts WHERE id = 5 UNION SELECT p.id FROM ap_posts p JOIN t ON p.parent = t.id)
+  SELECT count(*), sum(tag) FROM ap_post_tags WHERE post IN (SELECT id FROM t);
+--
+columns: count (int8 20) | sum (int8 20)
+row: 8 | 9608
+tag: SELECT 1
+
+=== #48 (line 67)
+SELECT u.id, (WITH RECURSIVE t AS (SELECT u.id::bigint AS id UNION SELECT p.id FROM ap_posts p JOIN t ON p.parent = t.id) SELECT count(*) FROM t)
+  FROM ap_users u WHERE u.id IN (1, 2, 3000) ORDER BY 1;
+--
+columns: id (int4 23) | count (int8 20)
+row: 1 | 10
+row: 2 | 9
+row: 3000 | 2
+tag: SELECT 3
+
+=== #49 (line 71)
+SELECT id FROM ap_posts WHERE author IN (SELECT id FROM ap_users WHERE name IN ('u12', 'u13', 'u99999')) AND deleted_at IS NULL ORDER BY 1;
+--
+columns: id (int8 20)
+row: 5772
+row: 6253
+row: 11291
+row: 11772
+row: 12253
+row: 17772
+row: 18253
+row: 23772
+tag: SELECT 8
+
+=== #50 (line 72)
+SELECT id FROM ap_posts WHERE author IN (SELECT id FROM ap_users WHERE name = 'nobody');
+--
+columns: id (int8 20)
+tag: SELECT 0
+
+=== #51 (line 73)
+SELECT id FROM ap_posts WHERE author IN (SELECT NULL::int FROM ap_users WHERE id < 9);
+--
+columns: id (int8 20)
+tag: SELECT 0
+
+=== #52 (line 74)
+SELECT count(*) FROM ap_posts WHERE author NOT IN (SELECT id FROM ap_users WHERE name = 'nobody');
+--
+columns: count (int8 20)
+row: 24000
+tag: SELECT 1
+
+=== #53 (line 75)
+SELECT count(*) FROM ap_posts WHERE author IN (SELECT id FROM ap_users WHERE name = 'nobody') OR id < 4;
+--
+columns: count (int8 20)
+row: 3
+tag: SELECT 1
+
+=== #54 (line 76)
+SELECT name FROM ap_users WHERE (tenant, id) IN (SELECT tenant, author FROM ap_posts WHERE id < 40) ORDER BY id;
+--
+columns: name (text 25)
+row: u25
+row: u499
+row: u736
+row: u973
+row: u998
+row: u1210
+row: u1472
+row: u1684
+row: u1709
+row: u1921
+row: u1946
+row: u2183
+row: u2420
+row: u2657
+row: u2919
+row: u3156
+row: u3368
+row: u3605
+row: u3630
+row: u3842
+row: u3867
+row: u4104
+row: u4578
+row: u4815
+row: u5052
+row: u5077
+row: u5289
+row: u5314
+row: u5526
+row: u5551
+row: u5763
+tag: SELECT 31
+
+=== #55 (line 77)
+SELECT name FROM ap_users WHERE (tenant, id) IN (SELECT tenant, author FROM ap_posts WHERE id < 0);
+--
+columns: name (text 25)
+tag: SELECT 0
+
+=== #56 (line 78)
+SELECT p.id FROM ap_posts p WHERE EXISTS (SELECT 1 FROM ap_post_tags pt JOIN ap_tags t ON t.id = pt.tag WHERE pt.post = p.id AND t.name = 'tag3') ORDER BY 1 LIMIT 8;
+--
+columns: id (int8 20)
+row: 26
+row: 66
+row: 106
+row: 146
+row: 186
+row: 226
+row: 266
+row: 306
+tag: SELECT 8
+
+=== #57 (line 79)
+SELECT p.id FROM ap_posts p WHERE EXISTS (SELECT 1 FROM ap_post_tags pt WHERE pt.post = p.id AND pt.tag = 18) ORDER BY 1;
+--
+columns: id (int8 20)
+row: 1
+row: 1173
+row: 2001
+row: 3173
+row: 4001
+row: 5173
+row: 6001
+row: 7173
+row: 8001
+row: 9173
+row: 10001
+row: 11173
+row: 12001
+row: 13173
+row: 14001
+row: 15173
+row: 16001
+row: 17173
+row: 18001
+row: 19173
+row: 20001
+row: 21173
+row: 22001
+row: 23173
+tag: SELECT 24
+
+=== #58 (line 80)
+SELECT count(*) FROM ap_posts p WHERE EXISTS (SELECT 1 FROM ap_post_tags pt WHERE pt.post = p.id AND pt.tag = -1);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #59 (line 81)
+SELECT p.id FROM ap_posts p JOIN ap_users u ON u.id = p.author WHERE p.id IN (SELECT post FROM ap_post_tags WHERE tag = 18) AND u.team < 25 ORDER BY 1;
+--
+columns: id (int8 20)
+row: 1
+row: 2001
+row: 4001
+row: 6001
+row: 8001
+row: 10001
+row: 14001
+row: 16001
+row: 18001
+row: 20001
+row: 22001
+tag: SELECT 11
+
+=== #60 (line 84)
+SELECT p.id FROM ap_posts p WHERE p.tenant = 1 AND p.made < timestamp '2026-01-01 02:00' AND NOT EXISTS (SELECT 1 FROM ap_post_tags pt JOIN ap_tags t ON t.id = pt.tag
+  WHERE pt.post = p.id AND t.name = 'tag3') ORDER BY 1;
+--
+columns: id (int8 20)
+row: 1
+row: 649
+row: 1949
+row: 2597
+row: 3245
+row: 3893
+row: 4541
+row: 5841
+row: 6489
+row: 7137
+row: 7785
+row: 8433
+row: 10381
+row: 11029
+row: 11677
+row: 12325
+row: 12973
+row: 14273
+row: 14921
+row: 15569
+row: 16217
+row: 16865
+row: 18165
+row: 18813
+row: 19461
+row: 20109
+row: 20757
+row: 22057
+row: 22705
+row: 23353
+tag: SELECT 30
+
+=== #61 (line 86)
+SELECT u.id, (SELECT t.name FROM ap_posts p JOIN ap_post_tags pt ON pt.post = p.id JOIN ap_tags t ON t.id = pt.tag WHERE p.author = u.id ORDER BY p.id DESC, t.id LIMIT 1)
+  FROM ap_users u WHERE u.team = 3 AND u.id < 260 ORDER BY 1;
+--
+columns: id (int4 23) | name (text 25)
+row: 3 | tag12
+row: 53 | tag18
+row: 103 | tag32
+row: 153 | tag38
+row: 203 | tag8
+row: 253 | tag22
+tag: SELECT 6
+
+=== #62 (line 88)
+SELECT x.id, y.tag FROM (VALUES (1::bigint), (2), (5), (NULL)) x(id) LEFT JOIN LATERAL (SELECT pt.tag FROM ap_post_tags pt JOIN ap_tags t ON t.id = pt.tag WHERE pt.post = x.id ORDER BY pt.tag LIMIT 1) y ON true ORDER BY 1;
+--
+columns: id (int8 20) | tag (int4 23)
+row: 1 | 18
+row: 2 | 35
+row: 5 | 146
+row: NULL | NULL
+tag: SELECT 4
+
+=== #63 (line 91)
+SELECT id, name FROM ap_users WHERE (tenant, id) IN ((1, 1), (2, 6), (3, 6), (0, 4000), (1, 1), (NULL, 5)) ORDER BY 2;
+--
+columns: id (int4 23) | name (text 25)
+row: 1 | u1
+row: 4000 | u4000
+row: 6 | u6
+tag: SELECT 3
+
+=== #64 (line 92)
+SELECT id, name FROM ap_users WHERE tenant = 1 AND id = 5 OR tenant = 2 AND id = 10 OR tenant = 2 AND id = 10 AND name = 'x' ORDER BY 1;
+--
+columns: id (int4 23) | name (text 25)
+row: 5 | u5
+row: 10 | u10
+tag: SELECT 2
+
+=== #65 (line 93)
+SELECT id, name FROM ap_users WHERE (tenant = 1 AND id = 5 OR tenant = 2) AND team = 10 AND id < 200 ORDER BY 1;
+--
+columns: id (int4 23) | name (text 25)
+row: 10 | u10
+row: 110 | u110
+tag: SELECT 2
+
+=== #66 (line 94)
+SELECT id FROM ap_posts WHERE tenant = 0 AND author = 100 AND deleted_at IS NULL ORDER BY 1;
+--
+columns: id (int8 20)
+tag: SELECT 0
+
+=== #67 (line 95)
+SELECT id FROM ap_posts WHERE author = 100 AND id IN (SELECT post FROM ap_post_tags WHERE tag < 900) AND deleted_at IS NULL ORDER BY 1;
+--
+columns: id (int8 20)
+tag: SELECT 0
+
+=== #68 (line 98)
+PREPARE ap_q(int, int) AS SELECT p.id, u.name FROM ap_users u JOIN ap_posts p ON p.author = u.id AND p.deleted_at IS NULL WHERE u.tenant = $1 AND u.id = $2 ORDER BY p.id;
+--
+tag: PREPARE
+
+=== #69 (line 99)
+EXECUTE ap_q(1, 5); EXECUTE ap_q(1, 6); EXECUTE ap_q(2, 6); EXECUTE ap_q(NULL, 6);
+--
+columns: id (int8 20) | name (text 25)
+row: 2405 | u5
+row: 7924 | u5
+row: 8405 | u5
+row: 14405 | u5
+tag: SELECT 4
+columns: id (int8 20) | name (text 25)
+tag: SELECT 0
+columns: id (int8 20) | name (text 25)
+row: 2886 | u6
+row: 8886 | u6
+row: 14886 | u6
+row: 20886 | u6
+tag: SELECT 4
+columns: id (int8 20) | name (text 25)
+tag: SELECT 0
+
+=== #70 (line 100)
+PREPARE ap_m(int) AS SELECT max(made), min(id) FROM ap_posts WHERE tenant = $1;
+--
+tag: PREPARE
+
+=== #71 (line 101)
+EXECUTE ap_m(0); EXECUTE ap_m(77); EXECUTE ap_m(NULL);
+--
+columns: max (timestamp 1114) | min (int8 20)
+row: 2026-01-17 15:56:00 | 4
+tag: SELECT 1
+columns: max (timestamp 1114) | min (int8 20)
+row: NULL | NULL
+tag: SELECT 1
+columns: max (timestamp 1114) | min (int8 20)
+row: NULL | NULL
+tag: SELECT 1
+
+=== #72 (line 104)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #73 (line 105)
+INSERT INTO ap_posts VALUES (90001, 0, 100, 7, 'open', 99999, '2030-01-01', NULL);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #74 (line 106)
+DELETE FROM ap_posts WHERE id = 1;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #75 (line 107)
+SELECT max(id), max(score), max(made), min(id) FROM ap_posts;
+--
+columns: max (int8 20) | max (numeric 1700) | max (timestamp 1114) | min (int8 20)
+row: 90001 | 99999 | 2030-01-01 00:00:00 | 2
+tag: SELECT 1
+transaction status: T
+
+=== #76 (line 108)
+SELECT id FROM ap_posts WHERE author = 100 AND tenant = 0 AND deleted_at IS NULL ORDER BY 1;
+--
+columns: id (int8 20)
+row: 90001
+tag: SELECT 1
+transaction status: T
+
+=== #77 (line 109)
+SELECT p.id, u.name FROM ap_posts p JOIN ap_users u ON u.id = p.author ORDER BY p.score DESC NULLS LAST, p.id LIMIT 2;
+--
+columns: id (int8 20) | name (text 25)
+row: 90001 | u100
+row: 129 | u1809
+tag: SELECT 2
+transaction status: T
+
+=== #78 (line 110)
+ROLLBACK;
+--
+tag: ROLLBACK
+
+=== #79 (line 111)
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+--
+tag: BEGIN
+transaction status: T
+
+=== #80 (line 112)
+SELECT max(score) FROM ap_posts;
+--
+columns: max (numeric 1700)
+row: 99.9000000000000000
+tag: SELECT 1
+transaction status: T
+
+=== #81 (line 113)
+SELECT p.id, u.name FROM ap_posts p JOIN ap_users u ON u.id = p.author ORDER BY p.score DESC NULLS LAST, p.id LIMIT 2;
+--
+columns: id (int8 20) | name (text 25)
+row: 129 | u1809
+row: 1129 | u2809
+tag: SELECT 2
+transaction status: T
+
+=== #82 (line 114)
+COMMIT;
+--
+tag: COMMIT
+
+=== #83 (line 116)
+DEALLOCATE ALL;
+--
+tag: DEALLOCATE ALL
+
+=== #84 (line 117)
+DROP TABLE ap_users, ap_posts, ap_tags, ap_post_tags;
+--
+tag: DROP TABLE

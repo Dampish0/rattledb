@@ -140,8 +140,10 @@ impl Plan {
             self.find(&mut found);
             if found.uses != uses { continue; }
             if let Some((_,plan)) = self.ctes.iter_mut().find(|c| c.0 == id) {
-                if plan.idle(db) { plan.shorten(db,&found.read); }
+                if !plan.idle(db) { continue; }
+                plan.shorten(db,&found.read);
             }
+            if uses == 1 { self.only_once(id); }
         }
     }
 
