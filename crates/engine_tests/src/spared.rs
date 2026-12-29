@@ -217,6 +217,20 @@ fn an_index_finds_more_than_the_filter_keeps() {
     assert!(e.close().is_ok());
 }
 
+/// A fifth of the few towns are open, and they were written last. The first
+/// rows of the pages say that none is, for which the order asked for is wrong.
+#[test]
+fn a_small_table_is_sampled_all_over() {
+    let mut e = database("a_small_table_is_sampled_all_over");
+    run(&mut e, "CREATE TABLE town(id int PRIMARY KEY, state text); CREATE TABLE stay(id int PRIMARY KEY, town int, state text);
+        INSERT INTO town SELECT i,CASE WHEN i>240 THEN 'x' ELSE 'y' END FROM generate_series(1,300) i;
+        INSERT INTO stay SELECT i,i*7%300+1,CASE i%3 WHEN 0 THEN 'booked' ELSE 'done' END FROM generate_series(1,30000) i;
+        CREATE INDEX stay_town ON stay(town); CREATE INDEX stay_state ON stay(state)");
+    let plan = lines(&mut e, "EXPLAIN SELECT v.id FROM stay v JOIN town k ON k.id = v.town WHERE k.state = 'x' AND v.state = 'booked' ORDER BY v.id DESC LIMIT 10");
+    assert!(plan.contains("stay_pkey") && !plan.contains("Sort"), "{}", plan);
+    assert!(e.close().is_ok());
+}
+
 /// A server that has just started, or whose database is larger than the memory
 /// for its images, has to estimate how large a table is. These statements run
 /// without an image. The plans are those that the exact number gives.

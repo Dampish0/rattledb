@@ -166,12 +166,19 @@ pub(super) fn share(engine: &Execution, table: &Table, terms: &[Bound], told: &[
     let pages = u32::try_from(tx.relation_bytes(table.oid)? / 8192).unwrap_or(0);
     let mut getter = tx.getter(table.oid)?;
     let (mut found,mut all,mut among) = (0usize,0usize,0usize);
+    // A small table has several of them on each page. The first rows of a page
+    // don't tell about the others: a table is often written kind by kind.
+    let each = size(db,table)?.unwrap_or(0).checked_div(pages as usize).unwrap_or(0);
+    let turns = TESTED.checked_div(pages as usize).unwrap_or(1).max(1);
     for n in 0..TESTED as u32 {
         let page = (u64::from(pages) * u64::from(n) / TESTED as u64) as u32;
         // Not always the first of a page: rows are often written in a pattern.
         let first = (n % u32::from(SLOTS)) as u16;
+        let turn = (n as usize).checked_rem(turns).unwrap_or(0);
+        let from = if turns == 1 { 0 } else { each.saturating_sub(usize::from(SLOTS)).saturating_mul(turn).checked_div(turns).unwrap_or(0) };
+        let from = u16::try_from(from).unwrap_or(0);
         for i in 0..SLOTS {
-            let slot = (first.saturating_add(i) % SLOTS).saturating_add(1);
+            let slot = (first.saturating_add(i) % SLOTS).saturating_add(from).saturating_add(1);
             let mut row = Vec::new();
             if !getter.read((page,slot),&keep,&mut row)? { continue; }
             table.complete(&mut row);
