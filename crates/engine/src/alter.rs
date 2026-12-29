@@ -889,6 +889,8 @@ impl Table {
                     *b = self.stored(e,"index expression",None,None)?;
                     col.ty = b.ty;
                 } else { col.ty = self.columns.get(k).ok_or_else(no_transaction)?.ty; }
+                // The tree of another type is built again, which chooses its form.
+                col.short &= btree::Column::shortens(col.ty);
                 if let Some(&class) = x.extra.classes.get(&n) { syscat::methods::check_class(class,col.ty)?; }
             }
         }

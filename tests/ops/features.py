@@ -7,6 +7,9 @@ on. Here the record is put behind the end of a stopped server's log, as a server
 two. A primary, its standby, base backups of both kinds and a recovery from the archive all have to end up with the
 bit, and with all rows. RATTLEDB_060 names a server of 0.6.0 (default: ~/rattledb-dist-060/rattled): it has to open a
 directory that uses no feature, whoever wrote it last, and to refuse the others. Without one that part is left out.
+
+The short keys of dates and times in indexes are the first feature that something uses. Indexes of 0.6.0 keep their
+long keys, and the directory stays open to it, until the first index on a time is built.
 """
 import os
 from pathlib import Path
@@ -14,6 +17,8 @@ import random
 import shutil
 import struct
 import subprocess
+import threading
+import time
 
 # run.py of this directory starts this, and `run` is that of tests/replication.
 from __main__ import crc32c, restore, stream_backup
@@ -206,20 +211,18 @@ def strangers():
     print("unknown needed bits and damaged control files refused, unknown noted bits cleared, seed", seed)
 
 
+def old(node, *options):
+    """Starts a server of 0.6.0."""
+    with node.log.open("wb") as out:
+        node.proc = subprocess.Popen([OLD, "--listen", f"0.0.0.0:{PORT + node.i}", "--data", node.db, *options], stdout=out, stderr=out)
+    wait(lambda: node.proc.poll() is not None or b"listening on" in node.log.read_bytes())
+    assert node.proc.poll() is None, node.log.read_text()
+
+
 def before():
     """0.6.0 beside this build."""
-    if not OLD.exists():
-        print("no server of 0.6.0 at", OLD, "so it wasn't tried")
-        return
     with cluster() as (a, b, _):
         root = a.db.parent
-
-        def old(node, *options):
-            with node.log.open("wb") as out:
-                node.proc = subprocess.Popen([OLD, "--listen", f"0.0.0.0:{PORT + node.i}", "--data", node.db, *options], stdout=out, stderr=out)
-            wait(lambda: node.proc.poll() is not None or b"listening on" in node.log.read_bytes())
-            assert node.proc.poll() is None, node.log.read_text()
-
         old(a)
         with connect(0) as c:
             query(c, "create table f(id int primary key, at timestamp)")
@@ -261,10 +264,150 @@ def before():
     print("0.6.0 opened the unused directory after this build and followed it as a standby, and refused both once the feature was set")
 
 
+def moments(i, first, n=2000):
+    """Rows of `g` in no order, with both infinities, years BC and NULLs."""
+    with connect(i) as c:
+        query(c, f"""insert into g select g, case g % 40 when 0 then null when 1 then 'infinity' when 2 then '-infinity' when 3 then date '0044-03-15 BC' - g
+            else date '2026-01-01' + g * 7919 % 4001 - 2000 end, case g % 45 when 0 then null when 1 then 'infinity' when 2 then '-infinity'
+            else timestamptz '2026-01-01 00:00+00' + (g * 7919 % 4001 - 2000) * interval '1 hour 1 microsecond' end
+            from generate_series({first}, {first + n - 1}) g""")
+
+
+def answers(i):
+    """What `g` has, the same by its indexes and without them."""
+    with connect(i) as c:
+        query(c, "begin isolation level repeatable read", "T")
+        found = []
+        for on in ("off", "on"):
+            query(c, f"set enable_seqscan = {on}", "T")
+            query(c, f"set enable_indexscan = {'on' if on == 'off' else 'off'}", "T")
+            found.append([query(c, text, "T").rows for text in (
+                "select d, id from g order by d, id", "select at, id from g order by at desc, id", "select id from g where d < '2020-10-01' order by id",
+                "select id from g where at >= timestamp '2026-03-01' order by id", "select id from g where d = 'infinity' or at = '-infinity' order by id")])
+        assert found[0] == found[1]
+        return found[0]
+
+
+def times():
+    """Indexes on times that 0.6.0 made, under both builds, and then new ones."""
+    os.environ["RATTLEDB_CHECK_INDEX"] = "1"
+    try:
+        with cluster() as (a, b, _):
+            old(a)
+            with connect(0) as c:
+                query(c, "create table f(id int primary key, at timestamp)")
+                query(c, "create table g(id int primary key, d date, at timestamptz)")
+                query(c, "create index g_d on g(d)")
+                query(c, "create index g_at on g(at desc)")
+            moments(0, 0)
+            a.stop()
+            # This build writes to them and is killed; 0.6.0 goes on with them.
+            a.start()
+            moments(0, 2000)
+            with connect(0) as c:
+                query(c, "delete from g where id % 9 = 0")
+                query(c, "update g set d = d + 1, at = at - interval '1 day' where id % 7 = 0 and isfinite(d) and isfinite(at)")
+                query(c, "create temporary table brief(d date primary key)")
+            wanted = answers(0)
+            a.stop(True)
+            a.start()
+            assert answers(0) == wanted
+            with connect(0) as c:
+                query(c, "vacuum g")
+                query(c, "vacuum full g")
+            a.stop()
+            assert control(a.db)[0] == 3
+            old(a)
+            assert answers(0) == wanted
+            moments(0, 4000)
+            wanted = answers(0)
+            a.stop(True)
+            a.start()
+            assert answers(0) == wanted and control(a.db)[0] == 3
+            b.backup()
+            b.start(0)
+            b.logged("streaming from")
+            assert control(b.db)[0] == 3
+            with connect(0) as c:
+                query(c, "create index g_new on g(at)")
+                assert control(a.db) == (4, KNOWN, 0)
+                sizes = [int(scalar(c, f"pg_relation_size('{n}')")) for n in ("g_new", "g_d")]
+                query(c, "reindex index g_d")
+                sizes.append(int(scalar(c, "pg_relation_size('g_d')")))
+                assert sizes[2] < sizes[1], sizes
+            moments(0, 6000)
+            wanted = answers(0)
+            a.stop(True)
+            refused(OLD, a.db, "wrong control file length")
+            a.start()
+            assert answers(0) == wanted
+            # The standby has the bit and the new trees, after a kill as well.
+            for _ in range(2):
+                with connect(0) as p, connect(1) as s:
+                    end = scalar(p, "pg_current_wal_lsn()")
+                    wait(lambda: scalar(s, f"pg_last_wal_replay_lsn() >= '{end}'") == "t")
+                assert answers(1) == wanted and control(b.db) == (4, KNOWN, 0)
+                b.stop(True)
+                b.start(0)
+            b.stop()
+            a.stop()
+        with cluster() as (a, _, _):
+            # Killed at any point of the first new index.
+            seed = random.randrange(1 << 30)
+            rng = random.Random(seed)
+            built, span = 0, 0
+            for n in range(6):
+                a.db = a.db.parent / f"killed{n}"
+                a.start()
+                with connect(0) as c:
+                    query(c, "create table f(id int primary key, at timestamp)")
+                    query(c, "create table g(id int primary key, d date, at timestamptz)")
+                moments(0, 0, 60000)
+                assert control(a.db)[0] == 3
+
+                def build():
+                    try:
+                        with connect(0) as c:
+                            query(c, "create index g_d on g(d, at desc)")
+                    except Exception:
+                        pass  # The server is gone.
+
+                builder = threading.Thread(target=build)
+                builder.start()
+                if n:
+                    time.sleep(rng.random() * span)
+                else:
+                    # The first one shows how long it takes.
+                    began = time.monotonic()
+                    builder.join()
+                    span = (time.monotonic() - began) * 1.2
+                a.stop(True)
+                builder.join()
+                a.start()
+                with connect(0) as c:
+                    found = int(scalar(c, "count(*) from pg_indexes where indexname = 'g_d'"))
+                assert not found or control(a.db) == (4, KNOWN, 0)
+                built += found
+                answers(0)
+                with connect(0) as c:
+                    query(c, "drop index if exists g_d")
+                    query(c, "create index g_d on g(d, at desc)")
+                answers(0)
+                a.stop()
+                assert control(a.db) == (4, KNOWN, 0)
+    finally:
+        del os.environ["RATTLEDB_CHECK_INDEX"]
+    print("old indexes on times stay open to 0.6.0 until the first new one, of 6 killed builds", built, "were complete, seed", seed)
+
+
 def main():
     bits()
     strangers()
-    before()
+    if OLD.exists():
+        before()
+        times()
+    else:
+        print("no server of 0.6.0 at", OLD, "so it wasn't tried")
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@ are `Feature` in `crates/wal/src/features.rs`:
 | --- | --- | --- |
 | 0 | fills: new versions of a column beside the rows | no |
 | 1 | packed long values | no |
-| 2 | short time keys in indexes | yes, but nothing writes them yet |
+| 2 | [short time keys](indexes.md#short-keys-of-dates-and-times) in indexes | yes, since the first index on a date or time that 0.7.0 builds |
 | 3 | packed page images in the log | no |
 
 Before the first byte of a new form can reach the log or a file, the writer

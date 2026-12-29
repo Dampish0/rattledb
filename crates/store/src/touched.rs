@@ -139,7 +139,7 @@ mod tests {
     /// What is noted last counts, and too much of it isn't kept.
     #[test]
     fn notes_are_bounded_and_the_last_ones_count() {
-        let spec = Spec { name: "i".to_string(), unique: false, columns: vec![Column { ty: Type::Int4, desc: false, nulls_first: false }] };
+        let spec = Spec { name: "i".to_string(), unique: false, columns: vec![Column { ty: Type::Int4, desc: false, nulls_first: false, short: false }] };
         let one = |n: i32| crate::index::pair(20001, &spec, &[Value::Int4(n)], (1, 2), false).unwrap();
         let mut t = Touched::default();
         t.pairs(&one(7), false).unwrap();

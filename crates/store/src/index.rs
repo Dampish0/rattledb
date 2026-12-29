@@ -108,7 +108,7 @@ fn put_spec(bytes: &mut Vec<u8>, spec: &Spec) {
     bytes.push(spec.columns.len() as u8);
     for c in &spec.columns {
         bytes.extend_from_slice(&c.ty.oid().to_le_bytes());
-        bytes.push(c.desc as u8 | ((c.nulls_first as u8) << 1));
+        bytes.push(c.form());
     }
 }
 
@@ -121,9 +121,7 @@ fn get_spec(input: &mut Input<'_>, rel: u32) -> Result<Spec, SqlError> {
         // Any other OID is a user's type: an enum, a composite or a range.
         let oid = input.word()?;
         let ty = Type::scalar(oid).or_else(|| Type::extended(oid)).unwrap_or(Type::Named(oid));
-        let flags = input.byte()?;
-        if flags > 3 { return Err(corrupt()); }
-        columns.push(Column { ty, desc: flags & 1 != 0, nulls_first: flags & 2 != 0 });
+        columns.push(Column::formed(ty, input.byte()?).ok_or_else(corrupt)?);
     }
     Ok(Spec { name: rel.to_string(), unique: unique != 0, columns })
 }
@@ -275,4 +273,45 @@ pub(super) fn restore(db: &Shared, inverses: Vec<Vec<u8>>) -> Result<(), SqlErro
     // Reopen with catalog names for diagnostics.
     s.trees.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The description of an index in an undo record comes back as it was, and
+    /// damaged bytes are an error or another description, never a panic.
+    #[test]
+    fn descriptions_of_indexes() {
+        let mut columns = Vec::new();
+        for (ty, forms) in [(Type::Date, 8u8), (Type::Int4, 4), (Type::Timestamptz, 8), (Type::Interval, 4), (Type::Named(70000), 4)] {
+            columns.extend((0..forms).filter_map(|form| Column::formed(ty, form)));
+        }
+        assert!(columns.len() == 28);
+        let spec = Spec { name: "77".to_string(), unique: true, columns };
+        let mut good = Vec::new();
+        put_spec(&mut good, &spec);
+        assert!(get_spec(&mut Input(&good), 77).ok() == Some(spec));
+        let mut seed = 99u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        let mut refused = 0;
+        for _ in 0..20_000 {
+            let mut bad = good.clone();
+            for _ in 0..=next(3) { let at = next(bad.len()); if let Some(b) = bad.get_mut(at) { *b ^= next(256) as u8; } }
+            if next(4) == 0 { bad.truncate(next(good.len())); }
+            let mut input = Input(&bad);
+            match get_spec(&mut input, 77) {
+                Ok(spec) => {
+                    let mut again = Vec::new();
+                    put_spec(&mut again, &spec);
+                    assert!(bad.starts_with(&again));
+                }
+                Err(e) => { refused += 1; assert!(e.code == "XX001"); }
+            }
+        }
+        assert!(refused > 1000);
+    }
 }
