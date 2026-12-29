@@ -26,6 +26,8 @@ mod snapshot;
 #[cfg(test)]
 mod sought;
 #[cfg(test)]
+mod spared;
+#[cfg(test)]
 mod steps;
 #[cfg(test)]
 mod sql_text;

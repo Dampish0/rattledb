@@ -275,7 +275,7 @@ impl Engine {
         let sought = |t: &Bound| match (&probe,&t.kind) {
             (Some(p),Kind::Cmp(bind::CmpOp::Eq,a,b)) => match (access::column(a),access::column(b)) {
                 (Some(x),Some(y)) => p.parts.iter().all(|(_,_,_,asked)|
-                    asked.iter().any(|k| x.min(y) == k.column && x.max(y) == width.saturating_add(k.slot))),
+                    asked.iter().any(|k| x.min(y) == k.column && k.slot().is_some_and(|slot| x.max(y) == width.saturating_add(slot)))),
                 _ => false,
             },
             _ => false,
@@ -284,7 +284,7 @@ impl Engine {
         for t in access::terms(Some(&plan.on)) { if !sought(t) { tested.push(join::shown::text(self,&plan.names,t)); } }
         if let Some(line) = join::shown::all_of("        Join Filter",tested) { lines.push(line); }
         let name = |n: usize| plan.names.get(n).cloned().unwrap_or_default();
-        let how = join::shown::How { stream: false,share: false,free: false,locked: false };
+        let how = join::shown::How { stream: false,share: false,free: None,locked: false,lead: None };
         join::shown::place(lines,12,join::shown::drawn(&Execution::planning(self),&plan.inputs,None,source,how)?);
         match &probe {
             Some(p) => {
@@ -294,7 +294,7 @@ impl Engine {
                 for (_,_,label,asked) in &p.parts {
                     explain::node(lines,depth,label);
                     let equal = asked.iter().map(|k| {
-                        let from = name(width.saturating_add(k.slot));
+                        let from = name(width.saturating_add(k.slot().unwrap_or(usize::MAX)));
                         format!("({} = {}.{})",name(k.column).1,from.0,from.1)
                     }).collect();
                     let cond = join::shown::all_of("  Index Cond",equal);
@@ -320,9 +320,9 @@ impl Engine {
             let Kind::Cmp(bind::CmpOp::Eq,a,b) = &term.kind else { continue; };
             let (Some(x),Some(y)) = (access::column(a),access::column(b)) else { continue; };
             let (column,Some(slot)) = (x.min(y),x.max(y).checked_sub(width)) else { continue; };
-            if let Some(c) = plan.table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,slot }); }
+            if let Some(c) = plan.table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,operand: access::Operand::Slot(slot) }); }
         }
-        let led = access::led(self,&plan.table,&asked,only)?;
+        let led = access::led(self,&plan.table,&asked,&[],only)?;
         let many = led.len() > 1;
         Some(Lookup { parts: led.into_iter().enumerate().map(|(n,(t,x,asked))| (t.oid,x.oid,
             format!("Index Scan using {} on {}",x.spec.name,explain::part(&plan.table,alias,t,n,many)),asked)).collect() })

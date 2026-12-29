@@ -13,6 +13,8 @@ mod first;
 mod mates;
 mod ranked;
 mod gathered;
+mod ends;
+mod sift;
 pub(crate) mod unread;
 pub(crate) mod answers;
 mod groups;
@@ -202,6 +204,22 @@ impl<'a> Execution<'a> {
         self.memo.get().lock().map_err(|_| no_transaction())
     }
 
+    /// How many rows a `WITH` query has that is read as a whole anyway: those
+    /// of the last turn for a recursion that goes on. None if that isn't known
+    /// before it is read.
+    pub(super) fn cte_rows(&self, id: usize) -> Result<Option<usize>, SqlError> {
+        if let Some(rows) = self.working.get(&id) { return Ok(Some(rows.len())); }
+        if self.planning || !self.steady_cte(id) { return Ok(None); }
+        let Some((_, _, cache, _)) = self.ctes.get(&id) else { return Ok(None); };
+        let cache = cache.clone();
+        let count = || cache.lock().map(|rows| rows.as_ref().map(Vec::len)).map_err(|_| no_transaction());
+        if let Some(n) = count()? { return Ok(Some(n)); }
+        let mark = self.engine.memory.mark();
+        self.cte(id)?;
+        self.engine.memory.release(mark);
+        count()
+    }
+
     /// Whether each row that it keeps counts for the limit of a recursion.
     pub(crate) fn budgeted(&self) -> bool { self.work_budget.is_some() }
 
@@ -363,7 +381,7 @@ impl Plan {
     /// A plan that gives `targets` of the rows of `inputs` that pass `filter`.
     pub(super) fn reading(inputs: Vec<join::Input>, width: usize, filter: Option<Bound>, targets: Vec<Target>) -> Plan {
         Plan { pulled:false,marks:Vec::new(),group_srfs:Vec::new(),lifted:false,outer_slots:Vec::new(),with_ties:false,inputs,ctes:Vec::new(),
-            recursive:None,inline:false,traits:Traits(None),fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
+            recursive:None,inline:false,once:false,traits:Traits(None),fixed:Fixed(None,1),id:Fixed(None,1),set:None,width,targets,filter,group:Vec::new(),sets:Vec::new(),
             windows:Vec::new(),srfs:Vec::new(),extra:0,aggregates:Vec::new(),having:None,sort:Vec::new(),distinct:None,limit:None,offset:None,handed:Vec::new(),within:Vec::new(),names:Vec::new() }
     }
 
@@ -514,6 +532,8 @@ pub(crate) struct Plan {
     ctes: Vec<(usize, Plan)>,
     recursive: Option<Recursive>,
     inline: bool,
+    /// Whether one place in a FROM list is all that reads this WITH query.
+    once: bool,
     traits: Traits,
     pub(super) fixed: Fixed,
     /// Tells the queries of a statement apart.
@@ -704,45 +724,12 @@ impl Plan {
         }
     }
 
-    /// Push only simple comparisons on projected slots, and what can't fail
-    /// itself on computed ones if all that the query does is to join and
-    /// filter: it then never holds the rows that fail. Recheck the outer
-    /// expression as usual and never cross a grouping or row-count boundary.
-    /// True if there were any.
+    /// Has it test by itself what it can of `outer`, the condition of the query
+    /// around it. True if there was any. See [`sift`].
     fn push_filter(&mut self, outer: &Bound) -> bool {
-        self.push_ranks(outer);
-        let (plain,block) = (self.read_only().is_none(),self.one_block() && self.unlimited());
-        if !plain && !block || self.targets.iter().any(|t| t.bound.can_call()) { return false; }
-        let map = |b: &Bound| -> Option<Bound> {
-            match b.kind {
-                Kind::Column(i) | Kind::WireColumn(i,_) => {
-                    let t = self.targets.get(i)?;
-                    if t.bound.kind.column_slot().is_some() { Some(t.bound.clone()) } else { None }
-                }
-                Kind::Const(_) | Kind::Param(_) | Kind::NumericLiteral(_) => Some(b.clone()),
-                _ => None,
-            }
-        };
-        let mut pushed = Vec::new();
-        for term in access::terms(Some(outer)).into_iter().take(32) {
-            if let Kind::Cmp(op,a,b) = &term.kind {
-                if let (Some(x),Some(y)) = (map(a),map(b)) {
-                    pushed.push(Bound::new(Kind::Cmp(*op,Box::new(x),Box::new(y)),Type::Bool,term.pos));
-                    continue;
-                }
-            }
-            if !block || !join::quiet(term) { continue; }
-            let mut term = term.clone();
-            if self.beneath_list(&mut term) { pushed.push(term); }
-        }
-        let any = !pushed.is_empty();
-        for b in pushed {
-            self.filter = Some(match self.filter.take() {
-                Some(f) => Bound::new(Kind::And(Box::new(f),Box::new(b)),Type::Bool,0),
-                None => b,
-            });
-        }
-        any
+        let terms = access::terms(Some(outer));
+        self.within = self.ranked(terms.iter().copied());
+        self.sift(&terms)
     }
 
     /// Puts the conditions in the order in which they are tested.
@@ -763,28 +750,28 @@ impl Plan {
     }
 
     /// Whether it leaves out by itself the rows for which `b`, which reads
-    /// its result, isn't true. See [`Plan::push_filter`].
+    /// its result, isn't true. See [`sift`].
     pub(super) fn tests_itself(&self, b: &Bound) -> bool {
         let mut b = b.clone();
         self.beneath_list(&mut b) && access::terms(self.filter.as_ref()).into_iter().any(|t| *t == b)
     }
 
-    /// Notes how `outer` limits what `row_number()` and its like give. Those
-    /// numbers only grow in a partition, so the rest of it isn't needed then.
-    fn push_ranks(&mut self, outer: &Bound) {
-        let [call] = self.windows.as_slice() else { return; };
+    /// How `terms` limit what `row_number()` and its like give. Those numbers
+    /// only grow in a partition, so the rest of it isn't needed then.
+    fn ranked<'t>(&self, terms: impl Iterator<Item = &'t Bound>) -> Vec<(bind::CmpOp,Bound)> {
+        let mut found = Vec::new();
+        let [call] = self.windows.as_slice() else { return found; };
         if call.ranks().is_none() || self.distinct.is_some() || self.limit.is_some() || self.offset.is_some() || !self.srfs.is_empty()
-            || !self.marks.is_empty() || self.set.is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return; }
+            || !self.marks.is_empty() || self.set.is_some() || self.targets.iter().any(|t| t.bound.can_call()) { return found; }
         let slot = call.at();
         let numbers = |b: &Bound| b.kind.column_slot().and_then(|i| self.targets.get(i)).map_or(false,|t| matches!(t.bound.kind,Kind::Extra(n) if n == slot));
         let fixed = |b: &Bound| matches!(b.kind,Kind::Const(_) | Kind::Param(_) | Kind::NumericLiteral(_));
-        let mut found = Vec::new();
-        for term in access::terms(Some(outer)).into_iter().take(32) {
+        for term in terms.take(32) {
             let Kind::Cmp(op,a,b) = &term.kind else { continue; };
             if numbers(a) && fixed(b) { found.push((*op,Bound::clone(b))); }
             else if numbers(b) && fixed(a) { found.push((by_column::reversed(*op),Bound::clone(a))); }
         }
-        self.within = found;
+        found
     }
 
     /// EXISTS only needs the presence of a row. Its target expressions are
@@ -853,18 +840,29 @@ impl Plan {
         let base = self.base(engine)?;
         let mut path = match base { Some((t,only)) => self.path(&Execution::planning(engine),t,only,&[])?, None => access::Path::default() };
         if let Some((t,_)) = base.filter(|(t,_)| t.oid >= 16384 && self.limit.is_none()) { path.settle(&Execution::planning(engine),t)?; }
-        if !self.sort.is_empty() && !path.ordered {
+        let planning = Execution::planning(engine);
+        let mut lead = if self.sort.is_empty() || path.ordered || self.limit.is_none() { None } else {
+            let around = vec![Value::Null; self.width];
+            // One that isn't known yet asks for some rows.
+            let count = |b: &Option<Bound>,name: &str| eval_limit(&planning,b,&around,name).ok().flatten();
+            let shape = self.shape(true,count(&self.offset,"OFFSET").unwrap_or(0),count(&self.limit,"LIMIT").unwrap_or(1));
+            self.lead(&planning,&[],shape)?
+        };
+        let presorted = lead.as_ref().map(|l| (l.keys(),l.sorts()));
+        if base.is_some() { if let Some(lead) = lead.take() { path = lead.into_path(); } }
+        if presorted.map_or(!self.sort.is_empty() && !path.ordered,|p| p.1) {
             let own = |b: &Bound| match base {
                 Some((table,_)) if !inner || self.names.is_empty() => explain::expression(engine,table,b,sql::MAX_HEIGHT),
                 _ => join::shown::text(engine,&self.names,b),
             };
             let plain = !self.names.is_empty() && self.sets.is_empty() && self.windows.is_empty() && self.srfs.is_empty();
-            if base.is_some() || plain { explain::sort(lines, depth, &own, &self.sort); }
+            if base.is_some() || plain { explain::sort(lines, depth, &own, &self.sort, presorted.map(|p| p.0)); }
             else { explain::node(lines, depth, "Sort"); }
             depth += 6;
         }
         if !self.srfs.is_empty() { explain::node(lines, depth, "ProjectSet"); depth += 6; }
         if !self.windows.is_empty() { explain::node(lines, depth, "WindowAgg"); depth += 6; }
+        if base.is_some() && self.explain_ends(&planning,lines,depth)? { return Ok(()); }
         if !self.sets.is_empty() {
             explain::node(lines, depth, if self.group.is_empty() { "Aggregate" } else { "HashAggregate" });
             depth += 6;
@@ -882,7 +880,7 @@ impl Plan {
             }
         } else {
             let (stream,share,free) = self.asks(engine, self.shape(!self.sort.is_empty(), 0, if self.limit.is_some() { 1 } else { usize::MAX }));
-            let how = join::shown::How { stream, share, free, locked: !self.marks.is_empty() };
+            let how = join::shown::How { stream, share, free, locked: !self.marks.is_empty(), lead: lead.as_ref() };
             join::shown::place(lines, depth, join::shown::drawn(&Execution::planning(engine), &self.inputs, self.filter.as_ref(), &self.names, how)?);
         }
         Ok(())
@@ -1306,10 +1304,36 @@ impl Plan {
     fn quiet_list(&self) -> bool { self.targets.iter().all(|t| matches!(t.bound.kind,Kind::Agg(_)) || join::quiet(&t.bound)) }
 
     /// How it asks for the rows of a join: whether one at a time, whether
-    /// several threads can take them, and whether their order doesn't matter.
-    fn asks(&self, db: &Engine, shape: sink::Shape) -> (bool,bool,bool) {
+    /// several threads can take them, and whether they may come in another
+    /// order: then in which part of the work.
+    fn asks(&self, db: &Engine, shape: sink::Shape) -> (bool,bool,Option<f64>) {
         let stream = self.demand(shape).is_none() && !self.may_write(db);
-        (stream,stream && parallel::divides(self,shape,db),shape.enough == usize::MAX && self.any_order())
+        let loose = self.windows.is_empty() && self.srfs.is_empty() && self.group_srfs.is_empty() && !self.lifted;
+        let free = if shape.enough != usize::MAX { None } else if self.any_order() { Some(join::FREE) } else { loose.then_some(join::LOOSE) };
+        (stream,stream && parallel::divides(self,shape,db),free)
+    }
+
+    /// How to get the first rows of a sort without reading all of them.
+    fn lead<'a>(&self, engine: &Execution<'a>, outer: &[Value], shape: sink::Shape) -> Result<Option<join::sooner::Lead<'a>>, SqlError> {
+        let Some(need) = shape.top else { return Ok(None); };
+        if self.set.is_some() || self.recursive.is_some() || self.inputs.is_empty() || !self.marks.is_empty() || !self.asks(engine.engine,shape).0 { return Ok(None); }
+        join::sooner::lead(engine,&self.inputs,outer,self.filter.as_ref(),&self.sort,need)
+    }
+
+    /// The first rows of a sort, if an index tells soon which they are. None
+    /// if it doesn't, or not soon enough: then nothing has happened.
+    fn sooner(&self, engine: &Execution, outer: &[Value], shape: sink::Shape) -> Result<Option<sink::Sink<'_>>, SqlError> {
+        let (Some(need),Some(lead)) = (shape.top,self.lead(engine,outer,shape)?) else { return Ok(None); };
+        let mark = engine.engine.memory.mark();
+        let mut sink = sink::Sink::new(self,shape,outer);
+        let found = lead.parts(engine,&mut |tids,edge| {
+            join::stream_part(engine,&self.inputs,outer,self.filter.as_ref(),self.columns_read(self.width),&lead,tids,&mut |row| sink.take(engine,outer,row))?;
+            Ok(edge.map_or(false,|(edge,whole)| sink.settled(need,edge,whole)))
+        })?;
+        if found { return Ok(Some(sink)); }
+        drop(sink);
+        engine.engine.memory.release(mark);
+        Ok(None)
     }
 
     /// The CTE whose rows it passes on, of which it may need only the first.
@@ -1366,16 +1390,20 @@ impl Plan {
             }
             contexts.push(context);
         }
-        let kept = self.matching(engine,outer)?;
+        let kept = match self.matching(engine,outer)? { Some(rows) => Some(rows), None => self.ends(engine,outer)?.map(Arc::new) };
         let base = if kept.is_some() { None } else { self.base(engine.engine)? };
         let mut path = match base { Some((t,only)) => self.path(engine,t,only,outer)?, None => access::Path::default() };
         let sort = !self.sort.is_empty() && !path.ordered;
         let shape = self.shape(sort,offset,limit);
         let first = self.first_groups(sort,offset,limit);
         let quiet = self.quiet_list();
-        let sink = RefCell::new(sink::Sink::new(self,shape,outer));
+        let sooner = if kept.is_none() { self.sooner(engine,outer,shape)? } else { None };
+        let ready = sooner.is_some();
+        let sink = RefCell::new(match sooner { Some(sink) => sink, None => sink::Sink::new(self,shape,outer) });
         let mut take = |row: &mut Row| sink.try_borrow_mut().map_err(|_| no_transaction())?.take(engine,outer,row);
-        if let Some(rows) = kept {
+        if ready {
+            // They are there already.
+        } else if let Some(rows) = kept {
             for row in rows.iter() { if !take(&mut row.clone())? { break; } }
         } else if let Some((table,_)) = base {
             let system = self.inputs.first().map_or(0,join::Input::system_columns);
@@ -1976,7 +2004,7 @@ impl Engine {
             if marks.iter().all(|m| m.mode == 0) { marks.clear(); }
         }
         let names = if self.reaching()?.naming { join::shown::names(&namespace) } else { Vec::new() };
-        let mut plan = Plan { names,pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() };
+        let mut plan = Plan { names,pulled:false,marks,group_srfs,lifted:false,outer_slots:Vec::new(),with_ties:s.with_ties, inputs, ctes, recursive:None, inline:false, once:false, traits:Traits(None), fixed:Fixed(None,1), id:Fixed(None,1), set, width, targets, filter, group, sets, windows, srfs, extra, aggregates, having, sort, distinct, limit, offset, handed:Vec::new(), within:Vec::new() };
         let mut named = Vec::new();
         if !shadowed.is_empty() {
             let mut r = self.reaching()?;
@@ -2434,8 +2462,20 @@ impl Engine {
                 }
             } else if !references(&c.query).is_empty() { return Err(shape()); }
         }
+        let around = if recursive {
+            let mut r = self.reaching()?;
+            Some((r.near.take(),std::mem::take(&mut r.ctes)))
+        } else { None };
         let mut plan = self.plan(&c.query,outer,Some(&local))?;
-        if recursive { self.weigh(0)?; }
+        if let Some((near,ctes)) = around {
+            self.weigh(0)?;
+            // That it reads itself doesn't make it depend on what is around it.
+            let mut r = self.reaching()?;
+            r.ctes.remove(&c.name.position);
+            if r.near.is_none() && r.ctes.is_empty() && !plan.lifted { plan.fixed.0 = plan.id.0; }
+            r.near = nearest(r.near,near);
+            r.ctes.extend(ctes);
+        }
         // Pure projections over a base source can be evaluated at each
         // use. Volatile calls and recursive worktables must remain shared.
         plan.inline = c.materialized == Some(false) && !recursive &&

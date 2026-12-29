@@ -51,7 +51,7 @@ pub(in super::super) fn beside(e: &Execution, inputs: &[Input], outer: &[Value],
     }
     if let [input] = inputs { return input.tracked(e,outer,outer,first,filter,load,keep); }
     let total = inputs.iter().fold(0usize,|n,i| n.saturating_add(i.width));
-    let tests = given::tests(e,None,filter,total,outer)?;
+    let tests = implied::tests(e,inputs,filter,total,0,outer)?;
     let all = tests.all();
     let Some(found) = usable(e,&tests,&all,false,0,total)? else { return Ok(Vec::new()); };
     let terms: Vec<&Bound> = found.iter().filter_map(|n| all.get(*n).copied()).collect();
@@ -132,7 +132,7 @@ impl Around<'_,'_> {
         let e = self.engine;
         if left.is_empty() { return Ok(left); }
         if let Some(lookups) = &joint.lookups {
-            if lookups.by_index(e.engine,left.len())?.is_some() {
+            if lookups.by_index(e.engine,left.len(),Also::default())?.is_some() {
                 let found = lookups.tracked(e,self.outer,left,before,mark,self.load,self.keep)?;
                 return admitted(e,found,0,&joint.unsure());
             }

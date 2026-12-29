@@ -10,9 +10,13 @@ pub(crate) use lookup::Lookup;
 pub(super) use beside::beside;
 
 mod beside;
+mod implied;
 mod lookup;
-mod order;
+pub(super) mod order;
+pub(super) mod samples;
+pub(super) mod sooner;
 pub(super) mod shown;
+pub(super) mod target;
 
 /// The name of a column that a stored definition doesn't know. Only the
 /// whole row of its table has it.
@@ -773,7 +777,10 @@ impl Source {
         }).collect();
         if own.len() < terms.len() { return passing(engine,self.rows(engine,outer)?,skip,terms); }
         let tests: Vec<&Bound> = own.iter().collect();
-        let Source::Table(id,who,system,only) = self else { return passing(engine,self.rows(engine,outer)?,0,&tests); };
+        let Source::Table(id,who,system,only) = self else {
+            let rows = match self.sifted(engine,outer,&own)? { Some(rows) => rows, None => self.rows(engine,outer)? };
+            return passing(engine,rows,0,&tests);
+        };
         let table = engine.engine.input_table(*id)?;
         if table.oid < FIRST_USER {
             sought.join(Sought::of_terms(engine,table,&tests,&[]));
@@ -782,6 +789,35 @@ impl Source {
         let (mut table,policy) = reading(engine,(*id,*who,*system,*only),own,wanted)?;
         table.path.settle(engine,table.table)?;
         table.rows(engine,policy.as_ref())
+    }
+
+    /// The sub-query that it is, if it can run without some of its rows.
+    fn sieve<'a>(&'a self,engine:&'a Execution,outer:&[Value]) -> Option<&'a query::Plan> {
+        match self {
+            Source::Derived(plan) => Some(&**plan),
+            // For each row around it, its rows are better computed once.
+            Source::Cte(id) if outer.is_empty() => engine.single_cte(*id),
+            _ => None,
+        }
+    }
+
+    /// The rows of a sub-query without some for which one of `terms`, which
+    /// read them alone, isn't true. None if it can't make use of any.
+    fn sifted(&self,engine:&Execution,outer:&[Value],terms:&[Bound]) -> Result<Option<Vec<Row>>,SqlError> {
+        let Some(whole) = self.sieve(engine,outer) else { return Ok(None); };
+        let Some(plan) = whole.sifted(engine.engine,terms) else { return Ok(None); };
+        plan.execute(engine,if whole.alone() { &[] } else { outer }).map(Some)
+    }
+
+    /// About how many rows a sub-query reads of its largest table.
+    fn size(&self,engine:&Execution) -> usize {
+        match self {
+            Source::Table(id,..) => engine.engine.input_table(*id).ok().and_then(|t| samples::size(engine.engine,t).ok().flatten()).unwrap_or(0),
+            Source::Derived(plan) => plan.size(engine),
+            Source::Nested(input) => input.size(engine),
+            Source::Cte(id) => engine.single_cte(*id).map_or(0,|plan| plan.size(engine)),
+            _ => 0,
+        }
     }
 
     /// Whether it is a table with stored rows, for which `narrowed` has the
@@ -815,6 +851,8 @@ struct Reading<'a> {
     /// What the terms read of a row, if that can rule it out before the rest is decoded.
     early: Option<Vec<bool>>,
     system: u8,
+    /// How many rows it has, if something else than the terms says that.
+    expected: Option<usize>,
 }
 
 /// `which` is what [`Source::Table`] says. Only rows that the policies let
@@ -829,7 +867,7 @@ fn reading<'a>(engine:&Execution<'a>,which:(u32,u32,u8,bool),terms:Vec<Bound>,wa
     if policy.is_none() { path.wanted = wanted.to_vec(); }
     let mut reads = vec![false; table.columns.len()];
     let early = policy.is_none() && system == 0 && !terms.is_empty() && terms.iter().all(|t| query::mark_columns(t,&mut reads));
-    Ok((Reading { table,path,terms,early: early.then_some(reads),system },policy))
+    Ok((Reading { table,path,terms,early: early.then_some(reads),system,expected: None },policy))
 }
 
 impl Reading<'_> {
@@ -855,12 +893,19 @@ impl Reading<'_> {
         })
     }
 
-    /// How many rows of it to reckon with. How many remain isn't known where
-    /// there are terms. Then what is read for them has to be small beside the
-    /// rows that are read anyway.
-    fn at_least(&self,db:&Engine) -> Result<usize,SqlError> {
-        let rows = db.tx()?.about(self.table.oid).unwrap_or(0);
-        Ok(if self.terms.is_empty() { rows } else { rows / (PROBE * 8) })
+    /// How many rows of it to reckon with. If an index finds few, it has
+    /// counted them. How many remain otherwise isn't known where there are
+    /// terms. Then what is read for them has to be small beside the rows that
+    /// are read anyway.
+    fn at_least(&self,engine:&Execution) -> Result<usize,SqlError> {
+        if let Some(n) = self.expected { return Ok(n); }
+        let rows = samples::size(engine.engine,self.table)?.unwrap_or(0);
+        if self.terms.is_empty() { return Ok(rows); }
+        if self.path.many && self.terms.len() == 1 { return Ok(rows / 4); }
+        let guess = rows / (PROBE * 8);
+        // Below that the joins go on in the same way whatever it is.
+        if guess < MANY { return Ok(guess); }
+        Ok(self.path.few_of(engine,rows).map_or(guess,|n| n.min(guess)))
     }
 
     /// How many threads may help to read it.
@@ -939,7 +984,7 @@ impl Input {
             return self.first.narrowed(engine,outer,&terms,self.width,skip,sought,wanted);
         }
         let mut rows = Vec::new();
-        self.each(engine,outer,terms,skip,sought,wanted,None,&mut |row| {
+        self.each(engine,outer,terms,skip,sought,wanted,None,None,&mut |row| {
             engine.charge(row)?;
             rows.push(std::mem::take(row));
             Ok(true)
@@ -965,10 +1010,11 @@ impl Input {
 
     /// The joins after the first that the rows of a stored table can go
     /// through as they are read, if there are about `left` of them.
-    fn following(&self,db:&Engine,left:usize) -> Result<Vec<&Step>,SqlError> {
+    /// `tests` is what [`Input::spread`] says to test after each join.
+    fn following(&self,db:&Engine,left:usize,tests:&[Vec<&Bound>],skip:usize) -> Result<Vec<&Step>,SqlError> {
         let mut later = Vec::new();
-        for step in self.steps.iter().skip(1) {
-            if !step.streams(db)? || step.by_index(db,left)?.is_some() { break; }
+        for (step,terms) in self.steps.iter().zip(tests).skip(1) {
+            if !step.streams(db)? || step.by_index(db,left,Also { terms,skip })?.is_some() { break; }
             later.push(step);
         }
         Ok(later)
@@ -976,8 +1022,14 @@ impl Input {
 
     /// `narrowed` with the rows one at a time.
     fn each(&self,engine:&Execution,outer:&[Value],terms:Vec<(&Bound,usize,usize)>,skip:usize,sought:Sought,wanted:&[bool],
-        share:Option<Share>,emit:Emit) -> Result<(),SqlError> {
+        share:Option<Share>,part:sooner::Part,emit:Emit) -> Result<(),SqlError> {
         let Some((last,steps)) = self.steps.split_last() else {
+            if let Some(tids) = part {
+                let first: Vec<&Bound> = terms.iter().map(|t| t.0).collect();
+                let (mut table,policy) = self.first.reading(engine,&first,self.width,skip,wanted,false)?;
+                table.part(tids);
+                return table.each(engine,policy.as_ref(),emit);
+            }
             for mut row in self.narrowed(engine,outer,terms,skip,sought,wanted)? { if !emit(&mut row)? { break; } }
             return Ok(());
         };
@@ -988,11 +1040,22 @@ impl Input {
         let mut rows = Vec::new();
         // How many of the joins the rows have been through.
         let mut done = 0usize;
+        // A sub-query that is asked for few keys only needn't compute the rest.
+        let mut held = None;
+        if self.first.is_stored() {
+            if let Some(most) = self.steps.iter().filter_map(|s| s.asks(engine,outer,&s.right)).max() {
+                let (mut table,policy) = self.first.reading(engine,&first,width,skip,own,false)?;
+                if let Some(tids) = part { table.part(tids); }
+                held = table.up_to(engine,policy.as_ref(),most)?;
+            }
+        }
         match self.steps.first() {
+            _ if held.is_some() => rows = held.unwrap_or_default(),
             Some(head) if self.first.is_stored() && head.streams(db)? => {
                 let theirs = |s: &Step| wanted.get(s.left_width..s.left_width.saturating_add(s.right_width)).unwrap_or_default();
-                let (table,policy) = self.first.reading(engine,&first,width,skip,own,share.is_some())?;
-                let later = self.following(db,table.at_least(db)?)?;
+                let (mut table,policy) = self.first.reading(engine,&first,width,skip,own,share.is_some() && part.is_none())?;
+                if let Some(tids) = part { table.part(tids); }
+                let later = self.following(db,table.at_least(engine)?,&tests,skip)?;
                 done = later.len().saturating_add(1);
                 let mut tests = tests.iter().cloned();
                 let after: Vec<&Bound> = tests.next().unwrap_or_default();
@@ -1003,17 +1066,23 @@ impl Input {
                     step.right.reading(engine,&own,step.right_width,from,theirs(step),share.is_some()).map(Some)
                 };
                 let other = stored(head,&after)?;
-                let gather = |step: &Step,stored: &Option<(Reading,Option<policies::Filter>)>,gate: &Gate| match stored {
+                let gather = |step: &Step,terms: &[&Bound],stored: &Option<(Reading,Option<policies::Filter>)>,gate: &Gate| match stored {
                     Some((table,policy)) => Held::read(engine,gate,table,policy.as_ref()),
-                    None => Held::all(engine,gate,step.right.rows_for(engine,outer,&Sought::default(),theirs(step))?),
+                    None => {
+                        let rows = match step.sifted(engine,outer,Also { terms,skip },None)? {
+                            Some(rows) => rows,
+                            None => step.right.rows_for(engine,outer,&Sought::default(),theirs(step))?,
+                        };
+                        Held::all(engine,gate,rows)
+                    }
                 };
-                let right = |gate: &Gate| gather(head,&other,gate);
+                let right = |gate: &Gate| gather(head,&after,&other,gate);
                 let flow = Flow { left:&table,policy:policy.as_ref(),hash:head,lookups:head,first:!head.right.is_stored(),right:&right,other:other.as_ref(),
                     wanted:theirs(head),after:&after,verify:&after,skip };
                 let mut stages = Vec::new();
                 for (step,after) in later.into_iter().zip(tests) {
                     let other = stored(step,&after)?;
-                    let pairing = Pairing::new(engine,step,theirs(step),&|gate| gather(step,&other,gate))?;
+                    let pairing = Pairing::new(engine,step,theirs(step),&|gate| gather(step,&after,&other,gate))?;
                     stages.push(Stage { pairing,after,skip });
                 }
                 if done == self.steps.len() { return flow.through(engine,outer,&stages,share,emit); }
@@ -1023,14 +1092,21 @@ impl Input {
                     Ok(true)
                 })?;
             }
-            _ => rows = self.first.narrowed(engine,outer,&first,width,skip,sought,own)?,
+            _ => rows = match part {
+                Some(tids) => {
+                    let (mut table,policy) = self.first.reading(engine,&first,width,skip,own,false)?;
+                    table.part(tids);
+                    table.rows(engine,policy.as_ref())?
+                }
+                None => self.first.narrowed(engine,outer,&first,width,skip,sought,own)?,
+            },
         }
         for (n,step) in steps.iter().enumerate().skip(done) {
-            rows = step.join(engine,outer,&rows,wanted)?;
+            rows = step.join(engine,outer,&rows,wanted,Also { terms: tests.get(n).map_or(&[],|t| t.as_slice()),skip })?;
             if let Some(tests) = tests.get(n) { rows = passing(engine,rows,skip,tests)?; }
         }
         let rest = tests.last().map_or(&[][..],|t| t.as_slice());
-        last.pass_on(engine,outer,&rows,wanted,&mut |row| if admits(engine,rest,skip,row)? { emit(row) } else { Ok(true) })?;
+        last.pass_on(engine,outer,&rows,wanted,Also { terms: rest,skip },&mut |row| if admits(engine,rest,skip,row)? { emit(row) } else { Ok(true) })?;
         Ok(())
     }
 }
@@ -1122,11 +1198,11 @@ impl<'a> Flow<'a> {
 
     fn run(&self,engine:&Execution,outer:&[Value],share:Option<Share>,emit:Emit) -> Result<(),SqlError> {
         let db = engine.engine;
-        let probe = if self.first { None } else { self.lookups.probe(db)? };
+        let probe = if self.first { None } else { self.lookups.probe(db,Also { terms: self.after,skip: self.skip })? };
         if let Some(share) = share { if self.turned(engine,outer,probe.as_ref(),share,&mut *emit)? { return Ok(()); } }
         let mut pairing = if self.first { Some(self.waiting(engine)?) } else { None };
         if let Some(columns) = share.and_then(|s| s.columns).filter(|_| self.meets(self.left,self.policy)) {
-            let hashes = match &probe { Some(p) => self.lookups.hashes(db,p,self.left.at_least(db)?)?, None => true };
+            let hashes = match &probe { Some(p) => self.lookups.hashes(db,p,self.left.at_least(engine)?)?, None => true };
             if hashes {
                 let all = match pairing.take() { Some(p) => p, None => self.waiting(engine)? };
                 if self.met(self.left,&all,columns)? {
@@ -1241,7 +1317,7 @@ impl<'a> Flow<'a> {
         let db = engine.engine;
         if !self.hash.portable(db,self.after) || self.left.helpers(engine,self.policy) == 0 { return Ok(false); }
         let Some(probe) = probe else { return Ok(true); };
-        self.lookups.hashes(db,probe,self.left.at_least(db)?)
+        self.lookups.hashes(db,probe,self.left.at_least(engine)?)
     }
 
     /// Joins the rows of `left` to `pairing`. None when there are no threads for it.
@@ -1260,6 +1336,15 @@ impl<'a> Flow<'a> {
         if !done { return Ok(None); }
         Ok(Some(all.into_inner().map_err(|_| no_transaction())?))
     }
+}
+
+/// Terms that are tested when a step has joined, which read the joined rows as
+/// if they followed `skip` others. An index can look for what they ask of the
+/// right side of an inner join.
+#[derive(Clone,Copy,Default)]
+struct Also<'t> {
+    terms: &'t [&'t Bound],
+    skip: usize,
 }
 
 /// Index lookups of the right side's rows, by values of the left's.
@@ -1317,6 +1402,7 @@ enum Side { Left, Right }
 
 fn sides(b: &Bound,width: usize) -> u8 {
     if let Kind::Column(i) | Kind::WireColumn(i,_) = b.kind { return if i < width { 1 } else { 2 }; }
+    if let Kind::Stable(..) = b.kind { return 0; }
     b.children().iter().fold(0,|mask,c| mask | sides(c,width))
 }
 
@@ -1439,8 +1525,10 @@ impl Step {
     }
 
     /// Direct equalities can drive the right relation. Keep the full
-    /// join predicate for residuals, NULLs and USING projections.
-    fn probe<'a>(&self, engine: &'a Engine) -> Result<Option<Probe<'a>>, SqlError> {
+    /// join predicate for residuals, NULLs and USING projections. Columns of
+    /// it that are equal to one value for all rows stand beside those of the
+    /// left one: `u.site = 1 AND u.id = p.owner` is one key of `(site, id)`.
+    fn probe<'a>(&self, engine: &'a Engine, also: Also) -> Result<Option<Probe<'a>>, SqlError> {
         if self.on.as_ref().map_or(false, Bound::can_call) && !engine.objects.functions.is_empty() { return Ok(None); }
         if !matches!(self.kind, JoinKind::Left | JoinKind::Inner) { return Ok(None); }
         let (table,who,system,only) = match &self.right {
@@ -1458,15 +1546,38 @@ impl Step {
             let slot = x.min(y);
             if slot >= self.left_width { continue; }
             let Some(column) = x.max(y).checked_sub(self.left_width) else { continue; };
-            if let Some(c) = table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,slot }); }
+            if let Some(c) = table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,operand: access::Operand::Slot(slot) }); }
         }
-        Ok(access::led(engine,table,&asked,only).map(|parts| Probe { table,parts,system }))
+        if !asked.is_empty() {
+            let e = Execution::new(engine);
+            let start = also.skip.saturating_add(self.left_width);
+            let own = |n: usize| n.checked_sub(self.left_width);
+            let beside = |n: usize| n.checked_sub(start);
+            for t in access::terms(self.on.as_ref()) { asked.extend(access::fixed(&e,table,t,&own)); }
+            if self.kind == JoinKind::Inner { for t in also.terms { asked.extend(access::fixed(&e,table,t,&beside)); } }
+        }
+        let partial = !asked.is_empty() && engine.leaves(table).iter().any(|t| t.indexes.iter().any(|x| x.extra.predicate.is_some()));
+        let mut own = Vec::new();
+        if partial {
+            // What the table's own rows have to fulfil may allow a partial index.
+            let mut add = |terms: &[&Bound],start: usize| {
+                let places: Vec<usize> = (0..start.saturating_add(self.right_width)).map(|n| n.saturating_sub(start)).collect();
+                for t in terms {
+                    if !span(t).map_or(false,|(a,b)| a >= start && b < places.len()) { continue; }
+                    let mut t = (*t).clone();
+                    if relocate(&mut t,&places) { own.push(t); }
+                }
+            };
+            add(&access::terms(self.on.as_ref()),self.left_width);
+            if self.kind == JoinKind::Inner { add(also.terms,also.skip.saturating_add(self.left_width)); }
+        }
+        Ok(access::led(engine,table,&asked,&own,only).map(|parts| Probe { table,parts,system }))
     }
 
     /// The index to look for the right side's rows in, for about `left`
     /// rows. None if it is better to read all of them, or there is no other way.
-    fn by_index<'a>(&self, db: &'a Engine, left: usize) -> Result<Option<Probe<'a>>, SqlError> {
-        let Some(p) = self.probe(db)? else { return Ok(None); };
+    fn by_index<'a>(&self, db: &'a Engine, left: usize, also: Also) -> Result<Option<Probe<'a>>, SqlError> {
+        let Some(p) = self.probe(db,also)? else { return Ok(None); };
         Ok(if self.hashes(db,&p,left)? { None } else { Some(p) })
     }
 
@@ -1476,7 +1587,7 @@ impl Step {
     /// is in vain if there are too many.
     fn turns(&self, db: &Engine, left: &Reading, other: &Reading) -> Result<Option<usize>, SqlError> {
         if self.kind != JoinKind::Inner || !other.path.whole() || self.on.as_ref().is_some_and(Bound::can_call) { return Ok(None); }
-        let about = |table: &Table| Ok::<usize,SqlError>(db.tx()?.about(table.oid).unwrap_or(0));
+        let about = |table: &Table| Ok::<usize,SqlError>(samples::size(db,table)?.unwrap_or(0));
         let (mine,size) = (about(left.table)?,about(other.table)?);
         let worth = if left.terms.is_empty() { size / PROBE } else { size.saturating_mul(PROBE) };
         if size < parallel::LARGE || mine > worth { return Ok(None); }
@@ -1512,13 +1623,13 @@ impl Step {
         if self.on.as_ref().map_or(false,Bound::can_call) { return Ok(None); }
         let keys = equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width));
         if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(None); }
-        Ok(db.tx()?.about(table.oid))
+        samples::size(db,table)
     }
 
     /// `wanted` says which columns of the joined rows matter.
-    fn join(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool]) -> Result<Vec<Row>, SqlError> {
+    fn join(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], also: Also) -> Result<Vec<Row>, SqlError> {
         let mut rows = Vec::new();
-        self.pass_on(engine,outer,left,wanted,&mut |row| {
+        self.pass_on(engine,outer,left,wanted,also,&mut |row| {
             engine.charge(row)?;
             rows.push(std::mem::take(row));
             Ok(true)
@@ -1527,7 +1638,7 @@ impl Step {
     }
 
     /// `join` with the rows one at a time.
-    fn pass_on(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
+    fn pass_on(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], also: Also, emit: Emit) -> Result<bool, SqlError> {
         // A lateral function sees each left row before the join filter runs.
         if self.lateral() {
             for row in left {
@@ -1543,13 +1654,78 @@ impl Step {
         }
         let end = self.left_width.saturating_add(self.right_width);
         let own = wanted.get(self.left_width..end).unwrap_or_default();
-        match self.by_index(engine.engine,left.len())? {
+        match self.by_index(engine.engine,left.len(),also)? {
             Some(p) => self.look_up(engine,outer,&p,left,own,emit),
             None => {
                 let sought = if matches!(self.kind,JoinKind::Left | JoinKind::Inner) { self.sought(engine,left,&self.right)? } else { Sought::default() };
-                self.execute(engine,outer,left,self.right.rows_for(engine,outer,&sought,own)?,emit)
+                let keys = self.keys(engine,outer,left,&self.right)?;
+                let right = match self.sifted(engine,outer,also,keys)? { Some(rows) => rows, None => self.right.rows_for(engine,outer,&sought,own)? };
+                self.execute(engine,outer,left,right,emit)
             }
         }
+    }
+
+    /// The rows of a sub-query on the right side that have what the condition
+    /// and `also` ask of it alone, and pass `keys`. None if it isn't one, or
+    /// has to compute all of its rows for that.
+    fn sifted(&self, engine: &Execution, outer: &[Value], also: Also, keys: Option<Vec<Bound>>) -> Result<Option<Vec<Row>>,SqlError> {
+        if self.right.sieve(engine,outer).is_none() { return Ok(None); }
+        let from = also.skip.saturating_add(self.left_width);
+        let mut own = shown::apart(&self.beforehand(also.terms,from),from,self.right_width).0;
+        if matches!(self.kind,JoinKind::Left | JoinKind::Inner) {
+            own.extend(shown::apart(&self.one_sided().1,self.left_width,self.right_width).0);
+        }
+        own.extend(keys.into_iter().flatten());
+        self.right.sifted(engine,outer,&own)
+    }
+
+    /// The columns of `source`, a sub-query on the right side, that have to be
+    /// equal to something of the left side, if it can leave out the rows with
+    /// other values before it groups or sorts them: `JOIN (SELECT page, max(at)
+    /// FROM revisions GROUP BY page) r ON r.page = p.id`.
+    fn links<'t>(&'t self, engine: &Execution, outer: &[Value], source: &Source) -> Vec<(&'t Bound,Bound)> {
+        if !matches!(self.kind,JoinKind::Left | JoinKind::Inner) || self.on.as_ref().map_or(false,Bound::can_call) { return Vec::new(); }
+        let Some(plan) = source.sieve(engine,outer) else { return Vec::new(); };
+        equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width)).into_iter().filter_map(|(a,b)| {
+            if !quiet(a) || !in_list::keyed(a.ty,b.ty) { return None; }
+            access::column(b)?;
+            let mut theirs = b.clone();
+            let mut places = vec![0; self.left_width];
+            places.extend(0..self.right_width);
+            if !relocate(&mut theirs,&places) { return None; }
+            let test = Bound::new(Kind::Cmp(bind::CmpOp::Eq,Box::new(theirs.clone()),Box::new(Bound::new(Kind::Const(Value::Null),a.ty,0))),Type::Bool,0);
+            plan.takes(&test).then_some((a,theirs))
+        }).collect()
+    }
+
+    /// Of how many rows on the left at most the values are worth to be known
+    /// before a sub-query on the right runs. None if it has no use for them.
+    fn asks(&self, engine: &Execution, outer: &[Value], source: &Source) -> Option<usize> {
+        if self.links(engine,outer,source).is_empty() { return None; }
+        let size = source.size(engine);
+        (size >= given::LEAST).then_some((size / given::SHARE).min(ASKED))
+    }
+
+    /// That the rows of the sub-query `source` on the right side have values
+    /// that the rows `left` ask for. None if it has no use for that.
+    fn keys(&self, engine: &Execution, outer: &[Value], left: &[Row], source: &Source) -> Result<Option<Vec<Bound>>,SqlError> {
+        if self.asks(engine,outer,source).map_or(true,|most| left.len() > most) { return Ok(None); }
+        let mut lists = Vec::new();
+        for (a,theirs) in self.links(engine,outer,source) {
+            let mut seen = std::collections::HashSet::new();
+            let mut tests = Vec::new();
+            for row in left {
+                let v = eval(engine,a,row,&[])?;
+                // It is equal to nothing.
+                if v.is_null() { continue; }
+                let mut key = Vec::new();
+                catalog::encode_key_part(&v,&mut key);
+                if !seen.insert(key) { continue; }
+                tests.push(Bound::new(Kind::Cmp(bind::CmpOp::Eq,Box::new(theirs.clone()),Box::new(Bound::new(Kind::Const(v),a.ty,0))),Type::Bool,0));
+            }
+            lists.push(if tests.is_empty() { given::among(&[],Vec::new(),0) } else { in_list::list(tests,false,0) });
+        }
+        Ok(Some(lists))
     }
 
     /// Whether a stored left side can be read while the joined rows go on.
@@ -1719,7 +1895,7 @@ impl Step {
             return Ok(out);
         }
         let stored = matches!(&self.right,Source::Table(id,..) if *id >= FIRST_USER);
-        let probe = if stored { self.probe(db)? } else { None };
+        let probe = if stored { self.probe(db,Also::default())? } else { None };
         let Some(probe) = probe else {
             let right = self.right.tracked(e,outer,at,None,load,keep)?;
             self.paired(e,outer,left,right,before,&mut out)?;
@@ -1888,12 +2064,25 @@ pub(super) type Keep<'a> = &'a dyn Fn(usize,&Row) -> Result<bool,SqlError>;
 /// Tables below are the system catalogs, which have no stored rows.
 pub(super) const FIRST_USER: u32 = 16384;
 
+/// In which part of the written order's work another one has to do it, where
+/// the order of the rows doesn't matter. What a join costs is only a guess,
+/// and so is how many rows a filter leaves.
+pub(super) const FREE: f64 = 0.75;
+
+/// The same where the statement asks for no order, but people may be used to
+/// the one that they see. Only a plan that is far too slow is worth another.
+pub(super) const LOOSE: f64 = 0.2;
+
 /// Up to how many rows of a join's left side choose the rows of a catalog.
 const MANY: usize = 1000;
 
 /// How many rows of a table can be read and hashed in the time that finding
 /// one through an index takes.
 const PROBE: usize = 4;
+
+/// How many rows of a join's left side say at most which rows a sub-query on
+/// the right side has to compute.
+const ASKED: usize = 10_000;
 
 /// The name of a locking clause.
 pub(super) fn strength(c: &sql::RowLock) -> &'static str {
@@ -2281,6 +2470,9 @@ impl Input {
         }
         None
     }
+    /// About how many rows it reads of its largest table.
+    pub fn size(&self, engine: &Execution) -> usize { self.sources().map(|s| s.size(engine)).max().unwrap_or(0) }
+
     /// The one table this reads, and whether without its partitions.
     pub fn base<'a>(&self, engine: &'a Engine) -> Result<Option<(&'a Table,bool)>, SqlError> {
         if self.steps.is_empty() {
@@ -2464,6 +2656,8 @@ pub(super) fn quiet(b: &Bound) -> bool {
 /// The first and the last column that `b` reads itself.
 fn span(b: &Bound) -> Option<(usize,usize)> {
     if let Kind::Column(i) | Kind::WireColumn(i,_) = b.kind { return Some((i,i)); }
+    // It has its value already, whatever that was computed from.
+    if let Kind::Stable(..) = b.kind { return None; }
     b.children().into_iter().filter_map(span).reduce(|x,y| (x.0.min(y.0),x.1.max(y.1)))
 }
 
@@ -2523,21 +2717,26 @@ fn passing(engine: &Execution, rows: Vec<Row>, skip: usize, terms: &[&Bound]) ->
 /// has not filled in yet. Parts of `filter` leave rows out as soon as their
 /// columns are there; the caller still has to apply all of it.
 pub(super) fn scan(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, wanted: Vec<bool>) -> Result<Vec<Row>, SqlError> {
-    arranged(engine,inputs,outer,filter,ahead,wanted,None,false,None)
+    arranged(engine,inputs,outer,filter,ahead,wanted,None,None,None,None)
 }
 
 /// `scan` with the rows one at a time, some while the tables are being read.
 /// `emit` must not call functions that could write. `free` if it needs all
-/// rows and their order doesn't matter to it.
-pub(super) fn stream(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, wanted: Vec<bool>, share: Option<Share>, free: bool, emit: Emit) -> Result<(), SqlError> {
-    arranged(engine,inputs,outer,filter,0,wanted,share,free,Some(emit)).map(|_| ())
+/// rows and they may come in another order: in which part of the work.
+pub(super) fn stream(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, wanted: Vec<bool>, share: Option<Share>, free: Option<f64>, emit: Emit) -> Result<(), SqlError> {
+    arranged(engine,inputs,outer,filter,0,wanted,share,free,None,Some(emit)).map(|_| ())
+}
+
+/// `stream` for some rows only of the table that `lead` begins with.
+pub(super) fn stream_part(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, wanted: Vec<bool>, lead: &sooner::Lead, tids: &[btree::Tid], emit: Emit) -> Result<(), SqlError> {
+    arranged(engine,inputs,outer,filter,0,wanted,None,None,Some((lead,tids)),Some(emit)).map(|_| ())
 }
 
 /// The rows that don't go to `emit`: all or none.
 fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, mut wanted: Vec<bool>,
-    share: Option<Share>, free: bool, emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
+    share: Option<Share>, free: Option<f64>, lead: Option<(&sooner::Lead,&[btree::Tid])>, emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
-    let tests = given::tests(engine,None,filter,total,outer)?;
+    let tests = implied::tests(engine,inputs,filter,total,ahead,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let all = tests.all();
@@ -2550,9 +2749,10 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         start = end;
     }
     let written: Vec<&Input> = inputs.iter().collect();
-    let apart = if free && emit.is_some() { divided(engine.engine,inputs,alone,ahead) } else { None };
-    let Arrangement { inputs,terms,order,checks } = arrangement(engine,inputs,terms,&apart,ahead)?;
-    let Some(order) = order else { return joined(engine,&written,outer,&terms,ahead,&wanted,share,emit); };
+    let part = lead.map(|l| l.1);
+    let apart = if emit.is_some() && lead.map_or(free.is_some(),|(l,_)| l.order.is_some()) { divided(engine.engine,inputs,alone,ahead) } else { None };
+    let Arrangement { inputs,terms,order,checks } = arrangement(engine,inputs,terms,&apart,free.unwrap_or(FREE),lead.map(|l| l.0),ahead)?;
+    let Some(order) = order else { return joined(engine,&written,outer,&terms,ahead,&wanted,share,part,emit); };
     let Moved { places,taken,terms: elsewhere } = moved_to(inputs,&order,&terms,ahead,total);
     let mut moved = vec![true; wanted.len()];
     for (&place,&read) in places.iter().zip(&wanted) {
@@ -2567,7 +2767,7 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         *row = back;
     };
     let Some(emit) = emit else {
-        let mut rows = joined(engine,&taken,outer,&elsewhere,ahead,&moved,None,None)?;
+        let mut rows = joined(engine,&taken,outer,&elsewhere,ahead,&moved,None,part,None)?;
         for row in &mut rows {
             engine.engine.check_cancel()?;
             back(row);
@@ -2588,7 +2788,7 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
         })),
         None => Ok(false),
     };
-    joined(engine,&taken,outer,&elsewhere,ahead,&moved,Some(Share { rows: &spread,columns: Some(&meet) }),Some(&mut |row| {
+    joined(engine,&taken,outer,&elsewhere,ahead,&moved,Some(Share { rows: &spread,columns: Some(&meet) }),part,Some(&mut |row| {
         back(row);
         if all_true(engine,&checks,row)? { emit(row) } else { Ok(true) }
     }))
@@ -2630,10 +2830,11 @@ struct Arrangement<'a> {
     checks: Vec<&'a Bound>,
 }
 
-fn arrangement<'a>(engine: &Execution, inputs: &'a [Input], terms: Vec<&'a Bound>, apart: &'a Option<order::Apart<'a>>, ahead: usize) -> Result<Arrangement<'a>,SqlError> {
+fn arrangement<'a>(engine: &Execution, inputs: &'a [Input], terms: Vec<&'a Bound>, apart: &'a Option<order::Apart<'a>>, gain: f64, lead: Option<&sooner::Lead>, ahead: usize) -> Result<Arrangement<'a>,SqlError> {
     if let Some(a) = apart {
         let all: Vec<&Bound> = terms.iter().copied().chain(a.terms.iter().copied()).collect();
-        if let Some(order) = order::better(engine,&a.inputs,&all)? {
+        let order = match lead { Some(l) => l.order.clone(),None => order::better(engine,&a.inputs,&all,gain)? };
+        if let Some(order) = order {
             let checks = a.terms.iter().copied().filter(|t| within_one(&a.inputs,t)).collect();
             return Ok(Arrangement { inputs: &a.inputs,terms: all,order: Some(order),checks });
         }
@@ -2831,7 +3032,7 @@ impl<'a> Joint<'a> {
 
     /// See [`Step::by_index`].
     fn by_index<'e>(&self, db: &'e Engine, rows: usize) -> Result<Option<Probe<'e>>,SqlError> {
-        self.lookups.as_ref().map_or(Ok(None),|l| l.by_index(db,rows))
+        self.lookups.as_ref().map_or(Ok(None),|l| l.by_index(db,rows,Also::default()))
     }
 
     /// The terms on the new input alone, which it is read with.
@@ -2852,13 +3053,16 @@ fn chains(db: &Engine, inputs: &[&Input], ahead: usize) -> Result<bool,SqlError>
 /// The joins of [`chained`], for about `rows` rows of the first of `inputs`.
 /// `terms` are those without its own. None if index lookups might be better
 /// for a join after the first.
-fn chain<'t,'i>(db: &Engine, inputs: &[&'i Input], terms: &mut Terms<'t>, rows: usize) -> Result<Option<Vec<(&'i Input,Joint<'t>)>>,SqlError> {
+fn chain<'t,'i>(engine: &Execution, inputs: &[&'i Input], terms: &mut Terms<'t>, rows: usize) -> Result<Option<Vec<(&'i Input,Joint<'t>)>>,SqlError> {
+    let db = engine.engine;
     let mut joints: Vec<(&'i Input,Joint<'t>)> = Vec::new();
     let mut left = inputs.first().map_or(0,|i| i.width);
     for input in inputs.iter().copied().skip(1) {
         let width = left.saturating_add(input.width);
         let joint = Joint::of(input,terms.ready(left,width),left);
         if !joints.is_empty() && joint.by_index(db,rows)?.is_some() { return Ok(None); }
+        // It needs the rows before it to know which of its own to compute.
+        if input.steps.is_empty() && joint.step.asks(engine,&[],&input.first).is_some_and(|most| rows <= most) { return Ok(None); }
         joints.push((input,joint));
         left = width;
     }
@@ -2869,14 +3073,15 @@ fn chain<'t,'i>(db: &Engine, inputs: &[&'i Input], terms: &mut Terms<'t>, rows: 
 /// joins as they are read. False, and nothing has happened, if that isn't
 /// possible, or if index lookups might be better for a join after the first.
 fn chained(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize, wanted: &[bool],
-    share: Option<Share>, emit: Emit) -> Result<bool, SqlError> {
+    share: Option<Share>, part: sooner::Part, emit: Emit) -> Result<bool, SqlError> {
     let db = engine.engine;
     let Some(source) = inputs.first() else { return Ok(false); };
     if !chains(db,inputs,ahead)? { return Ok(false); }
     let mut terms = Terms::new(terms);
     let first: Vec<&Bound> = terms.ready(0,source.width).terms.iter().map(|t| t.0).collect();
-    let (table,policy) = source.first.reading(engine,&first,source.width,0,wanted.get(..source.width).unwrap_or_default(),share.is_some())?;
-    let Some(joints) = chain(db,inputs,&mut terms,table.at_least(db)?)? else { return Ok(false); };
+    let (mut table,policy) = source.first.reading(engine,&first,source.width,0,wanted.get(..source.width).unwrap_or_default(),share.is_some() && part.is_none())?;
+    if let Some(tids) = part { table.part(tids); }
+    let Some(joints) = chain(engine,inputs,&mut terms,table.at_least(engine)?)? else { return Ok(false); };
     let theirs = |step: &Step| wanted.get(step.left_width..step.left_width.saturating_add(step.right_width)).unwrap_or_default();
     let right = |input: &Input,joint: &Joint,gate: &Gate| -> Result<Held,SqlError> {
         let (step,own) = (&joint.step,joint.own());
@@ -2905,11 +3110,12 @@ fn chained(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bou
 }
 
 /// `scan` in the order given, with the `terms` that are `repeatable` and read
-/// only columns of `inputs`. With `emit`, the rows go there one at a time.
+/// only columns of `inputs`. With `emit`, the rows go there one at a time,
+/// and they may be those for a `part` of the first table's.
 fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Bound], ahead: usize, wanted: &[bool],
-    share: Option<Share>, mut emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
+    share: Option<Share>, part: sooner::Part, mut emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
     if let Some(emit) = emit.as_mut() {
-        if chained(engine,inputs,outer,terms,ahead,wanted,share,&mut **emit)? { return Ok(Vec::new()); }
+        if chained(engine,inputs,outer,terms,ahead,wanted,share,part,&mut **emit)? { return Ok(Vec::new()); }
     }
     let mut terms = Terms::new(terms);
     let mut rows = vec![vec![Value::Null; ahead]];
@@ -2928,7 +3134,7 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
                 let mark = engine.engine.memory.mark();
                 let mut part = input.first.rows(engine,&context)?;
                 for step in &input.steps {
-                    part = step.join(engine, outer, &part, &[])?;
+                    part = step.join(engine, outer, &part, &[], Also::default())?;
                 }
                 engine.engine.memory.release(mark);
                 for b in part {
@@ -2948,10 +3154,17 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         }
         if i == 0 && ahead == 0 {
             if let Some(emit) = last {
-                input.each(engine,outer,ready.terms,0,Sought::default(),wanted.get(..width).unwrap_or_default(),share,emit)?;
+                input.each(engine,outer,ready.terms,0,Sought::default(),wanted.get(..width).unwrap_or_default(),share,part,emit)?;
                 return Ok(Vec::new());
             } else {
-                rows = input.narrowed(engine,outer,ready.terms,0,Sought::default(),wanted.get(..width).unwrap_or_default())?;
+                let own = wanted.get(..width).unwrap_or_default();
+                if part.is_some() {
+                    input.each(engine,outer,ready.terms,0,Sought::default(),own,None,part,&mut |row| {
+                        engine.charge(row)?;
+                        rows.push(std::mem::take(row));
+                        Ok(true)
+                    })?;
+                } else { rows = input.narrowed(engine,outer,ready.terms,0,Sought::default(),own)?; }
             }
             left = width;
             continue;
@@ -2960,20 +3173,29 @@ fn joined(engine: &Execution, inputs: &[&Input], outer: &[Value], terms: &[&Boun
         let (step,shaky) = (&joint.step,&joint.shaky);
         let own_wanted = wanted.get(left..width).unwrap_or_default();
         if let Some(lookups) = joint.lookups.as_ref().filter(|_| i > 0) {
-            if lookups.by_index(engine.engine,rows.len())?.is_some() {
+            if lookups.by_index(engine.engine,rows.len(),Also::default())?.is_some() {
                 let unsure = joint.unsure();
                 if let Some(emit) = last.as_mut() {
-                    lookups.pass_on(engine,outer,&rows,wanted,&mut |row| if admits(engine,&unsure,0,row)? { emit(row) } else { Ok(true) })?;
+                    lookups.pass_on(engine,outer,&rows,wanted,Also::default(),&mut |row| if admits(engine,&unsure,0,row)? { emit(row) } else { Ok(true) })?;
                     return Ok(Vec::new());
                 }
-                rows = passing(engine,lookups.join(engine,outer,&rows,wanted)?,0,&unsure)?;
+                rows = passing(engine,lookups.join(engine,outer,&rows,wanted,Also::default())?,0,&unsure)?;
                 left = width;
                 continue;
             }
         }
         let chosen = input.steps.iter().all(|s| matches!(s.kind,JoinKind::Inner | JoinKind::Left));
         let sought = if chosen { step.sought(engine,&rows,&input.first)? } else { Sought::default() };
-        let part = input.narrowed(engine,outer,joint.own(),left,sought,own_wanted)?;
+        let keys = if input.steps.is_empty() { step.keys(engine,outer,&rows,&input.first)? } else { None };
+        let part = match keys {
+            None => input.narrowed(engine,outer,joint.own(),left,sought,own_wanted)?,
+            Some(keys) => {
+                let own: Vec<&Bound> = joint.own().iter().map(|t| t.0).collect();
+                let own: Vec<Bound> = shown::apart(&own,left,input.width).0.into_iter().chain(keys).collect();
+                let part = match input.first.sifted(engine,outer,&own)? { Some(rows) => rows, None => input.first.rows(engine,outer)? };
+                passing(engine,part,left,&joint.own().iter().map(|t| t.0).collect::<Vec<_>>())?
+            }
+        };
         if let Some(emit) = last.as_mut() {
             step.execute(engine,outer,&rows,part,&mut |row| if admits(engine,shaky,0,row)? { emit(row) } else { Ok(true) })?;
             return Ok(Vec::new());

@@ -282,6 +282,8 @@ impl QueryResult {
 pub struct Engine {
     pub(crate) settings: Settings,
     patterns: std::sync::Mutex<regex::Cache>,
+    /// How often the keys of indexes repeat. See [`join::samples`].
+    pub(crate) samples: std::sync::Mutex<std::collections::HashMap<u32,join::samples::Sample>>,
     /// The last zone named in timezone() or date_trunc() this statement.
     zone_memo: std::sync::Mutex<Option<(String,types::Zone)>>,
     tx_start: i64,

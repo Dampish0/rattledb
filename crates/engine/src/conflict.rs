@@ -42,7 +42,7 @@ impl Engine {
                 if x.owner == index::Owner::None || x.spec.name != id.name { continue; }
             }
             if !c.columns.is_empty() {
-                if x.extra.options.exclude || !x.implied(&access::terms(predicate.as_ref())) ||
+                if x.extra.options.exclude || !x.implied(self,&access::terms(predicate.as_ref())) ||
                     x.keys.len()!=inferred.len().saturating_add(expressions.len()) ||
                     !inferred.iter().all(|i|x.keys.contains(i)) ||
                     !expressions.iter().all(|e|x.extra.expressions.values().any(|(_,b)|b==e)) { continue; }

@@ -272,7 +272,7 @@ pub(super) fn probe<'a>(engine: &Execution, table: &'a Table, written: &[&Bound]
     let mut best: Option<(&Index,Probe,Vec<usize>)> = None;
     for index in &table.indexes {
         let Some(access) = &index.extra.access else { continue; };
-        if !index.implied(written) { continue; }
+        if !index.implied(engine.engine,written) { continue; }
         let types = types(table,index);
         let found = if access.entry_layout() { gin_probe(engine,index,access,&types,tests) } else {
             match access.method {
