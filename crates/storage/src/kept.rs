@@ -1,0 +1,549 @@
+//! Pages that have left the pool, packed, in memory that the machine has to
+//! spare. **Each is what its file has**: `DataFiles` takes a page out before it
+//! writes to it, and one that was read from the file comes in only if nobody
+//! has written there since. So whoever finds a page here needn't read the file,
+//! and may forget any page at any time.
+//!
+//! The pages lie one after the other in segments, and segments in regions of
+//! the size that the allocator gets from the system and gives back whole. So
+//! nothing is lost between pages, and fewer regions are less memory at once. A
+//! page that is taken out leaves its bytes unused until the segment's turn
+//! comes: the oldest is emptied for new pages, and what was asked for since
+//! then stays in it. One that is mostly unused comes earlier.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use crate::buffer::PageId;
+use crate::pack::{pack, unpack};
+use crate::{Page, PAGE_SIZE};
+
+/// The places of so many neighbours are together.
+const NEAR: u32 = 16;
+/// What they take, with the map's share and the allocator's.
+const NEARBY: usize = 192;
+
+/// What a page has before its bytes: its file, its number and their count.
+const HEAD: usize = 10;
+
+/// A segment has at most 1 MB, or a `Place` has no room for a position in it.
+const SEGMENT: usize = 1 << 20;
+/// There are so many of them in a region. The allocator maps what is larger
+/// than 32 MB by itself, whatever was freed before.
+const SEGMENTS: usize = 33;
+/// With a small limit both are smaller: there are about so many regions.
+const REGIONS: usize = 8;
+/// A page has to fit several times.
+const SMALLEST: usize = 64 * 1024;
+
+/// So many segments are looked at for one that has something to forget.
+const TRIES: usize = 8;
+
+/// Pages are loaded again when one part in so many is free.
+const PART: usize = 8;
+
+/// Where a page is, in one number: a mark, whether somebody has asked for it, 28
+/// bits for the segment, 20 for the position there and 14 for the length.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Place(u64);
+
+const MARK: u64 = 1 << 63;
+const ASKED: u64 = 1 << 62;
+
+impl Place {
+    fn new(segment: u32, at: usize, len: usize) -> Place {
+        Place(MARK | (u64::from(segment) & 0xfff_ffff) << 34 | (at as u64 & 0xf_ffff) << 14 | len as u64 & 0x3fff)
+    }
+    fn there(self) -> bool { self.0 & MARK != 0 }
+    fn asked(self) -> bool { self.0 & ASKED != 0 }
+    fn unasked(self) -> Place { Place(self.0 & !ASKED) }
+    fn segment(self) -> u32 { (self.0 >> 34 & 0xfff_ffff) as u32 }
+    fn at(self) -> usize { (self.0 >> 14 & 0xf_ffff) as usize }
+    fn len(self) -> usize { (self.0 & 0x3fff) as usize }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Segment {
+    /// Up to here it is filled.
+    used: usize,
+    /// So much of that are pages that are still here.
+    live: usize,
+}
+
+struct Shelf {
+    places: BTreeMap<(u32, u32), Box<[Place; NEAR as usize]>>,
+    /// How many pages there are.
+    pages: usize,
+    /// A region gets memory for a segment when that is used first.
+    regions: Vec<Option<Vec<u8>>>,
+    segments: Vec<Segment>,
+    /// Those without pages, and the filled ones, the oldest first.
+    free: Vec<u32>,
+    filled: VecDeque<u32>,
+    /// The one that gets the next page.
+    open: Option<u32>,
+    /// All room was used up, and there hasn't been much since.
+    full: bool,
+    /// How many regions there may be.
+    allowed: usize,
+    /// The size of a segment, and how many a region has.
+    size: usize,
+    per: usize,
+}
+
+/// The page whose bytes begin here, and how many they are.
+fn header(region: &[u8], at: usize) -> Option<(PageId, usize)> {
+    let head = region.get(at..)?.first_chunk::<HEAD>()?;
+    let [a, b, c, d, e, f, g, h, i, j] = *head;
+    Some(((u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])), usize::from(u16::from_le_bytes([i, j]))))
+}
+
+impl Shelf {
+    fn held(&self) -> usize { self.regions.iter().filter(|r| r.is_some()).count() }
+
+    fn region(&self) -> usize { self.size.saturating_mul(self.per) }
+
+    fn bytes(&self) -> usize {
+        self.held().saturating_mul(self.region()).saturating_add(self.places.len().saturating_mul(NEARBY))
+    }
+
+    /// The region of a segment, and where that begins in it.
+    fn within(&self, s: u32) -> (usize, usize) {
+        let s = s as usize;
+        (s.checked_div(self.per).unwrap_or(0), s.checked_rem(self.per).unwrap_or(0).saturating_mul(self.size))
+    }
+
+    fn place(&self, (rel, n): PageId) -> Option<Place> {
+        self.places.get(&(rel, n / NEAR))?.get((n % NEAR) as usize).copied().filter(|p| p.there())
+    }
+
+    fn place_mut(&mut self, (rel, n): PageId) -> Option<&mut Place> {
+        self.places.get_mut(&(rel, n / NEAR))?.get_mut((n % NEAR) as usize).filter(|p| p.there())
+    }
+
+    fn remove(&mut self, key: PageId) -> bool {
+        let Some(place) = self.place(key) else { return false; };
+        if let Some(s) = self.segments.get_mut(place.segment() as usize) {
+            s.live = s.live.saturating_sub(place.len().saturating_add(HEAD));
+        }
+        self.lose(key);
+        true
+    }
+
+    /// The place of a page whose segment knows of it already.
+    fn lose(&mut self, (rel, n): PageId) {
+        let group = (rel, n / NEAR);
+        let Some(near) = self.places.get_mut(&group) else { return; };
+        if let Some(place) = near.get_mut((n % NEAR) as usize) { *place = Place::default(); }
+        if near.iter().all(|p| !p.there()) { self.places.remove(&group); }
+        self.pages = self.pages.saturating_sub(1);
+    }
+
+    /// Memory for more segments.
+    fn grow(&mut self) -> bool {
+        let mut region: Vec<u8> = Vec::new();
+        if region.try_reserve_exact(self.region()).is_err() { return false; }
+        let at = match self.regions.iter().position(|r| r.is_none()) {
+            Some(at) => at,
+            None => { self.regions.push(None); self.regions.len().saturating_sub(1) }
+        };
+        if let Some(place) = self.regions.get_mut(at) { *place = Some(region); }
+        let first = at.saturating_mul(self.per);
+        let end = first.saturating_add(self.per);
+        if self.segments.len() < end { self.segments.resize(end, Segment::default()); }
+        for s in (first..end).rev() {
+            if let Some(segment) = self.segments.get_mut(s) { *segment = Segment::default(); }
+            self.free.push(s as u32);
+        }
+        true
+    }
+
+    /// Whether there is room for many pages that no other has to leave. Once it
+    /// was used up, there has to be a good part of it again: what changes make
+    /// free here and there isn't worth long reads.
+    fn roomy(&mut self) -> bool {
+        if self.full {
+            let empty = |s: &&u32| self.segments.get(**s as usize).map_or(false, |s| s.live == 0);
+            let some = self.filled.iter().filter(empty).count().saturating_add(self.free.len())
+                .saturating_add(self.allowed.saturating_sub(self.held()).saturating_mul(self.per));
+            self.full = some.saturating_mul(PART) < self.allowed.saturating_mul(self.per);
+        }
+        self.allowed > 0 && !self.full
+    }
+
+    /// A segment with room for more. With `spare` only one that is empty.
+    /// Without any, the room is used up.
+    fn next(&mut self, spare: bool) -> Option<u32> {
+        if self.free.is_empty() && self.held() < self.allowed { self.grow(); }
+        if let Some(s) = self.free.pop() { return Some(s); }
+        if let Some(at) = self.filled.iter().position(|s| self.segments.get(*s as usize).map_or(false, |s| s.live == 0)) {
+            let s = self.filled.remove(at)?;
+            self.clean(s, true);
+            return Some(s);
+        }
+        self.full = true;
+        if spare { return None; }
+        for turn in 1..=TRIES {
+            let wasted = |s: &u32| self.segments.get(*s as usize).map_or(false, |s| s.live < s.used / 2);
+            let at = self.filled.iter().position(wasted).unwrap_or(0);
+            let s = self.filled.remove(at)?;
+            self.clean(s, turn == TRIES);
+            if self.segments.get(s as usize).map_or(false, |own| own.used <= self.size / 4 * 3) { return Some(s); }
+            self.filled.push_back(s);
+        }
+        None
+    }
+
+    /// Leave in a segment only the pages that somebody has asked for since the
+    /// last time, or with `all` none, and move them together.
+    fn clean(&mut self, s: u32, all: bool) {
+        let (r, base) = self.within(s);
+        let Some(mut region) = self.regions.get_mut(r).and_then(|r| r.take()) else { return; };
+        let used = self.segments.get(s as usize).map_or(0, |s| s.used);
+        let (mut at, mut to) = (0usize, 0usize);
+        while at < used {
+            let Some((key, len)) = header(&region, base.saturating_add(at)) else { break; };
+            let whole = len.saturating_add(HEAD);
+            let next = at.saturating_add(whole);
+            let place = self.place(key).filter(|p| p.unasked() == Place::new(s, at, len));
+            if let Some(place) = place {
+                let from = base.saturating_add(at);
+                if place.asked() && !all && base.saturating_add(next) <= region.len() && to <= at {
+                    region.copy_within(from..from.saturating_add(whole), base.saturating_add(to));
+                    if let Some(place) = self.place_mut(key) { *place = Place::new(s, to, len); }
+                    to = to.saturating_add(whole);
+                } else {
+                    self.lose(key);
+                }
+            }
+            at = next;
+        }
+        if let Some(own) = self.segments.get_mut(s as usize) { *own = Segment { used: to, live: to }; }
+        if let Some(r) = self.regions.get_mut(r) { *r = Some(region); }
+    }
+
+    fn put(&mut self, key: PageId, bytes: &[u8], spare: bool) -> Option<()> {
+        let whole = bytes.len().saturating_add(HEAD);
+        self.remove(key);
+        let fits = |shelf: &Shelf, s: u32| shelf.segments.get(s as usize).map_or(false, |own| own.used.saturating_add(whole) <= shelf.size);
+        let s = match self.open.filter(|s| fits(self, *s)) {
+            Some(s) => s,
+            None => {
+                if let Some(s) = self.open.take() { self.filled.push_back(s); }
+                let s = self.next(spare)?;
+                self.open = Some(s);
+                s
+            }
+        };
+        let (r, base) = self.within(s);
+        let end = base.saturating_add(self.size);
+        let own = self.segments.get_mut(s as usize)?;
+        let region = self.regions.get_mut(r)?.as_mut()?;
+        if region.len() < end { region.resize(end, 0); }
+        let from = base.saturating_add(own.used);
+        let room = region.get_mut(from..from.checked_add(whole)?)?;
+        let (head, body) = room.split_at_mut_checked(HEAD)?;
+        head.get_mut(..4)?.copy_from_slice(&key.0.to_le_bytes());
+        head.get_mut(4..8)?.copy_from_slice(&key.1.to_le_bytes());
+        head.get_mut(8..)?.copy_from_slice(&u16::try_from(bytes.len()).ok()?.to_le_bytes());
+        body.copy_from_slice(bytes);
+        let place = Place::new(s, own.used, bytes.len());
+        own.used = own.used.saturating_add(whole);
+        own.live = own.live.saturating_add(whole);
+        let near = self.places.entry((key.0, key.1 / NEAR)).or_insert_with(|| Box::new([Place::default(); NEAR as usize]));
+        *near.get_mut((key.1 % NEAR) as usize)? = place;
+        self.pages = self.pages.saturating_add(1);
+        Some(())
+    }
+
+    /// Give a region back, that of the oldest pages.
+    fn drop_region(&mut self) -> bool {
+        let s = self.filled.front().or(self.free.first()).copied().or(self.open);
+        let Some(s) = s else { return false; };
+        let (r, _) = self.within(s);
+        let first = r.saturating_mul(self.per);
+        for s in first..first.saturating_add(self.per) { self.clean(s as u32, true); }
+        let per = self.per;
+        let gone = |s: &u32| (*s as usize).checked_div(per) == Some(r);
+        self.free.retain(|s| !gone(s));
+        self.filled.retain(|s| !gone(s));
+        if self.open.map_or(false, |s| gone(&s)) { self.open = None; }
+        if let Some(r) = self.regions.get_mut(r) { *r = None; }
+        true
+    }
+
+    /// Take at most so many bytes from now on. If that makes all of it go, or if
+    /// the regions are far too small for the new limit, they get another size.
+    fn limit(&mut self, bytes: usize) {
+        let size = (bytes / REGIONS / SEGMENTS).clamp(SMALLEST, SEGMENT);
+        let per = (bytes / REGIONS).checked_div(size).unwrap_or(1).clamp(1, SEGMENTS);
+        if size.saturating_mul(per) / 4 > self.region() { while self.drop_region() {} }
+        if self.held() > 0 { self.fit(bytes); }
+        if self.held() > 0 { return; }
+        self.regions.clear();
+        self.segments.clear();
+        self.full = false;
+        (self.size, self.per) = (size, per);
+        self.fit(bytes);
+    }
+
+    /// Give back regions until there are no more than so many bytes allow.
+    fn fit(&mut self, bytes: usize) {
+        loop {
+            let room = bytes.saturating_sub(self.places.len().saturating_mul(NEARBY));
+            self.allowed = room.checked_div(self.region()).unwrap_or(0);
+            if self.held() <= self.allowed || !self.drop_region() { return; }
+        }
+    }
+}
+
+pub(crate) struct Kept {
+    shelf: Mutex<Shelf>,
+    /// The limit in bytes. With 0 nothing is kept.
+    limit: AtomicUsize,
+    /// Whether there is room for pages that nobody has asked for yet.
+    roomy: AtomicBool,
+}
+
+impl Kept {
+    pub fn new() -> Kept {
+        let shelf = Shelf { places: BTreeMap::new(), pages: 0, regions: Vec::new(), segments: Vec::new(), free: Vec::new(), filled: VecDeque::new(),
+            open: None, full: false, allowed: 0, size: SMALLEST, per: 1 };
+        Kept { shelf: Mutex::new(shelf), limit: AtomicUsize::new(0), roomy: AtomicBool::new(false) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shelf> { self.shelf.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    pub fn on(&self) -> bool { self.limit.load(Ordering::Acquire) != 0 }
+
+    pub fn roomy(&self) -> bool { self.roomy.load(Ordering::Relaxed) }
+
+    pub fn limit(&self) -> usize { self.limit.load(Ordering::Acquire) }
+
+    /// What it takes, and how many pages it has.
+    pub fn size(&self) -> (usize, usize) {
+        let shelf = self.lock();
+        (shelf.bytes(), shelf.pages)
+    }
+
+    /// Whether pages had to go for it.
+    pub fn set_limit(&self, bytes: usize) -> bool {
+        let mut shelf = self.lock();
+        let had = shelf.pages;
+        shelf.limit(bytes);
+        let some = shelf.allowed > 0;
+        self.limit.store(if some { bytes } else { 0 }, Ordering::Release);
+        self.roomy.store(some && shelf.roomy(), Ordering::Relaxed);
+        shelf.pages < had
+    }
+
+    pub fn has(&self, key: PageId) -> bool { self.on() && self.lock().place(key).is_some() }
+
+    /// The page, if it is here. With `asked` it then stays longer.
+    pub fn get(&self, key: PageId, p: &mut Page, asked: bool) -> bool {
+        if !self.on() { return false; }
+        let mut packed = [0u8; PAGE_SIZE];
+        let mut shelf = self.lock();
+        let Some(place) = shelf.place_mut(key) else { return false; };
+        if asked { place.0 |= ASKED; }
+        let place = *place;
+        let (r, base) = shelf.within(place.segment());
+        let from = base.saturating_add(place.at()).saturating_add(HEAD);
+        let bytes = shelf.regions.get(r).and_then(|r| r.as_ref()).and_then(|r| r.get(from..from.saturating_add(place.len())));
+        let Some((own, bytes)) = packed.get_mut(..place.len()).zip(bytes) else { return false; };
+        own.copy_from_slice(bytes);
+        drop(shelf);
+        if place.len() == PAGE_SIZE { *p = packed; return true; }
+        if packed.get(..place.len()).and_then(|own| unpack(own, p)).is_some() { return true; }
+        // It can't be used, and the file has it.
+        self.remove(key);
+        false
+    }
+
+    /// Keep a page that leaves the pool. The caller has it for itself, and its
+    /// file has the same.
+    pub fn put(&self, key: PageId, p: &Page) {
+        if self.has(key) { return; }
+        self.add(key, p, None);
+    }
+
+    /// Keep a page that was read from its file, if no other has to leave for it
+    /// and `current` still says that the file has the same.
+    pub fn put_spare(&self, key: PageId, p: &Page, current: &dyn Fn() -> bool) {
+        if !self.roomy() || self.has(key) { return; }
+        self.add(key, p, Some(current));
+    }
+
+    fn add(&self, key: PageId, p: &Page, current: Option<&dyn Fn() -> bool>) {
+        if !self.on() { return; }
+        let mut out = Vec::with_capacity(PAGE_SIZE);
+        let bytes = if pack(p, &mut out) { out.as_slice() } else { p.as_slice() };
+        let mut shelf = self.lock();
+        if let Some(current) = current {
+            // Whoever writes takes the page out under this lock, after `current`
+            // has begun to say no.
+            if shelf.place(key).is_some() || !current() { return; }
+        }
+        shelf.put(key, bytes, current.is_some());
+        self.roomy.store(!shelf.full, Ordering::Relaxed);
+    }
+
+    /// These pages of a file are about to be written.
+    pub fn take_out(&self, rel: u32, first: u32, last: u32) {
+        if !self.on() { return; }
+        let mut shelf = self.lock();
+        for n in first..=last { shelf.remove((rel, n)); }
+    }
+
+    fn remove(&self, key: PageId) { self.lock().remove(key); }
+
+    /// Forget all pages of a file.
+    pub fn forget(&self, rel: u32) {
+        if !self.on() { return; }
+        let mut shelf = self.lock();
+        let groups: Vec<u32> = shelf.places.range((rel, 0)..=(rel, u32::MAX)).map(|(key, _)| key.1).collect();
+        for group in groups {
+            let first = group.saturating_mul(NEAR);
+            for n in first..first.saturating_add(NEAR) { shelf.remove((rel, n)); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::tests::{page, Dice};
+
+    /// The counts agree with what is there.
+    fn sound(kept: &Kept) {
+        let shelf = kept.lock();
+        let mut live = vec![0usize; shelf.segments.len()];
+        let mut pages = 0;
+        for ((rel, group), near) in &shelf.places {
+            assert!(near.iter().any(|p| p.there()));
+            for (i, p) in near.iter().enumerate().filter(|(_, p)| p.there()) {
+                let (r, base) = shelf.within(p.segment());
+                let region = shelf.regions[r].as_ref().unwrap();
+                assert!(header(region, base + p.at()) == Some(((*rel, group * NEAR + i as u32), p.len())));
+                live[p.segment() as usize] += p.len() + HEAD;
+                pages += 1;
+            }
+        }
+        assert!(pages == shelf.pages && shelf.held() <= shelf.allowed);
+        for (s, own) in shelf.segments.iter().enumerate() { assert!(own.live == live[s] && own.live <= own.used && own.used <= shelf.size); }
+        let mut all: Vec<u32> = shelf.free.iter().chain(&shelf.filled).chain(&shelf.open).copied().collect();
+        all.sort();
+        let there: Vec<u32> = (0..shelf.segments.len() as u32).filter(|s| shelf.regions[shelf.within(*s).0].is_some()).collect();
+        assert!(all == there);
+    }
+
+    /// Beside a plain map: whatever is found is what was put in last.
+    #[test]
+    fn like_a_map_that_forgets() {
+        let mut dice = Dice(3);
+        let kept = Kept::new();
+        let mut p = [0; PAGE_SIZE];
+        assert!(!kept.on() && !kept.get((1, 1), &mut p, true));
+        kept.put((1, 1), &p);
+        assert!(kept.size() == (0, 0));
+        let mut model: BTreeMap<PageId, Page> = BTreeMap::new();
+        let limits = [1 << 20, 3 << 20, 600_000, 0, 9 << 20];
+        kept.set_limit(limits[0]);
+        let mut found = 0;
+        for i in 0..60_000 {
+            let key = (1 + dice.roll(3) as u32, dice.roll(700) as u32);
+            match dice.roll(20) {
+                0..=8 => {
+                    if kept.get(key, &mut p, i % 2 == 0) { found += 1; assert!(model.get(&key) == Some(&p)); }
+                }
+                9..=13 => {
+                    kept.take_out(key.0, key.1, key.1);
+                    let new = page(&mut dice, [0, 10, 256][i % 3]);
+                    kept.put(key, &new);
+                    model.insert(key, new);
+                }
+                14..=17 => {
+                    // The file's page, which is what is kept if it is.
+                    let new = *model.entry(key).or_insert([i as u8; PAGE_SIZE]);
+                    kept.put_spare(key, &new, &|| true);
+                    kept.put_spare((9, key.1), &new, &|| false);
+                }
+                18 => {
+                    let last = key.1 + dice.roll(40) as u32;
+                    kept.take_out(key.0, key.1, last);
+                    for n in key.1..=last { model.remove(&(key.0, n)); assert!(!kept.has((key.0, n))); }
+                }
+                _ if dice.roll(40) == 0 => {
+                    kept.forget(key.0);
+                    model.retain(|k, _| k.0 != key.0);
+                    assert!((0..800).all(|n| !kept.has((key.0, n))));
+                }
+                _ if dice.roll(40) == 0 => {
+                    let limit = limits[dice.roll(limits.len())];
+                    kept.set_limit(limit);
+                    assert!(kept.on() == (limit > 0));
+                }
+                _ => {}
+            }
+            assert!(!kept.has((9, key.1)));
+            let (bytes, _) = kept.size();
+            // The places of the last pages may come on top until the next look.
+            assert!(bytes <= kept.limit().saturating_add(NEARBY * 200));
+            if i % 500 == 0 { sound(&kept); }
+        }
+        assert!(found > 1000);
+        kept.set_limit(0);
+        assert!(kept.size() == (0, 0));
+    }
+
+    /// What nobody asks for goes first, and spare pages push nobody out.
+    #[test]
+    fn asked_for_pages_stay() {
+        let mut dice = Dice(5);
+        let kept = Kept::new();
+        kept.set_limit(2 << 20);
+        let mut p = [0; PAGE_SIZE];
+        for n in 0..40 { kept.put((1, n), &page(&mut dice, 256)); }
+        assert!(kept.roomy());
+        for n in 1000..4000 {
+            kept.put_spare((1, n), &page(&mut dice, 256), &|| true);
+        }
+        assert!(!kept.roomy() && (0..40).all(|n| kept.has((1, n))) && !kept.has((1, 3999)));
+        for n in 5000..7000 {
+            for hot in 0..40 { assert!(kept.get((1, hot), &mut p, true)); }
+            kept.put((1, n), &page(&mut dice, 256));
+        }
+        assert!(kept.has((1, 6999)) && !kept.has((1, 5000)));
+        sound(&kept);
+        // A few that go don't.
+        for n in (6700..6990).step_by(10) { kept.take_out(1, n, n); }
+        kept.set_limit(2 << 20);
+        assert!(!kept.roomy());
+        // Less room: some of the pages go, the rest is still right.
+        let before = kept.size();
+        kept.set_limit(1 << 20);
+        let after = kept.size();
+        assert!(after.0 <= 1 << 20 && after.1 < before.1 && after.1 > 0);
+        sound(&kept);
+        // All of a file makes room for others.
+        kept.forget(1);
+        assert!(!kept.set_limit(1 << 20) && kept.roomy());
+        kept.put_spare((2, 1), &p, &|| true);
+        assert!(kept.has((2, 1)) && kept.size().1 == 1);
+        sound(&kept);
+    }
+
+    /// Large limits have regions that the allocator gives back.
+    #[test]
+    fn regions_of_the_size_that_goes_back() {
+        let mut shelf = Kept::new().shelf.into_inner().unwrap();
+        shelf.limit(1 << 30);
+        assert!(shelf.region() > 32 << 20 && shelf.allowed == 31 && shelf.held() == 0);
+        shelf.limit(1 << 20);
+        assert!(shelf.region() == 128 * 1024 && shelf.allowed == 8);
+        shelf.limit(1000);
+        assert!(shelf.allowed == 0);
+        let place = Place::new(0xfff_ffff, SEGMENT - 1, PAGE_SIZE);
+        assert!(place.segment() == 0xfff_ffff && place.at() == SEGMENT - 1 && place.len() == PAGE_SIZE && !place.asked() && place.there());
+    }
+}

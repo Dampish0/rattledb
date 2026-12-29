@@ -14,7 +14,7 @@ pub(crate) fn scratch(name: &str) -> String {
 
 pub(crate) fn open(path: &str) -> Store {
     ok(Store::open(path, Options { frames: 2, segment_size: 4096,
-        checkpoint_bytes: 0, synchronous_commit: true }))
+        checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn row(n: i32) -> Vec<Value> {
@@ -100,7 +100,7 @@ fn a_small_pool_undoes_many_pairs() {
     ok(db.inner.wal.flush_to(ok(db.inner.wal.end_lsn())));
     drop(tx);
     drop(db);
-    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true };
+    let small = Options { frames: 2, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open(&dir, small));
     assert!(ok(db.inner.wal.sync_count()) < 60);
     let mut tx = ok(db.begin());
@@ -406,7 +406,7 @@ fn restart_dies_between_two_pages() {
 #[test]
 fn prune_waits_for_the_checkpoint() {
     let dir = scratch("prune");
-    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true };
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, tid) = setup(&db);
     let fill = || { let mut tx = ok(db.begin()); for n in 0..200 { ok(tx.insert(rel, &row(n))); } ok(tx.commit()); };
@@ -436,7 +436,7 @@ fn prune_waits_for_the_checkpoint() {
 #[test]
 fn a_fuzzy_checkpoint_puts_nothing_off() {
     let dir = scratch("put-off");
-    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true };
+    let options = Options { frames: 8, segment_size: 4096, checkpoint_bytes: 8192, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, _) = setup(&db);
     while ok(db.tend()) {}
@@ -538,7 +538,7 @@ fn pages_newer_than_the_log_are_told() {
 #[test]
 fn checkpoints_beside_writers() {
     let dir = scratch("tended");
-    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true };
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 30_000, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open(&dir, options));
     assert!(!ok(db.tend()));
     let (rel, tid) = setup(&db);
@@ -1912,7 +1912,7 @@ fn filled_spec(wide: bool) -> btree::Spec {
 /// For many rows. With `open`, about each page and each few records of the
 /// log wait for the disk.
 fn roomy(path: &str) -> Store {
-    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(path, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn pairs_of(tx: &Txn, index: u32) -> Vec<(Vec<u8>, Tid)> {
@@ -2673,7 +2673,7 @@ fn begin(db: &Store) -> crate::checkpoint::Started {
 #[test]
 fn a_checkpoint_counts_when_it_is_written() {
     let dir = scratch("written");
-    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true };
+    let options = Options { frames: 128, segment_size: 65536, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
     let db = ok(Store::open_managed(&dir, options, || Ok(None)));
     let (rel, tid) = setup(&db);
     let redo = || ok(ok(Control::read(&dir)).ok_or(())).redo_lsn;

@@ -65,6 +65,7 @@ mod snapshot;
 pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Seen, Sight, SnapshotGuard, TransactionId};
 mod temp;
 mod surveyor;
+mod keeper;
 mod vacuum;
 pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
@@ -136,12 +137,23 @@ pub struct Options {
     pub segment_size: u64,
     pub synchronous_commit: bool,
     pub checkpoint_bytes: u64,
+    pub packed: Keep,
+}
+
+/// How much memory pages may take that have left the buffer pool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    /// A share of what the machine has to spare, once the data doesn't fit.
+    Auto,
+    Off,
+    /// So many bytes.
+    Bytes(usize),
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options { frames: 256, segment_size: wal::DEFAULT_SEGMENT_SIZE,
-            synchronous_commit: true, checkpoint_bytes: DISTANCE }
+            synchronous_commit: true, checkpoint_bytes: DISTANCE, packed: Keep::Auto }
     }
 }
 

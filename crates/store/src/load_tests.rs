@@ -22,7 +22,7 @@ impl Dice {
 }
 
 fn store(name: &str) -> Store {
-    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn spec() -> btree::Spec {

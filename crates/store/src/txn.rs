@@ -996,7 +996,10 @@ impl Txn {
         if self.last != 0 {
             let end = db.wal.append(&Record::new(self.xid, self.last, Kind::CommitAt(crate::replication::timestamp()?)))?;
             if sync {
-                if let Err(e) = db.wal.flush_to(end) {
+                let waiting = db.pool.waits().begin();
+                let done = db.wal.flush_to(end);
+                drop(waiting);
+                if let Err(e) = done {
                     // A device can fail fsync after persisting Commit. Never
                     // issue a contradictory Abort or let another session in.
                     s.failed = true;

@@ -5,9 +5,11 @@
 //! pages are copied into it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use types::SqlError;
+use crate::loader::{Loader, Room, Waits};
 use crate::{internal, page, DataFiles, Page, PAGE_SIZE};
 
 pub type PageId = (u32, u32);
@@ -105,6 +107,15 @@ pub struct BufferPool {
     hints: Vec<Hint>,
     /// Heaps whose room somebody should learn, see `want_survey`.
     wanted: Mutex<Vec<u32>>,
+    loader: Arc<Loader>,
+    /// What leaves this pool is kept elsewhere in memory. Only one pool of the
+    /// same files may do that: a page that another one has changed isn't what
+    /// this one has.
+    keeps: AtomicBool,
+    /// Raised before each change of a page, when the page is listed already.
+    edits: AtomicU64,
+    /// How many scans read ahead now.
+    scans: AtomicUsize,
 }
 
 /// Readers also pin exclusively in M2. Drop before pinning the same page again.
@@ -151,12 +162,14 @@ impl WriteGuard<'_> {
     }
 
     pub fn page_mut(&mut self) -> Result<&mut Page, SqlError> {
+        self.0.pool.edit();
         self.0.dirty = true;
         self.0.data.as_deref_mut().ok_or_else(internal)
     }
 
     /// Put another image in the page's place.
     pub(crate) fn replace(&mut self, p: Box<Page>) {
+        self.0.pool.edit();
         self.0.dirty = true;
         self.0.data = Some(p);
     }
@@ -181,7 +194,8 @@ impl BufferPool {
         let count = (frames / PER_HINT).max(1);
         hints.try_reserve_exact(count).map_err(|_| SqlError::new("53200", "out of memory".to_string()))?;
         hints.resize_with(count, Hint::default);
-        Ok(BufferPool { files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0),
+        let loader = Arc::new(Loader::new(files.clone()));
+        Ok(BufferPool { loader, keeps: AtomicBool::new(false), edits: AtomicU64::new(0), scans: AtomicUsize::new(0), files, wal, size: frames, table: Mutex::new(table), available: Condvar::new(), redo: AtomicU64::new(0),
             spare: Mutex::new(Spare { made: 0, pages: Vec::new() }), hints, wanted: Mutex::new(Vec::new()) })
     }
 
@@ -312,6 +326,7 @@ impl BufferPool {
     /// nothing to say about it and isn't read.
     pub fn put_new(&self, rel: u32, n: u32, image: Box<Page>) -> Result<(), SqlError> {
         let mut guard = self.pin(rel, n, false)?;
+        self.edit();
         self.fill(&mut guard.data, &image);
         guard.dirty = true;
         Ok(())
@@ -320,6 +335,7 @@ impl BufferPool {
     /// The same with an image whose record ends at `lsn`, which it lacks.
     pub fn put_logged(&self, rel: u32, n: u32, image: &Page, lsn: u64) -> Result<(), SqlError> {
         let mut guard = self.pin(rel, n, false)?;
+        self.edit();
         self.fill(&mut guard.data, image);
         if let Some(own) = &mut guard.data { page::set_lsn(own, lsn); }
         guard.dirty = true;
@@ -330,6 +346,7 @@ impl BufferPool {
     /// file isn't read. The caller makes that change before anyone may look.
     pub fn pin_blank(&self, rel: u32, n: u32) -> Result<WriteGuard<'_>, SqlError> {
         let mut guard = self.pin(rel, n, false)?;
+        self.edit();
         self.fill(&mut guard.data, &[0; PAGE_SIZE]);
         guard.dirty = true;
         Ok(WriteGuard(guard))
@@ -355,8 +372,10 @@ impl BufferPool {
         drop(table);
 
         let loaded = match self.write(&mut guard, old) {
-            Ok(()) if load => self.files.read_page(rel, n).map(Some),
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                self.keep(old, &guard);
+                if load { self.loader.read(rel, n).map(Some) } else { Ok(None) }
+            }
             Err(error) => Err(error),
         };
         let mut table = self.lock();
@@ -383,6 +402,38 @@ impl BufferPool {
             }
         }
     }
+
+    /// A page that was written leaves the pool. Nobody else gets at it yet.
+    fn keep(&self, old: Option<PageId>, guard: &ReadGuard<'_>) {
+        if !self.keeps.load(Ordering::Relaxed) { return; }
+        if let (Some(old), Some(p)) = (old, guard.data.as_deref()) { self.files.kept().put(old, p); }
+    }
+
+    /// Only scans that read ahead ask for this. One that begins after it was
+    /// found that there is none looks into the pool later, and finds this page.
+    fn edit(&self) { if self.scans.load(Ordering::SeqCst) > 0 { self.edits.fetch_add(1, Ordering::SeqCst); } }
+
+    /// One more scan reads ahead. Returns how many did before.
+    pub(crate) fn scan_begins(&self) -> usize { self.scans.fetch_add(1, Ordering::SeqCst) }
+
+    pub(crate) fn scan_ends(&self) { self.scans.fetch_sub(1, Ordering::SeqCst); }
+
+    /// While this stays the same, no page has been changed since the scan began.
+    pub(crate) fn edits(&self) -> u64 { self.edits.load(Ordering::SeqCst) }
+
+    /// Those who wait for the log should say so here: the disk is theirs.
+    pub fn waits(&self) -> &Waits { self.loader.waits() }
+
+    /// From now on keep pages that leave the pool, as far as `room` allows. It
+    /// hears how many bytes that takes now and how many the files have. For a
+    /// thread that comes back whenever this says.
+    pub fn tend(&self, room: &dyn Fn(usize, u64) -> Room) -> Duration {
+        self.keeps.store(true, Ordering::Relaxed);
+        Loader::tend(&self.loader, room)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loader(&self) -> &Loader { &self.loader }
 
     /// Bring a page to memory that somebody is about to change, so that this
     /// thread waits for the disk and not the one that has all writers behind

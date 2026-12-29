@@ -9,6 +9,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Added
 
 - The control file can list the features that a data directory needs. A server that lacks one of them refuses the directory and names it. Until a directory uses such a feature, 0.6.0 can still open it. See [needed features](docs/wal.md#needed-features).
+- Once the data files are larger than half of the free memory, pages that leave the buffer pool stay in memory, packed, so the server reads from disk less often. A few threads read the neighbours of missed pages while that slows nobody else down, and scans of large tables read ahead. `--packed-pages` turns it off or sets a limit. See [data larger than memory](docs/operations.md#data-larger-than-memory).
 
 ### Changed
 

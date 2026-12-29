@@ -12,7 +12,7 @@ pub(crate) fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
 pub(crate) fn row(n: i32, pad: usize) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(pad))] }
 
 pub(crate) fn open(dir: &str) -> Store {
-    ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(dir, Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 pub(crate) fn spec() -> btree::Spec {

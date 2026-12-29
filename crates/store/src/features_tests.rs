@@ -3,7 +3,7 @@ use super::*;
 use crate::tests::{ok, scratch};
 use types::Value;
 
-const OPTIONS: Options = Options { frames: 16, segment_size: 65536, synchronous_commit: true, checkpoint_bytes: 0 };
+const OPTIONS: Options = Options { frames: 16, segment_size: 65536, synchronous_commit: true, checkpoint_bytes: 0, packed: crate::Keep::Auto };
 
 fn open(dir: &str) -> Store { ok(Store::open_managed(dir, OPTIONS, || Ok(None))) }
 
