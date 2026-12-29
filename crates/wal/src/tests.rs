@@ -37,7 +37,7 @@ fn snapshot(redo_lsn: Lsn, rec_lsn: Lsn) -> Kind {
 fn codec() {
     for mut rec in vec![
         logical(77, 42, 133), page(5, 0), Record::new(0, 0, snapshot(10, 55)),
-        Record::new(3, 5, Kind::CommitAt(42)), Record::new(0, 0, Kind::Padding(11)),
+        Record::new(3, 5, Kind::CommitAt(42)), Record::new(0, 0, Kind::Padding(11)), Record::new(0, 0, Kind::Needs(4)),
         Record::new(0, 0, Kind::RestorePoint("before".to_string())),
         Record::new(3, 5, Kind::Commit), Record::new(8, 999, Kind::Abort),
         Record::new(2, 555, Kind::Compensation { original_start: 105, undo_next_lsn: 92 }),
@@ -353,7 +353,7 @@ fn sticky_failure() {
 fn control_file() {
     let dir = scratch("control");
     assert!(ok(Control::read(&dir)).is_none());
-    let mut c = Control { checkpoint_lsn: 90, redo_lsn: 42, clean_shutdown: false, commit_time: None };
+    let mut c = Control::at(90, 42, None);
     ok(c.write(&dir));
     assert!(ok(Control::read(&dir)) == Some(c));
     c.clean_shutdown = true;
@@ -382,7 +382,7 @@ fn control_file() {
     let crc = crc32c::crc32c(&v1);
     v1.extend_from_slice(&crc.to_le_bytes());
     ok(fs::write(format!("{}/krait.control", dir), &v1));
-    assert!(ok(Control::read(&dir)) == Some(Control { checkpoint_lsn: 90, redo_lsn: 42, clean_shutdown: false, commit_time: None }));
+    assert!(ok(Control::read(&dir)) == Some(Control::at(90, 42, None)));
     // A version 2 header on a 29-byte file is rejected, and vice versa.
     if let Some(v) = v1.get_mut(4) { *v = 2; }
     ok(fs::write(format!("{}/krait.control", dir), &v1));
@@ -392,6 +392,178 @@ fn control_file() {
     ok(file.seek(SeekFrom::Start(24)));
     ok(file.write_all(&[0]));
     assert!(Control::read(&dir).is_err());
+}
+
+fn control_path(dir: &str) -> String { format!("{}/krait.control", dir) }
+
+/// A control file with these features, whatever this build knows.
+fn features(needed: u64, noted: u64) -> Control { Control { needed, noted, ..Control::at(90, 42, Some(7)) } }
+
+/// Without a feature the file has the bytes of version 3. With one it says which.
+#[test]
+fn control_file_with_features() {
+    let dir = scratch("features");
+    let mut plain = Vec::new();
+    plain.extend_from_slice(&0x4b524149u32.to_le_bytes());
+    plain.extend_from_slice(&3u32.to_le_bytes());
+    for n in [90u64, 42] { plain.extend_from_slice(&n.to_le_bytes()); }
+    plain.push(0);
+    plain.extend_from_slice(&7u64.to_le_bytes());
+    let crc = crc32c::crc32c(&plain);
+    plain.extend_from_slice(&crc.to_le_bytes());
+    assert!(ok(features(0, 0).encode()) == plain);
+
+    ok(features(4, 0).write(&dir));
+    let bytes = ok(fs::read(control_path(&dir)));
+    assert!(bytes.len() == 53 && bytes.get(4..8) == Some([4, 0, 0, 0].as_slice()) && bytes.get(8..33) == plain.get(8..33));
+    assert!(bytes.get(33..49) == Some([4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice()));
+    assert!(ok(Control::read(&dir)) == Some(features(4, 0)));
+
+    // The error names what this build lacks, and only that.
+    for (needed, named) in [(1u64 << 40 | 4, "feature bit"), (1 << 63 | 1 << 41, "41, 63")] {
+        ok(features(needed, 0).write(&dir));
+        let e = Control::read(&dir).err();
+        assert!(e.as_ref().map(|e| (e.code, e.message.as_str())) == Some(("55000", "database files are incompatible with server")));
+        let detail = e.and_then(|e| e.detail).unwrap_or_default();
+        assert!(detail.contains(named) || detail.contains("bit 40."), "{}", detail);
+    }
+    assert!(supported(1).is_err_and(|e| e.detail.unwrap_or_default().contains("0 (fills)")));
+    // So does a later version of the file, however long it is.
+    let mut later = ok(features(4, 0).encode());
+    if let Some(v) = later.get_mut(4) { *v = 5; }
+    later.extend_from_slice(&[1; 30]);
+    ok(fs::write(control_path(&dir), &later));
+    assert!(Control::read(&dir).is_err_and(|e| e.code == "55000" && e.detail.unwrap_or_default().contains("version 5")));
+
+    // A noted feature that nobody knows: read, but gone once somebody opens the log.
+    ok(fs::remove_file(control_path(&dir)));
+    let wal = ok(Wal::open(&dir));
+    ok(checkpoint(&wal, 0, Kind::Checkpoint { redo_lsn: 0, dirty_pages: vec![], active_xids: vec![], next_xid: 1, next_rel: 1 }));
+    drop(wal);
+    let published = ok(Control::read(&dir)).unwrap_or(features(0, 0));
+    for needed in [0, 4] {
+        ok(Control { needed, noted: 1 << 33, ..published }.write(&dir));
+        assert!(ok(Control::read(&dir)).map(|c| c.noted) == Some(1 << 33));
+        drop(ok(Wal::open(&dir)));
+        assert!(ok(Control::read(&dir)) == Some(Control { needed, ..published }));
+        assert!(ok(fs::read(control_path(&dir))).len() == if needed == 0 { 37 } else { 53 });
+    }
+}
+
+/// Damaged bytes are an error, whatever they are.
+#[test]
+fn damaged_control_files() {
+    let dir = scratch("damaged");
+    let mut seed = 77u32;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize % below.max(1)
+    };
+    for control in [features(0, 0), features(4, 0), features(4, 9)] {
+        let good = ok(control.encode());
+        for round in 0..1500 {
+            let mut bytes = good.clone();
+            match round % 3 {
+                0 => { let at = random(bytes.len()); bytes[at] ^= 1 << random(8); }
+                1 => bytes.truncate(random(good.len())),
+                _ => {
+                    let from = random(bytes.len());
+                    let end = from + random(60);
+                    bytes.resize(bytes.len().max(end), 0);
+                    for b in &mut bytes[from..end] { *b = random(256) as u8; }
+                }
+            }
+            if bytes == good { continue; }
+            ok(fs::write(control_path(&dir), &bytes));
+            assert!(Control::read(&dir).is_err(), "{:?}", bytes);
+        }
+    }
+}
+
+/// The record comes first, then the file. Whatever is on disk in between, an
+/// open afterwards has the bit, or nothing has used it.
+#[test]
+fn a_feature_is_set_once_and_kept() {
+    let dir = scratch("need");
+    let point = |at: Lsn| Kind::Checkpoint { redo_lsn: at, dirty_pages: vec![], active_xids: vec![], next_xid: 1, next_rel: 1 };
+    let bits = || ok(Control::read(&dir)).map(|c| c.needed);
+    let wal = ok(Wal::open(&dir));
+    ok(checkpoint(&wal, 0, point(0)));
+    assert!(!wal.has(Feature::TimeKeys) && bits() == Some(0));
+    // What this build can't read it can't set either.
+    let end = ok(wal.end_lsn());
+    assert!(wal.need(Feature::Fills).is_err_and(|e| e.code == "55000") && ok(wal.end_lsn()) == end);
+
+    // The control file can't be written: the feature isn't there yet.
+    let tmp = format!("{}/krait.control.tmp", dir);
+    ok(fs::create_dir(&tmp));
+    assert!(wal.need(Feature::TimeKeys).is_err() && !wal.has(Feature::TimeKeys) && bits() == Some(0));
+    ok(fs::remove_dir(&tmp));
+    // Killed here, or while the temporary file was written.
+    ok(fs::write(&tmp, b"half"));
+    drop(wal);
+    let wal = ok(Wal::open(&dir));
+    assert!(wal.has(Feature::TimeKeys) && bits() == Some(4));
+    let end = ok(wal.end_lsn());
+    ok(wal.need(Feature::TimeKeys));
+    ok(wal.adopt(4));
+    assert!(ok(wal.end_lsn()) == end && wal.needed() == 4);
+    // A checkpoint keeps it, and so does the next start, for which its record is long gone.
+    ok(checkpoint(&wal, end, point(end)));
+    assert!(ok(Control::read(&dir)).map(|c| (c.needed, c.redo_lsn)) == Some((4, end)));
+    drop(wal);
+    assert!(ok(Wal::open(&dir)).has(Feature::TimeKeys));
+}
+
+/// Checkpoints at the same time never publish a start behind the record
+/// without the bit.
+#[test]
+fn a_feature_beside_checkpoints() {
+    for round in 0..20 {
+        let dir = scratch(&format!("beside{}", round));
+        let wal = Arc::new(ok(Wal::open(&dir)));
+        ok(checkpoint(&wal, 0, Kind::Checkpoint { redo_lsn: 0, dirty_pages: vec![], active_xids: vec![], next_xid: 1, next_rel: 1 }));
+        let other = wal.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let at = ok(other.end_lsn());
+                match checkpoint(&other, at, Kind::Checkpoint { redo_lsn: at, dirty_pages: vec![], active_xids: vec![], next_xid: 1, next_rel: 1 }) {
+                    Err(e) => assert!(e.code == "40001"),
+                    Ok(_) => {}
+                }
+            }
+        });
+        let users: Vec<_> = (0..3).map(|_| {
+            let wal = wal.clone();
+            std::thread::spawn(move || { ok(wal.need(Feature::TimeKeys)); assert!(wal.has(Feature::TimeKeys)); })
+        }).collect();
+        for user in users { ok(user.join()); }
+        ok(writer.join());
+        assert!(ok(Control::read(&dir)).map(|c| c.needed) == Some(4));
+        drop(wal);
+        let mut reader = ok(Reader::open(&dir, 0));
+        let mut logged = 0;
+        while let Some((_, rec)) = ok(reader.next_record()) { if rec.kind == Kind::Needs(4) { logged += 1; } }
+        assert!(logged == 1);
+    }
+}
+
+/// A log that needs what this build lacks isn't cut off there, but refused.
+#[test]
+fn a_foreign_feature_in_the_log() {
+    let dir = scratch("foreign");
+    let wal = ok(Wal::open(&dir));
+    ok(wal.commit(1, 0, true));
+    let end = ok(wal.append(&Record::new(0, 0, Kind::Needs(1 << 40))));
+    ok(wal.flush_to(ok(wal.commit(2, 0, true)).max(end)));
+    drop(wal);
+    let log = ok(fs::read(segment::path(&dir, 0)));
+    assert!(Wal::open(&dir).is_err_and(|e| e.code == "55000" && e.detail.unwrap_or_default().contains("bit 40")));
+    let mut mock = Mock { events: Vec::new(), live: Vec::new(), fail: false };
+    assert!(recover(&dir, &mut mock).is_err_and(|e| e.code == "55000"));
+    assert!(ok(fs::read(segment::path(&dir, 0))) == log);
+    let mut frames = Frames::new(0);
+    assert!(frames.push(&log[..end as usize]).is_err_and(|e| e.code == "55000"));
 }
 
 struct Mock {

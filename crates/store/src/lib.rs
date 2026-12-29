@@ -74,6 +74,8 @@ mod tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]
+mod features_tests;
+#[cfg(test)]
 mod relay_tests;
 #[cfg(test)]
 mod renewals_tests;
@@ -82,6 +84,7 @@ mod remake_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field};
 pub use storage::Tid;
+pub use wal::Feature;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
 use codec::Input;
@@ -219,6 +222,13 @@ impl Shared {
         File::open(format!("{}/base", self.dir)).and_then(|f| f.sync_all()).map_err(io)
     }
 
+    /// See `Store::need`.
+    pub(crate) fn need(&self, feature: Feature) -> Result<(), SqlError> {
+        if self.wal.has(feature) { return Ok(()); }
+        if self.running.follows() { return Err(SqlError::new("55000", "recovery is in progress".to_string())); }
+        self.wal.need(feature)
+    }
+
     /// Remove a relation's file. Startup removes it again if a power loss
     /// brings it back, so nothing waits for the disk here.
     fn unlink(&self, rel: u32) -> Result<(), SqlError> {
@@ -335,11 +345,11 @@ impl Store {
         if deferred || report.redone != 0 || report.replayed_clrs != 0 || report.in_flight != 0 || control.is_none() {
             store.checkpoint()?;
         } else if let Some(mut c) = control {
-            // Always republish in the current format (version 3). Earlier
-            // builds then refuse this directory instead of misreading it.
+            // Always republish, at least as version 3. Builds before that
+            // then refuse this directory instead of misreading it.
             c.clean_shutdown = false;
             c.commit_time = store.inner.wal.last_commit()?;
-            c.write(dir)?;
+            store.inner.wal.restart_from(&c)?;
         }
         eprintln!("store recovery analyzed={} redo={} undo={} clrs={} end={} us={}",
             report.analyzed, report.redone, report.undone, report.replayed_clrs,
@@ -389,6 +399,31 @@ impl Store {
     }
 
     pub fn space(&self) -> u32 { self.space }
+
+    /// Whether data may have the form of this feature. One atomic read.
+    pub fn has(&self, feature: Feature) -> bool { self.inner.wal.has(feature) }
+
+    /// Call this before the first byte of a new form can reach the log or a
+    /// file: from then on only builds that know the form open the directory,
+    /// and go on with the log. Once the feature is set, this is one atomic
+    /// read. The first time it logs a record, syncs the log and replaces the
+    /// control file (three to four syncs), and returns when all of that is on
+    /// disk. There is no way back, not by a rollback either.
+    ///
+    /// A session may call it at any time, inside a transaction too, with or
+    /// without the installer lease, and while it holds locks on tables and
+    /// rows, the state of the store or a page: it takes only the locks of the
+    /// log, below which nobody takes others. But everyone who needs what the
+    /// caller holds waits for those syncs as well, so it is better called
+    /// before the lease. After an error, whatever it is, nothing may be written
+    /// in the new form. It is an error on a standby, which has a feature once
+    /// its primary has it, and for a feature that this build doesn't read
+    /// (`BUILT` in crates/wal/src/features.rs).
+    pub fn need(&self, feature: Feature) -> Result<(), SqlError> { self.inner.need(feature) }
+
+    /// The bits of all features in use, for a copy of the directory. Those
+    /// that the log sets later aren't in it.
+    pub fn needed(&self) -> u64 { self.inner.wal.needed() }
 
     /// Bytes of all relation files of a database, including pages
     /// awaiting a checkpoint. Readers may call it; it takes no writer.

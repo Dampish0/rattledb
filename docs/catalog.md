@@ -385,9 +385,9 @@ The [operations views](backup.md) pg_stat_activity, pg_stat_replication,
 pg_stat_wal_receiver, pg_stat_archiver and pg_replication_slots take live samples. Their rows
 are independent of transaction snapshots. No new catalog record tags
 are required. The [WAL upgrade](wal.md) retains the legacy commit reader.
-krait.control is version 2 since the operations work; the first start
-upgrades it and earlier builds then refuse the directory (no downgrade,
-see [control file versions](wal.md#control-file-versions)).
+krait.control is version 3, or 4 once a feature is used; the first start
+upgrades an older one, and the builds that wrote it then refuse the directory
+(see [control file versions](wal.md#control-file-versions)).
 
 `pg_constraint` exposes PRIMARY KEY, UNIQUE, btree exclusion, CHECK and foreign keys,
 and the CHECKs and NOT NULL of domains. A domain's constraint has the OID

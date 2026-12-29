@@ -8,11 +8,12 @@
 //!
 //! Syncs may end in any order, but `flushed` moves over them in the order of
 //! the log. So nobody relies on a record while one before it can still be lost.
-use crate::{advance, corrupt, invalid, io_error, no_memory, Checked, Control, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
+use crate::{advance, corrupt, invalid, io_error, no_memory, Checked, Control, Feature, Kind, Lsn, PageFrame, Reader, Record, MAX_RECORD};
 use crate::pace::{Pace, Step};
 use crate::segment::{Segments, DEFAULT_SEGMENT_SIZE};
 use std::collections::VecDeque;
 use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use types::SqlError;
@@ -226,12 +227,22 @@ fn ring_all(told: Vec<(Arc<Bell>, News)>) {
     for (bell, news) in told { bell.ring(news); }
 }
 
+/// The control file. Whoever has the lock may write it.
+struct Published {
+    last: Option<Control>,
+    /// All bits that the log or the file has.
+    needed: u64,
+}
+
 /// One per cluster. Share via Arc. Drop does no I/O, flush explicitly before shutdown.
 pub struct Wal {
     pub(crate) segments: Segments,
     state: Mutex<State>,
     // There may be enough for whoever `follow`s the log.
     more: Condvar,
+    control: Mutex<Published>,
+    /// The features whose bits are on disk.
+    needed: AtomicU64,
 }
 
 impl Wal {
@@ -242,7 +253,7 @@ impl Wal {
     /// The data directory must exist. Keep the segment size fixed for this cluster.
     pub fn with_segment_size(dir: &str, size: u64) -> Result<Wal, SqlError> {
         let segments = Segments::lock(dir, size)?;
-        let control = Control::read(dir)?;
+        let control = Control::admit(dir)?;
         let from = control.map_or(0, |c| c.checkpoint_lsn);
         let mut reader = Reader::with_segment_size(dir, from, size)?;
         // A new cluster has committed nothing before its first record.
@@ -253,12 +264,19 @@ impl Wal {
                 _ => return Err(corrupt("missing WAL checkpoint")),
             }
         }
-        while let Some((_, rec)) = reader.next_record()? { last = commit_time(&rec.kind, last); }
-        Wal::resume(segments, reader.position(), last)
+        let mut needed = 0;
+        while let Some((_, rec)) = reader.next_record()? {
+            last = commit_time(&rec.kind, last);
+            if let Kind::Needs(bits) = &rec.kind { needed |= *bits; }
+        }
+        let wal = Wal::resume(segments, reader.position(), last, control)?;
+        wal.adopt(needed)?;
+        Ok(wal)
     }
 
-    pub(crate) fn resume(segments: Segments, end: Lsn, last_commit: Option<u64>) -> Result<Wal, SqlError> {
+    pub(crate) fn resume(segments: Segments, end: Lsn, last_commit: Option<u64>, control: Option<Control>) -> Result<Wal, SqlError> {
         segments.repair(end)?;
+        let needed = control.map_or(0, |c| c.needed);
         Ok(Wal {
             segments,
             state: Mutex::new(State {
@@ -267,6 +285,8 @@ impl Wal {
                 last_commit, open: None, followed: false,
             }),
             more: Condvar::new(),
+            control: Mutex::new(Published { last: control, needed }),
+            needed: AtomicU64::new(needed),
         })
     }
 
@@ -574,8 +594,65 @@ impl Wal {
         Ok(state)
     }
 
+    /// Whether data may have this form.
+    pub fn has(&self, feature: Feature) -> bool { self.needed() & feature.bit() != 0 }
+
+    /// The bits of all features that are in use.
+    pub fn needed(&self) -> u64 { self.needed.load(Ordering::Acquire) }
+
+    /// Make it durable that data may have this form from now on: a record in
+    /// the log, a sync, the control file. A crash in between leaves a bit
+    /// without a use, which harms nothing. After an error nothing may have the
+    /// form, and the next call tries all of it again.
+    ///
+    /// This takes none but the log's own locks.
+    pub fn need(&self, feature: Feature) -> Result<(), SqlError> {
+        if self.has(feature) { return Ok(()); }
+        crate::supported(feature.bit())?;
+        // Kept until the end: a checkpoint from after the record would be
+        // published without the bit.
+        let mut control = self.control.lock().map_err(|_| lock_error())?;
+        if self.has(feature) { return Ok(()); }
+        let end = self.append(&Record::new(0, 0, Kind::Needs(feature.bit())))?;
+        control.needed |= feature.bit();
+        self.flush_to(end)?;
+        self.mark(&mut control)
+    }
+
+    /// The log has these features on disk, as another server or an earlier run
+    /// has logged them.
+    pub fn adopt(&self, needed: u64) -> Result<(), SqlError> {
+        if needed & !self.needed() == 0 { return Ok(()); }
+        let mut control = self.control.lock().map_err(|_| lock_error())?;
+        control.needed |= needed;
+        self.mark(&mut control)
+    }
+
+    /// Bring the bits to the control file. A new cluster that has none yet gets
+    /// them with its first checkpoint; until then recovery reads all of the log.
+    fn mark(&self, control: &mut Published) -> Result<(), SqlError> {
+        if let Some(last) = control.last {
+            let next = Control { clean_shutdown: false, needed: control.needed, ..last };
+            next.write(&self.segments.dir)?;
+            control.last = Some(next);
+        }
+        self.needed.fetch_or(control.needed, Ordering::Release);
+        Ok(())
+    }
+
+    /// Replace the control file. Its features are those that are known here,
+    /// whatever `control` says. The caller has flushed the log and the pages
+    /// that recovery from there relies on.
+    pub fn restart_from(&self, control: &Control) -> Result<(), SqlError> {
+        let mut held = self.control.lock().map_err(|_| lock_error())?;
+        let next = Control { needed: held.needed, noted: held.last.map_or(0, |c| c.noted), ..*control };
+        next.write(&self.segments.dir)?;
+        held.last = Some(next);
+        Ok(())
+    }
+
     pub(crate) fn publish(&self, control: &Control) -> Result<(), SqlError> {
-        if let Err(e) = control.write(&self.segments.dir) {
+        if let Err(e) = self.restart_from(control) {
             let mut state = self.state.lock().map_err(|_| lock_error())?;
             // Whoever waits hears of it from the writer.
             state.failed = Some(e.clone());

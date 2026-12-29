@@ -4,6 +4,16 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## Unreleased
+
+### Added
+
+- The control file can list the features that a data directory needs. A server that lacks one of them refuses the directory and names it. Until a directory uses such a feature, 0.6.0 can still open it. See [needed features](docs/wal.md#needed-features).
+
+### Changed
+
+- `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
+
 ## [0.6.0-alpha] - 2026-12-29
 
 ### Added

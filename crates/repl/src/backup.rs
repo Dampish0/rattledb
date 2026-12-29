@@ -8,22 +8,27 @@ pub struct Snapshot {
     pub(super) files: Vec<(u32, File, u64)>,
     pub(super) start: u64,
     pub(super) history: History,
+    /// The features that data before `start` may use. The log from there on
+    /// says itself what it adds.
+    pub(super) needed: u64,
 }
 
 impl Node {
     pub fn snapshot(&self, store: &Store, pid: u32) -> Result<Snapshot, SqlError> {
-        let start = if self.standby() {
-            // `tidy` leaves the log from here on, once it is registered.
+        if !self.standby() {
+            store.checkpoint()?;
+            self.publish(store)?;
+        }
+        let start = {
+            // `tidy` leaves the log from here on, once it is registered. The
+            // log's end from before the checkpoint could be another place: a
+            // session may log a needed feature without the installer lease.
             let mut s = self.lock()?;
             let at = store.restarts_at();
             s.backups.insert(pid, at);
             at
-        } else {
-            let at = store.position()?;
-            store.checkpoint()?;
-            self.publish(store)?;
-            at
         };
+        let needed = store.needed();
         let mut files = Vec::new();
         for entry in fs::read_dir(format!("{}/base", self.dir)).map_err(io)? {
             let item = entry.map_err(io)?;
@@ -35,9 +40,7 @@ impl Node {
                 files.push((rel, f, len));
             }
         }
-        let mut s = self.lock()?;
-        s.backups.insert(pid, start);
-        Ok(Snapshot { files, start, history: s.meta.history.clone() })
+        Ok(Snapshot { files, start, history: self.lock()?.meta.history.clone(), needed })
     }
 }
 
@@ -66,6 +69,8 @@ pub(super) fn send_backup(host: &dyn Host, node: &Node, pid: u32, sock: &mut Tcp
     let mut trailer = vec![b'e'];
     trailer.extend_from_slice(&stop.to_be_bytes());
     trailer.extend_from_slice(&commit.unwrap_or(u64::MAX).to_be_bytes());
+    // A build without features refuses the longer message, as it has to.
+    if snapshot.needed != 0 { trailer.extend_from_slice(&snapshot.needed.to_be_bytes()); }
     send(sock, b'd', &trailer)?;
     let mut pos = snapshot.start;
     while pos < stop { pos = data(sock, &node.dir, pos, stop)?; }
@@ -96,16 +101,18 @@ pub fn basebackup(address: &str, dir: &str) -> Result<(), SqlError> {
     let start = long(&mut body)?;
     let id = long(&mut body)?;
     let history = History::parse(id, utf8(body)?)?;
-    let (stop, commit_time) = loop {
-        let bytes = packet(&mut sock, 17)?;
+    let (stop, commit_time, needed) = loop {
+        let bytes = packet(&mut sock, 25)?;
         let mut body = bytes.as_slice();
         let kind = take(&mut body, 1)?;
-        if kind == b"e" && body.len() == 16 {
+        if kind == b"e" && matches!(body.len(), 16 | 24) {
             let stop = long(&mut body)?;
             let commit = long(&mut body)?;
-            break (stop, if commit == u64::MAX { None } else { Some(commit) });
+            let needed = if body.is_empty() { 0 } else { long(&mut body)? };
+            wal::supported(needed)?;
+            break (stop, if commit == u64::MAX { None } else { Some(commit) }, needed);
         }
-        if kind == b"e" && body.len() == 8 { break (long(&mut body)?, None); }
+        if kind == b"e" && body.len() == 8 { break (long(&mut body)?, None, 0); }
         if kind != b"f" || body.len() != 12 { return Err(bad()); }
         let rel = word(&mut body)?;
         let mut left = long(&mut body)?;
@@ -146,7 +153,96 @@ pub fn basebackup(address: &str, dir: &str) -> Result<(), SqlError> {
         File::open(format!("{}/{}", dir, sub)).and_then(|d| d.sync_all()).map_err(io)?;
     }
     Meta { history, received: Some(stop), slots: BTreeMap::new(), timestamp: 0 }.write(dir)?;
-    wal::Control { checkpoint_lsn: start, redo_lsn: start, clean_shutdown: false, commit_time }.write(dir)?;
+    wal::Control { needed, ..wal::Control::at(start, start, commit_time) }.write(dir)?;
     println!("base backup checkpoint/start={} stop={}", lsn(start), lsn(stop));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use store::Feature;
+
+    struct Nobody;
+
+    impl Sessions for Nobody {
+        fn list(&self) -> Vec<Activity> { Vec::new() }
+        fn lock_tables(&self) -> Vec<(u32, std::sync::Arc<store::locks::Manager>)> { Vec::new() }
+        fn signal(&self, _: u32, _: bool, _: u64, _: &dyn Fn(u32, bool) -> bool) -> Result<bool, SqlError> { Ok(false) }
+        fn running(&self, _: u32, _: &str) {}
+        fn reload(&self) -> bool { false }
+        fn loaded(&self) -> Option<i64> { None }
+        fn access_rules(&self) -> Option<String> { None }
+    }
+
+    struct Bench {
+        node: Node,
+        store: Store,
+        rel: u32,
+    }
+
+    impl Bench {
+        fn add(&self) {
+            let mut tx = self.store.begin().unwrap();
+            tx.insert(self.rel, &[Value::Int4(1)]).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+
+    impl Host for Bench {
+        fn offer(&self) -> Result<(), SqlError> { Ok(()) }
+        fn snapshot(&self, pid: u32) -> Result<Snapshot, SqlError> { self.node.snapshot(&self.store, pid) }
+        /// The feature gets set while the files are being copied.
+        fn stop_backup(&self) -> Result<(u64, Option<u64>), SqlError> {
+            self.store.need(Feature::TimeKeys)?;
+            self.add();
+            Ok((self.node.publish(&self.store)?, self.store.consistent()?.0))
+        }
+        fn install(&self, _: &History, _: &mut Range, _: bool) -> Result<(), SqlError> { Err(bad()) }
+    }
+
+    /// A copy made while a feature gets set finds that in its log. One made
+    /// later has it in its control file.
+    #[test]
+    fn copies_have_the_features() {
+        let root = std::env::var("TEST_TMPDIR").unwrap();
+        let dir = format!("{}/copied", root);
+        let (node, store) = Node::open(&dir, store::Options::default(), false, 0, None, None, std::sync::Arc::new(Nobody)).unwrap();
+        let mut tx = store.begin().unwrap();
+        let rel = tx.create_relation().unwrap();
+        tx.catalog_put(rel, b"table").unwrap();
+        tx.commit().unwrap();
+        let bench = Bench { node, store, rel };
+        bench.add();
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = door.local_addr().unwrap().to_string();
+        std::thread::scope(|scope| {
+            scope.spawn(|| for pid in 1..=2 {
+                let mut sock = TcpStream::new(door.accept().unwrap().0);
+                let mut head = [0; 4];
+                sock.read_exact(&mut head).unwrap();
+                sock.read_exact(&mut vec![0; u32::from_be_bytes(head) as usize - 4]).unwrap();
+                let mut out = Vec::new();
+                wire::put_authentication_ok(&mut out);
+                wire::put_ready_for_query(&mut out, b'I');
+                sock.write_all(&out).unwrap();
+                let (tag, _) = frame(&mut sock, 64).unwrap();
+                assert!(tag == b'Q');
+                send_backup(&bench, &bench.node, pid, &mut sock).unwrap();
+                send(&mut sock, b'Z', b"I").unwrap();
+            });
+            for (copy, before) in [(1, 0), (2, 4)] {
+                let to = format!("{}/copy{}", root, copy);
+                basebackup(&address, &to).unwrap();
+                assert!(wal::Control::read(&to).unwrap().unwrap().needed == before);
+                let received = Meta::read(&to).unwrap().received;
+                assert!(received.is_some());
+                let opened = Store::open_managed(&to, store::Options::default(), || Ok(received)).unwrap();
+                assert!(opened.needed() == 4 && wal::Control::read(&to).unwrap().unwrap().needed == 4);
+                let tx = opened.begin().unwrap();
+                assert!(tx.scan(rel).unwrap().len() == 1 + copy);
+            }
+        });
+    }
 }
