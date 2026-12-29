@@ -429,6 +429,13 @@ impl Engine {
         Ok(())
     }
 
+    /// The tree of a primary key from before keys had trees, made at a start.
+    /// A start alone never keeps older builds out of a directory.
+    pub(super) fn first_tree(&mut self, table: &mut Table) -> Result<(), SqlError> {
+        let keys = table.primary_key.iter().map(|&i| (i, false, false)).collect();
+        self.build_as(table, table.key_name.clone(), keys, true, Owner::Primary, Extra::default(), false)
+    }
+
     pub fn primary(&mut self, table: &mut Table,mode:Option<bool>,include:&[sql::Ident]) -> Result<(), SqlError> {
         let include = key_positions(table,include)?;
         let keys = table.primary_key.iter().map(|&i| (i, false, false)).collect();
@@ -527,6 +534,13 @@ impl Engine {
 
     pub(super) fn build(&mut self, table: &mut Table, name: Option<String>, order: Vec<(usize, bool, bool)>,
         unique: bool, owner: Owner, extra:Extra) -> Result<(), SqlError> {
+        self.build_as(table,name,order,unique,owner,extra,true)
+    }
+
+    /// With `newest`, the keys have the form that `choose_form` gives them, or
+    /// else the one that all builds read.
+    fn build_as(&mut self, table: &mut Table, name: Option<String>, order: Vec<(usize, bool, bool)>,
+        unique: bool, owner: Owner, extra:Extra, newest: bool) -> Result<(), SqlError> {
         self.guard_unique(table,&order,unique,owner,&extra)?;
         if order.len().saturating_add(extra.include.len()) > 32 { return Err(SqlError::new("54011", "cannot use more than 32 columns in an index".to_string())); }
         let mut keys = Vec::new();
@@ -535,13 +549,13 @@ impl Engine {
         for (i, desc, nulls_first) in order {
             if let Some((_,b)) = extra.expressions.get(&keys.len()) {
                 keys.push(EXPR);
-                columns.push(btree::Column {ty:b.ty,desc,nulls_first});
+                columns.push(btree::Column {ty:b.ty,desc,nulls_first,short:false});
                 continue;
             }
             let c = table.columns.get(i).ok_or_else(invalid)?;
             if !general { ordered(c.ty)?; }
             keys.push(i);
-            columns.push(btree::Column { ty: c.ty, desc, nulls_first });
+            columns.push(btree::Column { ty: c.ty, desc, nulls_first, short: false });
         }
         // PostgreSQL's names for indexes and UNIQUE constraints have the INCLUDE columns too.
         let labels = if owner == Owner::Primary { Vec::new() } else { self.key_names(table,&keys,&extra) };
@@ -569,6 +583,7 @@ impl Engine {
         };
         let spec = btree::Spec { name, unique:unique && extra.options.mode.is_none() && !general, columns };
         let mut index = Index { extra, spec, oid: 0, owner, keys };
+        if newest { self.choose_form(table,&mut index)?; }
         // Checking one row computes the keys of others inside the write.
         if general && index.routines() {
             return Err(SqlError::new("0A000","exclusion constraints on user-defined functions are not supported".to_string()));
@@ -752,10 +767,23 @@ impl Engine {
 }
 
 impl Engine {
+    /// Gives a tree that is about to be built the newest form of its keys, and
+    /// first notes in the control file that the directory needs it. Only here:
+    /// a tree that is there keeps its form, so what needs nothing new stays
+    /// open to older builds. The tree of a temporary table is never on disk,
+    /// and those of the access methods have columns of their own.
+    fn choose_form(&self,t:&Table,x:&mut Index) -> Result<(),SqlError> {
+        let stored = t.schema != temporary::TEMP && x.extra.access.is_none();
+        for c in &mut x.spec.columns { c.short = stored && btree::Column::shortens(c.ty); }
+        if x.spec.columns.iter().any(|c| c.short) { self.store()?.need(store::Feature::TimeKeys)?; }
+        Ok(())
+    }
+
     pub(super) fn rebuild(&mut self,t:&mut Table,n:usize) -> Result<(),SqlError> {
         let mut x = t.indexes.get(n).ok_or_else(invalid)?.clone();
         // Rebuilding an invalid index checks it as the unique index it was to be.
         if x.extra.invalid { x.extra.invalid = false; x.spec.unique = true; }
+        self.choose_form(t,&mut x)?;
         let keys = self.maintaining(t.oid,|db| x.entries(t,db,&db.visibility(t,&[])))?;
         let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
         let oid = if t.schema==temporary::TEMP { tx.temp.build(x.spec.clone(),keys)? }

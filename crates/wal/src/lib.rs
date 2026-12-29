@@ -14,7 +14,7 @@ mod writer;
 
 pub use checked::{Checked, Frames, Records, Summary};
 pub use control::Control;
-pub use features::Feature;
+pub use features::{supported, Feature};
 pub use reader::Reader;
 pub use record::{Body, Kind, PageFrame, Record, View, MAX_RECORD};
 pub use recovery::{begin_checkpoint, checkpoint, finish_checkpoint, Begun, recover, recover_and_open, recover_with_segment_size, RecoveryHandler, RecoveryReport, Repeat};

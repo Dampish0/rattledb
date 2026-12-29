@@ -78,6 +78,7 @@ impl Store {
     /// have logged meanwhile. After a failure only recovery can tell which
     /// of them survive, so nobody may go on.
     pub fn settle(&self, lsn: u64) -> Result<(), SqlError> {
+        let _waiting = self.inner.pool.waits().begin();
         self.inner.wal.flush_to(lsn).map_err(|e| {
             if let Ok(mut s) = self.inner.state.lock() { s.failed = true; }
             self.inner.available.notify_all();
@@ -160,7 +161,7 @@ impl Store {
             // The disk and the pages are busy at the same time.
             Some(pieces) if long => std::thread::scope(|scope| {
                 let write = move || {
-                    let logged = db.write_log(pieces, end, promise);
+                    let logged = db.write_log(pieces, end, summary.needed, promise);
                     if logged.is_err() { db.gate.fail(); }
                     logged
                 };
@@ -180,6 +181,7 @@ impl Store {
                 range.each(&mut |piece| db.wal.append_checked(piece).map(|end| db.gate.logged(end)))?;
                 db.wal.flush_to(end)?;
                 promise()?;
+                db.wal.adopt(summary.needed)?;
                 db.gate.keep(end);
                 let mut again = wal::Repeat::new(&db.dir, db.options.segment_size);
                 range.each(&mut |piece| db.repeat(&mut again, piece, &mut handler))
@@ -217,11 +219,13 @@ impl Store {
 }
 
 impl Shared {
-    /// Bring a range to the log and the disk, and promise it.
-    fn write_log(&self, pieces: &[Checked], end: u64, promise: &(dyn Fn() -> Result<(), SqlError> + Sync)) -> Result<(), SqlError> {
+    /// Bring a range to the log and the disk, and promise it. What it needs
+    /// is in the control file before a page can reach its file.
+    fn write_log(&self, pieces: &[Checked], end: u64, needed: u64, promise: &(dyn Fn() -> Result<(), SqlError> + Sync)) -> Result<(), SqlError> {
         for piece in pieces { self.gate.logged(self.wal.append_checked(piece)?); }
         self.wal.flush_to(end)?;
         promise()?;
+        self.wal.adopt(needed)?;
         self.gate.keep(end);
         Ok(())
     }
@@ -261,7 +265,7 @@ impl Shared {
         self.pool.flush_pages(&pages)?;
         self.pool.sync_files(&|rel| rels.contains(&rel))?;
         self.sync_base()?;
-        Control { checkpoint_lsn: at, redo_lsn: at, clean_shutdown: false, commit_time }.write(&self.dir)?;
+        self.wal.restart_from(&Control::at(at, at, commit_time))?;
         self.redo.store(at, Ordering::Release);
         let mut s = self.lock()?;
         s.base = at;

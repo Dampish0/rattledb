@@ -22,11 +22,11 @@ impl Dice {
 }
 
 fn store(name: &str) -> Store {
-    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true }))
+    ok(Store::open(&scratch(name), Options { frames: 4000, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto }))
 }
 
 fn spec() -> btree::Spec {
-    btree::Spec { name: String::from("loaded"), unique: false, columns: vec![btree::Column { ty: Type::Int4, desc: false, nulls_first: false }] }
+    btree::Spec { name: String::from("loaded"), unique: false, columns: vec![btree::Column { ty: Type::Int4, desc: false, nulls_first: false, short: false }] }
 }
 
 fn row(n: i32) -> Vec<Value> { vec![Value::Int4(n), Value::Text("x".repeat(n.rem_euclid(97) as usize))] }

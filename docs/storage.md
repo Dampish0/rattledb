@@ -40,6 +40,36 @@ cache offline. Under exclusive DDL access, retire the heap, call
 `files.drop_relation(rel)`. The engine owns transactional DDL and file
 creation/deletion durability.
 
+## Pages that have left the pool
+
+`pool.tend(room)` is for a thread of its own. From its first call on, a page
+that leaves the pool goes to `kept.rs`, packed by `pack.rs`, as far as `room`
+allows, and a miss looks there before it reads the file. Only one pool of the
+same files may be tended.
+
+**What is kept is what the file has.** Every write goes through
+`DataFiles::writing`, which raises a number in `changes.rs` and takes the pages
+out before the first byte is written, and lowers the count of writes that go on
+after the last. Whoever keeps something that was read from the file, without the
+page's frame, asks for the number before the read, and again with the store's
+lock held. So forgetting a page is always right, and nothing has to be written
+when the limit shrinks. Pages from the file have their checksum checked before
+they are kept. Unpacking checks that the result is exactly one page.
+
+Packed pages lie one after the other in segments of up to 1 MB, in regions of
+33 MB that the allocator maps by themselves and returns whole. The limit counts
+regions and the table of places. A full store empties its oldest
+segment; pages that were asked for since they came are moved, the others are forgotten.
+From then on there is "room" again only when an eighth of the segments is empty.
+Otherwise the few bytes that writes make free would be filled with long reads.
+
+`loader.rs` fills free room in the background, `pace.rs` decides how much, and
+`ahead.rs` reads and unpacks for `Heap::scan` with six threads. A scan sees a
+page as the pool would show it: one that is in the pool, or that was written
+since its bytes were read, comes from there. Scans keep pages
+only while there is free room, so they push nobody out. Whoever waits for a
+sync of the log holds `pool.waits().begin()` meanwhile.
+
 ## Heap and logging
 
 `Heap::new(Arc<BufferPool>, rel)` is infallible. Open or create the file first.

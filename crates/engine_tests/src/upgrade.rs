@@ -55,13 +55,18 @@ fn version_one_catalog() {
 /// Encode the common legacy prefix independently of the current
 /// writer, including a real heap row and, for index-v2, its tree.
 fn legacy(dir: &str, version: u8, indexed: bool, numeric: bool, routines: bool) -> Result<u32, SqlError> {
-    let store = store::Store::open(dir, store::Options::default())?;
-    let mut tx = store.begin()?;
-    let oid = tx.create_relation()?;
     let (ty,raw) = if version == 4 && numeric { (Type::Numeric.array(),"{1.00}") }
         else if numeric { (Type::Numeric,"1.00") }
         else if version >= 3 && !routines { (Type::Array(25),"{one,NULL}") }
         else { (Type::Int4,"1") };
+    legacy_key(dir, version, (ty,raw), indexed, numeric, routines)
+}
+
+/// The same with a key of this type and this value.
+fn legacy_key(dir: &str, version: u8, (ty,raw): (Type, &str), indexed: bool, numeric: bool, routines: bool) -> Result<u32, SqlError> {
+    let store = store::Store::open(dir, store::Options::default())?;
+    let mut tx = store.begin()?;
+    let oid = tx.create_relation()?;
     let row = vec![types::parse_text(ty,raw)?];
     let tid = tx.insert(oid, &row)?;
     let mut w = Writer(vec![version]);
@@ -119,6 +124,29 @@ fn legacy(dir: &str, version: u8, indexed: bool, numeric: bool, routines: bool) 
     tx.commit()?;
     store.close()?;
     Ok(tree)
+}
+
+/// Keys of dates that a start finds, or first makes a tree for, stay in the
+/// form that older builds read. The first new index makes the difference.
+#[test]
+fn a_start_keeps_the_form_of_times() {
+    for (version, indexed) in [(2, false), (3, true)] {
+        let dir = format!("{}/upgrade-dates-{}", std::env::var("TEST_TMPDIR").unwrap(), version);
+        legacy_key(&dir, version, (Type::Date, "2026-12-29"), indexed, false, false).unwrap();
+        for _ in 0..2 {
+            let mut db = open_upgraded(&dir);
+            assert!(!db.store().unwrap().has(store::Feature::TimeKeys));
+            assert!(row(&mut db, "select x from t where x = date '2026-12-29'") == "2026-12-29");
+            db.close().unwrap();
+        }
+        let mut db = open_upgraded(&dir);
+        db.execute(sql::parse("create index on t(x)").unwrap().first().unwrap()).unwrap();
+        assert!(db.store().unwrap().has(store::Feature::TimeKeys));
+        db.close().unwrap();
+        let mut db = open_upgraded(&dir);
+        assert!(row(&mut db, "select x from t where x = date '2026-12-29'") == "2026-12-29");
+        db.close().unwrap();
+    }
 }
 
 /// Reproduce the DML fork's column flags, CHECK tree and tag 244 v1

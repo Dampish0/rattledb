@@ -113,9 +113,10 @@ lock. rattleDB validates record boundaries and checksums from checkpoint
 through stop. A standby seed retires the marker after conversion; a
 direct start promotes first and retires it afterwards, so a crash at any
 point repeats the conversion or only removes the marker. krait.control
-is version 2 and records the last commit time at the stop position;
+records the last commit time at the stop position, and the
+[features](wal.md#needed-features) that were needed at the start;
 krait.replication keeps its format. The native stream's trailer carries
-the same commit time. Start a standard backup
+both as well. Start a standard backup
 directly to promote it or supply --standby-of on first start to follow
 an upstream. The native seed requires --standby-of or archive recovery.
 -X none does not produce a bootable seed. There is no PostgreSQL

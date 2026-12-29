@@ -4,11 +4,18 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
-## [Unreleased]
+## Unreleased
+
+### Added
+
+- The control file can list the features that a data directory needs. A server that lacks one of them refuses the directory and names it. Until a directory uses such a feature, 0.6.0 can still open it. See [needed features](docs/wal.md#needed-features).
+- Once the data files are larger than half of the free memory, pages that leave the buffer pool stay in memory, packed, so the server reads from disk less often. A few threads read the neighbours of missed pages while that slows nobody else down, and scans of large tables read ahead. `--packed-pages` turns it off or sets a limit. See [data larger than memory](docs/operations.md#data-larger-than-memory).
 
 ### Changed
 
 - `ALTER TABLE t ADD COLUMN c ...` followed by `UPDATE t SET c = ...` with one value for all rows, such as a constant or `now()`, no longer writes the rows: the value goes to the table's definition. With 2,000,000 rows that took less than 40 ms instead of 1.0 to 1.8 s in our measurements, and next to no log. Rows added since then are updated as before. See [dml](docs/dml.md#the-same-value-in-a-new-column). Once a database has used this, versions before 0.7.0 refuse to open its data directory.
+- New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
+- `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 
 ## [0.6.0-alpha] - 2026-12-29
 

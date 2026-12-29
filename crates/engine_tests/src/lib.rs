@@ -30,6 +30,8 @@ mod sql_text;
 #[cfg(test)]
 mod strips;
 #[cfg(test)]
+mod times;
+#[cfg(test)]
 mod upgrade;
 #[cfg(test)]
 mod xml;

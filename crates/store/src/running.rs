@@ -45,6 +45,8 @@ impl Running {
     /// Whether this is a standby.
     pub(crate) fn follow(&self, standby: bool) { self.lock().standby = standby; }
 
+    pub(crate) fn follows(&self) -> bool { self.lock().standby }
+
     /// An ID for the physical writer, also a standby's (replay, local
     /// bookkeeping). It is the installer's at once, so that nobody finds it
     /// neither running nor to come.

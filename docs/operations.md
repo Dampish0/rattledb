@@ -24,6 +24,7 @@ connections it prints `rattled: listening on ADDRESS:PORT`.
 | Encryption | `--tls-cert`, `--tls-key`, `--ssl`, `--ssl-ciphers`, `--proxy-protocol-from` | [TLS](tls.md), [TLS proxy](tls-proxy.md) |
 | Memory | `--buffers` | [below](#memory) |
 | Checkpoints | `--checkpoint-distance` | [below](#checkpoints) |
+| Memory for pages when the data is larger than it | `--packed-pages` | [below](#data-larger-than-memory) |
 | Many clients that read by key | `--shared-reads` | [below](#shared-reads) |
 | Archiving and recovery | `--wal-archive`, `--restore-from`, `--recovery-target` | [Backup](backup.md) |
 | Standbys | `--standby-of`, `--slot`, `--replication-user`, `--sync-standbys`, `--max-slot-wal-keep` | [Replication](replication.md) |
@@ -102,6 +103,7 @@ A clean stop leaves nothing to recover.
 | Scratch file for snapshot images that outgrow the first pool | Four times that pool, on disk, and an eighth of that for packed columns | `RATTLEDB_SNAPSHOT_SCRATCH_BYTES`, in bytes |
 | Changes of open transactions | A second pool of the same size | the same variable |
 | Buffer pool: pages read from disk | up to 128 MB, taken as pages are read | `--buffers`, in pages of 8 kB |
+| Packed pages: those that have left the buffer pool | nothing until the data files outgrow half of the free memory, then up to three quarters of that | `--packed-pages`: `auto`, `off` or MB |
 
 The first two are the ones that matter. **While a database fits in the
 snapshot pool and its scratch file together, readers and writers don't wait
@@ -135,6 +137,39 @@ needs more [fails with `53200`](query.md#memory) and the others go on.
 A connection that has been idle for 5 seconds gives back what its statements
 only left behind for the next one. `tests/bench/connections.py` measures what
 idle connections hold.
+
+## Data larger than memory
+
+Once the data files have more than half as many bytes as the machine has free
+memory (or its container has, if that is less), the server keeps the pages
+there that leave the buffer pool, packed: a page takes a tenth to nine tenths
+of its size, by what is in it. It then needs the disk less often than with the
+system's cache, which holds whole pages. `--packed-pages` takes:
+
+- `auto`, the default: up to three quarters of what is free, together with what
+  the pages take already, and never the last 256 MB. The server looks at
+  `MemAvailable` and at the container's limit twice a second. When other
+  programs take memory, it gives back the difference in the next half second.
+- a number: so many MB, whatever is free. Set it where the server
+  can't see how much it may use.
+- `off`: nothing. The system's cache is all there is, as in earlier versions.
+
+The limit covers all that the packed pages take. Beside it are a buffer of 1 MB
+for each thread that loads, of which there are at most eight, and 24 MB for
+each of the two scans that may read ahead at a time.
+
+While there is room, a few threads read what lies around the pages that
+sessions miss. They go by what a page and a sync of the log take with them and
+without: when either gets more than about a tenth slower, there are fewer
+threads, and in the end none. A thread waits up to 50 ms for a moment in which
+no commit waits for the disk. On disks where a read of 256 kB takes no longer
+than one of 8 kB, sessions read the neighbours themselves.
+
+After a start this memory is empty, and it fills as pages are read.
+
+Packing takes processor time, about 3 % in short transactions that change pages
+which the buffer pool can't hold. If the processors are the limit and not the
+disk although the data is larger than memory, compare with `off`.
 
 ## Shared reads
 
@@ -226,7 +261,7 @@ uses against the [compatibility list](compat.md).
 
 | Symptom | Look at |
 |---|---|
-| `cannot open DIR` at start | The rest of the line. `invalid control file magic or version` means that a newer build has written the directory |
+| `cannot open DIR` at start | The rest of the line. `database files are incompatible with server`, `invalid control file magic or version` and `wrong control file length` mean that a newer build has written the directory, or that the file is damaged. The first one [names the feature](wal.md#needed-features) that this build lacks |
 | Reads have become slow while others write | The database has outgrown the [snapshot pool and its scratch file](#memory) |
 | Statements hang | `wait_event_type = 'Lock'` in `pg_stat_activity`, and sessions `idle in transaction` |
 | `40001` or `40P01` errors | Expected under REPEATABLE READ, SERIALIZABLE or with deadlocks: run the transaction again |

@@ -65,6 +65,7 @@ mod snapshot;
 pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Seen, Sight, SnapshotGuard, TransactionId};
 mod temp;
 mod surveyor;
+mod keeper;
 mod vacuum;
 mod widths;
 pub use vacuum::Emptied;
@@ -75,6 +76,8 @@ mod tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]
+mod features_tests;
+#[cfg(test)]
 mod relay_tests;
 #[cfg(test)]
 mod renewals_tests;
@@ -82,8 +85,8 @@ mod renewals_tests;
 mod remake_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field};
-pub use wal::Feature;
 pub use storage::Tid;
+pub use wal::Feature;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
 use codec::Input;
@@ -135,12 +138,23 @@ pub struct Options {
     pub segment_size: u64,
     pub synchronous_commit: bool,
     pub checkpoint_bytes: u64,
+    pub packed: Keep,
+}
+
+/// How much memory pages may take that have left the buffer pool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    /// A share of what the machine has to spare, once the data doesn't fit.
+    Auto,
+    Off,
+    /// So many bytes.
+    Bytes(usize),
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options { frames: 256, segment_size: wal::DEFAULT_SEGMENT_SIZE,
-            synchronous_commit: true, checkpoint_bytes: DISTANCE }
+            synchronous_commit: true, checkpoint_bytes: DISTANCE, packed: Keep::Auto }
     }
 }
 
@@ -206,8 +220,6 @@ struct Shared {
     /// By the files of tables that `relay` wrote: the one that first had the
     /// addresses of their rows.
     origins: Mutex<BTreeMap<u32, u32>>,
-    /// The bits of the features in use.
-    features: AtomicU64,
 }
 
 impl Shared {
@@ -221,6 +233,13 @@ impl Shared {
 
     fn sync_base(&self) -> Result<(), SqlError> {
         File::open(format!("{}/base", self.dir)).and_then(|f| f.sync_all()).map_err(io)
+    }
+
+    /// See `Store::need`.
+    pub(crate) fn need(&self, feature: Feature) -> Result<(), SqlError> {
+        if self.wal.has(feature) { return Ok(()); }
+        if self.running.follows() { return Err(SqlError::new("55000", "recovery is in progress".to_string())); }
+        self.wal.need(feature)
     }
 
     /// Remove a relation's file. Startup removes it again if a power loss
@@ -327,7 +346,6 @@ impl Store {
             prepared: Mutex::default(),
             running: Arc::default(),
             origins: Mutex::default(),
-            features: AtomicU64::new(0),
         }), space: DEFAULT_SPACE };
         store.inner.running.reach(report.next_xid);
         store.inner.running.follow(received.is_some());
@@ -340,11 +358,11 @@ impl Store {
         if deferred || report.redone != 0 || report.replayed_clrs != 0 || report.in_flight != 0 || control.is_none() {
             store.checkpoint()?;
         } else if let Some(mut c) = control {
-            // Always republish in the current format (version 3). Earlier
-            // builds then refuse this directory instead of misreading it.
+            // Always republish, at least as version 3. Builds before that
+            // then refuse this directory instead of misreading it.
             c.clean_shutdown = false;
             c.commit_time = store.inner.wal.last_commit()?;
-            c.write(dir)?;
+            store.inner.wal.restart_from(&c)?;
         }
         eprintln!("store recovery analyzed={} redo={} undo={} clrs={} end={} us={}",
             report.analyzed, report.redone, report.undone, report.replayed_clrs,
@@ -388,23 +406,37 @@ impl Store {
         }
     }
 
-    /// Before the first record is logged that a server without the feature
-    /// can't read. Costs next to nothing once it is in use.
-    // Stand-in until the control file keeps the bits.
-    pub fn need(&self, feature: Feature) -> Result<(), SqlError> {
-        if !self.has(feature) { self.inner.features.fetch_or(feature.bit(), Ordering::Relaxed); }
-        Ok(())
-    }
-
-    /// Whether the cluster uses the feature.
-    pub fn has(&self, feature: Feature) -> bool { self.inner.features.load(Ordering::Relaxed) & feature.bit() != 0 }
-
     /// A handle whose transactions run in another database.
     pub fn in_space(&self, space: u32) -> Store {
         Store { inner: self.inner.clone(), space }
     }
 
     pub fn space(&self) -> u32 { self.space }
+
+    /// Whether data may have the form of this feature. One atomic read.
+    pub fn has(&self, feature: Feature) -> bool { self.inner.wal.has(feature) }
+
+    /// Call this before the first byte of a new form can reach the log or a
+    /// file: from then on only builds that know the form open the directory,
+    /// and go on with the log. Once the feature is set, this is one atomic
+    /// read. The first time it logs a record, syncs the log and replaces the
+    /// control file (three to four syncs), and returns when all of that is on
+    /// disk. There is no way back, not by a rollback either.
+    ///
+    /// A session may call it at any time, inside a transaction too, with or
+    /// without the installer lease, and while it holds locks on tables and
+    /// rows, the state of the store or a page: it takes only the locks of the
+    /// log, below which nobody takes others. But everyone who needs what the
+    /// caller holds waits for those syncs as well, so it is better called
+    /// before the lease. After an error, whatever it is, nothing may be written
+    /// in the new form. It is an error on a standby, which has a feature once
+    /// its primary has it, and for a feature that this build doesn't read
+    /// (`BUILT` in crates/wal/src/features.rs).
+    pub fn need(&self, feature: Feature) -> Result<(), SqlError> { self.inner.need(feature) }
+
+    /// The bits of all features in use, for a copy of the directory. Those
+    /// that the log sets later aren't in it.
+    pub fn needed(&self) -> u64 { self.inner.wal.needed() }
 
     /// Bytes of all relation files of a database, including pages
     /// awaiting a checkpoint. Readers may call it; it takes no writer.
