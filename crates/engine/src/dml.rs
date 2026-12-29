@@ -608,6 +608,25 @@ impl Engine {
                 }
             }
         }
+        if assignments.is_none() && from.is_empty() && tables.len() == 1 && !calls && !at && system == 0 && policy.is_none() && read.is_none()
+            && below.is_empty() && plan.spacious() {
+            if let Some(erasing) = events.erases(self,table,filter.as_ref())? {
+                self.finding(|| plan.settle(&execution,table))?;
+                if plan.whole() {
+                    let helpers = query::parallel::helpers(&execution,table,None);
+                    let tids = self.finding(|| erasing.find(&execution,&mut plan))?;
+                    if erasing.pays(self,tids.len())? {
+                        let tids = self.finding(|| erasing.lock(&execution,tids))?;
+                        let keys = erasing.keys();
+                        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                        let gone = self.finding(|| keys.lock(self,tids,helpers))?;
+                        events.erase(self,gone)?;
+                        return events.finish(self);
+                    }
+                    plan.found(tids);
+                }
+            }
+        }
         if assignments.is_none() && policy.is_none() && read.is_none() && below.is_empty() {
             // Nobody has to see the rest of a row to delete it.
             if let Some(mut own) = events.forgets(self,table) {

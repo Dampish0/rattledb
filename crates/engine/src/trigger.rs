@@ -5,6 +5,8 @@ use partitions::{Router,Spot};
 use plpgsql::{Trigger, Var};
 use std::sync::Arc;
 
+mod erasing;
+pub(super) use erasing::Erasing;
 mod filling;
 mod gather;
 mod removal;

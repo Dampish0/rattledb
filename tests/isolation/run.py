@@ -312,6 +312,7 @@ def schedules():
     yield from merges()
     yield from writers()
     yield from bulk_updates()
+    yield from bulk_deletes()
     yield from temporaries()
     yield from layers()
     yield from fires()
@@ -1464,6 +1465,62 @@ def bulk_updates():
         yield f"bulk-update/child/{label}", start + [("r", "insert into iso_child values(150)"), ("s", every), ("s", "commit"),
             ("r", "commit"), ("w", look)]
 
+
+
+def bulk_deletes():
+    """A DELETE of many rows locks them and their keys together. Others find
+    each of them locked, and it finds what others have."""
+    fill = ("create table iso_new(k int primary key, v int, note text); insert into iso_new select g, g, 'x' from generate_series(1,3000) g; "
+        "create index iso_new_v on iso_new(v)")
+    look = "select count(*),sum(k),sum(v),max(note) from iso_new"
+    near = "select k,v,note from iso_new where k between 748 and 752 or v=9000 order by k"
+    most, some = "delete from iso_new where k%10<>5", "delete from iso_new where v<2000 and k%10<>5"
+    end = [("w", look), ("w", near), ("w", "drop table iso_new")]
+    ones = {"value": "update iso_new set v=9000 where k=751", "text": "update iso_new set note='y' where k=751",
+            "key": "update iso_new set k=9000 where k=751", "gone": "delete from iso_new where k=751",
+            "locked": "select k from iso_new where k=751 for update", "shared": "select k from iso_new where k=751 for key share",
+            "again": "delete from iso_new where k=751; insert into iso_new values(751,9000,'z')",
+            "many": "update iso_new set note='y' where k between 700 and 760", "most": most}
+    others = {"free": "update iso_new set v=9000 where k=755", "new": "insert into iso_new values(9000,9000,'z')",
+              "skip": "select count(*),min(k) from (select k from iso_new for update skip locked) x",
+              "seen": "select count(*) from iso_new"}
+    later = {"value": "update iso_new set v=9000 where k=2001", "key": "update iso_new set k=9000 where k=2001", "gone": "delete from iso_new where k=2001",
+             "locked": "select k from iso_new where k=2001 for update", "many": "update iso_new set note='y' where k>1000",
+             "upsert": "insert into iso_new values(2001,9000,'z') on conflict(k) do update set v=9000",
+             "next": "update iso_new set note='y' where k=752"}
+    for label, level in (("rc", "begin"), ("rr", RR)):
+        start = [("w", fill), ("r", level), ("s", level), ("s", "select count(*) from iso_new")]
+        for decision in ("commit", "rollback"):
+            for name, first in ones.items():
+                for way, second in (("most", most), ("some", some)):
+                    yield f"bulk-delete/{way}/{name}/{label}/{decision}", start + [
+                        ("r", first), ("s", "@wait " + second), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+                yield f"bulk-delete/first/{name}/{label}/{decision}", start + [
+                    ("r", most), ("s", "@wait " + first), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            # Whoever has the row that it waits for still gets those behind it.
+            for name, sql in later.items():
+                yield f"bulk-delete/later/{name}/{label}/{decision}", start + [("r", "update iso_new set note='y' where k=751"), ("s", "@wait " + most),
+                    ("r", sql), ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            for key in (751, 755):
+                step = [("s", f"insert into iso_new values({key},9000,'z')")] if key == 755 else [
+                    ("s", f"@wait insert into iso_new values({key},9000,'z')"), ("r", decision), ("s", "@drain")]
+                yield f"bulk-delete/insert/{key}/{label}/{decision}", start + [("r", most)] + step + [("s", "commit")] + (
+                    [("r", decision)] if key == 755 else []) + end
+            for name, sql in others.items():
+                yield f"bulk-delete/beside/{name}/{label}/{decision}", start + [("r", most), ("s", sql), ("s", "commit"), ("r", decision)] + end
+            # A savepoint gives all of them up, and what was locked before stays.
+            yield f"bulk-delete/savepoint/{label}/{decision}", start + [("r", "update iso_new set v=v where k=1"), ("r", "savepoint a"), ("r", most),
+                ("r", "rollback to a"), ("s", "delete from iso_new where k=751"), ("s", "@wait delete from iso_new where k=1"),
+                ("r", decision), ("s", "@drain"), ("s", "commit")] + end
+            # A row that somebody waits for is free after a savepoint, too.
+            yield f"bulk-delete/given-back/{label}/{decision}", start + [("r", "savepoint a"), ("r", most),
+                ("s", "@wait delete from iso_new where k=751"), ("r", "rollback to a"), ("s", "@drain"), ("s", decision), ("r", most), ("r", "commit")] + end
+        yield f"bulk-delete/deadlock/{label}", start + [("r", "delete from iso_new where k<=1500"), ("s", "delete from iso_new where k>1500"),
+            ("r", "@wait delete from iso_new where k>1500"), ("s", "delete from iso_new where k<=1500"), ("s", "rollback"), ("r", "@drain"),
+            ("r", "commit")] + end
+    # The insert of a key that refers to a row waits for it, but that DELETE goes row by row.
+    yield "bulk-delete/child", [("w", fill), ("w", "create table iso_new2(k int references iso_new)"), ("r", "begin"), ("r", most),
+        ("s", "@wait insert into iso_new2 values(751)"), ("r", "commit"), ("s", "@drain"), ("w", "drop table iso_new2")] + end
 
 
 def temporaries():

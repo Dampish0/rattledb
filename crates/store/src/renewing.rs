@@ -112,7 +112,7 @@ impl Files {
                 // It changes one row.
                 if !*insert { self.lose(*rel); }
             }
-            Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Drop(rel) => {
+            Change::Rewrite(rel, ..) | Change::Renew(rel, _) | Change::Erase(rel, _) | Change::Drop(rel) => {
                 self.touched.insert(*rel);
                 self.lose(*rel);
             }

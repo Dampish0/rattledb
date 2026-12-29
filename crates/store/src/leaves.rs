@@ -103,6 +103,8 @@ pub(crate) trait Entry: Clone {
     /// About where the key with the head `x` is among `n` entries, if the last
     /// one has the head `hi` and the one before the first has `lo`.
     fn guess(lo: u64, hi: u64, n: usize, x: u64) -> usize;
+    /// Where the row is that it stands for.
+    fn address(&self) -> Tid;
     /// Have the same bytes in another buffer.
     fn put(&mut self, bytes: Bytes);
     fn write(&self, out: &mut Vec<u8>);
@@ -183,6 +185,7 @@ impl Entry for RowEntry {
         let place = (x >> 16).saturating_sub(first).saturating_mul(each).saturating_add(x & 0xffff);
         place.saturating_sub(slot).saturating_sub(1) as usize
     }
+    fn address(&self) -> Tid { self.0 }
     fn put(&mut self, bytes: Bytes) { self.1.2 = bytes; }
     fn write(&self, out: &mut Vec<u8>) {
         let (slot,version,bytes) = &self.1;
@@ -210,6 +213,7 @@ impl Entry for PairEntry {
     fn head(key: &(Key,Tid)) -> u64 { key.0.head() }
     #[inline]
     fn guess(lo: u64, hi: u64, n: usize, x: u64) -> usize { between(lo,hi,n,x).saturating_sub(1) }
+    fn address(&self) -> Tid { self.0.1 }
     fn put(&mut self, bytes: Bytes) { self.0.0 = Key::There(bytes); }
     fn write(&self, out: &mut Vec<u8>) {
         put_bytes(out,self.0.0.as_slice());
@@ -2012,6 +2016,58 @@ impl<T: Entry> Pages<T> {
         Ok(weight)
     }
 
+    /// What is left of the twigs in part `part` of `of` without the entries
+    /// that lead to rows in `gone`. Those that lose none stay as they are.
+    pub(crate) fn thinned(&self, gone: &crate::erasures::Marks, part: usize, of: usize, home: &Home) -> Result<Thinned<T>,SqlError> {
+        let all = self.twigs.len();
+        let edge = |n: usize| if n >= of { all } else { all.saturating_mul(n) / of.max(1) };
+        let mut left = Thinned { twigs: Vec::new(), leaves: Vec::new(), items: Vec::new(), bytes: 0, newest: 0, count: 0, weight: 0 };
+        for i in edge(part)..edge(part.saturating_add(1)) {
+            let twig = self.twigs.at(i).ok_or_else(corrupt)?;
+            let mut loaded = Vec::with_capacity(twig.leaves.len());
+            let before = left.count;
+            for leaf in twig.leaves.all() {
+                let items = Leaf::load(&leaf,false)?;
+                let mut lost = 0usize;
+                for e in items.iter() {
+                    if !gone.has(e.address()) { continue; }
+                    lost = lost.saturating_add(1);
+                    left.weight = left.weight.saturating_add(e.weight());
+                }
+                left.count = left.count.saturating_add(lost);
+                loaded.push((leaf,items,lost));
+            }
+            if left.count == before {
+                left.close(home)?;
+                left.twigs.push(twig.clone());
+                continue;
+            }
+            for (leaf,items,lost) in loaded {
+                if lost == items.len() { continue; }
+                if lost == 0 {
+                    left.fill(home)?;
+                    left.leaf(leaf,home)?;
+                    continue;
+                }
+                left.newest = if left.items.is_empty() { leaf.newest } else { left.newest.max(leaf.newest) };
+                for e in items.iter() { if !gone.has(e.address()) { left.keep(e,home)?; } }
+            }
+        }
+        left.close(home)?;
+        Ok(left)
+    }
+
+    /// Have what `thinned` left of all parts, in their order. Only for a
+    /// private set, of which nothing is ever handed out.
+    pub(crate) fn rejoin(&mut self, parts: Vec<Thinned<T>>, home: &Home) -> Result<(),SqlError> {
+        if home.cache.is_some() { return Err(corrupt()); }
+        self.made.clear();
+        let mut twigs = Vec::with_capacity(self.twigs.len());
+        for part in parts { twigs.extend(part.twigs); }
+        self.twigs = Arc::new(List::of(twigs));
+        Ok(())
+    }
+
     /// Add a leaf behind all others.
     fn append(&mut self, leaf: Leaf<T>) -> Result<(),SqlError> {
         self.made.push(leaf.last.clone());
@@ -2052,6 +2108,58 @@ impl<T: Entry> Pages<T> {
             let Some(leaf) = self.page(&key) else { continue; };
             if !leaf.entered.swap(true,Ordering::Relaxed) { cache.enter(T::hold(leaf)); }
         }
+    }
+}
+
+/// What is left of some pages without many of their entries.
+pub(crate) struct Thinned<T: Entry> {
+    twigs: Vec<Arc<Twig<T>>>,
+    /// Leaves for the next twig, and entries for the next leaf, what they
+    /// weigh and the latest version that they may have.
+    leaves: Vec<Arc<Leaf<T>>>,
+    items: Vec<T>,
+    bytes: usize,
+    newest: u64,
+    /// How many entries went, and what they weighed.
+    pub(crate) count: usize,
+    pub(crate) weight: usize,
+}
+
+impl<T: Entry> Thinned<T> {
+    fn keep(&mut self, e: &T, home: &Home) -> Result<(),SqlError> {
+        let weight = e.weight();
+        // Like leaves that are divided, they get some room.
+        if self.items.len() >= ENTRIES / 4 * 3 || self.bytes.saturating_add(weight) > BYTES { self.fill(home)?; }
+        self.bytes = self.bytes.saturating_add(weight);
+        self.items.push(e.clone());
+        Ok(())
+    }
+
+    /// The entries so far are a leaf.
+    fn fill(&mut self, home: &Home) -> Result<(),SqlError> {
+        if self.items.is_empty() { return Ok(()); }
+        self.bytes = 0;
+        let items = std::mem::replace(&mut self.items,Vec::with_capacity(ENTRIES / 4 * 3));
+        let leaf = Leaf::new(items,self.newest,home)?;
+        self.leaf(Arc::new(leaf),home)
+    }
+
+    fn leaf(&mut self, leaf: Arc<Leaf<T>>, home: &Home) -> Result<(),SqlError> {
+        self.leaves.push(leaf);
+        if self.leaves.len() >= LEAVES / 4 * 3 { self.bind(home)?; }
+        Ok(())
+    }
+
+    /// The leaves so far are a twig.
+    fn bind(&mut self, home: &Home) -> Result<(),SqlError> {
+        if self.leaves.is_empty() { return Ok(()); }
+        self.twigs.push(Arc::new(Twig::new(std::mem::take(&mut self.leaves),&home.meter)?));
+        Ok(())
+    }
+
+    fn close(&mut self, home: &Home) -> Result<(),SqlError> {
+        self.fill(home)?;
+        self.bind(home)
     }
 }
 

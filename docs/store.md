@@ -188,6 +188,14 @@ that left it: undo goes backwards, and finds room for them only when the others
 are as short as before. PREPARE TRANSACTION spells the edit
 out row by row, so its format is the same as before.
 
+A DELETE of a large part of a table is one edit as well (`Txn::erase_rows`,
+`erasures.rs`). It has the addresses of the rows, a bitmap of them, and the image that
+still has the rows, from which their keys can be read if anybody needs one. A private set
+drops the rows and all index entries that lead to them by address: several threads go
+through a part of the leaves each, keep those that lose nothing, and pack what is left of
+the others. At COMMIT the table mostly gets a new file, as above; otherwise the rows leave
+page by page. PREPARE TRANSACTION spells this edit out, too.
+
 An UPDATE that gives all rows the same value in a column that they don't hold yet
 changes only the table's definition ([dml](dml.md#the-same-value-in-a-new-column)).
 For that it has to know which rows are longer (`widths.rs`). ADD COLUMN notes on
