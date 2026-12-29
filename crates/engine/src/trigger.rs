@@ -5,10 +5,12 @@ use partitions::{Router,Spot};
 use plpgsql::{Trigger, Var};
 use std::sync::Arc;
 
+mod filling;
 mod gather;
 mod removal;
 mod renewal;
 pub(super) use renewal::Renewal;
+pub(super) use filling::Fill;
 pub(super) use gather::settled;
 pub use gather::ROWS as COPY_ROWS;
 mod ready;
@@ -828,11 +830,11 @@ impl Events {
                 (Some(id),Some(prev),Some(row)) => {
                     // Only a key that is NOT VALID has rows that were never checked.
                     fresh = table.rules.iter().any(|r| !r.valid && matches!(r.test,constraints::Test::Foreign(_)))
-                        && tx.stamp(table.oid,id)? == tx.row_xid()?;
+                        && system_columns::xmin(tx,table,id)? == tx.row_xid()?;
                     Some(table.update(tx,db,id,prev,row,visible)?)
                 }
                 (Some(id),Some(prev),None) => {
-                    if system != 0 { removed = Some(tx.stamp(table.oid,id)?); }
+                    if system != 0 { removed = Some(system_columns::xmin(tx,table,id)?); }
                     table.delete(tx,db,id,prev)?;
                     None
                 }

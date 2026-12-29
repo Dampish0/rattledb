@@ -2,6 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "storage",
+    # The times in loader.rs, which are constants, need it.
+    const_eval = True,
     visibility = ["//visibility:public"],
     deps = [
         "//crates/crc32c",

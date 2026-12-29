@@ -173,6 +173,9 @@ fn unknown(name: &str) -> SqlError {
 impl Cursors {
     fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    /// Whether one is open.
+    pub(super) fn any(&self) -> bool { !self.0.unused() && !self.lock().open.is_empty() }
+
     pub fn contains(&self, name: &str) -> bool { !self.0.unused() && self.lock().open.contains_key(name) }
 
     pub fn columns(&self, name: &str) -> Option<Vec<Column>> {

@@ -39,6 +39,11 @@ pub struct Found {
     instead: Packed,
 }
 
+impl Found {
+    /// Rows that nobody else could change meanwhile.
+    pub(super) fn of(packed: Packed) -> Found { Found { packed: vec![packed], except: BTreeSet::new(), instead: Packed::default() } }
+}
+
 impl Events {
     /// Whether an UPDATE of these columns can go this way. Returns the checks
     /// of the table then, and the new values, of which those are computed that
@@ -131,9 +136,11 @@ impl<'a> Renewal<'a> {
         match self.made(engine,self.table.completed(row),&[])? { Some(new) => keep(engine,own,tid,&new), None => Ok(()) }
     }
 
+    pub(super) fn table(&self) -> &'a Table { self.table }
+
     /// Put the values of the SET list into a row, which goes on with those of
     /// FROM. None if the filter is against it. The columns `idle` weren't read.
-    fn made(&self, engine: &Execution, mut row: Row, idle: &[bool]) -> Result<Option<Row>,SqlError> {
+    pub(super) fn made(&self, engine: &Execution, mut row: Row, idle: &[bool]) -> Result<Option<Row>,SqlError> {
         if let Some(f) = self.filter { if !holds(engine,f,&row,&[])? { return Ok(None); } }
         // All of them read the old row.
         let mut new = Vec::with_capacity(self.values.len());
@@ -223,7 +230,7 @@ impl<'a> Renewal<'a> {
 }
 
 /// Encode a row, and count what it takes.
-fn keep(engine: &Execution, packed: &mut Packed, tid: Tid, row: &Row) -> Result<(),SqlError> {
+pub(super) fn keep(engine: &Execution, packed: &mut Packed, tid: Tid, row: &Row) -> Result<(),SqlError> {
     let size = packed.push(tid,row)?;
     engine.engine.memory.add(size.saturating_add(ENTRY))
 }

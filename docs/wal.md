@@ -32,6 +32,7 @@ flags u8, xid u64 (zero for system changes), prev_lsn u64. Bodies follow.
 | 7 CommitAt | v2 commit, u64 microseconds since 2000-01-01 UTC |
 | 8 RestorePoint | v1 marker, 1 to 63 UTF-8 bytes, xid zero |
 | 9 Padding | v1 switch filler, zero bytes to frame end, xid zero |
+| 10 Needs | u64, the bits of the [features](#needed-features) that the log and the files may use from here on, xid zero |
 
 Tag 2 remains readable and has no timestamp. Store writers now emit tag
 7. Upgrade all nodes together before writing these records. Old readers
@@ -39,7 +40,7 @@ reject the new tags with 0A000. No catalog version changes; control
 moved to version 2 (below).
 The [archive and backup formats](backup.md) wrap this same byte stream.
 
-Unknown tags with valid CRCs fail startup. Reserve 10 through 255. A bad CRC,
+Unknown tags with valid CRCs fail startup. Reserve 11 through 255. A bad CRC,
 impossible length, short read or zero header ends the valid prefix. I/O errors
 propagate. A published checkpoint must be present and intact. Startup trusts
 the prefix made durable by that checkpoint. The writer truncates the partial
@@ -136,8 +137,9 @@ The server's usual checkpoint isn't one of these: see below.
    time of the last commit through the checkpoint, so archive recovery can
    refuse time targets before a backup's end. The WAL writer tracks it from
    that value and the records after it. The flag is advisory. Only set it via
-   `Control::write` after quiescing and syncing everything. Clear before
-   accepting writes. Recovery always checks WAL regardless of the flag.
+   `Wal::restart_from` after quiescing and syncing everything. Clear before
+   accepting writes. While a `Wal` is open, only it writes the file, so that
+   nobody loses the needed features. Recovery always checks WAL regardless of the flag.
 
 The server has a thread for checkpoints, one for each 1 GiB of WAL
 (`Store::tend`; `--checkpoint-distance` sets another amount):
@@ -190,9 +192,14 @@ Version 3 has the version 2 layout and marks the multi-database format
 the catalog may hold tags 200 and 201. No WAL record changed; database
 membership travels in ordinary system heap page records.
 
-Upgrade: this build reads all three versions, treats a version 1 commit
-time as unknown and rewrites control as version 3 at every start, before
-accepting writes. The first start of a version 1 or 2 directory moves its
+Version 4 has the same bytes 0-32, then the needed features as u64 (33-40),
+the noted features as u64 (41-48) and CRC32C over bytes 0-48 (53 bytes). It is
+written only when one of the two isn't zero. Until then the file is version 3,
+byte for byte as before, and 0.6.0 opens the directory.
+
+Upgrade: this build reads all four versions, treats a version 1 commit
+time as unknown and rewrites control as version 3, or 4 with features, at
+every start, before accepting writes. The first start of a version 1 or 2 directory moves its
 single database to database `rattledb` (OID 16384, as the old build
 reported) by rewriting its system heap rows in one WAL-logged
 transaction, and creates template1, template0 and postgres beside it
@@ -202,6 +209,50 @@ version 1 builds reject a 37-byte control file ("wrong control file
 length"), instead of opening a directory whose catalog, archive, backup or
 WAL state they cannot honour. Restore an earlier build only from a backup
 taken by that build.
+
+### Needed features
+
+A new form of data gets a bit, not a new version of the control file. The bits
+are `Feature` in `crates/wal/src/features.rs`:
+
+| Bit | Feature | Read by this build |
+| --- | --- | --- |
+| 0 | fills: values that an UPDATE gave a column [without writing the rows](dml.md#the-same-value-in-a-new-column) | yes, since the first such UPDATE |
+| 1 | [packed long values](store.md#packed-values) | yes, since the first long value that saves an eighth of its room |
+| 2 | [short time keys](indexes.md#short-keys-of-dates-and-times) in indexes | yes, since the first index on a date or time that 0.7.0 builds |
+| 3 | packed page images in the log | no |
+
+Before the first byte of a new form can reach the log or a file, the writer
+calls `Store::need`. The first call for a feature takes these steps, and later
+ones read one atomic:
+
+1. Log tag 10 with the bit, and sync the log.
+2. Replace the control file by one that has the bit: temporary file, sync,
+   rename, sync of the directory.
+3. Return. Only now may something use the form.
+
+A server that is killed between 1 and 2 finds the record when it starts and
+does step 2 then. In that case, or if the caller rolls back, the directory has
+a bit that nothing uses, which harms nothing. Bits are never taken back. A
+checkpoint waits for a running `need`, so a record that recovery no longer
+reads always has its bit in the file.
+
+* A standby writes the bit to its own control file as soon as the record is in
+  its log, before it changes a page. `Store::need` is an error there (55000).
+* A base backup has the bits from before its start in its control file, and those
+  that are set while it is copied in its log. Recovery from an archive has a
+  bit only if it passes the record.
+* A build that lacks a needed feature refuses the directory, the log and the
+  backup with 55000, `database files are incompatible with server`. The detail
+  names the bits, and nothing has been changed. It says the same of a
+  control file with a version after 4.
+* The noted features are for derived data that may be missing or stale. A build that
+  doesn't know one opens the directory, but clears the bit on disk before it
+  changes anything else. There is none yet.
+
+0.6.0 refuses a version 4 file with `wrong control file length`, and a
+log with tag 10 with `unknown WAL record type 10`. As a standby it stops at the
+record and keeps what it has. So upgrade the standbys before the primary.
 
 The records of runs of rows and pairs ([row store](store.md)) are new in
 0.5.0. They travel inside Logical and PageRedo records, whose format stays the

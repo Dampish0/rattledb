@@ -17,6 +17,7 @@ mod slots;
 mod settle;
 mod group;
 mod surveyor;
+mod keeper;
 mod verdicts;
 mod views;
 mod repeated;
@@ -75,9 +76,18 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 /// gets a thread with a large stack only once it has logged in.
 const LOGIN_STACK: usize = 2 * 1024 * 1024;
 
+/// An error with its detail and hint, in lines of their own.
+fn explained(e: &SqlError) -> String {
+    let mut text = e.message.clone();
+    for (name, more) in [("DETAIL", &e.detail), ("HINT", &e.hint)] {
+        if let Some(more) = more { text.push_str(&format!("\n{}:  {}", name, more)); }
+    }
+    text
+}
+
 fn usage() -> ! {
     eprintln!("usage: rattled --data DIR [--buffers N] [--listen ADDRESS:PORT] [--socket-dir DIR] [--hba FILE] [--users FILE] [--authentication-timeout SECONDS] [--max-prepared-transactions N]");
-    eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB] [--shared-reads off|cpu]");
+    eprintln!("       [--max-connections N] [--autovacuum on|off] [--checkpoint-distance MB] [--shared-reads off|cpu] [--packed-pages auto|off|MB]");
     eprintln!("       [--tls-cert FILE --tls-key FILE] [--ssl on|off] [--ssl-min-protocol-version TLSv1.3] [--ssl-ciphers LIST]");
     eprintln!("       [--proxy-protocol-from CIDR[,CIDR]]");
     eprintln!("       [--standby-of HOST:PORT|DIR:PORT] [--slot NAME] [--replication-user USER] [--sync-standbys N] [--max-slot-wal-keep MB]");
@@ -139,6 +149,7 @@ fn main() {
     let mut autovacuum_on = None;
     let mut sharing = None;
     let mut distance = None;
+    let mut packed = None;
     while let Some(flag) = args.next() {
         let value = match args.next() {
             Some(value) => value,
@@ -160,6 +171,12 @@ fn main() {
                 Ok(n) if n >= 16 && n <= 1048576 => distance = n.checked_mul(1048576),
                 _ => usage(),
             },
+            "--packed-pages" if packed.is_none() => packed = Some(match (value.as_str(), value.parse::<usize>()) {
+                ("auto", _) => store::Keep::Auto,
+                ("off", _) | (_, Ok(0)) => store::Keep::Off,
+                (_, Ok(n)) if n <= 1 << 26 => store::Keep::Bytes(n.saturating_mul(1048576)),
+                _ => usage(),
+            }),
             "--from" if backup && source.is_none() => source = Some(value),
             "--wal-archive" if archive.is_none() && !value.is_empty() => archive = Some(value),
             "--restore-from" if restore.is_none() && !value.is_empty() => restore = Some(value),
@@ -225,7 +242,7 @@ fn main() {
     if backup {
         let address = match source { Some(s) => s, None => usage() };
         if let Err(e) = repl::basebackup(&address, &dir) {
-            eprintln!("rattled: base backup failed: {} {}", e.code, e.message);
+            eprintln!("rattled: base backup failed: {} {}", e.code, explained(&e));
             std::process::exit(1);
         }
         return;
@@ -255,6 +272,7 @@ fn main() {
     // 128 MB, like PostgreSQL and as SHOW shared_buffers says.
     options.frames = frames.unwrap_or(16384);
     if let Some(n) = distance { options.checkpoint_bytes = n; }
+    if let Some(packed) = packed { options.packed = packed; }
     let listen = listen.unwrap_or_else(|| String::from(DEFAULT_LISTEN));
     let config = match config::Config::load(Arc::clone(&security), hba, users, timeout.unwrap_or(60)) {
         Ok(config) => Arc::new(config),
@@ -291,7 +309,7 @@ fn main() {
     let engine = match opened {
         Ok(shared) => Arc::new(shared),
         Err(e) => {
-            eprintln!("rattled: cannot open {}: {} {}", dir, e.code, e.message);
+            eprintln!("rattled: cannot open {}: {} {}", dir, e.code, explained(&e));
             std::process::exit(1);
         }
     };
@@ -383,6 +401,10 @@ fn main() {
     }
     if let Err(e) = surveyor::start(engine.clone()) {
         eprintln!("rattled: cannot start the thread that looks for room in tables: {}", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = keeper::start(engine.clone()) {
+        eprintln!("rattled: cannot start the thread that keeps pages in memory: {}", e);
         std::process::exit(1);
     }
     if let Err(e) = checkpointer::start(engine.clone()) {

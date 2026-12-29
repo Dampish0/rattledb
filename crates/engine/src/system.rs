@@ -492,7 +492,7 @@ impl Engine {
                 for (n,c) in t.columns.iter().enumerate() {
                     let ty = wire(t.oid,column_number(n)).map_or(0,|w| w.0);
                     let c = ColumnDef { not_null: own::required(kind,&t.name,&c.name,ty),..c.clone() };
-                    attribute(self,&mut rows,t.oid,n,&c,false,self.column_lineage(t,&c.name),t.missing_value(n));
+                    attribute(self,&mut rows,t.oid,n,&c,false,self.column_lineage(t,&c.name),t.shown_missing(n));
                 }
                 if kind == "r" { physical::system_columns(&mut rows,t.oid); }
             }
@@ -525,7 +525,7 @@ impl Engine {
                 }
                 "pg_attribute" if !rows.takes_id("attrelid",t.oid) => {}
                 "pg_attribute" => {
-                    for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.missing_value(n)); }
+                    for (n,c) in t.columns.iter().enumerate() { attribute(self,&mut rows,t.oid,n,c,false,self.column_lineage(t,&c.name),t.shown_missing(n)); }
                     if t.kind() != "view" { physical::system_columns(&mut rows,t.oid); }
                 }
                 "pg_attrdef" if !rows.takes_id("adrelid",t.oid) => {}

@@ -342,6 +342,28 @@ Older servers read tag 220 as an unknown table version and refuse the data
 directory with `XX001 invalid table definition in rattleDB catalog`, rather
 than misreading it.
 
+### Short keys of dates and times
+
+A B-tree index has 4 bytes for a `date` and 8 for a `time`, `timestamp` or
+`timestamptz` since 0.7.0, instead of 16 ([btree](btree.md#layout-and-latches)).
+With 1,000,000 rows, an index on a `timestamptz` takes 19 bytes for each entry
+instead of 28, and one on a `date` 15 instead of 28. `CREATE INDEX` took a
+quarter and half less time there, and lookups as long as before.
+
+- An index keeps the form that it was built with. `CREATE INDEX`, a new
+  constraint, `REINDEX` and `ALTER COLUMN TYPE` build it in the short one.
+  `VACUUM FULL`, `TRUNCATE`, `CLUSTER` and a start of the server don't change it.
+- Old and new indexes work side by side: in one table, across a foreign key,
+  and in a partition and its parent.
+- 0.6.0 can't read the short form. So the first such index sets the needed
+  feature 2 in the control file ([wal](wal.md#needed-features)), and from
+  then on 0.6.0 refuses the directory, even if the statement is rolled back.
+  A directory without such an index stays open to it. After an upgrade, `REINDEX`
+  the indexes on dates and times once you don't want to go back.
+- Indexes of temporary tables are in memory only and have the long form. So
+  have the other access methods, `interval` and `timetz`.
+- In the table's record, 4 in the byte for descending order says that a key is short.
+
 ## Maintenance statements
 
 `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and `REINDEX

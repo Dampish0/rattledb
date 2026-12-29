@@ -64,7 +64,7 @@ impl BufferPool {
         }
         // Before the file is read: a page stays listed until it is written.
         let present = self.present(rel, first, end);
-        let bytes = self.files().read_run(rel, first, count)?;
+        let bytes = self.files().read_run(rel, first, count, false)?;
         for n in present { held.insert(n, Box::new(*self.pin_read(rel, n)?.page()?)); }
         Ok(Copied { files: self.files().clone(), rel, first, bytes, held })
     }

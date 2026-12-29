@@ -137,7 +137,7 @@ fn ordering_properties() {
     for ty in [Type::Bool, Type::Int4, Type::Int8, Type::Float8, Type::Numeric, Type::Text, Type::Varchar] {
         for desc in [false, true] {
             for nulls_first in [false, true] {
-                let col = Column { ty, desc, nulls_first };
+                let col = Column { ty, desc, nulls_first, short: false };
                 for _ in 0..1000 {
                     let a = value(ty, &mut seed);
                     let b = value(ty, &mut seed);
@@ -1134,15 +1134,15 @@ fn interrupted_extensions() {
 fn whole_numbers_encode_alike() {
     for (ty, make) in [(Type::Int2, (|n: i64| i16::try_from(n).ok().map(Value::Int2)) as fn(i64) -> Option<Value>),
         (Type::Int4, |n| i32::try_from(n).ok().map(Value::Int4)), (Type::Int8, |n| Some(Value::Int8(n)))] {
-        let column = Column { ty, desc: false, nulls_first: false };
+        let column = Column { ty, desc: false, nulls_first: false, short: false };
         for n in [0i64, 1, -1, 255, 256, -32768, 32767, 32768, i32::MIN as i64, i32::MAX as i64, 1 << 31, i64::MIN, i64::MAX] {
             let short = whole(&column, n).map(|(key, size)| key.get(..size).unwrap_or(&[]).to_vec());
             let usual = make(n).and_then(|v| encode(&[column], &[v]).ok());
             assert!(short == usual, "{}", n);
         }
-        assert!(whole(&Column { ty, desc: true, nulls_first: false }, 1).is_none());
+        assert!(whole(&Column { ty, desc: true, nulls_first: false, short: false }, 1).is_none());
     }
-    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false }, 1).is_none());
+    assert!(whole(&Column { ty: Type::Text, desc: false, nulls_first: false, short: false }, 1).is_none());
 }
 
 /// `hint` finds what `lookup` does, on every level and for a part of the key.
@@ -1166,4 +1166,104 @@ fn hints_are_the_first_rows_of_a_key() {
         assert!(tree.hint(&whole, 8).unwrap() == vec![of(1)]);
     }
     assert!(tree.hint(&first(5000), 8).unwrap().is_empty());
+}
+
+/// Dates and times over their whole range, with both infinities, times near
+/// each other, and NULL.
+fn moment(ty: Type, seed: &mut u64) -> Value {
+    let kind = match ty {
+        Type::Date => types::TimeKind::Date, Type::Time => types::TimeKind::Time,
+        Type::Timestamp => types::TimeKind::Timestamp, _ => types::TimeKind::Timestamptz,
+    };
+    let n = random(seed);
+    if n % 16 == 0 { return Value::Null; }
+    let wide = (random(seed) >> (random(seed) % 56)) as i64;
+    let n = match (n % 16, ty) {
+        (1, Type::Time) => 0,
+        (2, Type::Time) => 86_400_000_000,
+        (_, Type::Time) => wide.wrapping_abs().checked_rem(86_400_000_001).unwrap_or(0).max(0),
+        (1, Type::Date) => i32::MIN as i64,
+        (2, Type::Date) => i32::MAX as i64,
+        (_, Type::Date) => if n % 2 == 0 { wide % 2_000_000 } else { wide % 300 },
+        (1, _) => i64::MIN,
+        (2, _) => i64::MAX,
+        _ => wide % 200_000_000_000_000_000,
+    };
+    let bytes = if ty == Type::Date { (n as i32).to_be_bytes().to_vec() } else { n.to_be_bytes().to_vec() };
+    Value::Temporal(types::Temporal::recv(kind, &bytes).unwrap())
+}
+
+/// The short keys of dates and times come in the order of the values and in
+/// that of the long keys, whatever stands beside them.
+#[test]
+fn short_times_sort_as_long_ones() {
+    let mut seed = 4242;
+    for (ty, size) in [(Type::Date, 4), (Type::Time, 8), (Type::Timestamp, 8), (Type::Timestamptz, 8)] {
+        for form in 0..4u8 {
+            let (Some(long), Some(short)) = (Column::formed(ty, form), Column::formed(ty, form | 4)) else { panic!("no column") };
+            assert!(short.short && !long.short && short.sorts_as(&long) && short.form() == form | 4);
+            let beside = Column::new(Type::Text, form & 1 != 0);
+            for _ in 0..3000 {
+                let (a, b) = (moment(ty, &mut seed), moment(ty, &mut seed));
+                let ord = match (&a, &b) {
+                    (Value::Temporal(x), Value::Temporal(y)) => if form & 1 != 0 { y.cmp(x) } else { x.cmp(y) },
+                    _ => { let ord = a.is_null().cmp(&b.is_null()); if form & 2 != 0 { ord.reverse() } else { ord } }
+                };
+                let key = |c: Column, v: &Value| encode(&[c], std::slice::from_ref(v)).unwrap();
+                assert!(key(short, &a).len() == if a.is_null() { 1 } else { size + 1 } && key(long, &a).len() == if a.is_null() { 1 } else { 17 });
+                assert!(key(short, &a).cmp(&key(short, &b)) == ord && key(long, &a).cmp(&key(long, &b)) == ord);
+                // In front of another column, between two, and behind one.
+                let (s, t) = (value(Type::Text, &mut seed), value(Type::Text, &mut seed));
+                let row = |c: Column, v: &Value, s: &Value| encode(&[beside, c, beside], &[s.clone(), v.clone(), s.clone()]).unwrap();
+                assert!(row(short, &a, &s).cmp(&row(short, &b, &t)) == row(long, &a, &s).cmp(&row(long, &b, &t)));
+                assert!(row(short, &a, &s).cmp(&row(short, &b, &s)) == ord);
+                // The key of the first columns starts that of all.
+                assert!(row(short, &a, &s).starts_with(&encode(&[beside, short], &[s.clone(), a.clone()]).unwrap()));
+                // As an index build makes it from the bytes of a stored row.
+                let Value::Temporal(t) = &a else { continue };
+                let sent = t.send();
+                let plain = match ty {
+                    Type::Date => Plain::Date(i32::from_be_bytes(sent.as_slice().try_into().unwrap())),
+                    _ => Plain::Stamp(ty, i64::from_be_bytes(sent.as_slice().try_into().unwrap())),
+                };
+                let mut out = vec![9];
+                assert!(plain_onto(&mut out, &short, &plain) && out.get(1..) == Some(key(short, &a).as_slice()));
+                assert!(!plain_onto(&mut out, &long, &plain) && !plain_onto(&mut out, &Column::new(Type::Int8, false), &plain));
+            }
+        }
+    }
+}
+
+/// Only times have the short form, and a tree opens only in its own.
+#[test]
+fn the_form_of_the_keys_is_part_of_the_signature() {
+    for ty in [Type::Int8, Type::Interval, Type::Timetz, Type::Text] {
+        assert!(!Column::shortens(ty) && Column::formed(ty, 3).is_some() && (4..=255).all(|n| Column::formed(ty, n).is_none()));
+        let mut bad = spec(ty, false);
+        bad.columns = vec![Column { ty, desc: false, nulls_first: false, short: true }];
+        assert!(bad.signature().is_err());
+    }
+    assert!((8..=255).all(|n| Column::formed(Type::Date, n).is_none()));
+    let long = spec(Type::Timestamp, false);
+    let mut short = long.clone();
+    short.columns = vec![Column { ty: Type::Timestamp, desc: false, nulls_first: false, short: true }];
+    let mut seed = 7;
+    for (name, own, other) in [("short_times", &short, &long), ("long_times", &long, &short)] {
+        let log = Arc::new(Log(Mutex::new(Vec::new())));
+        let pool = pool(name, 64, log.clone());
+        let tree = Btree::create(pool.clone(), 1, own.clone()).unwrap();
+        let mut append = |r, n, op: &BtreeOp| log.append(r, n, op);
+        let mut all = Vec::new();
+        for n in 0..3000u32 {
+            let v = moment(Type::Timestamp, &mut seed);
+            tree.insert(std::slice::from_ref(&v), (n, 1), &mut append).unwrap();
+            all.push((own.key(&[v]).unwrap(), (n, 1u16)));
+        }
+        all.sort();
+        assert!(scan(&tree, Unbounded, Unbounded, Forward) == all.iter().map(|p| p.1).collect::<Vec<_>>());
+        assert!(tree.check().is_ok());
+        drop(tree);
+        assert!(Btree::open(pool.clone(), 1, other.clone()).is_err());
+        assert!(Btree::open(pool, 1, own.clone()).is_ok());
+    }
 }

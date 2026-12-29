@@ -606,6 +606,9 @@ if __name__ == "__main__":
         out_of_order()
     if mode in ("local", "databases", "all"):
         databases()
+    if mode in ("local", "features", "all"):
+        import features
+        features.main()
     if mode in ("clients", "relay", "all"):
         if os.name == "nt":
             remote()

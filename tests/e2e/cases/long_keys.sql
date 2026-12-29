@@ -1,0 +1,43 @@
+-- Long values that are keys, or follow from one, in rows that are copied, changed or deleted.
+create table src (id int, t text, k jsonb);
+insert into src select g, repeat(chr(96 + g), 2300), jsonb_build_object('a', repeat('x' || g, 1200)) from generate_series(1, 6) g;
+create table up (t text primary key, n int);
+insert into up select t, id from src where id < 4;
+create table down (id int, t text references up on delete cascade on update cascade);
+insert into down select id, t from src where id < 4;
+insert into down select id, t from src where id = 5;
+insert into down select id + 10, t from src where id in (1, 2);
+create table down_too as select * from down;
+alter table down_too add foreign key (t) references up on delete set null;
+select id, length(t), left(t, 2) from down order by id;
+delete from up where n = 1;
+select id, length(t), left(t, 2) from down order by id;
+select id, length(t), left(t, 2) from down_too order by id;
+update up set t = (select t from src where id = 6) where n = 2;
+update up set t = repeat('z', 2400) where n = 2;
+delete from down_too where t is not null;
+update up set t = repeat('z', 2400) where n = 2;
+update up set n = n + 1;
+select id, length(t), left(t, 2) from down order by id;
+delete from up;
+select count(*) from down;
+-- two columns of the same long value, one of them a key
+create table two (a text unique, b text, c int);
+insert into two select t, t, id from src;
+insert into two select t, t, id from src where id = 3;
+insert into two select b || 'a', b, c from two where c = 4;
+delete from two where c = 5;
+insert into two select t, null, id from src where id = 5;
+select length(a), left(a, 1), length(b), left(b, 1), c from two order by a;
+-- a new column that is filled beside long values
+alter table two add column d int, add column e text;
+update two set d = 7;
+update two set e = repeat('long enough ', 300) where d = 7;
+alter table two alter column b set storage external;
+update two set d = c;
+insert into two select repeat('q', 2100), t, id, id, t from src where id = 2;
+update two set d = d + 1 where c < 3;
+select left(a, 1), length(a), length(b), c, d, length(e), left(e, 4) from two order by a;
+create table three as select * from two;
+select left(a, 1), length(a), length(b), c, d, length(e), left(e, 4) from three order by a;
+drop table src, up, down, down_too, two, three;

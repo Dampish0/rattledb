@@ -585,6 +585,13 @@ impl Engine {
             ix.unique() && ix.eligible() && values.iter().any(|(i,_)|events.beneath(*i).map_or(false,|i| ix.keys.contains(&m.slot(i)))))));
         let mode = if key_change { locks::UPDATE } else { locks::NO_KEY };
         if let Some(values) = assignments.filter(|_| !calls && !at && system == 0 && policy.is_none() && read.is_none() && below.is_empty()) {
+            if from.is_empty() && tables.len() == 1 {
+                if let Some(fill) = events.fills(self,table,filter.as_ref(),values)? {
+                    self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.refresh_write()?;
+                    events.fill(self,fill)?;
+                    return events.finish(self);
+                }
+            }
             let checks = if tables.len() == 1 && plan.spacious() { events.renews(self,table,filter.as_ref(),values)? } else { None };
             if let Some((checks,values)) = checks {
                 self.finding(|| plan.settle(&execution,table))?;

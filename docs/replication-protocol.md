@@ -71,7 +71,9 @@ Header integers are big-endian. File and WAL bytes are unchanged.
 * For every relation, f, OID u32, length u64, followed by that many
   bytes in raw frames of at most 64 KiB.
 * e, stop u64, last commit time at stop u64 (microseconds since 2000,
-  all ones if unknown; clients also accept the older 8-byte trailer), then w frames covering [start, stop), then CopyDone,
+  all ones if unknown; clients also accept the older 8-byte trailer), the
+  needed [features](wal.md#needed-features) u64 only if there are any (a client
+  before 0.7.0 refuses that), then w frames covering [start, stop), then CopyDone,
   CommandComplete and ReadyForQuery.
 
 The client derives filenames locally, checks WAL framing, syncs data and

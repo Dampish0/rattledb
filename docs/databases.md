@@ -93,6 +93,19 @@ refuse an upgraded directory with `invalid control file magic or
 version`; their system heap reader would also reject tags 2 and 3.
 Tag 4 holds one part of a [large catalog entry](catalog.md#persistence-and-visibility).
 
+Version 4 lists the [features](wal.md#needed-features) that the directory
+needs. The server writes it once the first of them is used, and version 3 until then. So
+a build before it can take back a directory that uses none, and
+refuses the others with `wrong control file length`, or `unknown WAL record
+type 10`. A build with features refuses a directory that needs one it lacks,
+before it changes anything:
+
+```
+rattled: cannot open DIR: 55000 database files are incompatible with server
+DETAIL:  The data uses features that this version of rattleDB can't read: bit 1 (packed long values).
+HINT:  Open the data directory with a newer version of rattleDB.
+```
+
 On the first start of a pre-databases directory, in one transaction:
 
 1. Roles, memberships and the database ACL move from the old partition
@@ -108,7 +121,8 @@ of template1, and `dbname=rattledb` clients keep working. template0,
 template1 and postgres start empty apart from the built-in objects,
 which rattleDB keeps virtual. The old single database accepted any name;
 now only these exist. A standby never bootstraps: it receives the rows
-through WAL. Downgrade: restore a backup taken by the older build.
+through WAL. Downgrade: a directory that needs no feature opens with 0.6.0 as well.
+Otherwise restore a backup taken by the older build.
 
 ## CREATE DATABASE
 

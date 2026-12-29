@@ -188,6 +188,14 @@ that left it: undo goes backwards, and finds room for them only when the others
 are as short as before. PREPARE TRANSACTION spells the edit
 out row by row, so its format is the same as before.
 
+An UPDATE that gives all rows the same value in a column that they don't hold yet
+changes only the table's definition ([dml](dml.md#the-same-value-in-a-new-column)).
+For that it has to know which rows are longer (`widths.rs`). ADD COLUMN notes on
+the table's leaves up to which version no row has more than so many values, and
+each leaf knows its newest version, so only leaves that changed since are read.
+After a restart nothing is noted. The first such UPDATE then looks at all rows once, and
+notes it if none is longer.
+
 TRUNCATE, and an ALTER TABLE that writes every row, give a table of about 1,000
 rows or more and its indexes new, empty files (`renew.rs`), as the first two
 steps of `VACUUM FULL` do. If prepared transactions are enabled, TRUNCATE

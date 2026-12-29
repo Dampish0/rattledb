@@ -415,7 +415,7 @@ impl Heap {
         };
         let mut found = Vec::new();
         if read {
-            let bytes = files.read_run(self.rel, first, end.saturating_sub(first))?;
+            let bytes = files.read_run(self.rel, first, end.saturating_sub(first), false)?;
             let mut p = Box::new([0; page::PAGE_SIZE]);
             for (n, image) in (first..end).zip(bytes.chunks_exact(page::PAGE_SIZE)) {
                 p.copy_from_slice(image);
@@ -762,11 +762,15 @@ impl Heap {
     /// This is a page-by-page scan. M2's engine lock provides statement isolation.
     pub fn scan<F>(&self, mut row: F) -> Result<(), SqlError>
     where F: FnMut(Tid, &[u8]) -> Result<(), SqlError> {
-        for n in 0..self.pool.files().num_pages(self.rel)? {
+        let mut each = |n: u32, p: &Page| {
+            if page::header(p)?.page_type != page::HEAP { return Ok(()); }
+            heap_page::visit(p, |slot, bytes| row((n, slot), bytes))
+        };
+        let pages = self.pool.files().num_pages(self.rel)?;
+        if self.pool.each_ahead(self.rel, pages, &mut each)? { return Ok(()); }
+        for n in 0..pages {
             let p = *self.pool.pin_read(self.rel, n)?.page()?;
-            if page::header(&p)?.page_type == page::HEAP {
-                heap_page::visit(&p, |slot, bytes| row((n, slot), bytes))?;
-            }
+            each(n, &p)?;
         }
         Ok(())
     }

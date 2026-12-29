@@ -4,7 +4,7 @@
 use crate::corrupt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use types::{Numeric, SqlError, Value};
+use types::{Numeric, SqlError, Type, Value};
 
 fn large() -> SqlError {
     SqlError::new("54000", "row field or column count exceeds format limit".to_string())
@@ -325,6 +325,22 @@ pub(crate) fn restamp(bytes: &Arc<Vec<u8>>, xmin: u32) -> Result<Arc<Vec<u8>>, S
     out.extend_from_slice(&xmin.to_le_bytes());
     out.extend_from_slice(input.0);
     Ok(Arc::new(out))
+}
+
+/// Whether a stored row has more than `n` values.
+pub(crate) fn longer(bytes: &[u8], n: usize) -> Result<bool, SqlError> {
+    let mut input = Input(bytes);
+    match input.byte()? {
+        1 => return Ok(input.word()? as usize > n),
+        2 => { input.word()?; }
+        _ => return Err(corrupt()),
+    }
+    for _ in 0..n {
+        if input.0.is_empty() { return Ok(false); }
+        let tag = input.byte()?;
+        if !skip(&mut input, tag)? { return Ok(decode_row(bytes)?.len() > n); }
+    }
+    Ok(!input.0.is_empty())
 }
 
 /// A row written before version two counts as frozen, PostgreSQL's id 2.
@@ -677,11 +693,15 @@ pub(crate) fn spell(bytes: &[u8], keys: &[usize], columns: &[btree::Column], out
             tag @ (1 | 2) => Plain::Bool(tag == 2),
             3 => Plain::Int4(input.word().ok()? as i32),
             4 => Plain::Int8(input.long().ok()? as i64),
-            tag @ (6 | 20 | 22 | 23) => {
+            tag @ (6 | 10..=13 | 20 | 22 | 23) => {
                 let size = input.word().ok()? as usize;
                 let bytes = input.take(size).ok()?;
                 match tag {
                     6 => Plain::Text(bytes),
+                    10 => Plain::Date(i32::from_be_bytes(bytes.try_into().ok()?)),
+                    11 => Plain::Stamp(Type::Time, i64::from_be_bytes(bytes.try_into().ok()?)),
+                    12 => Plain::Stamp(Type::Timestamp, i64::from_be_bytes(bytes.try_into().ok()?)),
+                    13 => Plain::Stamp(Type::Timestamptz, i64::from_be_bytes(bytes.try_into().ok()?)),
                     20 => Plain::Int2(i16::from_be_bytes(bytes.try_into().ok()?)),
                     22 => Plain::Bytea(bytes),
                     _ => Plain::Uuid(bytes.try_into().ok()?),
@@ -980,6 +1000,21 @@ fn fill(bytes: &[u8],depth: usize,keep: &[bool],row: &mut Vec<Value>) -> Result<
 mod tests {
     use super::*;
 
+    /// `longer` tells the length that `decode_row` finds, whatever the values,
+    /// and gets by with bytes that somebody cut.
+    #[test]
+    fn longer_like_decoded() {
+        let numeric = types::parse_text(types::Type::Numeric,"-12.50").unwrap_or(Value::Null);
+        let array = types::parse_text(types::Type::Array(25),"{a,NULL}").unwrap_or(Value::Null);
+        let all = [Value::Int4(-5),Value::Null,Value::Text("a\u{e9}".into()),numeric,Value::Float8(1.5),array,Value::Bool(true),Value::Int8(7)];
+        for len in 0..=all.len() {
+            let bytes = encode_row(all.get(..len).unwrap_or(&[])).unwrap_or_default();
+            assert!(!bytes.is_empty());
+            for n in 0..10 { assert!(matches!(longer(&bytes,n),Ok(l) if l == (len > n)), "{} {}", len, n); }
+            for cut in 0..bytes.len() { for n in 0..10 { let _ = longer(bytes.get(..cut).unwrap_or(&[]),n); } }
+        }
+    }
+
     /// `show` gives what `decode_row` has, in any order, or nothing at all.
     #[test]
     fn shown_like_decoded() {
@@ -1119,6 +1154,33 @@ mod tests {
             let mut bad = bytes.clone();
             if let Some(b) = bad.get_mut(7..11) { b.copy_from_slice(&length.to_le_bytes()); }
             assert!(decode_row(&bad).is_err());
+        }
+    }
+
+    /// An index build reads times from the row without decoding it, and leaves
+    /// the long keys of old indexes to `Spec::key`.
+    #[test]
+    fn times_are_spelled_as_encoded() {
+        let texts = [(Type::Date,["2026-12-29","-infinity","0044-03-15 BC"]),(Type::Time,["00:00","24:00","12:34:56.789"]),
+            (Type::Timestamp,["2026-12-29 01:02:03.000004","infinity","0044-03-15 12:00 BC"]),
+            (Type::Timestamptz,["1999-12-31 23:59:59+00","-infinity","294276-12-31 00:00+00"])];
+        for n in 0..3usize {
+            let mut row = vec![Value::Text("before".into()),Value::Null];
+            for (ty,all) in &texts {
+                match types::parse_text(*ty,all.get(n).copied().unwrap_or_default()) { Ok(v) => row.push(v), Err(e) => panic!("{:?}",e) }
+            }
+            let bytes = encode_row(&row).unwrap_or_default();
+            for form in 0..8u8 {
+                let columns: Vec<btree::Column> = texts.iter().filter_map(|(ty,_)| btree::Column::formed(*ty,form)).collect();
+                let mut out = vec![7];
+                let done = spell(&bytes,&[2,3,4,5],&columns,&mut out);
+                if form < 4 { assert!(done.is_none()); continue; }
+                let key = btree::encode(&columns,row.get(2..).unwrap_or(&[])).unwrap_or_default();
+                assert!(done == Some(false) && out.get(1..) == Some(key.as_slice()) && key.len() == 32);
+                for cut in 0..bytes.len() { let _ = spell(bytes.get(..cut).unwrap_or(&[]),&[2,3,4,5],&columns,&mut Vec::new()); }
+                // Not the times of another type.
+                assert!(spell(&bytes,&[3,3,4,5],&columns,&mut Vec::new()).is_none() && spell(&bytes,&[2,3,5,4],&columns,&mut Vec::new()).is_none());
+            }
         }
     }
 

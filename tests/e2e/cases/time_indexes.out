@@ -1,0 +1,611 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+-- setup
+DROP TABLE IF EXISTS tix_use, tix_drop, tix_part, tix_kid, tix_book, tix_type, tix CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 4)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #3 (line 5)
+SET datestyle = 'ISO, MDY';
+--
+tag: SET
+
+=== #4 (line 6)
+SET timezone = 'UTC';
+--
+tag: SET
+
+=== #5 (line 7)
+CREATE TABLE tix(id int PRIMARY KEY, d date, t time, ts timestamp, tz timestamptz, note text);
+--
+tag: CREATE TABLE
+
+=== #6 (line 8)
+CREATE INDEX tix_d ON tix(d);
+--
+tag: CREATE INDEX
+
+=== #7 (line 9)
+CREATE INDEX tix_t ON tix(t DESC);
+--
+tag: CREATE INDEX
+
+=== #8 (line 10)
+CREATE INDEX tix_ts ON tix(ts NULLS FIRST);
+--
+tag: CREATE INDEX
+
+=== #9 (line 11)
+CREATE INDEX tix_tz ON tix(tz DESC NULLS LAST);
+--
+tag: CREATE INDEX
+
+=== #10 (line 12)
+CREATE INDEX tix_mixed ON tix(note, d DESC, ts, id);
+--
+tag: CREATE INDEX
+
+=== #11 (line 13)
+INSERT INTO tix SELECT g, date '2000-01-01' + (g * 7919 % 4001) - 2000, time '00:00' + (g * 104729 % 86400) * interval '1 second', timestamp '1970-01-01' + ((g::bigint * 15485863) % 2000000011 - 1000000000) * interval '1 second', timestamptz '2020-02-29 12:00+02' + (g * 31 % 997 - 500) * interval '1 hour 7 milliseconds', 'n' || g % 7 FROM generate_series(1, 600) g;
+--
+tag: INSERT 0 600
+
+=== #12 (line 14)
+INSERT INTO tix VALUES (1001, NULL, NULL, NULL, NULL, 'n1'), (1002, 'infinity', '24:00', 'infinity', 'infinity', 'n1'), (1003, '-infinity', '00:00', '-infinity', '-infinity', 'n1'), (1004, '4713-01-01 BC', '23:59:59.999999', '4713-01-01 00:00 BC', '4713-01-01 00:00+00 BC', 'n1'), (1005, '5874897-12-31', '00:00:00.000001', '294276-12-31 23:59:59.999999', '294276-12-31 23:59:59.999999+00', 'n1'), (1006, '0001-12-31 BC', '12:00', '0001-12-31 23:59 BC', '0001-12-31 23:59+00 BC', 'n1'), (1007, '0001-01-01', '12:00', '0001-01-01', '0001-01-01 00:00+00', NULL);
+--
+tag: INSERT 0 7
+
+=== #13 (line 15)
+SELECT id, d FROM tix WHERE d < '1994-08-01' ORDER BY d, id;
+--
+columns: id (int4 23) | d (date 1082)
+row: 1003 | -infinity
+row: 1004 | 4713-01-01 BC
+row: 1006 | 0001-12-31 BC
+row: 1007 | 0001-01-01
+row: 241 | 1994-07-13
+row: 482 | 1994-07-15
+row: 48 | 1994-07-28
+row: 289 | 1994-07-30
+tag: SELECT 8
+
+=== #14 (line 16)
+SELECT id, d FROM tix WHERE d > '2005-05-20' ORDER BY d DESC, id;
+--
+columns: id (int4 23) | d (date 1082)
+row: 1002 | infinity
+row: 1005 | 5874897-12-31
+row: 434 | 2005-06-11
+row: 193 | 2005-06-09
+row: 386 | 2005-05-25
+row: 145 | 2005-05-23
+tag: SELECT 6
+
+=== #15 (line 17)
+SELECT id, d FROM tix ORDER BY d DESC NULLS FIRST LIMIT 4;
+--
+columns: id (int4 23) | d (date 1082)
+row: 1001 | NULL
+row: 1002 | infinity
+row: 1005 | 5874897-12-31
+row: 434 | 2005-06-11
+tag: SELECT 4
+
+=== #16 (line 18)
+SELECT id, t FROM tix ORDER BY t DESC NULLS FIRST, id LIMIT 6;
+--
+columns: id (int4 23) | t (time 1083)
+row: 1001 | NULL
+row: 1002 | 24:00:00
+row: 1004 | 23:59:59.999999
+row: 575 | 23:32:55
+row: 542 | 23:31:58
+row: 509 | 23:31:01
+tag: SELECT 6
+
+=== #17 (line 19)
+SELECT id, t FROM tix WHERE t <= '00:02' ORDER BY t, id;
+--
+columns: id (int4 23) | t (time 1083)
+row: 1003 | 00:00:00
+row: 1005 | 00:00:00.000001
+row: 33 | 00:00:57
+row: 66 | 00:01:54
+tag: SELECT 4
+
+=== #18 (line 20)
+SELECT id, ts FROM tix ORDER BY ts NULLS FIRST LIMIT 8;
+--
+columns: id (int4 23) | ts (timestamp 1114)
+row: 1001 | NULL
+row: 1003 | -infinity
+row: 1004 | 4713-01-01 00:00:00 BC
+row: 1006 | 0001-12-31 23:59:00 BC
+row: 1007 | 0001-01-01 00:00:00
+row: 517 | 1938-07-05 13:58:47
+row: 388 | 1938-08-01 11:26:51
+row: 259 | 1938-08-28 08:54:55
+tag: SELECT 8
+
+=== #19 (line 21)
+SELECT id, ts FROM tix ORDER BY ts DESC NULLS LAST LIMIT 5;
+--
+columns: id (int4 23) | ts (timestamp 1114)
+row: 1002 | infinity
+row: 1005 | 294276-12-31 23:59:59.999999
+row: 129 | 2001-08-13 04:18:47
+row: 258 | 2001-07-17 06:50:43
+row: 387 | 2001-06-20 09:22:39
+tag: SELECT 5
+
+=== #20 (line 22)
+SELECT id, ts FROM tix WHERE ts BETWEEN '1969-12-01' AND '1970-02-01' ORDER BY ts;
+--
+columns: id (int4 23) | ts (timestamp 1114)
+row: 452 | 1969-12-27 11:40:43
+row: 323 | 1970-01-23 09:08:47
+tag: SELECT 2
+
+=== #21 (line 23)
+SELECT id, tz FROM tix ORDER BY tz DESC NULLS LAST LIMIT 5;
+--
+columns: id (int4 23) | tz (timestamptz 1184)
+row: 1002 | infinity
+row: 1005 | 294276-12-31 23:59:59.999999+00
+row: 418 | 2020-03-21 00:00:03.458+00
+row: 225 | 2020-03-20 23:00:03.451+00
+row: 32 | 2020-03-20 22:00:03.444+00
+tag: SELECT 5
+
+=== #22 (line 24)
+SELECT id, tz FROM tix WHERE tz < '2020-02-09 12:00+00' ORDER BY tz;
+--
+columns: id (int4 23) | tz (timestamptz 1184)
+row: 1003 | -infinity
+row: 1004 | 4713-01-01 00:00:00+00 BC
+row: 1006 | 0001-12-31 23:59:00+00 BC
+row: 1007 | 0001-01-01 00:00:00+00
+row: 193 | 2020-02-08 14:59:56.507+00
+row: 386 | 2020-02-08 15:59:56.514+00
+row: 579 | 2020-02-08 16:59:56.521+00
+row: 161 | 2020-02-08 19:59:56.542+00
+row: 354 | 2020-02-08 20:59:56.549+00
+row: 547 | 2020-02-08 21:59:56.556+00
+row: 129 | 2020-02-09 00:59:56.577+00
+row: 322 | 2020-02-09 01:59:56.584+00
+row: 515 | 2020-02-09 02:59:56.591+00
+row: 97 | 2020-02-09 05:59:56.612+00
+row: 290 | 2020-02-09 06:59:56.619+00
+row: 483 | 2020-02-09 07:59:56.626+00
+row: 65 | 2020-02-09 10:59:56.647+00
+row: 258 | 2020-02-09 11:59:56.654+00
+tag: SELECT 18
+
+=== #23 (line 25)
+SELECT id FROM tix WHERE d = 'infinity' OR d = '-infinity' OR d IS NULL ORDER BY id;
+--
+columns: id (int4 23)
+row: 1001
+row: 1002
+row: 1003
+tag: SELECT 3
+
+=== #24 (line 26)
+SELECT id, d, ts FROM tix WHERE note = 'n1' AND d > '2004-01-01' ORDER BY note, d DESC, ts, id;
+--
+columns: id (int4 23) | d (date 1082) | ts (timestamp 1114)
+row: 1002 | infinity | infinity
+row: 1005 | 5874897-12-31 | 294276-12-31 23:59:59.999999
+row: 386 | 2005-05-25 | 2000-12-23 03:44:56
+row: 1 | 2005-04-02 | 1938-10-21 03:51:03
+row: 435 | 2005-03-20 | 1961-08-24 11:59:32
+row: 50 | 2005-01-26 | 1962-11-06 15:39:10
+row: 484 | 2005-01-13 | 1985-09-09 23:47:39
+row: 99 | 2004-11-21 | 1986-11-23 03:27:17
+row: 533 | 2004-11-08 | 1946-05-12 08:02:15
+row: 148 | 2004-09-16 | 1947-07-25 11:41:53
+row: 582 | 2004-09-03 | 1970-05-28 19:50:22
+row: 197 | 2004-07-12 | 1971-08-10 23:30:00
+row: 246 | 2004-05-07 | 1995-08-27 11:18:07
+row: 295 | 2004-03-02 | 1956-04-27 19:32:43
+tag: SELECT 14
+
+=== #25 (line 27)
+SELECT min(d), max(d), min(t), max(t), min(ts), max(ts), min(tz), max(tz) FROM tix;
+--
+columns: min (date 1082) | max (date 1082) | min (time 1083) | max (time 1083) | min (timestamp 1114) | max (timestamp 1114) | min (timestamptz 1184) | max (timestamptz 1184)
+row: -infinity | infinity | 00:00:00 | 24:00:00 | -infinity | infinity | -infinity | infinity
+tag: SELECT 1
+
+=== #26 (line 29)
+SELECT id FROM tix WHERE d = timestamp '2005-06-01 00:00' ORDER BY id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #27 (line 30)
+SELECT id FROM tix WHERE d < timestamp '1994-07-20 00:00:00.000001' AND d > timestamp '1994-07-12' ORDER BY id;
+--
+columns: id (int4 23)
+row: 241
+row: 482
+tag: SELECT 2
+
+=== #28 (line 31)
+SELECT count(*) FROM tix WHERE ts >= date '1970-01-01';
+--
+columns: count (int8 20)
+row: 280
+tag: SELECT 1
+
+=== #29 (line 32)
+SELECT count(*) FROM tix WHERE ts > timestamptz '1980-01-01 00:00+00';
+--
+columns: count (int8 20)
+row: 179
+tag: SELECT 1
+
+=== #30 (line 33)
+SELECT count(*) FROM tix WHERE tz <= date '2020-03-01';
+--
+columns: count (int8 20)
+row: 319
+tag: SELECT 1
+
+=== #31 (line 34)
+SELECT count(*) FROM tix WHERE tz <= timestamp '2020-03-01 05:00';
+--
+columns: count (int8 20)
+row: 322
+tag: SELECT 1
+
+=== #32 (line 35)
+SELECT a.id, b.id FROM tix a JOIN tix b ON a.d = b.ts::date ORDER BY 1, 2;
+--
+columns: id (int4 23) | id (int4 23)
+row: 17 | 129
+row: 76 | 124
+row: 259 | 516
+row: 263 | 385
+row: 318 | 511
+row: 322 | 380
+row: 377 | 506
+row: 381 | 375
+row: 1002 | 1002
+row: 1003 | 1003
+row: 1004 | 1004
+row: 1006 | 1006
+row: 1007 | 1007
+tag: SELECT 13
+
+=== #33 (line 36)
+SELECT count(*) FROM tix a JOIN tix b ON a.d = b.d;
+--
+columns: count (int8 20)
+row: 606
+tag: SELECT 1
+
+=== #34 (line 37)
+SELECT id, d FROM tix WHERE d IN ('infinity', '0001-01-01', '0001-12-31 BC', '1999-12-31') ORDER BY d;
+--
+columns: id (int4 23) | d (date 1082)
+row: 1006 | 0001-12-31 BC
+row: 1007 | 0001-01-01
+row: 1002 | infinity
+tag: SELECT 3
+
+=== #35 (line 38)
+SELECT id FROM tix WHERE (d, ts) > ('5874897-12-30', '1970-01-01') ORDER BY d, ts;
+--
+columns: id (int4 23)
+row: 1005
+row: 1002
+tag: SELECT 2
+
+=== #36 (line 40)
+UPDATE tix SET d = d + 1, tz = tz - interval '1 day' WHERE d BETWEEN '1999-12-25' AND '2000-01-05';
+--
+tag: UPDATE 2
+
+=== #37 (line 41)
+SELECT id, d FROM tix WHERE d BETWEEN '1999-12-25' AND '2000-01-06' ORDER BY d, id;
+--
+columns: id (int4 23) | d (date 1082)
+row: 217 | 1999-12-27
+row: 458 | 1999-12-29
+tag: SELECT 2
+
+=== #38 (line 42)
+DELETE FROM tix WHERE ts = '-infinity' OR tz = 'infinity';
+--
+tag: DELETE 2
+
+=== #39 (line 43)
+SELECT id FROM tix WHERE d IN ('infinity', '-infinity');
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #40 (line 44)
+DELETE FROM tix WHERE d = '5874897-12-31' RETURNING id;
+--
+columns: id (int4 23)
+row: 1005
+tag: DELETE 1
+
+=== #41 (line 45)
+SELECT count(*) FROM tix WHERE d >= timestamptz '2000-01-01 00:00+00';
+--
+columns: count (int8 20)
+row: 310
+tag: SELECT 1
+
+=== #42 (line 46)
+REINDEX TABLE tix;
+--
+tag: REINDEX
+
+=== #43 (line 47)
+SELECT id, d FROM tix WHERE d < '1994-08-01' ORDER BY d, id;
+--
+columns: id (int4 23) | d (date 1082)
+row: 1004 | 4713-01-01 BC
+row: 1006 | 0001-12-31 BC
+row: 1007 | 0001-01-01
+row: 241 | 1994-07-13
+row: 482 | 1994-07-15
+row: 48 | 1994-07-28
+row: 289 | 1994-07-30
+tag: SELECT 7
+
+=== #44 (line 48)
+SELECT count(*) FROM tix WHERE tz < '2020-03-01 00:00+00';
+--
+columns: count (int8 20)
+row: 318
+tag: SELECT 1
+
+=== #45 (line 50)
+CREATE TABLE tix_type(d date PRIMARY KEY, at timestamp UNIQUE);
+--
+tag: CREATE TABLE
+
+=== #46 (line 51)
+INSERT INTO tix_type VALUES ('2026-01-01', '2026-01-01 10:00'), ('-infinity', 'infinity'), ('0044-03-15 BC', '0044-03-15 12:00 BC');
+--
+tag: INSERT 0 3
+
+=== #47 (line 52)
+INSERT INTO tix_type VALUES ('0044-03-15 BC', NULL);
+--
+ERROR 23505 duplicate key value violates unique constraint "tix_type_pkey" [DETAIL: Key (d)=(0044-03-15 BC) already exists.]
+
+=== #48 (line 53)
+INSERT INTO tix_type VALUES ('2026-01-02', 'infinity');
+--
+ERROR 23505 duplicate key value violates unique constraint "tix_type_at_key" [DETAIL: Key (at)=(infinity) already exists.]
+
+=== #49 (line 54)
+INSERT INTO tix_type VALUES ('2026-01-01', '2026-01-01 11:00') ON CONFLICT (d) DO UPDATE SET at = excluded.at RETURNING *;
+--
+columns: d (date 1082) | at (timestamp 1114)
+row: 2026-01-01 | 2026-01-01 11:00:00
+tag: INSERT 0 1
+
+=== #50 (line 55)
+CREATE TABLE tix_use(d date REFERENCES tix_type ON UPDATE CASCADE, at timestamp REFERENCES tix_type(at) ON UPDATE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #51 (line 56)
+CREATE TABLE tix_drop(at timestamp PRIMARY KEY REFERENCES tix_type(at) ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #52 (line 57)
+INSERT INTO tix_drop VALUES ('0044-03-15 12:00 BC'), ('2026-01-01 11:00');
+--
+tag: INSERT 0 2
+
+=== #53 (line 58)
+CREATE INDEX ON tix_use(d);
+--
+tag: CREATE INDEX
+
+=== #54 (line 59)
+INSERT INTO tix_use VALUES ('2026-01-01', '2026-01-01 11:00'), ('-infinity', NULL);
+--
+tag: INSERT 0 2
+
+=== #55 (line 60)
+INSERT INTO tix_use VALUES ('2026-01-03', NULL);
+--
+ERROR 23503 insert or update on table "tix_use" violates foreign key constraint "tix_use_d_fkey"
+
+=== #56 (line 61)
+DELETE FROM tix_type WHERE d = '-infinity';
+--
+ERROR 23503 update or delete on table "tix_type" violates foreign key constraint "tix_use_d_fkey" on table "tix_use"
+
+=== #57 (line 62)
+DELETE FROM tix_type WHERE d = '0044-03-15 BC';
+--
+tag: DELETE 1
+
+=== #58 (line 63)
+SELECT * FROM tix_drop;
+--
+columns: at (timestamp 1114)
+row: 2026-01-01 11:00:00
+tag: SELECT 1
+
+=== #59 (line 64)
+UPDATE tix_type SET d = '2027-07-07' WHERE d = '2026-01-01';
+--
+tag: UPDATE 1
+
+=== #60 (line 65)
+SELECT * FROM tix_use ORDER BY d;
+--
+columns: d (date 1082) | at (timestamp 1114)
+row: -infinity | NULL
+row: 2027-07-07 | 2026-01-01 11:00:00
+tag: SELECT 2
+
+=== #61 (line 66)
+CREATE TABLE tix_book(d date, at timestamptz, EXCLUDE USING btree (d WITH =), EXCLUDE USING btree (at WITH =));
+--
+tag: CREATE TABLE
+
+=== #62 (line 67)
+INSERT INTO tix_book VALUES ('2026-01-01', '2026-01-01 00:00+00');
+--
+tag: INSERT 0 1
+
+=== #63 (line 68)
+INSERT INTO tix_book VALUES ('2026-01-01', '2026-01-02 00:00+00');
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "tix_book_d_excl"
+
+=== #64 (line 69)
+INSERT INTO tix_book VALUES ('2026-01-02', '2026-01-01 02:00+02');
+--
+ERROR 23P01 conflicting key value violates exclusion constraint "tix_book_at_excl"
+
+=== #65 (line 71)
+DROP TABLE tix_use, tix_drop;
+--
+tag: DROP TABLE
+
+=== #66 (line 72)
+ALTER TABLE tix_type ALTER d TYPE timestamp;
+--
+tag: ALTER TABLE
+
+=== #67 (line 73)
+SELECT d FROM tix_type WHERE d > '2027-07-06 23:00' ORDER BY d;
+--
+columns: d (timestamp 1114)
+row: 2027-07-07 00:00:00
+tag: SELECT 1
+
+=== #68 (line 74)
+ALTER TABLE tix_type ALTER d TYPE text;
+--
+tag: ALTER TABLE
+
+=== #69 (line 75)
+SELECT d FROM tix_type WHERE d = '2027-07-07 00:00:00';
+--
+columns: d (text 25)
+row: 2027-07-07 00:00:00
+tag: SELECT 1
+
+=== #70 (line 76)
+ALTER TABLE tix_type ALTER d TYPE timestamptz USING d::timestamptz;
+--
+tag: ALTER TABLE
+
+=== #71 (line 77)
+SELECT d FROM tix_type ORDER BY d;
+--
+columns: d (timestamptz 1184)
+row: -infinity
+row: 2027-07-07 00:00:00+00
+tag: SELECT 2
+
+=== #72 (line 78)
+INSERT INTO tix_type VALUES ('2027-07-07 02:00+02');
+--
+ERROR 23505 duplicate key value violates unique constraint "tix_type_pkey" [DETAIL: Key (d)=(2027-07-07 00:00:00+00) already exists.]
+
+=== #73 (line 80)
+CREATE TABLE tix_part(at timestamp NOT NULL, v int, PRIMARY KEY (at)) PARTITION BY RANGE (at);
+--
+tag: CREATE TABLE
+
+=== #74 (line 81)
+CREATE TABLE tix_kid(at timestamp NOT NULL, v int, PRIMARY KEY (at));
+--
+tag: CREATE TABLE
+
+=== #75 (line 82)
+INSERT INTO tix_kid SELECT timestamp '2026-01-01' + g * interval '1 day', g FROM generate_series(0, 30) g;
+--
+tag: INSERT 0 31
+
+=== #76 (line 83)
+ALTER TABLE tix_part ATTACH PARTITION tix_kid FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+--
+tag: ALTER TABLE
+
+=== #77 (line 84)
+SELECT v FROM tix_part WHERE at >= '2026-01-29' ORDER BY at DESC;
+--
+columns: v (int4 23)
+row: 30
+row: 29
+row: 28
+tag: SELECT 3
+
+=== #78 (line 85)
+INSERT INTO tix_part VALUES ('2026-01-31', 1);
+--
+ERROR 23505 duplicate key value violates unique constraint "tix_kid_pkey" [DETAIL: Key (at)=(2026-01-31 00:00:00) already exists.]
+
+=== #79 (line 86)
+SELECT count(*) FROM pg_inherits WHERE inhparent = 'tix_part_pkey'::regclass;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #80 (line 88)
+CREATE TEMP TABLE tix_temp(d date PRIMARY KEY, at timestamp);
+--
+tag: CREATE TABLE
+
+=== #81 (line 89)
+CREATE INDEX ON tix_temp(at DESC);
+--
+tag: CREATE INDEX
+
+=== #82 (line 90)
+INSERT INTO tix_temp SELECT date '2026-01-01' - g, timestamp '2026-01-01' + g * interval '1 hour' FROM generate_series(0, 99) g;
+--
+tag: INSERT 0 100
+
+=== #83 (line 91)
+SELECT * FROM tix_temp WHERE at > '2026-01-05 00:00' ORDER BY at DESC;
+--
+columns: d (date 1082) | at (timestamp 1114)
+row: 2025-09-24 | 2026-01-05 03:00:00
+row: 2025-09-25 | 2026-01-05 02:00:00
+row: 2025-09-26 | 2026-01-05 01:00:00
+tag: SELECT 3
+
+=== #84 (line 92)
+SELECT * FROM tix_temp WHERE d < '2025-09-26' ORDER BY d;
+--
+columns: d (date 1082) | at (timestamp 1114)
+row: 2025-09-24 | 2026-01-05 03:00:00
+row: 2025-09-25 | 2026-01-05 02:00:00
+tag: SELECT 2
+
+=== #85 (line 93)
+DROP TABLE tix_temp;
+--
+tag: DROP TABLE
+
+=== #86 (line 95)
+-- setup
+DROP TABLE IF EXISTS tix_use, tix_drop, tix_part, tix_kid, tix_book, tix_type, tix CASCADE;
+--
+(setup: output not checked)
