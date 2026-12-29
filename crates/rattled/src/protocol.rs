@@ -1129,6 +1129,8 @@ impl<'a> Session<'a> {
     }
 
     fn dispatch(&mut self, stream: &mut Arc<TcpStream>, out: &mut Vec<u8>, msg: Frontend) -> Response {
+        // Parse, Bind and Sync look at the time as well: neither the statement before nor the client's pause counts.
+        self.batch.start_clock()?;
         match msg {
             Frontend::Query(text) => {
                 self.statements.remove("");

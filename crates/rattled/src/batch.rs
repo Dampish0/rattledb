@@ -781,6 +781,14 @@ impl<'a> Batch<'a> {
         Ok(db)
     }
 
+    /// Give what comes next the whole statement_timeout, also in the engine
+    /// that a transaction block keeps.
+    pub fn start_clock(&mut self) -> Result<(), SqlError> {
+        self.settings.start()?;
+        if let Some(db) = &mut self.db { db.settings_mut().timed_as(&self.settings); }
+        Ok(())
+    }
+
     /// Keep the settings that the statement left in the engine.
     pub fn adopt_settings(&mut self) {
         if let Some(db) = &self.db { self.settings.take_over(db.settings()); }

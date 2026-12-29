@@ -28,6 +28,30 @@ def ended(c, code, message, least=0.0, most=5.0):
     assert rest == b'', rest
 
 
+def message(kind, body):
+    return kind + struct.pack('>I', len(body) + 4) + body
+
+
+def codes(c, *sent):
+    """The errors of these messages, up to ReadyForQuery."""
+    c.sock.sendall(b''.join(sent) + message(b'S', b''))
+    found = []
+    while True:
+        kind, body = c._read_message()
+        if kind == 'E':
+            found.append(pgclient._fields(body)['C'])
+        if kind == 'Z':
+            return found
+
+
+def parse(name, sql):
+    return message(b'P', name + b'\0' + sql + b'\0\0\0')
+
+
+def run(name):
+    return message(b'B', b'\0' + name + b'\0' + bytes(6)) + message(b'D', b'P\0') + message(b'E', bytes(5))
+
+
 def ok(results):
     results = list(results)
     assert not any(r.error for r in results), [r.error for r in results]
@@ -107,14 +131,36 @@ with connect() as c:
     ok(c.query("set local transaction_timeout = '200ms'"))
     ended(c, *TRANSACTION, 0.1)
 
+# statement_timeout counts from the messages of a statement: neither the statement before nor a silent client uses it up.
+with connect() as c:
+    ok(c.query('truncate timeout_t'))
+    ok(c.query("set statement_timeout = '300ms'"))
+    for block in (b'0', b'1'):
+        if block == b'1':
+            ok(c.query('begin'))
+        assert codes(c, parse(b'a' + block, b'select count(*) from timeout_t'), run(b'a' + block)) == []
+        time.sleep(0.5)
+        assert codes(c, parse(b'b' + block, b'select max(i) from timeout_t')) == []
+        time.sleep(0.5)
+        assert codes(c, message(b'D', b'Sb' + block + b'\0')) == []
+        time.sleep(0.5)
+        assert codes(c, run(b'b' + block)) == []
+    ok(c.query('commit'))
+    # What ran before the pause is still committed by the Sync after it.
+    c.sock.sendall(parse(b'', b'insert into timeout_t values (7)') + run(b'') + message(b'H', b''))
+    time.sleep(0.5)
+    assert codes(c) == []
+    assert ok(c.query('select count(*) from timeout_t'))[0].rows == [['1']]
+    # It still ends what takes too long, and the next statement has its own time.
+    start = time.monotonic()
+    assert codes(c, parse(b'', b'select pg_sleep(5)'), run(b'')) == ['57014']
+    assert time.monotonic() - start < 2
+    assert codes(c, parse(b'', b'select 1'), run(b'')) == []
+
 with connect() as c:
     ok(c.query('drop table timeout_t'))
 # A client may be silent for longer than an idle session keeps its buffers (5 s in rattleDB): between
 # statements, within a message, in a COPY, and as a listener. Nothing is lost or ended by that.
-def message(kind, body):
-    return kind + struct.pack('>I', len(body) + 4) + body
-
-
 with connect() as plain, connect() as copier, connect() as listener, connect() as last:
     for c in (plain, copier, listener):
         assert len(ok(c.query("select repeat('x', 1000) from generate_series(1, 5000)"))[0].rows) == 5000

@@ -205,6 +205,8 @@ def regress_statements(path):
 def follow(server, statements, wrong, count):
     client, dirty = server.connect(), None
     for st in statements:
+        # The e2e suite may run beside this one and has these files too.
+        st.sql = st.sql.replace('/tmp/rattledb_', '/tmp/rattledb_reopen_')
         if st.connect:
             try:
                 other = server.connect(st.connect[0], st.connect[1] or "rattledb")

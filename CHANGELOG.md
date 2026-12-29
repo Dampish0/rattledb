@@ -45,6 +45,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- With `statement_timeout` set, preparing a statement through the extended protocol failed at once with `57014` if the statement before it in the session had started longer ago than the timeout. The same could happen to `Bind` and `Describe`. The time now starts with each message.
 - `SELECT ... FROM a, b WHERE ... FOR UPDATE` and its weaker forms made every pair of rows of the listed tables before testing `WHERE`, without counting the memory, so two large tables could use up the server's. They now join as other queries do.
 - `FOR UPDATE` in a query whose `FROM` lists a `LATERAL` subquery or a function that uses an earlier item, as in `FROM a, generate_series(1, a.n)`, failed with "no matching function signature".
 - `UPDATE` and `DELETE ... WHERE CURRENT OF` could change a wrong row, or none, if the transaction itself had changed, moved or deleted the cursor's row before and then ran a statement such as `INSERT ... RETURNING ctid` or `CREATE ROLE`, or changed more rows than it may keep in memory. With `RATTLEDB_SNAPSHOT_BYTES=0` such a statement wasn't needed. After a `ROLLBACK TO` a savepoint they no longer fail with `40001`. See [queries](docs/query.md#where-current-of).

@@ -687,6 +687,9 @@ impl Settings {
         Ok(())
     }
 
+    /// Allow what runs next the same time as `other`.
+    pub fn timed_as(&mut self, other: &Settings) { self.deadline = other.deadline; }
+
     pub fn limits(&self) -> Limits { Limits { deadline: self.deadline, ends: self.ends } }
 
     pub fn expired(&self) -> Result<bool,SqlError> { self.limits().expired() }
