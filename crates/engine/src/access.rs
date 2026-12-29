@@ -125,7 +125,7 @@ pub fn terms(filter: Option<&Bound>) -> Vec<&Bound> {
 
 pub fn column(b: &Bound) -> Option<usize> {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == Type::Varchar && b.ty == Type::Text => {
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == Type::Varchar && b.ty == Type::Text => {
             operand.kind.column_slot()
         }
         kind => kind.column_slot(),
@@ -242,7 +242,7 @@ fn nearby(engine: &Execution, b: &Bound, index: &Index, i: usize, ty: Type) -> O
     use CmpOp::*;
     let Kind::Cmp(op, x, y) = &b.kind else { return None; };
     let key = |b: &Bound| match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == ty && index.matches(i, operand) => Some(b.ty),
         _ => None,
     };
     let (op, other, value) = match (key(x), key(y)) {

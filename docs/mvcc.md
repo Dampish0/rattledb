@@ -500,7 +500,15 @@ database whose relations take up to 32 MB gets its image before that, and so
 does one with prepared transactions. The image of a larger one is made in the
 background, one database after the other. Until it is there, single statements
 take the way of a database without an image: one after the other, under the
-installer lease. The first statement of a block that needs rows waits for the
+installer lease. An UPDATE, DELETE, MERGE or `INSERT ... SELECT ... ON CONFLICT`
+over a large table waits for the image instead (`Batch::patience`). Row by row
+it would hold up every other write: an UPDATE of 2,000,000 rows for 25 s,
+where it takes 1.4 to 8 s with the image, and a DELETE of 1,800,000 for 9 s. That
+DELETE alone is faster without the image, for with it it takes 12 s, but the
+other sessions go on. A statement waits for 1 ms for each page of the table at most, and
+not at all if its condition asks for single rows: a key that no more than
+1,000 rows have, a list of unique keys, or a cursor's row. In a join, the smaller
+side counts. The first statement of a block that needs rows waits for the
 image, up to a minute. So does a change of definitions
 that is private once there is an image, such as `CREATE TABLE` or `TRUNCATE`:
 without one it locks all definitions, and if an open block has read by then,

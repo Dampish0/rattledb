@@ -321,7 +321,8 @@ another type than its key if both are whole numbers, both are text, or the
 key is `numeric` and the column a whole number. They
 support composite keys, MATCH SIMPLE and FULL, NO ACTION, RESTRICT,
 CASCADE, SET NULL and SET DEFAULT. DELETE actions may name a subset
-of columns for SET NULL or SET DEFAULT. Checks run at statement end.
+of columns for SET NULL or SET DEFAULT. [Below](#the-order-of-checks-and-actions)
+is when each of them runs.
 PRIMARY KEY, UNIQUE, btree exclusion and foreign keys support DEFERRABLE
 and SET CONSTRAINTS. INITIALLY DEFERRED allows a transaction to repair a
 violation before COMMIT or SET CONSTRAINTS IMMEDIATE. A name there may have a
@@ -329,7 +330,8 @@ schema; without one, the first schema on the search path that has it decides. Ro
 procedures and triggers write are checked in the same way. Savepoints and
 exception blocks preserve the modes and pending checks. Deferrable unique and exclusion checks
 scan the affected table under the writer reservation. Deferred foreign
-keys recheck only keys touched by writes or parent removals. RESTRICT and cascading actions run immediately.
+keys recheck only keys touched by writes or parent removals, in the order in
+which the rows were written. RESTRICT and the actions can't be deferred.
 UNIQUE NULLS NOT DISTINCT compares NULLs as equal. EXCLUDE supports
 btree, hash and GiST (ranges, multiranges and btree_gist scalars); see
 [indexes](indexes.md) for concurrency and deferrable checks.
@@ -337,10 +339,32 @@ Key probes and direct referential actions see all rows even under FORCE
 ROW LEVEL SECURITY. Actions run as the child owner, including queued
 triggers. SQL inside a trigger gets ordinary policy checks. A trigger
 function declared SECURITY DEFINER still switches to its own owner.
-Actions share the routine stack budget. A parent lookup probes a unique tree. Add an index whose
+A parent lookup probes a unique tree. Add an index whose
 leading columns are the child key to avoid scanning the child table
 for every changed parent key. DROP TABLE CASCADE removes dependent keys.
 Drop dependent constraints before renaming or dropping their columns.
+
+### The order of checks and actions
+
+What a statement leaves to do when its rows are written is one queue, as in
+PostgreSQL (`engine/settle.rs`). For each written row, in the order of the
+rows, it has the AFTER ROW triggers and the foreign keys. PostgreSQL has
+triggers for the keys as well and fires all of a row's triggers by name. Those
+of the keys are called `RI_ConstraintTrigger_` and a number that grows, so
+triggers whose names sort before that come first, then the keys from the oldest
+to the newest, then the other triggers. The AFTER STATEMENT triggers come last.
+
+- **An action** such as ON DELETE CASCADE changes the child rows when its turn
+  comes. What these rows leave to do goes to the end of the queue. So long
+  chains of tables need no stack.
+- **NO ACTION and RESTRICT** look for child rows when their turn comes. So they
+  find a row that the action of a newer key would have removed, and the
+  statement fails. If two keys fail, the error names the older one. A child row
+  that an older key's action has removed is no obstacle.
+- **A child row's own check** finds what the statement and the actions so far
+  have left of the parents. It is left out if the row is gone by then.
+- **A BEFORE trigger** of the child table can keep an action from a row, which
+  then refers to a parent that is gone. Only SET DEFAULT is checked again.
 
 See [catalog formats](catalog.md#persistence-and-visibility) for table
 version 6, extended tag 160 and the legacy readers. Primary and unique index names must be

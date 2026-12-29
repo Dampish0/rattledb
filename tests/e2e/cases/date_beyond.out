@@ -1,0 +1,1205 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 3)
+SET timezone = 'UTC';
+--
+tag: SET
+
+=== #2 (line 4)
+CREATE TABLE days (n int PRIMARY KEY, d date);
+--
+tag: CREATE TABLE
+
+=== #3 (line 5)
+INSERT INTO days VALUES (1, '-infinity'), (2, '4714-11-24 BC'), (3, '2000-01-01'), (4, '294276-12-31'), (5, '294277-01-01'), (6, '5874897-12-31'), (7, 'infinity'), (8, NULL);
+--
+tag: INSERT 0 8
+
+=== #4 (line 6)
+CREATE TABLE stamps (n int PRIMARY KEY, s timestamp, z timestamptz);
+--
+tag: CREATE TABLE
+
+=== #5 (line 7)
+INSERT INTO stamps VALUES (1, '-infinity', '-infinity'), (2, '4714-11-24 00:00 BC', '4714-11-24 00:00+00 BC'), (3, '2000-01-01', '2000-01-01 00:00+00'), (4, '294276-12-31 23:59:59.999999', '294276-12-31 23:59:59.999999+00'), (5, 'infinity', 'infinity');
+--
+tag: INSERT 0 5
+
+=== #6 (line 8)
+SET timezone = 'UTC';
+--
+tag: SET
+
+=== #7 (line 9)
+SELECT days.n, stamps.n, d = s, d <> s, d < s, d <= s, d > s, d >= s FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #8 (line 10)
+SELECT days.n, stamps.n, s = d, s <> d, s < d, s <= d, s > d, s >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #9 (line 11)
+SELECT days.n, stamps.n, d = z, d <> z, d < z, d <= z, d > z, d >= z FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #10 (line 12)
+SELECT days.n, stamps.n, z = d, z <> d, z < d, z <= d, z > d, z >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #11 (line 13)
+SELECT x.n, y.n, x.s = y.z, x.s <> y.z, x.s < y.z, x.s <= y.z, x.s > y.z, x.s >= y.z FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | t | f | f | t | f | t
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #12 (line 14)
+SELECT x.n, y.n, y.z = x.s, y.z <> x.s, y.z < x.s, y.z <= x.s, y.z > x.s, y.z >= x.s FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | t | f | f | t | f | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #13 (line 15)
+SET timezone = 'America/New_York';
+--
+tag: SET
+
+=== #14 (line 16)
+SELECT days.n, stamps.n, d = s, d <> s, d < s, d <= s, d > s, d >= s FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #15 (line 17)
+SELECT days.n, stamps.n, s = d, s <> d, s < d, s <= d, s > d, s >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #16 (line 18)
+SELECT days.n, stamps.n, d = z, d <> z, d < z, d <= z, d > z, d >= z FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | f | t | f | f | t | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | f | t | f | f | t | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #17 (line 19)
+SELECT days.n, stamps.n, z = d, z <> d, z < d, z <= d, z > d, z >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | f | t | t | t | f | f
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | f | t | t | t | f | f
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #18 (line 20)
+SELECT x.n, y.n, x.s = y.z, x.s <> y.z, x.s < y.z, x.s <= y.z, x.s > y.z, x.s >= y.z FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | f | t | f | f | t | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | f | t | f | f | t | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #19 (line 21)
+SELECT x.n, y.n, y.z = x.s, y.z <> x.s, y.z < x.s, y.z <= x.s, y.z > x.s, y.z >= x.s FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | f | t | t | t | f | f
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | f | t | t | t | f | f
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #20 (line 22)
+SET timezone = 'Asia/Tokyo';
+--
+tag: SET
+
+=== #21 (line 23)
+SELECT days.n, stamps.n, d = s, d <> s, d < s, d <= s, d > s, d >= s FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #22 (line 24)
+SELECT days.n, stamps.n, s = d, s <> d, s < d, s <= d, s > d, s >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | t | f | f | t | f | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | t | f | f | t | f | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #23 (line 25)
+SELECT days.n, stamps.n, d = z, d <> z, d < z, d <= z, d > z, d >= z FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | f | t | t | t | f | f
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | f | t | t | t | f | f
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | f | t | t | t | f | f
+row: 6 | 1 | f | t | f | f | t | t
+row: 6 | 2 | f | t | f | f | t | t
+row: 6 | 3 | f | t | f | f | t | t
+row: 6 | 4 | f | t | f | f | t | t
+row: 6 | 5 | f | t | t | t | f | f
+row: 7 | 1 | f | t | f | f | t | t
+row: 7 | 2 | f | t | f | f | t | t
+row: 7 | 3 | f | t | f | f | t | t
+row: 7 | 4 | f | t | f | f | t | t
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #24 (line 26)
+SELECT days.n, stamps.n, z = d, z <> d, z < d, z <= d, z > d, z >= d FROM days, stamps WHERE d IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | f | t | f | f | t | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | f | t | f | f | t | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | f | t | f | f | t | t
+row: 6 | 1 | f | t | t | t | f | f
+row: 6 | 2 | f | t | t | t | f | f
+row: 6 | 3 | f | t | t | t | f | f
+row: 6 | 4 | f | t | t | t | f | f
+row: 6 | 5 | f | t | f | f | t | t
+row: 7 | 1 | f | t | t | t | f | f
+row: 7 | 2 | f | t | t | t | f | f
+row: 7 | 3 | f | t | t | t | f | f
+row: 7 | 4 | f | t | t | t | f | f
+row: 7 | 5 | t | f | f | t | f | t
+tag: SELECT 35
+
+=== #25 (line 27)
+SELECT x.n, y.n, x.s = y.z, x.s <> y.z, x.s < y.z, x.s <= y.z, x.s > y.z, x.s >= y.z FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | t | t | f | f
+row: 1 | 3 | f | t | t | t | f | f
+row: 1 | 4 | f | t | t | t | f | f
+row: 1 | 5 | f | t | t | t | f | f
+row: 2 | 1 | f | t | f | f | t | t
+row: 2 | 2 | f | t | t | t | f | f
+row: 2 | 3 | f | t | t | t | f | f
+row: 2 | 4 | f | t | t | t | f | f
+row: 2 | 5 | f | t | t | t | f | f
+row: 3 | 1 | f | t | f | f | t | t
+row: 3 | 2 | f | t | f | f | t | t
+row: 3 | 3 | f | t | t | t | f | f
+row: 3 | 4 | f | t | t | t | f | f
+row: 3 | 5 | f | t | t | t | f | f
+row: 4 | 1 | f | t | f | f | t | t
+row: 4 | 2 | f | t | f | f | t | t
+row: 4 | 3 | f | t | f | f | t | t
+row: 4 | 4 | f | t | t | t | f | f
+row: 4 | 5 | f | t | t | t | f | f
+row: 5 | 1 | f | t | f | f | t | t
+row: 5 | 2 | f | t | f | f | t | t
+row: 5 | 3 | f | t | f | f | t | t
+row: 5 | 4 | f | t | f | f | t | t
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #26 (line 28)
+SELECT x.n, y.n, y.z = x.s, y.z <> x.s, y.z < x.s, y.z <= x.s, y.z > x.s, y.z >= x.s FROM stamps x, stamps y WHERE x.s IS NOT NULL ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | 1 | t | f | f | t | f | t
+row: 1 | 2 | f | t | f | f | t | t
+row: 1 | 3 | f | t | f | f | t | t
+row: 1 | 4 | f | t | f | f | t | t
+row: 1 | 5 | f | t | f | f | t | t
+row: 2 | 1 | f | t | t | t | f | f
+row: 2 | 2 | f | t | f | f | t | t
+row: 2 | 3 | f | t | f | f | t | t
+row: 2 | 4 | f | t | f | f | t | t
+row: 2 | 5 | f | t | f | f | t | t
+row: 3 | 1 | f | t | t | t | f | f
+row: 3 | 2 | f | t | t | t | f | f
+row: 3 | 3 | f | t | f | f | t | t
+row: 3 | 4 | f | t | f | f | t | t
+row: 3 | 5 | f | t | f | f | t | t
+row: 4 | 1 | f | t | t | t | f | f
+row: 4 | 2 | f | t | t | t | f | f
+row: 4 | 3 | f | t | t | t | f | f
+row: 4 | 4 | f | t | f | f | t | t
+row: 4 | 5 | f | t | f | f | t | t
+row: 5 | 1 | f | t | t | t | f | f
+row: 5 | 2 | f | t | t | t | f | f
+row: 5 | 3 | f | t | t | t | f | f
+row: 5 | 4 | f | t | t | t | f | f
+row: 5 | 5 | t | f | f | t | f | t
+tag: SELECT 25
+
+=== #27 (line 29)
+SET timezone = 'UTC';
+--
+tag: SET
+
+=== #28 (line 31)
+SELECT n FROM days WHERE d BETWEEN timestamp '2000-01-01' AND timestamp 'infinity' ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 5
+
+=== #29 (line 32)
+SELECT n FROM days WHERE d NOT BETWEEN timestamptz '2000-01-01 00:00+00' AND timestamptz '2001-01-01 00:00+00' ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 6
+
+=== #30 (line 33)
+SELECT n FROM days WHERE d IN (timestamp '2000-01-01', timestamp 'infinity') ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 7
+tag: SELECT 2
+
+=== #31 (line 34)
+SELECT n FROM days WHERE d NOT IN (timestamp '2000-01-01', timestamp '2001-01-01') ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 6
+
+=== #32 (line 35)
+SELECT n FROM days WHERE d = ANY (ARRAY[timestamp '2000-01-01', timestamp 'infinity']) ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 7
+tag: SELECT 2
+
+=== #33 (line 36)
+SELECT n FROM days WHERE d <> ALL (ARRAY[timestamptz '2000-01-01 00:00+00', timestamptz 'infinity']) ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 4
+row: 5
+row: 6
+tag: SELECT 5
+
+=== #34 (line 37)
+SELECT n FROM stamps WHERE s < ANY (ARRAY[date '5874897-12-31', date '2000-01-01']) ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 4
+
+=== #35 (line 38)
+SELECT n FROM stamps WHERE z < ALL (ARRAY[date '5874897-12-31', date 'infinity']) ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 4
+
+=== #36 (line 39)
+SELECT n, d IS DISTINCT FROM timestamp '2000-01-01', d IS NOT DISTINCT FROM timestamp 'infinity' FROM days ORDER BY n;
+--
+columns: n (int4 23) | ?column? (bool 16) | ?column? (bool 16)
+row: 1 | t | f
+row: 2 | t | f
+row: 3 | f | f
+row: 4 | t | f
+row: 5 | t | f
+row: 6 | t | f
+row: 7 | t | t
+row: 8 | t | f
+tag: SELECT 8
+
+=== #37 (line 40)
+SELECT n, nullif(d, timestamp '2000-01-01'), pg_typeof(nullif(d, timestamp '2000-01-01')) FROM days ORDER BY n;
+--
+columns: n (int4 23) | nullif (date 1082) | pg_typeof (? 2206)
+row: 1 | -infinity | date
+row: 2 | 4714-11-24 BC | date
+row: 3 | NULL | date
+row: 4 | 294276-12-31 | date
+row: 5 | 294277-01-01 | date
+row: 6 | 5874897-12-31 | date
+row: 7 | infinity | date
+row: 8 | NULL | date
+tag: SELECT 8
+
+=== #38 (line 41)
+SELECT n, nullif(d, timestamptz 'infinity') FROM days ORDER BY n;
+--
+columns: n (int4 23) | nullif (date 1082)
+row: 1 | -infinity
+row: 2 | 4714-11-24 BC
+row: 3 | 2000-01-01
+row: 4 | 294276-12-31
+row: 5 | 294277-01-01
+row: 6 | 5874897-12-31
+row: 7 | NULL
+row: 8 | NULL
+tag: SELECT 8
+
+=== #39 (line 42)
+SELECT n, CASE d WHEN timestamp '2000-01-01' THEN 'then' WHEN timestamp 'infinity' THEN 'never' ELSE 'else' END FROM days ORDER BY n;
+--
+columns: n (int4 23) | case (text 25)
+row: 1 | else
+row: 2 | else
+row: 3 | then
+row: 4 | else
+row: 5 | else
+row: 6 | else
+row: 7 | never
+row: 8 | else
+tag: SELECT 8
+
+=== #40 (line 43)
+SELECT n FROM days WHERE (d, 1) > (timestamp '2000-01-01', 1) ORDER BY n;
+--
+columns: n (int4 23)
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 4
+
+=== #41 (line 44)
+SELECT n FROM days WHERE (d, 1) = (timestamp '2000-01-01', 1) ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #42 (line 45)
+SELECT n, row(d) IS DISTINCT FROM row(timestamp '2000-01-01') FROM days ORDER BY n;
+--
+columns: n (int4 23) | ?column? (bool 16)
+row: 1 | t
+row: 2 | t
+row: 3 | f
+row: 4 | t
+row: 5 | t
+row: 6 | t
+row: 7 | t
+row: 8 | t
+tag: SELECT 8
+
+=== #43 (line 47)
+SELECT days.n, stamps.n FROM days JOIN stamps ON d = s ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23)
+row: 1 | 1
+row: 2 | 2
+row: 3 | 3
+row: 7 | 5
+tag: SELECT 4
+
+=== #44 (line 48)
+SELECT days.n, stamps.n FROM days LEFT JOIN stamps ON z = d ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23)
+row: 1 | 1
+row: 2 | 2
+row: 3 | 3
+row: 4 | NULL
+row: 5 | NULL
+row: 6 | NULL
+row: 7 | 5
+row: 8 | NULL
+tag: SELECT 8
+
+=== #45 (line 49)
+SELECT days.n, stamps.n FROM days FULL JOIN stamps ON d = z ORDER BY 1, 2;
+--
+columns: n (int4 23) | n (int4 23)
+row: 1 | 1
+row: 2 | 2
+row: 3 | 3
+row: 4 | NULL
+row: 5 | NULL
+row: 6 | NULL
+row: 7 | 5
+row: 8 | NULL
+row: NULL | 4
+tag: SELECT 9
+
+=== #46 (line 50)
+SELECT days.n, count(stamps.n) FROM days LEFT JOIN stamps ON d > z GROUP BY 1 ORDER BY 1;
+--
+columns: n (int4 23) | count (int8 20)
+row: 1 | 0
+row: 2 | 1
+row: 3 | 2
+row: 4 | 3
+row: 5 | 4
+row: 6 | 4
+row: 7 | 4
+row: 8 | 0
+tag: SELECT 8
+
+=== #47 (line 51)
+SELECT n FROM days WHERE d IN (SELECT s FROM stamps) ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 7
+tag: SELECT 4
+
+=== #48 (line 52)
+SELECT n FROM days WHERE d NOT IN (SELECT s FROM stamps WHERE n < 5) ORDER BY n;
+--
+columns: n (int4 23)
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 4
+
+=== #49 (line 53)
+SELECT n FROM days WHERE d > ALL (SELECT z FROM stamps WHERE n < 5) ORDER BY n;
+--
+columns: n (int4 23)
+row: 5
+row: 6
+row: 7
+tag: SELECT 3
+
+=== #50 (line 54)
+SELECT n FROM days WHERE EXISTS (SELECT 1 FROM stamps WHERE s = d) ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 7
+tag: SELECT 4
+
+=== #51 (line 55)
+SELECT n FROM days WHERE d = (SELECT max(s) FROM stamps) ORDER BY n;
+--
+columns: n (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #52 (line 57)
+CREATE INDEX ON days (d);
+--
+tag: CREATE INDEX
+
+=== #53 (line 58)
+CREATE INDEX ON stamps (s);
+--
+tag: CREATE INDEX
+
+=== #54 (line 59)
+CREATE INDEX ON stamps (z);
+--
+tag: CREATE INDEX
+
+=== #55 (line 60)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #56 (line 61)
+SELECT n FROM days WHERE d >= timestamptz '2000-01-01 00:00+00' ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 5
+
+=== #57 (line 62)
+SELECT n FROM days WHERE d < timestamp '294276-12-31 12:00' ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 4
+
+=== #58 (line 63)
+SELECT n FROM days WHERE d > timestamp '294276-12-31 12:00' ORDER BY n;
+--
+columns: n (int4 23)
+row: 5
+row: 6
+row: 7
+tag: SELECT 3
+
+=== #59 (line 64)
+SELECT n FROM days WHERE d > timestamptz '4714-11-24 00:00+00 BC' ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: SELECT 5
+
+=== #60 (line 65)
+SELECT n FROM days WHERE d = timestamptz 'infinity' ORDER BY n;
+--
+columns: n (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #61 (line 66)
+SELECT n FROM stamps WHERE s < date '5874897-12-31' ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+tag: SELECT 4
+
+=== #62 (line 67)
+SELECT n FROM stamps WHERE s >= date '5874897-12-31' ORDER BY n;
+--
+columns: n (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #63 (line 68)
+SELECT n FROM stamps WHERE z = date '294277-01-01' ORDER BY n;
+--
+columns: n (int4 23)
+tag: SELECT 0
+
+=== #64 (line 69)
+SELECT n FROM stamps WHERE z > date '294277-01-01' ORDER BY n;
+--
+columns: n (int4 23)
+row: 5
+tag: SELECT 1
+
+=== #65 (line 70)
+SET timezone = 'Asia/Tokyo';
+--
+tag: SET
+
+=== #66 (line 71)
+SELECT n FROM stamps WHERE z > timestamp '4714-11-24 00:00 BC' ORDER BY n;
+--
+columns: n (int4 23)
+row: 2
+row: 3
+row: 4
+row: 5
+tag: SELECT 4
+
+=== #67 (line 72)
+SELECT n FROM stamps WHERE s < timestamptz '4714-11-24 05:00+00 BC' ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #68 (line 73)
+SELECT n FROM stamps WHERE s >= timestamptz '4714-11-24 05:00+00 BC' ORDER BY n;
+--
+columns: n (int4 23)
+row: 3
+row: 4
+row: 5
+tag: SELECT 3
+
+=== #69 (line 74)
+SELECT n FROM days WHERE d <= timestamptz '4714-11-24 00:00+00 BC' ORDER BY n;
+--
+columns: n (int4 23)
+row: 1
+row: 2
+tag: SELECT 2
+
+=== #70 (line 75)
+SET timezone = 'UTC';
+--
+tag: SET
+
+=== #71 (line 76)
+RESET enable_seqscan;
+--
+tag: RESET
+
+=== #72 (line 78)
+CREATE TABLE checked (d date CHECK (d > timestamp '2000-01-01'));
+--
+tag: CREATE TABLE
+
+=== #73 (line 79)
+INSERT INTO checked VALUES ('5874897-12-31'), ('infinity');
+--
+tag: INSERT 0 2
+
+=== #74 (line 80)
+INSERT INTO checked VALUES ('1999-01-01');
+--
+ERROR 23514 new row for relation "checked" violates check constraint "checked_d_check"
+
+=== #75 (line 81)
+UPDATE days SET n = n + 100 WHERE d > timestamp '294276-12-31';
+--
+tag: UPDATE 3
+
+=== #76 (line 82)
+DELETE FROM days WHERE d > timestamptz '294276-12-31 00:00+00' RETURNING n, d;
+--
+columns: n (int4 23) | d (date 1082)
+row: 105 | 294277-01-01
+row: 106 | 5874897-12-31
+row: 107 | infinity
+tag: DELETE 3
+
+=== #77 (line 84)
+SELECT date '5874897-12-31'::timestamp;
+--
+ERROR 22008 date out of range for timestamp
+
+=== #78 (line 85)
+SELECT date '5874897-12-31'::timestamptz > timestamptz '2000-01-01 00:00+00';
+--
+ERROR 22008 date out of range for timestamp
+
+=== #79 (line 86)
+SELECT greatest(date '5874897-12-31', timestamp '2000-01-01');
+--
+ERROR 22008 date out of range for timestamp
+
+=== #80 (line 87)
+SELECT coalesce(date '5874897-12-31', timestamp '2000-01-01');
+--
+ERROR 22008 date out of range for timestamp
+
+=== #81 (line 88)
+SELECT date '5874897-12-31' - timestamp '2000-01-01';
+--
+ERROR 22008 date out of range for timestamp
+
+=== #82 (line 89)
+SELECT ARRAY[date '5874897-12-31'] = ARRAY[timestamp '2000-01-01'];
+--
+ERROR 42883 operator does not exist: date[] = timestamp without time zone[] [position 36]
+
+=== #83 (line 90)
+DROP TABLE days, stamps, checked;
+--
+tag: DROP TABLE

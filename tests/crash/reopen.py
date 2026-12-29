@@ -17,6 +17,7 @@ import importlib.util
 import multiprocessing
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import signal
@@ -69,6 +70,21 @@ SHOWN = [
 ]
 
 
+def free_port():
+    """A port that nobody listens on. Not one that the system picks: those are the ports of outgoing connections, one
+    of which could take it before the server does, and other servers on the machine have fixed ones among them."""
+    chance = random.SystemRandom()
+    for _ in range(1000):
+        port = chance.randrange(10000, 20000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
+    raise RuntimeError("no free port between 10000 and 20000")
+
+
 class Server:
     """A server of its own on a free port."""
 
@@ -80,9 +96,7 @@ class Server:
                 return
 
     def start(self):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         with open(self.log, "w") as out:
             self.process = subprocess.Popen([BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data, *self.options()],
                                             stdout=out, stderr=subprocess.STDOUT)

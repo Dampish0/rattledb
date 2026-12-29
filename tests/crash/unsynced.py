@@ -56,9 +56,7 @@ class Server(reopen.Server):
     """Loses what was not synced when it is killed."""
 
     def start(self):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = reopen.free_port()
         self.lock, self.synced, self.dead = threading.Lock(), None, False
         ours, theirs = socket.socketpair()
         command = [reopen.BINARY, "--listen", f"127.0.0.1:{self.port}", "--data", self.data, *self.options()]

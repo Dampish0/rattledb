@@ -14,6 +14,13 @@ impl Captured {
 
     pub fn append(&mut self, other:&mut Captured) { self.0.append(&mut other.0); }
 
+    /// The rows of each kind of event.
+    pub fn parts(self) -> BTreeMap<&'static str,Captured> {
+        let mut parts: BTreeMap<&'static str,Captured> = BTreeMap::new();
+        for row in self.0 { parts.entry(row.0).or_default().0.push(row); }
+        parts
+    }
+
     /// A row that an UPDATE moved to another partition was updated, although
     /// the partitions deleted and inserted it.
     pub fn moved(&mut self) { for r in &mut self.0 { r.0 = "UPDATE"; } }
@@ -62,6 +69,8 @@ impl Wants {
         let op = ["INSERT","UPDATE","DELETE"].into_iter().find(|o| *o == op)?;
         Some(Wants { table:t.table_oid, op, old:t.old_table().map(str::to_string), new:t.new_table().map(str::to_string) })
     }
+
+    pub fn op(&self) -> &'static str { self.op }
 
     pub fn relations(&self, captured:&Captured) -> Relations {
         let mut names = BTreeMap::new();

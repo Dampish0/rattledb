@@ -42,7 +42,7 @@ const ROUNDS: u32 = 4;
 /// The last time it keeps the lease until it is done.
 const TURNS: u32 = 4;
 /// How long a transaction block waits for the image at most.
-const PATIENCE_MS: u32 = 60_000;
+pub(super) const PATIENCE_MS: u64 = 60_000;
 /// The most threads that make leaves.
 const HELPERS: usize = 8;
 
@@ -248,9 +248,11 @@ impl Shared {
     /// Without one it would keep everyone else out once it has written, until
     /// it ends, however long its client takes for that. So does a change of definitions that is private with an
     /// image: without one it locks them all, and behind it everybody would
-    /// wait for the blocks that have read by then. Other statements don't wait.
-    pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, check: F) -> Result<(), SqlError> {
-        for _ in 0..PATIENCE_MS {
+    /// wait for the blocks that have read by then. A single statement that
+    /// changes many rows waits as well. Others don't (`Batch::patience`). It
+    /// takes `most` ms at most.
+    pub(super) fn await_first<F: Fn() -> Result<(), SqlError>>(&self, space: &Space, most: u64, check: F) -> Result<(), SqlError> {
+        for _ in 0..most {
             if !space.is_unready() { break; }
             check()?;
             self.making.check()?;

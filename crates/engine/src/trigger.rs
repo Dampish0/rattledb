@@ -27,13 +27,20 @@ enum Fate {
 /// A change that foreign keys are checked for.
 pub(super) struct Edit {
     pub table: u32,
-    /// Where the new row is.
+    /// Where the new row is. None if the old one was deleted.
     pub at: Option<Spot>,
     pub old: Option<Row>,
+    /// The new row, if an update changed a key that others refer to. By the
+    /// time of the check another action may have changed the stored one.
+    pub new: Option<Box<Row>>,
     /// Whether this transaction wrote the old row too, so that its key may
     /// not have been checked even if it stays the same.
     pub fresh: bool,
 }
+
+/// The names of PostgreSQL's triggers for foreign keys begin with this. For
+/// each row they fire among the table's own triggers, all by name.
+const KEYS: &str = "RI_ConstraintTrigger_";
 
 /// A row that a view shows: where it is stored, or else the row of a view
 /// below that INSTEAD OF triggers write.
@@ -45,12 +52,14 @@ pub(super) struct Events {
     instead: bool,
     op: &'static str,
     triggers: Vec<(Trigger,Option<Bound>)>,
-    after: Vec<settle::Call>,
+    /// What the rows written so far leave to do, in the order of the rows.
+    left: Vec<settle::Left>,
     /// Whether transition tables need the old and the new rows.
     keep: (bool,bool),
     captured: transition::Captured,
     foreign: bool,
-    edits: Vec<Edit>,
+    /// Which changes of a row matter to foreign keys.
+    watch: Option<Arc<constraints::Watch>>,
     /// The table that the statement names, whose policies apply.
     named: u32,
     cols: Vec<String>,
@@ -184,27 +193,26 @@ impl Engine {
             return self.table_events(&table,op,cols,projection,self.relation_role(),selected);
         }
         let e = self.queued(table,op,cols,projection,self.relation_role(),!selected.is_empty(),false)?;
-        self.begun(e)
+        let first = self.changes.get_mut().begins(e.named,e.op);
+        self.begun(e,first)
     }
 
     /// The relation principal selects policies. Triggers and error detail
     /// checks continue to use the session's effective identity.
     pub(super) fn table_events(&mut self, table:&Table, op:&'static str, cols:&[String],
         projection:Option<query::Plan>, who:u32, selected:BTreeSet<usize>) -> Result<Events,SqlError> {
-        self.queue(table,op,cols,projection,who,selected,false)
+        let mut e = self.queued(table,op,cols,projection,who,!selected.is_empty(),false)?;
+        if !e.instead && table.view.is_some() { e.route = Some(self.route(table.clone(),op,cols,selected)?); }
+        let first = self.changes.get_mut().begins(e.named,e.op);
+        self.begun(e,first)
     }
 
     /// The RI action alone bypasses FORCE RLS. Statements issued by trigger
-    /// code start their own queues with ordinary policy checks.
-    pub(super) fn referential_events(&mut self, table:&Table, op:&'static str, cols:&[String]) -> Result<Events,SqlError> {
-        self.queue(table,op,cols,None,self.uid(),BTreeSet::new(),true)
-    }
-
-    fn queue(&mut self, table:&Table, op:&'static str, cols:&[String],
-        projection:Option<query::Plan>, who:u32, selected:BTreeSet<usize>, ri:bool) -> Result<Events,SqlError> {
-        let mut e = self.queued(table,op,cols,projection,who,!selected.is_empty(),ri)?;
-        if !e.instead && table.view.is_some() { e.route = Some(self.route(table.clone(),op,cols,selected)?); }
-        self.begun(e)
+    /// code start their own queues with ordinary policy checks. `first` says
+    /// whether the BEFORE STATEMENT triggers are still to fire.
+    pub(super) fn referential_events(&mut self, table:&Table, op:&'static str, cols:&[String], first:bool) -> Result<Events,SqlError> {
+        let e = self.queued(table,op,cols,None,self.uid(),false,true)?;
+        self.begun(e,first)
     }
 
     /// Whether a view is written through INSTEAD OF triggers alone, even when
@@ -217,7 +225,7 @@ impl Engine {
     fn queued(&self, table:&Table, op:&'static str, cols:&[String],
         projection:Option<query::Plan>, who:u32, reads:bool, ri:bool) -> Result<Events,SqlError> {
         let (triggers,handed) = self.firing(table,op,cols)?;
-        let foreign = self.checked_keys(table,op)?;
+        let (foreign,watch) = self.watched(table,op)?;
         let mut result = QueryResult::command(String::new());
         result.columns = projection.as_ref().map(|p| self.result_columns(p));
         let mut checks=Vec::new();
@@ -241,16 +249,17 @@ impl Engine {
         let router = self.router(table)?.map(Arc::new);
         let keep = transition::kept(&triggers);
         let e = Events { named:table.oid, cols:cols.to_vec(), router, under:false, lens:None, handed, leaves:BTreeMap::new(),
-            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, edits:Vec::new(), visible, reads, checks, table: key,route:None,instead, op, triggers, after: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
+            touched:BTreeSet::new(), conflict:None, at:None, who, foreign, watch, visible, reads, checks, table: key,route:None,instead, op, triggers, left: Vec::new(), keep, captured:Default::default(), projection, memo: query::SharedMemo::default(), result, count: 0, waiting: gather::Waiting::default(), bounds: Default::default() };
         Ok(e)
     }
 
     /// All that the statement reads as it was before has been bound.
-    fn begun(&mut self, e:Events) -> Result<Events,SqlError> {
+    fn begun(&mut self, e:Events, first:bool) -> Result<Events,SqlError> {
         self.take_images()?;
         if self.images.get_mut().command != 0 { self.journal.watch(self.reaches(e.named)?); }
-        // The statements of one WITH fire these triggers once.
-        if self.changes.get_mut().begins(e.named,e.op) { self.statement_triggers(e.op,&e.triggers,true,&e.captured)?; }
+        // The statements of one WITH fire these triggers once, and so do the
+        // actions of foreign keys that belong to one statement.
+        if first { self.statement_triggers(e.op,&e.triggers,true,&e.captured)?; }
         Ok(e)
     }
 
@@ -296,15 +305,15 @@ impl Engine {
         for t in between.into_iter().rev() { self.tx()?.relation(t.oid,locks::ROW_EXCLUSIVE,locks::WAIT,&t.name)?; }
         let (triggers,handed) = self.firing(table,op,&root.cols)?;
         let moved = op == "DELETE" && root.op != op;
+        // A row that moves is an update for the keys that refer to it.
+        let (foreign,watch) = if moved { (false,None) } else { self.watched(table,op)? };
         let lens = inherit::lens(self.trigger_table(root.named)?,table);
         let mut visible = root.visible.clone();
         if lens.is_some() {
             for set in [&mut visible.readable,&mut visible.written] { *set = set.iter().map(|&i| inherit::place(&lens,i)).collect(); }
         }
-        Ok(Events { table:table.key(),route:None,instead:false,op,triggers,after:Vec::new(),keep:root.keep,captured:Default::default(),
-            // A row that moves is an update for the keys that refer to it.
-            foreign:!moved && self.checked_keys(table,op)?,
-            edits:Vec::new(),named:root.named,cols:root.cols.clone(),router:root.router.clone(),under:true,lens,handed,
+        Ok(Events { table:table.key(),route:None,instead:false,op,triggers,left:Vec::new(),keep:root.keep,captured:Default::default(),
+            foreign,watch,named:root.named,cols:root.cols.clone(),router:root.router.clone(),under:true,lens,handed,
             leaves:BTreeMap::new(),touched:BTreeSet::new(),conflict:None,at:None,who:root.who,reads:root.reads,visible,
             checks:if op == "DELETE" { Vec::new() } else { root.checks.clone() },
             projection:if moved { None } else { root.projection.clone() },memo:root.memo.clone(),
@@ -562,10 +571,9 @@ impl Events {
         self.touched.insert(oid);
         let count = std::mem::take(&mut leaf.count);
         if leaf.op != "DELETE" || self.op == "DELETE" { self.count = self.count.saturating_add(count); }
-        self.after.append(&mut leaf.after);
+        self.left.append(&mut leaf.left);
         if self.op == "UPDATE" { leaf.captured.moved(); }
         self.captured.append(&mut leaf.captured);
-        self.edits.append(&mut leaf.edits);
         self.result.rows.append(&mut leaf.result.rows);
         self.result.typed_rows.append(&mut leaf.result.typed_rows);
         self.leaves.insert((oid,leaf.op),leaf);
@@ -592,7 +600,10 @@ impl Events {
         let fate = leaf.store(db,None,&mut None,&mut new,source,&mut view)?;
         let at = leaf.at.map(|tid| (oid,tid));
         self.collect(oid,leaf);
-        if fate == Fate::Keep && self.foreign { self.edits.push(Edit { table:top,at,old:prior,fresh:false }); }
+        if let Some((oid,tid)) = at.filter(|_| fate == Fate::Keep && self.foreign) {
+            let new = db.tx()?.get(oid,tid)?.map(|r| db.trigger_table(oid).map(|t| Box::new(t.completed(r)))).transpose()?;
+            self.left.push(settle::Left::Keys(Edit { table:top,at,old:prior,new,fresh:false }));
+        }
         Ok(fate == Fate::Keep)
     }
 
@@ -816,6 +827,7 @@ impl Events {
         let system = self.projection.as_ref().map_or(0,|p| p.system_columns());
         let mut removed = None;
         let mut fresh = false;
+        let refers = update.map_or(&self.watch,|u| &u.watch).as_ref().map_or(false,|w| w.refers());
         let live = if self.route.is_some() || self.instead { None } else {
             let table = db.tables.get(&self.table).ok_or_else(no_transaction)?;
             let before = old.as_ref().map(|row|table.keyed(db,row)).transpose()?;
@@ -826,9 +838,7 @@ impl Events {
             let live = match (tid,&before,&after) {
                 (None,None,Some(row)) => Some(table.insert(tx,db,row,visible)?),
                 (Some(id),Some(prev),Some(row)) => {
-                    // Only a key that is NOT VALID has rows that were never checked.
-                    fresh = table.rules.iter().any(|r| !r.valid && matches!(r.test,constraints::Test::Foreign(_)))
-                        && tx.stamp(table.oid,id)? == tx.row_xid()?;
+                    fresh = refers && tx.stamp(table.oid,id)? == tx.row_xid()?;
                     Some(table.update(tx,db,id,prev,row,visible)?)
                 }
                 (Some(id),Some(prev),None) => {
@@ -854,9 +864,9 @@ impl Events {
         source: &[Value], update: Option<&Events>) -> Result<(),SqlError> {
         let (tid,live,removed) = at;
         self.count = self.count.saturating_add(1);
-        let (triggers,op,foreign,keep) = match update {
-            Some(u) => (&u.triggers,u.op,u.foreign,u.keep),
-            None => (&self.triggers,self.op,self.foreign,self.keep),
+        let (triggers,op,watch,keep) = match update {
+            Some(u) => (&u.triggers,u.op,&u.watch,u.keep),
+            None => (&self.triggers,self.op,&self.watch,self.keep),
         };
         // What the statement keeps of the row until it ends.
         let waits = triggers.iter().any(|(t,_)| t.row && !t.before);
@@ -870,12 +880,15 @@ impl Events {
                 .map(|r| inherit::through(&self.lens,r.iter().take(width).cloned().collect::<Row>()));
             self.captured.push(op,cut(&old,keep.0),cut(&new,keep.1));
         }
+        let mut late = Vec::new();
         for (t,condition) in triggers {
             if !t.row || t.before { continue; }
             if let Some(vars) = db.trigger_vars(t,condition,op,old.as_ref(),new.as_ref())? {
-                self.after.push((t.function_oid,vars,transition::Wants::of(t,op),constraint_triggers::deferral(t)));
+                let call = Box::new((t.function_oid,vars,transition::Wants::of(t,op),constraint_triggers::deferral(t)));
+                if t.name.as_str() < KEYS { self.left.push(settle::Left::Early(call)); } else { late.push(settle::Left::Late(call)); }
             }
         }
+        let (touched,checked) = match watch { Some(w) => w.concerns(old.as_ref(),new.as_ref(),fresh)?, None => (false,false) };
         if let Some(p) = &self.projection {
             let system = p.system_columns();
             let changed = new.as_ref().or(old.as_ref()).ok_or_else(no_transaction)?;
@@ -902,10 +915,12 @@ impl Events {
             self.result.rows.extend(text);
             self.result.typed_rows.push(row);
         }
-        if foreign {
+        if touched || checked {
             let oid = db.tables.get(&self.table).ok_or_else(no_transaction)?.oid;
-            self.edits.push(Edit { table:oid,at:live.map(|tid| (oid,tid)),old,fresh });
+            let new = new.filter(|_| touched).map(Box::new);
+            self.left.push(settle::Left::Keys(Edit { table:oid,at:live.map(|tid| (oid,tid)),old,new,fresh }));
         }
+        self.left.append(&mut late);
         Ok(())
     }
 
@@ -914,8 +929,8 @@ impl Events {
         if let Some(route) = &mut self.route { route.base.rows_left(db,rest)?; }
         let mut tables = std::mem::take(&mut self.touched);
         tables.insert(db.tables.get(&self.table).ok_or_else(no_transaction)?.oid);
-        rest.rows.push(settle::Rows { named:self.named,tables,edits:std::mem::take(&mut self.edits),
-            calls:std::mem::take(&mut self.after),captured:std::mem::take(&mut self.captured) });
+        rest.rows.push(settle::Rows { named:self.named,tables,left:std::mem::take(&mut self.left),
+            captured:std::mem::take(&mut self.captured) });
         Ok(())
     }
 
@@ -929,10 +944,16 @@ impl Events {
         }
     }
 
-    pub fn fire(&mut self, db: &mut Engine) -> Result<(),SqlError> {
+    /// What the statement leaves to do.
+    pub fn rest(&mut self, db: &Engine) -> Result<settle::Rest,SqlError> {
         let mut rest = settle::Rest::default();
         self.rows_left(db,&mut rest)?;
         Self::closing(&[self],&mut rest);
+        Ok(rest)
+    }
+
+    pub fn fire(&mut self, db: &mut Engine) -> Result<(),SqlError> {
+        let rest = self.rest(db)?;
         db.conclude(rest)
     }
 
@@ -949,9 +970,8 @@ impl Events {
     /// Move what another action of the same MERGE queued for its last row
     /// here, so one statement has one ordered AFTER ROW and RI queue.
     pub fn absorb(&mut self, other: &mut Events) {
-        self.after.append(&mut other.after);
+        self.left.append(&mut other.left);
         self.captured.append(&mut other.captured);
-        self.edits.append(&mut other.edits);
         self.touched.append(&mut other.touched);
         self.result.rows.append(&mut other.result.rows);
         self.result.typed_rows.append(&mut other.result.typed_rows);

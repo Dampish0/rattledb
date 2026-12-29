@@ -71,6 +71,20 @@ impl Btree {
         Ok(found)
     }
 
+    /// Whether more than `most` pairs have keys that begin with `key`. As for
+    /// `hint`, others may change the tree meanwhile.
+    pub fn exceeds(&self, key: &[u8], most: usize) -> Result<bool, SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let mut left = most;
+        let mut more = false;
+        self.scan(&self.meta()?, key, after(key.to_vec()).as_deref(), Direction::Forward, |_, _| {
+            more = left == 0;
+            left = left.saturating_sub(1);
+            Ok(!more)
+        })?;
+        Ok(more)
+    }
+
     /// Whether no pair has any of these encoded logical keys, which rise. Each
     /// leaf is read once for all of the keys that belong there.
     pub fn lacks<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<bool, SqlError> {

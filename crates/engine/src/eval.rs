@@ -230,7 +230,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::WireColumn(i,_) | Kind::Column(i) => Ok(row.get(*i).cloned().unwrap_or(Value::Null)),
         Kind::OuterAgg(i) => engine.outer.get(*i).cloned().ok_or_else(crate::no_transaction),
         Kind::Agg(i) => Ok(aggregates.get(*i).cloned().unwrap_or(Value::Null)),
-        Kind::Cast { operand, truncate } => {
+        Kind::Cast { operand, truncate, clamped } => {
             let v = eval(engine, operand, row, aggregates)?;
             if b.ty.is_text() && matches!(v, Value::Record(..) | Value::Array(..)) { types::printable(&v)?; }
             match &v {
@@ -240,6 +240,7 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
             }
             let v = if operand.wire().is_some() && b.ty.is_text() {
                 engine.engine.settings.format(&v).map(Value::Text).unwrap_or(Value::Null)
+            } else if *clamped { types::clamp_in(&v, operand.ty, b.ty, engine.engine.clock()?)?
             } else { types::cast_in(&v, operand.ty, b.ty, engine.engine.clock()?)? };
             Ok(match (v, truncate) {
                 (Value::Array(t,a),Some(n)) => crate::arrays::typmod(t,&a,*n,true)?,
@@ -451,6 +452,12 @@ pub(crate) fn eval(engine: &crate::Execution, b: &Bound, row: &[Value], aggregat
         Kind::NullIf { value, other } => {
             // PostgreSQL leaves out the other argument of a constant NULL.
             if matches!(value.kind, Kind::Const(Value::Null)) { return Ok(Value::Null); }
+            if let Kind::Cast { operand, clamped: true, .. } = &value.kind {
+                let v = eval(engine, operand, row, aggregates)?;
+                let cast = types::clamp_in(&v, operand.ty, value.ty, engine.engine.clock()?)?;
+                let same = compare(&cast, &eval(engine, other, row, aggregates)?)?.map_or(false, |o| matches_order(CmpOp::Eq, o));
+                return Ok(if same { Value::Null } else { v });
+            }
             let v = eval(engine, value, row, aggregates)?;
             let same = compare(&v, &eval(engine, other, row, aggregates)?)?.map_or(false, |o| matches_order(CmpOp::Eq, o));
             Ok(if same { Value::Null } else { v })

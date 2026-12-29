@@ -1164,7 +1164,12 @@ fn hints_are_the_first_rows_of_a_key() {
         assert!(tree.hint(&first(k), 2).unwrap() == vec![of(0), of(1)]);
         let whole = encode(&two.columns, &[Value::Int4(k), Value::Int4(1)][..]).unwrap();
         assert!(tree.hint(&whole, 8).unwrap() == vec![of(1)]);
+        assert!(tree.exceeds(&first(k), 2).unwrap() && !tree.exceeds(&first(k), 3).unwrap());
+        assert!(tree.exceeds(&whole, 0).unwrap() && !tree.exceeds(&whole, 1).unwrap());
     }
+    // Over many leaves.
+    assert!(tree.exceeds(&[], 8999).unwrap() && !tree.exceeds(&[], 9000).unwrap());
+    assert!(!tree.exceeds(&first(5000), 0).unwrap());
     assert!(tree.hint(&first(5000), 8).unwrap().is_empty());
 }
 

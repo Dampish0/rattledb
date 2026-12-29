@@ -120,8 +120,10 @@ pub(crate) enum Kind {
     /// at most one row. `keys` are pairs that an equality can be looked up by.
     Rows { left: Vec<Bound>, test: Box<Bound>, keys: Vec<(Bound, Bound)>, all: Option<bool>, plan: Option<Box<crate::query::Plan>> },
     /// A cast from the operand's type to this expression's type. `truncate` is the `n` of an
-    /// explicit cast to `varchar(n)`, which cuts the string silently.
-    Cast { operand: Box<Bound>, truncate: Option<usize> },
+    /// explicit cast to `varchar(n)`, which cuts the string silently. `clamped` is a cast of a
+    /// date or timestamp that only a comparison sees: one that the new type has no value for is
+    /// behind or before all of them, but not infinite.
+    Cast { operand: Box<Bound>, truncate: Option<usize>, clamped: bool },
     Arith(ArithmeticOp, Box<Bound>, Box<Bound>),
     Pow(Box<Bound>, Box<Bound>),
     Neg(Box<Bound>),
@@ -268,6 +270,17 @@ pub(crate) enum Coercion {
     Implicit,
     Assignment,
     Explicit,
+}
+
+/// An operand of a comparison between dates and timestamps of two types, cast to
+/// the type of the other one. PostgreSQL has operators for each pair, which
+/// know no value that is out of range.
+pub(crate) fn clamped(mut b: Bound) -> Bound {
+    use Type::*;
+    let (to,Kind::Cast { operand,clamped,.. }) = (b.ty,&mut b.kind) else { return b; };
+    let (from,to) = (operand.ty.element().unwrap_or(operand.ty),to.element().unwrap_or(to));
+    *clamped = matches!((from,to),(Date,Timestamp | Timestamptz) | (Timestamp,Timestamptz));
+    b
 }
 
 pub(crate) fn implicit_cast(from: Type, to: Type) -> bool {
@@ -1393,7 +1406,7 @@ impl<'a> Binder<'a> {
                             }
                             None => match types::settled(to, s).map_err(|e| e.or_at(b.pos))? {
                                 Some(value) => value,
-                                None => return Ok(Some(Bound { kind: Kind::Cast { operand: Box::new(b), truncate }, ty: to, typmod, pos })),
+                                None => return Ok(Some(Bound { kind: Kind::Cast { operand: Box::new(b), truncate, clamped: false }, ty: to, typmod, pos })),
                             },
                         }
                     }
@@ -1452,7 +1465,7 @@ impl<'a> Binder<'a> {
         }
         // A number is named by the database that runs the cast.
         if matches!(to, Type::Regconfig | Type::Regdictionary) && matches!(b.ty, Type::Int2 | Type::Int4 | Type::Int8) && cast_allowed(b.ty, to, coercion) {
-            let text = Bound::new(Kind::Cast { operand: Box::new(b), truncate: None }, Type::Text, pos);
+            let text = Bound::new(Kind::Cast { operand: Box::new(b), truncate: None, clamped: false }, Type::Text, pos);
             return Ok(Some(Bound::new(Kind::Call(named_input(to), vec![text]), to, pos)));
         }
         if b.ty == to && truncate.is_none() {
@@ -1461,7 +1474,7 @@ impl<'a> Binder<'a> {
         if b.ty != to && !cast_allowed(b.ty, to, coercion) {
             return Ok(None);
         }
-        Ok(Some(Bound { kind: Kind::Cast { operand: Box::new(b), truncate }, ty: to, typmod, pos }))
+        Ok(Some(Bound { kind: Kind::Cast { operand: Box::new(b), truncate, clamped: false }, ty: to, typmod, pos }))
     }
 
     /// An implicit conversion the caller already knows exists.
@@ -1502,7 +1515,7 @@ impl<'a> Binder<'a> {
         if vector && to == Type::Text { return Ok(Bound::new(Kind::Call("vector_text".to_string(),vec![b]),to,pos)); }
         let relabels = b.ty == to && (vector || seen.map_or(false,crate::builtin_domains::is_wire));
         if relabels || to == Type::Text && b.wire().is_some() {
-            return Ok(Bound::new(Kind::Cast { operand: Box::new(b), truncate: None },to,pos));
+            return Ok(Bound::new(Kind::Cast { operand: Box::new(b), truncate: None, clamped: false },to,pos));
         }
         // A `ROW(...)` of the wrong width is refused here, where PostgreSQL points.
         if let (Kind::Call(name, items), Some(db)) = (&b.kind, self.engine) {
@@ -1939,8 +1952,8 @@ impl<'a> Binder<'a> {
             (a,b) if (a == Named(2249) || b == Named(2249)) && self.composite(a) && self.composite(b) => Ok((l,r)),
             (Cidr,Inet) => Ok((self.coerce_implicit(l,Inet)?,r)),
             (Inet,Cidr) => Ok((l,self.coerce_implicit(r,Inet)?)),
-            (a,b) if a.temporal().is_some() && implicit_cast(a,b) => Ok((self.coerce_implicit(l,b)?,r)),
-            (a,b) if b.temporal().is_some() && implicit_cast(b,a) => Ok((l,self.coerce_implicit(r,a)?)),
+            (a,b) if a.temporal().is_some() && implicit_cast(a,b) => Ok((clamped(self.coerce_implicit(l,b)?),r)),
+            (a,b) if b.temporal().is_some() && implicit_cast(b,a) => Ok((l,clamped(self.coerce_implicit(r,a)?))),
             (a, b) if a.is_numeric() && b.is_numeric() => {
                 let target = if matches!(a,Float4 | Float8) || matches!(b,Float4 | Float8) {
                     Float8
@@ -2340,6 +2353,14 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
+            if let [left, array] = bound.as_mut_slice() {
+                let element = array.ty.element().unwrap_or(Type::Unknown);
+                if element.temporal().is_some() && implicit_cast(left.ty,element) {
+                    *left = clamped(self.coerce_implicit(left.clone(),element)?);
+                } else if left.ty.temporal().is_some() && implicit_cast(element,left.ty) {
+                    *array = clamped(self.coerce_implicit(array.clone(),left.ty.array())?);
+                }
+            }
         }
         if !star && !aggregate && !over {
             if let Some(found) = crate::ranges_user::call(self,name,&bound,at)? { return Ok(found); }
@@ -2722,7 +2743,8 @@ impl<'a> Binder<'a> {
                 };
                 let l = self.nullif_left(l,&r)?;
                 let (l, r) = self.comparison_operands(l, r, "=", at)?;
-                let ty = l.ty;
+                // The result is the value before it was cast for `=`.
+                let ty = match &l.kind { Kind::Cast { operand, clamped: true, .. } => operand.ty, _ => l.ty };
                 Ok(Bound::new(Kind::NullIf { value: Box::new(l), other: Box::new(r) }, ty, pos))
             }
             ("num_nulls" | "num_nonnulls", 1..) =>

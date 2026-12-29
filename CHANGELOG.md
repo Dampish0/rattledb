@@ -16,6 +16,12 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
 - `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 
+### Fixed
+
+- The checks and actions of foreign keys run in PostgreSQL's order. If two foreign keys referred to a row, `ON DELETE CASCADE`, `SET NULL` or `SET DEFAULT` of the newer one ran before the check of the older one, so a `DELETE` or `UPDATE` that PostgreSQL refuses could succeed, and one that it allows could fail. With two failing keys the error names the same one as PostgreSQL, and triggers of the tables fire in the same order. See [the order of checks and actions](docs/dml.md#the-order-of-checks-and-actions).
+- An `UPDATE`, `DELETE` or `INSERT ... SELECT ... ON CONFLICT` of many rows right after a start no longer holds up the writes of all other sessions until it ends. It waits until the rows are in memory, unless its condition asks for single rows. An `UPDATE` of 2,000,000 rows took 25 s, in which no other session could write, and takes 1.4 to 8 s. A `DELETE` of most of these rows takes 12 s instead of 9, but the other sessions go on.
+- A `date` that is too late for a `timestamp`, such as `5874897-12-31`, can be compared with a `timestamp` or `timestamptz`, and is later than all of them but `infinity`. It failed with `22008`. The same goes for a `timestamp` beside a `timestamptz` at the ends of their range. `nullif` of a `date` and a `timestamp` returns a `date`.
+
 ## [0.6.0-alpha] - 2026-12-29
 
 ### Added

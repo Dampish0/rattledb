@@ -41,6 +41,11 @@ carries the session's `Style`: DateStyle, IntervalStyle, `bytea_output` and
 `extra_float_digits` ([Settings](settings.md)). Years are Gregorian. The civil year before
 1 AD is 1 BC, represented internally as year zero. The first representable
 date is J0 (4714-11-24 BC). The final years are 5874897 and 294276 respectively.
+A cast of a later date to a timestamp is an error (22008). But a comparison of
+a date with a timestamp, or of a `timestamp` with a `timestamptz`, takes a value
+that the other type doesn't have as behind or before all of its finite ones
+(`Temporal::beyond`), for PostgreSQL has operators for these pairs that never
+fail.
 
 `Zone::UTC` is the default. A `Zone` is a fixed offset, an abbreviation, or
 an IANA zone with its rules. `Zone::setting(name)` resolves the TimeZone
