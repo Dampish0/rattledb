@@ -73,6 +73,15 @@ pub(crate) fn row_at(block: u32, line: u16) -> store::Tid {
     (block,if line == u16::MAX { line } else { line.saturating_sub(1) })
 }
 
+/// The `xmin` of a stored row. If it lacks a column that an UPDATE filled for
+/// all such rows at once, that is the last one that wrote it.
+pub(crate) fn xmin(tx: &store::Txn, table: &Table, tid: store::Tid) -> Result<u32,SqlError> {
+    let own = tx.stamp(table.oid,tid)?;
+    if table.settings.fillers.iter().all(|&x| x == 0) { return Ok(own); }
+    let width = tx.get(table.oid,tid)?.map_or(usize::MAX,|r| r.len());
+    Ok(table.filler(width).unwrap_or(own))
+}
+
 /// The `ctid` of a row as text.
 pub(crate) fn shown(tid: store::Tid) -> String { format!("({},{})",tid.0,tid.1.saturating_add(1)) }
 
@@ -94,7 +103,7 @@ pub(crate) fn computed(table: &Table, rows: &mut [Row]) {
 pub(crate) fn extend(tx: &store::Txn, table: &Table, uses: u8, tid: store::Tid, row: &mut Row) -> Result<(),SqlError> {
     if !carried(table,uses) { return Ok(()); }
     if uses == 2 { tx.locator(table.oid,tid)?; }
-    push(row,table,address(tid),tx.stamp(table.oid,tid)?,0);
+    push(row,table,address(tid),xmin(tx,table,tid)?,0);
     Ok(())
 }
 

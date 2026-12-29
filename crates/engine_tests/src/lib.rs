@@ -12,6 +12,8 @@ mod databases;
 #[cfg(test)]
 mod extensions;
 #[cfg(test)]
+mod fills;
+#[cfg(test)]
 mod memory;
 #[cfg(test)]
 mod routines;

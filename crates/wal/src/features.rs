@@ -8,7 +8,7 @@ use types::SqlError;
 /// bit, on disk and in the log, and never changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Feature {
-    /// New versions of a column beside the rows.
+    /// Values that an UPDATE gave a column beside the rows.
     Fills = 0,
     /// Long texts, JSON and bytea packed.
     PackedValues = 1,
@@ -21,7 +21,7 @@ pub enum Feature {
 /// What this build reads: `need` refuses the others. A feature comes in here
 /// together with the code that reads it, or a build would open data that it
 /// takes for something else.
-const BUILT: [Feature; 1] = [Feature::TimeKeys];
+const BUILT: [Feature; 2] = [Feature::Fills, Feature::TimeKeys];
 
 impl Feature {
     pub fn bit(self) -> u64 { 1u64.wrapping_shl(self as u32) }

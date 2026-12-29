@@ -1447,14 +1447,24 @@ pub(crate) struct Pages<T: Entry> {
     made: Vec<T::Key>,
     /// Lists of texts for its strips.
     lists: Arc<Lists>,
+    widths: Arc<Widths>,
 }
 
+/// What is known of the length of the rows: up to a version, none has more
+/// than so many values. It is true of a table's rows, not of one image of
+/// them, so all copies share it; a new file starts without.
+#[derive(Default)]
+struct Widths(Mutex<Vec<(usize,u64)>>);
+
+/// More columns are rarely added one by one.
+const WIDTHS: usize = 32;
+
 impl<T: Entry> Clone for Pages<T> {
-    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone() } }
+    fn clone(&self) -> Self { Pages { twigs: self.twigs.clone(), made: self.made.clone(), lists: self.lists.clone(), widths: self.widths.clone() } }
 }
 
 impl<T: Entry> Default for Pages<T> {
-    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default() } }
+    fn default() -> Self { Pages { twigs: Arc::new(List::of(Vec::new())), made: Vec::new(), lists: Arc::default(), widths: Arc::default() } }
 }
 
 impl<T: Entry> Pages<T> {
@@ -1464,6 +1474,20 @@ impl<T: Entry> Pages<T> {
     /// Whether these are the very pages of `other`, which takes no look at
     /// the entries. Equal copies aren't.
     pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.twigs,&other.twigs) }
+
+    /// Note that no row up to `version` has more than `width` values.
+    pub(crate) fn note_width(&self, width: usize, version: u64) {
+        let mut all = lock(&self.widths.0);
+        if let Some(known) = all.iter_mut().find(|w| w.0 == width) { known.1 = known.1.max(version); return; }
+        if all.len() >= WIDTHS { all.remove(0); }
+        all.push((width,version));
+    }
+
+    /// The last version up to which no row has more than `width` values, as
+    /// far as that is known. 0 if it isn't.
+    pub(crate) fn narrow(&self, width: usize) -> u64 {
+        lock(&self.widths.0).iter().filter(|w| w.0 <= width).map(|w| w.1).max().unwrap_or(0)
+    }
 
     /// What the entries weigh, in memory or not.
     pub(crate) fn bytes(&self) -> usize {
@@ -2641,6 +2665,22 @@ mod tests {
             for guess in [0usize, 1, 50, 199, 200, 5000, usize::MAX] { assert!(first_from(&heads, x, guess) == place, "{} {}", x, guess); }
         }
         assert!(first_from(&[], 5, 3) == 0 && between(5, 5, 9, 5) == 0 && between(0, 10, 100, 5) == 50);
+    }
+
+    /// A width is known of all copies up to the last version that somebody
+    /// noted for it or for a smaller one, and only the last few are kept.
+    #[test]
+    fn widths_that_are_known() {
+        let pages: Pages<RowEntry> = Pages::default();
+        assert!(pages.narrow(3) == 0);
+        pages.note_width(3, 10);
+        pages.clone().note_width(5, 20);
+        assert!(pages.narrow(2) == 0 && pages.narrow(3) == 10 && pages.narrow(4) == 10 && pages.narrow(5) == 20 && pages.narrow(9) == 20);
+        pages.note_width(3, 7);
+        assert!(pages.narrow(3) == 10);
+        assert!(Pages::<RowEntry>::default().narrow(9) == 0);
+        for n in 0..WIDTHS { pages.note_width(100 + n, 30); }
+        assert!(pages.narrow(99) == 0 && pages.narrow(100) == 30);
     }
 
     /// A private copy follows what others publish as if its own changes had

@@ -491,6 +491,7 @@ impl Engine {
                 }
                 // Read with the columns that the rows were written for.
                 let filled = std::mem::take(&mut table.settings.filled);
+                table.settings.lack_nothing();
                 let old = Remaking { width: table.columns.len(), filled, slot: index, values: Vec::new(), required: false };
                 if index < table.columns.len() { table.columns.remove(index); }
                 for p in table.part.key.iter_mut().flat_map(|k| &mut k.parts) {
@@ -519,7 +520,7 @@ impl Engine {
 }
 
 /// The most bytes of a new column's value that a definition keeps.
-const LASTING: usize = 2000;
+pub(super) const LASTING: usize = 2000;
 
 impl Engine {
     /// The value that a new column has in all rows that are there, if it is
@@ -552,15 +553,16 @@ impl Engine {
         // What the rows are that were written with the columns until now.
         let (width, filled) = (table.columns.len(), table.settings.filled.clone());
         let null = required || column.not_null;
+        self.tx()?.note_width(table.oid,width);
         table.columns.push(column);
         let last = table.columns.len().saturating_sub(1);
         self.settle_generated(table,|n| n == last).and_then(|_| table.bind_generated()).map_err(|mut e| { e.position = None; e })?;
         if let Some(value) = value {
             // A partitioned table has no rows of its own.
-            if table.part.key.is_none() { table.settings.filled.push(value); }
+            if table.part.key.is_none() { table.settings.lack(value); }
             return Ok(());
         }
-        table.settings.filled.clear();
+        table.settings.lack_nothing();
         let made = if plain { Some(&default) } else { table.generated.iter().find(|g| g.0 == last).map(|g| &g.1) };
         let new = Remaking { width, filled, slot: last, values: vec![made.ok_or_else(no_transaction)?], required: null };
         if self.reshape(table, &new, false)? { return Ok(()); }
@@ -806,7 +808,7 @@ impl Engine {
             }
             drop(rows);
         }
-        t.settings.filled.clear();
+        t.settings.lack_nothing();
         for (n,kept) in kept.into_iter().enumerate() { if !(remade && kept) { self.rebuild(t,n)?; } }
         let col = t.columns.get(i).ok_or_else(no_transaction)?.name.clone();
         self.recheck_column(t,&col,rules)

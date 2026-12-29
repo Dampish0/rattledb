@@ -13,6 +13,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Changed
 
+- `ALTER TABLE t ADD COLUMN c ...` followed by `UPDATE t SET c = ...` with one value for all rows, such as a constant or `now()`, no longer writes the rows: the value goes to the table's definition. With 2,000,000 rows that took less than 40 ms instead of 1.0 to 1.8 s in our measurements, and next to no log. Rows added since then are updated as before. See [dml](docs/dml.md#the-same-value-in-a-new-column). Once a database has used this, versions before 0.7.0 refuse to open its data directory.
 - New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
 - `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 

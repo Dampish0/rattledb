@@ -84,7 +84,7 @@ impl Table {
     }
 
     /// The first column that a stored row may lack.
-    fn grown(&self) -> usize { self.columns.len().saturating_sub(self.settings.filled.len()) }
+    pub(super) fn grown(&self) -> usize { self.columns.len().saturating_sub(self.settings.filled.len()) }
 
     /// A stored row with the columns that `ADD COLUMN` gave the table after
     /// it was written. Everything that reads rows from the store needs it.
@@ -102,7 +102,24 @@ impl Table {
         }
     }
 
-    /// `pg_attribute.attmissingval` of the column at `n`.
+    /// The transaction that last gave a stored row of `width` values one that
+    /// it lacks, if an UPDATE did so without writing the row.
+    pub fn filler(&self, width: usize) -> Option<u32> {
+        let from = width.checked_sub(self.grown())?;
+        let given = self.settings.fillers.get(from..)?.iter().copied().filter(|&x| x != 0);
+        // The numbers go round.
+        given.reduce(|a, b| if (b.wrapping_sub(a) as i32) > 0 { b } else { a })
+    }
+
+    /// `pg_attribute.attmissingval` of the column at `n`. What an UPDATE put
+    /// in its place isn't shown: PostgreSQL has that in the rows.
+    pub fn shown_missing(&self, n: usize) -> Option<&Value> {
+        let at = n.checked_sub(self.grown())?;
+        self.missing_value(n).filter(|_| self.settings.fillers.get(at).map_or(true, |&x| x == 0))
+    }
+
+    /// The value that the column at `n` has in rows which lack it. None for
+    /// NULL.
     pub fn missing_value(&self, n: usize) -> Option<&Value> {
         self.settings.filled.get(n.checked_sub(self.grown())?).filter(|v| !v.is_null())
     }

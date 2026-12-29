@@ -427,7 +427,7 @@ fn control_file_with_features() {
         let detail = e.and_then(|e| e.detail).unwrap_or_default();
         assert!(detail.contains(named) || detail.contains("bit 40."), "{}", detail);
     }
-    assert!(supported(1).is_err_and(|e| e.detail.unwrap_or_default().contains("0 (fills)")));
+    assert!(supported(8).is_err_and(|e| e.detail.unwrap_or_default().contains("3 (packed page images)")));
     // So does a later version of the file, however long it is.
     let mut later = ok(features(4, 0).encode());
     if let Some(v) = later.get_mut(4) { *v = 5; }
@@ -492,7 +492,7 @@ fn a_feature_is_set_once_and_kept() {
     assert!(!wal.has(Feature::TimeKeys) && bits() == Some(0));
     // What this build can't read it can't set either.
     let end = ok(wal.end_lsn());
-    assert!(wal.need(Feature::Fills).is_err_and(|e| e.code == "55000") && ok(wal.end_lsn()) == end);
+    assert!(wal.need(Feature::PackedImages).is_err_and(|e| e.code == "55000") && ok(wal.end_lsn()) == end);
 
     // The control file can't be written: the feature isn't there yet.
     let tmp = format!("{}/krait.control.tmp", dir);

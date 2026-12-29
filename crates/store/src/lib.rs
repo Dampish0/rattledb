@@ -67,6 +67,7 @@ mod temp;
 mod surveyor;
 mod keeper;
 mod vacuum;
+mod widths;
 pub use vacuum::Emptied;
 pub use temp::{Temporary, TEMPORARY_OIDS};
 
