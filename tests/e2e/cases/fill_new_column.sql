@@ -249,3 +249,17 @@ drop type fnc_enum;
 drop domain fnc_domain;
 drop function fnc_note, fnc_row, fnc_fill;
 drop role fnc_role;
+-- A value of its own for each row
+CREATE TABLE fnc_each (id int);
+INSERT INTO fnc_each SELECT g FROM generate_series(1, 3000) g;
+CREATE SEQUENCE fnc_seq;
+ALTER TABLE fnc_each ADD COLUMN r float8, ADD COLUMN n bigint, ADD COLUMN u uuid, ADD COLUMN w timestamptz, ADD COLUMN k int;
+UPDATE fnc_each SET r = random();
+UPDATE fnc_each SET n = nextval('fnc_seq');
+UPDATE fnc_each SET u = gen_random_uuid();
+UPDATE fnc_each SET w = clock_timestamp();
+SELECT count(DISTINCT r) > 2900, count(DISTINCT n), count(DISTINCT u), count(DISTINCT w) > 1 FROM fnc_each;
+UPDATE fnc_each SET k = (random() * 1000)::int;
+SELECT count(DISTINCT k) > 500 FROM fnc_each;
+DROP TABLE fnc_each;
+DROP SEQUENCE fnc_seq;

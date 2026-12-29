@@ -1331,3 +1331,72 @@ tag: DROP FUNCTION
 drop role fnc_role;
 --
 tag: DROP ROLE
+
+=== #232 (line 253)
+CREATE TABLE fnc_each (id int);
+--
+tag: CREATE TABLE
+
+=== #233 (line 254)
+INSERT INTO fnc_each SELECT g FROM generate_series(1, 3000) g;
+--
+tag: INSERT 0 3000
+
+=== #234 (line 255)
+CREATE SEQUENCE fnc_seq;
+--
+tag: CREATE SEQUENCE
+
+=== #235 (line 256)
+ALTER TABLE fnc_each ADD COLUMN r float8, ADD COLUMN n bigint, ADD COLUMN u uuid, ADD COLUMN w timestamptz, ADD COLUMN k int;
+--
+tag: ALTER TABLE
+
+=== #236 (line 257)
+UPDATE fnc_each SET r = random();
+--
+tag: UPDATE 3000
+
+=== #237 (line 258)
+UPDATE fnc_each SET n = nextval('fnc_seq');
+--
+tag: UPDATE 3000
+
+=== #238 (line 259)
+UPDATE fnc_each SET u = gen_random_uuid();
+--
+tag: UPDATE 3000
+
+=== #239 (line 260)
+UPDATE fnc_each SET w = clock_timestamp();
+--
+tag: UPDATE 3000
+
+=== #240 (line 261)
+SELECT count(DISTINCT r) > 2900, count(DISTINCT n), count(DISTINCT u), count(DISTINCT w) > 1 FROM fnc_each;
+--
+columns: ?column? (bool 16) | count (int8 20) | count (int8 20) | ?column? (bool 16)
+row: t | 3000 | 3000 | t
+tag: SELECT 1
+
+=== #241 (line 262)
+UPDATE fnc_each SET k = (random() * 1000)::int;
+--
+tag: UPDATE 3000
+
+=== #242 (line 263)
+SELECT count(DISTINCT k) > 500 FROM fnc_each;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #243 (line 264)
+DROP TABLE fnc_each;
+--
+tag: DROP TABLE
+
+=== #244 (line 265)
+DROP SEQUENCE fnc_seq;
+--
+tag: DROP SEQUENCE
