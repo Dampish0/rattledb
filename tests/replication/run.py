@@ -232,7 +232,8 @@ def wire():
                 cancel.sendall(struct.pack("!IIII", 16, 80877102, p.backend_pid, p.backend_key))
             resp = future.result(5)
             assert resp[-1].tag == "CREATE TABLE" and "already committed locally" in resp.notices[0]["D"]
-            query(p, "set statement_timeout='250ms'")
+            # Long enough for a statement that waits for no standby, also on a busy machine.
+            query(p, "set statement_timeout='1s'")
             resp = p.query("insert into blocked values(7)")
             assert resp[-1].tag == "INSERT 0 1" and "already committed locally" in resp.notices[0]["D"]
             assert scalar(observer, "i from blocked") == "7"

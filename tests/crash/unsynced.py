@@ -140,7 +140,7 @@ def main():
         if budget:
             os.environ["RATTLEDB_SNAPSHOT_BYTES"] = os.environ["RATTLEDB_SNAPSHOT_SCRATCH_BYTES"] = budget
         LOST.clear()
-        group.main(rounds, seconds, define=not budget, often=False, more=BALLAST if name == "without room:" else ())
+        group.main(rounds, seconds, define=not budget, more=BALLAST if name == "without room:" else ())
         print(name, "bytes of log lost after each kill", LOST, flush=True)
         assert any(LOST), "nothing was ever lost, so this tests no more than a kill"
 

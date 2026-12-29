@@ -261,9 +261,8 @@ def check(server, logged, moved, counters, why):
         assert not skewed, f"{why}: write skew {skewed}"
 
 
-def main(rounds=4, seconds=3, define=True, often=True, more=()):
+def main(rounds=4, seconds=3, define=True, more=()):
     """Without `define`, nobody but `disturb` changes definitions, or keeps a transaction open for long.
-    If that isn't `often`, as with slow syncs, some rounds may have no such change, but not all.
     The statements `more` also come before the first round."""
     folder = tempfile.mkdtemp(prefix="group.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
@@ -301,13 +300,12 @@ def main(rounds=4, seconds=3, define=True, often=True, more=()):
             assert done > 0, f"nothing was committed; {server.said()}"
             warm = sum(counters.told) - warm
             defined = [sum(tabled) - defined[0], sum(objected) - defined[1]]
-            assert min(defined) > 0 or not define or not often, f"no schema was changed: {defined}; {server.said()}"
             server.start()
             whole(server, "rattledb", tabled, "t", f"round {i + 1}")
             whole(server, "apart", objected, "eqf", f"round {i + 1}")
             check(server, logged, moved, counters, f"round {i + 1}")
             print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, {sum(defined)} schema changes, all there", flush=True)
-        # On a busy machine a round can end before the first of them is answered.
+        # On a busy machine a round can end before the first hot row or schema change is answered.
         assert sum(counters.told) > 0, "no hot row was ever changed"
         assert min(sum(tabled), sum(objected)) > 0 or not define, "no schema was ever changed"
         print("ok group")
