@@ -575,10 +575,20 @@ impl Engine {
         let all = filter.iter().chain(assignments.into_iter().flatten().map(|(_,b)| b))
             .map(|b| (ahead,b)).chain(events.returned(table.columns.len())).collect();
         query::unread::leave_out(self,&mut inputs,all);
-        let mut sources = self.finding(|| join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new()))?;
-        for source in &mut sources { source.drain(..ahead.min(source.len())); }
+        let asked = if from.is_empty() || at || table.view.is_some() { None } else {
+            self.finding(|| join::target::sources(&execution,table,&inputs,filter.as_ref(),ahead,&mut plan))?
+        };
+        let turned = asked.is_some();
+        let sources = match asked {
+            Some(rows) => rows,
+            None => {
+                let mut rows = self.finding(|| join::scan(&execution,&inputs,&[],filter.as_ref(),ahead,Vec::new()))?;
+                for row in &mut rows { row.drain(..ahead.min(row.len())); }
+                rows
+            }
+        };
         let width = sources.first().map_or(0,Vec::len);
-        if !from.is_empty() && !at && table.view.is_none() {
+        if !turned && !from.is_empty() && !at && table.view.is_none() {
             let found = self.finding(|| join::target::found(&execution,table,filter.as_ref(),ahead,target.only,&plan,&sources))?;
             if let Some(tids) = found { plan.replace(tids); }
         }

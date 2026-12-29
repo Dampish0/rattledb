@@ -4,6 +4,24 @@ The main changes of each release. The [release pages](https://github.com/Dampish
 
 All releases so far are alphas. A newer version opens the data directory of an older one, but not the other way around, so copy the directory before you upgrade.
 
+## [0.7.1-alpha] - 2026-12-29
+
+### Fixed
+
+- `UPDATE ... FROM` and `DELETE ... USING` could skip rows that they should have changed. It happened in 0.7.0 only, if an index of the target begins with the column that is joined, and the target's own conditions leave fewer rows than that index has for the joined values, as in `DELETE FROM m USING g WHERE g.id = m.room AND m.id < 26`. **If you use 0.7.0, upgrade.** The data files are the same.
+- `COMMIT` could fail with `XX001` or `02000` after a `DELETE` that took rows from several tables at once: from partitions, or by `ON DELETE CASCADE`. It happened in 0.6.0 and 0.7.0, if one of the tables lost an eighth of its rows or more, and at least 1,000, and another one before it lost less. The transaction was undone, but in most cases the server then refused all statements until it was started again.
+
+### Changed
+
+- A full-text search, or another condition that a GIN or GiST index serves, begins with that index also in a join, if it finds few rows. Before, a query such as "the messages with this word, with their channel and author" tested the text of every row that the join gave.
+- A condition that a GIN or GiST index serves is also preferred to a B-tree index that has the order of `ORDER BY ... LIMIT`, if few rows match.
+- A join that looks up its rows by an index goes over to one read of the table sooner, if the keys turn out to have many rows each and the query needs all of them.
+- `UPDATE ... FROM` and `DELETE ... USING` begin with the changed table if its own conditions find few rows by an index and the other table is joined by its unique key. Before, they first read every row of the other table that its conditions allow.
+- "The latest matching row for each row", as in `LEFT JOIN LATERAL (SELECT ... WHERE k = a.k AND day <= a.day ORDER BY day DESC LIMIT 1)`, reads just that row from an index that has the order. Before, all rows of each key were kept and sorted for each row.
+- Backward reads of an index in memory begin at the upper bound instead of the end of the index.
+
+The formats on disk are those of 0.7.0.
+
 ## [0.7.0-alpha] - 2026-12-29
 
 ### Added
@@ -320,6 +338,7 @@ This release is about speed. It includes everything planned for 0.4.0, which was
 
 The first public release: the PostgreSQL 17 protocol, transactions with crash recovery, B-tree, hash, GIN and GiST indexes, streaming replication, point-in-time recovery, roles, row-level security and PL/pgSQL.
 
+[0.7.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.7.1-alpha
 [0.7.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.7.0-alpha
 [0.6.0-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.6.0-alpha
 [0.5.1-alpha]: https://github.com/Dampish0/rattledb/releases/tag/v0.5.1-alpha

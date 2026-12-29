@@ -196,7 +196,11 @@ WITH ORDINALITY numbers the zipped result from one.
 A subquery that reads no outer column runs once per statement. One that
 equates a column of its own with an outer value, as in `EXISTS (SELECT 1
 FROM b WHERE b.aid = a.id)`, uses an index on that column for up to 1,000 outer
-rows. Without an index, or after that, it reads its tables once more: the rows
+rows. If an index answers the whole WHERE and has the order of an `ORDER BY` with
+a LIMIT of 32 or less and no OFFSET, as in `WHERE k = a.k AND day <= a.day ORDER
+BY day DESC LIMIT 1`, and one of the first keys has more than 32 rows, each outer
+row reads its first rows there, however many outer rows there are
+(`correlated.rs` `leads`). Without an index, or after that, it reads its tables once more: the rows
 that pass its own conditions are kept by the equated values, and the subquery
 runs over those that match. An EXISTS or NOT EXISTS that asks its rows for
 nothing but such equalities, besides conditions on one side alone, doesn't run
@@ -281,7 +285,10 @@ with constants, look each left row up in it, with all of those columns
 (`access::led`): a unique index with a value for each
 column is best, then the index with the most columns. If the lookups have given
 more rows than the table has, because the column has few values, the rest of the
-left rows go on with one read of the table (`Step::look_up`). With at
+left rows go on with one read of the table (`Step::look_up`). They do so after a
+sixteenth of that many if the query needs all rows, the table has 20,000 or more
+and both the rows found so far and a sample say that at least as many as the
+table has are still to come. With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows what follows from the size of the
@@ -307,6 +314,8 @@ UPDATE … FROM, DELETE … USING and MERGE always collect.
 `UPDATE … FROM` and `DELETE … USING` join their other tables first
 (`join/target.rs`). If these give few rows beside the target's, each looks its
 rows of the target up in an index. Otherwise the target is read once.
+If the target's own conditions find few rows by an index, these come first, and
+the rows of a single other table are looked up by its unique key.
 
 `ORDER BY … LIMIT` over a join, or over a table of 20,000 rows or more, follows an
 index that has the order or begins with it (`join/sooner.rs`). The first 32 rows or

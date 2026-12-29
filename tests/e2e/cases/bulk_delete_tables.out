@@ -1,0 +1,252 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+DROP TABLE IF EXISTS bdt, bdk, bdc, bdq, bdx CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+CREATE TABLE bdt (id int, room int, name text) PARTITION BY RANGE (id);
+--
+tag: CREATE TABLE
+
+=== #3 (line 6)
+CREATE TABLE bdt1 PARTITION OF bdt FOR VALUES FROM (0) TO (100);
+--
+tag: CREATE TABLE
+
+=== #4 (line 7)
+CREATE TABLE bdt2 PARTITION OF bdt FOR VALUES FROM (100) TO (1000);
+--
+tag: CREATE TABLE
+
+=== #5 (line 8)
+CREATE TABLE bdt3 PARTITION OF bdt FOR VALUES FROM (1000) TO (100000);
+--
+tag: CREATE TABLE
+
+=== #6 (line 9)
+INSERT INTO bdt SELECT i, i % 50, 'Name ' || i FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #7 (line 10)
+DELETE FROM bdt WHERE room % 5 = 3;
+--
+tag: DELETE 2400
+
+=== #8 (line 11)
+SELECT tableoid::regclass, count(*), sum(id) FROM bdt GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: bdt1 | 79 | 3940
+row: bdt2 | 720 | 395460
+row: bdt3 | 8801 | 57205400
+tag: SELECT 3
+
+=== #9 (line 12)
+UPDATE bdt SET name = 'Now ' || id WHERE room = 4;
+--
+tag: UPDATE 240
+
+=== #10 (line 13)
+SELECT count(*), sum(length(name)) FROM bdt;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 9600 | 86876
+tag: SELECT 1
+
+=== #11 (line 15)
+CREATE TABLE bdk (id int PRIMARY KEY, room int, name text) PARTITION BY RANGE (id);
+--
+tag: CREATE TABLE
+
+=== #12 (line 16)
+CREATE TABLE bdk1 PARTITION OF bdk FOR VALUES FROM (0) TO (100);
+--
+tag: CREATE TABLE
+
+=== #13 (line 17)
+CREATE TABLE bdk2 PARTITION OF bdk FOR VALUES FROM (100) TO (1000);
+--
+tag: CREATE TABLE
+
+=== #14 (line 18)
+CREATE TABLE bdk3 PARTITION OF bdk FOR VALUES FROM (1000) TO (100000);
+--
+tag: CREATE TABLE
+
+=== #15 (line 19)
+CREATE INDEX bdk_room ON bdk (room);
+--
+tag: CREATE INDEX
+
+=== #16 (line 20)
+INSERT INTO bdk SELECT i, i % 50, 'Name ' || i FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #17 (line 21)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #18 (line 22)
+UPDATE bdk SET room = 51 WHERE id IN (7, 700, 7000);
+--
+tag: UPDATE 3
+transaction status: T
+
+=== #19 (line 23)
+DELETE FROM bdk WHERE room % 5 = 3;
+--
+tag: DELETE 2400
+transaction status: T
+
+=== #20 (line 24)
+INSERT INTO bdk SELECT i, 60, 'Again ' || i FROM generate_series(3, 12000, 500) i;
+--
+tag: INSERT 0 24
+transaction status: T
+
+=== #21 (line 25)
+COMMIT;
+--
+tag: COMMIT
+
+=== #22 (line 26)
+SELECT tableoid::regclass, count(*), sum(id) FROM bdk GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: bdk1 | 80 | 3943
+row: bdk2 | 721 | 395963
+row: bdk3 | 8823 | 57342966
+tag: SELECT 3
+
+=== #23 (line 27)
+SELECT count(*), sum(id) FROM bdk WHERE room = 60;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 24 | 138072
+tag: SELECT 1
+
+=== #24 (line 28)
+SELECT count(*) FROM bdk WHERE room = 13;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #25 (line 29)
+DELETE FROM bdk WHERE id > 50 AND room % 2 = 0;
+--
+tag: DELETE 4801
+
+=== #26 (line 30)
+SELECT tableoid::regclass, count(*), sum(id) FROM bdk GROUP BY 1 ORDER BY 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: bdk1 | 61 | 2533
+row: bdk2 | 361 | 198880
+row: bdk3 | 4401 | 28609200
+tag: SELECT 3
+
+=== #27 (line 32)
+CREATE TABLE bdq (id int PRIMARY KEY, name text);
+--
+tag: CREATE TABLE
+
+=== #28 (line 33)
+CREATE TABLE bdc (id int PRIMARY KEY, q int REFERENCES bdq ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #29 (line 34)
+CREATE TABLE bdx (id int, c int REFERENCES bdc ON DELETE CASCADE);
+--
+tag: CREATE TABLE
+
+=== #30 (line 35)
+CREATE INDEX bdc_q ON bdc (q);
+--
+tag: CREATE INDEX
+
+=== #31 (line 36)
+CREATE INDEX bdx_c ON bdx (c);
+--
+tag: CREATE INDEX
+
+=== #32 (line 37)
+INSERT INTO bdq SELECT i, 'Name ' || i FROM generate_series(1, 4000) i;
+--
+tag: INSERT 0 4000
+
+=== #33 (line 38)
+INSERT INTO bdc SELECT i, 1 + i % 4000 FROM generate_series(1, 12000) i;
+--
+tag: INSERT 0 12000
+
+=== #34 (line 39)
+INSERT INTO bdx SELECT i, 1 + i % 12000 FROM generate_series(1, 6000) i;
+--
+tag: INSERT 0 6000
+
+=== #35 (line 40)
+DELETE FROM bdq WHERE id < 400;
+--
+tag: DELETE 399
+
+=== #36 (line 41)
+SELECT (SELECT count(*) FROM bdq), (SELECT count(*) FROM bdc), (SELECT count(*) FROM bdx);
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 3601 | 10803 | 5204
+tag: SELECT 1
+
+=== #37 (line 42)
+DELETE FROM bdq WHERE id % 2 = 1;
+--
+tag: DELETE 1800
+
+=== #38 (line 43)
+SELECT (SELECT count(*) FROM bdq), (SELECT count(*) FROM bdc), (SELECT count(*) FROM bdx);
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20)
+row: 1801 | 5403 | 2603
+tag: SELECT 1
+
+=== #39 (line 44)
+SELECT count(*) FROM bdc WHERE NOT EXISTS (SELECT FROM bdq WHERE bdq.id = bdc.q);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #40 (line 45)
+SELECT count(*) FROM bdx WHERE NOT EXISTS (SELECT FROM bdc WHERE bdc.id = bdx.c);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #41 (line 47)
+WITH a AS (DELETE FROM bdx WHERE id < 200 RETURNING id), b AS (DELETE FROM bdt WHERE id > 2000 RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+--
+columns: count (int8 20) | count (int8 20)
+row: 0 | 8000
+tag: SELECT 1
+
+=== #42 (line 48)
+SELECT (SELECT count(*) FROM bdx), (SELECT count(*) FROM bdt);
+--
+columns: count (int8 20) | count (int8 20)
+row: 2603 | 1600
+tag: SELECT 1
+
+=== #43 (line 49)
+DROP TABLE bdt, bdk, bdx, bdc, bdq;
+--
+tag: DROP TABLE

@@ -1,6 +1,8 @@
 //! How UPDATE … FROM and DELETE … USING find the rows of their target. The
 //! other tables are joined first. If they give few rows, an index of the
 //! target finds those that match, and otherwise the target is read once.
+//! But if the target's own conditions find few rows, these come first, and a
+//! unique key of the other table finds what they match.
 use super::*;
 
 /// The conditions that say something of the target's rows alone, which are
@@ -50,6 +52,8 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
     let db = engine.engine;
     let tx = db.tx()?;
     let mut tids = Vec::new();
+    // More rows of the index than that are too many. A range may end early only then.
+    let limit = most.max(MANY);
     // `most` is all of the table if the target's own conditions leave more than
     // a few rows. So `path` is counted as far as was read here.
     let mut due = MANY;
@@ -57,9 +61,9 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
         db.check_cancel()?;
         let Some(values) = access::wanted_key(&asked,source) else { continue; };
         let key = btree::Bound::Included(&values);
-        tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(tids.len() <= most) })?;
+        tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(tids.len() <= limit) })?;
         // An index whose first columns have few values finds too many.
-        if tids.len().saturating_mul(PROBE) > most.max(MANY) { return Ok(None); }
+        if tids.len().saturating_mul(PROBE) > limit { return Ok(None); }
         if tids.len() >= due {
             if path.counted(engine,tids.len()).is_some() { return Ok(None); }
             due = tids.len().saturating_mul(2);
@@ -71,6 +75,94 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
     tids.sort();
     tids.dedup();
     Ok(Some(tids))
+}
+
+/// The other table, when each row of the target is better looked up in it.
+struct Asking<'a> {
+    table: Reading<'a>,
+    policy: Option<policies::Filter>,
+    index: &'a crate::index::Index,
+    /// The whole key of `index`. The slots are the target's columns.
+    asked: Vec<access::Asked>,
+}
+
+/// How to find the rows of the one other table by those of the target, if
+/// `path` finds few of these and reading the other table takes many more.
+/// `theirs` are the conditions on the other table alone. Only a unique key will
+/// do: then no row of the target has a choice between several others.
+fn asking<'a>(engine: &Execution<'a>, table: &Table, inputs: &[Input], filter: Option<&Bound>, theirs: Vec<Bound>, ahead: usize, path: &access::Path) -> Result<Option<Asking<'a>>,SqlError> {
+    let [one] = inputs else { return Ok(None); };
+    if !one.steps.is_empty() || !one.first.is_stored() || table.view.is_some() || filter.map_or(true,Bound::can_call) { return Ok(None); }
+    let Source::Table(id,who,system,only) = &one.first else { return Ok(None); };
+    let db = engine.engine;
+    let other = db.input_table(*id)?;
+    if other.part.key.is_some() || other.part.heirs { return Ok(None); }
+    let mut asked = Vec::new();
+    for t in access::terms(filter) {
+        let Kind::Cmp(bind::CmpOp::Eq,a,b) = &t.kind else { continue; };
+        let (Some(x),Some(y)) = (access::column(a),access::column(b)) else { continue; };
+        let (slot,Some(column)) = (x.min(y),x.max(y).checked_sub(ahead)) else { continue; };
+        let (Some(mine),Some(c)) = (table.columns.get(slot),other.columns.get(column)) else { continue; };
+        // Values of two types can be equal to several of the other's.
+        let whole = |t: Type| matches!(t,Type::Int2 | Type::Int4 | Type::Int8);
+        if mine.ty != c.ty && !(whole(mine.ty) && whole(c.ty)) { continue; }
+        asked.push(access::Asked { column,ty: c.ty,operand: access::Operand::Slot(slot) });
+    }
+    let Some((_,index,asked)) = access::led(db,other,&asked,&[],*only).and_then(|mut l| l.pop()) else { return Ok(None); };
+    if !index.spec.unique || asked.len() != index.keys.len() { return Ok(None); }
+    let size = samples::size(db,table)?.unwrap_or(0);
+    let Some(few) = path.few_of(engine,size) else { return Ok(None); };
+    let most = few.saturating_mul(PROBE);
+    if samples::size(db,other)?.unwrap_or(0) <= most { return Ok(None); }
+    let (reading,policy) = reading(engine,(*id,*who,*system,*only),theirs,&[])?;
+    if reading.path.counted(engine,most).is_some() { return Ok(None); }
+    Ok(Some(Asking { table: reading,policy,index,asked }))
+}
+
+/// The conditions that the joins of `inputs` can test, with the columns
+/// numbered from the first one of `inputs`. None if no row can pass.
+fn apart(engine: &Execution, inputs: &[Input], filter: Option<&Bound>, ahead: usize) -> Result<Option<Vec<Bound>>,SqlError> {
+    let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
+    let tests = implied::tests(engine,inputs,filter,total,ahead,&[])?;
+    let all = tests.all();
+    let alone = matches!(inputs,[one] if one.steps.is_empty());
+    let Some(usable) = usable(engine,inputs,true,&tests,&all,alone,ahead,total)? else { return Ok(None); };
+    let places: Vec<usize> = (0..total).map(|n| n.saturating_sub(ahead)).collect();
+    Ok(Some(usable.iter().filter_map(|n| all.get(*n)).filter_map(|t| {
+        let mut t = (*t).clone();
+        relocate(&mut t,&places).then_some(t)
+    }).collect()))
+}
+
+/// The rows of the other table that can match one of the target's, if these
+/// are few and tell where to look. `path`, which finds the target's, then
+/// knows their places. None if the other table is to be read first.
+pub(crate) fn sources(engine: &Execution, table: &Table, inputs: &[Input], filter: Option<&Bound>, ahead: usize, path: &mut access::Path) -> Result<Option<Vec<Row>>,SqlError> {
+    // Most statements that end here have no index for the target.
+    if inputs.len() != 1 || !path.parts.is_empty() || path.used.is_empty() && !path.nothing { return Ok(None); }
+    let Some(theirs) = apart(engine,inputs,filter,ahead)? else { return Ok(None); };
+    let Some(mut other) = asking(engine,table,inputs,filter,theirs,ahead,path)? else { return Ok(None); };
+    let db = engine.engine;
+    let (mut mine,mut keys) = (Vec::new(),Vec::new());
+    path.scan(db,table,false,|_,tid,row| {
+        db.check_cancel()?;
+        mine.push(tid);
+        if let Some(key) = access::wanted_key(&other.asked,&row) { keys.push(key); }
+        Ok(true)
+    })?;
+    let tx = db.tx()?;
+    let mut tids = Vec::new();
+    for key in &keys {
+        db.check_cancel()?;
+        let key = btree::Bound::Included(key);
+        tx.range(other.index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(true) })?;
+    }
+    drop(tx);
+    tids.sort();
+    tids.dedup();
+    path.found(mine);
+    other.table.part(&tids);
+    other.table.rows(engine,other.policy.as_ref()).map(Some)
 }
 
 /// About how many rows the other tables give, as far as that is known before
@@ -103,7 +195,7 @@ pub(crate) fn drawn(e: &Execution, table: &Table, only: bool, inputs: &[Input], 
     let tests = implied::tests(e,inputs,filter,total,ahead,&[])?;
     let all = tests.all();
     let alone = matches!(inputs,[one] if one.steps.is_empty());
-    let Some(usable) = usable(e,&tests,&all,alone,ahead,total)? else {
+    let Some(usable) = usable(e,inputs,true,&tests,&all,alone,ahead,total)? else {
         return Ok(shown::above("Result",vec!["One-Time Filter: false".to_string()],Vec::new()));
     };
     let places: Vec<usize> = (0..total).map(|n| n.saturating_sub(ahead)).collect();
@@ -125,6 +217,25 @@ pub(crate) fn drawn(e: &Execution, table: &Table, only: bool, inputs: &[Input], 
     let path = access::Path::over(e,table,of_mine.as_ref(),&[],only)?;
     let bare: Vec<shown::Name> = mine.iter().map(|n| (String::new(),n.1.clone())).chain(names.iter().skip(ahead).cloned()).collect();
     let filters = |terms: &[&Bound],names: &[shown::Name]| terms.iter().map(|t| shown::text(db,names,t)).collect::<Vec<String>>();
+    if let Some(other) = asking(e,table,inputs,filter,theirs.clone(),ahead,&path)? {
+        let mut target = Vec::new();
+        explain::scan(db,&mut target,0,table,alias,&path,of_mine.as_ref(),only);
+        let bare: Vec<shown::Name> = names.iter().take(ahead).cloned().chain(names.iter().skip(ahead).map(|n| (String::new(),n.1.clone()))).collect();
+        let sought = |t: &Bound| {
+            let Kind::Cmp(bind::CmpOp::Eq,a,b) = &t.kind else { return false; };
+            let (Some(x),Some(y)) = (access::column(a),access::column(b)) else { return false; };
+            other.asked.iter().any(|k| k.slot() == Some(x.min(y)) && Some(k.column) == x.max(y).checked_sub(ahead))
+        };
+        let name = |n: usize| bare.get(n).map_or(String::new(),|n| if n.0.is_empty() { n.1.clone() } else { format!("{}.{}",n.0,n.1) });
+        let conds = other.asked.iter().map(|k| format!("({} = {})",name(k.column.saturating_add(ahead)),k.slot().map_or(String::new(),&name))).collect();
+        let rest: Vec<&Bound> = usable.iter().filter_map(|n| all.get(*n).copied()).collect();
+        let their_alias = shown::alias(names.get(ahead..).unwrap_or_default(),&other.table.table.name);
+        let label = format!("Index Scan using {} on {}",other.index.spec.name,explain::part(other.table.table,their_alias,other.table.table,0,false));
+        let details = shown::all_of("Index Cond",conds).into_iter().chain(shown::all_of("Filter",filters(&rest,&bare))).collect();
+        let left: Vec<&Bound> = both.iter().copied().filter(|t| !sought(t)).collect();
+        return Ok(shown::above("Nested Loop",shown::all_of("Join Filter",filters(&left,names)).into_iter().collect(),
+            vec![target,shown::above(&label,details,Vec::new())]));
+    }
     if let Some((_,index,asked)) = index(e,table,filter,ahead,only) {
         if reckoned(e,inputs,&theirs)?.saturating_mul(PROBE) <= expected(e,table,&path)? {
             let sought = |t: &Bound| {

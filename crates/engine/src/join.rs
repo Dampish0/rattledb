@@ -1626,6 +1626,18 @@ impl Step {
         samples::size(db,table)
     }
 
+    /// Whether `probe`, which has found `read` rows for the first `done` of
+    /// `all` rows, will find at least `size` more, as many as the table has:
+    /// reading that once is less work then. The first rows may not be like the
+    /// others, so a sample of the table has to say the same.
+    fn finds_too_many(&self, db: &Engine, probe: &Probe, size: usize, read: usize, done: usize, all: usize) -> Result<bool, SqlError> {
+        let [(table,index,asked)] = probe.parts.as_slice() else { return Ok(false); };
+        let left = all.saturating_sub(done);
+        if read.checked_div(done).unwrap_or(0).saturating_mul(left) < size { return Ok(false); }
+        let each = samples::repeats(db,table,index,asked.len())?.and_then(|r| r.get(asked.len().saturating_sub(1)).copied());
+        Ok(each.map_or(false,|each| each * left as f64 >= size as f64))
+    }
+
     /// `wanted` says which columns of the joined rows matter.
     fn join(&self, engine: &Execution, outer: &[Value], left: &[Row], wanted: &[bool], also: Also) -> Result<Vec<Row>, SqlError> {
         let mut rows = Vec::new();
@@ -1750,15 +1762,24 @@ impl Step {
     /// Join each row of `left` to those that `probe` finds. An index whose
     /// first columns have few values finds far too many. Once it has given as
     /// many rows as the table has, the rest of `left` waits for one read of
-    /// the whole table, so this never takes much more than the better way.
+    /// the whole table, so this never takes much more than the better way. It
+    /// does so sooner if that many are sure to come and all of them are needed:
+    /// an index with more columns has a key's rows in another order.
     fn look_up(&self, engine: &Execution, outer: &[Value], probe: &Probe, left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
         let tx = engine.engine.tx()?;
         let (mut found,mut joined) = (Vec::new(),Vec::new());
         let own = self.one_sided().0;
         let mut getters = probe.getters(&tx)?;
         let (mut most,mut read) = (self.instead(engine.engine,probe)?.map(|rows| rows.max(MANY)),0usize);
+        let sorted = probe.parts.iter().all(|(_,index,asked)| asked.len() == index.keys.len());
+        let sooner = engine.need == query::Need::Any || engine.need == query::Need::All && sorted;
+        let mut due = most.filter(|rows| sooner && *rows >= parallel::LARGE).map_or(usize::MAX,|rows| rows / TRIED);
         for (n,row) in left.iter().enumerate() {
             engine.engine.check_cancel()?;
+            if read >= due {
+                due = read.saturating_mul(2);
+                if let Some(size) = most { if self.finds_too_many(engine.engine,probe,size,read,n,left.len())? { read = usize::MAX; } }
+            }
             if most.is_some_and(|most| read > most) {
                 if let Some(pairing) = self.hashed(engine,outer,wanted)? {
                     let mut met = Met::default();
@@ -2079,6 +2100,10 @@ const MANY: usize = 1000;
 /// How many rows of a table can be read and hashed in the time that finding
 /// one through an index takes.
 const PROBE: usize = 4;
+
+/// Which part of a table's rows an index has to find before it is asked
+/// whether the others are better found by reading the table.
+const TRIED: usize = 16;
 
 /// How many rows of a join's left side say at most which rows a sub-query on
 /// the right side has to compute.
@@ -2665,6 +2690,14 @@ fn span(b: &Bound) -> Option<(usize,usize)> {
 /// does, whatever the next ones say: a later join may drop the row, or else the
 /// whole filter reports it.
 fn may_pass(engine: &Execution, terms: &[&Bound], row: &[Value]) -> Result<bool,SqlError> {
+    // Making a `tsvector` can give a NOTICE, which the whole filter then gives.
+    let said = terms.iter().any(|t| matches!(&t.kind,Kind::Call(name,_) if crate::search::symbol(name).is_some())).then(|| engine.engine.notice_count());
+    let passed = passes(engine,terms,row)?;
+    if let Some(n) = said.filter(|_| passed) { engine.engine.forget_notices(n); }
+    Ok(passed)
+}
+
+fn passes(engine: &Execution, terms: &[&Bound], row: &[Value]) -> Result<bool,SqlError> {
     for term in terms {
         match holds(engine,term,row,&[]) {
             Ok(true) => {}
@@ -2735,12 +2768,19 @@ pub(super) fn stream_part(engine: &Execution, inputs: &[Input], outer: &[Value],
 /// The rows that don't go to `emit`: all or none.
 fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Option<&Bound>, ahead: usize, mut wanted: Vec<bool>,
     share: Option<Share>, free: Option<f64>, lead: Option<(&sooner::Lead,&[btree::Tid])>, emit: Option<Emit>) -> Result<Vec<Row>, SqlError> {
+    let need = match (&emit,free) {
+        (None,_) => query::Need::All,
+        (Some(_),Some(part)) if lead.is_none() => if part == FREE { query::Need::Any } else { query::Need::All },
+        _ => query::Need::First,
+    };
+    let own;
+    let engine = if engine.need == need { engine } else { own = engine.needing(need); &own };
     let total = inputs.iter().fold(ahead,|n,i| n.saturating_add(i.width));
     let tests = implied::tests(engine,inputs,filter,total,ahead,outer)?;
     // For a single table, the caller's own test of the filter comes right after.
     let alone = inputs.len() == 1 && inputs.iter().all(|i| i.steps.is_empty());
     let all = tests.all();
-    let Some(found) = usable(engine,&tests,&all,alone,ahead,total)? else { return Ok(Vec::new()); };
+    let Some(found) = usable(engine,inputs,outer.is_empty() && lead.is_none(),&tests,&all,alone,ahead,total)? else { return Ok(Vec::new()); };
     let terms: Vec<&Bound> = found.iter().filter_map(|n| all.get(*n).copied()).collect();
     let mut start = ahead;
     for input in inputs {
@@ -2795,8 +2835,9 @@ fn arranged(engine: &Execution, inputs: &[Input], outer: &[Value], filter: Optio
 }
 
 /// Which of `all` the joins can test before the caller does, by number.
-/// None if a condition that asks for no row says that there is none.
-fn usable(engine: &Execution, tests: &given::Tests, all: &[&Bound], alone: bool, ahead: usize, total: usize) -> Result<Option<Vec<usize>>,SqlError> {
+/// None if a condition that asks for no row says that there is none. `once` if
+/// the query doesn't run for each row of another one.
+fn usable(engine: &Execution, inputs: &[Input], once: bool, tests: &given::Tests, all: &[&Bound], alone: bool, ahead: usize, total: usize) -> Result<Option<Vec<usize>>,SqlError> {
     let mut found = Vec::new();
     // A term that has to wait may fail or do something for rows that a later
     // one would drop. Those that can't fail are worth it all the same.
@@ -2806,11 +2847,43 @@ fn usable(engine: &Execution, tests: &given::Tests, all: &[&Bound], alone: bool,
         // Nothing is read if a condition that asks for no row says so.
         if reach.is_none() && repeatable(t) && tests.sure(n) && matches!(holds(engine,t,&[],&[]),Ok(false)) { return Ok(None); }
         if alone && !quiet(t) { if reach.map_or(false,|(_,b)| b < ahead) { continue; } else { break; } }
-        if !alone && !repeatable(t) { waiting.push(reach.unwrap_or((ahead,total))); continue; }
+        if !alone && !repeatable(t) && !(once && searched(engine,inputs,t,ahead)?) { waiting.push(reach.unwrap_or((ahead,total))); continue; }
         let Some((a,b)) = reach.filter(|(a,b)| *a >= ahead && *b < total) else { continue; };
         if quiet(t) || !waiting.iter().any(|(x,y)| *x <= b && a <= *y) { found.push(n); }
     }
     Ok(Some(found))
+}
+
+/// Whether `t` is a search, as `@@` is, that an index other than a btree finds
+/// few rows for. A test like that can take long for each row. So it waits for
+/// the joins to leave rows out, unless hardly any are read because of it.
+fn searched(engine: &Execution, inputs: &[Input], t: &Bound, ahead: usize) -> Result<bool,SqlError> {
+    if !matches!(&t.kind,Kind::Call(name,_) if methods::folds(name)) || !query::repeatable(t) { return Ok(false); }
+    let Some((low,high)) = span(t) else { return Ok(false); };
+    let mut start = ahead;
+    for input in inputs {
+        let end = start.saturating_add(input.width);
+        if low >= end { start = end; continue; }
+        if low < start || input.lateral { return Ok(false); }
+        let mut source = &input.first;
+        let mut from = start;
+        let mut to = start.saturating_add(input.steps.first().map_or(input.width,|s| s.left_width));
+        for s in &input.steps {
+            let own = low >= start.saturating_add(s.left_width);
+            // A later join could still turn its columns to NULL.
+            if !matches!(s.kind,JoinKind::Inner) && (own || s.kind != JoinKind::Left) { return Ok(false); }
+            if !own { continue; }
+            source = &s.right;
+            from = start.saturating_add(s.left_width);
+            to = from.saturating_add(s.right_width);
+        }
+        let Source::Table(id,..) = source else { return Ok(false); };
+        if low < from || high >= to || *id < FIRST_USER { return Ok(false); }
+        let places: Vec<usize> = (0..to).map(|n| n.saturating_sub(from)).collect();
+        let mut t = t.clone();
+        return Ok(relocate(&mut t,&places) && access::Path::searches(engine,engine.engine.input_table(*id)?,&t)?);
+    }
+    Ok(false)
 }
 
 /// The tables of `inputs`, if they may be worth another order than the
