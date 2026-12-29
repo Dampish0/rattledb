@@ -212,13 +212,20 @@ fn read(file: &mut File, rel: u32, n: u32, p: &mut [u8]) -> Result<(), SqlError>
 /// How PostgreSQL writes a position in the log.
 fn position(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xffff_ffff) }
 
-/// The system needn't have these blocks in its cache any more. If it won't
-/// hear of that, they take memory twice.
-fn give_up(file: &File, first: u32, count: u32) {
-    const DONTNEED: u32 = 4;
+/// These blocks are read next. Else the system asks the disk for a small part
+/// of a long read at a time and waits for each: a cloud disk gave six threads
+/// 147 MB/s that way and 264 with this.
+const WILL_NEED: u32 = 3;
+/// The system needn't have them in its cache any more. If it won't hear of
+/// that, they take memory twice.
+const DONT_NEED: u32 = 4;
+/// So many blocks are a long read.
+const LONG: u32 = 32;
+
+fn advise(file: &File, first: u32, count: u32, what: u32) {
     let (from, len) = (offset(first), offset(count));
     if let (Ok(from), Ok(len)) = (usize::try_from(from), usize::try_from(len)) {
-        let _ = std::os::linux::fadvise64(file.as_raw_fd().cast_unsigned(), from, len, DONTNEED);
+        let _ = std::os::linux::fadvise64(file.as_raw_fd().cast_unsigned(), from, len, what);
     }
 }
 
@@ -447,8 +454,9 @@ impl DataFiles {
     fn fetch(&self, rel: u32, first: u32, count: u32, bytes: &mut [u8], keep: bool) -> Result<(), SqlError> {
         let alone = keep && self.alone.load(Ordering::Relaxed);
         let read = |file: &mut File, bytes: &mut [u8]| {
+            if count >= LONG { advise(file, first, count, WILL_NEED); }
             read(file, rel, first, bytes)?;
-            if alone { give_up(file, first, count); }
+            if alone { advise(file, first, count, DONT_NEED); }
             Ok(())
         };
         let (handle, spares) = {
@@ -476,6 +484,18 @@ impl DataFiles {
                 done
             }
             None => read(&mut open(&handle)?.file, bytes),
+        }
+    }
+
+    /// Have the system begin to read these pages, which `read_run` asks for
+    /// soon. Nothing depends on it, and it waits for nobody.
+    pub(crate) fn announce(&self, rel: u32, first: u32, count: u32) {
+        let some = self.files().ok().and_then(|files| files.get(&rel).map(|r| (r.handle.clone(), r.spares.clone())));
+        let Some((handle, spares)) = some else { return; };
+        if let Ok(h) = handle.try_lock() { advise(&h.file, first, count, WILL_NEED); return; }
+        if let Some(file) = spares.take(&format!("{}/{}", self.base, rel)) {
+            advise(&file, first, count, WILL_NEED);
+            spares.give(file);
         }
     }
 

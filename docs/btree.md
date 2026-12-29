@@ -245,9 +245,11 @@ A leaf split keeps the shortest prefix of the right minimum exceeding the
 left maximum. Inner splits promote that boundary unchanged. SQLSTATE 54000
 reports encoded size including the six-byte TID, maximum 2700 bytes.
 
-Take the structure latch before any pin. Shared users descend top down,
-pinning a child before releasing its parent. A safe leaf can be edited
-independently. On overflow release all pins and the shared latch, then
+Take the structure latch before any pin. Shared users descend top down and
+release each page before they pin its child: the child may have to come from the
+disk, and only one session has a page at a time. Nothing is lost by that, since
+no inner page changes and no page becomes free while the latch is shared. A safe
+leaf can be edited independently. On overflow release all pins and the shared latch, then
 restart exclusively. So does an insert of a unique key unless the entries
 beside its place in the leaf show that no other row has the key. Structural
 edits, builds and checks also take exclusive access. Split work needs just one pin at a time.

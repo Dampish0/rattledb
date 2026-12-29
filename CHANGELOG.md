@@ -9,7 +9,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 ### Added
 
 - The control file can list the features that a data directory needs. A server that lacks one of them refuses the directory and names it. Until a directory uses such a feature, 0.6.0 can still open it. See [needed features](docs/wal.md#needed-features).
-- Once the data files are larger than half of the free memory, pages that leave the buffer pool stay in memory, packed, so the server reads from disk less often. A few threads read the neighbours of missed pages while that slows nobody else down, and scans of large tables read ahead. `--packed-pages` turns it off or sets a limit. See [data larger than memory](docs/operations.md#data-larger-than-memory).
+- Once the data files are larger than half of the free memory, pages that leave the buffer pool stay in memory, packed, so the server reads from disk less often. One thread reads the neighbours of missed pages, in the order of the files; until memory is full, sessions keep about two thirds of the speed they had with nothing in it. Scans of large tables read ahead. `--packed-pages` turns it off or sets a limit. See [data larger than memory](docs/operations.md#data-larger-than-memory).
 - `wal_compression = on` packs the images of pages in the log, which are most of it when changes are scattered. In our measurements the log of such updates and of loads was about 40 % shorter, at the price of processor time. It is off by default, and only a superuser can set it. 0.6.0 can't open a directory any more once it was on, so upgrade standbys before you use it. See [settings](docs/settings.md#wal_compression).
 
 ### Changed
@@ -20,6 +20,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - `pg_column_size` of a column shows how much room a long value takes in its table.
 - `ALTER TABLE t ADD COLUMN c ...` followed by `UPDATE t SET c = ...` with one value for all rows, such as a constant or `now()`, no longer writes the rows: the value goes to the table's definition. With 2,000,000 rows that took less than 40 ms instead of 1.0 to 1.8 s in our measurements, and next to no log. Rows added since then are updated as before. See [dml](docs/dml.md#the-same-value-in-a-new-column). Once a database has used this, versions before 0.7.0 refuse to open its data directory.
 - New indexes on `date`, `time`, `timestamp` and `timestamptz` are a third to a half smaller, and `CREATE INDEX` and `REINDEX` on them take a quarter to a half less time. Existing indexes stay as they are until `REINDEX`. 0.6.0 can't open a directory any more once it has such a new index. See [indexes](docs/indexes.md#short-keys-of-dates-and-times).
+- With more data than memory, a session that reads an index page from disk no longer holds up others that need the pages above it.
 - `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 
 ### Fixed

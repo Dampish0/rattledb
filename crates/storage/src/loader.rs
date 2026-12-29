@@ -1,10 +1,12 @@
 //! Fills memory that is free with pages from the files, while the data doesn't
-//! fit into it. Whoever misses a page reads just that one and goes on. A few
-//! threads then load what lies around it in long reads, as far as those who
-//! wait for the disk allow (`pace`). Nothing that is here already has to leave
-//! for what they load, and with no free room they stop.
+//! fit into it. Whoever misses a page reads just that one and goes on. One
+//! thread then loads what lies around such pages, as far as those who wait for
+//! the disk allow (`pace`). It goes through the files in order, round and
+//! round, and tells the system what comes next: that is what gets the most out
+//! of a disk for what the others lose. Nothing that is here already has to
+//! leave for it, and with no free room it stops.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -14,26 +16,25 @@ use crate::changes::Noted;
 use crate::pace::{Pace, Plan, Seen, Sum};
 use crate::{internal, page, DataFiles, Page, PAGE_SIZE};
 
-/// A thread loads so many neighbours at once, 1 MB, and fewer while commits
-/// wait for the log: a read that has begun is in the way of their sync.
+/// What lies around a page is 1 MB, and is loaded in pieces of 256 kB.
 const RUN: u32 = 128;
 const PIECE: u32 = 32;
+const PIECES: u32 = RUN / PIECE;
 
-/// So many places to load are remembered. The next is always the newest.
-const WISHES: usize = 4096;
+/// So many places to load are remembered, 64 GB.
+const WISHES: usize = 65_536;
+
+/// If all files fit into memory, up to so many runs between two places are
+/// loaded as well.
+const BETWEEN: u32 = 16;
 
 /// Less than this wasn't the disk but the system's cache, or no wait at all.
 const DISK: Duration = Duration::from_micros(40);
 
-/// How long a loader waits at most for a moment without a commit that waits.
-const PATIENCE: Duration = Duration::from_millis(50);
-const PAUSE: Duration = Duration::from_micros(500);
-
-/// A run that came as fast as this was in the system's memory, and that was
-/// work. A loader works a quarter of its time at most, and else waits for the
-/// disk or rests, for the sake of the processors.
+/// The loader rests half as long as it works, for the sake of the processors.
+/// While it waits for the disk it has nothing to do anyway: a piece that took
+/// longer than this wasn't there yet.
 const QUICK: Duration = Duration::from_millis(1);
-const REST: u32 = 3;
 
 /// For so long a plan is in force before it is judged, and before that what
 /// the last one began comes to its end. Longer where the disk's queue is: then
@@ -76,8 +77,7 @@ impl Waits {
         Waiting { waits: self, begun: Instant::now() }
     }
 
-    fn some(&self) -> bool { self.going.load(Ordering::Relaxed) > 0 }
-}
+    }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -89,29 +89,46 @@ impl Drop for Waiting<'_> {
 /// Which runs of pages to load, and which had their turn.
 #[derive(Default)]
 struct Wishes {
-    todo: VecDeque<(u32, u32)>,
+    todo: BTreeSet<(u32, u32)>,
     /// A bit for each run of a file that was wished for.
     known: BTreeMap<u32, Vec<u64>>,
+    /// The one that was loaded last.
+    at: (u32, u32),
 }
 
 impl Wishes {
-    fn bit(&mut self, rel: u32, run: u32) -> Option<(&mut u64, u64)> {
+    /// Note a run. False if it was known.
+    fn mark(&mut self, rel: u32, run: u32) -> bool {
         let words = self.known.entry(rel).or_default();
         let at = (run / 64) as usize;
         if at >= words.len() { words.resize(at.saturating_add(1), 0); }
-        Some((words.get_mut(at)?, 1 << (run % 64)))
+        let Some(word) = words.get_mut(at) else { return false; };
+        let bit = 1 << (run % 64);
+        if *word & bit != 0 { return false; }
+        *word |= bit;
+        true
     }
 
     fn add(&mut self, rel: u32, run: u32) {
-        match self.bit(rel, run) {
-            Some((word, bit)) if *word & bit == 0 => *word |= bit,
-            _ => return,
+        if self.todo.len() < WISHES && self.mark(rel, run) { self.todo.insert((rel, run)); }
+    }
+
+    /// The next one in the order of the files, from the first again after the
+    /// last. With `all`, those shortly before it come first.
+    fn next(&mut self, all: bool) -> Option<(u32, u32)> {
+        let (rel, run) = self.at;
+        let after = (rel, run.saturating_add(1));
+        let next = self.todo.range(after..).next().or_else(|| self.todo.first()).copied()?;
+        if all && next.0 == rel && next.1 > after.1 && next.1.saturating_sub(after.1) <= BETWEEN {
+            for between in after.1..next.1 {
+                if !self.mark(rel, between) { continue; }
+                self.at = (rel, between);
+                return Some(self.at);
+            }
         }
-        self.todo.push_back((rel, run));
-        if self.todo.len() <= WISHES { return; }
-        if let Some((rel, run)) = self.todo.pop_front() {
-            if let Some((word, bit)) = self.bit(rel, run) { *word &= !bit; }
-        }
+        self.todo.remove(&next);
+        self.at = next;
+        Some(next)
     }
 }
 
@@ -130,9 +147,11 @@ pub(crate) struct Loader {
     waits: Waits,
     wishes: Mutex<Wishes>,
     /// The plan.
-    loaders: AtomicUsize,
+    depth: AtomicUsize,
     around: AtomicBool,
-    running: AtomicUsize,
+    running: AtomicBool,
+    /// Whether all files fit into memory, as far as one can tell.
+    all: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -142,8 +161,8 @@ pub struct Room { pub bytes: usize, pub alone: bool }
 
 impl Loader {
     pub fn new(files: Arc<DataFiles>) -> Loader {
-        Loader { files, misses: Meter::default(), waits: Waits::default(), wishes: Mutex::default(), loaders: AtomicUsize::new(0),
-            around: AtomicBool::new(false), running: AtomicUsize::new(0),
+        Loader { files, misses: Meter::default(), waits: Waits::default(), wishes: Mutex::default(), depth: AtomicUsize::new(0),
+            around: AtomicBool::new(false), running: AtomicBool::new(false), all: AtomicBool::new(false),
             state: Mutex::new(State { pace: Pace::new(), looked: None, since: None, wait: Duration::ZERO }) }
     }
 
@@ -186,8 +205,10 @@ impl Loader {
         let Ok(mut s) = me.state.lock() else { return IDLE; };
         if s.looked.map_or(true, |t| t.elapsed() >= LOOK) {
             s.looked = Some(Instant::now());
-            let (held, _) = kept.size();
+            let (held, pages) = kept.size();
             let now = room(held, me.files.total());
+            let each = held.checked_div(pages).unwrap_or(PAGE_SIZE) as u64;
+            me.all.store((me.files.total() / PAGE_SIZE as u64).saturating_mul(each) <= now.bytes as u64, Ordering::Relaxed);
             let less = (now.bytes != 0 || kept.on()) && kept.set_limit(now.bytes);
             me.files.set_alone(now.alone && kept.on());
             let mut wishes = me.wishes();
@@ -195,7 +216,7 @@ impl Loader {
             if less { *wishes = Wishes::default(); }
             wishes.known.retain(|rel, _| me.files.num_pages(*rel).is_ok());
         }
-        let quiet = me.wishes().todo.is_empty() && me.running.load(Ordering::Relaxed) == 0 && !me.around.load(Ordering::Relaxed);
+        let quiet = me.wishes().todo.is_empty() && !me.running.load(Ordering::Relaxed) && !me.around.load(Ordering::Relaxed);
         if !kept.on() || !kept.roomy() || quiet {
             me.follow(Plan::default());
             s.since = None;
@@ -211,7 +232,7 @@ impl Loader {
             Some(before) => {
                 let seen = now.since(before);
                 s.wait = Duration::from_micros(seen.misses.mean().max(seen.syncs.mean()));
-                let plan = s.pace.step(seen);
+                let plan = s.pace.step(seen, me.here());
                 me.follow(plan);
                 Loader::hire(me);
                 s.wait.saturating_mul(SETTLED).clamp(SETTLE, LONGEST)
@@ -220,46 +241,69 @@ impl Loader {
     }
 
     fn follow(&self, plan: Plan) {
-        self.loaders.store(plan.loaders, Ordering::Relaxed);
+        self.depth.store(plan.depth, Ordering::Relaxed);
         self.around.store(plan.around, Ordering::Relaxed);
     }
 
-    /// Have as many threads as the plan says, if there is something to do.
-    fn hire(me: &Arc<Loader>) {
-        let some = me.wishes().todo.len().min(me.loaders.load(Ordering::Relaxed));
-        while me.running.load(Ordering::Relaxed) < some {
-            me.running.fetch_add(1, Ordering::Relaxed);
-            let own = me.clone();
-            let began = thread::Builder::new().spawn(move || {
-                while own.running.load(Ordering::Relaxed) <= own.loaders.load(Ordering::Relaxed) && own.files.kept().roomy() {
-                    let Some((rel, run)) = own.wishes().todo.pop_back() else { break; };
-                    // Dropped, or damaged. Whoever needs the page is told.
-                    let _ = own.load(rel, run);
-                }
-                own.running.fetch_sub(1, Ordering::Relaxed);
-            });
-            if began.is_err() { me.running.fetch_sub(1, Ordering::Relaxed); return; }
-        }
+    /// The share of all pages that is kept.
+    fn here(&self) -> f64 {
+        let all = self.files.total() / PAGE_SIZE as u64;
+        self.files.kept().size().1 as f64 / all.max(1) as f64
     }
 
-    fn load(&self, rel: u32, run: u32) -> Result<(), SqlError> {
-        let mut first = run.saturating_mul(RUN);
-        let end = self.files.num_pages(rel)?.min(first.saturating_add(RUN));
-        while first < end {
-            let begun = Instant::now();
-            let writing = self.waits.some();
-            while self.waits.some() && begun.elapsed() < PATIENCE { thread::sleep(PAUSE); }
-            let count = end.saturating_sub(first).min(if writing { PIECE } else { RUN });
-            let noted = self.files.note(rel, first, count);
-            let begun = Instant::now();
-            let bytes = self.files.read_run(rel, first, count, true)?;
-            let read = begun.elapsed();
-            let waited = if read < QUICK { Duration::ZERO } else { read };
-            keep(&self.files, rel, first, &bytes, &noted);
-            let worked = begun.elapsed().saturating_sub(waited);
-            thread::sleep(worked.saturating_mul(REST).saturating_sub(waited));
-            first = first.saturating_add(count);
+    /// Have the thread run, if the plan is to load and there is something to do.
+    fn hire(me: &Arc<Loader>) {
+        if me.depth.load(Ordering::Relaxed) == 0 || me.wishes().todo.is_empty() || me.running.swap(true, Ordering::Relaxed) { return; }
+        let own = me.clone();
+        let began = thread::Builder::new().spawn(move || {
+            own.work();
+            own.running.store(false, Ordering::Relaxed);
+        });
+        if began.is_err() { me.running.store(false, Ordering::Relaxed); }
+    }
+
+    /// Load what is wished for, with so many pieces announced as the plan says.
+    fn work(&self) {
+        let mut coming: VecDeque<(u32, u32, u32)> = VecDeque::new();
+        // The rest of the run that is being announced.
+        let mut rest: VecDeque<(u32, u32, u32)> = VecDeque::new();
+        loop {
+            let depth = self.depth.load(Ordering::Relaxed);
+            let more = depth > 0 && self.files.kept().roomy();
+            while more && coming.len() < depth {
+                if rest.is_empty() {
+                    let Some((rel, run)) = self.wishes().next(self.all.load(Ordering::Relaxed)) else { break; };
+                    rest.extend(self.pieces(rel, run));
+                }
+                let Some((rel, first, count)) = rest.pop_front() else { continue; };
+                self.files.announce(rel, first, count);
+                coming.push_back((rel, first, count));
+            }
+            // What was announced is on its way and is taken in any case, but
+            // the rest of its run has to be wished for again.
+            let Some((rel, first, count)) = coming.pop_front() else { break; };
+            // Dropped, or damaged. Whoever needs a page of it is told.
+            let _ = self.load(rel, first, count);
         }
+        let mut wishes = self.wishes();
+        for (rel, first, _) in rest { wishes.todo.insert((rel, first / RUN)); }
+    }
+
+    fn pieces(&self, rel: u32, run: u32) -> Vec<(u32, u32, u32)> {
+        let Ok(pages) = self.files.num_pages(rel) else { return Vec::new(); };
+        let first = run.saturating_mul(RUN);
+        (0..PIECES).map(|i| first.saturating_add(i.saturating_mul(PIECE))).filter(|&n| n < pages)
+            .map(|n| (rel, n, pages.saturating_sub(n).min(PIECE))).collect()
+    }
+
+    fn load(&self, rel: u32, first: u32, count: u32) -> Result<(), SqlError> {
+        let noted = self.files.note(rel, first, count);
+        let begun = Instant::now();
+        let bytes = self.files.read_run(rel, first, count, true)?;
+        let read = begun.elapsed();
+        let waited = if read < QUICK { Duration::ZERO } else { read };
+        keep(&self.files, rel, first, &bytes, &noted);
+        thread::sleep((begun.elapsed().saturating_sub(waited) / 2).saturating_sub(waited));
         Ok(())
     }
 }
@@ -303,17 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn wishes_are_remembered_once() {
+    fn wishes_come_in_order_and_once() {
         let mut w = Wishes::default();
-        for run in 0..WISHES as u32 { w.add(1, run); w.add(1, run); }
-        assert!(w.todo.len() == WISHES);
-        w.add(2, 70);
-        // The oldest had to go and may come again.
-        assert!(w.todo.len() == WISHES && w.todo.front() == Some(&(1, 1)) && w.todo.back() == Some(&(2, 70)));
-        w.add(1, 0);
-        assert!(w.todo.back() == Some(&(1, 0)));
-        w.todo.clear();
+        for (rel, run) in [(2, 70), (1, 9), (1, 9), (1, 3), (2, 1)] { w.add(rel, run); }
+        assert!(w.next(false) == Some((1, 3)) && w.next(false) == Some((1, 9)));
+        // One behind it comes in the next round.
         w.add(1, 5);
+        w.add(1, 3);
+        assert!(w.next(false) == Some((2, 1)) && w.next(false) == Some((2, 70)) && w.next(false) == Some((1, 5)));
+        assert!(w.next(false).is_none());
+        // What lies between two is taken too if all fits, but not far ones.
+        w.add(1, 8);
+        w.add(1, 60);
+        assert!([6, 7, 8, 60].iter().all(|n| w.next(true) == Some((1, *n))) && w.next(true).is_none());
+        w.add(1, 7);
         assert!(w.todo.is_empty());
     }
 
@@ -333,7 +380,7 @@ mod tests {
                 let loader = Loader::new(files.clone());
                 let mut run = i;
                 while !stop.load(Ordering::Relaxed) {
-                    loader.load(1, run % 3).unwrap();
+                    for (rel, first, count) in loader.pieces(1, run % 3) { loader.load(rel, first, count).unwrap(); }
                     // Give the next one something to do.
                     if run % 7 == 0 { files.kept().set_limit(0); files.kept().set_limit(2 << 20); }
                     run += 1;

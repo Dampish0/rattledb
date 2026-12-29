@@ -64,7 +64,9 @@ From then on there is "room" again only when an eighth of the segments is empty.
 Otherwise the few bytes that writes make free would be filled with long reads.
 
 `loader.rs` fills free room in the background, `pace.rs` decides how much, and
-`ahead.rs` reads and unpacks for `Heap::scan` with six threads. A scan sees a
+`ahead.rs` reads and unpacks for `Heap::scan` with eight threads. Both show the
+disk one reader that goes from front to back and announces the next pieces with
+`fadvise`: that got the most out of a cloud disk. A scan sees a
 page as the pool would show it: one that is in the pool, or that was written
 since its bytes were read, comes from there. Scans keep pages
 only while there is free room, so they push nobody out. Whoever waits for a
