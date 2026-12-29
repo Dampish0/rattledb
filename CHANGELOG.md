@@ -11,6 +11,9 @@ All releases so far are alphas. A newer version opens the data directory of an o
 - A full-text search, or another condition that a GIN or GiST index serves, begins with that index also in a join, if it finds few rows. Before, a query such as "the messages with this word, with their channel and author" tested the text of every row that the join gave.
 - A condition that a GIN or GiST index serves is also preferred to a B-tree index that has the order of `ORDER BY ... LIMIT`, if few rows match.
 - A join that looks up its rows by an index goes over to one read of the table sooner, if the keys turn out to have many rows each and the query needs all of them.
+- `UPDATE ... FROM` and `DELETE ... USING` begin with the changed table if its own conditions find few rows by an index and the other table is joined by its unique key. Before, they first read every row of the other table that its conditions allow.
+- "The latest matching row for each row", as in `LEFT JOIN LATERAL (SELECT ... WHERE k = a.k AND day <= a.day ORDER BY day DESC LIMIT 1)`, reads just that row from an index that has the order. Before, all rows of each key were kept and sorted for each row.
+- Backward reads of an index in memory begin at the upper bound instead of the end of the index.
 
 The formats on disk are those of 0.7.0.
 
