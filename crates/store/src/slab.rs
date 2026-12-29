@@ -167,7 +167,8 @@ impl Txn {
         let (phys, table) = {
             let s = db.lock()?;
             let phys = self.resolve(&s, rel)?;
-            if phys == SYSTEM { return Ok(None); }
+            // Slabs don't have the numbers that new rows get beside fills.
+            if phys == SYSTEM || s.last_fill(phys) != 0 { return Ok(None); }
             (phys, heap(&s, phys)?)
         };
         if crate::prebuilt::tail(&db, phys, &table, size)?.is_none() { return Ok(None); }

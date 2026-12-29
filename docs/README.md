@@ -53,6 +53,7 @@ These guides describe `main`. For a release, open the same folder at its tag, fo
 | [Design](DESIGN.md) | Goals, constraints and the architecture planned for 1.0 |
 | [Concurrent transactions](mvcc.md) | Snapshots, private changes and serializable isolation |
 | [Durable store](store.md) | Transactions on disk and recovery |
+| [Fills](fills.md) | New values for a whole column without writing its rows |
 | [Pages, heap files and the buffer pool](storage.md) | Page layout, free space, startup |
 | [Write-ahead log](wal.md) | Records, segments, checkpoints |
 | [B+tree indexes](btree.md) | Keys, splits, reuse of pages |

@@ -1,9 +1,13 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
 mod batch;
-pub use batch::{column_of, Batch, Twigs, BYTES, LETTERS};
+pub use batch::{column_of, Batch, Twigs, TwigsMark, BYTES, LETTERS};
 pub use leaves::{Hints, Whole};
 mod codec;
+mod fills;
+pub use fills::Tids;
+mod filling;
+pub use filling::{Column as FilledColumn, Filling, MOST as MOST_FILLS};
 mod index;
 mod leafing;
 mod images;
@@ -88,6 +92,8 @@ mod images_tests;
 mod renewals_tests;
 #[cfg(test)]
 mod remake_tests;
+#[cfg(test)]
+mod filling_tests;
 
 pub use codec::{decode_row, encode_row, unstamped_row, Field, LONG};
 pub use storage::Tid;
@@ -168,6 +174,8 @@ struct State {
     horizon: u64,
     heaps: BTreeMap<u32, Arc<Heap>>,
     names: Names,
+    /// By the files of their tables.
+    fills: BTreeMap<u32, filling::Kept>,
     next_rel: u32,
     active: Option<(u64, u64)>,
     failed: bool,
@@ -347,8 +355,8 @@ impl Store {
         let gate = Arc::new(Gate::new(received));
         let pool = Arc::new(BufferPool::new(files.clone(), options.frames, Arc::new(Barrier(wal.clone(), gate.clone())))?);
         pool.set_redo_lsn(report.end_lsn);
-        let (heaps, names) = registry(&pool, &mut present, next_rel)?;
-        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, next_rel, active: None,
+        let (heaps, names, fills) = registry(&pool, &mut present, next_rel, &BTreeMap::new())?;
+        let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, fills, next_rel, active: None,
             replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, gate, state: Mutex::new(state),
@@ -455,7 +463,7 @@ impl Store {
         let s = self.inner.lock()?;
         let mut pages = 0i64;
         for (_, phys) in s.names.space(space) {
-            pages = pages.saturating_add(i64::from(self.inner.pool.files().num_pages(phys)?));
+            pages = pages.saturating_add(i64::from(s.pages(self.inner.pool.files(), phys)?));
         }
         Ok(pages.saturating_mul(8192))
     }
@@ -471,14 +479,21 @@ impl Store {
 
 /// Reconstruct both relation membership and fresh heap handles from the
 /// replayed system heap. Retire orphan files only at a decision boundary.
-fn registry(pool: &Arc<BufferPool>, present: &mut BTreeSet<u32>, next_rel: u32)
-    -> Result<(BTreeMap<u32, Arc<Heap>>, Names), SqlError> {
+/// Fills that `known` has aren't read again.
+fn registry(pool: &Arc<BufferPool>, present: &mut BTreeSet<u32>, next_rel: u32, known: &BTreeMap<u32, filling::Kept>)
+    -> Result<(BTreeMap<u32, Arc<Heap>>, Names, BTreeMap<u32, filling::Kept>), SqlError> {
     let mut heaps = BTreeMap::new();
     let mut names = Names::default();
     let system = Arc::new(Heap::new(pool.clone(), SYSTEM));
     present.remove(&SYSTEM);
+    let mut laid = Vec::new();
     system.scan(|_, row| {
-        if let spaces::Entry::Relation { phys, space, logical } = spaces::entry(row)? {
+        let row = spaces::entry(row)?;
+        if let spaces::Entry::Fill(l) = row {
+            if l.file < FIRST_REL || l.file >= next_rel || !present.remove(&l.file) { return Err(corrupt()); }
+            heaps.insert(l.file, Arc::new(Heap::new(pool.clone(), l.file)));
+            laid.push(l);
+        } else if let spaces::Entry::Relation { phys, space, logical } = row {
             if phys < FIRST_REL || phys >= next_rel || logical < FIRST_REL || !present.remove(&phys) {
                 return Err(corrupt());
             }
@@ -487,10 +502,12 @@ fn registry(pool: &Arc<BufferPool>, present: &mut BTreeSet<u32>, next_rel: u32)
         }
         Ok(())
     })?;
+    if laid.iter().any(|l| names.of(l.table).is_none()) { return Err(corrupt()); }
+    let fills = filling::load(laid, &heaps, known)?;
     heaps.insert(SYSTEM, system);
     for &rel in present.iter() {
         pool.discard_relation(rel)?;
         pool.files().drop_relation(rel)?;
     }
-    Ok((heaps, names))
+    Ok((heaps, names, fills))
 }

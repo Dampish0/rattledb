@@ -1,4 +1,4 @@
-"""An UPDATE that fills a new column of all rows in the table's definition, against a model that keeps the rows plainly.
+"""An UPDATE that fills a column of all rows in the table's definition or beside its rows, against a model that keeps the rows plainly.
 
     python3 -B tests/crash/fills.py [ROUNDS] [SECONDS]
 
@@ -21,7 +21,8 @@ import reopen
 from columns import Gone, answer, ask
 from protocol import bind, execute, parse, sync, transcript
 
-ROWS = [2000, 8000]
+# A fill of an old column needs 5000.
+ROWS = [8000, 2000, 8000]
 MOST = 6
 NAMES = itertools.count()
 # A type, and the default of ADD COLUMN with the value that rows show then.
@@ -62,6 +63,11 @@ class Model:
                                (f"coalesce({name}, '{v}')", lambda row: v if row[name] is None else row[name]),
                                (f"{name} || '+'", lambda row: None if row[name] is None else row[name] + "+")])
         v = rng.randrange(1000)
+        if rng.random() < .5:
+            # Each row gets its own.
+            return rng.choice([("k * 2", lambda row: str(int(row["k"]) * 2)), (f"{name} + k", lambda row: None if row[name] is None else str(int(row[name]) + int(row["k"]))),
+                               (f"k * k + {v}", lambda row: str(int(row["k"]) ** 2 + v)), ("nullif(k, 7)", lambda row: None if row["k"] == "7" else row["k"]),
+                               (f"case when k < 9 then {v} else k end", lambda row: str(v) if int(row["k"]) < 9 else row["k"])])
         return rng.choice([(f"{v}", lambda row: str(v)), (f"{v} + length('abc')", lambda row: str(v + 3)),
                            (f"coalesce({name}, {v})", lambda row: str(v) if row[name] is None else row[name]),
                            (f"{name} + 1", lambda row: None if row[name] is None else str(int(row[name]) + 1))])
@@ -212,7 +218,7 @@ class Work:
     def __init__(self, server, model):
         self.server, self.model, self.maybe = server, model, model
         self.done = self.noted = self.fills = self.token = 0
-        self.stop, self.error = False, None
+        self.stop, self.error, self.said = False, None, []
 
     def start(self):
         self.stop = False
@@ -232,7 +238,12 @@ class Work:
         except (Gone, ConnectionError, OSError):
             pass
         except BaseException as e:
+            print("the last statements:", *self.said[-25:], sep="\n    ", flush=True)
             self.error = e
+
+    def say(self, conn, sql):
+        self.said.append(sql)
+        return ask(conn, sql)
 
     def write(self, conn):
         rng, old = self.model.rng, []
@@ -256,7 +267,7 @@ class Work:
                 assert not wrong, wrong
             if rng.random() < .1:
                 self.close(old)
-                ask(conn, rng.choice(["vacuum ", "analyze ", "vacuum full "]) + self.model.name)
+                self.say(conn, rng.choice(["vacuum ", "analyze ", "vacuum full "]) + self.model.name)
         self.close(old)
 
     def close(self, old):
@@ -269,6 +280,7 @@ class Work:
             sql, count = new.fill(self.token)
             before = ask(conn, "select pg_current_wal_lsn()")[0][0]
             self.maybe = new
+            self.said.append(sql)
             tag = answer(conn, sql)[-1].tag
             assert tag == f"UPDATE {count}", (sql, tag, count)
             wrote = int(ask(conn, f"select pg_current_wal_lsn() - '{before}'::pg_lsn")[0][0])
@@ -279,40 +291,40 @@ class Work:
             if not beside:
                 self.close(old)
             self.maybe = new
-            ask(conn, sql)
+            self.say(conn, sql)
         self.model, self.done = new, self.done + 1
 
     def block(self, conn, new, old):
         """A transaction, which has the table alone if it changes it first."""
         rng = new.rng
-        ask(conn, "begin")
+        self.say(conn, "begin")
         if len(new.columns) < MOST and rng.random() < .6:
             self.close(old)
-            ask(conn, new.add())
+            self.say(conn, new.add())
         for _ in range(rng.choice([1, 2, 4])):
             if rng.random() < .3:
                 kept = copy.deepcopy(new)
-                ask(conn, "savepoint s")
+                self.say(conn, "savepoint s")
                 for _ in range(rng.choice([1, 2])):
                     sql, beside = new.step(self.token)
                     if not beside:
                         self.close(old)
-                    ask(conn, sql)
-                ask(conn, "rollback to s")
+                    self.say(conn, sql)
+                self.say(conn, "rollback to s")
                 kept.rng, kept.made = rng, new.made
                 new = kept
             sql, beside = new.step(self.token)
             if not beside:
                 self.close(old)
-            ask(conn, sql)
+            self.say(conn, sql)
         if rng.random() < .3:
             wrong = new.differs(conn, False)
             assert not wrong, "in the transaction: " + wrong
         if rng.random() < .25:
-            ask(conn, "rollback")
+            self.say(conn, "rollback")
         else:
             self.maybe = new
-            ask(conn, "commit")
+            self.say(conn, "commit")
             self.model, self.done = new, self.done + 1
 
 
@@ -456,6 +468,51 @@ def portals(conn):
     ask(conn, "close h; drop table q")
 
 
+def kills(server, rng, rounds=16):
+    """The server is killed while a fill, its COMMIT or what ends it runs: all rows have it or none, and what was acknowledged stays."""
+    rows = 40000
+    with server.connect() as conn:
+        ask(conn, f"create table f (id int primary key, k int, c int); insert into f select g, g % 100, 0 from generate_series(1, {rows}) g; create index on f (k)")
+        total = int(ask(conn, "select sum(k) from f")[0][0])
+    now, acked, found = 0, 0, 0
+    for n in range(rounds):
+        by = n + 2
+        sql, new = rng.choice([(f"update f set c = k * {by}", total * by)] * 4 + [("update f set c = c + 1", now + rows)] * 2 + [
+            (f"begin; lock table f; update f set c = 1; update f set c = k * {by}; update f set c = 5 where id = 7; commit", total * by - 7 * by + 5),
+            (f"update f set c = 0 where id > 1; update f set c = k * {by}", total * by), (f"update f set c = c + 1 where id > {rows // 2}", now + rows - rows // 2),
+            ("vacuum full f", now), ("vacuum f", now), ("checkpoint", now)])
+        said = []
+
+        def run():
+            try:
+                with server.connect() as conn:
+                    said.append(ask(conn, "select 1"))
+                    answer(conn, sql)
+                    said.append(True)
+            except (Gone, ConnectionError, OSError):
+                pass
+        thread = threading.Thread(target=run)
+        thread.start()
+        while thread.is_alive() and not said:
+            time.sleep(.0005)
+        time.sleep(rng.choice([rng.uniform(0, .01), rng.uniform(0, .04)]))
+        server.stop()
+        thread.join()
+        server.start()
+        with server.connect() as conn:
+            got = int(ask(conn, "select sum(c) from f")[0][0])
+            assert got in (now, new), (n, sql, got, now, new)
+            assert len(said) < 2 or got == new, ("acknowledged", n, sql, got, new)
+            some = rng.randrange(100)
+            assert ask(conn, f"set enable_seqscan = off; select sum(c), count(*) from f where k = {some}") == ask(conn, f"set enable_seqscan = on; select sum(c + 0), count(*) from f where k + 0 = {some}")
+            ask(conn, f"update f set c = c where id = {rng.randrange(rows) + 1}")
+            assert int(ask(conn, "select sum(c) from f")[0][0]) == got
+        acked, found, now = acked + (len(said) == 2), found + (got == new != now), got
+    with server.connect() as conn:
+        ask(conn, "drop table f")
+    print(f"{rounds} kills, {acked} of them after the answer, {found} times the new values", flush=True)
+
+
 def main(rounds=4, seconds=5):
     seed = int(os.environ.get("RATTLEDB_SEED", random.randrange(1 << 30)))
     print("seed", seed, flush=True)
@@ -465,6 +522,7 @@ def main(rounds=4, seconds=5):
     try:
         with server.connect() as conn:
             portals(conn)
+        kills(server, random.Random(seed))
         beside(server, seconds)
         for i in range(rounds):
             rng = random.Random(seed + i)

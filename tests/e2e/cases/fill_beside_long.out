@@ -1,0 +1,250 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table fbl (id int primary key, a int not null, body text, doc jsonb, raw bytea, c int, d bigint);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create index fbl_a on fbl (a);
+--
+tag: CREATE INDEX
+
+=== #3 (line 4)
+insert into fbl select g, g % 100, repeat('page ' || g || ' ', 400), jsonb_build_object('n', g, 'list', (select jsonb_agg(x * g) from generate_series(1, 500) x)),
+  decode(repeat(md5(g::text), 80), 'hex'), null, g from generate_series(1, 5500) g;
+--
+tag: INSERT 0 5500
+
+=== #4 (line 6)
+create temp table was as select id, md5(body) b, md5(doc::text) j, md5(raw) r from fbl;
+--
+tag: SELECT 5500
+
+=== #5 (line 7)
+update fbl set c = a * 2;
+--
+tag: UPDATE 5500
+
+=== #6 (line 8)
+select count(*), sum(c), sum(length(body)), sum(length(raw)) from fbl;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 5500 | 544500 | 21557200 | 7040000
+tag: SELECT 1
+
+=== #7 (line 9)
+select count(*) from fbl join was using (id) where md5(body) = b and md5(doc::text) = j and md5(raw) = r and c = a * 2;
+--
+columns: count (int8 20)
+row: 5500
+tag: SELECT 1
+
+=== #8 (line 10)
+select id, c, d, left(body, 12), doc->'n', length(raw) from fbl where id in (1, 7, 5500) order by id;
+--
+columns: id (int4 23) | c (int4 23) | d (int8 20) | left (text 25) | ?column? (? 3802) | length (int4 23)
+row: 1 | 2 | 1 | "page 1 page " | 1 | 1280
+row: 7 | 14 | 7 | "page 7 page " | 7 | 1280
+row: 5500 | 0 | 5500 | page 5500 pa | 5500 | 1280
+tag: SELECT 3
+
+=== #9 (line 12)
+update fbl set d = -d where id in (7, 8);
+--
+tag: UPDATE 2
+
+=== #10 (line 13)
+update fbl set body = body || 'end' where id in (8, 9);
+--
+tag: UPDATE 2
+
+=== #11 (line 14)
+update fbl set c = 1 where a = 11;
+--
+tag: UPDATE 55
+
+=== #12 (line 15)
+insert into fbl select id + 10000, a, body, doc, raw, c, d from fbl where id <= 50;
+--
+tag: INSERT 0 50
+
+=== #13 (line 16)
+insert into fbl (id, a, body) values (20001, 1, repeat('new ', 2000)), (20002, 2, 'short');
+--
+tag: INSERT 0 2
+
+=== #14 (line 17)
+select id, a, c, d, length(body), right(body, 5), doc->'n', length(raw) from fbl where id in (7, 8, 9, 11, 10007, 10011, 20001, 20002) order by id;
+--
+columns: id (int4 23) | a (int4 23) | c (int4 23) | d (int8 20) | length (int4 23) | right (text 25) | ?column? (? 3802) | length (int4 23)
+row: 7 | 7 | 14 | -7 | 2800 | "ge 7 " | 7 | 1280
+row: 8 | 8 | 16 | -8 | 2803 | 8 end | 8 | 1280
+row: 9 | 9 | 18 | 9 | 2803 | 9 end | 9 | 1280
+row: 11 | 11 | 1 | 11 | 3200 | "e 11 " | 11 | 1280
+row: 10007 | 7 | 14 | -7 | 2800 | "ge 7 " | 7 | 1280
+row: 10011 | 11 | 1 | 11 | 3200 | "e 11 " | 11 | 1280
+row: 20001 | 1 | NULL | NULL | 8000 | " new " | NULL | NULL
+row: 20002 | 2 | NULL | NULL | 5 | short | NULL | NULL
+tag: SELECT 8
+
+=== #15 (line 18)
+select count(*), sum(c), sum(d), sum(length(body)) from fbl;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | sum (int8 20)
+row: 5552 | 545874 | 15128965 | 21721617
+tag: SELECT 1
+
+=== #16 (line 20)
+update fbl set c = c + a;
+--
+tag: UPDATE 5552
+
+=== #17 (line 21)
+update fbl set d = id * 3;
+--
+tag: UPDATE 5552
+
+=== #18 (line 22)
+update fbl set doc = '{"n": 0}' where id = 9;
+--
+tag: UPDATE 1
+
+=== #19 (line 23)
+select id, a, c, d, length(body), right(body, 5), doc->'n', length(raw) from fbl where id in (7, 8, 9, 11, 10007, 10011, 20001, 20002) order by id;
+--
+columns: id (int4 23) | a (int4 23) | c (int4 23) | d (int8 20) | length (int4 23) | right (text 25) | ?column? (? 3802) | length (int4 23)
+row: 7 | 7 | 21 | 21 | 2800 | "ge 7 " | 7 | 1280
+row: 8 | 8 | 24 | 24 | 2803 | 8 end | 8 | 1280
+row: 9 | 9 | 27 | 27 | 2803 | 9 end | 0 | 1280
+row: 11 | 11 | 12 | 33 | 3200 | "e 11 " | 11 | 1280
+row: 10007 | 7 | 21 | 30021 | 2800 | "ge 7 " | 7 | 1280
+row: 10011 | 11 | 12 | 30033 | 3200 | "e 11 " | 11 | 1280
+row: 20001 | 1 | NULL | 60003 | 8000 | " new " | NULL | NULL
+row: 20002 | 2 | NULL | 60006 | 5 | short | NULL | NULL
+tag: SELECT 8
+
+=== #20 (line 24)
+create table copy as select * from fbl;
+--
+tag: SELECT 5552
+
+=== #21 (line 25)
+select count(*) from copy join was using (id) where md5(raw) = r and (id in (8, 9) or md5(body) = b) and (id = 9 or md5(doc::text) = j);
+--
+columns: count (int8 20)
+row: 5500
+tag: SELECT 1
+
+=== #22 (line 26)
+select sum(c), sum(d) from copy;
+--
+columns: sum (int8 20) | sum (numeric 1700)
+row: 819399 | 47007084
+tag: SELECT 1
+
+=== #23 (line 27)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #24 (line 28)
+update fbl set c = 0 where id < 100;
+--
+tag: UPDATE 99
+transaction status: T
+
+=== #25 (line 29)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #26 (line 30)
+update fbl set c = a * 7;
+--
+tag: UPDATE 5552
+transaction status: T
+
+=== #27 (line 31)
+select sum(c) from fbl;
+--
+columns: sum (int8 20)
+row: 1914696
+tag: SELECT 1
+transaction status: T
+
+=== #28 (line 32)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #29 (line 33)
+select sum(c), sum(length(body)) from fbl;
+--
+columns: sum (int8 20) | sum (int8 20)
+row: 804570 | 21721617
+tag: SELECT 1
+transaction status: T
+
+=== #30 (line 34)
+rollback;
+--
+tag: ROLLBACK
+
+=== #31 (line 36)
+delete from fbl where id > 60 and id < 10040;
+--
+tag: DELETE 5479
+
+=== #32 (line 37)
+select count(*), sum(c), sum(d), sum(length(body)), sum(length(raw)) from fbl;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | sum (int8 20) | sum (int8 20)
+row: 73 | 6954 | 456984 | 231611 | 90880
+tag: SELECT 1
+
+=== #33 (line 38)
+select id, c, d, right(body, 5) from fbl where a = 42 order by id;
+--
+columns: id (int4 23) | c (int4 23) | d (int8 20) | right (text 25)
+row: 42 | 126 | 126 | "e 42 "
+row: 10042 | 126 | 30126 | "e 42 "
+tag: SELECT 2
+
+=== #34 (line 39)
+vacuum full fbl;
+--
+tag: VACUUM
+
+=== #35 (line 40)
+select count(*), sum(c), sum(d), sum(length(body)), sum(length(raw)) from fbl;
+--
+columns: count (int8 20) | sum (int8 20) | sum (numeric 1700) | sum (int8 20) | sum (int8 20)
+row: 73 | 6954 | 456984 | 231611 | 90880
+tag: SELECT 1
+
+=== #36 (line 41)
+alter table fbl add column e int default 5;
+--
+tag: ALTER TABLE
+
+=== #37 (line 42)
+update fbl set e = e + 1, c = null;
+--
+tag: UPDATE 73
+
+=== #38 (line 43)
+select count(*), sum(e), count(c), sum(length(doc::text)) from fbl;
+--
+columns: count (int8 20) | sum (int8 20) | count (int8 20) | sum (int8 20)
+row: 73 | 438 | 0 | 218839
+tag: SELECT 1
+
+=== #39 (line 44)
+drop table fbl, copy, was;
+--
+tag: DROP TABLE

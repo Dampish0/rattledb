@@ -15,6 +15,7 @@ pub use bits::Bits;
 mod groups;
 pub use groups::{Numbers, Seed, Slots};
 mod packed;
+mod stored;
 pub use packed::{Dictionary, Line, Packed, Part, Slice};
 mod sums;
 pub use sums::{Sums, UNKNOWN};

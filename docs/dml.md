@@ -151,7 +151,7 @@ goes through the rows in their order ([store](store.md)).
 VACUUM FULL and CLUSTER keep the value with the column, where PostgreSQL puts
 it into the rows.
 An UPDATE that gives every row the same value in such a column puts that value
-with the column as well ([below](#the-same-value-in-a-new-column)).
+with the column as well ([below](fills.md#the-same-value-in-a-new-column)).
 REINDEX allocates replacement tree OIDs. So does a type change for the indexes
 on the column, and in a table of less than about 1,000 rows for all.
 
@@ -249,45 +249,9 @@ single row. The statement goes row by row if
   this UPDATE, may still come to the table's rows;
 - the transaction is SERIALIZABLE or has added rows before, to any table.
 
-#### The same value in a new column
+#### New values for a whole column
 
-    ALTER TABLE t ADD COLUMN state text;
-    UPDATE t SET state = 'new';
-
-After such an ADD COLUMN the stored rows end before the column, and all of them
-have one value there, which the table's definition keeps. An UPDATE that gives
-every row the same new value replaces it in the definition and leaves the rows
-as they are, however many they are (`trigger/filling.rs`). Rows that hold the
-column already, since somebody inserted or changed them after the ADD COLUMN,
-get new versions as in any UPDATE. This works again and again for the same
-column, until something writes all rows again: a DROP COLUMN, a type change, or an
-UPDATE that changes most rows.
-
-It takes a table of 1,000 rows or more, and an UPDATE
-
-- that sets only columns that were added this way, to constants, parameters,
-  `now()` and other expressions of built-in functions that aren't volatile;
-- whose expressions, WHERE and the CHECKs on the columns read no other columns than
-  such ones: `WHERE state IS NULL` is fine, `WHERE id < 100` isn't;
-- that stands by itself: not in a function or a WITH, with no cursor open, and in a
-  transaction block only if the block has the table for itself already, because it
-  ran the ALTER TABLE;
-- that meets none of the obstacles in the list above. A column of a domain or an
-  enum, a value of more than 2,000 bytes, a repeatable read transaction whose
-  block didn't alter the table, and more than a quarter of the rows with the column in
-  them rule it out as well.
-
-Otherwise, and when a value or a check fails, the UPDATE writes the rows as before.
-It locks the table in the EXCLUSIVE mode until it has committed, which lets readers
-go on. If somebody else is writing the table, it tries for 10 ms and then goes
-the ordinary way too, so that nobody waits who didn't before.
-
-`xmin` of the rows is the UPDATE's transaction ID, as in PostgreSQL, but `ctid`
-stays. After something has written all rows again, `xmin` is that of the
-rows' own last version. Whoever reads an older snapshot sees the older value.
-`pg_attribute.atthasmissing` and `attmissingval` don't show a value that an UPDATE
-put there. The first fill sets a bit in the control file, after which
-versions before 0.7.0 refuse the directory ([catalog](catalog.md#persistence-and-visibility)).
+An UPDATE that gives a column of all rows a new value may write no rows at all: [fills](fills.md).
 
 #### Joins and sub-queries
 

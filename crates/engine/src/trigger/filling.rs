@@ -33,14 +33,7 @@ impl Events {
         let grown = table.grown();
         // This rules out nearly every other UPDATE.
         if values.is_empty() || values.iter().any(|v| v.0 < grown) { return Ok(None); }
-        if self.op != "UPDATE" || self.route.is_some() || self.instead || self.router.is_some() || self.named != table.oid
-            || self.keep.0 || self.keep.1 || self.projection.is_some() || !self.checks.is_empty() || !self.triggers.is_empty()
-            || !private_ddl::lockable(table) || db.preceded(table) || !db.settled_alone(table.oid)? { return Ok(None); }
-        {
-            let tx = db.tx()?;
-            if !tx.private_writer() || tx.ssi_session().is_some() || !tx.as_committed(table.oid)
-                || tx.about(table.oid).unwrap_or(0) < LEAST || !tx.may_alter(table.oid) { return Ok(None); }
-        }
+        if !self.alike(db,table,LEAST)? { return Ok(None); }
         let mut values = values.to_vec();
         for (_,b) in values.iter_mut() { access::settle(db,b); }
         if !values.iter().all(|(_,b)| db.portable(b) && !matches!(&b.kind,Kind::Call(name,_) if name.starts_with("#ext#set")))
@@ -77,9 +70,21 @@ impl Events {
         Ok(Some(Fill { values: new, found, count: total.saturating_sub(others.len()) }))
     }
 
+    /// Whether this is an UPDATE that does nothing but to give rows new
+    /// values, in a table of `least` rows at least that this transaction can
+    /// lock and hasn't changed.
+    pub(super) fn alike(&self, db: &Engine, table: &Table, least: usize) -> Result<bool,SqlError> {
+        if self.op != "UPDATE" || self.route.is_some() || self.instead || self.router.is_some() || self.named != table.oid
+            || self.keep.0 || self.keep.1 || self.projection.is_some() || !self.checks.is_empty() || !self.triggers.is_empty()
+            || !private_ddl::lockable(table) || db.preceded(table) || !db.settled_alone(table.oid)? { return Ok(false); }
+        let tx = db.tx()?;
+        Ok(tx.private_writer() && tx.ssi_session().is_none() && tx.as_committed(table.oid)
+            && tx.about(table.oid).unwrap_or(0) >= least && tx.may_alter(table.oid))
+    }
+
     /// The table's CHECKs that read one of the columns `set`. None if one of
     /// them has to be tested otherwise.
-    fn touched_checks(&self, db: &Engine, table: &Table, set: &BTreeSet<usize>) -> Result<Option<Vec<renewal::Check>>,SqlError> {
+    pub(super) fn touched_checks(&self, db: &Engine, table: &Table, set: &BTreeSet<usize>) -> Result<Option<Vec<renewal::Check>>,SqlError> {
         let mut checks = Vec::new();
         for rule in &table.rules {
             let constraints::Test::Check(expr) = &rule.test else { continue; };
@@ -97,7 +102,7 @@ impl Events {
 
     /// Lock the table, if that takes no waiting, and make its definition the
     /// transaction's own.
-    fn seize(&self, db: &Engine, table: &Table) -> Result<bool,SqlError> {
+    pub(super) fn seize(&self, db: &Engine, table: &Table) -> Result<bool,SqlError> {
         let define = |on: bool| -> Result<(),SqlError> {
             db.batch.try_borrow_mut().map_err(|_| no_transaction())?.as_mut().ok_or_else(no_transaction)?.define_privately(on);
             Ok(())
@@ -139,7 +144,7 @@ impl Events {
 
 /// Whether nothing but the rows holds the values of these columns, and
 /// nothing is made of them.
-fn apart(db: &Engine, table: &Table, set: &BTreeSet<usize>) -> bool {
+pub(super) fn apart(db: &Engine, table: &Table, set: &BTreeSet<usize>) -> bool {
     let reads = |b: &Bound| !constraints::references(b).is_disjoint(set);
     if table.generated.iter().any(|(i,b)| set.contains(i) || reads(b)) { return false; }
     for i in set {

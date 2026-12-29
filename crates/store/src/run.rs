@@ -234,11 +234,12 @@ impl Txn {
     pub(super) fn insert_run(&mut self, rel: u32, rows: Vec<Arc<Vec<u8>>>) -> Result<Vec<Tid>, SqlError> {
         let xmin = self.row_xid()?;
         let mut tids = Vec::with_capacity(rows.len());
+        let number = self.last_fill(rel)?;
         let mut left = rows.into_iter();
         loop {
             let mut new = Vec::with_capacity(left.len().min(TOGETHER));
             let kept = self.private.kept.contains(&rel);
-            for row in left.by_ref().take(TOGETHER) { new.push(if kept { row } else { codec::restamp(&row, xmin)? }); }
+            for row in left.by_ref().take(TOGETHER) { new.push(codec::numbered(&if kept { row } else { codec::restamp(&row, xmin)? }, number)?); }
             if new.is_empty() { return Ok(tids); }
             let found = self.put_run(rel, &new)?;
             self.note_rows(rel, &found, new);

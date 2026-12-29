@@ -1,0 +1,866 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table fbr (id int primary key, a int not null, b bigint, n numeric, f float8, d date, s smallint, ok bool, t text, ts timestamp, tz timestamptz, tm time, c int);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+create index fbr_a on fbr (a);
+--
+tag: CREATE INDEX
+
+=== #3 (line 4)
+insert into fbr select g, g % 1000, g * 3, g / 100.0, g / 8.0, date '2020-01-01' + g % 700, g % 100, g % 3 = 0, 'text ' || g,
+  timestamp '2020-01-01' + g * interval '1 minute', timestamptz '2020-01-01 00:00+00' + g * interval '1 minute', time '00:00' + g % 1440 * interval '1 minute' from generate_series(1, 6000) g;
+--
+tag: INSERT 0 6000
+
+=== #4 (line 6)
+insert into fbr select g, g % 1000 from generate_series(6001, 6100) g;
+--
+tag: INSERT 0 100
+
+=== #5 (line 7)
+update fbr set c = a * 2;
+--
+tag: UPDATE 6100
+
+=== #6 (line 8)
+select count(*), count(c), sum(c), min(c), max(c) from fbr;
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23)
+row: 6100 | 6100 | 6004100 | 0 | 1998
+tag: SELECT 1
+
+=== #7 (line 9)
+select id, a, c, t from fbr where id in (1, 3000, 6000, 6100) order by id;
+--
+columns: id (int4 23) | a (int4 23) | c (int4 23) | t (text 25)
+row: 1 | 1 | 2 | text 1
+row: 3000 | 0 | 0 | text 3000
+row: 6000 | 0 | 0 | text 6000
+row: 6100 | 100 | 200 | NULL
+tag: SELECT 4
+
+=== #8 (line 10)
+select count(distinct xmin::text) from fbr;
+--
+columns: count (int8 20)
+row: 1
+tag: SELECT 1
+
+=== #9 (line 11)
+select id, c from fbr where a = 7 order by id;
+--
+columns: id (int4 23) | c (int4 23)
+row: 7 | 14
+row: 1007 | 14
+row: 2007 | 14
+row: 3007 | 14
+row: 4007 | 14
+row: 5007 | 14
+row: 6007 | 14
+tag: SELECT 7
+
+=== #10 (line 12)
+select a, c, count(*) from fbr where a < 3 group by a, c order by a;
+--
+columns: a (int4 23) | c (int4 23) | count (int8 20)
+row: 0 | 0 | 6
+row: 1 | 2 | 7
+row: 2 | 4 | 7
+tag: SELECT 3
+
+=== #11 (line 13)
+select c, count(*) from fbr where c > 1990 group by c order by c;
+--
+columns: c (int4 23) | count (int8 20)
+row: 1992 | 6
+row: 1994 | 6
+row: 1996 | 6
+row: 1998 | 6
+tag: SELECT 4
+
+=== #12 (line 15)
+update fbr set b = b + a;
+--
+tag: UPDATE 6100
+
+=== #13 (line 16)
+update fbr set n = n * 1.5;
+--
+tag: UPDATE 6100
+
+=== #14 (line 17)
+select sum(b), count(b), sum(n), min(n), max(n) from fbr;
+--
+columns: sum (numeric 1700) | count (int8 20) | sum (numeric 1700) | min (numeric 1700) | max (numeric 1700)
+row: 57006000 | 6000 | 270045.000000000000000000000 | 0.015000000000000000000 | 90.00000000000000000
+tag: SELECT 1
+
+=== #15 (line 18)
+select id, b, n from fbr where id in (1, 2, 3, 6000, 6001) order by id;
+--
+columns: id (int4 23) | b (int8 20) | n (numeric 1700)
+row: 1 | 4 | 0.015000000000000000000
+row: 2 | 8 | 0.030000000000000000000
+row: 3 | 12 | 0.045000000000000000000
+row: 6000 | 18000 | 90.00000000000000000
+row: 6001 | NULL | NULL
+tag: SELECT 5
+
+=== #16 (line 19)
+select pg_relation_size('fbr') > 0;
+--
+columns: ?column? (bool 16)
+row: t
+tag: SELECT 1
+
+=== #17 (line 20)
+vacuum full fbr;
+--
+tag: VACUUM
+
+=== #18 (line 21)
+update fbr set f = f / 2, d = d + 1;
+--
+tag: UPDATE 6100
+
+=== #19 (line 22)
+update fbr set s = 9 - s;
+--
+tag: UPDATE 6100
+
+=== #20 (line 23)
+update fbr set ok = a > 500, ts = null;
+--
+tag: UPDATE 6100
+
+=== #21 (line 24)
+update fbr set tz = '2021-02-03 04:05+00', tm = '01:02:03';
+--
+tag: UPDATE 6100
+
+=== #22 (line 25)
+select id, f, d, s, ok, ts, tz = '2021-02-03 04:05+00' as tz, tm from fbr where id in (1, 2, 3, 600, 6000, 6001) order by id;
+--
+columns: id (int4 23) | f (float8 701) | d (date 1082) | s (int2 21) | ok (bool 16) | ts (timestamp 1114) | tz (bool 16) | tm (time 1083)
+row: 1 | 0.0625 | 2020-01-03 | 8 | f | NULL | t | 01:02:03
+row: 2 | 0.125 | 2020-01-04 | 7 | f | NULL | t | 01:02:03
+row: 3 | 0.1875 | 2020-01-05 | 6 | f | NULL | t | 01:02:03
+row: 600 | 37.5 | 2021-08-24 | 9 | t | NULL | t | 01:02:03
+row: 6000 | 375 | 2021-02-05 | 9 | f | NULL | t | 01:02:03
+row: 6001 | NULL | NULL | NULL | f | NULL | t | 01:02:03
+tag: SELECT 6
+
+=== #23 (line 26)
+select ok, count(*), sum(f), min(d), max(d), sum(s) from fbr group by ok order by ok;
+--
+columns: ok (bool 16) | count (int8 20) | sum (float8 701) | min (date 1082) | max (date 1082) | sum (int8 20)
+row: f | 3106 | 517031.25 | 2020-01-02 | 2021-12-01 | -121446
+row: t | 2994 | 608156.25 | 2020-01-02 | 2021-12-01 | -121554
+tag: SELECT 2
+
+=== #24 (line 28)
+do $$ begin for i in 1..3 loop update fbr set c = c + 1; end loop; end $$;
+--
+tag: DO
+
+=== #25 (line 29)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #26 (line 30)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #27 (line 31)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #28 (line 32)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #29 (line 33)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #30 (line 34)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #31 (line 35)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #32 (line 36)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #33 (line 37)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #34 (line 38)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6100
+
+=== #35 (line 39)
+select sum(c), sum(c - a * 2), min(c), max(c) from fbr;
+--
+columns: sum (int8 20) | sum (int8 20) | min (int4 23) | max (int4 23)
+row: 6083400 | 79300 | 13 | 2011
+tag: SELECT 1
+
+=== #36 (line 41)
+update fbr set c = a * 10000000;
+--
+ERROR 22003 integer out of range
+
+=== #37 (line 42)
+update fbr set c = 5 / a;
+--
+ERROR 22012 division by zero
+
+=== #38 (line 43)
+update fbr set s = a * 100;
+--
+ERROR 22003 smallint out of range
+
+=== #39 (line 44)
+update fbr set a = nullif(a, 5);
+--
+ERROR 23502 null value in column "a" of relation "fbr" violates not-null constraint
+
+=== #40 (line 45)
+select sum(c), sum(a), sum(s) from fbr;
+--
+columns: sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 6083400 | 3002050 | -243000
+tag: SELECT 1
+
+=== #41 (line 47)
+update fbr set c = a + 1 where a >= 0;
+--
+tag: UPDATE 6100
+
+=== #42 (line 48)
+update fbr set c = a + 2 where a < 500;
+--
+tag: UPDATE 3100
+
+=== #43 (line 49)
+update fbr set c = -c where t is not null;
+--
+tag: UPDATE 6000
+
+=== #44 (line 50)
+select sum(c), sum(a), count(*) filter (where c < 0) from fbr;
+--
+columns: sum (int8 20) | sum (int8 20) | count (int8 20)
+row: -3000750 | 3002050 | 6000
+tag: SELECT 1
+
+=== #45 (line 52)
+update fbr set c = a * 3;
+--
+tag: UPDATE 6100
+
+=== #46 (line 53)
+insert into fbr (id, a) values (7000, 1), (7001, 2);
+--
+tag: INSERT 0 2
+
+=== #47 (line 54)
+insert into fbr (id, a, c) values (7002, 3, 4);
+--
+tag: INSERT 0 1
+
+=== #48 (line 55)
+delete from fbr where id in (2, 4);
+--
+tag: DELETE 2
+
+=== #49 (line 56)
+update fbr set t = 'changed' where id in (1, 3);
+--
+tag: UPDATE 2
+
+=== #50 (line 57)
+update fbr set c = 0 where id = 5;
+--
+tag: UPDATE 1
+
+=== #51 (line 58)
+update fbr set id = 7003 where id = 6;
+--
+tag: UPDATE 1
+
+=== #52 (line 59)
+select id, a, t, c from fbr where id < 9 or id > 6999 order by id;
+--
+columns: id (int4 23) | a (int4 23) | t (text 25) | c (int4 23)
+row: 1 | 1 | changed | 3
+row: 3 | 3 | changed | 9
+row: 5 | 5 | text 5 | 0
+row: 7 | 7 | text 7 | 21
+row: 8 | 8 | text 8 | 24
+row: 7000 | 1 | NULL | NULL
+row: 7001 | 2 | NULL | NULL
+row: 7002 | 3 | NULL | 4
+row: 7003 | 6 | text 6 | 18
+tag: SELECT 9
+
+=== #53 (line 60)
+insert into fbr (id, a) values (1, 1) on conflict (id) do update set c = fbr.c + 100 returning id, a, c;
+--
+columns: id (int4 23) | a (int4 23) | c (int4 23)
+row: 1 | 1 | 103
+tag: INSERT 0 1
+
+=== #54 (line 61)
+select ctid = (select ctid from fbr where id = 9) as here, c from fbr where id = 9;
+--
+columns: here (bool 16) | c (int4 23)
+row: t | 27
+tag: SELECT 1
+
+=== #55 (line 63)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #56 (line 64)
+lock table fbr;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #57 (line 65)
+update fbr set c = a * 5;
+--
+tag: UPDATE 6101
+transaction status: T
+
+=== #58 (line 66)
+select sum(c - a * 5) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #59 (line 67)
+savepoint one;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #60 (line 68)
+update fbr set c = a * 7;
+--
+tag: UPDATE 6101
+transaction status: T
+
+=== #61 (line 69)
+update fbr set c = 1 where id = 10;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #62 (line 70)
+select sum(c - a * 7), min(c) from fbr;
+--
+columns: sum (int8 20) | min (int4 23)
+row: -69 | 0
+tag: SELECT 1
+transaction status: T
+
+=== #63 (line 71)
+rollback to one;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #64 (line 72)
+select sum(c - a * 5) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #65 (line 73)
+update fbr set c = c + 1;
+--
+tag: UPDATE 6101
+transaction status: T
+
+=== #66 (line 74)
+insert into fbr (id, a, c) values (8000, 1, 6);
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #67 (line 75)
+select sum(c - a * 5), count(*) from fbr;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 6102 | 6102
+tag: SELECT 1
+transaction status: T
+
+=== #68 (line 76)
+commit;
+--
+tag: COMMIT
+
+=== #69 (line 77)
+select sum(c - a * 5), count(*) from fbr;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 6102 | 6102
+tag: SELECT 1
+
+=== #70 (line 78)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #71 (line 79)
+lock table fbr;
+--
+tag: LOCK TABLE
+transaction status: T
+
+=== #72 (line 80)
+update fbr set c = a * 9;
+--
+tag: UPDATE 6102
+transaction status: T
+
+=== #73 (line 81)
+truncate fbr;
+--
+tag: TRUNCATE TABLE
+transaction status: T
+
+=== #74 (line 82)
+rollback;
+--
+tag: ROLLBACK
+
+=== #75 (line 83)
+select sum(c - a * 5), count(*) from fbr;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 6102 | 6102
+tag: SELECT 1
+
+=== #76 (line 85)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #77 (line 86)
+declare old cursor for select sum(c - a * 5) from fbr;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #78 (line 87)
+update fbr set c = a;
+--
+tag: UPDATE 6102
+transaction status: T
+
+=== #79 (line 88)
+fetch old;
+--
+columns: sum (int8 20)
+row: 6102
+tag: FETCH 1
+transaction status: T
+
+=== #80 (line 89)
+select sum(c - a) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #81 (line 90)
+commit;
+--
+tag: COMMIT
+
+=== #82 (line 92)
+alter table fbr add constraint small check (c < 5000);
+--
+tag: ALTER TABLE
+
+=== #83 (line 93)
+update fbr set c = a * 2;
+--
+tag: UPDATE 6102
+
+=== #84 (line 94)
+update fbr set c = a * 20;
+--
+ERROR 23514 new row for relation "fbr" violates check constraint "small"
+
+=== #85 (line 95)
+select sum(c - a * 2) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #86 (line 96)
+alter table fbr drop constraint small;
+--
+tag: ALTER TABLE
+
+=== #87 (line 97)
+alter table fbr add constraint small check (c is null or c < 5000 and c <> a - 1), add constraint paired check (c + b < 9000 or n > 0);
+--
+tag: ALTER TABLE
+
+=== #88 (line 98)
+update fbr set c = a * 3;
+--
+tag: UPDATE 6102
+
+=== #89 (line 99)
+update fbr set c = a - 1;
+--
+ERROR 23514 new row for relation "fbr" violates check constraint "small"
+
+=== #90 (line 100)
+update fbr set c = nullif(a * 3, 30);
+--
+tag: UPDATE 6102
+
+=== #91 (line 101)
+update fbr set c = a * 2, b = a * 9;
+--
+tag: UPDATE 6102
+
+=== #92 (line 102)
+select sum(c), count(c), sum(b), sum(n) from fbr;
+--
+columns: sum (int8 20) | count (int8 20) | sum (numeric 1700) | sum (numeric 1700)
+row: 6004102 | 6102 | 27018459 | 270044.910000000000000000000
+tag: SELECT 1
+
+=== #93 (line 103)
+update fbr set c = a * 2, b = 20000 - a;
+--
+tag: UPDATE 6102
+
+=== #94 (line 104)
+update fbr set c = a * 2, b = a;
+--
+tag: UPDATE 6102
+
+=== #95 (line 105)
+alter table fbr drop constraint small, drop constraint paired;
+--
+tag: ALTER TABLE
+
+=== #96 (line 106)
+alter table fbr add g int generated always as (c + 1) stored;
+--
+tag: ALTER TABLE
+
+=== #97 (line 107)
+update fbr set c = a * 4;
+--
+tag: UPDATE 6102
+
+=== #98 (line 108)
+select sum(g - c), count(*) from fbr;
+--
+columns: sum (int8 20) | count (int8 20)
+row: 6102 | 6102
+tag: SELECT 1
+
+=== #99 (line 109)
+alter table fbr drop g;
+--
+tag: ALTER TABLE
+
+=== #100 (line 110)
+create index fbr_c on fbr (c);
+--
+tag: CREATE INDEX
+
+=== #101 (line 111)
+update fbr set c = a * 6;
+--
+tag: UPDATE 6102
+
+=== #102 (line 112)
+select id, c from fbr where c = 60 order by id;
+--
+columns: id (int4 23) | c (int4 23)
+row: 10 | 60
+row: 1010 | 60
+row: 2010 | 60
+row: 3010 | 60
+row: 4010 | 60
+row: 5010 | 60
+row: 6010 | 60
+tag: SELECT 7
+
+=== #103 (line 113)
+drop index fbr_c;
+--
+tag: DROP INDEX
+
+=== #104 (line 114)
+create function fbr_note() returns trigger language plpgsql as $$ begin raise notice 'updated %', (select count(*) from new_rows); return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #105 (line 115)
+create trigger noted after update on fbr referencing new table as new_rows for each statement execute function fbr_note();
+--
+tag: CREATE TRIGGER
+
+=== #106 (line 116)
+update fbr set c = a * 8;
+--
+notice: NOTICE 00000 updated 6102
+tag: UPDATE 6102
+
+=== #107 (line 117)
+drop trigger noted on fbr;
+--
+tag: DROP TRIGGER
+
+=== #108 (line 119)
+update fbr set c = a * 8;
+--
+tag: UPDATE 6102
+
+=== #109 (line 120)
+create index fbr_c on fbr (c, a);
+--
+tag: CREATE INDEX
+
+=== #110 (line 121)
+select id from fbr where c = 80 and a = 10 order by id;
+--
+columns: id (int4 23)
+row: 10
+row: 1010
+row: 2010
+row: 3010
+row: 4010
+row: 5010
+row: 6010
+tag: SELECT 7
+
+=== #111 (line 122)
+drop index fbr_c;
+--
+tag: DROP INDEX
+
+=== #112 (line 123)
+update fbr set b = a;
+--
+tag: UPDATE 6102
+
+=== #113 (line 124)
+alter table fbr drop n;
+--
+tag: ALTER TABLE
+
+=== #114 (line 125)
+alter table fbr add n int default 3;
+--
+tag: ALTER TABLE
+
+=== #115 (line 126)
+select sum(n), sum(c - a * 8), sum(b - a) from fbr;
+--
+columns: sum (int8 20) | sum (int8 20) | sum (numeric 1700)
+row: 18306 | 0 | 0
+tag: SELECT 1
+
+=== #116 (line 127)
+update fbr set n = a - 1;
+--
+tag: UPDATE 6102
+
+=== #117 (line 128)
+alter table fbr add late int default 4;
+--
+tag: ALTER TABLE
+
+=== #118 (line 129)
+update fbr set late = 5;
+--
+tag: UPDATE 6102
+
+=== #119 (line 130)
+update fbr set late = late + a;
+--
+tag: UPDATE 6102
+
+=== #120 (line 131)
+update fbr set n = 0;
+--
+tag: UPDATE 6102
+
+=== #121 (line 132)
+select sum(n), sum(late), sum(c - a * 8) from fbr;
+--
+columns: sum (int8 20) | sum (int8 20) | sum (int8 20)
+row: 0 | 3032561 | 0
+tag: SELECT 1
+
+=== #122 (line 133)
+alter table fbr alter c type bigint;
+--
+tag: ALTER TABLE
+
+=== #123 (line 134)
+update fbr set c = c * 1000000000;
+--
+tag: UPDATE 6102
+
+=== #124 (line 135)
+select sum(c / 1000000000 - a * 8) from fbr;
+--
+columns: sum (numeric 1700)
+row: 0
+tag: SELECT 1
+
+=== #125 (line 136)
+alter table fbr alter c set not null;
+--
+tag: ALTER TABLE
+
+=== #126 (line 137)
+update fbr set c = nullif(a, 9);
+--
+ERROR 23502 null value in column "c" of relation "fbr" violates not-null constraint
+
+=== #127 (line 138)
+update fbr set c = a;
+--
+tag: UPDATE 6102
+
+=== #128 (line 139)
+analyze fbr;
+--
+tag: ANALYZE
+
+=== #129 (line 140)
+select n_distinct, null_frac from pg_stats where tablename = 'fbr' and attname = 'n';
+--
+columns: n_distinct (float4 700) | null_frac (float4 700)
+row: 1 | 0
+tag: SELECT 1
+
+=== #130 (line 141)
+create table fbr_copy as select * from fbr;
+--
+tag: SELECT 6102
+
+=== #131 (line 142)
+select count(*) from fbr x join fbr_copy y using (id) where x.c = y.c and x.late = y.late and x.n = y.n;
+--
+columns: count (int8 20)
+row: 6102
+tag: SELECT 1
+
+=== #132 (line 143)
+prepare up(int) as update fbr set n = a * $1;
+--
+tag: PREPARE
+
+=== #133 (line 144)
+execute up(3);
+--
+tag: UPDATE 6102
+
+=== #134 (line 145)
+execute up(4);
+--
+tag: UPDATE 6102
+
+=== #135 (line 146)
+select sum(n - a * 4) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #136 (line 147)
+explain (costs off) update fbr set n = a * 2;
+--
+columns: "QUERY PLAN" (text 25)
+row: Update on fbr
+row: "  ->  Seq Scan on fbr"
+tag: EXPLAIN
+
+=== #137 (line 148)
+update fbr set n = a * 2 returning 1 limit 0;
+--
+ERROR 42601 syntax error at or near "limit" [position 38]
+
+=== #138 (line 149)
+with changed as (update fbr set n = a * 2 returning n) select count(*), sum(n) from changed;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 6102 | 6004102
+tag: SELECT 1
+
+=== #139 (line 150)
+select sum(n - a * 2) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #140 (line 151)
+update fbr set n = random() * 0 + a;
+--
+tag: UPDATE 6102
+
+=== #141 (line 152)
+select sum(n - a) from fbr;
+--
+columns: sum (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #142 (line 153)
+drop table fbr, fbr_copy;
+--
+tag: DROP TABLE
+
+=== #143 (line 154)
+drop function fbr_note;
+--
+tag: DROP FUNCTION

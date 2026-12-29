@@ -9,7 +9,8 @@ bit, and with all rows. RATTLEDB_060 names a server of 0.6.0 (default: ~/rattled
 directory that uses no feature, whoever wrote it last, and to refuse the others. Without one that part is left out.
 
 The short keys of dates and times in indexes are the first feature that something uses. Indexes of 0.6.0 keep their
-long keys, and the directory stays open to it, until the first index on a time is built.
+long keys, and the directory stays open to it, until the first index on a time is built. An UPDATE that fills a new
+column is the other one: the directory needs bit 0 from the first of them on.
 """
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from __main__ import crc32c, restore, stream_backup
 from run import BIN, PORT, cluster, connect, position, query, scalar, wait
 
 MAGIC, KNOWN, SEGMENT = 0x4B524149, 4, 64 << 20
+FILLS = 1
 OLD = Path(os.environ.get("RATTLEDB_060", Path.home() / "rattledb-dist-060/rattled"))
 REFUSED = "55000 database files are incompatible with server"
 
@@ -468,6 +470,82 @@ def packed():
     print("packed page images on a primary, its standby and three base backups;", plain, "bytes of log became", short)
 
 
+def filled(i):
+    """The rows of `h`: how many, and what the columns that came later have."""
+    with connect(i) as c:
+        return query(c, "select c, d, count(*), sum(id) from h group by c, d order by c, d").rows
+
+
+def fills():
+    """A directory of 0.6.0 is open to both builds until an UPDATE fills a column of it."""
+    with cluster() as (a, b, r):
+        root = a.db.parent
+        old(a)
+        with connect(0) as c:
+            query(c, "create table h(id int primary key, a int)")
+            query(c, "insert into h select g, g % 10 from generate_series(1, 5000) g")
+            query(c, "alter table h add c int, add d int default 7")
+        a.stop()
+        # This build writes to it, also to the new columns, but row by row: with a trigger there is no fill.
+        a.start()
+        with connect(0) as c:
+            query(c, "create function same() returns trigger language plpgsql as 'begin return new; end'")
+            query(c, "create trigger each before update on h for each row execute function same()")
+            query(c, "update h set c = 1")
+            query(c, "drop trigger each on h")
+            query(c, "alter table h drop c")
+            query(c, "alter table h add c int")
+        wanted = filled(0)
+        a.stop()
+        assert control(a.db)[0] == 3
+        old(a)
+        assert filled(0) == wanted
+        a.stop()
+        a.start()
+        b.backup()
+        b.start(0)
+        b.logged("streaming from")
+        assert control(b.db)[0] == 3
+        with connect(0) as c:
+            query(c, "update h set c = 5")
+        assert control(a.db) == (4, FILLS, 0)
+        assert [row[0] for row in filled(0)] == ["5"], filled(0)
+        # One with another value for each row takes a file of its own.
+        with connect(0) as c:
+            query(c, "update h set d = id * 3 + a")
+        wanted = filled(0)
+        assert len(wanted) == 5000 and ["5", "30", "1", "10"] in wanted, wanted[:20]
+        a.stop(True)
+        refused(OLD, a.db, "wrong control file length")
+        a.start()
+        assert filled(0) == wanted and control(a.db) == (4, FILLS, 0)
+        # The standby has the bit and the values, after a kill as well.
+        for _ in range(2):
+            with connect(0) as p, connect(1) as s:
+                end = scalar(p, "pg_current_wal_lsn()")
+                wait(lambda: scalar(s, f"pg_last_wal_replay_lsn() >= '{end}'") == "t")
+            assert filled(1) == wanted and control(b.db) == (4, FILLS, 0)
+            b.stop(True)
+            b.start(0)
+        # So have both kinds of base backup, from the primary and from the standby.
+        r.backup()
+        assert control(r.db) == (4, FILLS, 0)
+        refused(OLD, r.db, "wrong control file length")
+        r.start(0)
+        wait(lambda: filled(2) == wanted)
+        r.stop()
+        for source in (0, 1):
+            r.db = root / f"tar{source}"
+            stream_backup(source, "fills", r.db)
+            assert control(r.db) == (4, FILLS, 0)
+            r.start()
+            assert filled(2) == wanted
+            r.stop()
+        b.stop()
+        a.stop()
+    print("0.6.0 opened the directory until the first fill and refused it after that; standby and three base backups have the bit")
+
+
 def main():
     bits()
     strangers()
@@ -475,6 +553,7 @@ def main():
     if OLD.exists():
         before()
         times()
+        fills()
     else:
         print("no server of 0.6.0 at", OLD, "so it wasn't tried")
 

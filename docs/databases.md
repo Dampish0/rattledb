@@ -76,6 +76,7 @@ System heap rows (first byte):
 | 1 | key | bytes | catalog entry of `postgres` (pre-databases format) |
 | 2 | physical rel | database u32, logical u32 | relation of any other database |
 | 3 | database | key u32, bytes | catalog entry; database 0 is the shared partition |
+| 5 | physical rel | file, number, `xmin` and column, u32 each | a [fill](fills.md#on-disk-and-in-memory) of a table, in a file of its own |
 
 Tags 0 and 1 are the pre-databases format; `postgres` (5) keeps using
 them for its own objects. Catalog layouts of tags 200 and 201 are in

@@ -21,15 +21,19 @@ pub(crate) enum Ddl {
     Dropped(u32, u32, u32),
     /// Physical relation, logical OID, and the database it came from.
     Moved(u32, u32, u32),
+    /// A fill: the table's file, and its own.
+    Filled(u32, u32),
+    /// One that goes with the table's file.
+    Unfilled(u32, u32, Arc<crate::fills::Fill>),
 }
 
 impl Ddl {
-    pub(crate) fn created(&self) -> bool { matches!(self, Ddl::Created(_)) }
+    pub(crate) fn created(&self) -> bool { matches!(self, Ddl::Created(_) | Ddl::Filled(..)) }
 
     /// Called after the step's compensation record is logged.
     pub(crate) fn undo(&self, db: &Shared, s: &mut State) -> Result<(), SqlError> {
-        match *self {
-            Ddl::Created(rel) => {
+        match self {
+            &Ddl::Created(rel) => {
                 // The file may go before that record is durable: recovery
                 // undoes the same step of the loser, and skips its pages.
                 s.trees.remove(&rel);
@@ -37,21 +41,23 @@ impl Ddl {
                 s.names.remove(rel);
                 db.unlink(rel)?;
             }
-            Ddl::Dropped(rel, space, logical) => {
+            &Ddl::Dropped(rel, space, logical) => {
                 s.names.insert(rel, space, logical)?;
                 s.heaps.insert(rel, Arc::new(Heap::new(db.pool.clone(), rel)));
             }
-            Ddl::Moved(rel, logical, from) => {
+            &Ddl::Moved(rel, logical, from) => {
                 s.names.remove(rel);
                 s.names.insert(rel, from, logical)?;
             }
+            &Ddl::Filled(table, file) => crate::filling::unlay(db, s, table, file)?,
+            Ddl::Unfilled(table, file, fill) => crate::filling::relay(db, s, *table, *file, fill)?,
         }
         Ok(())
     }
 
     /// A dropped relation, unlinked after the durable commit.
     pub(crate) fn dropped(&self) -> Option<u32> {
-        match *self { Ddl::Dropped(rel, ..) => Some(rel), _ => None }
+        match *self { Ddl::Dropped(rel, ..) | Ddl::Unfilled(_, rel, _) => Some(rel), _ => None }
     }
 }
 
@@ -108,6 +114,17 @@ pub(crate) enum Entry<'a> {
     Catalog { space: u32, key: u32, bytes: &'a [u8] },
     /// One of the `total` rows of an entry that doesn't fit on a page.
     Part { space: u32, key: u32, index: u32, total: u32, bytes: &'a [u8] },
+    Fill(Laid),
+}
+
+/// Where a fill is (tag 5, filling.rs): the files of its table and its own,
+/// its number, who wrote it, and the column.
+pub(crate) struct Laid { pub table: u32, pub file: u32, pub number: u32, pub xmin: u32, pub column: u32 }
+
+pub(crate) fn fill_row(laid: &Laid) -> Vec<u8> {
+    let mut row = vec![5];
+    for n in [laid.table, laid.file, laid.number, laid.xmin, laid.column] { row.extend_from_slice(&n.to_le_bytes()); }
+    row
 }
 
 /// The bytes of an entry in each of its rows, when it takes several.
@@ -138,6 +155,11 @@ pub(crate) fn entry(row: &[u8]) -> Result<Entry<'_>, SqlError> {
             let total = input.word()?;
             if index >= total || total < 2 || total > PARTS || input.0.is_empty() { return Err(corrupt()); }
             Ok(Entry::Part { space: key, key: id, index, total, bytes: input.0 })
+        }
+        5 => {
+            let laid = Laid { table: key, file: input.word()?, number: input.word()?, xmin: input.word()?, column: input.word()? };
+            if !input.0.is_empty() || laid.number == 0 { return Err(corrupt()); }
+            Ok(Entry::Fill(laid))
         }
         _ => Err(corrupt()),
     }
@@ -234,6 +256,24 @@ pub(crate) fn definitions(s: &State, space: u32) -> Result<Definitions, SqlError
     Ok(out)
 }
 
+/// Copy a file into an empty one, by images of its pages in the log.
+fn copy_pages(db: &Shared, s: &mut State, source: u32, target: u32) -> Result<(), SqlError> {
+    let files = db.pool.files();
+    for n in 0..files.num_pages(source)? {
+        let image = {
+            let pin = db.pool.pin_read(source, n)?;
+            Box::new(*pin.page()?)
+        };
+        while files.num_pages(target)? <= n { files.extend(target)?; }
+        let mut pin = db.pool.pin_write(target, n)?;
+        let op = PageOp::FullImage(image);
+        let end = db.wal.append(&db.page_change(target, n, &op))?;
+        s.dirty.entry((target, n)).or_insert(end);
+        apply(pin.page_mut()?, &op, end)?;
+    }
+    Ok(())
+}
+
 impl Txn {
     /// The database this writer belongs to.
     pub fn space(&self) -> u32 { self.space }
@@ -300,6 +340,7 @@ impl Txn {
     pub(crate) fn unregister(&mut self, db: &Shared, s: &mut State, phys: u32) -> Result<(), SqlError> {
         let tid = entries::find(s, Name::Relation(phys))?.ok_or_else(missing)?;
         let (space, logical) = s.names.of(phys).ok_or_else(missing)?;
+        self.unlay(db, s, phys, |_| true)?;
         self.edit(db, s, SYSTEM, Some(tid), None)?;
         self.steps.last_mut().ok_or_else(corrupt)?.ddl = Some(Ddl::Dropped(phys, space, logical));
         self.touched(space);
@@ -423,7 +464,7 @@ impl Txn {
                     let row = heap(&s, SYSTEM)?.get(tid)?.ok_or_else(corrupt)?;
                     match entry(&row)? {
                         Entry::Catalog { bytes, .. } | Entry::Part { bytes, .. } => all.extend_from_slice(bytes),
-                        Entry::Relation { .. } => return Err(corrupt()),
+                        Entry::Relation { .. } | Entry::Fill(_) => return Err(corrupt()),
                     }
                 }
                 return Ok(Some(all));
@@ -473,18 +514,13 @@ impl Txn {
         for (logical, source) in relations {
             let phys = allocate(&mut s)?;
             self.register(&db, &mut s, phys, target, logical)?;
-            let files = db.pool.files();
-            for n in 0..files.num_pages(source)? {
-                let image = {
-                    let pin = db.pool.pin_read(source, n)?;
-                    Box::new(*pin.page()?)
-                };
-                while files.num_pages(phys)? <= n { files.extend(phys)?; }
-                let mut pin = db.pool.pin_write(phys, n)?;
-                let op = PageOp::FullImage(image);
-                let end = db.wal.append(&db.page_change(phys, n, &op))?;
-                s.dirty.entry((phys, n)).or_insert(end);
-                apply(pin.page_mut()?, &op, end)?;
+            copy_pages(&db, &mut s, source, phys)?;
+            // Its rows have the numbers of its fills, so these keep them.
+            let kept = s.fills.get(&source).cloned().unwrap_or_default();
+            for (from, fill) in kept.files.iter().zip(kept.fills.iter()) {
+                let file = allocate(&mut s)?;
+                self.add_file(&db, &mut s, phys, file, fill)?;
+                copy_pages(&db, &mut s, *from, file)?;
             }
             crate::sequence::copy_live(&db, &mut s, source, phys)?;
         }

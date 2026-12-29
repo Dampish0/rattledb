@@ -162,6 +162,10 @@ and so does one of a directory from before 0.7.0. `VACUUM FULL` copies rows as t
 The first packed value marks the directory as one that needs a server which can
 read it. A directory that has none yet can still be opened by an older one.
 
+### Fills
+
+New values for a whole column are kept beside the rows, in heaps of their own: [fills](fills.md).
+
 ## Many rows at once
 
 A transaction keeps its changes to itself until COMMIT puts them into the store
@@ -193,7 +197,7 @@ are as short as before. PREPARE TRANSACTION spells the edit
 out row by row, so its format is the same as before.
 
 An UPDATE that gives all rows the same value in a column that they don't hold yet
-changes only the table's definition ([dml](dml.md#the-same-value-in-a-new-column)).
+changes only the table's definition ([dml](fills.md#the-same-value-in-a-new-column)).
 For that it has to know which rows are longer (`widths.rs`). ADD COLUMN notes on
 the table's leaves up to which version no row has more than so many values, and
 each leaf knows its newest version, so only leaves that changed since are read.

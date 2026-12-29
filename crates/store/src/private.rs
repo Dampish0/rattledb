@@ -46,6 +46,8 @@ pub enum Change {
     /// An index gets these entries for all that it had: relation, index, keys
     /// as the tree holds them, in order.
     Refill(u32,u32,Arc<Keys>),
+    /// New values of a column for all rows of a table.
+    Filled(u32,Arc<crate::filling::Laying>),
     /// A catalog entry's value before and after.
     Define(u32,Option<Arc<Vec<u8>>>,Option<Arc<Vec<u8>>>),
 }
@@ -109,6 +111,8 @@ pub(crate) struct Writes {
     /// Tables with nothing but rows of this transaction, each with the place
     /// of its last `Edit::Block`.
     pub(crate) remade: BTreeMap<u32,usize>,
+    /// Tables that it has a fill for.
+    pub(crate) filled: BTreeSet<u32>,
     next: u32,
     /// The last constraint overlay: published CSN, edits staged, image.
     /// Boxed so that `Writes`, and every frame holding a `Txn`, stays small.
@@ -136,6 +140,7 @@ fn weight(e:&Edit) -> usize {
         // Both share it all.
         Edit::Renew(_,new) => new.held() / 2,
         Edit::Block(_,new) => new.held() / 2,
+        Edit::Filled(_,fill) => fill.weight() / 2,
         // Both copies share the keys.
         Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len().saturating_mul(48).saturating_add(keys.bytes()) / 2,
         Edit::Row(..) | Edit::Create(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => 0,
@@ -145,6 +150,7 @@ fn weight(e:&Edit) -> usize {
 
 /// What a change holds that its edit doesn't.
 fn extra(c:&Change) -> usize {
+    if let Change::Filled(_,new) = c { return new.weight(); }
     let Change::Rewrite(_,_,_,keys) = c else { return 0; };
     keys.iter().flat_map(|(_,key)| key).fold(keys.len().saturating_mul(48),|n,v| {
         let text = if let Value::Text(s) = v { s.len() } else { 0 };
@@ -614,6 +620,7 @@ impl Txn {
         self.private.log.truncate(n);
         self.private.remade = self.private.edits.iter().enumerate().filter(|(_,(_,e))| matches!(e,Edit::Block(..)))
             .map(|(n,(_,e))| (e.relation(),n)).collect();
+        self.private.filled = self.private.edits.iter().filter(|(_,e)| matches!(e,Edit::Filled(..))).map(|(_,e)| e.relation()).collect();
         self.private.touched = Arc::default();
         for change in &self.private.log {
             if let Change::Row(rel,tid,..) | Change::Rewrite(rel,tid,..) = change {
@@ -653,7 +660,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Renew(rel,_) | Edit::Block(rel,_) => one.record_rel_all(*rel),
+                Edit::Renew(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -668,6 +675,7 @@ impl Txn {
         self.private.log.push(change);
         self.private.renewed |= matches!(e,Edit::Clear(_));
         if let Edit::Block(rel,_) = &e { self.private.remade.insert(*rel,self.private.edits.len()); }
+        if let Edit::Filled(rel,_) = &e { self.private.filled.insert(*rel); }
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
         self.widen();
@@ -747,7 +755,7 @@ impl Txn {
 
     /// Whether this transaction made the row or changed it.
     fn own(&self,rel:u32,tid:Tid) -> bool {
-        synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+        synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.filled.contains(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
     }
 
     /// The same for all rows of `Edit::Renew`, after it was appended.
@@ -1177,7 +1185,7 @@ impl Txn {
                         }
                     },
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                    Edit::Clear(rel) | Edit::Block(rel,_) => out.record_rel_all(*rel),
+                    Edit::Clear(rel) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
                     // Which readers a new definition affects is unknown.
                     Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) =>
@@ -1202,7 +1210,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Block(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1312,6 +1320,7 @@ impl Txn {
             }
             Change::Drop(rel) => self.drop_relation(*rel)?,
             Change::Clear(rel) => self.clear_stored(*rel)?,
+            Change::Filled(rel,new) => self.apply_filled(*rel,new)?,
             Change::Refill(heap,index,keys) => self.refill_stored(*index,placed(moved,*heap,keys),|| Ok(()))?,
             Change::Define(key,before,after) => {
                 if self.entry_bytes(*key)?.as_ref() != before.as_deref() { return Err(locks::changed()); }

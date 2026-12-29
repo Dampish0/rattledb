@@ -135,6 +135,33 @@ def basics(s):
         fails(c, "commit prepared 'p1'", "42704", 'prepared transaction with identifier "p1" does not exist')
 
 
+def many(s):
+    """An UPDATE of a whole table can be prepared, and so can one of rows that such an UPDATE has changed."""
+    with s.connect() as a:
+        run(a, "create table many (id int primary key, k int, c int)")
+        run(a, "insert into many select g, g % 50, 0 from generate_series(1, 6000) g")
+        run(a, "begin")
+        run(a, "lock table many")
+        run(a, "update many set c = k * 2")
+        run(a, "prepare transaction 'all'", "I")
+    s.stop(signal.SIGKILL)
+    s.start()
+    with s.connect() as a:
+        run(a, "commit prepared 'all'")
+        assert rows(a, "select sum(c - k * 2), sum(c) from many") == [["0", "294000"]]
+        run(a, "update many set c = k * 3")
+        run(a, "begin")
+        run(a, "update many set k = k + 1 where id <= 100")
+        run(a, "delete from many where id = 200")
+        run(a, "prepare transaction 'some'", "I")
+    s.stop(signal.SIGTERM)
+    s.start()
+    with s.connect() as a:
+        run(a, "commit prepared 'some'")
+        assert rows(a, "select count(*), sum(c - k * 3) from many") == [["5999", "-300"]]
+        run(a, "drop table many")
+
+
 def rollback(s):
     with s.connect() as a:
         run(a, "begin")
@@ -543,7 +570,7 @@ def main():
         s, t = Server(Path(tmp), "a", PORT), Server(Path(tmp), "b", PORT + 1)
         try:
             s.start()
-            for test in (basics, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, large_objects, serializable):
+            for test in (basics, many, rollback, foreign_keys, exclusion, serialized, triggers, restrictions, runs, large_objects, serializable):
                 test(s)
                 print("ok", test.__name__, flush=True)
             kills(s, count)

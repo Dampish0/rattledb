@@ -68,6 +68,7 @@ impl Patch {
         let count = match input.byte()? {
             1 => input.word()? as usize,
             2 => { input.word()?; usize::MAX }
+            5 => { input.long()?; usize::MAX }
             _ => return Err(corrupt()),
         };
         let body = input.0;

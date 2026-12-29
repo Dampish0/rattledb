@@ -236,7 +236,7 @@ data comes after that of the first byte:
 |---:|---|
 | 1 | Foreign keys that `DISABLE TRIGGER ALL` turned off on this table: a u16 count of (u32 constraint OID, u8 1 on the referenced table, 0 on the referencing one). `ENABLE TRIGGER ALL` removes them |
 | 2 | Columns that older rows lack: a u32 length and an encoded row with the values of the last columns. A stored row that ends before them has these values there. The next change that writes all rows again removes it |
-| 4 | Which of those values an UPDATE put there ([dml.md](dml.md#the-same-value-in-a-new-column)): for each a u32 transaction ID, or 0 for one of ADD COLUMN. Rows that lack the column show the newest such ID among the columns that they lack as their `xmin`. Only with flag 2, and not all 0. The control file has the bit for fills from before the first such record on |
+| 4 | Which of those values an UPDATE put there ([dml.md](fills.md#the-same-value-in-a-new-column)): for each a u32 transaction ID, or 0 for one of ADD COLUMN. Rows that lack the column show the newest such ID among the columns that they lack as their `xmin`. Only with flag 2, and not all 0. The control file has the bit for fills from before the first such record on |
 
 Older servers refuse such a record with `XX001`.
 

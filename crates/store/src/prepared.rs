@@ -399,7 +399,7 @@ impl Txn {
                 }
                 // Only a private set holds these.
                 Edit::Renew(..) | Edit::Block(..) | Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Clear(_) | Edit::Refill(..)
-                    | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => return Err(corrupt()),
+                    | Edit::Load(..) | Edit::Relay(..) | Edit::Filled(..) | Edit::Define(..) => return Err(corrupt()),
             };
             log.push((*command, change));
         }

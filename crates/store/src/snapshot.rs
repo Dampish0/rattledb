@@ -5,6 +5,7 @@
 use super::*;
 use btree::{Bound, Direction, Spec};
 use crate::bytes::{Bytes, Key};
+use crate::fills::Over;
 use crate::leaves::{Builder, Cache, Entry, Home, Meter, Pages, PairEntry, RowEntry};
 use crate::scratch::Scratch;
 use crate::shelf::Shelf;
@@ -79,6 +80,8 @@ pub enum Edit {
     /// All rows of a heap in a new file, most of them where they were. Only the
     /// installer's journal holds this.
     Relay(u32, Box<crate::leaves::Relaid>),
+    /// New values of one column for many rows of a heap, which stay as they are.
+    Filled(u32, Arc<crate::fills::Fill>),
     /// A catalog entry's value before and after.
     Define(u32, Option<Arc<Vec<u8>>>, Option<Arc<Vec<u8>>>),
 }
@@ -86,7 +89,7 @@ pub enum Edit {
 impl Edit {
     pub(crate) fn relation(&self) -> u32 {
         match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Block(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
-            | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Define(r,..) => *r }
+            | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Filled(r,_) | Edit::Define(r,..) => *r }
     }
 }
 
@@ -208,7 +211,11 @@ impl Image {
             // A sequence moves on without a commit, and is never read here.
             if state.counters.contains_key(&file) { continue; }
             let mut rows = pages.cursor();
+            let fills = state.fills(file);
+            let mut over = Over::new(&fills);
             crate::spill::scan(&**state.heaps.get(&file).ok_or_else(corrupt)?, |tid,row| {
+                let made = over.row(tid,row)?;
+                let row = made.as_deref().unwrap_or(row);
                 let (t,(_,_,bytes)) = rows.next()?.ok_or_else(corrupt)?;
                 if t != tid || bytes.as_slice() != row { return Err(corrupt()); }
                 Ok(())
@@ -354,6 +361,12 @@ impl Image {
                 self.bytes = self.bytes.saturating_sub(old.bytes());
                 self.sizes.insert(*rel,0);
                 self.charge(size,limit)?;
+            }
+            Edit::Filled(rel,fill) => {
+                let version = self.number()?;
+                let (old,weight) = self.rows.get_mut(rel).ok_or_else(corrupt)?.fill(fill,version,&self.home)?;
+                self.bytes = self.bytes.checked_sub(old).ok_or_else(corrupt)?;
+                self.charge(weight,limit)?;
             }
             Edit::Define(key,before,after) => {
                 let entries = Arc::make_mut(&mut self.catalog);
@@ -632,7 +645,7 @@ impl Image {
         for rel in self.touched.keys() {
             let Some(phys) = s.names.phys(space,*rel) else { return Ok(false); };
             if self.files.get(rel) != Some(&phys) { return Ok(false); }
-            let size = i64::from(db.pool.files().num_pages(phys)?).saturating_mul(8192);
+            let size = i64::from(s.pages(db.pool.files(),phys)?).saturating_mul(8192);
             if self.sizes.get(rel) != Some(&size) { self.sizes.insert(*rel,size); }
         }
         Ok(true)
@@ -1122,7 +1135,7 @@ impl Txn {
         };
         if prior.is_none() {
             let mut size = 0u64;
-            for (_,phys) in s.names.space(space) { size = size.saturating_add(u64::from(db.pool.files().num_pages(phys)?).saturating_mul(8192)); }
+            for (_,phys) in s.names.space(space) { size = size.saturating_add(u64::from(s.pages(db.pool.files(),phys)?).saturating_mul(8192)); }
             if budget.hopeless(size) { return Err(full()); }
         }
         let reset = prior.map_or(true, |r| r.changes().schema != schema);
@@ -1143,7 +1156,7 @@ impl Txn {
         for (rel,phys) in s.names.space(space) {
             if known { break; }
             let h = s.heaps.get(&phys).ok_or_else(corrupt)?;
-            let size = i64::from(db.pool.files().num_pages(phys)?) * 8192;
+            let size = i64::from(s.pages(db.pool.files(),phys)?).saturating_mul(8192);
             if image.locate(rel,phys,size) { continue; }
             image.touch(rel);
             image.charge(512,limit)?;
@@ -1159,11 +1172,15 @@ impl Txn {
                 image.indexes.insert(rel,Index { spec, pairs });
             } else {
                 let mut rows = Builder::new();
+                let fills = s.fills(phys);
+                let mut over = Over::new(&fills);
                 crate::spill::scan(h, |tid,row| {
+                    let made = over.row(tid,row)?;
                     let slot = image.number()?;
-                    rows.add_row(tid,slot,slot,row,&image.home)
+                    rows.add_row(tid,slot,slot,made.as_deref().unwrap_or(row),&image.home)
                 })?;
-                let rows = rows.finish(&image.home)?;
+                let mut rows = rows.finish(&image.home)?;
+                rows.reaches(crate::leaves::Reach::of(&fills));
                 image.bytes = image.bytes.checked_add(rows.bytes()).ok_or_else(full)?;
                 image.rows.insert(rel,rows);
             }

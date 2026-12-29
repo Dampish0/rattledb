@@ -205,9 +205,10 @@ impl Store {
         if defined {
             // The engine opens them again with their new definitions.
             s.trees.clear();
-            let (heaps, names) = registry(&db.pool, &mut present, s.next_rel)?;
+            let (heaps, names, fills) = registry(&db.pool, &mut present, s.next_rel, &s.fills)?;
             s.heaps = heaps;
             s.names = names;
+            s.fills = fills;
             s.entries = None;
         }
         // The commit time covers all that is installed, which recovery always

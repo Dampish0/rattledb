@@ -68,6 +68,14 @@ fn decided(b: &Bound) -> bool {
     }
 }
 
+/// Conditions of which one is true for a row that is against the CHECK `b`, and
+/// none for the others. None if they could miss an error.
+pub(super) fn against(b: &Bound) -> Option<Vec<Bound>> {
+    let terms = access::terms(Some(b));
+    if terms.len() > APART && join::quiet(b) { return Some(vec![broken(b)]); }
+    if terms.iter().all(|t| decided(t)) { Some(terms.into_iter().map(broken).collect()) } else { None }
+}
+
 impl Engine {
     /// Whether every row of `t` has a value in `slot`.
     pub(super) fn all_filled(&self, t: &Table, slot: usize) -> Result<bool,SqlError> {
@@ -80,10 +88,7 @@ impl Engine {
     /// Whether the CHECK `b` is false for no row of `t`.
     pub(super) fn all_pass(&self, t: &Table, b: &Bound) -> Result<bool,SqlError> {
         if !self.countable(t) || b.can_call() { return Ok(false); }
-        let terms = access::terms(Some(b));
-        let filters = if terms.len() > APART && join::quiet(b) { vec![broken(b)] }
-            else if terms.iter().all(|t| decided(t)) { terms.into_iter().map(broken).collect() }
-            else { return Ok(false); };
+        let Some(filters) = against(b) else { return Ok(false); };
         self.asked(|| self.breaking(t,filters))
     }
 
