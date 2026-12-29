@@ -369,6 +369,32 @@ fn targets_come_first() {
     assert!(e.close().is_ok());
 }
 
+/// The index of a target finds all rows that match the other table, also if
+/// the target's own conditions leave fewer than the index has for a key.
+#[test]
+fn targets_are_complete() {
+    let mut e = database("targets_are_complete");
+    run(&mut e, "CREATE TABLE rooms(id int PRIMARY KEY); INSERT INTO rooms SELECT generate_series(1,3);
+        CREATE TABLE posts(id int PRIMARY KEY, room int, n int);
+        INSERT INTO posts SELECT i,CASE WHEN i%41<>0 THEN i%5 END,i%7 FROM generate_series(1,300) i");
+    for index in ["(room)", "(room, id)", "(room, id DESC)", "(room, n)"] {
+        run(&mut e, &format!("CREATE INDEX m_room ON posts{}", index));
+        for own in ["m.id < 26", "m.id > 270", "m.id BETWEEN 100 AND 120", "m.n < 3", "m.id = 7"] {
+            let ids = |rows: Vec<Vec<Option<String>>>| { let mut ids: Vec<String> = rows.into_iter().flatten().flatten().collect(); ids.sort(); ids };
+            let want = ids(rows(&mut e, &format!("SELECT m.id FROM posts m, rooms g WHERE g.id + 0 = m.room + 0 AND {}", own)));
+            assert!(!want.is_empty());
+            for write in ["DELETE FROM posts m USING rooms g WHERE", "UPDATE posts m SET n = -1 FROM rooms g WHERE"] {
+                run(&mut e, "BEGIN");
+                let got = ids(written(&mut e, &format!("{} g.id = m.room AND {} RETURNING m.id", write, own)));
+                run(&mut e, "ROLLBACK");
+                assert!(got == want, "{} {} {}: {:?} {:?}", index, write, own, got, want);
+            }
+        }
+        run(&mut e, "DROP INDEX m_room");
+    }
+    assert!(e.close().is_ok());
+}
+
 /// The latest row of a key up to a day, asked for beside each row of another
 /// table, is one short read of an index and not all rows of the key. It gives
 /// what a sort of these gives, which `day + 0` stands for.

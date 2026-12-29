@@ -52,6 +52,8 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
     let db = engine.engine;
     let tx = db.tx()?;
     let mut tids = Vec::new();
+    // More rows of the index than that are too many. A range may end early only then.
+    let limit = most.max(MANY);
     // `most` is all of the table if the target's own conditions leave more than
     // a few rows. So `path` is counted as far as was read here.
     let mut due = MANY;
@@ -59,9 +61,9 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
         db.check_cancel()?;
         let Some(values) = access::wanted_key(&asked,source) else { continue; };
         let key = btree::Bound::Included(&values);
-        tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(tids.len() <= most) })?;
+        tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(tids.len() <= limit) })?;
         // An index whose first columns have few values finds too many.
-        if tids.len().saturating_mul(PROBE) > most.max(MANY) { return Ok(None); }
+        if tids.len().saturating_mul(PROBE) > limit { return Ok(None); }
         if tids.len() >= due {
             if path.counted(engine,tids.len()).is_some() { return Ok(None); }
             due = tids.len().saturating_mul(2);

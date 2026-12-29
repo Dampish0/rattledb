@@ -6,6 +6,10 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ## [0.7.1-alpha] - 2026-12-29
 
+### Fixed
+
+- `UPDATE ... FROM` and `DELETE ... USING` could skip rows that they should have changed. It happened in 0.7.0 only, if an index of the target begins with the column that is joined, and the target's own conditions leave fewer rows than that index has for the joined values, as in `DELETE FROM m USING g WHERE g.id = m.room AND m.id < 26`. **If you use 0.7.0, upgrade.** The data files are the same.
+
 ### Changed
 
 - A full-text search, or another condition that a GIN or GiST index serves, begins with that index also in a join, if it finds few rows. Before, a query such as "the messages with this word, with their channel and author" tested the text of every row that the join gave.
