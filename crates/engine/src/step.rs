@@ -214,10 +214,12 @@ impl Engine {
             Next::Usual => return Ok(None),
             Next::None => 0,
             Next::Write(changed,tid,row,keys) => {
+                let plain = self.tables.of(step.table).map(|t| t.plain()).unwrap_or_default();
                 let tx = self.batch.get_mut().as_mut().ok_or_else(no_transaction)?;
                 // The place of a row that others have changed is one in a
                 // newer image than the statement's.
                 if changed { tx.refresh_write()?; }
+                tx.keep_plain(step.table,plain);
                 let now = tx.rewrite(step.table,tid,&row,keys)?;
                 let near = now.0 == tid.0;
                 self.counters.updated(step.table,near,near);
@@ -253,6 +255,7 @@ impl Engine {
         {
             let mut slot = self.batch.try_borrow_mut().map_err(|_|no_transaction())?;
             let tx = slot.as_mut().ok_or_else(no_transaction)?;
+            tx.keep_plain(table.oid,table.plain());
             table.reserve_keys(tx,self,None,Some(&keyed))?;
             table.insert(tx,self,&keyed,&step.visible)?;
         }

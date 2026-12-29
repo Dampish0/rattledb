@@ -114,7 +114,7 @@ impl Engine {
     /// long way, row by row, and then nothing has happened.
     pub(super) fn remake(&self, t: &Table, w: &Remaking, keeps: &dyn Fn(&index::Index) -> bool) -> Result<bool, SqlError> {
         if t.schema == temporary::TEMP || !self.renewable(t)? || !self.tx()?.remakes(t.oid) { return Ok(false); }
-        let patch = Patch::new(w.width, &w.filled, w.slot)?;
+        let patch = Patch::new(w.width, &w.filled, w.slot, t.plain())?;
         let gone = w.values.is_empty();
         let column = if gone { None } else { Some(t.columns.get(w.slot).ok_or_else(no_transaction)?) };
         let domain = column.map_or(0, |c| c.domain);

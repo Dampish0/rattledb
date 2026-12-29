@@ -1,7 +1,7 @@
 //! Durable, single-writer transactions over rattleDB heaps. One Store per
 //! cluster. A Txn owns its writer reservation and can live in an engine batch.
 mod batch;
-pub use batch::{Batch, Twigs};
+pub use batch::{column_of, Batch, Twigs, BYTES, LETTERS};
 pub use leaves::{Hints, Whole};
 mod codec;
 mod index;
@@ -12,6 +12,8 @@ pub use leaves::Keys;
 mod recovery;
 mod redo;
 mod many;
+mod kept;
+pub use kept::Kept;
 mod noted;
 mod slab;
 mod slab_pairs;
@@ -80,8 +82,9 @@ mod renewals_tests;
 #[cfg(test)]
 mod remake_tests;
 
-pub use codec::{decode_row, encode_row, unstamped_row, Field};
+pub use codec::{decode_row, encode_row, unstamped_row, Field, LONG};
 pub use storage::Tid;
+pub use wal::Feature;
 pub use txn::{Getter, Mark, Txn};
 use spaces::Names;
 use codec::Input;
@@ -218,6 +221,12 @@ impl Shared {
     fn sync_base(&self) -> Result<(), SqlError> {
         File::open(format!("{}/base", self.dir)).and_then(|f| f.sync_all()).map_err(io)
     }
+
+    /// See `Store::need`.
+    pub(crate) fn need(&self, feature: Feature) -> Result<(), SqlError> { wal::features::need(feature) }
+
+    /// See `Store::has`.
+    pub(crate) fn has(&self, feature: Feature) -> bool { wal::features::has(feature) }
 
     /// Remove a relation's file. Startup removes it again if a power loss
     /// brings it back, so nothing waits for the disk here.
@@ -389,6 +398,12 @@ impl Store {
     }
 
     pub fn space(&self) -> u32 { self.space }
+
+    /// Whether data may have the form of this feature. One atomic read.
+    pub fn has(&self, feature: Feature) -> bool { wal::features::has(feature) }
+
+    /// Call this before the first byte of a new form can reach the log or a file.
+    pub fn need(&self, feature: Feature) -> Result<(), SqlError> { self.inner.need(feature) }
 
     /// Bytes of all relation files of a database, including pages
     /// awaiting a checkpoint. Readers may call it; it takes no writer.

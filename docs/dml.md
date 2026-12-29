@@ -179,7 +179,8 @@ a view or a composite type.
 are checked, kept and shown in the system tables and by pg_dump
 (`crates/engine/src/parameters.rs`). The storage engine has one page layout
 and no separate TOAST tables (a [long row](store.md) stays in its table's
-heap, uncompressed), so they change nothing about how rows are stored;
+heap), so most change nothing about how rows are stored. Only `SET STORAGE EXTERNAL` and
+`PLAIN` do: new long values of the column are not [packed](store.md#packed-values);
 `toast.` parameters are checked and then dropped. Of the view options,
 `security_invoker` and `check_option` take effect; `security_barrier` is only
 recorded. Parameters of GIN and GiST indexes can't be changed later.

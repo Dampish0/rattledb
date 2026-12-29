@@ -182,6 +182,8 @@ pub struct Txn {
     pub(crate) images: Vec<Ready>,
     /// Pairs of a load that wait to be sorted.
     pub(crate) held: Vec<crate::held::Held>,
+    /// See `keep_plain`.
+    plain: BTreeMap<u32, Vec<bool>>,
 }
 
 pub(crate) fn missing() -> SqlError {
@@ -237,6 +239,19 @@ impl Getter<'_> {
         Ok(())
     }
 
+    /// The bytes of a row, for [`crate::Packed::splice`]. None if there is no
+    /// such row, or if it isn't in an image.
+    pub fn stored(&mut self, tid: Tid) -> Result<Option<&[u8]>, SqlError> {
+        let Some(finder) = &mut self.finder else { return Ok(None); };
+        Ok(finder.seek(&tid)?.map(|found| found.1.2.as_slice()))
+    }
+
+    /// The same for somebody who holds on to them.
+    pub(crate) fn held(&mut self, tid: Tid) -> Result<Option<crate::bytes::Bytes>, SqlError> {
+        let Some(finder) = &mut self.finder else { return Ok(None); };
+        Ok(finder.seek(&tid)?.map(|found| found.1.2.clone()))
+    }
+
     /// [`Txn::get_wanted`] into `row`, whatever that holds. False if there is
     /// no such row.
     pub fn read(&mut self, tid: Tid, keep: &[bool], row: &mut Vec<Value>) -> Result<bool, SqlError> {
@@ -263,7 +278,7 @@ impl Getter<'_> {
 
 impl Txn {
     pub(super) fn new(owner: Arc<Shared>, xid: u64, space: u32) -> Txn {
-        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: Some(owner), snapshot: None,
+        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: Some(owner), snapshot: None,
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid, space, shared_write: false,
             local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false, denied: std::cell::Cell::new(false),
             outdated: std::cell::Cell::new(false), known: 0, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
@@ -272,7 +287,7 @@ impl Txn {
     /// Readers deliberately have no capability to access the live store.
     pub fn reader(root: crate::SnapshotGuard) -> Txn {
         let known = root.changes().csn;
-        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), owner: None, snapshot: Some(root),
+        Txn { locks: None, ssi: None, private: crate::private::Writes::default(), temp: crate::Temporary::default(), plain: BTreeMap::new(), owner: None, snapshot: Some(root),
             sequencer: None, early: std::cell::Cell::new(0), seen: std::cell::RefCell::new(None), journal: crate::snapshot::Journal::default(), xid: 0, space: SHARED_SPACE,
             shared_write: false, local_write: false, force_sync: false, later: false, last: 0, steps: Vec::new(), failed: false,
             denied: std::cell::Cell::new(false), outdated: std::cell::Cell::new(false), known, part: None, helpers: 0, prebuilt: None, images: Vec::new(), held: Vec::new() }
@@ -462,16 +477,57 @@ impl Txn {
 
     /// The id that stamps rows this transaction writes.
     pub fn row_xid(&self) -> Result<u32, SqlError> {
+        self.declare()?;
         // A transaction id is 32 bits wide to SQL.
         Ok(self.assign_xid()? as u32)
+    }
+
+    /// Say in the directory that rows may have packed values, once one was
+    /// made. Every way in which a row gets into the log or a file comes by
+    /// here after the row was encoded, mostly with `row_xid`.
+    pub(crate) fn declare(&self) -> Result<(), SqlError> {
+        if !codec::folded() { return Ok(()); }
+        let db = self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home()));
+        db.map_or(Ok(()), |db| db.need(crate::Feature::PackedValues))
+    }
+
+    /// Whether tables may have packed values.
+    pub fn has_packed(&self) -> bool {
+        self.owner.as_ref().or(self.sequencer.as_ref().map(|s| s.home())).map_or(false, |db| db.has(crate::Feature::PackedValues))
+    }
+
+    /// The columns of a table whose long values stay as they are when this
+    /// transaction writes a row: those with the storage EXTERNAL or PLAIN. The
+    /// caller says it before it writes. Rows can have such a value packed all
+    /// the same, for example from before.
+    pub fn keep_plain(&mut self, rel: u32, columns: Vec<bool>) {
+        if columns.is_empty() { self.plain.remove(&rel); } else { self.plain.insert(rel, columns); }
+    }
+
+    pub(crate) fn plain_columns(&self, rel: u32) -> &[bool] { self.plain.get(&rel).map_or(&[], |c| c) }
+
+    /// A row of a table for this transaction to write, in the place of `old`
+    /// if there is one.
+    pub(crate) fn stamped_row(&self, rel: u32, row: &[Value], old: Option<Tid>) -> Result<Vec<u8>, SqlError> {
+        let (xid,plain) = (self.row_xid()?,self.plain_columns(rel));
+        let old = match old {
+            Some(tid) if codec::lengthy(row) => match self.sight(rel)? { Some(view) => view.stored(rel,tid)?, None => None },
+            _ => None,
+        };
+        let bytes = match old {
+            Some(old) => codec::encode_over(row,xid,plain,old.as_slice())?,
+            None => codec::encode_stamped(row,xid,plain)?,
+        };
+        self.declare()?;
+        Ok(bytes)
     }
 
     /// Temporary rows are writable where no id can be assigned.
     fn temp_stamp(&self) -> u32 { self.row_xid().unwrap_or(codec::FROZEN_XID) }
 
     /// Catalog rows stay in version one, which holds no id.
-    fn row_bytes(&self, rel: u32, row: &[Value]) -> Result<Vec<u8>, SqlError> {
-        if rel == SYSTEM { encode_row(row) } else { codec::encode_stamped(row,self.row_xid()?) }
+    fn row_bytes(&self, rel: u32, row: &[Value], old: Option<Tid>) -> Result<Vec<u8>, SqlError> {
+        if rel == SYSTEM { encode_row(row) } else { self.stamped_row(rel,row,old) }
     }
 
     /// The `xmin` of the current version of a tuple.
@@ -486,11 +542,22 @@ impl Txn {
         }
     }
 
+    /// How many bytes a packed value of a stored row takes. None if it isn't packed.
+    pub fn folded(&self, rel: u32, tid: Tid, column: usize) -> Result<Option<usize>, SqlError> {
+        if self.temp.contains(rel) { return Ok(None); }
+        if let Some(view) = self.sight(rel)? {
+            return Ok(view.stored(rel, tid)?.and_then(|bytes| codec::folded_size(bytes.as_slice(), column)));
+        }
+        let db = self.shared()?;
+        let s = db.lock()?;
+        Ok(crate::spill::get(&*heap(&s, self.resolve(&s, rel)?)?, tid)?.and_then(|bytes| codec::folded_size(&bytes, column)))
+    }
+
     /// The TID may be reused after deletion.
     pub fn insert(&mut self, rel: u32, row: &[Value]) -> Result<Tid, SqlError> {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,None,Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,None,Some(row)); }
-        let bytes = self.row_bytes(rel,row)?;
+        let bytes = self.row_bytes(rel,row,None)?;
         self.edit_row(rel, None, Some(Arc::new(bytes)))
     }
 
@@ -498,7 +565,7 @@ impl Txn {
     pub fn update(&mut self, rel: u32, tid: Tid, row: &[Value]) -> Result<Tid, SqlError> {
         if self.temp.contains(rel) { let xmin = self.temp_stamp(); return self.temp.edit(rel,Some(tid),Some(row.to_vec()),xmin); }
         if self.private.enabled { return self.stage(rel,Some(tid),Some(row)); }
-        let bytes = self.row_bytes(rel,row)?;
+        let bytes = self.row_bytes(rel,row,Some(tid))?;
         self.edit_row(rel, Some(tid), Some(Arc::new(bytes)))
     }
 

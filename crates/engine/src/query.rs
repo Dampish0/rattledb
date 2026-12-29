@@ -5,6 +5,8 @@ use bind::AggSpec;
 use std::sync::{Arc, Mutex};
 
 pub(super) mod parallel;
+mod passing;
+pub(crate) use passing::Given;
 mod sink;
 mod vector;
 mod first;
@@ -325,6 +327,10 @@ fn check_group(b: &Bound, keys: &[Bound], scope: &Scope, width: usize, offset: O
                     b.pos)),
                 _ => Ok(()),
             };
+        }
+        // The columns after the first say where the row is, which nobody wrote.
+        Kind::Call(name, parts) if name.starts_with(column_size::CALL) => {
+            return parts.first().map_or(Ok(()), |b| check_group(b, keys, scope, width, offset));
         }
         Kind::WireColumn(i,_) | Kind::Column(i) => {
             let slot = match i.checked_sub(offset.unwrap_or(0)) {

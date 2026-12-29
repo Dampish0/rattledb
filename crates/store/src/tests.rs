@@ -150,7 +150,7 @@ fn undo_keys_of_user_types() {
 fn stamped_rows() {
     let values = row(7);
     let old = ok(encode_row(&values));
-    let new = ok(crate::codec::encode_stamped(&values, 41));
+    let new = ok(crate::codec::encode_stamped(&values, 41, &[]));
     assert!(ok(crate::codec::stamp(&old)) == crate::codec::FROZEN_XID);
     assert!(ok(crate::codec::stamp(&new)) == 41);
     assert!(ok(decode_row(&old)) == values && ok(decode_row(&new)) == values);
@@ -245,7 +245,7 @@ fn abort_move_reuse_and_catalog() {
     let db = open(&scratch("abort"));
     let (rel, tid) = setup(&db);
     let mut tx = ok(db.begin());
-    let big = vec![Value::Text("b".repeat(6000))];
+    let big = vec![Value::Text(noise(6000))];
     ok(tx.insert(rel, &big));
     let moved = ok(tx.update(rel, tid, &big));
     assert!(moved.0 != tid.0);
@@ -263,7 +263,7 @@ fn savepoint_and_line_pointer_space() {
     let db = open(&dir);
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
-    let big = vec![Value::Text("a".repeat(8150))];
+    let big = vec![Value::Text(noise(8150))];
     let tid = ok(tx.insert(rel, &big));
     let mark = tx.mark();
     ok(tx.update(rel, tid, &row(2)));
@@ -1414,7 +1414,7 @@ fn runs_of_new_rows() {
     let mut mark = None;
     for n in 1..=4000 {
         if n == 2500 { mark = Some((tx.mark(), expected.clone())); }
-        let values = if n == 1000 { vec![Value::Int4(n), Value::Text("x".repeat(30_000))] } else { wide(n) };
+        let values = if n == 1000 { vec![Value::Int4(n), Value::Text(noise(30_000))] } else { wide(n) };
         let tid = add(&mut tx, n, &values);
         if n % 900 == 0 {
             // A row of the run changes, another one goes.
@@ -1479,7 +1479,7 @@ fn runs_of_removed_rows() {
     let mut rows = Vec::new();
     for n in 0..5000 {
         let width = if n % 1000 == 7 { 30_000 } else { n as usize % 200 };
-        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text("w".repeat(width))]))));
+        rows.push((n, ok(tx.insert(rel, &[Value::Int4(n), Value::Text(noise(width))]))));
     }
     let keys = |by: i32| {
         let mut keys: Vec<_> = rows.iter().map(|(n, tid)| (n % by, *tid)).collect();
@@ -1762,7 +1762,7 @@ fn many_on_the_serialized_path() {
     let key = |n: i32| vec![Value::Int4(n)];
     let made = |from: i32, to: i32| (from..to).map(|n| {
         let size = if n % 250 == 3 { 30_000 } else { n as usize % 300 };
-        vec![Value::Int4(n), Value::Text("w".repeat(size))]
+        vec![Value::Int4(n), Value::Text(noise(size))]
     }).collect::<Vec<Vec<Value>>>();
     let add = |tx: &mut Txn, from: i32, to: i32| {
         let rows = made(from, to);
@@ -2362,9 +2362,41 @@ fn large_catalog_entries() {
     assert!(stored(&db) == expected);
 }
 
+/// `n` letters that no packing makes shorter, always the same ones.
+pub(crate) fn noise(n: usize) -> String {
+    let mut x = 88_172_645_463_325_252u64;
+    (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; char::from(b'0' + (x >> 40) as u8 % 64) }).collect()
+}
+
 /// A row whose encoded length is `n` plus ten.
-fn long(n: usize) -> Vec<Value> {
-    vec![Value::Text((0..n).map(|i| char::from(b'a' + (i % 23) as u8)).collect())]
+fn long(n: usize) -> Vec<Value> { vec![Value::Text(noise(n))] }
+
+/// Long values take less room when they repeat, in the heap and after a restart,
+/// and those of columns that are kept plain don't.
+#[test]
+fn long_values_take_less_room() {
+    let dir = scratch("packed");
+    let db = open(&dir);
+    let row = |n: i32| vec![Value::Int4(n), Value::Text("words that repeat ".repeat(3000)), Value::Bytea(vec![7; 20_000])];
+    let mut tx = ok(db.begin());
+    let rel = ok(tx.create_relation());
+    ok(tx.catalog_put(rel, b"table"));
+    let first = ok(tx.insert(rel, &row(1)));
+    assert!(tuples(&db, rel) == 1);
+    tx.keep_plain(rel, vec![false, true, false]);
+    let second = ok(tx.insert(rel, &row(2)));
+    assert!(tuples(&db, rel) == 1 + 7);
+    // A row that is written again follows the rule of its time.
+    let second = ok(tx.update(rel, second, &row(3)));
+    tx.keep_plain(rel, Vec::new());
+    let second = ok(tx.update(rel, second, &row(4)));
+    assert!(tuples(&db, rel) == 2);
+    ok(tx.commit());
+    assert!(db.has(wal::Feature::PackedValues));
+    drop(db);
+    let db = open(&dir);
+    let tx = ok(db.begin());
+    assert!(ok(tx.get(rel, first)) == Some(row(1)) && ok(tx.get(rel, second)) == Some(row(4)));
 }
 
 /// Every tuple of a heap, parts included.
@@ -2502,7 +2534,7 @@ fn rewrite_compacts_or_leaves_all() {
     let db = open(&dir);
     let spec = btree::Spec { name: "idx".to_string(), unique: true,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
-    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n == 7 { 20000 } else { 1000 }))];
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text(noise(if n == 7 { 20000 } else { 1000 }))];
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     let index = ok(tx.build_index(spec.clone(), &[]));
@@ -2563,7 +2595,7 @@ fn first_images_beside_commits() {
     let db = roomy(&scratch("first_images"));
     let spec = btree::Spec { name: "one".to_string(), unique: false,
         columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false }] };
-    let wide = |n: i32| vec![Value::Int4(n), Value::Text("x".repeat(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
+    let wide = |n: i32| vec![Value::Int4(n), Value::Text(noise(if n % 500 == 3 { 30000 } else { 500 + n as usize % 700 }))];
     let mut tx = ok(db.begin());
     let mut tables = Vec::new();
     for _ in 0..4 {
@@ -2727,7 +2759,7 @@ fn images_made_beforehand() {
     use std::io::{Seek, Write};
     let dir = scratch("beforehand");
     let db = roomy(&dir);
-    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text("w".repeat(len))];
+    let wide = |n: i32, len: usize| vec![Value::Int4(n), Value::Text(noise(len))];
     let mut tx = ok(db.begin());
     let rel = ok(tx.create_relation());
     ok(tx.catalog_put(rel, b"table"));

@@ -181,6 +181,8 @@ impl Sequencer {
     /// write. Nothing is logged: an ID whose set never installs is a gap,
     /// and after a crash an unlogged ID may be handed out again, exactly
     /// as in PostgreSQL. `tracked` if a lock table will say when it ends.
+    pub(crate) fn home(&self) -> &Arc<Shared> { &self.0 }
+
     pub(crate) fn assign_xid(&self, tracked: bool) -> Result<u64, SqlError> {
         // Without the state lock: a commit holds that while it is installed.
         self.0.running.begin(tracked)

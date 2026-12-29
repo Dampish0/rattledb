@@ -84,8 +84,8 @@ of the column count.
 ### Long rows
 
 A row of a user table that encodes to more than 8160 bytes is split inside its
-own heap (`crates/store/src/spill.rs`). There is no second relation and no
-compression. A shorter row is one tuple, as before.
+own heap (`crates/store/src/spill.rs`). There is no second relation. Its long
+values are [packed](#packed-values) before that. A shorter row is one tuple.
 
 * Head: 3, the row's length (u32), the first part's address (u32 block, u16
   slot), then the first bytes of the row, at least 5 so that it holds the
@@ -108,6 +108,55 @@ are unchanged.
 No free space map outlives the process. After a restart the heap learns its
 pages' room again ([storage](storage.md#free-space)), that of a large one in the
 background with `store.survey_wanted`.
+
+### Packed values
+
+A `text`, `varchar`, `bytea`, `json` or `jsonb` value of 2,000 bytes or more is
+packed (`crates/store/src/codec.rs`, `crates/pack`) if that saves an eighth of it.
+It is the same in the heap, in the log, on standbys and in the image in memory:
+
+| Bytes | Content |
+| --- | --- |
+| 1 | tag 61 |
+| 1 | the tag that the value would have as it is: 6, 15, 16 or 22, and 128 more for a text of ASCII letters only |
+| 4 | how many bytes the value has |
+| 4 | how many bytes follow |
+| | the packed bytes |
+
+The packed bytes are a list of steps. Each has a byte with two numbers of four
+bits: how many bytes to copy from here, and how many after that from the value
+so far, less four. 15 says that more follows, in bytes that add up until one is
+not 255. Then come the bytes to copy from here, and how far back the others
+begin (u16). The last step has no second part. There is no other compression
+on top, such as of single letters: unpacking takes about 1 ms per megabyte.
+
+Reading a packed value checks each length against what is there and against
+the length of the value, which limits the memory before any is taken. Bytes that don't
+add up give XX001.
+
+A value is unpacked when a query needs its bytes. Columns that a query doesn't
+read are skipped, and `length`, `octet_length` and `IS NULL` of a column in a query
+that works on [arrays](columns.md) take the length from the row. An `UPDATE` that
+leaves a long value as it is copies the stored bytes, and a `DELETE` reads only
+the columns that a key, a condition or somebody else needs. Indexes hold keys as
+they are, not packed.
+
+`INSERT ... SELECT`, `CREATE TABLE AS` and materialized views pass a packed value on
+as it is stored (`crates/store/src/kept.rs`, `crates/engine/src/query/passing.rs`) if
+the query reads one table and gives the column itself, for a column of the same type
+that nothing looks at first. The row then has an empty text in its place, and
+beside it the stored row and where in it the value is. Sorting, grouping, `DISTINCT`,
+`LIMIT`, row triggers, `RETURNING`, row security, partitions and serializable
+transactions take the usual way, which unpacks it and packs it again. A long value
+that isn't packed always takes it.
+
+`ALTER TABLE ... ALTER COLUMN ... SET STORAGE EXTERNAL` or `PLAIN` leaves the
+values that are written from then on unpacked, but for packed ones that `INSERT ...
+SELECT` passes on, as in PostgreSQL. A value that is there changes when it is next set,
+and so does one of a directory from before 0.7.0. `VACUUM FULL` copies rows as they are.
+
+The first packed value marks the directory as one that needs a server which can
+read it. A directory that has none yet can still be opened by an older one.
 
 ## Many rows at once
 

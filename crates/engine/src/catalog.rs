@@ -76,6 +76,13 @@ pub(crate) struct Table {
 impl Table {
     pub fn key(&self) -> String { crate::namespace::key(self.schema,&self.name) }
 
+    /// The columns whose long values are stored as they are, those with the
+    /// storage EXTERNAL or PLAIN, for `Txn::keep_plain`. Empty if there are none.
+    pub fn plain(&self) -> Vec<bool> {
+        let plain = |c: &ColumnDef| matches!(c.physical.storage,b'e' | b'p');
+        if self.columns.iter().any(plain) { self.columns.iter().map(plain).collect() } else { Vec::new() }
+    }
+
     /// Snapshot the original TIDs before any update can move a tuple.
     pub fn scan(&self, tx: &Txn, cancel: Option<&AtomicBool>) -> Result<Vec<(Tid, Row)>, SqlError> {
         let rows = tx.scan_checked(self.oid, || crate::params::check_cancel(cancel))?;

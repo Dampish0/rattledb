@@ -1,0 +1,1288 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 2)
+create table src (id int, n int, t text, v varchar(5000), b bytea, k jsonb, j json);
+--
+tag: CREATE TABLE
+
+=== #2 (line 3)
+insert into src select g, g % 5,
+  case g % 6 when 0 then null when 1 then 'short ' || g when 2 then (select string_agg(md5((g * 1000 + i)::text), '') from generate_series(1, 100) i) else repeat('word ' || g || ' ', 600) end,
+  case when g % 4 = 0 then null else repeat('v' || g, 900) end,
+  case when g % 3 = 0 then '\x0102'::bytea else decode(repeat(lpad(to_hex(g), 4, '0'), 1500), 'hex') end,
+  jsonb_build_object('g', g, 'list', repeat('x' || g, 1000)), ('{"a" : ' || g || ', "b":"' || repeat('json ', 700) || '"}')::json
+  from generate_series(1, 40) g;
+--
+tag: INSERT 0 40
+
+=== #3 (line 9)
+create view src_sum as select count(*), sum(length(t)) as t, md5(string_agg(t, ',' order by id)) as mt, md5(string_agg(v, ',' order by id)) as mv,
+  md5(string_agg(b::text, ',' order by id)) as mb, md5(string_agg(k::text, ',' order by id)) as mk, md5(string_agg(j::text, ',' order by id)) as mj from src;
+--
+tag: CREATE VIEW
+
+=== #4 (line 11)
+select * from src_sum;
+--
+columns: count (int8 20) | t (int8 20) | mt (text 25) | mv (text 25) | mb (text 25) | mk (text 25) | mj (text 25)
+row: 40 | 116054 | 928b0f00828e6f1b28806fe5ad18078d | b00f7997bce275f7eb7e1244fc801b7d | c9f6393b1e5121b2e5ed086b0afdd68f | d884c607d575ee3478dbe169e61ad82a | 8648f9de06cc339fdb3da062628b0f20
+tag: SELECT 1
+
+=== #5 (line 14)
+create table c1 (like src);
+--
+tag: CREATE TABLE
+
+=== #6 (line 15)
+insert into c1 select * from src;
+--
+tag: INSERT 0 40
+
+=== #7 (line 16)
+select count(*), sum(length(t)), md5(string_agg(t, ',' order by id)), md5(string_agg(v, ',' order by id)), md5(string_agg(b::text, ',' order by id)), md5(string_agg(k::text, ',' order by id)), md5(string_agg(j::text, ',' order by id)) from c1;
+--
+columns: count (int8 20) | sum (int8 20) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: 40 | 116054 | 928b0f00828e6f1b28806fe5ad18078d | b00f7997bce275f7eb7e1244fc801b7d | c9f6393b1e5121b2e5ed086b0afdd68f | d884c607d575ee3478dbe169e61ad82a | 8648f9de06cc339fdb3da062628b0f20
+tag: SELECT 1
+
+=== #8 (line 17)
+create table c2 as select * from src;
+--
+tag: SELECT 40
+
+=== #9 (line 18)
+select count(*), sum(length(t)), md5(string_agg(t, ',' order by id)), md5(string_agg(v, ',' order by id)), md5(string_agg(b::text, ',' order by id)), md5(string_agg(k::text, ',' order by id)), md5(string_agg(j::text, ',' order by id)) from c2;
+--
+columns: count (int8 20) | sum (int8 20) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: 40 | 116054 | 928b0f00828e6f1b28806fe5ad18078d | b00f7997bce275f7eb7e1244fc801b7d | c9f6393b1e5121b2e5ed086b0afdd68f | d884c607d575ee3478dbe169e61ad82a | 8648f9de06cc339fdb3da062628b0f20
+tag: SELECT 1
+
+=== #10 (line 19)
+select id, n, length(t), length(v), length(b), k ->> 'g', j ->> 'a' from c2 order by id limit 12;
+--
+columns: id (int4 23) | n (int4 23) | length (int4 23) | length (int4 23) | length (int4 23) | ?column? (text 25) | ?column? (text 25)
+row: 1 | 1 | 7 | 1800 | 3000 | 1 | 1
+row: 2 | 2 | 3200 | 1800 | 3000 | 2 | 2
+row: 3 | 3 | 4200 | 1800 | 2 | 3 | 3
+row: 4 | 4 | 4200 | NULL | 3000 | 4 | 4
+row: 5 | 0 | 4200 | 1800 | 3000 | 5 | 5
+row: 6 | 1 | NULL | 1800 | 2 | 6 | 6
+row: 7 | 2 | 7 | 1800 | 3000 | 7 | 7
+row: 8 | 3 | 3200 | NULL | 3000 | 8 | 8
+row: 9 | 4 | 4200 | 1800 | 2 | 9 | 9
+row: 10 | 0 | 4800 | 2700 | 3000 | 10 | 10
+row: 11 | 1 | 4800 | 2700 | 3000 | 11 | 11
+row: 12 | 2 | NULL | NULL | 2 | 12 | 12
+tag: SELECT 12
+
+=== #11 (line 20)
+select sum(pg_column_size(t)) < 40000 as t, sum(pg_column_size(v)) < 30000 as v from c2;
+--
+columns: t (bool 16) | v (bool 16)
+row: t | t
+tag: SELECT 1
+
+=== #12 (line 23)
+create table c3 (k jsonb, x text, id bigint, y text, l int);
+--
+tag: CREATE TABLE
+
+=== #13 (line 24)
+insert into c3 select k, t, id, t, length(t) from src where n > 2;
+--
+tag: INSERT 0 16
+
+=== #14 (line 25)
+select id, length(x), x = y, l, k ->> 'g' from c3 order by id;
+--
+columns: id (int8 20) | length (int4 23) | ?column? (bool 16) | l (int4 23) | ?column? (text 25)
+row: 3 | 4200 | t | 4200 | 3
+row: 4 | 4200 | t | 4200 | 4
+row: 8 | 3200 | t | 3200 | 8
+row: 9 | 4200 | t | 4200 | 9
+row: 13 | 8 | t | 8 | 13
+row: 14 | 3200 | t | 3200 | 14
+row: 18 | NULL | NULL | NULL | 18
+row: 19 | 8 | t | 8 | 19
+row: 23 | 4800 | t | 4800 | 23
+row: 24 | NULL | NULL | NULL | 24
+row: 28 | 4800 | t | 4800 | 28
+row: 29 | 4800 | t | 4800 | 29
+row: 33 | 4800 | t | 4800 | 33
+row: 34 | 4800 | t | 4800 | 34
+row: 38 | 3200 | t | 3200 | 38
+row: 39 | 4800 | t | 4800 | 39
+tag: SELECT 16
+
+=== #15 (line 26)
+insert into c3 (y, id, x) select v, id + 100, upper(t) from src where t like 'word%' and id < 20;
+--
+tag: INSERT 0 9
+
+=== #16 (line 27)
+select id, length(x), left(x, 10), length(y), left(y, 4), l from c3 where id > 100 order by id;
+--
+columns: id (int8 20) | length (int4 23) | left (text 25) | length (int4 23) | left (text 25) | l (int4 23)
+row: 103 | 4200 | WORD 3 WOR | 1800 | v3v3 | NULL
+row: 104 | 4200 | WORD 4 WOR | NULL | NULL | NULL
+row: 105 | 4200 | WORD 5 WOR | 1800 | v5v5 | NULL
+row: 109 | 4200 | WORD 9 WOR | 1800 | v9v9 | NULL
+row: 110 | 4800 | WORD 10 WO | 2700 | v10v | NULL
+row: 111 | 4800 | WORD 11 WO | 2700 | v11v | NULL
+row: 115 | 4800 | WORD 15 WO | 2700 | v15v | NULL
+row: 116 | 4800 | WORD 16 WO | NULL | NULL | NULL
+row: 117 | 4800 | WORD 17 WO | 2700 | v17v | NULL
+tag: SELECT 9
+
+=== #17 (line 28)
+insert into c3 (id, x) select id + 200, coalesce(t, 'none') from src where id < 8;
+--
+tag: INSERT 0 7
+
+=== #18 (line 29)
+select id, length(x), left(x, 12) from c3 where id > 200 order by id;
+--
+columns: id (int8 20) | length (int4 23) | left (text 25)
+row: 201 | 7 | short 1
+row: 202 | 3200 | d0fb963ff976
+row: 203 | 4200 | "word 3 word "
+row: 204 | 4200 | "word 4 word "
+row: 205 | 4200 | "word 5 word "
+row: 206 | 4 | none
+row: 207 | 7 | short 7
+tag: SELECT 7
+
+=== #19 (line 30)
+insert into c3 (id, x, y) select n + 300, a.t, b.t from src a join lateral (select t from src b where b.id = a.id + 1) b on true where a.id in (3, 9);
+--
+tag: INSERT 0 2
+
+=== #20 (line 31)
+select id, length(x), length(y) from c3 where id > 300 order by id;
+--
+columns: id (int8 20) | length (int4 23) | length (int4 23)
+row: 303 | 4200 | 4200
+row: 304 | 4200 | 4800
+tag: SELECT 2
+
+=== #21 (line 32)
+insert into c3 (id, x) select id + 400, t from src order by id desc limit 3;
+--
+tag: INSERT 0 3
+
+=== #22 (line 33)
+insert into c3 (id, x) select id + 500, t from src where id = 3 union all select id + 500, v from src where id = 5;
+--
+tag: INSERT 0 2
+
+=== #23 (line 34)
+insert into c3 (id, x) with s as (select * from src where id = 4) select id + 600, t from s;
+--
+tag: INSERT 0 1
+
+=== #24 (line 35)
+insert into c3 (id, x) select max(id) + 700, max(t) from src group by n;
+--
+tag: INSERT 0 5
+
+=== #25 (line 36)
+insert into c3 (id, x) select distinct 800, t from src where id = 3;
+--
+tag: INSERT 0 1
+
+=== #26 (line 37)
+select id, length(x), md5(x) from c3 where id > 400 order by id, x;
+--
+columns: id (int8 20) | length (int4 23) | md5 (text 25)
+row: 438 | 3200 | 90f96073d76a9e9722a1f2579160e0b5
+row: 439 | 4800 | 6fb6fed9f333a83bff8879565d7a26ab
+row: 440 | 4800 | 651de7cf0c32d39419ebfa0b69c012e0
+row: 503 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+row: 505 | 1800 | 8127170e3016bce21723c34c7d267469
+row: 604 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+row: 736 | 4800 | 0922ee67077ed4827d37e58ec278c1b7
+row: 737 | 4800 | fa9e5c7d55c203fa86acbf675c83accc
+row: 738 | 4800 | 369b2ff80b7f30b0d7cbf2aa9ac5a7d7
+row: 739 | 4200 | ae8fec0d191f824e0ea7ca51da2a6da3
+row: 740 | 4200 | bfeae938720f454677e546726e416f1b
+row: 800 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+tag: SELECT 12
+
+=== #27 (line 38)
+create table c4 (big, twice, other) as select t, t, id * 2 from src where id between 3 and 6;
+--
+tag: SELECT 4
+
+=== #28 (line 39)
+select length(big), big = twice, other from c4 order by other;
+--
+columns: length (int4 23) | ?column? (bool 16) | other (int4 23)
+row: 4200 | t | 6
+row: 4200 | t | 8
+row: 4200 | t | 10
+row: NULL | NULL | 12
+tag: SELECT 4
+
+=== #29 (line 40)
+create table c5 as select id, t from src with no data;
+--
+tag: CREATE TABLE AS
+
+=== #30 (line 41)
+create table if not exists c5 as select id, t from src;
+--
+notice: NOTICE 42P07 relation "c5" already exists, skipping
+tag: CREATE TABLE AS
+
+=== #31 (line 42)
+select count(*) from c5;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+
+=== #32 (line 45)
+create table l1 (id int, v varchar(5000));
+--
+tag: CREATE TABLE
+
+=== #33 (line 46)
+insert into l1 select id, v from src;
+--
+tag: INSERT 0 40
+
+=== #34 (line 47)
+insert into l1 select id, t from src where id = 3;
+--
+tag: INSERT 0 1
+
+=== #35 (line 48)
+create table l2 (id int, v varchar(1000));
+--
+tag: CREATE TABLE
+
+=== #36 (line 49)
+insert into l2 select id, v from src where id < 3;
+--
+ERROR 22001 value too long for type character varying(1000)
+
+=== #37 (line 50)
+insert into l2 select id, t from src where id in (1, 3);
+--
+ERROR 22001 value too long for type character varying(1000)
+
+=== #38 (line 51)
+insert into l2 select id, t from src where id in (1, 7);
+--
+tag: INSERT 0 2
+
+=== #39 (line 52)
+create table l3 (id int, v varchar(9000), x text);
+--
+tag: CREATE TABLE
+
+=== #40 (line 53)
+insert into l3 select id, v, v from src;
+--
+tag: INSERT 0 40
+
+=== #41 (line 54)
+create table l4 (id int, c char(4000));
+--
+tag: CREATE TABLE
+
+=== #42 (line 55)
+insert into l4 select id, v from src where id = 5;
+--
+tag: INSERT 0 1
+
+=== #43 (line 56)
+select (select md5(string_agg(v, ',' order by id)) from l1 where v like 'v%') = (select mv from src_sum), (select count(*) from l2), (select md5(string_agg(v, ',' order by id)) from l3) = (select mv from src_sum), (select count(*) from l3 where x is distinct from v), (select length(c) from l4);
+--
+columns: ?column? (bool 16) | count (int8 20) | ?column? (bool 16) | count (int8 20) | length (int4 23)
+row: t | 2 | t | 0 | 1800
+tag: SELECT 1
+
+=== #44 (line 59)
+create table q1 (id int primary key, t text not null, n int check (n < 4));
+--
+tag: CREATE TABLE
+
+=== #45 (line 60)
+insert into q1 select id, t, 0 from src;
+--
+ERROR 23502 null value in column "t" of relation "q1" violates not-null constraint
+
+=== #46 (line 61)
+insert into q1 select id, t, n from src where id % 6 = 3;
+--
+ERROR 23514 new row for relation "q1" violates check constraint "q1_n_check"
+
+=== #47 (line 62)
+insert into q1 select id % 3, t, 0 from src where id % 6 = 3;
+--
+ERROR 23505 duplicate key value violates unique constraint "q1_pkey" [DETAIL: Key (id)=(0) already exists.]
+
+=== #48 (line 63)
+insert into q1 select id, t, 0 from src where id % 6 in (1, 2, 3);
+--
+tag: INSERT 0 21
+
+=== #49 (line 64)
+select id, length(t), n from q1 order by id limit 5;
+--
+columns: id (int4 23) | length (int4 23) | n (int4 23)
+row: 1 | 7 | 0
+row: 2 | 3200 | 0
+row: 3 | 4200 | 0
+row: 7 | 7 | 0
+row: 8 | 3200 | 0
+tag: SELECT 5
+
+=== #50 (line 65)
+insert into q1 select id, t, 0 from src where id = 3;
+--
+ERROR 23505 duplicate key value violates unique constraint "q1_pkey" [DETAIL: Key (id)=(3) already exists.]
+
+=== #51 (line 66)
+insert into q1 select id, t, 0 from src where id = 3 on conflict (id) do update set t = q1.t || excluded.t returning id, length(t);
+--
+columns: id (int4 23) | length (int4 23)
+row: 3 | 8400
+tag: INSERT 0 1
+
+=== #52 (line 67)
+create table q2 (id int, t text check (length(t) < 5000));
+--
+tag: CREATE TABLE
+
+=== #53 (line 68)
+insert into q2 select id, t from src where id < 10;
+--
+tag: INSERT 0 9
+
+=== #54 (line 69)
+insert into q2 select id, t || t from src where id = 3;
+--
+ERROR 23514 new row for relation "q2" violates check constraint "q2_t_check"
+
+=== #55 (line 70)
+insert into q2 select 1, repeat(t, 2) from src where id = 9;
+--
+ERROR 23514 new row for relation "q2" violates check constraint "q2_t_check"
+
+=== #56 (line 71)
+select count(*), sum(length(t)) from q2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 9 | 23214
+tag: SELECT 1
+
+=== #57 (line 72)
+create table q3 (id serial, t text, len int generated always as (length(t)) stored);
+--
+tag: CREATE TABLE
+
+=== #58 (line 73)
+insert into q3 (t) select t from src where id < 6;
+--
+tag: INSERT 0 5
+
+=== #59 (line 74)
+select id, length(t), len from q3 order by id;
+--
+columns: id (int4 23) | length (int4 23) | len (int4 23)
+row: 1 | 7 | 7
+row: 2 | 3200 | 3200
+row: 3 | 4200 | 4200
+row: 4 | 4200 | 4200
+row: 5 | 4200 | 4200
+tag: SELECT 5
+
+=== #60 (line 75)
+create domain small_text as text check (length(value) < 4000);
+--
+tag: CREATE DOMAIN
+
+=== #61 (line 76)
+create table q4 (id int, t small_text);
+--
+tag: CREATE TABLE
+
+=== #62 (line 77)
+insert into q4 select id, t from src where id = 2;
+--
+tag: INSERT 0 1
+
+=== #63 (line 78)
+insert into q4 select id, t from src where id = 3;
+--
+ERROR 23514 value for domain small_text violates check constraint "small_text_check"
+
+=== #64 (line 79)
+insert into q1 (id, t) select id + 1000, t from src where id = 3 returning id, length(t), left(t, 8);
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 1003 | 4200 | word 3 w
+tag: INSERT 0 1
+
+=== #65 (line 82)
+create table i1 (id int primary key, t text, k jsonb);
+--
+tag: CREATE TABLE
+
+=== #66 (line 83)
+create index on i1 (md5(t));
+--
+tag: CREATE INDEX
+
+=== #67 (line 84)
+create index on i1 using gin (k);
+--
+tag: CREATE INDEX
+
+=== #68 (line 85)
+create index on i1 (id) where t like 'word 9%';
+--
+tag: CREATE INDEX
+
+=== #69 (line 86)
+insert into i1 select id, t, k from src;
+--
+tag: INSERT 0 40
+
+=== #70 (line 87)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #71 (line 88)
+select id from i1 where md5(t) = (select md5(t) from src where id = 11);
+--
+columns: id (int4 23)
+row: 11
+tag: SELECT 1
+
+=== #72 (line 89)
+select id from i1 where k @> '{"g": 17}';
+--
+columns: id (int4 23)
+row: 17
+tag: SELECT 1
+
+=== #73 (line 90)
+select id from i1 where t like 'word 9%' and id > 0;
+--
+columns: id (int4 23)
+row: 9
+tag: SELECT 1
+
+=== #74 (line 91)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #75 (line 92)
+create table g1 (id int references i1, t text);
+--
+tag: CREATE TABLE
+
+=== #76 (line 93)
+insert into g1 select id, t from src where id < 20;
+--
+tag: INSERT 0 19
+
+=== #77 (line 94)
+insert into g1 select id + 30, t from src where id between 8 and 12;
+--
+ERROR 23503 insert or update on table "g1" violates foreign key constraint "g1_id_fkey"
+
+=== #78 (line 95)
+select count(*), sum(length(t)) from g1;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 19 | 50430
+tag: SELECT 1
+
+=== #79 (line 96)
+create function shorten() returns trigger language plpgsql as $$ begin new.t := left(new.t, 9); return new; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #80 (line 97)
+create function tell() returns trigger language plpgsql as $$ begin raise notice '% %', tg_op, coalesce(length(new.t), -1); return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #81 (line 98)
+create function told() returns trigger language plpgsql as $$ begin raise notice '% %', tg_op, length(old.t); return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #82 (line 99)
+create function totals() returns trigger language plpgsql as $$ declare n bigint; begin select sum(length(t)) into n from changed; raise notice '% %', tg_op, n; return null; end $$;
+--
+tag: CREATE FUNCTION
+
+=== #83 (line 100)
+create table r1 (id int, t text);
+--
+tag: CREATE TABLE
+
+=== #84 (line 101)
+create trigger a before insert on r1 for each row execute function shorten();
+--
+tag: CREATE TRIGGER
+
+=== #85 (line 102)
+insert into r1 select id, t from src where id in (3, 4);
+--
+tag: INSERT 0 2
+
+=== #86 (line 103)
+drop trigger a on r1;
+--
+tag: DROP TRIGGER
+
+=== #87 (line 104)
+create trigger b after insert on r1 for each row execute function tell();
+--
+tag: CREATE TRIGGER
+
+=== #88 (line 105)
+insert into r1 select id, t from src where id in (3, 4, 6);
+--
+notice: NOTICE 00000 INSERT 4200
+notice: NOTICE 00000 INSERT 4200
+notice: NOTICE 00000 INSERT -1
+tag: INSERT 0 3
+
+=== #89 (line 106)
+drop trigger b on r1;
+--
+tag: DROP TRIGGER
+
+=== #90 (line 107)
+create trigger c after insert on r1 referencing new table as changed for each statement execute function totals();
+--
+tag: CREATE TRIGGER
+
+=== #91 (line 108)
+insert into r1 select id, t from src where id in (3, 4, 5);
+--
+notice: NOTICE 00000 INSERT 12600
+tag: INSERT 0 3
+
+=== #92 (line 109)
+select id, length(t) from r1 order by 1, 2;
+--
+columns: id (int4 23) | length (int4 23)
+row: 3 | 9
+row: 3 | 4200
+row: 3 | 4200
+row: 4 | 9
+row: 4 | 4200
+row: 4 | 4200
+row: 5 | 4200
+row: 6 | NULL
+tag: SELECT 8
+
+=== #93 (line 112)
+create table s1 (id int, t text);
+--
+tag: CREATE TABLE
+
+=== #94 (line 113)
+insert into s1 select id, t from src where id < 5;
+--
+tag: INSERT 0 4
+
+=== #95 (line 114)
+insert into s1 select id + 10, t from s1;
+--
+tag: INSERT 0 4
+
+=== #96 (line 115)
+insert into s1 select id + 20, t from s1 where t is not null;
+--
+tag: INSERT 0 8
+
+=== #97 (line 116)
+select id, length(t), md5(t) from s1 order by id;
+--
+columns: id (int4 23) | length (int4 23) | md5 (text 25)
+row: 1 | 7 | 20528f93fef8aae3c2592921f16467ac
+row: 2 | 3200 | db1238b9a6487116c7ffff61c96bbe7f
+row: 3 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+row: 4 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+row: 11 | 7 | 20528f93fef8aae3c2592921f16467ac
+row: 12 | 3200 | db1238b9a6487116c7ffff61c96bbe7f
+row: 13 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+row: 14 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+row: 21 | 7 | 20528f93fef8aae3c2592921f16467ac
+row: 22 | 3200 | db1238b9a6487116c7ffff61c96bbe7f
+row: 23 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+row: 24 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+row: 31 | 7 | 20528f93fef8aae3c2592921f16467ac
+row: 32 | 3200 | db1238b9a6487116c7ffff61c96bbe7f
+row: 33 | 4200 | 5ab82dcedec8c1a4ecb1be143b8bf5ae
+row: 34 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+tag: SELECT 16
+
+=== #98 (line 117)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #99 (line 118)
+insert into s1 values (100, repeat('own ', 900));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #100 (line 119)
+update s1 set t = repeat('new ', 800) where id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #101 (line 120)
+delete from s1 where id = 4;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #102 (line 121)
+insert into s1 select id + 200, t from s1 where id in (3, 4, 100);
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #103 (line 122)
+savepoint a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #104 (line 123)
+insert into s1 select id + 300, t from s1 where id = 100;
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #105 (line 124)
+rollback to a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #106 (line 125)
+create table s2 as select * from s1 where id > 50;
+--
+tag: SELECT 3
+transaction status: T
+
+=== #107 (line 126)
+insert into s2 select id + 1, t from s2;
+--
+tag: INSERT 0 3
+transaction status: T
+
+=== #108 (line 127)
+select id, length(t), left(t, 8) from s2 order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 100 | 3600 | "own own "
+row: 101 | 3600 | "own own "
+row: 203 | 3200 | "new new "
+row: 204 | 3200 | "new new "
+row: 300 | 3600 | "own own "
+row: 301 | 3600 | "own own "
+tag: SELECT 6
+transaction status: T
+
+=== #109 (line 128)
+commit;
+--
+tag: COMMIT
+
+=== #110 (line 129)
+select id, length(t), left(t, 8) from s1 where id > 50 or id < 5 order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 1 | 7 | short 1
+row: 2 | 3200 | d0fb963f
+row: 3 | 3200 | "new new "
+row: 100 | 3600 | "own own "
+row: 203 | 3200 | "new new "
+row: 300 | 3600 | "own own "
+tag: SELECT 6
+
+=== #111 (line 132)
+alter table s2 add column d text default repeat('default ', 700), add column e int default 5;
+--
+tag: ALTER TABLE
+
+=== #112 (line 133)
+insert into s2 values (900, 'x', repeat('given ', 700), 6), (901, 'y', null, 7);
+--
+tag: INSERT 0 2
+
+=== #113 (line 134)
+create table s3 as select * from s2;
+--
+tag: SELECT 8
+
+=== #114 (line 135)
+select id, length(t), length(d), left(d, 8), e from s3 order by id;
+--
+columns: id (int4 23) | length (int4 23) | length (int4 23) | left (text 25) | e (int4 23)
+row: 100 | 3600 | 5600 | "default " | 5
+row: 101 | 3600 | 5600 | "default " | 5
+row: 203 | 3200 | 5600 | "default " | 5
+row: 204 | 3200 | 5600 | "default " | 5
+row: 300 | 3600 | 5600 | "default " | 5
+row: 301 | 3600 | 5600 | "default " | 5
+row: 900 | 1 | 4200 | given gi | 6
+row: 901 | 1 | NULL | NULL | 7
+tag: SELECT 8
+
+=== #115 (line 136)
+create table s4 (d text, id int);
+--
+tag: CREATE TABLE
+
+=== #116 (line 137)
+insert into s4 select d, id from s2;
+--
+tag: INSERT 0 8
+
+=== #117 (line 138)
+select id, length(d), left(d, 8) from s4 order by id;
+--
+columns: id (int4 23) | length (int4 23) | left (text 25)
+row: 100 | 5600 | "default "
+row: 101 | 5600 | "default "
+row: 203 | 5600 | "default "
+row: 204 | 5600 | "default "
+row: 300 | 5600 | "default "
+row: 301 | 5600 | "default "
+row: 900 | 4200 | given gi
+row: 901 | NULL | NULL
+tag: SELECT 8
+
+=== #118 (line 139)
+alter table s4 drop column d;
+--
+tag: ALTER TABLE
+
+=== #119 (line 140)
+alter table s4 add column f text;
+--
+tag: ALTER TABLE
+
+=== #120 (line 141)
+insert into s4 select id + 1000, t from s2;
+--
+tag: INSERT 0 8
+
+=== #121 (line 142)
+select id, length(f) from s4 order by id;
+--
+columns: id (int4 23) | length (int4 23)
+row: 100 | NULL
+row: 101 | NULL
+row: 203 | NULL
+row: 204 | NULL
+row: 300 | NULL
+row: 301 | NULL
+row: 900 | NULL
+row: 901 | NULL
+row: 1100 | 3600
+row: 1101 | 3600
+row: 1203 | 3200
+row: 1204 | 3200
+row: 1300 | 3600
+row: 1301 | 3600
+row: 1900 | 1
+row: 1901 | 1
+tag: SELECT 16
+
+=== #122 (line 145)
+create table e1 (id int, t text, b bytea);
+--
+tag: CREATE TABLE
+
+=== #123 (line 146)
+alter table e1 alter column t set storage external;
+--
+tag: ALTER TABLE
+
+=== #124 (line 147)
+insert into e1 select id, t, b from src where id in (3, 4, 5);
+--
+tag: INSERT 0 3
+
+=== #125 (line 148)
+insert into e1 values (9, repeat('plain ', 1000), null);
+--
+tag: INSERT 0 1
+
+=== #126 (line 149)
+select id, case when id = 9 then pg_column_size(t) end, pg_column_size(t) < 1000 as t, pg_column_size(b) < 1000 as b from e1 order by id;
+--
+columns: id (int4 23) | case (int4 23) | t (bool 16) | b (bool 16)
+row: 3 | NULL | t | t
+row: 4 | NULL | t | t
+row: 5 | NULL | t | t
+row: 9 | 6000 | f | NULL
+tag: SELECT 4
+
+=== #127 (line 150)
+create table e2 (id int, t text);
+--
+tag: CREATE TABLE
+
+=== #128 (line 151)
+insert into e2 select id, t from e1;
+--
+tag: INSERT 0 4
+
+=== #129 (line 152)
+select id, pg_column_size(t) < 1000 from e2 order by id;
+--
+columns: id (int4 23) | ?column? (bool 16)
+row: 3 | t
+row: 4 | t
+row: 5 | t
+row: 9 | t
+tag: SELECT 4
+
+=== #130 (line 153)
+create table e3 as select * from e1;
+--
+tag: SELECT 4
+
+=== #131 (line 154)
+select id, pg_column_size(t) < 1000, length(t) from e3 order by id;
+--
+columns: id (int4 23) | ?column? (bool 16) | length (int4 23)
+row: 3 | t | 4200
+row: 4 | t | 4200
+row: 5 | t | 4200
+row: 9 | t | 6000
+tag: SELECT 4
+
+=== #132 (line 157)
+create table p1 (id int, t text) partition by range (id);
+--
+tag: CREATE TABLE
+
+=== #133 (line 158)
+create table p11 partition of p1 for values from (1) to (20);
+--
+tag: CREATE TABLE
+
+=== #134 (line 159)
+create table p12 partition of p1 for values from (20) to (100);
+--
+tag: CREATE TABLE
+
+=== #135 (line 160)
+insert into p1 select id, t from src;
+--
+tag: INSERT 0 40
+
+=== #136 (line 161)
+select tableoid::regclass, count(*), sum(length(t)) from p1 group by 1 order by 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: p11 | 19 | 50430
+row: p12 | 21 | 65624
+tag: SELECT 2
+
+=== #137 (line 162)
+create table p2 as select * from p1;
+--
+tag: SELECT 40
+
+=== #138 (line 163)
+insert into p12 select id + 40, t from p11;
+--
+tag: INSERT 0 19
+
+=== #139 (line 164)
+insert into p11 select id + 40, t from p11 where id < 5;
+--
+ERROR 23514 new row for relation "p11" violates partition constraint
+
+=== #140 (line 165)
+select (select sum(length(t)) from p2), (select sum(length(t)) from p1);
+--
+columns: sum (int8 20) | sum (int8 20)
+row: 116054 | 166484
+tag: SELECT 1
+
+=== #141 (line 166)
+create table h1 (extra int) inherits (s1);
+--
+tag: CREATE TABLE
+
+=== #142 (line 167)
+insert into h1 select id + 5000, t, 1 from src where id < 5;
+--
+tag: INSERT 0 4
+
+=== #143 (line 168)
+create table h2 as select * from s1 where id > 4000;
+--
+tag: SELECT 4
+
+=== #144 (line 169)
+create table h3 as select * from only s1 where id > 4000;
+--
+tag: SELECT 0
+
+=== #145 (line 170)
+select (select count(*) from h2), (select count(*) from h3), (select sum(length(t)) from h2);
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 4 | 0 | 11607
+tag: SELECT 1
+
+=== #146 (line 171)
+create temp table m1 as select id, t from src where id < 10;
+--
+tag: SELECT 9
+
+=== #147 (line 172)
+insert into m1 select id + 10, t from src where id < 10;
+--
+tag: INSERT 0 9
+
+=== #148 (line 173)
+create table m2 as select * from m1;
+--
+tag: SELECT 18
+
+=== #149 (line 174)
+select count(*), sum(length(t)) from m2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 18 | 46428
+tag: SELECT 1
+
+=== #150 (line 175)
+create view w1 as select id, t from src where n = 3;
+--
+tag: CREATE VIEW
+
+=== #151 (line 176)
+create table w2 as select * from w1;
+--
+tag: SELECT 8
+
+=== #152 (line 177)
+select count(*), sum(length(t)) from w2;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 8 | 25008
+tag: SELECT 1
+
+=== #153 (line 178)
+create materialized view w3 as select id, t, v from src where n < 3;
+--
+tag: SELECT 24
+
+=== #154 (line 179)
+create unique index on w3 (id);
+--
+tag: CREATE INDEX
+
+=== #155 (line 180)
+select count(*), sum(length(t)), md5(string_agg(v, ',' order by id)) from w3;
+--
+columns: count (int8 20) | sum (int8 20) | md5 (text 25)
+row: 24 | 65038 | 93982b1ae14bd4acbbf1c9a8befb3607
+tag: SELECT 1
+
+=== #156 (line 181)
+insert into src (id, n, t) values (41, 1, repeat('later ', 900));
+--
+tag: INSERT 0 1
+
+=== #157 (line 182)
+refresh materialized view w3;
+--
+tag: REFRESH MATERIALIZED VIEW
+
+=== #158 (line 183)
+select count(*), sum(length(t)), md5(string_agg(v, ',' order by id)) from w3;
+--
+columns: count (int8 20) | sum (int8 20) | md5 (text 25)
+row: 25 | 70438 | 93982b1ae14bd4acbbf1c9a8befb3607
+tag: SELECT 1
+
+=== #159 (line 184)
+delete from src where id = 41;
+--
+tag: DELETE 1
+
+=== #160 (line 185)
+refresh materialized view concurrently w3;
+--
+tag: REFRESH MATERIALIZED VIEW
+
+=== #161 (line 186)
+select count(*), sum(length(t)) from w3;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 24 | 65038
+tag: SELECT 1
+
+=== #162 (line 189)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #163 (line 190)
+delete from c1;
+--
+tag: DELETE 40
+transaction status: T
+
+=== #164 (line 191)
+select count(*) from c1;
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #165 (line 192)
+rollback;
+--
+tag: ROLLBACK
+
+=== #166 (line 193)
+select count(*), sum(length(t)) from c1;
+--
+columns: count (int8 20) | sum (int8 20)
+row: 40 | 116054
+tag: SELECT 1
+
+=== #167 (line 194)
+delete from c1 where n = 2;
+--
+tag: DELETE 8
+
+=== #168 (line 195)
+delete from c1 where t like 'word 9 %';
+--
+tag: DELETE 1
+
+=== #169 (line 196)
+delete from c1 using src where src.id = c1.id and src.t = c1.t and src.id < 12;
+--
+tag: DELETE 7
+
+=== #170 (line 197)
+delete from c1 where id in (select id from src where length(t) > 4000) returning id, length(t), length(v), left(k ->> 'list', 5);
+--
+columns: id (int4 23) | length (int4 23) | length (int4 23) | left (text 25)
+row: 15 | 4800 | 2700 | x15x1
+row: 16 | 4800 | NULL | x16x1
+row: 21 | 4800 | 2700 | x21x2
+row: 23 | 4800 | 2700 | x23x2
+row: 28 | 4800 | NULL | x28x2
+row: 29 | 4800 | 2700 | x29x2
+row: 33 | 4800 | 2700 | x33x3
+row: 34 | 4800 | 2700 | x34x3
+row: 35 | 4800 | 2700 | x35x3
+row: 39 | 4800 | 2700 | x39x3
+row: 40 | 4800 | NULL | x40x4
+tag: DELETE 11
+
+=== #171 (line 198)
+select id, length(t), length(v) from c1 order by id;
+--
+columns: id (int4 23) | length (int4 23) | length (int4 23)
+row: 6 | NULL | 1800
+row: 13 | 8 | 2700
+row: 14 | 3200 | 2700
+row: 18 | NULL | 2700
+row: 19 | 8 | 2700
+row: 20 | 3200 | NULL
+row: 24 | NULL | NULL
+row: 25 | 8 | 2700
+row: 26 | 3200 | 2700
+row: 30 | NULL | 2700
+row: 31 | 8 | 2700
+row: 36 | NULL | NULL
+row: 38 | 3200 | 2700
+tag: SELECT 13
+
+=== #172 (line 199)
+delete from i1 where id = 25;
+--
+tag: DELETE 1
+
+=== #173 (line 200)
+delete from i1 where id < 3;
+--
+ERROR 23503 update or delete on table "i1" violates foreign key constraint "g1_id_fkey" on table "g1"
+
+=== #174 (line 201)
+delete from g1 where id < 12;
+--
+tag: DELETE 11
+
+=== #175 (line 202)
+delete from i1 where id < 3;
+--
+tag: DELETE 2
+
+=== #176 (line 203)
+select count(*) from i1;
+--
+columns: count (int8 20)
+row: 37
+tag: SELECT 1
+
+=== #177 (line 204)
+set enable_seqscan = off;
+--
+tag: SET
+
+=== #178 (line 205)
+select id from i1 where md5(t) = (select md5(t) from src where id = 2);
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #179 (line 206)
+select id from i1 where k @> '{"g": 2}';
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #180 (line 207)
+reset enable_seqscan;
+--
+tag: RESET
+
+=== #181 (line 208)
+insert into i1 select id, t, k from src where id < 3;
+--
+tag: INSERT 0 2
+
+=== #182 (line 209)
+create table g2 (id int primary key, t text);
+--
+tag: CREATE TABLE
+
+=== #183 (line 210)
+create table g3 (id int references g2 on delete cascade, t text);
+--
+tag: CREATE TABLE
+
+=== #184 (line 211)
+insert into g2 select id, t from src;
+--
+tag: INSERT 0 40
+
+=== #185 (line 212)
+insert into g3 select id, t from src;
+--
+tag: INSERT 0 40
+
+=== #186 (line 213)
+delete from g2 where t like 'word%';
+--
+tag: DELETE 20
+
+=== #187 (line 214)
+select (select count(*) from g2), (select count(*) from g3), (select sum(length(t)) from g3);
+--
+columns: count (int8 20) | count (int8 20) | sum (int8 20)
+row: 20 | 20 | 22454
+tag: SELECT 1
+
+=== #188 (line 215)
+drop trigger c on r1;
+--
+tag: DROP TRIGGER
+
+=== #189 (line 216)
+create trigger d after delete on r1 for each row execute function told();
+--
+tag: CREATE TRIGGER
+
+=== #190 (line 217)
+delete from r1 where id = 4;
+--
+notice: NOTICE 00000 DELETE 9
+notice: NOTICE 00000 DELETE 4200
+notice: NOTICE 00000 DELETE 4200
+tag: DELETE 3
+
+=== #191 (line 218)
+drop trigger d on r1;
+--
+tag: DROP TRIGGER
+
+=== #192 (line 219)
+create trigger e after delete on r1 referencing old table as changed for each statement execute function totals();
+--
+tag: CREATE TRIGGER
+
+=== #193 (line 220)
+delete from r1;
+--
+notice: NOTICE 00000 DELETE 12609
+tag: DELETE 5
+
+=== #194 (line 221)
+delete from p1 where id between 15 and 25;
+--
+tag: DELETE 11
+
+=== #195 (line 222)
+delete from s1 where id > 4000;
+--
+tag: DELETE 4
+
+=== #196 (line 223)
+select (select count(*) from p1), (select count(*) from h1);
+--
+columns: count (int8 20) | count (int8 20)
+row: 48 | 0
+tag: SELECT 1
+
+=== #197 (line 224)
+drop view src_sum, w1;
+--
+tag: DROP VIEW
+
+=== #198 (line 225)
+drop materialized view w3;
+--
+tag: DROP MATERIALIZED VIEW
+
+=== #199 (line 226)
+drop table src, c1, c2, c3, c4, c5, l1, l2, l3, l4, q1, q2, q3, q4, g1, i1, r1, h1, s1, s2, s3, s4, e1, e2, e3, p1, p2, h2, h3, m1, m2, w2, g3, g2;
+--
+tag: DROP TABLE
+
+=== #200 (line 227)
+drop domain small_text;
+--
+tag: DROP DOMAIN
+
+=== #201 (line 228)
+drop function shorten, tell, told, totals;
+--
+tag: DROP FUNCTION

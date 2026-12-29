@@ -1,0 +1,726 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 4)
+-- setup
+drop table if exists lv, lv_copy, lv_plain, lv_part, lv_check, lv_kinds;
+--
+(setup: output not checked)
+
+=== #2 (line 5)
+create table lv (id int primary key, t text, v varchar(9000), b bytea, j json, k jsonb, n int default 0);
+--
+tag: CREATE TABLE
+
+=== #3 (line 6)
+insert into lv select g, repeat('word ' || g || ' ', 600), repeat('ab' || g, 700), decode(repeat('00ff' || lpad(to_hex(g), 2, '0'), 900), 'hex'),
+  ('{"a": [' || repeat(g || ', ', 900) || '1], "b":  2}')::json, ('{"a": [' || repeat(g || ', ', 900) || '1], "b": {"c": ' || g || '}}')::jsonb
+  from generate_series(1, 9) g;
+--
+tag: INSERT 0 9
+
+=== #4 (line 9)
+insert into lv values (10, null, null, null, null, null), (11, 'short', 'short', '\x01', '{}', '{}'), (12, repeat('é€', 1500), repeat('ü', 2500), '\x', '[1]', '[1]'),
+  (13, repeat('x', 1999), repeat('x', 2000), decode(repeat('41', 2001), 'hex'), '1', '1');
+--
+tag: INSERT 0 4
+
+=== #5 (line 11)
+select id, length(t), octet_length(t), length(v), octet_length(v), length(b), octet_length(b), t is null, n from lv order by id;
+--
+columns: id (int4 23) | length (int4 23) | octet_length (int4 23) | length (int4 23) | octet_length (int4 23) | length (int4 23) | octet_length (int4 23) | ?column? (bool 16) | n (int4 23)
+row: 1 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 2 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 3 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 4 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 5 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 6 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 7 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 8 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 9 | 4200 | 4200 | 2100 | 2100 | 2700 | 2700 | f | 0
+row: 10 | NULL | NULL | NULL | NULL | NULL | NULL | t | 0
+row: 11 | 5 | 5 | 5 | 5 | 1 | 1 | f | 0
+row: 12 | 3000 | 7500 | 2500 | 5000 | 0 | 0 | f | 0
+row: 13 | 1999 | 1999 | 2000 | 2000 | 2001 | 2001 | f | 0
+tag: SELECT 13
+
+=== #6 (line 12)
+select id, md5(t), md5(v), md5(b), md5(j::text), md5(k::text) from lv order by id;
+--
+columns: id (int4 23) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: 1 | 5e8bfb64e3350dc7cf7819cb5e6e8e71 | 1ba0773e472544df36025aa5e9d6c7dd | d9e3d8953f60bc5a3a457e17dfcb86d8 | c6fd8c31041ea0609452c10e0bd8e58f | 9a729f0c62bddc153cf47677c0b2fcfb
+row: 2 | 19c5939614d510c29eeff6bc4343d2f8 | 2f167aa85c26a399d0e97d2d7c261893 | 190e60ddcf6cdb2c0a56dec67b9770ce | e1d5de70ba005b404d2ddba96f634d32 | 4c4cdbe0f04cb336e6b853f8834017e7
+row: 3 | 5ab82dcedec8c1a4ecb1be143b8bf5ae | 65c57ebedd71e5142371f1bec67ff9a6 | 9718ba3675eacb7f99d73620db8cc196 | 9490b8de8a1c56fd1eb7cba7d03f318a | 4464134f159c90166c9a1d178051a392
+row: 4 | 1773a3c3c998d0bce1032cb3c76cf37c | 4a25f9a3e265eb5d34c15d04207b27dd | 680f346bd92ee423b5275b74a6e48e94 | e3c57c0271f56b32e5682e6ec0cae5c6 | 7cb264f79ca156cb7a0e95583e55f5de
+row: 5 | bfeae938720f454677e546726e416f1b | 85a22ab6f9b813752c0b9b3969fecf91 | 43a163ce3ebc440d458478b14015bf0b | b903d11281fc9fa914289fcbfca95309 | d98e545dbd7a80f70507c2987f6b5576
+row: 6 | c2395d508bdb79ea331bca4c52c504c5 | 6c909e6b12bde331199dbdfc2bfbc64d | 19076272521de830028c2479d61e60bc | 47e8959804cd64da558580a92ad28f80 | eb09c017d97822dccb0dc1500e4bf9fc
+row: 7 | 6b2451bdaf76702d27f6a60a354d14d2 | efeede24945eb3754582b1660e7a2396 | 81b07229b8210face4004a85bc956dff | f554352b65a0c17ba2df39cf97ec69d3 | 8173f823169c81da92538ec55b5f57e3
+row: 8 | d77b5f23430bd7096d8b616b2eba9a3e | 8df10c11eafe4f56c6c7508028d006d0 | 1dbb53625fd20c7c0c88392cd97b10fb | c232c814e54fc6acb805ac0628fcd62a | a4d5086e8503e4ebf2257553e7e31b64
+row: 9 | ae8fec0d191f824e0ea7ca51da2a6da3 | 480a860ef8b392677f6efb3a4e89e74c | ae97c147c4b6c19b268aaf0a56ea0ffd | d9507c54b4c7231162c1b4cf7e4b6327 | b21efd6ae56aa31afe210b3ccbc9164e
+row: 10 | NULL | NULL | NULL | NULL | NULL
+row: 11 | 4f09daa9d95bcb166a302407a0e0babe | 4f09daa9d95bcb166a302407a0e0babe | 55a54008ad1ba589aa210d2629c1df41 | 99914b932bd37a50b983c5e7c90ae93b | 99914b932bd37a50b983c5e7c90ae93b
+row: 12 | 2f17c63e56266a8bf829cc50423a9eb6 | 28516c0dace7e62826a1faa6cb760930 | d41d8cd98f00b204e9800998ecf8427e | 35dba5d75538a9bbe0b4da4422759a0e | 35dba5d75538a9bbe0b4da4422759a0e
+row: 13 | 8f14ba3ff95d05650733a1450e33ee58 | 6284398f25b31fbdd31e5c6cc04af9ad | ce96e89b798f9eb01ac6221273438d10 | c4ca4238a0b923820dcc509a6f75849b | c4ca4238a0b923820dcc509a6f75849b
+tag: SELECT 13
+
+=== #7 (line 13)
+select id, left(t, 12), right(v, 5), substr(b, 2, 4), k -> 'b', j ->> 'b', k #>> '{a,0}' from lv order by id;
+--
+columns: id (int4 23) | left (text 25) | right (text 25) | substr (bytea 17) | ?column? (? 3802) | ?column? (text 25) | ?column? (text 25)
+row: 1 | "word 1 word " | b1ab1 | "\\xff0100ff" | "{\"c\": 1}" | 2 | 1
+row: 2 | "word 2 word " | b2ab2 | "\\xff0200ff" | "{\"c\": 2}" | 2 | 2
+row: 3 | "word 3 word " | b3ab3 | "\\xff0300ff" | "{\"c\": 3}" | 2 | 3
+row: 4 | "word 4 word " | b4ab4 | "\\xff0400ff" | "{\"c\": 4}" | 2 | 4
+row: 5 | "word 5 word " | b5ab5 | "\\xff0500ff" | "{\"c\": 5}" | 2 | 5
+row: 6 | "word 6 word " | b6ab6 | "\\xff0600ff" | "{\"c\": 6}" | 2 | 6
+row: 7 | "word 7 word " | b7ab7 | "\\xff0700ff" | "{\"c\": 7}" | 2 | 7
+row: 8 | "word 8 word " | b8ab8 | "\\xff0800ff" | "{\"c\": 8}" | 2 | 8
+row: 9 | "word 9 word " | b9ab9 | "\\xff0900ff" | "{\"c\": 9}" | 2 | 9
+row: 10 | NULL | NULL | NULL | NULL | NULL | NULL
+row: 11 | short | short | "\\x" | NULL | NULL | NULL
+row: 12 | é€é€é€é€é€é€ | üüüüü | "\\x" | NULL | NULL | NULL
+row: 13 | xxxxxxxxxxxx | xxxxx | "\\x41414141" | NULL | NULL | NULL
+tag: SELECT 13
+
+=== #8 (line 14)
+select sum(length(t)), max(length(v)), min(octet_length(b)), count(t), count(*) filter (where t is null) from lv;
+--
+columns: sum (int8 20) | max (int4 23) | min (int4 23) | count (int8 20) | count (int8 20)
+row: 42804 | 2500 | 0 | 12 | 1
+tag: SELECT 1
+
+=== #9 (line 15)
+select id from lv where length(t) > 5000 order by id;
+--
+columns: id (int4 23)
+tag: SELECT 0
+
+=== #10 (line 16)
+select id from lv where t like '%word 3 %' order by id;
+--
+columns: id (int4 23)
+row: 3
+tag: SELECT 1
+
+=== #11 (line 17)
+select id from lv where t = repeat('word 4 ', 600) or v = repeat('ab5', 700) or b = decode(repeat('00ff06', 900), 'hex') order by id;
+--
+columns: id (int4 23)
+row: 4
+row: 5
+row: 6
+tag: SELECT 3
+
+=== #12 (line 18)
+select id from lv where k @> '{"b": {"c": 7}}' order by id;
+--
+columns: id (int4 23)
+row: 7
+tag: SELECT 1
+
+=== #13 (line 19)
+select count(distinct t), count(distinct v), count(distinct b), count(distinct k) from lv;
+--
+columns: count (int8 20) | count (int8 20) | count (int8 20) | count (int8 20)
+row: 12 | 12 | 12 | 12
+tag: SELECT 1
+
+=== #14 (line 20)
+select length(t), count(*) from lv group by t order by 1, 2;
+--
+columns: length (int4 23) | count (int8 20)
+row: 5 | 1
+row: 1999 | 1
+row: 3000 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: 4200 | 1
+row: NULL | 1
+tag: SELECT 13
+
+=== #15 (line 21)
+select md5(max(t)), md5(min(v)), md5(string_agg(t, ',' order by id)) from lv;
+--
+columns: md5 (text 25) | md5 (text 25) | md5 (text 25)
+row: 2f17c63e56266a8bf829cc50423a9eb6 | 1ba0773e472544df36025aa5e9d6c7dd | 4bb06b087ad933d426f036d6b402842e
+tag: SELECT 1
+
+=== #16 (line 22)
+select id from lv order by t desc nulls last, id;
+--
+columns: id (int4 23)
+row: 12
+row: 13
+row: 9
+row: 8
+row: 7
+row: 6
+row: 5
+row: 4
+row: 3
+row: 2
+row: 1
+row: 11
+row: 10
+tag: SELECT 13
+
+=== #17 (line 25)
+select a.id, b.id, length(a.t), octet_length(b.t) from lv a join lv b on a.t = b.t order by a.id;
+--
+columns: id (int4 23) | id (int4 23) | length (int4 23) | octet_length (int4 23)
+row: 1 | 1 | 4200 | 4200
+row: 2 | 2 | 4200 | 4200
+row: 3 | 3 | 4200 | 4200
+row: 4 | 4 | 4200 | 4200
+row: 5 | 5 | 4200 | 4200
+row: 6 | 6 | 4200 | 4200
+row: 7 | 7 | 4200 | 4200
+row: 8 | 8 | 4200 | 4200
+row: 9 | 9 | 4200 | 4200
+row: 11 | 11 | 5 | 5
+row: 12 | 12 | 3000 | 7500
+row: 13 | 13 | 1999 | 1999
+tag: SELECT 12
+
+=== #18 (line 26)
+select a.id, length(b.v), b.t is null from lv a left join lv b on b.id = a.id + 5 order by a.id;
+--
+columns: id (int4 23) | length (int4 23) | ?column? (bool 16)
+row: 1 | 2100 | f
+row: 2 | 2100 | f
+row: 3 | 2100 | f
+row: 4 | 2100 | f
+row: 5 | NULL | t
+row: 6 | 5 | f
+row: 7 | 2500 | f
+row: 8 | 2000 | f
+row: 9 | NULL | t
+row: 10 | NULL | t
+row: 11 | NULL | t
+row: 12 | NULL | t
+row: 13 | NULL | t
+tag: SELECT 13
+
+=== #19 (line 27)
+select id, (select length(x.t) from lv x where x.id = lv.id + 1) from lv order by id;
+--
+columns: id (int4 23) | length (int4 23)
+row: 1 | 4200
+row: 2 | 4200
+row: 3 | 4200
+row: 4 | 4200
+row: 5 | 4200
+row: 6 | 4200
+row: 7 | 4200
+row: 8 | 4200
+row: 9 | NULL
+row: 10 | 5
+row: 11 | 3000
+row: 12 | 1999
+row: 13 | NULL
+tag: SELECT 13
+
+=== #20 (line 30)
+update lv set n = id * 10 where id <> 5;
+--
+tag: UPDATE 12
+
+=== #21 (line 31)
+select id, n, md5(t), md5(k::text) from lv order by id;
+--
+columns: id (int4 23) | n (int4 23) | md5 (text 25) | md5 (text 25)
+row: 1 | 10 | 5e8bfb64e3350dc7cf7819cb5e6e8e71 | 9a729f0c62bddc153cf47677c0b2fcfb
+row: 2 | 20 | 19c5939614d510c29eeff6bc4343d2f8 | 4c4cdbe0f04cb336e6b853f8834017e7
+row: 3 | 30 | 5ab82dcedec8c1a4ecb1be143b8bf5ae | 4464134f159c90166c9a1d178051a392
+row: 4 | 40 | 1773a3c3c998d0bce1032cb3c76cf37c | 7cb264f79ca156cb7a0e95583e55f5de
+row: 5 | 0 | bfeae938720f454677e546726e416f1b | d98e545dbd7a80f70507c2987f6b5576
+row: 6 | 60 | c2395d508bdb79ea331bca4c52c504c5 | eb09c017d97822dccb0dc1500e4bf9fc
+row: 7 | 70 | 6b2451bdaf76702d27f6a60a354d14d2 | 8173f823169c81da92538ec55b5f57e3
+row: 8 | 80 | d77b5f23430bd7096d8b616b2eba9a3e | a4d5086e8503e4ebf2257553e7e31b64
+row: 9 | 90 | ae8fec0d191f824e0ea7ca51da2a6da3 | b21efd6ae56aa31afe210b3ccbc9164e
+row: 10 | 100 | NULL | NULL
+row: 11 | 110 | 4f09daa9d95bcb166a302407a0e0babe | 99914b932bd37a50b983c5e7c90ae93b
+row: 12 | 120 | 2f17c63e56266a8bf829cc50423a9eb6 | 35dba5d75538a9bbe0b4da4422759a0e
+row: 13 | 130 | 8f14ba3ff95d05650733a1450e33ee58 | c4ca4238a0b923820dcc509a6f75849b
+tag: SELECT 13
+
+=== #22 (line 32)
+update lv set t = t || '!' where id in (1, 10, 11);
+--
+tag: UPDATE 3
+
+=== #23 (line 33)
+update lv set v = null, b = b || '\xaa' where id = 2;
+--
+tag: UPDATE 1
+
+=== #24 (line 34)
+update lv set k = jsonb_set(k, '{b,c}', '70') where id = 7;
+--
+tag: UPDATE 1
+
+=== #25 (line 35)
+select id, length(t), right(t, 3), length(v), length(b), k -> 'b' from lv where id in (1, 2, 7, 10, 11) order by id;
+--
+columns: id (int4 23) | length (int4 23) | right (text 25) | length (int4 23) | length (int4 23) | ?column? (? 3802)
+row: 1 | 4201 | 1 ! | 2100 | 2700 | "{\"c\": 1}"
+row: 2 | 4200 | " 2 " | NULL | 2701 | "{\"c\": 2}"
+row: 7 | 4200 | " 7 " | 2100 | 2700 | "{\"c\": 70}"
+row: 10 | NULL | NULL | NULL | NULL | NULL
+row: 11 | 6 | rt! | 5 | 1 | NULL
+tag: SELECT 5
+
+=== #26 (line 36)
+update lv set id = id + 100, t = v, v = left(t, 9000) where id = 3 returning id, length(t), length(v), left(t, 6), left(v, 6);
+--
+columns: id (int4 23) | length (int4 23) | length (int4 23) | left (text 25) | left (text 25)
+row: 103 | 2100 | 4200 | ab3ab3 | word 3
+tag: UPDATE 1
+
+=== #27 (line 37)
+begin;
+--
+tag: BEGIN
+transaction status: T
+
+=== #28 (line 38)
+update lv set t = repeat('gone', 1000) where id = 4;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #29 (line 39)
+savepoint s;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #30 (line 40)
+delete from lv where id = 4;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #31 (line 41)
+select count(*) from lv where t = repeat('gone', 1000);
+--
+columns: count (int8 20)
+row: 0
+tag: SELECT 1
+transaction status: T
+
+=== #32 (line 42)
+rollback to s;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #33 (line 43)
+select length(t), left(t, 8) from lv where id = 4;
+--
+columns: length (int4 23) | left (text 25)
+row: 4000 | gonegone
+tag: SELECT 1
+transaction status: T
+
+=== #34 (line 44)
+rollback;
+--
+tag: ROLLBACK
+
+=== #35 (line 45)
+select length(t), left(t, 8) from lv where id = 4;
+--
+columns: length (int4 23) | left (text 25)
+row: 4200 | word 4 w
+tag: SELECT 1
+
+=== #36 (line 46)
+delete from lv where id = 6 returning id, length(t), md5(v), md5(b);
+--
+columns: id (int4 23) | length (int4 23) | md5 (text 25) | md5 (text 25)
+row: 6 | 4200 | 6c909e6b12bde331199dbdfc2bfbc64d | 19076272521de830028c2479d61e60bc
+tag: DELETE 1
+
+=== #37 (line 49)
+create table lv_check (id int not null, t text, n int check (n < 5), check (length(t) <> 4200));
+--
+tag: CREATE TABLE
+
+=== #38 (line 50)
+insert into lv_check select g, repeat('value' || g, 500), g from generate_series(1, 3) g;
+--
+tag: INSERT 0 3
+
+=== #39 (line 51)
+update lv_check set n = 9 where id = 2;
+--
+ERROR 23514 new row for relation "lv_check" violates check constraint "lv_check_n_check"
+
+=== #40 (line 52)
+update lv_check set id = null where id = 2;
+--
+ERROR 23502 null value in column "id" of relation "lv_check" violates not-null constraint
+
+=== #41 (line 53)
+update lv_check set t = repeat('abcdef', 700) where id = 2;
+--
+ERROR 23514 new row for relation "lv_check" violates check constraint "lv_check_t_check"
+
+=== #42 (line 54)
+insert into lv_check values (4, repeat('row', 1000), 7);
+--
+ERROR 23514 new row for relation "lv_check" violates check constraint "lv_check_n_check"
+
+=== #43 (line 55)
+alter table lv_check add check (n < 3);
+--
+ERROR 23514 check constraint "lv_check_n_check1" of relation "lv_check" is violated by some row
+
+=== #44 (line 56)
+update lv_check set n = n + 1 returning id, n, length(t);
+--
+columns: id (int4 23) | n (int4 23) | length (int4 23)
+row: 1 | 2 | 3000
+row: 2 | 3 | 3000
+row: 3 | 4 | 3000
+tag: UPDATE 3
+
+=== #45 (line 59)
+create index lv_length on lv (length(t));
+--
+tag: CREATE INDEX
+
+=== #46 (line 60)
+create index lv_md5 on lv (md5(t));
+--
+tag: CREATE INDEX
+
+=== #47 (line 61)
+create index lv_left on lv (left(t, 20)) where t is not null;
+--
+tag: CREATE INDEX
+
+=== #48 (line 62)
+select id from lv where md5(t) = md5(repeat('word 8 ', 600));
+--
+columns: id (int4 23)
+row: 8
+tag: SELECT 1
+
+=== #49 (line 63)
+select id from lv where length(t) = 1999;
+--
+columns: id (int4 23)
+row: 13
+tag: SELECT 1
+
+=== #50 (line 64)
+create table lv_kinds (t text primary key, b bytea unique);
+--
+tag: CREATE TABLE
+
+=== #51 (line 65)
+insert into lv_kinds values (repeat('key', 800), decode(repeat('0102', 1200), 'hex'));
+--
+tag: INSERT 0 1
+
+=== #52 (line 66)
+insert into lv_kinds values (repeat('key', 800), '\x00');
+--
+ERROR 23505 duplicate key value violates unique constraint "lv_kinds_pkey" [DETAIL: Key (t)=(keykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykeykey) already exists.]
+
+=== #53 (line 67)
+insert into lv_kinds values (repeat('key', 801), '\x00') on conflict (t) do nothing;
+--
+tag: INSERT 0 1
+
+=== #54 (line 68)
+insert into lv_kinds values (repeat('key', 800), '\x11') on conflict (t) do update set b = excluded.b returning length(t), b;
+--
+columns: length (int4 23) | b (bytea 17)
+row: 2400 | "\\x11"
+tag: INSERT 0 1
+
+=== #55 (line 69)
+select length(t), length(b) from lv_kinds where t = repeat('key', 800);
+--
+columns: length (int4 23) | length (int4 23)
+row: 2400 | 1
+tag: SELECT 1
+
+=== #56 (line 70)
+select length(t), length(b) from lv_kinds order by t;
+--
+columns: length (int4 23) | length (int4 23)
+row: 2400 | 1
+row: 2403 | 1
+tag: SELECT 2
+
+=== #57 (line 73)
+alter table lv_kinds add column d text default repeat('later', 1000), add column e int default 7;
+--
+tag: ALTER TABLE
+
+=== #58 (line 74)
+select length(t), length(d), d is null, md5(d), e from lv_kinds order by t;
+--
+columns: length (int4 23) | length (int4 23) | ?column? (bool 16) | md5 (text 25) | e (int4 23)
+row: 2400 | 5000 | f | dfd2b01c5d444837d63919d1648ba57e | 7
+row: 2403 | 5000 | f | dfd2b01c5d444837d63919d1648ba57e | 7
+tag: SELECT 2
+
+=== #59 (line 75)
+update lv_kinds set e = 8 where length(t) = 2403;
+--
+tag: UPDATE 1
+
+=== #60 (line 76)
+select length(t), length(d), md5(d), e from lv_kinds order by t;
+--
+columns: length (int4 23) | length (int4 23) | md5 (text 25) | e (int4 23)
+row: 2400 | 5000 | dfd2b01c5d444837d63919d1648ba57e | 7
+row: 2403 | 5000 | dfd2b01c5d444837d63919d1648ba57e | 8
+tag: SELECT 2
+
+=== #61 (line 77)
+alter table lv_kinds alter column d type varchar(6000);
+--
+tag: ALTER TABLE
+
+=== #62 (line 78)
+alter table lv_kinds alter column d type varchar(3000);
+--
+ERROR 22001 value too long for type character varying(3000)
+
+=== #63 (line 79)
+alter table lv_kinds drop column b;
+--
+tag: ALTER TABLE
+
+=== #64 (line 80)
+select length(t), length(d), e from lv_kinds order by t;
+--
+columns: length (int4 23) | length (int4 23) | e (int4 23)
+row: 2400 | 5000 | 7
+row: 2403 | 5000 | 8
+tag: SELECT 2
+
+=== #65 (line 81)
+create table lv_part (id int, t text) partition by range (id);
+--
+tag: CREATE TABLE
+
+=== #66 (line 82)
+create table lv_part1 (id int, t text);
+--
+tag: CREATE TABLE
+
+=== #67 (line 83)
+alter table lv_part attach partition lv_part1 for values from (1) to (6);
+--
+tag: ALTER TABLE
+
+=== #68 (line 84)
+create table lv_part2 partition of lv_part for values from (6) to (20);
+--
+tag: CREATE TABLE
+
+=== #69 (line 85)
+insert into lv_part select id, t from lv where id < 20;
+--
+tag: INSERT 0 11
+
+=== #70 (line 86)
+select tableoid::regclass, count(*), sum(length(t)) from lv_part group by 1 order by 1;
+--
+columns: tableoid (? 2205) | count (int8 20) | sum (int8 20)
+row: lv_part1 | 4 | 16801
+row: lv_part2 | 7 | 17605
+tag: SELECT 2
+
+=== #71 (line 87)
+update lv_part set id = id + 5 where id = 4;
+--
+tag: UPDATE 1
+
+=== #72 (line 88)
+select tableoid::regclass, id, length(t), md5(t) from lv_part order by id;
+--
+columns: tableoid (? 2205) | id (int4 23) | length (int4 23) | md5 (text 25)
+row: lv_part1 | 1 | 4201 | b8983fe0895225722669844f04fb59ac
+row: lv_part1 | 2 | 4200 | 19c5939614d510c29eeff6bc4343d2f8
+row: lv_part1 | 5 | 4200 | bfeae938720f454677e546726e416f1b
+row: lv_part2 | 7 | 4200 | 6b2451bdaf76702d27f6a60a354d14d2
+row: lv_part2 | 8 | 4200 | d77b5f23430bd7096d8b616b2eba9a3e
+row: lv_part2 | 9 | 4200 | ae8fec0d191f824e0ea7ca51da2a6da3
+row: lv_part2 | 9 | 4200 | 1773a3c3c998d0bce1032cb3c76cf37c
+row: lv_part2 | 10 | NULL | NULL
+row: lv_part2 | 11 | 6 | 102f5a4f724bf150f697065701bef427
+row: lv_part2 | 12 | 3000 | 2f17c63e56266a8bf829cc50423a9eb6
+row: lv_part2 | 13 | 1999 | 8f14ba3ff95d05650733a1450e33ee58
+tag: SELECT 11
+
+=== #73 (line 89)
+create table lv_copy as select * from lv;
+--
+tag: SELECT 12
+
+=== #74 (line 90)
+select count(*) from lv a join lv_copy c on c.id = a.id and c.t is not distinct from a.t and c.b is not distinct from a.b and c.k is not distinct from a.k;
+--
+columns: count (int8 20)
+row: 12
+tag: SELECT 1
+
+=== #75 (line 93)
+create table lv_plain (id int, t text, x text, b bytea, k jsonb);
+--
+tag: CREATE TABLE
+
+=== #76 (line 94)
+alter table lv_plain alter column x set storage external;
+--
+tag: ALTER TABLE
+
+=== #77 (line 95)
+alter table lv_plain alter column b set storage external;
+--
+tag: ALTER TABLE
+
+=== #78 (line 96)
+insert into lv_plain select g, repeat('packed ', 1000), repeat('plain ', 1000), decode(repeat('00ff', 3000), 'hex'), ('[' || repeat('17, ', 1500) || '1]')::jsonb from generate_series(1, 3) g;
+--
+tag: INSERT 0 3
+
+=== #79 (line 97)
+select id, pg_column_size(t) < 1000 as t, pg_column_size(x) as x, pg_column_size(b) as b, pg_column_size(t || '') as made, pg_column_size(k) < 8000 as k from lv_plain order by id;
+--
+columns: id (int4 23) | t (bool 16) | x (int4 23) | b (int4 23) | made (int4 23) | k (bool 16)
+row: 1 | t | 6000 | 6000 | 7004 | t
+row: 2 | t | 6000 | 6000 | 7004 | t
+row: 3 | t | 6000 | 6000 | 7004 | t
+tag: SELECT 3
+
+=== #80 (line 98)
+select sum(pg_column_size(t)) < 3000, sum(pg_column_size(x)), count(*) from lv_plain;
+--
+columns: ?column? (bool 16) | sum (int8 20) | count (int8 20)
+row: t | 18000 | 3
+tag: SELECT 1
+
+=== #81 (line 99)
+select pg_column_size(t) < 1000, count(*) from lv_plain group by t;
+--
+columns: ?column? (bool 16) | count (int8 20)
+row: t | 3
+tag: SELECT 1
+
+=== #82 (line 100)
+select p.id, pg_column_size(p.t) < 1000, q.id, pg_column_size(q.x) from lv_plain p left join lv_plain q on q.id = p.id + 1 order by p.id;
+--
+columns: id (int4 23) | ?column? (bool 16) | id (int4 23) | pg_column_size (int4 23)
+row: 1 | t | 2 | 6000
+row: 2 | t | 3 | 6000
+row: 3 | t | NULL | NULL
+tag: SELECT 3
+
+=== #83 (line 101)
+select id, (select pg_column_size(i.t) < 1000 from lv_plain i where i.id = o.id) from lv_plain o order by id;
+--
+columns: id (int4 23) | ?column? (bool 16)
+row: 1 | t
+row: 2 | t
+row: 3 | t
+tag: SELECT 3
+
+=== #84 (line 102)
+select s.id, s.size < 1000 from (select id, pg_column_size(t) as size from lv_plain) s order by 1;
+--
+columns: id (int4 23) | ?column? (bool 16)
+row: 1 | t
+row: 2 | t
+row: 3 | t
+tag: SELECT 3
+
+=== #85 (line 103)
+create view lv_sizes as select id, pg_column_size(t) < 1000 as small, pg_column_size(x) as x from lv_plain;
+--
+tag: CREATE VIEW
+
+=== #86 (line 104)
+select * from lv_sizes order by id;
+--
+columns: id (int4 23) | small (bool 16) | x (int4 23)
+row: 1 | t | 6000
+row: 2 | t | 6000
+row: 3 | t | 6000
+tag: SELECT 3
+
+=== #87 (line 105)
+select pg_get_viewdef('lv_sizes'::regclass);
+--
+columns: pg_get_viewdef (text 25)
+row: " SELECT id,\n    (pg_column_size(t) < 1000) AS small,\n    pg_column_size(x) AS x\n   FROM lv_plain;"
+tag: SELECT 1
+
+=== #88 (line 106)
+drop view lv_sizes;
+--
+tag: DROP VIEW
+
+=== #89 (line 107)
+update lv_plain set id = id + 10 where id = 1 returning id, pg_column_size(t) < 1000, pg_column_size(x);
+--
+columns: id (int4 23) | ?column? (bool 16) | pg_column_size (int4 23)
+row: 11 | t | 6000
+tag: UPDATE 1
+
+=== #90 (line 108)
+alter table lv_plain alter column t set storage external;
+--
+tag: ALTER TABLE
+
+=== #91 (line 109)
+update lv_plain set t = repeat('packed ', 1000) || 'x' where id = 2;
+--
+tag: UPDATE 1
+
+=== #92 (line 110)
+select id, pg_column_size(t) < 1000 as t from lv_plain order by id;
+--
+columns: id (int4 23) | t (bool 16)
+row: 2 | f
+row: 3 | t
+row: 11 | t
+tag: SELECT 3
+
+=== #93 (line 111)
+alter table lv_plain alter column t set storage extended;
+--
+tag: ALTER TABLE
+
+=== #94 (line 112)
+update lv_plain set t = t || 'y';
+--
+tag: UPDATE 3
+
+=== #95 (line 113)
+select id, pg_column_size(t) < 1000 as t, length(t) from lv_plain order by id;
+--
+columns: id (int4 23) | t (bool 16) | length (int4 23)
+row: 2 | t | 7002
+row: 3 | t | 7001
+row: 11 | t | 7001
+tag: SELECT 3
+
+=== #96 (line 114)
+drop table lv, lv_copy, lv_plain, lv_part, lv_check, lv_kinds;
+--
+tag: DROP TABLE

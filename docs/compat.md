@@ -157,7 +157,9 @@ Known differences, kept out of those files:
 | `view_definition` in `information_schema.views` for the system's views | the query | NULL |
 | `information_schema.table_privileges`, `column_privileges`, `table_constraints`, `key_column_usage`, `view_table_usage` | list the system catalogs too | list the user's relations only |
 | `SELECT` from `pg_config` by a role with `pg_read_all_data` | 42501 for its function | allowed |
-| `pg_column_size` | the bytes stored | the bytes that PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
+| `pg_column_size` | the bytes stored | for a [packed](store.md#packed-values) `text`, `varchar`, `bytea`, `json` or `jsonb` value of a table the bytes it takes, which differ a little from PostgreSQL's; for all others what PostgreSQL would need before compression, as rattleDB's rows are laid out differently |
+| `SET COMPRESSION` and `default_toast_compression` | choose pglz or lz4 | recorded only: there is one method |
+| Long values of other types, such as arrays, `xml` and `char(n)` | compressed | stored as they are |
 | More than 500 `UNION`s in a chain, 128 queries nested in each other, or nested expressions over 5,000 operators deep in total (long chains of AND or OR don't count) | accepted while its stack allows | 54001; a VALUES list has no such limit |
 | A select-list sub-query repeated through `GROUP BY`, `ORDER BY` or `WITH RECURSIVE`, nested until its copies hold more than 4,096 queries | accepted | 54001 |
 | `ALTER COLUMN TYPE` of a partitioned table's column that a foreign key references | changes both | 0A000 |

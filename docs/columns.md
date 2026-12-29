@@ -28,6 +28,9 @@ An array holds one of these, and which rows are NULL:
 | floating-point numbers | `double precision` |
 | the different texts, and which one each row has | `text`, `varchar`, `char(n)` |
 
+For `length(c)` and `octet_length(c)` of a text column there are arrays of
+lengths, which come from the rows without [unpacking](store.md#packed-values) long texts.
+
 There is none for other types, and none for a `numeric` column in a leaf that
 has a value with more than 16 places behind the point, or one that doesn't fit
 into 64 bits without the point.

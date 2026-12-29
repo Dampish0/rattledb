@@ -758,7 +758,7 @@ impl Txn {
             None => self.new_name()?,
         };
         let new = match row {
-            Some(row) => Some(Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?)),
+            Some(row) => Some(Arc::new(self.stamped_row(rel,row,old)?)),
             None => None,
         };
         self.append_private(Edit::Row(rel,old,new.clone().map(|v|(tid,v))),Change::Row(rel,tid,old.is_none(),new))?;
@@ -771,7 +771,7 @@ impl Txn {
     /// caller moves them when the address isn't the same any more.
     pub fn rewrite(&mut self,rel:u32,tid:Tid,row:&[Value],keys:Vec<(u32,Vec<Value>)>) -> Result<Tid,SqlError> {
         if !self.private.enabled || self.temp.contains(rel) { return self.update(rel,tid,row); }
-        let new = Arc::new(crate::codec::encode_stamped(row,self.row_xid()?)?);
+        let new = Arc::new(self.stamped_row(rel,row,Some(tid))?);
         self.append_private(Edit::Row(rel,Some(tid),Some((tid,new.clone()))),Change::Rewrite(rel,tid,new,keys))?;
         if !synthetic(tid) { Arc::make_mut(&mut self.private.touched).insert((rel,tid)); }
         Ok(tid)

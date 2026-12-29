@@ -18,6 +18,8 @@ pub struct Maker {
     keys: Vec<Plain>,
     /// How the store takes whole pages of them, if it does.
     layer: Option<store::Layer>,
+    /// See `Table::plain`.
+    plain: Vec<bool>,
 }
 
 /// An index of whole columns that has every row.
@@ -125,11 +127,11 @@ impl Maker {
             keys.push(Plain { oid: x.oid,columns: x.keys.clone(),spec: x.spec.clone(),clash: (x.unique(),x.extra.options.nulls_equal) });
         }
         let columns = table.columns.iter().map(|c| (c.max_length,c.small,c.not_null)).collect();
-        Ok(Some(Maker { columns,slots: slots.to_vec(),empty,keys,layer: None }))
+        Ok(Some(Maker { columns,slots: slots.to_vec(),empty,keys,layer: None,plain: table.plain() }))
     }
 
     pub fn start(&self) -> Ready {
-        Ready { rows: Rows::Flat(store::Flat::default()),keys: self.keys.iter().map(Keys::of).collect() }
+        Ready { rows: Rows::Flat(store::Flat::of(&self.plain)),keys: self.keys.iter().map(Keys::of).collect() }
     }
 
     /// Has long runs of rows become pages in the threads that make them.
