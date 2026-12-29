@@ -177,6 +177,12 @@ impl Engine {
         self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_image(prior,budget,csn,schema)
     }
 
+    /// The first snapshot of a database that is too large for an image: it
+    /// reads the store. No session may have private changes in it.
+    pub fn candidate_live(&mut self, budget: &Budget, csn: Csn, schema: u64) -> Result<Option<SnapshotGuard>,SqlError> {
+        self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.prepare_first_live(budget,csn,schema)
+    }
+
     /// What the installed transaction changed, for a `store::Draft`.
     pub fn take_changes(&mut self) -> Result<store::Changes,SqlError> {
         Ok(self.batch.get_mut().as_mut().ok_or_else(no_transaction)?.take_changes())

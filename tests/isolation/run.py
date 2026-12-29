@@ -2062,6 +2062,7 @@ def main():
     parser.add_argument("--database", default="rattledb")
     parser.add_argument("--only", default="", help="schedules whose name starts with this")
     parser.add_argument("--part", default="1/1", help="I/N: every Nth schedule from the Ith on, to run N parts side by side")
+    parser.add_argument("--most", type=int, default=40, help="give up after so many failed schedules")
     args = parser.parse_args()
     part, parts = map(int, args.part.split("/"))
     if not 1 <= part <= parts or args.record and parts > 1:
@@ -2097,7 +2098,7 @@ def main():
                     # All of them in one round; what a schedule left behind goes.
                     failed.append((name, *exc.args))
                     print("FAIL", *failed[-1], flush=True)
-                    if len(failed) == 40:
+                    if len(failed) == args.most:
                         break
                     for left in LEFTOVERS:
                         admin.query(left)

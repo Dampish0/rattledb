@@ -54,6 +54,19 @@ impl Published {
     /// for its sync. Then whoever reads rows has the lease.
     pub(super) fn is_vacant(&self) -> bool { self.image.is_none() && self.tail.iter().all(|next| next.image.is_none()) }
 
+    /// Drop a published snapshot that can't be read any more, as too much has
+    /// changed since. Whether there was one: then nobody may go by it.
+    pub(super) fn drop_lost(&mut self, limit: usize) -> bool {
+        if !self.image.as_ref().map_or(false, SnapshotGuard::is_lost) { return false; }
+        self.image = None;
+        // The next one is there if it only waits for its sync.
+        if self.is_vacant() {
+            let csn = self.csn;
+            self.attempted(&None, csn, true, limit);
+        }
+        true
+    }
+
     /// Whether commit `csn` is to try for an image again, though there is none
     /// to go on from.
     pub(super) fn is_due(&self, csn: Csn, budget: &Budget) -> bool {

@@ -97,6 +97,7 @@ impl Records<'_> {
         let (start, end) = self.db.wal.append_at(&Record::new(self.tx.xid, prev, before.logical()))?;
         self.tx.last = end;
         self.tx.steps.push(Step::page(start, prev, before));
+        self.tx.told(self.state)?;
         self.logged = true;
         Ok(())
     }
@@ -294,6 +295,7 @@ impl Txn {
             let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
             self.last = end;
             self.steps.push(Step::pairs(start, prev, Arc::new(undo), KeySource::Each(from)));
+            self.told(&s)?;
             s.active = Some((self.xid, self.last));
             if !whole && !tree.insert_run(pairs, &mut |r, n, op| crate::index::append(&db, &mut s, r, n, op))? { return Ok(false); }
         }

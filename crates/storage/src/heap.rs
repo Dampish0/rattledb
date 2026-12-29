@@ -758,6 +758,22 @@ impl Heap {
         Ok((n, slot))
     }
 
+    /// How many pages the file has.
+    pub fn pages(&self) -> Result<u32, SqlError> { self.pool.files().num_pages(self.rel) }
+
+    /// A copy of a page, if the file has it.
+    pub fn page(&self, n: u32) -> Result<Option<Box<Page>>, SqlError> {
+        if n >= self.pages()? { return Ok(None); }
+        Ok(Some(Box::new(*self.pool.pin_read(self.rel, n)?.page()?)))
+    }
+
+    /// Give `visit` the first `pages` pages in order, each as it is at some
+    /// time since the call, if that is worth threads that read ahead. Returns
+    /// whether it was. No page is pinned during a visit.
+    pub fn each_page(&self, pages: u32, visit: &mut dyn FnMut(u32, &Page) -> Result<(), SqlError>) -> Result<bool, SqlError> {
+        self.pool.each_ahead(self.rel, pages, visit)
+    }
+
     /// Visit rows in TID order. Release each pin before calling engine code.
     /// This is a page-by-page scan. M2's engine lock provides statement isolation.
     pub fn scan<F>(&self, mut row: F) -> Result<(), SqlError>

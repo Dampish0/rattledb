@@ -281,8 +281,12 @@ before it writes, so it reports a bad row only at the end. nextval is cluster-wi
 after rollback or crash. Transactions get their ID at the first write
 (txid_current, backend_xid). pg_locks and Lock wait events follow PostgreSQL's
 transactionid/tuple shape. A stale RR upgrade to serialized execution
-can still raise `40001` on unrelated changes. In a database that has outgrown
-its memory for snapshots and the scratch file, a REPEATABLE READ or SERIALIZABLE
+can still raise `40001` on unrelated changes. A database that has outgrown
+its memory for snapshots and the scratch file keeps only a limited amount of
+[old row versions](mvcc.md#snapshots-that-read-the-store): a REPEATABLE READ
+transaction that needs more gets `40001`, and a cursor `53200`. A transaction
+that exceeds its write-set allowance while others wait for its rows, or while
+another one does the same, can end in `40P01`. Until such a database has snapshots after a start, a REPEATABLE READ or SERIALIZABLE
 transaction that has waited for its client for more than 100 ms gets `40001` if
 others have committed meanwhile, and `DROP`, `ALTER` and `TRUNCATE` wait for
 open READ COMMITTED transactions, whatever tables those have read

@@ -70,6 +70,8 @@ pub mod running;
 mod steps;
 pub use sequence::{Change as SequenceChange, Counter, Sequencer};
 pub use steps::Steps;
+mod live;
+use live::Space;
 mod snapshot;
 pub use snapshot::{Budget, ChangeBatch, Changes, CommandId, Csn, Draft, Edit, First, Found, Made, Piece, Reader, RowId, Seen, Sight, SnapshotGuard, TransactionId};
 mod temp;
@@ -82,6 +84,8 @@ pub use temp::{Temporary, TEMPORARY_OIDS};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]
@@ -144,6 +148,9 @@ const DISTANCE: u64 = 1024 * 1024 * 1024;
 /// Recovery has at least this many pages in memory, 8 MiB, however small the
 /// pool is to be. No client uses any then.
 const RESTORED: usize = 1024;
+/// How often to look, a millisecond apart, whether nobody reads a page of a
+/// file any more that goes.
+const PATIENCE: usize = 500;
 
 /// Segment size must remain fixed for the life of a cluster. A zero
 /// checkpoint threshold selects explicit checkpoints only.
@@ -210,6 +217,8 @@ struct State {
     stalled: usize,
     /// Where the system heap's rows are, once something asked.
     entries: Option<entries::Entries>,
+    /// What the snapshots share that read the store itself, by database (live).
+    lives: BTreeMap<u32, std::sync::Weak<Space>>,
 }
 
 struct Shared {
@@ -267,8 +276,26 @@ impl Shared {
     /// Remove a relation's file. Startup removes it again if a power loss
     /// brings it back, so nothing waits for the disk here.
     fn unlink(&self, rel: u32) -> Result<(), SqlError> {
+        // Whoever still reads a page of it for a snapshot finds out next that
+        // it is no more, and doesn't wait for anything meanwhile.
+        for _ in 0..PATIENCE {
+            match self.pool.discard_relation(rel) {
+                Err(e) if e.code == "55006" => std::thread::sleep(std::time::Duration::from_millis(1)),
+                done => { done?; return self.pool.files().drop_relation(rel); }
+            }
+        }
         self.pool.discard_relation(rel)?;
         self.pool.files().drop_relation(rel)
+    }
+}
+
+impl State {
+    /// Who has to know what the database's writer changes, if there is anyone.
+    fn live(&self, space: u32) -> Option<Arc<Space>> { self.lives.get(&space)?.upgrade() }
+
+    /// The file is about to go. Snapshots can't read it any more.
+    fn part_with(&self, phys: u32) {
+        for space in self.lives.values() { if let Some(space) = space.upgrade() { space.part_with(phys); } }
     }
 }
 
@@ -361,7 +388,7 @@ impl Store {
         pool.set_redo_lsn(report.end_lsn);
         let (heaps, names, fills) = registry(&pool, &mut present, next_rel, &BTreeMap::new())?;
         let state = State { trees: BTreeMap::new(), horizon: report.end_lsn, heaps, names, fills, next_rel, active: None,
-            replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None };
+            replica: received.is_some(), eligible: None, behind: false, touched: None, failed: false, checkpoint: report.end_lsn, base: report.end_lsn, dirty: BTreeMap::new(), written: None, counters: BTreeMap::new(), settled: false, tending: false, stalled: 0, entries: None, lives: BTreeMap::new() };
         let store = Store { inner: Arc::new(Shared {
             dir: dir.to_string(), options, managed, pool, wal, gate, state: Mutex::new(state),
             available: Condvar::new(), checkpointer: Mutex::new(()), redo: AtomicU64::new(control.map_or(0, |c| c.redo_lsn)), pruned: AtomicU64::new(0), attended: AtomicBool::new(false), packs: AtomicBool::new(false), created: control.is_none(),

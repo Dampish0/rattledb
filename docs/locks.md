@@ -246,7 +246,9 @@ of the cluster waits for them:
   below), such as an UPDATE of all rows of a
   table too large for it;
 - DDL in a DO or CALL outside a transaction block that contains COMMIT or ROLLBACK;
-- any write while the server has no [snapshot image](mvcc.md) in memory.
+- any write while the server has no [snapshot](mvcc.md) of the database, neither an
+  image in memory nor [one that reads the store](mvcc.md#snapshots-that-read-the-store);
+- in a database whose snapshots read the store, also all DDL and TRUNCATE.
 
 ### Code that writes
 
@@ -407,7 +409,7 @@ until everybody can see its rows. The other way round, whoever gets a strong
 lock, or an advisory one, may count on the rows of those who had it before. Its
 next statement in READ COMMITTED sees them, settled or not.
 
-In a database [without an image](mvcc.md#commits-without-an-image) only the
+In a database that works [one at a time](mvcc.md#one-at-a-time) only the
 place among the writers goes early, and with it the store. Its rows have no locks
 there, and all other locks stay until the commit is on disk.
 

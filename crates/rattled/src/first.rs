@@ -324,7 +324,8 @@ impl Shared {
     }
 
     /// Publish the image that `first` leads to, or one read from the store
-    /// without it, or none unless `attempt`. Runs under the lease.
+    /// without it if this is an `attempt`, or else a snapshot that reads the
+    /// store. Runs under the lease.
     fn reveal_first(&self, space: &Space, first: Option<First>, attempt: bool) -> Result<(), SqlError> {
         let (mut db, csn, version) = {
             let root = space.lock();
@@ -335,6 +336,13 @@ impl Shared {
             let first = first.map(|first| first.finish(&space.store)).transpose()?;
             db.begin_batch()?;
             image = image_or_none(db.candidate(first.as_ref(), &space.budget, csn, version));
+            db.end_batch(true)?;
+        }
+        if image.is_none() {
+            // A database that is too large gets a snapshot that reads the
+            // store. Nobody has written privately without an image.
+            db.begin_batch()?;
+            image = image_or_none(db.candidate_live(&space.budget, csn, version));
             db.end_batch(true)?;
         }
         if let Some(view) = &mut image { view.seal(self.store.durable()?)?; }

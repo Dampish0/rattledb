@@ -124,7 +124,7 @@ impl Txn {
     /// counts as reading all of them.
     pub fn twigs(&self, rel: u32) -> Result<Option<Twigs>,SqlError> {
         if self.temp.contains(rel) || self.part.is_some() { return Ok(None); }
-        let Some(view) = self.sight(rel)? else { return Ok(None); };
+        let Some(view) = self.sight(rel)?.filter(|view| !view.is_live()) else { return Ok(None); };
         self.read_relation(rel)?;
         Ok(Some(Twigs { view: view.clone(),rel }))
     }
@@ -165,7 +165,7 @@ impl Txn {
     fn stretched<F>(&self, rel: u32, wanted: &[usize], haste: Haste, whole: &mut dyn FnMut(&Whole) -> Result<bool,SqlError>, mut visit: F) -> Result<bool,SqlError>
     where F: FnMut(&mut Batch) -> Result<bool,SqlError> {
         if self.temp.contains(rel) { return Ok(false); }
-        let Some(view) = self.sight(rel)? else { return Ok(false); };
+        let Some(view) = self.sight(rel)?.filter(|view| !view.is_live()) else { return Ok(false); };
         self.read_relation(rel)?;
         let (part,of) = self.part.unwrap_or((0,1));
         view.runs(rel,part,of,wanted,haste,whole,|run| visit(&mut Batch { run,open: None }))?;

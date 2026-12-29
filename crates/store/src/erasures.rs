@@ -188,7 +188,7 @@ impl Txn {
     /// rising order. None if nobody else can lock any.
     pub fn wanted(&self, rel: u32, tids: &[Tid]) -> Result<Option<Wanted>, SqlError> {
         let (Some(_), Some(view)) = (&self.locks, self.sight(rel)?) else { return Ok(None); };
-        if tids.is_empty() || self.temp.contains(rel) || self.alone(rel) { return Ok(None); }
+        if tids.is_empty() || view.is_live() || self.temp.contains(rel) || self.alone(rel) { return Ok(None); }
         let slots = slots_of(view, rel, &Marks::of(tids)?, tids.len())?;
         Ok(Some(Wanted { rel, generation: view.identity(rel, 0).generation, slots }))
     }

@@ -110,11 +110,15 @@ snapshot pool and its scratch file together, readers and writers don't wait
 for each other.** It is fastest when the data in use fits in the pool; the
 rest is read back from the file, which is in the data directory and takes
 disk space only when it is needed. A database that has outgrown both is read
-through the buffer pool. There, statements that read or write rows [take
-turns](mvcc.md#without-an-image), a transaction that has written holds up all
-others until it ends (not for the sync of its log, which many commits share), and
-so does `pg_dump`. A REPEATABLE READ transaction that
-pauses for more than 100 ms beside writers fails with `40001`. Give the pool
+through the buffer pool. Readers and writers don't wait for each other there
+either, but the row versions that open snapshots still need have [a quarter of
+the snapshot pool](mvcc.md#snapshots-that-read-the-store), so a long REPEATABLE
+READ transaction beside many writes can fail with `40001`. Changes of
+definitions and very large transactions wait for all others that have written,
+and hold them up until they end, [some of them readers
+too](mvcc.md#snapshots-that-read-the-store). After a start, until somebody commits
+while nobody else writes, [all take turns](mvcc.md#one-at-a-time): a transaction
+that has written holds up all others until it ends, and so does `pg_dump`. Give the pool
 more than the size of the data in use, and the file room for the rest, but no
 more than the disk can spare: the tables and the log need room to grow. A row takes
 80 to 100 bytes beside its values, and about 45 for each index with a short

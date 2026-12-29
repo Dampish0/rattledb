@@ -163,6 +163,7 @@ impl Txn {
     /// this transaction has no address yet that locks and leaves go by.
     pub fn takes_renewal(&self, rel: u32) -> bool {
         self.gathers(rel) && self.private_writer() && !self.has_new_rows()
+            && !self.snapshot.as_ref().map_or(false, crate::SnapshotGuard::is_live)
     }
 
     /// Lock rows of the view, from the `from`th on, up to the first that
@@ -173,12 +174,11 @@ impl Txn {
         let (Some(l), Some(view)) = (&self.locks, self.sight(rel)?) else { return Ok(tids.len()); };
         if self.temp.contains(rel) || self.alone(rel) { return Ok(tids.len()); }
         self.assign_xid()?;
-        let mut finder = view.pages(rel).ok_or_else(corrupt)?.finder();
         let mut n = from;
         while let Some(some) = tids.get(n..).map(|t| t.get(..TOGETHER).unwrap_or(t)).filter(|t| !t.is_empty()) {
             let mut rows = Vec::with_capacity(some.len());
             for tid in some {
-                let slot = finder.seek(tid)?.ok_or_else(corrupt)?.1.0;
+                let (slot, _) = view.mark(rel, *tid)?.ok_or_else(corrupt)?;
                 let id = view.identity(rel, slot);
                 rows.push(Resource::Row(rel, id.generation, id.slot));
             }
@@ -395,6 +395,7 @@ impl Txn {
                 logged = true;
                 self.last = end;
                 self.steps.push(Step::page(start, prev, before));
+                self.told(&s)?;
             }
             let mut end = 0;
             for op in ops {

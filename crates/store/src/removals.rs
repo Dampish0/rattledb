@@ -90,6 +90,7 @@ impl Txn {
             let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: undo.clone() }))?;
             self.last = end;
             self.steps.push(Step::pair(start, prev, undo));
+            self.told(&s)?;
             s.active = Some((self.xid, self.last));
             keys.push(pair.bytes());
         }
@@ -125,6 +126,7 @@ impl Txn {
                 logged = true;
                 self.last = end;
                 self.steps.push(Step::page(start, prev, before));
+                self.told(&s)?;
             }
             let mut end = 0;
             for op in ops {

@@ -375,7 +375,7 @@ impl Txn {
 
     /// The entries of an index for the new addresses.
     fn carry(&self, index: u32, places: &Places, helpers: usize, check: &mut dyn FnMut() -> Result<(), SqlError>) -> Result<Keys, SqlError> {
-        if let Some(view) = self.sight(index)? {
+        if let Some(view) = self.sight(index)?.filter(|view| !view.is_live()) {
             let pages = view.entries(index).ok_or_else(corrupt)?;
             let of = helpers.min(pages.count() / SHARE).saturating_add(1);
             let mut jobs = Vec::with_capacity(of);

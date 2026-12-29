@@ -46,6 +46,12 @@ impl Before {
         Ok(Before { rel, tid, slots, row, run: None })
     }
 
+    /// How many slots the page had.
+    pub fn slots(&self) -> u16 { self.slots }
+
+    /// Of a run of new rows: which of the slots that the page had they took.
+    pub fn used(&self) -> Option<&[u16]> { self.run.as_deref() }
+
     /// The tuple that was there.
     pub fn row(&self) -> Option<&[u8]> { self.row.as_deref() }
 
