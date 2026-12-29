@@ -40,10 +40,13 @@ fn get_bytes<'a>(input: &mut Input<'a>) -> Result<&'a [u8], SqlError> {
 fn get_tid(input: &mut Input<'_>) -> Result<Tid, SqlError> { Ok((input.word()?, input.short()?)) }
 
 /// The record has no form of its own for an update that keeps keys. It takes
-/// the entries out and puts them back in, wherever the row is by then.
+/// the entries out and puts them back in, wherever the row is by then. Rows
+/// that go together are in it one by one.
 fn spell_out(command: CommandId, change: &Change, log: &mut Vec<(CommandId, Change)>) -> Result<(), SqlError> {
     if let Change::Renew(rel, new) = change {
         for change in new.singly(*rel)? { spell_one(command, &change, log); }
+    } else if let Change::Erase(_, gone) = change {
+        for change in gone.singly()? { log.push((command, change)); }
     } else { spell_one(command, change, log); }
     Ok(())
 }
@@ -72,7 +75,7 @@ fn put_change(out: &mut Vec<u8>, change: &Change) -> Result<(), SqlError> {
             put_tid(out, *tid);
             put_bytes(out, &encode_row(key)?)?;
         }
-        Change::Rewrite(..) | Change::Renew(..) | Change::Block(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
+        Change::Rewrite(..) | Change::Renew(..) | Change::Erase(..) | Change::Block(..) | Change::Create(..) | Change::Fill(..) | Change::Drop(_) | Change::Clear(_) | Change::Refill(..)
             | Change::Define(..) | Change::Filled(..) => return Err(SqlError::new("0A000",
             "cannot PREPARE a transaction that has changed definitions".to_string())),
     }

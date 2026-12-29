@@ -62,6 +62,8 @@ pub enum Edit {
     /// New versions of many rows, whose places and keys stay. Only private
     /// sets hold this.
     Renew(u32, Arc<crate::Renewal>),
+    /// Many rows go, with their entries in all indexes. Only private sets hold this.
+    Erase(u32, Arc<crate::Erasure>),
     /// All rows of a heap that has just been cleared. Only private sets hold this.
     Block(u32, Arc<crate::Block>),
     /// A new empty heap, or a new empty index. Only private sets hold this
@@ -88,7 +90,7 @@ pub enum Edit {
 
 impl Edit {
     pub(crate) fn relation(&self) -> u32 {
-        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Block(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
+        match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Erase(r,_) | Edit::Block(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
             | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Filled(r,_) | Edit::Define(r,..) => *r }
     }
 }
@@ -314,6 +316,7 @@ impl Image {
                 self.bytes = self.bytes.checked_sub(old).ok_or_else(corrupt)?;
                 self.charge(weight,limit)?;
             }
+            Edit::Erase(rel,gone) => self.erase(*rel,gone,limit)?,
             Edit::Block(rel,new) => {
                 let mut parts = new.parts().to_vec();
                 for part in &mut parts {
@@ -380,6 +383,39 @@ impl Image {
             Edit::Load(..) | Edit::Relay(..) => return Err(corrupt()),
         }
         Ok(())
+    }
+
+    /// Drop these rows, and what leads to them from the indexes.
+    fn erase(&mut self, rel: u32, gone: &crate::Erasure, limit: usize) -> Result<(),SqlError> {
+        for index in gone.indexes() { self.touch(index); }
+        let mut pairs = Vec::new();
+        for index in gone.indexes() { pairs.push(&self.indexes.get(&index).ok_or_else(corrupt)?.pairs); }
+        let mut rows = Vec::new();
+        let mut entries: Vec<Vec<_>> = pairs.iter().map(|_| Vec::new()).collect();
+        for (some,others) in gone.thin(self.rows.get(&rel).ok_or_else(corrupt)?,&pairs,&self.home)? {
+            rows.push(some);
+            for (all,left) in entries.iter_mut().zip(others) { all.push(left); }
+        }
+        drop(pairs);
+        let (mut count,mut weight) = (0usize,0usize);
+        for part in &rows {
+            count = count.saturating_add(part.count);
+            weight = weight.saturating_add(part.weight);
+        }
+        // Each row was there, and each index had it once.
+        if count != gone.count() { return Err(corrupt()); }
+        self.rows.get_mut(&rel).ok_or_else(corrupt)?.rejoin(rows,&self.home)?;
+        for (index,parts) in gone.indexes().zip(entries) {
+            let mut count = 0usize;
+            for part in &parts {
+                count = count.saturating_add(part.count);
+                weight = weight.saturating_add(part.weight);
+            }
+            if count != gone.count() { return Err(corrupt()); }
+            self.indexes.get_mut(&index).ok_or_else(corrupt)?.pairs.rejoin(parts,&self.home)?;
+        }
+        self.bytes = self.bytes.checked_sub(weight).ok_or_else(corrupt)?;
+        self.charge(0,limit)
     }
 
     /// Take in new rows with their pairs, as `apply_all` does with `known`.

@@ -9,6 +9,10 @@ mod light;
 use light::{heavy,light,Light};
 mod single;
 use single::{single,Single,Taken};
+mod spans;
+pub use spans::Claim;
+pub(crate) use spans::Scope;
+use spans::{Span,Spans};
 
 #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
 pub enum Resource {
@@ -599,7 +603,7 @@ impl Manager {
 
     /// Everything of `pid`, which has left its own list already: `held`.
     fn release_all(&self,pid:u32,held:light::Held,committed:bool) {
-        let rows = self.free(pid,held.rows);
+        let rows = self.free(pid,held.rows,&held.spans);
         if held.common || !rows.is_empty() || held.noted.iter().any(|n| n.moved) {
             let mut state = self.lock();
             state.later = Some(Vec::new());
@@ -616,9 +620,26 @@ impl Manager {
 
     /// Release these locks on rows and keys, but for those that are in the
     /// common table, which are returned.
-    fn free(&self,pid:u32,mut rows:Vec<light::RowGrant>) -> Vec<light::RowGrant> {
+    fn free(&self,pid:u32,mut rows:Vec<light::RowGrant>,spans:&[(Arc<Span>,usize)]) -> Vec<light::RowGrant> {
         rows.retain(|(r,mode,_)| self.single.free(pid,r,*mode));
+        for (span,at) in spans { rows.extend(self.single.spans.free(span).into_iter().map(|r| (r,UPDATE,*at))); }
         rows
+    }
+
+    /// Have the locks of `pid` on many rows or keys one by one, as `held` lists
+    /// them and a stand-in takes them over.
+    pub fn unfold(&self,pid:u32) -> Result<(),SqlError> {
+        let spans = self.light.spans_of(pid);
+        for (span,_) in &spans {
+            let all = span.list()?;
+            // Whoever wants one meanwhile finds both.
+            for r in &all { self.single.unfold(pid,r); }
+            self.light.rows(pid,all,UPDATE);
+        }
+        self.light.unspanned(pid);
+        // What the common table has of them is in the list now.
+        for (span,_) in &spans { self.single.spans.free(span); }
+        Ok(())
     }
 
     /// Sessions with a transaction ID, as pg_locks reports them.
@@ -640,7 +661,7 @@ impl Manager {
     /// may have others.
     fn back(&self,pid:u32,mark:usize) -> Option<MutexGuard<'_,State>> {
         let gone = self.light.back(pid,mark);
-        let rows = self.free(pid,gone.rows);
+        let rows = self.free(pid,gone.rows,&gone.spans);
         if !gone.common && rows.is_empty() && !gone.noted.iter().any(|n| n.moved) { return None; }
         let mut state = self.lock();
         state.release_noted(pid,&gone.noted);
@@ -865,6 +886,14 @@ impl Client {
         }
         if !taken.is_empty() { self.manager.light.rows(self.pid,taken,mode); }
         n
+    }
+
+    /// Take a lock on many rows or keys at once, unless somebody else has or
+    /// awaits one of them. It has `had` already, one by one.
+    pub(crate) fn claim(&self,scope:Scope,had:BTreeSet<Resource>) -> Claim {
+        let (claim,span) = self.manager.single.spans.claim(&self.manager.single,self.pid,scope,had);
+        if let Some(span) = span { self.manager.light.spanned(self.pid,span); }
+        claim
     }
 
     /// Take an advisory lock that stays until it is unlocked as often as it
@@ -1298,6 +1327,106 @@ mod tests {
         assert!(m.lock().queues.is_empty() && m.holds(1,&r,UPDATE));
         m.end(1,true);
         assert!(m.report().is_empty());
+    }
+
+    #[test]
+    fn a_span_is_like_its_rows() {
+        let m = Arc::new(Manager::default());
+        let a = Client { manager:m.clone(),pid:1,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
+        let b = Client { pid:2,..a.clone() };
+        let row = |n: u64| Resource::Row(12,1,n);
+        let span = |from: u64,to: u64| Scope::Rows { rel:12,generation:1,slots:(from..to).collect() };
+        let none = BTreeSet::new;
+        // While others have one of them, it has none.
+        assert!(matches!(b.acquire(row(5),KEY_SHARE,WAIT,"t"),Ok(true)));
+        let mark = m.mark(1);
+        assert!(matches!(a.claim(span(0,100),none()),Claim::Busy(busy) if busy == vec![row(5)]));
+        assert!(!m.holds(1,&row(4),UPDATE) && !m.holds(1,&row(6),UPDATE));
+        assert!(matches!(a.claim(span(0,5),none()),Claim::Done) && matches!(a.claim(span(6,100),none()),Claim::Done));
+        assert!(!m.holds(1,&row(5),UPDATE) && m.holds(1,&row(6),UPDATE) && !m.holds(1,&row(100),UPDATE) && !m.holds(2,&row(6),UPDATE));
+        assert!(matches!(a.acquire(row(5),UPDATE,SKIP,"t"),Ok(false)));
+        // Its own requests find what they have, those of others are refused.
+        assert!(matches!(a.acquire(row(7),NO_KEY,SKIP,"t"),Ok(true)) && m.held(1).is_empty());
+        for r in [row(0),row(99)] { assert!(matches!(b.acquire(r,KEY_SHARE,SKIP,"t"),Ok(false))); }
+        assert!(matches!(b.acquire(row(100),UPDATE,SKIP,"t"),Ok(true)));
+        assert!(m.holds(1,&row(99),UPDATE) && m.lock().queues.len() == 3);
+        // Another span would share some with it, or many.
+        assert!(matches!(b.claim(span(98,103),none()),Claim::Busy(busy) if busy == vec![row(98),row(99)]));
+        assert!(matches!(b.claim(span(101,103),none()),Claim::Done));
+        assert!(matches!(a.claim(span(100,3000),none()),Claim::Busy(busy) if busy == vec![row(100),row(101),row(102)]));
+        assert!(matches!(a.claim(span(103,3000),none()),Claim::Done));
+        assert!(matches!(b.claim(span(200,3000),none()),Claim::Busy(busy) if busy.len() > 1000 && busy.first() == Some(&row(200))));
+        // Back to the savepoint, and all is free for others.
+        m.rewind(1,mark);
+        assert!(matches!(b.acquire(row(99),UPDATE,SKIP,"t"),Ok(true)) && matches!(b.acquire(row(6),UPDATE,SKIP,"t"),Ok(true)));
+        m.end(2,true);
+        // A prepared transaction takes over what is in it.
+        assert!(matches!(a.claim(span(0,10),none()),Claim::Done));
+        assert!(matches!(b.acquire(row(3),SHARE,SKIP,"t"),Ok(false)));
+        assert!(m.unfold(1).is_ok() && m.held(1).len() == 10);
+        m.hand_over(1,STAND_IN);
+        for n in 0..10 { assert!(matches!(b.acquire(row(n),KEY_SHARE,SKIP,"t"),Ok(false))); }
+        m.end(STAND_IN,true);
+        for n in 0..10 { assert!(matches!(b.acquire(row(n),UPDATE,SKIP,"t"),Ok(true))); }
+        // What it waited for before is no obstacle, wherever that lock is now.
+        assert!(matches!(a.acquire(row(4),UPDATE,SKIP,"t"),Ok(false)));
+        m.end(2,true);
+        assert!(matches!(a.acquire(row(4),UPDATE,WAIT,"t"),Ok(true)));
+        assert!(matches!(b.acquire(row(4),UPDATE,SKIP,"t"),Ok(false)));
+        assert!(matches!(a.claim(span(0,10),[row(4)].into_iter().collect()),Claim::Done));
+        for n in 0..10 { assert!(m.holds(1,&row(n),UPDATE) && matches!(b.acquire(row(n),KEY_SHARE,SKIP,"t"),Ok(false))); }
+        m.end(1,true);
+        for n in 0..10 { assert!(matches!(b.acquire(row(n),UPDATE,SKIP,"t"),Ok(true))); }
+        m.end(2,true);
+        assert!(m.lock().queues.is_empty() && m.report().is_empty());
+    }
+
+    #[test]
+    fn spans_and_rows_under_load() {
+        // Each adds to counters that only the holder of their row may touch.
+        let m = Arc::new(Manager::default());
+        let counts: Arc<Vec<AtomicU64>> = Arc::new((0..8).map(|_| AtomicU64::new(0)).collect());
+        let mut all = Vec::new();
+        for pid in 1..5u32 {
+            let c = Client { manager:m.clone(),pid,timeout:0,deadlock:1000,repeatable:false,check:None,floor:Arc::default() };
+            let counts = counts.clone();
+            all.push(std::thread::Builder::new().spawn(move || {
+                let mut good = true;
+                for n in 0..2000u64 {
+                    let add = |row: u64| if let Some(count) = counts.get(row as usize) {
+                        let old = count.load(Ordering::Relaxed);
+                        if n % 16 == 0 { std::thread::yield_now(); }
+                        count.store(old.wrapping_add(1),Ordering::Relaxed);
+                    };
+                    if pid % 2 == 0 {
+                        let row = n.wrapping_mul(u64::from(pid)) % 8;
+                        good &= matches!(c.acquire(Resource::Row(1,1,row),NO_KEY,WAIT,"t"),Ok(true));
+                        add(row);
+                    } else {
+                        // In order, as a DELETE does: nobody waits for a row and has a later one.
+                        let mut next = 0u64;
+                        while next < 8 {
+                            let mut until = 8u64;
+                            while next < until {
+                                match c.claim(Scope::Rows { rel:1,generation:1,slots:(next..until).collect() },BTreeSet::new()) {
+                                    Claim::Done => break,
+                                    Claim::Busy(all) => until = all.iter().filter_map(|r| if let Resource::Row(_,_,n) = r { Some(*n) } else { None }).min().unwrap_or(next),
+                                    Claim::Singly => return false,
+                                }
+                            }
+                            if until < 8 { good &= matches!(c.acquire(Resource::Row(1,1,until),UPDATE,WAIT,"t"),Ok(true)); }
+                            next = until + 1;
+                        }
+                        for row in 0..8 { add(row); }
+                    }
+                    c.manager.end(pid,true);
+                }
+                good
+            }));
+        }
+        for t in all { assert!(matches!(t.map(|t| t.join()),Ok(Ok(true)))); }
+        assert!(counts.iter().map(|c| c.load(Ordering::Relaxed)).sum::<u64>() == 2 * 2000 * 9);
+        assert!(m.lock().queues.is_empty() && m.report().is_empty());
     }
 
     #[test]

@@ -88,7 +88,8 @@ def run(port):
                 assert ends == dict.fromkeys(["idle", "slow", "waiting", "writer"], ["57P01"]), ends
                 server = start()
                 with connect() as c:
-                    assert one(c, "select string_agg(i::text, ' ' order by i) from kept") == " ".join(map(str, range(turn + 1)))
+                    kept = one(c, "select string_agg(i::text, ' ' order by i) from kept")
+                    assert kept == " ".join(map(str, range(turn + 1))), kept
             print("the server stops at once and cleanly, whatever its sessions do")
         finally:
             server.terminate()

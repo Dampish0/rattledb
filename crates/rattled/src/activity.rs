@@ -190,7 +190,12 @@ impl Registry {
         let mut pids = Vec::new();
         for part in &self.parts {
             for (pid, b) in part.live.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if b.row.backend == "client backend" { pids.push(*pid); }
+                if b.row.backend != "client backend" { continue; }
+                // All know it before the first ends: what one gives up mustn't
+                // let another go on that is about to end as well.
+                b.stopped.store(true, Ordering::Release);
+                b.cancel.store(true, Ordering::Relaxed);
+                pids.push(*pid);
             }
         }
         for pid in pids {

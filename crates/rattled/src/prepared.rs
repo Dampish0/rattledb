@@ -154,6 +154,7 @@ impl<'a> Batch<'a> {
             self.space.locks.ssi.stage_commit(id, writes).map_err(|e| { self.sxid = None; e })?;
         }
         let image = self.space.locks.latest()?;
+        self.space.locks.unfold(pid)?;
         let held = store::export_locks(self.space.locks.held(pid), image.as_ref(), &|rel| db.unique_indexes(rel))?;
         let record = PreparedRecord { gid: gid.to_string(), owner: db.role_oid(), database: self.space.oid,
             at: engine::micros()?, xid, serialized: physical, log, locks: held };

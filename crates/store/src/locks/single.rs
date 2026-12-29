@@ -9,7 +9,7 @@
 use super::*;
 
 /// The locks are divided over this many mutexes.
-const PARTS: usize = 64;
+pub(super) const PARTS: usize = 64;
 
 /// Whether locks on `r` can be here.
 pub(super) fn single(r:&Resource) -> bool { matches!(r,Resource::Row(..) | Resource::Key(..)) }
@@ -42,10 +42,14 @@ struct Part {
     _apart: [u64;13],
 }
 
-pub(super) struct Single { parts: Vec<Part> }
+pub(super) struct Single {
+    parts: Vec<Part>,
+    /// Locks on many rows or keys at once.
+    pub(super) spans: Spans,
+}
 
 impl Default for Single {
-    fn default() -> Single { Single { parts:(0..PARTS).map(|_| Part::default()).collect() } }
+    fn default() -> Single { Single { parts:(0..PARTS).map(|_| Part::default()).collect(),spans:Spans::default() } }
 }
 
 fn number(r:&Resource) -> u64 {
@@ -75,17 +79,53 @@ impl Single {
 
     /// Take the lock, unless the common table has it or has to have it now.
     pub(super) fn take(&self,pid:u32,r:&Resource,mode:u8) -> Taken {
-        self.part(r,Taken::Common,|all| match all.get_mut(r) {
-            None => {
-                all.insert(r.clone(),Place::Here(pid,bit(mode)));
-                Taken::New
+        loop {
+            let epoch = self.spans.epoch();
+            match self.spans.owned(pid,r) {
+                Some(true) => return Taken::Had,
+                Some(false) => return Taken::Common,
+                None => {}
             }
-            Some(Place::Here(owner,modes)) if *owner == pid => {
-                if enough(*modes,mode) { return Taken::Had; }
-                *modes |= bit(mode);
-                Taken::New
-            }
-            Some(_) => Taken::Common,
+            let taken = self.part(r,Some(Taken::Common),|all| {
+                // A span that is new since then may have it.
+                if self.spans.epoch() != epoch { return None; }
+                Some(match all.get_mut(r) {
+                    None => {
+                        all.insert(r.clone(),Place::Here(pid,bit(mode)));
+                        Taken::New
+                    }
+                    Some(Place::Here(owner,modes)) if *owner == pid => {
+                        if enough(*modes,mode) { return Some(Taken::Had); }
+                        *modes |= bit(mode);
+                        Taken::New
+                    }
+                    Some(_) => Taken::Common,
+                })
+            });
+            if let Some(taken) = taken { return taken; }
+        }
+    }
+
+    /// Up to `most` locks of others than `pid` in one of the parts, from
+    /// `start` on as long as they are `beside` it, and those that the common
+    /// table has.
+    pub(super) fn others(&self,part:usize,pid:u32,start:&Resource,most:usize,beside:&dyn Fn(&Resource,&Resource) -> bool) -> Vec<Resource> {
+        let Some(part) = self.parts.get(part) else { return Vec::new() };
+        let places = part.places.lock().unwrap_or_else(|e|e.into_inner());
+        let mut found = Vec::new();
+        for (r,place) in places.range(start.clone()..) {
+            if !beside(r,start) || found.len() > most { break; }
+            if !matches!(place,Place::Here(owner,_) if *owner == pid) { found.push(r.clone()); }
+        }
+        found
+    }
+
+    /// `pid` gets the lock in the mode `UPDATE` that it has in a span already.
+    pub(super) fn unfold(&self,pid:u32,r:&Resource) {
+        self.part(r,(),|all| match all.get_mut(r) {
+            None => { all.insert(r.clone(),Place::Here(pid,bit(UPDATE))); }
+            Some(Place::Here(owner,modes)) if *owner == pid => *modes |= bit(UPDATE),
+            Some(_) => {}
         })
     }
 
@@ -104,6 +144,7 @@ impl Single {
 
     /// Whether `pid` has this mode. None if only the common table knows.
     pub(super) fn has(&self,pid:u32,r:&Resource,mode:u8) -> Option<bool> {
+        if mode == UPDATE && self.spans.owned(pid,r) == Some(true) { return Some(true); }
         self.part(r,None,|all| match all.get(r) {
             Some(Place::Here(owner,modes)) => Some(*owner == pid && *modes & bit(mode) != 0),
             Some(Place::Common) => None,
@@ -114,8 +155,11 @@ impl Single {
     /// The common table, which is locked, takes over `r`. Returns who has it.
     pub(super) fn hand(&self,r:&Resource) -> Vec<(u32,u8)> {
         let old = self.part(r,None,|all| all.insert(r.clone(),Place::Common));
-        let Some(Place::Here(owner,modes)) = old else { return Vec::new() };
-        (0..8u8).filter(|m| modes & bit(*m) != 0).map(|m| (owner,m)).collect()
+        let mut found = self.spans.hand(r);
+        if let Some(Place::Here(owner,modes)) = old {
+            for m in (0..8u8).filter(|m| modes & bit(*m) != 0) { if !found.contains(&(owner,m)) { found.push((owner,m)); } }
+        }
+        found
     }
 
     /// Nobody has or wants `r` in the common table any more, which is locked.

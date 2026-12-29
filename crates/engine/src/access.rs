@@ -555,6 +555,12 @@ impl<'a> Path<'a> {
     /// one key.
     pub fn spacious(&self) -> bool { self.index.is_none() || self.gathers() }
 
+    /// Read only the rows at these places, which it has found already.
+    pub fn found(&mut self, tids: Vec<Tid>) {
+        self.at = Some(tids);
+        self.sure = true;
+    }
+
     /// The index that it uses, and how many rows it reads if it knows that.
     pub fn reads(&self) -> (Option<u32>,Option<usize>) { (self.index.map(|i| i.oid),self.known.as_ref().map(Vec::len)) }
 

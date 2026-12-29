@@ -32,6 +32,8 @@ pub enum Change {
     Rewrite(u32,Tid,Arc<Vec<u8>>,Vec<(u32,Vec<Value>)>),
     /// The same for many rows of a table.
     Renew(u32,Arc<crate::Renewal>),
+    /// Many rows of a table go, with their entries in all indexes.
+    Erase(u32,Arc<crate::Erasure>),
     /// All rows of a table that has just been cleared.
     Block(u32,Arc<crate::Block>),
     /// A new heap under a reserved OID.
@@ -108,6 +110,8 @@ pub(crate) struct Writes {
     touched: Arc<BTreeSet<(u32,Tid)>>,
     /// And those that `Edit::Renew` changed, by their tables.
     renewals: Vec<(u32,Arc<crate::Renewal>)>,
+    /// Those that `Edit::Erase` took away.
+    erasures: Vec<(u32,Arc<crate::Erasure>)>,
     /// Tables with nothing but rows of this transaction, each with the place
     /// of its last `Edit::Block`.
     pub(crate) remade: BTreeMap<u32,usize>,
@@ -139,6 +143,7 @@ fn weight(e:&Edit) -> usize {
         Edit::Define(_,_,Some(v)) => v.len(),
         // Both share it all.
         Edit::Renew(_,new) => new.held() / 2,
+        Edit::Erase(_,gone) => gone.held() / 2,
         Edit::Block(_,new) => new.held() / 2,
         Edit::Filled(_,fill) => fill.weight() / 2,
         // Both copies share the keys.
@@ -213,6 +218,14 @@ impl Store {
                     left = n;
                     last = Some(row.0.0);
                     db.pool.warm(phys,row.0.0);
+                }
+            }
+            if let Edit::Erase(rel,gone) = edit {
+                if tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*rel)) { continue; }
+                let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) else { continue; };
+                for tid in gone.tids() {
+                    if pages.len() >= most { break; }
+                    pages.insert((phys,tid.0));
                 }
             }
             let Edit::Row(rel,Some(tid),_) = edit else { continue };
@@ -630,6 +643,8 @@ impl Txn {
         // There are as many as the log still has.
         let left = self.private.log.iter().filter(|c| matches!(c,Change::Renew(..))).count();
         self.private.renewals.truncate(left);
+        let left = self.private.log.iter().filter(|c| matches!(c,Change::Erase(..))).count();
+        self.private.erasures.truncate(left);
         let root = self.private.base.clone().ok_or_else(corrupt)?;
         if self.defers() {
             self.postpone(root);
@@ -660,7 +675,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => one.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => one.record_key(*index, key.clone()),
-                Edit::Renew(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
+                Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => one.record_rel_all(*rel),
                 Edit::Clear(rel) => one.record_rel_all(*rel),
                 Edit::Refill(index,_) => one.record_index_all(*index),
                 Edit::Create(..) | Edit::Fill(..) | Edit::Drop(_) | Edit::Load(..) | Edit::Relay(..) | Edit::Define(..) => {}
@@ -756,10 +771,14 @@ impl Txn {
     /// Whether this transaction made the row or changed it.
     fn own(&self,rel:u32,tid:Tid) -> bool {
         synthetic(tid) || self.private.remade.contains_key(&rel) || self.private.filled.contains(&rel) || self.private.touched.contains(&(rel,tid)) || self.private.renewals.iter().any(|(r,new)| *r == rel && new.has(tid))
+            || self.private.erasures.iter().any(|(r,gone)| *r == rel && gone.has(tid))
     }
 
     /// The same for all rows of `Edit::Renew`, after it was appended.
     pub(crate) fn note_renewal(&mut self,rel:u32,new:Arc<crate::Renewal>) { self.private.renewals.push((rel,new)); }
+
+    /// The same for those of `Edit::Erase`.
+    pub(crate) fn note_erasure(&mut self,rel:u32,gone:Arc<crate::Erasure>) { self.private.erasures.push((rel,gone)); }
 
     /// Whether the set may have rows that are new.
     pub(crate) fn has_new_rows(&self) -> bool { self.private.next != 0 }
@@ -1019,6 +1038,7 @@ impl Txn {
         tx.ssi = self.ssi.clone();
         tx.private.touched = self.private.touched.clone();
         tx.private.renewals = self.private.renewals.clone();
+        tx.private.erasures = self.private.erasures.clone();
         Ok(Some(tx))
     }
 
@@ -1184,6 +1204,20 @@ impl Txn {
                             None => out.record_rel_all(*rel),
                         }
                     },
+                    Edit::Erase(rel,gone) => {
+                        for tid in gone.tids() {
+                            match identity(view, *rel, *tid) {
+                                Some(id) => out.record_tuple(*rel, id),
+                                None => out.record_rel_all(*rel),
+                            }
+                        }
+                        for index in gone.indexes() {
+                            match gone.keys_in(index) {
+                                Ok(keys) => for key in keys { out.record_key(index, key); },
+                                Err(_) => out.record_index_all(index),
+                            }
+                        }
+                    }
                     Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
                     Edit::Clear(rel) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                     Edit::Refill(index,_) => out.record_index_all(*index),
@@ -1210,7 +1244,7 @@ impl Txn {
                 }
                 Edit::Row(rel, None, None) => out.record_rel_all(*rel),
                 Edit::Pair(index, key, ..) => out.record_key(*index, key.clone()),
-                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
+                Edit::Clear(rel) | Edit::Relay(rel,_) | Edit::Renew(rel,_) | Edit::Erase(rel,_) | Edit::Block(rel,_) | Edit::Filled(rel,_) => out.record_rel_all(*rel),
                 Edit::Refill(index,_) => out.record_index_all(*index),
                 Edit::Load(rel,fresh) => {
                     out.record_insert(*rel);
@@ -1305,6 +1339,7 @@ impl Txn {
                 }
             }
             Change::Renew(rel,new) => self.apply_renewal(moved,*rel,new)?,
+            Change::Erase(rel,gone) => self.apply_erasure(moved,*rel,gone)?,
             Change::Pair(heap,index,t,key,add) => {
                 let tid = moved.find(*heap,*t).unwrap_or(*t);
                 if !self.index_edit(*index,key,tid,*add)? { return Err(corrupt()); }

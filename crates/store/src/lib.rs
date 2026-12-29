@@ -25,6 +25,8 @@ mod slab_pairs;
 mod held;
 pub use slab::{Flat, Layer, Slab};
 pub use slab_pairs::FlatKeys;
+mod erasures;
+pub use erasures::{Erasure, Keyed, Wanted};
 mod renew;
 mod renewals;
 pub use renewals::{Packed, Renewal};
@@ -88,6 +90,8 @@ mod features_tests;
 mod relay_tests;
 #[cfg(test)]
 mod images_tests;
+#[cfg(test)]
+mod erasures_tests;
 #[cfg(test)]
 mod renewals_tests;
 #[cfg(test)]

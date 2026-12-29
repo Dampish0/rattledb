@@ -436,6 +436,16 @@ the common table either, but in one of 64 smaller ones
 (`crates/store/src/locks/single.rs`). The second transaction that wants such a
 lock moves it to the common table, and it stays there until nobody has it.
 
+A [large DELETE](dml.md#many-rows) takes one lock for all its rows and one for all their
+unique keys (`crates/store/src/locks/spans.rs`). Such a span knows the rows by a sorted list
+and the keys by the image from before the DELETE. As long as there is one, whoever wants
+a row or key looks into the spans first, and moves a lock that one of them has to the
+common table. A span has
+the rows up to the first that somebody else has, in the order of their addresses. Then the
+DELETE waits for that one, and takes a span of those behind it, so whoever has the row can
+still get later ones, as in PostgreSQL. After 20 such waits it takes the rest one by one.
+For keys there is no span at all while somebody else has one of them. PREPARE TRANSACTION turns spans into single locks.
+
 There, one mutex protects the queues and wait graph. Each waiting session
 has one outstanding request. Incompatible predecessors block a new
 request except when a conversion already blocks that predecessor.

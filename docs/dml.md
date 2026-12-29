@@ -249,6 +249,20 @@ single row. The statement goes row by row if
   this UPDATE, may still come to the table's rows;
 - the transaction is SERIALIZABLE or has added rows before, to any table.
 
+A DELETE of 1,000 rows or more, and at least one in 64 of the table's, finds them in
+several threads, too. It locks the rows together, then their keys, and takes them away
+as one block that knows only their addresses (`trigger/erasing.rs`). It waits for rows
+that others have as an UPDATE does. The rows go one by one if
+
+- it has RETURNING, USING, a system column, a sub-query that is still to be run, or a
+  volatile or user-defined function;
+- the table is temporary, partitioned, inherited or behind a view, or it has a
+  row trigger, a trigger with a transition table, a row level security policy or a
+  foreign key on either side;
+- an index of the table is partial, over an expression or not a B-tree;
+- one of the last two points of the list above holds: an unfinished statement around it,
+  or a transaction that is SERIALIZABLE or has added rows.
+
 #### New values for a whole column
 
 An UPDATE that gives a column of all rows a new value may write no rows at all: [fills](fills.md).
