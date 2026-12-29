@@ -206,6 +206,14 @@ fn an_index_finds_more_than_the_filter_keeps() {
     let plan = lines(&mut e, "EXPLAIN SELECT count(*) FROM visit JOIN doctor ON visit.doctor = doctor.id JOIN clinic ON visit.clinic = clinic.id
         WHERE visit.state = 'booked' AND doctor.town = 5");
     assert!(plan.contains("visit_doctor") && !plan.contains("visit_state"), "{}", plan);
+    // Here the state leaves fewer rows than the doctors have, which shows only while these are looked up.
+    run(&mut e, "UPDATE visit SET state = 'late' WHERE id % 16 = 0");
+    let late = "SELECT count(*), sum(visit.id) FROM visit JOIN doctor ON visit.doctor = doctor.id WHERE visit.state = 'late' AND doctor.town < 20";
+    let gone = "SELECT count(*), sum(id) FROM visit WHERE state = 'gone'";
+    let expected = lines(&mut e, late);
+    run(&mut e, "UPDATE visit SET state = 'gone' FROM doctor WHERE visit.doctor = doctor.id AND visit.state = 'late' AND doctor.town < 20");
+    let (left, moved) = (lines(&mut e, "SELECT count(*) FROM visit WHERE state = 'late'"), lines(&mut e, gone));
+    assert!(moved == expected && left == "2000", "{} {} {}", moved, expected, left);
     assert!(e.close().is_ok());
 }
 

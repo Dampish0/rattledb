@@ -50,6 +50,9 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
     let db = engine.engine;
     let tx = db.tx()?;
     let mut tids = Vec::new();
+    // `most` is all of the table if the target's own conditions leave more than
+    // a few rows. So `path` is counted as far as was read here.
+    let mut due = MANY;
     for source in sources {
         db.check_cancel()?;
         let Some(values) = access::wanted_key(&asked,source) else { continue; };
@@ -57,8 +60,13 @@ pub(crate) fn found(engine: &Execution, table: &Table, filter: Option<&Bound>, a
         tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| { tids.push(tid); Ok(tids.len() <= most) })?;
         // An index whose first columns have few values finds too many.
         if tids.len().saturating_mul(PROBE) > most.max(MANY) { return Ok(None); }
+        if tids.len() >= due {
+            if path.counted(engine,tids.len()).is_some() { return Ok(None); }
+            due = tids.len().saturating_mul(2);
+        }
     }
     drop(tx);
+    if tids.len() >= MANY && path.counted(engine,tids.len()).is_some() { return Ok(None); }
     engine.hold(tids.len().saturating_mul(std::mem::size_of::<btree::Tid>()))?;
     tids.sort();
     tids.dedup();
