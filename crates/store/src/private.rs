@@ -242,12 +242,36 @@ impl Store {
             if let Some(phys) = tx.snapshot.as_ref().and_then(|v| v.file(*rel)) { pages.insert((phys,tid.0)); }
             if pages.len() >= most { break; }
         }
+        self.warm_leaves(tx,most);
         for (rel,n) in db.pool.unready(&pages) {
             db.pool.warm(rel,n);
             if tx.images.len() >= room { continue; }
             let Some(p) = db.pool.unlogged(rel,n) else { continue; };
             let Ok(frame) = (crate::images::Target { file: rel, packs: tx.packs }).frame(n,storage::IMAGE,&p) else { continue; };
             tx.images.push(Ready { rel, n, lsn: storage::page::lsn(&p), frame });
+        }
+    }
+
+    /// The same for the leaves that get or lose single entries. A statement
+    /// has read those of a unique index, but those of others only change now.
+    /// In an index that is larger than memory and whose keys come in no order,
+    /// nearly each entry has to wait for the disk. A database that has an image
+    /// is much smaller than memory and doesn't need this.
+    fn warm_leaves(&self,tx:&Txn,most:usize) {
+        let Some(view) = tx.snapshot.as_ref().filter(|v| v.is_live()) else { return; };
+        let db = &self.inner;
+        let mut leaves = BTreeSet::new();
+        for (_,edit) in &tx.private.edits {
+            let Edit::Pair(index,key,tid,added) = edit else { continue };
+            if tx.prebuilt.as_ref().map_or(false,|p| p.files.has(*index)) { continue; }
+            let Some(tree) = view.tree(*index) else { continue; };
+            if *added && tree.specification().unique { continue; }
+            // A new row has no place yet. Most come after all others.
+            let tid = if synthetic(*tid) { (u32::MAX,u16::MAX) } else { *tid };
+            let Ok(Some(n)) = tree.leaf_of(&btree::packed(key.clone(),tid)) else { continue; };
+            if !leaves.insert((*index,n)) { continue; }
+            if let Some(phys) = view.file(*index) { db.pool.warm(phys,n); }
+            if leaves.len() >= most { break; }
         }
     }
 }

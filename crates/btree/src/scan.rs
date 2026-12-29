@@ -86,6 +86,23 @@ impl Btree {
         Ok(found)
     }
 
+    /// The leaf that this pair is in, or would come into, for one who only wants
+    /// to have it in memory. The leaf itself isn't read. It is another one if
+    /// the tree changes meanwhile. None also if the pool has no frame to spare.
+    pub fn leaf_of(&self, pair: &[u8]) -> Result<Option<u32>, SqlError> {
+        let Some(_ahead) = self.pool.ahead() else { return Ok(None); };
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let meta = self.meta()?;
+        if meta.root == 0 { return Ok(None); }
+        let mut n = meta.root;
+        for level in (1..meta.height).rev() {
+            let next = self.beneath(&meta, n, level, pair)?;
+            if next == 0 || next == n { return Err(corrupt()); }
+            n = next;
+        }
+        Ok(Some(n))
+    }
+
     pub(crate) fn matches(&self, meta: &Meta, values: &[Value]) -> Result<Vec<Tid>, SqlError> {
         let key = self.spec.key(values)?;
         let mut result = Vec::new();

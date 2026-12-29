@@ -630,6 +630,8 @@ impl Live {
 
     pub(crate) fn spec(&self, index: u32) -> Option<&Arc<Spec>> { self.seats.get(&index)?.spec.as_ref() }
 
+    pub(crate) fn tree(&self, index: u32) -> Option<&Arc<Btree>> { self.seats.get(&index)?.rel.tree.as_ref() }
+
     fn table(&self, rel: u32) -> Result<(&Seat, &Arc<Heap>), SqlError> {
         let seat = self.seats.get(&rel).ok_or_else(corrupt)?;
         Ok((seat, seat.rel.heap.as_ref().ok_or_else(corrupt)?))

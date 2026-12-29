@@ -17,6 +17,7 @@ Share one pool per directory and one `Arc<Heap>` per live relation.
 | `pool.pin_read(rel, n)`, `pool.pin_write(rel, n)` | ReadGuard, WriteGuard |
 | `guard.page()`, `write_guard.page_mut()` | &Page, &mut Page |
 | `pool.warm(rel, n)` | () |
+| `pool.ahead()` | `Option<Ahead>`: the right to use one frame ahead of need |
 | `pool.unlogged(rel, n)` | Option<Box<Page>> |
 | `pool.flush_all()`, `pool.sync_files(&chosen)`, `pool.discard_relation(rel)` | () |
 
@@ -170,6 +171,15 @@ changed (`pool.warm`), and waits for the disk before it asks for its turn, not
 during it. At most an eighth of the frames load pages at a time, and one
 commit loads at most a sixteenth of them, so the installer always finds a
 frame. A failure is ignored: the installer meets it again.
+
+`warm` does the same for the leaves that get or lose single index entries. A
+statement has read the leaf of a unique index, to look for the key, but not that
+of another index. (A database that has an image in memory is much smaller than
+the memory, so this is left out there.) `Btree::leaf_of` goes down to it without reading it, and
+`pool.warm` then loads it. If an index is larger than memory and its keys come in
+no order, nearly every entry needs a page from disk, and without this all other
+commits would wait for each of them. If the tree changes before the turn comes,
+the page may be the wrong one, and the installer loads the right one itself.
 
 The first change of a page after a checkpoint has to log all 8 KB of it, and
 the checksum of that takes longer than everything else that a short commit does

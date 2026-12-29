@@ -2879,6 +2879,64 @@ fn images_made_beforehand() {
     assert!(ok(tx.scan(rel)) == rows);
 }
 
+/// The leaves that a commit changes are in memory before its turn comes: it
+/// doesn't notice that the file can't be read any more. Without that it does.
+#[test]
+fn leaves_loaded_beforehand() {
+    use std::io::{Seek, Write};
+    let spec = btree::Spec { name: "i".to_string(), unique: false,
+        columns: vec![btree::Column { ty: types::Type::Int4, desc: false, nulls_first: false, short: false }] };
+    let key = |n: i32| vec![Value::Int4(n)];
+    for (case, warm) in [(0, true), (1, false)] {
+        let dir = scratch(&format!("leaves{}", case));
+        let options = || Options { frames: 256, segment_size: 1 << 24, checkpoint_bytes: 0, synchronous_commit: true, packed: crate::Keep::Auto };
+        let db = ok(Store::open(&dir, options()));
+        let mut tx = ok(db.begin());
+        let rel = ok(tx.create_relation());
+        ok(tx.catalog_put(rel, b"table"));
+        // Ten rows have each key, so new ones come after those.
+        let mut pairs = Vec::new();
+        for n in 0..20_000 { pairs.push((key(n / 10), ok(tx.insert(rel, &row(n))))); }
+        let index = ok(tx.build_index(spec.clone(), &pairs));
+        ok(tx.catalog_put(index, b"index"));
+        // Make room, as a leaf that is divided needs the next one too.
+        for n in [100, 700, 1300, 1900] {
+            for (key, at) in pairs.iter().skip(n * 10 + 1).take(5) { assert!(ok(tx.index_edit(index, key, *at, false))); }
+        }
+        ok(tx.commit());
+        ok(db.checkpoint());
+        drop(db);
+        // Nothing of the index is in memory now.
+        let db = ok(Store::open(&dir, options()));
+        let mut tx = ok(db.begin());
+        ok(tx.open_index(index, spec.clone()));
+        let budget = Budget::new(1 << 24);
+        let root = ok(tx.prepare_first_live(&budget, 1, 1));
+        ok(tx.commit());
+        let Some(root) = root else { panic!("no snapshot"); };
+        let mut tx = definer(&db, &root);
+        for n in [100, 700, 1300, 1900] {
+            let at = ok(tx.insert(rel, &row(n)));
+            assert!(ok(tx.membership(rel, index, &key(n), at, true)));
+            let Some(old) = pairs.get(n as usize * 10 + 2000).cloned() else { continue; };
+            assert!(ok(tx.membership(rel, index, &old.0, old.1, false)));
+        }
+        if warm { db.warm(&mut tx); }
+        let name = format!("{}/base/{}", dir, index);
+        let size = ok(fs::metadata(&name)).len();
+        assert!(size > 40 * 8192);
+        let mut file = ok(fs::OpenOptions::new().write(true).open(&name));
+        ok(file.seek(std::io::SeekFrom::Start(8192)));
+        ok(file.write_all(&vec![255; size as usize - 8192]));
+        drop(file);
+        let mut writer = ok(db.begin());
+        assert!(tx.replay(&mut writer, &mut []).is_ok() == warm);
+        if warm { ok(writer.commit()); } else { drop(writer); }
+        drop((tx, root, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// The new files of a table that is written anew are made before the
 /// transaction's turn comes. What is in the store is the same without them,
 /// and after a restart.

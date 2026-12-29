@@ -1204,6 +1204,12 @@ fn hints_are_the_first_rows_of_a_key() {
         assert!(tree.hint(&first(k), 2).unwrap() == vec![of(0), of(1)]);
         let whole = encode(&two.columns, &[Value::Int4(k), Value::Int4(1)][..]).unwrap();
         assert!(tree.hint(&whole, 8).unwrap() == vec![of(1)]);
+        let Some(n) = tree.leaf_of(&packed(whole.clone(), of(1))).unwrap() else { panic!("no leaf") };
+        let meta = tree.meta().unwrap();
+        let guard = tree.pool.pin_read(tree.rel, n).unwrap();
+        let leaf = tree.leaf(&meta, n, guard.page().unwrap()).unwrap();
+        drop(guard);
+        assert!((0..leaf.len()).any(|i| leaf.key(i).unwrap() == packed(whole.clone(), of(1)).as_slice()));
         assert!(tree.exceeds(&first(k), 2).unwrap() && !tree.exceeds(&first(k), 3).unwrap());
         assert!(tree.exceeds(&whole, 0).unwrap() && !tree.exceeds(&whole, 1).unwrap());
     }

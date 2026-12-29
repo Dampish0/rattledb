@@ -1086,6 +1086,10 @@ impl SnapshotGuard {
         self.spec(rel)?.key(key)
     }
 
+    /// An index as the store has it, if this snapshot reads the store itself.
+    /// The caller holds a lock on its table.
+    pub(crate) fn tree(&self, index: u32) -> Option<&Arc<btree::Btree>> { self.live()?.tree(index) }
+
     /// The order of an index.
     fn spec(&self, index: u32) -> Result<&Spec,SqlError> {
         if let Some(live) = self.live() { return live.spec(index).map(|s| &**s).ok_or_else(corrupt); }

@@ -156,6 +156,16 @@ impl Drop for ReadGuard<'_> {
 /// A mutable borrow marks the frame dirty, even if the caller changes no bytes.
 pub struct WriteGuard<'a>(ReadGuard<'a>);
 
+/// The right to use one frame for a page that is only needed later.
+pub struct Ahead<'a>(&'a BufferPool);
+
+impl Drop for Ahead<'_> {
+    fn drop(&mut self) {
+        let mut table = self.0.lock();
+        table.warming = table.warming.saturating_sub(1);
+    }
+}
+
 impl WriteGuard<'_> {
     pub fn page(&self) -> Result<&Page, SqlError> {
         self.0.page()
@@ -445,14 +455,21 @@ impl BufferPool {
             if let Some(f) = table.frames.get_mut(i) { f.recent = true; }
             return;
         }
-        if table.warming >= table.frames.len() / 8 { return; }
-        table.warming = table.warming.saturating_add(1);
         drop(table);
+        let Some(_ahead) = self.ahead() else { return; };
         if self.files.num_pages(rel).map_or(false, |end| n < end) {
             let _ = self.pin_read(rel, n);
         }
+    }
+
+    /// Whoever looks at pages only to prepare something asks for this first,
+    /// and has one page at a time. None if too many do that already, as the
+    /// one that has all writers behind it must always find a frame.
+    pub fn ahead(&self) -> Option<Ahead<'_>> {
         let mut table = self.lock();
-        table.warming = table.warming.saturating_sub(1);
+        if table.warming >= table.frames.len() / 8 { return None; }
+        table.warming = table.warming.saturating_add(1);
+        Some(Ahead(self))
     }
 
     /// Those of `pages` that aren't in memory, or of which `unlogged` may make

@@ -40,6 +40,7 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
   Rows without an `ORDER BY`, and those with equal sort keys, may come in another order than before.
 - With more data than memory, a session that reads an index page from disk no longer holds up others that need the pages above it.
+- With more data than memory, a commit loads the index pages that its new and old entries belong to before its turn comes. Before, it read those of indexes that aren't unique during its turn, while all other commits waited.
 - `rattled` prints the detail and the hint of an error when it can't open a data directory or a base backup fails.
 
 ### Fixed
