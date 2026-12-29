@@ -261,9 +261,10 @@ def check(server, logged, moved, counters, why):
         assert not skewed, f"{why}: write skew {skewed}"
 
 
-def main(rounds=4, seconds=3, define=True, often=True):
+def main(rounds=4, seconds=3, define=True, often=True, more=()):
     """Without `define`, nobody but `disturb` changes definitions, or keeps a transaction open for long.
-    If that isn't `often`, as with slow syncs, some rounds may have no such change, but not all."""
+    If that isn't `often`, as with slow syncs, some rounds may have no such change, but not all.
+    The statements `more` also come before the first round."""
     folder = tempfile.mkdtemp(prefix="group.", dir=os.environ.get("TEST_TMPDIR"))
     server = reopen.Server(folder + "/data")
     logged, moved = multiprocessing.Array("i", LOGS), multiprocessing.Array("i", MOVES)
@@ -271,7 +272,7 @@ def main(rounds=4, seconds=3, define=True, often=True):
     tabled, objected = multiprocessing.Array("i", TABLES), multiprocessing.Array("i", OBJECTS)
     try:
         with server.connect() as conn:
-            for sql in SETUP.split(";"):
+            for sql in (*SETUP.split(";"), *more):
                 ask(conn, sql)
             ask(conn, "create database apart")
         for database in ("rattledb", "apart"):

@@ -6,6 +6,7 @@ use super::*;
 use btree::{Bound, Direction, Spec};
 use crate::bytes::{Bytes, Key};
 use crate::fills::Over;
+use crate::live::Live;
 use crate::leaves::{Builder, Cache, Entry, Home, Meter, Pages, PairEntry, RowEntry};
 use crate::scratch::Scratch;
 use crate::shelf::Shelf;
@@ -44,7 +45,7 @@ pub(crate) fn room(meter: &Meter, limit: usize) -> Result<(),SqlError> {
     Ok(())
 }
 
-fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
+pub(crate) fn full() -> SqlError { SqlError::new("53200", "snapshot budget exhausted".to_string()) }
 
 #[derive(Clone)]
 struct Index {
@@ -210,13 +211,16 @@ struct Image {
     home: Home,
     /// Pool of all private write sets forked from this lineage.
     private: Arc<Meter>,
+    /// The database doesn't fit: this reads the store, and `rows` and `indexes`
+    /// have nothing (crate::live).
+    live: Option<Live>,
 }
 
 impl Image {
     fn empty(budget: &Budget, csn: Csn) -> Image {
         Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
-            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() }
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone(), live: None }
     }
 
     /// Compare complete physical order at the same installer boundary.
@@ -290,12 +294,28 @@ impl Image {
         self.touched.insert(rel,twigs);
     }
 
+    /// These relations change with this edit, which a snapshot that reads the
+    /// store needs no more of.
+    fn touch_all(&mut self, edit: &Edit) {
+        match edit {
+            Edit::Define(..) => return,
+            Edit::Load(_,fresh) => for (index,_) in &fresh.pairs { self.touch(*index); },
+            Edit::Erase(_,gone) => for index in gone.indexes() { self.touch(index); },
+            _ => {}
+        }
+        self.touch(edit.relation());
+    }
+
     fn number(&mut self) -> Result<u64,SqlError> {
         self.next = self.next.checked_add(1).ok_or_else(exhausted)?;
         Ok(self.next)
     }
 
     fn apply(&mut self, edit: &Edit, limit: usize) -> Result<(),SqlError> {
+        if let Some(live) = &mut self.live {
+            if !live.stage(edit,&mut self.next,&self.home.meter)? { return Err(full()); }
+            return self.charge(0,limit);
+        }
         if !matches!(edit,Edit::Define(..)) { self.touch(edit.relation()); }
         match edit {
             // A new version in the old one's place changes its leaf once.
@@ -484,7 +504,7 @@ impl Image {
     /// that the image doesn't have are left out: it reads them from the store
     /// afterwards. A new index that was filled at once needn't be read.
     fn apply_all(&mut self, edits: &[(CommandId,Edit)], limit: usize, known: bool) -> Result<(),SqlError> {
-        if edits.len() < FEW {
+        if edits.len() < FEW || self.live.is_some() {
             for (_,edit) in edits {
                 if !known || matches!(edit,Edit::Fill(..) | Edit::Bulk(..)) || self.sizes.contains_key(&edit.relation()) { self.apply(edit,limit)?; }
                 else { self.touch(edit.relation()); }
@@ -603,6 +623,11 @@ impl Image {
     /// is no, and this image is of no use any more.
     fn adopt(&mut self, base: &Image, own: &Image, most: usize) -> Result<bool,SqlError> {
         if self.generation != base.generation { return Ok(false); }
+        if let (Some(live),Some(edits)) = (&mut self.live,&own.live) {
+            if !live.adopt(edits,&self.home.meter) { return Ok(false); }
+            self.next = self.next.max(own.next);
+            return Ok(true);
+        }
         let defined = !Arc::ptr_eq(&own.catalog,&base.catalog);
         if defined && !Arc::ptr_eq(&self.catalog,&base.catalog) { return Ok(false); }
         let mut apart = BTreeSet::new();
@@ -672,6 +697,7 @@ impl Image {
         self.touch(rel);
         self.sizes.remove(&rel);
         self.files.remove(&rel);
+        if let Some(live) = &mut self.live { live.remove(rel); return; }
         if let Some(rows) = self.rows.remove(&rel) {
             self.bytes = self.bytes.saturating_sub(rows.bytes());
         }
@@ -684,6 +710,8 @@ impl Image {
     /// What each root has for itself. Leaves and twigs are charged once
     /// however many roots share them.
     fn directory(&self) -> usize {
+        // It shares the lists of its relations with the one before.
+        if self.live.is_some() { return 4096; }
         self.all_twigs().saturating_mul(16).saturating_add(self.sizes.len().saturating_mul(512))
     }
 
@@ -828,7 +856,7 @@ impl Root {
         budget.meter.add(charge);
         let root = Root { image, charge, logical, changes, moment, hollow: false };
         // The directory counts against the cluster cap too.
-        if !budget.cache.trim() { return Err(full()); }
+        if !budget.cache.trim() && root.image.live.is_none() { return Err(full()); }
         budget.meter.note_peak();
         Ok(root)
     }
@@ -864,7 +892,29 @@ impl SnapshotGuard {
     pub fn bytes(&self) -> usize { self.0.logical }
     /// The physical file behind `rel` when this image read it.
     pub(crate) fn file(&self, rel: u32) -> Option<u32> { self.0.image.files.get(&rel).copied() }
+    /// Whether it has the rows of `rel`.
+    pub(crate) fn has_table(&self, rel: u32) -> bool {
+        self.live().map_or_else(|| self.0.image.rows.get(&rel).is_some(),|live| live.has_table(rel))
+    }
+
+    /// The snapshot, if it reads the store itself.
+    fn live(&self) -> Option<&Live> { self.0.image.live.as_ref() }
+
+    /// Whether this reads the store itself, as the database is too large for
+    /// an image in memory.
+    pub fn is_live(&self) -> bool { self.live().is_some() }
+
+    /// Whether a read of it has failed since it is lost.
+    pub(crate) fn has_failed(&self) -> bool { self.live().map_or(false,Live::has_failed) }
+
+    /// Whether it can't be read any more, as far as is known.
+    pub fn is_lost(&self) -> bool { self.live().map_or(false,Live::is_lost) }
+
     pub fn row_id(&self, rel: u32, tid: Tid) -> Result<Option<RowId>,SqlError> {
+        if let Some(live) = self.live() {
+            if !live.has_table(rel) { return Ok(None); }
+            return Ok(live.mark(rel,tid)?.map(|m| self.identity(rel,m.0)));
+        }
         let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(None); };
         Ok(rows.get(&tid)?.map(|r| self.identity(rel,r.1.0)))
     }
@@ -880,6 +930,14 @@ impl SnapshotGuard {
     pub(crate) fn places(&self, rel: u32, wanted: &BTreeMap<(u64,u64),u8>) -> Result<Vec<(Tid,u8)>,SqlError> {
         let mut found = Vec::new();
         let generation = self.0.image.generation;
+        if let Some(live) = self.live() {
+            if !live.has_table(rel) { return Ok(found); }
+            for ((g,slot),m) in wanted {
+                if *g != generation { continue; }
+                if let Some((tid,_)) = live.find(rel,*slot)? { found.push((tid,*m)); }
+            }
+            return Ok(found);
+        }
         let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(found); };
         rows.scan(|(tid,row)| {
             if let Some(m) = wanted.get(&(generation,row.0)) { found.push((*tid,*m)); }
@@ -891,6 +949,14 @@ impl SnapshotGuard {
     /// The encoded keys under which `index` holds the rows at `tids`.
     pub(crate) fn keys_of(&self, index: u32, tids: &BTreeSet<Tid>) -> Result<Vec<(Tid,Vec<u8>)>,SqlError> {
         let mut found = Vec::new();
+        if let Some(live) = self.live() {
+            if live.spec(index).is_none() || tids.is_empty() { return Ok(found); }
+            live.range(index,Vec::new(),None,false,&mut |key,tid| {
+                if tids.contains(&tid) { found.push((tid,key.to_vec())); }
+                Ok(true)
+            })?;
+            return Ok(found);
+        }
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(found); };
         index.pairs.scan(|((key,tid),_)| {
             if tids.contains(tid) { found.push((*tid,key.as_slice().to_vec())); }
@@ -901,6 +967,9 @@ impl SnapshotGuard {
 
     /// The address that `index` holds under the encoded key.
     pub(crate) fn key_tid(&self, index: u32, key: &[u8]) -> Result<Option<Tid>,SqlError> {
+        if let Some(live) = self.live() {
+            return if live.spec(index).is_none() { Ok(None) } else { live.sought(index,key,true) };
+        }
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(None); };
         let mut found = None;
         index.pairs.walk(Some(&(Key::of(key),(0,0))),false,|((k,tid),_)| {
@@ -915,6 +984,9 @@ impl SnapshotGuard {
     /// mostly lie between two old ones or after them all, so one look goes
     /// for many.
     pub(crate) fn lacks(&self, index: u32, keys: &[&[u8]]) -> Result<bool,SqlError> {
+        if let Some(live) = self.live() {
+            return if live.spec(index).is_none() { Ok(true) } else { live.lacks(index,keys) };
+        }
         let Some(index) = self.0.image.indexes.get(&index) else { return Ok(true); };
         let mut left = keys;
         while let Some(first) = left.first() {
@@ -970,7 +1042,13 @@ impl SnapshotGuard {
     }
 
     pub(crate) fn encoded_key(&self,rel:u32,key:&[Value]) -> Result<Vec<u8>,SqlError> {
-        self.0.image.indexes.get(&rel).ok_or_else(corrupt)?.spec.key(key)
+        self.spec(rel)?.key(key)
+    }
+
+    /// The order of an index.
+    fn spec(&self, index: u32) -> Result<&Spec,SqlError> {
+        if let Some(live) = self.live() { return live.spec(index).map(|s| &**s).ok_or_else(corrupt); }
+        self.0.image.indexes.get(&index).map(|i| &*i.spec).ok_or_else(corrupt)
     }
 
     /// Whether rows have the same identities in both roots. They get new
@@ -979,6 +1057,7 @@ impl SnapshotGuard {
 
     /// The slot of the identity of the row at `tid`, and the number of its version.
     pub(crate) fn mark(&self, rel: u32, tid: Tid) -> Result<Option<(u64,u64)>,SqlError> {
+        if let Some(live) = self.live() { return if live.has_table(rel) { live.mark(rel,tid) } else { Ok(None) }; }
         let Some(rows) = self.0.image.rows.get(&rel) else { return Ok(None); };
         Ok(rows.get(&tid)?.map(|r| (r.1.0,r.1.1)))
     }
@@ -990,6 +1069,10 @@ impl SnapshotGuard {
         // No row of one has its identity in the other.
         if !self.related(prior) { return Ok(Fate::Gone); }
         if Arc::ptr_eq(&self.0,&prior.0) { return Ok(Fate::Same); }
+        if let (Some(live),Some(then)) = (self.live(),prior.live()) {
+            if !live.has_table(rel) { return Err(locks::stale()); }
+            return if live.beside(then) { live.pursue(then,rel,tid,old.0) } else { Ok(Fate::Gone) };
+        }
         let before = prior.0.image.rows.get(&rel).ok_or_else(corrupt)?;
         let rows = self.0.image.rows.get(&rel).ok_or_else(locks::stale)?;
         if rows.same(before) { return Ok(Fate::Same); }
@@ -1024,6 +1107,9 @@ impl SnapshotGuard {
 
     /// Whether `other` holds exactly this root's version of the row at `tid`.
     pub(crate) fn same_version(&self, other:&Self, rel:u32, tid:Tid) -> Result<bool,SqlError> {
+        if let (Some(live),Some(then)) = (self.live(),other.live()) {
+            return if live.has_table(rel) && then.has_table(rel) { live.same_version(then,rel,tid) } else { Ok(false) };
+        }
         let of = |root: &Self| match root.0.image.rows.get(&rel) { Some(p) => p.get(&tid), None => Ok(None) };
         Ok(match (of(self)?,of(other)?) {
             (Some((_,a)),Some((_,b))) => self.related(other) && a.0 == b.0 && a.1 == b.1,
@@ -1043,6 +1129,9 @@ impl SnapshotGuard {
     }
 
     pub(crate) fn get(&self, rel: u32, tid: Tid, keep: &[bool]) -> Result<Option<Vec<Value>>,SqlError> {
+        if let Some(live) = self.live() {
+            return live.row(rel,tid)?.map(|r| crate::codec::decode_wanted(r.2.as_slice(),keep)).transpose();
+        }
         // The leaf at hand is enough, so that nobody else has to count a holder of the row.
         match self.finder(rel)?.seek(&tid)? {
             Some((_,(_,_,bytes))) => crate::codec::decode_wanted(bytes.as_slice(),keep).map(Some),
@@ -1052,6 +1141,7 @@ impl SnapshotGuard {
 
     /// A row as it is stored.
     pub(crate) fn stored(&self, rel: u32, tid: Tid) -> Result<Option<crate::bytes::Bytes>,SqlError> {
+        if let Some(live) = self.live() { return Ok(live.row(rel,tid)?.map(|r| r.2)); }
         Ok(self.finder(rel)?.seek(&tid)?.map(|found| found.1.2.clone()))
     }
 
@@ -1060,6 +1150,9 @@ impl SnapshotGuard {
     }
 
     pub(crate) fn stamp(&self, rel: u32, tid: Tid) -> Result<u32,SqlError> {
+        if let Some(live) = self.live() {
+            return live.row(rel,tid)?.map_or(Ok(crate::codec::FROZEN_XID), |r| crate::codec::stamp(r.2.as_slice()));
+        }
         match self.finder(rel)?.seek(&tid)? {
             Some((_,(_,_,bytes))) => crate::codec::stamp(bytes.as_slice()),
             None => Ok(crate::codec::FROZEN_XID),
@@ -1069,12 +1162,22 @@ impl SnapshotGuard {
     /// Sequence heaps are read through crate::sequence, never the image.
     pub(crate) fn visit<F>(&self, rel: u32, mut visit: F) -> Result<(),SqlError>
     where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        if let Some(live) = self.live() { return live.visit(rel,0,None,&mut visit); }
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan(|(tid,(_,_,bytes))| visit(*tid,bytes.as_slice()))
     }
 
     /// `visit` for one part of the rows. See [`crate::leaves::Pages::scan_part`].
     pub(crate) fn visit_part<F>(&self, rel: u32, part: usize, of: usize, mut visit: F) -> Result<(),SqlError>
     where F: FnMut(Tid,&[u8]) -> Result<bool,SqlError> {
+        if let Some(live) = self.live() {
+            // All parts have to agree on where one ends.
+            let blocks = u64::try_from(self.size(rel)? / 8192).unwrap_or(0);
+            let of = u64::try_from(of.max(1)).unwrap_or(u64::MAX);
+            let part = u64::try_from(part).unwrap_or(u64::MAX);
+            let start = |n: u64| u32::try_from(blocks.saturating_mul(n) / of.max(1)).unwrap_or(u32::MAX);
+            let to = part.checked_add(1).filter(|n| *n < of).map(start);
+            return live.visit(rel,start(part),to,&mut visit);
+        }
         self.0.image.rows.get(&rel).ok_or_else(corrupt)?.scan_part(part,of,|(tid,(_,_,bytes))| visit(*tid,bytes.as_slice()))
     }
 
@@ -1098,11 +1201,11 @@ impl SnapshotGuard {
     pub(crate) fn about(&self, rel: u32) -> Option<usize> { self.0.image.rows.get(&rel).map(|r| r.count()) }
 
     pub(crate) fn range_pred(&self, rel: u32, lo: Bound, hi: Bound) -> Result<crate::ssi::RangePred,SqlError> {
-        let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
+        let spec = self.spec(rel)?;
         let edge = |b: Bound| -> Result<Option<Vec<u8>>,SqlError> {
             match b {
                 Bound::Unbounded => Ok(None),
-                Bound::Included(v) | Bound::Excluded(v) => Ok(Some(btree::encode(&index.spec.columns,v)?)),
+                Bound::Included(v) | Bound::Excluded(v) => Ok(Some(btree::encode(&spec.columns,v)?)),
             }
         };
         let lo_inc = !matches!(lo, Bound::Excluded(_));
@@ -1112,6 +1215,10 @@ impl SnapshotGuard {
 
     pub(crate) fn range<F>(&self, rel: u32, lo: Bound, hi: Bound, dir: Direction, mut visit: F)
         -> Result<(),SqlError> where F: FnMut(&[u8],Tid) -> Result<bool,SqlError> {
+        if let Some(live) = self.live() {
+            let Some((from,to)) = btree::interval(&self.spec(rel)?.columns,lo,hi)? else { return Ok(()); };
+            return live.range(rel,from,to,dir == Direction::Backward,&mut visit);
+        }
         let index = self.0.image.indexes.get(&rel).ok_or_else(corrupt)?;
         let pred = self.range_pred(rel, lo, hi)?;
         let backward = dir == Direction::Backward;
@@ -1165,13 +1272,115 @@ impl Txn {
     /// whole incarnation.
     pub fn prepare_image(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
         -> Result<Option<SnapshotGuard>,SqlError> {
-        if budget.limit() == 0 || self.journal.overflow { return Ok(None); }
+        if budget.limit() == 0 { return Ok(None); }
+        if let Some(root) = prior.filter(|root| root.is_live()) {
+            if self.may_fit(root,budget) {
+                match self.prepare_inner(None,budget,csn,schema) {
+                    // It may have taken some of the changes.
+                    Err(e) if e.code == "53200" => self.journal.overflow = true,
+                    done => return done.map(Some),
+                }
+            }
+            let next = self.prepare_live(Some(root),budget,csn,schema)?;
+            if next.is_none() { self.abandon_live()?; }
+            return Ok(next);
+        }
+        // A list of changes that isn't complete only matters to an image that
+        // takes them.
+        if self.journal.overflow && (prior.is_some() || !self.may_go_live()) { return Ok(None); }
         // What can't be read back is read from the store again.
         let prior = if budget.cache.failed() { None } else { prior };
-        match self.prepare_inner(prior,budget,csn,schema) {
+        match if self.journal.overflow { Err(full()) } else { self.prepare_inner(prior,budget,csn,schema) } {
+            Err(e) if e.code == "53200" && self.may_go_live() => self.prepare_live(None,budget,csn,schema),
             Err(e) if e.code == "53200" => Ok(None),
             r => r.map(Some),
         }
+    }
+
+    /// Whether to try for an image again, as the database is much smaller now.
+    fn may_fit(&self, root: &SnapshotGuard, budget: &Budget) -> bool {
+        let Some(live) = root.live().filter(|_| self.local_write && self.sole_writer() && !self.journal.overflow) else { return false; };
+        let (Some(db),half) = (self.owner.as_ref(),budget.limit() / 2) else { return false; };
+        let Ok(s) = db.lock() else { return false; };
+        let mut size = 0u64;
+        for (_,phys) in s.names.space(self.space()) {
+            let Ok(pages) = s.pages(db.pool.files(),phys) else { return false; };
+            size = size.saturating_add(u64::from(pages).saturating_mul(8192));
+        }
+        u64::try_from(half).map_or(false,|half| size <= half) && live.space().is_small(size)
+    }
+
+    /// Whether a snapshot that reads the store can be the first one. Nobody may
+    /// have private changes that go by the row identities of an earlier one.
+    fn may_go_live(&self) -> bool { self.sole_writer() }
+
+    /// The first snapshot that reads the store, for a caller who knows that no
+    /// session has private changes in this database.
+    pub fn prepare_first_live(&mut self, budget: &Budget, csn: Csn, schema: u64) -> Result<Option<SnapshotGuard>,SqlError> {
+        if budget.limit() == 0 { return Ok(None); }
+        self.prepare_live(None,budget,csn,schema)
+    }
+
+    /// No snapshot of the database can be read from now on, and none goes on
+    /// from what they share.
+    fn abandon_live(&self) -> Result<(),SqlError> {
+        let db = self.owner.as_ref().ok_or_else(offline)?;
+        let mut s = db.lock()?;
+        if let Some(live) = s.lives.remove(&self.space()).and_then(|live| live.upgrade()) { live.close(); }
+        Ok(())
+    }
+
+    /// `prepare_image` for a database that no image in memory can hold: the
+    /// snapshot reads the store itself. None if `prior` isn't the last one, or
+    /// a standby's log changes the store.
+    fn prepare_live(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
+        -> Result<Option<SnapshotGuard>,SqlError> {
+        let db = self.owner.as_ref().ok_or_else(offline)?;
+        let limit = budget.limit();
+        let space = self.space();
+        let mut s = db.lock()?;
+        if s.replica { return Ok(None); }
+        let mut image = match prior {
+            Some(root) => root.0.image.clone(),
+            None => Image::empty(budget,csn),
+        };
+        if let Some(live) = image.live.as_mut() {
+            if !live.follows(s.live(space).as_ref()) { return Ok(None); }
+        } else {
+            let live = Live::first(image.home.meter.clone(),limit);
+            if let Some(old) = s.lives.insert(space,Arc::downgrade(live.space())).and_then(|old| old.upgrade()) { old.close(); }
+            image.live = Some(live);
+        }
+        let reset = prior.map_or(true, |r| r.changes().schema != schema);
+        let mut defined = reset || self.local_write || self.shared_write || self.journal.overflow || self.journal.limit == 0;
+        for (_,edit) in &self.journal.edits { image.touch_all(edit); }
+        defined = defined || !image.measure(db,&s,space)?;
+        if defined {
+            for rel in image.sizes.keys() {
+                if s.names.phys(space,rel).is_none() { image.remove(rel); }
+            }
+            image.catalog = Arc::new(crate::spaces::definitions(&s,space)?);
+            for (rel,phys) in s.names.space(space) {
+                let heap = s.heaps.get(&phys).ok_or_else(corrupt)?;
+                let size = i64::from(s.pages(db.pool.files(),phys)?).saturating_mul(8192);
+                let had = image.files.get(&rel) == Some(&phys);
+                image.locate(rel,phys,size);
+                let fills = s.fills(phys);
+                let live = image.live.as_mut().ok_or_else(corrupt)?;
+                if had { live.filled(rel,fills); } else { live.place(rel,phys,heap,s.trees.get(&phys),fills); }
+            }
+        } else if !s.fills.is_empty() {
+            for rel in image.touched.keys() {
+                let phys = s.names.phys(space,*rel).ok_or_else(corrupt)?;
+                if let Some(live) = image.live.as_mut() { live.filled(*rel,s.fills(phys)); }
+            }
+        }
+        if let Some(live) = image.live.as_mut().filter(|_| prior.is_some()) { live.advance(limit); }
+        let changes = ChangeBatch { xid: self.xid, csn, end: 0, schema, reset, count: self.journal.edits.len() };
+        let root = Root::new(image,changes,budget,db,&s,space)?;
+        drop(s);
+        self.journal.edits = Vec::new();
+        Ok(Some(SnapshotGuard(Arc::new(root))))
     }
 
     fn prepare_inner(&mut self, prior: Option<&SnapshotGuard>, budget: &Budget, csn: Csn, schema: u64)
@@ -1279,7 +1488,7 @@ pub struct Draft {
 impl Draft {
     /// Begin with what `prior` shows, if that can be read.
     pub fn new(prior: &SnapshotGuard, budget: &Budget) -> Option<Draft> {
-        if budget.limit() == 0 || budget.cache.failed() { return None; }
+        if budget.limit() == 0 || budget.cache.failed() && !prior.is_live() { return None; }
         Some(Draft { image: prior.0.image.clone(), budget: budget.clone(), count: 0 })
     }
 
@@ -1287,7 +1496,11 @@ impl Draft {
     /// no use any more.
     pub fn add(&mut self, mut changes: Changes) -> Result<(),SqlError> {
         if !changes.whole || changes.edits.iter().any(|(_,e)| !self.image.sizes.contains_key(&e.relation())) { return Err(corrupt()); }
-        self.image.apply_loads(&mut changes.edits,self.budget.limit())?;
+        if self.image.live.is_some() {
+            for (_,edit) in &changes.edits { self.image.touch_all(edit); }
+        } else {
+            self.image.apply_loads(&mut changes.edits,self.budget.limit())?;
+        }
         self.count = self.count.saturating_add(changes.edits.len());
         Ok(())
     }
@@ -1301,6 +1514,14 @@ impl Draft {
         let s = db.lock()?;
         // None of them defined anything, so each relation has the file it had.
         if !image.measure(db,&s,store.space())? { return Err(corrupt()); }
+        if let Some(live) = &mut image.live {
+            // Someone else has begun anew, or there was no room for what it needs.
+            if !live.follows(s.live(store.space()).as_ref()) { return Err(full()); }
+            for rel in image.touched.keys() {
+                live.filled(*rel,s.fills(s.names.phys(store.space(),*rel).ok_or_else(corrupt)?));
+            }
+            live.advance(budget.limit());
+        }
         let changes = ChangeBatch { xid, csn, end, schema, reset: false, count };
         Ok(SnapshotGuard(Arc::new(Root::new(image,changes,&budget,db,&s,store.space())?)))
     }

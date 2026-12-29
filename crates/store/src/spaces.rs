@@ -39,6 +39,7 @@ impl Ddl {
                 s.trees.remove(&rel);
                 s.heaps.remove(&rel);
                 s.names.remove(rel);
+                s.part_with(rel);
                 db.unlink(rel)?;
             }
             &Ddl::Dropped(rel, space, logical) => {

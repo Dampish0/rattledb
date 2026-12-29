@@ -190,7 +190,7 @@ impl First {
         budget.cache.failed();
         let image = Image { rows: Shelf::default(), indexes: Shelf::default(), sizes: Shelf::default(), files: Shelf::default(), touched: BTreeMap::new(), listed: 0, catalog: Arc::default(),
             generation: csn, next: 0, cut: 0, bytes: 0,
-            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone() };
+            home: Home { meter: budget.meter.clone(), cache: Some(budget.cache.clone()) }, private: budget.private.clone(), live: None };
         Ok(Some(First { image, budget: budget.clone() }))
     }
 

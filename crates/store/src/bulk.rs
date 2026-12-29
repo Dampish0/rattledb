@@ -451,6 +451,8 @@ impl Txn {
     /// they come.
     pub fn press(&self, rel: u32, indexes: Vec<PlainIndex>) -> Result<Option<Press>, SqlError> {
         if !self.private.enabled || self.private.withheld || !self.gathers(rel) { return Ok(None); }
+        // A snapshot that reads the store has a transaction's rows one by one.
+        if self.snapshot.as_ref().map_or(false, crate::SnapshotGuard::is_live) { return Ok(None); }
         let first = self.next_name()?;
         Ok(Some(Press { rel, xmin: self.row_xid()?, first, plain: self.plain_columns(rel).to_vec(), indexes }))
     }

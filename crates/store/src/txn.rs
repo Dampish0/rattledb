@@ -16,7 +16,7 @@ pub(crate) struct Step {
     pub(crate) ddl: Option<Ddl>,
 }
 
-enum Undo {
+pub(crate) enum Undo {
     Heap(recovery::Before),
     Pair(Vec<u8>),
     /// A run of new pairs, and where their keys' values are.
@@ -74,6 +74,8 @@ struct Noting<'a> {
     previous: Option<Tid>,
     /// This one must start a row (crate::spill).
     start: Option<Tid>,
+    /// Who else reads the store meanwhile.
+    live: Option<Arc<crate::Space>>,
 }
 
 impl EditLog for Noting<'_> {
@@ -112,6 +114,7 @@ impl EditLog for Noting<'_> {
             self.tx.last = end;
             self.tx.steps.push(Step { start, prev, before: Undo::Heap(before), ddl: None });
             self.previous = Some(tid);
+            if let Some(live) = &self.live { self.tx.tell(live)?; }
         }
         let end = match (done, &logged) {
             (Some(end), _) => end,
@@ -366,7 +369,12 @@ impl Txn {
     /// Record that a reader attempted a write. Only a writer clears it,
     /// by replacing this handle.
     pub fn deny(&self) { if self.snapshot.is_some() { self.denied.set(true); } }
-    pub fn denied(&self) -> bool { self.denied.get() }
+    pub fn denied(&self) -> bool { self.denied.get() || self.out_of_reach() }
+
+    /// Whether it has tried to read what can't be read any more (crate::live).
+    pub(crate) fn out_of_reach(&self) -> bool {
+        self.snapshot.as_ref().map_or(false, crate::SnapshotGuard::has_failed) || self.checks_failed()
+    }
     pub(crate) fn allow(&self) { self.denied.set(false); }
 
     /// Whether this writer logged or journaled anything. Redo-only sequence
@@ -418,6 +426,9 @@ impl Txn {
             };
             let first = self.steps.len();
             let tid = self.edit_noting(db, s, rel, target, long.as_deref().or(row), target)?;
+            if let (Some(from), Some(live)) = (target.filter(|from| *from != tid), s.live(self.space)) {
+                live.moved(self.xid, self.steps.len().saturating_sub(1), rel, from, tid);
+            }
             // The first step is about the slot that the row was in.
             let old = match self.steps.get(first).map(|step| &step.before) {
                 Some(Undo::Heap(before)) if target == Some(before.tid) => match before.row() {
@@ -465,7 +476,8 @@ impl Txn {
     fn edit_noting(&mut self, db: &Shared, s: &mut State, rel: u32, target: Option<Tid>, tuple: Option<&[u8]>, start: Option<Tid>)
         -> Result<Tid, SqlError> {
         let table = heap(s, rel)?;
-        let mut log = Noting { tx: self, db, dirty: &mut s.dirty, rel, previous: None, start };
+        let live = s.live(self.space);
+        let mut log = Noting { tx: self, db, dirty: &mut s.dirty, rel, previous: None, start, live };
         let result = table.edit(target, tuple, &mut log);
         let previous = log.previous;
         s.active = Some((self.xid, self.last));
@@ -618,7 +630,7 @@ impl Txn {
 
     pub fn getter(&self, rel: u32) -> Result<Getter<'_>, SqlError> {
         let finder = match self.sight(rel)? {
-            Some(view) if !self.temp.contains(rel) => Some(view.finder(rel)?),
+            Some(view) if !self.temp.contains(rel) && !view.is_live() => Some(view.finder(rel)?),
             _ => None,
         };
         Ok(Getter { tx: self, rel, finder, ahead: Vec::new().into_iter() })
@@ -896,6 +908,7 @@ impl Txn {
         let (start, end) = db.wal.append_at(&Record::new(self.xid, prev, Kind::Logical { payload: payload.clone() }))?;
         self.last = end;
         self.steps.push(Step { start, prev, before: Undo::Pair(payload), ddl: None });
+        self.told(&s)?;
         s.active = Some((self.xid, self.last));
         let mut log = |r, n, op: &btree::BtreeOp| crate::index::append(&db, &mut s, r, n, op);
         let changed = if insert {
@@ -981,6 +994,17 @@ impl Txn {
         Mark { intents:self.private.edits.len(), locks:self.locks.as_ref().map_or(0,|l|l.manager.mark(l.pid)), changes: self.journal.mark(), temporary: self.temp.mark(),xid: self.xid, depth: self.steps.len(), anchor: self.steps.last().map(|s| s.start) }
     }
 
+    /// Whoever reads the store meanwhile has to know of the last step before
+    /// anything changes.
+    pub(crate) fn told(&self, s: &State) -> Result<(), SqlError> {
+        s.live(self.space).map_or(Ok(()), |live| self.tell(&live))
+    }
+
+    fn tell(&self, live: &crate::Space) -> Result<(), SqlError> {
+        let step = self.steps.last().ok_or_else(corrupt)?;
+        live.tell(self.xid, self.steps.len().saturating_sub(1), &step.before)
+    }
+
     fn rollback(&mut self, db: &Shared, s: &mut State, depth: usize) -> Result<(), SqlError> {
         while self.steps.len() > depth {
             let step = self.steps.last().ok_or_else(corrupt)?;
@@ -1012,6 +1036,7 @@ impl Txn {
             }
             if let Some(ddl) = &step.ddl { ddl.undo(db, s)?; }
             self.steps.pop();
+            if let Some(live) = s.live(self.space) { live.undone(self.xid, self.steps.len()); }
         }
         Ok(())
     }
@@ -1091,6 +1116,7 @@ impl Txn {
                 s.trees.remove(&rel);
                 // A committed drop never comes back: forget its counter.
                 s.counters.remove(&rel);
+                s.part_with(rel);
                 if let Err(e) = db.unlink(rel) {
                     eprintln!("store deferred unlink rel={} error={}", rel, e.message);
                 }

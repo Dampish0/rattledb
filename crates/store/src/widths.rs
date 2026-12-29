@@ -32,6 +32,7 @@ impl Txn {
     /// look at newer rows.
     pub fn longer_rows(&self, rel: u32, width: usize, most: usize) -> Result<Option<Vec<Tid>>, SqlError> {
         let view = self.sight(rel)?.ok_or_else(corrupt)?;
+        if view.is_live() { return Ok(None); }
         let pages = view.pages(rel).ok_or_else(corrupt)?;
         let cut = view.cut();
         // What is known of newer rows says nothing about those that they replaced.

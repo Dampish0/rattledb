@@ -269,13 +269,13 @@ impl Txn {
     /// Whether the statement that starts may keep its new relations and
     /// definitions in the private set. Without this they need the lease.
     pub fn define_privately(&mut self,on:bool) {
-        self.private.definitions = on && self.private.enabled && self.snapshot.is_some();
+        self.private.definitions = on && self.private.enabled && self.snapshot.as_ref().map_or(false,|view| !view.is_live());
         self.private.redefined |= self.private.definitions;
         self.private.solitary = (self.private.definitions || self.private.solitary) && self.sole_writer();
         self.private.crowded.set(false);
     }
 
-    fn sole_writer(&self) -> bool {
+    pub(crate) fn sole_writer(&self) -> bool {
         self.locks.as_ref().map_or(false,|l| l.manager.holds(l.pid,&Resource::Writers,locks::EXCLUSIVE))
     }
 
@@ -290,7 +290,7 @@ impl Txn {
 
     /// Whether the running statement was denied for a reason that is still
     /// there when nobody else writes in the database.
-    pub fn crowded(&self) -> bool { self.private.crowded.get() }
+    pub fn crowded(&self) -> bool { self.private.crowded.get() || self.out_of_reach() }
 
     /// Whether the running statement may define privately.
     pub fn defining(&self) -> bool { self.private.definitions }
@@ -482,8 +482,10 @@ impl Txn {
         SqlError::new("53200","private write set moved to the serialized path".to_string())
     }
 
+    /// The statement can run in another way if there was no room for this one,
+    /// unless it writes to the store itself already.
     fn spill(&self,e:SqlError) -> SqlError {
-        if e.code == "53200" { self.fallback() } else { e }
+        if e.code == "53200" && self.owner.is_none() { self.fallback() } else { e }
     }
 
     /// READ COMMITTED sets may use a quarter of the reader budget, and three
@@ -1079,10 +1081,18 @@ impl Txn {
                 image.stage_all(self.private.edits.get(n..).ok_or_else(corrupt)?,usize::MAX)?;
                 image
             }
-            None => self.carried(latest)?,
+            None => self.carried(latest).map_err(|e| self.spill(e))?,
         };
         self.private.checked.set(Some(Box::new((csn,total,image.clone()))));
         Ok(image)
+    }
+
+    /// Whether the image that constraints are checked in couldn't be read.
+    pub(crate) fn checks_failed(&self) -> bool {
+        let checked = self.private.checked.take();
+        let failed = checked.as_ref().map_or(false,|c| c.2.has_failed());
+        self.private.checked.set(checked);
+        failed
     }
 
     pub fn refresh_write(&mut self) -> Result<(),SqlError> {
@@ -1091,6 +1101,8 @@ impl Txn {
             let l = self.locks.clone().ok_or_else(corrupt)?;
             if !l.repeatable {
                 let root = self.latest(&l)?;
+                // The statement may have caught that it couldn't read something.
+                if self.out_of_reach() { return Err(self.fallback()); }
                 self.rebase(root)?;
             }
         }
@@ -1117,7 +1129,7 @@ impl Txn {
         let Some(l) = &self.locks else { return Ok(same); };
         if self.temp.contains(rel) || synthetic(tid) || self.alone(rel) { return Ok(same); }
         let Some(view) = &self.snapshot else { return Ok(same); };
-        let mark = match mark { Some(mark) => mark, None => view.mark(rel,tid)?.ok_or_else(corrupt)? };
+        let mark = match mark { Some(mark) => mark, None => view.mark(rel,tid).map_err(|e| self.spill(e))?.ok_or_else(corrupt)? };
         let id = view.identity(rel,mark.0);
         if let Some(s) = &self.ssi { s.read_tuple(rel, id)?; }
         if self.private.enabled || self.owner.is_some() { self.assign_xid()?; }
@@ -1127,7 +1139,7 @@ impl Txn {
         let latest = self.latest(l)?;
         // The row can't be found by an identity that it no longer has.
         if !latest.related(view) { return Err(if l.repeatable { locks::stale() } else { self.fallback() }); }
-        match latest.pursue(view,rel,tid,mark)? {
+        match latest.pursue(view,rel,tid,mark).map_err(|e| self.spill(e))? {
             Fate::Same => Ok(same),
             Fate::Gone if l.repeatable => Err(locks::deleted()),
             _ if l.repeatable => Err(locks::stale()),
@@ -1153,15 +1165,15 @@ impl Txn {
     /// and another may be in its place. None if it is gone.
     pub fn whereabouts(&self,then:&SnapshotGuard,rel:u32,tid:Tid) -> Result<Option<Tid>,SqlError> {
         // Nobody else knows such a row, and no other gets its number.
-        if synthetic(tid) || self.private.remade.contains_key(&rel) || then.pages(rel).is_none() { return Ok(Some(tid)); }
+        if synthetic(tid) || self.private.remade.contains_key(&rel) || !then.has_table(rel) { return Ok(Some(tid)); }
         let newest = match (&self.snapshot,&self.locks) {
             (Some(view),_) => view.clone(),
             (None,Some(l)) => l.latest()?.ok_or_else(locks::stale)?,
             (None,None) => return Ok(Some(tid)),
         };
         if !newest.related(then) { return Err(locks::stale()); }
-        if then.row_id(rel,tid)?.is_none() { return Ok(None); }
-        Ok(newest.follow(then,rel,tid)?.map(|(at,_)| at))
+        if then.row_id(rel,tid).map_err(|e| self.spill(e))?.is_none() { return Ok(None); }
+        Ok(newest.follow(then,rel,tid).map_err(|e| self.spill(e))?.map(|(at,_)| at))
     }
 
     /// Whether this transaction's snapshot has a row at `tid`. A row an
@@ -1183,7 +1195,7 @@ impl Txn {
         let view = self.view()?;
         let latest = self.latest(l)?;
         if latest.changes().csn == view.changes().csn { return Ok(true); }
-        latest.same_version(view,rel,tid)
+        latest.same_version(view,rel,tid).map_err(|e| self.spill(e))
     }
 
     /// Release locks taken since `mark` (from Txn::lock_mark) while keeping

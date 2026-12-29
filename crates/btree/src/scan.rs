@@ -1,11 +1,11 @@
 //! Convert both SQL prefix bounds to one half-open physical interval.
 
 use types::{SqlError, Value};
-use crate::{corrupt, encode, internal, key, Bound, Btree, Direction, Tid};
+use crate::{corrupt, encode, internal, key, Bound, Btree, Column, Direction, Tid};
 use crate::node::Meta;
 
 /// Strictly after every extension of prefix. None denotes positive infinity.
-pub(crate) fn after(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
+pub fn after(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
     while let Some(last) = prefix.pop() {
         if last < 255 {
             prefix.push(last + 1);
@@ -15,7 +15,48 @@ pub(crate) fn after(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
     None
 }
 
+/// What a leaf holds for this encoded key and the row at `tid`. Such pairs
+/// are in the order of their bytes.
+pub fn packed(key: Vec<u8>, tid: Tid) -> Vec<u8> { key::physical(key, tid) }
+
+/// The encoded key and the row's address of a pair.
+pub fn unpacked(pair: &[u8]) -> Result<(&[u8], Tid), SqlError> { key::unpack(pair) }
+
+/// The least pair between two bounds for keys, and the least one behind them,
+/// if any can be. None if there is none between them.
+pub fn interval(cols: &[Column], lower: Bound<'_>, upper: Bound<'_>) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, SqlError> {
+    let lo = match lower {
+        Bound::Unbounded => Vec::new(),
+        Bound::Included(v) => encode(cols, v)?,
+        Bound::Excluded(v) => match after(encode(cols, v)?) {
+            Some(k) => k,
+            None => return Ok(None),
+        }
+    };
+    let hi = match upper {
+        Bound::Unbounded => None,
+        Bound::Included(v) => after(encode(cols, v)?),
+        Bound::Excluded(v) => Some(encode(cols, v)?),
+    };
+    Ok(Some((lo, hi)))
+}
+
 impl Btree {
+    /// The first pairs from `lo` on and before `hi`, or the last ones, `most`
+    /// at most and in the order in which they are read, and whether these are
+    /// all. Others may change the tree before and after, not meanwhile.
+    pub fn batch(&self, lo: &[u8], hi: Option<&[u8]>, direction: Direction, most: usize) -> Result<(Vec<Vec<u8>>, bool), SqlError> {
+        let _lock = self.structure.read().map_err(|_| internal())?;
+        let mut found = Vec::new();
+        let mut all = true;
+        self.scan(&self.meta()?, lo, hi, direction, |key, tid| {
+            if found.len() >= most { all = false; return Ok(false); }
+            found.push(key::physical(key.to_vec(), tid));
+            Ok(true)
+        })?;
+        Ok((found, all))
+    }
+
     /// Return all TIDs in ascending physical order, including invisible versions.
     pub fn lookup(&self, values: &[Value]) -> Result<Vec<Tid>, SqlError> {
         let _lock = self.structure.read().map_err(|_| internal())?;
@@ -134,20 +175,7 @@ impl Btree {
     pub fn range_isolated<F>(&self, lower: Bound<'_>, upper: Bound<'_>, direction: Direction, visit: F)
         -> Result<(), SqlError>
     where F: FnMut(&[u8], Tid) -> Result<bool, SqlError> {
-        let cols = &self.spec.columns;
-        let lo = match lower {
-            Bound::Unbounded => Vec::new(),
-            Bound::Included(v) => encode(cols, v)?,
-            Bound::Excluded(v) => match after(encode(cols, v)?) {
-                Some(k) => k,
-                None => return Ok(()),
-            }
-        };
-        let hi = match upper {
-            Bound::Unbounded => None,
-            Bound::Included(v) => after(encode(cols, v)?),
-            Bound::Excluded(v) => Some(encode(cols, v)?),
-        };
+        let Some((lo, hi)) = interval(&self.spec.columns, lower, upper)? else { return Ok(()); };
         self.scan(&self.meta()?, &lo, hi.as_deref(), direction, visit)
     }
 

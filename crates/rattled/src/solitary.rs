@@ -31,7 +31,8 @@ impl Batch<'_> {
         // The last of them gave up their locks before they were on disk.
         if let Some(lsn) = self.space.unsettled() { self.shared.settle(&self.space, lsn)?; }
         let root = self.space.lock();
-        let Some(image) = root.image.as_ref() else { return Ok(false); };
+        // One that reads the store has no room for all that this may change.
+        let Some(image) = root.image.as_ref().filter(|image| !image.is_live()) else { return Ok(false); };
         // A transaction that keeps its snapshot can't follow other changes.
         // Those that came after it had the database to itself are no matter.
         let kept = self.pinned.as_ref().map_or(false, |own| own.changes().csn != image.changes().csn);

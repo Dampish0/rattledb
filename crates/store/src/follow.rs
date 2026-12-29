@@ -17,7 +17,7 @@ type Found = (Tid,Vec<u8>,bool);
 impl First {
     /// Go on from what `prior` shows. None if that can't be read any more.
     pub fn after(prior: &SnapshotGuard, budget: &Budget) -> Option<First> {
-        if budget.limit() == 0 || budget.cache.failed() { return None; }
+        if budget.limit() == 0 || budget.cache.failed() || prior.is_live() { return None; }
         Some(First { image: prior.0.image.clone(), budget: budget.clone() })
     }
 

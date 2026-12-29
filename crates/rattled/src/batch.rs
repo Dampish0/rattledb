@@ -41,11 +41,11 @@ impl Space {
     /// definitions `of`.
     pub fn newest(&self, pid: u32, of: (u64,u64), table: u32) -> Option<Arc<SnapshotGuard>> {
         if self.dropped.load(Ordering::Acquire) || !self.locks.readable(table) { return None; }
-        if let Some(image) = self.views.image(pid,self.now(),of) { return Some(image); }
+        if let Some(image) = self.views.image(pid,self.now(),of) { return Some(image).filter(|image| !image.is_lost()); }
         let root = self.lock();
         if root.offline || (root.version,root.cluster) != of { return None; }
         self.views.keep(pid,&root);
-        root.image.clone().map(Arc::new)
+        root.image.clone().filter(|image| !image.is_lost()).map(Arc::new)
     }
 }
 
@@ -484,19 +484,17 @@ impl<'a> Batch<'a> {
         // session has, and find that without the lock on what is published.
         let newest = eligible && !repeatable && self.pinned.is_none() && self.since.is_none() && !define && !coded;
         let writer = data && !reader && !copying && verdict.map_or(false,|v| v.private);
-        let mut hasty = false;
         if newest && (control || reader || writer) {
             if writer {
                 admit(&client,locks::ACCESS,reads.then_some(locks::ACCESS))?;
-                // An earlier statement of the transaction took it.
+                // An earlier statement of the transaction took it, and it
+                // protects what that one wrote.
                 if !again { self.joined = client.manager.mark(client.pid) == self.entry; }
-                // Its place then protects what that one wrote.
-                hasty = !self.joined;
             }
             let (turn,of) = (self.space.now(),(self.version,self.cluster));
             let image = if data { self.space.views.find(client.pid,turn,of,&self.verdicts) }
                 else { self.space.views.image(client.pid,turn,of).map(|image| SnapshotGuard::clone(&image)) };
-            if let Some(image) = image {
+            if let Some(image) = image.filter(|image| !image.is_lost()) {
                 let view = newer(Some(image),self.floor());
                 return self.enter(client,view,first,Entry { read: true, private: writer, merge: false, data, define });
             }
@@ -505,6 +503,7 @@ impl<'a> Batch<'a> {
         if repeatable && self.pinned.is_none() { self.confirm()?; }
         let mut apart = eligible && self.is_apart(stmt,text,control,repeatable)?;
         let mut root = self.space.lock();
+        if root.drop_lost(self.space.budget.limit()) { self.space.locks.publish(None); }
         let mut read = eligible && (root.image.is_some() || self.pinned.is_some() || apart);
         let mut private = false;
         while read && data {
@@ -544,9 +543,14 @@ impl<'a> Batch<'a> {
                 self.lock_schema(&client,stmt)?;
             }
             let held = if ddl || define || coded { Some(self.schema_mode(stmt)) } else { reads.then_some(locks::ACCESS) };
-            // Two that have a place among the writers can't both have it alone,
-            // and the definitions that gave it to this one have changed.
-            if hasty { client.manager.forget(client.pid,&Resource::Writers); }
+            // Two that have a place among the writers can't both have it alone.
+            // If this statement has taken it, nothing is changed yet: the
+            // definitions that allowed it are others now, or the snapshot has
+            // gone while it waited.
+            if !std::mem::replace(&mut self.joined,true) {
+                client.manager.rewind(client.pid,self.entry);
+                if let Some(mode) = held { client.acquire(Resource::Schema,mode,locks::WAIT,"schema")?; }
+            }
             admit(&client,locks::EXCLUSIVE,held)?;
             if !serial && self.secludes(stmt) && self.seclude()? {
                 self.secluded = true;
@@ -690,7 +694,7 @@ impl<'a> Batch<'a> {
             // ANALYZE by itself has its own way beside writers.
             _ => !matches!(stmt,Statement::Maintenance { .. }) && engine::may_define_locally(stmt,&self.local),
         };
-        known && self.space.lock().image.is_some()
+        known && self.space.lock().image.as_ref().map_or(false,|image| !image.is_live())
     }
 
     /// Whether the statement makes objects that stay private until COMMIT.
@@ -703,7 +707,7 @@ impl<'a> Batch<'a> {
             Some(db) if !first => db.defines_privately(stmt,older),
             _ => engine::may_define(stmt,older),
         };
-        known && self.space.lock().image.is_some()
+        known && self.space.lock().image.as_ref().map_or(false,|image| !image.is_live())
     }
 
     /// Whether `stmt` is a DO or CALL that only changes rows, so that it can
@@ -1231,6 +1235,7 @@ impl<'a> Batch<'a> {
     pub fn finish(&mut self, commit: bool, stream:Option<&Arc<TcpStream>>) -> Result<(), SqlError> {
         let Some(saved) = self.saved.take() else { return Ok(()); };
         self.two_phase.exported = self.shared.exports.end(self.settings.pid);
+        let prepares = commit && self.two_phase.preparing.is_some();
         self.unregister();
         self.pinned = None;
         self.pinned_effects = None;
@@ -1262,7 +1267,10 @@ impl<'a> Batch<'a> {
         if self.lease.is_some() {
             let mut root = self.space.lock();
             if let Err(e) = &result {
-                if matches!(e.code,"08007"|"58030"|"55000"|"XX001") { root.offline = true; }
+                // A PREPARE that was refused has changed nothing: its
+                // transaction is rolled back.
+                let refused = prepares && !self.two_phase.begun;
+                if !refused && matches!(e.code,"08007"|"58030"|"55000"|"XX001") { root.offline = true; }
             }
         }
         // Only committed work reaches here. The data is visible by now, and
