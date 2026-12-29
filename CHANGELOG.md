@@ -33,6 +33,8 @@ All releases so far are alphas. A newer version opens the data directory of an o
 
 ### Fixed
 
+- `SELECT ... FROM a, b WHERE ... FOR UPDATE` and its weaker forms made every pair of rows of the listed tables before testing `WHERE`, without counting the memory, so two large tables could use up the server's. They now join as other queries do.
+- `FOR UPDATE` in a query whose `FROM` lists a `LATERAL` subquery or a function that uses an earlier item, as in `FROM a, generate_series(1, a.n)`, failed with "no matching function signature".
 - `UPDATE` and `DELETE ... WHERE CURRENT OF` could change a wrong row, or none, if the transaction itself had changed, moved or deleted the cursor's row before and then ran a statement such as `INSERT ... RETURNING ctid` or `CREATE ROLE`, or changed more rows than it may keep in memory. With `RATTLEDB_SNAPSHOT_BYTES=0` such a statement wasn't needed. After a `ROLLBACK TO` a savepoint they no longer fail with `40001`. See [queries](docs/query.md#where-current-of).
 - In a database that has outgrown its memory for snapshots, a transaction of a few rows held up all readers and writers until it ended if it came after a start, or after a very large commit or rollback. The next statement now makes a snapshot first, and nobody waits.
 - A `PREPARE TRANSACTION` that the server refuses, for example because `max_prepared_transactions` is 0, no longer takes the server offline until a restart if the transaction had created a role or a database, or had written in a database that has outgrown its memory for snapshots. No committed data was lost.

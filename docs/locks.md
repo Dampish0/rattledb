@@ -367,10 +367,10 @@ row the switching transaction holds, the deadlock detector raises
   conflicting commit the executor follows the logical row ID, discards
   deleted candidates and checks policies and predicates again. UPDATE
   evaluates assignments against the replacement and original FROM
-  source. A locking query uses the ordinary join strategy: WHERE bounds
-  choose the first relation's index path and an equality to a later
-  relation's indexed column probes that index. Other joined relations
-  use a nested loop. The executor retains each input TID, recomputes ON
+  source. A locking query finds its rows as other queries do: relations
+  listed with commas are joined on what WHERE asks of them, through an
+  index, by equal values or, without either, pair by pair, and one whose
+  condition only names a later relation waits for that relation. The executor retains each input TID, recomputes ON
   and USING with the updated lock targets and locks only sorted
   candidates that it returns, before counting OFFSET or LIMIT. Skipped
   rows do not count toward either.
@@ -497,8 +497,7 @@ operator can stop a session that queued DDL is waiting behind.
 ## Limits
 
 Locking SELECT materializes the joined candidates before locking.
-Joins without an index probe look up equal values, or else compare every
-pair of rows. Locks reach through outer
+Memory is charged for the joined rows. Locks reach through outer
 joins, parenthesized joins, subqueries in FROM and views, and a
 conflicting commit makes the whole join run again on the new row. WITH
 TIES in a locking query raises `0A000`, which PostgreSQL accepts with a

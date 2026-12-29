@@ -46,7 +46,7 @@ pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, nam
     let apart = if shown.how.free && shown.how.stream { divided(e.engine,inputs,alone,0) } else { None };
     let Arrangement { inputs,terms,order,checks } = arrangement(e,inputs,terms,&apart,0)?;
     rest.extend(checks.iter().map(|t| shown.text(names,t)));
-    let Some(order) = order.filter(|_| !shown.how.locked) else { return shown.list(&written,&terms,own,rest); };
+    let Some(order) = order else { return shown.list(&written,&terms,own,rest); };
     let Moved { places,taken,terms: elsewhere } = moved_to(inputs,&order,&terms,0,total);
     let mut moved = own.to_vec();
     for (name,&place) in own.iter().zip(&places) {
@@ -56,13 +56,21 @@ pub(crate) fn drawn(e: &Execution, inputs: &[Input], filter: Option<&Bound>, nam
     shown.list(&taken,&elsewhere,&moved,rest)
 }
 
-/// Of the terms `found`, those that the first table of `inputs` is read with
-/// if its rows are to be locked. The others wait for the whole row.
-fn locked_first(inputs: &[Input], all: &[&Bound], found: Vec<usize>) -> Vec<usize> {
-    let Some(input) = inputs.first() else { return Vec::new(); };
-    if input.steps.iter().any(|s| matches!(s.kind,JoinKind::Right | JoinKind::Full)) { return Vec::new(); }
-    let width = input.steps.first().map_or(input.width,|s| s.left_width);
-    found.into_iter().filter(|n| all.get(*n).and_then(|t| span(t)).is_some_and(|(_,last)| last < width)).collect()
+/// Of the terms `found`, those that a list whose rows are to be locked is
+/// read with. Joins within an input leave its conditions for the whole row,
+/// but for those that its first table is read with.
+fn locked_first(inputs: &[Input], all: &[&Bound], mut found: Vec<usize>) -> Vec<usize> {
+    let mut start = 0usize;
+    for input in inputs {
+        let end = start.saturating_add(input.width);
+        let first = input.steps.first().map_or(end,|s| start.saturating_add(s.left_width));
+        let outer = input.steps.iter().any(|s| matches!(s.kind,JoinKind::Right | JoinKind::Full));
+        if !input.steps.is_empty() {
+            found.retain(|n| all.get(*n).and_then(|t| span(t)).is_some_and(|(a,b)| a < start || b >= end || !outer && b < first));
+        }
+        start = end;
+    }
+    found
 }
 
 /// Puts `lines` where `depth` says. See [`explain::node`].
@@ -459,8 +467,8 @@ impl<'e,'a> Shown<'e,'a> {
                 left = above("Nested Loop",all_of("Join Filter",tests).into_iter().collect(),vec![left,right]);
                 continue;
             }
-            // Rows to be locked are put side by side before anything is tested.
-            let way = if self.how.locked { Way::Hash } else { self.plain_way(joint.lookups.as_ref(),rows)? };
+            let found = match &joint.lookups { Some(l) => l.by_index(db,rows)?,None => None };
+            let way = if found.is_some() { Way::Index } else { Way::Hash };
             left = self.next(input,&joint,left,way,names,rest)?;
         }
         Ok(left)

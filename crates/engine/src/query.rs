@@ -1020,7 +1020,11 @@ impl Plan {
         let mut row = Vec::new();
         for input in &self.inputs {
             let n = input.leaves();
-            let Some(joined) = input.rejoin(e,outer,parts.get(..n).ok_or_else(scalar::bad)?)? else { return Ok(None); };
+            let own = parts.get(..n).ok_or_else(scalar::bad)?;
+            let width = row.len();
+            row.extend_from_slice(outer);
+            let Some(joined) = input.rejoin(e,outer,&row,own)? else { return Ok(None); };
+            row.truncate(width);
             parts = parts.get(n..).ok_or_else(scalar::bad)?;
             row.extend(joined);
         }
@@ -1045,26 +1049,10 @@ impl Plan {
     pub(super) fn leaves(&self) -> usize { self.inputs.iter().fold(0,|n,i| n.saturating_add(i.leaves())) }
 
     /// The rows that pass WHERE, with their parts.
-    fn candidates(&self,e:&Execution,outer:&[Value],mut first:usize,load:join::Load,keep:join::Keep) -> Result<join::Tracked,SqlError> {
-        let db = e.engine;
-        let mut found: Vec<Vec<join::Part>> = vec![Vec::new()];
-        for (n,input) in self.inputs.iter().enumerate() {
-            let filter = if n == 0 { self.filter.as_ref() } else { None };
-            let part = input.tracked(e,outer,first,filter,load,keep)?;
-            first = first.saturating_add(input.leaves());
-            let mut next = Vec::new();
-            for prefix in &found {
-                for (parts,_) in &part {
-                    db.check_cancel()?;
-                    let mut joined = prefix.clone();
-                    joined.extend(parts.iter().cloned());
-                    next.push(joined);
-                }
-            }
-            found = next;
-        }
+    fn candidates(&self,e:&Execution,outer:&[Value],first:usize,load:join::Load,keep:join::Keep) -> Result<join::Tracked,SqlError> {
         let mut rows = Vec::new();
-        for parts in found {
+        for (parts,_) in join::beside(e,&self.inputs,outer,self.filter.as_ref(),first,load,keep)? {
+            e.engine.check_cancel()?;
             if let Some(row) = self.qualify(e,outer,&parts)? { rows.push((parts,row)); }
         }
         Ok(rows)

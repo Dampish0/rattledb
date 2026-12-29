@@ -7,7 +7,9 @@ use system::Sought;
 use query::parallel::{self, Turn};
 use lookup::{equal, Gate, Held, Met, Pairing, Rows};
 pub(crate) use lookup::Lookup;
+pub(super) use beside::beside;
 
+mod beside;
 mod lookup;
 mod order;
 pub(super) mod shown;
@@ -632,7 +634,7 @@ impl Source {
     /// Its rows with their parts. See [`Input::tracked`].
     fn tracked(&self,e:&Execution,outer:&[Value],at:usize,filter:Option<&Bound>,load:Load,keep:Keep) -> Result<Tracked,SqlError> {
         Ok(match self {
-            Source::Nested(input) => input.tracked(e,outer,at,None,load,keep)?,
+            Source::Nested(input) => input.tracked(e,outer,outer,at,None,load,keep)?,
             Source::Derived(plan) if plan.pulled => plan.tracked(e,if plan.alone() { &[] } else { outer },at,load,keep)?,
             Source::Lateral(plan) if plan.pulled => plan.tracked(e,outer,at,load,keep)?,
             Source::Table(id,..) if *id >= FIRST_USER =>
@@ -651,7 +653,7 @@ impl Source {
     fn again(&self,e:&Execution,outer:&[Value],parts:&[Part]) -> Result<Option<Row>,SqlError> {
         if parts.iter().all(Option::is_none) { return Ok(None); }
         match self {
-            Source::Nested(input) => input.rejoin(e,outer,parts),
+            Source::Nested(input) => input.rejoin(e,outer,outer,parts),
             Source::Derived(plan) if plan.pulled => plan.again(e,if plan.alone() { &[] } else { outer },parts),
             Source::Lateral(plan) if plan.pulled => plan.again(e,outer,parts),
             _ => Ok(parts.first().and_then(|p| p.as_ref()).map(|p| p.1.clone())),
@@ -1999,9 +2001,11 @@ impl Input {
 
     /// The joined row that `parts` make, after some of them were replaced by
     /// the rows' newer versions. None when they don't join any more.
-    pub fn rejoin(&self,e:&Execution,outer:&[Value],parts:&[Part]) -> Result<Option<Row>,SqlError> {
+    /// `left` is the row of the inputs before it with `outer`, for a first
+    /// source that is lateral.
+    pub fn rejoin(&self,e:&Execution,outer:&[Value],left:&[Value],parts:&[Part]) -> Result<Option<Row>,SqlError> {
         let n = self.first.leaves();
-        let mut row = self.first.again(e,outer,parts.get(..n).ok_or_else(no_transaction)?)?;
+        let mut row = self.first.again(e,if self.first.lateral() { left } else { outer },parts.get(..n).ok_or_else(no_transaction)?)?;
         let mut rest = parts.get(n..).ok_or_else(no_transaction)?;
         for step in &self.steps {
             let n = step.right.leaves();
@@ -2019,11 +2023,12 @@ impl Input {
 
     /// The joined rows as ordinary execution finds them, each with the parts
     /// it is made of. `first` is the place of the first of them among the
-    /// query's row marks.
-    pub fn tracked(&self,e:&Execution,outer:&[Value],first:usize,filter:Option<&Bound>,load:Load,keep:Keep) -> Result<Tracked,SqlError> {
+    /// query's row marks. `around` is what the first source reads if it is
+    /// lateral, `outer` what everything else does.
+    fn tracked(&self,e:&Execution,outer:&[Value],around:&[Value],first:usize,filter:Option<&Bound>,load:Load,keep:Keep) -> Result<Tracked,SqlError> {
         // Without a row that WHERE drops, an outer join could make another.
         let filter = filter.filter(|_| !self.steps.iter().any(|s| matches!(s.kind,JoinKind::Right | JoinKind::Full)));
-        let mut done = self.first.tracked(e,outer,first,filter,load,keep)?;
+        let mut done = self.first.tracked(e,around,first,filter,load,keep)?;
         let mut before = self.first.leaves();
         for step in &self.steps {
             done = step.tracked(e,outer,done,before,first.saturating_add(before),load,keep)?;
@@ -2069,6 +2074,10 @@ impl Input {
     /// `leaves`. `padded` is whether an outer join around it can leave it out.
     pub fn marks(&self,db:&Engine,item:&sql::FromItem,clauses:&[sql::RowLock],padded:bool,out:&mut Vec<RowMark>)
         -> Result<(),SqlError> {
+        // `bind_from` has put parentheses around a join with a LATERAL item.
+        if let (Source::Nested(input),true,false) = (&self.first,self.steps.is_empty(),item.joins.is_empty()) {
+            return input.marks(db,item,clauses,padded,out);
+        }
         let sources = std::iter::once(&self.first).chain(self.steps.iter().map(|s|&s.right));
         let refs = std::iter::once(&item.first).chain(item.joins.iter().map(|j|&j.table));
         for (n,(src,r)) in sources.zip(refs).enumerate() {
