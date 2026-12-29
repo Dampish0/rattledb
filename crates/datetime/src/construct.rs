@@ -116,6 +116,8 @@ impl Temporal {
         let value = match (self.0,k) {
             (D(d),Timestamp | Timestamptz) => {
                 if !self.isfinite() { infinite(k,d < 0)? }
+                // In every zone, as in PostgreSQL.
+                else if d as i128 * DAY as i128 >= END_TS as i128 { return Err(err("22008","date out of range for timestamp")); }
                 else { local_stamp(k,d as i64,0,zone).map_err(|_| err("22008","date out of range for timestamp"))? }
             }
             (Ts(_),Timestamptz) | (Tz(_),Timestamp) => self.timezone(zone)?,

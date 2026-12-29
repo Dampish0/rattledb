@@ -137,7 +137,7 @@ pub(crate) fn tests<'b>(engine: &Execution, tests: &'b [Bound]) -> Option<Cow<'b
     };
     // An index on a narrower integer still finds the values.
     let x = match &x.kind {
-        Kind::Cast { operand, truncate: None } if keyed(Type::Int8, operand.ty) && keyed(Type::Int8, x.ty) => &**operand,
+        Kind::Cast { operand, truncate: None, .. } if keyed(Type::Int8, operand.ty) && keyed(Type::Int8, x.ty) => &**operand,
         _ => x,
     };
     let mut out = Vec::new();

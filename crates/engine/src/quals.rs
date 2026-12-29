@@ -88,7 +88,7 @@ pub(crate) fn leakproof(b: &Bound, own: usize) -> bool {
         Kind::Cmp(_,x,y) => silent(x.ty) && silent(y.ty),
         Kind::InList { tests,.. } => crate::in_list::array(tests).is_none(),
         Kind::And(..) | Kind::Or(..) | Kind::Not(_) | Kind::IsNull { .. } | Kind::IsBool { .. } => true,
-        Kind::Cast { operand, truncate: None } => matches!((operand.ty,b.ty),(Type::Varchar,Type::Text)),
+        Kind::Cast { operand, truncate: None, .. } => matches!((operand.ty,b.ty),(Type::Varchar,Type::Text)),
         _ => false,
     };
     fits && b.children().into_iter().all(|c| leakproof(c,own))
@@ -352,7 +352,7 @@ impl Meter<'_> {
                 }
                 known && plan.is_none()
             }
-            Kind::Cast { operand,truncate } => {
+            Kind::Cast { operand,truncate,.. } => {
                 self.charge(conversion(operand,b));
                 if truncate.is_some() { self.charge(1.0); }
                 self.add(operand)
@@ -432,7 +432,7 @@ impl Meter<'_> {
             return known;
         }
         match &b.kind {
-            Kind::Cast { operand,truncate: None } if matches!((operand.ty,b.ty),(Type::Float4,Type::Float8)
+            Kind::Cast { operand,truncate: None, .. } if matches!((operand.ty,b.ty),(Type::Float4,Type::Float8)
                 | (Type::Date,Type::Timestamp | Type::Timestamptz) | (Type::Timestamp,Type::Timestamptz)) => self.add(operand),
             _ => self.add(b),
         }
@@ -441,7 +441,7 @@ impl Meter<'_> {
     /// An operand of arithmetic, for which whole numbers get one type here.
     fn term(&mut self, b: &Bound, other: Type) -> bool {
         match &b.kind {
-            Kind::Cast { operand,truncate: None } if matches!((operand.ty,b.ty),(Type::Int2,Type::Int4 | Type::Int8) | (Type::Int4,Type::Int8)) => self.add(operand),
+            Kind::Cast { operand,truncate: None, .. } if matches!((operand.ty,b.ty),(Type::Int2,Type::Int4 | Type::Int8) | (Type::Int4,Type::Int8)) => self.add(operand),
             _ => self.side(b,other),
         }
     }

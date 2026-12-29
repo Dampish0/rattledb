@@ -31,7 +31,7 @@ pub use sqlbase::{codes, invalid_utf8, utf8, SqlError, format_float8};
 pub use payload::{receive, stored, send, record, labelled_xml};
 pub use arrays::hstore_from_array;
 
-pub use ops::{timetz_key, round_half_even, arithmetic, cast, cast_in, type_of, compare, negate, ArithmeticOp};
+pub use ops::{timetz_key, round_half_even, arithmetic, cast, cast_in, clamp_in, type_of, compare, negate, ArithmeticOp};
 pub use text::{MAX_TEXT, printable, sized, within, format_in, format_json, format_text, parse_in, parse_text, settled, xml_value};
 pub use text::parse_interval_of;
 

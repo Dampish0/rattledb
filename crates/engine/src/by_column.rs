@@ -195,7 +195,7 @@ pub(crate) fn widens(from: Type, to: Type) -> bool {
 /// The column of the table, one of the first `width` of the row, that `b` is.
 pub(crate) fn slot(b: &Bound, width: usize) -> Option<usize> {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if widens(operand.ty,b.ty) => slot(operand,width),
+        Kind::Cast { operand, truncate: None, .. } if widens(operand.ty,b.ty) => slot(operand,width),
         kind => kind.column_slot().filter(|n| *n < width && fits(b.ty)),
     }
 }

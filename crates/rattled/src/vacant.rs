@@ -15,6 +15,7 @@
 //!   transaction that keeps its snapshot can't go on if somebody has: nothing
 //!   has the old rows any more. That is a serialization failure.
 use super::*;
+use crate::first::PATIENCE_MS;
 use crate::spaces::Root;
 use sql::FromItem;
 
@@ -26,6 +27,14 @@ const HOLD: u64 = 100;
 /// How many later statements of a message have their pages loaded before the
 /// first one runs. The pages of too many could push each other out again.
 const AHEAD: usize = 64;
+
+/// A statement that changes no more rows than these does it without an image
+/// in some ms.
+const FEW: usize = 1000;
+
+/// How many ms it takes about to change the rows of a page without an image:
+/// some 150 short ones, each with its entries in two indexes.
+const PAGE_MS: u64 = 1;
 
 /// Whether the statement only touches the session until it commits.
 pub(super) fn controls(stmt: &Statement, ddl: bool) -> bool {
@@ -83,11 +92,31 @@ impl Batch<'_> {
         for rows in rows { self.space.store.look_ahead(rows.table,rows.index,&rows.spec,&rows.key); }
     }
 
-    /// Whether a transaction may do without the first image that is being made:
-    /// until its first statement that needs rows.
-    pub(super) fn wants_image(&self, stmt: &Statement, ddl: bool) -> bool {
-        self.status == b'T' && self.lease.is_none() && self.space.is_unready() && !controls(stmt,ddl) && !bare(stmt)
-            && self.space.locks.held(self.settings.pid).is_empty()
+    /// How many ms a statement waits at most for the first image, if that is
+    /// being made. A transaction does without it until its first statement
+    /// that needs rows, `first` being the one that begins it.
+    ///
+    /// By itself a statement goes on at once, unless it changes many rows: a
+    /// row at a time, each with its index entries, that takes 10 to 20 times
+    /// as long as with an image, and all others wait for it. It waits about
+    /// as long as it would take then. So it loses little if the image of a
+    /// very large database takes much longer than that.
+    pub(super) fn patience(&self, stmt: &Statement, ddl: bool, first: bool, given: &[types::Value]) -> u64 {
+        // One with session locks could be what the image waits for.
+        if !self.space.is_unready() || self.lease.is_some() || !self.holds.is_empty() { return 0; }
+        if first && ddl { return if engine::may_define(stmt,true) { PATIENCE_MS } else { 0 }; }
+        if !first && !self.space.locks.held(self.settings.pid).is_empty() { return 0; }
+        if self.status == b'T' { return if first || controls(stmt,ddl) || bare(stmt) { 0 } else { PATIENCE_MS }; }
+        if ddl { return 0; }
+        let sweeps = self.space.lock().schema.sweeps(stmt,given);
+        let store = &self.space.store;
+        let mut pages = 0u64;
+        for s in sweeps {
+            if s.key.map_or(false,|k| !store.has_many(k.table,k.index,&k.spec,&k.key,FEW)) { continue; }
+            let own = store.pages(&s.tables);
+            pages = pages.saturating_add(s.joined.map_or(own,|j| own.min(store.pages(&j))));
+        }
+        pages.saturating_mul(PAGE_MS).min(PATIENCE_MS)
     }
 
     /// Whether the statement runs on a snapshot without content: the database

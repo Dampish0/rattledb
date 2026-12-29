@@ -1157,3 +1157,19 @@ fn punctuation_ends_a_field() {
         assert!(p(kind,input).err().map(|e| e.code) == Some("22007"));
     }
 }
+
+/// What a comparison takes for a date without a timestamp is between the last
+/// finite one and infinity, on both ends.
+#[test]
+fn dates_beyond_timestamps() -> Res<()> {
+    for (zoned, k) in [(false, Timestamp), (true, Timestamptz)] {
+        let zone = if zoned { "+00" } else { "" };
+        let last = p(k, &format!("294276-12-31 23:59:59.999999{}", zone))?;
+        let first = p(k, &format!("4714-11-24 00:00:00{} BC", zone))?;
+        let (behind, before) = (p(Date, "5874897-12-31")?.beyond(zoned), p(Date, "1999-12-31")?.beyond(zoned));
+        assert!(behind.kind() == k && behind.isfinite() && before.isfinite());
+        assert!(behind > last && behind < p(k, "infinity")?);
+        assert!(before < first && before > p(k, "-infinity")?);
+    }
+    Ok(())
+}

@@ -52,7 +52,7 @@ fn following(prefix: &str) -> Option<String> {
 /// The column or expression a LIKE operand stands for: bpchar is cast to text.
 fn operand(b: &Bound) -> &Bound {
     match &b.kind {
-        Kind::Cast { operand, truncate: None } if operand.ty == Type::Bpchar && b.ty == Type::Text => operand,
+        Kind::Cast { operand, truncate: None, .. } if operand.ty == Type::Bpchar && b.ty == Type::Text => operand,
         _ => b,
     }
 }

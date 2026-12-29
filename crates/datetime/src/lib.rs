@@ -255,6 +255,14 @@ impl Temporal {
         self.infinity() == 0
     }
 
+    /// What stands for a date or timestamp in a comparison with a timestamp,
+    /// `zoned` or not, if that type has no value for it: next to infinity, so
+    /// behind or before all finite ones. It must not be shown or stored.
+    pub fn beyond(self, zoned: bool) -> Self {
+        let past = if self.span() < 0 { i64::MIN + 1 } else { i64::MAX - 1 };
+        Temporal(if zoned { Tz(past) } else { Ts(past) })
+    }
+
     fn span(self) -> i128 {
         match self.0 {
             D(n) => n as i128,

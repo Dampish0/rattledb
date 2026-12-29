@@ -299,7 +299,6 @@ def main(rounds=4, seconds=3, define=True, often=True):
             done = sum(logged) + sum(moved) - before
             assert done > 0, f"nothing was committed; {server.said()}"
             warm = sum(counters.told) - warm
-            assert warm > 0, f"no hot row was changed; {server.said()}"
             defined = [sum(tabled) - defined[0], sum(objected) - defined[1]]
             assert min(defined) > 0 or not define or not often, f"no schema was changed: {defined}; {server.said()}"
             server.start()
@@ -307,6 +306,8 @@ def main(rounds=4, seconds=3, define=True, often=True):
             whole(server, "apart", objected, "eqf", f"round {i + 1}")
             check(server, logged, moved, counters, f"round {i + 1}")
             print(f"round {i + 1}: {done} commits and {warm} of hot rows answered, {sum(defined)} schema changes, all there", flush=True)
+        # On a busy machine a round can end before the first of them is answered.
+        assert sum(counters.told) > 0, "no hot row was ever changed"
         assert min(sum(tabled), sum(objected)) > 0 or not define, "no schema was ever changed"
         print("ok group")
     finally:

@@ -180,6 +180,7 @@ Known differences, kept out of those files:
 | A function called in a `SELECT … FOR UPDATE` changes a row that the query has already found | the row is in the result | it is left out: rows are locked after all of them are found |
 | MERGE on a row that an earlier query of the same WITH deleted | 21000 | takes the row as not matched |
 | BEFORE STATEMENT triggers of several writers in one WITH | fire as each writer starts | may fire in another order |
+| A deferred constraint trigger and a deferred foreign key of the same transaction | run in the order of the changes | the foreign keys are checked first |
 | AFTER ROW triggers of a writer in a WITH and of the query that reads its rows | fire in turns, row by row | the writer's fire first |
 | `login` event triggers | run at login | `CREATE EVENT TRIGGER ... ON login` returns `0A000` |
 | `CREATE LANGUAGE ... HANDLER` other than PL/pgSQL's own, and replacing PL/pgSQL without `TRUSTED`, `INLINE` or `VALIDATOR` | changes the languages | error `0A000` |
@@ -201,7 +202,7 @@ Known differences, kept out of those files:
 | `DROP TABLE` of one whose row type columns use: views over those columns in the DETAIL | listed | left out; CASCADE drops them all the same |
 | `INSERT ... SELECT s FROM (subquery) s` into a column of a composite type, and `ROW(...)` without a cast in an `INSERT ... SELECT` | 42846 | accepted when the fields fit |
 | `SET EXPRESSION` and `DROP EXPRESSION` on one column in the same statement | 55000 in either order | runs them as written |
-| A `date` after the year 294276 compared with a `timestamp` or `timestamptz` | the later one | 22008 |
+| `JOIN ... USING` of a `date` after the year 294276 and a `timestamp` or `timestamptz` | joins, and fails only if it has to show such a date in the merged column | 22008 |
 | An index on a composite type with a `json` field | 42883 once it has to compare two rows | 42804 at `CREATE INDEX` |
 | `ALTER TABLE` after two rows with the same value of a `DEFERRABLE INITIALLY DEFERRED` unique key, in the same transaction | 55006 | accepted; the commit still reports 23505 |
 | `ALTER TABLE` while a cursor of the same transaction reads the table | 55006 | accepted; the cursor goes on with the old rows. If the ALTER wrote every row of about 1,000 or more anew, `WHERE CURRENT OF` that cursor fails with 40001 |
