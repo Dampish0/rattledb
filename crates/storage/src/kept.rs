@@ -10,12 +10,18 @@
 //! page that is taken out leaves its bytes unused until the segment's turn
 //! comes: the oldest is emptied for new pages, and what was asked for since
 //! then stays in it. One that is mostly unused comes earlier.
+//!
+//! As long as all data files seem to fit, pages are packed in the form that takes
+//! the least time. When they don't, a read costs more than any packing, and pages
+//! get the dense form, which a model of their file makes denser still. The model
+//! is learned here from pages of the file and goes with the last of them. Pages in
+//! the quick form get the dense one when they leave the pool the next time.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use crate::buffer::PageId;
-use crate::pack::{pack, unpack};
+use crate::pack::{hopeless, pack, pack_densely, unpack, unpack_dense, Model};
 use crate::{Page, PAGE_SIZE};
 
 /// The places of so many neighbours are together.
@@ -41,6 +47,39 @@ const TRIES: usize = 8;
 
 /// Pages are loaded again when one part in so many is free.
 const PART: usize = 8;
+
+/// The first byte of a packed page is its form: the quick one, the dense one
+/// without a model, or from here on the dense one with that model of its file.
+const QUICK: u8 = 0;
+const DENSE: u8 = 1;
+const MODELS: u8 = 2;
+
+/// A file gets a model when it has so many pages here, and another one, from pages
+/// of more places, when it has far more.
+const LEARN: usize = 256;
+const AGAIN: usize = 4096;
+/// It is made from so many of them.
+const SAMPLES: usize = 16;
+/// All models take at most one part in so many of the limit.
+const SHARE: usize = 64;
+/// What one takes.
+const MODEL: usize = std::mem::size_of::<Common>();
+
+/// A model, and a number that no other has.
+struct Common { number: u64, model: Model }
+
+/// How a page is to be packed.
+struct Way { form: u8, common: Option<Arc<Common>> }
+
+/// What is known of a file that has pages here.
+struct Of {
+    pages: usize,
+    /// It is at least so many pages long.
+    size: u32,
+    models: Vec<Arc<Common>>,
+    /// With so many pages the next model is due.
+    due: usize,
+}
 
 /// Where a page is, in one number: a mark, whether somebody has asked for it, 28
 /// bits for the segment, 20 for the position there and 14 for the length.
@@ -72,8 +111,17 @@ struct Segment {
 
 struct Shelf {
     places: BTreeMap<(u32, u32), Box<[Place; NEAR as usize]>>,
-    /// How many pages there are.
+    files: BTreeMap<u32, Of>,
+    /// The sum of their sizes in pages.
+    data: u64,
+    /// How many models there are, and how many there have been.
+    models: usize,
+    numbers: u64,
+    /// The limit in bytes.
+    most: usize,
+    /// How many pages there are, and how many bytes they have.
     pages: usize,
+    live: usize,
     /// A region gets memory for a segment when that is used first.
     regions: Vec<Option<Vec<u8>>>,
     segments: Vec<Segment>,
@@ -104,7 +152,76 @@ impl Shelf {
     fn region(&self) -> usize { self.size.saturating_mul(self.per) }
 
     fn bytes(&self) -> usize {
-        self.held().saturating_mul(self.region()).saturating_add(self.places.len().saturating_mul(NEARBY))
+        self.held().saturating_mul(self.region()).saturating_add(self.beside())
+    }
+
+    /// What is needed beside the regions.
+    fn beside(&self) -> usize { self.places.len().saturating_mul(NEARBY).saturating_add(self.models.saturating_mul(MODEL)) }
+
+    /// Whether room is worth more than time. The quick form makes most files a
+    /// little less than half as large. Those that it doesn't may use up the room,
+    /// but only what lies there counts: writes alone fill it with what is no more.
+    fn dense(&self) -> bool {
+        let little = self.full && self.live / 3 > self.allowed.saturating_mul(self.region()) / 4;
+        little || self.data.saturating_mul(PAGE_SIZE as u64) > (self.most as u64).saturating_add(self.most as u64 / 2)
+    }
+
+    fn common(&self, rel: u32, form: u8) -> Option<&Arc<Common>> {
+        self.files.get(&rel)?.models.get(usize::from(form.checked_sub(MODELS)?))
+    }
+
+    /// How the next page of this file is packed: with its last model.
+    fn way(&self, rel: u32) -> Way {
+        if !self.dense() { return Way { form: QUICK, common: None }; }
+        let models = self.files.get(&rel).map_or(0, |f| f.models.len());
+        let form = MODELS.saturating_add(models.min(200) as u8).saturating_sub(1);
+        Way { form, common: self.common(rel, form).cloned() }
+    }
+
+    /// Whether what `way` needs is still here. If not, nobody could read the page.
+    fn knows(&self, rel: u32, way: &Way) -> bool {
+        way.common.as_ref().map_or(true, |own| self.common(rel, way.form).map_or(false, |c| c.number == own.number))
+    }
+
+    /// Whether a page has the quick form, and should have the other.
+    fn outdated(&self, place: Place) -> bool {
+        if !self.dense() || place.len() == PAGE_SIZE { return false; }
+        let (r, base) = self.within(place.segment());
+        let at = base.saturating_add(place.at()).saturating_add(HEAD);
+        self.regions.get(r).and_then(|r| r.as_ref()).and_then(|r| r.get(at)) == Some(&QUICK)
+    }
+
+    /// The pages to make a model of this file from, if one is due. It is then on its way.
+    fn samples(&mut self, rel: u32) -> Vec<PageId> {
+        let room = self.models.saturating_add(1).saturating_mul(MODEL) <= self.most / SHARE;
+        let dense = self.dense();
+        let Some(file) = self.files.get_mut(&rel) else { return Vec::new(); };
+        if !dense || !room || file.pages < file.due { return Vec::new(); }
+        file.due = usize::MAX;
+        let step = self.places.range((rel, 0)..=(rel, u32::MAX)).count().div_ceil(SAMPLES).max(1);
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for ((_, group), near) in self.places.range((rel, 0)..=(rel, u32::MAX)).step_by(step) {
+            if let Some(i) = near.iter().position(|p| p.there()) { samples.push((rel, group.saturating_mul(NEAR).saturating_add(i as u32))); }
+        }
+        // The first ones are what the others are compared with. The first pages of a
+        // file are often unlike the rest.
+        let half = samples.len() / 2;
+        samples.rotate_left(half);
+        samples
+    }
+
+    /// Use this model from now on, or the one that there is.
+    fn learned(&mut self, rel: u32, model: Option<Model>) {
+        let number = self.numbers;
+        let Some(file) = self.files.get_mut(&rel) else { return; };
+        // While another file with this number has come, it may have its own.
+        if file.due != usize::MAX { return; }
+        if file.pages < AGAIN { file.due = AGAIN; }
+        let Some(model) = model else { return; };
+        file.models.push(Arc::new(Common { number, model }));
+        self.numbers = number.wrapping_add(1);
+        self.models = self.models.saturating_add(1);
+        self.fit(self.most);
     }
 
     /// The region of a segment, and where that begins in it.
@@ -134,9 +251,18 @@ impl Shelf {
     fn lose(&mut self, (rel, n): PageId) {
         let group = (rel, n / NEAR);
         let Some(near) = self.places.get_mut(&group) else { return; };
-        if let Some(place) = near.get_mut((n % NEAR) as usize) { *place = Place::default(); }
+        if let Some(place) = near.get_mut((n % NEAR) as usize) {
+            self.live = self.live.saturating_sub(place.len().saturating_add(HEAD));
+            *place = Place::default();
+        }
         if near.iter().all(|p| !p.there()) { self.places.remove(&group); }
         self.pages = self.pages.saturating_sub(1);
+        let Some(file) = self.files.get_mut(&rel) else { return; };
+        file.pages = file.pages.saturating_sub(1);
+        if file.pages > 0 { return; }
+        self.data = self.data.saturating_sub(u64::from(file.size));
+        self.models = self.models.saturating_sub(file.models.len());
+        self.files.remove(&rel);
     }
 
     /// Memory for more segments.
@@ -222,7 +348,7 @@ impl Shelf {
         if let Some(r) = self.regions.get_mut(r) { *r = Some(region); }
     }
 
-    fn put(&mut self, key: PageId, bytes: &[u8], spare: bool) -> Option<()> {
+    fn put(&mut self, key: PageId, bytes: &[u8], way: &Way, spare: bool) -> Option<()> {
         let whole = bytes.len().saturating_add(HEAD);
         self.remove(key);
         let fits = |shelf: &Shelf, s: u32| shelf.segments.get(s as usize).map_or(false, |own| own.used.saturating_add(whole) <= shelf.size);
@@ -235,6 +361,8 @@ impl Shelf {
                 s
             }
         };
+        // The model may have gone with the last page of the file, also just now.
+        if !self.knows(key.0, way) { return None; }
         let (r, base) = self.within(s);
         let end = base.saturating_add(self.size);
         let own = self.segments.get_mut(s as usize)?;
@@ -253,6 +381,12 @@ impl Shelf {
         let near = self.places.entry((key.0, key.1 / NEAR)).or_insert_with(|| Box::new([Place::default(); NEAR as usize]));
         *near.get_mut((key.1 % NEAR) as usize)? = place;
         self.pages = self.pages.saturating_add(1);
+        self.live = self.live.saturating_add(whole);
+        let file = self.files.entry(key.0).or_insert_with(|| Of { pages: 0, size: 0, models: Vec::new(), due: LEARN });
+        file.pages = file.pages.saturating_add(1);
+        let size = key.1.saturating_add(1).max(file.size);
+        self.data = self.data.saturating_add(u64::from(size.saturating_sub(file.size)));
+        file.size = size;
         Some(())
     }
 
@@ -275,6 +409,7 @@ impl Shelf {
     /// Take at most so many bytes from now on. If that makes all of it go, or if
     /// the regions are far too small for the new limit, they get another size.
     fn limit(&mut self, bytes: usize) {
+        self.most = bytes;
         let size = (bytes / REGIONS / SEGMENTS).clamp(SMALLEST, SEGMENT);
         let per = (bytes / REGIONS).checked_div(size).unwrap_or(1).clamp(1, SEGMENTS);
         if size.saturating_mul(per) / 4 > self.region() { while self.drop_region() {} }
@@ -290,7 +425,7 @@ impl Shelf {
     /// Give back regions until there are no more than so many bytes allow.
     fn fit(&mut self, bytes: usize) {
         loop {
-            let room = bytes.saturating_sub(self.places.len().saturating_mul(NEARBY));
+            let room = bytes.saturating_sub(self.beside());
             self.allowed = room.checked_div(self.region()).unwrap_or(0);
             if self.held() <= self.allowed || !self.drop_region() { return; }
         }
@@ -307,7 +442,7 @@ pub(crate) struct Kept {
 
 impl Kept {
     pub fn new() -> Kept {
-        let shelf = Shelf { places: BTreeMap::new(), pages: 0, regions: Vec::new(), segments: Vec::new(), free: Vec::new(), filled: VecDeque::new(),
+        let shelf = Shelf { places: BTreeMap::new(), files: BTreeMap::new(), data: 0, models: 0, numbers: 0, most: 0, pages: 0, live: 0, regions: Vec::new(), segments: Vec::new(), free: Vec::new(), filled: VecDeque::new(),
             open: None, full: false, allowed: 0, size: SMALLEST, per: 1 };
         Kept { shelf: Mutex::new(shelf), limit: AtomicUsize::new(0), roomy: AtomicBool::new(false) }
     }
@@ -352,9 +487,13 @@ impl Kept {
         let bytes = shelf.regions.get(r).and_then(|r| r.as_ref()).and_then(|r| r.get(from..from.saturating_add(place.len())));
         let Some((own, bytes)) = packed.get_mut(..place.len()).zip(bytes) else { return false; };
         own.copy_from_slice(bytes);
+        let form = own.first().copied().unwrap_or(QUICK);
+        let common = if place.len() == PAGE_SIZE { None } else { shelf.common(key.0, form).cloned() };
         drop(shelf);
         if place.len() == PAGE_SIZE { *p = packed; return true; }
-        if packed.get(..place.len()).and_then(|own| unpack(own, p)).is_some() { return true; }
+        let own = packed.get(1..place.len());
+        let done = own.and_then(|own| if form == QUICK { unpack(own, p) } else { unpack_dense(own, common.as_ref().map(|c| &c.model), p) });
+        if done.is_some() { return true; }
         // It can't be used, and the file has it.
         self.remove(key);
         false
@@ -363,29 +502,56 @@ impl Kept {
     /// Keep a page that leaves the pool. The caller has it for itself, and its
     /// file has the same.
     pub fn put(&self, key: PageId, p: &Page) {
-        if self.has(key) { return; }
         self.add(key, p, None);
     }
 
     /// Keep a page that was read from its file, if no other has to leave for it
     /// and `current` still says that the file has the same.
     pub fn put_spare(&self, key: PageId, p: &Page, current: &dyn Fn() -> bool) {
-        if !self.roomy() || self.has(key) { return; }
+        if !self.roomy() { return; }
         self.add(key, p, Some(current));
     }
 
     fn add(&self, key: PageId, p: &Page, current: Option<&dyn Fn() -> bool>) {
         if !self.on() { return; }
+        let shelf = self.lock();
+        if shelf.place(key).map_or(false, |place| current.is_some() || !shelf.outdated(place)) { return; }
+        let way = shelf.way(key.0);
+        drop(shelf);
         let mut out = Vec::with_capacity(PAGE_SIZE);
-        let bytes = if pack(p, &mut out) { out.as_slice() } else { p.as_slice() };
+        let done = if hopeless(p) { false } else if way.form == QUICK {
+            // `pack` empties what it writes to.
+            let done = pack(p, &mut out);
+            if done { out.insert(0, QUICK); }
+            done
+        } else {
+            out.push(way.form);
+            pack_densely(p, way.common.as_ref().map(|c| &c.model), &mut out)
+        };
+        let bytes = if done { out.as_slice() } else { p.as_slice() };
         let mut shelf = self.lock();
         if let Some(current) = current {
             // Whoever writes takes the page out under this lock, after `current`
             // has begun to say no.
             if shelf.place(key).is_some() || !current() { return; }
         }
-        shelf.put(key, bytes, current.is_some());
+        shelf.put(key, bytes, &way, current.is_some());
         self.roomy.store(!shelf.full, Ordering::Relaxed);
+        let samples = shelf.samples(key.0);
+        drop(shelf);
+        if !samples.is_empty() { self.learn(key.0, &samples); }
+    }
+
+    /// Make a model of a file from these pages. That takes some milliseconds, once or
+    /// twice for each large file.
+    #[cold]
+    fn learn(&self, rel: u32, samples: &[PageId]) {
+        let mut pages = Vec::with_capacity(samples.len());
+        let mut p = [0u8; PAGE_SIZE];
+        for key in samples { if self.get(*key, &mut p, false) { pages.push(p); } }
+        let pages: Vec<&[u8]> = pages.iter().map(|p| p.as_slice()).collect();
+        let model = Model::new(&pages);
+        self.lock().learned(rel, model);
     }
 
     /// These pages of a file are about to be written.
@@ -412,7 +578,7 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack::tests::{page, Dice};
+    use crate::pack::tests::{page, rows, Dice};
 
     /// The counts agree with what is there.
     fn sound(kept: &Kept) {
@@ -430,6 +596,15 @@ mod tests {
             }
         }
         assert!(pages == shelf.pages && shelf.held() <= shelf.allowed);
+        assert!(shelf.live == live.iter().sum::<usize>());
+        let mut of: BTreeMap<u32, (usize, u32)> = BTreeMap::new();
+        for ((rel, group), near) in &shelf.places {
+            let own = of.entry(*rel).or_default();
+            for i in (0..NEAR).filter(|i| near[*i as usize].there()) { own.0 += 1; own.1 = own.1.max(group * NEAR + i + 1); }
+        }
+        assert!(of.len() == shelf.files.len() && shelf.files.iter().all(|(rel, f)| of[rel].0 == f.pages && of[rel].1 <= f.size));
+        assert!(shelf.data == shelf.files.values().map(|f| u64::from(f.size)).sum::<u64>());
+        assert!(shelf.models == shelf.files.values().map(|f| f.models.len()).sum::<usize>());
         for (s, own) in shelf.segments.iter().enumerate() { assert!(own.live == live[s] && own.live <= own.used && own.used <= shelf.size); }
         let mut all: Vec<u32> = shelf.free.iter().chain(&shelf.filled).chain(&shelf.open).copied().collect();
         all.sort();
@@ -530,6 +705,73 @@ mod tests {
         assert!(!kept.set_limit(1 << 20) && kept.roomy());
         kept.put_spare((2, 1), &p, &|| true);
         assert!(kept.has((2, 1)) && kept.size().1 == 1);
+        sound(&kept);
+    }
+
+    /// Files that don't fit are packed densely, with a model of their own that goes
+    /// with them, and what was packed quickly before is packed again.
+    #[test]
+    fn dense_when_room_is_short() {
+        let mut dice = Dice(9);
+        let kept = Kept::new();
+        let mut p = [0; PAGE_SIZE];
+        let form = |key: PageId| {
+            let shelf = kept.lock();
+            let place = shelf.place(key).unwrap();
+            let (r, base) = shelf.within(place.segment());
+            (shelf.regions[r].as_ref().unwrap()[base + place.at() + HEAD], place.len())
+        };
+        // 6000 pages are more than one and a half times 24 MB, and 1000 aren't.
+        kept.set_limit(24 << 20);
+        let pages: Vec<Page> = (0..6000).map(|_| rows(&mut dice)).collect();
+        for n in 0..1000 { kept.put((1, n), &pages[n as usize]); }
+        assert!((0..1000).all(|n| form((1, n)).0 == QUICK) && kept.lock().models == 0);
+        let quick = form((1, 7)).1;
+        // The first of them says how large the file is, and brings the model. A second
+        // one comes with many more.
+        kept.put((1, 5999), &pages[5999]);
+        assert!(form((1, 5999)).0 == QUICK && kept.lock().models == 1 && kept.lock().files[&1].models.len() == 1);
+        for n in (1000..5999).rev() { kept.put((1, n), &pages[n as usize]); }
+        assert!(form((1, 5998)).0 == MODELS && form((1, 1000)).0 == MODELS + 1 && form((1, 7)) == (QUICK, quick));
+        kept.put_spare((1, 7), &pages[7], &|| true);
+        assert!(form((1, 7)).0 == QUICK);
+        for n in 0..6000 { kept.put((1, n), &pages[n as usize]); }
+        assert!(form((1, 7)).0 == MODELS + 1 && form((1, 7)).1 < quick / 4 * 3, "{} {}", form((1, 7)).1, quick);
+        sound(&kept);
+        assert!(kept.size().1 == 6000 && kept.lock().models == 2);
+        for n in 0..6000 { assert!(kept.get((1, n), &mut p, true) && p == pages[n as usize]); }
+        // A page that was packed with a model that has gone since isn't kept.
+        let way = kept.lock().way(1);
+        assert!(way.form == MODELS + 1 && way.common.is_some());
+        kept.forget(1);
+        assert!(kept.lock().models == 0 && kept.size().1 == 0);
+        assert!(kept.lock().put((1, 1), &[way.form, 0, 0], &way, false).is_none() && !kept.has((1, 1)));
+        sound(&kept);
+        kept.set_limit(0);
+        assert!(kept.size() == (0, 0));
+    }
+
+    /// Writes make the store full of what is no more. That is no reason for the
+    /// dense form, but too many pages that hardly get smaller are.
+    #[test]
+    fn dense_only_for_what_is_there() {
+        let mut dice = Dice(10);
+        let kept = Kept::new();
+        kept.set_limit(8 << 20);
+        for _ in 0..6000 {
+            let n = dice.roll(500) as u32;
+            kept.take_out(1, n, n);
+            kept.put((1, n), &rows(&mut dice));
+        }
+        assert!(kept.lock().full && !kept.lock().dense());
+        // 1300 pages are less than one and a half times the limit.
+        for n in 0..1300 {
+            let mut p = [0; PAGE_SIZE];
+            for b in &mut p { *b = dice.roll(256) as u8; }
+            kept.take_out(1, n, n);
+            kept.put((1, n), &p);
+        }
+        assert!(kept.lock().full && kept.lock().dense());
         sound(&kept);
     }
 

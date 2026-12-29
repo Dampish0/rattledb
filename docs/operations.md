@@ -146,7 +146,7 @@ idle connections hold.
 
 Once the data files have more than half as many bytes as the machine has free
 memory (or its container has, if that is less), the server keeps the pages
-there that leave the buffer pool, packed: a page takes a tenth to nine tenths
+there that leave the buffer pool, packed: a page takes a fiftieth to nine tenths
 of its size, by what is in it. It then needs the disk less often than with the
 system's cache, which holds whole pages. `--packed-pages` takes:
 
