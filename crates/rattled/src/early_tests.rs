@@ -97,6 +97,7 @@ impl Rig {
         let mut root = space.lock();
         root.image = None;
         root.retry = u64::MAX;
+        root.aground = u64::MAX;
         space.locks.publish(None);
     }
 
@@ -487,6 +488,33 @@ fn without_an_image_nobody_waits_with_the_lease() {
     assert!(r.answer() == ["12", "20", "30", "SELECT 3"]);
     assert!(c.answer() == ["BEGIN", "UPDATE 1", "UPDATE 1", "COMMIT"]);
     assert!(r.ask(ALL) == ["13", "21", "30", "SELECT 3"]);
+}
+
+/// A database whose snapshot has gone gets one with the next statement, also
+/// with one that finds it lost, and then nobody waits for an open transaction.
+#[test]
+fn whoever_needs_rows_makes_a_snapshot() {
+    let rig = Rig::outgrown("early-revived");
+    let (mut a, mut b) = (rig.session(), rig.session());
+    for begin in ["begin; insert into hot values (4,40)", "begin; select v from hot where k=1"] {
+        rig.outgrow();
+        rig.space().lock().aground = 0;
+        // What reads no row needs none.
+        assert!(b.ask("select 1") == ["1", "SELECT 1"]);
+        assert!(!rig.has_image());
+        a.ask(begin);
+        assert!(rig.has_image());
+        assert!(b.ask(ALL) == ["10", "20", "30", "SELECT 3"]);
+        assert!(b.ask("update hot set v=v where k=2") == ["UPDATE 1"]);
+        a.ask("rollback");
+    }
+    // Not while somebody has locks that go by the old numbers of the rows.
+    a.ask("begin; update hot set v=v where k=3");
+    rig.outgrow();
+    rig.space().lock().aground = 0;
+    b.send("set statement_timeout='200ms'; select count(*) from hot");
+    assert!(b.answer() == ["SET", "E 57014"]);
+    assert!(!rig.has_image());
 }
 
 /// Whatever the end is, it waits for the commit that it rests on.

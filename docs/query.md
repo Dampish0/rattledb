@@ -423,10 +423,13 @@ by its identity, wherever its new version is, as in PostgreSQL: under READ
 COMMITTED it changes the newest version, or nothing (`UPDATE 0`) if the row was
 deleted, whatever has its place now. Under REPEATABLE READ both give 40001.
 
-A row that the transaction itself wrote gets its place in the table when the
-transaction commits or goes to the [serialized path](locks.md#what-runs-privately).
-The cursor learns the new places then. After a ROLLBACK TO a savepoint from
-before that, `CURRENT OF` on such a row gives 40001.
+If the transaction itself has changed the row since, the statement changes the
+row's newest version, and nothing if it has deleted it. That holds however often
+it has changed, also if the row has moved to another page or another row has its
+old place, and after a ROLLBACK TO a savepoint. A transaction that goes to the
+[serialized path](locks.md#what-runs-privately) in the middle writes its rows
+into the table then. From there on the store notes where the rows of tables with
+such cursors go (`store/trail.rs`), and forgets it with the transaction.
 
 ## Memory
 

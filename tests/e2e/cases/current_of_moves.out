@@ -1,0 +1,3420 @@
+# Expected output recorded from PostgreSQL 17.11 by run.py --record.
+# The reference rattleDB must match. Re-record instead of editing by hand.
+
+=== #1 (line 7)
+-- setup
+DROP SCHEMA IF EXISTS com CASCADE;
+--
+(setup: output not checked)
+
+=== #2 (line 8)
+CREATE SCHEMA com;
+--
+tag: CREATE SCHEMA
+
+=== #3 (line 9)
+SET search_path = com;
+--
+tag: SET
+
+=== #4 (line 10)
+SET enable_seqscan = off;
+--
+tag: SET
+
+=== #5 (line 11)
+SET enable_sort = off;
+--
+tag: SET
+
+=== #6 (line 12)
+CREATE TABLE z (a int);
+--
+tag: CREATE TABLE
+
+=== #7 (line 13)
+CREATE TABLE t (id int PRIMARY KEY, v int, s text);
+--
+tag: CREATE TABLE
+
+=== #8 (line 16)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #9 (line 17)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #10 (line 18)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #11 (line 19)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 3;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #12 (line 20)
+FETCH c;
+--
+columns: id (int4 23)
+row: 3
+tag: FETCH 1
+transaction status: T
+
+=== #13 (line 21)
+UPDATE t SET v = v + 1 WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #14 (line 22)
+UPDATE t SET v = v + 10 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 14
+tag: UPDATE 1
+transaction status: T
+
+=== #15 (line 23)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #16 (line 24)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 114
+tag: UPDATE 1
+transaction status: T
+
+=== #17 (line 25)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #18 (line 26)
+INSERT INTO t VALUES (20, 0, repeat('n', 1500)), (21, 0, repeat('n', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #19 (line 27)
+UPDATE t SET v = v + 1000 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 1114
+tag: UPDATE 1
+transaction status: T
+
+=== #20 (line 28)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 1114 | 7000
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 20 | 0 | 1500
+row: 21 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #21 (line 29)
+COMMIT;
+--
+tag: COMMIT
+
+=== #22 (line 30)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #23 (line 31)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #24 (line 32)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #25 (line 33)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #26 (line 34)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 3;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #27 (line 35)
+FETCH c;
+--
+columns: id (int4 23)
+row: 3
+tag: FETCH 1
+transaction status: T
+
+=== #28 (line 36)
+UPDATE t SET v = v + 1 WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #29 (line 37)
+UPDATE t SET v = v + 10 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 14
+tag: UPDATE 1
+transaction status: T
+
+=== #30 (line 38)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #31 (line 39)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 114
+tag: UPDATE 1
+transaction status: T
+
+=== #32 (line 40)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #33 (line 41)
+INSERT INTO t VALUES (20, 0, repeat('n', 1500)), (21, 0, repeat('n', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #34 (line 42)
+UPDATE t SET v = v + 1000 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 1114
+tag: UPDATE 1
+transaction status: T
+
+=== #35 (line 43)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 1114 | 7000
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 20 | 0 | 1500
+row: 21 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #36 (line 44)
+COMMIT;
+--
+tag: COMMIT
+
+=== #37 (line 45)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #38 (line 46)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #39 (line 47)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #40 (line 48)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 3;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #41 (line 49)
+FETCH c;
+--
+columns: id (int4 23)
+row: 3
+tag: FETCH 1
+transaction status: T
+
+=== #42 (line 50)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #43 (line 51)
+UPDATE t SET v = v + 1 WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #44 (line 52)
+UPDATE t SET v = v + 10 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 14
+tag: UPDATE 1
+transaction status: T
+
+=== #45 (line 53)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #46 (line 54)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 114
+tag: UPDATE 1
+transaction status: T
+
+=== #47 (line 55)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #48 (line 56)
+INSERT INTO t VALUES (20, 0, repeat('n', 1500)), (21, 0, repeat('n', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #49 (line 57)
+UPDATE t SET v = v + 1000 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 1114
+tag: UPDATE 1
+transaction status: T
+
+=== #50 (line 58)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 1114 | 7000
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 20 | 0 | 1500
+row: 21 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #51 (line 59)
+COMMIT;
+--
+tag: COMMIT
+
+=== #52 (line 60)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #53 (line 61)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #54 (line 62)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #55 (line 63)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 3;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #56 (line 64)
+FETCH c;
+--
+columns: id (int4 23)
+row: 3
+tag: FETCH 1
+transaction status: T
+
+=== #57 (line 65)
+UPDATE t SET v = v + 1 WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #58 (line 66)
+UPDATE t SET v = v + 10 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 14
+tag: UPDATE 1
+transaction status: T
+
+=== #59 (line 67)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 3;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #60 (line 68)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #61 (line 69)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 114
+tag: UPDATE 1
+transaction status: T
+
+=== #62 (line 70)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #63 (line 71)
+INSERT INTO t VALUES (20, 0, repeat('n', 1500)), (21, 0, repeat('n', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #64 (line 72)
+UPDATE t SET v = v + 1000 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 3 | 1114
+tag: UPDATE 1
+transaction status: T
+
+=== #65 (line 73)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 1114 | 7000
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 20 | 0 | 1500
+row: 21 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #66 (line 74)
+COMMIT;
+--
+tag: COMMIT
+
+=== #67 (line 77)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #68 (line 78)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #69 (line 79)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #70 (line 80)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #71 (line 81)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #72 (line 82)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #73 (line 83)
+UPDATE t SET v = 0 WHERE CURRENT OF c;
+--
+tag: UPDATE 0
+transaction status: T
+
+=== #74 (line 84)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #75 (line 85)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #76 (line 86)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #77 (line 87)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #78 (line 88)
+COMMIT;
+--
+tag: COMMIT
+
+=== #79 (line 89)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #80 (line 90)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #81 (line 91)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #82 (line 92)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #83 (line 93)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #84 (line 94)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #85 (line 95)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #86 (line 96)
+UPDATE t SET v = 0 WHERE CURRENT OF c;
+--
+tag: UPDATE 0
+transaction status: T
+
+=== #87 (line 97)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #88 (line 98)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #89 (line 99)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #90 (line 100)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #91 (line 101)
+COMMIT;
+--
+tag: COMMIT
+
+=== #92 (line 102)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #93 (line 103)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #94 (line 104)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #95 (line 105)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #96 (line 106)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #97 (line 107)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #98 (line 108)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #99 (line 109)
+UPDATE t SET v = 0 WHERE CURRENT OF c;
+--
+tag: UPDATE 0
+transaction status: T
+
+=== #100 (line 110)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #101 (line 111)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #102 (line 112)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #103 (line 113)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #104 (line 114)
+COMMIT;
+--
+tag: COMMIT
+
+=== #105 (line 115)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #106 (line 116)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #107 (line 117)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #108 (line 118)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #109 (line 119)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #110 (line 120)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #111 (line 121)
+UPDATE t SET v = 0 WHERE CURRENT OF c;
+--
+tag: UPDATE 0
+transaction status: T
+
+=== #112 (line 122)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #113 (line 123)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #114 (line 124)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #115 (line 125)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #116 (line 126)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #117 (line 127)
+COMMIT;
+--
+tag: COMMIT
+
+=== #118 (line 130)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #119 (line 131)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #120 (line 132)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #121 (line 133)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #122 (line 134)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #123 (line 135)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 5;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #124 (line 136)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #125 (line 137)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: UPDATE 1
+transaction status: T
+
+=== #126 (line 138)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #127 (line 139)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #128 (line 140)
+COMMIT;
+--
+tag: COMMIT
+
+=== #129 (line 141)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #130 (line 142)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #131 (line 143)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #132 (line 144)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #133 (line 145)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #134 (line 146)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #135 (line 147)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 5;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #136 (line 148)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #137 (line 149)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: UPDATE 1
+transaction status: T
+
+=== #138 (line 150)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #139 (line 151)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #140 (line 152)
+COMMIT;
+--
+tag: COMMIT
+
+=== #141 (line 153)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #142 (line 154)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #143 (line 155)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #144 (line 156)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #145 (line 157)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #146 (line 158)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #147 (line 159)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 5;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #148 (line 160)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #149 (line 161)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: UPDATE 1
+transaction status: T
+
+=== #150 (line 162)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #151 (line 163)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #152 (line 164)
+COMMIT;
+--
+tag: COMMIT
+
+=== #153 (line 165)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #154 (line 166)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #155 (line 167)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #156 (line 168)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 5;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #157 (line 169)
+FETCH c;
+--
+columns: id (int4 23)
+row: 5
+tag: FETCH 1
+transaction status: T
+
+=== #158 (line 170)
+UPDATE t SET s = repeat('y', 5000) WHERE id = 5;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #159 (line 171)
+INSERT INTO t VALUES (30, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #160 (line 172)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #161 (line 173)
+UPDATE t SET v = v + 100 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: UPDATE 1
+transaction status: T
+
+=== #162 (line 174)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 5
+tag: DELETE 1
+transaction status: T
+
+=== #163 (line 175)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 30 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #164 (line 176)
+COMMIT;
+--
+tag: COMMIT
+
+=== #165 (line 179)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #166 (line 180)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #167 (line 181)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #168 (line 182)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 6;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #169 (line 183)
+FETCH c;
+--
+columns: id (int4 23)
+row: 6
+tag: FETCH 1
+transaction status: T
+
+=== #170 (line 184)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #171 (line 185)
+DELETE FROM t WHERE id = 6;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #172 (line 186)
+INSERT INTO t VALUES (31, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #173 (line 187)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #174 (line 188)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #175 (line 189)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 6 | 7
+tag: UPDATE 1
+transaction status: T
+
+=== #176 (line 190)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #177 (line 191)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #178 (line 192)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #179 (line 193)
+INSERT INTO t VALUES (32, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #180 (line 194)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #181 (line 195)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 8 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #182 (line 196)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #183 (line 197)
+INSERT INTO t VALUES (33, 0, 'n');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #184 (line 198)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 7 | 1500
+tag: UPDATE 1
+transaction status: T
+
+=== #185 (line 199)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 7 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 33 | 0 | 1
+tag: SELECT 13
+transaction status: T
+
+=== #186 (line 200)
+COMMIT;
+--
+tag: COMMIT
+
+=== #187 (line 201)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #188 (line 202)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #189 (line 203)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #190 (line 204)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #191 (line 205)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 6;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #192 (line 206)
+FETCH c;
+--
+columns: id (int4 23)
+row: 6
+tag: FETCH 1
+transaction status: T
+
+=== #193 (line 207)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #194 (line 208)
+DELETE FROM t WHERE id = 6;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #195 (line 209)
+INSERT INTO t VALUES (31, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #196 (line 210)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #197 (line 211)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #198 (line 212)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 6 | 7
+tag: UPDATE 1
+transaction status: T
+
+=== #199 (line 213)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #200 (line 214)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #201 (line 215)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #202 (line 216)
+INSERT INTO t VALUES (32, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #203 (line 217)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #204 (line 218)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 8 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #205 (line 219)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #206 (line 220)
+INSERT INTO t VALUES (33, 0, 'n');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #207 (line 221)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 7 | 1500
+tag: UPDATE 1
+transaction status: T
+
+=== #208 (line 222)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 7 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 33 | 0 | 1
+tag: SELECT 13
+transaction status: T
+
+=== #209 (line 223)
+COMMIT;
+--
+tag: COMMIT
+
+=== #210 (line 224)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #211 (line 225)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #212 (line 226)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #213 (line 227)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 6;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #214 (line 228)
+FETCH c;
+--
+columns: id (int4 23)
+row: 6
+tag: FETCH 1
+transaction status: T
+
+=== #215 (line 229)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #216 (line 230)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #217 (line 231)
+DELETE FROM t WHERE id = 6;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #218 (line 232)
+INSERT INTO t VALUES (31, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #219 (line 233)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #220 (line 234)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #221 (line 235)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 6 | 7
+tag: UPDATE 1
+transaction status: T
+
+=== #222 (line 236)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #223 (line 237)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #224 (line 238)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #225 (line 239)
+INSERT INTO t VALUES (32, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #226 (line 240)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #227 (line 241)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 8 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #228 (line 242)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #229 (line 243)
+INSERT INTO t VALUES (33, 0, 'n');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #230 (line 244)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 7 | 1500
+tag: UPDATE 1
+transaction status: T
+
+=== #231 (line 245)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 7 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 33 | 0 | 1
+tag: SELECT 13
+transaction status: T
+
+=== #232 (line 246)
+COMMIT;
+--
+tag: COMMIT
+
+=== #233 (line 247)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #234 (line 248)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #235 (line 249)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #236 (line 250)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 6;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #237 (line 251)
+FETCH c;
+--
+columns: id (int4 23)
+row: 6
+tag: FETCH 1
+transaction status: T
+
+=== #238 (line 252)
+SAVEPOINT a;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #239 (line 253)
+DELETE FROM t WHERE id = 6;
+--
+tag: DELETE 1
+transaction status: T
+
+=== #240 (line 254)
+INSERT INTO t VALUES (31, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #241 (line 255)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #242 (line 256)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #243 (line 257)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 6 | 7
+tag: UPDATE 1
+transaction status: T
+
+=== #244 (line 258)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #245 (line 259)
+SAVEPOINT b;
+--
+tag: SAVEPOINT
+transaction status: T
+
+=== #246 (line 260)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #247 (line 261)
+UPDATE t SET s = repeat('z', 7000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #248 (line 262)
+INSERT INTO t VALUES (32, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #249 (line 263)
+ROLLBACK TO b;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #250 (line 264)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 8 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #251 (line 265)
+ROLLBACK TO a;
+--
+tag: ROLLBACK
+transaction status: T
+
+=== #252 (line 266)
+INSERT INTO t VALUES (33, 0, 'n');
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #253 (line 267)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 6 | 7 | 1500
+tag: UPDATE 1
+transaction status: T
+
+=== #254 (line 268)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 7 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 33 | 0 | 1
+tag: SELECT 13
+transaction status: T
+
+=== #255 (line 269)
+COMMIT;
+--
+tag: COMMIT
+
+=== #256 (line 272)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #257 (line 273)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #258 (line 274)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #259 (line 275)
+INSERT INTO t VALUES (40, 0, repeat('o', 1500)), (41, 0, repeat('o', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #260 (line 276)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id >= 11 ORDER BY id FOR UPDATE;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #261 (line 277)
+FETCH 3 FROM c;
+--
+columns: id (int4 23)
+row: 11
+row: 12
+row: 40
+tag: FETCH 3
+transaction status: T
+
+=== #262 (line 278)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 41;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #263 (line 279)
+FETCH d;
+--
+columns: id (int4 23)
+row: 41
+tag: FETCH 1
+transaction status: T
+
+=== #264 (line 280)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 40 | 1
+tag: UPDATE 1
+transaction status: T
+
+=== #265 (line 281)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #266 (line 282)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 41
+tag: DELETE 1
+transaction status: T
+
+=== #267 (line 283)
+INSERT INTO t VALUES (42, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #268 (line 284)
+UPDATE t SET v = 99 WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #269 (line 285)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 40 | 2 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #270 (line 286)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 40 | 2 | 5000
+row: 42 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #271 (line 287)
+COMMIT;
+--
+tag: COMMIT
+
+=== #272 (line 288)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #273 (line 289)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #274 (line 290)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #275 (line 291)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #276 (line 292)
+INSERT INTO t VALUES (40, 0, repeat('o', 1500)), (41, 0, repeat('o', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #277 (line 293)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id >= 11 ORDER BY id FOR UPDATE;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #278 (line 294)
+FETCH 3 FROM c;
+--
+columns: id (int4 23)
+row: 11
+row: 12
+row: 40
+tag: FETCH 3
+transaction status: T
+
+=== #279 (line 295)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 41;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #280 (line 296)
+FETCH d;
+--
+columns: id (int4 23)
+row: 41
+tag: FETCH 1
+transaction status: T
+
+=== #281 (line 297)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 40 | 1
+tag: UPDATE 1
+transaction status: T
+
+=== #282 (line 298)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #283 (line 299)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 41
+tag: DELETE 1
+transaction status: T
+
+=== #284 (line 300)
+INSERT INTO t VALUES (42, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #285 (line 301)
+UPDATE t SET v = 99 WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #286 (line 302)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 40 | 2 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #287 (line 303)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 40 | 2 | 5000
+row: 42 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #288 (line 304)
+COMMIT;
+--
+tag: COMMIT
+
+=== #289 (line 305)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #290 (line 306)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #291 (line 307)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #292 (line 308)
+INSERT INTO t VALUES (40, 0, repeat('o', 1500)), (41, 0, repeat('o', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #293 (line 309)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id >= 11 ORDER BY id FOR UPDATE;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #294 (line 310)
+FETCH 3 FROM c;
+--
+columns: id (int4 23)
+row: 11
+row: 12
+row: 40
+tag: FETCH 3
+transaction status: T
+
+=== #295 (line 311)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 41;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #296 (line 312)
+FETCH d;
+--
+columns: id (int4 23)
+row: 41
+tag: FETCH 1
+transaction status: T
+
+=== #297 (line 313)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #298 (line 314)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 40 | 1
+tag: UPDATE 1
+transaction status: T
+
+=== #299 (line 315)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #300 (line 316)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 41
+tag: DELETE 1
+transaction status: T
+
+=== #301 (line 317)
+INSERT INTO t VALUES (42, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #302 (line 318)
+UPDATE t SET v = 99 WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #303 (line 319)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 40 | 2 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #304 (line 320)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 40 | 2 | 5000
+row: 42 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #305 (line 321)
+COMMIT;
+--
+tag: COMMIT
+
+=== #306 (line 322)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #307 (line 323)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #308 (line 324)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #309 (line 325)
+INSERT INTO t VALUES (40, 0, repeat('o', 1500)), (41, 0, repeat('o', 1500));
+--
+tag: INSERT 0 2
+transaction status: T
+
+=== #310 (line 326)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id >= 11 ORDER BY id FOR UPDATE;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #311 (line 327)
+FETCH 3 FROM c;
+--
+columns: id (int4 23)
+row: 11
+row: 12
+row: 40
+tag: FETCH 3
+transaction status: T
+
+=== #312 (line 328)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 41;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #313 (line 329)
+FETCH d;
+--
+columns: id (int4 23)
+row: 41
+tag: FETCH 1
+transaction status: T
+
+=== #314 (line 330)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 40 | 1
+tag: UPDATE 1
+transaction status: T
+
+=== #315 (line 331)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c;
+--
+tag: UPDATE 1
+transaction status: T
+
+=== #316 (line 332)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 41
+tag: DELETE 1
+transaction status: T
+
+=== #317 (line 333)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #318 (line 334)
+INSERT INTO t VALUES (42, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #319 (line 335)
+UPDATE t SET v = 99 WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #320 (line 336)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v, length(s);
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 40 | 2 | 5000
+tag: UPDATE 1
+transaction status: T
+
+=== #321 (line 337)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 7 | 7 | 1500
+row: 8 | 8 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 40 | 2 | 5000
+row: 42 | 0 | 1500
+tag: SELECT 14
+transaction status: T
+
+=== #322 (line 338)
+COMMIT;
+--
+tag: COMMIT
+
+=== #323 (line 341)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #324 (line 342)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #325 (line 343)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #326 (line 344)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 7;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #327 (line 345)
+FETCH c;
+--
+columns: id (int4 23)
+row: 7
+tag: FETCH 1
+transaction status: T
+
+=== #328 (line 346)
+DECLARE d CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #329 (line 347)
+FETCH 7 FROM d;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: FETCH 7
+transaction status: T
+
+=== #330 (line 348)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: UPDATE 1
+transaction status: T
+
+=== #331 (line 349)
+INSERT INTO t VALUES (50, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #332 (line 350)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 7 | 8
+tag: UPDATE 1
+transaction status: T
+
+=== #333 (line 351)
+FETCH d;
+--
+columns: id (int4 23)
+row: 8
+tag: FETCH 1
+transaction status: T
+
+=== #334 (line 352)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 8
+tag: DELETE 1
+transaction status: T
+
+=== #335 (line 353)
+INSERT INTO t VALUES (51, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #336 (line 354)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #337 (line 355)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: DELETE 1
+transaction status: T
+
+=== #338 (line 356)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 50 | 0 | 1500
+row: 51 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #339 (line 357)
+COMMIT;
+--
+tag: COMMIT
+
+=== #340 (line 358)
+UPDATE t SET v = 0 WHERE CURRENT OF d;
+--
+ERROR 24000 cursor "d" is held from a previous transaction
+
+=== #341 (line 359)
+CLOSE d;
+--
+tag: CLOSE CURSOR
+
+=== #342 (line 360)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #343 (line 361)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #344 (line 362)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #345 (line 363)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #346 (line 364)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 7;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #347 (line 365)
+FETCH c;
+--
+columns: id (int4 23)
+row: 7
+tag: FETCH 1
+transaction status: T
+
+=== #348 (line 366)
+DECLARE d CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #349 (line 367)
+FETCH 7 FROM d;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: FETCH 7
+transaction status: T
+
+=== #350 (line 368)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: UPDATE 1
+transaction status: T
+
+=== #351 (line 369)
+INSERT INTO t VALUES (50, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #352 (line 370)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 7 | 8
+tag: UPDATE 1
+transaction status: T
+
+=== #353 (line 371)
+FETCH d;
+--
+columns: id (int4 23)
+row: 8
+tag: FETCH 1
+transaction status: T
+
+=== #354 (line 372)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 8
+tag: DELETE 1
+transaction status: T
+
+=== #355 (line 373)
+INSERT INTO t VALUES (51, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #356 (line 374)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #357 (line 375)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: DELETE 1
+transaction status: T
+
+=== #358 (line 376)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 50 | 0 | 1500
+row: 51 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #359 (line 377)
+COMMIT;
+--
+tag: COMMIT
+
+=== #360 (line 378)
+UPDATE t SET v = 0 WHERE CURRENT OF d;
+--
+ERROR 24000 cursor "d" is held from a previous transaction
+
+=== #361 (line 379)
+CLOSE d;
+--
+tag: CLOSE CURSOR
+
+=== #362 (line 380)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #363 (line 381)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #364 (line 382)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #365 (line 383)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 7;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #366 (line 384)
+FETCH c;
+--
+columns: id (int4 23)
+row: 7
+tag: FETCH 1
+transaction status: T
+
+=== #367 (line 385)
+DECLARE d CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #368 (line 386)
+FETCH 7 FROM d;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: FETCH 7
+transaction status: T
+
+=== #369 (line 387)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #370 (line 388)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: UPDATE 1
+transaction status: T
+
+=== #371 (line 389)
+INSERT INTO t VALUES (50, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #372 (line 390)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 7 | 8
+tag: UPDATE 1
+transaction status: T
+
+=== #373 (line 391)
+FETCH d;
+--
+columns: id (int4 23)
+row: 8
+tag: FETCH 1
+transaction status: T
+
+=== #374 (line 392)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 8
+tag: DELETE 1
+transaction status: T
+
+=== #375 (line 393)
+INSERT INTO t VALUES (51, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #376 (line 394)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #377 (line 395)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: DELETE 1
+transaction status: T
+
+=== #378 (line 396)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 50 | 0 | 1500
+row: 51 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #379 (line 397)
+COMMIT;
+--
+tag: COMMIT
+
+=== #380 (line 398)
+UPDATE t SET v = 0 WHERE CURRENT OF d;
+--
+ERROR 24000 cursor "d" is held from a previous transaction
+
+=== #381 (line 399)
+CLOSE d;
+--
+tag: CLOSE CURSOR
+
+=== #382 (line 400)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #383 (line 401)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #384 (line 402)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #385 (line 403)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 7;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #386 (line 404)
+FETCH c;
+--
+columns: id (int4 23)
+row: 7
+tag: FETCH 1
+transaction status: T
+
+=== #387 (line 405)
+DECLARE d CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #388 (line 406)
+FETCH 7 FROM d;
+--
+columns: id (int4 23)
+row: 1
+row: 2
+row: 3
+row: 4
+row: 5
+row: 6
+row: 7
+tag: FETCH 7
+transaction status: T
+
+=== #389 (line 407)
+UPDATE t SET s = repeat('y', 5000) WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: UPDATE 1
+transaction status: T
+
+=== #390 (line 408)
+INSERT INTO t VALUES (50, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #391 (line 409)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 7 | 8
+tag: UPDATE 1
+transaction status: T
+
+=== #392 (line 410)
+FETCH d;
+--
+columns: id (int4 23)
+row: 8
+tag: FETCH 1
+transaction status: T
+
+=== #393 (line 411)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #394 (line 412)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+row: 8
+tag: DELETE 1
+transaction status: T
+
+=== #395 (line 413)
+INSERT INTO t VALUES (51, 0, repeat('n', 1500));
+--
+tag: INSERT 0 1
+transaction status: T
+
+=== #396 (line 414)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #397 (line 415)
+DELETE FROM t WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+row: 7
+tag: DELETE 1
+transaction status: T
+
+=== #398 (line 416)
+SELECT id, v, length(s) FROM t ORDER BY id;
+--
+columns: id (int4 23) | v (int4 23) | length (int4 23)
+row: 1 | 1 | 1500
+row: 2 | 2 | 1500
+row: 3 | 3 | 1500
+row: 4 | 4 | 1500
+row: 5 | 5 | 1500
+row: 6 | 6 | 1500
+row: 9 | 9 | 1500
+row: 10 | 10 | 1500
+row: 11 | 11 | 1500
+row: 12 | 12 | 1500
+row: 50 | 0 | 1500
+row: 51 | 0 | 1500
+tag: SELECT 12
+transaction status: T
+
+=== #399 (line 417)
+COMMIT;
+--
+tag: COMMIT
+
+=== #400 (line 418)
+UPDATE t SET v = 0 WHERE CURRENT OF d;
+--
+ERROR 24000 cursor "d" is held from a previous transaction
+
+=== #401 (line 419)
+CLOSE d;
+--
+tag: CLOSE CURSOR
+
+=== #402 (line 422)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #403 (line 423)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #404 (line 424)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #405 (line 425)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 2;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #406 (line 426)
+FETCH c;
+--
+columns: id (int4 23)
+row: 2
+tag: FETCH 1
+transaction status: T
+
+=== #407 (line 427)
+INSERT INTO t SELECT i, 0, repeat('m', 60) FROM generate_series(100, 499) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #408 (line 428)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 300;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #409 (line 429)
+FETCH d;
+--
+columns: id (int4 23)
+row: 300
+tag: FETCH 1
+transaction status: T
+
+=== #410 (line 430)
+UPDATE t SET s = s || repeat('w', 200), v = v + 1;
+--
+tag: UPDATE 412
+transaction status: T
+
+=== #411 (line 431)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 2 | 4
+tag: UPDATE 1
+transaction status: T
+
+=== #412 (line 432)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 300 | 2
+tag: UPDATE 1
+transaction status: T
+
+=== #413 (line 433)
+DELETE FROM t WHERE id BETWEEN 2 AND 350;
+--
+tag: DELETE 262
+transaction status: T
+
+=== #414 (line 434)
+INSERT INTO t SELECT i, 0, repeat('m', 260) FROM generate_series(500, 899) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #415 (line 435)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #416 (line 436)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #417 (line 437)
+SELECT count(*), sum(v), sum(length(s)) FROM t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 550 | 151 | 144440
+tag: SELECT 1
+transaction status: T
+
+=== #418 (line 438)
+COMMIT;
+--
+tag: COMMIT
+
+=== #419 (line 439)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #420 (line 440)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #421 (line 441)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #422 (line 442)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #423 (line 443)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 2;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #424 (line 444)
+FETCH c;
+--
+columns: id (int4 23)
+row: 2
+tag: FETCH 1
+transaction status: T
+
+=== #425 (line 445)
+INSERT INTO t SELECT i, 0, repeat('m', 60) FROM generate_series(100, 499) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #426 (line 446)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 300;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #427 (line 447)
+FETCH d;
+--
+columns: id (int4 23)
+row: 300
+tag: FETCH 1
+transaction status: T
+
+=== #428 (line 448)
+UPDATE t SET s = s || repeat('w', 200), v = v + 1;
+--
+tag: UPDATE 412
+transaction status: T
+
+=== #429 (line 449)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 2 | 4
+tag: UPDATE 1
+transaction status: T
+
+=== #430 (line 450)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 300 | 2
+tag: UPDATE 1
+transaction status: T
+
+=== #431 (line 451)
+DELETE FROM t WHERE id BETWEEN 2 AND 350;
+--
+tag: DELETE 262
+transaction status: T
+
+=== #432 (line 452)
+INSERT INTO t SELECT i, 0, repeat('m', 260) FROM generate_series(500, 899) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #433 (line 453)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #434 (line 454)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #435 (line 455)
+SELECT count(*), sum(v), sum(length(s)) FROM t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 550 | 151 | 144440
+tag: SELECT 1
+transaction status: T
+
+=== #436 (line 456)
+COMMIT;
+--
+tag: COMMIT
+
+=== #437 (line 457)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #438 (line 458)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #439 (line 459)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #440 (line 460)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 2;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #441 (line 461)
+FETCH c;
+--
+columns: id (int4 23)
+row: 2
+tag: FETCH 1
+transaction status: T
+
+=== #442 (line 462)
+INSERT INTO t SELECT i, 0, repeat('m', 60) FROM generate_series(100, 499) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #443 (line 463)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 300;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #444 (line 464)
+FETCH d;
+--
+columns: id (int4 23)
+row: 300
+tag: FETCH 1
+transaction status: T
+
+=== #445 (line 465)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #446 (line 466)
+UPDATE t SET s = s || repeat('w', 200), v = v + 1;
+--
+tag: UPDATE 412
+transaction status: T
+
+=== #447 (line 467)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 2 | 4
+tag: UPDATE 1
+transaction status: T
+
+=== #448 (line 468)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 300 | 2
+tag: UPDATE 1
+transaction status: T
+
+=== #449 (line 469)
+DELETE FROM t WHERE id BETWEEN 2 AND 350;
+--
+tag: DELETE 262
+transaction status: T
+
+=== #450 (line 470)
+INSERT INTO t SELECT i, 0, repeat('m', 260) FROM generate_series(500, 899) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #451 (line 471)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #452 (line 472)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #453 (line 473)
+SELECT count(*), sum(v), sum(length(s)) FROM t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 550 | 151 | 144440
+tag: SELECT 1
+transaction status: T
+
+=== #454 (line 474)
+COMMIT;
+--
+tag: COMMIT
+
+=== #455 (line 475)
+TRUNCATE t;
+--
+tag: TRUNCATE TABLE
+
+=== #456 (line 476)
+INSERT INTO t SELECT i, i, repeat('x', 1500) FROM generate_series(1, 12) i;
+--
+tag: INSERT 0 12
+
+=== #457 (line 477)
+BEGIN;
+--
+tag: BEGIN
+transaction status: T
+
+=== #458 (line 478)
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id = 2;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #459 (line 479)
+FETCH c;
+--
+columns: id (int4 23)
+row: 2
+tag: FETCH 1
+transaction status: T
+
+=== #460 (line 480)
+INSERT INTO t SELECT i, 0, repeat('m', 60) FROM generate_series(100, 499) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #461 (line 481)
+DECLARE d CURSOR FOR SELECT id FROM t WHERE id = 300;
+--
+tag: DECLARE CURSOR
+transaction status: T
+
+=== #462 (line 482)
+FETCH d;
+--
+columns: id (int4 23)
+row: 300
+tag: FETCH 1
+transaction status: T
+
+=== #463 (line 483)
+UPDATE t SET s = s || repeat('w', 200), v = v + 1;
+--
+tag: UPDATE 412
+transaction status: T
+
+=== #464 (line 484)
+UPDATE t SET v = v + 1 WHERE CURRENT OF c RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 2 | 4
+tag: UPDATE 1
+transaction status: T
+
+=== #465 (line 485)
+UPDATE t SET v = v + 1 WHERE CURRENT OF d RETURNING id, v;
+--
+columns: id (int4 23) | v (int4 23)
+row: 300 | 2
+tag: UPDATE 1
+transaction status: T
+
+=== #466 (line 486)
+INSERT INTO z VALUES (1) RETURNING ctid IS NOT NULL AS placed;
+--
+columns: placed (bool 16)
+row: t
+tag: INSERT 0 1
+transaction status: T
+
+=== #467 (line 487)
+DELETE FROM t WHERE id BETWEEN 2 AND 350;
+--
+tag: DELETE 262
+transaction status: T
+
+=== #468 (line 488)
+INSERT INTO t SELECT i, 0, repeat('m', 260) FROM generate_series(500, 899) i;
+--
+tag: INSERT 0 400
+transaction status: T
+
+=== #469 (line 489)
+UPDATE t SET v = 99 WHERE CURRENT OF c RETURNING id;
+--
+columns: id (int4 23)
+tag: UPDATE 0
+transaction status: T
+
+=== #470 (line 490)
+DELETE FROM t WHERE CURRENT OF d RETURNING id;
+--
+columns: id (int4 23)
+tag: DELETE 0
+transaction status: T
+
+=== #471 (line 491)
+SELECT count(*), sum(v), sum(length(s)) FROM t;
+--
+columns: count (int8 20) | sum (int8 20) | sum (int8 20)
+row: 550 | 151 | 144440
+tag: SELECT 1
+transaction status: T
+
+=== #472 (line 492)
+COMMIT;
+--
+tag: COMMIT
+
+=== #473 (line 494)
+SET client_min_messages = error;
+--
+tag: SET
+
+=== #474 (line 495)
+DROP SCHEMA com CASCADE;
+--
+tag: DROP SCHEMA

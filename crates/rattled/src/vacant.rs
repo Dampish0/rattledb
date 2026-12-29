@@ -79,6 +79,13 @@ pub(super) fn resume(since: &mut Option<Csn>, db: Option<&Engine>, csn: Csn, rep
     Ok(())
 }
 
+/// Whoever is reviving its database, until that is done or has failed.
+struct Reviving<'a>(&'a Space);
+
+impl Drop for Reviving<'_> {
+    fn drop(&mut self) { self.0.lock().reviving = false; }
+}
+
 impl Batch<'_> {
     /// Load the pages that the later statements of a message point to, before
     /// one of them takes the lease. The first one does that by itself.
@@ -117,6 +124,42 @@ impl Batch<'_> {
             pages = pages.saturating_add(s.joined.map_or(own,|j| own.min(store.pages(&j))));
         }
         pages.saturating_mul(PAGE_MS).min(PATIENCE_MS)
+    }
+
+    /// Give a database without a snapshot one that reads the store, before a
+    /// statement needs rows: after a commit that was too large to follow, after
+    /// a snapshot that was given up, or a start whose image didn't fit.
+    /// Otherwise this statement and all others would take turns until somebody
+    /// commits while nobody else writes, and an open transaction of a few rows
+    /// would keep every reader waiting.
+    ///
+    /// It doesn't happen while a transaction with private changes is open: that
+    /// has locked its rows by numbers that a new snapshot doesn't know.
+    pub(super) fn revive(&self, client: &Client, stream: &TcpStream) -> Result<(),SqlError> {
+        let (space,pid) = (&self.space,self.settings.pid);
+        let limit = space.budget.limit();
+        if limit == 0 || self.was_standby || self.standby() { return Ok(()); }
+        loop {
+            let mut root = space.lock();
+            if root.image.as_ref().map_or(false,SnapshotGuard::is_lost) && root.drop_lost(limit) { space.locks.publish(None); }
+            if !root.is_vacant() || root.offline || root.making.is_some() || root.queued || root.newest_csn() < root.aground { return Ok(()); }
+            if !root.reviving {
+                if space.locks.held(pid).iter().any(|(r,_)| matches!(r,Resource::Writers)) { return Ok(()); }
+                root.reviving = true;
+                break;
+            }
+            drop(root);
+            // Otherwise it would be one of those that take turns.
+            self.wait_check(stream)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _turn = Reviving(space);
+        let mark = client.manager.mark(pid);
+        // Nobody else writes, and nobody can begin to.
+        let alone = client.acquire(Resource::Writers,locks::EXCLUSIVE,locks::SKIP,"writers")?;
+        let done = if alone { self.shared.enter(|| self.wait_check(stream)).and_then(|_lease| self.shared.go_live(space)) } else { Ok(()) };
+        client.manager.rewind(pid,mark);
+        done
     }
 
     /// Whether the statement runs on a snapshot without content: the database

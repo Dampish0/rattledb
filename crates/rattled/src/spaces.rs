@@ -47,6 +47,11 @@ pub(super) struct Published {
     pub(super) making: Option<crate::first::Making>,
     /// On a standby: it waits for that to begin.
     pub(super) queued: bool,
+    /// Somebody is about to publish a snapshot that reads the store
+    /// (`Batch::revive`).
+    pub(super) reviving: bool,
+    /// Before this commit nobody tries that again, as it has failed.
+    pub(super) aground: Csn,
 }
 
 impl Published {
@@ -176,7 +181,7 @@ impl Space {
         let schema = db.schema();
         let effects = Arc::new(schema.effects());
         let root = Published { schema, effects, version: 1, breaks: 1, revised: 0, cluster: 1, image: None, csn: 1,
-            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false };
+            rr_bytes: 0, peak_rr: 0, offline: false, retry: 0, backoff: 1, want: 0, tail: VecDeque::new(), making: None, queued: false, reviving: false, aground: 0 };
         let locks = Arc::new(locks::Manager::with(store.running()));
         locks.settle(root.csn);
         Arc::new(Space { oid: store.space(), store, locks, hub: Default::default(), budget,

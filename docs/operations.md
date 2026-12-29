@@ -116,9 +116,9 @@ the snapshot pool](mvcc.md#snapshots-that-read-the-store), so a long REPEATABLE
 READ transaction beside many writes can fail with `40001`. Changes of
 definitions and very large transactions wait for all others that have written,
 and hold them up until they end, [some of them readers
-too](mvcc.md#snapshots-that-read-the-store). After a start, until somebody commits
-while nobody else writes, [all take turns](mvcc.md#one-at-a-time): a transaction
-that has written holds up all others until it ends, and so does `pg_dump`. Give the pool
+too](mvcc.md#snapshots-that-read-the-store). With `RATTLEDB_SNAPSHOT_BYTES=0`
+[all take turns](mvcc.md#one-at-a-time): a transaction that has written holds up
+all others until it ends, and so does `pg_dump`. Give the pool
 more than the size of the data in use, and the file room for the rest, but no
 more than the disk can spare: the tables and the log need room to grow. A row takes
 80 to 100 bytes beside its values, and about 45 for each index with a short

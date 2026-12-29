@@ -438,8 +438,6 @@ SQL cursors and PL/pgSQL cursors are in; see [queries](query.md#cursors) and
   memory is held until the cursor closes.
 - A cursor whose query shows the `ctid` of rows that its transaction changed
   makes other writers wait until the transaction ends.
-- `CURRENT OF` can give 40001 for a row that its own transaction wrote, after a
-  ROLLBACK TO ([details](query.md#where-current-of)).
 - Backward fetches without SCROLL are decided by the query's shape.
 - `FETCH`, `MOVE` and `CLOSE` reach SQL cursors, not protocol portals, and
   `pg_cursors` does not list portals.
