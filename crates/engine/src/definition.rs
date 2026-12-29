@@ -345,7 +345,8 @@ impl Table {
             for (n,&i) in index.keys.iter().enumerate() {
                 let col = if index.extra.access.is_some() { None } else { index.spec.columns.get(n) };
                 w.short(i)?;
-                w.flag(col.map_or(false,|c| c.desc));
+                // 1 descending, and 4 for the short keys of times.
+                w.0.push(col.map_or(0,|c| c.form() & 5));
                 w.flag(col.map_or(false,|c| c.nulls_first));
             }
         }
@@ -895,14 +896,16 @@ impl<'a> Reader<'a> {
                         _ => return Err(invalid()),
                     };
                     keys.push(i);
-                    order.push(btree::Column { ty,
-                        desc: self.flag()?, nulls_first: self.flag()? });
+                    let form = self.byte()?;
+                    if form & 2 != 0 { return Err(invalid()); }
+                    let nulls = u8::from(self.flag()?) << 1;
+                    order.push(btree::Column::formed(ty,form | nulls).ok_or_else(invalid)?);
                 }
                 let order = match access {
                     None => order,
                     Some(access) => {
                         let types: Vec<_> = order.iter().map(|c| c.ty).collect();
-                        if unique || owner == Owner::Primary || order.iter().any(|c| c.desc || c.nulls_first) ||
+                        if unique || owner == Owner::Primary || order.iter().any(|c| c.form() != 0) ||
                             extra.options.exclude != !access.operators.is_empty() ||
                             !crate::methods::stored(&access,&types) { return Err(invalid()); }
                         let physical = access.spec(&types);

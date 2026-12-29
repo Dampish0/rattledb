@@ -274,6 +274,20 @@ impl Temporal {
         (self.span() ^ i128::MIN).to_be_bytes()
     }
 
+    /// The same order in 4 bytes for a date and 8 for a time or a timestamp, and
+    /// how many of these bytes it is. None for an interval, which has more.
+    #[inline]
+    pub fn short_key(self) -> Option<([u8; 8], usize)> {
+        match self.0 {
+            D(n) => {
+                let [a, b, c, d] = (n ^ i32::MIN).to_be_bytes();
+                Some(([a, b, c, d, 0, 0, 0, 0], 4))
+            }
+            T(n) | Ts(n) | Tz(n) => Some(((n ^ i64::MIN).to_be_bytes(), 8)),
+            I(..) => None,
+        }
+    }
+
     /// PostgreSQL binary payload, without a length word. Intervals send time first.
     pub fn send(self) -> Vec<u8> {
         match self.0 {

@@ -20,8 +20,7 @@ pub enum Feature {
 
 /// What this build reads: `need` refuses the others. A feature comes in here
 /// together with the code that reads it, or a build would open data that it
-/// takes for something else. The first one is here already so that the bits can
-/// be tested, while nothing uses it yet.
+/// takes for something else.
 const BUILT: [Feature; 1] = [Feature::TimeKeys];
 
 impl Feature {
