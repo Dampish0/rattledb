@@ -154,15 +154,16 @@ system's cache, which holds whole pages. `--packed-pages` takes:
   can't see how much it may use.
 - `off`: nothing. The system's cache is all there is, as in earlier versions.
 
-The limit covers all that the packed pages take. Beside it are a buffer of 1 MB
-for each thread that loads, of which there are at most eight, and 24 MB for
-each of the two scans that may read ahead at a time.
+The limit covers all that the packed pages take. Beside it are up to 16 MB that
+the system holds for the thread that loads, and 32 MB for each of the two scans
+that may read ahead at a time.
 
-While there is room, a few threads read what lies around the pages that
-sessions miss. They go by what a page and a sync of the log take with them and
-without: when either gets more than about a tenth slower, there are fewer
-threads, and in the end none. A thread waits up to 50 ms for a moment in which
-no commit waits for the disk. On disks where a read of 256 kB takes no longer
+While there is room, a thread goes through the files and reads what lies around
+the pages that sessions miss. It goes by what a page and a sync of the log take
+with it and without. Sessions keep about two thirds of the speed that they have
+with nothing in memory, so it reads the more, the more pages are there already;
+a page takes at most three times as long meanwhile, and a sync one and a half
+times. On disks where a read of 256 kB takes no longer
 than one of 8 kB, sessions read the neighbours themselves.
 
 After a start this memory is empty, and it fills as pages are read.
