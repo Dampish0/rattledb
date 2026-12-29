@@ -269,7 +269,11 @@ condition leaves. No statistics of ANALYZE are used. It replaces the written one
 only if it promises to save a quarter of the work, and [EXPLAIN](explain.md#joins)
 shows the order chosen.
 
-An equality on an indexed column looks each left row up in the index. With at
+Equalities on the first columns of an index look each left row up in it, with
+all of those columns (`access::led`): a unique index with a value for each
+column is best, then the index with the most columns. If the lookups have given
+more rows than the table has, because the column has few values, the rest of the
+left rows go on with one read of the table (`Step::look_up`). With at
 least 1,000 left rows, and no more than four times as many in the table, the
 table is read once and its keys are hashed instead (`Step::hashes`). Both
 give the rows in the same order. EXPLAIN shows what follows from the size of the

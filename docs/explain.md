@@ -54,7 +54,8 @@ tested where:
 | `Filter` of a join | Conditions of WHERE on the result of an outer join |
 
 A run decides some of this from rows that it has already found: a table whose
-rows are looked up in an index may be hashed instead if many rows come to it.
+rows are looked up in an index may be hashed instead if many rows come to it,
+or if the index has given more rows than the table has.
 EXPLAIN runs nothing, so it says what follows from the size of the tables at the
 start.
 

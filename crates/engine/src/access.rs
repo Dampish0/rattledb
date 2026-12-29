@@ -53,12 +53,54 @@ pub(super) struct Sieve<'a> {
 /// What `reads` says about the columns of `table`, if it does for all.
 fn named<'a>(table: &Table, reads: &'a [bool]) -> &'a [bool] { reads.get(..table.columns.len()).unwrap_or(&[]) }
 
-/// For every table that holds rows of `table`, an index led by column `slot`.
-pub(super) fn led<'a>(engine: &'a Engine, table: &'a Table, slot: usize, only: bool) -> Option<Vec<(&'a Table, &'a Index)>> {
-    if !only && table.part.heirs { return None; }
+/// A column that has to be equal to a value of another row, its type, and
+/// where that row has the value.
+#[derive(Clone,Copy,PartialEq)]
+pub(super) struct Asked {
+    pub column: usize,
+    pub ty: Type,
+    pub slot: usize,
+}
+
+/// A table that holds rows of the one that was named, the index to look for
+/// them in, and what its first key columns have to be, in their order.
+pub(super) type Led<'a> = (&'a Table, &'a Index, Vec<Asked>);
+
+/// For every table that holds rows of `table`, the index that tells most
+/// about a row for which all of `asked` is true. None if one has no such index.
+pub(super) fn led<'a>(engine: &'a Engine, table: &'a Table, asked: &[Asked], only: bool) -> Option<Vec<Led<'a>>> {
+    if asked.is_empty() || !only && table.part.heirs { return None; }
     let tables = if only { vec![table] } else { engine.leaves(table) };
-    tables.into_iter().map(|t| t.indexes.iter().find(|x| !x.extra.invalid && x.extra.predicate.is_none() && x.extra.access.is_none() &&
-        x.keys.first() == Some(&slot)).map(|x| (t,x))).collect()
+    let mut all = Vec::with_capacity(tables.len());
+    for t in tables {
+        // One that can find only one row is best, then one with more columns,
+        // then the one whose first column was asked for first.
+        let mut best: Option<((bool,usize,std::cmp::Reverse<usize>),Led<'a>)> = None;
+        for x in &t.indexes {
+            if x.extra.invalid || x.extra.predicate.is_some() || x.extra.access.is_some() { continue; }
+            let mut keys = Vec::new();
+            for key in &x.keys {
+                let Some(a) = asked.iter().find(|a| a.column == *key) else { break; };
+                keys.push(*a);
+            }
+            let Some(place) = x.keys.first().and_then(|key| asked.iter().position(|a| a.column == *key)) else { continue; };
+            let rank = (x.spec.unique && keys.len() == x.keys.len(),keys.len(),std::cmp::Reverse(place));
+            if best.as_ref().map_or(true,|(other,_)| rank > *other) { best = Some((rank,(t,x,keys))); }
+        }
+        all.push(best?.1);
+    }
+    Some(all)
+}
+
+/// The start of the keys to look for, if `row` has the values. None if no
+/// row can have them: one is NULL, or no value of the column's type is equal.
+pub(super) fn wanted_key(asked: &[Asked], row: &[Value]) -> Option<Row> {
+    let mut key = Vec::with_capacity(asked.len());
+    for a in asked {
+        let v = row.get(a.slot).filter(|v| !v.is_null())?;
+        key.push(compatible(v.clone(),a.ty)?);
+    }
+    Some(key)
 }
 
 struct Endpoint {

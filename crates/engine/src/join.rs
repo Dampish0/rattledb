@@ -1260,31 +1260,25 @@ impl<'a> Flow<'a> {
     }
 }
 
-/// Index lookups of the right side's rows, by a value of the left's.
+/// Index lookups of the right side's rows, by values of the left's.
 struct Probe<'a> {
     table: &'a Table,
-    parts: Vec<(&'a Table,&'a index::Index)>,
-    /// The right side's column, and its type.
-    column: usize,
-    ty: Type,
-    /// The left side's.
-    slot: usize,
+    parts: Vec<access::Led<'a>>,
     system: u8,
 }
 
 impl Probe<'_> {
     /// What reads the rows of each of the `parts`.
     fn getters<'t>(&self, tx: &'t store::Txn) -> Result<Vec<store::Getter<'t>>,SqlError> {
-        self.parts.iter().map(|(table,_)| tx.getter(table.oid)).collect()
+        self.parts.iter().map(|(table,_,_)| tx.getter(table.oid)).collect()
     }
 
     /// `wanted` is empty or says which of the right side's columns matter.
     fn find(&self, db: &Engine, tx: &store::Txn, getters: &mut [store::Getter], left: &[Value], wanted: &[bool],
         mut found: impl FnMut(partitions::Spot,Row) -> Result<(),SqlError>) -> Result<(),SqlError> {
-        let Some(v) = left.get(self.slot).filter(|v| !v.is_null()).and_then(|v| access::compatible(v.clone(),self.ty)) else { return Ok(()); };
-        let values = [v];
-        let key = btree::Bound::Included(&values);
-        for ((table,index),getter) in self.parts.iter().zip(getters) {
+        for ((table,index,asked),getter) in self.parts.iter().zip(getters) {
+            let Some(values) = access::wanted_key(asked,left) else { continue; };
+            let key = btree::Bound::Included(&values);
             tx.range(index.oid,key,key,btree::Direction::Forward,|_,tid| {
                 db.check_cancel()?;
                 let mut row = access::fetch_with(getter,table,tid,wanted)?;
@@ -1442,7 +1436,7 @@ impl Step {
         Ok(())
     }
 
-    /// A direct equality can drive the right relation. Keep the full
+    /// Direct equalities can drive the right relation. Keep the full
     /// join predicate for residuals, NULLs and USING projections.
     fn probe<'a>(&self, engine: &'a Engine) -> Result<Option<Probe<'a>>, SqlError> {
         if self.on.as_ref().map_or(false, Bound::can_call) && !engine.objects.functions.is_empty() { return Ok(None); }
@@ -1456,18 +1450,15 @@ impl Step {
         for term in access::terms(self.on.as_ref()) {
             if let Kind::Cmp(bind::CmpOp::Eq, a, b) = &term.kind { pairs.push((a, b)); }
         }
+        let mut asked = Vec::new();
         for (a, b) in pairs {
-            if let (Some(x), Some(y)) = (access::column(a), access::column(b)) {
-                let left = x.min(y);
-                if left >= self.left_width { continue; }
-                if let Some(i) = x.max(y).checked_sub(self.left_width) {
-                    if let (Some(parts),Some(c)) = (access::led(engine,table,i,only),table.columns.get(i)) {
-                        return Ok(Some(Probe { table, parts, column: i, ty: c.ty, slot: left, system }));
-                    }
-                }
-            }
+            let (Some(x), Some(y)) = (access::column(a), access::column(b)) else { continue; };
+            let slot = x.min(y);
+            if slot >= self.left_width { continue; }
+            let Some(column) = x.max(y).checked_sub(self.left_width) else { continue; };
+            if let Some(c) = table.columns.get(column) { asked.push(access::Asked { column,ty: c.ty,slot }); }
         }
-        Ok(None)
+        Ok(access::led(engine,table,&asked,only).map(|parts| Probe { table,parts,system }))
     }
 
     /// The index to look for the right side's rows in, for about `left`
@@ -1508,11 +1499,18 @@ impl Step {
     /// Whether reading the whole table once is less work than `probe` for
     /// each of `left` rows. The rows come in the same order either way.
     fn hashes(&self, db: &Engine, probe: &Probe, left: usize) -> Result<bool, SqlError> {
-        let [(table,_)] = probe.parts.as_slice() else { return Ok(false); };
-        if left < MANY || self.on.as_ref().map_or(false,Bound::can_call) { return Ok(false); }
+        if left < MANY { return Ok(false); }
+        Ok(self.instead(db,probe)?.map_or(false,|rows| rows <= left.saturating_mul(PROBE)))
+    }
+
+    /// How many rows there are to read if the table is hashed instead of
+    /// using `probe`. None if that isn't possible.
+    fn instead(&self, db: &Engine, probe: &Probe) -> Result<Option<usize>, SqlError> {
+        let [(table,_,_)] = probe.parts.as_slice() else { return Ok(None); };
+        if self.on.as_ref().map_or(false,Bound::can_call) { return Ok(None); }
         let keys = equal(self.on.as_ref(),&self.pairs,&[],self.left_width,self.left_width.saturating_add(self.right_width));
-        if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(false); }
-        Ok(db.tx()?.about(table.oid).map_or(false,|rows| rows <= left.saturating_mul(PROBE)))
+        if keys.is_empty() || !keys.iter().all(|(a,b)| quiet(a) && quiet(b)) { return Ok(None); }
+        Ok(db.tx()?.about(table.oid))
     }
 
     /// `wanted` says which columns of the joined rows matter.
@@ -1571,19 +1569,33 @@ impl Step {
         (left,right)
     }
 
-    /// Join each row of `left` to those that `probe` finds.
+    /// Join each row of `left` to those that `probe` finds. An index whose
+    /// first columns have few values finds far too many. Once it has given as
+    /// many rows as the table has, the rest of `left` waits for one read of
+    /// the whole table, so this never takes much more than the better way.
     fn look_up(&self, engine: &Execution, outer: &[Value], probe: &Probe, left: &[Row], wanted: &[bool], emit: Emit) -> Result<bool, SqlError> {
         let tx = engine.engine.tx()?;
         let (mut found,mut joined) = (Vec::new(),Vec::new());
         let own = self.one_sided().0;
         let mut getters = probe.getters(&tx)?;
-        for row in left {
+        let (mut most,mut read) = (self.instead(engine.engine,probe)?.map(|rows| rows.max(MANY)),0usize);
+        for (n,row) in left.iter().enumerate() {
             engine.engine.check_cancel()?;
+            if most.is_some_and(|most| read > most) {
+                if let Some(pairing) = self.hashed(engine,outer,wanted)? {
+                    let mut met = Met::default();
+                    for a in left.get(n..).unwrap_or_default() { if !pairing.pair(engine,outer,a,&mut met,emit)? { return Ok(false); } }
+                    engine.engine.memory.sub(pairing.lookup.bytes);
+                    return Ok(true);
+                }
+                most = None;
+            }
             // What happens to a joined row can take a while and read more:
             // not while the index is being read.
             if admits(engine,&own,0,row)? {
                 probe.find(engine.engine, &tx, &mut getters, row, wanted, |_, right| { found.push(right); Ok(()) })?;
             }
+            read = read.saturating_add(found.len());
             let mut any = false;
             for right in found.drain(..) {
                 joined.clear();
@@ -1599,6 +1611,21 @@ impl Step {
             }
         }
         Ok(true)
+    }
+
+    /// All rows of the right side, ready to be asked for. None if there isn't
+    /// enough memory for them.
+    fn hashed(&self, engine: &Execution, outer: &[Value], wanted: &[bool]) -> Result<Option<Pairing<'_>>, SqlError> {
+        let mark = engine.engine.memory.mark();
+        let all = match self.right.rows_for(engine,outer,&Sought::default(),wanted) {
+            Ok(rows) => Pairing::with(engine,self,rows),
+            Err(e) => Err(e),
+        };
+        match all {
+            Ok(pairing) => Ok(Some(pairing)),
+            Err(e) if e.code == "53200" => { engine.engine.memory.release(mark); Ok(None) }
+            Err(e) => Err(e),
+        }
     }
 
     /// What the rows `left` ask of `source`, a catalog table whose columns

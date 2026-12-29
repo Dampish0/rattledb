@@ -307,22 +307,22 @@ impl<'e,'a> Shown<'e,'a> {
     /// `more` are further conditions on the right side alone.
     fn looked_for(&self, step: &Step, left: Drawn, own: &[Name], more: &[Bound], after: Vec<String>, rest: Vec<String>) -> Result<Drawn,SqlError> {
         let Some(p) = step.probe(self.e.engine)? else { return Ok(left); };
-        let at = step.left_width.saturating_add(p.column);
         let known = |a: &Bound,b: &Bound| match (access::column(a),access::column(b)) {
-            (Some(x),Some(y)) => x.min(y) == p.slot && x.max(y) == at,
+            (Some(x),Some(y)) => p.parts.iter().all(|(_,_,asked)|
+                asked.iter().any(|k| x.min(y) == k.slot && x.max(y) == step.left_width.saturating_add(k.column))),
             _ => false,
         };
         let conditions = self.conditions(step,&known,own,after,rest);
         let theirs = own.get(step.left_width..step.left_width.saturating_add(step.right_width)).unwrap_or_default();
         let mut filter = self.bare(theirs,&apart(&step.one_sided().1,step.left_width,step.right_width).0);
         filter.extend(self.bare(theirs,more));
-        let column = p.table.columns.get(p.column).map_or("",|c| c.name.as_str());
-        let value = self.text(own,&Bound::new(Kind::Column(p.slot),p.ty,0));
         let many = p.parts.len() > 1;
         let mut scans: Vec<Drawn> = Vec::new();
-        for (n,(table,index)) in p.parts.iter().enumerate() {
+        for (n,(table,index,asked)) in p.parts.iter().enumerate() {
             let label = format!("Index Scan using {} on {}",index.spec.name,explain::part(p.table,alias(theirs,&p.table.name),table,n,many));
-            let details = std::iter::once(format!("Index Cond: ({} = {})",column,value)).chain(all_of("Filter",filter.clone())).collect();
+            let equal = asked.iter().map(|k| format!("({} = {})",p.table.columns.get(k.column).map_or("",|c| c.name.as_str()),
+                self.text(own,&Bound::new(Kind::Column(k.slot),k.ty,0)))).collect();
+            let details = all_of("Index Cond",equal).into_iter().chain(all_of("Filter",filter.clone())).collect();
             scans.push(above(&label,details,Vec::new()));
         }
         let right = if many { vec![above("Append",Vec::new(),scans)] } else { scans };

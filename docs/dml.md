@@ -333,9 +333,10 @@ constraints, triggers, row security, privileges and auto-updatable or
 INSTEAD OF views behave as for those statements. All rows are decided,
 and existing target rows locked, before any is written.
 
-The source drives a nested loop. An ON equality between the first key
-column of a plain index and a source column probes that index, unless a
-NOT MATCHED BY SOURCE clause needs every target row. There are no other
+The source drives a nested loop. ON equalities between the first key
+columns of a plain index and source columns probe that index, as in
+[joins](query.md#ctes-and-from), unless a NOT MATCHED BY SOURCE clause needs every
+target row. There are no other
 join strategies, so EXPLAIN shows a nested loop, with the `Index Cond` or
 `Join Filter`, where PostgreSQL may hash.
 
