@@ -92,6 +92,18 @@ pub enum Edit {
 }
 
 impl Edit {
+    /// How many edits of single rows and entries this stands for.
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            Edit::Fill(_,_,keys) | Edit::Refill(_,keys) => keys.len(),
+            Edit::Renew(_,new) => new.count(),
+            Edit::Erase(_,gone) => gone.edits(),
+            Edit::Block(_,new) => new.count(),
+            Edit::Bulk(_,new) => new.edits(),
+            _ => 1,
+        }
+    }
+
     pub(crate) fn relation(&self) -> u32 {
         match self { Edit::Row(r,..) | Edit::Pair(r,..) | Edit::Renew(r,_) | Edit::Erase(r,_) | Edit::Block(r,_) | Edit::Bulk(r,_) | Edit::Create(r) | Edit::Fill(r,..) | Edit::Drop(r) | Edit::Clear(r) | Edit::Refill(r,_)
             | Edit::Load(r,_) | Edit::Relay(r,_) | Edit::Filled(r,_) | Edit::Define(r,..) => *r }

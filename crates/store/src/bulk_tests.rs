@@ -96,6 +96,35 @@ fn a_savepoint_gives_them_up() {
     assert!(values(&case.stored()) == sorted(&before, &[first, third].concat()));
 }
 
+/// `edit_count` is kept, so that asking for it takes no longer for a large set.
+#[test]
+fn the_number_of_edits_is_kept() {
+    let dir = scratch("bulk_counted");
+    let case = Case::new(&dir);
+    let root = case.root();
+    let mut tx = case.start(&root);
+    let right = |tx: &Txn, least: usize| {
+        let sum: usize = tx.private.edits.iter().map(|(_, e)| e.count()).sum();
+        assert!(tx.edit_count() == sum && sum >= least);
+        sum
+    };
+    assert!(right(&tx, 0) == 0);
+    case.add(&mut tx, 60_000, 30);
+    assert!(put(&case, &mut tx, &new(10_000, 3000), true));
+    let half = right(&tx, 6000);
+    let mark = tx.mark();
+    assert!(put(&case, &mut tx, &new(20_000, 2000), true));
+    for n in 0..40 { case.add(&mut tx, 70_000 + n, 30); }
+    assert!(right(&tx, 10_000) > half);
+    // Others commit, and the set is put on their root.
+    let theirs = case.other(&root, |tx| { for n in 0..50 { case.add(tx, 80_000 + n, 70); } });
+    let before = tx.edit_count();
+    ok(tx.rebase(theirs));
+    assert!(right(&tx, 10_000) == before);
+    ok(tx.rollback_to(mark));
+    assert!(right(&tx, 6000) == half);
+}
+
 #[test]
 fn a_key_that_is_there_leaves_nothing_done() {
     let dir = scratch("bulk_twice");

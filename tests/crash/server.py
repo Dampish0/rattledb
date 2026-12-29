@@ -1829,6 +1829,70 @@ def hot_upserts(root, seconds=10):
     print(clients, "sessions,", total, "upserts on", keys, "moving rows,", counts["rr40001"], "RR 40001")
 
 
+def long_upserts(root, rounds=4):
+    """Upserts of many rows, on both paths, while others commit changes of the same rows, of
+    rows around them and of keys that the upsert adds. Nothing is lost or counted twice, the
+    indexes agree with the table, and the same is there after a kill."""
+    import threading
+    rows = 60000
+    small = {"RATTLEDB_SNAPSHOT_BYTES": "64000000"}
+    upsert = ("insert into t select g, g % 1009, 1 from generate_series({}, {}) g on conflict (id) do update set n = t.n + excluded.n, a = excluded.a")
+    commits = 0
+    root.mkdir()
+    for r in range(rounds):
+        at, env = root / f"r{r}", small if r % 2 else {}
+        at.mkdir()
+        added, failures, stop, guard = [], [], threading.Event(), threading.Lock()
+
+        def worker(i):
+            rng = random.Random(r * 100 + i)
+            try:
+                with connect(120) as c:
+                    while not stop.is_set():
+                        key = rng.randrange(1, rows * 2)
+                        if i % 2:
+                            tag = query(c, f"update t set n = n + 1, a = a + 1 where id = {key}").tag
+                            done = tag == "UPDATE 1"
+                        else:
+                            query(c, f"insert into t values ({key}, 5, 1) on conflict (id) do update set n = t.n + 1")
+                            done = True
+                        with guard:
+                            added.append(done)
+            except BaseException as exc:
+                with guard:
+                    failures.append(repr(exc))
+
+        def verify(c, total):
+            assert int(query(c, "select sum(n) from t").rows[0][0]) == total
+            whole = query(c, "select count(*), sum(id), sum(a) from t").rows
+            query(c, "set enable_seqscan = off")
+            for column in ("id", "a"):
+                assert query(c, f"select count(*), sum(id), sum(a) from t where {column} >= 0").rows == whole
+            query(c, "reset enable_seqscan")
+
+        with server(at, env=env) as proc, connect(300) as c:
+            query(c, "create table t(id int primary key, a int, n int)")
+            query(c, "create index on t(a)")
+            query(c, f"insert into t select g, g % 997, 0 from generate_series(1, {rows}) g")
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for th in threads:
+                th.start()
+            for first in (rows // 2, rows // 4):
+                assert query(c, upsert.format(first, first + rows - 1)).tag == f"INSERT 0 {rows}"
+            stop.set()
+            for th in threads:
+                th.join(120)
+            assert not failures, failures[:3]
+            total = rows * 2 + sum(added)
+            commits += sum(added)
+            verify(c, total)
+            proc.kill()
+            assert proc.wait(30) == -signal.SIGKILL
+        with server(at, env=env), connect(120) as c:
+            verify(c, total)
+    print(rounds * 2, "upserts of", rows, "rows beside", commits, "small ones: nothing lost")
+
+
 def connect_to(database):
     # With two buffers nearly every page change waits for the disk, which the
     # other suites use too.
@@ -2173,6 +2237,7 @@ if __name__ == "__main__":
             serials(root, int(sys.argv[2]) if len(sys.argv) > 2 else 5)
         elif mode == "upserts":
             hot_upserts(root, float(sys.argv[2]) if len(sys.argv) > 2 else 10)
+            long_upserts(root / "long")
         elif mode == "upgrade":
             upgrade(root)
         elif mode == "busy":

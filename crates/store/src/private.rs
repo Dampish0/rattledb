@@ -103,6 +103,9 @@ pub(crate) struct Writes {
     ahead: Option<SnapshotGuard>,
     held: Held,
     pub edits: Vec<(CommandId,Edit)>,
+    /// The sum of their `Edit::count`: a statement among many small commits
+    /// asks for it after each of those.
+    pub(crate) count: usize,
     pub(crate) log: Vec<Change>,
     /// Estimated bytes of each `edits`/`log` pair, charged to `meter`.
     sizes: Vec<usize>,
@@ -630,6 +633,8 @@ impl Txn {
         self.private.bytes = self.private.bytes.saturating_sub(removed);
         self.private.sizes.truncate(n);
         *self.private.checked.get_mut() = None;
+        let gone = self.private.edits.get(n..).map_or(0,|t|t.iter().fold(0usize,|all,(_,e)|all.saturating_add(e.count())));
+        self.private.count = self.private.count.saturating_sub(gone);
         self.private.edits.truncate(n);
         self.private.renewed = self.private.edits.iter().any(|(_,e)| matches!(e,Edit::Clear(_)));
         self.private.look = 0;
@@ -694,6 +699,7 @@ impl Txn {
         self.private.renewed |= matches!(e,Edit::Clear(_));
         if let Edit::Block(rel,_) = &e { self.private.remade.insert(*rel,self.private.edits.len()); }
         if let Edit::Filled(rel,_) = &e { self.private.filled.insert(*rel); }
+        self.private.count = self.private.count.saturating_add(e.count());
         self.private.edits.push((self.journal.command,e.clone()));
         if late { return Ok(()); }
         self.widen();
@@ -715,6 +721,7 @@ impl Txn {
             total = total.saturating_add(size);
             self.private.sizes.push(size);
             self.private.log.push(change);
+            self.private.count = self.private.count.saturating_add(e.count());
             self.private.edits.push((self.journal.command,e));
         }
         self.private.meter.as_ref().ok_or_else(corrupt)?.add(total);

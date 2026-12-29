@@ -503,9 +503,12 @@ plain lock and refuses with SKIP LOCKED. A read-only transaction
 cannot lock rows (`25006`). Some key assignments take a stronger
 mode than needed. Serialized statements (listed above) exclude every
 private writer for the rest of their transaction. A READ COMMITTED
-refresh after a concurrent commit restages all earlier private edits
-on the new image, so a long RC transaction that refreshes often costs
-O(N²) in its edit count. Unique and foreign key checks against a
+refresh after a concurrent commit puts that commit's changes into the
+image of a transaction with 32 edits or more. A long upsert, which looks at
+the newest commit for each row, therefore takes little longer beside many small
+ones. All private edits are staged again on the new image only if others changed
+more entries than the transaction did, or an index entry or row that it changed
+too. Unique and foreign key checks against a
 newer root reuse one overlay per root and stage only new edits. A switch
 from a stale RR cut to the physical transaction can raise `40001`
 on unrelated changes. The classifier remains conservative around
